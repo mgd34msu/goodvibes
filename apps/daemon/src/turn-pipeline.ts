@@ -2293,6 +2293,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               .filter((s): s is AbortSignal => Boolean(s));
             const uniqueSignals = [...new Set(signals)];
             const effectiveSignal = uniqueSignals.length <= 1 ? uniqueSignals[0] : AbortSignal.any(uniqueSignals);
+            // The model needn't be told of a step that isn't taken any more, and be asked for the next one.
+            await engine.untilLeftReplyIsOver(ctx.turnId);
             if (live.daemonStopped || sink.isClosed() || effectiveSignal?.aborted || !stillAsked()) {
               return { approved: false, scope: 'once' as const };
             }
@@ -2790,7 +2792,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               if (isCurrentTurnActive()) engine.emitToolProgress(ctx.session.id, ctx.turnId, callId, progress, since);
             },
             onToolResult: (callId, status, detail, error, output) => {
-              if (!isCurrentTurnActive()) return undefined;
+              if (!isCurrentTurnActive()) {
+                engine.endLeftCall(ctx.turnId, callId, { status, detail, error, output });
+                return undefined;
+              }
               const withPage = pages.lateRow(callId);
               if (withPage) engine.emitToolCall(ctx.session.id, ctx.turnId, withPage);
               callsToServers?.end(callId);

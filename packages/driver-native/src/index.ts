@@ -557,6 +557,11 @@ export class NativeAgentDriver implements AgentDriver {
     return this.rateLimitTracker.toDriverUsageLimits(options?.providerId ? { providerId: options.providerId } : undefined);
   }
 
+  /** What the session has here goes on, and the next one of that id is another. Whoever asks for this stops it. */
+  letGoOf(sessionId: string): void {
+    this.activeSessions.delete(sessionId);
+  }
+
   /** Stop and evict a live in-memory session by `sessionId`. */
   async evictSession(sessionId: string): Promise<boolean> {
     const existing = this.activeSessions.get(sessionId);

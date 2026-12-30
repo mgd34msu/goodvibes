@@ -1491,7 +1491,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       stateOf: (sessionId) => daemonCtxRef?.clusterBridges?.jobStateOf(sessionId),
       goOn: () => daemonCtxRef?.clusterBridges?.goOnWithJobs(),
     }, channelReplies, (sessionId) => live.workflowsEngine?.goesOnIn(sessionId) === true || live.contractsEngine?.goesOnIn(sessionId) === true,
-    (session) => live.assistantWork?.isWaitedFor(session) === true);
+    (session) => live.assistantWork?.isWaitedFor(session) === true,
+    (turnId) => assistantMachines.tookOver([turnId]));
     settleAfterImport(sink, engine, idleDriverSessions.conversations, (sessionId) => pausedFleetSessions.has(sessionId));
     const sharedChats = new SharedChats({
       sink,

@@ -59,9 +59,11 @@ import {
   type DriverTurnUsage,
   type DriverUsageLimits,
   type ExternalProgramOptions,
+  type OptionValue,
   type ProgramQuestion,
   type ProgramRecordFolders,
   type RanCommand,
+  type SteeredMessage,
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import { readJsonLine, stopChildGracefully, TooLargeError, type spawnContainedProcess, type TooLargeMessage } from '@goodvibes/sandbox';
@@ -681,9 +683,9 @@ export class MuseAgentDriver implements AgentDriver {
       output: string;
       /** The message that `output` ends with. */
       lastMessage?: string;
-      /** The newest message of the user that Muse has come to, and whether one was sent into this reply. */
+      /** The newest message of the user that Muse has come to, and those sent into this reply that it hasn't, in their order. */
       lastRead?: string;
-      isSteered?: boolean;
+      readonly unread: string[];
       usage?: DriverTurnUsage | undefined;
       /** Only shortens the conversation: it ends with that item, whatever turn Muse counts it to. */
       readonly isCompaction: boolean;
@@ -1357,10 +1359,11 @@ export class MuseAgentDriver implements AgentDriver {
         const kind = explicitKind ?? (callId ? itemKinds.get(callId) : undefined) ?? 'tool';
         if (callId && kind) setBoundedMap(itemKinds, callId, kind);
         if (kind === 'userMessage' && callId && callId !== activeTurn.lastRead) {
-          const { callbacks, lastRead, isSteered, output } = activeTurn;
+          const { callbacks, lastRead, unread, output } = activeTurn;
           activeTurn.lastRead = callId;
           // The first is the one that asked for the reply.
-          if (isSteered && (lastRead !== undefined || output)) safeInvokeCallback(() => { callbacks.onTakenIn?.(); });
+          const read = lastRead !== undefined || output ? unread.splice(0, 1) : [];
+          if (read.length > 0) safeInvokeCallback(() => { callbacks.onTakenIn?.(read); });
         }
         if (kind === 'userMessage' || kind === 'reminderChild') return;
         if (kind === 'compaction') {
@@ -1891,6 +1894,7 @@ export class MuseAgentDriver implements AgentDriver {
           signal,
           turnAbort,
           output: '',
+          unread: [],
           isCompaction: false,
           begunAt: Date.now(),
           resolve: (result) => { cleanup(); resolve(result); },
@@ -2018,6 +2022,7 @@ export class MuseAgentDriver implements AgentDriver {
             signal,
             turnAbort,
             output: '',
+            unread: [],
             isCompaction,
             begunAt: Date.now(),
             resolve: (r) => { if (!r.cancelled) completedTurns += 1; activeTurnId = undefined; turnAbort.abort('turn-ended'); cleanup(); resolve(r); },
@@ -2213,7 +2218,13 @@ export class MuseAgentDriver implements AgentDriver {
           if (own) showOwnReply(own);
         });
       },
-      steer: async (prompt: string, attachments?: readonly AttachmentRecord[]) => {
+      steer: async (
+        prompt: string,
+        attachments?: readonly AttachmentRecord[],
+        _isTyped?: boolean,
+        _options?: readonly OptionValue[],
+        message?: SteeredMessage,
+      ) => {
         if (closed || stopping || disconnected) throw goneError();
         if (pendingAbortedTurnStarts > 0 || activeAbortedTurnIds.size > 0 || untrackedAbortedTurns > 0) {
           throw new Error(programStopping('Muse'));
@@ -2222,12 +2233,20 @@ export class MuseAgentDriver implements AgentDriver {
           throw new SteerNotPossibleError(`Cannot steer Muse session "${sessionOpts.sessionId}": no active turn in flight`);
         }
         if (!activeTurnId) throw new SteerNotPossibleError('Muse has not started this turn yet');
-        activeTurn.isSteered = true;
-        await request('turn/steer', {
-          sessionId: museSessionId,
-          expectedTurnId: activeTurnId,
-          input: museInput(prompt, attachments),
-        }, SIDE_REQUEST_MS);
+        const { unread } = activeTurn;
+        const id = message?.messageId ?? '';
+        unread.push(id);
+        try {
+          await request('turn/steer', {
+            sessionId: museSessionId,
+            expectedTurnId: activeTurnId,
+            input: museInput(prompt, attachments),
+          }, SIDE_REQUEST_MS);
+        } catch (err) {
+          const at = unread.indexOf(id);
+          if (at >= 0) unread.splice(at, 1);
+          throw err;
+        }
       },
       setOptions: async (next: DriverChoice) => {
         chosen = next;

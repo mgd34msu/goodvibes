@@ -38,6 +38,7 @@ import {
   type KnownPosition,
   type OptionValue,
   type SignInRun,
+  type SteeredMessage,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully } from '@goodvibes/sandbox';
 import { hasGoneOn, readAddedTurns, resultsOfCalls } from './added-turns.ts';
@@ -728,6 +729,7 @@ export class CodexConversation implements DriverSession {
     attachments?: readonly AttachmentRecord[],
     _isTyped?: boolean,
     options?: readonly OptionValue[],
+    message?: SteeredMessage,
   ): Promise<void> {
     this.assertOpen();
     const { turn } = this;
@@ -746,12 +748,19 @@ export class CodexConversation implements DriverSession {
       }
       assertSteerable();
     }
-    if (turn) turn.isSteered = true;
-    await this.askAside('turn/steer', {
-      threadId: this.threadId,
-      expectedTurnId: turn?.id,
-      input: codexInput(prompt, attachments),
-    });
+    const id = message?.messageId ?? '';
+    turn?.unread.push(id);
+    try {
+      await this.askAside('turn/steer', {
+        threadId: this.threadId,
+        expectedTurnId: turn?.id,
+        input: codexInput(prompt, attachments),
+      });
+    } catch (err) {
+      const at = turn?.unread.indexOf(id) ?? -1;
+      if (at >= 0) turn?.unread.splice(at, 1);
+      throw err;
+    }
   }
 
   // Codex takes the model and all that is set for it with the next `turn/start`.

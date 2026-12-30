@@ -306,8 +306,11 @@ export interface DriverTurnCallbacks {
   readonly onLateReply?: ((text: string) => void) | undefined;
   /** The user wrote something in the program's own app that the program has taken into this reply. */
   readonly onTyped?: ((message: DriverTypedMessage) => void) | undefined;
-  /** The agent has read what was steered into this reply, so that what comes from now on stands below it. */
-  readonly onTakenIn?: (() => void) | undefined;
+  /**
+   * The agent has read these of the messages that were steered into this reply, so that what comes from now on stands below
+   * them. A reply that comes to its end by itself has read them all.
+   */
+  readonly onTakenIn?: ((messageIds: readonly string[]) => void) | undefined;
   /** What the user is to know beside the reply, such as what the model did not get. */
   readonly onNote?: ((note: string) => void) | undefined;
   /** What came with the prompt, for an outside program the prompt already names the file of each. */
@@ -494,7 +497,7 @@ export class SteerNotSentError extends Error {
   }
 }
 
-/** What GoodVibes' own agent has to know of a message that is steered into its reply. */
+/** What there is to know of a message that is steered into a reply, beside its text. Outside programs need only its id. */
 export interface SteeredMessage {
   /** The id the transcript stores it under. */
   readonly messageId: string;

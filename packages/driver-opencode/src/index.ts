@@ -58,8 +58,10 @@ import {
   type DriverUsageLimits,
   type FirstStart,
   type KnownPosition,
+  type OptionValue,
   type ProgramQuestion,
   type ProgramRecordFolders,
+  type SteeredMessage,
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import {
@@ -226,6 +228,11 @@ interface OpenCodeTurnState {
   /** What the prompt was sent with; a steer is sent with the same. */
   promptedWith?: Readonly<Record<string, unknown>>;
   steered: boolean;
+  /** What was sent into the reply, in its order, and OpenCode's ids of these as far as it has told of them. */
+  readonly steers: string[];
+  readonly steerIds: string[];
+  /** How many of them a step has read. */
+  readSteers: number;
   readonly partTypes: Map<string, string>;
   readonly stepIds: Set<string>;
   readonly finishedCalls: Set<string>;
@@ -781,7 +788,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
       if (!turnState) return;
       typedMessages.addPart(messageId, part);
       if (isHelperReport(part)) turnState.writtenIds.add(messageId);
-      if (!turnState.awaitsMark || !isMarked(part, sessionOpts.sessionId)) return;
+      if (!isMarked(part, sessionOpts.sessionId)) return;
+      if (!turnState.awaitsMark) {
+        const { steers, steerIds, userMessageId } = turnState;
+        if (messageId !== userMessageId && steerIds.length < steers.length && !steerIds.includes(messageId)) steerIds.push(messageId);
+        return;
+      }
       turnState.userMessageId = messageId;
       turnState.awaitsMark = false;
     };
@@ -1105,7 +1117,15 @@ export class OpenCodeAgentDriver implements AgentDriver {
             // Each step names the newest message it has read.
             const answers = firstNonEmptyString(infoRec?.['parentID']);
             if (answers !== undefined && answers !== turnState.answers) {
-              if (turnState.steered && turnState.answers !== undefined) safeInvokeCallback(() => { callbacks.onTakenIn?.(); });
+              const { steers, steerIds, readSteers, awaitsMark } = turnState;
+              const inOrder = steers.length > readSteers ? [...userMessageIds] : [];
+              const at = inOrder.indexOf(answers);
+              // An old OpenCode does not keep the marks.
+              const upTo = awaitsMark ? steers.length : steerIds.filter((id) => inOrder.indexOf(id) <= at).length;
+              if (turnState.answers !== undefined && upTo > readSteers) {
+                turnState.readSteers = upTo;
+                safeInvokeCallback(() => { callbacks.onTakenIn?.(steers.slice(readSteers, upTo)); });
+              }
               turnState.answers = answers;
             }
           }
@@ -1710,6 +1730,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
         isOwnReply: true,
         userMessageId: own.messageId,
         steered: false,
+        steers: [],
+        steerIds: [],
+        readSteers: 0,
         writtenIds: new Set(),
         partTypes: new Map(),
         stepIds: new Set(),
@@ -1843,6 +1866,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
         ownReplies.giveWay();
         const state: OpenCodeTurnState = {
           steered: false,
+          steers: [],
+          steerIds: [],
+          readSteers: 0,
           writtenIds: new Set(),
           partTypes: new Map(),
           stepIds: new Set(),
@@ -2343,7 +2369,13 @@ export class OpenCodeAgentDriver implements AgentDriver {
           void followWork();
         }
       },
-      steer: async (prompt: string, attachments?: readonly AttachmentRecord[]) => {
+      steer: async (
+        prompt: string,
+        attachments?: readonly AttachmentRecord[],
+        _isTyped?: boolean,
+        _options?: readonly OptionValue[],
+        message?: SteeredMessage,
+      ) => {
         assertChildAlive();
         if (closed) throw new Error(programClosed('OpenCode'));
         const idle = `Cannot steer OpenCode session "${sessionOpts.sessionId}": no active turn in flight`;
@@ -2356,9 +2388,16 @@ export class OpenCodeAgentDriver implements AgentDriver {
         if (messageSent !== sent || !running?.promptedWith) throw new SteerNotPossibleError(idle);
         running.steered = true;
         running.finished = undefined;
-        await steerOpenCodeSessionHttp(server, {
-          sessionId: sessionOpts.sessionId, encodedRemoteSessionId, prompt, attachments, turn: running.promptedWith,
-        });
+        const id = message?.messageId ?? '';
+        running.steers.push(id);
+        try {
+          await steerOpenCodeSessionHttp(server, {
+            sessionId: sessionOpts.sessionId, encodedRemoteSessionId, prompt, attachments, turn: running.promptedWith,
+          });
+        } catch (err) {
+          running.steers.splice(running.steers.lastIndexOf(id), 1);
+          throw err;
+        }
       },
       setModel: async (model: string, chosen?: DriverChoice) => {
         if (closed) {

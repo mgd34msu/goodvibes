@@ -59,8 +59,10 @@ import {
   type DriverTurnUsage,
   type DriverUsageLimits,
   type KnownPosition,
+  type OptionValue,
   type RequestTokens,
   type SignInRun,
+  type SteeredMessage,
   type StderrRingBuffer,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully } from '@goodvibes/sandbox';
@@ -210,6 +212,8 @@ interface Running {
 }
 
 interface Steer extends ClaudePrompt {
+  /** The id it has in GoodVibes. */
+  readonly messageId: string;
   readonly isTyped: boolean;
   readonly size: DriverAttachedSize;
 }
@@ -260,6 +264,8 @@ interface Turn extends TokenCounts {
   readonly steerUuids: Set<string>;
   /** Steers Claude has not read yet, by id. */
   readonly pendingSteers: Map<string, Steer>;
+  /** The texts of those it has. */
+  readonly readSteers: string[];
   readonly resentSteers: Set<string>;
   /** Token counts of earlier results of this turn, when it went on to answer a steer. */
   heldUsage: TokenCounts | undefined;
@@ -321,6 +327,17 @@ export function normalizeClaudeModelId(raw: string): string | undefined {
 function answeredMessages({ user_message_uuids: several, user_message_uuid: one }: Frame): readonly string[] {
   const ids: readonly unknown[] = Array.isArray(several) ? several : [one];
   return ids.filter((id) => typeof id === 'string');
+}
+
+/** Those of the steers that Claude has read now, by their ids in GoodVibes. */
+function takeRead({ pendingSteers, readSteers }: Turn, uuids: readonly string[]): readonly string[] {
+  return uuids.flatMap((uuid) => {
+    const steer = pendingSteers.get(uuid);
+    if (!steer) return [];
+    pendingSteers.delete(uuid);
+    readSteers.push(steer.text);
+    return [steer.messageId];
+  });
 }
 
 /** Claude Code shortens its conversation, or has. */
@@ -1311,8 +1328,9 @@ export class ClaudeConversation implements DriverSession {
       clearTimeout(turn.beginTimer);
     }
     this.watchSilence(turn, frame);
-    let isSteerRead = false;
-    for (const id of answered) isSteerRead = turn.pendingSteers.delete(id) || isSteerRead;
+    // What a reply ends with that comes to its end needs no place below the message.
+    const read = takeRead(turn, answered);
+    if (type !== 'result' || turn.stopping || frame['is_error'] === true) this.tellTakenIn(turn, read);
     if (type === 'system' && frame['subtype'] === 'api_retry') {
       this.tellRetry(turn, frame);
       return;
@@ -1354,7 +1372,6 @@ export class ClaudeConversation implements DriverSession {
       this.handleResult(turn, frame, cost, turn.isOwn ? running.repeatsIds : answered.length > 0);
       return;
     }
-    if (isSteerRead) this.tellTakenIn(turn);
     if (isRoot && (type === 'assistant' || type === 'stream_event' || type === 'user') && running.repeatsIdsBeforeResult && !turn.promptSeen) {
       turn.heldFrames.push(frame);
       return;
@@ -1365,12 +1382,12 @@ export class ClaudeConversation implements DriverSession {
   /** Claude Code says what becomes of each message it was sent. One it throws away has to be sent again. */
   private noteSentMessage(turn: Turn, { command_uuid: id, state }: Frame): void {
     if (typeof id !== 'string') return;
-    if (state === 'started' && turn.pendingSteers.delete(id)) this.tellTakenIn(turn);
+    if (state === 'started') this.tellTakenIn(turn, takeRead(turn, [id]));
     if (state === 'cancelled' || state === 'discarded' || state === 'refused') this.resendSteers(turn, [id]);
   }
 
-  private tellTakenIn({ callbacks }: Turn): void {
-    isolated(() => { callbacks.onTakenIn?.(); });
+  private tellTakenIn({ callbacks }: Turn, read: readonly string[]): void {
+    if (read.length > 0) isolated(() => { callbacks.onTakenIn?.(read); });
   }
 
   private noteSession(running: Running, frame: Frame): void {
@@ -1878,7 +1895,7 @@ export class ClaudeConversation implements DriverSession {
     turn.signal.removeEventListener('abort', turn.onAbort);
     // A stopped reply's message was still read, and is part of what a new conversation is told.
     if (turn.running?.heard) {
-      this.history.push({ role: 'user', content: turn.prompt });
+      this.history.push({ role: 'user', content: [turn.prompt, ...turn.readSteers].join('\n\n') });
       if (!(result instanceof Error) && result.content) this.history.push({ role: 'assistant', content: result.content });
     }
     // A steer still unread would be answered during the next prompt: that program ends first.
@@ -1971,6 +1988,7 @@ export class ClaudeConversation implements DriverSession {
         heldFrames: [],
         steerUuids: new Set(),
         pendingSteers: new Map(),
+        readSteers: [],
         resentSteers: new Set(),
         heldUsage: undefined,
         separatorDue: false,
@@ -2057,7 +2075,13 @@ export class ClaudeConversation implements DriverSession {
     this.settle(turn, this.stoppedResult(turn, stopping));
   }
 
-  async steer(prompt: string, attachments?: readonly AttachmentRecord[], isTyped = false): Promise<void> {
+  async steer(
+    prompt: string,
+    attachments?: readonly AttachmentRecord[],
+    isTyped = false,
+    _options?: readonly OptionValue[],
+    message?: SteeredMessage,
+  ): Promise<void> {
     if (this.closed) throw new Error(programClosed('Claude Code'));
     const { turn, running } = this;
     if (turn?.stopping) throw new SteerNotSentError();
@@ -2070,7 +2094,9 @@ export class ClaudeConversation implements DriverSession {
     }
     const uuid = randomUUID();
     turn.steerUuids.add(uuid);
-    turn.pendingSteers.set(uuid, { text: prompt, attachments, isTyped, size: this.write(running, { text: prompt, attachments }, uuid, true) });
+    turn.pendingSteers.set(uuid, {
+      messageId: message?.messageId ?? '', text: prompt, attachments, isTyped, size: this.write(running, { text: prompt, attachments }, uuid, true),
+    });
     // Should GoodVibes end now, the message is still known as its own.
     isolated(() => { this.setup.session.onConversationNamed?.(); });
     turn.moves.move();

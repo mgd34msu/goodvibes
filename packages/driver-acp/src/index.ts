@@ -54,7 +54,9 @@ import {
   type DriverTurnUsage,
   type DriverUsageLimits,
   type DriverUsageWindow,
+  type OptionValue,
   type ProgramQuestion,
+  type SteeredMessage,
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import { readJsonLine, removeTree, stopChildGracefully, TooLargeError, type spawnContainedProcess, type TooLargeMessage } from '@goodvibes/sandbox';
@@ -753,6 +755,10 @@ export class AcpAgentDriver implements AgentDriver {
     let paragraphDue = false;
     /** The message the text last came from, with an agent that says it. */
     let lastMessageId: string | undefined;
+    /** What the user wrote into the reply and the agent has not been seen to read, in the order it was sent. `prompt`: it went out as this one of the turn. */
+    let unread: Array<{ readonly id: string; readonly prompt?: number }> = [];
+    /** The message of the user that the agent repeats just now, in one piece or several. */
+    let repeated: { readonly id: unknown } | undefined;
     /** Forms of the agent the user has not answered. */
     let openForms = 0;
     let openTurn: OpenTurn | undefined;
@@ -1372,7 +1378,14 @@ export class AcpAgentDriver implements AgentDriver {
         replyBegan = true;
       }
       // Some repeat each message as they come to it, the one that asks for the reply before they begin.
-      if (kind === 'user_message_chunk' && replyBegan) activeCallbacks.onTakenIn?.();
+      if (kind === 'user_message_chunk') {
+        const isNext = !repeated || repeated.id !== update['messageId'];
+        repeated = { id: update['messageId'] };
+        const read = isNext && replyBegan ? unread.splice(0, 1) : [];
+        if (read.length > 0) activeCallbacks.onTakenIn?.(read.map(({ id }) => id));
+      } else {
+        repeated = undefined;
+      }
       if (kind === 'tool_call' || kind === 'user_message_chunk') paragraphDue = true;
       if (kind === 'agent_message_chunk') {
         const said = messageChunkText(update);
@@ -1707,7 +1720,7 @@ export class AcpAgentDriver implements AgentDriver {
 
     let supportsSteer = false;
     const promptSteers = this.id === 'antigravity' && !version2 && antigravityTakesPromptsWhileBusy(asRecord(initResult?.['agentInfo'])?.['version']);
-    let steerWithPrompt: ((text: string, attachments: readonly AttachmentRecord[] | undefined) => boolean) | null = null;
+    let steerWithPrompt: ((text: string, attachments: readonly AttachmentRecord[] | undefined, id: string) => boolean) | null = null;
     let supportsUsageProbe = false;
     let canDelete = false;
     let canReopen = false;
@@ -2018,6 +2031,8 @@ export class AcpAgentDriver implements AgentDriver {
         paragraphDue = false;
         activeOutput = '';
         replyBegan = false;
+        unread = [];
+        repeated = undefined;
         let cancelFallbackTimer: ReturnType<typeof setTimeout> | null = null;
         let hardCancelKillTimer: ReturnType<typeof setTimeout> | null = null;
         let silenceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2223,7 +2238,10 @@ export class AcpAgentDriver implements AgentDriver {
                 // What an earlier prompt ended with does not count once a later one steers the turn.
                 if (promptNumber !== lastPrompt) {
                   paragraphDue = true;
-                  if (!turnSettled) try { callbacks.onTakenIn?.(); } catch { /* isolate observer callback error */ }
+                  // It is at the one after it now.
+                  const read = unread.filter(({ prompt }) => prompt !== undefined && prompt <= promptNumber + 1);
+                  unread = unread.filter((message) => !read.includes(message));
+                  if (!turnSettled && read.length > 0) try { callbacks.onTakenIn?.(read.map(({ id }) => id)); } catch { /* isolate observer callback error */ }
                 } else if (!turnSettled) promptAnswered(String(res?.['stopReason'] ?? 'end_turn'));
               },
               (err: unknown) => {
@@ -2260,7 +2278,11 @@ export class AcpAgentDriver implements AgentDriver {
             if (sentNotes) startNotes = '';
             try { callbacks.onPromptSent?.(); } catch { /* isolate observer callback error */ }
           }
-          steerWithPrompt = (text, attachments) => !turnSettled && sendPrompt(text, attachments, false);
+          steerWithPrompt = (text, attachments, id) => {
+            if (turnSettled || !sendPrompt(text, attachments, false)) return false;
+            unread.push({ id, prompt: lastPrompt });
+            return true;
+          };
           const silenceLimitMs = own ? undefined : this.options.silenceLimitMs;
           if (silenceLimitMs !== undefined) {
             const isPaused = (): boolean => openTurn?.isHeld === true || openTurn?.hasHelpers === true || isAsking()
@@ -2335,7 +2357,14 @@ export class AcpAgentDriver implements AgentDriver {
           turnInFlight = false;
         }
       },
-      steer: async (prompt: string, attachments?: readonly AttachmentRecord[]) => {
+      steer: async (
+        prompt: string,
+        attachments?: readonly AttachmentRecord[],
+        _isTyped?: boolean,
+        _options?: readonly OptionValue[],
+        message?: SteeredMessage,
+      ) => {
+        const id = message?.messageId ?? '';
         if (closed || stopping || disconnected) throw goneError('prompt');
         if (pendingAbortedPrompts > 0) {
           throw new AcpHostError('prompt', programStopping(this.displayName));
@@ -2350,7 +2379,7 @@ export class AcpAgentDriver implements AgentDriver {
         if (promptSteers) {
           await begun;
           // The agent takes no message while a request of its own waits for an answer.
-          if (isAsking() || activeStopSignal?.aborted || !steerWithPrompt?.(trimmed, attachments)) {
+          if (isAsking() || activeStopSignal?.aborted || !steerWithPrompt?.(trimmed, attachments, id)) {
             throw new SteerNotPossibleError(`${this.displayName} cannot take a message right now`);
           }
           return;
@@ -2358,14 +2387,21 @@ export class AcpAgentDriver implements AgentDriver {
         if (!supportsSteer) {
           throw new SteerNotPossibleError(`ACP agent "${this.displayName}" does not advertise steer capability`);
         }
-        await request(
-          'session/steer',
-          {
-            sessionId: acpSessionId,
-            prompt: acpPromptBlocks(trimmed, attachments, promptCaps, this.id === 'antigravity'),
-          },
-          SIDE_REQUEST_MS,
-        );
+        const sent = { id };
+        unread.push(sent);
+        try {
+          await request(
+            'session/steer',
+            {
+              sessionId: acpSessionId,
+              prompt: acpPromptBlocks(trimmed, attachments, promptCaps, this.id === 'antigravity'),
+            },
+            SIDE_REQUEST_MS,
+          );
+        } catch (err) {
+          unread = unread.filter((other) => other !== sent);
+          throw err;
+        }
       },
       setModel: async (model: string, next: DriverChoice = chosen) => {
         if (closed || stopping || disconnected) throw goneError('session');

@@ -343,9 +343,11 @@ export class AssistantAgents {
     const agentId = rows.find((row) => row.id === id)?.value.agentId ?? id;
     const started = rows.find((row) => row.id === agentId)?.value;
     const working = rows.filter(({ value }) => value.agentId === agentId).map(({ value }) => value).sort((a, b) => b.at - a.at);
-    // The machine that has started it knows all of it, unless it has gone on elsewhere without that one.
+    // The machine that has started it knows all of it, unless it has gone on elsewhere without that one. While that machine can't
+    // be reached, the one the agent works on for it knows more.
     const further = working.find(({ hasGoneOn }) => hasGoneOn);
-    const row = further ?? started ?? working[0];
+    const follows = started && (!this.svc || this.isOn(started.nodeId));
+    const row = further ?? (follows ? started : working.find(({ nodeId }) => nodeId === started?.worksOn?.nodeId) ?? started) ?? working[0];
     if (!row) return undefined;
     return {
       agentId, title: (started ?? row).title, row, at: further ? row : started?.worksOn ?? row,

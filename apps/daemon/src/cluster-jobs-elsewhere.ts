@@ -992,6 +992,7 @@ export class JobsElsewhere {
       });
       return;
     }
+    if (frame.metadata?.['exposed'] === true) this.noteReadThere(frame, agent);
     const step = readStep(frame.metadata?.['step']);
     if (step) {
       this.applyStep(agent, step);
@@ -1078,11 +1079,18 @@ export class JobsElsewhere {
     return isOther;
   }
 
+  /** The agent has read something from outside there, so what it writes counts as that here too. `text` is all of it, once it has ended. */
+  private noteReadThere({ workerNodeId }: JobDeltaFrame | JobResultFrame, { sessionId }: AgentElsewhere, text = ''): void {
+    const { exposure, policy } = this.daemon;
+    const origin = `cluster-worker:${workerNodeId}`;
+    exposure.record(sessionId, 'mcp', origin);
+    policy.taintLedger.recordRead(sessionId, 'mcp', origin, text, text ? {} : { isPartial: true });
+  }
+
   /** Whether an agent was given the result, whose session has all of it then. */
   private applyResult(frame: JobResultFrame): boolean {
     const agent = this.current(frame);
     if (!agent) return false;
-    const { daemon } = this;
     const result = frame.result && typeof frame.result === 'object' && !Array.isArray(frame.result)
       ? (frame.result as Record<string, unknown>)
       : undefined;
@@ -1094,12 +1102,7 @@ export class JobsElsewhere {
     this.place(agent, result?.['starts'], result?.['turns']);
     this.noteRestart(agent, result?.['restarts']);
     const whole = this.wholeReplies(agent, result?.['replies']);
-    // Monotonic taint/exposure propagation back from remote worker result
-    if (result && (result['exposed'] === true || Array.isArray(result['exposure']))) {
-      const origin = `cluster-worker:${frame.workerNodeId}`;
-      daemon.exposure.record(agent.sessionId, 'mcp', origin);
-      if (text) daemon.policy.taintLedger.recordRead(agent.sessionId, 'mcp', origin, text);
-    }
+    if (result && (result['exposed'] === true || Array.isArray(result['exposure']))) this.noteReadThere(frame, agent, text);
     const told = { whole, heard: result?.['steers'] };
     if (frame.ok) {
       this.settle(agent, 'sent', undefined, told);

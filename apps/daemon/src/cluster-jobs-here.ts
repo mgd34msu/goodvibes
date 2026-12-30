@@ -954,7 +954,9 @@ export class JobsHere {
 
   private sendDelta(job: JobHere, deltaKind: JobDeltaFrame['deltaKind'], content: string, metadata: Readonly<Record<string, unknown>>): boolean {
     job.sentDeltas += 1;
-    const { frame } = job;
+    const { frame, agentSessionId } = job;
+    // Whoever reads there what the agent writes reads what comes from outside.
+    const exposed = agentSessionId !== undefined && this.daemon.exposure.isExposed(agentSessionId);
     return this.send(frame.ownerNodeId, {
       kind: 'job.delta',
       jobId: frame.jobId,
@@ -964,7 +966,7 @@ export class JobsHere {
       seq: job.sentDeltas,
       deltaKind,
       content,
-      metadata,
+      metadata: exposed ? { ...metadata, exposed } : metadata,
       sentAt: this.daemon.clockNow(),
     });
   }

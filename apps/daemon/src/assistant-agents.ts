@@ -85,7 +85,9 @@ const AnswerSchema = z.object({
   isUnknown: z.boolean().optional(),
   text: z.string().optional(),
   list: z.object({
-    agents: z.array(z.object({ id: z.string(), isWorker: z.boolean().optional(), isAtWork: z.boolean(), updatedAt: z.number(), text: z.string() })).readonly(),
+    agents: z.array(z.object({
+      id: z.string(), isWorker: z.boolean().optional(), isAtWork: z.boolean(), updatedAt: z.number(), text: z.string(), readFrom: ReadSchema.shape.exposure,
+    })).readonly(),
     more: z.number(),
   }).optional(),
   ended: z.object({
@@ -353,9 +355,11 @@ export class AssistantAgents {
     const agentId = rows.find((row) => row.id === id)?.value.agentId ?? id;
     const started = rows.find((row) => row.id === agentId)?.value;
     const working = rows.filter(({ value }) => value.agentId === agentId).map(({ value }) => value).sort(newestFirst);
-    // The machine that has started it knows all of it, unless it has gone on elsewhere without that one.
+    // The machine that has started it knows all of it, unless it has gone on elsewhere without that one. While that machine can't
+    // be reached, the one the agent works on for it knows more.
     const further = working.find(({ hasGoneOn }) => hasGoneOn);
-    const row = further ?? started ?? working[0];
+    const follows = started && (!this.svc || this.isOn(started.nodeId));
+    const row = further ?? (follows ? started : working.find(({ nodeId }) => nodeId === started?.worksOn?.nodeId) ?? started) ?? working[0];
     if (!row) return undefined;
     return {
       agentId, title: (started ?? row).title, row, at: further ? row : started?.worksOn ?? row,
@@ -454,12 +458,12 @@ export class AssistantAgents {
   async manage(req: DelegateManageRequest): Promise<string> {
     const { parentSessionId: chatId, action, childSessionId } = req;
     if (!this.isForAll(chatId)) return manageAgents(this.daemon, req);
-    if (action === 'list') return this.list();
+    if (action === 'list') return this.list(chatId);
     const known = this.known(childSessionId);
     if (!known) {
       // One that has begun just now.
       if (childSessionId !== undefined && this.here(childSessionId)) return manageAgents(this.daemon, req);
-      throw noSuchAgent(childSessionId, await this.list());
+      throw noSuchAgent(childSessionId, await this.list(chatId));
     }
     switch (action) {
       case 'look':
@@ -471,7 +475,7 @@ export class AssistantAgents {
     }
   }
 
-  private async list(): Promise<string> {
+  private async list(chatId: string): Promise<string> {
     const here = agentsInHand(this.daemon, ASSISTANT_CHAT_ID);
     const rows = this.rows();
     const nodes = [...new Set(rows.map(({ value }) => value.nodeId))].filter((nodeId) => !this.isHere(nodeId));
@@ -487,12 +491,13 @@ export class AssistantAgents {
     const silent = new Set(answers.flatMap(({ nodeId, list }) => (list ? [] : [nodeId])));
     const away = this.elsewhere().filter(({ agentId, row }) => silent.has(row.nodeId) && !all.has(agentId))
       .map(({ agentId, title, row, at }): AgentInHand => ({
-        id: agentId, isAtWork: row.stand.isAtWork, updatedAt: this.time.toHere(row.updatedAt - row.ahead), text: `- ${agentId} "${title}" on ${at.name}${this.knownAt(at, row)}: ${standText(row.stand, row.at)}`,
+        id: agentId, isAtWork: row.stand.isAtWork, updatedAt: this.time.toHere(row.updatedAt - row.ahead), readFrom: row.readFrom,
+        text: `- ${agentId} "${title}" on ${at.name}${this.knownAt(at, row)}: ${standText(row.stand, row.at)}`,
       }));
     const known: AgentsInHand = {
       agents: [...all.values(), ...away.filter(({ isAtWork }) => !isAtWork)], more: here.more + reached.reduce((sum, { more }) => sum + more, 0),
     };
-    return listOfAgents(known, away.filter(({ isAtWork }) => isAtWork));
+    return listOfAgents(this.daemon, chatId, known, away.filter(({ isAtWork }) => isAtWork));
   }
 
   /** From when that is known, and when the machine was last on. */
@@ -502,7 +507,9 @@ export class AssistantAgents {
     return `, as of ${clockText(this.time.toHere(at - ahead), zone)}${lastOn === undefined ? '' : ` (that computer was last on at ${clockText(lastOn, zone)})`}`;
   }
 
-  private lastKnown({ title, at, row }: KnownAgent): string {
+  /** For this chat to read. */
+  private lastKnown(chatId: string, { title, at, row }: KnownAgent): string {
+    this.noteRead(chatId, { exposure: row.readFrom, texts: { sources: [], incomplete: row.readFrom.length > 0 } });
     const isAtWork = row.stand.isAtWork ? 'was at work' : 'is';
     return `"${title}" ${isAtWork} on ${at.name}, which can't be reached now. This is known of it${this.knownAt(at, row)}: ${standText(row.stand, row.at)}`;
   }
@@ -512,10 +519,7 @@ export class AssistantAgents {
       here: async ({ id }) => ({ text: await manageAgents(this.daemon, { parentSessionId: chatId, action: 'look', childSessionId: id }) }),
       there: { action: 'look', agentId: known.agentId },
     });
-    if (answer?.text === undefined) {
-      this.noteRead(chatId, { exposure: known.row.readFrom, texts: { sources: [], incomplete: known.row.readFrom.length > 0 } });
-      return this.lastKnown(known);
-    }
+    if (answer?.text === undefined) return this.lastKnown(chatId, known);
     this.noteRead(chatId, answer.read);
     return answer.text;
   }
@@ -563,7 +567,7 @@ export class AssistantAgents {
     const { agentId } = known ?? { agentId: childSessionId };
     const here = this.isForAll(chatId) ? this.here(agentId) : undefined;
     if (!known || (here?.id === agentId && !known.row.hasGoneOn)) {
-      if (this.isForAll(chatId) && !here) throw noSuchAgent(childSessionId, await this.list());
+      if (this.isForAll(chatId) && !here) throw noSuchAgent(childSessionId, await this.list(chatId));
       return waitForAgent(this.daemon, { ...req, childSessionId: agentId });
     }
     const stopped: DelegateWaitResponse = { sessionId: agentId, status: 'cancelled', content: '' };
@@ -572,7 +576,7 @@ export class AssistantAgents {
         here: (session) => this.waitHere(session, this.svc?.group.nodeId ?? '', { timeoutMs, signal }),
         there: { action: 'wait', agentId, ...(timeoutMs === undefined ? {} : { timeoutMs }) },
       }, signal)));
-      if (!answer?.ended) return { sessionId: agentId, status: 'waiting', content: `${this.lastKnown(known)}\nYou are told when it has ended.` };
+      if (!answer?.ended) return { sessionId: agentId, status: 'waiting', content: `${this.lastKnown(chatId, known)}\nYou are told when it has ended.` };
       if (signal?.aborted && answer.endId !== undefined && nodeId !== undefined) {
         void this.ask(nodeId, { action: 'letGo', agentId }).catch(() => {});
         return stopped;

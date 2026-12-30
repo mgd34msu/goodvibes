@@ -6,6 +6,7 @@ import { lastReplyText } from './after-restart.ts';
 import { howItEnded } from './assistant-work.ts';
 import { withKeyedLock } from './auth-principals.ts';
 import { TOLD } from './cluster-jobs-elsewhere.ts';
+import { readPlaces, type StartedFrom } from './cluster-started-from.ts';
 import type { DaemonContext } from './daemon-context.ts';
 
 /** How deep an agent of an agent of an agent is looked for. */
@@ -135,6 +136,8 @@ export interface AgentInHand {
   readonly isAtWork: boolean;
   readonly updatedAt: number;
   readonly text: string;
+  /** What it has read from outside. */
+  readonly readFrom: StartedFrom['exposure'];
 }
 
 export interface AgentsInHand {
@@ -164,7 +167,7 @@ export function agentsInHand(daemon: Daemon, startedBy: string, on?: string): Ag
       const id = worksFor ?? session.id;
       const place = on === undefined ? undefined : daemon.clusterBridges?.chats.machineOf(session.id)?.name ?? on;
       return {
-        id, isAtWork: stand.isAtWork, updatedAt, ...(worksFor === undefined ? {} : { isWorker: true }),
+        id, isAtWork: stand.isAtWork, updatedAt, ...(worksFor === undefined ? {} : { isWorker: true }), readFrom: readPlaces(daemon.exposure.get(session.id)),
         text: `- ${id} "${title}"${place === undefined ? '' : ` on ${place}`}${parent?.agent ? `, started by "${parent.title}"` : ''}: ${standText(stand)}`,
       };
     }),
@@ -172,17 +175,30 @@ export function agentsInHand(daemon: Daemon, startedBy: string, on?: string): Ag
   };
 }
 
-/** `away` are those whose machine can't be reached and that were at work there last. */
-export function listOfAgents({ agents, more }: AgentsInHand, away: readonly AgentInHand[] = []): string {
+/** For this chat to read. `away` are those whose machine can't be reached and that were at work there last. */
+export function listOfAgents(
+  { exposure, policy, sink }: Pick<Daemon, 'exposure' | 'policy' | 'sink'>,
+  chatId: string,
+  { agents, more }: AgentsInHand,
+  away: readonly AgentInHand[] = [],
+): string {
   if (agents.length + away.length === 0) return 'You have started no agents.';
   const textOf = (some: readonly AgentInHand[]): string => some.toSorted(newestFirst).map(({ text }) => text).join('\n');
   const working = agents.filter((agent) => agent.isAtWork);
-  const ended = agents.filter((agent) => !agent.isAtWork).toSorted(newestFirst);
-  const before = more + Math.max(0, ended.length - MAX_ENDED);
+  const all = agents.filter((agent) => !agent.isAtWork).toSorted(newestFirst);
+  const ended = all.slice(0, MAX_ENDED);
+  const before = more + all.length - ended.length;
+  if (sink.getSession(chatId)) {
+    // What an agent has read counts as read by the one that reads its words.
+    for (const { surface, origin } of [...working, ...away, ...ended].flatMap(({ readFrom }) => readFrom)) {
+      exposure.record(chatId, surface, origin);
+      policy.taintLedger.recordRead(chatId, surface, origin, '', { isPartial: true });
+    }
+  }
   return [
     working.length > 0 ? `At work:\n${textOf(working)}` : 'None of your agents is at work.',
     ...(away.length > 0 ? [`On computers that can't be reached now:\n${textOf(away)}`] : []),
-    ...(ended.length > 0 ? [`Ended:\n${textOf(ended.slice(0, MAX_ENDED))}`] : []),
+    ...(ended.length > 0 ? [`Ended:\n${textOf(ended)}`] : []),
     ...(before > 0 ? [`${before} more have ended before these.`] : []),
   ].join('\n\n');
 }
@@ -294,7 +310,7 @@ export const noSuchAgent = (id: string | undefined, all: string): Error => new E
 
 /** `messageId` is that of what the agent is told, so that it gets it once. */
 export async function manageAgents(daemon: Daemon, { parentSessionId, action, childSessionId, message }: DelegateManageRequest, messageId: string = randomUUID()): Promise<string> {
-  const all = (): string => listOfAgents(agentsInHand(daemon, parentSessionId));
+  const all = (): string => listOfAgents(daemon, parentSessionId, agentsInHand(daemon, parentSessionId));
   if (action === 'list') return all();
   const agent = childSessionId === undefined ? undefined : agentInHand(daemon, parentSessionId, childSessionId);
   if (!agent) throw noSuchAgent(childSessionId, all());

@@ -393,9 +393,6 @@ export function AppSidebar(props: AppSidebarProps) {
               <span>GoodVibes</span>
             </span>
             <div className="gv-brand-tools">
-              <span className={`gv-pill gv-sr-pill ${connection === 'connected' ? 'gv-pill-ok' : ''}`}>
-                {connection}
-              </span>
               <button
                 type="button"
                 className="gv-icon-btn"

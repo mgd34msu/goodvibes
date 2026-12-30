@@ -473,9 +473,3 @@
   font-size: var(--text-sm);
   color: var(--text-2);
 }
-
-/* Visually-hidden sr-only helper (keeps connected badge discoverable cleanly) */
-.gv-sr-pill {
-  font-size: 11px;
-  padding: 1px 6px;
-}

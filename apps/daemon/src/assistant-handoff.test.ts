@@ -7,6 +7,7 @@ import type { DelegateRequest } from './turn-pipeline.ts';
 
 const HERE = 'laptop';
 const AWAY = 'desktop';
+const work = { parentSessionId: 'assistant', folder: '/assistant', title: 'Fence', prompt: 'Build it' };
 
 /** A project on one machine, as the user's machines know it. */
 const project = (name: string, nodeId: string, key = name): KnownProject => (
@@ -69,7 +70,6 @@ function service(projects: readonly KnownProject[]) {
 test('work begins in the project the user names, and nowhere when no project or more than one has that name', async () => {
   const { begun, start } = service([project('Shop', HERE), project('Shed', HERE), project('Notes', HERE, 'notes 1'), project('Notes', HERE, 'notes 2')]);
   const { assistant, handoff } = start();
-  const work = { parentSessionId: 'assistant', title: 'Fence', prompt: 'Build it' };
   await handoff.handOff({ ...work, project: 'shop' });
   expect(begun.map(({ projectId }) => projectId)).toEqual([`Shop on ${HERE}`]);
   await expect(handoff.handOff({ ...work, project: 'Sheds' })).rejects.toThrow('They have "Shop", "Shed"');
@@ -83,7 +83,7 @@ test('work begins in the project the user names, and nowhere when no project or 
 test('work for a machine that is off waits on the list and begins there once, also when GoodVibes ends as it begins', async () => {
   const { begun, now, start, settled } = service([project('Shop', AWAY)]);
   let { assistant, handoff } = start();
-  const given = await handoff.handOff({ parentSessionId: 'assistant', title: 'Fence', prompt: 'Build it', project: 'Shop' });
+  const given = await handoff.handOff({ ...work, project: 'Shop' });
   expect('notYet' in given && given.notYet).toContain('"Shop" is only on desktop.');
   await settled();
   expect(begun).toHaveLength(0);

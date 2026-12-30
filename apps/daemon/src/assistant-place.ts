@@ -12,6 +12,7 @@ import type { ChannelReplies } from './channel-replies.ts';
 import { MAX_SHOWN_CHARS } from './cluster-jobs-elsewhere.ts';
 import { askAgain } from './cut-off-work.ts';
 import type { DaemonContext } from './daemon-context.ts';
+import { stopInChat } from './stop-in-chat.ts';
 
 /** These calls do nothing themselves, so nothing is lost when they end with their reply. */
 const ONLY_WAITS: ReadonlySet<string> = new Set(['delegate_wait', 'request_user_secret', 'payments_window_open']);
@@ -28,7 +29,7 @@ export class AssistantPlace implements AssistantPart {
   private letGo: (() => void) | undefined;
 
   constructor(
-    private readonly daemon: Pick<DaemonContext, 'sink' | 'engine' | 'execution' | 'live' | 'assistantMachines' | 'cutOffWork' | 'nativeDriver' | 'idleDriverSessions'>,
+    private readonly daemon: Pick<DaemonContext, 'sink' | 'engine' | 'execution' | 'live' | 'assistantMachines' | 'cutOffWork' | 'nativeDriver' | 'idleDriverSessions' | 'programActivities'>,
     private readonly assistant: Assistant,
     /** The chat, the list and the settings, as they go to the other machines. */
     readonly copy: AssistantChatCopy,
@@ -240,6 +241,14 @@ export class AssistantPlace implements AssistantPart {
       }
     }
     engine.withdrawApprovals(new Set(cards.map(({ id }) => id)), why);
+  }
+
+  async stop(turnId?: string): Promise<boolean> {
+    const sessionId = this.chat();
+    if (sessionId === undefined) return false;
+    if (this.daemon.assistantMachines.isChatHere()) return stopInChat(this.daemon, sessionId, turnId);
+    // What runs there now is only shown here, but a command may have been left here.
+    return turnId === undefined && this.daemon.engine.endLeftReplies(sessionId);
   }
 
   /** The reply that is being written or is paused here, when it is one of these, is to one of these messages, or goes on with such a reply. */

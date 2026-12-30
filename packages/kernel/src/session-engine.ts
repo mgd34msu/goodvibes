@@ -1410,8 +1410,8 @@ export class SessionEngine {
     over.resolve();
   }
 
-  /** The user stops all that is at work in the session, also what a reply has left there. */
-  private endLeftReplies(sessionId?: string): boolean {
+  /** Ends the calls of replies that another machine has gone on with. Gives whether there were some. */
+  endLeftReplies(sessionId?: string): boolean {
     const its = [...this.leftReplies].filter(([, left]) => sessionId === undefined || left.sessionId === sessionId);
     for (const [turnId, left] of its) this.endLeft(turnId, left);
     return its.length > 0;

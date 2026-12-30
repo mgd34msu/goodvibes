@@ -39,6 +39,7 @@ const COPY = 'assistant';
 const FILES = 'assistant.files';
 const PASSED_CALL = 'assistant';
 const LOOK_CALL = 'assistant.look';
+const STOP_CALL = 'assistant.stop';
 /** Asks a machine whether it has the assistant, and to give all that it has of it. */
 const STAND_CALL = 'assistant.stand';
 const GIVE_CALL = 'assistant.give';
@@ -56,6 +57,7 @@ const MAX_TAKEN_OVER = 100;
 
 const LookSchema = z.object({ lookId: z.string().min(1) });
 const StateOfLookSchema = z.enum(['works', 'waits', 'gone']);
+const StopSchema = z.object({ turnId: z.string().min(1).optional() });
 
 /** What each machine tells the others, for those that hear of it only over a third one, or when it is off. */
 const PlaceSchema = z.object({
@@ -283,6 +285,7 @@ export class GroupAssistant implements AssistantMachines {
       () => clearInterval(beat),
       calls.handle(PASSED_CALL, (raw, _from, signal) => this.doPassed(PassedSchema.parse(raw), signal)),
       calls.handle(LOOK_CALL, (raw) => Promise.resolve(this.part?.stateOfLook(LookSchema.parse(raw).lookId) ?? 'gone')),
+      calls.handle(STOP_CALL, async (raw) => await this.part?.stop(StopSchema.parse(raw).turnId) ?? false),
       calls.handle(STAND_CALL, async (raw) => {
         this.settleWith(svc, StandSchema.parse(raw));
         return this.ownStand(svc);
@@ -948,7 +951,8 @@ export class GroupAssistant implements AssistantMachines {
     const isHere = this.isHere();
     const { svc, part } = this;
     if (!svc || part?.chat() === undefined) return isHere ? this.own : undefined;
-    if (!this.isSure()) return undefined;
+    // What is at work here can be stopped by then too.
+    if (!this.isSure()) return method === 'turn.cancel' && this.hasChat ? this.own : undefined;
     if (method !== ARRIVED_CALL && !this.port.isForChat(method, params)) return isHere ? this.own : this.holder(svc);
     const card = answeredCard(method, params);
     const origin = card === undefined ? undefined : part.askedOn(card);
@@ -1197,6 +1201,24 @@ export class GroupAssistant implements AssistantMachines {
     // Without an answer it is passed on again, to the machine that has the assistant by then.
     if (this.port.isEnding() && !outcome.ok) return new Promise(() => {});
     return { ...asDone(outcome), ...(outcome.ok ? { changed: part.copy.changedAfter(before) } : {}) };
+  }
+
+  async stopOthers(turnId?: string): Promise<boolean> {
+    const { svc } = this;
+    if (!svc || this.part?.chat() === undefined) return false;
+    const asked = this.others(svc).filter(({ nodeId, isOff }) => !isOff && svc.known.isAnswering(nodeId));
+    const stopped = await Promise.all(asked.map(async ({ nodeId }) => {
+      const loss = this.lossOf(svc, nodeId);
+      try {
+        return z.boolean().parse(await svc.known.call(nodeId, STOP_CALL, { turnId } satisfies z.infer<typeof StopSchema>, loss.signal));
+      } catch {
+        // What it was at ends anyway once another machine goes on with it.
+        return false;
+      } finally {
+        loss.stop();
+      }
+    }));
+    return stopped.some(Boolean);
   }
 
   async whenClear(signal: AbortSignal | undefined): Promise<string | undefined> {

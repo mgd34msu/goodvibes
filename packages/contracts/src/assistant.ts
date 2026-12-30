@@ -353,6 +353,8 @@ export interface AssistantPart {
    * `isOwn` says of which of them this machine has taken over itself.
    */
   leaveTaken(ids: ReadonlySet<string>, on: string, isOwn: (id: string) => boolean): void;
+  /** Stops what is still at work in its chat here, or with a `turnId` only that reply. Gives whether there was something. */
+  stop(turnId?: string): Promise<boolean>;
   /** Where a card or a request for a password in its chat waits for its answer; undefined when it is none that is known. */
   askedOn(cardId: string): string | undefined;
   /** How it stands with a look on this machine, for another one. */
@@ -435,6 +437,8 @@ export interface AssistantMachines {
    * was at them couldn't be reached. That one is told as soon as it can be, so that only one of the two goes on.
    */
   tookOver(ids: readonly string[]): void;
+  /** Stops what is at work in its chat on the other machines, or with a `turnId` only that reply. Gives whether there was something. */
+  stopOthers(turnId?: string): Promise<boolean>;
   /** Has the machine that is to do it (`isDoneHere`) do a call that was made here. Does it here when that has become this one meanwhile. */
   passOn(method: string, params: unknown, signal: AbortSignal | undefined): Promise<unknown>;
   projects(): Promise<readonly KnownProject[]>;

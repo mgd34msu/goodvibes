@@ -51,7 +51,7 @@ export interface AssistantParts {
     'sink' | 'engine' | 'tools' | 'policy' | 'exposure' | 'live' | 'dataDir' | 'assistantMachines' | 'clusterBridges' | 'nativeDriver' | 'activeDriverSessions' | 'idleDriverSessions' | 'execution'
     | 'cutOffWork' | 'sessionWaits' | 'isUnattended' | 'worksByItself' | 'whenToolsReady' | 'onAssistantPart' | 'projectStands' | 'assistantCards'
     | 'modelChoices' | 'pluginHost' | 'programAccounts' | 'intoReplies' | 'daemonShutdownAbort' | 'fleet' | 'narrowSessionCeiling' | 'pausedFleetSessions'
-    | 'sessionMutationLocks'
+    | 'sessionMutationLocks' | 'programActivities'
   >;
   readonly begin: DaemonTurnPipeline['spawnDelegatedSession'];
   readonly tellDevices: DaemonChannelBridge['dispatchScopedPush'];

@@ -139,6 +139,7 @@ import { noteChosenModel } from './pinned-models.ts';
 import { ProjectMoves } from './project-moves.ts';
 import { refusedByHook, refusedByPlugin } from './refused-by-hook.ts';
 import { checkpointOf, checkpointsMadeWith } from './safety-checkpoints.ts';
+import { stopInChat } from './stop-in-chat.ts';
 import { roomForTexts } from './texts-in-window.ts';
 import { withoutHeld, withoutHeldTexts } from './texts-once.ts';
 import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
@@ -168,7 +169,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     activeDriverSessions,
     idleDriverSessions,
     programActivities,
-    cutOffWork,
     programServers,
     programAccounts,
     programAdditions,
@@ -1450,14 +1450,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     inputSchema: z.object({ sessionId: z.string().min(1), turnId: z.string().min(1).optional() }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
-      let isIt = p.turnId === undefined;
-      // One that was cut off goes on as another one, which may have begun before the one who stops it has heard of that.
-      for (let { turnId } = p; turnId !== undefined && !isIt; turnId = isIt ? undefined : await cutOffWork.turnAfter(p.sessionId, turnId)) {
-        isIt = programActivities.isReplying(p.sessionId, turnId) || engine.isCutOffByPause(p.sessionId, turnId);
-      }
-      if (!isIt) return { ok: true, cancelled: false };
-      // A program can take some seconds to end; the session shows it until then.
-      return { ok: true, cancelled: programActivities.stop(p.sessionId).cancelled };
+      const isStopped = await stopInChat(daemon, p.sessionId, p.turnId);
+      // Two machines that were apart can both be at work in the chat of the assistant. It is one chat, so it has one Stop.
+      const isStoppedThere = p.sessionId === ASSISTANT_CHAT_ID && await daemon.assistantMachines.stopOthers(isStopped ? undefined : p.turnId);
+      return { ok: true, cancelled: isStopped || isStoppedThere };
     },
   });
 

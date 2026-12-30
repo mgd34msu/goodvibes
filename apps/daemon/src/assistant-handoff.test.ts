@@ -19,7 +19,7 @@ function service(projects: readonly KnownProject[]) {
   const begun: DelegateRequest[] = [];
   const now = { isAwayOn: false, endsWithNext: false };
   const machines = {
-    isHere: () => true, isSaidHere: () => true, isUpToDate: () => true, onMove: () => () => {}, onMachineBack: () => () => {}, where: () => undefined, cutOffFrom: () => undefined,
+    isHere: () => true, isSure: () => true, isSaidHere: () => true, isUpToDate: () => true, onMove: () => () => {}, onMachineBack: () => () => {}, where: () => undefined, cutOffFrom: () => undefined,
     chosenHere: () => ({}), keepChosen: <T,>(wanted: T) => wanted, projects: async () => projects, wake: async () => ({ is: 'unreachable', why: 'Nobody near it is on.' }),
   };
   const daemon = {

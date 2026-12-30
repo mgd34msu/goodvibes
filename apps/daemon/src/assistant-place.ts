@@ -2,7 +2,7 @@
  * Follows the chat of the assistant and what it has started: when it rests, and that nothing begins in it here while another
  * machine is at work in it. When that one can't be reached any more, what it was at goes on here.
  */
-import { ASSISTANT_ELSEWHERE, PURCHASE_TOOL, withoutMiddle, type AssistantPart, type MessageRecord, type SessionEvent, type StateOfLook } from '@goodvibes/contracts';
+import { ASSISTANT_ELSEWHERE, PURCHASE_TOOL, withoutMiddle, type AssistantChange, type AssistantPart, type MessageRecord, type SessionEvent, type StateOfLook } from '@goodvibes/contracts';
 import { readRunTurn, type EndOfLeftCall } from '@goodvibes/kernel';
 import type { Assistant, AssistantChat } from '@goodvibes/mod-assistant';
 import type { AssistantAbility } from './assistant-ability.ts';
@@ -97,6 +97,10 @@ export class AssistantPlace implements AssistantPart {
     const { chat } = this.assistant;
     const { sink, assistantMachines } = this.daemon;
     if (assistantMachines.isChatHere()) {
+      if (!assistantMachines.isSure()) {
+        if (chat) this.keepResting(chat.sessionId);
+        return;
+      }
       if (chat && sink.hasSetting(ASSISTANT_ELSEWHERE)) {
         this.takeOver(chat.sessionId);
         this.channelReplies.takeOver(chat.sessionId);
@@ -285,6 +289,10 @@ export class AssistantPlace implements AssistantPart {
 
   isMainChosen(): boolean {
     return this.assistant.settings.isMainChosen === true;
+  }
+
+  settings(): AssistantChange | undefined {
+    return this.assistant.settingsForOthers();
   }
 
   async canAnswer(): Promise<boolean> {

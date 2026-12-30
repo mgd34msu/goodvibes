@@ -281,6 +281,7 @@ export function createAssistantModule(db: Database, options: AssistantModuleOpti
       },
       execute: async (input, toolCtx) => {
         const wanted = input as Parameters<Assistant['keepAsAssistant']>[1];
+        await active().beforeStep(toolCtx.sessionId);
         const around = await listAround();
         const item = active().keepAsAssistant(toolCtx.sessionId, wanted.project ? { ...wanted, project: projectCalled(around.projects, wanted.project).key } : wanted);
         active().noteRead(toolCtx.sessionId, [item]);
@@ -301,6 +302,7 @@ export function createAssistantModule(db: Database, options: AssistantModuleOpti
       activityLabel: () => 'Writing to you',
       execute: async (input, toolCtx) => {
         const { text, about, items = [], urgent = false } = input as { text: string; about?: number; items?: string[]; urgent?: boolean };
+        await active().beforeStep(toolCtx.sessionId);
         active().say(toolCtx.sessionId, { text, about, items, isUrgent: urgent });
         return { output: 'The message is on its way into your chat with the user.' };
       },
@@ -315,6 +317,7 @@ export function createAssistantModule(db: Database, options: AssistantModuleOpti
       execute: async (input, toolCtx) => {
         const { file: path, ...chosen } = input as z.infer<typeof ChangeInput>;
         const { openFile } = toolCtx;
+        await active().beforeStep(toolCtx.sessionId);
         if (path !== undefined && openFile) {
           const file = await openFile(path);
           // One that was attached can be named as the user sees it, with nothing around its name.

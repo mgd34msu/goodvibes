@@ -272,20 +272,29 @@ export class AssistantStore implements AssistantCopy {
     // Left before its end, it would keep everything from being written once another thread has written.
     using rows = this.db.prepare<Row, [number]>(`SELECT * FROM ${this.rows} WHERE seq > ? ORDER BY seq`);
     for (const row of rows.iterate(last)) {
-      const { kind, id, rev, origin } = row;
+      const { kind, id } = row;
       if (bytes >= maxBytes && !(IN_ONE_PART.has(kind) && IN_ONE_PART.has(before))) {
         isAll = false;
         break;
       }
       before = kind;
-      const value: unknown = row.is_deleted ? undefined : isLive(kind) ? this.live?.read(kind, id) : JSON.parse(row.value_json ?? 'null');
-      changes.push({
-        kind, id, rev, origin, ...(value === undefined || value === null ? {} : { value }), ...(row.parts_json === null ? {} : { parts: JSON.parse(row.parts_json) }),
-      });
-      bytes += isLive(kind) ? JSON.stringify(value ?? null).length : (row.value_json?.length ?? 0) + (row.parts_json?.length ?? 0) + id.length;
+      const change = this.changeIn(row);
+      changes.push(change);
+      bytes += isLive(kind) ? JSON.stringify(change.value ?? null).length : (row.value_json?.length ?? 0) + (row.parts_json?.length ?? 0) + id.length;
       last = row.seq;
     }
     return { changes, cursor: `${this.storeId}:${last}`, isAll };
+  }
+
+  private changeIn({ kind, id, rev, origin, is_deleted, value_json, parts_json }: Row): AssistantChange {
+    const value: unknown = is_deleted ? undefined : isLive(kind) ? this.live?.read(kind, id) : JSON.parse(value_json ?? 'null');
+    return { kind, id, rev, origin, ...(value === undefined || value === null ? {} : { value }), ...(parts_json === null ? {} : { parts: JSON.parse(parts_json) }) };
+  }
+
+  /** The last change of this one alone. */
+  changeOf(kind: string, id: string): AssistantChange | undefined {
+    const row = this.db.query<Row, [string, string]>(`SELECT * FROM ${this.rows} WHERE kind = ? AND id = ?`).get(kind, id);
+    return row ? this.changeIn(row) : undefined;
   }
 
   take(changes: readonly AssistantChange[]): void {

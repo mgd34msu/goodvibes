@@ -328,6 +328,8 @@ export interface AssistantPart {
   mainMachine(): string | undefined;
   /** Whether the user has chosen that one, so that it works there also when it can't answer there. */
   isMainChosen(): boolean;
+  /** Its settings as `copy` gives them to another machine. */
+  settings(): AssistantChange | undefined;
   /** Whether it could answer on this machine: with the outside program of its chat, or the provider of its model. */
   canAnswer(): Promise<boolean>;
   /** What this machine is called in the changes of `copy`. */
@@ -372,9 +374,17 @@ export interface AssistantMachines {
    * Whether this machine has the assistant now: it begins its looks, its briefing and what is planned, and keeps its list and
    * its settings, which the others show and pass on. It can become false at any moment, also while a reply or a look goes on
    * here. Those go on to their end, so whoever asks what goes on in the chat asks `isChatHere`. While GoodVibes starts it is
-   * false until it is clear which machine has it.
+   * false until it is clear which machine has it, and so it is while `isSure` is false.
    */
   isHere(): boolean;
+  /**
+   * False from the moment this machine wakes up, or meets one again that it had lost sight of, until that one has said
+   * whether it has taken over the assistant meanwhile, and what it has done is here too. Nothing begins by then: no look, no
+   * message by itself, no turn and no further step of a reply.
+   */
+  isSure(): boolean;
+  /** Settles when `isSure` is true, at once when it is. */
+  untilSure(signal?: AbortSignal): Promise<void>;
   /**
    * Whether its chat is at work on this machine: what is written in it is answered here, and what happens in it is told by
    * this machine. That is where the assistant is, except right after it has gone from one machine to another. What goes on in
@@ -407,7 +417,7 @@ export interface AssistantMachines {
   keepChosen(wanted: StartAssistant): StartAssistant;
   /** The machine the assistant works on, as soon as that is clear; undefined when it is this one. */
   whenClear(signal: AbortSignal | undefined): Promise<string | undefined>;
-  /** Called when `isHere`, `isChatHere` or `isUpToDate` has changed, or another machine has fallen silent or answers again. Gives the way to stop. */
+  /** Called when `isHere`, `isSure`, `isChatHere` or `isUpToDate` has changed, or another machine has fallen silent or answers again. Gives the way to stop. */
   onMove(listener: () => void): () => void;
   /**
    * The machine this one has taken the assistant over from although that one didn't hand it over, or was stopped in the

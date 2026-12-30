@@ -242,6 +242,8 @@ export interface EnqueueOutboxEffectOptions {
 
 export interface SessionEngineOptions {
   readonly isSessionPaused?: ((sessionId: string) => boolean) | undefined;
+  /** Asked right before a turn would begin. Whoever says no holds the session with `whileNoTurnBegins` by then, and so lets it go on. */
+  readonly mayBegin?: ((sessionId: string) => boolean) | undefined;
   /** The sessions that were paused when GoodVibes last ended. */
   readonly pausedSessions?: Iterable<string> | undefined;
   readonly isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
@@ -415,6 +417,7 @@ export class SessionEngine {
   private elsewhere?: TurnsElsewhere | undefined;
   private onBranchBegins?: ((sessionId: string) => void) | undefined;
   private isSessionPaused?: ((sessionId: string) => boolean) | undefined;
+  private readonly mayBegin: SessionEngineOptions['mayBegin'];
   private isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
   private readonly keepFiles: NonNullable<SessionEngineOptions['keepFiles']>;
   private readonly isUnanswered: SessionEngineOptions['isUnanswered'];
@@ -465,6 +468,7 @@ export class SessionEngine {
     this.policy = policy ?? new PolicyGate();
     this.pausedTurns = new PausedTurns(sink, options?.pausedSessions);
     this.isSessionPaused = options?.isSessionPaused;
+    this.mayBegin = options?.mayBegin;
     this.isSessionTerminated = options?.isSessionTerminated;
     this.keepFiles = options?.keepFiles ?? ((_sessionId, files) => [...files]);
     this.isUnanswered = options?.isUnanswered;
@@ -1158,7 +1162,7 @@ export class SessionEngine {
   }
 
   private mayTurnBegin(sessionId: string): boolean {
-    return !this.held.has(sessionId) && !this.isSessionPaused?.(sessionId);
+    return !this.held.has(sessionId) && !this.isSessionPaused?.(sessionId) && this.mayBegin?.(sessionId) !== false;
   }
 
   /**
@@ -2205,11 +2209,12 @@ export class SessionEngine {
    */
   drainSessionQueue(sessionId: string): boolean {
     if (this.disposed || this.sink.isClosed()) return false;
+    const mayBegin = this.mayBegin?.(sessionId) !== false;
     if (this.held.has(sessionId)) {
       this.whenTurnsMayBegin(sessionId, () => { this.drainSessionQueue(sessionId); });
       return false;
     }
-    if (this.isSessionPaused?.(sessionId)) return false;
+    if (!mayBegin || this.isSessionPaused?.(sessionId)) return false;
     if (this.isSessionTerminated?.(sessionId)) return false;
     const session = this.sink.getSession(sessionId);
     if (!session || session.status !== 'idle') return false;

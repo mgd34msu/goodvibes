@@ -1,5 +1,6 @@
 /** What the assistant has of the service: its chat, the chats it looks at things in, and the ways to the user. */
 import { mkdirSync } from 'node:fs';
+import { plainWords } from '@goodvibes/client-runtime';
 import {
   ASSISTANT_CHAT_ID,
   AssistantPictureSchema,
@@ -183,7 +184,7 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
          WHERE session_id = ?1 AND role IN ('user', 'assistant') AND ${SAID} ORDER BY created_at DESC, rowid DESC LIMIT 1`,
       ).get(sessionId, LAST_CHARS * 2);
       return last ? {
-        messageId: last.messageId, text: firstChars(last.text.replaceAll(/\s+/g, ' ').trim(), LAST_CHARS), at: last.at, isFromUser: last.role === 'user',
+        messageId: last.messageId, text: firstChars(plainWords(last.text), LAST_CHARS), at: last.at, isFromUser: last.role === 'user',
       } : undefined;
     },
     timeOf: (messageId) => sink.db.query<{ at: number }, [string]>('SELECT created_at AS at FROM messages WHERE id = ?').get(messageId)?.at,

@@ -64,7 +64,7 @@ export function HappenedRow({ message, happened, index, totalCount, day, isSearc
         ref={(el) => onRegisterRef(message.id, el)}
         aria-posinset={index + 1}
         aria-setsize={totalCount}
-        className={`gv-message gv-own-turn ${isSearchHit ? 'search-match' : ''}`}
+        className={`gv-message gv-own-turn gv-happened ${isSearchHit ? 'search-match' : ''}`}
       >
         <div className="gv-own-turn-line">
           <span className="gv-own-turn-text">{clockTime(message.createdAt)} · {happened.text}</span>

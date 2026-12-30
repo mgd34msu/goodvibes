@@ -64,7 +64,7 @@ export function assistantLine(state: AssistantState, isAnswering: boolean, now =
   return [does, on].filter(Boolean).join(' · ');
 }
 
-/** The first words of a message in one line, without the marks of its formatting. */
+/** The first words of a message in one line, without the marks of its formatting, as `AssistantState` gives them. */
 export const plainWords = (text: string): string => firstChars(text, 400)
   .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
   .replace(/^\s*(?:#{1,6}|>|[-*+]|\d+\.)\s+/gm, '')
@@ -78,7 +78,7 @@ export function placeLine(state: AssistantState | undefined, isAnswering: boolea
   if (!state) return { text: '', needsUser: false };
   const { chat, needsYou, last } = state;
   if (needsYou > 0) return { text: needsYou === 1 ? 'Something needs you' : `${needsYou} things need you`, needsUser: true };
-  const said = last && `${last.isFromUser ? 'You: ' : ''}${plainWords(last.text)}`;
+  const said = last && `${last.isFromUser ? 'You: ' : ''}${last.text}`;
   return { text: !chat ? 'Set it up' : isAnswering ? 'Writing…' : said ?? 'Say hello', needsUser: false };
 }
 

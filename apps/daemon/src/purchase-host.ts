@@ -29,7 +29,7 @@ export function createPurchaseHost(deps: {
   readonly subscribeSetting: (key: string, listener: () => void) => () => void;
   readonly started: () => Promise<void>;
   readonly stopped: AbortSignal;
-  readonly assistantMachines: Pick<AssistantMachines, 'whenClear'>;
+  readonly assistantMachines: Pick<AssistantMachines, 'whenClear' | 'mayBeAtItToo'>;
   readonly purchaseChats: Pick<PurchaseChats, 'linkedChats' | 'noteAsked' | 'askedIn' | 'isOneOfSeveral'>;
   readonly changed: () => void;
   /** Tells the apps that are open and the user's devices that the bank checks a payment. */
@@ -37,6 +37,8 @@ export function createPurchaseHost(deps: {
 }): PurchaseHost {
   const { engine, sink, live } = deps;
   const isStopped = (): boolean => live.daemonStopped || sink.isClosed();
+  /** The work of the assistant itself can go on on another machine. Its agents stay where they are. */
+  const isAssistants = (sessionId: string): boolean => live.assistant?.isChat(sessionId) === true || live.assistant?.isLook(sessionId) === true;
   const openCards = (windowId: string): readonly ApprovalRecord[] =>
     sink.listApprovals(true).filter((card) => card.toolName === PURCHASE_TOOL && card.callId === windowId);
   const asked = (): Readonly<Record<string, string>> =>
@@ -173,11 +175,8 @@ export function createPurchaseHost(deps: {
     },
     changed: () => { if (!isStopped()) deps.changed(); },
     started: deps.started,
-    goesOnHere: async (sessionId) => {
-      // Its agents stay where they are.
-      if (!live.assistant?.isChat(sessionId) && !live.assistant?.isLook(sessionId)) return true;
-      return await deps.assistantMachines.whenClear(deps.stopped) === undefined;
-    },
+    goesOnHere: async (sessionId) => !isAssistants(sessionId) || await deps.assistantMachines.whenClear(deps.stopped) === undefined,
+    mayBeOrderedOn: ({ sessionId, createdAt }) => (isAssistants(sessionId) ? deps.assistantMachines.mayBeAtItToo(createdAt)?.name : undefined),
     isEnding: isStopped,
   };
 }

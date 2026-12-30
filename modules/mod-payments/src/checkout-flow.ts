@@ -97,6 +97,7 @@ const GOOD_AFTER_APPROVAL_MS = 30 * 60_000;
 export const CONFIRMED = 'The user confirmed it.';
 export const DECLINED = 'The user declined it.';
 export const NOT_CONFIRMED_IN_TIME = 'The user did not confirm it in time.';
+export const ORDERED_ELSEWHERE = 'It was ordered on another computer meanwhile.';
 const STOPPED_AT_BANK = 'The user stopped it when the bank asked.';
 const NOT_ORDERED_IN_TIME = 'It was not ordered in time.';
 const OPEN_IN_BACKUP = 'It was open when the backup was made and may have been bought since, so it is not bought here by itself. Look in the shop before you have it bought again.';
@@ -696,6 +697,19 @@ export class PurchaseWindowManager {
     );
     // The machine that sent it tells the user if it ends before the shop answers.
     if (!known) this.recordJournal(order.id, order.sessionId, SENT_ELSEWHERE, 'The order was sent on another machine.');
+  }
+
+  /**
+   * Another machine sent this order at `sentAt`. While the two could not reach each other, the assistant may have gone on
+   * with the same purchase here: that is over then, before it is bought twice.
+   */
+  endSame({ id, sessionId, merchantDomain, totalMinor, currency }: SentOrder, sentAt: number): void {
+    const same = this.db.query<{ id: string }, [string, string, string, number, string, number]>(`
+      SELECT id FROM mod_payment_windows
+      WHERE id <> ? AND session_id = ? AND merchant_domain = ? AND total_minor = ? AND currency = ? AND created_at < ?
+        AND state IN (${CANCELLABLE_WINDOW_STATES.map((state) => `'${state}'`).join(', ')})
+    `).all(id, sessionId, merchantDomain, totalMinor, currency, sentAt);
+    for (const { id: windowId } of same) this.cancelWindow(windowId, ORDERED_ELSEWHERE);
   }
 
   private isOrderSent(windowId: string): boolean {

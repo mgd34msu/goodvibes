@@ -320,6 +320,11 @@ export interface AssistantMachines {
    * at, the sent mails and the orders say it.
    */
   cutOffFrom(): { readonly nodeId: string; readonly name: string; readonly lastOnAt?: number | undefined } | undefined;
+  /**
+   * A machine that can't be reached and may be at what the assistant has begun here at `since` too: the one this has taken
+   * it over from, or one that knew of it before the two lost sight of each other.
+   */
+  mayBeAtItToo(since: number): { readonly nodeId: string; readonly name: string } | undefined;
   /** Has the machine it works on do a call that was made here. Does it here when the assistant has come here meanwhile. */
   passOn(method: string, params: unknown, signal: AbortSignal | undefined): Promise<unknown>;
   projects(): Promise<readonly KnownProject[]>;

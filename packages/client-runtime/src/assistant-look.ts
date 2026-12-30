@@ -171,16 +171,16 @@ export function lookedAtParts(sources: AssistantSources | undefined): readonly L
   const calendars = sources?.calendars && connectedCalendars(sources.calendars);
   return [
     row('mail', 'Mail', 'mod-email', 'Mail is switched off.', mailboxes?.length === 0
-      ? { text: 'No mailbox is connected yet.', connect: 'Connect a Mailbox' }
+      ? { text: 'None connected yet', connect: 'Connect a Mailbox' }
       : { text: mailboxes ? (mailboxes.length < 3 ? mailboxes.join(', ') : counted(mailboxes.length, 'mailbox', 'mailboxes')) : 'New mails' }),
     row('calendar', 'Calendar', 'mod-calendar', 'The calendar is switched off.', calendars === 0
-      ? { text: 'Only the one here so far', connect: 'Connect a Calendar' }
+      ? { text: 'Only the one here', connect: 'Connect a Calendar' }
       : { text: calendars ? counted(calendars, 'connected calendar', 'connected calendars') : 'What is coming up, and what changes' }),
     row('dates', 'Dates', 'mod-occasions', 'Dates are switched off.', {
       text: sources?.dates ? `${counted(sources.dates, 'birthday, holiday or other date', 'birthdays, holidays and other dates')}` : 'Birthdays, holidays and other dates',
     }),
     row('checks', 'GitHub checks', 'mod-ci-watch', 'Checks are switched off.', sources?.watched === 0
-      ? { text: 'No checks are watched yet.', connect: 'Watch Checks' }
+      ? { text: 'None watched yet', connect: 'Watch Checks' }
       : { text: sources?.watched ? counted(sources.watched, 'watched branch', 'watched branches') : 'Whether they fail or pass again' }),
     { part: 'automation', name: 'Schedules and agents', text: 'What has run by itself' },
   ];

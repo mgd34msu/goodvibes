@@ -109,7 +109,8 @@ export class TtsTextChunker {
   private readonly fenceFilter: StreamingCodeFenceFilter;
   private buffer = '';
 
-  constructor(insteadOfCode?: string) {
+  /** @param isQuick the first piece may already end at a comma, for whoever waits for the first sound */
+  constructor(insteadOfCode?: string, private isQuick = false) {
     this.fenceFilter = new StreamingCodeFenceFilter(insteadOfCode);
   }
 
@@ -137,6 +138,7 @@ export class TtsTextChunker {
       let end = endOfSentence(this.buffer);
       // What closes a quotation or a bold passage may still come.
       if (!final && end === this.buffer.length && !/\s$/.test(this.buffer)) end = 0;
+      if (end === 0 && !final && this.isQuick) end = endAtComma(this.buffer);
       if (end === 0 && !final && this.buffer.length >= LONG_SENTENCE) end = endInLongSentence(this.buffer);
       if (end === 0) {
         if (!final) break;
@@ -144,13 +146,24 @@ export class TtsTextChunker {
       }
       const clean = stripMarkdownForSpeech(this.buffer.slice(0, end));
       this.buffer = this.buffer.slice(end).trimStart();
-      if (clean) chunks.push(clean);
+      if (!clean) continue;
+      this.isQuick = false;
+      chunks.push(clean);
     }
     return chunks;
   }
 }
 
 export const VOICE_SWITCHED_OFF = 'Voice was switched off in GoodVibes meanwhile, or GoodVibes stopped.';
+
+/** Fewer characters are too short to be spoken by themselves. */
+const QUICK_CHARS = 25;
+
+/** Where a sentence can be cut at a comma; 0 when there is none yet. */
+function endAtComma(text: string): number {
+  for (const { 0: comma, index } of text.matchAll(/[,;:](?=\s)|[，、；：]/g)) if (index >= QUICK_CHARS) return index + comma.length;
+  return 0;
+}
 
 /** A sentence that is this long already is not waited for to its end. */
 const LONG_SENTENCE = 220;

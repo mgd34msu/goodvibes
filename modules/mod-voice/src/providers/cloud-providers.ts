@@ -8,6 +8,7 @@ import {
 } from '@goodvibes/sandbox';
 import { wavHeader } from '@goodvibes/contracts/wav';
 import { readSound, readSoundInJson, readTranscript, readVoices, type SpokenSound } from './answers.ts';
+import { readSoundInPieces, type TakesPiece } from './pieces.ts';
 import { mayKeepConnection } from './kept-connections.ts';
 import { oggOpus, readWebmOpus } from './opus.ts';
 import { azureVoices, elevenLabsVoices, googleVoices, listIn } from './voice-lists.ts';
@@ -167,6 +168,9 @@ function azureRegion(raw: string): string {
   return region;
 }
 
+/** What comes in pieces comes as plain numbers, so many in a second. */
+const PIECES_RATE = 24_000;
+
 /** How the services are named in what the person reads. */
 const GOOGLE = 'Google Cloud';
 const GEMINI = 'Google Gemini';
@@ -271,24 +275,27 @@ export async function synthesizeElevenLabs(params: {
   readonly fetchImpl?: CloudVoiceFetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly signal?: AbortSignal | undefined;
-}): Promise<SpokenSound> {
+  /** Takes the sound while it is still being spoken. Then there is no answer. */
+  readonly onPiece?: TakesPiece | undefined;
+}): Promise<SpokenSound | undefined> {
   const apiKey = assertResolvedCloudApiKey(params.apiKey, 'ELEVENLABS_API_KEY');
   const rawVoiceId = params.voiceId?.trim() || '21m00Tcm4TlvDq8ikWAM';
   if (!ELEVENLABS_VOICE_ID_RE.test(rawVoiceId)) {
     throw new Error('Invalid ElevenLabs voiceId: must contain only alphanumeric characters, underscores, or hyphens');
   }
+  const { text, onPiece } = params;
   return askService(ELEVENLABS, apiKey, params, {
-    url: `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(rawVoiceId)}`,
+    url: `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(rawVoiceId)}${onPiece ? `/stream?output_format=pcm_${PIECES_RATE}` : ''}`,
     headers: {
       'xi-api-key': apiKey,
       'content-type': 'application/json',
-      accept: 'audio/mpeg',
+      ...(onPiece ? {} : { accept: 'audio/mpeg' }),
     },
     body: JSON.stringify({
       text: params.text,
       model_id: params.modelId ?? 'eleven_flash_v2_5',
     }),
-  }, (resp) => readSound(ELEVENLABS, resp, 'audio/mpeg', params.text));
+  }, (resp) => (onPiece ? readSoundInPieces(ELEVENLABS, resp, { text, rate: PIECES_RATE, onPiece }) : readSound(ELEVENLABS, resp, 'audio/mpeg', text)));
 }
 
 /** So many pages of a hundred voices are read at most, should a service never come to its last one. */
@@ -497,7 +504,10 @@ export async function synthesizeAzureSpeech(params: {
   readonly fetchImpl?: CloudVoiceFetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly signal?: AbortSignal | undefined;
-}): Promise<SpokenSound> {
+  /** Takes the sound while it is still being spoken. Then there is no answer. */
+  readonly onPiece?: TakesPiece | undefined;
+}): Promise<SpokenSound | undefined> {
+  const { text, onPiece } = params;
   const apiKey = assertResolvedCloudApiKey(params.apiKey, 'AZURE_SPEECH_KEY');
   const region = azureRegion(params.region);
   const voice =params.voiceName?.trim() || 'en-US-JennyNeural';
@@ -509,10 +519,10 @@ export async function synthesizeAzureSpeech(params: {
     headers: {
       'ocp-apim-subscription-key': apiKey,
       'content-type': 'application/ssml+xml',
-      'x-microsoft-outputformat': 'audio-16khz-128kbitrate-mono-mp3',
+      'x-microsoft-outputformat': onPiece ? `raw-${PIECES_RATE / 1000}khz-16bit-mono-pcm` : 'audio-16khz-128kbitrate-mono-mp3',
     },
     body: ssml,
-  }, (resp) => readSound(AZURE, resp, 'audio/mpeg', params.text));
+  }, (resp) => (onPiece ? readSoundInPieces(AZURE, resp, { text, rate: PIECES_RATE, onPiece }) : readSound(AZURE, resp, 'audio/mpeg', text)));
 }
 
 /**

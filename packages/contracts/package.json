@@ -176,6 +176,10 @@
       "types": "./src/speech-parts.ts",
       "default": "./src/speech-parts.ts"
     },
+    "./speech-servers": {
+      "types": "./src/speech-servers.ts",
+      "default": "./src/speech-servers.ts"
+    },
     "./spoken-calls": {
       "types": "./src/spoken-calls.ts",
       "default": "./src/spoken-calls.ts"

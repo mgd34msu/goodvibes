@@ -103,6 +103,7 @@ export * from './search-text.ts';
 export * from './speech-language.ts';
 export * from './speech-parts.ts';
 export * from './speech-voices.ts';
+export * from './speech-servers.ts';
 export * from './spoken-calls.ts';
 export * from './spoken-text.ts';
 export * from './stored-keys.ts';

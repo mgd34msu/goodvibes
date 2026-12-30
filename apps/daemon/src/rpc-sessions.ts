@@ -1952,7 +1952,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           }
           if (err instanceof NothingToCompactError) {
             // Fall back to mechanical char-budget trim on PROJECTED messages (preserving context_edit omissions/rewrites)
-            compacted = compactConversationHistory(cm.projectMessages(sourceMsgs), maxChars);
+            compacted = compactConversationHistory(cm.projectMessages(sourceMsgs), maxChars, true);
             strategyUsed = 'manual';
           } else {
             throw err;
@@ -1961,7 +1961,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           cm.dispose();
         }
       } else {
-        compacted = compactConversationHistory(projected, maxChars);
+        compacted = compactConversationHistory(projected, maxChars, true);
       }
       const projectedTokens = estimateConversationTokens(projected);
       let compactedTokens = estimateConversationTokens(compacted);

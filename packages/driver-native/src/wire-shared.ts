@@ -25,8 +25,11 @@ import type { KeptOutput } from './kept-output.ts';
 import { providerName, refusedRequest, sentElsewhere, unreadableAnswer } from './provider-error.ts';
 import { addressOf } from './provider-keys.ts';
 import { ProviderHttpError } from './retry.ts';
+import { teller } from './told.ts';
 import {
+  canBeFirst,
   fillerBefore,
+  isQuestion,
   isSummary,
   shortened,
   TRIMMED_HANDOFF_HEADER,
@@ -576,10 +579,11 @@ export function stripProviderPrefix(model: string, customProviderIds?: ReadonlyS
   return parseProviderModel(model, customProviderIds).bareModel;
 }
 
-/** Compact older middle turns when conversation character budget is exceeded. */
+/** Compact older middle turns when conversation character budget is exceeded. When the user asked for it, the last question stays with its whole reply. */
 export function compactConversationHistory(
   messages: ConversationMessage[],
   maxChars: number,
+  isByHand = false,
 ): ConversationMessage[] {
   const total = messages.reduce((sum, m) => sum + m.content.length, 0);
   if (total <= maxChars || messages.length <= 6) return messages;
@@ -587,8 +591,12 @@ export function compactConversationHistory(
   const nonSystem = messages.filter((m) => m.role !== 'system');
   let splitIdx = Math.max(0, nonSystem.length - 4);
   // Walk back so the retained tail always starts on a 'user' turn (never orphaned 'tool' or 'assistant')
-  while (splitIdx > 0 && nonSystem[splitIdx]?.role !== 'user') {
+  while (splitIdx > 0 && !canBeFirst(nonSystem[splitIdx])) {
     splitIdx -= 1;
+  }
+  const question = nonSystem.findLastIndex(isQuestion);
+  if (question >= 0 && question < splitIdx && (isByHand || nonSystem.slice(question).reduce((sum, m) => sum + m.content.length, 0) <= maxChars)) {
+    splitIdx = question;
   }
   const keepTail = nonSystem.slice(splitIdx);
   const dropped = withoutFillers(nonSystem.slice(0, splitIdx));
@@ -596,7 +604,8 @@ export function compactConversationHistory(
   const summaryLines = [
     // What was said before an earlier summary stands only there.
     ...dropped.filter(isSummary).map((m) => `[earlier summary] ${shortened(withoutUserMessages(m), Math.max(160, Math.floor(maxChars / 4)))}`),
-    ...dropped.filter((m) => !isSummary(m)).slice(-12).map((m) => `[${m.role}] ${firstChars(m.content.replace(/\s+/g, ' '), 160)}`),
+    ...dropped.flatMap(teller(nonSystem, dropped)).filter(({ role }) => role !== 'earlier summary').slice(-12)
+      .map(({ role, content }) => `[${role}] ${firstChars(content.replace(/\s+/g, ' '), 160)}`),
   ];
   const written = userMessagesSection(dropped, Math.floor(maxChars / 8));
   const summaryMessage: ConversationMessage = {

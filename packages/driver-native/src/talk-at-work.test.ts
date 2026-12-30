@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { z } from 'zod';
 import type { SteeredMessage } from '@goodvibes/driver-core';
 import { ToolRegistry } from '@goodvibes/tools-core';
-import { NativeAgentDriver, type ConversationMessage, type NativeDriverSession, type NativeDriverTurnCallbacks } from './index.ts';
+import { CompactionManager, NativeAgentDriver, type ConversationMessage, type NativeDriverSession, type NativeDriverTurnCallbacks } from './index.ts';
 
 interface SentMessage {
   readonly role: string;
@@ -142,6 +142,16 @@ describe('talking to the agent while it works', () => {
     expect(kept.find(({ id }) => id === 'question')).toMatchObject({ role: 'user', written: 'How far are you?', takenIn: 'to-answer' });
     expect(kept.find(({ endsCall }) => endsCall)).toMatchObject({ endsCall: 'call_1', turnMessageId: 'reply' });
     await dispose();
+
+    // Shortened by hand, it stays whole as the last reply. Later the summary tells what was said, and what came of the call.
+    const others = Array.from({ length: 6 }, (_, i): ConversationMessage => (i % 2 === 0 ? { role: 'user', content: `Question ${i}` } : { role: 'assistant', content: 'detail '.repeat(300) }));
+    const shorten = (messages: ConversationMessage[]) =>
+      new CompactionManager({ sessionId: 'talk', contextWindow: 128_000 }).run({ messages, strategy: 'autocompact', trigger: 'manual' });
+    expect((await shorten([...others, ...kept])).messages.slice(-kept.length)).toEqual(kept);
+    const summary = (await shorten([...kept, ...others])).messages[0]?.content;
+    expect(summary).toContain('- [user] How far are you?\n');
+    expect(summary).toContain('- [build] no errors');
+    expect(summary).not.toMatch(/while you were at work|not over yet/);
   });
 
   test('a question that gets no answer ends nothing: the tool goes on, and the model is asked again with its result', async () => {

@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { z } from 'zod';
 import type { SteeredMessage } from '@goodvibes/driver-core';
 import { ToolRegistry } from '@goodvibes/tools-core';
-import { NativeAgentDriver, type ConversationMessage, type NativeDriverSession } from './index.ts';
+import { NativeAgentDriver, type ConversationMessage, type NativeDriverSession, type NativeDriverTurnCallbacks } from './index.ts';
 
 interface SentMessage {
   readonly role: string;
@@ -86,7 +86,7 @@ async function chat(tool: () => Promise<string>) {
   /** What the reply shows, with a line where it goes on below a message. */
   let shown = '';
   const kept: ConversationMessage[] = [];
-  const reply = session.sendTurn('Build it.', {
+  const callbacks: NativeDriverTurnCallbacks = {
     userMessageId: 'first',
     assistantMessageId: 'reply',
     onDelta: (delta) => { shown += delta; },
@@ -98,7 +98,8 @@ async function chat(tool: () => Promise<string>) {
       shown += '\n---\n';
       return 'below';
     },
-  }, new AbortController().signal);
+  };
+  const reply = session.sendTurn('Build it.', callbacks, new AbortController().signal);
   const write = (messageId: string, written: string, more: Partial<SteeredMessage> = {}): Promise<void> | undefined =>
     session.steer?.(written, undefined, true, undefined, { messageId, written, onAccepted: () => {}, ...more });
   return { next, begun: begun.promise, reply, write, kept, shown: () => shown, dispose: async () => {
@@ -134,7 +135,7 @@ describe('talking to the agent while it works', () => {
     expect(await reply).toMatchObject({ content: 'I build it.\n\nStill at it.\n\nIt is built.', cancelled: false });
     expect(shown()).toBe('I build it.\n---\nStill at it.\n\nIt is built.');
     expect(kept.find(({ id }) => id === 'question')).toMatchObject({ role: 'user', written: 'How far are you?', takenIn: 'to-answer' });
-    expect(kept.find(({ endsCall }) => endsCall)).toMatchObject({ endsCall: 'call_1', turnMessageId: 'below' });
+    expect(kept.find(({ endsCall }) => endsCall)).toMatchObject({ endsCall: 'call_1', turnMessageId: 'reply' });
     await dispose();
   });
 

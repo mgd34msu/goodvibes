@@ -105,9 +105,9 @@ function changeFailedResult(sink: EventSink, turn: Turn, callId: string, content
 
 /** Gives the calls of the last reply that `isCutOff` names this text as their result, for the user and for the model. */
 export function answerCutOffCalls(sink: EventSink, sessionId: string, isCutOff: (call: ToolActivitySummary) => boolean, text: string): void {
-  const { turnId, tools = [] } = sink.lastMessage(sessionId, ({ role }) => role === 'assistant') ?? {};
+  const { turnId } = sink.lastMessage(sessionId, ({ role }) => role === 'assistant') ?? {};
   if (turnId === undefined) return;
-  for (const { callId } of tools.filter(isCutOff)) {
+  for (const { callId } of sink.callsOfTurn(sessionId, turnId).filter(isCutOff)) {
     sink.commit([{
       sessionId,
       event: { type: 'turn.tool_result', sessionId, turnId, callId, status: 'error', error: text, finishedAt: Date.now() },
@@ -143,27 +143,31 @@ function* readConversation(sink: EventSink, dataDir: string, sessionId: string, 
     return m && whole(m);
   };
   const groups: Array<{ readonly turnId: string | undefined; readonly messages: MessageRecord[] }> = [];
+  const byTurn = new Map<string, MessageRecord[]>();
   for (const m of all) {
     if (exceptTurnId !== undefined && m.turnId === exceptTurnId) continue;
-    const last = groups.at(-1);
-    if (last && m.turnId !== undefined && last.turnId === m.turnId) last.messages.push(m);
-    else groups.push({ turnId: m.turnId, messages: [m] });
+    const ofTurn = m.turnId === undefined ? undefined : byTurn.get(m.turnId);
+    if (ofTurn) {
+      ofTurn.push(m);
+      continue;
+    }
+    const messages = [m];
+    groups.push({ turnId: m.turnId, messages });
+    if (m.turnId !== undefined) byTurn.set(m.turnId, messages);
   }
+  const keptOf = (turnId: string): PartInChat[] => partsInChat(sink, { sessionId, turnId }, kept.get(turnId) ?? [], (id) => byId.has(id));
   // A summary holds everything before it.
   const summary = groups.findLastIndex(({ turnId, messages }) =>
-    turnId !== undefined && lastSummary(sink, { sessionId, turnId }, messages, kept.get(turnId) ?? []) !== undefined);
-  const read = new Set<string>();
+    turnId !== undefined && kept.get(turnId)?.some(({ summaryId }) => summaryId !== undefined) && lastSummary(messages, keptOf(turnId)) !== undefined);
   const conversation: ConversationMessage[] = [];
   for (const { turnId, messages: stored } of groups.slice(Math.max(0, summary))) {
     yield;
     const messages = stored.map(whole);
-    const parts = turnId === undefined || read.has(turnId) ? undefined : kept.get(turnId);
-    if (turnId === undefined || !parts) {
+    if (turnId === undefined || !kept.has(turnId)) {
       for (const m of messages) conversation.push(...fromStoredMessage(sink, m));
       continue;
     }
-    read.add(turnId);
-    for (const m of keptTurn(sink, { sessionId, turnId }, messages, parts, messageOf, contentOf)) conversation.push(m);
+    for (const m of keptTurn(sink, { sessionId, turnId }, messages, keptOf(turnId), messageOf, contentOf)) conversation.push(m);
   }
   // The chat has no filler after a summary.
   return conversation.flatMap((m, i) => (m.id !== undefined && byId.get(m.id)?.isSummary ? [m, ...fillerBefore(conversation[i + 1])] : [m]));
@@ -189,45 +193,81 @@ export async function withFileTexts(dataDir: string, sessionId: string, messages
 const readPart = (sink: EventSink, turn: Turn, part: ModelMessagesPart): KeptMessage[] =>
   readModelMessages(sink.db, turn.sessionId, turn.turnId, part.seq) as KeptMessage[];
 
+interface PartInChat extends ModelMessagesPart {
+  readonly messages: readonly KeptMessage[];
+}
+
+/** What was kept of a turn, as far as the chat goes: when the user has taken out what was written into the reply, all that came after it is out, too. */
+function partsInChat(sink: EventSink, turn: Turn, parts: readonly ModelMessagesPart[], isShown: (messageId: string) => boolean): PartInChat[] {
+  const inChat: PartInChat[] = [];
+  for (const part of parts) {
+    const messages = readPart(sink, turn, part);
+    // What a summary left of the conversation was kept before it already.
+    const end = part.summaryId !== undefined ? -1
+      : messages.findIndex(({ id, takenIn }) => takenIn !== undefined && id !== undefined && !isShown(id));
+    inChat.push({ ...part, messages: end < 0 ? messages : messages.slice(0, end) });
+    if (end >= 0) break;
+  }
+  return inChat;
+}
+
 /** The summary a turn goes on from. When its reply is no longer shown, only one made before the reply counts. */
-function lastSummary(sink: EventSink, turn: Turn, messages: readonly MessageRecord[], parts: readonly ModelMessagesPart[]): ModelMessagesPart | undefined {
+function lastSummary(messages: readonly MessageRecord[], parts: readonly PartInChat[]): PartInChat | undefined {
   const summaries = parts.filter((p) => p.summaryId !== undefined);
   if (messages.some((m) => m.role === 'assistant')) return summaries.at(-1);
   const lastId = messages.at(-1)?.id;
-  return summaries.findLast((p) => readPart(sink, turn, p).at(-1)?.id === lastId);
+  return summaries.findLast((p) => p.messages.at(-1)?.id === lastId);
 }
 
 function keptTurn(
   sink: EventSink,
   turn: Turn,
   messages: readonly MessageRecord[],
-  parts: readonly ModelMessagesPart[],
+  parts: readonly PartInChat[],
   messageOf: MessageOf,
   contentOf: ContentOf,
 ): ConversationMessage[] {
   const user = messages.find((m) => m.role === 'user');
-  const reply = messages.find((m) => m.role === 'assistant');
-  const summary = lastSummary(sink, turn, messages, parts);
+  /** Several when the user wrote something into it: it goes on below that in a message of its own. */
+  const replies = messages.filter((m) => m.role === 'assistant');
+  const [reply] = replies;
+  const summary = lastSummary(messages, parts);
   const isWhole = summary !== undefined;
+  const messageOfEntry = ({ turnMessageId }: KeptMessage): MessageRecord | undefined => (turnMessageId === undefined ? undefined : messageOf(turnMessageId));
   const again = (entry: KeptMessage, message?: MessageRecord): ConversationMessage =>
-    givenAgain(sink, turn, entry, contentOf, message, entry.pictures && entry.turnMessageId ? messageOf(entry.turnMessageId) ?? reply : undefined);
+    givenAgain(sink, turn, entry, contentOf, message, entry.pictures ? messageOfEntry(entry) ?? reply : undefined);
   if (!reply) {
-    if (summary) return readPart(sink, turn, summary).map((entry) => again(entry));
+    if (summary) return summary.messages.map((entry) => again(entry));
     // Only the user's message is left of the turn.
-    const first = parts[0]?.summaryId === undefined && parts[0] ? readPart(sink, turn, parts[0])[0] : undefined;
+    const first = parts[0]?.summaryId === undefined ? parts[0]?.messages[0] : undefined;
     return messages.flatMap((m) => (m === user && first ? [again(first, m)] : fromStoredMessage(sink, m)));
   }
-  const entries = parts.slice(summary ? parts.indexOf(summary) : 0).flatMap((p) => readPart(sink, turn, p));
+  const entries = parts.slice(summary ? parts.indexOf(summary) : 0).flatMap((p) => p.messages);
+  const ended = new Set(entries.flatMap(({ endsCall }) => endsCall ?? []));
+  /** What became of a call that went on beside the conversation when its result never came there. */
+  const withoutResult = (entry: KeptMessage): ConversationMessage | undefined => {
+    if (!entry.goesOn || ended.has(entry.toolCallId ?? '')) return undefined;
+    const at = messageOfEntry(entry);
+    const call = at?.tools?.find(({ callId }) => callId === entry.toolCallId);
+    return at && call && call.status !== 'running' ? resultOf(sink, at, call) : undefined;
+  };
   const given = entries.map((entry, i): ConversationMessage => {
     // A copy of the session has its messages under other ids.
     if (i === 0 && !isWhole && user) return again(entry, user);
-    const isOfReply = !isWhole && entry.turnMessageId !== undefined;
-    return again(isOfReply
+    if (entry.takenIn && entry.id !== undefined) return again(entry, messageOf(entry.id));
+    const isOfReply = !isWhole && entry.turnMessageId !== undefined && !replies.some(({ id }) => id === entry.turnMessageId);
+    return withoutResult(entry) ?? again(isOfReply
       ? { ...entry, turnMessageId: reply.id, ...(entry.id === entry.turnMessageId ? { id: reply.id } : {}) }
       : entry);
   });
-  const later = messages.filter((m) => m !== reply && m !== user && !given.some((g) => g.id === m.id || g.turnMessageId === m.id));
-  return [...given, ...notKept(sink, reply, given), ...later.flatMap((m) => fromStoredMessage(sink, m))];
+  const known = new Set([...parts.flatMap((p) => p.messages), ...given].flatMap(({ id, turnMessageId }) => [id, turnMessageId]));
+  const toAnswer = new Set(parts.flatMap((p) => p.messages.flatMap(({ id, takenIn }) => (takenIn === 'to-answer' ? [id] : []))));
+  /** The last that was kept something of. A reply is over at the message it took in. */
+  const last = replies.length === 1 ? reply : messages.findLast(({ id, role }) => known.has(id) && (role === 'assistant' || toAnswer.has(id)));
+  return [...given, ...messages.flatMap((m) => {
+    if (m === last && m.role === 'assistant') return notKept(sink, m, given);
+    return m === user || known.has(m.id) ? [] : fromStoredMessage(sink, m);
+  })];
 }
 
 /** `reply` is the message that keeps the pictures of the entry. */
@@ -237,7 +277,7 @@ function givenAgain(sink: EventSink, turn: Turn, entry: KeptMessage, contentOf: 
   const text = content
     ?? (entry.role === 'tool' && entry.toolCallId ? outputOf(sink, turn, entry.toolCallId) ?? '[The output was not kept.]' : stored?.content ?? '');
   const attachments = files ? stored?.attachments?.filter((a: AttachmentRecord) => files.includes(a.id)) : undefined;
-  const images = imagesOfCall(entry.toolCallId ?? '', reply?.attachments).filter(({ fileId }) => fileId !== undefined && pictures.includes(fileId));
+  const images = imagesOfCall(entry.toolCallId ?? entry.endsCall ?? '', reply?.attachments).filter(({ fileId }) => fileId !== undefined && pictures.includes(fileId));
   for (const { hash, at, ...about } of seen) {
     const dataBase64 = contentOf(hash);
     if (dataBase64 !== undefined) images.splice(at, 0, { ...about, dataBase64 });
@@ -258,7 +298,8 @@ function givenAgain(sink: EventSink, turn: Turn, entry: KeptMessage, contentOf: 
 
 /** What the reply has after the last call that was kept: the service was ended before it kept the rest. */
 function notKept(sink: EventSink, reply: MessageRecord, given: readonly ConversationMessage[]): ConversationMessage[] {
-  const last = given.at(-1);
+  // Beside the conversation the result of a call can come after its end, and so can what was answered already.
+  const last = given.findLast(({ endsCall, takenIn }) => endsCall === undefined && takenIn !== 'answered');
   if (!last || (last.role === 'assistant' && !last.toolCalls?.length)) return [];
   const calls = new Set(given.flatMap((m) => (m.toolCallId ? [m.toolCallId] : [])));
   const rest = fromReply(sink, reply, calls);
@@ -383,6 +424,9 @@ const MovedMessageSchema = z.object({
   })).optional(),
   hadImages: z.boolean().optional(),
   isFiller: z.boolean().optional(),
+  goesOn: z.literal(true).optional(),
+  endsCall: z.string().optional(),
+  takenIn: z.enum(['to-answer', 'answered']).optional(),
 }) satisfies z.ZodType<KeptMessage>;
 
 /** What the model was given in a turn of a session that moves to another machine, or a part of it. */

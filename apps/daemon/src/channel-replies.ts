@@ -22,12 +22,27 @@ export interface CutOffReply {
   readonly reply: MessageRecord;
 }
 
+/** A chat in which a reply is said. */
+interface ChatOfTurn extends Chat {
+  /** Its messages that the reply is to; none when no message from there asked for it. */
+  readonly messageIds: string[];
+  /** When the first of them was written. */
+  readonly since: number;
+  /** The beginning of the message the reply is written in now, as far as the chat has it, or has nothing to do with it. */
+  said: string;
+}
+
 interface ChatTurn {
   /** Where its reply is said: first in the chat that asked for it, or that the session goes on in. */
-  readonly chats: readonly Chat[];
-  /** The message it replies to; none when no message from a chat asked for it. */
-  readonly messageId?: string | undefined;
+  readonly chats: ChatOfTurn[];
+  /** The message it is written in now. */
+  writesIn: string;
+  /** Nothing has been said yet to what was written last. */
+  isAwaited: boolean;
+  readonly calls: Set<string>;
 }
+
+const asChosen = (channelId: string): ChatOfTurn => ({ channelId, sender: '', messageIds: [], since: 0, said: '' });
 
 /** Whether nobody has asked for the reply to this message. What only has the agent go on with a reply says nothing about that. */
 const isFromNobody = (message: MessageRecord | undefined): boolean => (
@@ -69,7 +84,9 @@ export class ChannelReplies {
   /** Those of the running turns that are said in a chat. */
   private readonly turns = new Map<string, ChatTurn>();
   /** Where the message is from that is being sent to a session right now. */
-  private arriving: { readonly sessionId: string; readonly chat: Chat } | undefined;
+  private arriving: { readonly sessionId: string; readonly chats: readonly Chat[] } | undefined;
+  /** Where the messages are from that are being given to a running reply, by their ids. */
+  private readonly joining = new Map<string, Chat>();
   /** One text after the other in each channel. */
   private readonly sending = new Map<string, Promise<void>>();
   private hasStarted = false;
@@ -109,20 +126,23 @@ export class ChannelReplies {
   /** What chats still wait for: in all sessions, or in one that another machine was at work in until now. */
   takeUp(only?: string): void {
     if (!this.hasStarted) return;
-    for (const { sessionId, messageId, ...chat } of this.awaited()) {
+    const taken = new Set<string>();
+    for (const { sessionId, messageId } of this.awaited()) {
       if (this.isShownOnly(sessionId) || (only !== undefined && only !== sessionId)) continue;
       const turnId = this.sink.getMessage(messageId)?.turnId;
-      if (turnId === undefined) continue;
+      if (turnId === undefined || taken.has(turnId)) continue;
+      taken.add(turnId);
+      const chats = this.waitingFor(sessionId, turnId);
       const reply = this.cutOffIn(sessionId, turnId)?.reply;
       if (reply?.deliveryState === 'sent') {
         // It was finished, and GoodVibes ended before the chat's turn came.
         this.sink.db.transaction(() => {
-          this.forget(sessionId, messageId);
-          this.say(chat, reply.content, sessionId, turnId);
+          this.forgetAll(sessionId, chats);
+          this.sayRest(chats, reply.content, sessionId, turnId);
         })();
       } else {
         // One that was still to begin when GoodVibes ended begins now.
-        this.turns.set(turnId, { chats: this.withChosen(sessionId, messageId, chat), messageId });
+        this.follows(sessionId, turnId, reply?.id ?? '', this.withChosen(sessionId, chats[0]?.messageIds[0] ?? messageId, chats));
       }
     }
   }
@@ -172,7 +192,11 @@ export class ChannelReplies {
 
   /** What `send` sends to the session is answered in this chat, also when it has to wait there. */
   answerIn<T>(sessionId: string, chat: Chat | undefined, send: () => T): T {
-    this.arriving = chat && { sessionId, chat };
+    return this.answerInAll(sessionId, chat ? [chat] : [], send);
+  }
+
+  private answerInAll<T>(sessionId: string, chats: readonly Chat[], send: () => T): T {
+    this.arriving = { sessionId, chats };
     try {
       return send();
     } finally {
@@ -180,13 +204,40 @@ export class ChannelReplies {
     }
   }
 
+  /** `put` gives a message from this chat to the reply that runs, and from there on the reply is said in the chat too. */
+  async answerInRunning<T>(messageId: string, chat: Chat, put: () => Promise<T>): Promise<T> {
+    this.joining.set(messageId, chat);
+    try {
+      return await put();
+    } finally {
+      this.joining.delete(messageId);
+    }
+  }
+
+  /**
+   * The agent has said something, and goes on with its work. What it says first to a message from a chat goes there now, and
+   * not only with the end of the reply.
+   */
+  hasSpoken(sessionId: string, turnId: string): void {
+    const turn = this.turns.get(turnId);
+    const written = turn?.isAwaited ? this.sink.replySoFar(turn.writesIn) : undefined;
+    if (!turn || !written?.content.trim()) return;
+    const asked = turn.chats.filter(({ messageIds, since }) => messageIds.length > 0 && since <= written.createdAt);
+    if (asked.length === 0) return;
+    turn.isAwaited = false;
+    this.sink.db.transaction(() => {
+      this.sayRest(asked, written.content, sessionId, turnId);
+      this.noteSaid(sessionId, asked, written.content);
+    })();
+  }
+
   /**
    * The session goes on by itself with what `send` sends: with a reply that was cut off, or else with what it
    * was last at work on. That is said where the reply was to be said, after what had been written of it.
    */
   goOn<T>(sessionId: string, cutOff: CutOffReply | undefined, send: () => T): T {
-    const chat = cutOff ? this.sink.db.transaction(() => this.sayCutOff(sessionId, cutOff))() : this.chatOf(sessionId, LATER);
-    return this.answerIn(sessionId, chat, send);
+    if (cutOff) return this.answerInAll(sessionId, this.sink.db.transaction(() => this.sayCutOff(sessionId, cutOff))(), send);
+    return this.answerIn(sessionId, this.chatOf(sessionId, LATER), send);
   }
 
   /** The channel of the chat this session, or the one that started it, goes on in; none when the user goes on in the app. */
@@ -213,12 +264,11 @@ export class ChannelReplies {
     this.say(chat, `[GoodVibes] ${why}`, '', '');
   }
 
-  /** The reply to this message was cut off by a restart and does not go on: the chat that waits for it is told. */
-  tellCutOff(sessionId: string, messageId: string, turnId: string): void {
-    const chat = this.chatOf(sessionId, messageId);
-    if (!chat) return;
-    this.forget(sessionId, messageId);
-    this.say(chat, '[GoodVibes] A restart cut off the reply, and it goes on only when you write again.', sessionId, turnId);
+  /** This reply was cut off by a restart and does not go on: the chats that wait for it are told. */
+  tellCutOff(sessionId: string, turnId: string): void {
+    const chats = this.waitingFor(sessionId, turnId);
+    this.forgetAll(sessionId, chats);
+    this.sayIn(chats, '[GoodVibes] A restart cut off the reply, and it goes on only when you write again.', sessionId, turnId);
   }
 
   /** The agent of this session waited for work in the background that is gone, and does not go on: the chat it goes on in is told. */
@@ -227,20 +277,27 @@ export class ChannelReplies {
     if (chat) this.say(chat, "[GoodVibes] The agent's work in the background ended before it was done. Write again and the agent goes on.", sessionId, turnId);
   }
 
-  /** Says what had been written of a reply that goes on now, and gives the chat it was to be said in. */
-  private sayCutOff(sessionId: string, { to, reply }: CutOffReply): Chat | undefined {
-    const asked = this.chatOf(sessionId, to.id);
-    if (asked) this.forget(sessionId, to.id);
-    const chat = asked ?? (isFromNobody(to) ? this.chatOf(sessionId, LATER) : undefined);
-    this.sayIn(this.withChosen(sessionId, to.id, chat), reply.content, sessionId, reply.turnId ?? reply.id);
-    return chat;
+  /** Says what had been written of a reply that goes on now, and gives the chats it was to be said in. */
+  private sayCutOff(sessionId: string, { to, reply }: CutOffReply): readonly Chat[] {
+    const { turnId = reply.id } = reply;
+    const asked = this.waitingFor(sessionId, turnId);
+    this.forgetAll(sessionId, asked);
+    const later = asked.length === 0 && isFromNobody(to) ? this.chatOf(sessionId, LATER) : undefined;
+    const chats = later ? [{ ...asChosen(later.channelId), ...later }] : asked;
+    this.sayRest(this.above(reply, this.withChosen(sessionId, to.id, chats)), reply.content, sessionId, turnId);
+    return chats;
   }
 
-  /** Where a reply is said: in this chat, and what the assistant answers to something that has happened also in the channels chosen for that. */
-  private withChosen(sessionId: string, messageId: string, chat: Chat | undefined): readonly Chat[] {
+  /** Those that had asked for the reply before this message of it was begun. */
+  private above({ createdAt }: MessageRecord, chats: readonly ChatOfTurn[]): readonly ChatOfTurn[] {
+    return chats.filter(({ since }) => since <= createdAt);
+  }
+
+  /** Where a reply is said: in these chats, and what the assistant answers to something that has happened also in the channels chosen for that. */
+  private withChosen(sessionId: string, messageId: string, chats: readonly ChatOfTurn[]): ChatOfTurn[] {
     const happened = this.chosenFor(sessionId, true).length > 0 ? this.happenedBehind(sessionId, messageId) : undefined;
     const chosen = happened ? this.chosenFor(sessionId, happened.needsUser === true) : [];
-    return [...(chat ? [chat] : []), ...chosen.filter((channelId) => channelId !== chat?.channelId).map((channelId) => ({ channelId, sender: '' }))];
+    return [...chats, ...chosen.filter((channelId) => !chats.some((chat) => chat.channelId === channelId)).map(asChosen)];
   }
 
   /** What has happened that this message tells of, or the one before it when it only has the agent go on. */
@@ -268,7 +325,8 @@ export class ChannelReplies {
   private follow(event: SessionEvent): void {
     switch (event.type) {
       case 'queue.enqueued':
-        if (this.arriving?.sessionId === event.item.sessionId) this.expect(event.item.sessionId, event.item.id, this.arriving.chat);
+        if (this.arriving?.sessionId !== event.item.sessionId) return;
+        for (const chat of this.arriving.chats) this.expect(event.item.sessionId, event.item.id, chat);
         return;
       case 'queue.deleted':
         this.forget(event.sessionId, event.itemId);
@@ -276,6 +334,16 @@ export class ChannelReplies {
       case 'turn.started':
         if (!this.isShownOnly(event.sessionId)) this.begin(event);
         return;
+      case 'message.upserted':
+        this.goesOn(event.message);
+        return;
+      case 'turn.tool_call': {
+        const calls = this.turns.get(event.turnId)?.calls;
+        if (!calls || calls.has(event.tool.callId)) return;
+        calls.add(event.tool.callId);
+        this.hasSpoken(event.sessionId, event.turnId);
+        return;
+      }
       case 'turn.completed':
       case 'turn.failed':
       case 'turn.cancelled':
@@ -292,41 +360,42 @@ export class ChannelReplies {
     if (event.type === 'turn.cancelled') {
       // A reply that is paused is said once it has gone on, also after a restart. So is one that another machine was at.
       if (event.isPaused || event.isCutOff) return;
-      const turn = this.end(event) ?? this.endPaused(event);
-      const [chat] = turn?.messageId === undefined ? [] : turn.chats;
-      if (!chat) return;
+      const chats = (this.end(event) ?? this.waitingFor(sessionId, turnId)).filter(({ messageIds }) => messageIds.length > 0);
+      if (chats.length === 0) return;
+      this.forgetAll(sessionId, chats);
       const instruction = instructionAfter(this.sink, event);
-      if (instruction) this.expect(sessionId, instruction.id, chat);
-      else this.say(chat, '[GoodVibes] The agent was stopped.', sessionId, turnId);
+      if (instruction) for (const chat of chats) this.expect(sessionId, instruction.id, chat);
+      else this.sayIn(chats, '[GoodVibes] The agent was stopped.', sessionId, turnId);
       return;
     }
-    const turn = this.end(event);
-    if (!turn) return;
+    const chats = this.end(event);
+    if (!chats) return;
     if (event.type === 'turn.completed') {
-      this.sayIn(turn.chats, event.content, sessionId, turnId);
+      this.sayRest(chats, event.content, sessionId, turnId);
       return;
     }
     const reason = event.error.trim();
-    this.sayIn(turn.chats, reason ? `[GoodVibes] The agent could not finish: ${shortTitle(reason, 400)}` : '[GoodVibes] The agent could not finish.', sessionId, turnId);
+    this.sayIn(chats, reason ? `[GoodVibes] The agent could not finish: ${shortTitle(reason, 400)}` : '[GoodVibes] The agent could not finish.', sessionId, turnId);
   }
 
-  private begin({ sessionId, turnId, goesOnFrom, userMessageId: messageId }: Extract<SessionEvent, { type: 'turn.started' }>): void {
+  private begin({ sessionId, turnId, goesOnFrom, userMessageId: messageId, assistantMessageId }: Extract<SessionEvent, { type: 'turn.started' }>): void {
     const paused = goesOnFrom === undefined ? undefined : this.cutOffIn(sessionId, goesOnFrom);
     if (goesOnFrom !== undefined) this.turns.delete(goesOnFrom);
-    const goesOnIn = paused && this.sayCutOff(sessionId, paused);
-    const arriving = this.arriving?.sessionId === sessionId ? this.arriving.chat
-      : this.chatOf(sessionId, messageId) ? undefined : goesOnIn;
-    if (arriving) this.expect(sessionId, messageId, arriving);
-    const asked = arriving ?? this.chatOf(sessionId, messageId);
-    if (asked) {
-      this.expect(sessionId, LATER, asked);
-      this.turns.set(turnId, { chats: this.withChosen(sessionId, messageId, asked), messageId });
+    const goesOnIn = paused ? this.sayCutOff(sessionId, paused) : [];
+    const arriving = this.arriving?.sessionId === sessionId && this.arriving.chats.length > 0 ? this.arriving.chats
+      : this.chatOf(sessionId, messageId) ? [] : goesOnIn;
+    for (const chat of arriving) this.expect(sessionId, messageId, chat);
+    const asked = this.waitingFor(sessionId, turnId);
+    const newest = asked.at(-1);
+    if (newest) {
+      this.expect(sessionId, LATER, newest);
+      this.follows(sessionId, turnId, assistantMessageId, this.withChosen(sessionId, messageId, asked));
       return;
     }
     const chat = this.chatOf(sessionId, LATER);
     const isNobodys = isFromNobody(this.sink.getMessage(messageId));
-    const chats = this.withChosen(sessionId, messageId, isNobodys ? chat : undefined);
-    if (chats.length > 0) this.turns.set(turnId, { chats });
+    const chats = this.withChosen(sessionId, messageId, isNobodys && chat ? [{ ...asChosen(chat.channelId), ...chat }] : []);
+    if (chats.length > 0) this.follows(sessionId, turnId, assistantMessageId, chats);
     if (isNobodys || chats.length > 0 || !chat) return;
     // The user goes on in the app. What the chat asked for and is still at work is told there all the same, but
     // nothing more is said to someone else.
@@ -334,27 +403,73 @@ export class ChannelReplies {
     if (isOthers || !this.hasWork(sessionId)) this.forget(sessionId, LATER);
   }
 
-  private end({ sessionId, turnId }: { readonly sessionId: string; readonly turnId: string }): ChatTurn | undefined {
-    const turn = this.turns.get(turnId);
-    if (!turn) return undefined;
-    this.turns.delete(turnId);
-    if (turn.messageId !== undefined) this.forget(sessionId, turn.messageId);
+  private follows(sessionId: string, turnId: string, writesIn: string, chats: ChatOfTurn[]): ChatTurn {
+    const calls = new Set(this.sink.callsOfTurn(sessionId, turnId).map(({ callId }) => callId));
+    const turn: ChatTurn = { chats, writesIn, isAwaited: chats.every(({ said }) => said === ''), calls };
+    this.turns.set(turnId, turn);
     return turn;
   }
 
-  /** A reply that was paused before the last restart, and stopped now. */
-  private endPaused({ sessionId, turnId }: { readonly sessionId: string; readonly turnId: string }): ChatTurn | undefined {
-    const messageId = this.cutOffIn(sessionId, turnId)?.to.id;
-    const chat = messageId && this.chatOf(sessionId, messageId);
-    if (!chat) return undefined;
-    this.forget(sessionId, messageId);
-    return { chats: [chat], messageId };
+  /** Something was written into a reply, or the reply goes on below that in a message of its own. */
+  private goesOn(message: MessageRecord): void {
+    const { id, sessionId, turnId, role, deliveryState } = message;
+    if (turnId === undefined || this.isShownOnly(sessionId)) return;
+    const from = role === 'user' ? this.joining.get(id) : undefined;
+    if (from) {
+      this.join(from, message, turnId);
+      return;
+    }
+    const turn = this.turns.get(turnId);
+    if (role !== 'assistant' || deliveryState !== 'streaming' || !turn || turn.writesIn === id) return;
+    const above = this.sink.getMessage(turn.writesIn);
+    if (above) this.sayRest(this.above(above, turn.chats), above.content, sessionId, turnId);
+    turn.writesIn = id;
+    turn.isAwaited = true;
+    this.noteSaid(sessionId, turn.chats, '');
+  }
+
+  /** The chat has written something into a reply, and hears from there on what it says. */
+  private join(chat: Chat, { id, sessionId, createdAt }: MessageRecord, turnId: string): void {
+    this.joining.delete(id);
+    const writesIn = this.sink.turnAtWork(sessionId)?.assistantMessageId;
+    const turn = this.turns.get(turnId) ?? this.follows(sessionId, turnId, writesIn ?? '', []);
+    const known = turn.chats.find(({ channelId }) => channelId === chat.channelId);
+    const said = known ? known.said : this.sink.replySoFar(turn.writesIn)?.content ?? '';
+    this.expect(sessionId, LATER, chat);
+    this.expect(sessionId, id, chat, said);
+    if (known) known.messageIds.push(id);
+    else turn.chats.push({ ...chat, messageIds: [id], since: createdAt, said });
+  }
+
+  /** The turn is over. Gives the chats that hear of it. */
+  private end({ sessionId, turnId }: { readonly sessionId: string; readonly turnId: string }): readonly ChatOfTurn[] | undefined {
+    const turn = this.turns.get(turnId);
+    if (!turn) return undefined;
+    this.turns.delete(turnId);
+    this.forgetAll(sessionId, turn.chats);
+    return turn.chats;
   }
 
   private chatOf(sessionId: string, messageId: string): Chat | undefined {
     return this.sink.db.query<Chat, [string, string]>(
       'SELECT channel_id AS channelId, sender FROM daemon_channel_replies WHERE session_id = ? AND message_id = ?',
     ).get(sessionId, messageId) ?? undefined;
+  }
+
+  /** The chats whose messages the reply of a turn is to, the first one first. */
+  private waitingFor(sessionId: string, turnId: string): ChatOfTurn[] {
+    const rows = this.sink.db.query<Chat & { readonly messageId: string; readonly since: number; readonly said: string }, [string, string]>(`
+      SELECT asked.channel_id AS channelId, asked.sender, asked.message_id AS messageId, messages.created_at AS since, asked.said
+      FROM daemon_channel_replies AS asked JOIN messages ON messages.id = asked.message_id
+      WHERE asked.session_id = ? AND messages.turn_id = ? ORDER BY messages.created_at, messages.rowid
+    `).all(sessionId, turnId);
+    const chats = new Map<string, ChatOfTurn>();
+    for (const { messageId, ...chat } of rows) {
+      const known = chats.get(chat.channelId);
+      if (known) known.messageIds.push(messageId);
+      else chats.set(chat.channelId, { ...chat, messageIds: [messageId] });
+    }
+    return [...chats.values()];
   }
 
   /** The messages that chats wait for a reply to. */
@@ -368,9 +483,11 @@ export class ChannelReplies {
     this.awaitedChanged = listener;
   }
 
-  private expect(sessionId: string, messageId: string, { channelId, sender }: Chat): void {
-    this.sink.db.query('INSERT OR REPLACE INTO daemon_channel_replies (session_id, message_id, channel_id, sender) VALUES (?, ?, ?, ?)')
-      .run(sessionId, messageId, channelId, sender);
+  /** Several chats can wait for the reply to one message, but a session goes on in one. */
+  private expect(sessionId: string, messageId: string, { channelId, sender }: Chat, said = ''): void {
+    if (messageId === LATER) this.forget(sessionId, LATER);
+    this.sink.db.query('INSERT OR REPLACE INTO daemon_channel_replies (session_id, message_id, channel_id, sender, said) VALUES (?, ?, ?, ?, ?)')
+      .run(sessionId, messageId, channelId, sender, said);
     if (messageId !== LATER) this.awaitedChanged?.();
   }
 
@@ -379,8 +496,29 @@ export class ChannelReplies {
     if (messageId !== LATER) this.awaitedChanged?.();
   }
 
+  private forgetAll(sessionId: string, chats: readonly ChatOfTurn[]): void {
+    for (const messageId of new Set(chats.flatMap(({ messageIds }) => messageIds))) this.forget(sessionId, messageId);
+  }
+
+  /** So much of the message that the reply is written in now these chats have. */
+  private noteSaid(sessionId: string, chats: readonly ChatOfTurn[], said: string): void {
+    for (const chat of chats) {
+      if (chat.said === said) continue;
+      chat.said = said;
+      for (const messageId of chat.messageIds) {
+        this.sink.db.query('UPDATE daemon_channel_replies SET said = ? WHERE session_id = ? AND message_id = ? AND channel_id = ?')
+          .run(said, sessionId, messageId, chat.channelId);
+      }
+    }
+  }
+
   private sayIn(chats: readonly Chat[], text: string, sessionId: string, turnId: string): void {
     for (const chat of chats) this.say(chat, text, sessionId, turnId);
+  }
+
+  /** Says what the chats don't have yet of the message that the reply is written in now. */
+  private sayRest(chats: readonly ChatOfTurn[], written: string, sessionId: string, turnId: string): void {
+    for (const chat of chats) this.say(chat, written.startsWith(chat.said) ? written.slice(chat.said.length) : written, sessionId, turnId);
   }
 
   private say({ channelId, sender }: Chat, text: string, sessionId: string, turnId: string): void {

@@ -17,7 +17,6 @@ import {
   HandoffSecurityStateSchema,
   isInConversation,
   isWrittenByUser,
-  joinSpoken,
   MessageMarksSchema,
   NO_LONGER_WAITS,
   noSuchChat,
@@ -56,7 +55,6 @@ import {
   COMPACT_COMMAND,
   orAborted,
   programCommand,
-  SteerNotPossibleError,
   SteerNotSentError,
   type DriverCommand,
 } from '@goodvibes/driver-core';
@@ -116,7 +114,7 @@ import {
 import { waitForAgent } from './agent-wait.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { addPiece, attachFromDisk, readPiece, storedFiles } from './arriving-files.ts';
-import { pictureToShow, shownFile, withAttachedFiles } from './attachment-files.ts';
+import { pictureToShow, shownFile } from './attachment-files.ts';
 import { chatAsJson, chatAsMarkdown } from './chat-export.ts';
 import { changeLevelOf } from './chat-level.ts';
 import { goBackInChat, whyOnlyFiles, type PutBackOptions } from './checkpoint-with-chat.ts';
@@ -187,8 +185,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     resolveTargetProject,
     resolveSessionCwd,
     runPreSessionHooks,
-    runPreTurnHooksForSteer,
-    getActiveTurnSignal,
+    intoReplies,
     markTriggerOrigin,
     isTriggerOrigin,
     deleteSessionProvenance,
@@ -1222,8 +1219,15 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     return storedFiles(dataDir, p.sessionId, p.attachments, !isRestrictedDevicePrincipal(caller) && caller?.sessionId === undefined);
   };
 
+  /** One of the own commands of an outside program needs a turn to itself, so it comes after the running one. */
+  const isOwnCommand = (sessionId: string, content: string): boolean => {
+    const program = activeDriverSessions.get(sessionId)?.session;
+    const typed = program && program.driverId !== 'native' ? programCommand(content) : undefined;
+    return typed !== undefined && program?.commands?.()?.some(({ name }) => name === typed.name) === true;
+  };
+
   /**
-   * Refuses a message that can't be sent, and makes the others ready. What it gives then sends it without a wait: there or in a
+   * Refuses a message that can't be sent, and makes the others ready. `send` then sends it without a wait: there or in a
    * copy of the session, and with `after` in the place of all that comes after that message.
    */
   const readyToSend = async (
@@ -1243,7 +1247,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     // For who sends it without seeing the message afterwards, as `goodvibes run` does.
     const filesNotWhole = sentParts(content).files
       .flatMap(({ name, isCut, missing }) => (isCut || missing !== undefined ? [{ name, isCut, missing }] : []));
-    return (sessionId: string, after?: string | null) => {
+    const send = (sessionId: string, after?: string | null) => {
       if (!message.happened) offerToPurchase(sessionId, message.content);
       const paused = pausedFleetSessions.has(sessionId);
       if (!paused) fleet.clearSessionTerminated(sessionId);
@@ -1253,18 +1257,21 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }));
       return { ...sent, ...(paused ? { paused } : {}), ...(filesNotWhole.length > 0 ? { filesNotWhole } : {}) };
     };
+    return { content, attachments, send };
   };
 
   ctx.registerRpc({
     method: 'turn.send',
     riskClass: 'write',
-    description: 'Send a prompt with optional multimodal attachments (starts turn if idle, or enqueues visible follow-up if running)',
+    description: 'Send a message with optional attachments. It starts a reply, or waits until the running one is over. With intoReply the running one takes it in '
+      + 'and goes on with its work, if it can',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       content: z.string().min(1),
       attachments: z.array(AttachmentRecordSchema).optional(),
       /** Its id. When the chat has a message with it already, that one was sent before, and nothing is sent again. */
       messageId: z.string().min(1).max(128).optional(),
+      intoReply: z.boolean().optional(),
     }),
     // Serialize admission + active-turn registration only; `engine.sendMessage` returns synchronously
     // without awaiting LLM turn completion, so `turn.cancel` and `turn.steer` can never deadlock.
@@ -1279,7 +1286,22 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         if (sink.listQueued(p.sessionId).some(({ id }) => id === messageId)) return { queued: true, messageId };
       }
       if (targetSession.status === 'closed') throw new Error(CHAT_IS_CLOSED);
-      return (await readyToSend(targetSession, p))(p.sessionId);
+      const { content, attachments, send } = await readyToSend(targetSession, p);
+      if (p.intoReply && !isOwnCommand(p.sessionId, p.content)) {
+        const into = await intoReplies.put({
+          sessionId: p.sessionId, content, attachments, messageId: messageId ?? randomUUID(), assertNotStopped: () => {},
+        }).catch((err: unknown) => {
+          // Stopped meanwhile, the reply takes nothing in, and the message goes out by itself.
+          if (err instanceof SteerNotSentError) return 'not-possible' as const;
+          throw err;
+        });
+        if (typeof into === 'object') {
+          offerToPurchase(p.sessionId, p.content);
+          const turnId = sink.getMessage(into.messageId)?.turnId;
+          return { queued: false, ...into, ...(turnId ? { turnId } : {}), steeredInPlace: true };
+        }
+      }
+      return send(p.sessionId);
     }),
   });
 
@@ -1324,7 +1346,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ?? messages[messages.indexOf(earlier) - 1];
       const upToMessageId = before?.id ?? null;
       if (p.inCall && p.newMessageId !== undefined) answersInCalls.isSaidElsewhere(p.newMessageId, p.inCall);
-      const send = await readyToSend(session, {
+      const { send } = await readyToSend(session, {
         content: p.content ?? content,
         attachments: p.attachments ?? attachments,
         messageId: p.newMessageId,
@@ -1391,14 +1413,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'turn.steer',
     riskClass: 'write',
-    description: 'Interrupt/steer the active turn with a new prompt and optional attachments. With goesOnWith it is the rest of that message: '
-      + 'the running reply takes it in and both become one message, or nothing is sent when it can\'t',
+    description: 'Send a message with optional attachments into the running reply, which goes on with its work. A program that can take nothing in is stopped for it. '
+      + 'With goesOnWith it is the rest of that message: the running reply takes it in and both become one message, or nothing is sent when it can\'t',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       content: z.string().min(1),
       attachments: z.array(AttachmentRecordSchema).optional(),
       goesOnWith: z.string().min(1).optional(),
-      /** Its id, unless the running reply takes it in. */
       messageId: z.string().min(1).max(128).optional(),
       /** It was said in a call that another machine of the group has. */
       inCall: SaidInCallSchema.optional(),
@@ -1424,11 +1445,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const files = await filesOf(p);
       assertNotStopped();
       reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
-      const ds = activeDriverSessions.get(p.sessionId);
       const steerOpts = { explicitOwnerTurn: true, messageId };
-      // One of a program's own commands needs a turn to itself, so it comes after this one.
-      const typed = ds && ds.session.driverId !== 'native' ? programCommand(p.content) : undefined;
-      if (typed && session.status !== 'idle' && ds?.session.commands?.()?.some(({ name }) => name === typed.name)) {
+      if (session.status !== 'idle' && isOwnCommand(p.sessionId, p.content)) {
         const { messageId } = nextMessages.typedBy(engine.sendMessage(p.sessionId, p.content, {
           ...steerOpts,
           ...(files ? { attachments: files } : {}),
@@ -1437,106 +1455,18 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const { content, attachments } = await withFilesNamed(session, p.content, files);
       assertNotStopped();
-      const canTakeIn = session.status === 'running' && ds?.session.steer !== undefined;
-      if (p.goesOnWith !== undefined && !canTakeIn) return { steeredInPlace: false, steered: false };
-      // An outside program can take the message into its running reply. GoodVibes' own agent is stopped for it.
-      if (canTakeIn) {
-        const preSteerHook = await runPreTurnHooksForSteer({
-          sessionId: p.sessionId,
-          cwd: resolveSessionCwd(p.sessionId),
-          prompt: content,
-        });
-        assertNotStopped();
-        if (!preSteerHook.allowed) {
-          throw new Error(preSteerHook.reason ?? 'Steer blocked by pre-turn hook');
-        }
-        const hookedContent = preSteerHook.prompt;
-        const ofReply = getActiveTurnSignal(p.sessionId);
-        // Without the reply it was meant for, it becomes a message of its own, which is made ready anew.
-        const steered = await withAttachedFiles(dataDir, p.sessionId, hookedContent, attachments, ofReply).catch((err: unknown) => {
-          if (!ofReply?.aborted) throw err;
-          return undefined;
-        });
-        assertNotStopped();
-        const liveSessAfterHook = sink.getSession(p.sessionId);
-        if (!liveSessAfterHook) {
-          throw noSuchChat();
-        }
-        if (liveSessAfterHook.status === 'closed') {
-          throw new Error(CHAT_IS_CLOSED);
-        }
-        if (pausedFleetSessions.has(p.sessionId)) {
-          throw new Error(CHAT_IS_PAUSED);
-        }
-        const liveDsAfterHook = activeDriverSessions.get(p.sessionId);
-        let inPlaceSteerDelivered = false;
-        if (steered && liveSessAfterHook.status === 'running' && liveDsAfterHook?.session.steer) {
-          const { activeTurnId } = liveSessAfterHook;
-          const ofCall = activeTurnId && answersInCalls.noteFor({ session, turnId: activeTurnId, userMessageId: messageId }, false);
-          try {
-            await liveDsAfterHook.session.steer(
-              ofCall ? `${ofCall}\n\n[User Request]\n${steered.text}` : steered.text,
-              steered.files,
-              true,
-              // What is set for another model waits for the message that runs on it.
-              liveSessAfterHook.model === liveDsAfterHook.model ? liveSessAfterHook.options : undefined,
-            );
-            inPlaceSteerDelivered = true;
-          } catch (err) {
-            // Only a steer that cannot join the running turn becomes a message of its own.
-            if (!(err instanceof SteerNotPossibleError)) throw err;
-          }
-        }
-        if (inPlaceSteerDelivered) {
-          const freshSess = sink.isClosed() ? undefined : sink.getSession(p.sessionId);
-          if (live.daemonStopped || sink.isClosed() || !freshSess) {
-            throw noSuchChat();
-          }
-          const now = Date.now();
-          const begun = p.goesOnWith === undefined ? undefined : sink.getMessage(p.goesOnWith);
-          if (begun) {
-            const message = { ...begun, content: joinSpoken([begun.content, hookedContent]), updatedAt: now };
-            sink.commit([{ event: { type: 'message.upserted', message }, sessionId: p.sessionId }]);
-            return { steeredInPlace: true, messageId: begun.id };
-          }
-          const steerMessageId = randomUUID();
-          sink.commit(sink.asNewestMessage({
-            id: steerMessageId,
-            sessionId: p.sessionId,
-            ...(freshSess.activeTurnId ? { turnId: freshSess.activeTurnId } : {}),
-            role: 'user',
-            content: hookedContent,
-            ...(attachments.length > 0 ? { attachments: [...attachments] } : {}),
-            driverId: freshSess.driverId,
-            deliveryState: 'sent',
-            createdAt: now,
-            updatedAt: now,
-          }));
-          if (liveDsAfterHook) liveDsAfterHook.seenThrough = steerMessageId;
-          return { steeredInPlace: true, messageId: steerMessageId };
-        }
-        if (live.daemonStopped || sink.isClosed()) {
-          throw new Error('GoodVibes is stopping.');
-        }
-        if (p.goesOnWith !== undefined) return { steeredInPlace: false, steered: false };
-        const liveAfterFallback = sink.getSession(p.sessionId);
-        if (!liveAfterFallback) {
-          throw noSuchChat();
-        }
-        if (liveAfterFallback.status === 'closed') {
-          throw new Error(CHAT_IS_CLOSED);
-        }
-        if (pausedFleetSessions.has(p.sessionId)) {
-          throw new Error(CHAT_IS_PAUSED);
-        }
-        // Pass the message itself on fallback because SessionEngine runs `onPreTurn` hooks
-        // when dispatching the event-sourced turn (avoids double hook execution on `hookedContent`).
-        assertNotStopped();
-        fleet.clearSessionTerminated(p.sessionId);
-        const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, content, attachments, steerOpts));
-        return { steeredInPlace: false, ...res };
-      }
+      const into = await intoReplies.put({ sessionId: p.sessionId, content, attachments, messageId, goesOnWith: p.goesOnWith, assertNotStopped });
+      if (typeof into === 'object') return { steeredInPlace: true, ...into };
+      if (p.goesOnWith !== undefined) return { steeredInPlace: false, steered: false };
+      if (live.daemonStopped || sink.isClosed()) throw new Error('GoodVibes is stopping.');
+      if (pausedFleetSessions.has(p.sessionId)) throw new Error(CHAT_IS_PAUSED);
+      // The message as it was written: the hooks for it run once more when its own turn begins.
+      assertNotStopped();
       fleet.clearSessionTerminated(p.sessionId);
+      if (into === 'ends') {
+        const { messageId } = nextMessages.typedBy(engine.sendMessage(p.sessionId, content, { ...steerOpts, attachments }));
+        return { steeredInPlace: false, steered: false, messageId };
+      }
       const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, content, attachments, steerOpts));
       return { steeredInPlace: false, ...res };
      }).catch((err: unknown) => {
@@ -1544,7 +1474,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       throw err;
      });
      // It has gone into the running reply, or not at all.
-     if (steered.messageId !== messageId) answersInCalls.isAnswered(messageId);
+     if (steered.steeredInPlace || steered.messageId !== messageId) answersInCalls.isAnswered(messageId);
      // After it, because it may have ended the reply that waited for the answer.
      offerToPurchase(p.sessionId, p.content);
      return steered;

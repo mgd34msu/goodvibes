@@ -367,6 +367,25 @@ CREATE TABLE IF NOT EXISTS daemon_channel_replies (
 );
 `;
 
+/**
+ * Several chats can write into one reply, and all of them hear how it goes on. `said` is the beginning of the message being
+ * written that the chat has already.
+ */
+const DAEMON_CHANNEL_REPLIES_OF_SEVERAL_DDL = `
+CREATE TABLE IF NOT EXISTS daemon_channel_replies_of_several (
+  session_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  sender TEXT NOT NULL,
+  said TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (session_id, message_id, channel_id)
+);
+INSERT INTO daemon_channel_replies_of_several (session_id, message_id, channel_id, sender)
+  SELECT session_id, message_id, channel_id, sender FROM daemon_channel_replies;
+DROP TABLE daemon_channel_replies;
+ALTER TABLE daemon_channel_replies_of_several RENAME TO daemon_channel_replies;
+`;
+
 /** Until then only the messages themselves said which chat they came from: the last one of a session, and those that wait. */
 function findChatsOfSessions(db: Database): void {
   const lastOf = db.query<{ id: string; content: string; isAnswered: number }, [string]>(`
@@ -988,6 +1007,14 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: DAEMON_ASSISTANT_FILES_DDL,
     up(db) {
       runStatements(db, DAEMON_ASSISTANT_FILES_DDL);
+    },
+  },
+  {
+    version: 23,
+    name: 'daemon_channel_replies_of_several_v23',
+    checksumSource: DAEMON_CHANNEL_REPLIES_OF_SEVERAL_DDL,
+    up(db) {
+      runStatements(db, DAEMON_CHANNEL_REPLIES_OF_SEVERAL_DDL);
     },
   },
 ];

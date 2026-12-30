@@ -44,9 +44,14 @@ export class AnswersInCalls {
     return `${FROM_CALL}${randomUUID()}`;
   }
 
+  /** Whether this message was said in a call. */
+  isSpoken(messageId: string): boolean {
+    return messageId.startsWith(FROM_CALL);
+  }
+
   /** The turn as it is answered in a call, when it is one of a message that was said there. */
   forTurn(turn: TurnExecutionContext): AnsweredTurn | undefined {
-    return turn.userMessageId.startsWith(FROM_CALL) ? this.withChosen(turn) : undefined;
+    return this.isSpoken(turn.userMessageId) ? this.withChosen(turn) : undefined;
   }
 
   /** The turn on the model that was chosen for calls. Nothing when the chat's own model answers it as it is. */

@@ -196,10 +196,11 @@ export class CleanedReplies {
     const kind = kindOf(event);
     const key = placeOf(event.turnId, kind);
     const known = places.get(key);
-    const offset = event.offset ?? known?.written ?? 0;
-    if (known?.written === offset) return known;
+    const isIn = (place: Place | undefined): place is Place => place?.messageId === event.assistantMessageId;
+    const offset = event.offset ?? (isIn(known) ? known.written : 0);
+    if (isIn(known) && known.written === offset) return known;
     const other = (places === this.live ? this.stored : this.live).get(key);
-    const place = other?.written === offset ? copyOf(other) : this.readUpTo(offset, kind, event, context);
+    const place = isIn(other) && other.written === offset ? copyOf(other) : this.readUpTo(offset, kind, event, context);
     if (place) places.set(key, place);
     else places.delete(key);
     return place;

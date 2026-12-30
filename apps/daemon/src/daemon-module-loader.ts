@@ -739,6 +739,7 @@ export function populateOptInCatalog(deps: {
     },
     listProjects: () => sink.listProjects(),
     projectFolderOf: (sessionId) => projectFolderOf(sink, sessionId),
+    textOfReply: (sessionId, turnId) => sink.textOfReply(sessionId, turnId),
     projectFolderFor: (folder) => projectFolderFor(sink, folder),
     resolveProject: createProjectResolver({
       listProjects: () => sink.listProjects(),

@@ -502,6 +502,8 @@ export class JobsHere {
       switch (event.type) {
         case 'message.upserted':
           if (event.message.sessionId !== sessionId || event.message.role !== 'assistant') return;
+          // It goes on below what was written into it, or in another turn.
+          if (job.written.size > 0 && !job.written.has(event.message.id)) job.hasSeveralTurns = true;
           job.written.set(event.message.id, event.message.content);
           this.sendText(job);
           return;

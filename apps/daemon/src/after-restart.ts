@@ -20,14 +20,23 @@ export function leftOff(
   return { stillToCome: false, lastReply: engine.sink.lastMessage(session.id, (m) => m.role === 'assistant') };
 }
 
-/** The text of a session's last reply, with what was written of it before the user paused it. */
+/** The text of a session's last reply, with what was written of it before the user paused it, or wrote something into it. */
 export function lastReplyText(sink: EventSink, sessionId: string): string {
   const messages = sink.listMessages(sessionId).filter((m) => m.role !== 'system');
-  let at = messages.findLastIndex((m) => m.role === 'assistant');
-  let text = messages[at]?.content ?? '';
-  while (messages[at - 1]?.content === GO_ON_AFTER_PAUSE && messages[at - 2]?.role === 'assistant') {
-    at -= 2;
-    text = [messages[at]?.content.trimEnd(), text].filter(Boolean).join('\n\n');
+  const last = messages.findLastIndex((m) => m.role === 'assistant');
+  let text = messages[last]?.content ?? '';
+  let turnId = messages[last]?.turnId;
+  let hadPause = false;
+  for (const message of messages.slice(0, Math.max(last, 0)).reverse()) {
+    if (message.role !== 'assistant') {
+      hadPause ||= message.content === GO_ON_AFTER_PAUSE;
+      if (!hadPause && (turnId === undefined || message.turnId !== turnId)) break;
+      continue;
+    }
+    if (!hadPause && (turnId === undefined || message.turnId !== turnId)) break;
+    ({ turnId } = message);
+    hadPause = false;
+    text = [message.content.trimEnd(), text].filter(Boolean).join('\n\n');
   }
   return text;
 }

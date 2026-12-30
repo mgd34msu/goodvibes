@@ -425,6 +425,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly resolveProject?: ProjectResolver | undefined;
   /** The folder of the project a session belongs to. */
   readonly projectFolderOf?: ((sessionId: string) => string | undefined) | undefined;
+  /** All that the reply of a turn says. */
+  readonly textOfReply?: ((sessionId: string, turnId: string) => string) | undefined;
   /** The project folder meant with a folder the user works in, such as a worktree. */
   readonly projectFolderFor?: ((folder: string) => string) | undefined;
   readonly listProjects?: (() => readonly ProjectRecord[]) | undefined;
@@ -1123,6 +1125,7 @@ export function createDefaultOptInCatalog(deps: {
         },
         getProjectRoots: getSortedProjectRoots,
         projectOf: deps.projectFolderOf,
+        textOfReply: deps.textOfReply,
         projectFor: deps.projectFolderFor,
         onProposalsChanged: deps.onSkillProposalsChanged,
         ...(dataDir ? {

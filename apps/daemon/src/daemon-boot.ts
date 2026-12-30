@@ -22,7 +22,6 @@ import {
   DriverRegistry,
   HarnessProviderService,
   ProgramSignInNeededError,
-  SteerNotPossibleError,
   SteerNotSentError,
   withAccount,
   type AgentDriver,
@@ -53,13 +52,13 @@ import {
 } from './auth-principals.ts';
 import { antigravity, claudeCode, codex, muse, openCode, type AccountDriversDeps } from './account-drivers.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
+import type { IntoReplies } from './into-replies.ts';
 import type { ContextEdits } from './model-conversation.ts';
 import type { ProgramActivities } from './program-activity.ts';
 import { DaemonAutoUpdater } from './auto-updater.ts';
 import type { BootRollbackCoordinator } from './boot-rollback.ts';
 import { createDaemonClusterBridges } from './cluster-bridges.ts';
 import type {
-  ActiveDriverSessionEntry,
   ActiveSubscriptionFlow,
   DaemonContext,
   DaemonLiveServices,
@@ -1018,18 +1017,12 @@ export function createDaemonFleetCoordinator(deps: {
   readonly engine: SessionEngine;
   readonly live: DaemonLiveServices;
   readonly pausedFleetSessions: Set<string>;
-  readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
   readonly idleDriverSessions: IdleDriverSessions;
   readonly programActivities: ProgramActivities;
   readonly sessionMutationLocks: Map<string, Promise<void>>;
   readonly releaseDelegatedChild: (sessionId: string) => void;
-  readonly resolveSessionCwd: (sessionId: string) => string | undefined;
   readonly assertSessionTurnDriverAllowed: DaemonContext['assertSessionTurnDriverAllowed'];
-  readonly runPreTurnHooksForSteer: (input: {
-    readonly sessionId: string;
-    readonly cwd?: string | undefined;
-    readonly prompt: string;
-  }) => Promise<{ readonly allowed: boolean; readonly prompt: string; readonly reason?: string | undefined }>;
+  readonly intoReplies: () => IntoReplies;
   readonly onRemoteControl?: FleetRemoteControlHandler | undefined;
 }): FleetCoordinator {
   const {
@@ -1037,14 +1030,12 @@ export function createDaemonFleetCoordinator(deps: {
     engine,
     live,
     pausedFleetSessions,
-    activeDriverSessions,
     idleDriverSessions,
     programActivities,
     sessionMutationLocks,
     releaseDelegatedChild,
-    resolveSessionCwd,
     assertSessionTurnDriverAllowed,
-    runPreTurnHooksForSteer,
+    intoReplies,
     onRemoteControl,
   } = deps;
 
@@ -1124,64 +1115,14 @@ export function createDaemonFleetCoordinator(deps: {
           engine.steerMessage(targetSessionId, message, undefined, steerOpts);
           return true;
         }
-        const ds = activeDriverSessions.get(targetSessionId);
-        // An outside program can take the message into its running reply. GoodVibes' own agent is stopped for it.
-        if (sess.status === 'running' && ds?.session.steer) {
-          const driverId = sess.driverId;
-          const hookRes = await runPreTurnHooksForSteer({
-            sessionId: targetSessionId,
-            cwd: resolveSessionCwd(targetSessionId),
-            prompt: message,
-          });
-          assertNotStopped();
-          if (!hookRes.allowed) {
-            throw new Error(hookRes.reason ?? 'Steer blocked by pre-turn hook');
-          }
-          const hookedMessage = hookRes.prompt;
-          if (live.daemonStopped || sink.isClosed()) return false;
-          const liveSess = sink.getSession(targetSessionId);
-          if (!liveSess || liveSess.status === 'closed') return false;
-          if (pausedFleetSessions.has(targetSessionId)) {
-            engine.steerMessage(targetSessionId, message, undefined, steerOpts);
-            return true;
-          }
-          assertNotStopped();
-          const liveDs = activeDriverSessions.get(targetSessionId);
-          if (liveSess.status === 'running' && liveDs?.session.steer) {
-            try {
-              await liveDs.session.steer(hookedMessage);
-              const freshSess = sink.isClosed() ? undefined : sink.getSession(targetSessionId);
-              if (live.daemonStopped || sink.isClosed() || !freshSess) return false;
-              const now = Date.now();
-              const steerMessageId = randomUUID();
-              sink.commit(sink.asNewestMessage({
-                id: steerMessageId,
-                sessionId: targetSessionId,
-                ...(freshSess.activeTurnId ? { turnId: freshSess.activeTurnId } : {}),
-                role: 'user',
-                content: hookedMessage,
-                driverId: freshSess.driverId || driverId,
-                deliveryState: 'sent',
-                createdAt: now,
-                updatedAt: now,
-              }));
-              liveDs.seenThrough = steerMessageId;
-              return true;
-            } catch (err) {
-              // Only a steer that cannot join the running turn becomes a message of its own.
-              if (!(err instanceof SteerNotPossibleError)) throw err;
-            }
-          }
-          if (!live.daemonStopped && !sink.isClosed() && sink.getSession(targetSessionId)) {
-            assertNotStopped();
-            // Pass unhooked `message` on fallback because SessionEngine runs `onPreTurn` hooks
-            engine.steerMessage(targetSessionId, message, undefined, steerOpts);
-            return true;
-          }
-          return false;
-        }
-        // Interrupt running/waiting_approval turns at priority position 0, or start turn if idle
-        engine.steerMessage(targetSessionId, message, undefined, steerOpts);
+        const into = await intoReplies().put({ sessionId: targetSessionId, content: message, messageId: randomUUID(), assertNotStopped });
+        if (typeof into === 'object') return true;
+        if (live.daemonStopped || sink.isClosed()) return false;
+        // The message as it was written: the hooks for it run once more when its own turn begins.
+        assertNotStopped();
+        if (into === 'ends') engine.sendMessage(targetSessionId, message, steerOpts);
+        // Interrupts the running reply, or starts one.
+        else engine.steerMessage(targetSessionId, message, undefined, steerOpts);
         return true;
       });
     },

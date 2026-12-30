@@ -144,6 +144,8 @@ interface Thought {
 /** A reply that is being written. */
 interface FollowedReply {
   readonly turnId: string;
+  /** The message it is written in: another one after each message that was said into it. */
+  readonly messageId: string;
   readonly chunker: TtsTextChunker;
   /** So much of its text is here, and this is the end of that. */
   end: number;
@@ -159,8 +161,8 @@ interface FollowedReply {
 
 /** What the agent says of its code itself is enough, so nothing is said in place of it. */
 const newChunker = (): TtsTextChunker => new TtsTextChunker('', true);
-const replyFrom = (turnId: string, end = 0): FollowedReply =>
-  ({ turnId, chunker: newChunker(), end, last: '', isHushed: false, unheard: end > 0 ? '' : undefined });
+const replyFrom = (turnId: string, messageId: string, end = 0): FollowedReply =>
+  ({ turnId, messageId, chunker: newChunker(), end, last: '', isHushed: false, unheard: end > 0 ? '' : undefined });
 
 const wholeText = (text: string): string[] => {
   const chunker = newChunker();
@@ -398,7 +400,7 @@ class SpokenCall {
         thought.messageId = messageId;
         if (isTakenIn && reply && this.reply === reply) {
           this.isAwaited = false;
-          this.reply = replyFrom(reply.turnId, reply.end);
+          this.reply = replyFrom(reply.turnId, reply.messageId, reply.end);
         }
       } catch (err) {
         this.services.chats.dropAhead(this.begun.sessionId);
@@ -425,15 +427,16 @@ class SpokenCall {
     switch (event.type) {
       case 'turn.started':
         clearTimeout(this.reply?.settles);
-        this.reply = replyFrom(event.turnId);
+        this.reply = replyFrom(event.turnId, event.assistantMessageId);
         this.isAwaited = false;
         this.tryAgain();
         this.watchSilence();
         return;
       case 'turn.delta': {
+        const { turnId, assistantMessageId } = event;
         const from = event.offset ?? this.reply?.end ?? 0;
         // One that was begun before the call
-        if (this.reply?.turnId !== event.turnId) this.reply = replyFrom(event.turnId, from);
+        this.reply = this.reply?.turnId === turnId ? this.followIn(this.reply, assistantMessageId) : replyFrom(turnId, assistantMessageId, from);
         const { reply } = this;
         reply.isWaiting = false;
         const fresh = event.delta.slice(Math.max(0, reply.end - from));
@@ -459,6 +462,7 @@ class SpokenCall {
         this.watchSilence();
         return;
       case 'turn.completed':
+        if (this.reply?.turnId === event.turnId) this.reply = this.followIn(this.reply, event.assistantMessageId);
         this.endReply(event.turnId, (reply) => {
           this.catchUp(reply, event.content);
           this.flush(reply);
@@ -475,15 +479,22 @@ class SpokenCall {
         });
         return;
       case 'message.upserted': {
-        const { id, role, content, unasked, turnId } = event.message;
+        const { id, role, content, unasked, turnId, deliveryState } = event.message;
         if (role !== 'assistant') return;
-        if (turnId !== undefined && this.reply?.turnId === turnId) this.catchUp(this.reply, content);
+        if (turnId !== undefined && this.reply?.turnId === turnId) {
+          if (deliveryState === 'streaming') this.reply = this.followIn(this.reply, id);
+          if (this.reply.messageId === id) this.catchUp(this.reply, content);
+        }
         // What the assistant says by itself is no reply to anything
         if (!unasked || this.unasked.has(id)) return;
         this.unasked.add(id);
         this.aloud.add(wholeText(content));
         return;
       }
+      case 'message.moved':
+        // Nothing had been said yet, and now the answer to what was said meanwhile begins
+        if (this.reply?.messageId === event.messageId) this.reply = this.beginAnew(this.reply, event.messageId);
+        return;
       case 'approval.requested':
         this.asks(event.approval.id, event.approval.questions?.map(({ question }) => question));
         return;
@@ -501,6 +512,18 @@ class SpokenCall {
         return;
       default:
     }
+  }
+
+  private followIn(reply: FollowedReply, messageId: string): FollowedReply {
+    return reply.messageId === messageId ? reply : this.beginAnew(reply, messageId);
+  }
+
+  /** The agent has read what was said into the reply, and what comes now is for that. */
+  private beginAnew(reply: FollowedReply, messageId: string): FollowedReply {
+    this.flush(reply);
+    clearTimeout(reply.settles);
+    this.isAwaited = false;
+    return replyFrom(reply.turnId, messageId);
   }
 
   private endReply(turnId: string, last: (reply: FollowedReply) => void): void {

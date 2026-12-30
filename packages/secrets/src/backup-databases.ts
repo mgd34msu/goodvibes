@@ -185,10 +185,12 @@ function holdChatQueues(db: Database): void {
   if (has('daemon_channel_texts', 'text')) {
     if (!has('daemon_channel_texts', 'from_backup')) db.exec('ALTER TABLE daemon_channel_texts ADD COLUMN from_backup INTEGER NOT NULL DEFAULT 0');
     if (has('daemon_channel_replies', 'message_id')) {
-      // Finished, and not yet among the texts to send.
+      // Finished, and not yet among the texts to send. The chat can have the beginning of it.
+      const rest = !has('daemon_channel_replies', 'said') ? 'reply.content'
+        : 'CASE WHEN substr(reply.content, 1, length(asked.said)) = asked.said THEN substr(reply.content, length(asked.said) + 1) ELSE reply.content END';
       db.exec(`
         INSERT INTO daemon_channel_texts (channel_id, sender, session_id, turn_id, text)
-        SELECT asked.channel_id, asked.sender, asked.session_id, reply.turn_id, reply.content
+        SELECT asked.channel_id, asked.sender, asked.session_id, reply.turn_id, ${rest}
         FROM daemon_channel_replies asked
         JOIN messages question ON question.id = asked.message_id
         JOIN messages reply ON reply.rowid = (
@@ -196,7 +198,8 @@ function holdChatQueues(db: Database): void {
           WHERE session_id = asked.session_id AND turn_id = question.turn_id AND role = 'assistant'
           ORDER BY created_at DESC, rowid DESC LIMIT 1
         )
-        WHERE reply.delivery_state = 'sent' AND trim(reply.content) <> ''
+        WHERE reply.delivery_state = 'sent' AND trim(${rest}) <> ''
+        GROUP BY asked.session_id, asked.channel_id, reply.id
         ORDER BY reply.created_at
       `);
       // A paused reply is still said there when the user has it go on.

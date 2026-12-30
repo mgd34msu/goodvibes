@@ -713,8 +713,19 @@ export async function executeHeadlessRun(
     let pausedTurnId: string | undefined;
     /** What has come of the turn that runs. */
     let written = '';
+    /** The message of the reply that this is in. */
+    let writtenIn: string | undefined;
     /** The next text goes on after one that was cut off, so it does not follow it on the same line. */
     let isAfterCut = false;
+    /** Below what was written into the reply it goes on in another message of the same turn. */
+    const goOnIn = (messageId: string): void => {
+      if (writtenIn !== undefined && writtenIn !== messageId) {
+        earlierParts.push(written);
+        written = '';
+        isAfterCut = true;
+      }
+      writtenIn = messageId;
+    };
     /** The whole reply, with this as its last part. */
     const wholeReply = (last: string): string => answerOf([...earlierParts, last], undefined).content;
     let modelTurnsObserved = 0;
@@ -1191,6 +1202,7 @@ export async function executeHeadlessRun(
       const evTurnId = extractEventTurnId(env.event);
       if (targetTurnId && evTurnId && evTurnId !== targetTurnId) return;
 
+      if (env.event.type === 'turn.delta' || env.event.type === 'turn.completed' || env.event.type === 'turn.cancelled') goOnIn(env.event.assistantMessageId);
       if (env.event.type === 'turn.delta') written += env.event.delta;
       if (parsed.output === 'stream-json') {
         out(streamJsonLine(env, Boolean(parsed.omitAccumulated)));
@@ -1353,6 +1365,7 @@ export async function executeHeadlessRun(
         earlierParts.push(env.event.partialContent);
         if (env.event.isPaused) pausedTurnId = env.event.turnId;
         written = '';
+        writtenIn = undefined;
         isAfterCut = true;
         targetTurnId = queuedMessageId = undefined;
       } else if (env.event.type === 'turn.cancelled') {

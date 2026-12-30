@@ -320,7 +320,16 @@ export class SharedChats implements ChatSharer {
 
   private keepSaid(event: SessionEvent): void {
     if (event.type === 'turn.started') this.keepAsked(event);
-    else if (event.type === 'turn.completed') this.keepReply(event.sessionId, event.assistantMessageId, event.content);
+    else if (event.type === 'turn.completed') this.keepReply(event);
+    else if (event.type === 'message.upserted' && this.isIntoReply(event.message)) {
+      const chat = this.sharedChatOf(event.message.sessionId);
+      if (chat) this.keepWritten(chat, event.message);
+    }
+  }
+
+  /** What the user has written into a reply that goes on. */
+  private isIntoReply({ sessionId, role, turnId }: MessageRecord): boolean {
+    return role === 'user' && turnId !== undefined && this.port.sink.getSession(sessionId)?.activeTurnId === turnId;
   }
 
   private follow(event: SessionEvent): void {
@@ -328,6 +337,9 @@ export class SharedChats implements ChatSharer {
       case 'turn.started':
       case 'turn.completed':
         this.tellSaid();
+        return;
+      case 'message.upserted':
+        if (event.message.role === 'user') this.tellSaid();
         return;
       case 'queue.edited':
         this.tellBegun();
@@ -341,19 +353,27 @@ export class SharedChats implements ChatSharer {
     const chat = this.sharedChatOf(sessionId);
     if (!chat) return;
     const { sink } = this.port;
-    const cutOff = goesOnFrom === undefined ? undefined
-      : sink.lastMessage(sessionId, ({ turnId, role }) => turnId === goesOnFrom && role === 'assistant');
-    if (cutOff) this.keep(chat, sessionId, { id: cutOff.id, kind: 'reply', text: cutOff.content, at: cutOff.createdAt });
+    if (goesOnFrom !== undefined) this.keepParts(chat, sink.partsOfReply(sessionId, goesOnFrom));
     const message = sink.getMessage(userMessageId);
-    if (!message || !isWrittenByUser(message)) return;
-    const { id, content, createdAt: at } = message;
+    if (message) this.keepWritten(chat, message);
+  }
+
+  private keepWritten(chat: Chat & { readonly place: string }, message: MessageRecord): void {
+    if (!isWrittenByUser(message)) return;
+    const { id, sessionId, content, createdAt: at } = message;
     const line = chatLine(chat, '');
     this.keep(chat, sessionId, content.startsWith(line) ? { id, kind: 'chat', text: content.slice(line.length), at } : { id, kind: 'app', text: content, at });
   }
 
-  private keepReply(sessionId: string, id: string, text: string): void {
+  private keepReply({ sessionId, turnId, assistantMessageId: id, content: text }: Extract<SessionEvent, { type: 'turn.completed' }>): void {
     const chat = this.sharedChatOf(sessionId);
-    if (chat) this.keep(chat, sessionId, { id, kind: 'reply', text, at: Date.now() });
+    if (!chat) return;
+    this.keepParts(chat, this.port.sink.partsOfReply(sessionId, turnId).filter((part) => part.id !== id));
+    this.keep(chat, sessionId, { id, kind: 'reply', text, at: Date.now() });
+  }
+
+  private keepParts(chat: Chat & { readonly place: string }, parts: readonly MessageRecord[]): void {
+    for (const { id, sessionId, content, createdAt } of parts) this.keep(chat, sessionId, { id, kind: 'reply', text: content, at: createdAt });
   }
 
   private keep(chat: Chat & { readonly place: string }, sessionId: string, message: Pick<Said, 'id' | 'kind' | 'text' | 'at'>): void {
@@ -517,12 +537,12 @@ export class SharedChats implements ChatSharer {
     this.port.sink.setSetting(BEGUN_SETTING, Object.fromEntries(all));
   }
 
-  /** The chat this session goes on in, when another machine has it too. What other people write stays here. */
   /** Its chat is whole on all machines, and it goes on with the messages of a machine that goes off. */
   private isAssistants(sessionId: string): boolean {
     return this.port.sink.getSession(sessionId)?.assistant === true;
   }
 
+  /** The chat this session goes on in, when another machine has it too. What other people write stays here. */
   private sharedChatOf(sessionId: string): (Chat & { readonly place: string }) | undefined {
     const machines = this.port.machines();
     const bound = machines && this.port.sink.db.query<{ channelId: string; sender: string | null }, [string]>(

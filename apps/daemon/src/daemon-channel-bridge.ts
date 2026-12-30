@@ -12,7 +12,7 @@ import {
   type RpcOutcome,
   type SessionRecord,
 } from '@goodvibes/contracts';
-import { orAborted } from '@goodvibes/driver-core';
+import { orAborted, SteerNotSentError } from '@goodvibes/driver-core';
 import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { GitHubCheckRun } from '@goodvibes/forge-github';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
@@ -57,6 +57,7 @@ import type {
 import type { NoticeAbout } from './device-notices.ts';
 import type { FinishedTurn } from './finished-turns.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
+import type { IntoReplies } from './into-replies.ts';
 import { ensureChannelSessionBindingsSchema } from './daemon-migrations.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { attachFiles, removeFiles } from './program-messages.ts';
@@ -163,6 +164,7 @@ export function createDaemonChannelBridge(deps: {
   readonly sink: EventSink;
   readonly engine: SessionEngine;
   readonly channelReplies: ChannelReplies;
+  readonly getIntoReplies: () => Pick<IntoReplies, 'put'>;
   readonly sharedChats: Pick<SharedChats, 'bringUp'>;
   readonly policy: PolicyGate;
   readonly exposure: ExposureTracker;
@@ -217,6 +219,7 @@ export function createDaemonChannelBridge(deps: {
     sink,
     engine,
     channelReplies,
+    getIntoReplies,
     sharedChats,
     policy,
     exposure,
@@ -860,11 +863,23 @@ export function createDaemonChannelBridge(deps: {
         if (status === undefined || status === 'closed') return false;
         live.activePaymentsHandle?.wroteForBank(lockedTargetSessionId, text);
       }
-      channelReplies.answerIn(lockedTargetSessionId, chat, () => engine.sendMessage(
-        lockedTargetSessionId,
-        chatLine({ ...chat, channelId: onlyForBank?.shownAs ?? chat.channelId }, text),
-        { explicitOwnerTurn: !fromOutside, beganByItself: false, messageId: msg.id, ...(attachments.length > 0 ? { attachments } : {}) },
-      ));
+      const content = chatLine({ ...chat, channelId: onlyForBank?.shownAs ?? chat.channelId }, text);
+      const messageId = msg.id ?? randomUUID();
+      // The agent takes it in and answers beside its work.
+      const into = fromOutside || isForBank ? 'not-possible' : await channelReplies.answerInRunning(messageId, chat, () => getIntoReplies().put({
+        sessionId: lockedTargetSessionId, content, attachments, messageId, assertNotStopped: assertNotEnding,
+      })).catch((err: unknown) => {
+        // Stopped meanwhile, the reply takes nothing in, and the message goes out by itself.
+        if (err instanceof SteerNotSentError) return 'not-possible' as const;
+        throw err;
+      });
+      if (typeof into === 'string') {
+        channelReplies.answerIn(lockedTargetSessionId, chat, () => engine.sendMessage(
+          lockedTargetSessionId,
+          content,
+          { explicitOwnerTurn: !fromOutside, beganByItself: false, messageId, ...(attachments.length > 0 ? { attachments } : {}) },
+        ));
+      }
       if (missing.length > 0 && !fromOutside) channelReplies.tellNotTaken(chat, missing.join('\n'));
       return true;
     });
@@ -1258,7 +1273,7 @@ export function createDaemonChannelBridge(deps: {
         } else if (envelope.event.type === 'turn.completed' && isAnswering) {
           settled = true;
           cleanup();
-          resolveReply(envelope.event.content);
+          resolveReply(sink.textOfReply(sess.id, envelope.event.turnId) || envelope.event.content);
         } else if (envelope.event.type === 'turn.failed' && isAnswering) {
           settled = true;
           cleanup();

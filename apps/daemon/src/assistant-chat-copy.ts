@@ -106,7 +106,7 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
       { from: assistantFolder(dataDir), to: '{{folder of the assistant}}' },
       { from: attachmentFilesDir(dataDir, ASSISTANT_CHAT_ID), to: '{{attachments of the assistant}}' },
     ]);
-    sink.copiedChat.follow('channelReply', { name: 'daemon_channel_replies', keys: ['message_id'] });
+    sink.copiedChat.follow('channelReply', { name: 'daemon_channel_replies', keys: ['message_id', 'channel_id'] });
     // What asked for these passwords is gone with the last end of GoodVibes.
     for (const id of store.own('prompt')) if (!this.promptWith(id)) store.touch('prompt', id, { isGone: true });
     this.endings.push(
@@ -267,11 +267,10 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
     if (!isHere) this.keepWork(all);
     const isBetween = added.some((message) => writtenAt(message) < lastAt);
     const isReadAgain = isBetween || messages.length > MANY_MESSAGES || messages.some(({ value }, at) => value === undefined && known.has(ids[at]!));
+    const written = isReadAgain ? [] : ids.flatMap((id) => sink.getMessage(id) ?? []).sort((a, b) => a.createdAt - b.createdAt);
+    const together = new Set(ids);
     const told = [
-      ...(isReadAgain ? [] : ids.flatMap((id) => {
-        const message = sink.getMessage(id);
-        return message ? this.eventsOf(before.get(id), message, { isHere, isCutOff: cutOff.has(id) }) : [];
-      })),
+      ...written.flatMap((message) => this.eventsOf(before.get(message.id), message, { isHere, isCutOff: cutOff.has(message.id), together })),
       ...this.eventsOfQueue(rows, queuedBefore),
       ...[...cards].flatMap((id) => {
         const approval = sink.getApproval(id);
@@ -348,25 +347,35 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
     if (project && project.name !== session.title) engine.upsertProject({ id: project.id, path: project.path, assistant: true, name: session.title });
   }
 
+  /** `together` are the messages that came with this one. */
   private eventsOf(
-    before: MessageRecord | undefined, message: MessageRecord, { isHere, isCutOff }: { readonly isHere: boolean; readonly isCutOff: boolean },
+    before: MessageRecord | undefined,
+    message: MessageRecord,
+    { isHere, isCutOff, together }: { readonly isHere: boolean; readonly isCutOff: boolean; readonly together: ReadonlySet<string> },
   ): CommitEntry[] {
     const { sink } = this.daemon;
-    const { id, sessionId, role, turnId, deliveryState, driverId } = message;
+    const { id, sessionId, role, turnId, parentId, deliveryState, driverId, createdAt } = message;
     const whole = asEntry({ type: 'message.upserted', message });
     // A reply of another machine isn't one that is being written here.
     if (isHere || role !== 'assistant' || turnId === undefined) return [whole];
     const wasWritten = before?.deliveryState === 'streaming';
-    if (before && wasWritten && deliveryState === 'streaming') return growthOf(before, message)?.map((event) => asEntry(event)) ?? [whole];
-    const end = before === undefined || wasWritten ? endOf(message, isCutOff) : undefined;
-    const isBegun = before === undefined || deliveryState === 'streaming';
+    // Nothing had been said yet when the user wrote into the reply.
+    const moved = before !== undefined && parentId !== undefined && parentId !== before.parentId
+      ? [asEntry({ type: 'message.moved', sessionId, messageId: id, parentId, at: createdAt })] : [];
+    if (before && wasWritten && deliveryState === 'streaming') return [...moved, ...(growthOf(before, message)?.map((event) => asEntry(event)) ?? [whole])];
+    // It goes on below what the user has written into it: the same reply, in one more message.
+    const parts = sink.partsOfReply(sessionId, turnId).map((part) => part.id);
+    const at = parts.indexOf(id);
+    const isBelow = at > 0 && together.has(parts[at - 1]!);
+    const end = (before === undefined || wasWritten) && at === parts.length - 1 ? endOf(message, isCutOff) : undefined;
+    const isBegun = !isBelow && (before === undefined || deliveryState === 'streaming');
     const userMessageId = !isBegun ? undefined : sink.db.query<{ id: string }, [string, string]>(
       "SELECT id FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'user' ORDER BY created_at LIMIT 1",
     ).get(sessionId, turnId)?.id ?? message.parentId;
     const begin: SessionEvent | undefined = userMessageId === undefined || driverId === undefined
       ? undefined : { type: 'turn.started', sessionId, turnId, userMessageId, assistantMessageId: id, driverId };
     // A short one may have ended before it was told here
-    return [...(begin ? [asEntry(begin, message.createdAt)] : []), whole, ...(end ? [asEntry(end)] : [])];
+    return [...moved, ...(begin ? [asEntry(begin, createdAt)] : []), whole, ...(end ? [asEntry(end)] : [])];
   }
 
   private eventsOfQueue(rows: readonly Change[], before: ReadonlyMap<string, { readonly position: number }>): CommitEntry[] {

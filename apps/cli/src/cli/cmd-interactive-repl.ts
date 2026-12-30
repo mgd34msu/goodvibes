@@ -688,8 +688,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (parsed.verbose) writeInline(stripAllAnsi(env.event.delta));
     } else if (env.event.type === 'turn.delta') {
       inlineTurnActive = true;
+      const { assistantMessageId } = env.event;
+      // Below what was written into the reply it goes on in another message.
+      const before = streamedRawTurn && !printedMessages.has(assistantMessageId) ? mdStream.flush() : undefined;
+      if (before !== undefined) writeInline(`${before}\n`);
       streamedRawTurn = true;
-      printedMessages.add(env.event.assistantMessageId);
+      printedMessages.add(assistantMessageId);
       const rendered = mdStream.push(env.event.delta);
       if (rendered) writeInline(rendered);
     } else if (env.event.type === 'turn.tool_call') {
@@ -705,7 +709,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const { callId, turnId } = env.event;
       // A command that went on after its reply ends later, and then only the reply knows it.
       const prev = activeTools.get(callId) ?? activeClient.getState().messagesBySession[state.activeSessionId]
-        ?.findLast((m) => m.role === 'assistant' && m.turnId === turnId)?.tools?.find((tool) => tool.callId === callId);
+        ?.flatMap((m) => (m.role === 'assistant' && m.turnId === turnId ? m.tools ?? [] : [])).find((tool) => tool.callId === callId);
       activeTools.delete(callId);
       if (isPersonsLine()) writeInline('\n');
       writeInline(renderToolCard({
@@ -825,7 +829,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const sessionId = state.activeSessionId;
     const folder = parsed.sshTarget ? undefined : folderHereOf(sessionId);
     const message = await withMentionedFiles(activeClient, sessionId, parsed.prompt.trim(), folder, (note) => writeInlineErr(`${note}\n`));
-    await sendMessage(activeClient, 'turn.send', { sessionId, ...message }, {
+    await sendMessage(activeClient, 'turn.send', { sessionId, intoReply: true, ...message }, {
       ...messageHooksFor(parsed.prompt),
       onSent: (messageId) => writeFilesOf(activeClient, sessionId, messageId, writeInline, Boolean(parsed.quiet)),
     });

@@ -171,8 +171,9 @@ export function* copyTurns(
     const found = read.get(from, turnId, seq);
     if (!found) continue;
     const body = packedWithNewName(found.body, renamed);
-    // Only what a summary left names messages by their ids.
-    yield void part.run(to, turnId, seq, found.summary_id, found.summary_id === null ? body : pack(withMessageIds(unpack(body), messageIds)));
+    // Only what a summary left names messages by their ids, and so does a reply that the user has written into.
+    const namesMessages = found.summary_id !== null || Bun.zstdDecompressSync(new Uint8Array(body)).includes('"takenIn":');
+    yield void part.run(to, turnId, seq, found.summary_id, namesMessages ? pack(withMessageIds(unpack(body), messageIds)) : body);
   }
 }
 

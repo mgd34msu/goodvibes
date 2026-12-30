@@ -48,8 +48,10 @@ export class OwnReply {
   /** All that has been written, one piece after the other. */
   written = '';
   error: string | undefined;
-  /** Where in `written` the turn that writes now began. */
-  private turnFrom = 0;
+  /** Where in `written` the message that is written now began. */
+  private messageFrom = 0;
+  /** That message, once something of it has come. */
+  private writesIn: string | undefined;
   /** What the reply is at its end, when that is something else than all that was written, as after an instruction. */
   private ending: string | undefined;
   /** The turn that a pause cut off, until another one goes on with it. */
@@ -78,14 +80,15 @@ export class OwnReply {
     this.askedFor = messageId;
     if (before) {
       if (before.turnId !== undefined) this.usedByTurn.set(before.turnId, before.usage);
-      this.beforePause = before.content && `${before.content}\n\n`;
+      const text = before.turnId === undefined ? before.content : deps.sink.textOfReply(sessionId, before.turnId);
+      this.beforePause = text && `${text}\n\n`;
       this.written = this.beforePause;
-      this.turnFrom = this.written.length;
+      this.messageFrom = this.written.length;
     }
     if (turnId !== undefined) this.usedByTurn.set(turnId, undefined);
     if (turnId !== undefined && deps.engine.isCutOffByPause(sessionId, turnId)) {
       this.pausedTurnId = turnId;
-      this.beforePause = deps.sink.lastMessage(sessionId, (m) => m.turnId === turnId && m.role === 'assistant')?.content ?? '';
+      this.beforePause = deps.sink.textOfReply(sessionId, turnId);
       this.written = this.beforePause;
     } else if (turnId !== undefined) {
       this.turnId = turnId;
@@ -217,10 +220,25 @@ export class OwnReply {
     this.listeners.onDelta?.(text, this);
   }
 
-  /** The last of a very long text comes only with the end of its turn, and so does all of one that was not written piece by piece. */
-  private writeRest(ofTurn: string): void {
-    const soFar = this.written.length - this.turnFrom;
-    if (ofTurn.length > soFar && ofTurn.startsWith(this.written.slice(this.turnFrom))) this.write(ofTurn.slice(soFar));
+  /** What comes now is of this message. When the user has written something into the reply, that is another one than before. */
+  private goesOnIn(messageId: string): void {
+    if (this.writesIn !== undefined && this.writesIn !== messageId) {
+      if (this.written.length > this.messageFrom) this.write('\n\n');
+      this.messageFrom = this.written.length;
+    }
+    this.writesIn = messageId;
+  }
+
+  /** The last of a very long text comes only with the end of it, and so does all of one that was not written piece by piece. */
+  private writeRest(messageId: string, content: string): void {
+    if (content) this.goesOnIn(messageId);
+    const soFar = this.written.length - this.messageFrom;
+    if (content.length > soFar && content.startsWith(this.written.slice(this.messageFrom))) this.write(content.slice(soFar));
+  }
+
+  /** All that a turn has said, of which `last` stands in its last message. */
+  private wholeOf(turnId: string, last: string): string {
+    return this.deps.sink.partsOfReply(this.sessionId, turnId).length > 1 ? this.deps.sink.textOfReply(this.sessionId, turnId) : last;
   }
 
   private read(env: EventEnvelope): void {
@@ -237,7 +255,8 @@ export class OwnReply {
         if (event.itemId !== this.messageId) return;
         this.turnId = event.turnId;
         this.usedByTurn.set(event.turnId, undefined);
-        this.turnFrom = this.written.length;
+        this.messageFrom = this.written.length;
+        this.writesIn = undefined;
         this.status = 'running';
         this.listeners.onChange?.(this);
         return;
@@ -245,8 +264,17 @@ export class OwnReply {
         if (event.itemId === this.messageId) this.settle('canceled', undefined, 'The message was taken out of the queue.');
         return;
       case 'turn.delta':
-        if (event.turnId === this.turnId) this.write(event.delta);
+        if (event.turnId !== this.turnId) return;
+        this.goesOnIn(event.assistantMessageId);
+        this.write(event.delta);
         return;
+      case 'message.upserted': {
+        // It ends here, and the reply goes on below what was written into it.
+        const { id, role, turnId, deliveryState, content } = event.message;
+        if (role !== 'assistant' || deliveryState !== 'sent' || turnId === undefined || turnId !== this.turnId) return;
+        if (this.writesIn === undefined || this.writesIn === id) this.writeRest(id, content);
+        return;
+      }
       case 'turn.usage':
         // Nothing at all is what GoodVibes' own agent says when the provider has not said it.
         if (this.usedByTurn.has(event.turnId) && event.usage.inputTokens + event.usage.outputTokens > 0) this.usedByTurn.set(event.turnId, event.usage);
@@ -263,22 +291,23 @@ export class OwnReply {
           this.beforePause += '\n\n';
           this.write('\n\n');
         }
-        this.turnFrom = this.written.length;
+        this.messageFrom = this.written.length;
+        this.writesIn = undefined;
         return;
       case 'turn.completed':
         if (event.turnId !== this.turnId) return;
-        this.writeRest(event.content);
-        this.settle('completed', this.beforePause + event.content);
+        this.writeRest(event.assistantMessageId, event.content);
+        this.settle('completed', this.beforePause + this.wholeOf(event.turnId, event.content));
         return;
       case 'turn.failed':
         if (event.turnId === this.turnId) this.settle('failed', undefined, event.error);
         return;
       case 'turn.cancelled': {
         if (event.turnId !== (this.turnId ?? this.pausedTurnId)) return;
-        if (this.turnId !== undefined) this.writeRest(event.partialContent);
+        if (this.turnId !== undefined) this.writeRest(event.assistantMessageId, event.partialContent);
         if (event.isPaused) {
           this.pausedTurnId = event.turnId;
-          this.beforePause += event.partialContent;
+          this.beforePause += this.wholeOf(event.turnId, event.partialContent);
           this.turnId = undefined;
           this.status = 'queued';
           this.listeners.onChange?.(this);
@@ -287,7 +316,8 @@ export class OwnReply {
         // Stopped for an instruction, it goes on with that in the next turn.
         const instruction = instructionAfter(this.deps.sink, event);
         if (!instruction) {
-          this.settle('canceled', this.pausedTurnId === undefined ? this.beforePause + event.partialContent : this.beforePause, 'The reply was stopped.');
+          const said = this.pausedTurnId === undefined ? this.beforePause + this.wholeOf(event.turnId, event.partialContent) : this.beforePause;
+          this.settle('canceled', said, 'The reply was stopped.');
           return;
         }
         this.messageId = instruction.id;

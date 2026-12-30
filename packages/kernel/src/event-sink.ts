@@ -724,8 +724,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     });
     // With those of an earlier end, when GoodVibes ended again before they went on. Kept before the turns end below.
     const cutOffTurns = [
-      ...this.keptCutOffTurns().filter(({ sessionId, assistantMessageId }) =>
-        (sessionId === elsewhere || sessionById.get(sessionId)?.status === 'idle') && this.lastMessage(sessionId)?.id === assistantMessageId),
+      ...this.keptCutOffTurns().filter((turn) =>
+        (turn.sessionId === elsewhere || sessionById.get(turn.sessionId)?.status === 'idle') && this.endsWithReply(turn)),
       ...cutOffNow,
     ];
     this.keepCutOffTurns(cutOffTurns);
@@ -2511,11 +2511,30 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return found ? this.getMessage(found.id) : undefined;
   }
 
-  /** What was first sent right after a reply. */
-  sentAfter({ sessionId, id }: Pick<MessageRecord, 'sessionId' | 'id'>): MessageRecord | undefined {
-    const found = this.db.query<{ id: string }, [string, string]>(
-      "SELECT id FROM messages WHERE session_id = ? AND parent_id = ? AND role = 'user' ORDER BY created_at, rowid LIMIT 1",
-    ).get(sessionId, id);
+  /** The messages the reply of a turn is written in, in their order: one that the user has written into has one more below each of those. */
+  partsOfReply(sessionId: string, turnId: string): MessageRecord[] {
+    this.flushStreamingDeltas([sessionId]);
+    return this.db.query<treeDurable.RawMessageRowWithTree, [string, string]>(
+      "SELECT * FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant' ORDER BY created_at, rowid",
+    ).all(sessionId, turnId).map(treeDurable.rowToMessageWithTree);
+  }
+
+  /** All that the reply of a turn says. */
+  textOfReply(sessionId: string, turnId: string): string {
+    this.flushStreamingDeltas([sessionId]);
+    return this.db.query<{ content: string }, [string, string]>(
+      "SELECT content FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant' ORDER BY created_at, rowid",
+    ).all(sessionId, turnId).map(({ content }) => content).filter((content) => content.trim()).join('\n\n');
+  }
+
+  /** What was first sent after a reply, and not into it. */
+  sentAfter({ sessionId, id, turnId }: Pick<MessageRecord, 'sessionId' | 'id' | 'turnId'>): MessageRecord | undefined {
+    const next = this.db.query<{ id: string; turnId: string | null }, [string, string]>(
+      "SELECT id, turn_id AS turnId FROM messages WHERE session_id = ? AND parent_id = ? AND role = 'user' ORDER BY created_at, rowid LIMIT 1",
+    );
+    let found = next.get(sessionId, id);
+    // GoodVibes can have ended before the reply took it in.
+    while (found && found.turnId !== null && found.turnId === turnId) found = next.get(sessionId, found.id);
     return found ? this.getMessage(found.id) : undefined;
   }
 
@@ -2603,6 +2622,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.flushStreamingDeltas([sessionId]);
     const [message] = treeDurable.newestMessagesInDb(this.db, sessionId, isIt);
     return message;
+  }
+
+  /** Whether nothing came after this reply. What was written into it, and it had not read when it was cut off, stands below it. */
+  endsWithReply({ sessionId, turnId, assistantMessageId }: Pick<CutOffTurn, 'sessionId' | 'turnId' | 'assistantMessageId'>): boolean {
+    return this.lastMessage(sessionId, (message) => message.role !== 'user' || message.turnId !== turnId)?.id === assistantMessageId;
   }
 
   /** The user's newest messages in a session, oldest first, up to `maxChars` together. */
@@ -2925,6 +2949,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     });
     this.deltaCoalescer.clearTurn(sessionId, turnId, reply.id);
     return next;
+  }
+
+  /** The newest message of the conversation that a session shows. */
+  newestMessageId(sessionId: string): string | undefined {
+    return newestMessageId(this.db, sessionId);
   }
 
   /** List all active streaming messages in a session across all branches. */

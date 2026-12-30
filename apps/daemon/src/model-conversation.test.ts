@@ -104,9 +104,7 @@ describe("the conversation of GoodVibes' own model", () => {
       'assistant: Reading. read {"path":"note.txt"}',
       expect.stringContaining('the number is 4711'),
       'assistant: I read it.',
-      'user: to be stopped',
-      'user: to fail',
-      'user: go on',
+      'user: to be stopped\n\nto fail\n\ngo on',
     ]);
 
     await daemon.stop();

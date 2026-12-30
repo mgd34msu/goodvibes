@@ -264,6 +264,8 @@ export interface NativeDriverTurnCallbacks extends DriverTurnCallbacks, AboutTur
   readonly ahead?: AnswerAhead | undefined;
   /** Gives the id of the message the reply goes on in, or nothing when it goes on where it is. */
   readonly onTakenIn?: (() => string | undefined) | undefined;
+  /** What it was saying is said, and the work goes on without another call. */
+  readonly onSpoken?: (() => void) | undefined;
 }
 
 /** What a twin of a session has from it, so that its first request is the same as that of the session would be. */
@@ -1247,7 +1249,7 @@ export class NativeAgentDriver implements AgentDriver {
         };
         const takenIn = (isOver: boolean) => {
           const { results, messages } = beside.take(isOver);
-          return { messages, all: [...results.map((result) => ({ id: nextMessageId(), turnMessageId: turnAssistantMessageId, ...result })), ...messages] };
+          return { messages, all: [...results.map((result) => ({ id: nextMessageId(), ...result })), ...messages] };
         };
         const noteRules = (err: unknown, mdl: string): void => {
           stoppedFor = noteStopped(stoppedFor, err, mdl);
@@ -1503,6 +1505,7 @@ export class NativeAgentDriver implements AgentDriver {
           needsSemanticRepairSeparator = true;
           answerSoFar = '';
           lastRound = Math.max(lastRound, round + 2);
+          callbacks.onSpoken?.();
           await beside.untilNews();
         };
         let formRepairsUsed = 0;
@@ -2139,6 +2142,7 @@ export class NativeAgentDriver implements AgentDriver {
                 appendFullText(text);
                 needsSemanticRepairSeparator = true;
                 emittedSemanticSepThisRound = false;
+                callbacks.onSpoken?.();
               },
             };
             try {

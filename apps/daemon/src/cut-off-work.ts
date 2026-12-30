@@ -149,7 +149,7 @@ export class CutOffWork {
     const { sessionId } = turn;
     this.engine.whenTurnsMayBegin(sessionId, this.sink.db.transaction(() => {
       // Until the assistant was back here, another machine went on with it.
-      if (sessionId === ASSISTANT_CHAT_ID && this.sink.lastMessage(sessionId)?.id !== turn.assistantMessageId) {
+      if (sessionId === ASSISTANT_CHAT_ID && !this.sink.endsWithReply(turn)) {
         this.settle(sessionId);
         return;
       }
@@ -166,7 +166,7 @@ export class CutOffWork {
   goOnWithJob(session: SessionRecord, otherwise: string): string | undefined {
     const turn = this.cutOff?.get(session.id);
     const cutOff = turn && this.cutOffReply(turn);
-    if (!cutOff || session.status !== 'idle' || this.sink.lastMessage(session.id)?.id !== cutOff.reply.id) return otherwise;
+    if (!cutOff || session.status !== 'idle' || !this.sink.endsWithReply(turn)) return otherwise;
     const refusal = this.jobRefusal(session, turn, cutOff);
     if (refusal !== undefined) {
       this.noteCutOff(turn, cutOff);
@@ -200,7 +200,7 @@ export class CutOffWork {
       return `GoodVibes was restarted there while the agent waited for your answer to ${turn.asked}. Send a message and the agent goes on here.`;
     }
     if (crashes > MAX_IN_A_ROW) return `GoodVibes ended there ${crashes} times in a row while the agent worked on this.`;
-    if (session.driverId !== 'native' && !this.conversationOf(session, turn.assistantMessageId)) {
+    if (session.driverId !== 'native' && !this.hasConversationOf(session, turn)) {
       return `${restarted}, and its program can't go on with the conversation.`;
     }
     return undefined;
@@ -270,9 +270,10 @@ export class CutOffWork {
   }
 
   /** Why a reply that was cut off does not go on by itself. */
-  private noteCutOff({ sessionId, turnId, asked, on }: CutOffTurn, { reply, prompt, crashes }: CutOffReply): void {
+  private noteCutOff(turn: CutOffTurn, { prompt, crashes }: CutOffReply): void {
+    const { sessionId, turnId, asked, on } = turn;
     // What it asked is said already. After a newer message the reply is not waited for any more.
-    if ((asked !== undefined && on === undefined) || this.sink.lastMessage(sessionId)?.id !== reply.id) return;
+    if ((asked !== undefined && on === undefined) || !this.sink.endsWithReply(turn)) return;
     const id = `cut_off_${turnId}`;
     const before = on === undefined ? 'GoodVibes was restarted' : `${on} went off`;
     if (isCompactCommand(prompt)) {
@@ -298,7 +299,7 @@ export class CutOffWork {
     }
     if (this.isTakenUp(turn.sessionId)) return false;
     this.noteCutOff(turn, cutOff);
-    this.chats.tellCutOff(turn.sessionId, cutOff.to.id, turn.turnId);
+    this.chats.tellCutOff(turn.sessionId, turn.turnId);
     return true;
   }
 
@@ -346,7 +347,7 @@ export class CutOffWork {
     // A program here reads the whole chat first, and asks again what it still needs to know.
     if (turn.on !== undefined) return true;
     // A program has to have had the prompt, and still be the one the session uses.
-    if (session.driverId !== 'native' && !this.conversationOf(session, turn.assistantMessageId)) return false;
+    if (session.driverId !== 'native' && !this.hasConversationOf(session, turn)) return false;
     // The other machine has what became of its job.
     return turn.explicitOwnerTurn || this.jobs.stateOf(session.id) === undefined;
   }
@@ -365,6 +366,12 @@ export class CutOffWork {
     // Nobody waits any more for the answer to a channel, an agent or a workflow step.
     const isFromChannel = this.engine.getSessionOverrides(session.id)?.turnInputParty?.party === 'other';
     return !isFromChannel && (!this.sink.isAgentSession(session.id) || this.isWaitedFor(session));
+  }
+
+  /** Whether the session can go on in the conversation of this reply, which ends with it or with what was written into it. */
+  private hasConversationOf(session: SessionRecord, { assistantMessageId }: CutOffTurn): boolean {
+    return this.sink.newestMessages(session.id, ({ id }) => id === assistantMessageId)
+      .some(({ id }) => this.conversationOf(session, id) !== undefined);
   }
 
   /** The conversation that ends with this message, if the session can still go on in it. */

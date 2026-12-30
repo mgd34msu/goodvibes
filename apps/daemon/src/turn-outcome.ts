@@ -27,9 +27,12 @@ export async function turnOutcome({ sink, engine, cutOffWork }: TurnOutcomeDeps,
   if (message?.sessionId !== sessionId) return as('gone');
   for (let { turnId } = message; turnId !== undefined;) {
     const after = await cutOffWork.turnAfter(sessionId, turnId);
-    const reply = sink.replyOfTurn(sessionId, turnId);
+    const parts = sink.partsOfReply(sessionId, turnId);
+    const reply = parts.at(-1);
     if (!reply) return as('gone');
-    replies.push(reply);
+    // One that was written into the reply is answered below it.
+    const below = turnId === message.turnId ? parts.filter(({ createdAt }) => createdAt >= message.createdAt) : [];
+    replies.push(...(below.length > 0 ? below : parts));
     // One whose session waits for a signal or a time is written so far.
     if (sink.getSession(sessionId)?.activeTurnId === turnId || reply.deliveryState === 'streaming') return as('running');
     if (reply.deliveryState === 'failed') return as('failed', { error: reply.error });

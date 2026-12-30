@@ -237,7 +237,7 @@ export class ExternalProtocolsHandler {
       return;
     }
     const reply = sink.replyOfTurn(session.id, run.turnId);
-    if (reply?.content) run.output = reply.content;
+    if (reply) run.output = sink.textOfReply(session.id, run.turnId) || run.output;
     if (reply?.deliveryState === 'sent') {
       this.endRun(run, 'completed');
     } else if (reply?.deliveryState === 'cancelled') {

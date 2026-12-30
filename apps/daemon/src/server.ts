@@ -196,6 +196,7 @@ import { createAskDeviceTool } from './device-tool.ts';
 import { hasConversation } from './driver-reopen.ts';
 import { DriverStatuses } from './driver-statuses.ts';
 import { IdleDriverSessions } from './idle-driver-sessions.ts';
+import { IntoReplies } from './into-replies.ts';
 import { LeftCalls } from './left-calls.ts';
 import { LentDevices } from './lent-devices.ts';
 import { ModelChoices } from './model-choices.ts';
@@ -1570,14 +1571,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const fleet = createDaemonFleetCoordinator({
       sink, engine, live,
       pausedFleetSessions,
-      activeDriverSessions,
       idleDriverSessions,
       programActivities,
       sessionMutationLocks,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
-      resolveSessionCwd,
       assertSessionTurnDriverAllowed,
-      runPreTurnHooksForSteer,
+      intoReplies: () => daemonCtxRef!.intoReplies,
       onRemoteControl: (node, verb, payload) => daemonCtxRef!.clusterBridges!.handleRemoteFleetControl(node, verb, payload),
     });
     fleetRef = fleet;
@@ -1724,6 +1723,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       sink,
       engine,
       channelReplies,
+      getIntoReplies: () => daemonCtxRef!.intoReplies,
       sharedChats,
       policy,
       exposure,
@@ -1831,6 +1831,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       askedReplies: new Map(),
       answersInCalls: new AnswersInCalls(sink, live, modelChoices, (sessionId, id, text) => engine.addNote({ sessionId, id, text, tone: 'plain' })),
       answersAhead: new AnswersAhead(sink),
+      intoReplies: new IntoReplies(sink, () => daemonCtxRef!),
+      channelReplies,
       formerSummaries,
       bootRollback,
       autoUpdater,

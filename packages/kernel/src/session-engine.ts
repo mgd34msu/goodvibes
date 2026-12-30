@@ -1303,7 +1303,8 @@ export class SessionEngine {
     if (turnId === undefined) return;
     const messages = this.sink.listMessages(sessionId);
     const kept = messages.slice(0, messages.findIndex(({ id }) => id === upToMessageId) + 1);
-    if (!kept.some((message) => message.turnId === turnId && message.role === 'assistant')) this.dropPausedTurn(sessionId);
+    const reply = messages.findLast((message) => message.turnId === turnId && message.role === 'assistant');
+    if (!reply || !kept.includes(reply)) this.dropPausedTurn(sessionId);
   }
 
   /** How often a turn of this session was stopped: a steer given before a Stop never starts work after it. */
@@ -1888,7 +1889,8 @@ export class SessionEngine {
     if (this.isSupersededTurn(sessionId, turnId)) return;
     const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'idle');
     this.sink.commit([{ event: { type: 'turn.completed', sessionId, turnId, assistantMessageId, content }, sessionId }, fleetUpdate.entry]);
-    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'completed', content })).catch(() => {});
+    const said = this.repliesBelow.has(SessionEngine.turnKey(sessionId, turnId)) ? this.sink.textOfReply(sessionId, turnId) : content;
+    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'completed', content: said })).catch(() => {});
     if (!fleetUpdate.isTerminated) this.drainNextQueuedTurn(sessionId);
   }
 

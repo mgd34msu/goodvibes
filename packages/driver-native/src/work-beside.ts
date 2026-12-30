@@ -29,6 +29,8 @@ export interface CallBeside {
   readonly toolName: string;
   readonly label: string;
   readonly startedAt: number;
+  /** The message of the reply that the call was made in. */
+  readonly turnMessageId: string | undefined;
   /** How far it is, with what a command has written in about so many bytes. */
   readonly progress: (bytes: number) => string;
   readonly stop: (why: string) => void;
@@ -145,6 +147,7 @@ export class WorkBeside implements CallsBeside {
         role: 'user',
         written: '',
         endsCall: call.callId,
+        turnMessageId: call.turnMessageId,
         content: `[The result of ${call.toolName} (${call.label}), which went on beside the conversation${isError ? ' and failed' : ''}:]\n${content}`,
         ...(images ? { images } : {}),
       });

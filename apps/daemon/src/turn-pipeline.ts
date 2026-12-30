@@ -2519,6 +2519,29 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             undelivered.delivered(ctx.session.id, delivered);
             idleDriverSessions.remember(ctx.session.id, program);
           };
+          /** The message the reply is written in now. It goes on in another one below what it has taken in. */
+          let replyId = ctx.assistantMessageId;
+          /** What is written there. */
+          let written = '';
+          let hasWritten = false;
+          /** An outside program can say that it has read a message before that is in the chat. Then this was the newest one. */
+          let isBelow: string | undefined;
+          const goOnBelow = (): string | undefined => {
+            if (!isCurrentTurnActive()) return undefined;
+            const below = engine.goOnBelow(ctx.session.id, ctx.turnId)?.id;
+            isBelow = below === undefined && driver.id !== 'native' ? sink.newestMessageId(ctx.session.id) : undefined;
+            if (below === undefined) return undefined;
+            replyId = newestKnown = below;
+            written = '';
+            if (isPromptSent && program.seenThrough !== seenBefore) program.seenThrough = below;
+            return below;
+          };
+          /** The reply says or does something, so it now goes on below what it has read. */
+          const goesOn = (): void => {
+            hasBegun();
+            endRetry('done');
+            if (isBelow !== undefined && isBelow !== sink.newestMessageId(ctx.session.id)) goOnBelow();
+          };
           let isConversationKept = false;
           /** Keeps what the model was given, so that the session can be opened with it again. */
           const onConversation: NativeDriverTurnCallbacks['onConversation'] = (messages, shortened) => {
@@ -2533,7 +2556,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             })();
             isConversationKept = true;
             skillsChange?.told();
-            program.seenThrough = ctx.assistantMessageId;
+            // One that came right before the end of the reply stands below it, and the model has it with the next message.
+            const last = messages.findLast(({ takenIn }) => takenIn !== undefined);
+            if (last?.id !== undefined && last.id === sink.newestMessageId(ctx.session.id)) newestKnown = last.id;
+            program.seenThrough = newestKnown;
           };
           /** The row that says the program tries a failed request again; it ends when the program goes on. */
           let retryRow: ToolActivitySummary | undefined;
@@ -2588,6 +2614,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               if (id === undefined) return;
               newestKnown = id;
               if (isPromptSent && program.seenThrough !== seenBefore) program.seenThrough = id;
+              goOnBelow();
+            },
+            onTakenIn: goOnBelow,
+            onSpoken: () => {
+              if (isCurrentTurnActive()) daemon.channelReplies.hasSpoken(ctx.session.id, ctx.turnId);
             },
             ...(driver.id === 'native' ? { onConversation } : {}),
             onPromptRefused: () => {
@@ -2659,16 +2690,18 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               };
               engine.emitToolCall(ctx.session.id, ctx.turnId, compactionRow);
             },
-            onDelta: (delta) => {
+            onDelta: (said) => {
               if (!isCurrentTurnActive()) return;
-              hasBegun();
-              endRetry('done');
+              goesOn();
+              // A program puts a blank line before what it says after a message.
+              const delta = written === '' && replyId !== ctx.assistantMessageId ? said.replace(/^\n+/, '') : said;
+              written += delta;
+              hasWritten ||= delta !== '';
               engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, delta);
             },
             onThinkingDelta: (delta) => {
               if (!isCurrentTurnActive()) return;
-              hasBegun();
-              endRetry('done');
+              goesOn();
               engine.emitThinkingDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, delta);
             },
             onUsage: (u) => {
@@ -2697,7 +2730,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ...(wantsSuggestion === undefined ? {} : { promptSuggestions: wantsSuggestion }),
             onPromptSuggestion: (text) => {
               if (live.daemonStopped) return;
-              const suggestion = nextMessages.suggest(ctx, text);
+              const suggestion = nextMessages.suggest({ ...ctx, assistantMessageId: replyId }, text);
               if (suggestion) daemon.auth?.broadcastCustomEvent({ type: 'session.suggested', sessionId: ctx.session.id, suggestion });
             },
             onServerNeedsSignIn: (name) => {
@@ -2727,8 +2760,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               if (!isCurrentTurnActive()) return;
               const label = labels.get(shown.callId);
               const tool = label === undefined ? shown : { ...shown, label };
-              hasBegun();
-              endRetry('done');
+              goesOn();
               callsToServers?.showRow(tool);
               engine.emitToolCall(ctx.session.id, ctx.turnId, pages.withPage(tool));
               if (activeFleetNodeId) {
@@ -2766,12 +2798,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const wanted = driver.id === 'native' ? undefined : daemon.askedReplies.get(ctx.userMessageId);
           // What one of its own commands says has a form of its own.
           const asked = wanted && isOwnCommand ? { ...wanted, wishes: { ...wanted.wishes, form: undefined } } : wanted;
+          const sendTurn = () => {
+            const reply = dSession.sendTurn(turnPrompt, turnCallbacks, ctx.signal);
+            if (driver.id === 'native') daemon.intoReplies.begins(ctx.turnId, dSession);
+            return reply;
+          };
           const runDriverTurn = () =>
             (isHeld && dSession.showOwnTurn
               ? dSession.showOwnTurn(turnCallbacks, ctx.signal)
               : asked
                 ? replyAsAsked(asked, turnPrompt, turnCallbacks, ctx.signal, (...turn) => dSession.sendTurn(...turn))
-                : dSession.sendTurn(turnPrompt, turnCallbacks, ctx.signal)
+                : sendTurn()
             ).then(
               (ended) => {
                 endRetry('done');
@@ -2809,10 +2846,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             }
             // A pause that came after the end of the reply cut nothing off, so nothing goes on later.
             const isWhole = (result.isComplete ?? !result.cancelled) && engine.isCutOffByPause(ctx.session.id, ctx.turnId);
+            const content = replyId === ctx.assistantMessageId || !hasWritten ? result.content : written;
             if ((result.cancelled || ctx.signal.aborted) && !isWhole) {
-              engine.settleTurnCancelled(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
+              engine.settleTurnCancelled(ctx.session.id, ctx.turnId, ctx.assistantMessageId, content);
             } else {
-              engine.settleTurnCompleted(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
+              engine.settleTurnCompleted(ctx.session.id, ctx.turnId, ctx.assistantMessageId, content);
             }
           }
           turnSpanStatus = 'ok';

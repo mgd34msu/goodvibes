@@ -772,6 +772,7 @@ export async function executeToolCallRound(
             ...call,
             label: item?.desc.label ?? toolName,
             startedAt: item?.startedAt ?? Date.now(),
+            turnMessageId,
             progress: (bytes) => [own.progress, own.output(bytes)].filter(Boolean).join('\n'),
             stop: (why) => own.stopped.abort(why),
             result: own.result.promise,

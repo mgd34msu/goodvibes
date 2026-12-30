@@ -58,6 +58,8 @@ export interface SkillAutoCuratorOptions {
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
   readonly isSessionTainted?: ((sessionId: string) => boolean) | undefined;
+  /** All that the reply of a turn says. The user may have written into it, and then its end says only the last part. */
+  readonly textOfReply?: ((sessionId: string, turnId: string) => string) | undefined;
   /** Whoever asks is neither at the computer itself nor on a device or sign-in with full rights. */
   readonly lacksFullRights?: (() => boolean) | undefined;
   readonly now?: (() => number) | undefined;
@@ -460,7 +462,8 @@ export function wireSkillAutoCurator(
     if (envelope.event.type !== 'turn.completed') return;
     const ev = envelope.event;
     const sessionId = ev.sessionId.trim();
-    if (!sessionId || ev.content.trim().length < MIN_CURATABLE_CONTENT_CHARS || !isInstructions(ev.content)) return;
+    const content = (sessionId && deps.options?.textOfReply?.(sessionId, ev.turnId)) || ev.content;
+    if (!sessionId || content.trim().length < MIN_CURATABLE_CONTENT_CHARS || !isInstructions(content)) return;
     const nonOwner = Boolean(deps.options?.isNonOwnerSession?.(sessionId));
     const exposed = Boolean(deps.options?.isSessionExposed?.(sessionId) || nonOwner);
     const tainted = Boolean(deps.options?.isSessionTainted?.(sessionId) || exposed);
@@ -468,7 +471,7 @@ export function wireSkillAutoCurator(
       sessionId,
       turnId: ev.turnId,
       assistantMessageId: ev.assistantMessageId,
-      content: ev.content,
+      content,
       exposed,
       tainted,
     };

@@ -82,6 +82,12 @@ function Address({ state, isUsed, onGo }: { readonly state: BrowserState | undef
         enterKeyHint="go"
         value={typed ?? url}
         readOnly={!isUsed}
+        // In Safari and the desktop app the click would put the cursor where it was pressed, and what is typed into the old address.
+        onMouseDown={(event) => {
+          if (!isUsed || document.activeElement === event.currentTarget) return;
+          event.preventDefault();
+          event.currentTarget.focus();
+        }}
         onFocus={(event) => { if (isUsed) event.currentTarget.select(); }}
         onChange={(event) => setTyped(event.target.value)}
         onBlur={() => setTyped(undefined)}

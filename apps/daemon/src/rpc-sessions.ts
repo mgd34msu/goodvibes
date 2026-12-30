@@ -1406,9 +1406,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const liveDsAfterHook = activeDriverSessions.get(p.sessionId);
         let inPlaceSteerDelivered = false;
         if (steered && liveSessAfterHook.status === 'running' && liveDsAfterHook?.session.steer) {
+          const { activeTurnId } = liveSessAfterHook;
+          const ofCall = activeTurnId && live.voice?.calls.noteFor(p.sessionId, activeTurnId);
           try {
             await liveDsAfterHook.session.steer(
-              steered.text,
+              ofCall ? `${ofCall}\n\n[User Request]\n${steered.text}` : steered.text,
               steered.files,
               true,
               // What is set for another model waits for the message that runs on it.

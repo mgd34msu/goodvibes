@@ -207,7 +207,7 @@ export type ClusterBridgeDaemonPort = Pick<
   | 'sessionWaits'
 > & {
   readonly tools: Pick<DaemonContext['tools'], 'answerForModel'>;
-  readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ownerProfileStore' | 'ciWatchService'>;
+  readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ownerProfileStore' | 'ciWatchService'> & Partial<Pick<DaemonContext['live'], 'assistant'>>;
   readonly programActivities: Pick<DaemonContext['programActivities'], 'showElsewhere'>;
   readonly pausedFleetSessions: ReadonlySet<string>;
   readonly cutOffWork: Pick<CutOffWork, 'hasStarted' | 'goOnWithJob' | 'settle'>;

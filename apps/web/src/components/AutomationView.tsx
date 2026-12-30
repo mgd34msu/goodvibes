@@ -28,6 +28,7 @@ import {
   type ListedTrigger,
   type TriggerCommand,
 } from '@goodvibes/contracts/triggers';
+import type { AskedFor } from '../lib/asked-for.ts';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { useOtherMachines } from '../lib/machines.ts';
 import { usePlaceState } from '../lib/page-place.ts';
@@ -37,7 +38,7 @@ import { pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
-import { useIsThere } from '../lib/use-on-change.ts';
+import { useIsThere, useOnNew } from '../lib/use-on-change.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import type { SavedWorkflow } from '../lib/workflow-draft.ts';
 import { ForgeCards } from './ForgeCards.tsx';
@@ -184,14 +185,20 @@ export function AutomationView(props: {
   readonly activeProjectId?: string | undefined;
   readonly activeCwd: string;
   readonly initialTab?: AutomationSubTab | undefined;
+  /** What another page leads to: one of these tabs. */
+  readonly wanted?: AskedFor | undefined;
   readonly onOpenChat: (sessionId: string) => void;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, hostId = 'default', state, activeProjectId, activeCwd, initialTab, onOpenChat, onNotify } = props;
+  const { client, hostId = 'default', state, activeProjectId, activeCwd, initialTab, wanted, onOpenChat, onNotify } = props;
   const madeHere = activeProjectId ? { from: { projectId: activeProjectId } } : {};
   const [wantedTab, setTab] = usePlaceState<AutomationSubTab>('automation', initialTab ?? 'workflows');
   const isHere = pagesFor(state.rights, TAB_CALLS);
   const tab = pageFor(state.rights, TAB_CALLS, wantedTab);
+  useOnNew([wanted], () => {
+    const asked = wanted?.tab;
+    if (asked === 'ci' || asked === 'schedules') setTab(asked);
+  });
   /** The tab that found its part of GoodVibes switched off, where it isn't one of the readings. */
   const [offTab, setOffTab] = useState<AutomationSubTab>();
   const { readings, read } = useReadings(client);

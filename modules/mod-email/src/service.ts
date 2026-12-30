@@ -1077,7 +1077,7 @@ export class EmailService {
     }
     if (input.isNews && folder === 'inbox') {
       this.transport?.onMailCameIn?.({
-        id: finalId, accountId: acctScope, fromAddr, subject, text: text.body, receivedAt, ...(messageId ? { messageId } : {}),
+        id: finalId, accountId: acctScope, fromAddr, subject, text: text.body, receivedAt, arrivedAt: input.arrivedAt, ...(messageId ? { messageId } : {}),
       });
     }
 

@@ -383,6 +383,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     extraOverrides?: NarrowSessionCeilingOverrides,
   ): void => {
     if (!sink.getSession(sessionId)) return;
+    // The chat of the assistant lasts, and has the level the user has chosen in it, also when an agent began at a lower one.
+    if (sourceSessionId !== undefined && live.assistant?.isChat(sessionId)) return;
     const existing = engine.getSessionOverrides(sessionId);
     const sourceOverride = sourceSessionId ? engine.getSessionOverrides(sourceSessionId) : undefined;
     const existingCeiling = readSessionCeiling(sink, sessionId);
@@ -604,7 +606,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         }, req.signal);
         const child = engine.createSession({
           projectId,
-          ...(req.parentSessionId ? { parentSessionId: req.parentSessionId, agent: true } : {}),
+          ...(req.parentSessionId ? { parentSessionId: req.parentSessionId, agent: true, isAside: isForLook } : {}),
           title: req.title,
           ...(parsedDriver?.data ? { driverId: parsedDriver.data } : {}),
           ...(req.model ? { model: req.model } : {}),
@@ -1120,6 +1122,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         if ((child.status === 'idle' || child.status === 'closed') && !child.activeTurnId && !engine.isCutOffByPause(child.id)) {
           const last = readLastAssistant();
           const status = child.status === 'closed' && last.status !== 'completed' ? 'cancelled' : last.status;
+          live.assistantWork?.heard(child.id);
           return { sessionId: child.id, status, content: answerOf(status, last.content), ...resolveChildWorktreeMeta() };
         }
         if (req.signal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped) {
@@ -1134,9 +1137,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         const isElsewhere = daemon.clusterBridges?.worksElsewhere(child.id) === true;
         return daemon.sessionWaits.whileAgentWorks(req.parentSessionId, child.id, () => engine.whileOthersWork(req.parentSessionId, () => new Promise((resolveWait) => {
           let settled = false;
-          const finish = (res: { sessionId: string; status: string; content: string }): void => {
+          const finish = (res: { sessionId: string; status: string; content: string }, isAgentOver = true): void => {
             if (settled) return;
             settled = true;
+            if (isAgentOver) live.assistantWork?.heard(child.id);
             clearTimeout(timer);
             unsub();
             req.signal?.removeEventListener('abort', onAbort);
@@ -1151,10 +1155,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             resolveWait({ ...res, content: answerOf(res.status, res.content), ...resolveChildWorktreeMeta() });
           };
           const onAbort = (): void => {
-            finish({ sessionId: child.id, status: 'cancelled', content: readLastAssistant().content });
+            finish({ sessionId: child.id, status: 'cancelled', content: readLastAssistant().content }, false);
           };
           const timer = req.timeoutMs === undefined ? undefined : setTimeout(() => {
-            finish({ sessionId: child.id, status: 'timeout', content: readLastAssistant().content });
+            finish({ sessionId: child.id, status: 'timeout', content: readLastAssistant().content }, false);
           }, req.timeoutMs);
           unrefTimer(timer);
           const unsub = sink.subscribe((env) => {

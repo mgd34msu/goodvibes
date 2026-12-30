@@ -7,6 +7,7 @@ import {
   type CalendarEvent, type Calendars, type CalendarStretch, type EventAnswer, type EventDraft, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { monthFormat } from '@goodvibes/contracts/month-names';
+import type { AskedFor } from '../lib/asked-for.ts';
 import type { Asker } from '../lib/asking-in-turn.ts';
 import { calendarFiles, saveCalendarFile, useCalendarFile } from '../lib/calendar-file.ts';
 import { firstWeekday } from '../lib/first-weekday.ts';
@@ -15,7 +16,7 @@ import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
 import { isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
-import { useOnChange } from '../lib/use-on-change.ts';
+import { useOnChange, useOnNew } from '../lib/use-on-change.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { EventForm } from './EventForm.tsx';
 import { Field, WARNING } from './FormField.tsx';
@@ -57,7 +58,7 @@ function MonthGrid({ first, events }: { readonly first: Date; readonly events: r
 }
 
 export function CalendarEvents({
-  client, isConnected, own, changes, news, accounts, onCalendars, onNews, onModuleOff, ownerEmail, ownerReading, onLoadOwner, onNotify,
+  client, isConnected, own, changes, news, wanted, accounts, onCalendars, onNews, onModuleOff, ownerEmail, ownerReading, onLoadOwner, onNotify,
 }: {
   readonly client: GoodVibesClient | null;
   readonly isConnected: boolean;
@@ -66,6 +67,8 @@ export function CalendarEvents({
   readonly changes: RefObject<(from: Asker) => Asker>;
   /** Another number whenever something about the calendar changed, wherever that was. */
   readonly news: number | undefined;
+  /** The event that another page leads to. */
+  readonly wanted?: AskedFor | undefined;
   readonly accounts: ReadonlyArray<{ readonly id: string; readonly emailOrUser: string }>;
   /** The connected calendars and feeds are others after a change. */
   readonly onCalendars: (calendars: Calendars) => void;
@@ -173,7 +176,13 @@ export function CalendarEvents({
 
   const { events, isPartial, notRead } = seen[asked] ?? NOTHING_SEEN;
   const areAllHere = isRead(reading) && (!isPartial || isRead(restReading)) && notRead.length === 0;
-  const rows = events.slice(0, drawn);
+  useOnNew([wanted], () => {
+    if (!wanted) return;
+    // The month alone wouldn't have what comes after it
+    setMonthOffset(0);
+    if (wanted.id !== undefined) setView('agenda');
+  });
+  const rows = events.slice(0, Math.max(drawn, 1 + events.findIndex(({ id }) => id === wanted?.id)));
   const stretch = view === 'month' ? MONTH.format(first) : `${MONTH.format(first)} to ${MONTH.format(after.getTime() - 1)}`;
 
   const invitation = events.find(isInvitation);

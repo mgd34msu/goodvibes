@@ -8,11 +8,11 @@ export const MAX_ASSISTANT_NAME = 40;
 
 /** What its figure is made of. Each choice goes with every other one, and in every theme. */
 export const ASSISTANT_SHAPES = ['round', 'soft', 'drop', 'flower', 'cloud', 'star'] as const;
-export const ASSISTANT_COLORS = ['blue', 'teal', 'green', 'yellow', 'orange', 'red', 'pink', 'purple', 'gray'] as const;
+export const ASSISTANT_COLORS = ['blue', 'teal', 'green', 'yellow', 'orange', 'pink', 'purple'] as const;
 export const ASSISTANT_EYES = ['dots', 'wide', 'happy', 'sleepy', 'wink', 'stars'] as const;
 export const ASSISTANT_EXTRAS = ['none', 'glasses', 'sunglasses', 'headphones', 'hat', 'bow', 'antenna'] as const;
 /** What it looks like until the user changes it. */
-export const FIRST_LOOK: AssistantLook = { kind: 'figure', shape: 'round', color: 'blue', eyes: 'dots', extra: 'none' };
+export const FIRST_LOOK: Extract<AssistantLook, { readonly kind: 'figure' }> = { kind: 'figure', shape: 'round', color: 'blue', eyes: 'dots', extra: 'none' };
 
 /** How it talks. That changes its words, never what it does or may do. */
 export const ASSISTANT_MANNERS = ['plain', 'warm', 'brief', 'playful', 'frank'] as const;

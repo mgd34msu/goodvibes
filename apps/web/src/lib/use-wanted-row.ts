@@ -5,9 +5,9 @@ const ACTS = ['wheel', 'touchmove', 'keydown', 'pointerdown'] as const;
 /**
  * For a page that is opened for one of its rows, the one with this id as `data-row`: marks the row, puts the focus on its
  * button and brings it into view as soon as it is there. It stays in view while more comes in above it, until the person
- * does something. A press before it is there can be what the page needs to read its rows.
+ * does something. A press before it is there can be what the page needs to read its rows. Another `again` does it anew for the same row.
  */
-export function useWantedRow(pageRef: RefObject<HTMLElement | null>, id: string | undefined): void {
+export function useWantedRow(pageRef: RefObject<HTMLElement | null>, id: string | undefined, again?: unknown): void {
   useEffect(() => {
     const page = pageRef.current;
     if (!page || id === undefined) return undefined;
@@ -32,6 +32,9 @@ export function useWantedRow(pageRef: RefObject<HTMLElement | null>, id: string 
     for (const type of ACTS) page.addEventListener(type, act, { passive: true });
     changes.observe(page, { childList: true, subtree: true });
     show();
-    return stop;
-  }, [pageRef, id]);
+    return () => {
+      stop();
+      delete shown?.dataset['wanted'];
+    };
+  }, [pageRef, id, again]);
 }

@@ -94,7 +94,7 @@ const JOB_CLAIMS_V6_DDL = `
 
 /**
  * What all machines of the group know, and how far each has taken what another one has (see `group-rows.ts`,
- * `group-copies.ts`). `mod_cluster_keys` has the names of the keys that go to all of them, never a key itself.
+ * `group-copies.ts`). `mod_cluster_marks` says which of it is in use on this machine, such as an account in the mail module.
  */
 const GROUP_ROWS_V7_DDL = `
   CREATE TABLE mod_cluster_rows (
@@ -106,14 +106,11 @@ const GROUP_ROWS_V7_DDL = `
     value TEXT,
     UNIQUE (kind, id)
   );
-  CREATE TABLE mod_cluster_keys (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  CREATE TABLE mod_cluster_marks (
     kind TEXT NOT NULL,
     id TEXT NOT NULL,
-    rev INTEGER NOT NULL,
-    origin TEXT NOT NULL,
-    value TEXT,
-    UNIQUE (kind, id)
+    mark TEXT NOT NULL,
+    PRIMARY KEY (kind, id)
   );
   CREATE TABLE mod_cluster_copied (
     source TEXT NOT NULL,

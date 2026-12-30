@@ -23,6 +23,7 @@ import type { Destination } from './routes-and-cluster.ts';
 const DesktopHostSwitcher = lazy(() =>
   import('../components/DesktopHostSwitcher.tsx').then((m) => ({ default: m.DesktopHostSwitcher })),
 );
+const AssistantInBar = lazy(() => import('../components/AssistantPlace.tsx').then((m) => ({ default: m.AssistantInBar })));
 
 export interface AppTopbarProps {
   readonly destination: Destination;
@@ -59,6 +60,8 @@ export function AppTopbar(props: AppTopbarProps) {
   const title = destination === 'chat'
     ? (activeSession?.title ?? 'GoodVibes')
     : destination[0]!.toUpperCase() + destination.slice(1);
+  /** Its chat or its list is open: then this is its head, which on a phone has no room for the side panel. */
+  const isAssistant = destination === 'assistant' || (destination === 'chat' && activeSession?.assistant === true);
 
   return (
     <header className="gv-topbar">
@@ -73,9 +76,13 @@ export function AppTopbar(props: AppTopbarProps) {
           <PanelLeft size={16} />
         </button>
         <div className="gv-topbar-names">
-          <span className="gv-topbar-title gv-truncate" title={title}>{title}</span>
-          {activeProject && <span className="gv-pill gv-topbar-secondary" title={activeProject.name}>{activeProject.name}</span>}
-          {activeSession?.branchName && <span className="gv-pill gv-topbar-secondary" title={activeSession.branchName}>{activeSession.branchName}</span>}
+          {isAssistant ? <Suspense fallback={null}><AssistantInBar shows="who" /></Suspense> : (
+            <>
+              <span className="gv-topbar-title gv-truncate" title={title}>{title}</span>
+              {activeProject && <span className="gv-pill gv-topbar-secondary" title={activeProject.name}>{activeProject.name}</span>}
+              {activeSession?.branchName && <span className="gv-pill gv-topbar-secondary" title={activeSession.branchName}>{activeSession.branchName}</span>}
+            </>
+          )}
           {pluginLinesAbove(pluginLines).map(({ pluginId, key, text }) => (
             <span
               key={`${pluginId}:${key}`}
@@ -122,6 +129,9 @@ export function AppTopbar(props: AppTopbarProps) {
       </div>
 
       <div className="gv-topbar-group">
+        <Suspense fallback={null}>
+          <AssistantInBar shows={isAssistant ? 'tools' : 'place'} isListOpen={destination === 'assistant'} />
+        </Suspense>
         <button
           type="button"
           className="gv-icon-btn gv-topbar-secondary"
@@ -166,7 +176,7 @@ export function AppTopbar(props: AppTopbarProps) {
         )}
         <button
           type="button"
-          className={`gv-icon-btn ${inspectorOpen ? 'active' : ''}`}
+          className={`gv-icon-btn ${inspectorOpen ? 'active' : ''} ${isAssistant ? 'gv-topbar-secondary' : ''}`}
           title={withKey('Side panel', `${MOD_KEY}+J`)}
           aria-label="Side panel"
           aria-pressed={inspectorOpen}

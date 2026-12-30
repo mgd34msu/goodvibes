@@ -76,6 +76,8 @@ export interface KnownMachinesPort {
   heardAt(nodeId: string): number;
   /** The machines that are linked with this one. */
   linked(): readonly string[];
+  /** Those of them that would still have what they lead. */
+  answering(): readonly string[];
 }
 
 export class KnownMachines {
@@ -150,8 +152,7 @@ export class KnownMachines {
   }
 
   /** The machine over which that one can be reached, itself when it is linked; undefined when there is no way. */
-  wayTo(nodeId: string): string | undefined {
-    const linked = this.port.linked();
+  wayTo(nodeId: string, linked = this.port.linked()): string | undefined {
     if (linked.includes(nodeId)) return nodeId;
     if (nodeId === this.port.nodeId || !this.port.isMember(nodeId)) return undefined;
     return linked.find((over) => {
@@ -162,6 +163,11 @@ export class KnownMachines {
 
   isOn(nodeId: string): boolean {
     return nodeId === this.port.nodeId || this.wayTo(nodeId) !== undefined;
+  }
+
+  /** The same, and nobody has taken over yet what it leads because it says nothing any more. */
+  isAnswering(nodeId: string): boolean {
+    return nodeId === this.port.nodeId || this.wayTo(nodeId, this.port.answering()) !== undefined;
   }
 
   /** Has that machine do something, also when it isn't linked with this one but with another. */

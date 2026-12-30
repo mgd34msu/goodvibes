@@ -564,6 +564,7 @@ export class ClusterService {
       nameOf: (nodeId) => this.coordinator.listNodes().find(({ id }) => id === nodeId)?.label ?? 'That machine',
       heardAt: (nodeId) => this.coordinator.listNodes().find(({ id }) => id === nodeId)?.lastHeartbeatAt ?? 0,
       linked: () => this.connectedPeerIds(),
+      answering: () => this.answeringPeerIds(),
     });
 
     // Refresh worker node liveness whenever verified encrypted mesh traffic arrives from a peer.

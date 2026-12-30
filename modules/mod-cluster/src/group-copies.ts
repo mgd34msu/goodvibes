@@ -16,6 +16,7 @@ const PART_BYTES = 512 * 1024;
 const SPEAKS_WITHIN_MS = 10_000;
 /** What couldn't be stored, for example because the disk was full, is asked for again. */
 const AGAIN_MS = 30_000;
+const LOOKS_AGAIN_MS = 1_000;
 
 const CopyFrameSchema = z.discriminatedUnion('what', [
   /** How far that machine has what this one has; without a cursor it has nothing yet. */
@@ -139,11 +140,28 @@ export class GroupCopies {
     return this.outgoing.has(`${name}\0${nodeId}`);
   }
 
-  /** Settles when all linked machines have what is here, or their links are lost. */
-  async untilTaken(name: string): Promise<void> {
-    while ([...this.outgoing].some(([key, to]) => key.startsWith(`${name}\0`) && !to.isDone)) {
-      await new Promise<void>((resolve) => { this.waiting.add(resolve); });
-    }
+  /** Settles when these linked machines have what is here, or their links are lost. Without `among` all of them. */
+  async untilTaken(name: string, among?: () => readonly string[]): Promise<void> {
+    const isBehind = (): boolean => {
+      const these = among?.();
+      return [...this.outgoing].some(([key, to]) => key.startsWith(`${name}\0`) && !to.isDone && (these?.includes(key.slice(name.length + 1)) ?? true));
+    };
+    // Nothing says when one of them stops being among them.
+    while (isBehind()) await this.settled(among ? LOOKS_AGAIN_MS : undefined);
+  }
+
+  /** Until something has come of what is on its way, or so long. */
+  private settled(withinMs?: number): Promise<void> {
+    return new Promise((resolve) => {
+      const settle = (): void => {
+        clearTimeout(timer);
+        this.waiting.delete(settle);
+        resolve();
+      };
+      const timer = withinMs === undefined ? undefined : setTimeout(settle, withinMs);
+      if (timer) unrefTimer(timer);
+      this.waiting.add(settle);
+    });
   }
 
   /**
@@ -160,16 +178,7 @@ export class GroupCopies {
         for (const [, to] of behind) to.hasTold = false;
         return;
       }
-      await new Promise<void>((resolve) => {
-        const settle = (): void => {
-          clearTimeout(timer);
-          this.waiting.delete(settle);
-          resolve();
-        };
-        const timer = setTimeout(settle, leftMs);
-        unrefTimer(timer);
-        this.waiting.add(settle);
-      });
+      await this.settled(leftMs);
     }
   }
 

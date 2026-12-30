@@ -5,6 +5,7 @@
 import { ASSISTANT_ELSEWHERE, type AssistantPart, type SessionEvent } from '@goodvibes/contracts';
 import { readRunTurn } from '@goodvibes/kernel';
 import type { Assistant, AssistantChat } from '@goodvibes/mod-assistant';
+import type { AssistantAbility } from './assistant-ability.ts';
 import type { AssistantChatCopy } from './assistant-chat-copy.ts';
 import type { AssistantFiles } from './assistant-files.ts';
 import type { ChannelReplies } from './channel-replies.ts';
@@ -28,6 +29,7 @@ export class AssistantPlace implements AssistantPart {
     /** The chat, the list and the settings, as they go to the other machines. */
     readonly copy: AssistantChatCopy,
     readonly files: AssistantFiles,
+    private readonly ability: AssistantAbility,
     private readonly channelReplies: Pick<ChannelReplies, 'takeUp'>,
     changed: () => void,
   ) {
@@ -158,6 +160,15 @@ export class AssistantPlace implements AssistantPart {
 
   mainMachine(): string | undefined {
     return this.assistant.settings.mainMachine;
+  }
+
+  isMainChosen(): boolean {
+    return this.assistant.settings.isMainChosen === true;
+  }
+
+  async canAnswer(): Promise<boolean> {
+    const chat = this.chat();
+    return chat !== undefined && this.ability.canAnswerIn(chat);
   }
 
   isAtWork(): boolean {

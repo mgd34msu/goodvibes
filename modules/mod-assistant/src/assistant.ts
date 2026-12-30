@@ -380,7 +380,7 @@ export class Assistant {
 
   /** The settings with these changes. */
   private changed(wanted: StartAssistant): AssistantSettings {
-    const settings = AssistantSettingsSchema.parse({ ...this.settings, ...wanted });
+    const settings = AssistantSettingsSchema.parse({ ...this.settings, ...(wanted.mainMachine === undefined ? {} : { isMainChosen: true }), ...wanted });
     if (wanted.look?.kind === 'picture' && this.store.get<KeptPicture>(PICTURE, ONE)?.id !== wanted.look.picture) {
       throw new Error('This picture is not there any more. Choose it again.');
     }

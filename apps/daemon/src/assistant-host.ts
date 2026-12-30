@@ -15,6 +15,7 @@ import { isLost } from '@goodvibes/documents/pages';
 import { picturesWithin } from '@goodvibes/documents/pictures';
 import type { AssistantModuleHost, AssistantModuleOptions, LookState, OutsideText } from '@goodvibes/mod-assistant';
 import { assistantFolder } from '@goodvibes/sandbox';
+import { AssistantAbility } from './assistant-ability.ts';
 import { chosenChannels } from './assistant-channels.ts';
 import { AssistantChatCopy } from './assistant-chat-copy.ts';
 import { dayForBriefing } from './assistant-day.ts';
@@ -44,7 +45,7 @@ export interface AssistantParts {
   readonly daemon: Pick<
     DaemonContext,
     'sink' | 'engine' | 'tools' | 'policy' | 'exposure' | 'live' | 'dataDir' | 'assistantMachines' | 'clusterBridges' | 'nativeDriver' | 'activeDriverSessions' | 'idleDriverSessions' | 'execution'
-    | 'cutOffWork' | 'isUnattended' | 'worksByItself' | 'whenToolsReady' | 'onAssistantPart' | 'projectStands' | 'assistantCards'
+    | 'cutOffWork' | 'isUnattended' | 'worksByItself' | 'whenToolsReady' | 'onAssistantPart' | 'projectStands' | 'assistantCards' | 'modelChoices' | 'pluginHost' | 'programAccounts'
   >;
   readonly begin: DaemonTurnPipeline['spawnDelegatedSession'];
   readonly tellDevices: DaemonChannelBridge['dispatchScopedPush'];
@@ -232,6 +233,7 @@ export function assistantOptions(parts: AssistantParts): AssistantModuleOptions 
         made.assistant,
         new AssistantChatCopy(daemon, made.assistant.store, () => { openChat(daemon, made.assistant.settings.name); }),
         new AssistantFiles(daemon, made.files),
+        new AssistantAbility(daemon),
         parts.channelReplies,
         tellApps,
       );

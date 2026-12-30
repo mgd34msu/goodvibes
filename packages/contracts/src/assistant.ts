@@ -164,6 +164,8 @@ export const AssistantSettingsSchema = z.object({
   channels: z.array(AssistantChannelSchema),
   /** The machine it works on whenever that one is on. Missing without a group. */
   mainMachine: z.string().min(1).optional(),
+  /** The user has chosen that machine. Until they do, it is the one they set the assistant up on. */
+  isMainChosen: z.boolean().optional(),
 });
 export type AssistantSettings = z.infer<typeof AssistantSettingsSchema>;
 
@@ -304,6 +306,10 @@ export interface AssistantPart {
   chat(): string | undefined;
   /** The machine it works on whenever that one is on. */
   mainMachine(): string | undefined;
+  /** Whether the user has chosen that one, so that it works there also when it can't answer there. */
+  isMainChosen(): boolean;
+  /** Whether it could answer on this machine: with the outside program of its chat, or the provider of its model. */
+  canAnswer(): Promise<boolean>;
   /** Whether a reply of it is being written on this machine, or it looks at something. */
   isAtWork(): boolean;
   /** Called at once when that has ended, before the next reply begins. Gives the way to stop. */

@@ -1,6 +1,7 @@
 /**
  * Which of the user's machines the assistant works on. The machines of a group elect one, and its main machine has it
- * whenever that one is on. It goes from one to the other between two replies, once the other one has everything. Two
+ * whenever that one is on. One that has the program or the provider of its chat goes before one that hasn't, unless the
+ * user has chosen the other. It goes from one to the other between two replies, once the other one has everything. Two
  * that can't see each other may both have it. When they meet again, one of them keeps it, and what both did becomes one.
  */
 import { randomUUID } from 'node:crypto';
@@ -32,8 +33,10 @@ const PLACE_KIND = 'machine.assistant';
 /** What each machine tells the others, for those that hear of it only over a third one, or when it is off. */
 const PlaceSchema = z.object({
   isHere: z.boolean(),
-  /** It is the main machine and has all it needs, but another one still has the assistant. */
+  /** It goes before the one that still has the assistant, and has all it needs. */
   isWaiting: z.boolean(),
+  /** It has the outside program of the assistant's chat, or the provider of its model. */
+  canAnswer: z.boolean().optional(),
   /** GoodVibes was stopped there in the middle of what the assistant was at. */
   isCutOff: z.boolean().optional(),
   /** The time zone of that computer. */
@@ -85,6 +88,9 @@ export class GroupAssistant implements AssistantMachines {
   private wasHere = false;
   /** GoodVibes was stopped here in the middle of what the assistant was at. */
   private isCutOff = false;
+  /** Undefined until it was looked at once. */
+  private canAnswer: boolean | undefined;
+  private isChecking = false;
   private leaving: Promise<void> | undefined;
   /** Ends the wait for the reply that is being written while the assistant is to go. */
   private goNow: (() => void) | undefined;
@@ -115,6 +121,7 @@ export class GroupAssistant implements AssistantMachines {
     this.hadChat = part?.chat() !== undefined;
     this.startCopying();
     this.tell();
+    void this.checkAbility();
   }
 
   connect(svc: ClusterService | null): void {
@@ -131,7 +138,7 @@ export class GroupAssistant implements AssistantMachines {
     }
     svc.shareAssistant({
       rules: {
-        owner: () => this.part?.mainMachine(),
+        claimOf: (nodeId) => this.claimOf(svc, nodeId),
         isAble: () => this.part?.chat() !== undefined && !this.hasToLeave(svc),
         isReady: () => this.isReady(svc),
         isFree: () => this.isFree(svc),
@@ -153,7 +160,11 @@ export class GroupAssistant implements AssistantMachines {
         for (const listener of [...this.comers]) listener({ nodeId, name: machineName(svc, nodeId) });
       }),
       // Who has it may just have been said.
-      group.onEnvelope(({ kind }) => { if (kind === 'election') queueMicrotask(() => this.noticeHolder(svc)); }),
+      group.onEnvelope(({ kind }) => {
+        if (kind !== 'election') return;
+        queueMicrotask(() => this.noticeHolder(svc));
+        void this.checkAbility();
+      }),
       svc.rows.onTaken(PLACE_KIND, () => this.look()),
     );
     this.startCopying();
@@ -200,11 +211,35 @@ export class GroupAssistant implements AssistantMachines {
   // The election
   // ---------------------------------------------------------------------------
 
+  /** The main machine that the user has chosen goes first, then those that can answer, and among equal ones the main machine. */
+  private claimOf(svc: ClusterService, nodeId: string): number {
+    const isMain = nodeId === this.part?.mainMachine();
+    const canAnswer = (nodeId === this.own ? this.canAnswer : undefined) ?? this.placeOf(svc, nodeId)?.canAnswer;
+    return (isMain && this.part?.isMainChosen() ? 4 : 0) + (canAnswer ? 2 : 0) + (isMain ? 1 : 0);
+  }
+
+  /** Nothing says when the program of its chat is installed here or removed, so it is looked at with each round of the election. */
+  private async checkAbility(): Promise<void> {
+    const { part } = this;
+    if (!part || this.isChecking) return;
+    this.isChecking = true;
+    try {
+      const canAnswer = await part.canAnswer();
+      if (this.part !== part || this.port.isEnding() || canAnswer === this.canAnswer) return;
+      this.canAnswer = canAnswer;
+      this.tell();
+    } catch (err) {
+      console.warn('[goodvibes-daemon] It could not be seen whether the assistant can answer on this machine:', err);
+    } finally {
+      this.isChecking = false;
+    }
+  }
+
   private isReady(svc: ClusterService): boolean {
     const hasAll = !svc.isLookingForPeers() && svc.copies.hasAll(COPY) && svc.copies.hasAll(FILES);
-    const isHeldBeyond = this.beyond(svc).some(({ isHere }) => isHere);
-    this.tell(hasAll && isHeldBeyond && this.part?.mainMachine() === this.own);
-    return hasAll && !isHeldBeyond;
+    const holders = this.beyond(svc).filter(({ isHere }) => isHere);
+    this.tell(hasAll && holders.some(({ nodeId }) => this.claimOf(svc, nodeId) < this.claimOf(svc, this.own)));
+    return hasAll && holders.length === 0;
   }
 
   /** Whether no other machine that would answer has it. The one that has it may have come in sight again since the election heard of it last. */
@@ -236,10 +271,11 @@ export class GroupAssistant implements AssistantMachines {
   }
 
   private hasToLeave(svc: ClusterService): boolean {
-    const main = this.part?.mainMachine();
-    if (main === this.own) return false;
-    return this.beyond(svc).some(({ nodeId, isHere, isWaiting }) => (
-      nodeId === main ? isHere || isWaiting : isHere && this.place === 'here' && nodeId < this.own));
+    const own = this.claimOf(svc, this.own);
+    return this.beyond(svc).some(({ nodeId, isHere, isWaiting }) => {
+      const claim = this.claimOf(svc, nodeId);
+      return claim === own ? isHere && this.place === 'here' && nodeId < this.own : claim > own && (isHere || isWaiting);
+    });
   }
 
   private take(svc: ClusterService): void {
@@ -251,7 +287,7 @@ export class GroupAssistant implements AssistantMachines {
   /** The machine the user has set it up on is the main one, until they choose another. */
   private becomeMain(svc: ClusterService): void {
     if (!this.part || this.part.mainMachine() !== undefined) return;
-    void this.change({ mainMachine: svc.group.nodeId }, 'The main machine of the assistant could not be stored');
+    void this.change({ mainMachine: svc.group.nodeId, isMainChosen: false },'The main machine of the assistant could not be stored');
   }
 
   private async change(settings: StartAssistant, problem: string): Promise<void> {
@@ -347,7 +383,17 @@ export class GroupAssistant implements AssistantMachines {
     // What it said when it still had one would keep the others from taking it.
     if (!hasChat && svc.rows.get(PLACE_KIND, this.own) === undefined) return;
     const isHere = hasChat && this.place === 'here';
-    svc.rows.put(PLACE_KIND, this.own, { isHere, isWaiting, ...(this.isCutOff && !isHere ? { isCutOff: true } : {}), zone: computerTimeZone() } satisfies Place);
+    svc.rows.put(PLACE_KIND, this.own, {
+      isHere,
+      isWaiting,
+      canAnswer: this.canAnswer ?? this.placeOf(svc, this.own)?.canAnswer ?? false,
+      ...(this.isCutOff && !isHere ? { isCutOff: true } : {}),
+      zone: computerTimeZone(),
+    } satisfies Place);
+  }
+
+  private placeOf(svc: ClusterService | undefined, nodeId: string): Place | undefined {
+    return PlaceSchema.safeParse(svc?.rows.get(PLACE_KIND, nodeId)?.value).data;
   }
 
   private move(place: 'here' | 'elsewhere'): void {
@@ -410,7 +456,7 @@ export class GroupAssistant implements AssistantMachines {
   /** The time zone of its main machine, by which it goes on any other one when the user hasn't named theirs. */
   mainZone(): string | undefined {
     const main = this.part?.mainMachine();
-    return main === undefined || main === this.own ? undefined : PlaceSchema.safeParse(this.svc?.rows.get(PLACE_KIND, main)?.value).data?.zone;
+    return main === undefined || main === this.own ? undefined : this.placeOf(this.svc, main)?.zone;
   }
 
   /**

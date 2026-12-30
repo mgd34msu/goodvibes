@@ -1144,7 +1144,7 @@ export abstract class ClusterGroupStateBase {
       },
       mayHandOn: (surfaceId, peerId) => !this.rulesOf(surfaceId) && this.leadRules?.mayHandOn(surfaceId, peerId) !== false,
       holdingsFor: (surfaceId) => this.leadRules?.holdingsFor(surfaceId),
-      ownerOf: (surfaceId) => this.rulesOf(surfaceId)?.owner(),
+      claimOf: (surfaceId, nodeId) => this.rulesOf(surfaceId)?.claimOf(nodeId) ?? 0,
       mayTakeOver: (surfaceId) => this.rulesOf(surfaceId)?.isReady() !== false,
       isAble: (surfaceId) => this.rulesOf(surfaceId)?.isAble() !== false,
     });

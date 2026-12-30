@@ -1,5 +1,5 @@
 export * from './salvage.ts';
-export { chatsInOrder, type ChatSearch, type FoundText, type FoundTexts } from './chat-search.ts';
+export { chatsInOrder, countsIn, type ChatSearch, type FoundText, type FoundTexts } from './chat-search.ts';
 export {
   buildFts5MatchQuery,
   EventSink,

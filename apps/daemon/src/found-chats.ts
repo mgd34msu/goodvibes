@@ -1,5 +1,5 @@
 import { foldedSearchTerms, foldSearchText, holdsEveryTerm, textAroundTerm, type FoundChats } from '@goodvibes/contracts';
-import { chatsInOrder, type ChatSearch, type EventSink } from '@goodvibes/kernel';
+import { chatsInOrder, countsIn, type ChatSearch, type EventSink } from '@goodvibes/kernel';
 
 interface CleanedHits {
   hits: number;
@@ -10,16 +10,16 @@ interface CleanedHits {
 export async function findCleanedChats(
   sink: EventSink, search: ChatSearch, clean: (text: string) => string, signal?: AbortSignal,
 ): Promise<FoundChats> {
-  const { query, limit, offset, sessionIds } = search;
+  const { query, limit, offset } = search;
   const terms = foldedSearchTerms(query);
   if (terms.length === 0) return { chats: [], total: 0 };
-  const allowed = sessionIds && new Set(sessionIds);
+  const counts = countsIn(search);
   const holds = (text: string): boolean => holdsEveryTerm(foldSearchText(text), terms);
   const found = new Map<string, CleanedHits>();
   for (let after: number | undefined = 0; after !== undefined;) {
     const { texts, next } = await sink.foundTexts(query, after, signal);
     for (const { sessionId, text: stored, score, at } of texts) {
-      if (allowed && !allowed.has(sessionId)) continue;
+      if (!counts(sessionId)) continue;
       const text = clean(stored);
       if (!holds(text)) continue;
       const known = found.get(sessionId);
@@ -32,7 +32,7 @@ export async function findCleanedChats(
     after = next;
   }
   const chats = chatsInOrder(sink.listSessions().flatMap(({ id, title: stored, updatedAt }) => {
-    if (allowed && !allowed.has(id)) return [];
+    if (!counts(id)) return [];
     const title = clean(stored);
     const isTitle = holds(title);
     const hits = found.get(id);

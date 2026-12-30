@@ -9,6 +9,8 @@ const GOES_ON_FROM = 0.35;
 /** So many frames in a row begin something. More while GoodVibes speaks, because its own voice may come back. */
 const BEGINS_AFTER = 3;
 const BEGINS_AFTER_OVER_SPEECH = 5;
+/** Whoever speaks over GoodVibes' voice has to be so much louder than what of it comes back. */
+const LOUDER_THAN_OWN = 1.4;
 /** The loudness of the last seconds tells how loud the room is by itself. */
 const REMEMBERED = 4_000 / FRAME_MS;
 
@@ -27,6 +29,9 @@ export interface Heard {
 export class Ears {
   private readonly levels: number[] = [];
   private loudest = 0;
+  /** So loud its own voice came back out of the loudspeaker. */
+  private own = 0;
+  private most = 0;
   private inRow = 0;
   private quiet = 0;
   private isVoice = false;
@@ -40,6 +45,11 @@ export class Ears {
     this.levels.length = 0;
     this.loudest = this.inRow = this.quiet = 0;
     this.isVoice = false;
+  }
+
+  /** What has just been heard was its own voice. */
+  wasOwnVoice(): void {
+    this.own = Math.max(this.own, this.most);
   }
 
   private byLoudness(level: number, isOverSpeech: boolean): boolean {
@@ -56,9 +66,12 @@ export class Ears {
     const isLikeVoice = this.detector
       ? this.detector.next(frame) >= (this.isVoice ? GOES_ON_FROM : BEGINS_FROM)
       : this.byLoudness(level, isOverSpeech);
-    this.inRow = isLikeVoice ? this.inRow + 1 : 0;
+    const isTooSoft = isOverSpeech && !this.isVoice && level < this.own * LOUDER_THAN_OWN;
+    this.inRow = isLikeVoice && !isTooSoft ? this.inRow + 1 : 0;
     this.quiet = isLikeVoice ? 0 : this.quiet + 1;
     const begins = !this.isVoice && this.inRow >= (isOverSpeech ? BEGINS_AFTER_OVER_SPEECH : BEGINS_AFTER);
+    if (this.inRow === 1 && !this.isVoice) this.most = 0;
+    if (isLikeVoice) this.most = Math.max(this.most, level);
     if (begins) this.isVoice = true;
     // A single frame between two words says nothing
     else if (this.isVoice && this.quiet >= 2) this.isVoice = false;

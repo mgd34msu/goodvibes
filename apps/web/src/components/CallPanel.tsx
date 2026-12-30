@@ -11,8 +11,14 @@ import { SpeechServices } from './SpeechServices.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 import '../styles/call.css';
 
-/** What goes on in it, in a word or two. The chat knows what the agent does. */
-function useWord(call: CallNow, store: ClientStore): string {
+interface GoesOn {
+  /** In a word or two. */
+  readonly word: string;
+  readonly more?: string;
+}
+
+/** What goes on in it. The chat knows what the agent does. */
+function useGoesOn(call: CallNow, store: ClientStore): GoesOn {
   const status = useClientStore(store, ({ sessions }) => sessions.find(({ id }) => id === call.sessionId)?.status);
   const isAtWork = status === 'running' || status === 'waiting_approval';
   const { settle } = call;
@@ -23,17 +29,17 @@ function useWord(call: CallNow, store: ClientStore): string {
     wasAtWork.current = isAtWork;
   }, [isAtWork, settle]);
   switch (call.phase) {
-    case 'starting': return 'Starting the call…';
-    case 'away': return 'GoodVibes can\'t be reached. The call goes on by itself.';
-    case 'taken': return 'Something else has the microphone. The call goes on after that.';
-    case 'over': return 'The call is over';
-    case 'speaking': return 'Speaking';
-    case 'hearing': return 'Hears you';
+    case 'starting': return { word: 'Starting the call…' };
+    case 'away': return { word: 'No connection', more: 'GoodVibes can\'t be reached. The call goes on by itself.' };
+    case 'taken': return { word: 'On hold', more: 'Something else has the microphone. The call goes on after that.' };
+    case 'over': return { word: 'The call is over' };
+    case 'speaking': return { word: 'Speaking' };
+    case 'hearing': return { word: 'Hears you' };
     default:
-      if (status === 'waiting_approval') return 'Waits for your answer in the chat';
-      if (call.phase === 'thinking') return 'Thinking';
-      if (isAtWork) return call.isMuted ? 'Working, and you are muted' : 'Working. You can go on talking.';
-      return call.isMuted ? 'You are muted' : 'Listening';
+      if (status === 'waiting_approval') return { word: 'Waits for you', more: 'Something in the chat needs your answer.' };
+      if (call.phase === 'thinking') return { word: 'Thinking' };
+      if (isAtWork) return call.isMuted ? { word: 'Working', more: 'You are muted.' } : { word: 'Working', more: 'You can go on talking.' };
+      return { word: call.isMuted ? 'You are muted' : 'Listening' };
   }
 }
 
@@ -129,7 +135,7 @@ interface CallShown {
 
 export function CallPanel({ call, store, onNotify }: CallShown & { readonly onNotify: Notify }) {
   const { client, phase, heard, says, notes, lacks, unsent, why, isOff } = call;
-  const word = useWord(call, store);
+  const { word, more } = useGoesOn(call, store);
   const length = useLength(call.begunAt);
   const isOver = phase === 'over';
   if (isOver && isOff) {
@@ -157,6 +163,7 @@ export function CallPanel({ call, store, onNotify }: CallShown & { readonly onNo
         ) : <Buttons call={call} />}
       </div>
       {why && <div className="gv-text-danger">{why}</div>}
+      {more && <div className="gv-muted">{more}</div>}
       {(says || heard) && <p className={`gv-call-words ${says ? '' : 'of-user'}`}>{says || heard}</p>}
       {unsent && (
         <div className="gv-row-between">
@@ -173,7 +180,7 @@ export function CallPanel({ call, store, onNotify }: CallShown & { readonly onNo
 /** While another chat or page is open. */
 export function CallBar({ call, store, onOpen }: CallShown & { readonly onOpen: () => void }) {
   const title = useClientStore(store, ({ sessions }) => sessions.find(({ id }) => id === call.sessionId)?.title);
-  const word = useWord(call, store);
+  const { word } = useGoesOn(call, store);
   const { phase, why, isOff } = call;
   return (
     <section className="gv-call gv-call-bar" aria-label="Call">

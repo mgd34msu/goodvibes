@@ -53,11 +53,11 @@ export interface CallBegin {
 
 export function startCall(begin: CallBegin, show: (state: CallState) => void, state: CallState): CallControls {
   const call = new Call(begin, show, state);
-  void call.run().catch((err: unknown) => call.fail(errMsg(err)));
+  void call.run();
   return call.controls;
 }
 
-type NoteOf = 'hearing' | 'speaking' | 'voice' | 'background' | 'android' | `instead ${string}`;
+type NoteOf = 'hearing' | 'speaking' | 'voice' | 'echo' | 'background' | 'android' | `instead ${string}`;
 
 class Call {
   private readonly client: GoodVibesClient;
@@ -174,7 +174,11 @@ class Call {
 
   // Its course
 
-  async run(): Promise<void> {
+  run(): Promise<void> {
+    return this.start().catch((err: unknown) => this.onError(err));
+  }
+
+  private async start(): Promise<void> {
     const { context } = this.at;
     if (!context) {
       this.fail('This browser can\'t play the answers');
@@ -274,7 +278,7 @@ class Call {
     if (this.isOver) return;
     // The service was restarted, or has not heard of this app for a while
     if (isRefused(err, 'CALL_OVER')) void this.takeUpAgain().catch((why: unknown) => this.onError(why));
-    else if (isUnknownMethod(err)) this.fail('Voice is not switched on in GoodVibes\' settings', true);
+    else if (isUnknownMethod(err)) this.fail(errMsg(err), true);
     else this.fail(errMsg(err));
   }
 
@@ -296,7 +300,7 @@ class Call {
     }
   }
 
-  fail(why: string, isOff = false): void {
+  private fail(why: string, isOff = false): void {
     this.end(why, isOff);
   }
 
@@ -503,13 +507,17 @@ class Call {
         return;
       case 'nothing':
         this.closesBy(one.utterance);
+        if (one.isOwnVoice) {
+          this.ears.wasOwnVoice();
+          this.note('echo', 'GoodVibes hears its own voice from the loudspeaker. With a headset it hears you better while it speaks.');
+        }
         if (this.isHearing) this.wasNothing = true;
         else speaker?.goOn();
         this.update({ heard: '' });
         return;
       case 'speech':
         this.isAwaited = false;
-        if (one.sound) this.notes.delete('speaking');
+        if (one.sound) for (const of of ['speaking', 'voice'] as const) this.notes.delete(of);
         if (one.noVoiceFor !== undefined) this.note('voice', `No speech service has a voice for ${one.noVoiceFor}, so the browser reads it.`);
         if (this.isHearing) speaker?.hold();
         speaker?.say(one);

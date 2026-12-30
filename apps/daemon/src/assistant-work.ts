@@ -293,8 +293,8 @@ export class AssistantWork {
    * An agent or a look asks the user to do something in the browser, also one of an agent. It is to be called for each time.
    * What it gives back is called once that is over.
    */
-  askInBrowser(sessionId: string, what: string, id: string = randomUUID()): () => void {
-    const card = `browser:${id}`;
+  askInBrowser(sessionId: string, what: string): () => void {
+    const card = `browser:${randomUUID()}`;
     this.askedInBrowser.set(card, sessionId);
     this.ask(card, sessionId, what, IN_BROWSER);
     return () => {
@@ -328,18 +328,20 @@ export class AssistantWork {
   /** To be called when something else is asked on other machines. The chat hears of an agent there from the machine that sent it. */
   noteElsewhere(): void {
     if (this.isOff()) return;
-    const { approvals, secretPrompts } = this.daemon.sink.listAskedElsewhere();
+    const { sink, live: { assistantBrowsers }, assistantCards } = this.daemon;
+    const { approvals, secretPrompts } = sink.listAskedElsewhere();
     const asked = [
-      ...approvals.map(({ id, summary, elsewhere }) => ({ id, what: summary, agentId: elsewhere?.agentId })),
-      ...secretPrompts.map(({ id, label, elsewhere }) => ({ id, what: label, agentId: elsewhere?.agentId })),
+      ...approvals.map(({ id, summary, elsewhere }) => ({ id, what: summary, agentId: elsewhere?.agentId, where: ON_CARD })),
+      ...secretPrompts.map(({ id, label, elsewhere }) => ({ id, what: label, agentId: elsewhere?.agentId, where: ON_CARD })),
+      ...(assistantBrowsers?.asked() ?? []).map((each) => ({ ...each, where: IN_BROWSER })),
     ];
-    for (const { id, what, agentId } of asked) {
+    for (const { id, what, agentId, where } of asked) {
       if (agentId === undefined || this.askedElsewhere.has(id) || !this.rootOf(agentId)) continue;
       this.askedElsewhere.set(id, agentId);
-      this.ask(id, agentId, what);
+      this.ask(id, agentId, what, where);
     }
     for (const [id, agentId] of [...this.askedElsewhere]) {
-      if (asked.some((card) => card.id === id) || this.daemon.assistantCards.isAskedElsewhere(id)) continue;
+      if (asked.some((card) => card.id === id) || assistantCards.isAskedElsewhere(id) || assistantBrowsers?.isAsked(id)) continue;
       this.askedElsewhere.delete(id);
       this.answered(id, agentId);
     }

@@ -201,9 +201,15 @@ export class BrowserViews {
         pages: pages.length,
         title: this.names.get(pageId)?.title || (pages.find((page) => page.pageId === pageId)?.title ?? ''),
         ...(taken ? { takenOverAt: taken.since } : {}),
-        ...(asks ? { asks: asks.text } : {}),
+        ...(asks ? { asks: asks.text, askedAt: asks.at } : {}),
       };
     });
+  }
+
+  /** The user has the browser of this chat, or is to do something in it. */
+  isWithUser(chat: string): boolean {
+    const use = this.chats.get(chat);
+    return use?.taken !== undefined || use?.asks !== undefined;
   }
 
   /* What the agent does */
@@ -517,7 +523,8 @@ export class BrowserViews {
     }
     const ms = Math.max(1, took - (Number.isFinite(window.roundTrip) ? window.roundTrip : 0));
     const rate = window.sent / ms;
-    window.rate = window.rate === undefined ? rate : (window.rate + rate) / 2;
+    // A line that has become slow is taken as slow at once: the next large picture would hold up all else on it for seconds.
+    window.rate = window.rate === undefined ? rate : Math.min(rate, (window.rate + rate) / 2);
     const { width, height, density } = window.size;
     const forSharp = (width * height * density ** 2 * SHARP_BYTES) / window.rate;
     // It has to be clearly faster before the pictures get larger, so that they don't go back and forth.
@@ -698,12 +705,14 @@ export class BrowserViews {
     }
     this.release(chat);
     this.placeWindowsOf(chat);
+    if (asks && (!isAwaited || asks.over)) {
+      const told = `The user has handed the browser back${was === 'busy' ? '' : ', without doing anything on the page'}. You had asked them: "${asks.text}" `
+        + `Look at page ${this.agentPageOf(chat) ?? asks.pageId} again with browser_snapshot, and go on from there.`;
+      if (asks.over) asks.over(told);
+      else this.options.onDone?.(chat, told);
+    }
+    // By then the chat goes on, so nobody takes it to be at rest.
     this.changed();
-    if (!asks || (isAwaited && !asks.over)) return;
-    const told = `The user has handed the browser back${was === 'busy' ? '' : ', without doing anything on the page'}. You had asked them: "${asks.text}" `
-      + `Look at page ${this.agentPageOf(chat) ?? asks.pageId} again with browser_snapshot, and go on from there.`;
-    if (asks.over) asks.over(told);
-    else this.options.onDone?.(chat, told);
   }
 
   /** Lets the agent's steps go on that wait. */

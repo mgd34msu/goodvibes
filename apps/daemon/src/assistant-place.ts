@@ -167,8 +167,10 @@ export class AssistantPlace implements AssistantPart {
     const session = chat && sink.getSession(chat.sessionId);
     if (!session) return false;
     return session.status === 'running' || session.status === 'waiting_approval' || assistant.isLooking()
-      // A question can stand after the reply, and a purchase goes to its end where it was begun.
+      // A question can stand after the reply, the user can be in its browser or asked to go there, and a purchase goes to its
+      // end where it was begun.
       || sink.listApprovals(true).some(({ sessionId }) => sessionId === chat.sessionId)
+      || live.activeBrowserHandle?.views.isWithUser(chat.sessionId) === true
       || live.activePaymentsHandle?.windows.isBuyingIn(chat.sessionId) === true;
   }
 

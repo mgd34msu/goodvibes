@@ -3,7 +3,7 @@
  * them takes the answer. The card stays with the machine that asks: the others only show it, and pass the answer on to it.
  * What the assistant asks in its own chat goes to the other machines with the chat.
  */
-import { ApprovalRecordSchema, ASSISTANT_CHAT_ID, OneUseSecretPromptRecordSchema, RefusedError, type AskingMachine, type RpcOutcome } from '@goodvibes/contracts';
+import { ApprovalRecordSchema, ASSISTANT_CHAT_ID, OneUseSecretPromptRecordSchema, RefusedError, type AskingMachine, type RpcCall, type RpcOutcome } from '@goodvibes/contracts';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import { z } from 'zod';
 import { answeredCard } from './assistant-chat-calls.ts';
@@ -127,13 +127,14 @@ export class AssistantCards {
   }
 
   /** What the machine says that asks this, once it has the answer. Undefined when it isn't asked on another one. */
-  answer(method: string, params: unknown, signal: AbortSignal | undefined): Promise<unknown> | undefined {
+  answer(method: string, params: unknown, call: RpcCall): Promise<unknown> | undefined {
     const { svc } = this;
     const id = answeredCard(method, params);
     if (!svc || id === undefined || isRestrictedDevicePrincipal(requestPrincipalStorage.getStore())) return undefined;
     const { approvals, secretPrompts } = this.daemon.sink.listAskedElsewhere();
     const on = [...approvals, ...secretPrompts].find((card) => card.id === id)?.elsewhere;
-    return on && this.passOn(svc, on, { method, params }, signal);
+    // Only a call whose signal somebody has asked for says that it can be stopped.
+    return on && this.passOn(svc, on, { method, params }, call.signal);
   }
 
   private async passOn(svc: ClusterService, on: AskingMachine, call: z.infer<typeof PassedSchema>, signal: AbortSignal | undefined): Promise<unknown> {

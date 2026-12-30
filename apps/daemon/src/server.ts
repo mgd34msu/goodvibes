@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, rmSync, statSync, watch } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -114,6 +114,7 @@ import {
 } from './auth-principals.ts';
 import { AnswersAhead } from './answers-ahead.ts';
 import { AnswersInCalls } from './answers-in-calls.ts';
+import { AssistantBrowsers } from './assistant-browsers.ts';
 import { AssistantCards } from './assistant-cards.ts';
 import { ARRIVED_CALL, chosenChannels } from './assistant-channels.ts';
 import { isForAssistant, placeOfAssistantCall } from './assistant-chat-calls.ts';
@@ -403,6 +404,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     assistantPlace: null,
     assistantWork: null,
     assistantHandoff: null,
+    assistantBrowsers: null,
     areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
     secretListeners: new Set(),
@@ -806,12 +808,16 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       untilKept: (run) => secrets.following(run),
       placeOf: (method, params, call, key) => {
         if (!daemonCtxRef) return undefined;
-        const answer = daemonCtxRef.assistantCards.answer(method, params, call.signal);
+        const answer = daemonCtxRef.assistantCards.answer(method, params, call) ?? live.assistantBrowsers?.answer(method, params, call);
         return answer ? { answer } : placeOfAssistantCall(sink, daemonCtxRef.assistantMachines, method, params, call, key);
       },
       onListChanged: (list) => {
         if (live.daemonStopped) return;
         if (list === 'watchers') copiedHome.changed();
+        if (list === 'browser') {
+          live.assistantBrowsers?.note();
+          live.assistantPlace?.lookRest();
+        }
         const event = { type: 'list.updated', list };
         const named = list === 'machines' ? { ...event, computerName: sink.computerName() } : event;
         cleanupRefs.auth?.broadcastCustomEvent((principal) => (mayKnowComputer(principal) ? named : event));
@@ -972,6 +978,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       onSignedOut: (isGone) => {
         live.mailFiles?.forget(isGone);
         live.activeBrowserHandle?.views.forgetDevices(isGone);
+        live.assistantBrowsers?.forgetDevices(isGone);
       },
       shareSignIns: {
         restore: (cookie) => daemonCtxRef?.shareAndRooms?.restoreShareSignIn(cookie) ?? null,
@@ -1787,6 +1794,20 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       projects: async () => knownProjects.list(),
     });
     const assistantCards = new AssistantCards({ sink, live }, (method, params) => registry.invoke(method, params));
+    const assistantBrowsers = new AssistantBrowsers({ sink, live, engine, assistantMachines }, {
+      invoke: async (method, params, signal) => {
+        const callId = randomUUID();
+        const stop = (): void => { registry.stopCall('owner', callId); };
+        signal.addEventListener('abort', stop, { once: true });
+        try {
+          return await registry.invoke(method, params, undefined, undefined, 'owner', callId);
+        } finally {
+          signal.removeEventListener('abort', stop);
+        }
+      },
+      changed: () => registry.listChanged('browser'),
+    });
+    live.assistantBrowsers = assistantBrowsers;
     const waysToMachines = new WaysToMachines({
       sink, live, host, managedPolicy, tailscaleOrigins, getBoundPort, relayUrl: readConfiguredRelayUrl, onSetting: subscribeSetting,
     });
@@ -1854,10 +1875,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       onAssistantPart: (part) => {
         assistantMachines.setPart(part);
         assistantCards.note();
+        assistantBrowsers.note();
       },
       connectMachines: (svc) => {
         assistantMachines.connect(svc);
         assistantCards.connect(svc);
+        assistantBrowsers.connect(svc);
         knownProjects.connect(svc);
         projectStands.connect(svc);
         sharedLists.connect(svc);

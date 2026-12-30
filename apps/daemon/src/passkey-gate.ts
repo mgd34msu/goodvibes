@@ -75,7 +75,7 @@ function isCalendarFilePart(method: string, params: unknown): boolean {
 
 /** Everything but reading and the parts above asks. Only this decides it: no module or plugin can say it of its calls. */
 export function needsPasskey(
-  { method, riskClass, params, holder }: CallFromElsewhere, live: Pick<DaemonLiveServices, 'voice' | 'mailFiles' | 'remoteAccessService' | 'activeBrowserHandle'>,
+  { method, riskClass, params, holder }: CallFromElsewhere, live: Pick<DaemonLiveServices, 'voice' | 'mailFiles' | 'remoteAccessService' | 'activeBrowserHandle' | 'assistantBrowsers'>,
 ): boolean {
   if (riskClass === 'read' || isCalendarFilePart(method, params)) return false;
   // A device that was let make its first one has none to confirm that with
@@ -83,7 +83,7 @@ export function needsPasskey(
   if (MAIL_FILES.has(method)) return live.mailFiles?.covers(method, params, holder) !== true;
   if (method === IN_THE_BROWSER) {
     const viewId = params && typeof params === 'object' && 'viewId' in params ? params.viewId : undefined;
-    return live.activeBrowserHandle?.views.covers(viewId, holder) !== true;
+    return live.activeBrowserHandle?.views.covers(viewId, holder) !== true && live.assistantBrowsers?.covers(viewId, holder) !== true;
   }
   if (!PARTS.has(method)) return true;
   // The dictation or the call of another device is no part of what this one has asked for

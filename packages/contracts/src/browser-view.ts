@@ -25,8 +25,12 @@ export interface BrowsedChat {
   readonly title: string;
   /** Since when the user has the browser. */
   readonly takenOverAt?: number | undefined;
-  /** The agent can't go on without the user: what it asked them to do there. */
+  /** The agent can't go on without the user: what it asked them to do there, and when. */
   readonly asks?: string | undefined;
+  readonly askedAt?: number | undefined;
+  /** For a chat on another of the user's machines, which the apps don't know: the one it works for, and what it is called. */
+  readonly under?: string | undefined;
+  readonly agent?: string | undefined;
 }
 
 export interface BrowserTab {

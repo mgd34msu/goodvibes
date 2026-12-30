@@ -78,8 +78,9 @@ export function assistantLine(state: AssistantState, chat: AssistantDoes, now = 
     : chat === 'writes' ? 'Writing…'
       : first ? `${first.title}${more.length > 0 ? ` and ${more.length} more` : ''}`
         : settings.isPaused ? 'Paused'
-          // Within a day the time alone says when, and later the day is enough
-          : nextLookAt !== undefined && nextLookAt > now ? `Next look ${nextLookAt - now < DAY_MS ? clockTime(nextLookAt) : nearDay(nextLookAt, now)}` : '';
+          // Today and in the night after it the time alone says when, and later the day is enough
+          : nextLookAt !== undefined && nextLookAt > now
+            ? `Next look ${isSameDay(nextLookAt, now) || nextLookAt - now < DAY_MS / 2 ? clockTime(nextLookAt) : nearDay(nextLookAt, now)}` : '';
   const on = machine && !machine.isThisOne ? `On ${machine.name}` : '';
   return [does, on].filter(Boolean);
 }

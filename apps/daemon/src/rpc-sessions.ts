@@ -126,6 +126,7 @@ import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts'
 import { storedPeerToken } from './opt-in-catalog.ts';
 import type { PlaceOfComputer } from './other-computer.ts';
 import { noteChosenModel } from './pinned-models.ts';
+import { ProjectMoves } from './project-moves.ts';
 import { refusedByHook, refusedByPlugin } from './refused-by-hook.ts';
 import { checkpointOf, checkpointsMadeWith } from './safety-checkpoints.ts';
 import { roomForTexts } from './texts-in-window.ts';
@@ -269,6 +270,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     await idleDriverSessions.closeOf(sessionId);
     await nativeDriver?.evictSession(sessionId).catch(() => {});
   };
+
+  const projectMoves = new ProjectMoves(daemon);
 
   const resolveSessionWorktreePath = (projectId: string, rawWorktreePath: string): string => {
     const caller = requestPrincipalStorage.getStore();
@@ -534,12 +537,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'session.update',
     riskClass: 'write',
-    description: 'Update session title, place in the list (pinned, archived), driver, model with its options, or worktree',
+    description: 'Update session title, place in the list (pinned, archived), project, driver, model with its options, or worktree',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       title: z.string().optional(),
       pinned: z.boolean().optional(),
       archived: z.boolean().optional(),
+      /** Moves the chat to another project, whose folder it works in from then on. One at work moves when that is done, as `notice` says. */
+      projectId: z.string().min(1).optional(),
       driverId: DriverIdSchema.optional(),
       model: z.string().nullable().optional(),
       /** What changes for the model, by the ids `drivers.models` gives; `null` leaves it to the program. */
@@ -551,17 +556,21 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       worktreePath: z.string().optional(),
       branchName: z.string().optional(),
     }),
-    handler: async ({ pinned, archived, ...p }) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+    handler: async ({ pinned, archived, projectId, ...p }) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
-      if (pinned !== undefined || archived !== undefined) {
-        const placed = engine.placeSession(p.sessionId, { pinned, archived });
-        if (Object.values(p).filter((value) => value !== undefined).length === 1) {
-          return sanitizeSessionRecordForPrincipal(placed, caller, buildExportRedactionContext());
-        }
+      if (projectId !== undefined) {
+        if (caller?.sessionId !== undefined) throw notAllowed(whyNot(caller));
+        if (!isPrincipalAllowedProject(caller, projectId)) throw notAllowed(whyNotThat(caller));
       }
+      if (pinned !== undefined || archived !== undefined) engine.placeSession(p.sessionId, { pinned, archived });
+      const aboutMove = projectId === undefined ? undefined : await projectMoves.move(p.sessionId, projectId);
       const existing = sink.getSession(p.sessionId);
       if (!existing) throw noSuchChat();
+      const isPlacedOnly = (pinned ?? archived ?? projectId) !== undefined && Object.values(p).filter((value) => value !== undefined).length === 1;
+      if (isPlacedOnly) {
+        return { ...sanitizeSessionRecordForPrincipal(existing, caller, buildExportRedactionContext()), ...(aboutMove ? { notice: aboutMove } : {}) };
+      }
       if (existing.status === 'closed') {
         throw new Error(CHAT_IS_CLOSED);
       }
@@ -633,7 +642,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       return {
         ...sanitizeSessionRecordForPrincipal(result, caller, buildExportRedactionContext()),
-        ...(moved?.notice ? { notice: moved.notice } : {}),
+        ...(aboutMove ?? moved?.notice ? { notice: [aboutMove, moved?.notice].filter(Boolean).join(' ') } : {}),
       };
     }),
   });

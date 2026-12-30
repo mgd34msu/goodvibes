@@ -29,7 +29,7 @@
     bottom: calc(100% - var(--gv-box) + var(--gv-notices-from) + var(--gv-notices-edge));
     max-height: min(340px, 100dvh - var(--gv-notices-from) - var(--gv-notices-edge) - 60px);
   }
-  :root[data-notices='box'] .gv-options-menu {
+  :root[data-notices='box'] .gv-options-menu:not(.below) {
     bottom: calc(var(--gv-notices-from) + var(--gv-notices-edge));
     max-height: min(560px, 100dvh - var(--gv-notices-from) - var(--gv-notices-edge) - 8px);
   }
@@ -69,10 +69,10 @@
     max-height: min(340px, 100dvh - var(--gv-notices-from) - var(--gv-notices) - 60px);
   }
   :root[data-notices] :is(.gv-sidebar, .gv-inspector) { bottom: var(--gv-notices-edge); }
-  :root[data-notices] .gv-options-menu { bottom: max(var(--gv-options-bottom), var(--gv-notices-edge)); }
+  :root[data-notices] .gv-options-menu:not(.below) { bottom: max(var(--gv-options-bottom), var(--gv-notices-edge)); }
   :root[data-notices] :is(.gv-settings-backdrop, .gv-import-backdrop)::after { min-height: var(--gv-notices-edge); }
 }
 
 @media (max-width: 720px) {
-  :root[data-notices] .gv-options-menu { bottom: var(--gv-notices-edge); max-height: calc(85dvh - var(--gv-notices-edge)); }
+  :root[data-notices] .gv-options-menu:is(.below, :not(.below)) { bottom: var(--gv-notices-edge); max-height: calc(85dvh - var(--gv-notices-edge)); }
 }

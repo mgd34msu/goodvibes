@@ -875,7 +875,7 @@ export function authorizePrincipalSessionScope(
 
   if (SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS.has(method)) {
     if (!isOwn(textOf('sessionId'))) return denied;
-    if (method === 'session.update' && (paramsObj?.['worktreePath'] !== undefined || paramsObj?.['cwd'] !== undefined)) return ONLY_ITS_FOLDER;
+    if (method === 'session.update' && ['worktreePath', 'cwd', 'projectId'].some((key) => paramsObj?.[key] !== undefined)) return ONLY_ITS_FOLDER;
     if (method === 'git.checkpoint.create' && !isInOwnFolder()) return ONLY_ITS_FOLDER;
     return null;
   }
@@ -1709,7 +1709,9 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
       if (deps.isShareLinkActive && !deps.isShareLinkActive(principal.shareId)) {
         return null;
       }
-      return attachRedactionProvider(principal);
+      // The chat can have been moved to another project since the link was opened.
+      const projectId = principal.sessionId ? deps.sink.getSession(principal.sessionId)?.projectId : undefined;
+      return attachRedactionProvider(projectId === undefined || projectId === principal.workspaceId ? principal : { ...principal, workspaceId: projectId });
     }
     if (inferredSource === 'oidc' || (entry.principal?.kind === 'user' && entry.principal.authSource === 'oidc')) {
       const principal = entry.principal;

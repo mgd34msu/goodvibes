@@ -1530,6 +1530,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           INSERT INTO sessions (id, project_id, parent_session_id, title, driver_id, model, options_json, worktree_path, branch_name, active_leaf_id, origin_node_id, lease_fencing_token, status, active_turn_id, last_usage_json, created_at, updated_at, pinned, archived)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
+            project_id = excluded.project_id,
             parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
             title = excluded.title,
             driver_id = excluded.driver_id,

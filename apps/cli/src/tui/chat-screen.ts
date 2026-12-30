@@ -1,8 +1,9 @@
-/** What can be done with one chat of the list, as pages of the terminal app: open, rename, pin, archive and delete it, compare it with its branches, and let it go on. */
+/** What can be done with one chat of the list, as pages of the terminal app: open, rename, move, pin, archive and delete it, compare it with its branches, and let it go on. */
 import {
   collectBranchLineage,
   deleteChatText,
   goOnNow,
+  moveChat,
   nameOfProgram,
   placeChat,
   removeLeftWorktrees,
@@ -12,7 +13,7 @@ import {
   type ChatPlace,
   type LeftWorktree,
 } from '@goodvibes/client-runtime';
-import { shortTitle, type SessionRecord } from '@goodvibes/contracts';
+import { shortTitle, type ProjectRecord, type SessionRecord } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import { ChatComparison } from './chat-comparison.ts';
 import { showListAgain, type SessionsModal } from './found-chats.ts';
@@ -23,7 +24,7 @@ import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 type ListedChat = Pick<SessionModalEntry, 'id' | 'title' | 'driverId'>;
 type Page =
-  | { readonly at: 'chat' | 'delete' | 'branches' }
+  | { readonly at: 'chat' | 'delete' | 'branches' | 'projects' }
   /** The chat beside one it was forked from or that was forked from it. */
   | { readonly at: 'compared'; readonly other: SessionRecord; readonly comparison: ChatComparison }
   /** The chat is deleted, and these are still there. */
@@ -87,6 +88,17 @@ class ChatScreen extends PagesScreen<Page> {
         title: 'Compare It With',
         lines: [],
         rows: this.branchesOf(chat).map((other) => ({ id: other.id, label: nameOf(other), run: () => this.compare(other) })),
+      };
+      case 'projects': return {
+        title: 'Move It To',
+        lines: [{ text: 'It works in the folder of that project from then on.' }],
+        rows: this.client.getState().projects.map((project) => ({
+          id: project.id,
+          label: sanitizeDisplayText(project.name),
+          detail: sanitizeDisplayText(project.path),
+          right: project.id === chat.projectId ? 'it is here' : undefined,
+          run: () => this.move(chat, project),
+        })),
       };
       case 'compared': return this.comparedView(chat, this.branchesOf(chat).find(({ id }) => id === page.other.id), page.comparison);
     }
@@ -165,6 +177,7 @@ class ChatScreen extends PagesScreen<Page> {
           }),
         },
         ...this.compareRows(this.branchesOf(chat)),
+        ...this.moveRows(chat),
         chat.pinned
           ? place('Unpin it', { pinned: false }, 'It stands among the others again.')
           : place('Pin it above the others', { pinned: true }, 'It stands above the others now.'),
@@ -182,6 +195,19 @@ class ChatScreen extends PagesScreen<Page> {
     return [branches.length === 1
       ? { id: 'compare', label: `Compare it with "${nameOf(first)}"`, run: () => this.compare(first) }
       : { id: 'compare', label: 'Compare it with…', right: `${branches.length} branches`, run: () => this.open({ at: 'branches' }) }];
+  }
+
+  private moveRows({ projectId }: SessionRecord): readonly Row[] {
+    const { projects, rights } = this.client.getState();
+    // Only on a connection that may do everything.
+    if (projects.length < 2 || rights !== undefined) return [];
+    const here = projects.find(({ id }) => id === projectId);
+    return [{ id: 'move', label: 'Move it to another project…', right: here && `now in ${sanitizeDisplayText(here.name)}`, run: () => this.open({ at: 'projects' }) }];
+  }
+
+  private move(chat: SessionRecord, project: ProjectRecord): void {
+    this.back();
+    if (project.id !== chat.projectId) this.work('Moving it', () => moveChat(this.call, chat.id, project));
   }
 
   private rename(sessionId: string, title: string): void {

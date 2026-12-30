@@ -1,5 +1,5 @@
-/** Where a chat stands in the list: pinned above the others, or only among the archived ones. The service keeps it for all apps. */
-import type { SessionRecord } from '@goodvibes/contracts';
+/** Where a chat stands in the list: pinned above the others, only among the archived ones, and in which project. The service keeps it for all apps. */
+import type { ProjectRecord, SessionRecord } from '@goodvibes/contracts';
 import type { ProgramRpcCall } from './program-models.ts';
 
 export interface ChatPlace {
@@ -7,10 +7,18 @@ export interface ChatPlace {
   readonly archived?: boolean | undefined;
 }
 
+const TOO_OLD = 'GoodVibes on that computer is too old to keep this. Update it there first.';
+
 /** Pins or archives a chat, or takes that back. An older service answers as if it had done it. */
 export async function placeChat(call: ProgramRpcCall, sessionId: string, place: ChatPlace): Promise<void> {
   const told = await call('session.update', { sessionId, ...place }) as SessionRecord;
-  if ((place.pinned && !told.pinned) || (place.archived && !told.archived)) {
-    throw new Error('GoodVibes on that computer is too old to keep this. Update it there first.');
-  }
+  if ((place.pinned && !told.pinned) || (place.archived && !told.archived)) throw new Error(TOO_OLD);
+}
+
+/** Moves a chat to another project and says what came of it: one at work moves once that is done. */
+export async function moveChat(call: ProgramRpcCall, sessionId: string, project: Pick<ProjectRecord, 'id' | 'name'>): Promise<string> {
+  const { projectId, notice } = await call('session.update', { sessionId, projectId: project.id }) as SessionRecord & { readonly notice?: string };
+  if (notice) return notice;
+  if (projectId !== project.id) throw new Error(TOO_OLD);
+  return `The chat is in "${project.name}" now.`;
 }

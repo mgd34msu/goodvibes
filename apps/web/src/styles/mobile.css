@@ -270,10 +270,15 @@
     opacity: 1;
     pointer-events: auto;
     width: 100%;
-    justify-content: space-around;
     border-top: 1px solid var(--line);
-    padding: 2px 4px;
+    padding: 2px 0;
   }
+  /* Six of them side by side on the narrowest phone too */
+  .gv-session-row.active .gv-session-hover-actions .gv-icon-btn { flex: 1; min-width: 0; }
+  .gv-project-head .gv-nav-item { padding-right: 48px; }
+  .gv-project-head .gv-icon-btn { right: 0; opacity: 1; }
+  .gv-recent-label { min-height: 44px; }
+  .gv-recent-header { padding-block: 4px 0; }
   /* As high with the field for its name as before: the chats below must not move up under the finger that ends it */
   .gv-session-row.active:has(> .gv-input) { min-height: 93px; align-content: flex-start; }
   .gv-chat-scroll { padding: 14px 14px; }

@@ -115,7 +115,6 @@ describe('#1: Full UI/state wipe on Sign Out & reconnect', () => {
       },
     };
     let activeSessionId: string | undefined = 'sess_private';
-    let selectedProjectId = 'proj_1';
     let inspectorOpen = true;
     let artifactsOpen = true;
     let signedOut = false;
@@ -149,7 +148,6 @@ describe('#1: Full UI/state wipe on Sign Out & reconnect', () => {
         inspectorOpen = false;
         artifactsOpen = false;
         activeSessionId = undefined;
-        selectedProjectId = 'all';
         uiState = createInitialClientState();
       },
       onSignedOut: () => {
@@ -160,7 +158,6 @@ describe('#1: Full UI/state wipe on Sign Out & reconnect', () => {
     expect(signedOut).toBe(true);
     expect(activeClient).toBeNull();
     expect(activeSessionId).toBeUndefined();
-    expect(selectedProjectId).toBe('all');
     expect(inspectorOpen).toBe(false);
     expect(artifactsOpen).toBe(false);
     expect(uiState.sessions).toEqual([]);

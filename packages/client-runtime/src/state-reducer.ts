@@ -995,6 +995,8 @@ export function applySessionEvent(
       return {
         ...state,
         sessions: putToldSession(state.sessions, ev.session),
+        // Its room has gone along.
+        ...(ev.leftProjectId !== undefined ? { roomChanges: (state.roomChanges ?? 0) + 1 } : {}),
         ...(ev.branchSwitched ? { switchedAtCursorBySession: setOwnRecordEntry(state.switchedAtCursorBySession, ev.session.id, eventSeq ?? state.cursor) } : {}),
       };
     case 'session.deleted': {

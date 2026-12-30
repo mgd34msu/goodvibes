@@ -1,10 +1,12 @@
-import { Suspense, memo, useEffect, useRef, useState, type MouseEvent, type PointerEvent, type RefObject } from 'react';
+import { Suspense, memo, useEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Archive,
   BookOpen,
   Briefcase,
   ChevronUp,
   Filter,
+  FolderInput,
   GitBranch,
   Globe,
   KeyRound,
@@ -22,9 +24,10 @@ import { SECRET_WANTED, secretPromptIn, type ClientRuntimeState, type Environmen
 import type { PluginText, SessionRecord } from '@goodvibes/contracts';
 import { ImportButton } from '../components/ImportButton.tsx';
 import { KeyName } from '../components/KeyName.tsx';
-import { ListEnd } from '../components/ListEnd.tsx';
 import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
 import { Spark } from '../components/Spark.tsx';
+import { useCarrying } from '../lib/carry.ts';
+import { useKeptIds } from '../lib/kept-ids.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { useNewNames, type NewNames, type Renamed } from '../lib/new-names.ts';
 import { fitAbove } from '../lib/plugin-ui-state.ts';
@@ -32,8 +35,9 @@ import { hasDestination, mayDoEverything, type Rights } from '../lib/rights.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
 import { ALT_KEY, MOD_KEY } from '../lib/shortcut-registry.ts';
 import { useWithKey } from '../lib/touch-keyboard.ts';
-import { LIST_PAGE_ROWS, useStableCallback } from '../lib/use-paged-list.ts';
+import { useStableCallback } from '../lib/use-paged-list.ts';
 import type { Destination } from './routes-and-cluster.ts';
+import { ChatRows, MoveChatMenu, NewProject, ProjectFolder, SidebarPart } from './SidebarProjects.tsx';
 
 const AppAccountMenu = lazy(() =>
   import('./AppAccountMenu.tsx').then((m) => ({ default: m.AppAccountMenu })),
@@ -48,11 +52,11 @@ export interface AppSidebarProps {
   readonly approvalsCount: number;
   readonly projects: ClientRuntimeState['projects'];
   readonly activeProjectName: string | undefined;
-  readonly selectedProjectId: string;
-  readonly onSelectProjectId: (id: string) => void;
   readonly newProjectPath: string;
   readonly onChangeNewProjectPath: (path: string) => void;
-  readonly onAddProject: () => Promise<void>;
+  /** Gives the id of the project, or nothing when it could not be added. */
+  readonly onAddProject: () => Promise<string | undefined>;
+  readonly onMoveSession: (sessionId: string, projectId: string) => void;
   readonly showArchived: boolean;
   readonly onToggleShowArchived: () => void;
   readonly archivedCount: number;
@@ -60,6 +64,8 @@ export interface AppSidebarProps {
   readonly onToggleShowFilterInput: () => void;
   readonly filterText: string;
   readonly onChangeFilterText: (text: string) => void;
+  readonly sessions: readonly SessionRecord[];
+  /** The archived ones or the others, as far as they fit the filter: those that are pinned, then the newest. */
   readonly filteredSessions: readonly SessionRecord[];
   readonly secretPrompts: ClientRuntimeState['pendingSecretPrompts'];
   readonly activeSessionId: string | undefined;
@@ -72,7 +78,8 @@ export interface AppSidebarProps {
   readonly onToggleArchive: (sessionId: string) => void;
   readonly onRequestDeleteSession: (sessionId: string) => void;
   readonly onToggleSidebar: () => void;
-  readonly onNewChat: () => void;
+  /** In the project of the open chat, unless another one is given. */
+  readonly onNewChat: (projectId?: string) => void;
   readonly onOpenPalette: () => void;
   readonly onNavigate: (dest: Destination) => void;
   readonly accountMenuOpen: boolean;
@@ -101,6 +108,11 @@ interface SidebarSessionRowProps {
   readonly isArchived: boolean;
   /** Its agent waits for a secret. */
   readonly isSecretWanted: boolean;
+  /** It is on its way to another project. */
+  readonly isCarried: boolean;
+  /** Both only where there is another project it can go to. */
+  readonly onCarry: ((e: PointerEvent<HTMLElement>, session: SessionRecord) => void) | undefined;
+  readonly onMove: ((session: SessionRecord, button: HTMLElement) => void) | undefined;
   readonly onBeginName: (sessionId: string, title: string) => void;
   readonly onTypeName: (sessionId: string, text: string) => void;
   readonly onSaveName: (sessionId: string) => void;
@@ -169,6 +181,9 @@ const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionR
     isPinned,
     isArchived,
     isSecretWanted,
+    isCarried,
+    onCarry,
+    onMove,
     onBeginName,
     onTypeName,
     onSaveName,
@@ -205,7 +220,7 @@ const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionR
 
   return (
     <div
-      className={`gv-session-row ${isActive ? 'active' : ''}`}
+      className={`gv-session-row ${isActive ? 'active' : ''} ${isCarried ? 'carried' : ''}`}
       onPointerEnter={notePointer}
       onPointerDownCapture={notePointer}
     >
@@ -224,6 +239,7 @@ const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionR
             type="button"
             className="gv-session-select"
             aria-current={isActive ? 'page' : undefined}
+            onPointerDown={onCarry && ((e) => onCarry(e, s))}
             onClick={openChat}
           >
             <span className="gv-truncate">{s.title}</span>
@@ -248,6 +264,16 @@ const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionR
             >
               <GitBranch size={11} />
             </button>
+            {onMove && (
+              <button
+                type="button"
+                className="gv-icon-btn"
+                title="Move chat to a project"
+                onClick={(e) => onMove(s, e.currentTarget)}
+              >
+                <FolderInput size={11} />
+              </button>
+            )}
             <button
               type="button"
               className="gv-icon-btn"
@@ -282,10 +308,41 @@ const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionR
   );
 });
 
-/** The chats, the first ones at once and more when their end is scrolled to. Only a chat that changed is drawn again. */
-function SidebarSessionList(props: AppSidebarProps & { readonly newNames: NewNames }) {
-  const [drawn, setDrawn] = useState(LIST_PAGE_ROWS);
-  const { filteredSessions, newNames } = props;
+/** The chats: the pinned ones, those of each project, and the newest of all. Only a chat that changed is drawn again. */
+function SidebarChats(props: AppSidebarProps & { readonly newNames: NewNames }) {
+  const { projects, sessions, filteredSessions, pinnedSet, archivedSet, showArchived, showFilterInput, filterText, newNames } = props;
+  const isEverythingHere = mayDoEverything(props.rights);
+  const list = useRef<HTMLDivElement>(null);
+  const [closedParts, setPartClosed] = useKeptIds('gv_sidebar_closed_parts');
+  const [openProjects, setProjectOpen] = useKeptIds('gv_sidebar_open_projects');
+  const [isAdding, setIsAdding] = useState(false);
+  const [moving, setMoving] = useState<{ readonly chat: SessionRecord; readonly button: HTMLElement }>();
+  const { carried, shownBy, onPress } = useCarrying<SessionRecord>(list, (chat, projectId) => {
+    if (chat.projectId !== projectId) props.onMoveSession(chat.id, projectId);
+  });
+  const onMove = useStableCallback((chat: SessionRecord, button: HTMLElement) => setMoving({ chat, button }));
+  const canMove = isEverythingHere && projects.length > 1;
+
+  const isFiltered = filterText !== '';
+  const pinned = useMemo(() => sessions
+    .filter(({ id }) => pinnedSet.has(id) && !archivedSet.has(id))
+    .sort((a, b) => b.updatedAt - a.updatedAt), [sessions, pinnedSet, archivedSet]);
+  // What is looked for is found here whether it is pinned or not.
+  const recent = useMemo(
+    () => (isFiltered || showArchived ? filteredSessions : filteredSessions.filter(({ id }) => !pinnedSet.has(id))),
+    [filteredSessions, isFiltered, showArchived, pinnedSet],
+  );
+
+  const addProject = async (): Promise<void> => {
+    const id = await props.onAddProject();
+    if (id === undefined) return;
+    setIsAdding(false);
+    setProjectOpen(id, true);
+  };
+  const part = (id: string) => ({
+    isOpen: !closedParts.has(id),
+    onToggle: () => setPartClosed(id, !closedParts.has(id)),
+  });
   const actions = {
     onBeginName: useStableCallback(newNames.begin),
     onTypeName: useStableCallback(newNames.type),
@@ -297,22 +354,141 @@ function SidebarSessionList(props: AppSidebarProps & { readonly newNames: NewNam
     onForkSession: useStableCallback((id: string) => void props.onForkSession(id)),
     onToggleArchive: useStableCallback(props.onToggleArchive),
     onRequestDeleteSession: useStableCallback(props.onRequestDeleteSession),
+    onCarry: canMove ? onPress : undefined,
+    onMove: canMove ? onMove : undefined,
   };
+  const rowOf = (s: SessionRecord): ReactNode => (
+    <SidebarSessionRow
+      key={s.id}
+      session={s}
+      isActive={s.id === props.activeSessionId && props.destination === 'chat'}
+      newName={newNames.names[s.id]?.text}
+      isPinned={pinnedSet.has(s.id)}
+      isArchived={archivedSet.has(s.id)}
+      isSecretWanted={secretPromptIn(props.secretPrompts, s.id) !== undefined}
+      isCarried={carried?.row.id === s.id}
+      {...actions}
+    />
+  );
+
   return (
-    <div className="gv-session-list">
-      {filteredSessions.slice(0, drawn).map((s) => (
-        <SidebarSessionRow
-          key={s.id}
-          session={s}
-          isActive={s.id === props.activeSessionId && props.destination === 'chat'}
-          newName={newNames.names[s.id]?.text}
-          isPinned={props.pinnedSet.has(s.id)}
-          isArchived={props.archivedSet.has(s.id)}
-          isSecretWanted={secretPromptIn(props.secretPrompts, s.id) !== undefined}
-          {...actions}
+    <div className="gv-session-list" ref={list}>
+      {pinned.length > 0 && (
+        <SidebarPart label="Pinned" {...part('pinned')}>
+          <ChatRows chats={pinned} rowOf={rowOf} />
+        </SidebarPart>
+      )}
+
+      {(isEverythingHere || projects.length > 0) && (
+        <SidebarPart
+          label="Projects"
+          {...part('projects')}
+          tools={isEverythingHere && (
+            <button
+              type="button"
+              className={`gv-icon-btn ${isAdding ? 'active' : ''}`}
+              title="Add a project"
+              aria-label="Add a project"
+              aria-expanded={isAdding}
+              onClick={() => {
+                setIsAdding(!isAdding);
+                setPartClosed('projects', false);
+              }}
+            >
+              <Plus size={13} />
+            </button>
+          )}
+        >
+          {isEverythingHere && (isAdding || projects.length === 0) && (
+            <NewProject
+              path={props.newProjectPath}
+              takesFocus={isAdding}
+              onChange={props.onChangeNewProjectPath}
+              onAdd={() => void addProject()}
+              onClose={() => setIsAdding(false)}
+            />
+          )}
+          {projects.map((project) => (
+            <ProjectFolder
+              key={project.id}
+              project={project}
+              isOpen={openProjects.has(project.id)}
+              isTarget={carried?.over === project.id && carried.row.projectId !== project.id}
+              onToggle={() => setProjectOpen(project.id, !openProjects.has(project.id))}
+              onNewChat={() => {
+                setProjectOpen(project.id, true);
+                props.onNewChat(project.id);
+              }}
+              sessions={sessions}
+              pinnedSet={pinnedSet}
+              archivedSet={archivedSet}
+              rowOf={rowOf}
+            />
+          ))}
+        </SidebarPart>
+      )}
+
+      <SidebarPart
+        label={showArchived ? `Archived (${filteredSessions.length})` : 'Recent'}
+        {...part('recent')}
+        tools={(
+          <>
+            <button
+              type="button"
+              className={`gv-icon-btn ${showFilterInput || isFiltered ? 'active' : ''}`}
+              title="Filter chats"
+              aria-label="Filter chats"
+              aria-expanded={showFilterInput || isFiltered}
+              onClick={() => {
+                props.onToggleShowFilterInput();
+                setPartClosed('recent', false);
+              }}
+            >
+              <Filter size={12} />
+            </button>
+            <button
+              type="button"
+              className={`gv-icon-btn ${showArchived ? 'active' : ''}`}
+              title={showArchived ? 'Show active chats' : `Show archived chats (${props.archivedCount})`}
+              aria-label={showArchived ? 'Show active chats' : 'Show archived chats'}
+              onClick={() => {
+                props.onToggleShowArchived();
+                setPartClosed('recent', false);
+              }}
+            >
+              <Archive size={12} />
+            </button>
+          </>
+        )}
+      >
+        {(showFilterInput || isFiltered) && (
+          <div style={{ padding: '0 4px 6px' }}>
+            <input
+              className="gv-input"
+              style={{ width: '100%', padding: '4px 8px', fontSize: 12 }}
+              placeholder="Filter chats..."
+              aria-label="Filter chats"
+              value={filterText}
+              onChange={(e) => props.onChangeFilterText(e.target.value)}
+            />
+          </div>
+        )}
+        <ChatRows chats={recent} rowOf={rowOf} />
+      </SidebarPart>
+
+      {moving && (
+        <MoveChatMenu
+          chat={moving.chat}
+          projects={projects}
+          anchor={moving.button}
+          onMove={(projectId) => props.onMoveSession(moving.chat.id, projectId)}
+          onClose={() => setMoving(undefined)}
         />
-      ))}
-      <ListEnd shown={drawn} hasMore={drawn < filteredSessions.length} onMore={() => setDrawn((n) => n + LIST_PAGE_ROWS)} />
+      )}
+      {carried && createPortal(
+        <div ref={shownBy} className="gv-carried-chat gv-truncate" aria-hidden="true">{carried.row.title}</div>,
+        document.body,
+      )}
     </div>
   );
 }
@@ -333,21 +509,7 @@ export function AppSidebar(props: AppSidebarProps) {
     destination,
     connection,
     approvalsCount,
-    projects,
     activeProjectName,
-    selectedProjectId,
-    onSelectProjectId,
-    newProjectPath,
-    onChangeNewProjectPath,
-    onAddProject,
-    showArchived,
-    onToggleShowArchived,
-    archivedCount,
-    showFilterInput,
-    onToggleShowFilterInput,
-    filterText,
-    onChangeFilterText,
-    filteredSessions,
     onToggleSidebar,
     onNewChat,
     onOpenPalette,
@@ -406,7 +568,7 @@ export function AppSidebar(props: AppSidebarProps) {
           </div>
 
           <div className="gv-dest-nav">
-            <button type="button" className="gv-nav-item" onClick={onNewChat}>
+            <button type="button" className="gv-nav-item" onClick={() => onNewChat()}>
               <span className="gv-row"><Plus size={15} /> New Chat</span>
             </button>
             <button
@@ -440,86 +602,11 @@ export function AppSidebar(props: AppSidebarProps) {
             ))}
           </nav>
 
-          <div className="gv-sidebar-workspace">
-            {projects.length > 0 && (
-              <select
-                aria-label="Filter by project"
-                className="gv-sidebar-workspace-select"
-                value={selectedProjectId}
-                onChange={(e) => onSelectProjectId(e.target.value)}
-              >
-                <option value="all">All Projects ({projects.length})</option>
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>{p.name}</option>
-                ))}
-              </select>
-            )}
-            {mayDoEverything(rights) && (
-              <div className="gv-sidebar-workspace-row">
-                <input
-                  className="gv-input"
-                  style={{ flex: 1, minWidth: 0, padding: '4px 8px', fontSize: 12 }}
-                  placeholder="Folder of a project"
-                  aria-label="Folder of a project"
-                  value={newProjectPath}
-                  onChange={(e) => onChangeNewProjectPath(e.target.value)}
-                />
-                <button
-                  type="button"
-                  className="gv-btn"
-                  style={{ padding: '4px 9px', fontSize: 12 }}
-                  onClick={() => void onAddProject()}
-                >
-                  Add
-                </button>
-              </div>
-            )}
+          <div className="gv-dest-nav">
             <ImportButton className="gv-nav-item" iconSize={15} />
           </div>
 
-          <div className="gv-recent-header">
-            <span className="gv-recent-label">
-              {showArchived ? `Archived (${filteredSessions.length})` : 'Recent'}
-            </span>
-            <div className="gv-row" style={{ gap: 2 }}>
-              <button
-                type="button"
-                className={`gv-icon-btn ${showFilterInput || filterText ? 'active' : ''}`}
-                style={{ minWidth: 24, minHeight: 24, padding: 3 }}
-                title="Filter chats"
-                aria-label="Filter chats"
-                aria-expanded={showFilterInput || filterText !== ''}
-                onClick={onToggleShowFilterInput}
-              >
-                <Filter size={12} />
-              </button>
-              <button
-                type="button"
-                className={`gv-icon-btn ${showArchived ? 'active' : ''}`}
-                style={{ minWidth: 24, minHeight: 24, padding: 3 }}
-                title={showArchived ? 'Show active chats' : `Show archived chats (${archivedCount})`}
-                aria-label={showArchived ? 'Show active chats' : 'Show archived chats'}
-                onClick={onToggleShowArchived}
-              >
-                <Archive size={12} />
-              </button>
-            </div>
-          </div>
-
-          {(showFilterInput || filterText) && (
-            <div style={{ padding: '0 4px 6px' }}>
-              <input
-                className="gv-input"
-                style={{ width: '100%', padding: '4px 8px', fontSize: 12 }}
-                placeholder="Filter chats..."
-                aria-label="Filter chats"
-                value={filterText}
-                onChange={(e) => onChangeFilterText(e.target.value)}
-              />
-            </div>
-          )}
-
-          <SidebarSessionList {...props} newNames={newNames} />
+          <SidebarChats {...props} newNames={newNames} />
 
           {fromPlugins.length > 0 && (
             <section
@@ -568,7 +655,7 @@ export function AppSidebar(props: AppSidebarProps) {
             </button>
           </div>
           <div className="gv-dest-nav">
-            <button type="button" className="gv-nav-item" title={withKey('New Chat', `${ALT_KEY}+N`)} aria-label="New Chat" onClick={onNewChat}>
+            <button type="button" className="gv-nav-item" title={withKey('New Chat', `${ALT_KEY}+N`)} aria-label="New Chat" onClick={() => onNewChat()}>
               <Plus size={16} />
             </button>
             <button type="button" className="gv-nav-item" title={withKey('Search', `${MOD_KEY}+K`)} aria-label="Search" onClick={onOpenPalette}>

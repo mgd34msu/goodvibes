@@ -126,51 +126,136 @@
   box-sizing: content-box;
 }
 
-/* Subtle workspace filter row inside sidebar */
-.gv-sidebar-workspace {
-  padding: 6px 4px 2px;
+/* The parts of the list in the sidebar: pinned chats, projects, recent chats */
+.gv-side-part {
   display: flex;
+  flex: none;
   flex-direction: column;
-  gap: 6px;
+  gap: 1px;
 }
 
-.gv-sidebar-workspace-row {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.gv-sidebar-workspace-select {
-  flex: 1;
-  min-width: 0;
-  height: 28px;
-  padding: 0 8px;
-  font-size: var(--text-xs);
-  background: transparent;
-  border: 1px solid transparent;
-  color: var(--text-3);
-  border-radius: var(--radius-xs);
-}
-
-.gv-sidebar-workspace-select:hover,
-.gv-sidebar-workspace-select:focus {
-  background: var(--surface);
-  border-color: var(--line);
-  color: var(--text);
-}
-
-/* Recent chats list */
 .gv-recent-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 12px 10px 4px;
+  min-height: 24px;
+  padding: 12px 6px 4px 10px;
 }
 
 .gv-recent-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-family: var(--font-ui);
   font-size: var(--text-xs);
   font-weight: var(--weight-medium);
   color: var(--text-3);
+  cursor: pointer;
+}
+
+.gv-recent-label:hover { color: var(--text-2); }
+.gv-recent-label:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--radius-xs); }
+.gv-recent-label svg { transition: transform var(--motion-fast) ease-out; }
+.gv-recent-label[aria-expanded='false'] svg { transform: rotate(-90deg); }
+
+.gv-recent-header .gv-icon-btn {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 3px;
+}
+
+.gv-new-project {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px 6px;
+}
+
+.gv-new-project .gv-input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.gv-new-project .gv-btn {
+  padding: 4px 9px;
+  font-size: 12px;
+}
+
+.gv-project { border-radius: var(--radius-sm); }
+
+.gv-project.target {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.gv-project-head {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.gv-project-head .gv-nav-item {
+  flex: 1;
+  min-width: 0;
+  padding-right: 32px;
+  font-size: var(--text-sm);
+}
+
+.gv-project-head .gv-icon-btn {
+  position: absolute;
+  right: 4px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 3px;
+  opacity: 0;
+}
+
+.gv-project-head:is(:hover, :focus-within) .gv-icon-btn { opacity: 1; }
+
+.gv-project-chats {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 1px 0 4px 17px;
+  padding-left: 4px;
+  border-left: 1px solid var(--line);
+}
+
+.gv-project-empty {
+  padding: 6px 10px;
+  font-size: var(--text-xs);
+  color: var(--text-3);
+}
+
+/* A chat on its way to a project */
+:root[data-carrying],
+:root[data-carrying] * {
+  cursor: grabbing !important;
+  user-select: none;
+}
+
+.gv-session-row.carried { opacity: 0.45; }
+.gv-session-row.carried .gv-session-hover-actions { visibility: hidden; }
+
+.gv-carried-chat {
+  position: fixed;
+  z-index: 1100;
+  top: 0;
+  left: 0;
+  max-width: 240px;
+  padding: 6px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--glass-solid);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font-size: var(--text-sm);
+  pointer-events: none;
 }
 
 .gv-session-list {

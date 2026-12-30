@@ -51,16 +51,14 @@ test.describe('Live session/project creation, approvals, and remote pairing flow
       // 1. Create a workspace project in the sidebar.
       await ensureSidebarVisible(page);
 
-      const projectInput = page.locator('aside.gv-sidebar input[placeholder="/path/to/repo"]');
+      const projectInput = page.locator('aside.gv-sidebar input[aria-label="Folder of a project"]');
       await projectInput.fill(daemon.dataDir);
       await page.locator('aside.gv-sidebar').getByRole('button', { name: 'Add', exact: true }).click();
 
-      const projectSelect = page.locator('aside.gv-sidebar select[aria-label="Filter by project"]');
-      await expect(projectSelect).toBeVisible();
-      await expect(projectSelect).toContainText('All Projects (1)');
+      await expect(page.locator('aside.gv-sidebar .gv-project-head button[aria-expanded="true"]')).toBeVisible();
 
       // 2. Create a new chat session via the UI and verify it persists in the live daemon.
-      await page.locator('aside.gv-sidebar').getByRole('button', { name: /New Chat/i }).click();
+      await page.locator('aside.gv-sidebar').getByRole('button', { name: 'New Chat', exact: true }).click();
 
       // Wait for session creation to commit in the live daemon SQLite store (and auto-close the drawer on phone).
       let sessionId = '';

@@ -21,6 +21,8 @@ const ALLOWED_WINDOW_KEYDOWN_FILES = new Set<string>([
   'apps/web/src/lib/click-place.ts',
   // Only notes that typing goes on, for any key.
   'apps/web/src/lib/type-ahead.ts',
+  // Only while a chat is carried with the mouse: Escape puts it back.
+  'apps/web/src/lib/carry.ts',
   'apps/web/src/App.tsx',
   'apps/web/src/components/ChatView.tsx',
 ]);

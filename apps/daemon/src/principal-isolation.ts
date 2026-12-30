@@ -790,7 +790,13 @@ export function sanitizeEventEnvelopeForPrincipal(
     } else if (envelope.event.type === 'project.deleted') {
       if (!principal.workspaceIds.includes(envelope.event.projectId)) return null;
     } else if (envelope.event.type === 'session.created' || envelope.event.type === 'session.updated') {
-      if (!principal.workspaceIds.includes(envelope.event.session.projectId)) return null;
+      if (!principal.workspaceIds.includes(envelope.event.session.projectId)) {
+        const left = envelope.event.type === 'session.updated' ? envelope.event.leftProjectId : undefined;
+        // It was moved to a project that is out of reach here, so for this connection it is gone.
+        return left !== undefined && principal.workspaceIds.includes(left)
+          ? { ...envelope, event: { type: 'session.deleted', sessionId: envelope.event.session.id } }
+          : null;
+      }
     } else if (envelope.event.type === 'fleet.upserted') {
       const nodeSid = envelope.event.node.sessionId;
       if (!nodeSid) return null;

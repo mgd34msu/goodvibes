@@ -933,6 +933,17 @@ export class SessionEngine {
     return session;
   }
 
+  /** Puts a chat into another project, whose folder it works in from then on. That is no news of it either. */
+  moveSession(sessionId: string, projectId: string, { keepsWorktree = false }: { readonly keepsWorktree?: boolean } = {}): SessionRecord {
+    const existing = this.sink.getSession(sessionId);
+    if (!existing) throw noSuchChat();
+    if (existing.projectId === projectId) return existing;
+    const { worktreePath, branchName, ...rest } = existing;
+    const session: SessionRecord = { ...(keepsWorktree ? existing : rest), projectId };
+    this.sink.commit([{ event: { type: 'session.updated', session, leftProjectId: existing.projectId }, sessionId }]);
+    return session;
+  }
+
   deleteSession(sessionId: string): void {
     this.activeAbortControllers.get(sessionId)?.controller.abort();
     this.activeAbortControllers.delete(sessionId);

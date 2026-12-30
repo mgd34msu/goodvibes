@@ -1,7 +1,7 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import {
-  chooseReasoningEffort, deleteChatText, heldLevelText, isRefused, levelOfChat, modeOfChat, newIdempotencyKey, ofThisChat, removeLeftWorktrees, replyToStop,
+  chooseReasoningEffort, deleteChatText, heldLevelText, isRefused, levelOfChat, modeOfChat, moveChat, newIdempotencyKey, ofThisChat, removeLeftWorktrees, replyToStop,
   SIGNED_OUT, type ClientRuntimeState, type GoodVibesClient, type LevelPicked,
 } from '@goodvibes/client-runtime';
 import { permissionModeToAutonomyLevel, type AutonomyLevel, type PermissionMode, type ReasoningChoice, type SessionRecord } from '@goodvibes/contracts';
@@ -275,7 +275,6 @@ export function App() {
   const [guestShareBanner, setGuestShareBanner] = useState<ShareRedeemSuccess | null>(null);
   const [blockedExternalNotice, setBlockedExternalNotice] = useState<ResolvedDaemonConnection['blockedExternalWs']>(undefined);
   const [newProjectPath, setNewProjectPath] = useState('');
-  const [selectedProjectId, setSelectedProjectId] = usePlaceState<string>('chats.project', 'all');
   const [filterText, setFilterText] = useState('');
   const [showArchived, setShowArchived] = usePlaceState('chats.archived', false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -389,7 +388,6 @@ export function App() {
     setConfirmYoloPending(null);
     // A page that was just loaded again also comes here, when it is connected over a relay or had to sign in first.
     setActiveSessionId(placeBefore('chat') ?? chatBefore());
-    setSelectedProjectId(placeBefore('chats.project') ?? 'all');
     setFocusApprovalId(undefined);
     setPendingApprovalAction(null);
     setWorkspaceTrustPrompt(null);
@@ -404,7 +402,6 @@ export function App() {
     setConfirmYoloPending(null);
     setConfirmDenyApproval(null);
     setActiveSessionId(undefined);
-    setSelectedProjectId('all');
     setFocusApprovalId(undefined);
     setPendingApprovalAction(null);
     setWorkspaceTrustPrompt(null);
@@ -429,7 +426,6 @@ export function App() {
     setConfirmYoloPending(null);
     setConfirmDenyApproval(null);
     setActiveSessionId(undefined);
-    setSelectedProjectId('all');
     setFilterText('');
     setPlacesInitialTab(undefined);
     setWorkInitialTab(undefined);
@@ -885,8 +881,8 @@ export function App() {
 
   const openImport = useCallback((program?: string): void => {
     if (isMobileViewport(960)) setSidebarOpen(false);
-    setImportStart(program ? { program } : { projectId: selectedProjectId === 'all' ? activeProject?.id : selectedProjectId });
-  }, [activeProject?.id, selectedProjectId]);
+    setImportStart(program ? { program } : { projectId: activeProject?.id });
+  }, [activeProject?.id]);
 
   useEffect(() => {
     const activeClient = activeClientState ?? clientRef.current;
@@ -1038,8 +1034,11 @@ export function App() {
     return isShown;
   }, [navigate]);
 
-  /** @param hasBegunSign see `typeAhead` */
-  const handleNewChat = useCallback(async (hasBegunSign = false): Promise<void> => {
+  /**
+   * @param hasBegunSign see `typeAhead`
+   * @param inProjectId the project of the open chat, when there is none
+   */
+  const handleNewChat = useCallback(async (hasBegunSign = false, inProjectId?: string): Promise<void> => {
     const client = clientRef.current;
     if (!client) return;
     const reqEpoch = hostEpochRef.current;
@@ -1050,7 +1049,7 @@ export function App() {
     let madeId: string | undefined;
     let isShown = false;
     try {
-      let projectId = activeProject?.id;
+      let projectId = inProjectId ?? activeProject?.id;
       if (!projectId) {
         const p = await callWithStepUp<{ id: string }>('project.upsert', { name: 'Workspace', path: '.' }, { idempotencyKey: newIdempotencyKey() });
         if (hostEpochRef.current !== reqEpoch || clientRef.current !== client) return;
@@ -1290,24 +1289,38 @@ export function App() {
     notify,
   }), [activeSessionId, handleForkSession, handleNewChat, handleSelectTheme, navigate, notify, openInspector, openPhoneNode, openSettingsTab, requestAutonomyChange, requestPermissionModeChange, rights, toggleInspector]);
 
-  const handleAddProject = useCallback(async (): Promise<void> => {
-    if (!newProjectPath.trim() || !clientRef.current) return;
+  const handleAddProject = useCallback(async (): Promise<string | undefined> => {
+    if (!newProjectPath.trim() || !clientRef.current) return undefined;
     const reqEpoch = hostEpochRef.current;
     const segs = newProjectPath.trim().split('/').filter(Boolean);
     try {
-      await callWithStepUp('project.upsert', {
+      const { id } = await callWithStepUp<{ readonly id: string }>('project.upsert', {
         name: segs[segs.length - 1] ?? 'Repo',
         path: newProjectPath.trim(),
       });
-      if (hostEpochRef.current !== reqEpoch) return;
+      if (hostEpochRef.current !== reqEpoch) return undefined;
       setNewProjectPath((now) => (now === newProjectPath ? '' : now));
       notify('The project was added.', 'success');
+      return id;
     } catch (err) {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) {
         notify(err instanceof Error ? err.message : String(err), 'error');
       }
+      return undefined;
     }
   }, [callWithStepUp, newProjectPath, notify]);
+
+  const handleMoveSession = useCallback(async (sessionId: string, projectId: string): Promise<void> => {
+    const project = projects.find(({ id }) => id === projectId);
+    if (!project) return;
+    const reqEpoch = hostEpochRef.current;
+    try {
+      const said = await moveChat(callWithStepUp, sessionId, project);
+      if (hostEpochRef.current === reqEpoch) notify(said, 'success');
+    } catch (err) {
+      if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
+    }
+  }, [callWithStepUp, notify, projects]);
 
   /** The computers this app knows and can ask. */
   const machinesToAsk = () => machines.flatMap(({ machineId, connections, environmentId, label, connected }) => {
@@ -1352,11 +1365,10 @@ export function App() {
   const filteredSessions = useMemo(() => {
     const words = foldedSearchTerms(filterText);
     return sessions
-      .filter((s) => selectedProjectId === 'all' || s.projectId === selectedProjectId)
       .filter((s) => (showArchived ? archivedSet.has(s.id) : !archivedSet.has(s.id)))
       .filter((s) => words.length === 0 || holdsEveryTerm(foldSearchText(s.title), words))
       .sort((a, b) => Number(pinnedSet.has(b.id)) - Number(pinnedSet.has(a.id)) || b.updatedAt - a.updatedAt);
-  }, [sessions, selectedProjectId, showArchived, archivedSet, filterText, pinnedSet]);
+  }, [sessions, showArchived, archivedSet, filterText, pinnedSet]);
   const recentSessions = useMemo(() => filteredSessions.slice(0, 5), [filteredSessions]);
   const activeFleetCount = fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length;
 
@@ -1485,11 +1497,10 @@ export function App() {
             approvalsCount={approvals.length}
             projects={projects}
             activeProjectName={activeProject?.name}
-            selectedProjectId={selectedProjectId}
-            onSelectProjectId={setSelectedProjectId}
             newProjectPath={newProjectPath}
             onChangeNewProjectPath={setNewProjectPath}
             onAddProject={handleAddProject}
+            onMoveSession={(id, projectId) => void handleMoveSession(id, projectId)}
             showArchived={showArchived}
             onToggleShowArchived={() => setShowArchived((v) => !v)}
             archivedCount={archivedSet.size}
@@ -1497,6 +1508,7 @@ export function App() {
             onToggleShowFilterInput={() => setShowFilterInput((v) => !v)}
             filterText={filterText}
             onChangeFilterText={setFilterText}
+            sessions={sessions}
             filteredSessions={filteredSessions}
             secretPrompts={pendingSecretPrompts}
             activeSessionId={activeSessionId}
@@ -1512,7 +1524,7 @@ export function App() {
             onToggleArchive={(id) => togglePlace('archived', id)}
             onRequestDeleteSession={setConfirmDeleteId}
             onToggleSidebar={toggleSidebar}
-            onNewChat={() => void handleNewChat()}
+            onNewChat={(projectId) => void handleNewChat(false, projectId)}
             onOpenPalette={() => setPaletteOpen(true)}
             onNavigate={navigate}
             accountMenuOpen={accountMenuOpen}

@@ -879,11 +879,10 @@ describe('Plugin pageSlot persistence, sign-out/host-switch clearing, setStatus/
         approvalsCount={0}
         projects={[]}
         activeProjectName={undefined}
-        selectedProjectId="all"
-        onSelectProjectId={() => {}}
         newProjectPath=""
         onChangeNewProjectPath={() => {}}
-        onAddProject={async () => {}}
+        onAddProject={async () => undefined}
+        onMoveSession={() => {}}
         showArchived={false}
         onToggleShowArchived={() => {}}
         archivedCount={0}
@@ -891,6 +890,7 @@ describe('Plugin pageSlot persistence, sign-out/host-switch clearing, setStatus/
         onToggleShowFilterInput={() => {}}
         filterText=""
         onChangeFilterText={() => {}}
+        sessions={[]}
         filteredSessions={[]}
         secretPrompts={[]}
         activeSessionId={undefined}

@@ -412,7 +412,7 @@
   overflow-wrap: anywhere;
 }
 
-/* Options of a conversation's model, and its autonomy level */
+/* Options of a conversation's model, its autonomy level, and the project it is in */
 .gv-options-backdrop {
   position: fixed;
   inset: 0;
@@ -421,16 +421,25 @@
 
 .gv-options-menu {
   position: absolute;
-  right: var(--gv-options-right);
-  bottom: var(--gv-options-bottom);
+  left: var(--gv-options-left, auto);
+  right: var(--gv-options-right, auto);
+  bottom: var(--gv-options-bottom, 8px);
   width: min(340px, calc(100vw - 16px));
-  max-height: min(560px, calc(100dvh - var(--gv-options-bottom) - 8px));
+  max-height: min(560px, calc(100dvh - var(--gv-options-bottom, 8px) - 8px));
   overflow-y: auto;
   padding: 8px;
   background: var(--glass-solid);
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow);
+}
+
+@media (min-width: 721px) {
+  .gv-options-menu.below {
+    top: var(--gv-options-top);
+    bottom: auto;
+    max-height: min(560px, calc(100dvh - var(--gv-options-top) - var(--gv-notices-edge, 0px) - 8px));
+  }
 }
 
 .gv-options-head { padding: 4px 4px 4px 10px; }

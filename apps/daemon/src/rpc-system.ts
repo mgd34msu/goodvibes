@@ -77,6 +77,7 @@ import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judg
 import { LentDeviceSchema } from './lent-devices.ts';
 import { lateAnswerLine, OTHER_DEVICE_ASKED } from './phone-command-store.ts';
 import { ProjectFiles } from './project-files.ts';
+import { PROJECT_MOVES_SETTING } from './project-moves.ts';
 import { PROJECT_PLACES_SETTING } from './project-places.ts';
 import { ALLOWED_ORIGINS_SETTING, originOf, parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
 import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './work-project.ts';
@@ -118,6 +119,7 @@ const SERVICE_SETTINGS: ReadonlySet<string> = new Set([
   LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
   DECISION_KEYS_SETTING,
   PROJECT_PLACES_SETTING,
+  PROJECT_MOVES_SETTING,
 ]);
 
 const NEVER_RUN_HAS_ITS_OWN = 'The never-run list is changed rule by rule, in Settings under Permissions.';

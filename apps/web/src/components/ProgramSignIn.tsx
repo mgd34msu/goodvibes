@@ -13,8 +13,6 @@ import {
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import {
-  ACCOUNT_STATE_LABELS,
-  isSigningIn,
   isSignInLink,
   isSignInOver,
   programAccountLine,
@@ -34,6 +32,7 @@ import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, quietly } from '../lib/step-up-rpc.ts';
+import { AccountHead } from './AccountHead.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { SecretInput } from './SecretInput.tsx';
 
@@ -373,6 +372,9 @@ export function ProgramAccountCard(props: {
   readonly beginsWithSignIn?: boolean | undefined;
   readonly onSignedIn?: (() => void) | undefined;
   readonly onStatus?: ((status: ProgramAccountStatus) => void) | undefined;
+  /** What stands in the corner of the card. */
+  readonly corner?: ReactNode;
+  /** More buttons beside those of the sign-in. */
   readonly controls?: ReactNode;
   /** Below the account: what else there is to say about it. */
   readonly children?: ReactNode;
@@ -427,11 +429,10 @@ export function ProgramAccountCard(props: {
   if (status.state === 'not-installed' && !props.showsAbsent) return null;
 
   const { methods, name } = status;
-  const line = programAccountLine(status);
   const isSignedIn = status.state === 'signed-in';
   const isRunning = flow.signIn !== undefined && !isSignInOver(flow.signIn);
-  // One that has just ended is still running in the status, until that is read again.
-  const saysMore = !isRunning && !isSigningIn(status) && line.toLowerCase() !== ACCOUNT_STATE_LABELS[status.state];
+  // A sign-in that has just ended is still running in the status, until that is read again.
+  const line = isRunning ? 'Signing in' : status.isStarting ? 'Starting' : programAccountLine({ ...status, signIn: undefined });
   const ended = flow.signIn ?? status.signIn;
   const failure = !isRunning && ended?.state === 'failed' && !ended.isElsewhere ? ended : undefined;
   const start = (method: string): void => {
@@ -460,14 +461,15 @@ export function ProgramAccountCard(props: {
 
   return (
     <div className="gv-card" data-row={programKey(program.driverId, program.acpAgentId)}>
-      <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
-        <div style={{ minWidth: 0 }}>
-          <strong>{name}</strong>
-          <div className="gv-muted" style={{ fontSize: 11 }}>
-            {[saysMore ? line : '', status.version ?? ''].filter(Boolean).join(' · ')}
+      <AccountHead
+        name={name}
+        corner={props.corner}
+        line={(
+          <>
+            {[line, status.version].filter(Boolean).join(' · ')}
             {status.email && (
               <>
-                {(saysMore || status.version) && ' · '}
+                {' · '}
                 <button
                   type="button"
                   aria-expanded={showsEmail}
@@ -478,27 +480,25 @@ export function ProgramAccountCard(props: {
                 </button>
               </>
             )}
-          </div>
-        </div>
-        <div className="gv-row-wrap">
-          <span className={`gv-pill ${isSignedIn && !isRunning ? 'gv-pill-ok' : ''}`}>{isRunning ? 'signing in' : status.isStarting ? 'starting' : ACCOUNT_STATE_LABELS[status.state]}</span>
-          {status.canSignOut && !isRunning && (
-            <button type="button" className="gv-btn" onClick={() => setAsksSignOut(true)}>Sign out</button>
-          )}
-          {methods[0] && !isRunning && (
-            <button
-              type="button"
-              className={`gv-btn ${isSignedIn ? '' : 'gv-btn-accent'}`}
-              disabled={flow.isStarting}
-              aria-expanded={showsMethods}
-              onClick={() => setShowsMethods(!showsMethods)}
-            >
-              {flow.isStarting ? 'Starting…' : isSignedIn ? 'Change account' : 'Sign in'}
-            </button>
-          )}
-          {props.controls}
-        </div>
-      </div>
+          </>
+        )}
+      >
+        {status.canSignOut && !isRunning && (
+          <button type="button" className="gv-btn" onClick={() => setAsksSignOut(true)}>Sign out</button>
+        )}
+        {methods[0] && !isRunning && (
+          <button
+            type="button"
+            className={`gv-btn ${isSignedIn ? '' : 'gv-btn-accent'}`}
+            disabled={flow.isStarting}
+            aria-expanded={showsMethods}
+            onClick={() => setShowsMethods(!showsMethods)}
+          >
+            {flow.isStarting ? 'Starting…' : isSignedIn ? 'Change account' : 'Sign in'}
+          </button>
+        )}
+        {props.controls}
+      </AccountHead>
       {showsMethods && !isRunning && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
           <div className="gv-row-wrap">

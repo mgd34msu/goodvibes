@@ -1188,7 +1188,7 @@ describe('M14: GitHub on the repository of the open project', () => {
 });
 
 describe('M15: Mobile SettingsModal backdrop removes padding for full-viewport fit', () => {
-  test('SettingsModal renders gv-settings-backdrop and mobile.css zeroes backdrop padding at <= 900px', () => {
+  test('SettingsModal renders gv-settings-backdrop and settings.css zeroes backdrop padding at <= 900px', () => {
     const html = renderToStaticMarkup(
       <SettingsModal
         open
@@ -1210,10 +1210,7 @@ describe('M15: Mobile SettingsModal backdrop removes padding for full-viewport f
     );
     expect(html).toContain('gv-modal-backdrop gv-settings-backdrop');
 
-    const mobileCss = readWebSrc('styles/mobile.css');
-    expect(mobileCss).toContain('.gv-modal-backdrop.gv-settings-backdrop');
-    expect(mobileCss).toContain('.gv-modal-backdrop:has(.gv-settings-modal)');
-    expect(mobileCss).toContain('padding: 0;');
+    expect(readWebSrc('styles/settings.css')).toContain('@media (max-width: 900px) {\n  .gv-modal-backdrop.gv-settings-backdrop { padding: 0; }');
   });
 });
 

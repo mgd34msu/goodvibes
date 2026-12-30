@@ -97,6 +97,15 @@
   gap: 10px;
 }
 
+/* The card of an account */
+.gv-account-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.gv-account-buttons:empty { display: none; }
+
 .gv-code {
   margin: 0;
   font-family: var(--font-mono);

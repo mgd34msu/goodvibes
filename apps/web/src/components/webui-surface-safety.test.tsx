@@ -423,14 +423,13 @@ describe('Modal z-index hierarchy, session fork protection, destructive confirma
 
     const overlaysCss = readWebFile('styles/overlays.css');
     const shellCss = readWebFile('styles/shell.css');
-    const mobileCss = readWebFile('styles/mobile.css');
     expect(overlaysCss).toContain('.gv-modal-backdrop.gv-modal-layer-confirm');
     expect(overlaysCss).toContain('z-index: 1050;');
     expect(overlaysCss).toContain('.gv-modal-backdrop.gv-modal-layer-stepup');
     expect(overlaysCss).toContain('z-index: 1100;');
     expect(overlaysCss).toContain('z-index: 1200;');
     expect(shellCss).toContain('z-index: 50;');
-    expect(mobileCss).not.toContain('.gv-settings-nav-footer { display: none; }');
+    expect(readWebFile('styles/settings.css')).not.toContain('.gv-settings-nav-footer { display: none; }');
   });
 
   test('Approval hotkey grace window resets when obscured by background tab, blur, or blocking modal', () => {

@@ -39,7 +39,7 @@ interface InstallAnswer {
 
 const COMES_FROM = { 'first-party': undefined, registry: 'from a list', custom: 'added by you' } as const;
 
-const NotFound = () => <span className="gv-pill">not found on this computer</span>;
+const NotFound = () => <span className="gv-muted" style={{ fontSize: 12 }}>not found on this computer</span>;
 
 const NOTHING = { id: '', name: '', command: '', args: '', address: '' };
 

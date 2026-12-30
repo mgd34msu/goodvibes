@@ -32,7 +32,7 @@ export function SpeechServices({ where, client, call, services, onNotify, onSave
         <div className="gv-row-between">
           <span><strong>{name}</strong> {speechServiceDoes(service)}</span>
           <span className="gv-row" style={{ flexShrink: 0 }}>
-            <span className={`gv-pill ${available ? 'gv-pill-ok' : ''}`}>{speechServiceStands(service)}</span>
+            {!available && needs.length === 0 && <span className="gv-muted">{speechServiceStands(service)}</span>}
             {needs.length > 0 && (
               <button type="button" className="gv-btn" aria-expanded={isOpen} aria-label={`${available ? 'Change' : 'Set up'} ${name}`} onClick={() => setOpenId(isOpen ? undefined : id)}>
                 {isOpen ? 'Close' : available ? 'Change' : 'Set up'}

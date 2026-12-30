@@ -131,7 +131,7 @@ export function ProgramAccountPage(props: {
           onNotify={onNotify}
           showsAbsent
           beginsWithSignIn={props.isNew}
-          controls={<Switch label={`Use ${account.name}`} isOn onChange={props.onTurn} />}
+          corner={<Switch label={`Use ${account.name}`} isOn onChange={props.onTurn} />}
         />
       ) : (
         <div className="gv-card">

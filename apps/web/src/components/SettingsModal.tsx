@@ -29,9 +29,8 @@ import {
   type ReasoningChoice,
 } from '@goodvibes/contracts';
 import { isSwitchedOn, START_AGAIN } from '@goodvibes/contracts/failed-modules';
-import { keyHoldLine, keyHoldReason } from '@goodvibes/contracts/key-hold';
 import { PROGRAM_SWITCHES, programOfKey } from '@goodvibes/contracts/programs';
-import { keyPlaceLine, onlyMissing, savedAccess } from '@goodvibes/contracts/provider-settings';
+import { savedAccess } from '@goodvibes/contracts/provider-settings';
 import { SPEECH_LANGUAGE_SETTING, speechLanguage, speechLanguageChoices, speechLanguageName } from '@goodvibes/contracts/speech-language';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { getDesktopInfo, type DesktopInfo } from '../lib/desktop-actions.ts';
@@ -65,7 +64,7 @@ import { ProgramSetupLine, useProgramSetups } from './ProgramSetup.tsx';
 import { ProgramAccounts } from './ProgramAccounts.tsx';
 import { ProgramChoice } from './ProgramChoice.tsx';
 import { HistorySize, ProgramSwitches } from './ProgramSwitches.tsx';
-import { ProviderForm } from './ProviderForm.tsx';
+import { ProviderList } from './ProviderList.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import {
   COPIED_HOME_SEARCH,
@@ -84,6 +83,7 @@ import { SubscriptionCard } from './SubscriptionCard.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 import { Tab } from './Tab.tsx';
 import { WakeWord } from './WakeWord.tsx';
+import '../styles/settings.css';
 
 export type { SettingsSection };
 
@@ -678,30 +678,30 @@ export function SettingsModal(props: {
                   </div>
                 </div>
                 <div className="gv-card">
-                  <strong>Spacing, motion and chats</strong>
-                  <div className="gv-row-wrap">
+                  <div className="gv-row-between">
+                    <strong>Spacing</strong>
                     <div className="gv-segmented" role="group" aria-label="Spacing">
                       <button type="button" className={`gv-segmented-btn ${density === 'comfortable' ? 'active' : ''}`} aria-pressed={density === 'comfortable'} onClick={() => onChangeDensity('comfortable')}>Comfortable</button>
                       <button type="button" className={`gv-segmented-btn ${density === 'compact' ? 'active' : ''}`} aria-pressed={density === 'compact'} onClick={() => onChangeDensity('compact')}>Compact</button>
                     </div>
-                    <label className="gv-check-label">
-                      <input type="checkbox" checked={reducedMotion} onChange={(e) => onChangeReducedMotion(e.target.checked)} />
-                      Reduced motion
-                    </label>
-                    <label className="gv-check-label">
-                      <input
-                        type="checkbox"
-                        checked={showMemProvenance}
-                        onChange={(e) => {
-                          const next = e.target.checked;
-                          setShowMemProvenance(next);
-                          safeSetLocalStorage('gv_show_memory_provenance', next ? '1' : '0');
-                          window.dispatchEvent(new CustomEvent('gv-memory-provenance-changed', { detail: next }));
-                        }}
-                      />
-                      Show under a reply which memories and knowledge it was given
-                    </label>
                   </div>
+                  <label className="gv-check-label">
+                    <input type="checkbox" checked={reducedMotion} onChange={(e) => onChangeReducedMotion(e.target.checked)} />
+                    Reduced motion
+                  </label>
+                  <label className="gv-check-label">
+                    <input
+                      type="checkbox"
+                      checked={showMemProvenance}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setShowMemProvenance(next);
+                        safeSetLocalStorage('gv_show_memory_provenance', next ? '1' : '0');
+                        window.dispatchEvent(new CustomEvent('gv-memory-provenance-changed', { detail: next }));
+                      }}
+                    />
+                    Show under a reply which memories and knowledge it was given
+                  </label>
                 </div>
               </div>
             )}
@@ -831,7 +831,7 @@ export function SettingsModal(props: {
                       <div key={d.id} data-row={`how ${d.id} is`} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                         <div className="gv-row-between" style={{ fontSize: 12 }}>
                           <strong>{d.displayName || d.id}</strong>
-                          <span className={`gv-pill ${programState(d) === 'ready' ? 'gv-pill-ok' : ''}`}>{programState(d)}</span>
+                          {programState(d) !== 'ready' && !(setup && !setup.installed) && <span className="gv-muted">{programState(d)}</span>}
                         </div>
                         {setup && <ProgramSetupLine setup={setup} setups={programSetups} />}
                         {d.installed && KEEPS_CONVERSATIONS.includes(d.id) && (
@@ -899,39 +899,13 @@ export function SettingsModal(props: {
                 {client && (
                   <Connections client={client} state={state} gone={goneProvider} onNotify={onNotify} onChanged={() => void refreshProviders().catch(notifyRpcErr)} />
                 )}
-                <div className="gv-card">
-                  <strong>All providers{isRead(readings['providers']) ? ` (${filteredProviders.length})` : ''}</strong>
-                  <div className="gv-muted" style={{ fontSize: 12 }}>With your key, their models are in the model picker.</div>
-                  {filteredProviders.map((p) => (
-                    <div key={p.id} data-row={p.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                      <div className="gv-row-between" style={{ fontSize: 12 }}>
-                        <div>
-                          <strong>{resolveProviderDisplayName(p)}</strong>{p.defaultModels?.[0] ? <> · <code>{p.defaultModels[0]}</code></> : null}
-                          {p.apiKeyEnv && <div className="gv-muted" style={{ fontSize: 11 }}>{p.keyPlace ? keyPlaceLine(p.keyPlace) : p.apiKeyEnv}</div>}
-                          {p.hold && keyHoldReason(p.hold) && <div style={{ fontSize: 11, overflowWrap: 'anywhere' }}>{keyHoldReason(p.hold)}</div>}
-                        </div>
-                        <div className="gv-row">
-                          {p.hold
-                            ? <span className="gv-pill gv-pill-warn">{keyHoldLine(p.hold)}</span>
-                            : <span className={`gv-pill ${p.configured ? 'gv-pill-ok' : ''}`}>{p.configured ? 'ready' : onlyMissing(p) ?? 'not set up'}</span>}
-                          {p.apiKeyEnv && (
-                            <button type="button" className="gv-btn" onClick={() => setProviderToSet(providerToSet === p.id ? null : p.id)}>
-                              <KeyRound size={11} /> {p.settings ? 'Set it up' : 'Set key'}
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                      {p.apiKeyEnv && providerToSet === p.id && (
-                        <ProviderForm
-                          provider={p}
-                          keyName={p.apiKeyEnv}
-                          onSave={(changes) => saveAccess(p, p.apiKeyEnv!, changes)}
-                          onClose={() => setProviderToSet((now) => (now === p.id ? null : now))}
-                        />
-                      )}
-                    </div>
-                  ))}
-                </div>
+                <ProviderList
+                  providers={filteredProviders}
+                  isRead={isRead(readings['providers'])}
+                  openId={providerToSet}
+                  onOpen={setProviderToSet}
+                  onSave={saveAccess}
+                />
               </div>
             )}</Tab>
 

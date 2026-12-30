@@ -1,6 +1,6 @@
 /** How the service does: what it runs with, who is connected, how fast it answers and which providers it leaves alone. */
-import { Suspense, useEffect, useState, type ReactNode } from 'react';
-import { Activity, Copy, Cpu, HeartPulse, Radio, RefreshCw, Server } from 'lucide-react';
+import { Suspense, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { Copy, Cpu, HeartPulse, Radio, RefreshCw, Server } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import type { CopiedHome, SessionRecord } from '@goodvibes/contracts';
 import { lazy } from '../lib/lazy-part.ts';
@@ -102,8 +102,12 @@ function Card({ icon, title, children }: { readonly icon: ReactNode; readonly ti
   );
 }
 
-function Overview({ client, connected }: { readonly client: GoodVibesClient | null; readonly connected: boolean }) {
-  const [isRefreshing, setIsRefreshing] = useState(false);
+function Overview({ client, connected, readAgain }: {
+  readonly client: GoodVibesClient | null;
+  readonly connected: boolean;
+  /** Gets what reads all of this anew. */
+  readonly readAgain: RefObject<() => Promise<unknown>>;
+}) {
   const [status, setStatus] = useState<ServiceStatus>();
   const [transport, setTransport] = useState<TransportMetrics>();
   const [perf, setPerf] = useState<PerfMetrics>();
@@ -120,6 +124,7 @@ function Overview({ client, connected }: { readonly client: GoodVibesClient | nu
     ({ health }) => setHolds(Object.values(health).sort((a, b) => a.provider.localeCompare(b.provider))),
   );
   const refresh = (): Promise<unknown> => Promise.all([readStatus(), readTransport(), readPerf(), readHolds()]);
+  useEffect(() => { readAgain.current = refresh; });
 
   useOnChange([client], () => {
     setStatus(undefined);
@@ -142,20 +147,6 @@ function Overview({ client, connected }: { readonly client: GoodVibesClient | nu
 
   return (
     <>
-      <div className="gv-row" style={{ justifyContent: 'flex-end' }}>
-        <button
-          type="button"
-          className="gv-btn"
-          disabled={!client || !connected || isRefreshing}
-          onClick={() => {
-            setIsRefreshing(true);
-            void refresh().finally(() => setIsRefreshing(false));
-          }}
-        >
-          <RefreshCw size={12} /> {isRefreshing ? 'Loading…' : 'Refresh'}
-        </button>
-      </div>
-
       <Card icon={<Server size={14} />} title="The service">
         <ReadingLine reading={readings['status']} what="The state of the service" onLoad={() => void readStatus()} />
         {status && (
@@ -211,7 +202,7 @@ function Overview({ client, connected }: { readonly client: GoodVibesClient | nu
                 <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5 }}>
                   <thead>
                     <tr className="gv-muted">
-                      <th scope="col" style={{ textAlign: 'left', fontWeight: 400 }}>What an app asked for</th>
+                      <th scope="col" style={{ textAlign: 'left', fontWeight: 400, minWidth: 140 }}>What an app asked for</th>
                       <th scope="col" style={NUMBER}>Times</th>
                       <th scope="col" style={NUMBER}>Failed</th>
                       <th scope="col" style={NUMBER}>Half of them within</th>
@@ -265,11 +256,13 @@ export function DiagnosticsPanel({ client, connected, sessions, listChanges, cop
   readonly onNotify: Notify;
 }) {
   const [part, setPart] = usePlaceState<'overview' | 'observe' | 'ops' | 'oidc'>('diagnostics', 'overview');
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const readAgain = useRef<() => Promise<unknown>>(async () => undefined);
 
   return (
     <div className="gv-dest-stack">
-      <div className="gv-row-wrap" style={{ gap: 6 }}>
-        <Activity size={15} />
+      {/* As high without "Refresh" as with it */}
+      <div className="gv-row-wrap" style={{ minHeight: 30 }}>
         {([
           ['overview', 'Overview'],
           ['observe', 'Measurements and decisions'],
@@ -286,6 +279,22 @@ export function DiagnosticsPanel({ client, connected, sessions, listChanges, cop
             {label}
           </button>
         ))}
+        {part === 'overview' && (
+          <button
+            type="button"
+            className="gv-icon-btn"
+            style={{ marginLeft: 'auto' }}
+            aria-label="Refresh"
+            title={isRefreshing ? 'Loading…' : 'Refresh'}
+            disabled={!client || !connected || isRefreshing}
+            onClick={() => {
+              setIsRefreshing(true);
+              void readAgain.current().finally(() => setIsRefreshing(false));
+            }}
+          >
+            <RefreshCw size={13} />
+          </button>
+        )}
       </div>
       <Suspense fallback={<div className="gv-lazy-fallback">Loading…</div>}>
         <Tab id="overview" shown={part}>
@@ -294,7 +303,7 @@ export function DiagnosticsPanel({ client, connected, sessions, listChanges, cop
               <CopiedHomeChoice client={client} copiedHome={copiedHome} isConnected={connected} onNotify={onNotify} />
             </Card>
           )}
-          <Overview client={client} connected={connected} />
+          <Overview client={client} connected={connected} readAgain={readAgain} />
         </Tab>
         <Tab id="observe" shown={part}><ObservabilityOperatorPanel client={client} connected={connected} sessions={sessions} onNotify={onNotify} /></Tab>
         <Tab id="ops" shown={part}><DaemonOpsPanel client={client} connected={connected} listChanges={listChanges} onNotify={onNotify} /></Tab>

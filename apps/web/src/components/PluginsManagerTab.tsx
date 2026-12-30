@@ -806,9 +806,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                       <strong>{p.displayName || p.name || p.id}</strong>
                       {p.kind && p.kind !== 'plugin' && <span className="gv-pill">{KIND_NAMES[p.kind] ?? p.kind}</span>}
                       {p.version && <span className="gv-pill">v{p.version}</span>}
-                      <span className={`gv-pill ${p.state === 'active' ? 'gv-pill-ok' : 'gv-pill-warn'}`}>
-                        {pluginStateLabel(p.state)}
-                      </span>
+                      {p.state !== 'active' && <span className="gv-pill gv-pill-warn">{pluginStateLabel(p.state)}</span>}
                       {p.olderRuns && <span className="gv-pill gv-pill-warn">{NEWER_ONE_DOWN}</span>}
                       <span className="gv-pill">{TRUST_NAMES[p.trustTier ?? 'untrusted'] ?? p.trustTier}</span>
                     </div>

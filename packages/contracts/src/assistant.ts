@@ -1,0 +1,210 @@
+/**
+ * The assistant: one lasting chat with an agent that also works between the user's messages. It keeps a list of what it
+ * has an eye on, writes by itself when something matters, and hands longer work to agents. It works on one of the user's
+ * machines at a time, and the others hold a copy, so that one of them goes on when that machine is off.
+ */
+import { z } from 'zod';
+import { MAX_ASSISTANT_NAME } from './assistant-calls.ts';
+
+export * from './assistant-calls.ts';
+
+/** Where something comes from that the assistant looks at. */
+export const ASSISTANT_SOURCES = [
+  'mail',
+  'calendar',
+  /** A birthday, a holiday or another date that comes every year. */
+  'date',
+  /** The checks of a commit or a pull request. */
+  'check',
+  /** What a schedule, a trigger, a watcher or a workflow has done. */
+  'automation',
+  /** An agent the assistant has started. */
+  'agent',
+  /** One of the user's machines is on again, or can't be reached. */
+  'machine',
+  /** The user said it in the chat. */
+  'chat',
+] as const;
+export const AssistantSourceSchema = z.enum(ASSISTANT_SOURCES);
+export type AssistantSource = z.infer<typeof AssistantSourceSchema>;
+
+/** Points at the mail, the event, the chat and so on, for the control that opens it. */
+export const AssistantAboutSchema = z.object({
+  source: AssistantSourceSchema,
+  /** Its id there: of a mail, an event, a date, a watch, or the chat of an agent or a run. */
+  id: z.string().min(1).optional(),
+  /** What it is called there, such as the subject of a mail. */
+  title: z.string().optional(),
+});
+export type AssistantAbout = z.infer<typeof AssistantAboutSchema>;
+
+export const ASSISTANT_ITEM_STATES = [
+  /** It is kept in mind until its day or its next look. */
+  'open',
+  /** An agent is at work on it. */
+  'working',
+  /** It goes on when a machine is on again. */
+  'waiting',
+  /** It can't go on without the user. */
+  'needsYou',
+  'done',
+  /** The user or the assistant has let it go. */
+  'dropped',
+] as const;
+export const AssistantItemStateSchema = z.enum(ASSISTANT_ITEM_STATES);
+export type AssistantItemState = z.infer<typeof AssistantItemStateSchema>;
+
+/** A day such as `2027-01-01`, or a moment such as `2027-01-01T09:30:00-06:00`. */
+export const DueSchema = z.union([z.string().date(), z.string().datetime({ offset: true })]);
+
+/** One thing on the assistant's list. */
+export const AssistantItemSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  note: z.string().optional(),
+  state: AssistantItemStateSchema,
+  /** The day or the moment it is about. */
+  due: DueSchema.optional(),
+  /** When the assistant looks at it next by itself. */
+  lookAt: z.number().int().optional(),
+  about: AssistantAboutSchema.optional(),
+  /** The project it belongs to, as `projects.everywhere` names it. */
+  project: z.string().min(1).optional(),
+  /** While it waits for a machine. */
+  machine: z.object({ nodeId: z.string().min(1), name: z.string().min(1) }).optional(),
+  /** The chat of the agent that works on it, or did last. */
+  agentSessionId: z.string().min(1).optional(),
+  /** When the user was last told of it. */
+  toldAt: z.number().int().optional(),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+});
+export type AssistantItem = z.infer<typeof AssistantItemSchema>;
+
+/** What the assistant looks through by itself. */
+export const AssistantLooksAtSchema = z.object({
+  mail: z.boolean(),
+  calendar: z.boolean(),
+  dates: z.boolean(),
+  checks: z.boolean(),
+  automation: z.boolean(),
+});
+export type AssistantLooksAt = z.infer<typeof AssistantLooksAtSchema>;
+
+export const AssistantSettingsSchema = z.object({
+  name: z.string().trim().min(1).max(MAX_ASSISTANT_NAME),
+  /** Paused, it answers in its chat and does nothing by itself. */
+  isPaused: z.boolean(),
+  /** `HH:MM` in the user's time zone; null for no briefing. */
+  briefingTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/).nullable(),
+  looksAt: AssistantLooksAtSchema,
+  /** The channels it also writes to when it writes by itself, by their ids. What is written there comes into its chat. */
+  channels: z.array(z.string().min(1)),
+  /** The machine it works on whenever that one is on. Missing without a group. */
+  mainMachine: z.string().min(1).optional(),
+});
+export type AssistantSettings = z.infer<typeof AssistantSettingsSchema>;
+
+/** What `assistant.state` answers. */
+export const AssistantStateSchema = z.object({
+  /** Missing until the user has set it up. */
+  chat: z.object({ sessionId: z.string().min(1), projectId: z.string().min(1) }).optional(),
+  settings: AssistantSettingsSchema,
+  /** Messages it wrote that no screen has shown the user yet. */
+  unread: z.number().int().nonnegative(),
+  last: z.object({ messageId: z.string().min(1), text: z.string(), at: z.number().int(), isFromUser: z.boolean() }).optional(),
+  /** What it does right now besides its chat. */
+  doing: z.array(z.object({ sessionId: z.string().min(1), title: z.string() })),
+  /** How much of its list isn't over, and how much of that needs the user. */
+  open: z.number().int().nonnegative(),
+  needsYou: z.number().int().nonnegative(),
+  /** When it looks again or the next briefing comes, whichever is first. */
+  nextLookAt: z.number().int().optional(),
+  /** The machine it works on now, where there are several. */
+  machine: z.object({ nodeId: z.string().min(1), name: z.string().min(1), isThisOne: z.boolean(), isMain: z.boolean() }).optional(),
+});
+export type AssistantState = z.infer<typeof AssistantStateSchema>;
+
+/** What `assistant.start` and `assistant.change` take. What is missing stays as it is. */
+export const StartAssistantSchema = AssistantSettingsSchema.partial();
+export type StartAssistant = z.infer<typeof StartAssistantSchema>;
+
+export const SaveItemSchema = AssistantItemSchema
+  .pick({ title: true, note: true, due: true, lookAt: true, project: true })
+  .extend({ id: z.string().min(1).optional() });
+export type SaveItem = z.infer<typeof SaveItemSchema>;
+
+/** On a message that no person wrote: it tells the assistant what has happened, and the apps show it as one line. */
+export const HappenedSchema = AssistantAboutSchema.extend({ text: z.string().min(1) });
+export type Happened = z.infer<typeof HappenedSchema>;
+
+/** A project of the user on any of their machines, also on one that is off. */
+export const KnownProjectSchema = z.object({
+  /** The same for one repository on several machines. */
+  key: z.string().min(1),
+  name: z.string().min(1),
+  machines: z.array(z.object({
+    nodeId: z.string().min(1),
+    name: z.string().min(1),
+    isThisOne: z.boolean(),
+    isOn: z.boolean(),
+    projectId: z.string().min(1),
+    /** When that machine was last heard of, for one that is off. */
+    lastOnAt: z.number().int().optional(),
+  })).min(1),
+});
+export type KnownProject = z.infer<typeof KnownProjectSchema>;
+
+/** How it went to turn on a machine over the network. */
+export const WakeAnswerSchema = z.discriminatedUnion('is', [
+  z.object({ is: z.literal('on') }),
+  /** The signal went out, and the machine hasn't come yet. */
+  z.object({ is: z.literal('called') }),
+  /** Nobody near it is on, or it has never told how it is reached. `why` is a full sentence for the user. */
+  z.object({ is: z.literal('unreachable'), why: z.string().min(1) }),
+]);
+export type WakeAnswer = z.infer<typeof WakeAnswerSchema>;
+
+/**
+ * One row of what the assistant is made of: its chat, its list, its settings, what it has seen, its open cards and its
+ * files. The row with the higher `rev` counts, and of two with the same `rev` the one with the higher `origin`.
+ */
+export const AssistantChangeSchema = z.object({
+  kind: z.string().min(1),
+  id: z.string().min(1),
+  rev: z.number().int().nonnegative(),
+  origin: z.string().min(1),
+  /** Missing when it was deleted. */
+  value: z.unknown().optional(),
+});
+export type AssistantChange = z.infer<typeof AssistantChangeSchema>;
+
+/** What the assistant gives to the part that carries it to the other machines, and takes from it. */
+export interface AssistantCopy {
+  /** The changes after `cursor` in the order they were made, about `maxBytes` of them. `cursor` undefined: from the beginning. */
+  changesSince(cursor: string | undefined, maxBytes: number): {
+    readonly changes: readonly AssistantChange[];
+    readonly cursor: string;
+    readonly isAll: boolean;
+  };
+  /** Puts in what another machine has. The same change twice, or an older one, does nothing. */
+  take(changes: readonly AssistantChange[]): void;
+  /** Tells that there is something new for `changesSince`. Gives the way to stop. */
+  onChange(listener: () => void): () => void;
+}
+
+/** What the assistant asks the part that knows the machines. Without a group it is always here. */
+export interface AssistantMachines {
+  /** Whether the assistant works on this machine now. On the others its chat, list and settings are shown and passed on. */
+  isHere(): boolean;
+  /** The machine it works on now, as `AssistantState` shows it. */
+  where(): AssistantState['machine'];
+  /** Called when the assistant comes to this machine or goes from it. Gives the way to stop. */
+  onMove(listener: (isHere: boolean) => void): () => void;
+  /** Has the machine it works on do a call that was made here. */
+  passOn(method: string, params: unknown, signal: AbortSignal | undefined): Promise<unknown>;
+  projects(): Promise<readonly KnownProject[]>;
+  wake(nodeId: string, signal: AbortSignal | undefined): Promise<WakeAnswer>;
+  /** Called when a machine of the group is on again. Gives the way to stop. */
+  onMachineBack(listener: (machine: { readonly nodeId: string; readonly name: string }) => void): () => void;
+}

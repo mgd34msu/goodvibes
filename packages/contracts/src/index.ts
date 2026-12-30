@@ -44,6 +44,7 @@ import { ToolOutputInfoSchema } from './tool-output.ts';
 import { ReplyDivisionSchema, SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
 export * from './approval-questions.ts';
+export * from './assistant.ts';
 export * from './autonomy.ts';
 export * from './branch-names.ts';
 export * from './changing-lists.ts';

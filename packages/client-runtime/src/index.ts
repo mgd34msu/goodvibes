@@ -63,6 +63,7 @@ export * from './older-mail.ts';
 export * from './mail-writing.ts';
 export * from './occasions.ts';
 export * from './check-ins.ts';
+export * from './assistant.ts';
 export * from './owner-details.ts';
 export * from './owner-notes.ts';
 export * from './home-assistant.ts';

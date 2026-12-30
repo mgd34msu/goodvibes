@@ -20,6 +20,8 @@ export const CHANGING_LISTS = [
   'templates',
   'bookmarks',
   'checkins',
+  /** What `assistant.state` answers, and the list of the assistant. */
+  'assistant',
   'owner',
   /** Cards, addresses and limits for shops. The purchases have an event of their own. */
   'payments',

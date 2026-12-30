@@ -3,6 +3,7 @@
  * web app takes from here brings all schemas along.
  */
 import { z } from 'zod';
+import { AssistantAboutSchema, HappenedSchema } from './assistant.ts';
 import { AUTONOMY_LEVELS, PERMISSION_MODES } from './autonomy.ts';
 import { COPIED_PARTS, type CopiedHome } from './copied-home.ts';
 import { SessionWorkspaceRootSchema } from './execution-schemas.ts';
@@ -94,6 +95,8 @@ export const ProjectRecordSchema = z.object({
   name: z.string().min(1),
   path: z.string().min(1),
   defaultBranch: z.string().optional(),
+  /** The folder of the assistant. It is no project of the user's: no list shows it, and no chat begins in it by itself. */
+  assistant: z.literal(true).optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 });
@@ -164,6 +167,8 @@ export const SessionRecordSchema = z.object({
   projectId: z.string().min(1),
   parentSessionId: z.string().min(1).optional(),
   title: z.string().min(1),
+  /** The one chat of the assistant. It has a place of its own above all others, and is in no list of chats. */
+  assistant: z.literal(true).optional(),
   /** It stands above the others in the list of chats. */
   pinned: z.literal(true).optional(),
   /** It is only in the list of archived chats. */
@@ -307,6 +312,10 @@ export const MessageRecordSchema = z.object({
   isSummary: z.boolean().optional(),
   /** Written in the program's own app, or in the same chat on another computer, and put here later. It is no new reply. */
   isFromElsewhere: z.boolean().optional(),
+  /** No person wrote this: it tells the assistant what has happened. The apps show its `text` as one line. */
+  happened: HappenedSchema.optional(),
+  /** The assistant wrote this by itself, because of this. It is no reply to a message. */
+  unasked: AssistantAboutSchema.optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 });
@@ -343,6 +352,8 @@ export const QueuedMessageRecordSchema = z.object({
   }).optional(),
   /** No message of the user but a turn the outside program began by itself; it waits like one. */
   ownTurn: OwnTurnReasonSchema.optional(),
+  /** As on a message. */
+  happened: HappenedSchema.optional(),
   position: z.number().int().nonnegative(),
   createdAt: z.number().int(),
 });

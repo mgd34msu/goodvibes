@@ -88,6 +88,7 @@ The table above is for GoodVibes' own agent. Another program gets its own mode f
 - OpenCode 2 follows your own OpenCode rules for web access and the tools of MCP servers, except at `max` and `yolo`, which allow all; OpenCode 1 asks.
 - Antigravity and ACP agents may read and search without a card at every level.
 - At `off` these programs keep your MCP servers and may ask to use them.
+- When one of them works as your assistant, it also has GoodVibes' own tools, such as those for mail, the calendar, schedules and purchases. For these the first table holds, as for GoodVibes' own agent, and you get at most one card for a call.
 - A new level applies from the next message. A reply that is running keeps the level it started with.
 - What you write from a chat channel runs at your level. Read-only stay a Telegram message from an account you have not added that you let through from the review, and messages of a plugin's channel.
 - When Claude Code cannot have the mode for your level, the turn says so.
@@ -109,7 +110,7 @@ GoodVibes asks it the same fixed questions each time, never in words of the mome
 - **About an action of the agent**: What it is for, what it changes, whether that reaches outside your computer or can't be undone, what access it needs, and whether it fits what you asked for.
 - **About texts and addresses**: Whether something in an outgoing message comes from a web page or a mail, whether a link leads where it says, whether a field or a text is about a payment card, and whether an export, or a pull request or an issue put on the board, holds something private.
 - **About replies and chats**: What a message from a chat channel means and what it answers, whether a reply is finished, what has to stay when a long chat is shortened, and which place in a file or in the code is meant.
-- **In the modules**: What a web page and its controls are for and why the browser failed, what a shop's page says after an order and what you answered about a purchase, whether an attempt fulfills a contract, which memories and entries belong together, and what your notes say about people and dates.
+- **In the modules**: What a web page and its controls are for and why the browser failed, what a shop's page says after an order and what you answered about a purchase, whether an attempt fulfills a contract, which memories and entries belong together, what your notes say about people and dates, and whether your assistant looks at something new at once, in the next briefing or not at all.
 
 ### Unsure Answers & Backup Models
 

@@ -288,6 +288,10 @@ export interface AssistantCopy {
 /** What the assistant tells the part that knows the machines, for as long as its module is on. */
 export interface AssistantPart {
   readonly copy: AssistantCopy;
+  /** The files in its folder and those of its chat, which go beside the rest, so that a large one holds up no message. */
+  readonly files: AssistantCopy;
+  /** Settles once `files` has all that has changed on this disk. */
+  filesLookedThrough(): Promise<void>;
   /** Its chat, once the user has set it up on any machine. It has the same id on all of them, so that two of them become one. */
   chat(): string | undefined;
   /** The machine it works on whenever that one is on. */

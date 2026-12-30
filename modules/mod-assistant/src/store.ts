@@ -6,16 +6,19 @@ import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import type { AssistantChange, AssistantCopy } from '@goodvibes/contracts';
 
-const ROWS = 'mod_assistant_rows';
-const PLACE = 'mod_assistant_place';
-export const ASSISTANT_TABLES = [ROWS, PLACE] as const;
+/** Its files have a list of their own: a large one doesn't keep a message waiting on its way to another machine. */
+const TABLES = {
+  assistant: { rows: 'mod_assistant_rows', place: 'mod_assistant_place' },
+  files: { rows: 'mod_assistant_file_rows', place: 'mod_assistant_file_place' },
+} as const;
+export const ASSISTANT_TABLES: readonly string[] = Object.values(TABLES).flatMap(({ rows, place }) => [rows, place]);
 
 /**
  * The kinds whose content is kept somewhere else, such as a message in its chat: what the chat consists of, under the names
- * its tables have there, and the passwords an agent asks for in it. Here is only which change of it this is.
+ * its tables have there, the passwords an agent asks for in it, and the pieces of files. Here is only which change of it this is.
  */
 const LIVE = [
-  'session', 'state', 'message', 'queued', 'card', 'prompt', 'note', 'output', 'part', 'edit', 'branch', 'summary', 'memory', 'source', 'channelReply',
+  'session', 'state', 'message', 'queued', 'card', 'prompt', 'note', 'output', 'part', 'edit', 'branch', 'summary', 'memory', 'source', 'channelReply', 'piece',
 ] as const;
 export type LiveKind = typeof LIVE[number];
 
@@ -62,10 +65,14 @@ export class AssistantStore implements AssistantCopy {
   private depth = 0;
   private hasNews = false;
 
+  private readonly rows: string;
+  private readonly place: string;
+
   /** `origin` names this machine in each change. */
-  constructor(private readonly db: Database, readonly origin: string) {
+  constructor(private readonly db: Database, readonly origin: string, of: keyof typeof TABLES = 'assistant') {
+    ({ rows: this.rows, place: this.place } = TABLES[of]);
     db.exec(`
-      CREATE TABLE IF NOT EXISTS ${ROWS} (
+      CREATE TABLE IF NOT EXISTS ${this.rows} (
         kind TEXT NOT NULL,
         id TEXT NOT NULL,
         rev INTEGER NOT NULL,
@@ -75,41 +82,41 @@ export class AssistantStore implements AssistantCopy {
         seq INTEGER NOT NULL,
         PRIMARY KEY (kind, id)
       );
-      CREATE UNIQUE INDEX IF NOT EXISTS mod_assistant_rows_by_seq ON ${ROWS}(seq);
-      CREATE INDEX IF NOT EXISTS mod_assistant_rows_there ON ${ROWS}(kind, seq) WHERE is_deleted = 0;
-      CREATE TABLE IF NOT EXISTS ${PLACE} (
+      CREATE UNIQUE INDEX IF NOT EXISTS ${this.rows}_by_seq ON ${this.rows}(seq);
+      CREATE INDEX IF NOT EXISTS ${this.rows}_there ON ${this.rows}(kind, seq) WHERE is_deleted = 0;
+      CREATE TABLE IF NOT EXISTS ${this.place} (
         one INTEGER PRIMARY KEY CHECK (one = 1),
         store_id TEXT NOT NULL,
         last_seq INTEGER NOT NULL
       );
     `);
-    db.query(`INSERT OR IGNORE INTO ${PLACE} (one, store_id, last_seq) VALUES (1, ?, 0)`).run(randomUUID());
-    this.storeId = db.query<{ store_id: string }, []>(`SELECT store_id FROM ${PLACE}`).get()!.store_id;
+    db.query(`INSERT OR IGNORE INTO ${this.place} (one, store_id, last_seq) VALUES (1, ?, 0)`).run(randomUUID());
+    this.storeId = db.query<{ store_id: string }, []>(`SELECT store_id FROM ${this.place}`).get()!.store_id;
   }
 
   get<T>(kind: string, id: string): T | undefined {
     const row = this.db.query<{ value_json: string | null }, [string, string]>(
-      `SELECT value_json FROM ${ROWS} WHERE kind = ? AND id = ? AND is_deleted = 0`,
+      `SELECT value_json FROM ${this.rows} WHERE kind = ? AND id = ? AND is_deleted = 0`,
     ).get(kind, id);
     return row?.value_json ? JSON.parse(row.value_json) as T : undefined;
   }
 
   /** Whether there ever was one with this id, also one that is gone. */
   knows(kind: string, id: string): boolean {
-    return this.db.query(`SELECT 1 FROM ${ROWS} WHERE kind = ? AND id = ?`).get(kind, id) !== null;
+    return this.db.query(`SELECT 1 FROM ${this.rows} WHERE kind = ? AND id = ?`).get(kind, id) !== null;
   }
 
   /** All of a kind, those changed last at the end. */
   list<T>(kind: string): Kept<T>[] {
     return this.db.query<{ id: string; value_json: string }, [string]>(
-      `SELECT id, value_json FROM ${ROWS} WHERE kind = ? AND is_deleted = 0 AND value_json IS NOT NULL ORDER BY seq`,
+      `SELECT id, value_json FROM ${this.rows} WHERE kind = ? AND is_deleted = 0 AND value_json IS NOT NULL ORDER BY seq`,
     ).all(kind).map(({ id, value_json }) => ({ id, value: JSON.parse(value_json) as T }));
   }
 
   put(kind: string, id: string, value: unknown): void {
     const json = JSON.stringify(value);
     const before = this.db.query<{ value_json: string | null; is_deleted: number }, [string, string]>(
-      `SELECT value_json, is_deleted FROM ${ROWS} WHERE kind = ? AND id = ?`,
+      `SELECT value_json, is_deleted FROM ${this.rows} WHERE kind = ? AND id = ?`,
     ).get(kind, id);
     if (before && !before.is_deleted && before.value_json === json) return;
     this.write(kind, id, json, false);
@@ -124,12 +131,20 @@ export class AssistantStore implements AssistantCopy {
   /** Those of a kind whose last change was made here. */
   own(kind: LiveKind): readonly string[] {
     return this.db.query<{ id: string }, [string, string]>(
-      `SELECT id FROM ${ROWS} WHERE kind = ? AND origin = ? AND is_deleted = 0`,
+      `SELECT id FROM ${this.rows} WHERE kind = ? AND origin = ? AND is_deleted = 0`,
     ).all(kind, this.origin).map(({ id }) => id);
   }
 
   drop(kind: string, id: string): void {
-    if (this.db.query(`SELECT 1 FROM ${ROWS} WHERE kind = ? AND id = ? AND is_deleted = 0`).get(kind, id) !== null) this.write(kind, id, null, true);
+    if (this.db.query(`SELECT 1 FROM ${this.rows} WHERE kind = ? AND id = ? AND is_deleted = 0`).get(kind, id) !== null) this.write(kind, id, null, true);
+  }
+
+  /** Those of a kind that nothing needs any more, without a word to the other machines: each of them does the same. */
+  forget(kind: string, isGone: (id: string) => boolean): void {
+    const gone = this.db.query<{ id: string }, [string]>(`SELECT id FROM ${this.rows} WHERE kind = ?`).all(kind).filter(({ id }) => isGone(id));
+    if (gone.length === 0) return;
+    const remove = this.db.query(`DELETE FROM ${this.rows} WHERE kind = ? AND id = ?`);
+    this.db.transaction(() => { for (const { id } of gone) remove.run(kind, id); })();
   }
 
   /** Several changes at once, all or none. */
@@ -146,7 +161,7 @@ export class AssistantStore implements AssistantCopy {
   private write(kind: string, id: string, json: string | null, isDeleted: boolean, step = 1): void {
     this.together(() => {
       this.db.query(`
-        INSERT INTO ${ROWS} (kind, id, rev, origin, value_json, is_deleted, seq) VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO ${this.rows} (kind, id, rev, origin, value_json, is_deleted, seq) VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (kind, id) DO UPDATE SET
           rev = rev + excluded.rev, origin = excluded.origin, value_json = excluded.value_json, is_deleted = excluded.is_deleted, seq = excluded.seq
       `).run(kind, id, step, this.origin, json, isDeleted ? 1 : 0, this.nextSeq());
@@ -155,7 +170,7 @@ export class AssistantStore implements AssistantCopy {
   }
 
   private nextSeq(): number {
-    return this.db.query<{ last_seq: number }, []>(`UPDATE ${PLACE} SET last_seq = last_seq + 1 RETURNING last_seq`).get()!.last_seq;
+    return this.db.query<{ last_seq: number }, []>(`UPDATE ${this.place} SET last_seq = last_seq + 1 RETURNING last_seq`).get()!.last_seq;
   }
 
   /** Only when all of it is stored, as the others read it then. */
@@ -174,7 +189,7 @@ export class AssistantStore implements AssistantCopy {
     const at = cursor?.lastIndexOf(':') ?? -1;
     if (cursor === undefined || cursor.slice(0, at) !== this.storeId) return 0;
     const seq = Number(cursor.slice(at + 1)) || 0;
-    const last = this.db.query<{ last_seq: number }, []>(`SELECT last_seq FROM ${PLACE}`).get()!.last_seq;
+    const last = this.db.query<{ last_seq: number }, []>(`SELECT last_seq FROM ${this.place}`).get()!.last_seq;
     return seq > last ? 0 : seq;
   }
 
@@ -183,7 +198,7 @@ export class AssistantStore implements AssistantCopy {
     const changes: AssistantChange[] = [];
     let bytes = 0;
     let isAll = true;
-    for (const row of this.db.query<Row, [number]>(`SELECT * FROM ${ROWS} WHERE seq > ? ORDER BY seq`).iterate(last)) {
+    for (const row of this.db.query<Row, [number]>(`SELECT * FROM ${this.rows} WHERE seq > ? ORDER BY seq`).iterate(last)) {
       if (bytes >= maxBytes) {
         isAll = false;
         break;
@@ -203,11 +218,11 @@ export class AssistantStore implements AssistantCopy {
       const forOthers: { readonly kind: LiveKind; readonly id: string; readonly value: unknown }[] = [];
       for (const { kind, id, rev, origin, value } of changes) {
         const known = this.db.query<{ rev: number; origin: string }, [string, string]>(
-          `SELECT rev, origin FROM ${ROWS} WHERE kind = ? AND id = ?`,
+          `SELECT rev, origin FROM ${this.rows} WHERE kind = ? AND id = ?`,
         ).get(kind, id);
         if (known && (known.rev > rev || (known.rev === rev && known.origin >= origin))) continue;
         this.db.query(`
-          INSERT INTO ${ROWS} (kind, id, rev, origin, value_json, is_deleted, seq) VALUES (?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO ${this.rows} (kind, id, rev, origin, value_json, is_deleted, seq) VALUES (?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT (kind, id) DO UPDATE SET
             rev = excluded.rev, origin = excluded.origin, value_json = excluded.value_json, is_deleted = excluded.is_deleted, seq = excluded.seq
         `).run(kind, id, rev, origin, value === undefined || isLive(kind) ? null : JSON.stringify(value), value === undefined ? 1 : 0, this.nextSeq());

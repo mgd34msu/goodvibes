@@ -44,15 +44,10 @@ export function pagesOf(tools: readonly McpToolInfo[]): readonly PageOfServer[] 
   return [...pages.values()];
 }
 
-const knownNames = new WeakMap<McpToolInfo, ReadonlySet<string>>();
-
-/** The names a program can show a tool under. */
-function namesOf(info: McpToolInfo): ReadonlySet<string> {
-  const known = knownNames.get(info);
-  if (known) return known;
-  const { serverId, name, qualifiedName } = info;
+/** The names a program can show a tool of a server under. */
+export function namesOfTool(serverId: string, name: string, qualifiedName = `mcp:${serverId}:${name}`): ReadonlySet<string> {
   const [server, tool] = [serverId, name].map((part) => part.replace(/[^A-Za-z0-9_-]/g, '_'));
-  const names = new Set([
+  return new Set([
     qualifiedName,
     nameForModels(qualifiedName),
     `mcp__${server}__${tool}`,
@@ -61,8 +56,14 @@ function namesOf(info: McpToolInfo): ReadonlySet<string> {
     `Tool: ${serverId}/${name}`,
     `${name} (${serverId} MCP Server)`,
   ]);
-  knownNames.set(info, names);
-  return names;
+}
+
+const knownNames = new WeakMap<McpToolInfo, ReadonlySet<string>>();
+
+function namesOf(info: McpToolInfo): ReadonlySet<string> {
+  const known = knownNames.get(info) ?? namesOfTool(info.serverId, info.name, info.qualifiedName);
+  knownNames.set(info, known);
+  return known;
 }
 
 /** The tool a program shows under this name. */

@@ -4,8 +4,8 @@
  * the machine that has it, and waits there when that one can't be reached.
  */
 import { randomUUID } from 'node:crypto';
-import { ASSISTANT_CHAT_ID, clockText, RefusedError, unrefTimer, type SessionEvent, type SessionRecord } from '@goodvibes/contracts';
-import { groupTimeOf, type GroupTime } from '@goodvibes/kernel';
+import { AgentRunRecordSchema, ASSISTANT_CHAT_ID, clockText, RefusedError, unrefTimer, type AgentRunRecord, type SessionEvent, type SessionRecord } from '@goodvibes/contracts';
+import { groupTimeOf, withTimesMoved, type GroupTime } from '@goodvibes/kernel';
 import type { Assistant, Kept } from '@goodvibes/mod-assistant';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type { DelegateManageRequest, DelegateWaitRequest, DelegateWaitResponse } from '@goodvibes/tools-core';
@@ -47,6 +47,9 @@ interface AgentRow {
   /** It has gone on there with what it was told there, of which the machine that has sent it may not know. */
   readonly hasGoneOn?: boolean | undefined;
   readonly stand: AgentStand;
+  /** What its row in the chat says of it. */
+  readonly run: Omit<AgentRunRecord, 'sessionId' | 'title' | 'messages' | 'machine'>;
+  readonly asksUser?: true | undefined;
   /** What it has read from outside counts as read by the one that reads its words. */
   readonly readFrom: ReturnType<typeof readPlaces>;
   readonly updatedAt: number;
@@ -77,6 +80,8 @@ const AskSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('wait'), agentId: z.string(), timeoutMs: z.number().optional() }),
   /** The answer of a wait didn't reach the assistant, which is told of the end as of any other. */
   z.object({ action: z.literal('letGo'), agentId: z.string() }),
+  /** What it has done, for its row in the chat. */
+  z.object({ action: z.literal('run'), agentId: z.string() }),
 ]);
 type Ask = z.infer<typeof AskSchema>;
 
@@ -96,6 +101,8 @@ const AnswerSchema = z.object({
   /** By what the assistant would be told of the end. It has heard of it once it has this answer. */
   endId: z.string().optional(),
   read: ReadSchema.optional(),
+  /** The agent, and after it those it has started in turn. */
+  runs: z.array(AgentRunRecordSchema).optional(),
 });
 type Answer = z.infer<typeof AnswerSchema>;
 
@@ -315,13 +322,14 @@ export class AssistantAgents {
     const before = store.get<AgentRow>(AGENT, id);
     const agentId = live.assistantHandoff?.workerFor(id);
     const stand = standOf(this.daemon, session);
+    const [{ sessionId: _id, title, messages: _work, ...run }] = sink.getAgentRun(id) as [AgentRunRecord];
     const worksOn = clusterBridges?.chats.machineOf(id);
     const hasGoneOn = agentId !== undefined && clusterBridges?.jobStateOf(id) !== 'open' && (stand.isAtWork || before?.hasGoneOn === true);
     const { at, ...known } = before ?? { at: 0 };
     const now: Omit<AgentRow, 'at'> = {
-      nodeId, name: machineName(svc, nodeId), title: session.title, ...(agentId === undefined ? {} : { agentId }), ...(worksOn ? { worksOn } : {}),
-      ...(hasGoneOn ? { hasGoneOn } : {}), stand, readFrom: readPlaces(exposure.get(id)), updatedAt: session.updatedAt,
-      ahead: this.time.ahead(),
+      nodeId, name: machineName(svc, nodeId), title, ...(agentId === undefined ? {} : { agentId }), ...(worksOn ? { worksOn } : {}),
+      ...(hasGoneOn ? { hasGoneOn } : {}), stand, run, ...(session.status === 'waiting_approval' ? { asksUser: true } : {}),
+      readFrom: readPlaces(exposure.get(id)), updatedAt: session.updatedAt, ahead: this.time.ahead(),
     };
     if (at === 0 || JSON.stringify(known) !== JSON.stringify(now)) store.put(AGENT, id, { ...now, at: Date.now() } satisfies AgentRow);
   }
@@ -385,10 +393,14 @@ export class AssistantAgents {
     return this.isOwn(sessionId);
   }
 
-  /** The other machine that has this chat of an agent. */
-  chatElsewhere(sessionId: string): Place | undefined {
+  /** The other machine that has this chat of an agent, and by how much the clock here is ahead of the one there. */
+  chatElsewhere(sessionId: string): (Place & { readonly ahead: number }) | undefined {
     const row = this.assistant.store.get<AgentRow>(AGENT, sessionId);
-    return row && !this.isHere(row.nodeId) ? { nodeId: row.nodeId, name: row.name } : undefined;
+    return row && !this.isHere(row.nodeId) ? { nodeId: row.nodeId, name: row.name, ahead: this.aheadOf(row) } : undefined;
+  }
+
+  private aheadOf(row: AgentRow): number {
+    return this.time.ahead() - row.ahead;
   }
 
   /** The chats of this agent, the one that has all of it first. Each stands on a machine of its own. */
@@ -405,6 +417,39 @@ export class AssistantAgents {
 
   titleOf(id: string): string | undefined {
     return this.assistant.store.get<AgentRow>(AGENT, id)?.title;
+  }
+
+  /** How these agents get on whose session isn't here, as far as that is known on this machine. */
+  runsElsewhere(ids: readonly string[]): AgentRunRecord[] {
+    const rows = ids.length > 0 ? this.rows() : [];
+    return ids.flatMap((id) => {
+      const known = this.known(id, rows);
+      return known ? [this.runOf(id, known)] : [];
+    });
+  }
+
+  private runOf(id: string, { title, at, row }: KnownAgent): AgentRunRecord {
+    return {
+      ...withTimesMoved(row.run, this.aheadOf(row)), sessionId: id, title,
+      machine: { name: at.name, ...(this.isOn(at.nodeId) ? {} : { isAway: true }), ...(row.asksUser ? { asksUser: true } : {}) },
+    };
+  }
+
+  /** The same with what they have done, and those they have started in turn, from the machines that have it and can be reached. */
+  async workElsewhere(ids: readonly string[], signal?: AbortSignal): Promise<AgentRunRecord[]> {
+    const rows = ids.length > 0 ? this.rows() : [];
+    const all = await Promise.all(ids.map(async (id): Promise<AgentRunRecord[]> => {
+      const known = this.known(id, rows);
+      if (!known) return [];
+      const run = this.runOf(id, known);
+      const { answer, nodeId } = await this.atItsPlace(known, {
+        here: async (session) => ({ runs: this.daemon.sink.getAgentRun(session.id) }), there: { action: 'run', agentId: known.agentId },
+      }, signal);
+      // They come by the group's time from another machine.
+      const [own, ...started] = withTimesMoved(answer?.runs ?? [], nodeId === undefined ? 0 : this.time.ahead());
+      return own ? [{ ...own, sessionId: id, title: run.title, machine: run.machine }, ...started.map((one) => ({ ...one, machine: run.machine }))] : [run];
+    }));
+    return all.flat();
   }
 
   /** It was deleted where it was started. */
@@ -764,6 +809,8 @@ export class AssistantAgents {
       case 'letGo':
         daemon.live.assistantWork?.isAwaitedNoMore(id);
         return {};
+      case 'run':
+        return { runs: withTimesMoved(daemon.sink.getAgentRun(id), -this.time.ahead()) };
     }
   }
 

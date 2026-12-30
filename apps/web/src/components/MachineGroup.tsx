@@ -55,6 +55,7 @@ import {
 import { usePlaceState } from '../lib/page-place.ts';
 import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { useServiceNow } from '../lib/service-now.ts';
 import { isStepUpCancelledError, quietly } from '../lib/step-up-rpc.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct, type Act } from '../lib/use-act.ts';
@@ -312,9 +313,11 @@ function WakeButton({ client, call, machine, isOff, onNotify, onDone }: {
   );
 }
 
-function MachineRow({ machine, machines, worker, isOff, wake, onConnect, onDisconnect, onWork, onRename, onRemove }: {
+function MachineRow({ machine, machines, now, worker, isOff, wake, onConnect, onDisconnect, onWork, onRename, onRemove }: {
   readonly machine: GroupMachine;
   readonly machines: Machines;
+  /** On the computer of the service. */
+  readonly now: number;
   readonly worker: WorkingMachine | undefined;
   readonly isOff: boolean;
   /** The button that turns it on. */
@@ -340,7 +343,7 @@ function MachineRow({ machine, machines, worker, isOff, wake, onConnect, onDisco
     <div className="gv-dest-stack" data-row={machine.id} style={{ gap: 4 }}>
       <div className="gv-row-between" style={SMALL}>
         <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-          <strong>{name}</strong> <span className={isThis || isConnected ? 'gv-muted' : undefined}>{machineLine(machines, machine)}</span>
+          <strong>{name}</strong> <span className={isThis || isConnected ? 'gv-muted' : undefined}>{machineLine(machines, machine, now)}</span>
           {assistant && <span className="gv-muted">. {assistant}.</span>}
         </span>
         <span className="gv-row-wrap" style={{ justifyContent: 'flex-end' }}>
@@ -516,6 +519,7 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
   const [asked, setAsked] = useState<Asked>();
   /** Why the port that was asked for can't be used. */
   const [refusal, setRefusal] = useState<string>();
+  const now = useServiceNow(client, false);
   const { readings, load } = useReadings(client);
   const { tellError } = useClientCalls(client, onNotify);
   const { act, isBusy } = useAct(client, onNotify, () => {
@@ -608,6 +612,7 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
               key={machine.id}
               machine={machine}
               machines={machines}
+              now={now}
               worker={machines.workers.find(({ id }) => id === machine.id)}
               isOff={isOff}
               wake={<WakeButton client={client} call={call} machine={machine} isOff={!isConnected} onNotify={onNotify} onDone={() => read({ isChanged: true })} />}

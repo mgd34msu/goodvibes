@@ -82,20 +82,39 @@ async function loadAgents(s: TuiSessionState, agentIds: readonly string[]): Prom
   for (const id of agentIds) s.loadingAgents.add(id);
   try {
     const res = await s.client.call<{ readonly agents?: readonly AgentRunRecord[] }>('session.agentRuns', { sessionId, agentIds });
-    for (const run of res?.agents ?? []) s.agentRuns.set(run.sessionId, run);
+    const runs = res?.agents ?? [];
+    for (const run of runs) {
+      const messages = run.messages ?? s.agentRuns.get(run.sessionId)?.messages;
+      s.agentRuns.set(run.sessionId, messages ? { ...run, messages } : run);
+    }
+    // What one at work on another machine does from now on is told here once its chat there is loaded.
+    await Promise.all(runs.map(async ({ sessionId: id, status, machine, messages }) => {
+      if (machine && !machine.isAway && status === 'running' && (!messages || messages[0]?.sessionId === id)) await s.client.loadBeside(id).catch(() => {});
+    }));
   } catch { /* the row still says what is known of it */ }
   for (const id of agentIds) {
     s.loadingAgents.delete(id);
-    if (!s.agentRuns.has(id)) s.lostAgents.add(id);
+    s.askedAgents.add(id);
   }
 }
 
+/** To be called when something has changed about the agents of the assistant: those that aren't here are asked for again. */
+export function askAgainForAgents(s: TuiSessionState): void {
+  const { sessions } = s.client.getState();
+  for (const id of s.askedAgents) if (!sessions.some((session) => session.id === id && !session.machine)) s.askedAgents.delete(id);
+}
+
+/** The agents of the assistant that are at work on other machines and of which nothing is told here by itself, or that aren't known here yet. */
+const untoldAgents = (tree: TurnTree): string[] => (tree.source?.look.startedBy === undefined ? []
+  : [...tree.source.uses].flatMap(([id, work]) => (!work || work.isUntold ? [id] : [])));
+
 function loadWantedAgents(s: TuiSessionState, renderNow: () => void): void {
   const isSearching = closedQuery(s) !== undefined;
-  const wanted = new Set(transcriptTrees(s).flatMap((tree) => (isSearching ? [...tree.source?.missing.values() ?? []] : tree.isFar ? [] : tree.wantedAgents)));
+  const wanted = new Set(transcriptTrees(s).flatMap((tree) => (
+    isSearching ? [...tree.source?.missing.values() ?? []] : tree.isFar ? [] : [...tree.wantedAgents, ...untoldAgents(tree)])));
   // Opening one again asks again.
-  if (!isSearching) for (const id of s.lostAgents) if (!wanted.has(id)) s.lostAgents.delete(id);
-  const ids = [...wanted].filter((id) => !s.agentRuns.has(id) && !s.loadingAgents.has(id) && !s.lostAgents.has(id));
+  if (!isSearching) for (const id of s.askedAgents) if (!wanted.has(id)) s.askedAgents.delete(id);
+  const ids = [...wanted].filter((id) => !s.loadingAgents.has(id) && !s.askedAgents.has(id));
   for (let i = 0; i < ids.length; i += MAX_CALLS) void loadAgents(s, ids.slice(i, i + MAX_CALLS)).then(renderNow);
 }
 

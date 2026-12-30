@@ -65,8 +65,12 @@ export interface AgentWork {
    */
   readonly reply: ReadonlyArray<{ readonly message: MessageRecord; readonly thinking: string }>;
   readonly run?: AgentRunRecord | undefined;
-  /** Why it isn't at work just now, though it isn't done. */
-  readonly holds?: 'waiting for you' | undefined;
+  /** Why it isn't at work just now, though it isn't done, or that nobody here knows whether it is. */
+  readonly holds?: 'waiting for you' | 'out of reach' | undefined;
+  /** The machine it was at work on, which can't be reached now. */
+  readonly awayOn?: string | undefined;
+  /** It is on another machine, and what happens there isn't told here by itself. */
+  readonly isUntold?: boolean | undefined;
 }
 
 export interface ReplyLook {
@@ -79,11 +83,9 @@ export interface ReplyLook {
   /** What came of the sign-ins that MCP servers of the programs need. */
   readonly programServers?: readonly ProgramServer[] | undefined;
   readonly workOf: (sessionId: string) => AgentWork | undefined;
-  /** The chat goes along between the user's machines, and an agent that isn't known here can be on another one. */
-  readonly isOnMachines?: boolean | undefined;
   /** The agents a session has started, first those at work and then the newest. */
   readonly agentsOf?: ((sessionId: string) => ReadonlyArray<{ readonly id: string; readonly title: string }>) | undefined;
-  /** Who has started what no reply has, when that isn't the user. */
+  /** Who has started what no reply has, when that isn't the user: the assistant, whose agents can be on another machine. */
   readonly startedBy?: string | undefined;
 }
 
@@ -497,8 +499,10 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
     const work = workOf(sessionId);
     const id = `spawn:${sessionId}`;
     if (!work) {
-      const where = look.isOnMachines ? 'its chat is not on this machine' : 'deleted';
-      out.push({ kind: 'spawn', id, parent, lane: sessionId, label: calledAs, result: [{ text: where, tone: 'plain' }], foldsItself: true });
+      // One of the assistant can be on another machine, and what is known of it on its way here. Opening it looks for it.
+      const facts: Pick<Extract<LaneEvent, { readonly kind: 'spawn' }>, 'result' | 'agentId'> = look.startedBy === undefined
+        ? { result: [{ text: 'deleted', tone: 'plain' }] } : { agentId: sessionId };
+      out.push({ kind: 'spawn', id, parent, lane: sessionId, label: calledAs, ...facts, foldsItself: true });
       return { branch: { lane: sessionId, endedAt: 0 }, status: undefined, sum: newSum() };
     }
     const status = statusOf(work);
@@ -513,7 +517,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
       lane: sessionId,
       label: work.title,
       note: firstLine(work.task),
-      closedNote: status === 'running' ? stepOn(sessionId, inner) : status === 'failed' ? firstLine(lastOf(work)?.error) : undefined,
+      closedNote: status === 'running' ? (work.awayOn === undefined ? stepOn(sessionId, inner) : `On ${work.awayOn}, which can't be reached now`) : status === 'failed' ? firstLine(lastOf(work)?.error) : undefined,
       agentId: sessionId,
       ...factsOf(sum),
       ...agentStands(work, status),

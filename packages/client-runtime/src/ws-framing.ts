@@ -338,6 +338,8 @@ export interface ClientTransportContext {
   relayCheckTimer: ReturnType<typeof setTimeout> | null;
   /** When something came over the socket, a piece of a large message too. */
   lastHeardAt: number;
+  /** When the service was last asked for its state or for what comes after it. */
+  askedAt: number;
   /** What came over the newest socket of messages that take several pieces. */
   larger: (() => LargerMessages) | null;
   snapshotResyncInFlight: boolean;

@@ -37,6 +37,7 @@ function makeFakeClient(
 ): GoodVibesClient {
   return {
     getState: () => stateBox.current,
+    serviceNow: () => Date.now(),
     subscribe: () => () => {},
     subscribeState: (fn: (st: ClientRuntimeState) => void) => {
       stateListeners?.add(fn);

@@ -677,6 +677,7 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
       };
       const fakeClient = {
         getState: () => state,
+        serviceNow: () => Date.now(),
         subscribeEvents: (fn: (env: EventEnvelope) => void) => {
           listeners.add(fn);
           return () => listeners.delete(fn);

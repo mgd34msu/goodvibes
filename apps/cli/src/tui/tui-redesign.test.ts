@@ -37,6 +37,7 @@ function makeFakeClient(
   const state = initialState;
   const fake = {
     getState: () => state,
+    serviceNow: () => Date.now(),
     openDrivers: async () => {},
     getActiveRoute: () => ({ kind: 'loopback', url: 'ws://127.0.0.1:4878/ws' }),
     subscribe: () => () => {},
@@ -1350,6 +1351,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       let ctrl: FullScreenTuiController | undefined;
       const vimSession = { id: 'sess-vim', projectId: 'p1', title: 'Vim Session', driverId: 'native' as const, model: 'openai/gpt-5.4', status: 'idle' as const, activeTurnId: null, createdAt: 1, updatedAt: 1 };
       const client = {
+        serviceNow: () => Date.now(),
         getState: () => ({
           connection: 'connected' as const,
           permissionMode: 'jev-decides' as const,

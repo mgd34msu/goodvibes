@@ -478,6 +478,8 @@ const LimitedRightsSchema = z.object({
 
 export const ShellSnapshotSchema = z.object({
   cursor: z.number().int().nonnegative(),
+  /** The time on the computer of the service, by which all in here is dated. */
+  now: z.number().int().optional(),
   /** Tells this service from another one that has the same chats, such as one made of its backup. */
   serviceId: z.string().optional(),
   /** What the computer it runs on is called. Who opened a share link doesn't get it. */
@@ -725,7 +727,8 @@ export const WsServerFrameSchema = z.discriminatedUnion('kind', [
     readReports: z.boolean().optional(),
   }),
   z.object({ kind: z.literal('gap'), expectedSeq: z.number().int(), currentSeq: z.number().int() }),
-  z.object({ kind: z.literal('pong'), ts: z.number().int() }),
+  /** `now` is the time on the computer of the service. */
+  z.object({ kind: z.literal('pong'), ts: z.number().int(), now: z.number().int().optional() }),
   z.object({ kind: z.literal('error'), code: z.string(), message: z.string() }),
 ]);
 export type WsServerFrame = z.infer<typeof WsServerFrameSchema>;

@@ -790,10 +790,13 @@ export interface TuiSessionState extends KeptChats {
   readonly workTreeFocus: WorkTreeFocusController;
   /** The reply being written, by its message. */
   replyId: string | null;
-  /** Older agents whose work was fetched because they were opened, and the ones it could not be had for. */
+  /**
+   * What was fetched of agents: the work of older ones that were opened, and how those on other machines get on. One that
+   * was asked for isn't asked for again as long as its row still lacks something.
+   */
   readonly agentRuns: Map<string, AgentRunRecord>;
   readonly loadingAgents: Set<string>;
-  readonly lostAgents: Set<string>;
+  readonly askedAgents: Set<string>;
   /** Messages that are or were in the transcript, by id. */
   readonly shownMessages: Set<string>;
   /** When the last of them was written. */
@@ -1165,7 +1168,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     replyId: null,
     agentRuns: new Map(),
     loadingAgents: new Set(),
-    lostAgents: new Set(),
+    askedAgents: new Set(),
     shownMessages: new Set(),
     shownDay: undefined,
     shownNotes: new Set(),
@@ -1750,9 +1753,12 @@ function agentWorkReader(s: TuiSessionState): (sessionId: string) => AgentWork |
     const session = sessions.get(sessionId);
     const run = s.agentRuns.get(sessionId) ?? runs.get(sessionId);
     if (!session && !run) return undefined;
-    const messages = st.messagesBySession[sessionId];
+    // Once its chat on another machine is loaded, all that happens there is told here, and what was read of it before is older.
+    const isTold = session !== undefined && !session.machine?.isAway && st.loadedSessions?.[sessionId] === true;
     // Only its first reply was work for this session, and that may not be among the messages that are here.
-    const known = run?.messages ?? [];
+    const known = run?.machine && isTold ? [] : run?.messages ?? [];
+    // The machine it works on has a chat of its own for it. What is here of the one that can't be reached is older than that.
+    const messages = known[0] && known[0].sessionId !== sessionId ? undefined : st.messagesBySession[sessionId];
     const here = messages?.find((m) => m.role === 'assistant');
     const first = known[0] ?? (here && (run?.finishedAt === undefined || (hasEnded(here) && here.createdAt <= run.finishedAt)) ? here : undefined);
     // It goes on in a further message below each that was written into it.
@@ -1764,13 +1770,18 @@ function agentWorkReader(s: TuiSessionState): (sessionId: string) => AgentWork |
       }),
       ...live.filter(({ id }) => !known.some((m) => m.id === id)),
     ];
+    const last = reply.at(-1);
+    const isRunning = last ? !hasEnded(last) : (run?.status ?? 'running') === 'running';
+    const machine = isRunning && !isTold ? run?.machine ?? session?.machine : undefined;
+    const asksUser = session?.status === 'waiting_approval' || (!isTold && run?.machine?.asksUser);
     return {
       title: session?.title ?? run!.title,
       task: run?.task ?? messages?.find((m) => m.role === 'user')?.content,
       startedAt: session?.createdAt ?? run?.startedAt,
       reply: reply.map((message) => ({ message, thinking: st.thinkingByMessage[message.id] ?? message.thinking ?? '' })),
       run,
-      holds: session?.status === 'waiting_approval' ? 'waiting for you' : undefined,
+      holds: machine?.isAway ? 'out of reach' : asksUser ? 'waiting for you' : undefined,
+      ...(machine ? { isUntold: true, ...(machine.isAway ? { awayOn: machine.name } : {}) } : {}),
     };
   };
 }
@@ -1780,8 +1791,13 @@ function agentsReader(s: TuiSessionState): NonNullable<ReplyLook['agentsOf']> {
   const st = s.client.getState();
   const known = new Map<string, ReturnType<NonNullable<ReplyLook['agentsOf']>>>();
   return (sessionId) => {
-    const agents = known.get(sessionId) ?? agentsStartedBy(st, sessionId);
-    known.set(sessionId, agents);
+    let agents = known.get(sessionId);
+    if (!agents) {
+      const here = agentsStartedBy(st, sessionId);
+      const elsewhere = (st.agentRunsBySession?.[sessionId] ?? []).filter((run) => run.machine && !here.some(({ id }) => id === run.sessionId));
+      agents = [...here, ...elsewhere.map((run) => ({ id: run.sessionId, title: run.title })).reverse()];
+      known.set(sessionId, agents);
+    }
     return agents;
   };
 }
@@ -1809,7 +1825,7 @@ function refreshTrees(s: TuiSessionState): void {
       programServers: st.programServers,
       workOf,
       agentsOf,
-      ...(session.assistant ? { startedBy: s.assistant.name, isOnMachines: s.assistant.state?.machine !== undefined } : {}),
+      ...(session.assistant ? { startedBy: s.assistant.name } : {}),
     }));
   }
 }
@@ -2687,7 +2703,7 @@ export function hydrateSessionTranscript(s: TuiSessionState): void {
   s.shownMessages.clear();
   s.shownDay = undefined;
   s.shownNotes.clear();
-  s.lostAgents.clear();
+  s.askedAgents.clear();
   for (const tree of trees.values()) {
     if (tree.failed.size === 0) continue;
     tree.failed.clear();

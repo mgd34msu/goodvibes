@@ -802,7 +802,7 @@ function drawFrame(s: TuiSessionState): void {
     cols,
     focus: s.workTreeFocus,
     syntaxHighlighter: s.syntaxHighlighter,
-    now: Date.now(),
+    now: s.client.serviceNow(),
   });
 
   const pendingPreview: TranscriptRow[] = [];
@@ -872,7 +872,7 @@ function drawFrame(s: TuiSessionState): void {
         : isTurnRunning(s)
         ? {
             throbberText: describeRunning(s),
-            throbberElapsedMs: s.turnStartedAt !== null ? Math.max(0, Date.now() - s.turnStartedAt) : 0,
+            throbberElapsedMs: s.turnStartedAt !== null ? Math.max(0, s.client.serviceNow() - s.turnStartedAt) : 0,
             ...(isBeingStopped ? {} : { throbberKey: { key: stopKey(s), does: 'interrupt' } }),
           }
         : backgroundWork !== undefined

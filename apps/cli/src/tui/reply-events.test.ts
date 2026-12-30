@@ -31,8 +31,9 @@ function scene(outputs: ReadonlyMap<string, string> = new Map()) {
   const opened: string[] = [];
   type Send = (line: string, onSend: (content: string, messageId?: string) => void) => void;
   let send: Send = () => {};
-  const client: Pick<GoodVibesClient, 'getState' | 'subscribeEvents' | 'subscribeState' | 'loadSessionDetail' | 'call'> = {
+  const client: Pick<GoodVibesClient, 'getState' | 'serviceNow' | 'subscribeEvents' | 'subscribeState' | 'loadSessionDetail' | 'call'> = {
     getState: () => state,
+    serviceNow: () => Date.now(),
     subscribeEvents: (fn: (env: EventEnvelope) => void) => { events.add(fn); return () => events.delete(fn); },
     subscribeState: (fn: (st: ClientRuntimeState) => void) => { states.add(fn); return () => states.delete(fn); },
     loadSessionDetail: async () => ({ session: session('main', 'Release'), messages: [], queued: [], checkpoints: [], cursor: 0 }),

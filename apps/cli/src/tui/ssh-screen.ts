@@ -288,7 +288,7 @@ class SshScreen extends PagesScreen<SshPage> {
 
   private hostsView(): View {
     const { hosts, problem } = this;
-    const now = Date.now();
+    const now = this.client.serviceNow();
     return {
       title: '',
       lines: problem !== undefined ? [{ text: whyNotDone('This could not be loaded', problem), isWarning: true }]
@@ -407,7 +407,7 @@ class SshScreen extends PagesScreen<SshPage> {
     return {
       title: run.command,
       lines: [
-        { text: `${run.host}${run.sessionId === undefined ? '' : ' · started by the agent'} · ${sshRunState(run, Date.now())}`, isWarning: run.mayStillRun || hostKey !== undefined },
+        { text: `${run.host}${run.sessionId === undefined ? '' : ' · started by the agent'} · ${sshRunState(run, this.client.serviceNow())}`, isWarning: run.mayStillRun || hostKey !== undefined },
         ...(hostKey ? [{ text: sshHostKeyHelp(run.host, hostKey) }] : []),
         ...(output?.problem === undefined ? [] : [{ text: whyNotDone('The output could not be loaded', output.problem), isWarning: true }]),
         ...(missing === undefined ? [] : [{ text: missing, isWarning: true }]),

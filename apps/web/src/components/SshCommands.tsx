@@ -15,6 +15,7 @@ import type { SshHostKey, SshRun } from '@goodvibes/contracts/ssh-runs';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { usePlaceState } from '../lib/page-place.ts';
 import { saveFile } from '../lib/save-file.ts';
+import { useServiceNow } from '../lib/service-now.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { SshHostKeyNote } from './SshHostKeyNote.tsx';
@@ -82,7 +83,6 @@ export function SshCommands({ client, isConnected, hosts, runs, onTrustAndRun, o
   readonly onForgetKey: (hostId: string, hostKey: SshHostKey) => Promise<unknown>;
   readonly onNotify: Notify;
 }) {
-  const [now, setNow] = useState(Date.now);
   const [hostId, setHostId] = usePlaceState('typed.ssh.host', '');
   const [command, setCommand] = useState('');
   const [isStarting, setIsStarting] = useState(false);
@@ -95,16 +95,8 @@ export function SshCommands({ client, isConnected, hosts, runs, onTrustAndRun, o
   // A command that was typed for a host that is removed meanwhile, here or in another window, must not go to the next one
   const host = hosts.find(({ id }) => id === hostId) ?? (command === '' ? hosts[0] : undefined);
 
-  useLayoutEffect(() => {
-    setNow(Date.now());
-    setOpen((before) => before ?? runs[0]?.id);
-  }, [runs]);
-  const isAnyRunning = runs.some(({ state }) => state !== 'ended');
-  useEffect(() => {
-    if (!isAnyRunning) return;
-    const timer = setInterval(() => setNow(Date.now()), 1_000);
-    return () => clearInterval(timer);
-  }, [isAnyRunning]);
+  useLayoutEffect(() => setOpen((before) => before ?? runs[0]?.id), [runs]);
+  const now = useServiceNow(client, runs.some(({ state }) => state !== 'ended'));
 
   const start = async (): Promise<void> => {
     if (!host || !command.trim() || isStarting) return;

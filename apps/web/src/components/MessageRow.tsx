@@ -1,4 +1,4 @@
-import { Fragment, Suspense, memo, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Fragment, Suspense, memo, useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
 import {
   AppWindow,
   Brain,
@@ -13,8 +13,8 @@ import {
   RotateCcw,
   Volume2,
 } from 'lucide-react';
-import { agentAtWork, formatElapsed, progressText, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { openStep, PROGRAM_NAMES, type AttachmentRecord, type FileInMessage, type MessageRecord, type OutputInMessage, type SessionNote, type SessionRecord, type ToolActivitySummary } from '@goodvibes/contracts';
+import { agentAtWork, beganAt, formatElapsed, progressText, workWord, type GoodVibesClient, type KnownAgent } from '@goodvibes/client-runtime';
+import { openStep, PROGRAM_NAMES, type AttachmentRecord, type FileInMessage, type MessageRecord, type OutputInMessage, type SessionNote, type ToolActivitySummary } from '@goodvibes/contracts';
 import { usesBrowser } from '@goodvibes/contracts/browser-view';
 import { sentParts } from '@goodvibes/contracts/message-files';
 import { agentNameIn, callIn, callWord, endWord, isWaitForAgent } from '@goodvibes/contracts/message-parts';
@@ -27,6 +27,7 @@ import type { OwnTurnPlace } from '../lib/own-turns.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { inOrder, thinkingLine, withoutRepeats, wordsOf } from '../lib/reply-order.ts';
 import { WithFullRights } from '../lib/rights.ts';
+import { useServiceNow } from '../lib/service-now.ts';
 import { BrowserHere, showBrowser } from '../lib/shown-browsers.ts';
 import { pdfOfMessage, storedFileOf } from '../lib/shown-pdf.ts';
 import { AboutLine, ChatFace, DayLine } from './AssistantRows.tsx';
@@ -67,13 +68,8 @@ function resolveClientHttpBaseUrl(client: GoodVibesClient | null | undefined): s
 }
 
 /** How long a call has been running, by the second. */
-function RunningTime({ since }: { readonly since: number }) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1_000);
-    return () => clearInterval(timer);
-  }, []);
-  const seconds = Math.floor((now - since) / 1_000);
+function RunningTime({ client, since }: { readonly client: GoodVibesClient | null | undefined; readonly since: number }) {
+  const seconds = Math.floor((useServiceNow(client) - since) / 1_000);
   return seconds < 1 ? null : <span>{seconds < 60 ? `${seconds}s` : formatElapsed(seconds * 1_000)}</span>;
 }
 
@@ -87,8 +83,8 @@ export interface ToolCallCardProps {
   readonly sessionId?: string | undefined;
   readonly turnId?: string | undefined;
   readonly onNotify?: ((message: string, tone?: 'info' | 'success' | 'error') => void) | undefined;
-  /** The chat of the agent it started or waited for, as long as that agent is at work. */
-  readonly agent?: SessionRecord | undefined;
+  /** The agent it started or waited for, as long as that one is at work. */
+  readonly agent?: KnownAgent | undefined;
 }
 
 /** The row of a call that starts an agent or waits for one: it says how the agent is getting on. */
@@ -106,8 +102,10 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
   const hidePage = useCallback(() => setPage('closed'), []);
   // The time of a call that starts an agent is only what the start took.
   const isAgentStart = agentNameIn(tool.label) !== undefined && !isWaitForAgent(tool.label);
-  const durationMs = tool.finishedAt && !agent && !isAgentStart ?Math.max(0, tool.finishedAt - tool.startedAt) : null;
-  const status = agent ? 'running' : tool.status;
+  const durationMs = tool.finishedAt && !agent && !isAgentStart ? Math.max(0, tool.finishedAt - tool.startedAt) : null;
+  const work = agent && workWord(agent);
+  const awayOn = work === 'out of reach' ? agent?.machine?.name : undefined;
+  const status = agent && awayOn === undefined ? 'running' : tool.status;
   // A row of an earlier version names its page in the text alone.
   const hasPage = tool.page !== undefined || page !== 'closed' || (expanded && /\bui:\/\/\w/.test(tool.detail ?? ''));
   const store = useActiveClientStore();
@@ -144,8 +142,8 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
         </span>
         <span className="gv-tool-right">
           {durationMs !== null && <span>{formatElapsed(durationMs)}</span>}
-          {status === 'running' && <RunningTime since={agent?.createdAt ?? tool.startedAt} />}
-          <span className="gv-pill">{agent ? (agent.status === 'running' ? 'working' : 'waiting for you') : openEnd ?? callWord(tool.status, tool.isCutOff ?? props.isCutOff)}</span>
+          {status === 'running' && <RunningTime client={client} since={agent ? beganAt(agent) : tool.startedAt} />}
+          <span className="gv-pill" title={awayOn && `It works on ${awayOn}, which can't be reached now`}>{work ?? openEnd ?? callWord(tool.status, tool.isCutOff ?? props.isCutOff)}</span>
         </span>
       </button>
       {tool.status === 'running' && tool.progress && <div className="gv-tool-progress">{progressText(tool)}</div>}

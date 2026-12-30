@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import { ASSISTANT_CHAT_ID, RefusedError, type EventEnvelope, type RpcCall, type RpcOutcome, type SessionDetailSnapshot, type SessionEvent, type SessionRecord } from '@goodvibes/contracts';
 import { noSuchChat } from '@goodvibes/contracts/rpc-parts';
+import { withTimesMoved } from '@goodvibes/kernel';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import { z } from 'zod';
 import { asDone, DoneSchema, resultOf } from './assistant-machines.ts';
@@ -77,6 +78,11 @@ const HeardSchema = z.object({
 interface Place {
   readonly nodeId: string;
   readonly name: string;
+}
+
+interface PlaceOfChat extends Place {
+  /** By how much the clock here is ahead of the one there. */
+  readonly ahead: number;
 }
 
 /** A chat on another machine that apps here have open. */
@@ -165,7 +171,7 @@ export class AgentChats {
   }
 
   /** The other machine that has this chat, for those that may open it from here. */
-  private machineOf(sessionId: string): Place | undefined {
+  private machineOf(sessionId: string): PlaceOfChat | undefined {
     if (this.daemon.sink.getSession(sessionId) || isRestrictedDevicePrincipal(requestPrincipalStorage.getStore())) return undefined;
     return this.daemon.live.assistantAgents?.chatElsewhere(sessionId);
   }
@@ -195,7 +201,7 @@ export class AgentChats {
     return this.passOn(at, { sessionId, method, params, ...(key === undefined ? {} : { key }) }, call.signal);
   }
 
-  private async passOn(at: Place, call: z.infer<typeof InChatSchema>, signal: AbortSignal | undefined): Promise<unknown> {
+  private async passOn(at: PlaceOfChat, call: z.infer<typeof InChatSchema>, signal: AbortSignal | undefined): Promise<unknown> {
     const { sessionId, method } = call;
     const isWhole = method === 'session.detail' && (call.params as { readonly before?: unknown }).before === undefined;
     const answer = await this.ask(at, call, signal).catch((err: unknown) => {
@@ -203,7 +209,8 @@ export class AgentChats {
       if (isWhole && isLinkLost(err)) this.follow(sessionId, at, { after: undefined, record: undefined });
       throw err;
     });
-    const result = resultOf(DoneSchema.parse(answer));
+    // What a page of another program gets is none of ours.
+    const result = withTimesMoved(resultOf(DoneSchema.parse(answer)), method.startsWith('mcp.') ? 0 : at.ahead);
     if (method !== 'session.detail') return this.shownIn(sessionId, result, at);
     const { programServers: _servers, programAccounts: _accounts, ...detail } = result as SessionDetailSnapshot;
     if (isWhole) this.follow(sessionId, at, { after: detail.cursor, record: detail.session });
@@ -308,9 +315,11 @@ export class AgentChats {
     if (!isShown) this.followed.delete(sessionId);
   }
 
-  private hear({ id: name, sessionId, session, isAnew, events }: News): z.infer<typeof HeardSchema> {
+  private hear(news: News): z.infer<typeof HeardSchema> {
+    const { id: name, sessionId } = news;
     const chat = this.followed.get(sessionId);
     if (chat?.id !== name) return { isOver: true };
+    const { session, isAnew, events } = withTimesMoved(news, this.daemon.live.assistantAgents?.chatElsewhere(sessionId)?.ahead ?? 0);
     chat.isAskedAgain = false;
     let isHeard = true;
     const tell = (event: SessionEvent, eventId: string, ts: number): void => {

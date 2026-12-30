@@ -55,13 +55,13 @@ export const setAssistantItemState = async (
 ): Promise<AssistantItem> => await call(ASSISTANT_CALLS.setItemState, { id, state }) as AssistantItem;
 
 /** The chat of an agent, which can be on another machine of the user. Fails with what to say when it is gone, or can't be reached. */
-export async function findAgentChat(client: Pick<GoodVibesClient, 'call' | 'getState'>, id: string, state: AssistantState | undefined): Promise<string> {
+export async function findAgentChat(client: Pick<GoodVibesClient, 'call' | 'getState'>, id: string): Promise<string> {
   const chat = client.getState().sessions.find((session) => session.id === id);
   if (chat && !chat.machine) return id;
   try {
     return (await client.call<{ readonly sessionId: string }>(ASSISTANT_CALLS.chatOf, { id })).sessionId;
   } catch (err) {
-    throw isRefused(err, 'SESSION_NOT_FOUND') || isUnknownMethod(err) ? new Error(chatNotHere('agent', state)) : err;
+    throw isRefused(err, 'SESSION_NOT_FOUND') || isUnknownMethod(err) ? new Error(chatNotHere('agent')) : err;
   }
 }
 

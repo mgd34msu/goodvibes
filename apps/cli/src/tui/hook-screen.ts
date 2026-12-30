@@ -145,7 +145,7 @@ export class HookScreen extends PagesScreen<HookPage> {
     if (!run) return { title: 'Hook', lines: [{ text: 'It has ended.' }], rows: [] };
     return {
       title: run.name,
-      lines: [{ text: `${runningHookText(run, Date.now())}, since ${new Date(run.startedAt).toLocaleTimeString(DATE_LANGUAGE)}` }],
+      lines: [{ text: `${runningHookText(run, this.client.serviceNow())}, since ${new Date(run.startedAt).toLocaleTimeString(DATE_LANGUAGE)}` }],
       rows: [{ id: 'stop', label: 'Stop it', isDanger: true, decides: true, run: () => this.attempt(() => this.call('hooks.stop', { id: run.id })) }],
     };
   }

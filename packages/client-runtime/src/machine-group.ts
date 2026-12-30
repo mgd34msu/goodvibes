@@ -233,13 +233,14 @@ export const aboutAnswer = (newMachine: string): string => `Copy it, and paste i
 export const aboutRemovingMachine = (name: string): string =>
   `"${name}" no longer gets anything from the group. To let it in again later, make a new join key first.`;
 
-export function machineLine({ workers }: Machines, { id, isThis, isConnected, isTried, isDisconnected }: GroupMachine): string {
+/** @param now the time on the computer of the service */
+export function machineLine({ workers }: Machines, { id, isThis, isConnected, isTried, isDisconnected }: GroupMachine, now: number): string {
   if (isThis) return 'this machine';
   if (isDisconnected) return 'disconnected';
   if (isConnected) return 'connected';
   const { isOn, lastOnAt } = workers.find((worker) => worker.id === id) ?? {};
   if (isOn) return 'connected with another machine of the group';
-  if (lastOnAt !== undefined) return Date.now() - lastOnAt < 30_000 ? 'not connected, on until just now' : `not connected, last on ${lastUsedText(lastOnAt)}`;
+  if (lastOnAt !== undefined) return now - lastOnAt < 30_000 ? 'not connected, on until just now' : `not connected, last on ${lastUsedText(lastOnAt, now)}`;
   return isTried ? 'not connected; GoodVibes keeps trying' : 'not connected';
 }
 

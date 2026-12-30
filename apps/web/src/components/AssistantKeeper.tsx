@@ -126,7 +126,7 @@ function Keeper({ store, client, isConnected, onNavigate, onOpenSession, onOpenS
         if (id !== undefined) {
           const from = location.hash;
           void run(async (c) => {
-            const chat = await findAgentChat(c, id, state);
+            const chat = await findAgentChat(c, id);
             if (chat !== id || !isChat) await c.loadBeside(chat);
             return chat;
           }, (chat) => { if (location.hash === from) onOpenSession(chat); });
@@ -135,7 +135,7 @@ function Keeper({ store, client, isConnected, onNavigate, onOpenSession, onOpenS
       default:
         if (isChat) onOpenSession(id);
         else if (source === 'chat') open();
-        else if (id !== undefined) onNotify(chatNotHere(source, state));
+        else if (id !== undefined) onNotify(chatNotHere(source));
         else show('work', 'schedules');
     }
   });

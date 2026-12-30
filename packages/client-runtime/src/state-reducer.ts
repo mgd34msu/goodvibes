@@ -790,6 +790,14 @@ function mergeAgentRuns(known: readonly AgentRunRecord[], incoming: readonly Age
   return [...runs.values()];
 }
 
+/** How agents of a session stand now that are on other machines. */
+export function withAgentsElsewhere(state: ClientRuntimeState, sessionId: string, agents: readonly AgentRunRecord[]): ClientRuntimeState {
+  const known = getOwn(state.agentRunsBySession, sessionId) ?? [];
+  const now = new Map(agents.map((run) => [run.sessionId, run]));
+  const runs = [...known.map((run) => now.get(run.sessionId) ?? run), ...agents.filter((run) => !known.some((had) => had.sessionId === run.sessionId))];
+  return { ...state, agentRunsBySession: setOwnRecordEntry(state.agentRunsBySession, sessionId, runs) };
+}
+
 /** Notes that came in after a detail was made stay; those of messages that went away since do not come back. */
 function mergeNotes(known: readonly SessionNote[], incoming: readonly SessionNote[], messages: readonly MessageRecord[]): readonly SessionNote[] {
   const shown = new Set(messages.map((m) => m.id));

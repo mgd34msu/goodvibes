@@ -32,6 +32,7 @@ import {
   ReplyMarksSchema,
   sameValues,
   sentParts,
+  startedSessions,
   STREAM_FILES_CHARS,
   switchedOffText,
   THINKING_OPTION,
@@ -948,6 +949,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     }),
   });
 
+  /** Of these agents that a chat has started, those whose session isn't here, while the assistant can have them on another machine. */
+  const agentsElsewhere = (sessionId: string, agentIds: readonly string[]): string[] => (
+    !live.assistantAgents || live.assistant?.isChat(sessionId) !== true || isRestrictedDevicePrincipal(requestPrincipalStorage.getStore())
+      ? [] : [...new Set(agentIds)].filter((id) => !sink.getSession(id)));
+
   ctx.registerRpc({
     method: 'session.detail',
     riskClass: 'read',
@@ -984,9 +990,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const suggestion = nextMessages.after(p.sessionId, detail.messages.at(-1)?.id);
       const activity = programActivities.of(p.sessionId);
       const wait = detail.session.status === 'suspended' ? sink.getActiveSuspension(p.sessionId) : undefined;
+      const elsewhere = agentsElsewhere(p.sessionId, detail.messages.flatMap(startedSessions));
       const shown = await doInSteps(sanitizeSessionDetailForPrincipal(
         {
           ...detail,
+          ...(elsewhere.length > 0 ? { agents: [...detail.agents ?? [], ...live.assistantAgents!.runsElsewhere(elsewhere)] } : {}),
           messages: await withFiles(p.sessionId, detail.messages, p),
           queued: await withFiles(p.sessionId, detail.queued, p),
           ...(suggestion ? { suggestion } : {}),
@@ -1204,10 +1212,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     inputSchema: z.object({
       sessionId: z.string().min(1),
       agentIds: z.array(z.string().min(1)).min(1).max(64),
+      onlyElsewhere: z.literal(true).optional().describe('Only how those stand that work on another computer, as it is known here, without what they have done'),
     }),
-    handler: async (p) => {
+    handler: async (p, call) => {
       assertSessionScope(p.sessionId);
-      const runs = sink.getAgentRuns(p.sessionId, p.agentIds);
+      const elsewhere = agentsElsewhere(p.sessionId, p.agentIds);
+      if (p.onlyElsewhere) return { agents: elsewhere.length > 0 ? live.assistantAgents!.runsElsewhere(elsewhere) : [] };
+      const runs = p.agentIds.length > elsewhere.length ? sink.getAgentRuns(p.sessionId, p.agentIds) : [];
+      if (elsewhere.length > 0) runs.push(...await live.assistantAgents!.workElsewhere(elsewhere, call?.signal));
       return { agents: await sanitizeAgentRunsForPrincipal(runs, requestPrincipalStorage.getStore(), buildExportRedactionContext()) };
     },
   });

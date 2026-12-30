@@ -79,6 +79,7 @@ import {
   isApprovalHotkeyTargetBlocked,
   nextApprovalVisibilityState,
 } from '../lib/approval-hotkey-guard.ts';
+import { useAgentsElsewhere } from '../lib/agents-elsewhere.ts';
 import { isPasskeyMissing } from '../lib/asking-in-turn.ts';
 import { useOpeningPlace } from '../lib/assistant-chat.ts';
 import { useChatHistory, useKeptMatch } from '../lib/chat-history.ts';
@@ -650,6 +651,7 @@ export function ChatView(props: {
   }, [isPlaceLoaded, placeToFind]);
   const isAssistants = activeSession?.assistant === true;
   const assistant = useAssistant();
+  useAgentsElsewhere(client, effectiveStore, connection === 'connected', isAssistants ? activeSession.id : undefined);
   const assistantName = isAssistants ? assistant?.name ?? activeSession.title : undefined;
   const opening = useOpeningPlace({
     client, isConnected: connection === 'connected', sessionId: activeSessionId, isAssistants, messages, olderCount, isLoading, scroll, rowsRef: msgRefs,

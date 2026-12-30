@@ -32,9 +32,14 @@ async function waitForUser(daemon: Daemon, sessionId: string, request: string, w
   const nodes = (): string[] => fleet.listNodes(false).filter((node) => node.sessionId === sessionId).map(({ id }) => id);
   setStatus('running', 'waiting_approval');
   for (const id of nodes()) fleet.setAttention(id, { reason: 'approval', detail: request });
-  const isOver = live.assistantWork?.askInBrowser(sessionId, request);
+  let isOver: (() => void) | undefined;
   try {
-    return await engine.whileOthersWork(sessionId, wait);
+    return await engine.whileOthersWork(sessionId, () => {
+      const answer = wait();
+      // Only now does the browser say when it was asked, and by that the machines know it for the same request.
+      isOver = live.assistantWork?.askInBrowser(sessionId, request);
+      return answer;
+    });
   } finally {
     if (!live.daemonStopped && !sink.isClosed()) {
       isOver?.();

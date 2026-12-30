@@ -1806,7 +1806,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       tellNotSent: (message, why) => engine.addNote({ sessionId: ASSISTANT_CHAT_ID, id: `not_sent_${message.id}`, text: notSent(message, why), tone: 'error' }),
     });
     const assistantCards = new AssistantCards({ sink, live }, (method, params) => registry.invoke(method, params));
-    const assistantBrowsers = new AssistantBrowsers({ sink, live, engine, assistantMachines }, {
+    const pageContexts = new PageContexts();
+    const assistantBrowsers = new AssistantBrowsers({ sink, live, engine, assistantMachines, pageContexts }, {
       invoke: async (method, params, signal) => {
         const callId = randomUUID();
         const stop = (): void => { registry.stopCall('owner', callId); };
@@ -1862,7 +1863,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       runningHooks,
       copiedHome,
       exposure,
-      pageContexts: new PageContexts(),
+      pageContexts,
       askedReplies: new Map(),
       answersInCalls: new AnswersInCalls(sink, live, modelChoices, (sessionId, id, text) => engine.addNote({ sessionId, id, text, tone: 'plain' })),
       answersAhead: new AnswersAhead(sink),
@@ -2390,7 +2391,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       channelReplies,
       handOverChats: () => daemonCtxRef?.clusterBridges?.messages.handOver(),
       handOverAssistantFiles: () => assistantMachines.handOverFiles(),
-      handOverAssistant: () => assistantMachines.handOver(),
+      handOverAssistant: () => {
+        live.assistantBrowsers?.end();
+        return assistantMachines.handOver();
+      },
       nativeDriver,
       claudeDriver,
       drivers,

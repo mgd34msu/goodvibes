@@ -159,9 +159,18 @@ function contextText(context: unknown): string {
   return texts.join('\n').trim();
 }
 
+interface NoteFollower {
+  /** The agent has it. */
+  told(): void;
+  /** It didn't get there after all, and waits for the next message. */
+  notTold(): void;
+}
+
 /** What pages want the agent to know with the next message. What a page says later takes the place of what it said before. */
 export class PageContexts {
   private readonly sessions = new Map<string, Map<string, string>>();
+  /** Who wants to know whether the agent has a note, by the note. */
+  private readonly followers = new Map<string, NoteFollower>();
 
   /** The text the agent will get. */
   set(sessionId: string, { server, uri }: { readonly server: string; readonly uri: string }, context: unknown): string {
@@ -175,23 +184,41 @@ export class PageContexts {
     return said;
   }
 
+  /** The same for something that GoodVibes itself has to say. Without a text it takes back what has not been told yet. */
+  note(sessionId: string, about: string, note: { readonly text: string } & NoteFollower | undefined): void {
+    const pages = this.sessions.get(sessionId) ?? new Map<string, string>();
+    if (note) {
+      this.sessions.set(sessionId, pages.set(about, `[From GoodVibes, not from the user]\n${note.text}`));
+      this.followers.set(`${sessionId}\0${about}`, note);
+    } else if (pages.delete(about)) {
+      this.followers.delete(`${sessionId}\0${about}`);
+    }
+  }
+
   waiting(sessionId: string): ReadonlyMap<string, string> {
     return new Map(this.sessions.get(sessionId));
   }
 
   told(sessionId: string, given: ReadonlyMap<string, string>): void {
     const pages = this.sessions.get(sessionId);
-    for (const [page, text] of given) if (pages?.get(page) === text) pages.delete(page);
+    for (const [page, text] of given) {
+      if (pages?.get(page) !== text) continue;
+      pages.delete(page);
+      this.followers.get(`${sessionId}\0${page}`)?.told();
+    }
     if (pages?.size === 0) this.sessions.delete(sessionId);
   }
 
   /** They did not reach the agent after all. */
   notTold(sessionId: string, given: ReadonlyMap<string, string>): void {
-    if (given.size > 0) this.sessions.set(sessionId, new Map([...given, ...this.waiting(sessionId)]));
+    if (given.size === 0) return;
+    this.sessions.set(sessionId, new Map([...given, ...this.waiting(sessionId)]));
+    for (const page of given.keys()) this.followers.get(`${sessionId}\0${page}`)?.notTold();
   }
 
   forget(sessionId: string): void {
     this.sessions.delete(sessionId);
+    for (const key of [...this.followers.keys()]) if (key.startsWith(`${sessionId}\0`)) this.followers.delete(key);
   }
 }
 

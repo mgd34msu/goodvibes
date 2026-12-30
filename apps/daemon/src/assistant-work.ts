@@ -3,7 +3,6 @@
  * in its chat, and what schedules, triggers and watchers have begun, which is something new for it to look at. Each is
  * noted while it works, so that no end is missed over a restart.
  */
-import { randomUUID } from 'node:crypto';
 import { firstChars, lastChars, type Happened, type MessageRecord, type SessionEvent, type SessionRecord } from '@goodvibes/contracts';
 import type { EventSink } from '@goodvibes/kernel';
 import type { Assistant, OutsideText } from '@goodvibes/mod-assistant';
@@ -544,11 +543,12 @@ export class AssistantWork {
   }
 
   /**
-   * An agent or a look asks the user to do something in the browser, also one of an agent. It is to be called for each time.
-   * What it gives back is called once that is over.
+   * An agent or a look asks the user to do something in the browser, also one of an agent. It is to be called for each time,
+   * once the page has it. What it gives back is called when that is over.
    */
-  askInBrowser(sessionId: string, what: string): () => void {
-    const card = `browser:${randomUUID()}`;
+  askInBrowser(sessionId: string, what: string): (() => void) | undefined {
+    const card = this.daemon.live.assistantBrowsers?.askedHere(sessionId);
+    if (card === undefined) return undefined;
     this.askedInBrowser.set(card, { sessionId, what });
     this.ask(card, sessionId, what, IN_BROWSER);
     return () => {

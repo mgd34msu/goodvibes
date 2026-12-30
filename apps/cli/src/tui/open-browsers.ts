@@ -1,10 +1,10 @@
 /** The pages that agents have open in the browser. The web app shows them; here is the way to it, and the one back to the agent. */
 import { isUnknownMethod, whyNotDone } from '@goodvibes/client-runtime';
 import {
-  askedInBrowser, askedWithoutBrowser, browserPath, browsersOf, haveBrowser, isAskedInBrowser, type ChatsBrowser,
+  aboutBrowser, askedWithoutBrowser, browserPath, browsersOf, isAskedInBrowser, type ChatsBrowser,
 } from '@goodvibes/client-runtime/browsed-chats';
 import type { SessionRecord } from '@goodvibes/contracts';
-import type { BrowsedChat } from '@goodvibes/contracts/browser-view';
+import type { BrowsedChat, BrowserHandedBack } from '@goodvibes/contracts/browser-view';
 import { webUiUrl } from '../web-address.ts';
 import type { Line } from './cell-grid.ts';
 import { openWithDesktop } from './full-table.ts';
@@ -52,11 +52,9 @@ export class OpenBrowsers {
 
 const browsersHere = (s: TuiSessionState): readonly ChatsBrowser[] => s.openBrowsers.of(s.client.getState().sessions, s.activeSessionId);
 
-const isPlain = (each: ChatsBrowser): boolean => !isAskedInBrowser(each) && each.takenOverAt === undefined;
-
 /** The rows that lead to the pages, for below the steps that used them. */
 export function browserStepRows(s: TuiSessionState, look: OfferedLook): readonly Line[] {
-  return browsersHere(s).filter(isPlain).flatMap(({ sessionId: chat, agent }) => {
+  return browsersHere(s).filter((each) => aboutBrowser(each) === undefined).flatMap(({ sessionId: chat, agent }) => {
     const text = `Show the browser${agent === undefined ? '' : ` of the agent "${agent}"`}`;
     return offeredRows({ replyId: `browser-step:${chat}`, reason: text, chat }, look)(text, 'browser');
   });
@@ -67,21 +65,24 @@ export function browserRows(s: TuiSessionState, look: OfferedLook, key: string):
   const { rights, messagesBySession } = s.client.getState();
   const asked = askedWithoutBrowser(rights, messagesBySession[s.activeSessionId]);
   if (asked !== undefined) return offeredRows({ replyId: `browser:${s.activeSessionId}`, reason: asked }, look)(asked);
-  return browsersHere(s).filter((each) => !isPlain(each)).flatMap((each) => {
-    const isAsked = isAskedInBrowser(each);
-    const reason = isAsked ? askedInBrowser(each) : haveBrowser(each);
-    const rowsOf = offeredRows({ replyId: `browser:${each.sessionId}`, reason, chat: each.sessionId }, look);
+  return browsersHere(s).flatMap((each) => {
+    const about = aboutBrowser(each);
+    if (!about) return [];
+    const { text, isAsked, canShow, canHandBack } = about;
+    const rowsOf = offeredRows({ replyId: `browser:${each.sessionId}`, reason: text, chat: each.sessionId }, look);
+    const ways = Number(canShow) + Number(canHandBack);
     return [
-      ...rowsOf(reason),
-      ...(isAsked ? rowsOf('Open the browser', 'browser') : [...rowsOf('Show the browser', 'browser'), ...rowsOf('Hand it back', 'hand-back')]),
-      ...rowsOf(howToChoose(isAsked ? 1 : 2, key)),
+      ...rowsOf(text),
+      ...(canShow ? rowsOf(isAsked ? 'Open the browser' : 'Show the browser', 'browser') : []),
+      ...(canHandBack ? rowsOf('Hand it back', 'hand-back') : []),
+      ...(ways === 0 ? [] : rowsOf(howToChoose(ways, key))),
     ];
   });
 }
 
-/** What the header says of the browser, and whose the click there shows. */
+/** What the header says of the browser, and whose the click there shows. A page that can't be reached can't be shown. */
 export function browserInHeader(s: TuiSessionState): { readonly text: string; readonly needsUser: boolean; readonly chat: string } | undefined {
-  const here = browsersHere(s);
+  const here = browsersHere(s).filter(({ away }) => away === undefined);
   const asked = here.find(isAskedInBrowser);
   if (asked) return { text: 'The browser needs you', needsUser: true, chat: asked.sessionId };
   const taken = here.find(({ takenOverAt }) => takenOverAt !== undefined);
@@ -92,7 +93,9 @@ export function browserInHeader(s: TuiSessionState): { readonly text: string; re
 
 /** Lets the agent have the browser again. */
 export function handBackBrowser(s: TuiSessionState, chat: string, say: (text: string) => void): void {
-  s.client.call('browser.view.handBack', { chat }, { isRepeatable: true }).catch((err: unknown) => {
+  s.client.call<BrowserHandedBack>('browser.view.handBack', { chat }, { isRepeatable: true }).then(({ note }) => {
+    if (note !== undefined && !s.closed) say(note);
+  }).catch((err: unknown) => {
     if (!s.closed) say(whyNotDone('The browser was not handed back', err));
   });
 }

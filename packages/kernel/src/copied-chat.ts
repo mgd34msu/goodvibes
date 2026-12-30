@@ -415,6 +415,28 @@ export class CopiedChat {
     // The variables themselves are in a Python program there.
     this.put(name, kind === 'memory' && values[0] === 'python' ? { ...value.row, value: 'moved' } : value.row, true, own && keys);
     if (pieces) for (const piece of value.pieces ?? []) this.put(pieces.name, piece, pieces.hasSession);
+    if (kind === 'message') this.orderSameTime(id);
+  }
+
+  /**
+   * Two machines that didn't see each other can have written a message in the same millisecond. Such messages stand in the
+   * order of their ids on all machines, and not in the one they came in, which is that of their numbers.
+   */
+  private orderSameTime(id: string): void {
+    const { db, sessionId } = this;
+    const ids = db.query<{ id: string }, SQLQueryBindings[]>(`
+      SELECT id FROM messages WHERE session_id = ?1 AND created_at = (SELECT created_at FROM messages WHERE id = ?2) ORDER BY rowid
+    `).all(sessionId, ...this.keysOf(id)).map((message) => message.id);
+    const inOrder = ids.toSorted();
+    if (ids.every((one, at) => one === inOrder[at])) return;
+    for (const one of inOrder) {
+      const row = db.query<Record<string, SQLQueryBindings>, [string]>('SELECT * FROM messages WHERE id = ?').get(one);
+      if (!row) continue;
+      const columns = Object.keys(row);
+      // Stored anew it gets the next number, also in the search.
+      db.query('DELETE FROM messages WHERE id = ?').run(one);
+      db.query(`INSERT INTO messages (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`).run(...Object.values(row));
+    }
   }
 
   /** `keys` when the primary key is one that each machine counts for itself. */

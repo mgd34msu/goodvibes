@@ -189,13 +189,18 @@ export class AssistantPlace implements AssistantPart {
       const reply = sink.lastMessage(sessionId, ({ role, isUnasked }) => role === 'assistant' && !isUnasked);
       sink.deleteSetting(ASSISTANT_ELSEWHERE);
       const open = this.openIn(sessionId, () => true);
-      const asked = sink.endWorkOfElsewhere(sessionId, on === undefined ? undefined : `${on} can't be reached any more, so nothing waits for this answer`);
+      // With no other machine in the group, nothing was done yet of a reply that hasn't begun: it begins once this is over.
+      const waiting = assistantMachines.where() === undefined && sink.isTurnWaiting(sessionId) ? reply?.id : undefined;
+      const asked = sink.endWorkOfElsewhere(
+        sessionId, on === undefined ? undefined : `${on} can't be reached any more, so nothing waits for this answer`,
+        waiting === undefined ? undefined : (_kind, id) => id !== waiting,
+      );
       this.copy.endPrompts(() => true);
       // Should that machine have gone on after all, what it did counts.
       this.copy.look({ isLeft: true, isAnew: true });
       // When this machine has left the group, that one goes on with the assistant, and this one rests.
       if (on === undefined && this.assistant.settings.isPaused) return;
-      this.goOnWith(sessionId, reply?.deliveryState === 'streaming' ? reply : undefined, turn, asked, on, open);
+      this.goOnWith(sessionId, reply?.deliveryState === 'streaming' && reply.id !== waiting ? reply : undefined, turn, asked, on, open);
     })();
     // What the user has sent meanwhile, on any machine.
     engine.drainSessionQueue(sessionId);

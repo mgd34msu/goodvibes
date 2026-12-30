@@ -154,6 +154,37 @@ test('A reply that crashes the daemon each time is taken up three times; one tha
   }
 });
 
+test('A reply that had not begun when GoodVibes ended waits until its chat is free, and never begins when another machine has gone on with it', async () => {
+  for (const [name, isTaken] of [['waits.db', false], ['taken.db', true]] as const) {
+    let sessionId = '';
+    boot(name, (_sink, engine) => {
+      const project = engine.upsertProject({ name: 'p', path: dir });
+      sessionId = engine.createSession({ projectId: project.id, title: 'Work', driverId: 'native' }).id;
+      engine.sendMessage(sessionId, 'Send the mail');
+    });
+    const sink = new EventSink(join(dir, name));
+    sink.recoverInterruptedWork();
+    const began: string[] = [];
+    const { promise: hasBegun, resolve: begin } = Promise.withResolvers<void>();
+    const engine = new SessionEngine(sink, undefined, { deferOutboxDrain: true });
+    engine.setTurnExecutor(async ({ prompt }) => {
+      began.push(prompt);
+      begin();
+    });
+    const { promise: isClear, resolve: clear } = Promise.withResolvers<void>();
+    const isOver = engine.whileNoTurnBegins(sessionId, () => isClear, () => {});
+    await engine.startOutboxDrain();
+    expect(began).toEqual([]);
+    if (isTaken) sink.endWorkOfElsewhere(sessionId);
+    clear();
+    await isOver;
+    if (!isTaken) await hasBegun;
+    expect(began).toEqual(isTaken ? [] : ['Send the mail']);
+    engine.dispose();
+    sink.close();
+  }
+});
+
 test('Work that was left in the background is taken up only when the program waits for its result and the user has not stopped it', () => {
   for (const [name, work, isStopped, expected] of [
     ['helper.db', HELPER, false, 1], ['server.db', SERVER, false, 0], ['stopped.db', HELPER, true, 0],

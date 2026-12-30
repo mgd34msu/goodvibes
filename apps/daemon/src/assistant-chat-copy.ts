@@ -361,7 +361,8 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
     putIn();
 
     if (!isHere) this.keepWork(all);
-    const isBetween = added.some((message) => writtenAt(message) < lastAt);
+    // One of the very same time can stand before the last one too.
+    const isBetween = added.some((message) => writtenAt(message) <= lastAt);
     /** The chat goes on on another branch. */
     const isElsewhere = lastBefore !== undefined && sink.lastMessage(ASSISTANT_CHAT_ID, ({ id }) => id === lastBefore) === undefined;
     const isReadAgain = isBetween || isElsewhere || messages.length > MANY_MESSAGES

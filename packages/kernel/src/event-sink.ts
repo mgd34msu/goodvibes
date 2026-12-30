@@ -143,14 +143,20 @@ const OUTBOX_LINE_SQL = `CASE WHEN kind <> 'run_turn' THEN 'effect' WHEN json_ex
 interface OutboxFilter {
   readonly excludeKinds?: readonly string[] | undefined;
   readonly lines?: readonly OutboxLine[] | undefined;
+  /** The sessions in which no turn begins now. */
+  readonly heldSessions?: readonly string[] | undefined;
 }
 
-function outboxFilterSql({ excludeKinds = [], lines }: OutboxFilter = {}): { readonly sql: string; readonly params: readonly string[] } {
+function outboxFilterSql({ excludeKinds = [], lines, heldSessions = [] }: OutboxFilter = {}): { readonly sql: string; readonly params: readonly string[] } {
   const kinds = excludeKinds.filter((kind) => kind.length > 0);
   const marks = (values: readonly string[]): string => values.map(() => '?').join(', ');
   return {
-    sql: `${kinds.length > 0 ? ` AND kind NOT IN (${marks(kinds)})` : ''}${lines ? ` AND ${OUTBOX_LINE_SQL} IN (${marks(lines)})` : ''}`,
-    params: [...kinds, ...(lines ?? [])],
+    sql: [
+      ...(kinds.length > 0 ? [` AND kind NOT IN (${marks(kinds)})`] : []),
+      ...(lines ? [` AND ${OUTBOX_LINE_SQL} IN (${marks(lines)})`] : []),
+      ...(heldSessions.length > 0 ? [` AND (kind <> 'run_turn' OR session_id IS NULL OR session_id NOT IN (${marks(heldSessions)}))`] : []),
+    ].join(''),
+    params: [...kinds, ...(lines ?? []), ...heldSessions],
   };
 }
 
@@ -839,10 +845,21 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   /** The turn that runs in this session, for the machine that goes on with it should this one go off. */
   turnAtWork(sessionId: string): Omit<CutOffTurn, 'asked' | 'on'> | undefined {
-    const row = this.db.query<{ payload_json: string }, [string]>(
-      "SELECT payload_json FROM outbox WHERE kind = 'run_turn' AND session_id = ? AND status IN ('pending', 'running') ORDER BY id DESC LIMIT 1",
+    return this.openTurn(sessionId)?.turn;
+  }
+
+  /** Whether the turn that this session is at has not begun yet, or waits for its next try. */
+  isTurnWaiting(sessionId: string): boolean {
+    return this.openTurn(sessionId)?.status === 'pending';
+  }
+
+  private openTurn(sessionId: string): { readonly turn: Omit<CutOffTurn, 'asked' | 'on'>; readonly status: string } | undefined {
+    const row = this.db.query<{ payload_json: string; status: string }, [string]>(
+      "SELECT payload_json, status FROM outbox WHERE kind = 'run_turn' AND session_id = ? AND status IN ('pending', 'running') ORDER BY id DESC LIMIT 1",
     ).get(sessionId);
-    return row ? parseRunTurn(row.payload_json) : undefined;
+    const turn = row ? parseRunTurn(row.payload_json) : undefined;
+    // One that is left from before another machine went on with it is none of them.
+    return row && turn && this.getSession(sessionId)?.activeTurnId === turn.turnId ? { turn, status: row.status } : undefined;
   }
 
   /**

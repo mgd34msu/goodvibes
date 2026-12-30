@@ -20,7 +20,7 @@ afterAll(() => {
 
 const nextMoment = (): void => {
   const now = Date.now();
-  while (Date.now() === now) { /* Two messages of one moment have no order between two machines. */ }
+  while (Date.now() === now) { /* Two messages of one moment stand in the order of their ids. */ }
 };
 
 /** What of the assistant there is on one of the user's machines, with a program that never answers by itself. */
@@ -111,6 +111,16 @@ test('what the assistant wrote on two machines that could not see each other is 
   const both = [1, 2].flatMap((n) => ['laptop', 'desktop'].flatMap((name) => [`${n} on the ${name}`, `> answer ${n} of the ${name}`]));
   expect(laptop.said().slice(2)).toEqual(both);
   expect(desktop.said().slice(2)).toEqual(both);
+
+  // In the same millisecond, and each machine has its own one first.
+  const at = Date.now() + 1000;
+  for (const [id, on] of [['b', laptop], ['a', desktop]] as const) {
+    on.sink.commit([{ sessionId: ASSISTANT_CHAT_ID, event: { type: 'message.upserted', message: { id, sessionId: ASSISTANT_CHAT_ID, role: 'user', content: id, deliveryState: 'sent', createdAt: at, updatedAt: at } } }]);
+    on.sink.db.query('UPDATE messages SET created_at = ? WHERE id = ?').run(at, id);
+  }
+  exchange();
+  expect(laptop.said().slice(2)).toEqual([...both, 'a', 'b']);
+  expect(desktop.said().slice(2)).toEqual([...both, 'a', 'b']);
 });
 
 test('a reply shows on the other machine while it grows, and what its own machine wrote after all counts more than that it was cut off', () => {

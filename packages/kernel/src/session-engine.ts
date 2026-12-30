@@ -1168,8 +1168,9 @@ export class SessionEngine {
   }
 
   /**
-   * Does `work` with the session while no turn begins in it, by whatever that would be. `last` ends it, with what `work`
-   * gave and without a wait. A message that is sent meanwhile waits in the queue, and its turn begins after that.
+   * Does `work` with the session while no turn begins in it, by whatever that would be, also none that was stored before and
+   * waits for its place or its next try. `last` ends it, with what `work` gave and without a wait. A message that is sent
+   * meanwhile waits in the queue, and its turn begins after that.
    */
   async whileNoTurnBegins<T, R>(sessionId: string, work: () => Promise<T>, last: (done: T) => R): Promise<R> {
     while (this.held.has(sessionId)) await new Promise<void>((resolve) => { this.whenTurnsMayBegin(sessionId, resolve); });
@@ -1201,6 +1202,8 @@ export class SessionEngine {
     for (const goOn of waiting) {
       try { goOn(); } catch { /* it takes nothing from what was done before it, nor from the others */ }
     }
+    // A turn that had not begun yet when this was held.
+    void this.drainOutbox();
     // While GoodVibes starts, what a restart cut off is first, and then all queues go on.
     if (sent.length === 0 || this.bootDrainDeferred || this.disposed || this.sink.isClosed() || this.drainSessionQueue(sessionId)) return;
     // One that the user has stopped does not go on by itself, but takes what is sent to it.
@@ -3146,6 +3149,11 @@ export class SessionEngine {
     return ok;
   }
 
+  /** What of the open work may begin now in these lines. */
+  private mayBeginIn(lines: readonly OutboxLine[]): NonNullable<Parameters<EventSink['claimPendingOutbox']>[2]> {
+    return { excludeKinds: this.computeOutboxExcludeKinds(), lines, heldSessions: [...this.held.keys()] };
+  }
+
   private computeOutboxExcludeKinds(): readonly string[] | undefined {
     if (!this.skipUnregisteredOutboxKinds) {
       return this.turnExecutor ? undefined : ['run_turn'];
@@ -3173,7 +3181,7 @@ export class SessionEngine {
     if (this.disposed || this.bootDrainDeferred || this.sink.isClosed()) return;
     // What waits for a place in a line that has none is not asked for again: the end of a run in it calls drainOutbox()
     const lines = OUTBOX_LINES.filter((line) => this.freePlacesOf(line) > 0);
-    const delayMs = this.sink.getNextOutboxDelayMs(Date.now(), { excludeKinds: this.computeOutboxExcludeKinds(), lines });
+    const delayMs = this.sink.getNextOutboxDelayMs(Date.now(), this.mayBeginIn(lines));
     if (delayMs !== null) this.wakeOutboxIn(delayMs);
   }
 
@@ -3205,14 +3213,14 @@ export class SessionEngine {
     this.drainingOutbox = true;
     try {
       while (!this.disposed && !this.bootDrainDeferred && !this.sink.isClosed()) {
-        const excludeKinds = this.computeOutboxExcludeKinds();
+        const mayBegin = this.mayBeginIn(OUTBOX_LINES);
         const claimed: { readonly row: OutboxRow; readonly line: OutboxLine }[] = [];
         const problems: unknown[] = [];
         for (const line of OUTBOX_LINES) {
           const free = this.freePlacesOf(line);
           if (free <= 0) continue;
           try {
-            for (const row of this.sink.claimPendingOutbox(free, Date.now(), { excludeKinds, lines: [line] })) claimed.push({ row, line });
+            for (const row of this.sink.claimPendingOutbox(free, Date.now(), { ...mayBegin, lines: [line] })) claimed.push({ row, line });
           } catch (err) {
             // What was claimed for the lines before still begins.
             problems.push(err);

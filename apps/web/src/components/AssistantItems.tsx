@@ -28,7 +28,7 @@ function ItemFields({ draft, of, onChange }: { readonly draft: ItemDraft; readon
   const change = (part: Partial<ItemDraft>): void => onChange({ ...draft, ...part });
   return (
     <>
-      <div className="gv-row">
+      <div className="gv-item-when">
         <label style={{ ...COLUMN, flex: 1, minWidth: 0, fontSize: 12 }}>
           Day
           <input className="gv-input" type="date" aria-label={`Day of ${of}`} value={draft.day} onChange={(event) => change({ day: event.target.value })} />
@@ -104,9 +104,9 @@ function ItemRow({ item, here, store, edited, onEdit, onSave, onState }: {
         </button>
       ) : <span className="gv-item-check gv-item-over">{state === 'done' ? <CircleCheck size={17} /> : <X size={17} />}</span>}
       <div className="gv-item-texts">
-        <div>{title}</div>
-        {state === 'needsYou' && <div className="gv-item-line needs-you">It can’t go on without you</div>}
-        {line && <div className="gv-item-line">{line}</div>}
+        {!edited && <div>{title}</div>}
+        {state === 'needsYou' && !edited && <div className="gv-item-line needs-you">It can’t go on without you</div>}
+        {line && !edited && <div className="gv-item-line">{line}</div>}
         {note && !edited && <div className="gv-item-line" style={{ whiteSpace: 'pre-wrap' }}><LongText id={`item ${item.id}`} text={note} chars={NOTE_CHARS} /></div>}
         {(isAgentThere || (about && about.source !== 'agent' && about.source !== 'chat')) && !edited && (
           <div className="gv-item-links">
@@ -121,7 +121,7 @@ function ItemRow({ item, here, store, edited, onEdit, onSave, onState }: {
         {edited && (
           <form
             className="gv-dest-stack"
-            style={{ gap: 8, marginTop: 6 }}
+            style={{ gap: 8 }}
             aria-label={`Change ${title}`}
             onSubmit={(event) => {
               event.preventDefault();

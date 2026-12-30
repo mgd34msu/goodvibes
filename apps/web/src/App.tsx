@@ -869,8 +869,8 @@ export function App() {
     [projects, activeSession],
   );
   const activeCwd = folderOfChat(activeSession, { projects, assistantProject }) ?? activeProject?.path ?? '.';
-  // The assistant's folder is GoodVibes' own, so nobody is asked whether it is trusted.
-  const folderToTrust = activeSession && activeSession.projectId === assistantProject?.id ? undefined : activeProject?.path?.trim();
+  // The assistant's folder is GoodVibes' own, so nobody is asked whether it is trusted. Its list has to do with no folder.
+  const folderToTrust = destination === 'assistant' || (activeSession && activeSession.projectId === assistantProject?.id) ? undefined : activeProject?.path?.trim();
 
   const openImport = useCallback((program?: string): void => {
     if (isMobileViewport(960)) setSidebarOpen(false);

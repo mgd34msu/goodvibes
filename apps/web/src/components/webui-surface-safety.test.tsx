@@ -89,6 +89,7 @@ function installFakeBrowser(href: string, initialMetaNonce?: string): {
 
   (globalThis as { document?: unknown }).document = {
     visibilityState: 'visible',
+    hasFocus: () => true,
     head: {
       appendChild(el: { readonly content?: string }) {
         if (typeof el.content === 'string') metaNonce = el.content;

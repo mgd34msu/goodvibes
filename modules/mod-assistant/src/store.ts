@@ -10,8 +10,20 @@ const ROWS = 'mod_assistant_rows';
 const PLACE = 'mod_assistant_place';
 export const ASSISTANT_TABLES = [ROWS, PLACE] as const;
 
-/** The kinds whose content is kept somewhere else, such as a message in its chat. Here is only which change of it this is. */
-export type LiveKind = 'message' | 'session' | 'file' | 'card';
+/**
+ * The kinds whose content is kept somewhere else, such as a message in its chat: what the chat consists of, under the names
+ * its tables have there, and the passwords an agent asks for in it. Here is only which change of it this is.
+ */
+const LIVE = [
+  'session', 'state', 'message', 'queued', 'card', 'prompt', 'note', 'output', 'part', 'edit', 'branch', 'summary', 'memory', 'source', 'channelReply',
+] as const;
+export type LiveKind = typeof LIVE[number];
+
+/**
+ * How much further on something that is kept somewhere else is with each change that the machine at work makes. A machine
+ * that only ends what another one has left says so with a step of 1, and so what that one did after all counts more.
+ */
+const STEP = 1000;
 
 /** Reads and writes what is kept somewhere else. */
 export interface LiveRows {
@@ -21,7 +33,7 @@ export interface LiveRows {
   write(changes: readonly { readonly kind: LiveKind; readonly id: string; readonly value: unknown }[]): void;
 }
 
-const LIVE_KINDS: ReadonlySet<string> = new Set<LiveKind>(['message', 'session', 'file', 'card']);
+const LIVE_KINDS: ReadonlySet<string> = new Set<LiveKind>(LIVE);
 const isLive = (kind: string): kind is LiveKind => LIVE_KINDS.has(kind);
 
 interface Row {
@@ -103,10 +115,17 @@ export class AssistantStore implements AssistantCopy {
     this.write(kind, id, json, false);
   }
 
-  /** Something that is kept somewhere else is new or different now, or gone. */
-  touch(kind: LiveKind, id: string, isGone = false): void {
+  /** Something that is kept somewhere else is new or different now, or gone. `isLeft`: another machine has left it so. */
+  touch(kind: LiveKind, id: string, { isGone = false, isLeft = false }: { readonly isGone?: boolean; readonly isLeft?: boolean } = {}): void {
     if (isGone && !this.knows(kind, id)) return;
-    this.write(kind, id, null, isGone);
+    this.write(kind, id, null, isGone, isLeft ? 1 : STEP);
+  }
+
+  /** Those of a kind whose last change was made here. */
+  own(kind: LiveKind): readonly string[] {
+    return this.db.query<{ id: string }, [string, string]>(
+      `SELECT id FROM ${ROWS} WHERE kind = ? AND origin = ? AND is_deleted = 0`,
+    ).all(kind, this.origin).map(({ id }) => id);
   }
 
   drop(kind: string, id: string): void {
@@ -124,13 +143,13 @@ export class AssistantStore implements AssistantCopy {
     if (this.hasNews) this.tell();
   }
 
-  private write(kind: string, id: string, json: string | null, isDeleted: boolean): void {
+  private write(kind: string, id: string, json: string | null, isDeleted: boolean, step = 1): void {
     this.together(() => {
       this.db.query(`
-        INSERT INTO ${ROWS} (kind, id, rev, origin, value_json, is_deleted, seq) VALUES (?, ?, 1, ?, ?, ?, ?)
+        INSERT INTO ${ROWS} (kind, id, rev, origin, value_json, is_deleted, seq) VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (kind, id) DO UPDATE SET
-          rev = rev + 1, origin = excluded.origin, value_json = excluded.value_json, is_deleted = excluded.is_deleted, seq = excluded.seq
-      `).run(kind, id, this.origin, json, isDeleted ? 1 : 0, this.nextSeq());
+          rev = rev + excluded.rev, origin = excluded.origin, value_json = excluded.value_json, is_deleted = excluded.is_deleted, seq = excluded.seq
+      `).run(kind, id, step, this.origin, json, isDeleted ? 1 : 0, this.nextSeq());
       this.hasNews = true;
     });
   }

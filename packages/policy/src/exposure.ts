@@ -51,6 +51,14 @@ export class ExposureTracker {
     return true;
   }
 
+  /** What is stored of this session has come from another machine. */
+  readAgain(sessionId: string): void {
+    this.bySession.delete(sessionId);
+    for (const { sessionId: of, surface, origin, at } of this.store?.loadAll() ?? []) {
+      if (of === sessionId) this.add(sessionId, { surface, origin, at });
+    }
+  }
+
   record(sessionId: string, surface: string, origin: string): void {
     const entry: ConversationExposure = { surface, origin, at: Date.now() };
     if (this.add(sessionId, entry)) this.store?.save(sessionId, entry);

@@ -111,6 +111,7 @@ import {
   toPrincipalKey,
   type SessionScopeLookup,
 } from './auth-principals.ts';
+import { isForAssistant, placeOfAssistantCall } from './assistant-chat-calls.ts';
 import { GroupAssistant } from './assistant-machines.ts';
 import { assistantTeller } from './assistant-sources.ts';
 import { BootRollbackCoordinator, BootRollbackTriggeredError } from './boot-rollback.ts';
@@ -793,6 +794,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         unregisterRoute: (method, path) => { registeredModuleHttpRoutes.delete(`${method} ${path}`); },
       },
       untilKept: (run) => secrets.following(run),
+      placeOf: (method, params, call, key) => daemonCtxRef && placeOfAssistantCall(sink, daemonCtxRef.assistantMachines, method, params, call, key),
       onListChanged: (list) => {
         if (live.daemonStopped) return;
         if (list === 'watchers') copiedHome.changed();
@@ -1758,6 +1760,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const assistantMachines = new GroupAssistant({
       nodeId: ownNodeId,
       invoke: (method, params) => registry.invoke(method, params),
+      isForChat: (method, params) => isForAssistant(sink, method, params),
       whenStarted: () => started.promise,
       isEnding: () => live.daemonStopped || sink.isClosed(),
       projects: async () => knownProjects.list(),

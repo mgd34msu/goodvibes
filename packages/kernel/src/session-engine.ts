@@ -1071,10 +1071,11 @@ export class SessionEngine {
     content: string,
     { explicitOwnerTurn, beganByItself }: Pick<CutOffTurn, 'explicitOwnerTurn' | 'beganByItself'>,
     continuation: TurnContinuation,
+    happened?: MessageRecord['happened'],
   ): boolean {
     const session = this.sink.getSession(sessionId);
     if (session?.status !== 'idle' || session.activeTurnId || !this.mayTurnBegin(sessionId) || this.isSessionTerminated?.(sessionId)) return false;
-    this.startTurnInternal(session, content, undefined, explicitOwnerTurn, undefined, continuation, undefined, undefined, beganByItself);
+    this.startTurnInternal(session, content, undefined, explicitOwnerTurn, undefined, continuation, undefined, undefined, beganByItself, undefined, happened);
     return true;
   }
 

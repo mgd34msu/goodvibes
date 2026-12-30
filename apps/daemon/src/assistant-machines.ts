@@ -46,6 +46,8 @@ export interface AssistantMachinesPort {
   /** The id of this machine, also outside of a group. */
   nodeId(): string;
   invoke(method: string, params: unknown): Promise<RpcOutcome>;
+  /** Whether a call changes the chat of the assistant, or answers something it has asked in it. */
+  isForChat(method: string, params: unknown): boolean;
   /** Settles once it is clear whether this machine is linked with others. */
   whenStarted(): Promise<void>;
   isEnding(): boolean;
@@ -340,10 +342,7 @@ export class GroupAssistant implements AssistantMachines {
   }
 
   private async doPassed({ method, params }: z.infer<typeof PassedSchema>): Promise<Done> {
-    const chat = this.part?.chat();
-    const isOfAssistant = method.startsWith('assistant.')
-      || (chat !== undefined && params !== null && typeof params === 'object' && 'sessionId' in params && params.sessionId === chat);
-    if (!isOfAssistant) throw new Error(`"${method}" has nothing to do with the assistant`);
+    if (!method.startsWith('assistant.') && !this.port.isForChat(method, params)) throw new Error(`"${method}" has nothing to do with the assistant`);
     if (!this.isHere()) return { isNotHere: true };
     return asDone(await this.port.invoke(method, params));
   }

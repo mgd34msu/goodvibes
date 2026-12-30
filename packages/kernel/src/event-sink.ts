@@ -17,6 +17,7 @@ import { ChangeNotice, LIST_TOLD_EVERY_MS } from './change-notice.ts';
 import { ChatChanges, deleteUnlessAdded, isAside } from './chat-changes.ts';
 import { findChats, foundTexts, type ChatSearch, type FoundTexts } from './chat-search.ts';
 import { CLAUDE_COST_MIGRATIONS, CLAUDE_COST_MIGRATIONS_NAMESPACE } from './claude-cost-migration.ts';
+import { CopiedChat } from './copied-chat.ts';
 import { detectFilesystemTypeForPath, isWalUnsafeFilesystem } from './home-lock.ts';
 import { keepStatements } from './kept-statements.ts';
 import { lockAtBegin } from './lock-at-begin.ts';
@@ -67,6 +68,8 @@ import { hasTextsToMend, mendTexts, tornTexts } from './torn-texts.ts';
 import { keepTextsWhole } from './whole-texts.ts';
 import { wordsOf, type NextWord } from './word-index.ts';
 import {
+  ASSISTANT_CHAT_ID,
+  ASSISTANT_ELSEWHERE,
   AUTONOMY_LEVELS,
   CUT_OFF_REPLIES,
   foldedSearchTerms,
@@ -207,6 +210,8 @@ export interface CutOffTurn {
   /** What it waited for an answer to. */
   readonly asked?: string | undefined;
   readonly continuation?: TurnContinuation | undefined;
+  /** What the machine is called that it ran on, when that was another one, which can't be reached any more. */
+  readonly on?: string | undefined;
 }
 
 export function readTurnContinuation(value: unknown): TurnContinuation | undefined {
@@ -215,7 +220,8 @@ export function readTurnContinuation(value: unknown): TurnContinuation | undefin
   return typeof crashes === 'number' ? { continuesReply: continuesReply === true, crashes } : undefined;
 }
 
-function readRunTurn(value: unknown): Omit<CutOffTurn, 'asked'> | undefined {
+/** What `turnAtWork` gives, after it was stored or has come from another machine. */
+export function readRunTurn(value: unknown): Omit<CutOffTurn, 'asked' | 'on'> | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const { sessionId, turnId, assistantMessageId, explicitOwnerTurn, beganByItself, isStopped, continuation } = value as Record<string, unknown>;
   if (typeof sessionId !== 'string' || typeof turnId !== 'string' || typeof assistantMessageId !== 'string') return undefined;
@@ -230,7 +236,7 @@ function readRunTurn(value: unknown): Omit<CutOffTurn, 'asked'> | undefined {
   };
 }
 
-function parseRunTurn(json: string): Omit<CutOffTurn, 'asked'> | undefined {
+function parseRunTurn(json: string): Omit<CutOffTurn, 'asked' | 'on'> | undefined {
   try {
     return readRunTurn(JSON.parse(json));
   } catch {
@@ -315,6 +321,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private readonly fanoutQueue: EventEnvelope[] = [];
   private readonly longEvents = new LongEvents();
   private fanningOut = false;
+  private readonly onceTold: (() => void)[] = [];
   private readonly liveDeltaSubscribers = new Set<EventSubscriber>();
   private previewTargets: PreviewTargetRecord[] = [];
   private driverStatuses: DriverStatusRecord[] = [];
@@ -338,6 +345,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   readonly chatChanges: ChatChanges;
   readonly pluginValues: PluginValues;
   readonly toolMemory: ToolMemory;
+  /** The chat of the assistant, which all of the user's machines have. */
+  readonly copiedChat: CopiedChat;
   private closed = false;
 
   constructor(dbPath: string, options?: EventSinkOptions) {
@@ -423,6 +432,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.chatChanges = new ChatChanges(this.db, this.stepwise, (message) => this.applyProjection({ type: 'message.upserted', message }, message.updatedAt));
     this.pluginValues = new PluginValues(this.db, this.stepwise, dbPath === ':memory:' ? undefined : dirname(dbPath), () => this.closed);
     this.toolMemory = new ToolMemory(this.db, this.stepwise);
+    this.copiedChat = new CopiedChat(this.db, ASSISTANT_CHAT_ID);
     if (dbPath !== ':memory:') {
       chmodPrivateFile(dbPath);
       chmodPrivateFile(`${dbPath}-wal`);
@@ -592,6 +602,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     // Prune any legacy completed outbox rows left from earlier daemon versions.
     this.db.query("DELETE FROM outbox WHERE status = 'done'").run();
     const eventsToCommit: Array<{ readonly event: SessionEvent; readonly sessionId?: string | undefined }> = [];
+    /** Another machine is at work in this chat, and nothing of that was cut off here. */
+    const elsewhere = this.hasSetting(ASSISTANT_ELSEWHERE) ? ASSISTANT_CHAT_ID : undefined;
 
     const pendingApprovals = this.db.query<
       {
@@ -607,7 +619,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         extra_json: string | null;
       },
       []
-    >("SELECT id, session_id, turn_id, call_id, tool_name, risk_class, summary, detail, created_at, extra_json FROM approvals WHERE status = 'pending'").all();
+    >("SELECT id, session_id, turn_id, call_id, tool_name, risk_class, summary, detail, created_at, extra_json FROM approvals WHERE status = 'pending'").all().filter(({ session_id: sessionId }) => sessionId !== elsewhere);
     for (const a of pendingApprovals) {
       eventsToCommit.push({
         sessionId: a.session_id,
@@ -638,7 +650,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       const before = sessionsWithPendingApproval.get(a.session_id);
       sessionsWithPendingApproval.set(a.session_id, [...(before === undefined ? [] : [before]), ...asked.map((text) => `"${text}"`)].join(', '));
     }
-    const allSessions = this.listSessions();
+    const allSessions = this.listSessions().filter(({ id }) => id !== elsewhere);
     const sessionById = new Map<string, SessionRecord>(allSessions.map((s) => [s.id, s]));
 
     // Preserve unstarted & retry-scheduled `pending` `run_turn` rows (as well as any live
@@ -703,7 +715,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     const streamingMsgs = this.db.query<
       { id: string; session_id: string; turn_id: string | null; content: string },
       []
-    >("SELECT id, session_id, turn_id, content FROM messages WHERE delivery_state = 'streaming'").all();
+    >("SELECT id, session_id, turn_id, content FROM messages WHERE delivery_state = 'streaming'").all().filter(({ session_id: sessionId }) => sessionId !== elsewhere);
     const isPreservedStreamingMsg = (m: { readonly id: string; readonly session_id: string; readonly turn_id: string | null }): boolean =>
       preservedMessageIds.has(m.id)
       || (m.turn_id !== null && preservedTurnKeys.has(`${m.session_id}:${m.turn_id}`));
@@ -800,14 +812,51 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     };
   }
 
+  /** The turn that runs in this session, for the machine that goes on with it should this one go off. */
+  turnAtWork(sessionId: string): Omit<CutOffTurn, 'asked' | 'on'> | undefined {
+    const row = this.db.query<{ payload_json: string }, [string]>(
+      "SELECT payload_json FROM outbox WHERE kind = 'run_turn' AND session_id = ? AND status IN ('pending', 'running') ORDER BY id DESC LIMIT 1",
+    ).get(sessionId);
+    return row ? parseRunTurn(row.payload_json) : undefined;
+  }
+
+  /**
+   * The machine that was at work in this session can't be reached any more: the reply it was writing is cut off, and its
+   * cards go. Gives what those have asked.
+   */
+  endWorkOfElsewhere(sessionId: string, decisionReason: string): string | undefined {
+    const now = Date.now();
+    const cards = this.listApprovals(true).filter((card) => card.sessionId === sessionId);
+    this.commit([
+      ...cards.map((approval): CommitEntry => ({
+        sessionId, event: { type: 'approval.resolved', approval: { ...approval, status: 'denied', decisionReason, resolvedAt: now } },
+      })),
+      ...this.listStreamingMessages(sessionId).map(({ id, turnId, content }): CommitEntry => ({
+        sessionId,
+        event: { type: 'turn.cancelled', sessionId, turnId: turnId ?? id, assistantMessageId: id, partialContent: content, isCutOff: true },
+      })),
+    ]);
+    const session = this.getSession(sessionId);
+    if (session && (session.activeTurnId || session.status === 'running' || session.status === 'waiting_approval')) {
+      this.commit([{ sessionId, event: { type: 'session.updated', session: { ...session, status: 'idle', activeTurnId: null, updatedAt: now } } }]);
+    }
+    const asked = cards.flatMap(({ questions, summary }) => questions?.map(({ question }) => question) ?? [summary]);
+    return asked.length > 0 ? asked.map((text) => `"${text}"`).join(', ') : undefined;
+  }
+
   private keptCutOffTurns(): CutOffTurn[] {
     const kept = this.getSetting<unknown>(CUT_OFF_REPLIES, []);
     return (Array.isArray(kept) ? kept as readonly unknown[] : []).flatMap((value) => {
       const turn = readRunTurn(value);
       if (!turn) return [];
-      const { asked } = value as { readonly asked?: unknown };
-      return [{ ...turn, asked: typeof asked === 'string' ? asked : undefined }];
+      const { asked, on } = value as { readonly asked?: unknown; readonly on?: unknown };
+      return [{ ...turn, asked: typeof asked === 'string' ? asked : undefined, on: typeof on === 'string' ? on : undefined }];
     });
+  }
+
+  /** One that another machine was at. Should this one end before it goes on here, the next start takes it up. */
+  keepCutOffTurn(turn: CutOffTurn): void {
+    this.keepCutOffTurns([...this.keptCutOffTurns().filter(({ turnId }) => turnId !== turn.turnId), turn]);
   }
 
   private keepCutOffTurns(turns: readonly CutOffTurn[]): void {
@@ -1119,6 +1168,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     };
   }
 
+  /** For a subscriber: `told` is called once all others know of this event, and still before anything goes on after it. */
+  whenAllTold(told: () => void): void {
+    this.onceTold.push(told);
+  }
+
   /** Subscribe to immediate per-token ephemeral streaming deltas (`seq: 0`, with idempotent `offset`). */
   subscribeLiveDelta(fn: EventSubscriber): () => void {
     this.liveDeltaSubscribers.add(fn);
@@ -1353,8 +1407,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       this.fanningOut = true;
       try {
         let head = 0;
-        while (head < this.fanoutQueue.length) {
-          const env = this.fanoutQueue[head]!;
+        while (head < this.fanoutQueue.length || this.onceTold.length > 0) {
+          const env = this.fanoutQueue[head];
+          if (!env) {
+            try { this.onceTold.shift()!(); } catch { /* it takes nothing from the others */ }
+            continue;
+          }
           head += 1;
           for (const sub of [...this.subscribers]) {
             if (!this.subscribers.has(sub)) continue;
@@ -1369,12 +1427,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 
   private commitRaw(
-    entries: ReadonlyArray<CommitEntry>,
+    given: ReadonlyArray<CommitEntry>,
     effects: ReadonlyArray<OutboxEffectInput>,
     onAfterTx?: () => void,
     inTxAfterProjections?: () => void,
   ): EventEnvelope[] {
     const now = Date.now();
+    const entries = this.copiedChat.inOrder(given, now);
     const committed: EventEnvelope[] = [];
 
     const tx = this.db.transaction(() => {

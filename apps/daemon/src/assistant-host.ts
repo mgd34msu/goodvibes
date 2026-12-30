@@ -14,6 +14,7 @@ import { isLost } from '@goodvibes/documents/pages';
 import { picturesWithin } from '@goodvibes/documents/pictures';
 import type { AssistantModuleHost, AssistantModuleOptions, LookState } from '@goodvibes/mod-assistant';
 import { assistantFolder } from '@goodvibes/sandbox';
+import { AssistantChatCopy } from './assistant-chat-copy.ts';
 import { dayForBriefing } from './assistant-day.ts';
 import { AssistantHandoff } from './assistant-handoff.ts';
 import { AssistantPlace } from './assistant-place.ts';
@@ -45,6 +46,21 @@ export interface AssistantParts {
 }
 
 const timeZoneOf = ({ live }: AssistantParts['daemon']): string => userTimeZone(live.ownerProfileStore?.get()?.timezone);
+
+/** Makes its chat, or opens the one that is there. */
+function openChat({ sink, engine, dataDir }: AssistantParts['daemon'], name: string): { readonly sessionId: string; readonly projectId: string } {
+  const folder = assistantFolder(dataDir);
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const project = engine.upsertProject({ id: PROJECT_ID, assistant: true, name, path: folder });
+  sink.setWorkspaceTrust(folder, true);
+  const there = sink.getSession(ASSISTANT_CHAT_ID);
+  if (there?.status === 'closed') {
+    sink.commit([{ sessionId: there.id, event: { type: 'session.updated', session: { ...there, status: 'idle', updatedAt: Date.now() } } }]);
+  } else if (!there) {
+    engine.createSession({ id: ASSISTANT_CHAT_ID, projectId: project.id, title: name, assistant: true });
+  }
+  return { sessionId: ASSISTANT_CHAT_ID, projectId: project.id };
+}
 
 async function smallPicture(bytes: Uint8Array): Promise<AssistantPicture> {
   const [picture] = await picturesWithin(bytes, { maxSide: PICTURE_SIDE, maxBytes: PICTURE_BYTES, alsoTakes: ['image/webp'] });
@@ -81,18 +97,7 @@ function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () 
     smallPicture,
     channels: () => live.channelManager?.listProfiles().map(({ id, label }) => ({ id, name: label || id })) ?? [],
 
-    openChat: (name) => {
-      mkdirSync(folder, { recursive: true, mode: 0o700 });
-      const project = engine.upsertProject({ id: PROJECT_ID, assistant: true, name, path: folder });
-      sink.setWorkspaceTrust(folder, true);
-      const there = sink.getSession(ASSISTANT_CHAT_ID);
-      if (there?.status === 'closed') {
-        sink.commit([{ sessionId: there.id, event: { type: 'session.updated', session: { ...there, status: 'idle', updatedAt: Date.now() } } }]);
-      } else if (!there) {
-        engine.createSession({ id: ASSISTANT_CHAT_ID, projectId: project.id, title: name, assistant: true });
-      }
-      return { sessionId: ASSISTANT_CHAT_ID, projectId: project.id };
-    },
+    openChat: (name) => openChat(daemon, name),
     rename: ({ sessionId, projectId }, name) => {
       engine.updateSession(sessionId, { title: name });
       const project = sink.getProject(projectId);
@@ -206,7 +211,9 @@ export function assistantOptions(parts: AssistantParts): AssistantModuleOptions 
     },
     onReady: (assistant) => {
       place?.dispose();
-      place = assistant ? new AssistantPlace(daemon, assistant, tellApps) : undefined;
+      place = assistant ? new AssistantPlace(
+        daemon, assistant, new AssistantChatCopy(daemon, assistant.store, () => { openChat(daemon, assistant.settings.name); }), tellApps,
+      ) : undefined;
       daemon.live.assistantWork?.dispose();
       daemon.live.assistantWork = assistant && new AssistantWork(daemon, assistant);
       daemon.live.assistantHandoff?.dispose();

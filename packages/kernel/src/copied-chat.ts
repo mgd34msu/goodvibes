@@ -1,0 +1,317 @@
+/**
+ * A chat that every machine of the user's has whole: its messages with what belongs to them, row by row. Which of its
+ * rows have changed is noted by the database itself, in the step that changes them, so none is missed, whatever changed
+ * it and however GoodVibes ended after that.
+ */
+import type { Database, SQLQueryBindings } from 'bun:sqlite';
+import type { SessionEvent } from '@goodvibes/contracts';
+import type { CommitEntry } from './event-sink.ts';
+
+export const COPIED_CHAT_DDL = `
+  CREATE TABLE IF NOT EXISTS copied_chat_changes (
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    PRIMARY KEY (kind, id)
+  );
+`;
+
+/** The settings of the chat, and what it does right now. Both stand in the row of the session. */
+export const CHAT_SETTINGS = 'session';
+export const CHAT_STATE = 'state';
+/** The id of those there is only one of. */
+export const ONE_ROW = '["one"]';
+
+type Cell = string | number | null | { readonly base64: string };
+
+export interface CopiedRow {
+  readonly row: Readonly<Record<string, Cell>>;
+  /** What belongs to it in the table that has the long part of it. */
+  readonly pieces?: readonly Readonly<Record<string, Cell>>[] | undefined;
+}
+
+export interface CopiedTable {
+  readonly name: string;
+  /** What tells its rows apart in one chat. */
+  readonly keys: readonly string[];
+  /** Its columns that say the same as `keys` of the row that a piece belongs to. */
+  readonly pieces?: { readonly name: string; readonly keys: readonly string[]; readonly hasSession: boolean } | undefined;
+  /** Only the rows this is true for, with `ROW` in the place of the row. */
+  readonly only?: string | undefined;
+}
+
+/** What of the row of the session goes along: the rest belongs to the machine it is on. */
+const OF_SESSION: Readonly<Record<string, readonly string[]>> = {
+  [CHAT_SETTINGS]: ['title', 'driver_id', 'model', 'options_json'],
+  [CHAT_STATE]: ['status', 'active_turn_id', 'active_leaf_id', 'last_usage_json'],
+};
+
+/** By the name each has among the changes. */
+const TABLES: Readonly<Record<string, CopiedTable>> = {
+  summary: { name: 'chat_summaries', keys: ['id'], pieces: { name: 'chat_summary_pieces', keys: ['summary_id'], hasSession: false } },
+  output: { name: 'tool_outputs', keys: ['turn_id', 'call_id'] },
+  part: { name: 'conversation_parts', keys: ['turn_id', 'seq'] },
+  edit: { name: 'context_edits', keys: ['edit_id'] },
+  branch: { name: 'branch_summaries', keys: ['id'] },
+  // The edits that can be taken back are of files on this machine, and so are the values of a running Python.
+  memory: {
+    name: 'tool_memory', keys: ['kind', 'name'], only: "ROW.kind NOT IN ('edits', 'python')",
+    pieces: { name: 'tool_memory_pieces', keys: ['kind', 'name'], hasSession: true },
+  },
+  source: { name: 'session_exposure', keys: ['surface', 'origin'] },
+  note: { name: 'session_notes', keys: ['id'] },
+  queued: { name: 'queued_messages', keys: ['id'] },
+  card: { name: 'approvals', keys: ['id'] },
+  message: { name: 'messages', keys: ['id'] },
+};
+
+export interface CopiedChange {
+  readonly kind: string;
+  readonly id: string;
+}
+
+const quoted = (text: string): string => `'${text.replaceAll("'", "''")}'`;
+
+function asCells(found: Readonly<Record<string, unknown>>): Record<string, Cell> {
+  const cells: Record<string, Cell> = {};
+  for (const [column, value] of Object.entries(found)) {
+    if (column === 'session_id') continue;
+    cells[column] = value instanceof Uint8Array ? { base64: Buffer.from(value).toString('base64') } : value as Cell;
+  }
+  return cells;
+}
+
+const asBinding = (cell: Cell): SQLQueryBindings => (cell !== null && typeof cell === 'object' ? Buffer.from(cell.base64, 'base64') : cell);
+
+export const isCopiedRow = (value: unknown): value is CopiedRow => (
+  value !== null && typeof value === 'object' && 'row' in value && value.row !== null && typeof value.row === 'object');
+
+export class CopiedChat {
+  private readonly tables = new Map<string, CopiedTable>();
+  private readonly columns = new Map<string, ReadonlyMap<string, number>>();
+
+  constructor(private readonly db: Database, readonly sessionId: string) {
+    for (const [kind, table] of Object.entries(TABLES)) this.follow(kind, table);
+    const whose = (row: 'NEW' | 'OLD'): string => `${row}.id = ${quoted(sessionId)}`;
+    for (const [kind, columns] of Object.entries(OF_SESSION)) {
+      const differs = columns.map((column) => `NEW.${column} IS NOT OLD.${column}`).join(' OR ');
+      this.trigger('sessions', `${kind}_new`, 'INSERT', whose('NEW'), kind, quoted(ONE_ROW));
+      this.trigger('sessions', `${kind}_changed`, 'UPDATE', `${whose('NEW')} AND (${differs})`, kind, quoted(ONE_ROW));
+      this.trigger('sessions', `${kind}_gone`, 'DELETE', whose('OLD'), kind, quoted(ONE_ROW));
+    }
+    for (const [on, row] of [['INSERT', 'NEW'], ['UPDATE', 'NEW'], ['DELETE', 'OLD']] as const) {
+      this.trigger('settings', `overrides_${on}`, on, `${row}.key = ${quoted(`session.overrides.${sessionId}`)}`, CHAT_SETTINGS, quoted(ONE_ROW));
+    }
+  }
+
+  /** From now on the rows of this table belong to the chat too. */
+  follow(kind: string, table: CopiedTable): void {
+    this.tables.set(kind, table);
+    const { name, keys, pieces } = table;
+    const only = (row: 'NEW' | 'OLD'): string => (table.only ? ` AND ${table.only.replaceAll('ROW', row)}` : '');
+    const idOf = (row: 'NEW' | 'OLD', columns: readonly string[]): string => `json_array(${columns.map((column) => `${row}.${column}`).join(', ')})`;
+    const whose = (row: 'NEW' | 'OLD'): string => `${row}.session_id = ${quoted(this.sessionId)}${only(row)}`;
+    this.trigger(name, 'new', 'INSERT', whose('NEW'), kind, idOf('NEW', keys));
+    // Messages that leave the chat belong to no session at first.
+    this.trigger(name, 'changed', 'UPDATE', `(${whose('NEW')} OR ${whose('OLD')})`, kind, idOf('OLD', keys));
+    this.trigger(name, 'gone', 'DELETE', whose('OLD'), kind, idOf('OLD', keys));
+    if (!pieces) return;
+    const ofChat = (row: 'NEW' | 'OLD'): string => (pieces.hasSession ? whose(row) : `EXISTS (
+      SELECT 1 FROM ${name} WHERE session_id = ${quoted(this.sessionId)} AND ${keys.map((key, at) => `${key} = ${row}.${pieces.keys[at]}`).join(' AND ')}
+    )`);
+    this.trigger(pieces.name, 'new', 'INSERT', ofChat('NEW'), kind, idOf('NEW', pieces.keys));
+    this.trigger(pieces.name, 'changed', 'UPDATE', ofChat('NEW'), kind, idOf('NEW', pieces.keys));
+    this.trigger(pieces.name, 'gone', 'DELETE', ofChat('OLD'), kind, idOf('OLD', pieces.keys));
+  }
+
+  private trigger(table: string, name: string, on: 'INSERT' | 'UPDATE' | 'DELETE', when: string, kind: string, id: string): void {
+    this.db.exec(`
+      CREATE TEMP TRIGGER IF NOT EXISTS copied_${table}_${name} AFTER ${on} ON main.${table} WHEN ${when}
+      BEGIN
+        INSERT INTO copied_chat_changes (kind, id) SELECT ${quoted(kind)}, ${id}
+        WHERE NOT EXISTS (SELECT 1 FROM copied_chat_changes WHERE kind = ${quoted(kind)} AND id = ${id});
+      END
+    `);
+  }
+
+  /** What has changed since this was called last, in the order the other machines are to get it. */
+  takeChanges(): CopiedChange[] {
+    const changes = this.db.query<CopiedChange, []>(`
+      SELECT changed.kind, changed.id FROM copied_chat_changes AS changed
+      LEFT JOIN messages ON changed.kind = 'message' AND messages.id = json_extract(changed.id, '$[0]')
+      ORDER BY CASE changed.kind WHEN '${CHAT_SETTINGS}' THEN 0 WHEN 'message' THEN 2 WHEN '${CHAT_STATE}' THEN 3 ELSE 1 END,
+        messages.created_at, messages.rowid, changed.rowid
+    `).all();
+    if (changes.length > 0) this.forgetChanges();
+    return changes;
+  }
+
+  /** Has the other machines told of this row again, though nothing in it has changed. */
+  noteChange(kind: string, id: string): void {
+    this.db.query('INSERT OR IGNORE INTO copied_chat_changes (kind, id) VALUES (?, ?)').run(kind, id);
+  }
+
+  /** What was written just now came from another machine, so it is no change of this one. */
+  forgetChanges(): void {
+    this.db.exec('DELETE FROM copied_chat_changes');
+  }
+
+  /**
+   * The messages it shows, when it has a marked place: those of its other branches stand beside them. Without one it shows
+   * all of them, in the order of their times.
+   */
+  shownIds(): ReadonlySet<string> | undefined {
+    const shown = this.db.query<{ id: string }, [string]>(`
+      WITH RECURSIVE chain(id, parent_id) AS (
+        SELECT messages.id, messages.parent_id FROM sessions JOIN messages ON messages.id = sessions.active_leaf_id AND messages.session_id = sessions.id WHERE sessions.id = ?1
+        UNION SELECT messages.id, messages.parent_id FROM chain JOIN messages ON messages.id = chain.parent_id AND messages.session_id = ?1
+      ) SELECT id FROM chain
+    `).all(this.sessionId);
+    return shown.length > 0 ? new Set(shown.map(({ id }) => id)) : undefined;
+  }
+
+  /**
+   * These messages were written on another machine while neither knew of the other: from now on they stand among those this
+   * chat shows, by their times.
+   */
+  weaveIn(ids: readonly string[]): void {
+    const { db, sessionId } = this;
+    const shown = this.shownIds();
+    const added = ids.filter((id) => !shown?.has(id));
+    if (!shown || added.length === 0) return;
+    const rows = db.query<{ id: string; parent_id: string | null; branch_id: string | null }, [string, string]>(`
+      SELECT id, parent_id, branch_id FROM messages WHERE session_id = ? AND id IN (SELECT value FROM json_each(?)) ORDER BY created_at, rowid
+    `).all(sessionId, JSON.stringify([...shown, ...added]));
+    const place = db.query('UPDATE messages SET parent_id = ?, branch_id = ? WHERE id = ?');
+    const branchId = rows.findLast(({ id }) => shown.has(id))?.branch_id ?? null;
+    rows.forEach(({ id, parent_id: parentId, branch_id: ownBranch }, at) => {
+      const before = rows[at - 1]?.id ?? (shown.has(id) ? parentId : null);
+      const isAdded = !shown.has(id);
+      if (before !== parentId || (isAdded && ownBranch !== branchId)) place.run(before, isAdded ? branchId : ownBranch, id);
+    });
+    db.query('UPDATE sessions SET active_leaf_id = ? WHERE id = ?').run(rows.at(-1)!.id, sessionId);
+  }
+
+  /**
+   * What is new in the chat comes after what is there. Its messages stand in the order of their times on all machines, and
+   * the clocks of two machines are never quite the same.
+   */
+  inOrder(entries: readonly CommitEntry[], now: number): readonly CommitEntry[] {
+    if (!entries.some(({ event }) => this.beginsMessage(event))) return entries;
+    let last = this.db.query<{ at: number | null }, [string]>('SELECT max(created_at) AS at FROM messages WHERE session_id = ?').get(this.sessionId)?.at ?? 0;
+    return entries.map((entry) => {
+      const { event } = entry;
+      if (!this.beginsMessage(event)) return entry;
+      const messageId = event.type === 'turn.started' ? event.assistantMessageId : event.message.id;
+      if (this.db.query('SELECT 1 FROM messages WHERE id = ?').get(messageId) !== null) return entry;
+      if (event.type === 'turn.started') {
+        last = Math.max(entry.at ?? now, last + 1);
+        return { ...entry, at: last };
+      }
+      const { message } = event;
+      last = Math.max(message.createdAt, last + 1);
+      return { ...entry, event: { ...event, message: { ...message, createdAt: last, updatedAt: Math.max(last, message.updatedAt) } } };
+    });
+  }
+
+  private beginsMessage(event: SessionEvent): event is Extract<SessionEvent, { type: 'turn.started' | 'message.upserted' }> {
+    if (event.type === 'turn.started') return event.sessionId === this.sessionId;
+    // These two are put where they belong.
+    return event.type === 'message.upserted' && event.message.sessionId === this.sessionId && !event.message.isFromElsewhere && !event.message.isSummary;
+  }
+
+  isThere(kind: string, id: string): boolean {
+    if (OF_SESSION[kind]) return this.db.query('SELECT 1 FROM sessions WHERE id = ?').get(this.sessionId) !== null;
+    const { name, keys } = this.tableOf(kind);
+    return this.db.query<unknown, SQLQueryBindings[]>(
+      `SELECT 1 FROM ${name} WHERE session_id = ?${keys.map((key) => ` AND ${key} = ?`).join('')}`,
+    ).get(this.sessionId, ...this.keysOf(id)) !== null;
+  }
+
+  /** Undefined when it isn't there. */
+  read(kind: string, id: string): CopiedRow | undefined {
+    const ofSession = OF_SESSION[kind];
+    if (ofSession) {
+      const session = this.db.query<Record<string, unknown>, [string]>(`SELECT ${ofSession.join(', ')} FROM sessions WHERE id = ?`).get(this.sessionId);
+      return session ? { row: asCells(session) } : undefined;
+    }
+    const { name, keys, pieces } = this.tableOf(kind);
+    const values = this.keysOf(id);
+    const found = this.db.query<Record<string, unknown>, SQLQueryBindings[]>(
+      `SELECT * FROM ${name} WHERE session_id = ?${keys.map((key) => ` AND ${key} = ?`).join('')}`,
+    ).get(this.sessionId, ...values);
+    if (!found) return undefined;
+    if (!pieces) return { row: asCells(found) };
+    return {
+      row: asCells(found),
+      pieces: this.db.query<Record<string, unknown>, SQLQueryBindings[]>(
+        `SELECT * FROM ${pieces.name} WHERE ${this.wherePieces(pieces)} ORDER BY seq`,
+      ).all(...(pieces.hasSession ? [this.sessionId] : []), ...values).map(asCells),
+    };
+  }
+
+  /** Puts in the row another machine has, or takes it away when `value` is undefined. */
+  write(kind: string, id: string, value: unknown): void {
+    const ofSession = OF_SESSION[kind];
+    if (ofSession) {
+      if (!isCopiedRow(value)) return;
+      const { row } = value;
+      const columns = ofSession.filter((column) => row[column] !== undefined);
+      this.db.query(`UPDATE sessions SET ${columns.map((column) => `${column} = ?`).join(', ')} WHERE id = ?`)
+        .run(...columns.map((column) => asBinding(row[column] ?? null)), this.sessionId);
+      return;
+    }
+    const { name, keys, pieces } = this.tableOf(kind);
+    const values = this.keysOf(id);
+    if (pieces) {
+      this.db.query(`DELETE FROM ${pieces.name} WHERE ${this.wherePieces(pieces)}`).run(...(pieces.hasSession ? [this.sessionId] : []), ...values);
+    }
+    if (value === undefined) {
+      this.db.query(`DELETE FROM ${name} WHERE session_id = ?${keys.map((key) => ` AND ${key} = ?`).join('')}`).run(this.sessionId, ...values);
+      return;
+    }
+    if (!isCopiedRow(value)) throw new Error('This is no row of a chat.');
+    this.put(name, value.row, true);
+    if (pieces) for (const piece of value.pieces ?? []) this.put(pieces.name, piece, pieces.hasSession);
+  }
+
+  private put(table: string, given: Readonly<Record<string, Cell>>, hasSession: boolean): void {
+    const known = this.columnsOf(table);
+    // The other machine can have another version, with a column more.
+    const cells = Object.entries(given).filter(([column]) => known.has(column) && column !== 'session_id');
+    const columns = [...(hasSession ? ['session_id'] : []), ...cells.map(([column]) => column)];
+    const primary = [...known].filter(([, place]) => place > 0).map(([column]) => column);
+    const changed = columns.filter((column) => !primary.includes(column));
+    this.db.query(`
+      INSERT INTO ${table} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})
+      ON CONFLICT (${primary.join(', ')}) DO ${changed.length > 0 ? `UPDATE SET ${changed.map((column) => `${column} = excluded.${column}`).join(', ')}` : 'NOTHING'}
+    `).run(...(hasSession ? [this.sessionId] : []), ...cells.map(([, cell]) => asBinding(cell)));
+  }
+
+  /** The columns of a table, each with its place in the primary key, or 0. */
+  private columnsOf(table: string): ReadonlyMap<string, number> {
+    const known = this.columns.get(table)
+      ?? new Map(this.db.query<{ name: string; pk: number }, []>(`PRAGMA table_info(${table})`).all().map(({ name, pk }) => [name, pk]));
+    this.columns.set(table, known);
+    return known;
+  }
+
+  private wherePieces({ keys, hasSession }: NonNullable<CopiedTable['pieces']>): string {
+    return [...(hasSession ? ['session_id'] : []), ...keys].map((key) => `${key} = ?`).join(' AND ');
+  }
+
+  private tableOf(kind: string): CopiedTable {
+    const table = this.tables.get(kind);
+    if (!table) throw new Error(`A chat has no "${kind}".`);
+    return table;
+  }
+
+  private keysOf(id: string): SQLQueryBindings[] {
+    const keys: unknown = JSON.parse(id);
+    if (!Array.isArray(keys)) throw new Error('This names no row of a chat.');
+    return keys as SQLQueryBindings[];
+  }
+}
+
+/** The id under which a row goes to the other machines. */
+export const copiedId = (...keys: readonly (string | number)[]): string => JSON.stringify(keys);
+export const keyInCopiedId = (id: string): string => String((JSON.parse(id) as unknown[])[0]);

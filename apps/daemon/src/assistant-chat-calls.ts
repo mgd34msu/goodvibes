@@ -1,0 +1,54 @@
+/** What the user does in the chat of the assistant is done on the machine it works on, wherever they do it. */
+import { createHash } from 'node:crypto';
+import { ASSISTANT_CHAT_ID, type AssistantMachines, type RpcCall } from '@goodvibes/contracts';
+import type { EventSink, PlaceOfCall } from '@goodvibes/kernel';
+import { requestPrincipalStorage } from './auth-principals.ts';
+import { isRestrictedDevicePrincipal } from './principal-isolation.ts';
+
+/** Those that change the chat they name, or what it does. */
+const CHANGES_CHAT: ReadonlySet<string> = new Set([
+  'turn.send', 'turn.resend', 'turn.cancel', 'turn.steer', 'queue.edit', 'queue.delete',
+  'session.addFile', 'session.update', 'session.setOverrides', 'session.rewind', 'session.delete', 'session.note', 'session.tightenCeiling',
+  'session.compact', 'session.contextEdit', 'session.branch.switch', 'session.branch.summarize', 'session.restoreCheckpoint', 'compaction.restore',
+  'autonomy.set', 'permissions.setMode', 'permissions.rules.add', 'exposure.clear',
+]);
+/** Those that answer something it has asked. */
+const ANSWERS: ReadonlySet<string> = new Set(['approval.resolve', 'secretPrompt.submit', 'secretPrompt.cancel']);
+
+type Asked = Pick<EventSink, 'getApproval' | 'listSecretPrompts'>;
+
+const textIn = (params: object, name: string): string | undefined => {
+  const value = (params as Readonly<Record<string, unknown>>)[name];
+  return typeof value === 'string' ? value : undefined;
+};
+
+/** Whether a call changes the chat of the assistant, or answers something it has asked in it. */
+export function isForAssistant(sink: Asked, method: string, params: unknown): boolean {
+  if (params === null || typeof params !== 'object') return false;
+  // A copy of the chat is a chat of its own, on the machine where the user makes it.
+  if (CHANGES_CHAT.has(method)) return textIn(params, 'sessionId') === ASSISTANT_CHAT_ID && !('inCopy' in params && params.inCopy === true);
+  if (!ANSWERS.has(method)) return false;
+  const id = textIn(params, 'approvalId') ?? textIn(params, 'promptId') ?? textIn(params, 'id');
+  return id !== undefined
+    && (sink.getApproval(id)?.sessionId === ASSISTANT_CHAT_ID || sink.listSecretPrompts().some((prompt) => prompt.id === id && prompt.sessionId === ASSISTANT_CHAT_ID));
+}
+
+/**
+ * A message gets its id from the call that sends it. When a machine goes off before it has said that it took the message,
+ * the app sends it to another one, and the chat has it once.
+ */
+function withId(params: object, key: string | undefined): object {
+  if (key === undefined || textIn(params, 'messageId') !== undefined) return params;
+  const messageId = createHash('sha256').update(`${key}\0${textIn(params, 'content') ?? ''}`).digest('hex').slice(0, 32);
+  return { ...params, messageId };
+}
+
+export function placeOfAssistantCall(
+  sink: Asked, machines: Pick<AssistantMachines, 'isHere' | 'passOn'>, method: string, given: unknown, call: RpcCall, key: string | undefined,
+): PlaceOfCall | undefined {
+  if (!isForAssistant(sink, method, given)) return undefined;
+  const params = method === 'turn.send' ? withId(given as object, key) : given;
+  // What a device may do in this chat is known here. Its message waits in the chat, and goes along with it.
+  if (machines.isHere() || isRestrictedDevicePrincipal(requestPrincipalStorage.getStore())) return { params };
+  return { answer: machines.passOn(method, params, call.signal) };
+}

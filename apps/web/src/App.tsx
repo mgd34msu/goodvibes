@@ -176,6 +176,7 @@ const AssistantPage = lazy(() => import('./components/AssistantPage.tsx').then((
 const AfterStart = lazy(() => import('./components/AfterStart.tsx').then((m) => ({ default: m.AfterStart })));
 const AppSidebar = lazy(() => import('./app/AppSidebar.tsx').then((m) => ({ default: m.AppSidebar })));
 const LazyCommandPaletteHost = lazy(() => import('./app/LazyCommandPaletteHost.tsx').then((m) => ({ default: m.LazyCommandPaletteHost })));
+const CallElsewhere = lazy(() => import('./components/CallElsewhere.tsx').then((m) => ({ default: m.CallElsewhere })));
 const ConfirmDialog = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })));
 const ConnectionGate = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConnectionGate })));
 const CopiedHomeBanner = lazy(() => import('./components/CopiedHome.tsx').then((m) => ({ default: m.CopiedHomeBanner })));
@@ -1577,6 +1578,7 @@ export function App() {
           )}
           {isAfterStart && (
             <Suspense fallback={null}>
+              <CallElsewhere key={hostMountKey} store={clientStore} shownChatId={destination === 'chat' ? activeSessionId : undefined} onOpen={openChat} />
               <CopiedHomeBanner client={activeClientState} store={clientStore} isConnected={connection === 'connected'} onNotify={notify} />
               <DateReminders client={activeClientState} store={clientStore} isConnected={connection === 'connected'} onNotify={notify} />
             </Suspense>

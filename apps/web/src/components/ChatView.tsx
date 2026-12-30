@@ -7,6 +7,8 @@ import {
   Mic,
   MicOff,
   Paperclip,
+  Phone,
+  PhoneOff,
   Plus,
   Search,
   Square,
@@ -142,6 +144,8 @@ import { useBegunMention } from '../lib/use-begun-mention.ts';
 import { useModelOptions } from '../lib/use-model-options.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
+import { beginCall, callSound } from '../lib/voice/begin-call.ts';
+import { callNow, useCallNow } from '../lib/voice/call-now.ts';
 import { setWakeSettingsInStorage } from '../lib/voice/wake-settings.ts';
 import { ApprovalNetwork } from './ApprovalNetwork.tsx';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
@@ -196,6 +200,9 @@ const ProgramSignInDialog = lazy(() =>
 );
 const SecretPromptCard = lazy(() =>
   import('./SecretPromptCard.tsx').then((m) => ({ default: m.SecretPromptCard })),
+);
+const CallPanel = lazy(() =>
+  import('./CallPanel.tsx').then((m) => ({ default: m.CallPanel })),
 );
 const KeptDictations = lazy(() =>
   import('./KeptDictations.tsx').then((m) => ({ default: m.KeptDictations })),
@@ -437,8 +444,25 @@ export function ChatView(props: {
     toggleVoiceInput,
     bargeInSpeech,
     speakMessage,
-  } = useChatVoice({ client, connection, setComposer, onNotify });
-  useHoldPage(() => attachments.length > 0 || isSending || recording || speakingActive || branchActionInFlightRef.current || retryingTurnRef.current);
+  } = useChatVoice({ client, connection, chatId: activeSessionId, setComposer, onNotify });
+  const call = useCallNow();
+  const callHere = call && call.sessionId === activeSessionId ? call : undefined;
+  const isOnCall = callHere !== undefined && callHere.phase !== 'over';
+  const toggleCall = (): void => {
+    if (isOnCall) {
+      callHere.end();
+      return;
+    }
+    if (!client) return;
+    if (speakingActive) void bargeInSpeech();
+    const sound = callSound();
+    void (async () => {
+      const sid = activeSessionId ?? await onEnsureSession();
+      if (sid) beginCall({ client, sessionId: sid }, sound);
+      else await sound?.close();
+    })();
+  };
+  useHoldPage(() => attachments.length > 0 || isSending || recording || speakingActive || (callNow()?.phase ?? 'over') !== 'over' || branchActionInFlightRef.current || retryingTurnRef.current);
 
   useEffect(() => {
     const onToggle = (ev: Event): void => {
@@ -2106,6 +2130,11 @@ export function ChatView(props: {
       )}
 
       <footer ref={keepNoticesAbove} className="gv-composer-wrap">
+        {callHere && (
+          <Suspense fallback={null}>
+            <CallPanel call={callHere} store={effectiveStore} onNotify={onNotify} />
+          </Suspense>
+        )}
         <WakeBanner
           state={wakeState}
           detail={wakeDetail}
@@ -2372,6 +2401,16 @@ export function ChatView(props: {
                 onClick={toggleVoiceInput}
               >
                 {recording ? <MicOff size={15} /> : <Mic size={15} />}
+              </button>
+              <button
+                type="button"
+                className={`gv-icon-btn ${isOnCall ? 'active' : ''}`}
+                title={isOnCall ? 'End the call' : 'Call: talk, and hear the answers'}
+                aria-label={isOnCall ? 'End the call' : 'Call'}
+                disabled={!client}
+                onClick={toggleCall}
+              >
+                {isOnCall ? <PhoneOff size={15} /> : <Phone size={15} />}
               </button>
               {speakingActive && (
                 <button

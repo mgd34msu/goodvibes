@@ -1,10 +1,11 @@
 /** Where the assistant is reached: above the chats, at the top of a phone, and in the head of its chat and its list. */
-import { ListTodo, MessageSquare, Pause, Play, SlidersHorizontal } from 'lucide-react';
+import { ListTodo, MessageSquare, Pause, Phone, PhoneOff, Play, SlidersHorizontal } from 'lucide-react';
 import { assistantLine, placeLine } from '@goodvibes/client-runtime';
 import type { AssistantState, SessionRecord } from '@goodvibes/contracts';
 import { ASSISTANT_NAME } from '@goodvibes/contracts/assistant-calls';
 import { useAssistant, type AssistantHere } from '../lib/assistant-here.ts';
 import { useActiveClientStore, useClientStore, type ClientStore } from '../lib/client-store.ts';
+import { useCallNow } from '../lib/voice/call-now.ts';
 import { AssistantFace, type FaceMood } from './AssistantFace.tsx';
 
 const nameOf = ({ state }: AssistantHere): string => state?.settings.name ?? ASSISTANT_NAME;
@@ -94,14 +95,25 @@ export function AssistantInBar({ shows, isListOpen = false }: { readonly shows: 
   return <Place here={here} store={store} where="top" isActive={false} />;
 }
 
-/** Its list, its settings and the pause. */
+/** The call with it, its list, its settings and the pause. */
 function Tools({ here, isListOpen }: { readonly here: AssistantHere; readonly isListOpen: boolean }) {
   const { state } = here;
+  const call = useCallNow();
   if (!state?.chat) return null;
   const { isPaused, name } = state.settings;
+  const callWithIt = call?.sessionId === state.chat.sessionId && call.phase !== 'over' ? call : undefined;
   const list = state.open > 0 ? `List of ${name} (${state.open})` : `List of ${name}`;
   return (
     <>
+      <button
+        type="button"
+        className={`gv-icon-btn ${callWithIt ? 'active' : ''}`}
+        title={callWithIt ? 'End the call' : `Call ${name}`}
+        aria-label={callWithIt ? `End the call with ${name}` : `Call ${name}`}
+        onClick={callWithIt ? callWithIt.end : here.call}
+      >
+        {callWithIt ? <PhoneOff size={16} /> : <Phone size={16} />}
+      </button>
       <button
         type="button"
         className="gv-icon-btn"

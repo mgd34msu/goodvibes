@@ -131,7 +131,7 @@ function pageOf(headers: Headers): string | null {
 const NO_FILES = /^\/(?:api(?:\/|$)|v1(?:\/|$)|mcp|a2a|(?:ws|health|\.well-known\/agent\.json)$)/;
 
 /** The files of the web app whose names change with every build. */
-const HASHED_ASSET_RE = /^assets\/.+-[A-Za-z0-9_-]{3,}\.(?:js|mjs|css|woff2|png|svg|webp|jpg|jpeg|wasm|map)$/i;
+const HASHED_ASSET_RE = /^assets\/.+-[A-Za-z0-9_-]{3,}\.(?:js|mjs|css|woff2|png|svg|webp|jpg|jpeg|wasm|map|f16)$/i;
 
 /** A file of the web app as it was before the last update, which keeps it. A page opened before that still loads its parts. */
 function assetBeforeUpdate(webDistDir: string, rel: string): string | null {

@@ -341,6 +341,7 @@ export class VoiceService {
           ...(signal ? { signal } : {}),
           language: about?.language,
           message: about?.message,
+          sessionId: about?.chatId,
         });
       },
       {
@@ -671,8 +672,14 @@ export class VoiceService {
     const sound = await this.speak({ ...input, onInstead: (one) => { instead = one; } });
     // Only what goes out in pieces has none
     if (!sound) throw new NoSpeechServiceError('reading aloud');
-    const { speed } = input.provider === undefined ? this.voiceOfChat(input.sessionId) : {};
+    const { speed } = input.provider === undefined ? this.speedOf(input.sessionId) : {};
     return { ...sound, ...(instead ? { instead } : {}), ...(speed === undefined ? {} : { speed }) };
+  }
+
+  /** How fast what is read aloud of a chat is to be played, as it was chosen. */
+  speedOf(sessionId: string | undefined): { readonly speed?: number } {
+    const { speed } = this.voiceOfChat(sessionId);
+    return speed === undefined ? {} : { speed };
   }
 
   /**
@@ -1641,8 +1648,9 @@ export function createVoiceModule(
       ctx.registerRpc({
         method: 'voice.spoken.start',
         riskClass: 'write',
-        description: 'Start a streaming spoken-turn TTS session',
+        description: 'Start a streaming spoken-turn TTS session. Without a provider the service, model and voice of the chat (chatId) or of the voice settings read, and the answer says how fast that is to be played.',
         inputSchema: z.object({
+          chatId: z.string().min(1).optional(),
           voice: z.string().trim().min(1).max(128).regex(SAFE_VOICE_NAME_RE, 'Invalid voice identifier').optional(),
           provider: readerOrAny.optional(),
           turnId: z.string().trim().min(1).max(128).optional(),
@@ -1651,10 +1659,12 @@ export function createVoiceModule(
         handler: async (p) => ({
           sessionId: getService().spokenSessions.start({
             language: p?.language,
+            chatId: p?.chatId,
             ...(p?.voice ? { voice: p.voice } : {}),
             ...(p?.provider ? { provider: p.provider } : {}),
             ...(p?.turnId ? { turnId: p.turnId } : {}),
           }),
+          ...(p?.provider === undefined ? getService().speedOf(p?.chatId) : {}),
         }),
       });
       ctx.registerRpc({

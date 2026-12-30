@@ -11,6 +11,7 @@ import { unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
+import { beginCall } from '../lib/voice/begin-call.ts';
 import type { Destination } from '../app/routes-and-cluster.ts';
 
 interface KeeperProps {
@@ -75,6 +76,11 @@ function Keeper({ store, client, isConnected, onNavigate, onOpenSession, onOpenS
     if (state?.chat) onOpenSession(state.chat.sessionId);
     else onNavigate('assistant');
   });
+  const call = useStableCallback((): void => {
+    if (!client || !state?.chat) return;
+    beginCall({ client, sessionId: state.chat.sessionId });
+    onOpenSession(state.chat.sessionId);
+  });
   const openList = useStableCallback((): void => onNavigate('assistant'));
   const openSettings = useStableCallback((): void => onOpenSettings());
   const openTab = (page: Destination, tab: string, id?: string): void => {
@@ -104,8 +110,8 @@ function Keeper({ store, client, isConnected, onNavigate, onOpenSession, onOpenS
   const address = picture?.id === wanted ? picture?.address : undefined;
   const isOff = reading?.isOff === true;
   useLayoutEffect(() => {
-    showAssistant({ state: isOff ? undefined : state, picture: address, reading, change, put, load: readNow, open, openList, openSettings, openMemory, openChannels, openAbout });
-  }, [state, isOff, address, reading, change, put, readNow, open, openList, openSettings, openMemory, openChannels, openAbout]);
+    showAssistant({ state: isOff ? undefined : state, picture: address, reading, change, put, load: readNow, open, call, openList, openSettings, openMemory, openChannels, openAbout });
+  }, [state, isOff, address, reading, change, put, readNow, open, call, openList, openSettings, openMemory, openChannels, openAbout]);
   useEffect(() => () => showAssistant(undefined), []);
   return null;
 }

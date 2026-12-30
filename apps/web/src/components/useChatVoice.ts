@@ -10,6 +10,7 @@ import { errMsg } from '../lib/rpc-helpers.ts';
 import type { VoiceStreamClient } from '../lib/voice-stream-client.ts';
 import type { DictationTask } from '../lib/voice/dictation.ts';
 import { askForVoices, PIECE_CHARS, speakWithBrowserVoices } from '../lib/voice/browser-voice.ts';
+import { useCallNow } from '../lib/voice/call-now.ts';
 import { endAbandonedRecordings, holdRecording } from '../lib/voice/recording-pages.ts';
 import {
   DEFAULT_WAKE_PHRASES,
@@ -23,6 +24,8 @@ interface Reading {
   readonly isCurrent: () => boolean;
   /** The same notice comes once. */
   readonly say: (notice: string, kind: 'info' | 'error') => void;
+  /** As it was chosen, once the service has said it. */
+  speed: number;
 }
 
 /** What dictates. Once it is there, a dictation can also begin while the service is away. */
@@ -53,6 +56,8 @@ export interface KeptDictation extends KeptRecording {
 export interface UseChatVoiceParams {
   readonly client: GoodVibesClient | null;
   readonly connection: ConnectionState;
+  /** The chat that is open. It may have a voice of its own. */
+  readonly chatId?: string | undefined;
   readonly setComposer: Dispatch<SetStateAction<string>>;
   readonly onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
 }
@@ -74,7 +79,7 @@ export interface UseChatVoiceResult {
 }
 
 export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
-  const { client, connection, setComposer, onNotify } = params;
+  const { client, connection, chatId, setComposer, onNotify } = params;
   /** What the microphone is open for: a dictation, also one that waits for its first sound, or a command after the wake phrase. */
   const [recording, setRecording] = useState<'waiting' | 'dictation' | 'command' | undefined>(undefined);
   const [recordings, setRecordings] = useState<readonly KeptRecording[]>([]);
@@ -242,9 +247,14 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   }, [hasDesktopDictations]);
 
   const isDictating = recording === 'waiting' || recording === 'dictation';
+  const call = useCallNow();
+  const isOnCall = call !== undefined && call.phase !== 'over';
+  const pauseCall = call?.pause;
+  const isCallPaused = isDictating || speakingActive;
+  useEffect(() => { if (isOnCall) pauseCall?.(isCallPaused); }, [isOnCall, pauseCall, isCallPaused]);
   useEffect(() => {
-    // The dictation has the microphone
-    if (!wakeEnabled || !client || connection !== 'connected' || isDictating) {
+    // The dictation has the microphone, or the call
+    if (!wakeEnabled || !client || connection !== 'connected' || isDictating || isOnCall) {
       setWakeState('off');
       setWakeDetail(undefined);
       return;
@@ -288,7 +298,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       disposed = true;
       activeCtrl?.stop();
     };
-  }, [wakeEnabled, wakePhrase, language, client, connection, isDictating]);
+  }, [wakeEnabled, wakePhrase, language, client, connection, isDictating, isOnCall]);
 
   useEffect(() => {
     stopBrowserVoiceResources();
@@ -359,12 +369,13 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   };
 
   /** Plays one piece of sound to its end. False when it was stopped or cannot be played. */
-  const playSound = (audio: HTMLAudioElement, sound: { readonly mimeType: string; readonly audioBase64: string }): Promise<boolean> =>
+  const playSound = (audio: HTMLAudioElement, sound: { readonly mimeType: string; readonly audioBase64: string }, speed: number): Promise<boolean> =>
     new Promise((resolve) => {
       activeAudioRef.current = audio;
       audio.onended = () => resolve(true);
       audio.onerror = () => resolve(false);
       audio.src = `data:${sound.mimeType};base64,${sound.audioBase64}`;
+      audio.playbackRate = speed;
       void audio.play().catch(() => resolve(false));
     });
 
@@ -378,18 +389,13 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     const { isCurrent, say } = reading;
     const activeStream = await ensureVoiceStreamClient(reqClient).catch(() => null);
     if (!activeStream || !isCurrent()) return parts;
-    const [provRes, voiceRes] = await Promise.all([
-      reqClient.call<{ value: unknown }>('settings.get', { key: 'voice.ttsProvider' }).catch(() => ({ value: null })),
-      reqClient.call<{ value: unknown }>('settings.get', { key: 'voice.ttsVoice' }).catch(() => ({ value: null })),
-    ]);
-    if (!isCurrent()) return parts;
-    const ttsProvider = typeof provRes.value === 'string' && provRes.value.trim() ? provRes.value.trim() : undefined;
-    const ttsVoice = typeof voiceRes.value === 'string' && voiceRes.value.trim() ? voiceRes.value.trim() : undefined;
-    const options = { provider: ttsProvider, voice: ttsVoice, language: languageRef.current };
+    // With the voice that was chosen for this chat, or for all of them
+    const options = { chatId, language: languageRef.current };
     let next = activeStream.speakText(parts[0]!, options);
     for (let i = 0; i < parts.length; i += 1) {
       const result = await next;
       if (!isCurrent() || result.interrupted) return [];
+      reading.speed = result.speed ?? 1;
       const pieces = [...result.chunks, ...(result.withoutVoice ?? [])].sort((a, b) => a.index - b.index);
       if (pieces.length === 0) {
         if (result.failure) say(result.failure, 'error');
@@ -404,8 +410,10 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
           if (!isCurrent()) return [];
           continue;
         }
-        say('Reading the message aloud', 'info');
-        const isPlayed = await playSound(audio, piece);
+        const { instead } = result;
+        if (instead) say(`${instead.by} reads the message aloud, because ${instead.of} can't right now: ${instead.why}`, 'info');
+        else say('Reading the message aloud', 'info');
+        const isPlayed = await playSound(audio, piece, reading.speed);
         if (!isCurrent()) return [];
         if (!isPlayed) {
           void activeStream.bargeInSpoken();
@@ -417,7 +425,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   };
 
   /** Speaks with the browser's own voices, what comes after `before`. False when it cannot. */
-  const speakWithBrowser = async (parts: readonly string[], { isCurrent, say }: Reading, before = ''): Promise<boolean> => {
+  const speakWithBrowser = async (parts: readonly string[], { isCurrent, say, speed }: Reading, before = ''): Promise<boolean> => {
     if (!('speechSynthesis' in window)) return false;
     return await speakWithBrowserVoices({
       sentences: parts.flatMap((part) => splitForSpeech(part, PIECE_CHARS, 1)),
@@ -426,6 +434,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       isCurrent,
       onSpeak: (utterance) => {
         utteranceRef.current = utterance;
+        utterance.rate = speed;
         say('Reading the message aloud with a voice of this browser', 'info');
       },
       onNoVoice: (language) => say(noVoiceNotice(language), 'error'),
@@ -451,6 +460,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     const said = new Set<string>();
     const reading: Reading = {
       isCurrent,
+      speed: 1,
       say: (notice, kind) => {
         if (!isCurrent() || said.has(notice)) return;
         said.add(notice);

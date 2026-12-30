@@ -10,7 +10,8 @@ import { isDesktopShell } from '../desktop-bridge.ts';
 import { errMsg } from '../rpc-helpers.ts';
 import { isStepUpCancelledError } from '../step-up-rpc.ts';
 import { VoiceStreamClient } from '../voice-stream-client.ts';
-import { ONE_CHANNEL, microphoneProblem, onAndroid } from './microphone-problem.ts';
+import { ONE_CHANNEL, microphoneProblem } from './microphone-problem.ts';
+import { hasRecognition, onAndroid, recognize } from './recognition.ts';
 import { SentRecording, callUntilAnswered, canRecord, recordInto, untilConnected } from './recording.ts';
 import type { SpokenCommand } from './wake-runtime.ts';
 
@@ -206,127 +207,27 @@ const withService: Way = async (task) => {
   return true;
 };
 
-interface RecognitionEvent {
-  readonly results: ArrayLike<ArrayLike<{ readonly transcript: string }> & { readonly isFinal: boolean }>;
-}
-
-type RecognitionConstructor = new () => {
-  lang: string;
-  continuous: boolean;
-  interimResults: boolean;
-  onaudiostart: (() => void) | null;
-  onresult: ((event: RecognitionEvent) => void) | null;
-  onerror: ((event: { readonly error?: string }) => void) | null;
-  onend: (() => void) | null;
-  start(): void;
-  stop(): void;
-};
-
-/** Browsers end a recognition after some minutes. This one is ended before, right after a phrase. */
-const FRESH_MS = 4 * 60_000;
-/** One that ends so often without having heard anything for a second has no service behind it. */
-const EMPTY_STARTS = 5;
-
 /** The browser recognises speech itself. Each phrase comes as soon as it is complete. */
 const withRecognition: Way = async (task) => {
-  const found: unknown = Reflect.get(window, 'SpeechRecognition') ?? Reflect.get(window, 'webkitSpeechRecognition');
-  if (typeof found !== 'function') return false;
-  const isAndroid = onAndroid();
+  if (!hasRecognition()) return false;
   if (await isBetterRecorded(task.client)) return isStopped(task);
   if (isStopped(task)) return true;
-  return await new Promise<boolean>((resolve) => {
-    let emptyStarts = 0;
-    let hasSound = false;
-    let isOver = false;
-    let recognition: InstanceType<RecognitionConstructor> | undefined;
-    /** Heard, and not a complete phrase yet. */
-    let unfinished = '';
-
-    const say = (text: string): void => { if (text.trim()) task.onText(text.trim()); };
-    const finish = (isDone: boolean): void => {
-      if (isOver) return;
-      isOver = true;
-      say(unfinished);
-      if (recognition) Object.assign(recognition, { onaudiostart: null, onresult: null, onerror: null, onend: null });
-      if (isDone) task.onEnd();
-      resolve(isDone);
-    };
-    const stop = (): void => {
-      task.onEnd();
-      // What was said last still comes
-      try { recognition?.stop(); } catch { finish(true); }
-    };
-    const begin = (): void => {
-      const one = new (found as RecognitionConstructor)();
-      const begunAt = Date.now();
-      let taken = 0;
-      let hasEnded = false;
-      one.lang = task.language;
-      one.continuous = !isAndroid;
-      one.interimResults = !isAndroid;
-      // `start` comes before the microphone is open
-      const onSound = one.onaudiostart = () => {
-        if (hasSound || isStopped(task)) return;
-        hasSound = true;
-        task.onStart();
-        task.onRecording();
-      };
-      one.onresult = ({ results }) => {
-        onSound();
-        emptyStarts = 0;
-        unfinished = '';
-        for (let i = taken; i < results.length; i += 1) {
-          const result = results[i];
-          const text = result?.[0]?.transcript ?? '';
-          if (result?.isFinal && i === taken) {
-            taken += 1;
-            say(text);
-          } else {
-            unfinished += text;
-          }
-        }
-        if (!hasEnded && taken === results.length && Date.now() - begunAt > FRESH_MS) {
-          hasEnded = true;
-          one.stop();
-        }
-      };
-      one.onerror = ({ error }) => {
-        if (error === 'no-speech' || (isStopped(task) && error === 'aborted')) return;
-        if (error === 'aborted') {
-          sayWhy(task, 'The browser needs its speech recognition for something else');
-          finish(true);
-        } else {
-          // Not every browser that offers speech recognition has a service behind it. When it is the microphone that is
-          // missing, the recorder says so.
-          finish(isStopped(task));
-        }
-      };
-      one.onend = () => {
-        if (recognition !== one) return;
-        if (isStopped(task)) {
-          finish(true);
-          return;
-        }
-        say(unfinished);
-        unfinished = '';
-        if (Date.now() - begunAt < 1_000) emptyStarts += 1;
-        if (emptyStarts >= EMPTY_STARTS) finish(false);
-        else again();
-      };
-      recognition = one;
-      one.start();
-    };
-    const again = (): void => {
-      try {
-        begin();
-      } catch (err) {
-        task.onNotice(errMsg(err), 'error');
-        finish(true);
-      }
-    };
-    task.stop.addEventListener('abort', stop, { once: true });
-    again();
+  task.stop.addEventListener('abort', task.onEnd, { once: true });
+  const end = await recognize({
+    language: task.language,
+    stop: task.stop,
+    onSound: () => {
+      task.onStart();
+      task.onRecording();
+    },
+    onPhrase: task.onText,
   });
+  task.stop.removeEventListener('abort', task.onEnd);
+  if (end.is === 'absent') return false;
+  if (end.is === 'broken') task.onNotice(errMsg(end.why), 'error');
+  if (end.is === 'needed') sayWhy(task, 'The browser needs its speech recognition for something else');
+  task.onEnd();
+  return true;
 };
 
 /** Whether the recognition of this browser would miss some of what is said, and a speech service can write it down. */

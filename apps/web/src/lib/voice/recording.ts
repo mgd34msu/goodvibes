@@ -39,7 +39,8 @@ const readsSound = (): boolean => typeof AudioContext !== 'undefined' && 'audioW
 
 export const canRecord = (): boolean => selectSupportedAudioMimeType() !== undefined || readsSound();
 
-const soundReaderUrl = async (): Promise<string> => (await import('./sound-reader.worklet.ts?worker&url')).default;
+/** What hands the sound of the microphone to the page. */
+export const soundReaderUrl = async (): Promise<string> => (await import('./sound-reader.worklet.ts?worker&url')).default;
 
 // What is said after a wake phrase follows it at once, so what records it is here before
 if (selectSupportedAudioMimeType() === undefined && readsSound()) void soundReaderUrl().then((url) => fetch(url)).catch(() => {});

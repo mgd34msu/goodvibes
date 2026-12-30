@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { codeFence, cutAt, endOfSentence, endOfWords, endsCode, lastChars, mayEndCode, spokenText, type CodeFence } from '@goodvibes/contracts';
+import type { InsteadOf } from '@goodvibes/contracts/speech-servers';
 import { NoSpeechServiceError, NoVoiceError } from './providers/voices.ts';
 
 /** Reading a reply aloud while it is still being written, sentence by sentence. */
@@ -195,6 +196,8 @@ export interface StreamingVoiceSession {
   readonly failure?: string | undefined;
   /** Pieces in a language no speech service that is set up has a voice for. They are missing in `chunks` as well. */
   readonly withoutVoice: readonly UnspokenPiece[];
+  /** Another service spoke than the one that was chosen, and why. */
+  readonly instead?: InsteadOf | undefined;
 }
 
 export interface UnspokenPiece {
@@ -211,14 +214,17 @@ export interface SpokenTurnStatus {
   readonly interrupted: boolean;
 }
 
-/** `message` is what is spoken up to the end of this piece, which alone may not tell its language. `language` is that of the listener. */
+/**
+ * `message` is what is spoken up to the end of this piece, which alone may not tell its language. `language` is that of
+ * the listener, and `chatId` the chat it is from, which may have a voice of its own.
+ */
 export type ChunkSynthesizerFn = (
   text: string,
   voice?: string,
   provider?: string,
   signal?: AbortSignal,
-  about?: { readonly message: string; readonly language?: string | undefined },
-) => Promise<{ readonly mimeType: string; readonly audioBase64: string }>;
+  about?: { readonly message: string; readonly language?: string | undefined; readonly chatId?: string | undefined },
+) => Promise<{ readonly mimeType: string; readonly audioBase64: string; readonly instead?: InsteadOf | undefined }>;
 
 /** So much of what was spoken last is kept to tell the language. */
 const MAX_MESSAGE_CHARS = 2_000;
@@ -236,6 +242,8 @@ interface InternalSpokenSession {
   readonly voice?: string | undefined;
   readonly provider?: string | undefined;
   readonly language?: string | undefined;
+  readonly chatId?: string | undefined;
+  instead?: InsteadOf | undefined;
   message: string;
   readonly chunker: TtsTextChunker;
   readonly chunks: SpokenAudioChunk[];
@@ -321,6 +329,7 @@ export class StreamingVoiceSessionManager {
       readonly provider?: string | undefined;
       readonly turnId?: string | undefined;
       readonly language?: string | undefined;
+      readonly chatId?: string | undefined;
     },
     providerArg?: string,
   ): string {
@@ -348,6 +357,7 @@ export class StreamingVoiceSessionManager {
       ...(voice ? { voice } : {}),
       ...(provider ? { provider } : {}),
       language: typeof voiceOrOptions === 'object' ? voiceOrOptions.language : undefined,
+      chatId: typeof voiceOrOptions === 'object' ? voiceOrOptions.chatId : undefined,
       message: '',
       chunker: new TtsTextChunker(),
       chunks: [],
@@ -437,8 +447,9 @@ export class StreamingVoiceSessionManager {
       return;
     }
     s.message = lastChars(`${s.message} ${text}`.trimStart(), MAX_MESSAGE_CHARS);
-    const task = this.synthesizeChunk(text, s.voice, s.provider, s.abortController.signal, { message: s.message, language: s.language })
+    const task = this.synthesizeChunk(text, s.voice, s.provider, s.abortController.signal, { message: s.message, language: s.language, chatId: s.chatId })
       .then((res) => {
+        s.instead ??= res.instead;
         this.bufferChunkOrFail(s, index, text, res);
       })
       .catch((err: unknown) => {
@@ -565,6 +576,7 @@ export class StreamingVoiceSessionManager {
         failedChunks: s.failedChunks,
         failure: s.failure,
         withoutVoice: s.withoutVoice.sort((a, b) => a.index - b.index),
+        instead: s.instead,
       };
     } finally {
       this.releaseSessionChunks(s);

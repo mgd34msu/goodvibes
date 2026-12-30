@@ -38,6 +38,7 @@ import {
   type RiskClass,
   type SessionNote,
   type SessionRecord,
+  type SessionWorkspaceRoot,
   type ToolActivitySummary,
   type ToolOutput,
   type TurnUsage,

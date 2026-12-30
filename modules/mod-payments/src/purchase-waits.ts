@@ -36,8 +36,8 @@ export interface PurchaseHost {
   readonly closeQuestion: (windowId: string, isApproved: boolean) => void;
   /** Calls the listener when the level of a session, or of all of them, changes. */
   readonly onLevelChange: (listener: (sessionId?: string) => void) => () => void;
-  /** Let the agent go on in the session with this as its next message. */
-  readonly goOn: (sessionId: string, text: string) => void;
+  /** Let the agent go on in the session with this as its next message, of which the user reads the `line`. */
+  readonly goOn: (sessionId: string, text: string, line: string) => void;
   /** The chat the user writes in, for a session that works on behalf of another. */
   readonly chatOf: (sessionId: string) => string;
   /** The bank wants something of the user. They are told in the chat, on their devices and in the channel they are asked in. */
@@ -247,7 +247,8 @@ export class PurchaseWaits {
     if (waiting.calls.size > 0) return;
     // Not within the change that settled it, which may still be writing.
     queueMicrotask(() => {
-      if (!this.isDisposed) this.host.goOn(win.sessionId, this.howToGoOn(win));
+      if (this.isDisposed) return;
+      this.host.goOn(win.sessionId, this.howToGoOn(win), this.lineFor(win));
     });
   }
 
@@ -363,6 +364,12 @@ export class PurchaseWaits {
     const until = `It is only bought if you confirm it by ${this.host.timeOf(win.expiresAt)}.`;
     if (isWithoutRate(win)) return `${what} There is no exchange rate for ${win.currency}, so your limits don't count this purchase. ${until}`;
     return rule ? `${what} Your rule for ${rule.merchantPattern} goes up to $${rule.maxAmountUsd.toFixed(2)}. ${until}` : `${what} ${until}`;
+  }
+
+  private lineFor(win: PurchaseWindowRecord): string {
+    const purchase = `The purchase at ${win.merchantName} for ${formatMinorUnits(win.totalMinor, win.currency)}`;
+    if (win.resolutionNote === ORDERED_ELSEWHERE) return `${purchase} was made on another computer`;
+    return win.state === 'approved' ? `${purchase} goes on` : `${purchase} is not made, and the agent goes on without it`;
   }
 
   private howToGoOn(win: PurchaseWindowRecord): string {

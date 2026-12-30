@@ -1246,7 +1246,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!paused) fleet.clearSessionTerminated(sessionId);
       const { happened, messageId } = message;
       const sent = nextMessages.typedBy(engine.sendMessage(sessionId, content, {
-        attachments, explicitOwnerTurn: happened === undefined, after, happened, messageId,
+        attachments, explicitOwnerTurn: happened === undefined || happened.goesOn === true, after, happened, messageId,
       }));
       return { ...sent, ...(paused ? { paused } : {}), ...(filesNotWhole.length > 0 ? { filesNotWhole } : {}) };
     };
@@ -1312,7 +1312,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const earlier = asked[0] ?? named;
       const { content, attachments } = asked.length > 1 ? asOneMessage(asked) : earlier;
       const hasBranches = session.activeLeafId !== undefined || messages.some(({ branchId }) => branchId !== undefined);
-      const before = (hasBranches ? messages.find(({ id }) => id === earlier.parentId) : undefined) ?? messages[messages.indexOf(earlier) - 1];
+      // What was sent into a reply that only went on stands after the message that has it go on.
+      const goesOn = asked.length > 0 ? messages.find(({ turnId, happened }) => turnId === named.turnId && happened?.goesOn) : undefined;
+      const before = goesOn
+        ?? (hasBranches ? messages.find(({ id }) => id === earlier.parentId) : undefined)
+        ?? messages[messages.indexOf(earlier) - 1];
       const upToMessageId = before?.id ?? null;
       const send = await readyToSend(session, {
         content: p.content ?? content,

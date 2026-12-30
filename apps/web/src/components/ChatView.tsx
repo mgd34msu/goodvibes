@@ -65,7 +65,7 @@ import {
   type ReasoningChoice,
   type SessionRecord,
 } from '@goodvibes/contracts';
-import { shownMessage, withOtherText } from '@goodvibes/contracts/message-files';
+import { isAskedFor, shownMessage, withOtherText } from '@goodvibes/contracts/message-files';
 import { holdsOnlyStarted } from '@goodvibes/contracts/message-parts';
 import { standsInMessage } from '@goodvibes/contracts/rpc-parts';
 import { costText, type Cost } from '@goodvibes/contracts/usage';
@@ -219,8 +219,8 @@ const COST_NOTES: Readonly<Record<NonNullable<Cost['costIs']>, string>> = {
   incomplete: 'Some of its tokens have no known price, so they are missing in the cost.',
 };
 
-/** The user wrote it: it doesn't stand for a turn that a program began by itself, or for something the assistant was told of. */
-const isFromUser = (message: MessageRecord | undefined): boolean => !message?.ownTurn && !message?.happened;
+/** The reply to it can be asked for again. It doesn't stand for a turn that a program began by itself, or for something the assistant was told of. */
+const isAsked = (message: MessageRecord | undefined): boolean => !message || isAskedFor(message);
 
 const PASSKEY_WANTED = 'Your confirmation with the passkey is still needed. Send the message again.';
 
@@ -1332,9 +1332,9 @@ export function ChatView(props: {
   const handleRegenerate = async (assistantIndex: number): Promise<void> => {
     if (!client || !activeSessionId || branchActionInFlightRef.current) return;
     const replyId = messages[assistantIndex]?.id;
-    /** The user's message before the reply. */
+    /** The message the reply is to. */
     const promptBefore = (list: readonly MessageRecord[]): MessageRecord | undefined =>
-      list.slice(0, Math.max(0, list.findIndex((m) => m.id === replyId))).findLast((m) => m.role === 'user' && isFromUser(m));
+      list.slice(0, Math.max(0, list.findIndex((m) => m.id === replyId))).findLast(isAskedFor);
     const known = await history.messagesWith((loaded) => promptBefore(loaded) !== undefined);
     const prompt = known && promptBefore(known);
     if (prompt && activeSessionIdRef.current === activeSessionId) await resendInBranch(prompt);
@@ -1358,7 +1358,7 @@ export function ChatView(props: {
     try {
       const known = await history.messagesWith((loaded) => loaded.some((m) => m.role === 'user'));
       const prompt = known?.findLast((m) => m.role === 'user');
-      if (!prompt || !isFromUser(prompt) || !isStillActiveSession()) return;
+      if (!prompt || !isAskedFor(prompt) || !isStillActiveSession()) return;
       await resend(prompt.id, false);
       if (isStillActiveSession()) {
         onNotify('Trying it again…', 'info');
@@ -1877,7 +1877,7 @@ export function ChatView(props: {
             <TurnFailureRow
               errorText={failureText}
               retrying={retryingTurn}
-              onRetry={isFromUser(messages.findLast((m) => m.role === 'user')) ? () => void handleRetryFailedTurn() : undefined}
+              onRetry={isAsked(messages.findLast((m) => m.role === 'user')) ? () => void handleRetryFailedTurn() : undefined}
               onSwitchModel={() => setModelPickerOpen(true)}
               onSignIn={hasEverything ? signInToProgram : undefined}
               onOpenSettings={hasEverything ? (section) => (section === 'providers' ? openProviderSettings() : onOpenSettings(section)) : undefined}

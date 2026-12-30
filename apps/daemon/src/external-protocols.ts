@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { CHAT_IS_CLOSED, firstChars, MAY_ONLY, noSuchChat, unrefTimer, type AttachmentRecord, type DriverId, type MessageRecord, type ProjectRecord, type SessionRecord, type TurnSuspensionRecord } from '@goodvibes/contracts';
+import { CHAT_IS_CLOSED, firstChars, goingOn, MAY_ONLY, noSuchChat, unrefTimer, type AttachmentRecord, type DriverId, type Happened, type MessageRecord, type ProjectRecord, type SessionRecord, type TurnSuspensionRecord } from '@goodvibes/contracts';
 import type { AskedAnswer, ReplyWishes } from '@goodvibes/driver-native';
 import type { ExternalProtocolRunRecord } from '@goodvibes/kernel';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
@@ -26,7 +26,7 @@ import {
 } from './auth-principals.ts';
 import { getPrincipalRedactionContext } from './principal-isolation.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { promptOfSignal } from './execution-runtime.ts';
+import { lineOfSignal, promptOfSignal } from './execution-runtime.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readRequestPieces, type HttpRequestHelpers } from './http/shared.ts';
 import { UnreadReply } from './http/unread-reply.ts';
@@ -289,12 +289,13 @@ export class ExternalProtocolsHandler {
     this.endRun(task, 'canceled');
   }
 
-  private sendPromptOfRun(run: TrackedExternalRun, prompt: string, explicitOwnerTurn = true): void {
+  private sendPromptOfRun(run: TrackedExternalRun, prompt: string, explicitOwnerTurn = true, happened?: Happened | undefined): void {
     this.detachRunTracker(run);
     run.wait = undefined;
     try {
       const reply = OwnReply.send(this.daemon, run.sessionId, prompt, {
         explicitOwnerTurn,
+        happened,
         onChange: (changed) => this.updateRun(run, changed),
       });
       this.updateRun(run, reply);
@@ -354,11 +355,13 @@ export class ExternalProtocolsHandler {
   }
 
   /** The wait of a session is over: sends the message of the run that waited. Undefined when that was no run. */
-  sendAfterWait(suspension: TurnSuspensionRecord, prompt: string, explicitOwnerTurn: boolean): { readonly turnId?: string | undefined } | undefined {
+  sendAfterWait(
+    suspension: TurnSuspensionRecord, prompt: string, explicitOwnerTurn: boolean, happened: Happened | undefined,
+  ): { readonly turnId?: string | undefined } | undefined {
     const runId = runIdOfWait(suspension);
     for (const run of this.runsById.values()) {
       if (!run.wait || (run.id !== runId && run.wait.suspensionId !== suspension.id)) continue;
-      this.sendPromptOfRun(run, prompt, explicitOwnerTurn);
+      this.sendPromptOfRun(run, prompt, explicitOwnerTurn, happened);
       return { turnId: run.turnId };
     }
     return undefined;
@@ -370,7 +373,8 @@ export class ExternalProtocolsHandler {
       const { wait } = run;
       if (run.sessionId !== sessionId || !wait || wait.suspensionId !== undefined) continue;
       if (wait.signalName !== undefined && wait.signalName !== signalName) continue;
-      this.sendPromptOfRun(run, wait.prompt || promptOfSignal(signalName, payload));
+      if (wait.prompt) this.sendPromptOfRun(run, wait.prompt);
+      else this.sendPromptOfRun(run, promptOfSignal(signalName, payload), true, goingOn(lineOfSignal(signalName)));
       return true;
     }
     return false;

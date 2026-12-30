@@ -1,8 +1,10 @@
 import { existsSync, lstatSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import {
+  goingOn,
   unrefTimer,
   type CheckpointRecord,
+  type Happened,
   type PermissionMode,
   type SessionRecord,
   type SessionWorkspaceRoot,
@@ -168,6 +170,9 @@ export interface DaemonExecutionRuntime {
   readonly startSuspensionWakeupMonitor: () => void;
   readonly dispose: () => Promise<void>;
 }
+
+/** What the user reads of `promptOfSignal`. */
+export const lineOfSignal = (signalName: string): string => `The signal "${signalName}" has come, and the agent goes on`;
 
 /** What is sent after a signal when whoever waited for it left no message of their own. */
 export function promptOfSignal(signalName: string, payload: unknown): string {
@@ -749,16 +754,19 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
           // ignore malformed payloadJson
         }
       }
+      let happened: Happened | undefined;
       if (!resumePrompt && opts?.signalName) {
         resumePrompt = promptOfSignal(opts.signalName, opts.signalPayload);
+        happened = goingOn(lineOfSignal(opts.signalName));
       } else if (!resumePrompt && opts?.resumedBy === 'timer') {
         resumePrompt = `The time to wait is over. Go on.\n\nYou waited for this: ${suspension.reason}`;
+        happened = goingOn('The time to wait is over, and the agent goes on');
       }
       if (!resumePrompt) return { resumed: true, turnTriggered: false };
       // In a session that is paused the message waits in the queue.
       const explicitOwnerTurn = daemon.engine.getSessionOverrides(sess.id)?.turnInputParty?.party !== 'other';
-      const sent = daemon.externalProtocols?.sendAfterWait(suspension, resumePrompt, explicitOwnerTurn)
-        ?? daemon.engine.sendMessage(sess.id, resumePrompt, { explicitOwnerTurn, beganByItself: daemon.worksByItself(sess.id) });
+      const sent = daemon.externalProtocols?.sendAfterWait(suspension, resumePrompt, explicitOwnerTurn, happened)
+        ?? daemon.engine.sendMessage(sess.id, resumePrompt, { explicitOwnerTurn, beganByItself: daemon.worksByItself(sess.id), happened });
       return { resumed: true, turnTriggered: sent.turnId !== undefined };
     } finally {
       resumingSuspensions.delete(suspension.id);

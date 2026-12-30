@@ -42,7 +42,9 @@ export function ownTurnPlaces(messages: readonly MessageRecord[], thinking: Read
         calls = new Set();
         reply = undefined;
       }
-      place = ownTurn ? { isFolded, isAsked: isFolded && (place?.isAsked ?? true) } : message.happened && NOT_ASKED;
+      if (ownTurn) place = { isFolded, isAsked: isFolded && (place?.isAsked ?? true) };
+      else if (message.happened) place = message.happened.goesOn && place?.isAsked !== false ? undefined : NOT_ASKED;
+      else place = undefined;
     } else if (message.unasked) {
       byMessage.set(id, NOT_ASKED);
       continue;

@@ -98,7 +98,7 @@ import {
   stepCallStorage,
   writeSessionCeiling,
 } from './auth-principals.ts';
-import { GO_ON_AFTER_RESTART, lastReplyText, leftOff } from './after-restart.ts';
+import { GO_ON_AFTER_RESTART, lastReplyText, leftOff, WORK_GOES_ON } from './after-restart.ts';
 import { waitForAgent } from './agent-wait.ts';
 import { keepToolFile } from './arriving-files.ts';
 import { replyAsAsked } from './asked-program-reply.ts';
@@ -3141,7 +3141,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         }
         const refusal = cutOffWork.takeUp(sess.id, (continuation) => {
           const cutOffCall = daemon.workflowCalls.tellCutOff(sess.id);
-          engine.sendMessage(sess.id, [GO_ON_AFTER_RESTART, cutOffCall].filter(Boolean).join('\n\n'), { explicitOwnerTurn: false, continuation });
+          const text = [GO_ON_AFTER_RESTART, cutOffCall].filter(Boolean).join('\n\n');
+          engine.sendMessage(sess.id, text, { explicitOwnerTurn: false, continuation, happened: WORK_GOES_ON });
         });
         if (refusal !== undefined) throw new RefusedError('STEP_GIVEN_UP', refusal);
       } catch (err) {

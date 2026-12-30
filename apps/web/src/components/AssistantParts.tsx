@@ -1,12 +1,12 @@
 /** What the setup of the assistant and its settings have in common: how it looks, what it looks at, and what goes to which channel. */
-import { useRef, useState, type RefObject } from 'react';
+import { useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Dices, ImagePlus } from 'lucide-react';
 import {
-  anotherFigure, CHANNEL_GETS, channelGets, channelKindName, FIGURE_COLORS, FIGURE_PARTS, figureChoiceName, loadAssistantSources, lookedAtParts, withChannel,
+  anotherFigure, ASSISTANT_WORDS, CHANNEL_GETS, channelGets, channelKindName, FIGURE_COLORS, FIGURE_PARTS, figureChoiceName, loadAssistantSources, lookedAtParts, withChannel,
   type AssistantFigureLook, type AssistantSources, type GoodVibesClient, type LookedAt, type MessagingChannel, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import type { AssistantChannel, AssistantLook, AssistantLooksAt } from '@goodvibes/contracts';
-import { ASSISTANT_MODULE, FIRST_LOOK } from '@goodvibes/contracts/assistant-calls';
+import { ASSISTANT_MODULE, BRIEFING_TIME, FIRST_LOOK } from '@goodvibes/contracts/assistant-calls';
 import { callOf, type Asker } from '../lib/asking-in-turn.ts';
 import type { AssistantHere } from '../lib/assistant-here.ts';
 import { useTypedRef } from '../lib/page-place.ts';
@@ -44,22 +44,36 @@ export function AssistantAway({ here, client, onNotify }: Pick<AssistantPart, 'c
   );
 }
 
-/** A time is stored once it is whole. */
-export function BriefingTime({ time, onChange }: { readonly time: string; readonly onChange: (time: string) => void }) {
+/** Whether there is a briefing, and when. A time is stored once it is whole. */
+export function Briefing({ time, title, onChange }: { readonly time: string | null; readonly title: ReactNode; readonly onChange: (time: string | null) => void }) {
   const [typed, setTyped] = useState<string>();
+  /** Switched on again, it comes when it came before. */
+  const last = useRef(time ?? BRIEFING_TIME);
+  if (time !== null) last.current = time;
   return (
-    <input
-      className="gv-input gv-time"
-      type="time"
-      aria-label="Time of the briefing"
-      value={typed ?? time}
-      onChange={(event) => {
-        const now = event.target.value;
-        setTyped(now);
-        if (now) onChange(now);
-      }}
-      onBlur={() => setTyped(undefined)}
-    />
+    <>
+      <div className="gv-setting-row">
+        <span>{title}<small>{ASSISTANT_WORDS.aboutBriefing}</small></span>
+        <Switch label={ASSISTANT_WORDS.briefing} isOn={time !== null} onChange={(isOn) => onChange(isOn ? last.current : null)} />
+      </div>
+      {time !== null && (
+        <label className="gv-setting-row">
+          <span>Time</span>
+          <input
+            className="gv-input gv-time"
+            type="time"
+            aria-label="Time of the briefing"
+            value={typed ?? time}
+            onChange={(event) => {
+              const now = event.target.value;
+              setTyped(now);
+              if (now) onChange(now);
+            }}
+            onBlur={() => setTyped(undefined)}
+          />
+        </label>
+      )}
+    </>
   );
 }
 

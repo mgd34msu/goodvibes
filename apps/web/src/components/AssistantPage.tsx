@@ -2,16 +2,15 @@
 import { useState } from 'react';
 import { ASSISTANT_WORDS, startAssistant } from '@goodvibes/client-runtime';
 import type { AssistantState } from '@goodvibes/contracts';
-import { ASSISTANT_NAME, BRIEFING_TIME, MAX_ASSISTANT_NAME } from '@goodvibes/contracts/assistant-calls';
+import { ASSISTANT_NAME, MAX_ASSISTANT_NAME } from '@goodvibes/contracts/assistant-calls';
 import { callOf } from '../lib/asking-in-turn.ts';
 import { useAssistant, type AssistantHere } from '../lib/assistant-here.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { useClientCalls } from '../lib/use-client-calls.ts';
 import { AssistantFace } from './AssistantFace.tsx';
 import { AssistantItems } from './AssistantItems.tsx';
-import { AssistantAway, BriefingTime, ChannelChoices, LookButtons, LooksAt, useChannels, type AssistantPart } from './AssistantParts.tsx';
+import { AssistantAway, Briefing, ChannelChoices, LookButtons, LooksAt, useChannels, type AssistantPart } from './AssistantParts.tsx';
 import { Field } from './FormField.tsx';
-import { Switch } from './ProgramAccountForm.tsx';
 
 function Setup({ here, state, onStarted, ...page }: AssistantPart & {
   readonly here: AssistantHere;
@@ -35,25 +34,22 @@ function Setup({ here, state, onStarted, ...page }: AssistantPart & {
     });
     setStarting(false);
   };
-  const isBriefed = chosen.briefingTime !== null;
   return (
     // No form of its own: what connects an account is one, and Enter there must not start it
     <div className="gv-assistant-setup gv-dest-stack" style={{ gap: 20 }}>
       <div className="gv-assistant-look">
         <AssistantFace look={chosen.look} picture={here.picture} size={96} />
-        <div className="gv-dest-stack">
-          <Field label="Name">
-            <input
-              className="gv-input"
-              placeholder={ASSISTANT_NAME}
-              maxLength={MAX_ASSISTANT_NAME}
-              autoComplete="off"
-              value={chosen.name}
-              onChange={(event) => change({ name: event.target.value })}
-            />
-          </Field>
-          <LookButtons look={chosen.look} onChange={(look) => change({ look })} />
-        </div>
+        <Field label="Name">
+          <input
+            className="gv-input"
+            placeholder={ASSISTANT_NAME}
+            maxLength={MAX_ASSISTANT_NAME}
+            autoComplete="off"
+            value={chosen.name}
+            onChange={(event) => change({ name: event.target.value })}
+          />
+        </Field>
+        <LookButtons look={chosen.look} onChange={(look) => change({ look })} />
       </div>
       <div className="gv-muted">
         One lasting chat with an agent that also works between your messages. It keeps an eye on what you choose here and writes to you when something matters.
@@ -64,13 +60,7 @@ function Setup({ here, state, onStarted, ...page }: AssistantPart & {
         <LooksAt {...page} chosen={chosen.looksAt} onChange={(looksAt) => change({ looksAt })} />
       </div>
       <div className="gv-card">
-        <div className="gv-setting-row">
-          <span><strong>{ASSISTANT_WORDS.briefing}</strong><small>{ASSISTANT_WORDS.aboutBriefing}</small></span>
-          <span className="gv-row">
-            {chosen.briefingTime !== null && <BriefingTime time={chosen.briefingTime} onChange={(briefingTime) => change({ briefingTime })} />}
-            <Switch label={ASSISTANT_WORDS.briefing} isOn={isBriefed} onChange={(isOn) => change({ briefingTime: isOn ? BRIEFING_TIME : null })} />
-          </span>
-        </div>
+        <Briefing time={chosen.briefingTime} title={<strong>{ASSISTANT_WORDS.briefing}</strong>} onChange={(briefingTime) => change({ briefingTime })} />
       </div>
       {channels && (
         <div className="gv-card">

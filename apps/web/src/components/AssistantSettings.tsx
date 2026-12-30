@@ -5,7 +5,7 @@ import {
 } from '@goodvibes/client-runtime';
 import { VOICE_CHOICE_WORDS } from '@goodvibes/client-runtime/speech-voices';
 import type { AssistantState } from '@goodvibes/contracts';
-import { ASSISTANT_MANNERS, BRIEFING_TIME, MAX_ASSISTANT_NAME } from '@goodvibes/contracts/assistant-calls';
+import { ASSISTANT_MANNERS, MAX_ASSISTANT_NAME } from '@goodvibes/contracts/assistant-calls';
 import { callOf } from '../lib/asking-in-turn.ts';
 import { useAssistant, type AssistantHere } from '../lib/assistant-here.ts';
 import { usePlaceState } from '../lib/page-place.ts';
@@ -13,7 +13,7 @@ import { useReadingByItself, useReadings } from '../lib/readings.ts';
 import { squarePicture } from '../lib/square-picture.ts';
 import { useClientCalls } from '../lib/use-client-calls.ts';
 import { AssistantFace } from './AssistantFace.tsx';
-import { AssistantAway, BriefingTime, ChannelChoices, FigureChoices, LookButtons, LooksAt, useChannels, type AssistantPart } from './AssistantParts.tsx';
+import { AssistantAway, Briefing, ChannelChoices, FigureChoices, LookButtons, LooksAt, useChannels, type AssistantPart } from './AssistantParts.tsx';
 import { Field } from './FormField.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
 import { VoiceChooser } from './VoiceChooser.tsx';
@@ -77,7 +77,7 @@ function NameField({ saved, onSave }: { readonly saved: string; readonly onSave:
   );
 }
 
-function Card({ title, about, children }: { readonly title: string; readonly about?: string; readonly children: ReactNode }) {
+function Card({ title, about, children }: { readonly title: string; readonly about?: string | undefined; readonly children: ReactNode }) {
   return (
     <div className="gv-card">
       <div>
@@ -167,16 +167,13 @@ function Customize({ here, state, onClose, ...page }: CustomizeProps & { readonl
     setAsking(false);
     if (isDone) go(here.open)();
   };
-  const isBriefed = settings.briefingTime !== null;
   return (
     <div className="gv-dest-stack">
       <Card title="Name and look">
         <div className="gv-assistant-look">
           <AssistantFace look={look} picture={picture} size={96} />
-          <div className="gv-dest-stack">
-            <NameField saved={settings.name} onSave={(name) => change({ name })} />
-            <LookButtons look={look} onChange={(next) => change({ look: next })} onPicture={(file) => void own(file)} />
-          </div>
+          <NameField saved={settings.name} onSave={(name) => change({ name })} />
+          <LookButtons look={look} onChange={(next) => change({ look: next })} onPicture={(file) => void own(file)} />
         </div>
         {look.kind === 'figure' && <FigureChoices look={look} onChange={(next) => change({ look: next })} />}
       </Card>
@@ -218,13 +215,7 @@ function Customize({ here, state, onClose, ...page }: CustomizeProps & { readonl
           <span>{ASSISTANT_WORDS.works}<small>{ASSISTANT_WORDS.aboutWorks}</small></span>
           <Switch label={ASSISTANT_WORDS.works} isOn={!settings.isPaused} onChange={(isOn) => change({ isPaused: !isOn })} />
         </div>
-        <div className="gv-setting-row">
-          <span>{ASSISTANT_WORDS.briefing}<small>{ASSISTANT_WORDS.aboutBriefing}</small></span>
-          <span className="gv-row">
-            {isBriefed && <BriefingTime time={settings.briefingTime ?? BRIEFING_TIME} onChange={(briefingTime) => change({ briefingTime })} />}
-            <Switch label={ASSISTANT_WORDS.briefing} isOn={isBriefed} onChange={(isOn) => change({ briefingTime: isOn ? BRIEFING_TIME : null })} />
-          </span>
-        </div>
+        <Briefing time={settings.briefingTime} title={ASSISTANT_WORDS.briefing} onChange={(briefingTime) => change({ briefingTime })} />
         <button type="button" className="gv-btn" disabled={isAsking} onClick={() => void briefNow()}>{ASSISTANT_WORDS.briefNow}</button>
       </Card>
 
@@ -232,7 +223,7 @@ function Customize({ here, state, onClose, ...page }: CustomizeProps & { readonl
         <LooksAt {...page} chosen={settings.looksAt} onChange={(looksAt) => change({ looksAt })} />
       </Card>
 
-      <Card title="Channels" about="What it writes by itself comes to your phone, and here as well:">
+      <Card title="Channels" about={channels && 'What it writes by itself comes to your phone, and here as well:'}>
         {channels
           ? <ChannelChoices channels={channels} chosen={settings.channels} onChange={(next) => change({ channels: next })} />
           : (

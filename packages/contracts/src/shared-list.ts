@@ -17,6 +17,11 @@ export interface SharedList {
   put(id: string, value: unknown): SharedPut | Promise<SharedPut>;
   /** It was removed on another machine. */
   remove(id: string): void | Promise<void>;
+  /**
+   * For what there is only one of, such as the person's name: when it was changed on this machine. Where two machines that
+   * each have it come together, the one changed last is on both. Without this each keeps its own until one is changed.
+   */
+  readonly changedAt?: ((id: string) => number) | undefined;
   /** Hears which ones came from other machines, or were removed there. */
   readonly onPut?: ((ids: readonly string[]) => void) | undefined;
 }

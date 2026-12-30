@@ -121,6 +121,9 @@ const GROUP_ROWS_V7_DDL = `
   );
 `;
 
+/** When each field of an entry was changed, so that the last change of each counts by itself. */
+const ROWS_IN_PARTS_V9_DDL = 'ALTER TABLE mod_cluster_rows ADD COLUMN parts TEXT;';
+
 interface FormerWhole {
   readonly path: string;
   readonly deleted: boolean;
@@ -224,6 +227,14 @@ export const MOD_CLUSTER_MESH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     up(db: Database): void {
       settingsIntoParts(db, 'mod_cluster_config_replica', 'entry_json');
       settingsIntoParts(db, 'mod_cluster_config_held', 'edit_json');
+    },
+  },
+  {
+    version: 9,
+    name: 'mod_cluster_mesh_v9_rows_in_parts',
+    checksumSource: ROWS_IN_PARTS_V9_DDL,
+    up(db: Database): void {
+      runStatements(db, ROWS_IN_PARTS_V9_DDL);
     },
   },
 ];

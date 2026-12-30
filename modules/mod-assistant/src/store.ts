@@ -4,7 +4,8 @@
  */
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import type { AssistantChange, AssistantCopy } from '@goodvibes/contracts';
+import { changedHere, joinedWith, type AssistantChange, type AssistantCopy, type InParts, type PartRules, type PartTimes } from '@goodvibes/contracts';
+import { z } from 'zod';
 
 /** Its files have a list of their own: a large one doesn't keep a message waiting on its way to another machine. */
 const TABLES = {
@@ -28,6 +29,20 @@ export type LiveKind = typeof LIVE[number];
  */
 const STEP = 1000;
 
+/**
+ * What the user changes, on any machine. The change made last counts, and where there are rules for its parts, that of each
+ * part. Of everything else counts what has gone furthest.
+ */
+const BY_TIME: ReadonlyMap<string, PartRules | undefined> = new Map<string, PartRules | undefined>([
+  ['settings', { open: { look: { together: [['kind', 'picture']] }, looksAt: {}, channels: 'byId' } }],
+  ['item', { together: [['state', 'machine']] }],
+  ['picture', undefined],
+  ['read', undefined],
+  ['file', undefined],
+]);
+/** A file, and the message up to which the user has read, say themselves of when they are. */
+const MadeAtSchema = z.object({ at: z.number() });
+
 /** Reads and writes what is kept somewhere else. */
 export interface LiveRows {
   /** Undefined when it is gone. */
@@ -45,9 +60,17 @@ interface Row {
   readonly rev: number;
   readonly origin: string;
   readonly value_json: string | null;
+  readonly parts_json: string | null;
   readonly is_deleted: number;
   readonly seq: number;
 }
+
+type KnownRow = Omit<Row, 'kind' | 'id' | 'seq'>;
+
+const asParts = ({ rev, origin, value_json, parts_json }: KnownRow): InParts => ({
+  rev, origin, value: value_json === null ? undefined : JSON.parse(value_json), ...(parts_json === null ? {} : { parts: JSON.parse(parts_json) as PartTimes }),
+});
+const isLater = (a: InParts, b: InParts): boolean => a.rev > b.rev || (a.rev === b.rev && a.origin > b.origin);
 
 export interface Kept<T> {
   readonly id: string;
@@ -78,6 +101,7 @@ export class AssistantStore implements AssistantCopy {
         rev INTEGER NOT NULL,
         origin TEXT NOT NULL,
         value_json TEXT,
+        parts_json TEXT,
         is_deleted INTEGER NOT NULL DEFAULT 0,
         seq INTEGER NOT NULL,
         PRIMARY KEY (kind, id)
@@ -113,19 +137,27 @@ export class AssistantStore implements AssistantCopy {
     ).all(kind).map(({ id, value_json }) => ({ id, value: JSON.parse(value_json) as T }));
   }
 
+  private known(kind: string, id: string): KnownRow | undefined {
+    return this.db.query<KnownRow, [string, string]>(
+      `SELECT rev, origin, value_json, parts_json, is_deleted FROM ${this.rows} WHERE kind = ? AND id = ?`,
+    ).get(kind, id) ?? undefined;
+  }
+
   put(kind: string, id: string, value: unknown): void {
-    const json = JSON.stringify(value);
-    const before = this.db.query<{ value_json: string | null; is_deleted: number }, [string, string]>(
-      `SELECT value_json, is_deleted FROM ${this.rows} WHERE kind = ? AND id = ?`,
-    ).get(kind, id);
-    if (before && !before.is_deleted && before.value_json === json) return;
-    this.write(kind, id, json, false);
+    const before = this.known(kind, id);
+    if (before && !before.is_deleted && before.value_json === JSON.stringify(value)) return;
+    const rules = BY_TIME.get(kind);
+    const changed = rules && typeof value === 'object' && value !== null
+      ? changedHere(before && asParts(before), value, { at: Date.now(), origin: this.origin, rules })
+      : { rev: this.nextRev(kind, before, value), origin: this.origin, value };
+    if (changed) this.write(kind, id, changed);
   }
 
   /** Something that is kept somewhere else is new or different now, or gone. `isLeft`: another machine has left it so. */
   touch(kind: LiveKind, id: string, { isGone = false, isLeft = false }: { readonly isGone?: boolean; readonly isLeft?: boolean } = {}): void {
-    if (isGone && !this.knows(kind, id)) return;
-    this.write(kind, id, null, isGone, isLeft ? 1 : STEP);
+    const before = this.known(kind, id);
+    if (isGone && !before) return;
+    this.write(kind, id, { rev: (before?.rev ?? 0) + (isLeft ? 1 : STEP), origin: this.origin, value: isGone ? undefined : null });
   }
 
   /** Those of a kind whose last change was made here. */
@@ -136,7 +168,13 @@ export class AssistantStore implements AssistantCopy {
   }
 
   drop(kind: string, id: string): void {
-    if (this.db.query(`SELECT 1 FROM ${this.rows} WHERE kind = ? AND id = ? AND is_deleted = 0`).get(kind, id) !== null) this.write(kind, id, null, true);
+    const before = this.known(kind, id);
+    if (before && !before.is_deleted) this.write(kind, id, { rev: this.nextRev(kind, before), origin: this.origin, value: undefined });
+  }
+
+  private nextRev(kind: string, before: KnownRow | undefined, value?: unknown): number {
+    const at = BY_TIME.has(kind) ? MadeAtSchema.safeParse(value).data?.at ?? Date.now() : 0;
+    return Math.max(Math.floor(Math.min(at, Date.now())), (before?.rev ?? 0) + 1);
   }
 
   /** Those of a kind that nothing needs any more, without a word to the other machines: each of them does the same. */
@@ -149,22 +187,30 @@ export class AssistantStore implements AssistantCopy {
 
   /** Several changes at once, all or none. */
   together(work: () => void): void {
+    this.quietly(work);
+    if (this.hasNews) this.tell();
+  }
+
+  private quietly(work: () => void): void {
     this.depth += 1;
     try {
       this.db.transaction(work)();
     } finally {
       this.depth -= 1;
     }
-    if (this.hasNews) this.tell();
   }
 
-  private write(kind: string, id: string, json: string | null, isDeleted: boolean, step = 1): void {
+  /** Without a value it is gone. That of something kept somewhere else is null. */
+  private write(kind: string, id: string, { rev, origin, value, parts }: InParts): void {
     this.together(() => {
       this.db.query(`
-        INSERT INTO ${this.rows} (kind, id, rev, origin, value_json, is_deleted, seq) VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT (kind, id) DO UPDATE SET
-          rev = rev + excluded.rev, origin = excluded.origin, value_json = excluded.value_json, is_deleted = excluded.is_deleted, seq = excluded.seq
-      `).run(kind, id, step, this.origin, json, isDeleted ? 1 : 0, this.nextSeq());
+        INSERT INTO ${this.rows} (kind, id, rev, origin, value_json, parts_json, is_deleted, seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (kind, id) DO UPDATE SET rev = excluded.rev, origin = excluded.origin, value_json = excluded.value_json,
+          parts_json = excluded.parts_json, is_deleted = excluded.is_deleted, seq = excluded.seq
+      `).run(
+        kind, id, rev, origin, value === undefined || isLive(kind) ? null : JSON.stringify(value), parts ? JSON.stringify(parts) : null,
+        value === undefined ? 1 : 0, this.nextSeq(),
+      );
       this.hasNews = true;
     });
   }
@@ -207,8 +253,10 @@ export class AssistantStore implements AssistantCopy {
       }
       const { kind, id, rev, origin } = row;
       const value: unknown = row.is_deleted ? undefined : isLive(kind) ? this.live?.read(kind, id) : JSON.parse(row.value_json ?? 'null');
-      changes.push({ kind, id, rev, origin, ...(value === undefined || value === null ? {} : { value }) });
-      bytes += isLive(kind) ? JSON.stringify(value ?? null).length : (row.value_json?.length ?? 0) + id.length;
+      changes.push({
+        kind, id, rev, origin, ...(value === undefined || value === null ? {} : { value }), ...(row.parts_json === null ? {} : { parts: JSON.parse(row.parts_json) }),
+      });
+      bytes += isLive(kind) ? JSON.stringify(value ?? null).length : (row.value_json?.length ?? 0) + (row.parts_json?.length ?? 0) + id.length;
       last = row.seq;
     }
     return { changes, cursor: `${this.storeId}:${last}`, isAll };
@@ -216,19 +264,17 @@ export class AssistantStore implements AssistantCopy {
 
   take(changes: readonly AssistantChange[]): void {
     const kinds = new Set<string>();
-    this.together(() => {
+    this.quietly(() => {
       const forOthers: { readonly kind: LiveKind; readonly id: string; readonly value: unknown }[] = [];
-      for (const { kind, id, rev, origin, value } of changes) {
-        const known = this.db.query<{ rev: number; origin: string }, [string, string]>(
-          `SELECT rev, origin FROM ${this.rows} WHERE kind = ? AND id = ?`,
-        ).get(kind, id);
-        if (known && (known.rev > rev || (known.rev === rev && known.origin >= origin))) continue;
-        this.db.query(`
-          INSERT INTO ${this.rows} (kind, id, rev, origin, value_json, is_deleted, seq) VALUES (?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT (kind, id) DO UPDATE SET
-            rev = excluded.rev, origin = excluded.origin, value_json = excluded.value_json, is_deleted = excluded.is_deleted, seq = excluded.seq
-        `).run(kind, id, rev, origin, value === undefined || isLive(kind) ? null : JSON.stringify(value), value === undefined ? 1 : 0, this.nextSeq());
-        if (isLive(kind)) forOthers.push({ kind, id, value });
+      for (const { kind, id, ...change } of changes) {
+        const there: InParts = { ...change, value: change.value };
+        const known = this.known(kind, id);
+        const here = known && asParts(known);
+        const rules = BY_TIME.get(kind);
+        const now = !here || (!rules && isLater(there, here)) ? there : rules && joinedWith(here, there, this.origin, rules);
+        if (!now) continue;
+        this.write(kind, id, now);
+        if (isLive(kind)) forOthers.push({ kind, id, value: now.value });
         kinds.add(kind);
       }
       if (forOthers.length > 0) this.live?.write(forOthers);

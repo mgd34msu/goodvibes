@@ -29,6 +29,7 @@ export interface MarkedList {
   readonly isSealed?: true;
   /** It is in a file of its own. When nothing of it is there at the start, that was lost, and all comes back from the others. */
   readonly mayBeLost?: true;
+  readonly changedAt?: SharedList['changedAt'];
   readonly onPut?: SharedList['onPut'];
 }
 
@@ -40,8 +41,9 @@ const RowSchema = z.object({
 const MarkSchema = z.object({
   /** The row this machine went by last. */
   row: z.string().optional(),
-  /** What was here then. */
+  /** What was here then: its mark, and unless the list is sealed, the thing itself. */
   here: z.string().optional(),
+  was: z.unknown().optional(),
   /** That is something of its own, not what the row says. */
   isOwn: z.boolean().optional(),
   /** What the group has now can't be put here yet. */
@@ -60,7 +62,7 @@ const NOT_STORED = 'What another machine of the group has could not be stored he
 
 const kindOf = ({ name }: Pick<MarkedList, 'name'>): string => `shared.${name}`;
 const stateOf = ({ rev, origin }: Pick<Row, 'rev' | 'origin'>): string => `${rev} ${origin}`;
-const isSame = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+const valueOf = (row: Row): unknown => RowSchema.parse(row.value).value;
 /** A key that comes or goes is told of with the keys, and is no change of what it belongs to. */
 const hashOf = (value: unknown): string => Bun.hash(JSON.stringify(value, (name, part: unknown) => (name === 'hasKey' ? undefined : part))).toString(36);
 
@@ -87,6 +89,7 @@ export function markedList(list: SharedList, failed: Failed): MarkedList {
     },
     remove: async (ids) => { for (const id of ids) await list.remove(id); },
     ...(list.isSealed ? { isSealed: true } : {}),
+    changedAt: list.changedAt,
     onPut: list.onPut,
   };
 }
@@ -192,13 +195,32 @@ export class SharedLists {
     for (const [id, now] of here) {
       const mark = marks.get(id);
       if (now === STAYS || mark?.here === now || mark?.isWaiting || isPutting(id)) continue;
+      if (isFirst && list.changedAt) {
+        const [at, value, known] = [list.changedAt(id), list.read(id), rows.get(kind, id)];
+        // A machine that joins brings what the group has none of, also when there was one before.
+        const isLast = known?.value === undefined || known.rev < at;
+        if (isLast) rows.put(kind, id, { value }, Math.max(at, known ? known.rev + 1 : 0));
+        this.mark(rows, kind, id, { ...(isLast ? { row: stateOf(rows.get(kind, id)!) } : {}), here: now, was: value });
+        continue;
+      }
       // The group has one under this id already. This machine keeps what it had, until the user changes one of them.
       if (isFirst && rows.get(kind, id)?.value !== undefined) {
         this.mark(rows, kind, id, { here: now, isOwn: true });
         continue;
       }
-      rows.put(kind, id, { value: list.isSealed ? now : list.read(id), ...(isFirst ? { isFormer: true } : {}) });
-      this.mark(rows, kind, id, { row: stateOf(rows.get(kind, id)!), here: now });
+      if (list.isSealed) {
+        rows.put(kind, id, { value: now, ...(isFirst ? { isFormer: true } : {}) });
+        this.mark(rows, kind, id, { row: stateOf(rows.get(kind, id)!), here: now });
+        continue;
+      }
+      const value = list.read(id);
+      const was = mark?.isOwn || mark?.was === undefined ? undefined : { value: mark.was, isFormer: true };
+      rows.putParts(kind, id, { value, ...(isFirst ? { isFormer: true } : {}) }, was);
+      const row = rows.get(kind, id)!;
+      // Something else of it was changed on another machine meanwhile, and that comes in here too.
+      const isAll = Bun.deepEquals(valueOf(row), value);
+      this.mark(rows, kind, id, { ...(isAll ? { row: stateOf(row) } : {}), here: now, was: value });
+      if (!isAll) this.take(list);
     }
     if (isFirst) rows.mark(BEGUN, kind, 'yes');
     const isLost = list.mayBeLost && !this.looked.has(list) && [...marks.keys()].every((id) => !here.has(id));
@@ -267,7 +289,7 @@ export class SharedLists {
     const there = news.filter(({ value }) => value !== undefined);
     const values = list.isSealed
       ? await this.ask(svc, kind, there)
-      : new Map(there.map(({ id, value }) => [id, RowSchema.parse(value).value]));
+      : new Map(there.map((row) => [row.id, valueOf(row)]));
     const ready = there.filter((row) => {
       const { id } = row;
       // No machine that has it is on, or it has changed again.
@@ -282,7 +304,7 @@ export class SharedLists {
     for (const { id, value: row } of ready) {
       const now = list.markOf(id);
       const mark = marks.get(id);
-      if (now !== undefined && now !== STAYS && isSame(list.read(id), values.get(id))) continue;
+      if (now !== undefined && now !== STAYS && Bun.deepEquals(list.read(id), values.get(id))) continue;
       const wasBoth = !mark?.isWaiting && ((mark?.isOwn && mark.row === undefined) || RowSchema.parse(row).isFormer);
       if (now === STAYS || (now !== undefined && wasBoth)) isOwn.add(id);
       else toPut.set(id, values.get(id));
@@ -299,7 +321,11 @@ export class SharedLists {
           continue;
         }
         const now = list.markOf(id);
-        this.mark(rows, kind, id, { row: stateOf(row), ...(now === undefined ? {} : { here: now }), ...(isOwn.has(id) ? { isOwn: true } : {}) });
+        this.mark(rows, kind, id, {
+          row: stateOf(row),
+          ...(now === undefined ? {} : { here: now, ...(list.isSealed ? {} : { was: list.read(id) }) }),
+          ...(isOwn.has(id) ? { isOwn: true } : {}),
+        });
       }
     });
 

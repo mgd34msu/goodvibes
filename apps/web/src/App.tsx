@@ -192,10 +192,12 @@ const InspectorPanels = lazy(() => import('./components/InspectorPanels.tsx').th
 const ImportConversations = lazy(() => import('./components/ImportConversations.tsx').then((m) => ({ default: m.ImportConversations })));
 const LeftWorktrees = lazy(() => import('./components/LeftWorktrees.tsx').then((m) => ({ default: m.LeftWorktrees })));
 const LibraryView = lazy(() => import('./components/LibraryView.tsx').then((m) => ({ default: m.LibraryView })));
+const OwnerKeeper = lazy(() => import('./components/OwnerKeeper.tsx').then((m) => ({ default: m.OwnerKeeper })));
 const PersonalView = lazy(() => import('./components/PersonalView.tsx').then((m) => ({ default: m.PersonalView })));
 const PlacesView = lazy(() => import('./components/PlacesView.tsx').then((m) => ({ default: m.PlacesView })));
 const PhoneAnswers = lazy(() => import('./components/PhoneAnswers.tsx').then((m) => ({ default: m.PhoneAnswers })));
 const PluginPageView = lazy(() => import('./components/PluginPageView.tsx').then((m) => ({ default: m.PluginPageView })));
+const ProfilePage = lazy(() => import('./components/ProfilePage.tsx').then((m) => ({ default: m.ProfilePage })));
 const SettingsModal = lazy(() => import('./components/SettingsModal.tsx').then((m) => ({ default: m.SettingsModal })));
 const WorkView = lazy(() => import('./components/WorkView.tsx').then((m) => ({ default: m.WorkView })));
 
@@ -872,8 +874,8 @@ export function App() {
     [projects, activeSession],
   );
   const activeCwd = folderOfChat(activeSession, { projects, assistantProject }) ?? activeProject?.path ?? '.';
-  // The assistant's folder is GoodVibes' own, so nobody is asked whether it is trusted. Its list has to do with no folder.
-  const folderToTrust = destination === 'assistant' || (activeSession && activeSession.projectId === assistantProject?.id) ? undefined : activeProject?.path?.trim();
+  // The assistant's folder is GoodVibes' own, so nobody is asked whether it is trusted. Its list and the profile have to do with no folder.
+  const folderToTrust = destination === 'assistant' || destination === 'profile' || (activeSession && activeSession.projectId === assistantProject?.id) ? undefined : activeProject?.path?.trim();
 
   const openImport = useCallback((program?: string): void => {
     if (isMobileViewport(960)) setSidebarOpen(false);
@@ -1486,6 +1488,7 @@ export function App() {
             onOpenSettings={() => openSettingsTab('assistant')}
             onNotify={notify}
           />
+          <OwnerKeeper key={`owner ${hostMountKey}`} client={activeClientState} isConnected={connection === 'connected'} />
         </Suspense>
       )}
       <div className={`gv-shell ${sidebarOpen ? '' : 'sidebar-collapsed'}`}>
@@ -1748,6 +1751,8 @@ export function App() {
           {page('personal', withState((state) => (
             <PersonalView client={clientRef.current} state={state} hostId={activeEnvId} onNotify={notify} />
           )))}
+
+          {page('profile', <ProfilePage client={clientRef.current} machines={machinesToAsk()} onNotify={notify} />)}
 
           {page('places', withState((state) => (
             <PlacesView

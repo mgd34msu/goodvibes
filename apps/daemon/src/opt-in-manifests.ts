@@ -261,7 +261,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     kind: 'tool-pack',
     description: 'Who you are and what you like, for the agent to go by; what you export can leave it out',
     capabilities: [
-      'owner.get', 'owner.update', 'owner.notes.add', 'owner.notes.list',
+      'owner.get', 'owner.update', 'owner.picture', 'owner.setPicture', 'owner.notes.add', 'owner.notes.list',
       'owner.notes.classify', 'owner.undo', 'owner.contextBlock', 'owner.anonymize',
     ],
   },

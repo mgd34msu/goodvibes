@@ -212,6 +212,7 @@ export function buildAppPaletteActions(ctx: AppPaletteContext): PaletteAction[] 
     ...page('go-library', 'Library (memory, knowledge, skills)', 'library'),
     ...page('go-personal', 'Personal (mail, calendar, payments)', 'personal'),
     ...(isEverythingHere ? page('go-places', 'Places (MCP servers, keys, channels, machines)', 'places') : []),
+    ...page('go-profile', 'Profile (your name, picture and token activity)', 'profile'),
     ...page('go-plugins-page', 'Pages of Plugins', 'plugins'),
     { id: 'go-phone', label: 'Phone (notifications, what it may do)', group: 'Go to', run: ctx.openPhoneNode },
     ...panel('open-diff', 'Diff / Git (what was changed)', 'git'),

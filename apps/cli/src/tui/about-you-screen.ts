@@ -208,7 +208,7 @@ class AboutYouScreen extends PagesScreen<Page> {
   }
 
   /** A detail is saved as soon as it is entered; an empty one is taken out. */
-  private detail(part: keyof OwnerDetailsChange, about: { readonly label: string; readonly help?: string; readonly whenEmpty: string }): Row {
+  private detail(part: Exclude<keyof OwnerDetailsChange, 'bio' | 'links'>, about: { readonly label: string; readonly help?: string; readonly whenEmpty: string }): Row {
     const value = this.details?.[part] ?? '';
     return this.field({ id: part, value, ...about }, (text) => {
       if (text === value) return;

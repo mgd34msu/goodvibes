@@ -4,6 +4,7 @@ import {
   Bug,
   ChevronRight,
   CircleHelp,
+  CircleUserRound,
   ExternalLink,
   Keyboard,
   LogOut,
@@ -17,7 +18,7 @@ import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { KeyName } from '../components/KeyName.tsx';
 import type { SettingsSection } from '../components/SettingsModal.tsx';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
-import { hasSettings, type Rights } from '../lib/rights.ts';
+import { hasDestination, hasSettings, type Rights } from '../lib/rights.ts';
 import { MOD_KEY } from '../lib/shortcut-registry.ts';
 import type { UiTheme } from '../lib/themes.ts';
 
@@ -30,6 +31,7 @@ export interface AppAccountMenuProps {
   readonly poolEnvironments: readonly EnvironmentPoolRecord[];
   readonly activeEnvId: string;
   readonly onClose: () => void;
+  readonly onOpenProfile: () => void;
   readonly onOpenSettingsTab: (tab?: SettingsSection) => void;
   readonly onOpenShortcuts: () => void;
   readonly onSelectTheme: (theme: UiTheme) => void;
@@ -117,6 +119,7 @@ export function AppAccountMenu(props: AppAccountMenuProps) {
     poolEnvironments,
     activeEnvId,
     onClose,
+    onOpenProfile,
     onOpenSettingsTab,
     onOpenShortcuts,
     onSelectTheme,
@@ -130,6 +133,19 @@ export function AppAccountMenu(props: AppAccountMenuProps) {
       <div className="gv-account-menu-head">
         GoodVibes{activeProjectName ? ` · ${activeProjectName}` : ''}
       </div>
+      {hasDestination(rights, 'profile') && (
+        <button
+          type="button"
+          className="gv-nav-item"
+          role="menuitem"
+          onClick={() => {
+            onClose();
+            onOpenProfile();
+          }}
+        >
+          <span className="gv-row"><CircleUserRound size={14} /> Profile</span>
+        </button>
+      )}
       <button
         type="button"
         className="gv-nav-item"

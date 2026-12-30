@@ -1,7 +1,11 @@
 /** The user's profile and the notes about them as the other machines of the group have them too. */
-import type { SharedList } from '@goodvibes/contracts';
+import { AssistantPictureSchema, type SharedList } from '@goodvibes/contracts';
 import { z } from 'zod';
 import type { OwnerProfileStore } from './index.ts';
+
+/** The picture of the user, with the id under which the apps keep it. */
+export const OwnerPictureSchema = AssistantPictureSchema.extend({ id: z.string().min(1) });
+export type OwnerPicture = z.infer<typeof OwnerPictureSchema>;
 
 const FieldsSchema = z.object({
   displayName: z.string(),
@@ -9,6 +13,9 @@ const FieldsSchema = z.object({
   phone: z.string(),
   timezone: z.string(),
   aliases: z.array(z.string()),
+  bio: z.string(),
+  links: z.array(z.string()),
+  picture: OwnerPictureSchema,
 }).partial();
 export type ProfileFields = z.infer<typeof FieldsSchema>;
 
@@ -24,8 +31,12 @@ export type SharedNote = z.infer<typeof SharedNoteSchema>;
 export function sharedProfile(store: () => OwnerProfileStore, onPut: () => void): readonly SharedList[] {
   /** What the user has filled in, each by its name. */
   const fields = (): ReadonlyMap<string, unknown> => {
-    const { displayName, email, phone, timezone, aliases = [] } = store().get() ?? {};
-    return new Map<string, unknown>(Object.entries({ displayName, email, phone, timezone, aliases }).filter(([, value]) => value !== undefined && value.length > 0));
+    const { displayName, email, phone, timezone, aliases, bio, links } = store().get() ?? {};
+    const picture = store().picture();
+    return new Map<string, unknown>([
+      ...Object.entries({ displayName, email, phone, timezone, aliases, bio, links }).filter(([, value]) => value !== undefined && value.length > 0),
+      ...(picture ? [['picture', picture] as const] : []),
+    ]);
   };
   return [
     {
@@ -37,7 +48,7 @@ export function sharedProfile(store: () => OwnerProfileStore, onPut: () => void)
         store().fill(FieldsSchema.parse({ [name]: value }));
         return 'put';
       },
-      remove: (name) => { store().fill({ [name]: name === 'aliases' ? [] : '' }); },
+      remove: (name) => { store().fill({ [name]: name === 'aliases' || name === 'links' ? [] : name === 'picture' ? null : '' }); },
       onPut,
     },
     {

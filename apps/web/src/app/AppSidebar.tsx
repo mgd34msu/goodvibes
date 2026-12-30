@@ -30,6 +30,7 @@ import { useCarrying } from '../lib/carry.ts';
 import { useKeptIds } from '../lib/kept-ids.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { useNewNames, type NewNames, type Renamed } from '../lib/new-names.ts';
+import { useOwner } from '../lib/owner-here.ts';
 import { fitAbove } from '../lib/plugin-ui-state.ts';
 import { hasDestination, mayDoEverything, type Rights } from '../lib/rights.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
@@ -540,6 +541,8 @@ export function AppSidebar(props: AppSidebarProps) {
   const [widgetsCollapsed, setWidgetsCollapsed] = useState(false);
   const newNames = useNewNames(props.onRename);
   const withKey = useWithKey();
+  const owner = useOwner();
+  const ownerName = owner?.details?.displayName?.trim() || 'GoodVibes';
   // The bar at the top has no room for them on a phone.
   const fromPlugins = [
     ...(!isNarrowViewport && fitAbove(pluginLines) ? [] : pluginLines).map((line) => ({ ...line, kind: 'line' })),
@@ -726,6 +729,7 @@ export function AppSidebar(props: AppSidebarProps) {
               poolEnvironments={poolEnvironments}
               activeEnvId={activeEnvId}
               onClose={onCloseAccountMenu}
+              onOpenProfile={() => onNavigate('profile')}
               onOpenSettingsTab={onOpenSettingsTab}
               onOpenShortcuts={onOpenShortcuts}
               onSelectTheme={onSelectTheme}
@@ -747,12 +751,14 @@ export function AppSidebar(props: AppSidebarProps) {
             onClick={onToggleAccountMenu}
           >
             <span className="gv-avatar">
-              G
+              {owner?.picture
+                ? <img src={owner.picture} alt="" style={{ width: 26, height: 26, borderRadius: '50%', objectFit: 'cover' }} />
+                : [...ownerName][0]?.toUpperCase()}
               <span className={`gv-avatar-dot ${connection === 'connected' ? 'connected' : 'connecting'}`} />
             </span>
             {sidebarOpen && (
               <>
-                <span className="gv-truncate" style={{ flex: 1 }}>GoodVibes</span>
+                <span className="gv-truncate" style={{ flex: 1 }}>{ownerName}</span>
                 <ChevronUp size={14} style={{ color: 'var(--text-3)' }} />
               </>
             )}

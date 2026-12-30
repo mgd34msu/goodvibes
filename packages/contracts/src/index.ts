@@ -99,6 +99,7 @@ export * from './message-parts.ts';
 export * from './not-asked.ts';
 export * from './open-steps.ts';
 export * from './own-names.ts';
+export * from './owner-profile.ts';
 export * from './own-turn.ts';
 export * from './fleet-rows.ts';
 export * from './recordings.ts';

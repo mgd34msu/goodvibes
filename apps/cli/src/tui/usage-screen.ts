@@ -43,8 +43,16 @@ function storedChoice(dataDir: string): UsageChoice {
   };
 }
 
-function machinesOf(tui: TuiSessionState): readonly UsageMachine[] {
+export function machinesOf(tui: TuiSessionState): readonly UsageMachine[] {
   return tui.deps.usageMachines?.() ?? [{ id: 'local', name: 'GoodVibes', client: tui.client, isReachable: true }];
+}
+
+/** Asks for the machines there are by now, and hands them over when they are others or one of them sleeps or has come back. */
+export function followMachines(tui: TuiSessionState, before: () => readonly UsageMachine[], take: (machines: readonly UsageMachine[]) => void): void {
+  void tui.deps.listHosts?.().then(() => {
+    const machines = machinesOf(tui);
+    if (machineKey(machines) !== machineKey(before())) take(machines);
+  }).catch(() => {});
 }
 
 export function openUsageScreen(tui: TuiSessionState, actions: TuiSessionActions, period?: UsagePeriod): void {
@@ -78,14 +86,13 @@ function askAll(tui: TuiSessionState, actions: TuiSessionActions, screen: UsageM
 export function followUsageMachines(tui: TuiSessionState, actions: TuiSessionActions): void {
   const screen = tui.activeWorkspaceModal;
   if (screen?.kind !== 'usage') return;
-  void tui.deps.listHosts?.().then(() => {
-    const before = machineKey(screen.machines);
-    screen.machines = machinesOf(tui);
-    if (tui.activeWorkspaceModal !== screen || machineKey(screen.machines) === before) return;
+  followMachines(tui, () => screen.machines, (machines) => {
+    if (tui.activeWorkspaceModal !== screen) return;
+    screen.machines = machines;
     ask(tui, screen);
     readPrices(tui, actions, screen);
     draw(actions, screen);
-  }).catch(() => {});
+  });
 }
 
 /** The connection is back: what could not be asked is asked now. */

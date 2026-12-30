@@ -144,6 +144,10 @@
       "types": "./src/model-options.ts",
       "default": "./src/model-options.ts"
     },
+    "./owner-profile": {
+      "types": "./src/owner-profile.ts",
+      "default": "./src/owner-profile.ts"
+    },
     "./program-conversations": {
       "types": "./src/program-conversations.ts",
       "default": "./src/program-conversations.ts"

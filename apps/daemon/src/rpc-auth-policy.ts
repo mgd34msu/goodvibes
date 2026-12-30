@@ -563,6 +563,8 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'owner.notes.add': ADMIN_FORBIDDEN,
   'owner.notes.classify': ADMIN_FORBIDDEN,
   'owner.notes.list': ADMIN_FORBIDDEN,
+  'owner.picture': ADMIN_FORBIDDEN,
+  'owner.setPicture': ADMIN_FORBIDDEN,
   'owner.undo': ADMIN_FORBIDDEN,
   'owner.update': ADMIN_FORBIDDEN,
   'pairing.authority.snapshot': OWNER_ONLY_FORBIDDEN,

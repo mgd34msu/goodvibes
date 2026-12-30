@@ -3,13 +3,13 @@ import { randomUUID } from 'node:crypto';
 import { homedir, userInfo } from 'node:os';
 import { z } from 'zod';
 import {
-  chatsOf, defineModule, type GoodVibesModule, isTimeZone, MOD_OWNER_PROFILE_DDL, type ModuleContext, type SharedListHandle, type ShareList, textPiece,
-  userTimeZone,
+  type AssistantPicture, AssistantPictureSchema, chatsOf, defineModule, type GoodVibesModule, isTimeZone, linkAddress, MOD_OWNER_PROFILE_DDL,
+  type ModuleContext, type SharedListHandle, type ShareList, textPiece, userTimeZone,
 } from '@goodvibes/contracts';
 import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { redactExportText } from '@goodvibes/redaction';
 import { postalAddressBattery, profilePersonLineBattery } from './batteries.ts';
-import { sharedProfile, type ProfileFields, type SharedNote } from './shared-profile.ts';
+import { sharedProfile, type OwnerPicture, type ProfileFields, type SharedNote } from './shared-profile.ts';
 
 export * from './batteries.ts';
 
@@ -23,8 +23,19 @@ export interface OwnerProfile {
   /** As the owner wrote it. It can be words such as "Berlin in summer, Lisbon in winter", which only the agent understands. */
   readonly timezone?: string | undefined;
   readonly aliases: readonly string[];
+  /** A few words about themselves. */
+  readonly bio?: string | undefined;
+  /** The addresses of their pages elsewhere. */
+  readonly links: readonly string[];
+  /** The id of the picture, another one for each. */
+  readonly picture?: string | undefined;
   readonly updatedAt: number;
 }
+
+type ProfileChange = Omit<ProfileFields | Parameters<OwnerProfileStore['update']>[0], 'links' | 'picture'> & {
+  readonly links?: readonly string[] | undefined;
+  readonly picture?: OwnerPicture | null | undefined;
+};
 
 /** The profile as the apps show it. */
 export interface ShownOwnerProfile extends OwnerProfile {
@@ -540,6 +551,8 @@ export class OwnerProfileStore {
       );
     `);
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_owner_notes_section ON mod_owner_profile_notes(section, created_at DESC)');
+    // What is on the profile beside the details above. The picture lies apart from its id, which is read far more often.
+    this.db.exec('CREATE TABLE IF NOT EXISTS mod_owner_profile_page (name TEXT PRIMARY KEY, value_json TEXT NOT NULL) WITHOUT ROWID');
     this.chats = chatsOf({
       ...options,
       // Without a chat it is the owner who writes.
@@ -579,16 +592,57 @@ export class OwnerProfileStore {
     readonly phone?: string | undefined;
     readonly timezone?: string | undefined;
     readonly aliases?: readonly string[] | undefined;
+    readonly bio?: string | undefined;
+    readonly links?: readonly string[] | undefined;
     readonly sessionId?: string | undefined;
   }): OwnerProfile {
     this.chats.ofCall(input.sessionId);
-    const profile = this.fill(input);
+    const links = input.links?.filter((link) => link.trim() !== '').map((link) => {
+      const address = linkAddress(link);
+      if (address === undefined) throw new Error(`"${link.trim()}" is no web address. Write one like github.com/name.`);
+      return address;
+    });
+    const profile = this.fill({ ...input, links });
     this.onListChanged?.();
     return profile;
   }
 
+  picture(): OwnerPicture | undefined {
+    const id = this.onPage<string>('pictureId');
+    const picture = id === undefined ? undefined : this.onPage<AssistantPicture>('picture');
+    return id !== undefined && picture ? { id, ...picture } : undefined;
+  }
+
+  /** `null` takes it away. */
+  setPicture(picture: AssistantPicture | null): OwnerProfile {
+    const profile = this.fill({ picture: picture && { id: randomUUID(), type: picture.type, base64: picture.base64 } });
+    this.onListChanged?.();
+    return profile;
+  }
+
+  private onPage<T>(name: string): T | undefined {
+    const row = this.db.query<{ value: string }, [string]>('SELECT value_json AS value FROM mod_owner_profile_page WHERE name = ?').get(name);
+    return row ? JSON.parse(row.value) as T : undefined;
+  }
+
+  /** `undefined` takes it away. */
+  private putOnPage(name: string, value: unknown): void {
+    if (value === undefined) this.db.query('DELETE FROM mod_owner_profile_page WHERE name = ?').run(name);
+    else this.db.query('INSERT OR REPLACE INTO mod_owner_profile_page (name, value_json) VALUES (?, ?)').run(name, JSON.stringify(value));
+  }
+
   /** The same for what comes from another machine of the group. */
-  fill(input: ProfileFields | Parameters<OwnerProfileStore['update']>[0]): OwnerProfile {
+  fill(input: ProfileChange): OwnerProfile {
+    return this.db.transaction(() => this.change(input))();
+  }
+
+  private change(input: ProfileChange): OwnerProfile {
+    if (input.bio !== undefined) this.putOnPage('bio', input.bio.trim() || undefined);
+    if (input.links !== undefined) this.putOnPage('links', input.links.length > 0 ? [...new Set(input.links)] : undefined);
+    if (input.picture !== undefined) {
+      this.putOnPage('pictureId', input.picture?.id);
+      this.putOnPage('picture', input.picture ? { type: input.picture.type, base64: input.picture.base64 } : undefined);
+    }
     const stored = this.get();
     const field = (value: string | undefined, kept: string | undefined): string | undefined =>
       value === undefined ? kept : (value.trim() || undefined);
@@ -612,14 +666,7 @@ export class OwnerProfileStore {
         aliases_json = excluded.aliases_json,
         updated_at = excluded.updated_at
     `).run(displayName ?? '', email ?? null, phone ?? null, timezone ?? null, JSON.stringify(aliases), updatedAt);
-    return {
-      ...(displayName !== undefined ? { displayName } : {}),
-      ...(email !== undefined ? { email } : {}),
-      ...(phone !== undefined ? { phone } : {}),
-      ...(timezone !== undefined ? { timezone } : {}),
-      aliases,
-      updatedAt,
-    };
+    return this.get()!;
   }
 
   get(): OwnerProfile | null {
@@ -628,7 +675,12 @@ export class OwnerProfileStore {
       []
     >('SELECT * FROM mod_owner_profile WHERE id = 1').get();
     if (!r) return null;
+    const bio = this.onPage<string>('bio');
+    const picture = this.onPage<string>('pictureId');
     return {
+      ...(bio !== undefined ? { bio } : {}),
+      links: this.onPage<string[]>('links') ?? [],
+      ...(picture !== undefined ? { picture } : {}),
       ...(r.display_name ? { displayName: r.display_name } : {}),
       ...(r.email ? { email: r.email } : {}),
       ...(r.phone ? { phone: r.phone } : {}),
@@ -1031,11 +1083,11 @@ export function createOwnerProfileModule(
       version: '4.5.0',
       kind: 'tool-pack',
       description: 'Store operator identity, sectioned notes with undo & open/closed disclosure, untrusted-turn write guard, and export masking',
-      capabilities: ['owner.get', 'owner.update', 'owner.notes.add', 'owner.notes.list', 'owner.notes.classify', 'owner.undo', 'owner.contextBlock', 'owner.anonymize'],
+      capabilities: ['owner.get', 'owner.update', 'owner.picture', 'owner.setPicture', 'owner.notes.add', 'owner.notes.list', 'owner.notes.classify', 'owner.undo', 'owner.contextBlock', 'owner.anonymize'],
     },
     setup(ctx) {
       const ns = ctx.getStorageNamespace?.();
-      ns?.registerOwnedTables(['mod_owner_profile', 'mod_owner_profile_notes']);
+      ns?.registerOwnedTables(['mod_owner_profile', 'mod_owner_profile_notes', 'mod_owner_profile_page']);
       const { shareList } = options ?? {};
       shared = shareList ? sharedProfile(getStore, () => ctx.listChanged?.('owner')).map((list) => shareList(list)) : [];
       getStore().onListChanged = () => {
@@ -1063,9 +1115,28 @@ export function createOwnerProfileModule(
           phone: z.string().optional(),
           timezone: z.string().optional(),
           aliases: z.array(z.string()).optional(),
+          bio: z.string().optional(),
+          links: z.array(z.string()).optional(),
           sessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => shownProfile(getStore().update(p)),
+      });
+      ctx.registerRpc({
+        method: 'owner.picture',
+        riskClass: 'admin',
+        description: 'The picture on the owner profile, or null when there is none',
+        inputSchema: z.object({}).optional(),
+        handler: async () => {
+          const picture = getStore().picture();
+          return picture ? { type: picture.type, base64: picture.base64 } : null;
+        },
+      });
+      ctx.registerRpc({
+        method: 'owner.setPicture',
+        riskClass: 'admin',
+        description: 'Put a picture on the owner profile, or take it away with null',
+        inputSchema: z.object({ picture: AssistantPictureSchema.nullable() }),
+        handler: async ({ picture }) => shownProfile(getStore().setPicture(picture)),
       });
       ctx.registerRpc({
         method: 'owner.notes.add',

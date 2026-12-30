@@ -511,6 +511,8 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'owner.notes.add': 'ui',
   'owner.notes.classify': 'agent',
   'owner.notes.list': 'ui',
+  'owner.picture': 'ui',
+  'owner.setPicture': 'ui',
   'owner.undo': 'ui',
   'owner.update': 'ui',
   'pairing.authority.snapshot': 'internal',

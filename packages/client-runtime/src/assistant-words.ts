@@ -1,0 +1,101 @@
+/** The assistant in words: what it does right now, what a message of it is about, and what stands on its list. */
+import type { AssistantAbout, AssistantItem, AssistantSource, AssistantState, MessageRecord } from '@goodvibes/contracts';
+import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
+
+const DAY_MS = 86_400_000;
+
+const dayStart = (at: number): number => new Date(at).setHours(0, 0, 0, 0);
+
+/** How many days from today a moment is on this device's clock: 0 for today, 1 for tomorrow. */
+const daysAway = (at: number, now: number): number => Math.round((dayStart(at) - dayStart(now)) / DAY_MS);
+
+const timeText = (at: number): string => new Date(at).toLocaleTimeString(DATE_LANGUAGE, { hour: 'numeric', minute: '2-digit' });
+
+function dateText(at: number, now: number): string {
+  const isThisYear = new Date(at).getFullYear() === new Date(now).getFullYear();
+  return new Date(at).toLocaleDateString(DATE_LANGUAGE, { month: 'short', day: 'numeric', ...(isThisYear ? {} : { year: 'numeric' }) });
+}
+
+const nearDay = (at: number, now: number): string =>
+  ({ '-1': 'yesterday', 0: 'today', 1: 'tomorrow' } as Readonly<Record<string, string>>)[daysAway(at, now)] ?? dateText(at, now);
+
+/** Above the messages of a day: "Today", "Yesterday", "Monday, December 28". */
+export function dayLine(at: number, now = Date.now()): string {
+  const away = daysAway(at, now);
+  if (away === 0) return 'Today';
+  if (away === -1) return 'Yesterday';
+  const isThisYear = new Date(at).getFullYear() === new Date(now).getFullYear();
+  return new Date(at).toLocaleDateString(DATE_LANGUAGE, { weekday: 'long', month: 'long', day: 'numeric', ...(isThisYear ? {} : { year: 'numeric' }) });
+}
+
+export const isSameDay = (a: number, b: number): boolean => dayStart(a) === dayStart(b);
+
+/** "at 2:30 PM", "tomorrow at 8:00 AM", "Jan 1 at 9:00 AM". */
+export function momentText(at: number, now = Date.now()): string {
+  const time = `at ${timeText(at)}`;
+  return daysAway(at, now) === 0 ? time : `${nearDay(at, now)} ${time}`;
+}
+
+const isDay = (due: string): boolean => /^\d{4}-\d\d-\d\d$/.test(due);
+
+/** A day counts on this device's calendar, whatever its time zone is. */
+export const dueAt = (due: string): number => Date.parse(isDay(due) ? `${due}T00:00:00` : due);
+
+/** "today", "tomorrow", "Jan 1", and with a time "tomorrow at 9:30 AM". */
+export function dueText(due: string, now = Date.now()): string {
+  const at = dueAt(due);
+  return isDay(due) ? nearDay(at, now) : `${nearDay(at, now)} at ${timeText(at)}`;
+}
+
+/** What it does right now, for the line below its name. Nothing when there is nothing to say. */
+export function assistantLine(state: AssistantState, isAnswering: boolean, now = Date.now()): string {
+  const { doing, machine, nextLookAt, settings } = state;
+  const [first, ...more] = doing;
+  const does = isAnswering ? 'Writing…'
+    : first ? `${first.title}${more.length > 0 ? ` and ${more.length} more` : ''}`
+      : settings.isPaused ? 'Paused, it only answers'
+        : nextLookAt !== undefined && nextLookAt > now ? `Looks again ${momentText(nextLookAt, now)}` : '';
+  const on = machine && !machine.isThisOne ? `On ${machine.name}` : '';
+  return [does, on].filter(Boolean).join(' · ');
+}
+
+const ABOUT: Readonly<Record<AssistantSource, { readonly one: string; readonly named: string; readonly open: string }>> = {
+  mail: { one: 'a mail', named: 'the mail', open: 'Open Mail' },
+  calendar: { one: 'an event', named: 'the event', open: 'Open Event' },
+  date: { one: 'a date', named: 'the date', open: 'Open Date' },
+  check: { one: 'checks', named: 'the checks of', open: 'Open Checks' },
+  automation: { one: 'a run', named: 'the run of', open: 'Open Run' },
+  agent: { one: 'an agent', named: 'the agent', open: 'Open Agent' },
+  machine: { one: 'a machine', named: 'the machine', open: 'Open Machines' },
+  chat: { one: 'your chat', named: '', open: 'Open Chat' },
+};
+
+/** "About the mail “Your hosting renews”". */
+export function aboutLine({ source, title }: AssistantAbout): string {
+  const words = ABOUT[source];
+  return title ? `About ${words.named ? `${words.named} ` : ''}“${title}”` : `About ${words.one}`;
+}
+
+export const openAboutLabel = ({ source }: AssistantAbout): string => ABOUT[source].open;
+
+/** What stands below a title of its list: what it waits for, its day, and when the assistant looks at it next. */
+export function itemLine(item: AssistantItem, now = Date.now()): string {
+  const { state, due, lookAt, machine } = item;
+  const isOver = state === 'done' || state === 'dropped';
+  const parts = [
+    state === 'working' ? 'an agent is at work on it' : '',
+    state === 'waiting' ? `waits for ${machine?.name ?? 'a machine'}` : '',
+    isOver ? `${state === 'done' ? 'done' : 'let go'} ${nearDay(item.updatedAt, now)}` : '',
+    due ? `${dueAt(due) < dayStart(now) && !isOver ? 'was due' : 'due'} ${dueText(due, now)}` : '',
+    !isOver && state !== 'waiting' && lookAt !== undefined && lookAt > now ? `looks at it ${momentText(lookAt, now)}` : '',
+  ].filter(Boolean);
+  const text = parts.join(' · ');
+  return text && text[0]!.toUpperCase() + text.slice(1);
+}
+
+/** The first of the messages that no screen has shown yet: the assistant wrote the last `unread` ones it wrote. */
+export function firstUnread(messages: readonly MessageRecord[], unread: number): string | undefined {
+  if (unread <= 0) return undefined;
+  const written = messages.filter(({ role, isSummary }) => role === 'assistant' && !isSummary);
+  return written[Math.max(0, written.length - unread)]?.id;
+}

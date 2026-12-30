@@ -2,7 +2,7 @@ import { memo, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { Briefcase, Download, Plus, ShieldAlert } from 'lucide-react';
 import {
   AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvedText, CANDIDATE_COUNTS, CANDIDATE_DRIVERS, contractCandidates,
-  fleetNodeStatus, isContractOver, isRefused, nameOfProgram, newIdempotencyKey, parseContractCriteria, stateWords, TASK_NOT_CHANGED,
+  fleetNodeStatus, isContractOver, isRefused, listedChats, nameOfProgram, newIdempotencyKey, parseContractCriteria, stateWords, TASK_NOT_CHANGED,
   type ChangeableContract, type ClientRuntimeState, type ContractChange as ContractChangeInput, type ContractTask, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
@@ -912,8 +912,8 @@ export function WorkView(props: {
       <Tab id="fleet" shown={subTab}>{subTab === 'fleet' && (
         <div className="gv-dest-grid">
           <div className="gv-card">
-            <strong>Chats ({state.sessions.length})</strong>
-            <ChatRows chats={state.sessions} onSelect={selectChat} />
+            <strong>Chats ({listedChats(state).length})</strong>
+            <ChatRows chats={listedChats(state)} onSelect={selectChat} />
           </div>
           <div className="gv-card">
             <strong>Agents at Work ({agentsAtWork.length})</strong>

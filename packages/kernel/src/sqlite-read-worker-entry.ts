@@ -138,6 +138,7 @@ interface RawSessionRow {
   updated_at: number;
   pinned: number | null;
   archived: number | null;
+  is_agent: number | null;
   overrides_json: string | null;
 }
 
@@ -162,6 +163,7 @@ function rowToSession(
     projectId: r.project_id,
     ...(r.parent_session_id ? { parentSessionId: r.parent_session_id } : {}),
     title: r.title,
+    ...(r.is_agent === 1 ? { agent: true } : {}),
     ...(r.pinned ? { pinned: true } : {}),
     ...(r.archived ? { archived: true } : {}),
     driverId: r.driver_id as DriverId,

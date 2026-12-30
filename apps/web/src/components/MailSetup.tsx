@@ -23,7 +23,7 @@ interface SetupProps {
   readonly onNotify: Notify;
 }
 
-function EmailAccounts({ accounts: { accounts, configuredSender }, run, onChanged, onNotify }: SetupProps & { readonly accounts: MailAccounts }) {
+export function EmailAccounts({ accounts: { accounts, configuredSender }, run, onChanged, onNotify }: SetupProps & { readonly accounts: MailAccounts }) {
   const [draft, setDraft] = useTypedPlace('typed.mail.account', EMPTY_MAIL_ACCOUNT, ({ provider }) => ({ ...EMPTY_MAIL_ACCOUNT, provider }));
   const [toRemove, setToRemove] = useState<MailAccount>();
   const formRef = useRef<HTMLDivElement>(null);

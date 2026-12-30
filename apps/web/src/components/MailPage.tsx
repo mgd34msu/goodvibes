@@ -23,6 +23,7 @@ import {
   type UnsentMail,
 } from '@goodvibes/client-runtime';
 import { mailRemarks, sendingRemark, type MailState } from '@goodvibes/contracts';
+import type { AskedFor } from '../lib/asked-for.ts';
 import { fileAtHand } from '../lib/file-at-hand.ts';
 import { filesOfMails, mailInWork, useMailFiles } from '../lib/mail-files.ts';
 import { placeBefore, useKeptPlace, usePlaceState } from '../lib/page-place.ts';
@@ -158,6 +159,8 @@ export function MailPage(props: {
   readonly isConnected: boolean;
   /** Counts up whenever mails came in, were changed or went. */
   readonly changes: number | undefined;
+  /** The mail that another page leads to. It is opened. */
+  readonly wanted?: AskedFor | undefined;
   readonly onNotify: Notify;
   /** The part of the service that this page needs is turned off. */
   readonly onModuleOff: () => void;
@@ -287,6 +290,17 @@ export function MailPage(props: {
     if (!isHere && gen === visit.current) back();
   };
   const openListed = useStableCallback((mail: Mail) => void showMail(mail));
+  const { wanted } = props;
+  const taken = useRef<AskedFor>(undefined);
+  useEffect(() => {
+    if (!wanted?.id || !isConnected || taken.current === wanted) return;
+    taken.current = wanted;
+    const gen = visit.current;
+    // Its list may not be here yet, or not have it on what is shown of it
+    void run((c) => c.call<Mail>('email.read', { id: wanted.id }), async (mail) => {
+      if (gen === visit.current) await showMail(mail);
+    });
+  }, [wanted, isConnected]);
   /** What became of an own mail shows by itself while it stands open. */
   const readOpenedAgain = async (): Promise<void> => {
     if (!client || opened?.kind !== 'mail' || opened.isLoading || !isOwn(opened.mail)) return;

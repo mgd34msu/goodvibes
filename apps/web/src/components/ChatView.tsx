@@ -25,8 +25,10 @@ import {
   chooseProgramModel,
   collectBranchLineage,
   createInitialClientState,
+  dayLine,
   elsewhereLine,
   GoodVibesRpcError,
+  isSameDay,
   isStopping,
   levelOfChat,
   newIdempotencyKey,
@@ -70,6 +72,7 @@ import {
   nextApprovalVisibilityState,
 } from '../lib/approval-hotkey-guard.ts';
 import { isPasskeyMissing } from '../lib/asking-in-turn.ts';
+import { useOpeningPlace } from '../lib/assistant-chat.ts';
 import { useChatHistory, useKeptMatch } from '../lib/chat-history.ts';
 import { evaluateChatSearchKeydown } from '../lib/chat-keys.ts';
 import { useChatScroll } from '../lib/chat-scroll.ts';
@@ -140,6 +143,7 @@ import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { setWakeSettingsInStorage } from '../lib/voice/wake-settings.ts';
 import { ApprovalNetwork } from './ApprovalNetwork.tsx';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
+import { AssistantGreeting, HappenedRow } from './AssistantRows.tsx';
 import { AutonomyChoice } from './AutonomyChoice.tsx';
 import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
 import { ConversationTotal } from './ConversationTotal.tsx';
@@ -203,7 +207,10 @@ const COST_NOTES: Readonly<Record<NonNullable<Cost['costIs']>, string>> = {
   incomplete: 'Some of its tokens have no known price, so they are missing in the cost.',
 };
 
-const PASSKEY_WANTED = 'Your confirmation with the passkey is still needed. Send the message again.';
+/** The user wrote it: it doesn't stand for a turn that a program began by itself, or for something the assistant was told of. */
+const isFromUser = (message: MessageRecord | undefined): boolean => !message?.ownTurn && !message?.happened;
+
+const PASSKEY_WANTED ='Your confirmation with the passkey is still needed. Send the message again.';
 
 /** A message that was sent in the place of an earlier one. `session` is the copy of the chat it went to, when it went to one. */
 interface Resent {
@@ -607,12 +614,25 @@ export function ChatView(props: {
     scroll.goTo(placeToFind, '', was?.top, was?.nth);
     setIsAtPlace(true);
   }, [isPlaceLoaded, placeToFind]);
+  const isAssistants = activeSession?.assistant === true;
+  const opening = useOpeningPlace({
+    client, isConnected: connection === 'connected', sessionId: activeSessionId, isAssistants, messages, olderCount, isLoading, scroll, rowsRef: msgRefs,
+  });
+  /** In the chat of the assistant, above the first message of a day that is drawn. */
+  const dayAbove = (at: number): string | undefined => {
+    const message = messages[at];
+    if (!isAssistants || !message) return undefined;
+    let above = at - 1;
+    while (above >= 0 && (messages[above]!.isSummary || holdsOnlyStarted(messages[above]!) || ownTurns.empty.has(messages[above]!.id))) above -= 1;
+    const before = messages[above];
+    return before && isSameDay(before.createdAt, message.createdAt) ? undefined : dayLine(message.createdAt);
+  };
   const history = useChatHistory({
     client,
     sessionId: activeSessionId,
     messages,
     olderCount,
-    wantsAll: isSearching || (placeToFind !== undefined && !isPlaceLoaded),
+    wantsAll: isSearching || (placeToFind !== undefined && !isPlaceLoaded) || opening.wantsOlder,
     search: searchedWords,
     scrollRef: scroll.boxRef,
     isAtEnd: scroll.isAtEnd,
@@ -1278,7 +1298,7 @@ export function ChatView(props: {
     const replyId = messages[assistantIndex]?.id;
     /** The user's message before the reply. */
     const promptBefore = (list: readonly MessageRecord[]): MessageRecord | undefined =>
-      list.slice(0, Math.max(0, list.findIndex((m) => m.id === replyId))).findLast((m) => m.role === 'user' && !m.ownTurn);
+      list.slice(0, Math.max(0, list.findIndex((m) => m.id === replyId))).findLast((m) => m.role === 'user' && isFromUser(m));
     const known = await history.messagesWith((loaded) => promptBefore(loaded) !== undefined);
     const prompt = known && promptBefore(known);
     if (prompt && activeSessionIdRef.current === activeSessionId) await resendInBranch(prompt);
@@ -1302,8 +1322,7 @@ export function ChatView(props: {
     try {
       const known = await history.messagesWith((loaded) => loaded.some((m) => m.role === 'user'));
       const prompt = known?.findLast((m) => m.role === 'user');
-      // The user did not write what stands for a turn the program began by itself.
-      if (!prompt || prompt.ownTurn || !isStillActiveSession()) return;
+      if (!prompt || !isFromUser(prompt) || !isStillActiveSession()) return;
       await resend(prompt.id, false);
       if (isStillActiveSession()) {
         onNotify('Trying it again…', 'info');
@@ -1558,6 +1577,7 @@ export function ChatView(props: {
         className="gv-chat-scroll"
         onScroll={() => {
           scroll.onScroll();
+          opening.onScroll();
           history.loadNearTop();
         }}
         onClickCapture={scroll.onClick}
@@ -1597,10 +1617,12 @@ export function ChatView(props: {
               <>
                 {compactionCard()}
                 <div className="gv-empty-hero">
-                  <div className="gv-greeting-row">
-                    <span className="gv-hero-gem"><Spark size={26} /></span>
-                    <h2 className="gv-greeting-title">{greeting}</h2>
-                  </div>
+                  {isAssistants ? <AssistantGreeting greeting={greeting} /> : (
+                    <div className="gv-greeting-row">
+                      <span className="gv-hero-gem"><Spark size={26} /></span>
+                      <h2 className="gv-greeting-title">{greeting}</h2>
+                    </div>
+                  )}
                   <ImportNote store={effectiveStore} sessionId={activeSessionId} />
                   <ReplyNotes notes={replyNotes.get(undefined)} />
                 </div>
@@ -1688,6 +1710,25 @@ export function ChatView(props: {
                     </div>
                   );
                 }
+                const day = dayAbove(idx);
+                if (m.happened) {
+                  return (
+                    <HappenedRow
+                      key={m.id}
+                      message={m}
+                      happened={m.happened}
+                      index={idx}
+                      totalCount={messages.length}
+                      day={day}
+                      isSearchHit={searchMatchSet.has(m.id)}
+                      branchActionBusy={branchActionBusy}
+                      trailingCard={<><ReplyNotes notes={notes} />{trailingCard}</>}
+                      onRegisterRef={handleRegisterMsgRef}
+                      onForkAt={handleForkAtStable}
+                      onRequestRewind={handleRequestRewindMsg}
+                    />
+                  );
+                }
                 if (m.ownTurn) {
                   return (
                     <OwnTurnRow
@@ -1696,6 +1737,7 @@ export function ChatView(props: {
                       ownTurn={m.ownTurn}
                       index={idx}
                       totalCount={messages.length}
+                      day={day}
                       isFolded={ownTurns.byMessage.get(m.id)?.isFolded === true}
                       isSearchHit={searchMatchSet.has(m.id)}
                       branchActionBusy={branchActionBusy}
@@ -1730,6 +1772,8 @@ export function ChatView(props: {
                     message={m}
                     index={idx}
                     totalCount={messages.length}
+                    isAssistants={isAssistants}
+                    day={day}
                     displayContent={displayContent}
                     thinkingText={thinkingText}
                     isThinkingExpanded={Boolean(expandedThinking[m.id])}
@@ -1797,7 +1841,7 @@ export function ChatView(props: {
             <TurnFailureRow
               errorText={failureText}
               retrying={retryingTurn}
-              onRetry={messages.findLast((m) => m.role === 'user')?.ownTurn ? undefined : () => void handleRetryFailedTurn()}
+              onRetry={isFromUser(messages.findLast((m) => m.role === 'user')) ? () => void handleRetryFailedTurn() : undefined}
               onSwitchModel={() => setModelPickerOpen(true)}
               onSignIn={hasEverything ? signInToProgram : undefined}
               onOpenSettings={hasEverything ? (section) => (section === 'providers' ? openProviderSettings() : onOpenSettings(section)) : undefined}

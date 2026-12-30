@@ -1,9 +1,12 @@
 /** For pages that read several things at once: how the passkey is asked for then. */
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import { isStepUpCancelledError, isStepUpRequiredError, unwrapStepUpRawClient } from './step-up-rpc.ts';
 
 /** What a page needs of the client to read something. */
 export type Asker = Pick<GoodVibesClient, 'call'>;
+
+/** The same, for what both apps have in common. */
+export const callOf = (from: Asker): ProgramRpcCall => (method, params, options) => from.call(method, params, options);
 
 /** `from`, for a page that says in the place of the answer what the person has to do so that it comes, and nothing more once that is done. */
 export const sayingAwaited = (from: Asker, onAwaited: (awaits: string | undefined) => void): Asker => ({

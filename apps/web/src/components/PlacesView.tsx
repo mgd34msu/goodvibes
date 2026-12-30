@@ -2,6 +2,7 @@
 import { Suspense, useEffect, useState } from 'react';
 import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, Smartphone } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { useAskedTab } from '../lib/use-asked-for.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
@@ -65,6 +66,7 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
   const wayIn = asked === 'tailscale' || asked === 'cloudflare' ? asked : undefined;
   const wanted = asked === 'tailscale' || asked === 'cloudflare' ? 'infra' : asked;
   const [wantedTab, setTab] = usePlaceState<PlacesTab>('places', wanted ?? 'mcp');
+  const { pageRef } = useAskedTab('places', (next) => setTab(TABS.find(([id]) => id === next)?.[0] ?? 'mcp'));
   const tabs = TABS.filter(([id]) => pagesFor(state.rights, TAB_CALLS)(id));
   const tab = pageFor(state.rights, TAB_CALLS, wantedTab);
   const [areSchedulesOff, setSchedulesOff] = useState(false);
@@ -81,7 +83,7 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
   const part = { client, call: callWithStepUp, isConnected: state.connection === 'connected', onNotify };
   const { projects } = state;
   return (
-    <div className="gv-dest-root">
+    <div ref={pageRef} className="gv-dest-root">
       <div className="gv-dest-header">
         <div>
           <h2><Globe size={18} /> Places</h2>

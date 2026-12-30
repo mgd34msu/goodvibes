@@ -1,5 +1,5 @@
 import { Suspense, useEffect, useRef, useState } from 'react';
-import { Activity, Check, Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, RefreshCw, Search, Shield, Trash2, Upload, Volume2, X } from 'lucide-react';
+import { Activity, Bot, Check, Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, RefreshCw, Search, Shield, Trash2, Upload, Volume2, X } from 'lucide-react';
 import {
   listNotices,
   programState,
@@ -88,6 +88,9 @@ import '../styles/settings.css';
 
 export type { SettingsSection };
 
+const AssistantSettings = lazy(() =>
+  import('./AssistantSettings.tsx').then((m) => ({ default: m.AssistantSettings })),
+);
 const DiagnosticsPanel = lazy(() =>
   import('./DiagnosticsPanel.tsx').then((m) => ({ default: m.DiagnosticsPanel })),
 );
@@ -127,6 +130,8 @@ export function SettingsModal(props: {
   readonly state: ClientRuntimeState;
   readonly activeCwd: string;
   readonly activeSessionId?: string | undefined;
+  /** Keeps what is typed for one computer apart from another one's. */
+  readonly hostId?: string;
   readonly theme: UiTheme;
   readonly density: UiDensity;
   readonly reducedMotion: boolean;
@@ -553,6 +558,7 @@ export function SettingsModal(props: {
             {([
               ['harnesses', Cpu],
               ['providers', KeyRound],
+              ['assistant', Bot],
               ['permissions', Shield],
               ['voice', Volume2],
               ['remote', QrCode],
@@ -902,6 +908,20 @@ export function SettingsModal(props: {
                   onSave={saveAccess}
                 />
               </div>
+            )}</Tab>
+
+            <Tab id="assistant" shown={section}>{section === 'assistant' && (
+              <Suspense fallback={<div className="gv-muted">Loading…</div>}>
+                <AssistantSettings
+                  client={client}
+                  isConnected={state.connection === 'connected'}
+                  hostId={props.hostId ?? ''}
+                  activeProjectId={activeProject?.id}
+                  activeCwd={activeCwd}
+                  onNotify={onNotify}
+                  onClose={onClose}
+                />
+              </Suspense>
             )}</Tab>
 
             <Tab id="permissions" shown={section}>{section === 'permissions' && (

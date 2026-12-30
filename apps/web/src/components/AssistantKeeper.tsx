@@ -1,0 +1,115 @@
+/** Reads the assistant, and again whenever something about it changes, for every part of the page that shows it. Shows nothing itself. */
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { changeAssistant, loadAssistant, loadAssistantPicture, withSettings, type GoodVibesClient } from '@goodvibes/client-runtime';
+import type { AssistantAbout, AssistantSettings, AssistantState } from '@goodvibes/contracts';
+import { askFor } from '../lib/asked-for.ts';
+import { callOf } from '../lib/asking-in-turn.ts';
+import { showAssistant } from '../lib/assistant-here.ts';
+import { useActiveClientStore, useClientStore, type ClientStore } from '../lib/client-store.ts';
+import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
+import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
+import { useStableCallback } from '../lib/use-paged-list.ts';
+import type { Destination } from '../app/routes-and-cluster.ts';
+
+interface KeeperProps {
+  readonly client: GoodVibesClient | null;
+  readonly isConnected: boolean;
+  readonly onNavigate: (page: Destination) => void;
+  readonly onOpenSession: (sessionId: string) => void;
+  readonly onOpenSettings: () => void;
+  readonly onNotify: Notify;
+}
+
+function Keeper({ store, client, isConnected, onNavigate, onOpenSession, onOpenSettings, onNotify }: KeeperProps & { readonly store: ClientStore }) {
+  const [state, setState] = useState<AssistantState>();
+  const [picture, setPicture] = useState<{ readonly id: string; readonly address: string }>();
+  const changes = useClientStore(store, (now) => now.listChanges?.assistant);
+  const { readings, load } = useReadings(client);
+  const { run } = useClientCalls(client, onNotify);
+  /** Counts what the user changes, so that an answer from before doesn't go over it. */
+  const changed = useRef(0);
+  useOnChange([client], () => {
+    setState(undefined);
+    setPicture(undefined);
+  });
+
+  const read = (why: WhyRead): Promise<void> => load('assistant', async (from, isNewest) => {
+    const before = changed.current;
+    const next = await loadAssistant(callOf(from));
+    if (!isNewest() || before !== changed.current) return false;
+    setState(next);
+    return true;
+  }, why);
+  useReadingByItself(client, isConnected, changes, (why) => void read(why));
+
+  const look = state?.settings.look;
+  const wanted = look?.kind === 'picture' ? look.picture : undefined;
+  useEffect(() => {
+    if (!client || !isConnected || wanted === undefined || picture?.id === wanted) return undefined;
+    let isLeft = false;
+    loadAssistantPicture(callOf(unwrapStepUpRawClient(client))).then((there) => {
+      if (there && !isLeft) setPicture({ id: wanted, address: `data:${there.type};base64,${there.base64}` });
+    }, () => { /* The name stands there, and it is asked for again with the next connection */ });
+    return () => { isLeft = true; };
+  }, [client, isConnected, wanted, picture?.id]);
+
+  const change = useStableCallback((settings: Partial<AssistantSettings>): void => {
+    const before = state;
+    changed.current += 1;
+    const turn = changed.current;
+    setState((now) => now && withSettings(now, settings));
+    void run((c) => changeAssistant(callOf(c), settings), (answer) => {
+      if (turn === changed.current) setState(answer);
+    }).then((isDone) => {
+      if (!isDone && turn === changed.current) setState(before);
+    });
+  });
+  const put = useStableCallback((next: AssistantState): void => {
+    changed.current += 1;
+    setState(next);
+  });
+  const readNow = useStableCallback((): void => { void read({ isByPerson: true }); });
+  const open = useStableCallback((): void => {
+    if (state?.chat) onOpenSession(state.chat.sessionId);
+    else onNavigate('assistant');
+  });
+  const openList = useStableCallback((): void => onNavigate('assistant'));
+  const openSettings = useStableCallback((): void => onOpenSettings());
+  const openTab = (page: Destination, tab: string, id?: string): void => {
+    onNavigate(page);
+    askFor({ page, tab, id });
+  };
+  const openMemory = useStableCallback((): void => openTab('library', 'memory'));
+  const openChannels = useStableCallback((): void => openTab('places', 'channels'));
+  const openAbout = useStableCallback(({ source, id }: AssistantAbout): void => {
+    const show = (page: Destination, tab: string): void => openTab(page, tab, id);
+    const isChat = id !== undefined && store.getSnapshot().sessions.some((session) => session.id === id);
+    switch (source) {
+      case 'mail': return show('personal', 'mail');
+      case 'calendar': return show('personal', 'calendar');
+      case 'date': return show('personal', 'occasions');
+      case 'check': return show('work', 'ci');
+      case 'machine': return show('places', 'infra');
+      default:
+        if (isChat) onOpenSession(id);
+        else if (source === 'chat') open();
+        else show('work', source === 'agent' ? 'fleet' : 'schedules');
+    }
+  });
+
+  const reading = readings['assistant'];
+  const address = picture?.id === wanted ? picture?.address : undefined;
+  const isOff = reading?.isOff === true;
+  useLayoutEffect(() => {
+    showAssistant({ state: isOff ? undefined : state, picture: address, reading, change, put, load: readNow, open, openList, openSettings, openMemory, openChannels, openAbout });
+  }, [state, isOff, address, reading, change, put, readNow, open, openList, openSettings, openMemory, openChannels, openAbout]);
+  useEffect(() => () => showAssistant(undefined), []);
+  return null;
+}
+
+export function AssistantKeeper(props: KeeperProps) {
+  const store = useActiveClientStore();
+  return store && <Keeper {...props} store={store} />;
+}

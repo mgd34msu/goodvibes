@@ -47,7 +47,7 @@ const LIBRARY = ['memory.list', 'knowledge.list', 'templates.list'] as const sat
 export function hasDestination(rights: Rights, destination: Destination): boolean {
   if (destination === 'library') return LIBRARY.some((call) => mayCall(rights, call));
   if (destination === 'plugins') return mayCall(rights, 'plugins.listPanels');
-  return destination !== 'personal' || mayDoEverything(rights);
+  return (destination !== 'personal' && destination !== 'assistant') || mayDoEverything(rights);
 }
 
 export const hasInspectorTab = (rights: Rights, tab: InspectorTab): boolean =>
@@ -79,6 +79,7 @@ export function hasSettings(rights: Rights, section: SettingsSection): boolean {
     providers: 'providers.list',
     modules: 'modules.list',
     diagnostics: 'daemon.status',
+    assistant: 'full',
     permissions: 'full',
     remote: 'full',
     plugins: 'full',

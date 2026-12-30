@@ -46,6 +46,8 @@ export function OwnTurnRow(props: {
   readonly ownTurn: OwnTurnReason;
   readonly index: number;
   readonly totalCount: number;
+  /** The first of a day in the chat of the assistant. */
+  readonly day?: string | undefined;
   readonly isFolded: boolean;
   readonly isSearchHit: boolean;
   readonly branchActionBusy: boolean;
@@ -72,6 +74,7 @@ export function OwnTurnRow(props: {
   );
   return (
     <div className={`gv-message-wrap ${isFolded ? 'gv-folded' : ''}`} data-message-index={index}>
+      {props.day && <div className="gv-day-line">{props.day}</div>}
       <article
         ref={(el) => onRegisterRef(message.id, el)}
         aria-posinset={index + 1}

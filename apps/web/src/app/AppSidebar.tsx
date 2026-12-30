@@ -44,6 +44,10 @@ const AppAccountMenu = lazy(() =>
   import('./AppAccountMenu.tsx').then((m) => ({ default: m.AppAccountMenu })),
 );
 
+const AssistantPlace = lazy(() =>
+  import('../components/AssistantPlace.tsx').then((m) => ({ default: m.AssistantPlace })),
+);
+
 export interface AppSidebarProps {
   readonly sidebarOpen: boolean;
   readonly isNarrowViewport: boolean;
@@ -70,6 +74,8 @@ export interface AppSidebarProps {
   readonly filteredSessions: readonly SessionRecord[];
   readonly secretPrompts: ClientRuntimeState['pendingSecretPrompts'];
   readonly activeSessionId: string | undefined;
+  /** The open chat is the assistant's, which is in no list. */
+  readonly isAssistantsChat?: boolean;
   readonly onRename: (sessionId: string, title: string) => Promise<Renamed>;
   readonly onSelectSession: (sessionId: string) => void;
   readonly pinnedSet: ReadonlySet<string>;
@@ -545,6 +551,8 @@ export function AppSidebar(props: AppSidebarProps) {
   }
 
   const navItems = NAV_ITEMS.filter(([id]) => hasDestination(rights, id));
+  const hasAssistant = hasDestination(rights, 'assistant');
+  const isAssistantOpen = destination === 'assistant' || (destination === 'chat' && props.isAssistantsChat === true);
 
   return (
     <aside className={`gv-sidebar ${sidebarOpen ? '' : 'rail'}`} aria-label="Primary Navigation">
@@ -607,6 +615,11 @@ export function AppSidebar(props: AppSidebarProps) {
             <ImportButton className="gv-nav-item" iconSize={15} />
           </div>
 
+          {hasAssistant && (
+            <Suspense fallback={null}>
+              <AssistantPlace where="sidebar" isActive={isAssistantOpen} />
+            </Suspense>
+          )}
           <SidebarChats {...props} newNames={newNames} />
 
           {fromPlugins.length > 0 && (
@@ -662,6 +675,7 @@ export function AppSidebar(props: AppSidebarProps) {
             <button type="button" className="gv-nav-item" title={withKey('Search', `${MOD_KEY}+K`)} aria-label="Search" onClick={onOpenPalette}>
               <Search size={16} />
             </button>
+            {hasAssistant && <Suspense fallback={null}><AssistantPlace where="rail" isActive={isAssistantOpen} /></Suspense>}
           </div>
           <nav className="gv-dest-nav" style={{ marginTop: 6 }}>
             {navItems.map(([id, label, Icon]) => (

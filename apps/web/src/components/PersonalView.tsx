@@ -55,6 +55,7 @@ import {
   type ShopLimit,
 } from '@goodvibes/client-runtime';
 import { isPurchaseWait, PURCHASE_WAIT } from '@goodvibes/contracts';
+import type { AskedFor } from '../lib/asked-for.ts';
 import type { Asker } from '../lib/asking-in-turn.ts';
 import { OwnChanges } from '../lib/own-changes.ts';
 import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
@@ -62,6 +63,7 @@ import { countOf, insteadOf, isUpToDate, useListReading, useReadingByItself, use
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
+import { useAskedTab } from '../lib/use-asked-for.ts';
 import { useIsThere } from '../lib/use-on-change.ts';
 import { CalendarEvents } from './CalendarEvents.tsx';
 import { CalendarSources, withoutSecrets, type TypedCalendarSource } from './CalendarSources.tsx';
@@ -123,6 +125,8 @@ export function PersonalView(props: {
 }) {
   const { client, state, hostId = 'default', onNotify } = props;
   const [tab, setTab] = usePlaceState<PersonalTab>('personal', 'calendar');
+  const { pageRef, wanted } = useAskedTab('personal', (asked) => { if (asked in PARTS) setTab(asked as PersonalTab); });
+  const wantedOn = (id: PersonalTab): AskedFor | undefined => (wanted?.tab === id ? wanted : undefined);
   const isOwnPage = OWN_PAGES.has(tab);
   /** The one of those pages that found its part of GoodVibes switched off. */
   const [pageOff, setPageOff] = useState<PersonalTab>();
@@ -423,7 +427,7 @@ export function PersonalView(props: {
     : [readings[tab], PARTS[tab].what] as const;
 
   return (
-    <div className="gv-dest-root">
+    <div ref={pageRef} className="gv-dest-root">
       <div className="gv-dest-header">
         <div>
           <h2><User size={18} /> Personal</h2>
@@ -867,6 +871,7 @@ export function PersonalView(props: {
             own={own}
             changes={calendarChangesRef}
             news={state.calendarChanges}
+            wanted={wantedOn('calendar')}
             accounts={calendars.accounts}
             onCalendars={(now) => {
               setCalendars(now);
@@ -887,6 +892,7 @@ export function PersonalView(props: {
           hostId={hostId}
           isConnected={state.connection === 'connected'}
           changes={state.mailChanges}
+          wanted={wantedOn('mail')}
           onNotify={onNotify}
           onModuleOff={() => setPageOff('mail')}
         />

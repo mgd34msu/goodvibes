@@ -226,7 +226,7 @@ const takeBack = (draft: Draft): Draft => ({ ...draft, text: allText(draft), fil
 function moveDraft(from: string, to: string, service: string | undefined): void {
   const draft = draftOf(from);
   if (draft.text === '' && draft.files.length === 0 && draft.sending.length === 0) return;
-  noteService(to, service);
+  if (!to.startsWith(BEFORE_SESSION)) noteService(to, service);
   change(from, () => NOTHING);
   change(to, (now) => ({
     ...now,
@@ -236,6 +236,13 @@ function moveDraft(from: string, to: string, service: string | undefined): void 
     onTheWay: now.onTheWay ?? draft.onTheWay,
     failure: draft.failure ?? now.failure,
   }));
+}
+
+let goneSession: string | undefined;
+/** The service has refused a message because its session is deleted. Nobody can open that any more, so the message goes on to the box that is open. */
+export function leaveGone(sessionId: string): void {
+  goneSession = sessionId;
+  for (const listener of listeners) listener();
 }
 
 /**
@@ -416,7 +423,8 @@ alsoForget((sessionId) => {
   } else {
     loads.delete(sessionId);
     unanswered.set(sessionId, undefined);
-    put(sessionId, NOTHING);
+    // What is on its way comes back when it is refused
+    put(sessionId, { ...NOTHING, sending: drafts.get(sessionId)?.sending ?? [] });
   }
 });
 
@@ -492,6 +500,13 @@ export function useDraft(sessionId: string | undefined, hostId: string, client: 
   useLayoutEffect(() => {
     if (client && draftOf(key).sending.some((one) => one.client !== client)) change(key, takeBack);
   }, [key, client]);
+
+  const gone = useSyncExternalStore(subscribe, () => goneSession, () => undefined);
+  useLayoutEffect(() => {
+    if (gone === undefined || gone === key) return;
+    goneSession = undefined;
+    moveDraft(gone, key, service);
+  }, [gone, key, service]);
 
   // What is on its way goes to the session that is being made for it, with all that is written behind it
   const isSettled = (): boolean => draftOf(beforeSession).sending.length === 0;

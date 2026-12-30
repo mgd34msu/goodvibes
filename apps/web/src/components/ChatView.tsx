@@ -31,6 +31,7 @@ import {
   dayLine,
   elsewhereLine,
   GoodVibesRpcError,
+  isRefused,
   isSameDay,
   isStopping,
   levelOfChat,
@@ -110,7 +111,7 @@ import {
 import { keepFrameWhole } from '../lib/composer-frame.ts';
 import { captureDesktopScreenshot } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
-import { dropArrived, endSending, forgetUnanswered, isUnderWay, keyOfSending, noteAnswered, settleSending, useDraft, type DraftFile, type Edited, type Sending } from '../lib/drafts.ts';
+import { dropArrived, endSending, forgetUnanswered, isUnderWay, keyOfSending, leaveGone, noteAnswered, settleSending, useDraft, type DraftFile, type Edited, type Sending } from '../lib/drafts.ts';
 import { blobAsBase64 } from '../lib/file-bytes.ts';
 import { droppedFiles, pastedFiles } from '../lib/given-files.ts';
 import { hasSignedOutSince } from '../lib/kept-drafts.ts';
@@ -1096,6 +1097,7 @@ export function ChatView(props: {
     let sid = to;
     let done: 'message' | 'command' | undefined;
     let failure: string | undefined;
+    let isChatGone = false;
     try {
       if (sending.mayBeCommand && raw.startsWith('/')) {
         if (raw === '/model') {
@@ -1161,9 +1163,11 @@ export function ChatView(props: {
       done = 'message';
       if (isSteer && isHere()) onNotify('Sent into the running reply', 'info');
     } catch (err) {
-      failure = errMsg(err);
+      isChatGone = isRefused(err, 'SESSION_NOT_FOUND');
+      failure = isChatGone ? 'The chat you wrote this in is deleted. Your message was not sent and is in the message box here.' : errMsg(err);
     } finally {
       onEnd(done, failure);
+      if (isChatGone && sid) leaveGone(sid);
     }
     return sid;
   };

@@ -140,7 +140,7 @@ test('a finished reply that has not gone to its chat channel yet is sent once, b
   const said: string[] = [];
   const [laptop, desktop] = ['laptop-4', 'desktop-4'].map((name) => {
     const on = machine(name);
-    const replies = new ChannelReplies(on.engine, on.sink, { daemonStopped: false, channelManager: null }, {
+    const replies = new ChannelReplies(on.engine, on.sink, { daemonStopped: false, channelManager: null, clusterService: null }, {
       sendChannelMessage: async (channelId, { text }) => {
         said.push(`${name}: ${String(text)}`);
         return { pluginId: 'p', id: channelId, surface: 'p', result: undefined };

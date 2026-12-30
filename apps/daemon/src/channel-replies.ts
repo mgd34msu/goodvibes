@@ -125,7 +125,7 @@ export class ChannelReplies {
   constructor(
     private readonly engine: SessionEngine,
     private readonly sink: EventSink,
-    private readonly live: Pick<DaemonLiveServices, 'daemonStopped' | 'channelManager'>,
+    private readonly live: Pick<DaemonLiveServices, 'daemonStopped' | 'channelManager' | 'clusterService'>,
     private readonly pluginHost: Pick<DaemonPluginHost, 'sendChannelMessage'>,
     /** Whether the session's program still works on something after its reply. */
     private readonly hasWork: (sessionId: string) => boolean,
@@ -753,13 +753,16 @@ export class ChannelReplies {
     if (isNotice) return 'done';
     const isPartOfIt = sent.rest !== undefined && sent.rest !== text;
     if (!this.sink.isClosed() && (sent.triedAt !== undefined || isPartOfIt)) {
+      const group = this.live.clusterService?.group;
+      // Each of the user's computers keeps its own.
+      const place = group?.isInGroup() && group.listMembers().some(({ nodeId, revoked }) => !revoked && nodeId !== group.nodeId) ? ` on ${group.name}` : '';
       const message = `the message that begins with "${shortTitle((sent.rest ?? text).trim().split('\n', 1)[0] ?? '', BEGINNING_CHARS)}"`;
       this.keep({
         channelId,
         sender: '',
         sessionId: '',
         turnId: '',
-        text: `[GoodVibes] ${sent.triedAt === undefined ? `T${message.slice(1)} could not be sent here.` : `It isn't known whether ${message} has arrived here.`} It is kept in the app among the messages that did not arrive, where you can send it again.`,
+        text: `[GoodVibes] ${sent.triedAt === undefined ? `T${message.slice(1)} could not be sent here.` : `It isn't known whether ${message} has arrived here.`} It is kept in the app${place} among the messages that did not arrive, where you can send it again.`,
       }, true);
     }
     return 'done';

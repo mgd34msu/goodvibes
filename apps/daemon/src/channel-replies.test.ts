@@ -17,7 +17,7 @@ test('a chat gets each answer and what follows from it once, and nothing of what
   const engine = new SessionEngine(sink, undefined, { deferOutboxDrain: true });
   const said: string[] = [];
   let hasWork = false;
-  const replies = new ChannelReplies(engine, sink, { daemonStopped: false, channelManager: null }, {
+  const replies = new ChannelReplies(engine, sink, { daemonStopped: false, channelManager: null, clusterService: null }, {
     sendChannelMessage: async (channelId, { text }) => {
       said.push(`${channelId}: ${String(text)}`);
       return { pluginId: 'p', id: 'c', surface: 'p', result: undefined };
@@ -89,7 +89,7 @@ test('a finished reply that comes here in a backup is not sent again by itself, 
     runDaemonMigrations(sink);
     const engine = new SessionEngine(sink, undefined, { deferOutboxDrain: true });
     const said: unknown[] = [];
-    const replies = new ChannelReplies(engine, sink, { daemonStopped: false, channelManager: null }, {
+    const replies = new ChannelReplies(engine, sink, { daemonStopped: false, channelManager: null, clusterService: null }, {
       sendChannelMessage: async (_channelId, message) => {
         said.push(message);
         return { pluginId: 'p', id: 'c', surface: 'p', result: undefined };

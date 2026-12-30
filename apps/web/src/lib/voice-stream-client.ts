@@ -1,5 +1,5 @@
 import { GoodVibesRpcError, type GoodVibesRpcCallOptions } from '@goodvibes/client-runtime';
-import type { InsteadOf } from '@goodvibes/contracts/speech-servers';
+import type { InsteadOf } from '@goodvibes/contracts/voice-settings';
 import { errMsg, isRpcNotFound } from './rpc-helpers.ts';
 
 export interface VoiceRpcCaller {

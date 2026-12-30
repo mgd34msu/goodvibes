@@ -59,6 +59,8 @@ export const CHANGING_LISTS = [
   'undelivered',
   /** Whether the computer is kept awake and by what, how that is set, and when it slept. */
   'power',
+  /** What speaks and hears: the speech servers of the user's own, how each one stands, and what was chosen for each part. */
+  'speech',
   /** The modules: one was switched on or off, by whichever app. Whatever a screen shows of it is read again. */
   'modules',
 ] as const;

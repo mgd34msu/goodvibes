@@ -424,6 +424,7 @@ const CHANGES = {
   savedKeys: ({ listChanges }: ClientRuntimeState) => listChanges?.['savedKeys'],
   allowedOrigins: ({ listChanges }: ClientRuntimeState) => listChanges?.['allowedOrigins'],
   sshHosts: ({ listChanges }: ClientRuntimeState) => listChanges?.['sshHosts'],
+  speech: ({ listChanges }: ClientRuntimeState) => listChanges?.['speech'],
   triggers: ({ listChanges }: ClientRuntimeState) => listChanges?.['triggers'],
   workflowRuns: ({ listChanges }: ClientRuntimeState) => listChanges?.['workflowRuns'],
   undelivered: ({ listChanges }: ClientRuntimeState) => listChanges?.['undelivered'],

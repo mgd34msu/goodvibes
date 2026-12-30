@@ -3,9 +3,11 @@ import { useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, PhoneOff, VolumeX } from 'lucide-react';
 import { SPEECH_WORDS, VOICE_MODULE, readSpeechServices, type SpeechService } from '@goodvibes/client-runtime';
 import { callOf } from '../lib/asking-in-turn.ts';
+import { useChangesOf } from '../lib/changes.ts';
 import { useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import type { CallNow } from '../lib/voice/call-now.ts';
 import { SpeechServices } from './SpeechServices.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
@@ -103,6 +105,11 @@ function Missing({ call, onNotify }: { readonly call: CallNow; readonly onNotify
   const rpc = callOf(client);
   const read = (): void => { void readSpeechServices(rpc).then(setServices, (err: unknown) => onNotify(errMsg(err), 'error')); };
   useEffect(() => { if (isOpen) read(); }, [isOpen, client]);
+  // A server of the user's own says what it can do only after it was added
+  useOnChange([useChangesOf('speech')], () => {
+    if (isOpen) read();
+    if (phase !== 'over') renew();
+  });
   const what = [lacks.writing ? 'writes down what you say' : '', lacks.reading ? 'reads the answers aloud' : ''].filter(Boolean).join(' and ');
   return (
     <div className="gv-dest-stack" style={{ gap: 8 }}>

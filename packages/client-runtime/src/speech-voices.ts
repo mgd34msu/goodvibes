@@ -3,7 +3,7 @@ import { speechLanguage, speechLanguageName } from '@goodvibes/contracts/speech-
 import { languageName, languageOfTag } from '@goodvibes/contracts/text-language';
 import type { SpeechVoice, SpeechVoices } from '@goodvibes/contracts';
 import type { ProgramRpcCall } from './program-models.ts';
-import { speechServiceName } from './speech-services.ts';
+import { speechServiceName, type SpeechService } from './speech-services.ts';
 
 /** A chosen one, in the form in which the assistant's settings hold it. */
 export interface ChosenVoice {
@@ -77,8 +77,14 @@ export function findVoices(voices: readonly SpeechVoice[], language: string, typ
 export const unlistedVoice = (voice: string): SpeechVoice => ({ voice, name: voice, languages: [], about: 'not on its list' });
 
 /** How a chosen voice is named where only its service and the name the service has for it are known. */
-export const chosenVoiceName = ({ service, voice }: ChosenVoice, voices: readonly SpeechVoice[] | undefined): string =>
-  `${voices?.find((one) => one.voice === voice)?.name ?? voice} of ${speechServiceName(service)}`;
+export const chosenVoiceName = ({ service, voice }: ChosenVoice, voices: readonly SpeechVoice[] | undefined, services?: readonly SpeechService[]): string =>
+  `${voices?.find((one) => one.voice === voice)?.name ?? voice} of ${speechServiceName(service, services)}`;
+
+/** The same sentence in the person's language, for hearing whatever would read it. */
+export function ownSample(ofPerson: string): { readonly text: string; readonly language: string } {
+  const { text, language } = voiceSample('', { ...unlistedVoice(''), isForAll: true }, '', ofPerson);
+  return { text, language };
+}
 
 /** What `voice.synthesize` is told for a preview. It says it in the language looked for, else in the person's, when the voice speaks that. */
 export function voiceSample(service: string, voice: SpeechVoice, language: string, ofPerson: string): {

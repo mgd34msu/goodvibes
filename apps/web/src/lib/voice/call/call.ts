@@ -6,7 +6,7 @@ import { isRefused, isUnknownMethod, type GoodVibesClient } from '@goodvibes/cli
 import { joinSpoken } from '@goodvibes/contracts/recordings';
 import { SPEECH_LANGUAGE_SETTING, speechLanguage } from '@goodvibes/contracts/speech-language';
 import { SPOKEN_CALLS, type BegunCall, type CallNews } from '@goodvibes/contracts/spoken-calls';
-import type { InsteadOf } from '@goodvibes/contracts/speech-servers';
+import type { InsteadOf } from '@goodvibes/contracts/voice-settings';
 import { errMsg } from '../../rpc-helpers.ts';
 import { unwrapStepUpRawClient } from '../../step-up-rpc.ts';
 import type { CallControls, CallPhase, CallState } from '../call-now.ts';

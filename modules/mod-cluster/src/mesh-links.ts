@@ -78,7 +78,7 @@ export class MeshLinks {
   private lookingSince = -Infinity;
   /** How often it was asleep since its start. */
   private sleeps = 0;
-  /** The networks it was in before it fell asleep last, or is in now. */
+  /** The networks it was in before it was off or asleep last, or is in now. */
   private networks: ReadonlySet<string> = new Set();
   /** When the link to a machine was lost. */
   private readonly lostAt = new Map<string, number>();
@@ -107,6 +107,7 @@ export class MeshLinks {
       this.peers.set(peerId, peer.typed === undefined && peer.said === undefined ? { ...peer, typed: peer.url } : peer);
     }
     for (const peerId of z.array(z.string()).safeParse(this.read('mesh.closed')).data ?? []) this.closed.add(peerId);
+    this.networks = new Set(z.array(z.string()).safeParse(this.read('mesh.networks')).data);
     if (!this.place && this.peers.size === 0) return;
     this.lookingSince = elapsedMs();
     this.watch();
@@ -344,11 +345,18 @@ export class MeshLinks {
     });
   }
 
-  /** Whether this computer has just woken up and isn't back in a network yet, so that nobody can be reached. */
+  /** Whether this computer has just started or woken up and isn't back in a network yet, so that nobody can be reached. */
   private isOutOfNetwork(): boolean {
-    if (this.sleeps === 0 || !this.isLooking()) return false;
+    if (!this.isLooking()) return false;
     const now = networksNow();
     return [...this.networks].some((network) => !now.has(network)) && [...now].every((network) => this.networks.has(network));
+  }
+
+  private noteNetworks(): void {
+    const now = networksNow();
+    if (now.size === this.networks.size && [...now].every((network) => this.networks.has(network))) return;
+    this.networks = now;
+    this.write('mesh.networks', [...now]);
   }
 
   connected(peerId: string): void {
@@ -406,7 +414,7 @@ export class MeshLinks {
   private tick(): void {
     this.noticeSleep();
     this.tickedAt = elapsedMs();
-    if (this.sleeps === 0 || !this.isLooking()) this.networks = networksNow();
+    if (!this.isLooking()) this.noteNetworks();
     this.tellLookers();
     if (!this.isNeeded()) {
       this.stop();

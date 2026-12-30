@@ -258,6 +258,7 @@ export class GroupAssistant implements AssistantMachines {
         isAble: () => this.part?.chat() !== undefined && !this.hasToLeave(svc),
         isReady: () => this.isReady(svc),
         isFree: () => this.isFree(svc),
+        isAlone: () => svc.connectedPeerIds().length === 0,
       },
       start: async () => {
         await this.makeSure(svc);
@@ -314,6 +315,9 @@ export class GroupAssistant implements AssistantMachines {
     this.startCopying();
     if (!this.isInGroup(svc) && this.place === 'unclear') this.move('here');
     this.tell();
+    this.tried.clear();
+    // The links are opened right after this.
+    queueMicrotask(() => { if (this.svc === svc) this.lookForOthers(svc); });
   }
 
   /** The chat, the list, the settings and the files go to the other machines, and come from them. */
@@ -383,8 +387,13 @@ export class GroupAssistant implements AssistantMachines {
     }
   }
 
+  /** This machine has begun, or was asleep, and doesn't know yet of each other one whether it is there. */
+  private isLooking(svc: ClusterService): boolean {
+    return svc.isLookingForPeers() && svc.otherMemberIds().some((nodeId) => svc.mayPeerConnect(nodeId) && !this.tried.has(nodeId));
+  }
+
   private isReady(svc: ClusterService): boolean {
-    const hasAll = !svc.isLookingForPeers() && svc.copies.hasAll(COPY) && svc.copies.hasAll(FILES);
+    const hasAll = !this.isLooking(svc) && svc.copies.hasAll(COPY) && svc.copies.hasAll(FILES);
     const holders = this.beyond(svc).filter(({ isHere }) => isHere);
     this.tell(hasAll && holders.some(({ nodeId }) => this.claimOf(svc, nodeId) < this.claimOf(svc, this.own)));
     return hasAll && holders.length === 0;
@@ -400,7 +409,10 @@ export class GroupAssistant implements AssistantMachines {
   /** Right before the assistant is taken: the machine that had it really can't be reached. Fails when it can. */
   private async makeSure(svc: ClusterService): Promise<void> {
     if (this.place === 'here') return;
-    const lost = this.others(svc).filter((place) => (place.isHere || hasItsChat(place)) && !svc.known.isAnswering(place.nodeId));
+    // As long as this machine looks for the others, those tried were tried just now.
+    const areJustTried = svc.isLookingForPeers();
+    const lost = this.others(svc).filter((place) => (
+      (place.isHere || hasItsChat(place)) && !svc.known.isAnswering(place.nodeId) && !(areJustTried && this.tried.has(place.nodeId))));
     await Promise.all(lost.map(({ nodeId }) => svc.reachPeer(nodeId)));
     if (!this.isReady(svc) || !this.isFree(svc)) throw new Error('The machine that has the assistant is in sight again');
     for (const { nodeId } of lost) if (!svc.known.isAnswering(nodeId)) this.tried.add(nodeId);
@@ -454,14 +466,31 @@ export class GroupAssistant implements AssistantMachines {
     const sleeps = svc?.timesAsleep();
     if (!svc || sleeps === undefined || sleeps === this.sleeps) return;
     this.sleeps = sleeps;
-    this.askWhoHasIt(svc);
+    // One that couldn't be reached may be there by now.
+    this.tried.clear();
+    if (this.mayLose(svc)) this.askWhoHasIt(svc);
+    else this.lookForOthers(svc);
+  }
+
+  /** Finds out at once which of the others are there. Until that is clear, this machine doesn't take the assistant. */
+  private lookForOthers(svc: ClusterService): void {
+    for (const nodeId of svc.otherMemberIds()) {
+      void this.standOf(svc, nodeId).then(() => {
+        if (this.svc === svc) this.placeChat();
+      });
+    }
+  }
+
+  /** Whether another machine may have taken from this one what it has of the assistant. */
+  private mayLose(svc: ClusterService): boolean {
+    const { part } = this;
+    if (part?.chat() === undefined || this.port.isEnding() || !this.isInGroup(svc) || svc.otherMemberIds().length === 0) return false;
+    return this.place === 'here' || this.hasChat || part.isAtWork();
   }
 
   /** This machine may have lost the assistant without a word of it. Until that is clear, it begins nothing. */
   private askWhoHasIt(svc: ClusterService): void {
-    const { part } = this;
-    if (part?.chat() === undefined || this.port.isEnding() || !this.isInGroup(svc) || svc.otherMemberIds().length === 0) return;
-    if (this.place !== 'here' && !this.hasChat && !part.isAtWork()) return;
+    if (!this.mayLose(svc)) return;
     // The one that was begun last counts.
     const doubt: Promise<void> = this.askOthers(svc).catch((err: unknown) => {
       console.warn('[goodvibes-daemon] The other machines could not be asked whether the assistant is still here:', err);
@@ -723,6 +752,7 @@ export class GroupAssistant implements AssistantMachines {
         if (origin !== undefined) part?.endWorkOf(origin);
       }
       this.takeAgain(svc);
+      if (this.place !== 'here' && !this.leaving && part?.chat() !== undefined && this.holder(svc) === undefined) svc.seekAssistant();
       this.askAgain(svc);
     }
     this.notice();

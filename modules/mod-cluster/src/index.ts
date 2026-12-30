@@ -1006,6 +1006,11 @@ export class ClusterService {
     return compareKeepers(...both, surfaceIdFor(ASSISTANT));
   }
 
+  /** Nobody has the assistant, and this machine may be ready for it by now. */
+  seekAssistant(): void {
+    this.group.lookAgainAtLead(surfaceIdFor(ASSISTANT));
+  }
+
   /** Before this machine ends: another one has it from now on. */
   giveUpAssistant(): void {
     this.group.giveUpLead(surfaceIdFor(ASSISTANT));

@@ -1936,6 +1936,10 @@ export abstract class ClusterGroupStateBase {
     this.election?.giveUp(surfaceId);
   }
 
+  lookAgainAtLead(surfaceId: string): void {
+    this.election?.lookAgain(surfaceId);
+  }
+
   announceLead(surfaceId: string): void {
     this.election?.announceAgain(surfaceId);
   }

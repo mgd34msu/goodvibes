@@ -326,7 +326,10 @@ export interface ActiveDriverSessionEntry {
   isWorkStopped?: boolean | undefined;
   /** The newest message the program has; none while it has not been given one. */
   seenThrough?: string | undefined;
-  /** What the assistant has written by itself beside its replies, and the program hasn't been told of yet, the oldest first. */
+  /**
+   * What the assistant has written by itself beside its replies, and the program hasn't been told of yet, the oldest first. And
+   * what the user wrote into a reply and the program hasn't shown that it has read.
+   */
   untold?: readonly string[] | undefined;
   /** The message the program's newest turn began with; `seenThrough` ends that turn. */
   turnMessageId?: string | undefined;

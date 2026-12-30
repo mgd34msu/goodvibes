@@ -40,11 +40,27 @@ type Daemon = Pick<
   | 'resolveSessionCwd' | 'runPreTurnHooksForSteer'
 >;
 
+/** A message that an outside program was given in the middle of its reply. */
+interface Given {
+  readonly steerId: string;
+  /** The message in the chat it is, or the rest of. */
+  readonly id: string;
+  /** What the assistant had written by itself, and went with it. */
+  readonly own: readonly string[];
+  /** Puts it into the chat, unless it stands there. */
+  readonly store: () => void;
+}
+
+/** Stands before a message in the history of a program that was given it, and stopped before it showed that it had read it. */
+export const MAY_BE_READ = '[The user wrote this while you were at work. You may have read it already.]';
+
 export class IntoReplies {
   /** The turns that GoodVibes' own agent is at work on, each with what gives it a message. */
   private readonly begun = new Map<string, DriverSession>();
   /** Messages for turns the agent is not at work on yet, by their ids. They are in the chat already. */
   private readonly early = new Map<string, Map<string, (agent: DriverSession) => Promise<void>>>();
+  /** What outside programs were given in the middle of a turn and have not been seen to read. */
+  private readonly unread = new Map<string, readonly Given[]>();
 
   constructor(
     private readonly sink: EventSink,
@@ -54,6 +70,7 @@ export class IntoReplies {
       if (event.type !== 'turn.completed' && event.type !== 'turn.cancelled' && event.type !== 'turn.failed') return;
       this.begun.delete(event.turnId);
       this.early.delete(event.turnId);
+      this.unread.delete(event.turnId);
     });
   }
 
@@ -96,6 +113,27 @@ export class IntoReplies {
     if (!program || program.session.driverId === 'native') return;
     program.untold = [...program.untold ?? [], id];
     this.remember(sessionId, program);
+  }
+
+  /** An outside program has read these of the messages that went into this reply, or all of them. Until then it is told of them again with the next message. */
+  hasRead({ sessionId, turnId }: { readonly sessionId: string; readonly turnId: string }, program: ActiveDriverSessionEntry, steerIds?: readonly string[]): void {
+    const given = this.unread.get(turnId) ?? [];
+    const read = given.filter(({ steerId }) => steerIds?.includes(steerId) ?? true);
+    if (read.length === 0) return;
+    // It can have read one before it said that it has it. What it says from now on stands below that one.
+    if (steerIds) for (const { store } of read) store();
+    const left = given.filter((each) => !read.includes(each));
+    this.unread.set(turnId, left);
+    program.untold = program.untold?.filter((id) => left.some((each) => each.id === id) || !read.some((each) => each.id === id || each.own.includes(id)));
+    const last = read.findLast(({ id }) => this.sink.aboutMessage(id)?.sessionId === sessionId);
+    if (last) this.knowsThrough(sessionId, program, last.id);
+    this.remember(sessionId, program);
+  }
+
+  /** What the reply goes on in can be newer. */
+  private knowsThrough(sessionId: string, program: ActiveDriverSessionEntry, id: string): void {
+    const isNewer = this.sink.newestMessages(sessionId, (message) => message.id === id).slice(1).some((message) => message.id === program.seenThrough);
+    if (!isNewer) program.seenThrough = id;
   }
 
   /** Also a restart in the middle of the reply doesn't lose what its program has still to be told. */
@@ -153,8 +191,12 @@ export class IntoReplies {
 
     const isSpoken = answersInCalls.isSpoken(messageId);
     const ofCall = answersInCalls.noteFor({ session, turnId, userMessageId: messageId }, false);
+    const onTheirWay = this.unread.get(turnId)?.flatMap(({ own }) => own);
     // One of the program's own commands goes alone.
-    const own = isNative || programCommand(written) ? [] : (activeDriverSessions.get(sessionId)?.untold ?? []).flatMap((id) => sink.getMessage(id) ?? []);
+    const own = isNative || programCommand(written) ? [] : (activeDriverSessions.get(sessionId)?.untold ?? []).flatMap((id) => {
+      const message = onTheirWay?.includes(id) ? undefined : sink.getMessage(id);
+      return message?.unasked ? [message] : [];
+    });
     const first = [...own.map((message) => asHistory(message).content), ...(ofCall ? [ofCall] : [])];
     const prompt = first.length > 0 ? `${first.join('\n\n')}\n\n${happened ? '' : '[User Request]\n'}${ready.text}` : ready.text;
     let storedAs: string | undefined;
@@ -179,23 +221,29 @@ export class IntoReplies {
         }
       } else {
         const program = activeDriverSessions.get(sessionId);
-        await program?.session.steer?.(
-          prompt,
-          ready.files,
-          true,
-          // What is set for another model waits for the message that runs on it.
-          session.model === program.model ? session.options : undefined,
-          { messageId, written, endsText: isSpoken, onAccepted: () => { store(); } },
-        );
-        const id = store();
-        if (program) {
-          // What it goes on in is newer when it has read the message by now.
-          if (!sink.newestMessages(sessionId, (message) => message.id === id).slice(1).some((message) => message.id === program.seenThrough)) program.seenThrough = id;
-          if (own.length > 0) {
-            program.untold = program.untold?.filter((each) => !own.some((message) => message.id === each));
-            this.remember(sessionId, program);
-          }
+        if (!program?.session.steer) return 'not-possible';
+        const given: Given = { steerId: messageId, id: goesOnWith ?? messageId, own: own.map(({ id }) => id), store };
+        this.unread.set(turnId, [...this.unread.get(turnId) ?? [], given]);
+        const untold = program.untold ?? [];
+        program.untold = [...untold.filter((id) => id !== given.id), given.id];
+        try {
+          await program.session.steer(
+            prompt,
+            ready.files,
+            true,
+            // What is set for another model waits for the message that runs on it.
+            session.model === program.model ? session.options : undefined,
+            { messageId, written, endsText: isSpoken, onAccepted: () => { store(); } },
+          );
+        } catch (err) {
+          this.unread.set(turnId, (this.unread.get(turnId) ?? []).filter((each) => each !== given));
+          if (!untold.includes(given.id)) program.untold = program.untold.filter((id) => id !== given.id);
+          throw err;
         }
+        const id = store();
+        // The reply can have come to its end before it said that it has the message.
+        if (!program.untold.includes(id)) this.knowsThrough(sessionId, program, id);
+        this.remember(sessionId, program);
       }
     } catch (err) {
       // Only what cannot join the running reply becomes a message of its own.

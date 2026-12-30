@@ -17,6 +17,7 @@ import {
   hasHarnessWritePayload,
   resolveEffectiveHarnessRiskClass,
 } from '@goodvibes/driver-core';
+import type { ReplyPart } from '@goodvibes/kernel';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { hasNetworkIsolationBackend, realPath, sessionFolder } from '@goodvibes/sandbox';
 import {
@@ -132,11 +133,19 @@ export interface DaemonExecutionRuntime {
   readonly createTurnCheckpoints: (input: {
     readonly sessionId: string;
     readonly turnId: string;
+    /** Set when the reply of that turn goes on in this message, and doesn't begin. */
+    readonly messageId?: string | undefined;
     readonly signal: AbortSignal;
   }) => Promise<readonly CheckpointRecord[]>;
+  /** Keeps how the files are now that a reply goes on in a further message. The reply doesn't wait for that. */
+  readonly keepFilesOf: (part: ReplyPart) => void;
+  /** Over when what `keepFilesOf` keeps for this session is kept, however that ended. Nothing when it is at none. */
+  readonly keepingFiles: (sessionId: string) => Promise<unknown> | undefined;
+  /** Puts the files back to how they were when this turn began, or when its reply went on in `messageId`. */
   readonly restoreTurnCheckpoints: (input: {
     readonly sessionId: string;
-    readonly firstRemovedTurnId: string;
+    readonly turnId: string;
+    readonly messageId?: string | undefined;
   }) => Promise<TurnFilesBack>;
   readonly cleanupSessionResources: (
     sessionId: string,
@@ -394,6 +403,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
   const createTurnCheckpoints: DaemonExecutionRuntime['createTurnCheckpoints'] = async ({
     sessionId,
     turnId,
+    messageId,
     signal,
   }) => {
     const wsCtx = getSessionWorkspaceContext(sessionId);
@@ -432,6 +442,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         sessionId,
         turnNumber,
         turnId,
+        messageId,
         requireOsContainment: requireOs,
         signal,
       }).catch((err: unknown) => {
@@ -454,6 +465,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
       sessionId,
       turnNumber,
       turnId,
+      messageId,
       repos: gitRepos,
       requireOsContainment: requireOs,
       signal,
@@ -470,14 +482,28 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
     return group.checkpoints;
   };
 
+  const beingKept = new Map<string, Promise<unknown>>();
+  const keepFilesOf: DaemonExecutionRuntime['keepFilesOf'] = (part) => {
+    const { sessionId } = part;
+    // One after the other, so that each goes on from the one before. A reply that is stopped meanwhile can be gone back in too.
+    const kept = (beingKept.get(sessionId) ?? Promise.resolve())
+      .then(() => createTurnCheckpoints({ ...part, signal: daemon.daemonShutdownAbort.signal }))
+      // What can't be saved in Git stands in the chat already.
+      .catch(() => {})
+      .finally(() => { if (beingKept.get(sessionId) === kept) beingKept.delete(sessionId); });
+    beingKept.set(sessionId, kept);
+  };
+
   const restoreTurnCheckpoints: DaemonExecutionRuntime['restoreTurnCheckpoints'] = async ({
     sessionId,
-    firstRemovedTurnId,
+    turnId,
+    messageId,
   }) => {
+    await beingKept.get(sessionId);
     const sess = daemon.sink.getSession(sessionId);
     if (!sess) return { workspaceRestored: false };
     await daemon.checkpointLists.look(sessionId);
-    const ofTurn = daemon.sink.listAllCheckpoints(sessionId).filter(({ checkpoint }) => checkpoint.turnId === firstRemovedTurnId);
+    const ofTurn = daemon.sink.listAllCheckpoints(sessionId).filter(({ checkpoint }) => checkpoint.turnId === turnId && checkpoint.messageId === messageId);
     const matchingTurnCps = ofTurn.flatMap(({ checkpoint, gone }) => (gone ? [] : [checkpoint]));
     if (matchingTurnCps.length === 0) {
       return { workspaceRestored: false, gone: ofTurn.flatMap(({ checkpoint }) => checkpoint.repoPath ?? []) };
@@ -891,6 +917,8 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
     syncAcpRegistryFromSink,
     getSessionWorkspaceContext,
     createTurnCheckpoints,
+    keepFilesOf,
+    keepingFiles: (sessionId) => beingKept.get(sessionId),
     restoreTurnCheckpoints,
     cleanupSessionResources,
     onSessionRewind,

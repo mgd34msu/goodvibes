@@ -21,7 +21,7 @@ import {
   fetchProviderOnce,
   nonNegativeFiniteNumber,
   hasHeaderCaseInsensitive,
-  mayLackFinalEvent,
+  isWholeWithoutEnd,
   nonEmptyString,
   noteCallBegun,
   readSseLines,
@@ -516,8 +516,7 @@ export async function callOpenAiCompatible(
           }
         }
       }, { isWhole: () => finishReason !== undefined && pendingTools.size === 0 });
-      const hasAnswer = text !== '' || pendingTools.size > 0;
-      if (!sawDone && finishReason === undefined && !(hasAnswer && mayLackFinalEvent(endpoint))) {
+      if (!sawDone && finishReason === undefined && !await isWholeWithoutEnd(endpoint, { text, hasCalls: pendingTools.size > 0 })) {
         throw brokenOffAnswer(endpoint);
       }
 

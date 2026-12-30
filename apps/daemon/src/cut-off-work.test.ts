@@ -56,6 +56,22 @@ function leaveRunning(
   return session.id;
 }
 
+/** A question the user has not answered. Gives the turn that waits for it. */
+function ask(sink: EventSink, sessionId: string): string {
+  const turnId = sink.getSession(sessionId)!.activeTurnId!;
+  sink.commit([{
+    event: {
+      type: 'approval.requested',
+      approval: {
+        id: `q_${sessionId}`, sessionId, turnId, callId: 'c1', toolName: 'AskUserQuestion',
+        riskClass: 'read', summary: 'Which one?', status: 'pending', createdAt: Date.now(),
+      },
+    },
+    sessionId,
+  }]);
+  return turnId;
+}
+
 function programHasIt(
   sink: EventSink,
   conversations: DriverConversations,
@@ -84,19 +100,20 @@ test('A cut-off reply goes on, but not one that waited for an answer, was turned
   boot('b.db', (sink, engine, conversations) => {
     leaveRunning(sink, engine, conversations, { isAgent: true });
     leaveRunning(sink, engine, conversations, { text: '/compact' });
-    const sessionId = leaveRunning(sink, engine, conversations);
-    sink.commit([{
-      event: {
-        type: 'approval.requested',
-        approval: {
-          id: 'q1', sessionId, turnId: sink.getSession(sessionId)!.activeTurnId!, callId: 'c1', toolName: 'AskUserQuestion',
-          riskClass: 'read', summary: 'Which one?', status: 'pending', createdAt: Date.now(),
-        },
-      },
-      sessionId,
-    }]);
+    ask(sink, leaveRunning(sink, engine, conversations));
   });
   expect(boot('b.db', () => {})).toEqual([]);
+
+  // Who writes beside the question gets an answer.
+  boot('written.db', (sink, engine, conversations) => {
+    const sessionId = leaveRunning(sink, engine, conversations);
+    const turnId = ask(sink, sessionId);
+    const at = Date.now();
+    sink.commit(sink.asNewestMessage({
+      id: 'beside', sessionId, turnId, role: 'user', content: 'What is it about?', driverId: 'claude-code', deliveryState: 'sent', createdAt: at, updatedAt: at,
+    }));
+  });
+  expect(boot('written.db', () => {})).toEqual(['GoodVibes was restarted while you were replying']);
 
   boot('c.db', (sink, engine, conversations) => {
     leaveRunning(sink, engine, conversations);

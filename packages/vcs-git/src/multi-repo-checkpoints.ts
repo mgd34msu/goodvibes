@@ -30,6 +30,8 @@ export interface CreateMultiRepoCheckpointGroupInput extends VcsContainmentOptio
   readonly sessionId: string;
   readonly turnNumber: number;
   readonly turnId?: string | undefined;
+  /** Set when the reply of that turn goes on in this message, and doesn't begin. */
+  readonly messageId?: string | undefined;
   readonly label?: string | undefined;
   readonly groupId?: string | undefined;
   readonly repos: readonly MultiRepoCheckpointTarget[];
@@ -184,6 +186,7 @@ export async function createMultiRepoCheckpointGroup(
         sessionId: input.sessionId,
         turnNumber: input.turnNumber,
         ...(input.turnId ? { turnId: input.turnId } : {}),
+        ...(input.messageId ? { messageId: input.messageId } : {}),
         ...(input.label ? { label: input.label } : {}),
         ...containment,
       });

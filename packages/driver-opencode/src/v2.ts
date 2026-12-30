@@ -44,6 +44,8 @@ import {
   type DriverTurnUsage,
   type DriverTypedMessage,
   type KnownPosition,
+  type OptionValue,
+  type SteeredMessage,
 } from '@goodvibes/driver-core';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import { readAddedV2 } from './added-messages.ts';
@@ -377,6 +379,8 @@ interface Turn {
   /** Messages it took and has not put before the model yet, and those it has. */
   readonly queued: Set<string>;
   readonly delivered: Set<string>;
+  /** What was sent into it and is not before the model yet, by OpenCode's id: the id it has in GoodVibes. */
+  readonly steered: Map<string, string>;
   readonly steers: Set<Promise<void>>;
   /** From here on, what happens in the session belongs to this turn. */
   hasBegun: boolean;
@@ -590,6 +594,7 @@ class OpenCodeV2Conversation implements DriverSession {
       unmarked: new Set(),
       shown: new Set(),
       reports: new Set(),
+      steered: new Map(),
       steers: new Set(),
       hasBegun: false,
       isHurried: false,
@@ -928,7 +933,13 @@ class OpenCodeV2Conversation implements DriverSession {
 
   // --- Between and beside messages ---------------------------------------------------------------
 
-  async steer(prompt: string, attachments?: readonly AttachmentRecord[], isTyped = false): Promise<void> {
+  async steer(
+    prompt: string,
+    attachments?: readonly AttachmentRecord[],
+    isTyped = false,
+    _options?: readonly OptionValue[],
+    message?: SteeredMessage,
+  ): Promise<void> {
     this.assertOpen();
     const text = prompt.trim();
     if (!text) throw new Error('Write something before you send it.');
@@ -938,7 +949,7 @@ class OpenCodeV2Conversation implements DriverSession {
     // Before the message it adds to it would be read as the message itself.
     if (!(await turn.taken.promise) || turn.stopping) throw new SteerNotSentError();
     if (this.turn !== turn) throw new SteerNotPossibleError(idle);
-    const sent = this.sendSteer(turn, text, attachments);
+    const sent = this.sendSteer(turn, text, attachments, message?.messageId ?? '');
     turn.steers.add(sent);
     try {
       await sent;
@@ -950,8 +961,9 @@ class OpenCodeV2Conversation implements DriverSession {
     await this.releaseCommand();
   }
 
-  private async sendSteer(turn: Turn, text: string, attachments: readonly AttachmentRecord[] | undefined): Promise<void> {
+  private async sendSteer(turn: Turn, text: string, attachments: readonly AttachmentRecord[] | undefined, messageId: string): Promise<void> {
     const body = { id: newMessageId(), text, files: promptFiles(attachments), metadata: markOf(this.sessionId), delivery: 'steer' };
+    turn.steered.set(body.id, messageId);
     const taken = record(await untilAnswered(
       () => ask(this.server, 'POST', sessionPath(this.ownId, '/prompt'), 'OpenCode did not take the message', { body }),
       turn.over.signal,
@@ -1550,7 +1562,12 @@ class OpenCodeV2Conversation implements DriverSession {
         turn.delivered.add(itemId);
         turn.queued.delete(itemId);
         if (itemId === turn.messageId) turn.hasBegun = true;
-        else if (!typed && item['type'] === 'user' && turn.sending) isolated(() => { turn.callbacks.onTakenIn?.(); });
+        else {
+          const read = turn.steered.get(itemId);
+          if (read === undefined) return;
+          turn.steered.delete(itemId);
+          isolated(() => { turn.callbacks.onTakenIn?.([read]); });
+        }
         return;
       }
       default:

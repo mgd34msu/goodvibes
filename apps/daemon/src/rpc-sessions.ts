@@ -124,6 +124,7 @@ import { turnsElsewhere } from './cluster-agent-replies.ts';
 import { goBackInChat, whyOnlyFiles, type PutBackOptions } from './checkpoint-with-chat.ts';
 import { cleanValue } from './clean-messages.ts';
 import { NOT_KEPT, stateOf, storeSummary, summariesOf, summaryCalled, undoSummaries } from './conversation-summary.ts';
+import { checkpointAfter } from './driver-reopen.ts';
 import type { TurnFilesBack } from './execution-runtime.ts';
 import { findCleanedChats } from './found-chats.ts';
 import { goneChats } from './gone-chats.ts';
@@ -801,13 +802,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     const priorMsgs = sink.listMessages(sessionId);
     const anchorIdx = upToMessageId === null ? -1 : priorMsgs.findIndex((m) => m.id === upToMessageId);
     if (upToMessageId !== null && anchorIdx < 0) throw noSuchMessage();
-    // Auto-checkpoints capture workspace state BEFORE each turn starts; only restore the first REMOVED turn's pre-turn checkpoint.
     // What an agent did on another machine has changed nothing here.
-    const elsewhere = turnsElsewhere(priorMsgs);
-    const firstRemovedTurnId = priorMsgs.slice(anchorIdx + 1).find((m) => m.turnId && !elsewhere.has(m.turnId))?.turnId;
-    const restored = restoreWorkspace && firstRemovedTurnId
-      ? await daemon.execution?.restoreTurnCheckpoints({ sessionId, firstRemovedTurnId })
-      : undefined;
+    const files = restoreWorkspace ? checkpointAfter(priorMsgs, anchorIdx + 1, turnsElsewhere(priorMsgs)) : undefined;
+    const restored = files && await daemon.execution?.restoreTurnCheckpoints({ sessionId, ...files });
     // What a program or the agent still has of the conversation is not what stands there from now on
     await daemon.execution?.onSessionRewind(sessionId);
     await evictCachedDriver(sessionId);

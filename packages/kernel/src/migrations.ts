@@ -1269,6 +1269,14 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       ensureColumn(db, 'messages', 'is_cut_off', 'INTEGER');
     },
   },
+  {
+    version: 37,
+    name: 'core_v4_checkpoints_within_replies',
+    checksumSource: '-- additive:checkpoints(message_id)',
+    up(db) {
+      ensureColumn(db, 'checkpoints', 'message_id', 'TEXT');
+    },
+  },
 ];
 
 /**

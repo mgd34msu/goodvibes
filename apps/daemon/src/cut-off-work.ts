@@ -198,7 +198,7 @@ export class CutOffWork {
   private jobRefusal(session: SessionRecord, turn: CutOffTurn, { crashes }: CutOffReply): string | undefined {
     const restarted = 'GoodVibes was restarted there while the agent worked on this';
     if (!this.isSwitchedOn()) return `${restarted}, and ${SWITCHED_OFF} there.`;
-    if (turn.asked !== undefined) {
+    if (this.waitsForUser(turn)) {
       return `GoodVibes was restarted there while the agent waited for your answer to ${turn.asked}. Send a message and the agent goes on here.`;
     }
     if (crashes > MAX_IN_A_ROW) return `GoodVibes ended there ${crashes} times in a row while the agent worked on this.`;
@@ -257,7 +257,13 @@ export class CutOffWork {
 
   /** Tells the user in the session why nothing goes on there, and how it does when no message waits that the agent goes on with. */
   private say(sessionId: string, id: string, why: string): void {
-    this.addNote(sessionId, id, this.sink.listQueued(sessionId).length > 0 ? why : `${why} Send a message and the agent goes on.`);
+    if (this.sink.listQueued(sessionId).length > 0) {
+      this.addNote(sessionId, id, why);
+      return;
+    }
+    const last = this.sink.lastMessage(sessionId, ({ isUnasked }) => !isUnasked);
+    const isUnanswered = last?.role === 'user' && !last.ownTurn && !last.happened;
+    this.addNote(sessionId, id, `${why} ${isUnanswered ? 'Your last message has no answer yet. Write again and the agent goes on.' : 'Send a message and the agent goes on.'}`);
   }
 
   private addNote(sessionId: string, id: string, text: string): void {
@@ -265,9 +271,12 @@ export class CutOffWork {
   }
 
   /** The question is gone with the restart. */
-  private noteAsked({ sessionId, turnId }: CutOffTurn, asked: string): void {
+  private noteAsked(turn: CutOffTurn, asked: string): void {
+    const { sessionId, turnId } = turn;
     const why = `GoodVibes was restarted while the agent waited for your answer to ${asked}.`;
-    if (this.isTakenUp(sessionId)) this.addNote(sessionId, `asked_${turnId}`, why);
+    const cutOff = this.cutOffReply(turn);
+    if (cutOff && this.goesOnByItself(turn, cutOff)) this.addNote(sessionId, `asked_${turnId}`, `${why} It asks again if it still needs that.`);
+    else if (this.isTakenUp(sessionId)) this.addNote(sessionId, `asked_${turnId}`, why);
     else this.say(sessionId, `asked_${turnId}`, why);
   }
 
@@ -295,7 +304,7 @@ export class CutOffWork {
     if (this.engine.isCutOffByPause(turn.sessionId)) return true;
     const cutOff = this.cutOffReply(turn);
     if (!cutOff) return true;
-    if (cutOff.crashes <= MAX_IN_A_ROW && !isCompactCommand(cutOff.prompt) && this.canContinue(turn)) {
+    if (this.goesOnByItself(turn, cutOff)) {
       this.goOn(turn, cutOff);
       return true;
     }
@@ -303,6 +312,10 @@ export class CutOffWork {
     this.noteCutOff(turn, cutOff);
     this.chats.tellCutOff(turn.sessionId, turn.turnId);
     return true;
+  }
+
+  private goesOnByItself(turn: CutOffTurn, { crashes, prompt }: CutOffReply): boolean {
+    return crashes <= MAX_IN_A_ROW && !isCompactCommand(prompt) && this.canContinue(turn);
   }
 
   private cutOffReply(turn: CutOffTurn): CutOffReply | undefined {
@@ -327,7 +340,7 @@ export class CutOffWork {
       this.sayTo(sessionId);
       const continuation = { continuesReply: true, crashes };
       if (on === undefined) {
-        const text = [CONTINUE_REPLY, ...foundOut].join('\n\n');
+        const text = [CONTINUE_REPLY, ...(asked === undefined ? [] : [stillNeeded(asked)]), ...foundOut].join('\n\n');
         return this.engine.continueWork(sessionId, text, turn, continuation, WORK_GOES_ON);
       }
       const goesOn = this.engine.continueWork(sessionId, continueHere(on, asked), turn, continuation, {
@@ -344,9 +357,13 @@ export class CutOffWork {
     for (const say of saying) say();
   }
 
+  /** What it asked has gone unanswered, and the user hasn't written to it since. So it is for them to go on. */
+  private waitsForUser(turn: CutOffTurn): boolean {
+    return turn.asked !== undefined && turn.on === undefined && !this.sink.hasWrittenSinceOpenCard(turn);
+  }
+
   private canContinue(turn: CutOffTurn): boolean {
-    // What it asked has gone unanswered, so it is for the user to go on.
-    const session = turn.asked !== undefined && turn.on === undefined ? undefined : this.idleSession(turn.sessionId);
+    const session = this.waitsForUser(turn) ? undefined : this.idleSession(turn.sessionId);
     if (!session || !this.mayGoOn(session)) return false;
     // A program here reads the whole chat first, and asks again what it still needs to know.
     if (turn.on !== undefined) return true;

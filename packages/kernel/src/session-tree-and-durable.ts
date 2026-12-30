@@ -68,6 +68,7 @@ export interface RawCheckpointRowWithGroup {
   readonly id: string;
   readonly session_id: string;
   readonly turn_id: string | null;
+  readonly message_id?: string | null;
   readonly group_id?: string | null;
   readonly repo_path?: string | null;
   readonly project_id?: string | null;
@@ -129,6 +130,7 @@ export function rowToCheckpointWithGroup(r: RawCheckpointRowWithGroup): Checkpoi
     id: r.id,
     sessionId: r.session_id,
     ...(r.turn_id ? { turnId: r.turn_id } : {}),
+    ...(r.message_id ? { messageId: r.message_id } : {}),
     ...(r.group_id ? { groupId: r.group_id } : {}),
     ...(r.repo_path ? { repoPath: r.repo_path } : {}),
     ...(r.project_id ? { projectId: r.project_id } : {}),

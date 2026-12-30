@@ -123,6 +123,7 @@ import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
 import { PagesOfTurn } from './mcp-pages.ts';
 import type { BegunAhead, Recalled } from './answers-ahead.ts';
 import type { AnsweredTurn } from './answers-in-calls.ts';
+import { MAY_BE_READ } from './into-replies.ts';
 import { asDriverChoice } from './model-choices.ts';
 import { keepConversation, storedConversation, withFileTexts } from './model-conversation.ts';
 import { folderInWorktree } from './project-places.ts';
@@ -964,12 +965,16 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         live.contractsEngine?.stoppedWhilePaused(sessionId);
         live.ciWatchService?.sessionEnded(sessionId, 'stopped');
       },
+      onReplyGoesOn: (part) => daemon.execution?.keepFilesOf(part),
       onPreTool: async (hctx) => {
         const toolDef = tools.get(hctx.toolName);
         const withheld = toolDef?.whyWithheld?.(hctx.sessionId, hctx.rawInput);
         if (withheld !== undefined) return { allow: false, decision: 'deny', reason: withheld };
         const effectiveRiskClass = hctx.riskClass ?? toolDef?.riskClass;
         const signal = resolveHookSignal(hctx.turnId, undefined, hctx.sessionId);
+        // The files are kept as they were when the reply went on, so what changes them comes after that.
+        const keeping = effectiveRiskClass === 'read' ? undefined : daemon.execution?.keepingFiles(hctx.sessionId);
+        if (keeping) await doneOrAborted(keeping, signal);
         const res = live.hooksEngine
           ? await live.hooksEngine.dispatchAsync('pre-tool', hctx.toolName, {
               cwd: hctx.workspaceRoot,
@@ -2475,7 +2480,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               // Also instructions that have changed since its conversation began.
               ...(program.instructionsHash === currentInstructions ? {} : { systemPrompt: liveSec.systemPrompt }),
               ...(hasMissedMessage
-                ? await readingFiles(earlierMessages(dataDir, ctx.session.id, unseen.map(asHistory), modelChoices.historyTokens(ctx.session), ctx.signal))
+                ? await readingFiles(earlierMessages(
+                  dataDir,
+                  ctx.session.id,
+                  unseen.map((m) => (untold.has(m.id) && !m.unasked ? { ...m, content: `${MAY_BE_READ}\n\n${m.content}` } : asHistory(m))),
+                  modelChoices.historyTokens(ctx.session),
+                  ctx.signal,
+                ))
                 : {}),
             }).trimEnd();
             if (catchUp) promptBlocks.unshift(catchUp);
@@ -2608,7 +2619,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             prepared.hasAnswered = true;
             if (prepared.without) answersInCalls.tellInstead(ctx, prepared.without.session, prepared.without.why);
           };
-          const pages = new PagesOfTurn(daemon.mcpClients, sink, { sessionId: ctx.session.id, turnId: ctx.turnId });
+          const ofTurn = { sessionId: ctx.session.id, turnId: ctx.turnId };
+          const pages = new PagesOfTurn(daemon.mcpClients, sink, ofTurn);
           /** What the calls of a program do with GoodVibes' own tools. */
           const labels = new Map<string, string>();
           // GoodVibes' own agent says itself what its calls brought.
@@ -2634,7 +2646,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               if (isPromptSent && program.seenThrough !== seenBefore) program.seenThrough = id;
               goOnBelow();
             },
-            onTakenIn: () => goOnBelow(),
+            onTakenIn: (messageIds?: readonly string[]) => {
+              if (driver.id !== 'native') daemon.intoReplies.hasRead(ofTurn, program, messageIds);
+              return goOnBelow();
+            },
             onUnanswered: (error) => {
               endRetry('error');
               return goOnBelow({ error });
@@ -2839,6 +2854,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ).then(
               (ended) => {
                 endRetry('done');
+                // One that comes to its end has read all it was given.
+                if (!ended.cancelled) daemon.intoReplies.hasRead(ofTurn, program);
                 if (compactionRow?.status === 'running') turnCallbacks.onCompaction?.(ended.cancelled ? 'failed' : 'done');
                 return ended;
               },

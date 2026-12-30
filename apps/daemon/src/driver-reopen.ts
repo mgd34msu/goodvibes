@@ -436,14 +436,36 @@ export function firstPromptOfLastTurns(messages: readonly MessageRecord[], turns
 }
 
 /**
+ * The checkpoint that has the files as they were before everything after the first `count` messages: of the turn that begins
+ * there, or of the message in which its reply goes on. `elsewhere` are the turns of agents on other machines.
+ */
+export function checkpointAfter(
+  messages: readonly MessageRecord[], count: number, elsewhere: ReadonlySet<string>,
+): { readonly turnId: string; readonly messageId?: string } | undefined {
+  const isReply = ({ role, unasked }: MessageRecord): boolean => role === 'assistant' && !unasked;
+  const begun = new Set(messages.slice(0, count).flatMap((m) => (isReply(m) ? m.turnId ?? [] : [])));
+  // What was written to a reply stands before the message that has it go on.
+  const next = messages.slice(count).find((m) => m.turnId !== undefined && !elsewhere.has(m.turnId) && (isReply(m) || !begun.has(m.turnId)));
+  if (next?.turnId === undefined) return undefined;
+  return { turnId: next.turnId, ...(begun.has(next.turnId) ? { messageId: next.id } : {}) };
+}
+
+/**
  * What going back takes out: the last `turns` turns, or everything since a checkpoint was made. That is nothing after the
- * last turn, as for what is saved before a restore.
+ * last turn, as for what is saved before a restore. `isWithinReply`: the first of them goes only in part.
  */
 export function turnsToTakeBack(
   messages: readonly MessageRecord[],
-  back: { readonly turns: number } | Pick<CheckpointRecord, 'turnId' | 'createdAt'>,
-): { readonly keepUpTo: string | null; readonly turns: number } | undefined {
-  let first = 'turns' in back || back.turnId === undefined ? -1 : messages.findIndex((m) => m.turnId === back.turnId);
+  back: { readonly turns: number } | Pick<CheckpointRecord, 'turnId' | 'messageId' | 'createdAt'>,
+): { readonly keepUpTo: string | null; readonly turns: number; readonly isWithinReply?: boolean } | undefined {
+  let first = 'turns' in back || back.turnId === undefined || back.messageId !== undefined ? -1 : messages.findIndex((m) => m.turnId === back.turnId);
+  const part = 'turns' in back || back.messageId === undefined ? -1 : messages.findIndex((m) => m.id === back.messageId);
+  if (part >= 0) {
+    // With what the user has written to the reply there.
+    first = part;
+    while (messages[first - 1]?.role === 'user' && messages[first - 1]?.turnId === messages[part]!.turnId) first -= 1;
+    return { keepUpTo: messages[first - 1]?.id ?? null, turns: Math.max(1, turnPrompts(messages.slice(first)).length), isWithinReply: true };
+  }
   if (first < 0) {
     const prompt = 'turns' in back
       ? firstPromptOfLastTurns(messages, back.turns)

@@ -22,6 +22,7 @@
     "./own-keys": "./src/own-keys.ts",
     "./rooms": "./src/rooms.ts",
     "./sandbox-html": "./src/sandbox-html.ts",
+    "./speech-voices": "./src/speech-voices.ts",
     "./tailscale": "./src/tailscale.ts",
     "./turn-failure": "./src/turn-failure.ts",
     "./usage-history": "./src/usage-history.ts"

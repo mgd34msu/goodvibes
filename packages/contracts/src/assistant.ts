@@ -321,7 +321,9 @@ export interface AssistantMachines {
    */
   isHere(): boolean;
   /** The machine it works on now, as `AssistantState` shows it. */
-  where(): AssistantState['machine'];  /** The machine the assistant works on, as soon as that is clear; undefined when it is this one. */
+  where(): AssistantState['machine'];
+  /** The time zone of its main machine, when that is another one: the user's, as long as their profile names none. */
+  mainZone(): string | undefined;  /** The machine the assistant works on, as soon as that is clear; undefined when it is this one. */
   whenClear(signal: AbortSignal | undefined): Promise<string | undefined>;
   /** Called when the assistant comes to this machine or goes from it. Gives the way to stop. */
   onMove(listener: (isHere: boolean) => void): () => void;

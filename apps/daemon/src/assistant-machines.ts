@@ -9,6 +9,7 @@ import {
   RefusedError,
   STOPPED_CODE,
   StoppedError,
+  computerTimeZone,
   type AssistantMachines,
   type AssistantPart,
   type KnownProject,
@@ -35,6 +36,8 @@ const PlaceSchema = z.object({
   isWaiting: z.boolean(),
   /** GoodVibes was stopped there in the middle of what the assistant was at. */
   isCutOff: z.boolean().optional(),
+  /** The time zone of that computer. */
+  zone: z.string().optional(),
 });
 type Place = z.infer<typeof PlaceSchema>;
 /** A call that another machine does. */
@@ -344,7 +347,7 @@ export class GroupAssistant implements AssistantMachines {
     // What it said when it still had one would keep the others from taking it.
     if (!hasChat && svc.rows.get(PLACE_KIND, this.own) === undefined) return;
     const isHere = hasChat && this.place === 'here';
-    svc.rows.put(PLACE_KIND, this.own, { isHere, isWaiting, ...(this.isCutOff && !isHere ? { isCutOff: true } : {}) } satisfies Place);
+    svc.rows.put(PLACE_KIND, this.own, { isHere, isWaiting, ...(this.isCutOff && !isHere ? { isCutOff: true } : {}), zone: computerTimeZone() } satisfies Place);
   }
 
   private move(place: 'here' | 'elsewhere'): void {
@@ -402,6 +405,12 @@ export class GroupAssistant implements AssistantMachines {
     const nodeId = this.isHere() ? this.own : this.holder(svc);
     if (nodeId === undefined) return undefined;
     return { nodeId, name: machineName(svc, nodeId), isThisOne: nodeId === this.own, isMain: nodeId === this.part?.mainMachine() };
+  }
+
+  /** The time zone of its main machine, by which it goes on any other one when the user hasn't named theirs. */
+  mainZone(): string | undefined {
+    const main = this.part?.mainMachine();
+    return main === undefined || main === this.own ? undefined : PlaceSchema.safeParse(this.svc?.rows.get(PLACE_KIND, main)?.value).data?.zone;
   }
 
   /**

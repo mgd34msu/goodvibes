@@ -353,6 +353,7 @@ export async function handleDoctorCommand(input: {
       bg_exec: 'exec',
       delegate: 'exec',
       delegate_wait: 'read',
+      delegate_manage: 'read',
     };
     const PATH_BASED_TOOLS = new Set(['read', 'write', 'edit', 'multi_edit', 'undo_edit', 'repo_map', 'artifacts']);
     const isToolName = Object.hasOwn(BUILTIN_TOOL_RISK_CLASS, tokens[0]!);

@@ -43,6 +43,8 @@ const LABEL_WORDS: ReadonlyArray<readonly [prefix: string, doing: string, done: 
   ['Updating ', 'Updating', 'Updated'],
   ['Building ', 'Building', 'Built'],
   ['Checking ', 'Checking', 'Checked'],
+  ['Telling ', 'Telling', 'Told'],
+  ['Stopping ', 'Stopping', 'Stopped'],
   ['Mapping ', 'Mapping', 'Mapped'],
   ['Setting ', 'Setting', 'Set'],
   ['Classifying ', 'Classifying', 'Classified'],

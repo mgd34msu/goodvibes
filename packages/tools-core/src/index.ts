@@ -69,7 +69,7 @@ import {
   type PlaceOfFile,
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
-import { fileSizeText, firstChars, startsAgentLabel, waitsForAgentLabel } from '@goodvibes/contracts';
+import { fileSizeText, firstChars, managesAgentLabel, startsAgentLabel, waitsForAgentLabel } from '@goodvibes/contracts';
 import { ChatMemoryHere, type ChatMemory } from './chat-memory.ts';
 import { isNoAccessError } from './file-search.ts';
 import { textToShow } from './file-text.ts';
@@ -652,6 +652,15 @@ export interface DelegateWaitResponse {
   readonly branchName?: string | undefined;
 }
 
+export interface DelegateManageRequest {
+  readonly parentSessionId: string;
+  readonly action: 'list' | 'look' | 'tell' | 'stop';
+  /** For all but `list`. */
+  readonly childSessionId?: string | undefined;
+  /** What the agent is told. */
+  readonly message?: string | undefined;
+}
+
 export interface EndedCommand {
   readonly sessionId: string;
   /** As the shell got it. None for code of another language. */
@@ -675,6 +684,8 @@ export function createBuiltinCoreTools(options?: {
   /** Whether a session is one of the assistant's own, or an agent of it: those hand work off into any project of the user. */
   readonly handsOffAs?: ((sessionId: string) => 'assistant' | 'agent' | undefined) | undefined;
   readonly onDelegateWait?: ((req: DelegateWaitRequest) => Promise<DelegateWaitResponse>) | undefined;
+  /** Gives what the model reads. Without it there is no tool for it. */
+  readonly onDelegateManage?: ((req: DelegateManageRequest) => Promise<string>) | undefined;
   readonly titleOfAgent?: ((sessionId: string) => string | undefined) | undefined;
   readonly readAttachment?: ((sessionId: string, idAndName: string, signal: AbortSignal | undefined) => Promise<AttachedFile | undefined>) | undefined;
   readonly sessionState?: CoreToolSessionState | undefined;
@@ -1728,6 +1739,23 @@ export function createBuiltinCoreTools(options?: {
     },
   };
 
+  const delegateManageTool = (manage: (req: DelegateManageRequest) => Promise<string>): CoreToolDefinition<Omit<DelegateManageRequest, 'parentSessionId'>> => ({
+    name: 'delegate_manage',
+    riskClass: 'read',
+    description: 'Look after the agents you have started: `list` says what each of them is doing, `look` shows the steps and the words of one, `tell` gives one a message, and `stop` ends its work. '
+      + 'An agent at work takes the message in and goes on, and one that has ended goes on with it. When the user says something about work that an agent is at, tell that agent instead of starting the work anew.',
+    inputSchema: z.object({
+      action: z.enum(['list', 'look', 'tell', 'stop']),
+      childSessionId: z.string().trim().min(1).optional().describe('Session ID returned by the delegate tool, for everything but `list`'),
+      message: z.string().trim().min(1).optional().describe('What the agent is told, for `tell`. It knows nothing of your conversation with the user, so say all it needs'),
+    }),
+    describeActivity: ({ action, childSessionId, message }) => ({
+      label: managesAgentLabel(action, childSessionId === undefined ? undefined : options?.titleOfAgent?.(childSessionId)),
+      ...(action === 'tell' && message ? { detail: message } : {}),
+    }),
+    execute: async (input, ctx) => ({ ok: true, output: await manage({ ...input, parentSessionId: ctx.sessionId }) }),
+  });
+
   const plainReplTool = createReplTool(sessionState.replHistory, sessionState.folderOf);
   const replTool: typeof plainReplTool = {
     ...plainReplTool,
@@ -1759,6 +1787,7 @@ export function createBuiltinCoreTools(options?: {
     replTool,
     delegateTool as CoreToolDefinition,
     delegateWaitTool as CoreToolDefinition,
+    ...(options?.onDelegateManage ? [delegateManageTool(options.onDelegateManage) as CoreToolDefinition] : []),
   ];
   if (options?.secretPrompts) {
     coreTools.push(createRequestUserSecretTool(options.secretPrompts) as CoreToolDefinition);

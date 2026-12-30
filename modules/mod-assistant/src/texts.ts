@@ -67,7 +67,8 @@ const LIST_RULES = '`assistant_keep` changes your list, `assistant_list` reads i
   + 'Something with a day belongs on it with that day as `due`, and with a `lookAt` early enough to still do something about it. Set an entry that is over to `done` or `dropped`.';
 
 const DELEGATE_RULES = 'Longer work, and everything in one of the user\'s projects, goes to an agent with `delegate`: name the project in `project` as the user calls it, '
-  + 'and the entry of your list it is about in `item`. The agent works beside you, and you are told when it has ended or needs the user. So don\'t wait for it with `delegate_wait` unless this very reply needs its answer.';
+  + 'and the entry of your list it is about in `item`. The agent works beside you, and you are told when it has ended or needs the user. So don\'t wait for it with `delegate_wait` unless this very reply needs its answer. '
+  + '`delegate_manage` says what your agents are doing, tells one of them something and stops one. What the user says about work that an agent is at goes to that agent, and doesn\'t start the work anew.';
 
 /** While the machine `lost` can't be reached, on which it worked before: nobody here knows what it did there last. */
 const afterLost = (lost: string | undefined): string[] => (lost === undefined ? [] : [

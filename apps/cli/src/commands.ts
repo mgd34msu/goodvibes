@@ -860,7 +860,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const content = typedAfter(ctx, args);
         if (!content) { ctx.write('Usage: /steer <instruction>\n'); return; }
         const said = await sendFrom(ctx, 'turn.steer', { content }, 'Sent into the running reply.');
-        if (said) ctx.write(`${said}\n`);
+        // With screens, the message itself stands in the chat.
+        if (said && !ctx.openWorkspaceModal) ctx.write(`${said}\n`);
       },
     }),
     defineCommand({
@@ -872,7 +873,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'add' && args[1]) {
           const said = await sendFrom(ctx, 'turn.send', { content: typedAfter(ctx, args, 1) }, 'It goes out when the reply has ended.');
-          if (said && ctx.client.getState().queuedBySession[ctx.sessionId]?.length) ctx.write(`${said}\n`);
+          // With screens, what waits stands above the message box.
+          if (said && !ctx.openWorkspaceModal && ctx.client.getState().queuedBySession[ctx.sessionId]?.length) ctx.write(`${said}\n`);
           return;
         }
         if (args[0] === 'delete' && args[1]) {

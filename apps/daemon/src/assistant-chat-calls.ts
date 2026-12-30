@@ -7,7 +7,7 @@ import { isRestrictedDevicePrincipal } from './principal-isolation.ts';
 
 /** Those that change the chat they name, or what it does. */
 const CHANGES_CHAT: ReadonlySet<string> = new Set([
-  'turn.send', 'turn.resend', 'turn.cancel', 'turn.steer', 'queue.edit', 'queue.delete',
+  'turn.send', 'turn.resend', 'turn.cancel', 'turn.steer', 'turn.ahead', 'queue.edit', 'queue.delete',
   'session.addFile', 'session.update', 'session.setOverrides', 'session.rewind', 'session.delete', 'session.note', 'session.tightenCeiling',
   'session.compact', 'session.contextEdit', 'session.branch.switch', 'session.branch.summarize', 'session.restoreCheckpoint', 'compaction.restore',
   'autonomy.set', 'permissions.setMode', 'permissions.rules.add', 'exposure.clear',

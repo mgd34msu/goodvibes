@@ -1829,7 +1829,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       exposure,
       pageContexts: new PageContexts(),
       askedReplies: new Map(),
-      answersInCalls: new AnswersInCalls(sink, live, modelChoices),
+      answersInCalls: new AnswersInCalls(sink, live, modelChoices, (sessionId, id, text) => engine.addNote({ sessionId, id, text, tone: 'plain' })),
       answersAhead: new AnswersAhead(sink),
       formerSummaries,
       bootRollback,

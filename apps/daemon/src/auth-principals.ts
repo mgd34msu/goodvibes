@@ -692,6 +692,7 @@ const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
   'turn.resend',
   'turn.cancel',
   'turn.steer',
+  'turn.ahead',
   'queue.edit',
   'queue.delete',
   'compaction.snapshots',

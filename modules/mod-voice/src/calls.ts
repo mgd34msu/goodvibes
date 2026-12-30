@@ -19,8 +19,9 @@ import {
   type SessionEvent,
   type TakenSound,
 } from '@goodvibes/contracts';
+import { CALL_NOTE, cutShortNote } from '@goodvibes/contracts/call-notes';
 import { Aloud } from './aloud.ts';
-import { CALL_NOTE, cutShortNote, endingOf, phraseIn, type CallPhrase } from './call-words.ts';
+import { endingOf, phraseIn, type CallPhrase } from './call-words.ts';
 import type { SpeechPart } from './capture/recordings.ts';
 import { Hearing, type Ear, type Listener } from './hearing.ts';
 import { LiveHearing, type OpensEar } from './live-hearing.ts';
@@ -48,6 +49,8 @@ const GONE_AFTER_MS = 60_000;
 /** Silence in which work goes on: after so long the person is told, and then after twice as long every time. */
 const STILL_AFTER_MS = 6_000;
 const STILL_AGAIN_AFTER_MS = 30_000;
+/** So much of a reply tells whether another text goes on with it. */
+const LAST_CHARS = 32;
 /** So much of an answer tells the agent where it was interrupted. */
 const HEARD_CHARS = 120;
 
@@ -142,8 +145,9 @@ interface Thought {
 interface FollowedReply {
   readonly turnId: string;
   readonly chunker: TtsTextChunker;
-  /** So much of its text is here. */
+  /** So much of its text is here, and this is the end of that. */
   end: number;
+  last: string;
   /** The rest of it isn't said, because the person has spoken. */
   isHushed: boolean;
   /** What comes first is the rest of a sentence nobody has heard the beginning of. */
@@ -156,7 +160,7 @@ interface FollowedReply {
 /** What the agent says of its code itself is enough, so nothing is said in place of it. */
 const newChunker = (): TtsTextChunker => new TtsTextChunker('', true);
 const replyFrom = (turnId: string, end = 0): FollowedReply =>
-  ({ turnId, chunker: newChunker(), end, isHushed: false, unheard: end > 0 ? '' : undefined });
+  ({ turnId, chunker: newChunker(), end, last: '', isHushed: false, unheard: end > 0 ? '' : undefined });
 
 const wholeText = (text: string): string[] => {
   const chunker = newChunker();
@@ -381,6 +385,7 @@ class SpokenCall {
     this.stillCount = 0;
     this.isAwaited = true;
     this.tell({ type: 'heard', utterance, text: thought.text, isSent: true });
+    this.watchSilence();
     this.sending = this.sending.then(async () => {
       try {
         // Its first half may not have got there
@@ -426,10 +431,10 @@ class SpokenCall {
         // One that was begun before the call
         if (this.reply?.turnId !== event.turnId) this.reply = replyFrom(event.turnId, from);
         const { reply } = this;
-        const fresh = event.delta.slice(Math.max(0, reply.end - from));
-        reply.end = Math.max(reply.end, from + event.delta.length);
         reply.isWaiting = false;
-        this.write(reply, fresh);
+        const fresh = event.delta.slice(Math.max(0, reply.end - from));
+        reply.end = Math.max(reply.end, from);
+        this.take(reply, fresh);
         return;
       }
       case 'turn.tool_call':
@@ -451,7 +456,7 @@ class SpokenCall {
         return;
       case 'turn.completed':
         this.endReply(event.turnId, (reply) => {
-          if (reply.end === 0) this.write(reply, event.content);
+          this.catchUp(reply, event.content);
           this.flush(reply);
         });
         return;
@@ -466,9 +471,11 @@ class SpokenCall {
         });
         return;
       case 'message.upserted': {
+        const { id, role, content, unasked, turnId } = event.message;
+        if (role !== 'assistant') return;
+        if (turnId !== undefined && this.reply?.turnId === turnId) this.catchUp(this.reply, content);
         // What the assistant says by itself is no reply to anything
-        const { id, role, content, unasked } = event.message;
-        if (role !== 'assistant' || !unasked || this.unasked.has(id)) return;
+        if (!unasked || this.unasked.has(id)) return;
         this.unasked.add(id);
         this.aloud.add(wholeText(content));
         return;
@@ -515,6 +522,17 @@ class SpokenCall {
     this.cards.delete(card);
     this.aloud.drop((ofCard) => ofCard === card);
     this.watchSilence();
+  }
+
+  /** A reply of another machine doesn't come word by word: its text can be ahead of the pieces of it. */
+  private catchUp(reply: FollowedReply, content: string): void {
+    if (content.length > reply.end && content.slice(0, reply.end).endsWith(reply.last)) this.take(reply, content.slice(reply.end));
+  }
+
+  private take(reply: FollowedReply, fresh: string): void {
+    reply.end += fresh.length;
+    if (fresh) reply.last = lastChars(fresh, LAST_CHARS);
+    this.write(reply, fresh);
   }
 
   private write(reply: FollowedReply, text: string): void {
@@ -577,6 +595,13 @@ class SpokenCall {
   }
 
   // The rest
+
+  /** The end of what was heard of the answer that was interrupted, for the agent on another machine. Nothing when it knows. */
+  heardOf(isAhead: boolean): string | undefined {
+    const { cutShort } = this;
+    if (!isAhead) this.cutShort = undefined;
+    return cutShort;
+  }
 
   /** What the agent has to be told in this turn, or nothing when it knows. */
   noteFor(turnId: string, isAhead: boolean): string | undefined {
@@ -696,6 +721,11 @@ export class SpokenCalls {
    */
   noteFor(sessionId: string, turnId: string, isAhead = false): string | undefined {
     return this.ofChat(sessionId)?.noteFor(turnId, isAhead);
+  }
+
+  /** As `noteFor`, when the agent of the chat works on another machine, which tells it all the rest. */
+  heardOf(sessionId: string, isAhead: boolean): string | undefined {
+    return this.ofChat(sessionId)?.heardOf(isAhead);
   }
 
   /** Another model answers than the one that was chosen for calls. */

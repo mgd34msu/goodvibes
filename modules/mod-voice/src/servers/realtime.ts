@@ -22,6 +22,8 @@ const SENT_RATE = 24_000;
 /** From how sure it has to be that it hears a voice, and how much from before the first word belongs to it: what OpenAI takes when nothing is said. */
 const THRESHOLD = 0.5;
 const BEFORE_MS = 300;
+/** The name of what cancels the answer of the server's own model. A server says it with the problem it has with that. */
+const CANCEL = 'cancel';
 
 export interface LiveHearingWanted {
   readonly model?: string | undefined;
@@ -200,9 +202,11 @@ export function hearLive(at: ServerAt, wanted: LiveHearingWanted): LiveEar {
         return;
       case 'response.created':
         // The agent of the chat answers
-        send({ type: 'response.cancel' });
+        send({ type: 'response.cancel', event_id: CANCEL });
         return;
       case 'error': {
+        // That answer was over already
+        if (listIn(listIn(event, 'error'), 'event_id') === CANCEL) return;
         const why = new Error(`${at.who} reports a problem${reasonIn(event)}`);
         if (isReady) wanted.onUnwritten(why);
         else lost(why);

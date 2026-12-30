@@ -1,18 +1,23 @@
 /** What is new around the user, as the assistant gets it. A key is the same on all of the user's machines, so that they look at it once. */
 import { createHash } from 'node:crypto';
 import { reminderText } from '@goodvibes/client-runtime';
-import type { NewThing } from '@goodvibes/mod-assistant';
+import type { NewThing, OutsideSource } from '@goodvibes/mod-assistant';
 import type { CalendarNews } from '@goodvibes/mod-calendar';
 import type { CiWatchTarget } from '@goodvibes/mod-ci-watch';
 import type { MailThatCameIn } from '@goodvibes/mod-email';
 import type { DueOccasion } from '@goodvibes/mod-occasions';
 import type { WorkflowDefinition, WorkflowRunRecord } from '@goodvibes/mod-workflows';
 import type { DaemonContext } from './daemon-context.ts';
+import { workflowSources } from './workflow-sources.ts';
 
 const ON_THEIR_DEVICES = 'The devices of the user show a notice about this already.';
 
 const hash = (...parts: readonly unknown[]): string => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 32);
 const lines = (...all: readonly (string | false | undefined)[]): string => all.filter(Boolean).join('\n');
+
+/** What a chat has read from outside, without the times. */
+export const readFromIn = (exposure: Pick<DaemonContext['exposure'], 'get'>, sessionId: string): OutsideSource[] =>
+  exposure.get(sessionId).map(({ surface, origin }) => ({ surface, origin }));
 
 /** Hands it to the assistant, also what comes in while GoodVibes still starts. */
 export const assistantTeller = ({ live, sink, whenToolsReady }: Pick<DaemonContext, 'live' | 'sink' | 'whenToolsReady'>) => (things: readonly NewThing[]): void => {
@@ -73,8 +78,16 @@ export const notRunThing = (key: string, title: string, why: string, sessionId?:
   source: 'automation', key, ...(sessionId === undefined ? {} : { id: sessionId }), title, text: `This did not work: ${why.trim() || 'no reason was given.'}`, at: Date.now(),
 });
 
-export function workflowThing({ runId, status, results }: WorkflowRunRecord, { name, steps }: Pick<WorkflowDefinition, 'name' | 'steps'>): NewThing {
+export function workflowThing(
+  { sink, exposure }: Pick<DaemonContext, 'sink' | 'exposure'>,
+  { runId, status, results }: WorkflowRunRecord,
+  { name, steps }: Pick<WorkflowDefinition, 'name' | 'steps'>,
+): NewThing {
   const last = results.findLast(({ output }) => output?.trim());
+  const { stepSessionIds, hasReadOutside } = workflowSources(sink, runId, undefined);
+  const readFrom = stepSessionIds.flatMap((id) => readFromIn(exposure, id));
+  // The chat of a step can be gone, or was on another machine.
+  if (hasReadOutside && readFrom.length === 0) readFrom.push({ surface: 'mcp', origin: `workflow:${runId}:steps` });
   return {
     source: 'automation',
     key: runId,
@@ -88,5 +101,6 @@ export function workflowThing({ runId, status, results }: WorkflowRunRecord, { n
       last && `What came last:\n${last.output}`,
     ),
     at: Date.now(),
+    readFrom,
   };
 }

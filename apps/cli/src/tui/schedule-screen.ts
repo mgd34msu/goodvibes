@@ -100,7 +100,9 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
   /** The form begins with the project that is open and the time zone that counts now. */
   begin(): void {
     const { sessions } = this.client.getState();
-    this.draft = { ...this.draft, projectId: sessions.find(({ id }) => id === this.tui.activeSessionId)?.projectId };
+    const openId = sessions.find(({ id }) => id === this.tui.activeSessionId)?.projectId;
+    // The assistant's folder is none of the projects.
+    this.draft = { ...this.draft, projectId: this.projects.find(({ id }) => id === openId)?.id };
     this.show();
     this.attemptHere(async () => {
       const { defaultTimeZone } = await this.client.call<ScheduleList>('schedules.list', {});

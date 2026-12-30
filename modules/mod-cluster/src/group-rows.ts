@@ -1,15 +1,15 @@
 /**
  * What every machine of a group knows, one row for each thing. The change of a row that was made last counts, wherever it
- * was made. A row that was deleted leaves a mark, so that no machine that was off brings it back.
+ * was made, and for a row in parts, such as an entry of a list the user sets up, that of each of its fields. A row that was
+ * deleted leaves a mark, so that no machine that was off brings it back.
  */
 import { randomUUID } from 'node:crypto';
 import type { Database } from 'bun:sqlite';
-import type { AssistantChange, AssistantCopy } from '@goodvibes/contracts';
+import { changedHere, joinedWith, type AssistantChange, type AssistantCopy, type InParts, type PartRules, type PartTimes } from '@goodvibes/contracts';
 
-export type GroupRow = Required<Pick<AssistantChange, 'id' | 'rev' | 'origin'>> & {
-  /** Undefined when it was deleted. */
-  readonly value: unknown;
-};
+export interface GroupRow extends InParts {
+  readonly id: string;
+}
 
 interface StoredRow {
   readonly seq: number;
@@ -18,13 +18,18 @@ interface StoredRow {
   readonly rev: number;
   readonly origin: string;
   readonly value: string | null;
+  readonly parts: string | null;
 }
 
-const isLaterRow = (change: Pick<AssistantChange, 'rev' | 'origin'>, here: Pick<GroupRow, 'rev' | 'origin'> | undefined): boolean =>
+/** A row in parts has its fields in `value`, beside what else is known of it. */
+const RULES: PartRules = { open: { value: {} } };
+
+const isLaterRow = (change: InParts, here: InParts | undefined): boolean =>
   !here || change.rev > here.rev || (change.rev === here.rev && change.origin > here.origin);
 
-const asRow = ({ id, rev, origin, value }: Pick<StoredRow, 'id' | 'rev' | 'origin' | 'value'>): GroupRow =>
-  ({ id, rev, origin, value: value === null ? undefined : JSON.parse(value) });
+const asRow = ({ id, rev, origin, value, parts }: StoredRow): GroupRow => ({
+  id, rev, origin, value: value === null ? undefined : JSON.parse(value), ...(parts === null ? {} : { parts: JSON.parse(parts) as PartTimes }),
+});
 
 export class GroupRows implements AssistantCopy {
   private readonly listeners = new Set<() => void>();
@@ -54,12 +59,23 @@ export class GroupRows implements AssistantCopy {
 
   /** Stores what is so on this machine from now on, unless it was already. With `rev` it counts as a change of that time. */
   put(kind: string, id: string, value: unknown, rev?: number): boolean {
-    return this.change(kind, id, JSON.stringify(value), rev);
+    const before = this.get(kind, id);
+    if (before && JSON.stringify(before.value) === JSON.stringify(value)) return false;
+    return this.change(kind, id, value, before, rev);
+  }
+
+  /** The same for a row in parts. `was` is what this machine had before, when the row knows of more than that already. */
+  putParts(kind: string, id: string, value: object, was?: object): boolean {
+    const row = changedHere(this.get(kind, id), value, { at: this.now(), origin: this.nodeId(), rules: RULES, was });
+    if (!row) return false;
+    this.write(kind, { id, ...row });
+    this.tell();
+    return true;
   }
 
   delete(kind: string, id: string): boolean {
-    const before = this.stored(kind, id);
-    return before !== undefined && before.value !== null && this.change(kind, id, null);
+    const before = this.get(kind, id);
+    return before?.value !== undefined && this.change(kind, id, undefined, before);
   }
 
   /** What a machine told of itself goes without a mark, because it is no longer in the group. */
@@ -124,9 +140,9 @@ export class GroupRows implements AssistantCopy {
         isAll = false;
         break;
       }
-      const { kind, id, rev, origin, value } = row;
-      changes.push({ kind, id, rev, origin, ...(value === null ? {} : { value: JSON.parse(value) }) });
-      bytes += (value?.length ?? 0) + id.length;
+      const { value, ...known } = asRow(row);
+      changes.push({ kind: row.kind, ...known, ...(value === undefined ? {} : { value }) });
+      bytes += (row.value?.length ?? 0) + (row.parts?.length ?? 0) + row.id.length;
       seq = row.seq;
     }
     return { changes, cursor: `${store} ${seq}`, isAll };
@@ -135,12 +151,16 @@ export class GroupRows implements AssistantCopy {
   take(changes: readonly AssistantChange[]): void {
     const taken = new Map<string, GroupRow[]>();
     this.db.transaction(() => {
-      for (const change of changes) {
-        const { kind, id, rev, origin, value } = change;
-        if (!isLaterRow(change, this.stored(kind, id))) continue;
-        this.write(kind, id, value === undefined ? null : JSON.stringify(value), rev, origin);
+      for (const { kind, ...change } of changes) {
+        const there: GroupRow = { ...change, value: change.value };
+        const here = this.get(kind, there.id);
+        const isInParts = here !== undefined && (here.parts !== undefined || there.parts !== undefined);
+        const row = isInParts ? joinedWith(here, there, this.nodeId(), RULES) : isLaterRow(there, here) ? there : undefined;
+        if (!row) continue;
+        const now: GroupRow = { ...row, id: there.id };
+        this.write(kind, now);
         const rows = taken.get(kind) ?? [];
-        rows.push({ id, rev, origin, value });
+        rows.push(now);
         taken.set(kind, rows);
       }
     })();
@@ -161,17 +181,16 @@ export class GroupRows implements AssistantCopy {
     return this.db.query<StoredRow, [string, string]>('SELECT * FROM mod_cluster_rows WHERE kind = ? AND id = ?').get(kind, id) ?? undefined;
   }
 
-  private change(kind: string, id: string, value: string | null, at?: number): boolean {
-    const before = this.stored(kind, id);
-    if (before && before.value === value) return false;
-    this.write(kind, id, value, Math.max(at ?? this.now(), (before?.rev ?? -1) + 1), this.nodeId());
+  private change(kind: string, id: string, value: unknown, before: GroupRow | undefined, at = this.now()): boolean {
+    this.write(kind, { id, rev: Math.max(at, (before?.rev ?? -1) + 1), origin: this.nodeId(), value });
     this.tell();
     return true;
   }
 
   /** The row gets the next number with it, so that the others are sent it. */
-  private write(kind: string, id: string, value: string | null, rev: number, origin: string): void {
-    this.db.query('INSERT OR REPLACE INTO mod_cluster_rows (kind, id, rev, origin, value) VALUES (?, ?, ?, ?, ?)').run(kind, id, rev, origin, value);
+  private write(kind: string, { id, rev, origin, value, parts }: GroupRow): void {
+    this.db.query('INSERT OR REPLACE INTO mod_cluster_rows (kind, id, rev, origin, value, parts) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(kind, id, rev, origin, value === undefined ? null : JSON.stringify(value), parts ? JSON.stringify(parts) : null);
   }
 
   private tell(): void {

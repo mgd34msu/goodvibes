@@ -35,7 +35,7 @@ function service() {
     tell: (_chat, { id, happened }) => put(id, happened.text),
     sayOutside: () => {},
     beginWaiting: () => {},
-    look: async (_chat, { id, things }) => { looks.push({ id, titles: things.map(({ title }) => title), state: 'works' }); },
+    look: async (_chat, { id, prompt }) => { looks.push({ id, titles: [...prompt.matchAll(/^## \d+\. (.*)$/gm)].map(([, title = '']) => title), state: 'works' }); },
     stateOf: (id) => looks.find((look) => look.id === id)?.state ?? 'gone',
     forget: () => {},
     lastWritten: () => [],

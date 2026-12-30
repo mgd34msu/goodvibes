@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { ClusterService, MemoryClusterMesh, createEphemeralClusterSecretStore, generateNodeKeyBundle } from '@goodvibes/mod-cluster';
 import { EncryptedSecretsStore } from '@goodvibes/secrets';
 import { sharedKeys } from './shared-keys.ts';
-import { SharedLists } from './shared-lists.ts';
+import { SharedLists, STAYS } from './shared-lists.ts';
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -69,7 +69,7 @@ async function twoMachines() {
   second.svc.rows.onChange(() => copy(second, first));
   const share = ({ svc, vault }: typeof first): SharedLists => {
     const lists = new SharedLists((_what, err) => { errors.push(err); });
-    const { changed } = lists.share(sharedKeys(vault, () => {}));
+    const { changed } = lists.share(sharedKeys(vault, () => {}, lists.placeOfKey));
     vault.onChanged = changed;
     lists.connect(svc);
     return lists;
@@ -105,6 +105,36 @@ test('a saved key comes to the other machine sealed, stands in no row, and what 
   expect(sent.length).toBeGreaterThan(0);
   for (const text of [...sent, ...kept]) expect(text).not.toContain('made-up');
   for (const text of [...sent, ...kept]) expect(text).not.toContain('CODEX');
+  expect(errors).toEqual([]);
+  await end();
+});
+
+test('the key of a server on one computer stays there, and goes from the machines that have got it before', async () => {
+  const { first, second, errors, share, end } = await twoMachines();
+  first.vault.set('speech.server.server-1', 'made-up-value-of-the-server');
+  await new Promise<void>((resolve) => { setImmediate(resolve); });
+  expect(second.vault.list()).toEqual([]);
+
+  const servers = new Map([['server-1', false]]);
+  const lists = share(first);
+  const { changed } = lists.share({
+    name: 'servers',
+    here: () => new Map([...servers].flatMap(([id, isOnlyHere]) => (isOnlyHere ? [] : [[id, 'one']]))),
+    markOf: (id) => (servers.get(id) ? STAYS : servers.has(id) ? 'one' : undefined),
+    read: () => ({}),
+    put: async () => new Map(),
+    remove: async () => {},
+    isOnlyHere: (id) => servers.get(id) === true,
+    ofKey: (name) => (name === 'speech.server.server-1' ? 'server-1' : undefined),
+  });
+  await until('it goes with its server', () => second.vault.has('speech.server.server-1'));
+
+  // As it was with those that had never told of the server itself.
+  first.svc.rows.delete('shared.servers', 'server-1');
+  servers.set('server-1', true);
+  changed();
+  await until('it is only on the first', () => !second.vault.has('speech.server.server-1'));
+  expect(first.vault.get('speech.server.server-1')).toBe('made-up-value-of-the-server');
   expect(errors).toEqual([]);
   await end();
 });

@@ -3,11 +3,13 @@ import { randomUUID } from 'node:crypto';
 import { homedir, userInfo } from 'node:os';
 import { z } from 'zod';
 import {
-  chatsOf, defineModule, type GoodVibesModule, isTimeZone, MOD_OWNER_PROFILE_DDL, type ModuleContext, textPiece, userTimeZone,
+  chatsOf, defineModule, type GoodVibesModule, isTimeZone, MOD_OWNER_PROFILE_DDL, type ModuleContext, type SharedListHandle, type ShareList, textPiece,
+  userTimeZone,
 } from '@goodvibes/contracts';
 import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { redactExportText } from '@goodvibes/redaction';
 import { postalAddressBattery, profilePersonLineBattery } from './batteries.ts';
+import { sharedProfile, type ProfileFields, type SharedNote } from './shared-profile.ts';
 
 export * from './batteries.ts';
 
@@ -580,6 +582,13 @@ export class OwnerProfileStore {
     readonly sessionId?: string | undefined;
   }): OwnerProfile {
     this.chats.ofCall(input.sessionId);
+    const profile = this.fill(input);
+    this.onListChanged?.();
+    return profile;
+  }
+
+  /** The same for what comes from another machine of the group. */
+  fill(input: ProfileFields | Parameters<OwnerProfileStore['update']>[0]): OwnerProfile {
     const stored = this.get();
     const field = (value: string | undefined, kept: string | undefined): string | undefined =>
       value === undefined ? kept : (value.trim() || undefined);
@@ -603,7 +612,6 @@ export class OwnerProfileStore {
         aliases_json = excluded.aliases_json,
         updated_at = excluded.updated_at
     `).run(displayName ?? '', email ?? null, phone ?? null, timezone ?? null, JSON.stringify(aliases), updatedAt);
-    this.onListChanged?.();
     return {
       ...(displayName !== undefined ? { displayName } : {}),
       ...(email !== undefined ? { email } : {}),
@@ -732,11 +740,27 @@ export class OwnerProfileStore {
       ?? this.db.query<{ id: string }, []>(
         'SELECT id FROM mod_owner_profile_notes WHERE deleted_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1',
       ).get()?.id;
-    if (!targetId) return { undoneId: null };
-    const changed = this.db.query('UPDATE mod_owner_profile_notes SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL')
-      .run(Date.now(), targetId).changes;
-    if (changed > 0) this.onListChanged?.();
-    return { undoneId: changed > 0 ? targetId : null };
+    if (!targetId || !this.deleteNote(targetId)) return { undoneId: null };
+    this.onListChanged?.();
+    return { undoneId: targetId };
+  }
+
+  deleteNote(id: string): boolean {
+    return this.db.query('UPDATE mod_owner_profile_notes SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL').run(Date.now(), id).changes > 0;
+  }
+
+  /** The notes for the other machines of the group, or the one with this id. */
+  sharedNotes(id?: string): Map<string, SharedNote> {
+    const rows = id === undefined
+      ? this.db.query<NoteRow, []>('SELECT * FROM mod_owner_profile_notes WHERE deleted_at IS NULL').all()
+      : this.db.query<NoteRow, [string]>('SELECT * FROM mod_owner_profile_notes WHERE deleted_at IS NULL AND id = ?').all(id);
+    return new Map(rows.map(asNote).map(({ id: own, deletedAt: _deletedAt, ...note }) => [own, note]));
+  }
+
+  /** One that was written on another machine of the group. */
+  keepNote(id: string, { section, text, disclosure, provenance, createdAt }: SharedNote): void {
+    this.db.query('INSERT OR REPLACE INTO mod_owner_profile_notes (id, section, text, disclosure, provenance, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, section, text, disclosure, provenance ?? null, createdAt);
   }
 
   /**
@@ -989,9 +1013,13 @@ function registerNotesTool(ctx: ModuleContext, getStore: () => OwnerProfileStore
 export function createOwnerProfileModule(
   db: Database,
   onStoreReady?: (store: OwnerProfileStore | null) => void,
-  options?: OwnerProfileStoreOptions,
+  options?: OwnerProfileStoreOptions & {
+    /** For what the other machines of the group are to have too. */
+    readonly shareList?: ShareList | undefined;
+  },
 ): GoodVibesModule {
   let store: OwnerProfileStore | null = null;
+  let shared: readonly SharedListHandle[] = [];
   const getStore = (): OwnerProfileStore => {
     if (!store) store = new OwnerProfileStore(db, options);
     return store;
@@ -1008,7 +1036,12 @@ export function createOwnerProfileModule(
     setup(ctx) {
       const ns = ctx.getStorageNamespace?.();
       ns?.registerOwnedTables(['mod_owner_profile', 'mod_owner_profile_notes']);
-      getStore().onListChanged = () => ctx.listChanged?.('owner');
+      const { shareList } = options ?? {};
+      shared = shareList ? sharedProfile(getStore, () => ctx.listChanged?.('owner')).map((list) => shareList(list)) : [];
+      getStore().onListChanged = () => {
+        ctx.listChanged?.('owner');
+        for (const list of shared) list.changed();
+      };
       onStoreReady?.(getStore());
       ctx.registerRpc({
         method: 'owner.get',
@@ -1101,6 +1134,8 @@ export function createOwnerProfileModule(
       registerNotesTool(ctx, getStore);
     },
     dispose() {
+      for (const list of shared) list.stop();
+      shared = [];
       onStoreReady?.(null);
       store = null;
     },

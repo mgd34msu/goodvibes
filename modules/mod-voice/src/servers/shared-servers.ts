@@ -3,7 +3,7 @@
  * chosen for a part of speech is the same one everywhere. Their keys go there with the other keys, and each machine asks a
  * server itself what it can do.
  */
-import { isThisComputer, SpeechServerSchema, type SharedList, type SpeechServer } from '@goodvibes/contracts';
+import { entryOfKey, isThisComputer, speechServerKey, SpeechServerSchema, type SharedList, type SpeechServer } from '@goodvibes/contracts';
 import { z } from 'zod';
 import type { OwnServers } from './own-servers.ts';
 
@@ -30,5 +30,7 @@ export function sharedServers(servers: () => OwnServers): SharedList {
       return 'put';
     },
     remove: async (id) => { await servers().remove(id, true); },
+    isOnlyHere: (id) => servers().listed().some((server) => server.id === id && isOnlyHere(server)),
+    ofKey: entryOfKey(speechServerKey(''), (id) => servers().listed().some((server) => server.id === id)),
   };
 }

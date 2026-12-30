@@ -590,11 +590,14 @@ describe('mod-cluster regression suite', () => {
         expect(ctx.nodeA.getConfigReplica().entries['automation.legitC']?.value).toBe('genuine');
 
         //    Second, prove legitimate node-c snapshot transfer succeeds cleanly (quota was NOT exhausted by Peer B!).
-        //    Partition node-c during setReplicatedConfig so automation.legitSnapshotC arrives ONLY via snapshot transfer!
+        //    Partition node-c during setReplicatedConfig, also from node-b, which would pass it on, so that
+        //    automation.legitSnapshotC arrives ONLY via snapshot transfer!
         ctx.mesh.setPartition('node-a', 'node-c', true);
+        ctx.mesh.setPartition('node-b', 'node-c', true);
         ctx.nodeC.setReplicatedConfig('automation.legitSnapshotC', 'snap-ok');
         expect(ctx.nodeA.getConfigReplica().entries['automation.legitSnapshotC']).toBeUndefined();
         ctx.mesh.setPartition('node-a', 'node-c', false);
+        ctx.mesh.setPartition('node-b', 'node-c', false);
         const chunksSent = ctx.nodeC.sendConfigSnapshot('node-a', 1);
         expect(chunksSent).toBeGreaterThanOrEqual(1);
         expect(ctx.nodeA.getConfigReplica().entries['automation.legitSnapshotC']?.value).toBe('snap-ok');

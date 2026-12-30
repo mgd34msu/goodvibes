@@ -99,6 +99,7 @@ function createFakeClient(
   const calls: Array<{ readonly method: string; readonly params: Record<string, unknown> }> = [];
   const fake = {
     getState: () => state,
+    serviceNow: () => Date.now(),
     openDrivers: async () => {},
     subscribeEvents: (fn: (env: EventEnvelope) => void) => {
       eventListeners.add(fn);

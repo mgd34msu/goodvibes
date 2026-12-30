@@ -24,6 +24,8 @@ interface LineEditor {
   prevRows?: number;
   /** The lines that the up arrow brings back, the newest first. */
   history?: string[];
+  /** Which of them is in the line, -1 for none. */
+  historyIndex?: number;
 }
 
 export function isLineEditor(rl: object): rl is LineEditor {

@@ -86,13 +86,13 @@
   place-items: center;
 }
 
+/* Wider than the text above them, so that they stand on one row */
 .gv-suggestions {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
   gap: 8px;
-  max-width: var(--reading-width);
-  margin: 12px auto 0;
+  margin-top: 12px;
 }
 
 /* The way into "Import conversations", and what is said in a chat that came from there */

@@ -70,6 +70,7 @@ function makeHarnessClient(
 
   const client = {
     getState: () => state,
+    serviceNow: () => Date.now(),
     subscribeEvents: (fn: (env: EventEnvelope) => void) => {
       eventListeners.add(fn);
       return () => { eventListeners.delete(fn); };

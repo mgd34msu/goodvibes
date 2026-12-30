@@ -420,15 +420,22 @@ export class CopiedChat {
 
   /**
    * Two machines that didn't see each other can have written a message in the same millisecond. Such messages stand in the
-   * order of their ids on all machines, and not in the one they came in, which is that of their numbers.
+   * order of their ids on all machines, each after the one it follows, and not in the order they came in, which is that of
+   * their numbers.
    */
   private orderSameTime(id: string): void {
     const { db, sessionId } = this;
-    const ids = db.query<{ id: string }, SQLQueryBindings[]>(`
-      SELECT id FROM messages WHERE session_id = ?1 AND created_at = (SELECT created_at FROM messages WHERE id = ?2) ORDER BY rowid
-    `).all(sessionId, ...this.keysOf(id)).map((message) => message.id);
-    const inOrder = ids.toSorted();
-    if (ids.every((one, at) => one === inOrder[at])) return;
+    const stored = db.query<{ id: string; parent_id: string | null }, SQLQueryBindings[]>(`
+      SELECT id, parent_id FROM messages WHERE session_id = ?1 AND created_at = (SELECT created_at FROM messages WHERE id = ?2) ORDER BY rowid
+    `).all(sessionId, ...this.keysOf(id));
+    if (stored.length < 2) return;
+    const left = stored.toSorted((a, b) => (a.id < b.id ? -1 : 1));
+    const inOrder: string[] = [];
+    while (left.length > 0) {
+      const next = left.findIndex((message) => !left.some((other) => other.id === message.parent_id));
+      inOrder.push(...left.splice(Math.max(next, 0), 1).map((message) => message.id));
+    }
+    if (stored.every((message, at) => message.id === inOrder[at])) return;
     for (const one of inOrder) {
       const row = db.query<Record<string, SQLQueryBindings>, [string]>('SELECT * FROM messages WHERE id = ?').get(one);
       if (!row) continue;

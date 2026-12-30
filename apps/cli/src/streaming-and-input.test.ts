@@ -645,6 +645,7 @@ describe('P1 High Fixes', () => {
     };
     const fakeClient = {
       getState: () => fakeState,
+      serviceNow: () => Date.now(),
       subscribeEvents: () => () => {},
       subscribeState: () => () => {},
       loadSessionDetail: async () => {},
@@ -934,6 +935,7 @@ describe('P2 & P3 Parity & Edge Cases', () => {
     };
     const fakeClient = {
       getState: () => fakeState,
+      serviceNow: () => Date.now(),
       subscribeEvents: (fn: (env: EventEnvelope) => void) => {
         listeners.add(fn);
         return () => listeners.delete(fn);

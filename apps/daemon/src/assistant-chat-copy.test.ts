@@ -112,15 +112,15 @@ test('what the assistant wrote on two machines that could not see each other is 
   expect(laptop.said().slice(2)).toEqual(both);
   expect(desktop.said().slice(2)).toEqual(both);
 
-  // In the same millisecond, and each machine has its own one first.
+  // In the same millisecond, and each machine has its own ones first. "0" follows "b".
   const at = Date.now() + 1000;
-  for (const [id, on] of [['b', laptop], ['a', desktop]] as const) {
-    on.sink.commit([{ sessionId: ASSISTANT_CHAT_ID, event: { type: 'message.upserted', message: { id, sessionId: ASSISTANT_CHAT_ID, role: 'user', content: id, deliveryState: 'sent', createdAt: at, updatedAt: at } } }]);
+  for (const [id, on, parentId] of [['b', laptop, undefined], ['0', laptop, 'b'], ['a', desktop, undefined]] as const) {
+    on.sink.commit([{ sessionId: ASSISTANT_CHAT_ID, event: { type: 'message.upserted', message: { id, sessionId: ASSISTANT_CHAT_ID, ...(parentId ? { parentId } : {}), role: 'user', content: id, deliveryState: 'sent', createdAt: at, updatedAt: at } } }]);
     on.sink.db.query('UPDATE messages SET created_at = ? WHERE id = ?').run(at, id);
   }
   exchange();
-  expect(laptop.said().slice(2)).toEqual([...both, 'a', 'b']);
-  expect(desktop.said().slice(2)).toEqual([...both, 'a', 'b']);
+  expect(laptop.said().slice(2)).toEqual([...both, 'a', 'b', '0']);
+  expect(desktop.said().slice(2)).toEqual([...both, 'a', 'b', '0']);
 });
 
 test('a reply shows on the other machine while it grows, and what its own machine wrote after all counts more than that it was cut off', () => {

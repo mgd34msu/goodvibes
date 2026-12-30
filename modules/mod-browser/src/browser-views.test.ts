@@ -57,7 +57,7 @@ describe('taking over the browser of an agent', () => {
     expect(clicks()).toBe(0);
 
     // The next one is done, once
-    expect((await step('browser_click', { pageId: first.pageId, selector: '#order' }).answer).output).not.toContain('taken over');
+    expect((await step('browser_click', { pageId: first.pageId, selector: '#order' }).answer).output).not.toContain('The user was in the browser');
     expect(clicks()).toBe(1);
     await module.dispose?.();
   });
@@ -73,7 +73,7 @@ describe('taking over the browser of an agent', () => {
     expect(seen.state?.control).toMatchObject({ who: 'here', isAgentWaiting: true });
     expect(clicks()).toBe(0);
     await call('browser.view.leave', { viewId: 'phone' });
-    expect((await answer).output).toContain('The user had taken over the browser');
+    expect((await answer).output).toContain('The user was in the browser');
     expect(clicks()).toBe(1);
     await module.dispose?.();
   });

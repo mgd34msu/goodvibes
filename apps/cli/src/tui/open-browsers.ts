@@ -57,7 +57,7 @@ const isPlain = (each: ChatsBrowser): boolean => !isAskedInBrowser(each) && each
 /** The rows that lead to the pages, for below the steps that used them. */
 export function browserStepRows(s: TuiSessionState, look: OfferedLook): readonly Line[] {
   return browsersHere(s).filter(isPlain).flatMap(({ sessionId: chat, agent }) => {
-    const text = `Show the browser${agent === undefined ? '' : ` of ${agent}`}`;
+    const text = `Show the browser${agent === undefined ? '' : ` of the agent "${agent}"`}`;
     return offeredRows({ replyId: `browser-step:${chat}`, reason: text, chat }, look)(text, 'browser');
   });
 }

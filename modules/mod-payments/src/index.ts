@@ -2033,7 +2033,7 @@ export function createPaymentsModule(
       const untilUserIsDone = async (sid: string, toolCtx: Parameters<NonNullable<CheckoutBrowserEngine['views']>['beforeStep']>[1]): Promise<void> => {
         const was = await options?.browserEngine?.()?.views?.beforeStep(sid, toolCtx);
         if (!was?.wasBusy) return;
-        throw new Error('The user had taken over the browser and used its pages, so this step was not done: they may have done themselves what it is for. Look at the page with browser_snapshot first, and at the purchase with payments_window_status. Then do only what is still to be done.');
+        throw new Error('The user did something in the browser since your last step, so this step was not done: they may have done themselves what it is for. Look at the page with browser_snapshot first, and at the purchase with payments_window_status. Then do only what is still to be done.');
       };
 
       const scrubToolOutputValue = (value: unknown, sidHint: string | undefined): unknown => {

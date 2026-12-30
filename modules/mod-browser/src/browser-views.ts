@@ -91,8 +91,8 @@ interface LookingWindow {
   acted: Promise<BrowserActed>;
 }
 
-export const WAS_THERE = 'The user had taken over the browser and has handed it back to you. What was typed or chosen there meanwhile is theirs.';
-export const WAS_BUSY = `${WAS_THERE} They used it since your last step, so this step was not done. This is the page as it is now; go on from here, and do only what is still to be done.`;
+export const WAS_THERE = 'The user was in the browser since your last step, and it is yours again. What was typed or chosen there meanwhile is theirs.';
+export const WAS_BUSY = `${WAS_THERE} They did something in it, so this step was not done. This is the page as it is now; go on from here, and do only what is still to be done.`;
 
 /** What the agent is told of the user before its step. */
 export interface UserWas {

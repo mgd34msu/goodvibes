@@ -380,6 +380,13 @@ export class GroupAssistant implements AssistantMachines {
     return lost.sort((a, b) => (b.lastOnAt ?? 0) - (a.lastOnAt ?? 0))[0];
   }
 
+  mayBeAtItToo(since: number): ReturnType<AssistantMachines['mayBeAtItToo']> {
+    const { svc } = this;
+    if (!svc) return undefined;
+    const lost = svc.rows.list(PLACE_KIND).find(({ id }) => id !== this.own && !svc.known.isOn(id) && (svc.known.lastOnAt(id) ?? 0) >= since);
+    return this.cutOffFrom() ?? (lost && { nodeId: lost.id, name: machineName(svc, lost.id) });
+  }
+
   async passOn(method: string, given: unknown, signal: AbortSignal | undefined): Promise<unknown> {
     const params = withId(method, given);
     for (;;) {

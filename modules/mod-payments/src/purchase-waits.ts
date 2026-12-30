@@ -3,6 +3,7 @@ import {
   isAllowedApprovalTransport,
   isWithoutRate,
   NOT_CONFIRMED_IN_TIME,
+  ORDERED_ELSEWHERE,
   WAITS_FOR_CONFIRMATION_MS,
   type PaymentEntryTransport,
   type PurchaseWindowManager,
@@ -57,6 +58,8 @@ export interface PurchaseHost {
   readonly started: () => Promise<void>;
   /** Whether what this session was at before a restart goes on here, once that is known. Another machine may have taken it over. */
   readonly goesOnHere: (sessionId: string) => Promise<boolean>;
+  /** The machine that can't be reached and may have gone on with the same purchase, by its name. */
+  readonly mayBeOrderedOn: (win: Pick<PurchaseWindowRecord, 'sessionId' | 'createdAt'>) => string | undefined;
   /** The service is being ended. */
   readonly isEnding: () => boolean;
 }
@@ -147,7 +150,17 @@ export class PurchaseWaits {
     });
     if (!decided) throw new Error('Not bought. The question about it was taken back.');
     if (decided.state !== 'approved') throw new Error(`Not bought. ${decided.resolutionNote ?? 'It was cancelled.'}`);
-    return decided;
+    const resolutionNote = this.noteFor(decided);
+    return resolutionNote ? { ...decided, resolutionNote } : decided;
+  }
+
+  /** What the agent is told with a purchase it may make now. */
+  private noteFor(win: PurchaseWindowRecord): string {
+    const other = this.host.mayBeOrderedOn(win);
+    return [
+      win.resolutionNote,
+      other && `${other} can't be reached and may have ordered this too. Look at the orders at the shop first. When it is there, don't order it again, but cancel this purchase.`,
+    ].filter(Boolean).join(' ');
   }
 
   /** A purchase that waits already and is the same one, so it is not asked about and bought twice. */
@@ -354,8 +367,9 @@ export class PurchaseWaits {
 
   private howToGoOn(win: PurchaseWindowRecord): string {
     const what = `the purchase at ${win.merchantName} for ${formatMinorUnits(win.totalMinor, win.currency)} (${win.summary}; windowId ${win.id})`;
+    if (win.resolutionNote === ORDERED_ELSEWHERE) return `Not bought here: ${what}. ${ORDERED_ELSEWHERE} Don't open it again, and don't tell the user that it was not bought.`;
     return win.state === 'approved'
-      ? `Go on with ${what}. ${win.resolutionNote ?? ''} Take it to the end now: if the shop's checkout is no longer open, open it again. Fill in the card with payments_window_fill_card and send the order with payments_window_submit_order, both with this windowId. Nothing more is asked.`
+      ? `Go on with ${what}. ${this.noteFor(win)} Take it to the end now: if the shop's checkout is no longer open, open it again. Fill in the card with payments_window_fill_card and send the order with payments_window_submit_order, both with this windowId. Nothing more is asked.`
       : `Not bought: ${what}. ${win.resolutionNote ?? ''} Don't open it again. Go on without it and say that it was not bought.`;
   }
 }

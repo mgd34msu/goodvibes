@@ -21,10 +21,10 @@ export interface AnsweredTurn extends TurnExecutionContext {
   readonly effort?: string | undefined;
 }
 
-export class AnswersInCalls {
-  /** The messages that came out of a call. */
-  private readonly said = new Set<string>();
+/** The id of a message that came out of a call says so, as another machine may be the one that answers it. */
+const FROM_CALL = 'call-';
 
+export class AnswersInCalls {
   constructor(
     private readonly sink: EventSink,
     private readonly live: Pick<DaemonLiveServices, 'assistant' | 'voice'>,
@@ -33,14 +33,12 @@ export class AnswersInCalls {
 
   /** The id for a message that is about to go out of a call. Its reply can begin before the sender hears of it. */
   newMessage(): string {
-    const id = randomUUID();
-    this.said.add(id);
-    return id;
+    return `${FROM_CALL}${randomUUID()}`;
   }
 
   /** The turn as it is answered in a call, when it is one of a message that was said there. */
   forTurn(turn: TurnExecutionContext): AnsweredTurn | undefined {
-    return this.said.has(turn.userMessageId) ? this.withChosen(turn) : undefined;
+    return turn.userMessageId.startsWith(FROM_CALL) ? this.withChosen(turn) : undefined;
   }
 
   /** The turn on the model that was chosen for calls. Nothing when the chat's own model answers it as it is. */

@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import type { AutonomyLevel, EventEnvelope, ModuleContext, ModuleToolRegistration } from '@goodvibes/contracts';
+import type { AutonomyLevel, EventEnvelope, ModuleContext, ModuleToolRegistration, SharedList } from '@goodvibes/contracts';
 import {
   CardMaterialRedactor,
   createPaymentsModule,
@@ -166,6 +166,7 @@ function makeHost(levels: Record<string, AutonomyLevel>, waitMs: number) {
     changed: () => {},
     started: async () => {},
     goesOnHere: async () => true,
+    mayBeOrderedOn: () => undefined,
     isEnding: () => false,
   };
   return {
@@ -525,6 +526,51 @@ describe('mod-payments governed agent tools', () => {
       expect(outdated.text).toContain('There is no exchange rate for EUR');
       user.answer(outdated.windowId, 'declined');
       expect((await cup).isError).toBe(true);
+    } finally {
+      await mod.dispose?.();
+      db.close();
+    }
+  });
+
+  test('what waits here is over once another machine that was at the same has sent its order, and nothing else is', async () => {
+    const db = new Database(':memory:');
+    const user = makeHost({ assistant: 'yolo' }, 600_000);
+    let handle: PaymentsRuntimeHandle | null = null;
+    const lists = new Map<string, SharedList>();
+    const mod = createPaymentsModule(db, {
+      purchaseHost: user.host,
+      cardSecrets: memorySecrets(),
+      resolveEntryTransport: () => 'local-webui',
+      isKnownSession: (sid) => sid === 'assistant',
+      onReady: (h) => { handle = h; },
+      shareList: (list) => {
+        lists.set(list.name, list);
+        return { changed: () => {}, stop: () => {} };
+      },
+    });
+    const harness = makeHarness();
+
+    try {
+      await mod.setup(harness.ctx);
+      const card = (handle! as PaymentsRuntimeHandle).store.registerProfile({ label: 'Card', brand: 'Visa', last4: '3333', expMonth: 11, expYear: 2099, spendLimitUsd: 500 });
+      const buy = (totalMinor: number) => harness.callTool('payments_window_open', {
+        profileId: card.id, merchantName: 'Acme', merchantDomain: 'shop.acme.test', summary: 'Lamp', totalMinor,
+      }, 'assistant');
+      const [lamp, other] = [buy(4000), buy(2500)];
+      await user.nextQuestion();
+      const { windowId } = await user.nextQuestion();
+
+      const at = Date.now() + 1;
+      lists.get('orders')!.put('pur_there', {
+        profileId: card.id, merchant: 'Acme', amountUsd: 40, currency: 'USD', amountMinor: 4000, fxRateToUsd: null, note: 'Lamp', createdAt: at, unconfirmed: true,
+        purchase: {
+          id: 'pwin_there', sessionId: 'assistant', profileId: card.id, merchantName: 'Acme', merchantDomain: 'shop.acme.test', summary: 'The lamp',
+          totalMinor: 4000, currency: 'USD', amountUsd: 40, isBought: false, createdAt: at, expiresAt: at + 600_000,
+        },
+      });
+      expect(await lamp).toMatchObject({ isError: true, output: expect.stringContaining('It was ordered on another computer meanwhile.') });
+      user.answer(windowId, 'confirmed');
+      expect(JSON.parse((await other).output)).toMatchObject({ state: 'approved', totalMinor: 2500 });
     } finally {
       await mod.dispose?.();
       db.close();

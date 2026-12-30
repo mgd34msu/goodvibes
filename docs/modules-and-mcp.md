@@ -26,6 +26,8 @@ When a module that is switched on does not start, GoodVibes runs without it, and
 
 GitHub needs no module. It can also be a GitHub Enterprise Server or a company's own address at `ghe.com`: enter the address as it stands in the browser, together with an access token made there. Lists, checks, new pull requests and issues, reviews and the watch on what you push then are of that server.
 
+The agent can open pull requests and issues too: in the repository of its project, or in another one that you name, at GitHub, GitLab, Forgejo, Gitea, Bitbucket and Azure DevOps, and issues also at Jira and Linear. It uses the sign-in you entered for the service. Whether you are asked first depends on the [autonomy level](autonomy-and-permissions.md), as with everything it sends.
+
 ### Memory, Knowledge & Reuse (6)
 
 | Module | Package | Capabilities |

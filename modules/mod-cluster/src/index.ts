@@ -25,8 +25,13 @@ import {
 import type { ClusterClock } from './clock.ts';
 import { AddressCards } from './address-cards.ts';
 import { EarlierMachines, LEAD } from './earlier-machines.ts';
+import { providerSurface, surfaceIdFor, type ClusterConsumerGate } from './election.ts';
 import { Farewells, HEARD_MS } from './farewells.ts';
+import { GroupCalls } from './group-calls.ts';
+import { GroupCopies } from './group-copies.ts';
 import { GroupJoining } from './group-joining.ts';
+import { GroupRows } from './group-rows.ts';
+import { KnownMachines } from './known-machines.ts';
 import { MAX_MACHINE_NAME_CHARS } from './machine-names.ts';
 import { MemberWorkers } from './member-workers.ts';
 import { MeshLinks } from './mesh-links.ts';
@@ -49,6 +54,9 @@ export * from './protocol-envelope.ts';
 export * from './authority-record.ts';
 export * from './config-replication.ts';
 export * from './election.ts';
+export * from './group-calls.ts';
+export * from './group-copies.ts';
+export * from './group-rows.ts';
 export * from './mesh-transport.ts';
 export * from './job-lease.ts';
 export * from './memory-replication.ts';
@@ -339,6 +347,17 @@ export class ClusterCoordinator {
   }
 }
 
+export interface ListedMachine extends ClusterNodeRecord {
+  /** Missing for one that isn't in the group. */
+  readonly isConnected?: boolean;
+  /** For one that isn't in the group: whether its access token is stored here. */
+  readonly hasToken?: boolean;
+  /** For one that isn't connected: when any machine of the group last heard of it. */
+  readonly lastOnAt?: number;
+  /** For one that isn't connected: why it can't be turned on over the network now, and what helps. */
+  readonly whyNoWake?: string;
+}
+
 export interface ClusterServiceOptions {
   readonly nodeId?: string | undefined;
   readonly label?: string | undefined;
@@ -354,6 +373,8 @@ export interface ClusterServiceOptions {
 const DEFAULT_CLUSTER_HEARTBEAT_INTERVAL_MS = 20_000;
 const ADDRESSES_KIND = 'node.addresses';
 const LEFT_LEAD_KEY = 'lead.left';
+/** Stays with one machine, and isn't spread among them like the others. */
+const ASSISTANT = providerSurface('custom', 'assistant');
 
 /** How busy this computer is, from 0 to 100, over the last minute. */
 const ownLoad = (): number => Math.min(100, Math.round((loadavg()[0]! / availableParallelism()) * 100));
@@ -383,6 +404,16 @@ export class ClusterService {
   readonly group: ClusterGroupRuntime;
   readonly joining: GroupJoining;
   readonly earlier: EarlierMachines;
+  /** What every machine of the group knows. */
+  readonly rows: GroupRows;
+  /** The names of the keys that go to all machines of the group. */
+  readonly keyRows: GroupRows;
+  readonly copies: GroupCopies;
+  /** What the machines have each other do. */
+  readonly calls = new GroupCalls();
+  readonly known: KnownMachines;
+  /** Called when a machine has come into the group or gone from it, this one too. What it told is still known then. */
+  readonly onMembers = new Set<() => void>();
   /** Called when something that the machine screens show has changed. */
   onChanged: (() => void) | undefined;
   private readonly cards: AddressCards;
@@ -390,6 +421,7 @@ export class ClusterService {
   private readonly farewells: Farewells;
   /** The other machines of the group as of its last change. */
   private knownMembers: readonly string[];
+  private toldMembers = '';
   private isLeaving = false;
   private shown = '';
   private wsMesh: WsMeshTransport | null = null;
@@ -516,6 +548,23 @@ export class ClusterService {
       takeCards: (cards) => { for (const card of cards) this.cards.hear(card); },
     });
     this.workers.sync();
+    const now = (): number => (options?.clock ?? Date).now();
+    this.rows = new GroupRows(db, () => this.group.nodeId, now);
+    this.keyRows = new GroupRows(db, () => this.group.nodeId, now, 'mod_cluster_keys');
+    this.copies = new GroupCopies(db, (err) => {
+      if (!this.disposed) console.error('What another machine of the group has could not be copied:', err instanceof Error ? err.message : err);
+    });
+    this.copies.add('group', this.rows);
+    this.known = new KnownMachines({
+      nodeId: this.group.nodeId,
+      rows: this.rows,
+      calls: this.calls,
+      isInGroup: () => !this.disposed && this.group.isInGroup(),
+      isMember: (nodeId) => this.group.isInGroup() && this.memberKeys().has(nodeId),
+      nameOf: (nodeId) => this.coordinator.listNodes().find(({ id }) => id === nodeId)?.label ?? 'That machine',
+      heardAt: (nodeId) => this.coordinator.listNodes().find(({ id }) => id === nodeId)?.lastHeartbeatAt ?? 0,
+      linked: () => this.connectedPeerIds(),
+    });
 
     // Refresh worker node liveness whenever verified encrypted mesh traffic arrives from a peer.
     this.unsubEnvelopeLiveness = this.group.onEnvelope((env) => {
@@ -553,6 +602,7 @@ export class ClusterService {
         this.emitHeartbeatNow();
         // The computer may have changed its network.
         this.cards.tell(this.ownAddresses());
+        this.tellNetworkCards();
       }, Math.max(100, Math.floor(intervalMs)));
       unrefTimer(this.heartbeatTimer);
     }
@@ -560,6 +610,7 @@ export class ClusterService {
 
   /** Opens the listener and the links to the other machines again that were open when GoodVibes ended. */
   openLinksAgain(): void {
+    this.tellNetworkCards();
     this.links.start();
     this.workers.sync();
     this.farewells.start();
@@ -630,7 +681,7 @@ export class ClusterService {
   }
 
   /** The machines that are connected and have been heard of lately; one that is frozen keeps its connection open. */
-  private connectedPeerIds(): string[] {
+  connectedPeerIds(): string[] {
     return this.wsMesh?.connectedPeerIds().filter((peerId) => !this.links.isSilent(peerId)) ?? [];
   }
 
@@ -648,6 +699,9 @@ export class ClusterService {
       created.onPeerDisconnected((peerId) => {
         this.links.disconnected(peerId);
         this.earlier.lost(peerId);
+        this.copies.lost(peerId);
+        this.calls.lost(peerId);
+        if (!this.disposed) this.known.lost(peerId);
       });
       try {
         this.group.attachTransport(created);
@@ -663,6 +717,10 @@ export class ClusterService {
         this.earlier.linked(peerId);
         this.cards.tell(this.ownAddresses());
         this.cards.greet(peerId);
+        this.copies.met(peerId);
+        this.known.met(peerId);
+        // It may be the first of a group that has just been made.
+        this.tellNetworkCards();
       });
       this.links.watch();
     }
@@ -747,11 +805,21 @@ export class ClusterService {
    * Those that take work or could. One that was just turned off still counts as there for a minute, but isn't connected.
    * One that was entered by hand takes only workflow steps, and only with its access token.
    */
-  listMachines(staleAfterMs?: number): (ClusterNodeRecord & { readonly isConnected?: boolean; readonly hasToken?: boolean })[] {
+  listMachines(staleAfterMs?: number): ListedMachine[] {
     const others = this.otherMembers();
-    return this.coordinator.listNodes(staleAfterMs).map((node) => (
-      others.has(node.id) ? { ...node, isConnected: this.isPeerReachableOnMesh(node.id) } : { ...node, hasToken: this.workers.hasToken(node.id) }
-    ));
+    return this.coordinator.listNodes(staleAfterMs).map((node) => {
+      if (!others.has(node.id)) return { ...node, hasToken: this.workers.hasToken(node.id) };
+      if (this.isPeerReachableOnMesh(node.id)) return { ...node, isConnected: true };
+      const lastOnAt = this.known.lastOnAt(node.id);
+      const whyNoWake = this.known.whyNoWake(node.id);
+      return { ...node, isConnected: false, ...(lastOnAt ? { lastOnAt } : {}), ...(whyNoWake ? { whyNoWake } : {}) };
+    });
+  }
+
+  private tellNetworkCards(): void {
+    void this.known.tellCards().catch(() => {
+      // The database is just being closed. It is told with the next start.
+    });
   }
 
   /** Whether a machine takes work from the others: for one of the group on all of its machines, for another one here. */
@@ -820,12 +888,39 @@ export class ClusterService {
   /** A machine that was removed from the group while it was away doesn't know it yet. */
   private noticeRemoved(): void {
     const others = this.otherMembers();
+    const members = JSON.stringify([this.group.isInGroup(), ...[...others.keys()].sort()]);
+    if (members !== this.toldMembers) {
+      this.toldMembers = members;
+      for (const listener of [...this.onMembers]) listener();
+    }
     for (const nodeId of this.knownMembers) {
       if (others.has(nodeId)) continue;
+      this.copies.forget(nodeId);
+      this.rows.forgetMachine(nodeId);
       const tombstones = this.group.tombstonesOf(nodeId);
       if (tombstones[0]?.revoked?.reason !== LEFT_REASON) this.farewells.removed(nodeId, tombstones, this.links.addressesOf(nodeId));
     }
     this.knownMembers = [...others.keys()];
+  }
+
+  /** The other machines of the group, also those that are off. */
+  otherMemberIds(): readonly string[] {
+    return this.group.isInGroup() ? [...this.otherMembers().keys()] : [];
+  }
+
+  /** From now on this machine is one of those that may have the assistant. */
+  shareAssistant(gate: Required<Pick<ClusterConsumerGate, 'start' | 'stop' | 'rules'>>): void {
+    this.group.registerGate({ id: 'assistant', surface: ASSISTANT, ...gate });
+  }
+
+  /** The machine that has the assistant, as far as this one hears of it. */
+  assistantHolder(): string | undefined {
+    return this.group.leadOf(surfaceIdFor(ASSISTANT));
+  }
+
+  /** Before this machine ends: another one has it from now on. */
+  giveUpAssistant(): void {
+    this.group.giveUpLead(surfaceIdFor(ASSISTANT));
   }
 
   private closeMesh(): void {
@@ -995,6 +1090,9 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
         'mod_cluster_fencing_tokens',
         'mod_cluster_job_leases',
         'mod_cluster_job_claims',
+        'mod_cluster_rows',
+        'mod_cluster_keys',
+        'mod_cluster_copied',
       ]);
       getService().onChanged = () => ctx.listChanged?.('machines');
 

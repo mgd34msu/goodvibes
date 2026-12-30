@@ -196,6 +196,8 @@ export function createDaemonStopper(deps: {
   readonly channelReplies: Pick<ChannelReplies, 'allSent'>;
   /** Undefined when there is no need to wait for another machine. */
   readonly handOverChats: () => ChatsHandover | undefined;
+  /** Gives the other machines the rest of the assistant's chat, once no reply runs any more, and lets one of them go on. */
+  readonly handOverAssistant: () => Promise<void>;
   readonly nativeDriver: NativeAgentDriver | undefined;
   readonly claudeDriver: ClaudeCodeAgentDriver | undefined;
   readonly drivers: DriverRegistry;
@@ -232,6 +234,7 @@ export function createDaemonStopper(deps: {
     idleDriverSessions,
     channelReplies,
     handOverChats,
+    handOverAssistant,
     nativeDriver,
     claudeDriver,
     drivers,
@@ -346,6 +349,7 @@ export function createDaemonStopper(deps: {
             .catch(() => {}),
         ),
       ]);
+      await runBoundedPhase([handOverAssistant()]);
       for (const fid of [...subscriptionFlows.activeSubscriptionFlows.keys()]) {
         try { subscriptionFlows.cleanupSubscriptionFlow(fid); } catch { /* ignore */ }
       }

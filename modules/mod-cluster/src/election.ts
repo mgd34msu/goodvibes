@@ -471,6 +471,17 @@ export interface ClusterConsumerGate {
   readonly surface: ClusterSurfaceKey;
   start(): Promise<void>;
   stop(): Promise<void>;
+  /** For a surface that stays with one machine and isn't spread among them. */
+  readonly rules?: GateRules | undefined;
+}
+
+export interface GateRules {
+  /** The machine that has the surface whenever it is on. */
+  owner(): string | undefined;
+  /** Whether this machine has what the surface is for. */
+  isAble(): boolean;
+  /** Whether it has all it needs to take the surface, when nobody has it or from the machine that has it. */
+  isReady(): boolean;
 }
 
 export interface ElectionTiming {
@@ -532,6 +543,12 @@ export interface ElectionNodeOptions {
   readonly mayHandOn?: ((surfaceId: string, nodeId: string) => boolean) | undefined;
   /** How much this machine counts as holding when it is settled who takes that surface; undefined for what it holds. */
   readonly holdingsFor?: ((surfaceId: string) => number | undefined) | undefined;
+  /** The machine that has this surface whenever it is on, whatever version the others have. */
+  readonly ownerOf?: ((surfaceId: string) => string | undefined) | undefined;
+  /** Whether this machine has all it needs to take that surface from the one that has it. */
+  readonly mayTakeOver?: ((surfaceId: string) => boolean) | undefined;
+  /** Whether this machine has what that surface is for at all. */
+  readonly isAble?: ((surfaceId: string) => boolean) | undefined;
 }
 
 export interface SurfaceElectionSnapshot {
@@ -1031,6 +1048,25 @@ export class ElectionNode {
     });
   }
 
+  /** Above 0 when `a` may take the surface from `b`: it belongs to that machine, or that one has a newer version. */
+  private compareClaims(a: ClusterRankable, b: ClusterRankable, surfaceId: string): number {
+    const owner = this.opts.ownerOf?.(surfaceId);
+    if (owner !== undefined && a.nodeId !== b.nodeId) {
+      if (a.nodeId === owner) return 1;
+      if (b.nodeId === owner) return -1;
+    }
+    return compareVersions(a.version, b.version);
+  }
+
+  /** Which of two that both have the surface keeps it. */
+  private compareHolders(a: ClusterRankable, b: ClusterRankable, surfaceId: string): number {
+    return -this.compareClaims(a, b, surfaceId) || compareStableRank(a, b, surfaceId);
+  }
+
+  private isAble(surfaceId: string): boolean {
+    return !this.givenUp.has(surfaceId) && this.opts.isAble?.(surfaceId) !== false;
+  }
+
   private evaluateSurface(tracker: SurfaceTracker, nowMono: number): void {
     // Terminal `fenced` surfaces NEVER contest or start again; `resigning` surfaces never re-enter resignation.
     if (tracker.state === 'fenced' || tracker.state === 'resigning') {
@@ -1059,17 +1095,21 @@ export class ElectionNode {
         void this.enqueueResign(tracker, 'suspend').catch(() => {});
         return;
       }
+      if (!this.isAble(tracker.surfaceId)) {
+        void this.enqueueResign(tracker, 'rebalance').catch(() => {});
+        return;
+      }
       // 1. Split-brain dual-master check using STABLE rank (no holdings tier -> guaranteed agreement)
       for (const other of activeHolders) {
-        if (compareStableRank(other, selfRank, tracker.surfaceId) < 0) {
+        if (this.compareHolders(other, selfRank, tracker.surfaceId) < 0) {
           tracker.holderNodeId = other.nodeId;
           void this.enqueueResign(tracker, 'split-brain').catch(() => {});
           return;
         }
       }
-      // 2. Strict newer-version preemption check (only actively contesting or holding peers may preempt)
+      // 2. Strict preemption check (only actively contesting or holding peers may preempt)
       for (const peer of contestingPeers) {
-        if (compareVersions(peer.version, this.opts.version) > 0) {
+        if (this.compareClaims(peer, selfRank, tracker.surfaceId) > 0) {
           void this.enqueueResign(tracker, 'preempted').catch(() => {});
           return;
         }
@@ -1078,7 +1118,7 @@ export class ElectionNode {
       //    against observed ledger holdings floor, and the node-wide yield cooldown slot is available.
       const sameVersionIdle = rebalanceEligiblePeers.find(
         (p) =>
-          compareVersions(p.version, this.opts.version) === 0 &&
+          this.compareClaims(p, selfRank, tracker.surfaceId) === 0 &&
           localHoldings - effectivePeerHoldings(p) >= this.timing.yieldRebalanceGap &&
           this.opts.mayHandOn?.(tracker.surfaceId, p.nodeId) !== false,
       );
@@ -1133,11 +1173,11 @@ export class ElectionNode {
     const occupyingHolders = activeHolders.length > 0 ? activeHolders : drainingHolders;
     if (occupyingHolders.length > 0) {
       // Sort holders by stable rank to identify authoritative holder
-      const bestHolder = [...occupyingHolders].sort((a, b) => compareStableRank(a, b, tracker.surfaceId))[0]!;
+      const bestHolder = [...occupyingHolders].sort((a, b) => this.compareHolders(a, b, tracker.surfaceId))[0]!;
       tracker.holderNodeId = bestHolder.nodeId;
       tracker.leaseExpiresAtMono = bestHolder.lastSeenMono + this.timing.peerTimeoutMs;
-      // Only contest an active or draining holder if WE have a strictly newer build version
-      if (compareVersions(this.opts.version, bestHolder.version) <= 0) {
+      // Only contest an active or draining holder if the surface is OURS or we have a strictly newer build version
+      if (this.compareClaims(selfRank, bestHolder, tracker.surfaceId) <= 0 || this.opts.mayTakeOver?.(tracker.surfaceId) === false) {
         if (tracker.starting) {
           void this.enqueueTransition(tracker, 'standby').catch(() => {});
         } else {
@@ -1154,14 +1194,14 @@ export class ElectionNode {
 
     // No active holder (or we have strictly newer version): evaluate spread rank among active contestants
     const candidates: ClusterSpreadRankable[] = [
-      ...(this.givenUp.has(tracker.surfaceId) ? [] : [selfRank]),
+      ...(this.isAble(tracker.surfaceId) ? [selfRank] : []),
       ...contestingPeers.map((p) => ({
         nodeId: p.nodeId,
         version: p.version,
         holdings: effectivePeerHoldings(p),
       })),
     ];
-    candidates.sort((a, b) => compareSpreadRank(a, b, tracker.surfaceId));
+    candidates.sort((a, b) => -this.compareClaims(a, b, tracker.surfaceId) || compareSpreadRank(a, b, tracker.surfaceId));
     const best = candidates[0];
 
     if (best?.nodeId !== this.opts.nodeId) {

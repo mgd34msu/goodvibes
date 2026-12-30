@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite';
 import { afterAll, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -132,4 +133,19 @@ test('a reply shows on the other machine while it grows, and what its own machin
   exchange();
   expect(desktop.said()).toEqual(['Tell me a story', '> Once upon a time there was a fox.']);
   expect(laptop.said()).toEqual(desktop.said());
+});
+
+test('a machine goes on when another one vanishes in the middle of the copy, also after another thread has written', () => {
+  const laptop = machine('laptop-3');
+  laptop.own.isHere = true;
+  laptop.openChat();
+  laptop.send('first');
+  laptop.finish('one');
+  expect(laptop.copy.changesSince(undefined, 1).isAll).toBe(false);
+  const other = new Database(join(laptop.folder, '../goodvibes.db'));
+  other.exec('PRAGMA user_version = 7');
+  other.close();
+  laptop.send('second');
+  laptop.finish('two');
+  expect(laptop.said()).toEqual(['first', '> one', 'second', '> two']);
 });

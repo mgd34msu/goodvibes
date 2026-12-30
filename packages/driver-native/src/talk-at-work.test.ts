@@ -86,6 +86,7 @@ async function chat(tool: () => Promise<string>) {
   /** What the reply shows, with a line where it goes on below a message. */
   let shown = '';
   const kept: ConversationMessage[] = [];
+  const unanswered = Promise.withResolvers<string>();
   const callbacks: NativeDriverTurnCallbacks = {
     userMessageId: 'first',
     assistantMessageId: 'reply',
@@ -98,11 +99,15 @@ async function chat(tool: () => Promise<string>) {
       shown += '\n---\n';
       return 'below';
     },
+    onUnanswered: (error) => {
+      unanswered.resolve(String(error));
+      return 'after';
+    },
   };
   const reply = session.sendTurn('Build it.', callbacks, new AbortController().signal);
   const write = (messageId: string, written: string, more: Partial<SteeredMessage> = {}): Promise<void> | undefined =>
     session.steer?.(written, undefined, true, undefined, { messageId, written, onAccepted: () => {}, ...more });
-  return { next, begun: begun.promise, reply, write, kept, shown: () => shown, dispose: async () => {
+  return { next, begun: begun.promise, reply, write, kept, unanswered: unanswered.promise, shown: () => shown, dispose: async () => {
     await session.stop();
     driver.dispose();
   } };
@@ -136,6 +141,28 @@ describe('talking to the agent while it works', () => {
     expect(shown()).toBe('I build it.\n---\nStill at it.\n\nIt is built.');
     expect(kept.find(({ id }) => id === 'question')).toMatchObject({ role: 'user', written: 'How far are you?', takenIn: 'to-answer' });
     expect(kept.find(({ endsCall }) => endsCall)).toMatchObject({ endsCall: 'call_1', turnMessageId: 'reply' });
+    await dispose();
+  });
+
+  test('a question that gets no answer ends nothing: the tool goes on, and the model is asked again with its result', async () => {
+    const built = Promise.withResolvers<string>();
+    const { next, begun, reply, write, unanswered, dispose } = await chat(() => built.promise);
+    const first = await next();
+    await first.call('call_1', 'build');
+    await first.end('tool_calls');
+    await begun;
+
+    await write('question', 'How far are you?');
+    await (await next()).end();
+    expect(await unanswered).toContain('nothing in it');
+
+    built.resolve('no errors');
+    const third = await next();
+    expect(third.last).toContain('How far are you?');
+    expect(third.last).toContain('no errors');
+    await third.say('It is built.');
+    await third.end();
+    expect(await reply).toMatchObject({ content: 'It is built.', cancelled: false });
     await dispose();
   });
 

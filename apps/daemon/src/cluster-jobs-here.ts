@@ -9,6 +9,7 @@ import {
   PermissionModeSchema,
   RefusedError,
   unrefTimer,
+  writtenOf,
   type AutonomyLevel,
   type DriverId,
   type PermissionMode,
@@ -37,7 +38,6 @@ import { GO_ON, GoesOnHere, GoOnSchema, messagesOfJob, ProgramSchema, taskId, ty
 import { BETWEEN_REPLIES, toAgentIn, type ClusterLink } from './cluster-jobs-elsewhere.ts';
 import { holdToStartedFrom, keepReadTexts, StartedFromSchema, type ReadTexts } from './cluster-started-from.ts';
 import { goesOnAfterRestart } from './cut-off-work.ts';
-import { writtenOf } from './failed-reply.ts';
 import type { ClusterRuntimePort } from './opt-in-ports.ts';
 import { QuestionsOfWork } from './questions-of-work.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
@@ -688,7 +688,7 @@ export class JobsHere {
         case 'message.upserted':
           if (event.message.sessionId !== sessionId || event.message.role !== 'assistant') return;
           // It goes on below what was written into it, or in another turn.
-          job.written.set(event.message.id, { turnId: event.message.turnId ?? '', text: event.message.content });
+          job.written.set(event.message.id, { turnId: event.message.turnId ?? '', text: writtenOf(event.message) });
           this.sendText(job, event.message.id);
           return;
         case 'turn.delta':

@@ -1,8 +1,7 @@
-import type { MessageRecord } from '@goodvibes/contracts';
+import { writtenOf, type MessageRecord } from '@goodvibes/contracts';
 import type { TurnOutcome } from '@goodvibes/contracts/rpc-parts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { CutOffWork } from './cut-off-work.ts';
-import { writtenOf } from './failed-reply.ts';
 
 interface TurnOutcomeDeps {
   readonly sink: EventSink;

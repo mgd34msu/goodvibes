@@ -3,7 +3,7 @@
  * said in it last, and before a session takes a message of it, it gets what was said on the others. When a machine goes
  * away while it works on a reply, another one tells the chat.
  */
-import { isInConversation, isWrittenByUser, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
+import { isInConversation, isWrittenByUser, writtenOf, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { ExposureTracker, PolicyGate } from '@goodvibes/policy';
 import { z } from 'zod';
@@ -373,7 +373,7 @@ export class SharedChats implements ChatSharer {
   }
 
   private keepParts(chat: Chat & { readonly place: string }, parts: readonly MessageRecord[]): void {
-    for (const { id, sessionId, content, createdAt } of parts) this.keep(chat, sessionId, { id, kind: 'reply', text: content, at: createdAt });
+    for (const part of parts) this.keep(chat, part.sessionId, { id: part.id, kind: 'reply', text: writtenOf(part), at: part.createdAt });
   }
 
   private keep(chat: Chat & { readonly place: string }, sessionId: string, message: Pick<Said, 'id' | 'kind' | 'text' | 'at'>): void {

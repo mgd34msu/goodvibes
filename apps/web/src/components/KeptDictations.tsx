@@ -28,7 +28,7 @@ function nameOf({ startedAt, durationMs }: KeptDictation): string {
 function textOf(one: KeptDictation): string {
   if (one.state === 'writing') return `Writing down ${nameOf(one)}${one.isInDesktop ? '' : `: ${Math.floor(one.written * 100)}%`}`;
   return one.problem === undefined
-    ? `Nobody has used ${nameOf(one)} yet`
+    ? `Not in a message yet: ${nameOf(one)}`
     : `GoodVibes still has ${nameOf(one)}. It is not written down: ${one.problem}`;
 }
 

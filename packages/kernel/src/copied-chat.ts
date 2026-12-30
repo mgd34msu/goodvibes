@@ -6,6 +6,7 @@
 import type { Database, SQLQueryBindings } from 'bun:sqlite';
 import type { SessionEvent } from '@goodvibes/contracts';
 import type { CommitEntry } from './event-sink.ts';
+import { packedWithNewName, type Renamed } from './model-conversation.ts';
 
 export const COPIED_CHAT_DDL = `
   CREATE TABLE IF NOT EXISTS copied_chat_changes (
@@ -52,9 +53,9 @@ const TABLES: Readonly<Record<string, CopiedTable>> = {
   part: { name: 'conversation_parts', keys: ['turn_id', 'seq'] },
   edit: { name: 'context_edits', keys: ['edit_id'] },
   branch: { name: 'branch_summaries', keys: ['id'] },
-  // The edits that can be taken back are of files on this machine, and so are the values of a running Python.
+  // The edits that can be taken back are of files on this machine.
   memory: {
-    name: 'tool_memory', keys: ['kind', 'name'], only: "ROW.kind NOT IN ('edits', 'python')",
+    name: 'tool_memory', keys: ['kind', 'name'], only: "ROW.kind <> 'edits'",
     pieces: { name: 'tool_memory_pieces', keys: ['kind', 'name'], hasSession: true },
   },
   source: { name: 'session_exposure', keys: ['surface', 'origin'] },
@@ -71,16 +72,14 @@ export interface CopiedChange {
 
 const quoted = (text: string): string => `'${text.replaceAll("'", "''")}'`;
 
-function asCells(found: Readonly<Record<string, unknown>>): Record<string, Cell> {
-  const cells: Record<string, Cell> = {};
-  for (const [column, value] of Object.entries(found)) {
-    if (column === 'session_id') continue;
-    cells[column] = value instanceof Uint8Array ? { base64: Buffer.from(value).toString('base64') } : value as Cell;
-  }
-  return cells;
-}
+/** How everything begins that is stored packed. */
+const PACKED = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 
-const asBinding = (cell: Cell): SQLQueryBindings => (cell !== null && typeof cell === 'object' ? Buffer.from(cell.base64, 'base64') : cell);
+function withNames(value: unknown, names: readonly Renamed[]): SQLQueryBindings {
+  if (typeof value === 'string') return names.reduce((text, { from, to }) => text.replaceAll(from, () => to), value);
+  if (!(value instanceof Uint8Array)) return value as SQLQueryBindings;
+  return PACKED.equals(value.subarray(0, PACKED.length)) ? names.reduce(packedWithNewName, value) : value;
+}
 
 export const isCopiedRow = (value: unknown): value is CopiedRow => (
   value !== null && typeof value === 'object' && 'row' in value && value.row !== null && typeof value.row === 'object');
@@ -88,6 +87,8 @@ export const isCopiedRow = (value: unknown): value is CopiedRow => (
 export class CopiedChat {
   private readonly tables = new Map<string, CopiedTable>();
   private readonly columns = new Map<string, ReadonlyMap<string, number>>();
+  private outward: readonly Renamed[] = [];
+  private inward: readonly Renamed[] = [];
 
   constructor(private readonly db: Database, readonly sessionId: string) {
     for (const [kind, table] of Object.entries(TABLES)) this.follow(kind, table);
@@ -101,6 +102,26 @@ export class CopiedChat {
     for (const [on, row] of [['INSERT', 'NEW'], ['UPDATE', 'NEW'], ['DELETE', 'OLD']] as const) {
       this.trigger('settings', `overrides_${on}`, on, `${row}.key = ${quoted(`session.overrides.${sessionId}`)}`, CHAT_SETTINGS, quoted(ONE_ROW));
     }
+  }
+
+  /** The folders that belong to the chat are called differently on each machine. `to` is what they are called between them. */
+  setOwnFolders(folders: readonly Renamed[]): void {
+    this.outward = folders;
+    this.inward = folders.map(({ from, to }) => ({ from: to, to: from }));
+  }
+
+  private asCells(found: Readonly<Record<string, unknown>>): Record<string, Cell> {
+    const cells: Record<string, Cell> = {};
+    for (const [column, value] of Object.entries(found)) {
+      if (column === 'session_id') continue;
+      const cell = withNames(value, this.outward);
+      cells[column] = cell instanceof Uint8Array ? { base64: Buffer.from(cell).toString('base64') } : cell as Cell;
+    }
+    return cells;
+  }
+
+  private asBinding(cell: Cell): SQLQueryBindings {
+    return withNames(cell !== null && typeof cell === 'object' ? Buffer.from(cell.base64, 'base64') : cell, this.inward);
   }
 
   /** From now on the rows of this table belong to the chat too. */
@@ -169,6 +190,25 @@ export class CopiedChat {
     return shown.length > 0 ? new Set(shown.map(({ id }) => id)) : undefined;
   }
 
+  /** Which of these messages it has, and when its last one was written. */
+  whichOf(ids: readonly string[]): { readonly known: ReadonlySet<string>; readonly lastAt: number } {
+    const known = this.db.query<{ id: string }, [string, string]>('SELECT id FROM messages WHERE session_id = ? AND id IN (SELECT value FROM json_each(?))')
+      .all(this.sessionId, JSON.stringify(ids));
+    return { known: new Set(known.map(({ id }) => id)), lastAt: this.lastAt() };
+  }
+
+  /** How long the replies are that are being written: the whole of one goes to the other machines each time. */
+  lengthInWriting(): number {
+    return this.db.query<{ length: number | null }, [string]>(`
+      SELECT sum(length(content) + ifnull(length(thinking), 0) + ifnull(length(tools_json), 0) + ifnull(length(parts_json), 0)) AS length
+      FROM messages WHERE session_id = ? AND delivery_state = 'streaming'
+    `).get(this.sessionId)?.length ?? 0;
+  }
+
+  private lastAt(): number {
+    return this.db.query<{ at: number | null }, [string]>('SELECT max(created_at) AS at FROM messages WHERE session_id = ?').get(this.sessionId)?.at ?? 0;
+  }
+
   /**
    * These messages were written on another machine while neither knew of the other: from now on they stand among those this
    * chat shows, by their times.
@@ -197,7 +237,7 @@ export class CopiedChat {
    */
   inOrder(entries: readonly CommitEntry[], now: number): readonly CommitEntry[] {
     if (!entries.some(({ event }) => this.beginsMessage(event))) return entries;
-    let last = this.db.query<{ at: number | null }, [string]>('SELECT max(created_at) AS at FROM messages WHERE session_id = ?').get(this.sessionId)?.at ?? 0;
+    let last = this.lastAt();
     return entries.map((entry) => {
       const { event } = entry;
       if (!this.beginsMessage(event)) return entry;
@@ -232,7 +272,7 @@ export class CopiedChat {
     const ofSession = OF_SESSION[kind];
     if (ofSession) {
       const session = this.db.query<Record<string, unknown>, [string]>(`SELECT ${ofSession.join(', ')} FROM sessions WHERE id = ?`).get(this.sessionId);
-      return session ? { row: asCells(session) } : undefined;
+      return session ? { row: this.asCells(session) } : undefined;
     }
     const { name, keys, pieces } = this.tableOf(kind);
     const values = this.keysOf(id);
@@ -240,12 +280,12 @@ export class CopiedChat {
       `SELECT * FROM ${name} WHERE session_id = ?${keys.map((key) => ` AND ${key} = ?`).join('')}`,
     ).get(this.sessionId, ...values);
     if (!found) return undefined;
-    if (!pieces) return { row: asCells(found) };
+    if (!pieces) return { row: this.asCells(found) };
     return {
-      row: asCells(found),
+      row: this.asCells(found),
       pieces: this.db.query<Record<string, unknown>, SQLQueryBindings[]>(
         `SELECT * FROM ${pieces.name} WHERE ${this.wherePieces(pieces)} ORDER BY seq`,
-      ).all(...(pieces.hasSession ? [this.sessionId] : []), ...values).map(asCells),
+      ).all(...(pieces.hasSession ? [this.sessionId] : []), ...values).map((piece) => this.asCells(piece)),
     };
   }
 
@@ -257,7 +297,7 @@ export class CopiedChat {
       const { row } = value;
       const columns = ofSession.filter((column) => row[column] !== undefined);
       this.db.query(`UPDATE sessions SET ${columns.map((column) => `${column} = ?`).join(', ')} WHERE id = ?`)
-        .run(...columns.map((column) => asBinding(row[column] ?? null)), this.sessionId);
+        .run(...columns.map((column) => this.asBinding(row[column] ?? null)), this.sessionId);
       return;
     }
     const { name, keys, pieces } = this.tableOf(kind);
@@ -270,7 +310,8 @@ export class CopiedChat {
       return;
     }
     if (!isCopiedRow(value)) throw new Error('This is no row of a chat.');
-    this.put(name, value.row, true);
+    // The variables themselves are in a Python program there.
+    this.put(name, kind === 'memory' && values[0] === 'python' ? { ...value.row, value: 'moved' } : value.row, true);
     if (pieces) for (const piece of value.pieces ?? []) this.put(pieces.name, piece, pieces.hasSession);
   }
 
@@ -284,7 +325,7 @@ export class CopiedChat {
     this.db.query(`
       INSERT INTO ${table} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})
       ON CONFLICT (${primary.join(', ')}) DO ${changed.length > 0 ? `UPDATE SET ${changed.map((column) => `${column} = excluded.${column}`).join(', ')}` : 'NOTHING'}
-    `).run(...(hasSession ? [this.sessionId] : []), ...cells.map(([, cell]) => asBinding(cell)));
+    `).run(...(hasSession ? [this.sessionId] : []), ...cells.map(([, cell]) => this.asBinding(cell)));
   }
 
   /** The columns of a table, each with its place in the primary key, or 0. */

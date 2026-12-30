@@ -521,10 +521,11 @@ export class Assistant {
   }
 
   instructionsFor(sessionId: string): string | undefined {
-    if (this.isLook(sessionId)) return lookInstructions(this.settings);
+    const { settings, host: { machines, folder } } = this;
+    const lost = machines.cutOffFrom()?.name;
+    if (this.isLook(sessionId)) return lookInstructions(settings, lost);
     if (!this.isChat(sessionId)) return undefined;
-    const { settings } = this;
-    return chatInstructions(settings, WHAT_IT_GETS.flatMap(([key, what]) => (settings.looksAt[key] ? [what] : [])), this.host.folder);
+    return chatInstructions(settings, WHAT_IT_GETS.flatMap(([key, what]) => (settings.looksAt[key] ? [what] : [])), folder, lost);
   }
 
   // ---------------------------------------------------------------------------

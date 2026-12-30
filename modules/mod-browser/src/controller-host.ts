@@ -107,6 +107,8 @@ export interface BrowserControllerHost {
   /** The Stop of the call that this does something on a page for. No step of it begins after the Stop, and none is waited for. */
   readonly stop?: AbortSignal | undefined;
 
+  /** To be awaited right before anything is done on a page: see `BrowserViews.untilAgents`. */
+  untilAgents(isAnswer?: boolean): Promise<boolean>;
   getClearGen(): number;
   incrementClearGen(): number;
   incrementSecretContainmentEpochSeq(): number;
@@ -140,6 +142,8 @@ export interface BrowserControllerHost {
        * when it opened a box, which holds back its own answer.
        */
       readonly action?: boolean | undefined;
+      /** This changes something on the page, what has the focus there or what it shows, as an action always does. While the user has the browser it waits. */
+      readonly isStep?: boolean | undefined;
       /** The page has to hear of it, as of something that is typed, so it waits while Chromium holds the page still. An action always does. */
       readonly isHeard?: boolean | undefined;
       /** This reads a page of any size, and takes as long as that takes once the page answers at all. */

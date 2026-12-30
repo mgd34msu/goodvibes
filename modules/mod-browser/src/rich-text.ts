@@ -81,14 +81,18 @@ export async function typeRichText(
   try {
     // Editors keep what was there before for Undo when a key goes down, and some pages look at a field when one comes up.
     const key = wanted === '' ? keyPressEvent('Backspace') : NO_KEY;
-    const write = async (): Promise<void> => {
-      await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...key });
-      if (wanted !== '') await cdp.send('Input.insertText', { text: wanted });
-      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key });
-    };
-    await withinLimit(write(), host.stop);
+    // Something else may have the focus once the user has had the browser. It all goes in anew, so it can begin once more.
+    const again = (): ReturnType<typeof typeRichText> => typeRichText(host, cdp, selector, text, frame);
+    if (await host.untilAgents()) return again();
+    await withinLimit(cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...key }), host.stop);
+    if (await host.untilAgents()) return again();
+    await withinLimit(Promise.all([
+      ...(wanted === '' ? [] : [cdp.send('Input.insertText', { text: wanted })]),
+      cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key }),
+    ]), host.stop);
     let seen = await lookUntilShown((each) => each === 'heard');
     if (seen === 'nothing') {
+      if (await host.untilAgents()) return again();
       const isIn = valueOf(await host.evaluateInIsolatedWorld(cdp, `(() => {
         const { field } = globalThis.__gv_typed;
         return ${wanted === '' ? 'field.ownerDocument.execCommand(\'delete\')' : pasteAt('field', JSON.stringify(wanted))} ? 'in' : 'rejected';

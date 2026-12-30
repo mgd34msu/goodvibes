@@ -56,7 +56,7 @@ import { repairToolCall, type AutoRepairResult } from './auto-repair.ts';
 import { inspectWorkspacePath, placeBehindLinks, whyNotThere } from './behind-links.ts';
 import { changeFile, NotChanged, restore } from './change-files.ts';
 import type { EditInput, FileChange, MultiEditInput, WriteInput } from './changed-bytes.ts';
-import { agentAnswer, agentBegun } from './agent-answers.ts';
+import { agentAnswer, agentBegun, NOT_WAITED_FOR } from './agent-answers.ts';
 import { formatExecResult, type ExecVerbosity } from './exec-format.ts';
 import { createReplTool, ReplHistoryStore } from './repl/index.ts';
 import {
@@ -69,7 +69,7 @@ import {
   type PlaceOfFile,
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
-import { fileSizeText, firstChars, managesAgentLabel, startsAgentLabel, waitsForAgentLabel } from '@goodvibes/contracts';
+import { fileSizeText, firstChars, managesAgentLabel, startsAgentLabel, WAIT_IS_OVER, waitsForAgentLabel } from '@goodvibes/contracts';
 import { ChatMemoryHere, type ChatMemory } from './chat-memory.ts';
 import { isNoAccessError } from './file-search.ts';
 import { textToShow } from './file-text.ts';
@@ -132,7 +132,7 @@ export * from './edit-match.ts';
 export * from './auto-repair.ts';
 export * from './tool-input.ts';
 export * from './tool-names.ts';
-export { toolTextForPeople } from './agent-answers.ts';
+export { NOT_WAITED_FOR, toolTextForPeople } from './agent-answers.ts';
 export * from './exec-format.ts';
 export * from './repl/index.ts';
 export * from './codemode/index.ts';
@@ -271,6 +271,8 @@ export interface FoundTarget {
 /** The calls of a reply that go on while the agent does something else, such as answering the user. */
 export interface CallsBeside {
   list(): readonly { readonly callId: string; readonly toolName: string; readonly label: string; readonly startedAt: number }[];
+  /** Whether it is one of them, or was until it ended. */
+  knows(callId: string): boolean;
   /** How far one of them is, with what a command has written in about so many bytes; nothing when no such call goes on. */
   progress(callId: string, bytes: number): string | undefined;
   /** False when no such call goes on. */
@@ -370,6 +372,8 @@ export interface ToolRunOutput {
   readonly summary?: string | undefined;
   /** What people see when they open the call, when that isn't `output` itself: a file's text or the lines an edit changed. */
   readonly shown?: ToolOutput | undefined;
+  /** The call was stopped, and that has ended no work: this says what goes on. */
+  readonly hasOnlyWaited?: boolean | undefined;
 }
 
 export type ToolExposure = 'direct' | 'codemode';
@@ -409,6 +413,8 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly hostOf?: ModuleToolRegistration['hostOf'];
   /** Whether this call only runs with `confirmedByUser`. */
   readonly needsUser?: ModuleToolRegistration['needsUser'];
+  /** Whether it only looks at a call of the same reply that goes on beside, or ends it. That counts as reading. */
+  isAboutOwnCall?(input: TInput, calls: CallsBeside): boolean;
   /** Finds out what only another computer knows, so that the call is described and judged by it. The call does without when it fails. */
   readonly beforeJudging?: ((input: unknown, signal: AbortSignal | undefined) => Promise<void>) | undefined;
   /**
@@ -646,6 +652,7 @@ export interface DelegateWaitRequest {
 
 export interface DelegateWaitResponse {
   readonly sessionId: string;
+  /** How the agent has ended. `timeout` or `NOT_WAITED_FOR` when it goes on, `waiting` when it goes on once its machine can be reached. */
   readonly status: string;
   readonly content: string;
   readonly worktreePath?: string | undefined;
@@ -1413,6 +1420,8 @@ export function createBuiltinCoreTools(options?: {
     },
   };
 
+  const endedBeside = (callId: string): string => `${callId} is over already. Its result is in the conversation, or comes with your next step.`;
+
   const bgExecTool: CoreToolDefinition<{
     action: 'start' | 'list' | 'output' | 'stop';
     command?: string | undefined;
@@ -1437,6 +1446,7 @@ export function createBuiltinCoreTools(options?: {
         temporaryFolders: temporaryFoldersFor(input, context?.sessionId, true),
       };
     },
+    isAboutOwnCall: ({ action, id }, calls) => (action === 'output' || action === 'stop') && id !== undefined && calls.knows(id),
     async execute(input, ctx) {
       if (input.action === 'list') {
         const owned = [...bgProcesses.values()].filter((p) => p.sessionId === ctx.sessionId);
@@ -1453,6 +1463,7 @@ export function createBuiltinCoreTools(options?: {
         const rec = input.id ? bgProcesses.get(input.id) : undefined;
         const soFar = input.id ? ctx.callsBeside?.progress(input.id, MAX_EXEC_OUTPUT_BYTES) : undefined;
         if (soFar !== undefined) return { ok: true, output: soFar || '(no output yet)', summary: 'running' };
+        if (input.id && ctx.callsBeside?.knows(input.id)) return { ok: true, output: endedBeside(input.id), summary: 'over' };
         if (!rec || rec.sessionId !== ctx.sessionId) return { ok: false, output: '', error: `Unknown background process: ${input.id ?? ''}` };
         // What the process says it has written has to be there for the next tool.
         carryOverNewFiles();
@@ -1462,6 +1473,7 @@ export function createBuiltinCoreTools(options?: {
       }
       if (input.action === 'stop') {
         if (input.id && ctx.callsBeside?.stop(input.id)) return { ok: true, output: `Stopping ${input.id}`, summary: input.id };
+        if (input.id && ctx.callsBeside?.knows(input.id)) return { ok: true, output: endedBeside(input.id), summary: 'over' };
         const rec = input.id ? bgProcesses.get(input.id) : undefined;
         if (!rec || rec.sessionId !== ctx.sessionId) return { ok: false, output: '', error: `Unknown background process: ${input.id ?? ''}` };
         if (rec.exitCode !== null) {
@@ -1735,6 +1747,7 @@ export function createBuiltinCoreTools(options?: {
         ok: res.status !== 'failed',
         output: agentAnswer(res, input.timeoutMs),
         ...(res.status === 'failed' ? { error: 'The agent failed.' } : {}),
+        ...(res.status === NOT_WAITED_FOR ? { summary: WAIT_IS_OVER, hasOnlyWaited: true } : {}),
       };
     },
   };

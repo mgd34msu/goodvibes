@@ -1,6 +1,6 @@
 /** Waits until an agent is done, for the agent that has started it, or for a program that is no chat here. */
 import { unrefTimer } from '@goodvibes/contracts';
-import type { DelegateWaitRequest, DelegateWaitResponse } from '@goodvibes/tools-core';
+import { NOT_WAITED_FOR, type DelegateWaitRequest, type DelegateWaitResponse } from '@goodvibes/tools-core';
 import { lastReplyText } from './after-restart.ts';
 import { isAgentOf } from './agents-in-hand.ts';
 import type { DaemonContext } from './daemon-context.ts';
@@ -33,7 +33,7 @@ export async function waitForAgent(daemon: DaemonContext, req: AgentWait): Promi
   };
   /** The answer the waiting agent gets. One whose machine was lost may still finish. */
   const answerOf = (status: string, content: string): string => (
-    !waiting || status === 'timeout' || status === 'cancelled' || status === 'deleted' ? content
+    !waiting || status === 'timeout' || status === NOT_WAITED_FOR || status === 'cancelled' || status === 'deleted' ? content
       : daemon.clusterBridges?.answerFor(waiting.id, child.id, content) ?? content
   );
   const readLastAssistant = (): { readonly content: string; readonly status: 'completed' | 'failed' | 'cancelled' } => {
@@ -76,10 +76,12 @@ export async function waitForAgent(daemon: DaemonContext, req: AgentWait): Promi
     live.assistantWork?.heard(child.id);
     return { sessionId: child.id, status, content: answerOf(status, last.content), ...resolveChildWorktreeMeta() };
   }
+  /** With the end of GoodVibes the agent ends too. Otherwise only the wait for it was ended. */
+  const statusOnAbort = (): string => (daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'cancelled' : NOT_WAITED_FOR);
   if (req.signal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped) {
     return {
       sessionId: child.id,
-      status: 'cancelled',
+      status: statusOnAbort(),
       content: readLastAssistant().content,
       ...resolveChildWorktreeMeta(),
     };
@@ -102,7 +104,7 @@ export async function waitForAgent(daemon: DaemonContext, req: AgentWait): Promi
       resolveWait({ ...res, content: answerOf(res.status, res.content), ...resolveChildWorktreeMeta() });
     };
     const onAbort = (): void => {
-      finish({ sessionId: child.id, status: 'cancelled', content: readLastAssistant().content }, false);
+      finish({ sessionId: child.id, status: statusOnAbort(), content: readLastAssistant().content }, false);
     };
     const timer = req.timeoutMs === undefined ? undefined : setTimeout(() => {
       finish({ sessionId: child.id, status: 'timeout', content: readLastAssistant().content }, false);

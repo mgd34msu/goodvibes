@@ -122,7 +122,8 @@ function Missing({ call, onNotify }: { readonly call: CallNow; readonly onNotify
           where="call"
           client={client}
           call={rpc}
-          services={services.filter(({ supportsStt, supportsTts }) => (lacks.writing && supportsStt) || (lacks.reading && supportsTts))}
+          // One of the user's own says here why it can't be used
+          services={services.filter(({ supportsStt, supportsTts, server }) => server !== undefined || (lacks.writing && supportsStt) || (lacks.reading && supportsTts))}
           onNotify={onNotify}
           onSaved={() => {
             read();

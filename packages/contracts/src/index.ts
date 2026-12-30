@@ -383,6 +383,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   }),
   z.object({ type: z.literal('approval.requested'), approval: ApprovalRecordSchema }),
   z.object({ type: z.literal('approval.resolved'), approval: ApprovalRecordSchema }),
+  /** All that the assistant and its agents ask on other machines now, each with its machine. */
+  z.object({ type: z.literal('approvals.elsewhere'), approvals: z.array(ApprovalRecordSchema), secretPrompts: z.array(OneUseSecretPromptRecordSchema) }),
   z.object({ type: z.literal('checkpoint.created'), checkpoint: CheckpointRecordSchema }),
   /** Git has cleared some checkpoints of a chat away, or has them again: all that are there now, the newest first. */
   z.object({ type: z.literal('checkpoints.updated'), sessionId: z.string(), checkpoints: z.array(CheckpointRecordSchema) }),
@@ -593,6 +595,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
       return 'turn';
     case 'approval.requested':
     case 'approval.resolved':
+    case 'approvals.elsewhere':
     case 'secret_prompt.requested':
     case 'secret_prompt.resolved':
       return 'approval';

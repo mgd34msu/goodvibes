@@ -4,6 +4,7 @@ export {
   buildFts5MatchQuery,
   EventSink,
   readRunTurn,
+  type AskedElsewhere,
   type CommitEntry,
   type EventSinkDiagnostics,
   type EventSinkOptions,

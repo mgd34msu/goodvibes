@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import { createInterface, emitKeypressEvents } from 'node:readline';
 import {
   approvalChoices,
+  approvalsIn,
   approvedText,
   heldLevelText,
   isUnknownMethod,
@@ -368,7 +369,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           gitBranch: s.branchName,
           // The line comes when a reply has ended, which this chat's own row may only say a moment later.
           activeFleetCount: runningAgents(st.fleet).filter(({ sessionId }) => sessionId !== state.activeSessionId).length,
-          pendingApprovals: st.approvals.filter((a) => a.sessionId === state.activeSessionId).length,
+          pendingApprovals: approvalsIn(st.approvals, state.activeSessionId).length,
           queuedCount: (st.queuedBySession[state.activeSessionId] ?? []).length,
         },
         getEffectiveTheme(),
@@ -463,7 +464,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   };
   /** The cards of the open session. The first of them is answered next. */
   const openCards = (): readonly ApprovalRecord[] =>
-    activeClient.getState().approvals.filter((a) => a.sessionId === state.activeSessionId && !answeredHere.has(a.id));
+    approvalsIn(activeClient.getState().approvals, state.activeSessionId).filter((a) => !answeredHere.has(a.id));
   /** The line belongs to the person: no reply runs, or it waits for an answer, and that may be half typed. */
   const isPersonsLine = (): boolean => !inlineTurnActive || openCards().length > 0;
   /** The card being answered, when an external program asks a question with it. */
@@ -480,9 +481,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   const questionHint = (question: ApprovalQuestion | undefined): string =>
     `${question?.secret && isLineShown ? HIDDEN_QUESTION_HINT : QUESTION_HINT} Ctrl+C stops the turn.`;
   let lastCardId: string | undefined;
+  /** The card written last, when another machine asks it. */
+  let lastElsewhere: ApprovalRecord | undefined;
   /** Writes a card with the question that is open. The ones before it may have been answered already. */
   const writeCard = (card: ApprovalRecord): void => {
     lastCardId = card.id;
+    lastElsewhere = card.elsewhere && card;
     writeInline(renderApprovalCard(card, getEffectiveTheme(), questionHint(nextQuestion(card)), nextQuestionIndex(card)));
   };
   /** Writes the card that is answered next once more when another one stands below it, answered or not. */
@@ -596,6 +600,21 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (!bankAsks || bankAsks.sessionId === state.activeSessionId) return;
       writeInline(`\n${sanitizeDisplayText(bankAsks.text)}\n`);
       repaintPromptFn?.();
+      return;
+    }
+    if (env.event.type === 'approvals.elsewhere') {
+      const { approvals, secretPrompts } = env.event;
+      const asked = secretPrompts.filter((prompt) => !requestsShown.has(prompt.id) && secretPromptIn([prompt], state.activeSessionId));
+      for (const prompt of asked) showSecretRequest(prompt);
+      const last = lastElsewhere;
+      const isOver = last !== undefined && last.id === lastCardId && !answeredHere.has(last.id) && !answersOnTheWay.has(last.id)
+        && !approvals.some(({ id }) => id === last.id);
+      if (isOver) {
+        onCardOver?.(last);
+        lastElsewhere = undefined;
+        writeInline('\nThis question is over.\n');
+      }
+      if (writeNextCard() || isOver || asked.length > 0) repaintPromptFn?.();
       return;
     }
     if (env.event.type === 'secret_prompt.requested') {

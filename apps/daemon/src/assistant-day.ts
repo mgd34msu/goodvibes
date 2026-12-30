@@ -55,9 +55,10 @@ export async function dayForBriefing(
     return reply?.role === 'assistant' && reply.deliveryState !== 'streaming' ? howItEnded(sink, session.id, reply) : undefined;
   };
   const agents = changed.filter((session) => live.assistantWork?.isItsAgent(session));
+  const elsewhere = sink.listAskedElsewhere();
   const cards = [
-    ...sink.listApprovals(true).map(({ sessionId, summary }) => ({ sessionId, what: summary })),
-    ...sink.listSecretPrompts().map(({ sessionId, label }) => ({ sessionId, what: label })),
+    ...[...sink.listApprovals(true), ...elsewhere.approvals].map((card) => ({ ...card, what: card.summary })),
+    ...[...sink.listSecretPrompts(), ...elsewhere.secretPrompts].map((card) => ({ ...card, what: card.label })),
   ];
   const parts: ReadonlyArray<readonly [string, readonly string[]]> = [
     ['What your agents have done since the last briefing', agents.map((session) => `${nameOf(session)}: ${endOf(session)?.how ?? 'It still works.'}`)],
@@ -66,7 +67,8 @@ export async function dayForBriefing(
       const end = endOf(session);
       return end?.hasFailed ? [`${nameOf(session)}: ${end.how}`] : [];
     })],
-    ['Questions that stand on a card and wait for the user', cards.flatMap(({ sessionId, what }) => {
+    ['Questions that stand on a card and wait for the user', cards.flatMap(({ sessionId, what, elsewhere: on }) => {
+      if (on) return [`"${on.chat ?? 'One of your agents'}" on ${on.name} asks: ${what}`];
       const session = sink.getSession(sessionId);
       return session ? [`${nameOf(session)} asks: ${what}`] : [];
     })],

@@ -768,7 +768,7 @@ export class Assistant {
   }): Promise<void> {
     const projects = await this.host.machines.projects();
     if (this.stop.signal.aborted) return;
-    const most =this.store.get<Room>(LAST, 'room')?.count ?? THINGS_AT_ONCE;
+    const most = this.store.get<Room>(LAST, 'room')?.count ?? THINGS_AT_ONCE;
     const things = all.slice(0, most);
     const later = all.slice(most);
     const id = randomUUID();

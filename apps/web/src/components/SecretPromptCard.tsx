@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { KeyRound, ShieldAlert } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { askerElsewhere, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { OneUseSecretPromptRecord } from '@goodvibes/contracts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { keepSecretDraft, secretDraftOf, type SecretDraft } from '../lib/secret-drafts.ts';
@@ -93,6 +93,7 @@ export function SecretPromptCard(props: SecretPromptCardProps) {
           <KeyRound size={15} /> The agent asks for a secret: {prompt.label}
         </strong>
       </div>
+      {prompt.elsewhere && <div className="gv-muted" style={{ fontSize: 12 }}>Asked by {askerElsewhere(prompt)}</div>}
       {prompt.description && <div>{prompt.description}</div>}
       <div className="gv-muted" style={{ fontSize: 12 }}>
         <ShieldAlert size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} />

@@ -1,5 +1,13 @@
 /** The answers an approval card offers, and the words every client says about them. */
-import type { ApprovalDetailKind, ApprovalRecord, ApprovalScope } from '@goodvibes/contracts';
+import { ASSISTANT_CHAT_ID, type ApprovalDetailKind, type ApprovalRecord, type ApprovalScope } from '@goodvibes/contracts';
+
+/** The cards that stand in a chat. Those of another machine stand in the assistant's, as the chats they come from aren't here. */
+export const approvalsIn = (approvals: readonly ApprovalRecord[], openId: string): readonly ApprovalRecord[] =>
+  approvals.filter(({ sessionId, elsewhere }) => sessionId === openId || (elsewhere !== undefined && openId === ASSISTANT_CHAT_ID));
+
+/** What asks on another machine; undefined for a card of this one. */
+export const askerElsewhere = ({ elsewhere }: Pick<ApprovalRecord, 'elsewhere'>): string | undefined =>
+  elsewhere && (elsewhere.chat ? `"${elsewhere.chat}" on ${elsewhere.name}` : elsewhere.name);
 
 /** What the card's detail is; a card GoodVibes judges names none and shows a command. */
 export function approvalDetailLabel(kind: ApprovalDetailKind | undefined): string {

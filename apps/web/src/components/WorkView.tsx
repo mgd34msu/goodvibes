@@ -1,8 +1,8 @@
 import { memo, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Briefcase, Download, Plus, ShieldAlert } from 'lucide-react';
 import {
-  AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvedText, CANDIDATE_COUNTS, CANDIDATE_DRIVERS, contractCandidates,
-  fleetNodeStatus, isContractOver, isRefused, listedChats, nameOfProgram, newIdempotencyKey, parseContractCriteria, stateWords, TASK_NOT_CHANGED,
+  AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvedText, askerElsewhere, CANDIDATE_COUNTS, CANDIDATE_DRIVERS,
+  contractCandidates, fleetNodeStatus, isContractOver, isRefused, listedChats, nameOfProgram, newIdempotencyKey, parseContractCriteria, stateWords, TASK_NOT_CHANGED,
   type ChangeableContract, type ClientRuntimeState, type ContractChange as ContractChangeInput, type ContractTask, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
@@ -840,7 +840,7 @@ export function WorkView(props: {
                     <strong>{app.askedBy ? `${app.askedBy} asks: ` : ''}{app.toolName} ({approvalKind(app)})</strong>
                     <div className="gv-row">
                       {isFocused && <span className="gv-pill gv-pill-warn">From notification</span>}
-                      <span className="gv-pill">{state.sessions.find(({ id }) => id === app.sessionId)?.title ?? app.sessionId}</span>
+                      <span className="gv-pill">{askerElsewhere(app) ?? state.sessions.find(({ id }) => id === app.sessionId)?.title ?? app.sessionId}</span>
                     </div>
                   </div>
                   {(!app.questions || beforeQuestions(app)) && <div>{app.summary}</div>}

@@ -1307,12 +1307,9 @@ export abstract class ClusterGroupStateBase {
     if (this.extraGates.some((existing) => surfaceIdFor(existing.surface) === surfaceId)) {
       throw new Error(`Duplicate cluster gate registered for surface "${surfaceLabel(gate.surface)}"`);
     }
-    if (this.election) {
-      const registeredId = this.election.registerGate(gate);
-      this.extraGates.push(gate);
-      return registeredId;
-    }
+    // The election looks at it at once, and by its rules.
     this.extraGates.push(gate);
+    this.election?.registerGate(gate);
     return surfaceId;
   }
 

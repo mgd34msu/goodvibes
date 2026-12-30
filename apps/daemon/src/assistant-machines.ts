@@ -1141,6 +1141,8 @@ export class GroupAssistant implements AssistantMachines {
     for (;;) {
       const nodeId = this.doerOf(method, params);
       const isAgain = message !== undefined && lostOn !== undefined && lostOn !== nodeId;
+      // While GoodVibes ends here, nothing is done here any more. Without an answer the app asks again, and a message is kept here until then.
+      if (this.port.isEnding() && (nodeId === this.own || nodeId === undefined)) return new Promise(() => {});
       if (nodeId === this.own) {
         if (isAgain) this.tookOver([message.id]);
         return resultOf(asDone(await this.port.invoke(method, params)));

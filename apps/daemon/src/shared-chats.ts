@@ -3,7 +3,7 @@
  * said in it last, and before a session takes a message of it, it gets what was said on the others. When a machine goes
  * away while it works on a reply, another one tells the chat.
  */
-import { isInConversation, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
+import { isInConversation, isWrittenByUser, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { ExposureTracker, PolicyGate } from '@goodvibes/policy';
 import { z } from 'zod';
@@ -345,7 +345,7 @@ export class SharedChats implements ChatSharer {
       : sink.lastMessage(sessionId, ({ turnId, role }) => turnId === goesOnFrom && role === 'assistant');
     if (cutOff) this.keep(chat, sessionId, { id: cutOff.id, kind: 'reply', text: cutOff.content, at: cutOff.createdAt });
     const message = sink.getMessage(userMessageId);
-    if (!message || message.ownTurn) return;
+    if (!message || !isWrittenByUser(message)) return;
     const { id, content, createdAt: at } = message;
     const line = chatLine(chat, '');
     this.keep(chat, sessionId, content.startsWith(line) ? { id, kind: 'chat', text: content.slice(line.length), at } : { id, kind: 'app', text: content, at });
@@ -388,7 +388,7 @@ export class SharedChats implements ChatSharer {
       const line = chatLine({ channelId, sender }, '');
       const readFrom = exposure.get(sessionId).map(({ surface, origin }) => ({ surface, origin }));
       const messages = sink.listMessages(sessionId)
-        .filter((m) => isInConversation(m) && m.content.trim() && m.deliveryState === 'sent' && !m.ownTurn).slice(-KEPT_MESSAGES);
+        .filter((m) => isInConversation(m) && m.content.trim() && m.deliveryState === 'sent' && !m.ownTurn && !m.happened).slice(-KEPT_MESSAGES);
       for (const { id, role, content, isSummary, createdAt: at } of messages) {
         const isChat = content.startsWith(line);
         this.insert({

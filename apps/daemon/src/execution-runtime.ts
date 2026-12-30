@@ -522,7 +522,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
     const managedRoot = canonicalizePathSafe(join(daemon.dataDir, 'worktrees'));
     const protectedContractWorktrees = daemon.getProtectedContractWorktreePaths();
     const activeSessions = daemon.sink.isClosed() ? [] : daemon.sink.listSessions();
-    const projectsById = new Map((daemon.sink.isClosed() ? [] : daemon.sink.listProjects()).map((p) => [p.id, p]));
+    const projectsById = new Map((daemon.sink.isClosed() ? [] : daemon.sink.allProjects()).map((p) => [p.id, p]));
     const requireOs = (): boolean => daemon.policy.requiresOsContainment();
 
     const isPathWithinOrEqual = (candidate: string, root: string): boolean =>

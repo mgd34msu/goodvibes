@@ -777,7 +777,7 @@ export function createDaemonChannelBridge(deps: {
   // it attaches only while `mod-triggers` is enabled and detaches cleanly on module unload.
   /** The project a trigger belongs to, whoever caused the event it reacts to. */
   const projectOfRule = (rule: { readonly projectId?: string | undefined }): ProjectRecord | undefined =>
-    rule.projectId ? sink.listProjects().find((p) => p.id === rule.projectId) : undefined;
+    rule.projectId ? sink.getProject(rule.projectId) : undefined;
 
   const handleTriggerBusEvent: DaemonChannelBridge['handleTriggerBusEvent'] = (env) => {
     if (live.daemonStopped || sink.isClosed() || !live.triggersEngine || !env.sessionId) return;
@@ -999,7 +999,7 @@ export function createDaemonChannelBridge(deps: {
       }
       // A watcher belongs to the machine it was made on, and what changed there is dealt with there.
       if (live.daemonStopped || sink.isClosed() || !live.triggersEngine) return;
-      projects ??= sink.listProjects();
+      projects ??= sink.allProjects();
       const watcher = live.watchersRegistry?.get(ch.watcherId);
       const resolvedChangePath = watcher?.workspaceRoot
         ? resolve(watcher.workspaceRoot, ch.path)
@@ -1180,8 +1180,9 @@ export function createDaemonChannelBridge(deps: {
 
   const attachRuntimeEventSubscription: DaemonChannelBridge['attachRuntimeEventSubscription'] = () => {
     // Seed sessionCwdCache for any sessions persisted before daemon restart so `post-session` hooks always see `cwd`
+    const folders = new Map(sink.allProjects().map(({ id, path }) => [id, path]));
     for (const existingSess of sink.listSessions()) {
-      const existingCwd = existingSess.worktreePath ?? sink.listProjects().find((pr) => pr.id === existingSess.projectId)?.path;
+      const existingCwd = existingSess.worktreePath ?? folders.get(existingSess.projectId);
       if (existingCwd) {
         sessionCwdCache.set(existingSess.id, existingCwd);
       }
@@ -1195,7 +1196,7 @@ export function createDaemonChannelBridge(deps: {
       }
       if (ev.type === 'turn.started') showAgentAgain(ev.sessionId, ev.driverId);
       if (ev.type === 'session.created' || ev.type === 'session.updated') {
-        const sessCwd = ev.session.worktreePath ?? sink.listProjects().find((pr) => pr.id === ev.session.projectId)?.path;
+        const sessCwd = ev.session.worktreePath ?? sink.getProject(ev.session.projectId)?.path;
         if (sessCwd) {
           sessionCwdCache.set(ev.session.id, sessCwd);
         }

@@ -43,6 +43,7 @@ import {
 import { agentRows } from '@goodvibes/contracts/fleet-rows';
 import { NOTHING_SHOWN, pluginScreenAfter } from '@goodvibes/contracts/plugin-screen';
 import type { WaitingCall } from './answered-call.ts';
+import { usersProjects } from './listed-chats.ts';
 import type { NotConnectedError } from './not-reached.ts';
 import { permissionModeToAutonomyLevel } from './runtime-helpers.ts';
 
@@ -99,6 +100,9 @@ export interface ClientRuntimeState {
   readonly providerDrivers: Readonly<Record<string, DriverId>>;
   readonly drivers: readonly DriverStatusRecord[];
   readonly projects: readonly ProjectRecord[];
+  /** The folder of the assistant. It isn't among the projects, so nothing lists it or begins something in it. */
+  readonly assistantProject?: ProjectRecord | undefined;
+  /** All of them. The ones for a list of chats are `listedChats`. */
   readonly sessions: readonly SessionRecord[];
   readonly approvals: readonly ApprovalRecord[];
   readonly pendingSecretPrompts: readonly OneUseSecretPromptRecord[];
@@ -456,7 +460,8 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     defaultDriver: snap.defaultDriver,
     providerDrivers: snap.providerDrivers,
     drivers: snap.drivers,
-    projects: snap.projects,
+    projects: usersProjects(snap.projects),
+    assistantProject: snap.projects.find(({ assistant }) => assistant),
     sessions: snap.sessions,
     approvals: snap.approvals,
     pendingSecretPrompts,
@@ -875,11 +880,13 @@ function changeSession(
   return changed && changed !== session ? putSession(sessions, changed) : sessions;
 }
 
-/** A session as the service stores it: its parent and its usage stay as they were when `told` leaves them out. */
+/** A session as the service stores it: its parent, its marks and its usage stay as they were when `told` leaves them out. */
 function putToldSession(sessions: readonly SessionRecord[], told: SessionRecord): readonly SessionRecord[] {
   const before = sessions.find(({ id }) => id === told.id);
   return putSession(sessions, {
     ...(before?.parentSessionId ? { parentSessionId: before.parentSessionId } : {}),
+    ...(before?.assistant ? { assistant: true } : {}),
+    ...(before?.agent ? { agent: true } : {}),
     ...(before?.lastUsage ? { lastUsage: before.lastUsage } : {}),
     ...told,
   });
@@ -971,12 +978,19 @@ export function applySessionEvent(
   }
   switch (ev.type) {
     case 'project.upserted':
-      return { ...state, projects: upsertById(state.projects, ev.project) };
+      return ev.project.assistant || ev.project.id === state.assistantProject?.id
+        ? { ...state, assistantProject: ev.project }
+        : { ...state, projects: upsertById(state.projects, ev.project) };
     case 'project.deleted':
-      return { ...state, projects: state.projects.filter((p) => p.id !== ev.projectId) };
+      return {
+        ...state,
+        projects: state.projects.filter((p) => p.id !== ev.projectId),
+        ...(state.assistantProject?.id === ev.projectId ? { assistantProject: undefined } : {}),
+      };
     case 'session.created': {
       if (ev.agent && ev.session.parentSessionId) {
-        const { agent: _agent, ...created } = ev;
+        const { agent: _agent, ...rest } = ev;
+        const created = { ...rest, session: { ...ev.session, agent: true as const } };
         const part: MessagePart = { kind: 'agent', sessionId: ev.session.id };
         return putInReply(applySessionEvent(state, created, isEphemeral, eventSeq, eventTs), ev.session.parentSessionId, part, effectiveTs, eventSeq);
       }

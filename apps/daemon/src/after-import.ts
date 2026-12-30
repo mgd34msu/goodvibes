@@ -73,7 +73,7 @@ export function settleAfterImport(
       // What the program showed by itself is not carried out; the session says that it is missing.
       if (message.ownTurn?.isHeld) continue;
       const files = message.attachments?.map(({ name }) => `"${name}"`).join(', ');
-      const [first = '', ...others] = piecesOf(message.content);
+      const [first = '', ...others] = piecesOf(message.happened?.text ?? message.content);
       sink.db.transaction(() => {
         say(sessionId, message.id, [
           isClone

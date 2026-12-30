@@ -1,5 +1,5 @@
 import { basename } from 'node:path';
-import { limitedLine, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { folderOfChat, limitedLine, listedChats, usersProjects, type GoodVibesClient } from '@goodvibes/client-runtime';
 
 type Client = Pick<GoodVibesClient, 'getState' | 'getActiveRoute'>;
 
@@ -11,13 +11,17 @@ export interface StartedIn {
   readonly startIn?: string | undefined;
 }
 
-type Worked = Pick<ReturnType<Client['getState']>, 'projects' | 'sessions'>;
+/** What a client knows, or a snapshot of the service. */
+type Worked = Pick<ReturnType<Client['getState']>, 'projects' | 'sessions' | 'assistantProject'>;
 
-const lastProject = ({ projects, sessions }: Worked): Worked['projects'][number] | undefined =>
-  projects.find(({ id }) => id === sessions[0]?.projectId) ?? projects[0];
+function lastProject(worked: Worked): Worked['projects'][number] | undefined {
+  const projects = usersProjects(worked.projects);
+  const last = listedChats(worked)[0]?.projectId;
+  return projects.find(({ id }) => id === last) ?? projects[0];
+}
 
-/** The chat to go on with when none is named. An archived one was put away. */
-export const lastChat = (sessions: Worked['sessions']): Worked['sessions'][number] | undefined => sessions.find(({ archived }) => !archived);
+/** The chat to go on with when none is named. An archived one was put away, and that of the assistant has a place of its own. */
+export const lastChat = (worked: Worked): Worked['sessions'][number] | undefined => listedChats(worked).find(({ archived }) => !archived);
 
 /** The project for work that is started in this folder: the one it is in already, or a new one. */
 export async function projectToStartIn(client: Pick<GoodVibesClient, 'call' | 'getState'>, folder: string): Promise<StartedIn> {
@@ -54,13 +58,18 @@ export function inStartFolder({ id, startIn }: Pick<StartedIn, 'id' | 'startIn'>
   return { projectId: id, ...(startIn ? { worktreePath: startIn } : {}) };
 }
 
-/** The project a session belongs to, or the window's when the session is not known, and where a new session in it starts. */
+/**
+ * The project a session belongs to, or the window's when the session is not known or works in the assistant's folder, and
+ * where a new session in it starts.
+ */
 export function placeOfSession(
   client: Client,
   sessionId: string,
   window: StartedIn,
 ): { readonly projectId: string; readonly startIn?: string | undefined } {
-  const projectId = client.getState().sessions.find((s) => s.id === sessionId)?.projectId ?? window.id;
+  const { sessions, assistantProject } = client.getState();
+  const own = sessions.find((s) => s.id === sessionId)?.projectId;
+  const projectId = own === undefined || own === assistantProject?.id ? window.id : own;
   return { projectId, ...(projectId === window.id ? { startIn: window.startIn } : {}) };
 }
 
@@ -69,9 +78,8 @@ export function placeOfSession(
  * the one it was started in.
  */
 export function folderOfSession(client: Client, sessionId: string, windowFolder: string): string {
-  const { sessions, projects } = client.getState();
-  const session = sessions.find((s) => s.id === sessionId);
-  return session?.worktreePath ?? projects?.find((p) => p.id === session?.projectId)?.path ?? windowFolder;
+  const state = client.getState();
+  return folderOfChat(state.sessions.find((s) => s.id === sessionId), state) ?? windowFolder;
 }
 
 export function isOnThisComputer(client: Client): boolean {

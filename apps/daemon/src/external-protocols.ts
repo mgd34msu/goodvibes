@@ -491,7 +491,7 @@ export class ExternalProtocolsHandler {
         ? projects.find((p) => p.id === projectId && allowed.has(p.id))
         : projects.find((p) => allowed.has(p.id));
     }
-    return projectId ? projects.find((p) => p.id === projectId) : projects[0];
+    return projectId ? this.daemon.sink.getProject(projectId) : projects[0];
   }
 
   /**

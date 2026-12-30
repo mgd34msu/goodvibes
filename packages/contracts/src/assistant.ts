@@ -4,7 +4,14 @@
  * machines at a time, and the others hold a copy, so that one of them goes on when that machine is off.
  */
 import { z } from 'zod';
-import { MAX_ASSISTANT_NAME } from './assistant-calls.ts';
+import {
+  ASSISTANT_COLORS,
+  ASSISTANT_EXTRAS,
+  ASSISTANT_EYES,
+  ASSISTANT_MANNERS,
+  ASSISTANT_SHAPES,
+  MAX_ASSISTANT_NAME,
+} from './assistant-calls.ts';
 
 export * from './assistant-calls.ts';
 
@@ -24,6 +31,8 @@ export const ASSISTANT_SOURCES = [
   'machine',
   /** The user said it in the chat. */
   'chat',
+  /** The daily briefing. */
+  'briefing',
 ] as const;
 export const AssistantSourceSchema = z.enum(ASSISTANT_SOURCES);
 export type AssistantSource = z.infer<typeof AssistantSourceSchema>;
@@ -91,15 +100,65 @@ export const AssistantLooksAtSchema = z.object({
 });
 export type AssistantLooksAt = z.infer<typeof AssistantLooksAtSchema>;
 
+/** What it looks like wherever it is shown: a figure put together from parts, or a picture. */
+export const AssistantLookSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('figure'),
+    shape: z.enum(ASSISTANT_SHAPES),
+    color: z.enum(ASSISTANT_COLORS),
+    eyes: z.enum(ASSISTANT_EYES),
+    extra: z.enum(ASSISTANT_EXTRAS),
+  }),
+  /** `picture` is another one for each picture, so that an app knows when to load it anew. */
+  z.object({ kind: z.literal('picture'), picture: z.string().min(1) }),
+]);
+export type AssistantLook = z.infer<typeof AssistantLookSchema>;
+
+/** A square picture. The app that sends it makes it small first. */
+export const AssistantPictureSchema = z.object({
+  type: z.enum(['image/png', 'image/jpeg', 'image/webp']),
+  base64: z.string().min(1).max(2_000_000),
+});
+export type AssistantPicture = z.infer<typeof AssistantPictureSchema>;
+
+/** Far more than anybody writes there. */
+const MAX_OWN_WORDS = 100_000;
+
+export const AssistantVoiceSchema = z.object({
+  /** A speech service as `voice.providers` names it. */
+  service: z.string().min(1),
+  /** The voice as that service names it. */
+  voice: z.string().min(1),
+  /** 1 is the voice's own speed. */
+  speed: z.number().min(0.5).max(2).optional(),
+});
+export type AssistantVoice = z.infer<typeof AssistantVoiceSchema>;
+
+/** A channel it also writes to when it writes by itself. */
+export const AssistantChannelSchema = z.object({
+  id: z.string().min(1),
+  /** Everything it writes by itself, or only what can't go on without the user or can't wait. */
+  gets: z.enum(['everything', 'urgent']),
+});
+export type AssistantChannel = z.infer<typeof AssistantChannelSchema>;
+
 export const AssistantSettingsSchema = z.object({
   name: z.string().trim().min(1).max(MAX_ASSISTANT_NAME),
+  look: AssistantLookSchema,
+  manner: z.enum(ASSISTANT_MANNERS),
+  /** The user's own words on how it is and talks. They count more than `manner`. */
+  character: z.string().max(MAX_OWN_WORDS),
+  /** The user's own words on how it works: what it tells them of, what it does without being asked, what it asks first. */
+  instructions: z.string().max(MAX_OWN_WORDS),
+  /** Null: it speaks with the voice of all other chats. */
+  voice: AssistantVoiceSchema.nullable(),
   /** Paused, it answers in its chat and does nothing by itself. */
   isPaused: z.boolean(),
   /** `HH:MM` in the user's time zone; null for no briefing. */
   briefingTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/).nullable(),
   looksAt: AssistantLooksAtSchema,
-  /** The channels it also writes to when it writes by itself, by their ids. What is written there comes into its chat. */
-  channels: z.array(z.string().min(1)),
+  /** What is written in these channels comes into its chat. */
+  channels: z.array(AssistantChannelSchema),
   /** The machine it works on whenever that one is on. Missing without a group. */
   mainMachine: z.string().min(1).optional(),
 });
@@ -129,6 +188,7 @@ export type AssistantState = z.infer<typeof AssistantStateSchema>;
 export const StartAssistantSchema = AssistantSettingsSchema.partial();
 export type StartAssistant = z.infer<typeof StartAssistantSchema>;
 
+/** What `assistant.saveItem` takes. With an `id` it changes that one, as the user has left it: what is missing, such as its day, it has no longer. */
 export const SaveItemSchema = AssistantItemSchema
   .pick({ title: true, note: true, due: true, lookAt: true, project: true })
   .extend({ id: z.string().min(1).optional() });

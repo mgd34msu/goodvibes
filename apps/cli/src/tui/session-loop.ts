@@ -4,6 +4,7 @@ import {
   heldLevelText,
   isUnknownMethod,
   limitedLine,
+  listedChats,
   loadConnections,
   loadDecisionModel,
   nameOfProgram,
@@ -1541,7 +1542,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           label: 'Chats',
           description: 'Open another chat, or begin a new one.',
           kind: 'action',
-          value: String(tui.client.getState().sessions.length),
+          value: String(listedChats(tui.client.getState()).length),
         },
         {
           id: 'open:bookmarks',

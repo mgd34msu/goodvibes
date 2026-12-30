@@ -1,7 +1,7 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import {
-  chooseReasoningEffort, deleteChatText, heldLevelText, isRefused, levelOfChat, modeOfChat, moveChat, newIdempotencyKey, ofThisChat, removeLeftWorktrees, replyToStop,
+  chooseReasoningEffort, deleteChatText, folderOfChat, heldLevelText, isRefused, levelOfChat, modeOfChat, moveChat, newIdempotencyKey, ofThisChat, removeLeftWorktrees, replyToStop,
   SIGNED_OUT, type ClientRuntimeState, type GoodVibesClient, type LevelPicked,
 } from '@goodvibes/client-runtime';
 import { permissionModeToAutonomyLevel, type AutonomyLevel, type PermissionMode, type ReasoningChoice, type SessionRecord } from '@goodvibes/contracts';
@@ -17,7 +17,7 @@ import { Tab } from './components/Tab.tsx';
 import { aboutToChange, tellOfClicks } from './lib/click-place.ts';
 import {
   ClientStoreContext, useClientStore, useConnectionState, useDriverState, useFleet,
-  useHasCursor, useLastError, usePendingApprovals, usePendingSecretPrompts, usePermissionState, useProjectList, useSessionList,
+  useHasCursor, useLastError, useListedChats, usePendingApprovals, usePendingSecretPrompts, usePermissionState, useProjectList, useSessionList,
 } from './lib/client-store.ts';
 import {
   consumePairingFragment, defaultSameOriginWsUrl, HOST_ENV, isDesktopShell, subscribeDesktopMenuEvents,
@@ -486,7 +486,9 @@ export function App() {
   const addressRefusal = useClientStore(clientStore, (state) => state.addressRefusal
     ?? (state.signInProblem && state.connection === 'connected' ? `You may have to sign in again when you load this page again: ${state.signInProblem}` : undefined));
   const sessions = useSessionList(clientStore);
+  const chats = useListedChats(clientStore);
   const projects = useProjectList(clientStore);
+  const assistantProject = useClientStore(clientStore, (state) => state.assistantProject);
   const approvals = usePendingApprovals(clientStore);
   const pendingSecretPrompts = usePendingSecretPrompts(clientStore);
   useEffect(() => forgetEndedSecretDrafts(activeEnvId, pendingSecretPrompts), [activeEnvId, pendingSecretPrompts]);
@@ -504,7 +506,7 @@ export function App() {
   const hasCursor = useHasCursor(clientStore);
   const deletedAtCursorBySession = useClientStore(clientStore, (s) => s.deletedAtCursorBySession);
 
-  const { pinned: pinnedSet, archived: archivedSet, toggle } = useChatPlaces(sessions, callWithStepUp, connection === 'connected' ? activeClientState : null);
+  const { pinned: pinnedSet, archived: archivedSet, toggle } = useChatPlaces(chats,callWithStepUp, connection === 'connected' ? activeClientState : null);
   const togglePlace = (place: 'pinned' | 'archived', id: string): void => {
     const reqEpoch = hostEpochRef.current;
     void toggle(place, id).catch((err: unknown) => {
@@ -804,8 +806,8 @@ export function App() {
     ) {
       recentlyCreatedSessionRef.current = null;
     }
-    if (!activeSessionId && sessions.length > 0) {
-      setActiveSessionId(sessions[0]!.id);
+    if (!activeSessionId && chats.length > 0) {
+      setActiveSessionId(chats[0]!.id);
       return;
     }
     if (!activeSessionId || connection !== 'connected') return;
@@ -824,11 +826,11 @@ export function App() {
       || drivers.length > 0
       || hasCursor;
     if (isAuthoritativeSnapshot) {
-      setActiveSessionId(sessions[0]?.id);
+      setActiveSessionId(chats[0]?.id);
       // With a link that leads back to it at the same moment nothing else has changed
       setTimesLeft((times) => times + 1);
     }
-  }, [activeSessionId, connection, hasCursor, deletedAtCursorBySession, drivers.length, projects.length, sessions, timesLeft]);
+  }, [activeSessionId, connection, hasCursor, deletedAtCursorBySession, drivers.length, projects.length, sessions, chats, timesLeft]);
 
   // GoodVibes may have been updated while the connection was gone. Then the new page is loaded, by itself or with the button in the top bar.
   useEffect(() => {
@@ -871,7 +873,9 @@ export function App() {
     () => projects.find((p) => p.id === activeSession?.projectId) ?? projects[0],
     [projects, activeSession],
   );
-  const activeCwd = activeSession?.worktreePath ?? activeProject?.path ?? '.';
+  const activeCwd = folderOfChat(activeSession, { projects, assistantProject }) ?? activeProject?.path ?? '.';
+  // The assistant's folder is GoodVibes' own, so nobody is asked whether it is trusted.
+  const folderToTrust = activeSession && activeSession.projectId === assistantProject?.id ? undefined : activeProject?.path?.trim();
 
   const openImport = useCallback((program?: string): void => {
     if (isMobileViewport(960)) setSidebarOpen(false);
@@ -880,8 +884,7 @@ export function App() {
 
   useEffect(() => {
     const activeClient = activeClientState ?? clientRef.current;
-    const projectPath = activeProject?.path?.trim();
-    if (connection !== 'connected' || !activeClient || !projectPath || !isEverythingHere) {
+    if (connection !== 'connected' || !activeClient || !folderToTrust || !isEverythingHere) {
       setWorkspaceTrustPrompt(null);
       return undefined;
     }
@@ -890,11 +893,11 @@ export function App() {
     void activeClient
       .call<{ path?: string; status?: 'trusted' | 'untrusted' | 'unknown'; trusted?: boolean }>(
         'workspace.trust.status',
-        { path: projectPath },
+        { path: folderToTrust },
       )
       .then((res) => {
         if (cancelled || hostEpochRef.current !== reqEpoch) return;
-        const resolvedPath = res?.path?.trim() || projectPath;
+        const resolvedPath = res?.path?.trim() || folderToTrust;
         if (res?.status === 'unknown') {
           setWorkspaceTrustPrompt({ path: resolvedPath, status: 'unknown' });
         } else if (res?.status === 'untrusted' && !dismissedUntrustedPaths.includes(resolvedPath)) {
@@ -911,7 +914,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeClientState, activeEnvId, activeProject?.path, connection, dismissedUntrustedPaths, isEverythingHere]);
+  }, [activeClientState, activeEnvId, folderToTrust, connection, dismissedUntrustedPaths, isEverythingHere]);
 
   const decideWorkspaceTrust = useCallback(async (path: string, trusted: boolean): Promise<void> => {
     if (!clientRef.current) return;
@@ -1358,11 +1361,11 @@ export function App() {
 
   const filteredSessions = useMemo(() => {
     const words = foldedSearchTerms(filterText);
-    return sessions
+    return chats
       .filter((s) => (showArchived ? archivedSet.has(s.id) : !archivedSet.has(s.id)))
       .filter((s) => words.length === 0 || holdsEveryTerm(foldSearchText(s.title), words))
       .sort((a, b) => Number(pinnedSet.has(b.id)) - Number(pinnedSet.has(a.id)) || b.updatedAt - a.updatedAt);
-  }, [sessions, showArchived, archivedSet, filterText, pinnedSet]);
+  }, [chats, showArchived, archivedSet, filterText, pinnedSet]);
   const recentSessions = useMemo(() => filteredSessions.slice(0, 5), [filteredSessions]);
   const activeFleetCount = fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length;
 
@@ -1502,7 +1505,7 @@ export function App() {
             onToggleShowFilterInput={() => setShowFilterInput((v) => !v)}
             filterText={filterText}
             onChangeFilterText={setFilterText}
-            sessions={sessions}
+            sessions={chats}
             filteredSessions={filteredSessions}
             secretPrompts={pendingSecretPrompts}
             activeSessionId={activeSessionId}

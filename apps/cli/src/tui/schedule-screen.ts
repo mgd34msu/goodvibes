@@ -21,6 +21,7 @@ import {
 } from '@goodvibes/contracts';
 import { reloadList, shownItems, type InspectorModal } from './modal-keys/inspector-items.ts';
 import { doneNotice, failedNotice } from './modals/notice.ts';
+import { foundRows, projectPage, ROW_CHARS } from './page-parts.ts';
 import { PagedRows } from './paged-rows.ts';
 import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -41,7 +42,6 @@ const WHEN_TEXTS: Readonly<Record<ScheduleDraft['when'], string>> = {
   every: 'Every so often',
   cron: 'By a cron line',
 };
-const ROW_CHARS = 200;
 
 let zones: readonly string[] | undefined;
 const timeZones = (): readonly string[] => (zones ??= Intl.supportedValuesOf('timeZone'));
@@ -335,39 +335,26 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
     };
   }
 
-  /** The rows of a page to choose from that have what is typed in them. */
-  private foundRows(rows: readonly Row[]): readonly Row[] {
-    const query = this.screen.search.trim().toLowerCase();
-    return query ? rows.filter(({ label, detail }) => `${label.replace(/_/g, ' ')} ${label} ${detail ?? ''}`.toLowerCase().includes(query)) : rows;
-  }
-
   private projectView(): View {
-    const { draft } = this;
-    const row = (id: string | undefined, label: string, detail?: string): Row => ({
-      id: id ?? 'last',
-      label,
-      detail,
-      ...(id === draft.projectId ? { right: '✓' } : {}),
-      run: () => {
+    return projectPage({
+      projects: this.projects,
+      chosenId: this.draft.projectId,
+      search: this.screen.search,
+      choose: (projectId) => {
         this.back();
-        this.change({ projectId: id });
+        this.change({ projectId });
       },
     });
-    return {
-      title: 'Project it runs in',
-      lines: [],
-      search: this.screen.search,
-      rows: this.foundRows([row(undefined, 'The project used last'), ...this.projects.map(({ id, name, path }) => row(id, name, path))]),
-    };
   }
 
   private zoneView(): View {
     const { timeZone } = this.draft;
+    const { search } = this.screen;
     return {
       title: 'Time zone',
       lines: [],
-      search: this.screen.search,
-      rows: this.foundRows(timeZones().map((zone) => ({
+      search,
+      rows: foundRows(timeZones().map((zone) => ({
         id: zone,
         label: zone,
         ...(zone === timeZone ? { right: '✓' } : {}),
@@ -375,7 +362,7 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
           this.back();
           this.change({ timeZone: zone });
         },
-      }))),
+      })), search),
     };
   }
 }

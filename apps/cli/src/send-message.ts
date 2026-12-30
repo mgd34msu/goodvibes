@@ -15,6 +15,8 @@ export interface InPlaceOf {
   readonly restoreWorkspace: boolean;
   /** That one goes out once more as the service has it. */
   readonly asItWas?: boolean | undefined;
+  /** What was there stays as another branch of the chat. */
+  readonly isKept?: boolean | undefined;
   readonly onRestored: (restored: RestoreAnswer) => void;
 }
 
@@ -215,7 +217,12 @@ async function send(
   outbox.onTheWay = [...outbox.onTheWay, text];
   try {
     const [call, params] = inPlaceOf
-      ? ['turn.resend', { ...(inPlaceOf.asItWas ? { sessionId } : message), messageId: inPlaceOf.messageId, restoreWorkspace: inPlaceOf.restoreWorkspace }] as const
+      ? ['turn.resend', {
+        ...(inPlaceOf.asItWas ? { sessionId } : message),
+        messageId: inPlaceOf.messageId,
+        restoreWorkspace: inPlaceOf.restoreWorkspace,
+        ...(inPlaceOf.isKept ? { inCopy: true } : {}),
+      }] as const
       : [method, message] as const;
     const answer = await client.call<{ readonly messageId: string; readonly paused?: boolean; readonly restored?: RestoreAnswer }>(call, params, {
       idempotencyKey: sent.key,

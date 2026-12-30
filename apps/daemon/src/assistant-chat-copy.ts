@@ -262,11 +262,15 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
     const cards = new Set(rows.filter(({ kind, value }) => kind === 'card' && value !== undefined).map(({ id }) => keyInCopiedId(id)));
     const cardsBefore = new Set([...cards].filter((id) => sink.getApproval(id) !== undefined));
     const queuedBefore = new Map(sink.listQueued(ASSISTANT_CHAT_ID).map((item) => [item.id, item]));
+    const lastBefore = sink.lastMessage(ASSISTANT_CHAT_ID)?.id;
     putIn();
 
     if (!isHere) this.keepWork(all);
     const isBetween = added.some((message) => writtenAt(message) < lastAt);
-    const isReadAgain = isBetween || messages.length > MANY_MESSAGES || messages.some(({ value }, at) => value === undefined && known.has(ids[at]!));
+    /** The chat goes on on another branch. */
+    const isElsewhere = lastBefore !== undefined && sink.lastMessage(ASSISTANT_CHAT_ID, ({ id }) => id === lastBefore) === undefined;
+    const isReadAgain = isBetween || isElsewhere || messages.length > MANY_MESSAGES
+      || messages.some(({ value }, at) => value === undefined && known.has(ids[at]!));
     const written = isReadAgain ? [] : ids.flatMap((id) => sink.getMessage(id) ?? []).sort((a, b) => a.createdAt - b.createdAt);
     const together = new Set(ids);
     const told = [

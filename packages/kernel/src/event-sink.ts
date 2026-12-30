@@ -1722,16 +1722,15 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       }
       case 'queue.enqueued': {
         const q = event.item as QueuedMessageWithAttachments;
-        // Event-sourced steer priority: inserting at position 0 shifts existing queued items atomically
-        if (q.position === 0) {
-          this.db.query('UPDATE queued_messages SET position = position + 1 WHERE session_id = ?').run(q.sessionId);
-        }
+        // Those from its place on move back for it.
+        this.db.query('UPDATE queued_messages SET position = position + 1 WHERE session_id = ? AND position >= ?').run(q.sessionId, q.position);
         const attsJson = Array.isArray(q.attachments) && q.attachments.length > 0 ? JSON.stringify(q.attachments) : null;
         this.db.query(
-          'INSERT OR REPLACE INTO queued_messages (id, session_id, content, attachments_json, written_with_json, own_turn_json, happened_json, position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          'INSERT OR REPLACE INTO queued_messages (id, session_id, content, attachments_json, written_with_json, own_turn_json, happened_json, begins_branch_json, position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         ).run(
           q.id, q.sessionId, q.content, attsJson, q.writtenWith ? JSON.stringify(q.writtenWith) : null,
-          q.ownTurn ? JSON.stringify(q.ownTurn) : null, q.happened ? JSON.stringify(q.happened) : null, q.position, q.createdAt,
+          q.ownTurn ? JSON.stringify(q.ownTurn) : null, q.happened ? JSON.stringify(q.happened) : null,
+          q.beginsBranch ? JSON.stringify(q.beginsBranch) : null, q.position, q.createdAt,
         );
         break;
       }
@@ -3016,10 +3015,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return this.db.query<
       {
         id: string; session_id: string; content: string; attachments_json: string | null; own_turn_json: string | null; happened_json: string | null;
-        position: number; created_at: number;
+        begins_branch_json: string | null; position: number; created_at: number;
       },
       [string]
-    >('SELECT id, session_id, content, attachments_json, own_turn_json, happened_json, position, created_at FROM queued_messages WHERE session_id = ? ORDER BY position ASC, created_at ASC')
+    >('SELECT id, session_id, content, attachments_json, own_turn_json, happened_json, begins_branch_json, position, created_at FROM queued_messages WHERE session_id = ? ORDER BY position ASC, created_at ASC')
       .all(sessionId)
       .map((r) => {
         let attachments: AttachmentRecord[] | undefined;
@@ -3040,6 +3039,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           ...(attachments ? { attachments } : {}),
           ...(r.own_turn_json ? { ownTurn: JSON.parse(r.own_turn_json) as QueuedMessageRecord['ownTurn'] } : {}),
           ...(r.happened_json ? { happened: JSON.parse(r.happened_json) as QueuedMessageRecord['happened'] } : {}),
+          ...(r.begins_branch_json ? { beginsBranch: JSON.parse(r.begins_branch_json) as QueuedMessageRecord['beginsBranch'] } : {}),
           position: r.position,
           createdAt: r.created_at,
         };

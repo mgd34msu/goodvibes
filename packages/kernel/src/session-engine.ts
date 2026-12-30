@@ -390,6 +390,7 @@ export class SessionEngine {
   private lifecycleHooks?: SessionLifecycleHooks | undefined;
   private newSessionOptions?: NewSessionOptions | undefined;
   private ownTurns?: OwnTurnOwner | undefined;
+  private onBranchBegins?: ((sessionId: string) => void) | undefined;
   private isSessionPaused?: ((sessionId: string) => boolean) | undefined;
   private isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
   private readonly keepFiles: NonNullable<SessionEngineOptions['keepFiles']>;
@@ -460,6 +461,11 @@ export class SessionEngine {
 
   setOwnTurnOwner(owner: OwnTurnOwner): void {
     this.ownTurns = owner;
+  }
+
+  /** Called right before a turn on a new branch begins: what a program still has of the conversation is that of the old one. */
+  setBranchListener(listener: (sessionId: string) => void): void {
+    this.onBranchBegins = listener;
   }
 
   /** Whether the session's turn is being worked on; one that waits for a free place isn't yet. */
@@ -1028,6 +1034,8 @@ export class SessionEngine {
       readonly messageId?: string | undefined;
       /** Only in an idle session: the message it comes after, or null for none. All that was there since is taken out in the same step. */
       readonly after?: string | null | undefined;
+      /** It takes the place of an earlier message, whose line stays as another branch of the chat. That can also wait. */
+      readonly beginsBranch?: QueuedMessageRecord['beginsBranch'];
       /** It goes on with work that was cut off. Only kept when its turn begins at once. */
       readonly continuation?: TurnContinuation | undefined;
       /** No person wrote it: it tells the assistant what has happened. */
@@ -1045,11 +1053,11 @@ export class SessionEngine {
     if (!trimmed) throw new Error('Message content cannot be empty');
     const explicitOwnerTurn = options?.explicitOwnerTurn ?? true;
     const beganByItself = options?.beganByItself ?? !explicitOwnerTurn;
-    const after = options?.after;
+    const { after, beginsBranch } = options ?? {};
     if (after !== undefined && (session.status !== 'idle' || session.activeTurnId)) {
       throw new Error(`Cannot replace a message while the session is "${session.status}"`);
     }
-    if (after !== undefined) this.dropIfTakenBack(sessionId, after);
+    if (after !== undefined || beginsBranch) this.dropIfTakenBack(sessionId, after ?? beginsBranch?.after ?? null);
 
     // If a turn is running, suspended, or none may begin now, atomically enqueue — visible to EVERY client immediately.
     if (session.status === 'running' || session.status === 'waiting_approval' || session.status === 'suspended' || !this.mayTurnBegin(sessionId)) {
@@ -1060,7 +1068,11 @@ export class SessionEngine {
         ...(options?.attachments && options.attachments.length > 0 ? { attachments: [...options.attachments] } : {}),
         ...writtenWith(session),
         ...(options?.happened ? { happened: options.happened } : {}),
-        position: this.sink.endOfQueue(sessionId),
+        ...(beginsBranch ? { beginsBranch } : {}),
+        // The others were written to go on with the chat, and that goes on with this one.
+        position: beginsBranch
+          ? (this.sink.listQueued(sessionId).findLast((waiting) => waiting.beginsBranch)?.position ?? -1) + 1
+          : this.sink.endOfQueue(sessionId),
         createdAt: Date.now(),
       };
       this.sink.enqueueQueuedMessage(item, options?.attachments, after === undefined ? [] : [this.sink.rewindEntry(sessionId, after)]);
@@ -1082,6 +1094,7 @@ export class SessionEngine {
       beganByItself,
       after,
       options?.happened,
+      beginsBranch,
     );
     return { queued: false, messageId: userMessageId, turnId };
   }
@@ -1147,8 +1160,8 @@ export class SessionEngine {
     if (next) this.startQueued(session, next);
   }
 
-  private startQueued(session: SessionRecord, { id, content, attachments, happened }: QueuedMessageRecord): void {
-    this.startTurnInternal(session, content, id, false, attachments, undefined, undefined, undefined, false, undefined, happened);
+  private startQueued(session: SessionRecord, { id, content, attachments, happened, beginsBranch }: QueuedMessageRecord): void {
+    this.startTurnInternal(session, content, id, false, attachments, undefined, undefined, undefined, false, undefined, happened, beginsBranch);
   }
 
   /**
@@ -1366,7 +1379,7 @@ export class SessionEngine {
     session: SessionRecord, content: string, dequeuedItemId?: string,
     explicitOwnerTurn = dequeuedItemId === undefined, attachments?: readonly AttachmentRecord[],
     continuation?: TurnContinuation, ownTurn?: Omit<OwnTurnRequest, 'content'>, messageId?: string, beganByItself = false,
-    after?: string | null, happened?: MessageRecord['happened'],
+    after?: string | null, happened?: MessageRecord['happened'], asBranch?: QueuedMessageRecord['beginsBranch'],
   ): { readonly userMessageId: string; readonly assistantMessageId: string; readonly turnId: string } {
     const now = Date.now();
     const turnId = randomUUID();
@@ -1377,10 +1390,15 @@ export class SessionEngine {
     const written = dequeuedItemId ? this.sink.getQueuedChoice(dequeuedItemId) : undefined;
     const options = written && written.driverId === session.driverId && written.model === session.model ? written.options : session.options;
     const activeLeaf = session.activeLeafId ? this.sink.getMessage(session.activeLeafId) : undefined;
-    const parentMessage = after !== undefined
-      ? (after === null ? undefined : this.sink.getMessage(after))
-      : (activeLeaf && activeLeaf.sessionId === session.id ? activeLeaf : undefined) ?? this.sink.lastMessage(session.id);
-    const activeBranchId = parentMessage?.branchId;
+    const branchesAt = asBranch?.after === undefined ? undefined : this.sink.getMessage(asBranch.after);
+    // When what it comes after was deleted while it waited, it goes on with the chat like any other.
+    const beginsBranch = asBranch !== undefined && (asBranch.after === undefined || branchesAt?.sessionId === session.id);
+    const parentMessage = beginsBranch ? branchesAt
+      : after !== undefined
+        ? (after === null ? undefined : this.sink.getMessage(after))
+        : (activeLeaf && activeLeaf.sessionId === session.id ? activeLeaf : undefined) ?? this.sink.lastMessage(session.id);
+    // A second beginning of the chat has to say that nothing comes before it.
+    const activeBranchId = parentMessage?.branchId ?? (beginsBranch && !parentMessage ? randomUUID() : undefined);
     const userMessage: MessageRecord = {
       id: userMessageId, sessionId: session.id, turnId,
       ...(parentMessage ? { parentId: parentMessage.id } : {}),
@@ -1398,6 +1416,10 @@ export class SessionEngine {
     }
     events.push(
       { event: { type: 'message.upserted', message: userMessage }, sessionId: session.id },
+      ...(beginsBranch ? [{
+        event: { type: 'session.updated' as const, session: { ...session, activeLeafId: userMessageId, updatedAt: now }, branchSwitched: true as const },
+        sessionId: session.id,
+      }] : []),
       {
         event: {
           type: 'turn.started',
@@ -1429,6 +1451,7 @@ export class SessionEngine {
       },
     );
 
+    if (beginsBranch) this.onBranchBegins?.(session.id);
     this.sink.commit(events, [
       {
         kind: 'run_turn',

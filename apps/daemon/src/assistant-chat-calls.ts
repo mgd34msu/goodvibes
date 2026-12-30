@@ -2,8 +2,6 @@
 import { createHash } from 'node:crypto';
 import { ASSISTANT_CHAT_ID, type AssistantMachines, type RpcCall } from '@goodvibes/contracts';
 import type { EventSink, PlaceOfCall } from '@goodvibes/kernel';
-import { requestPrincipalStorage } from './auth-principals.ts';
-import { isRestrictedDevicePrincipal } from './principal-isolation.ts';
 
 /** Those that change the chat they name, or what it does. */
 const CHANGES_CHAT: ReadonlySet<string> = new Set([
@@ -31,8 +29,7 @@ export function answeredCard(method: string, params: unknown): string | undefine
 /** Whether a call changes the chat of the assistant, or answers something it has asked in it. */
 export function isForAssistant(sink: Asked, method: string, params: unknown): boolean {
   if (params === null || typeof params !== 'object') return false;
-  // A copy of the chat is a chat of its own, on the machine where the user makes it.
-  if (CHANGES_CHAT.has(method)) return textIn(params, 'sessionId') === ASSISTANT_CHAT_ID && !('inCopy' in params && params.inCopy === true);
+  if (CHANGES_CHAT.has(method)) return textIn(params, 'sessionId') === ASSISTANT_CHAT_ID;
   const id = answeredCard(method, params);
   return id !== undefined
     && (sink.getApproval(id)?.sessionId === ASSISTANT_CHAT_ID || sink.listSecretPrompts().some((prompt) => prompt.id === id && prompt.sessionId === ASSISTANT_CHAT_ID));
@@ -53,7 +50,50 @@ export function placeOfAssistantCall(
 ): PlaceOfCall | undefined {
   if (!isForAssistant(sink, method, given)) return undefined;
   const params = method === 'turn.send' ? withId(given as object, key) : given;
-  // What a device may do in this chat is known here. Its message waits in the chat, and goes along with it.
-  if (machines.isHere() || isRestrictedDevicePrincipal(requestPrincipalStorage.getStore())) return { params };
-  return { answer: machines.passOn(method, params, call.signal) };
+  return machines.isHere() ? { params } : { answer: machines.passOn(method, params, call.signal) };
+}
+
+/** After something was stored for a chat that no event tells of. In the chat of the assistant it goes to the user's other machines with this one. */
+export function noteStored(sink: Pick<EventSink, 'getSession' | 'commit'>, sessionId: string): void {
+  const session = sink.getSession(sessionId);
+  if (session?.assistant) sink.commit([{ event: { type: 'session.updated', session }, sessionId }]);
+}
+
+interface PlaceOfChat {
+  readonly sink: Pick<EventSink, 'getSession'>;
+  readonly assistantMachines: Pick<AssistantMachines, 'isHere'>;
+}
+
+/** The assistant has gone to another machine while a call in its chat waited here. */
+class GoneElsewhereError extends Error {
+  constructor() {
+    super('Your assistant works on another computer now, and this can only be done there.');
+  }
+}
+
+export const hasGoneElsewhere = ({ sink, assistantMachines }: PlaceOfChat, sessionId: string): boolean => (
+  sink.getSession(sessionId)?.assistant === true && !assistantMachines.isHere());
+
+/**
+ * To be called right before a chat is held, and right before it is changed after that. The chat of an assistant that has
+ * gone is held until it is back here, and the call would then change what is there by that time.
+ */
+export function assertStillHere(place: PlaceOfChat, sessionId: string): void {
+  if (hasGoneElsewhere(place, sessionId)) throw new GoneElsewhereError();
+}
+
+/** Does what a call asks for here, or on the machine to which the assistant has gone meanwhile. Not to be called with the lock of the chat. */
+export async function whereItIs(
+  { assistantMachines }: { readonly assistantMachines: Pick<AssistantMachines, 'passOn'> },
+  method: string,
+  params: unknown,
+  signal: AbortSignal | undefined,
+  work: () => Promise<unknown>,
+): Promise<unknown> {
+  try {
+    return await work();
+  } catch (err) {
+    if (!(err instanceof GoneElsewhereError)) throw err;
+    return assistantMachines.passOn(method, params, signal);
+  }
 }

@@ -22,6 +22,7 @@ import {
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import { z } from 'zod';
 import { ARRIVED_CALL } from './assistant-channels.ts';
+import { asCaller, limitedCaller, LimitedCallerSchema } from './limited-caller.ts';
 import { machineName } from './mesh-asker.ts';
 import type { OwnChoices } from './own-choices.ts';
 
@@ -45,7 +46,12 @@ const PlaceSchema = z.object({
 });
 type Place = z.infer<typeof PlaceSchema>;
 /** A call that another machine does. */
-export const PassedSchema = z.object({ method: z.string().min(1), params: z.unknown() });
+export const PassedSchema = z.object({
+  method: z.string().min(1),
+  params: z.unknown(),
+  /** Missing when it is made with all rights. */
+  caller: LimitedCallerSchema.optional(),
+});
 /** What came of it there. */
 export const DoneSchema = z.object({
   /** It has gone on to another machine meanwhile. */
@@ -517,6 +523,7 @@ export class GroupAssistant implements AssistantMachines {
 
   async passOn(method: string, given: unknown, signal: AbortSignal | undefined): Promise<unknown> {
     const params = withId(method, given);
+    const caller = this.port.isForChat(method, params) ? limitedCaller() : undefined;
     for (;;) {
       const nodeId = await this.whenClear(signal);
       if (nodeId === undefined) return resultOf(asDone(await this.port.invoke(method, params)));
@@ -525,7 +532,7 @@ export class GroupAssistant implements AssistantMachines {
       const changed = this.nextLook(signal);
       changed.catch(() => {});
       try {
-        const done = DoneSchema.parse(await svc.known.call(nodeId, PASSED_CALL, { method, params }, signal));
+        const done = DoneSchema.parse(await svc.known.call(nodeId, PASSED_CALL, { method, params, ...(caller ? { caller } : {}) }, signal));
         if (!done.isNotHere) return resultOf(done);
       } catch (err) {
         if (!(err instanceof RefusedError) || err.code !== 'LINK_LOST') throw err;
@@ -538,11 +545,11 @@ export class GroupAssistant implements AssistantMachines {
     }
   }
 
-  private async doPassed({ method, params }: z.infer<typeof PassedSchema>): Promise<Done> {
+  private async doPassed({ method, params, caller }: z.infer<typeof PassedSchema>): Promise<Done> {
     if (!method.startsWith('assistant.') && !this.port.isForChat(method, params)) throw new Error(`"${method}" has nothing to do with the assistant`);
     // Right after its start this machine doesn't know of any assistant yet.
     if (this.part?.chat() === undefined || !this.isHere()) return { isNotHere: true };
-    return asDone(await this.port.invoke(method, params));
+    return asDone(await asCaller(caller, () => this.port.invoke(method, params)));
   }
 
   async whenClear(signal: AbortSignal | undefined): Promise<string | undefined> {

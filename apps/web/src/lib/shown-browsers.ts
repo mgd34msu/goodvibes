@@ -1,10 +1,16 @@
-/** Whose browser is shown on this page, and which ones could be. */
+/** Whose browser is shown on this page, and where a chat leads to it. */
 import { createContext, useSyncExternalStore } from 'react';
-import type { ChatsBrowser } from '@goodvibes/client-runtime/browsed-chats';
 import { closeLook, hasTakenOver, shownBefore } from './page-looks.ts';
 
-/** For what is drawn within a chat: the browsers of its agents. None where the user can't see them. */
-export const BrowsersHere = createContext<readonly ChatsBrowser[]>([]);
+export interface BrowserAtStep {
+  /** The last reply that used the browser. */
+  readonly messageId: string;
+  /** The agent asks the user to go on there. */
+  readonly isAsked: boolean;
+}
+
+/** For what is drawn within a chat, while its agent has a page open that the user can be shown. */
+export const BrowserHere = createContext<BrowserAtStep | undefined>(undefined);
 
 let shown: ReadonlySet<string> = new Set(shownBefore);
 const listeners = new Set<() => void>();

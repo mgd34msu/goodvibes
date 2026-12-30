@@ -1,12 +1,12 @@
 /** A chat, and beside it the pages that its agent has open in the browser. */
-import { Suspense, useEffect, useState, type ComponentProps } from 'react';
+import { Suspense, useEffect, useMemo, useState, type ComponentProps } from 'react';
 import { askedInBrowser, browsersOf, haveBrowser, isAskedInBrowser, type ChatsBrowser } from '@goodvibes/client-runtime/browsed-chats';
-import type { BrowsedChat } from '@goodvibes/contracts/browser-view';
+import { usesBrowser, type BrowsedChat } from '@goodvibes/contracts/browser-view';
 import { useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { useReadingByItself, useReadings } from '../lib/readings.ts';
 import { mayDoEverything } from '../lib/rights.ts';
-import { BrowsersHere, hideBrowsers, showBrowser, useShownBrowsers } from '../lib/shown-browsers.ts';
+import { BrowserHere, hideBrowsers, showBrowser, useShownBrowsers } from '../lib/shown-browsers.ts';
 import { usePress } from '../lib/use-press.ts';
 import { ChatView } from './ChatView.tsx';
 import '../styles/chat-browser.css';
@@ -82,6 +82,12 @@ export function ChatWithBrowser(props: ChatProps) {
   const browsers = useClientStore(clientStore, ({ sessions }) => browsersOf(chats, sessions, id), isSameList);
 
   const shown = useShownBrowsers();
+  const own = browsers.find(({ sessionId }) => sessionId === id);
+  const lastUse = useClientStore(clientStore, ({ messagesBySession }) => (own === undefined ? undefined
+    : messagesBySession[own.sessionId]?.findLast(({ tools }) => tools?.some(({ toolName }) => usesBrowser(toolName)))?.id));
+  const isAsked = own !== undefined && isAskedInBrowser(own);
+  const leadsThere = lastUse !== undefined && !shown.has(id ?? '');
+  const atStep = useMemo(() => (leadsThere ? { messageId: lastUse, isAsked } : undefined), [leadsThere, lastUse, isAsked]);
   // One that was opened stays when its last page is closed, as the agent may open another.
   const [known, setKnown] = useState<ReadonlyMap<string, { readonly under: string; readonly agent?: string | undefined }>>(new Map());
   useEffect(() => {
@@ -97,7 +103,7 @@ export function ChatWithBrowser(props: ChatProps) {
   const others = isOpen ? browsers.filter(({ sessionId }) => sessionId !== open) : browsers;
 
   return (
-    <BrowsersHere.Provider value={browsers}>
+    <BrowserHere.Provider value={atStep}>
       <div className="gv-chat-browser" data-open={isOpen || undefined}>
         <div className="gv-chat-side">
           {others.length > 0 && <BrowserLines browsers={others} client={client} onNotify={onNotify} />}
@@ -116,6 +122,6 @@ export function ChatWithBrowser(props: ChatProps) {
           </Suspense>
         )}
       </div>
-    </BrowsersHere.Provider>
+    </BrowserHere.Provider>
   );
 }

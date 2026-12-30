@@ -61,7 +61,25 @@ export function lookAt(client: Caller, chat: string | undefined): WebLook {
     drop: (image) => image.close(),
   });
   open.set(chat ?? '', { client: raw, look });
+  keepWhenLeft();
   return look;
+}
+
+let isKept = false;
+
+/** What is open here comes back when the page is loaded anew. */
+function keepWhenLeft(): void {
+  if (isKept) return;
+  isKept = true;
+  window.addEventListener('pagehide', () => {
+    if (open.size === 0) return;
+    const looks: KeptLook[] = [...open.values()].map(({ look: { chat, viewId, chosen } }) => ({ chat, viewId, chosen }));
+    safeSetSessionStorage(KEPT_KEY, JSON.stringify(looks));
+    for (const { look } of open.values()) look.leave(true);
+  });
+  window.addEventListener('pageshow', ({ persisted }) => {
+    if (persisted) safeRemoveSessionStorage(KEPT_KEY);
+  });
 }
 
 export const hasTakenOver = (chat: string | undefined): boolean => open.get(chat ?? '')?.look.isInControl === true;
@@ -71,13 +89,3 @@ export function closeLook(chat: string | undefined): void {
   open.get(chat ?? '')?.look.leave();
   open.delete(chat ?? '');
 }
-
-window.addEventListener('pagehide', () => {
-  if (open.size === 0) return;
-  const kept: KeptLook[] = [...open.values()].map(({ look: { chat, viewId, chosen } }) => ({ chat, viewId, chosen }));
-  safeSetSessionStorage(KEPT_KEY, JSON.stringify(kept));
-  for (const { look } of open.values()) look.leave(true);
-});
-window.addEventListener('pageshow', ({ persisted }) => {
-  if (persisted) safeRemoveSessionStorage(KEPT_KEY);
-});

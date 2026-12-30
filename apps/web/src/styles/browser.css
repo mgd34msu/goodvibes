@@ -166,7 +166,8 @@
 .gv-browser-paste .gv-input { flex: 1; min-width: 0; }
 
 @media (max-width: 900px) {
-  .gv-browser {
+  .gv-browser,
+  .gv-browser[data-tight] {
     position: fixed;
     inset: 0;
     z-index: 895;

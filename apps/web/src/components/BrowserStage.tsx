@@ -322,13 +322,15 @@ export function BrowserStage({ look, state, typing, children }: {
   const { field } = state ?? {};
   const keyboard = keyboardFor(field?.kind);
   const scale = placed?.scale ?? 1;
+  // The last picture of a page that is gone isn't left standing.
+  const hasPicture = placed !== undefined && state !== undefined && state.tabs.length > 0 && !state.isWithoutPicture;
   return (
     <div ref={box} className="gv-browser-stage" data-used={isUsed || undefined}>
       <canvas
         ref={canvas}
         role="img"
         aria-label={isUsed ? 'The page. What you click and type goes to it.' : 'The page the agent has open'}
-        style={placed ? { left: placed.left, width: placed.width, height: placed.height } : { width: 0, height: 0 }}
+        style={hasPicture ? { left: placed.left, width: placed.width, height: placed.height } : { width: 0, height: 0 }}
       />
       <textarea
         ref={typing}

@@ -27,7 +27,7 @@ import type { OwnTurnPlace } from '../lib/own-turns.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { inOrder, thinkingLine, withoutRepeats, wordsOf } from '../lib/reply-order.ts';
 import { WithFullRights } from '../lib/rights.ts';
-import { BrowsersHere, showBrowser, useShownBrowsers } from '../lib/shown-browsers.ts';
+import { BrowserHere, showBrowser } from '../lib/shown-browsers.ts';
 import { pdfOfMessage, storedFileOf } from '../lib/shown-pdf.ts';
 import { AboutLine, ChatFace, DayLine } from './AssistantRows.tsx';
 import { AttachedPicture, attachedPictureType } from './AttachedPicture.tsx';
@@ -178,15 +178,18 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
   );
 });
 
-/** Below the last step of a reply in the browser: leads to the page, as long as the agent has one open. */
-function ShowBrowser({ sessionId }: { readonly sessionId: string }) {
-  const chat = useContext(BrowsersHere).find((each) => each.sessionId === sessionId);
-  const isShown = useShownBrowsers().has(sessionId);
-  if (!chat || isShown) return null;
-  const isAsked = chat.asks !== undefined && chat.takenOverAt === undefined;
+/** Below the last step of the chat in the browser: leads to the page, as long as the agent has one open. */
+function ShowBrowser({ message: { id, sessionId } }: { readonly message: MessageRecord }) {
+  const here = useContext(BrowserHere);
+  if (here?.messageId !== id) return null;
   return (
-    <button type="button" className={`gv-btn ${isAsked ? 'gv-btn-accent' : ''}`} style={{ margin: '4px 0 6px 6px' }} onClick={() => showBrowser(sessionId)}>
-      <AppWindow size={13} /> {isAsked ? 'Open the Browser' : 'Show the Browser'}
+    <button
+      type="button"
+      className={`gv-btn ${here.isAsked ? 'gv-btn-accent' : ''}`}
+      style={{ alignSelf: 'flex-start', margin: '4px 0 6px 6px' }}
+      onClick={() => showBrowser(sessionId)}
+    >
+      <AppWindow size={13} /> {here.isAsked ? 'Open the Browser' : 'Show the Browser'}
     </button>
   );
 }
@@ -486,7 +489,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
               {store && agentNameIn(item.tool.label) !== undefined
                 ? <AgentCallCard {...card} store={store} />
                 : <ToolCallCard {...card} />}
-              {item === lastInBrowser && <ShowBrowser sessionId={m.sessionId} />}
+              {item === lastInBrowser && <ShowBrowser message={m} />}
             </Fragment>
           );
         }

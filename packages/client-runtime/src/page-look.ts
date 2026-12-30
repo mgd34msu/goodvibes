@@ -10,6 +10,7 @@ import {
   type PagePicture,
 } from '@goodvibes/contracts/browser-view';
 import { sendInPieces, type Caller, type FileAtHand, type LargeFileHooks } from './large-files.ts';
+import { isUnknownMethod } from './rpc-error.ts';
 
 const TRIES_AGAIN_AFTER_MS = 1_000;
 /** While a window is made larger or smaller by hand, the page isn't laid out anew for each step. */
@@ -172,6 +173,8 @@ export class PageLook<Image> {
         if (signal.aborted) return;
         took = undefined;
         this.problem = err;
+        // The module that brings the browser is switched off, and its pages are closed with it.
+        if (isUnknownMethod(err)) this.state = undefined;
         this.tell();
         await pause(TRIES_AGAIN_AFTER_MS, signal);
         continue;

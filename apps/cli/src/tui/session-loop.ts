@@ -3226,7 +3226,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || isSwitched || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
     if (reconnectedNow || isSwitched || st.mailChanges !== prevState.mailChanges) refreshMails(tui, actions);
     if (reconnectedNow || isSwitched || st.occasionChanges !== prevState.occasionChanges) tui.dateReminders.read(tui.client, renderNow);
-    if (reconnectedNow || isSwitched || st.listChanges?.browser !== prevState.listChanges?.browser) tui.openBrowsers.read(tui.client, renderNow);
+    if (reconnectedNow || isSwitched || st.listChanges?.browser !== prevState.listChanges?.browser) tui.openBrowsers.read(tui, renderNow);
     // Without an answer the switches stay as they were.
     if (reconnectedNow || isSwitched) followModuleSwitches(tui, renderNow).catch(() => {});
     tellPages(tui, reconnectedNow, st, prevState);
@@ -3521,7 +3521,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     followCommits();
     void refreshPluginCommands();
     tui.dateReminders.read(tui.client, renderNow);
-    tui.openBrowsers.read(tui.client, renderNow);
+    tui.openBrowsers.read(tui, renderNow);
 
     // Non-blocking bounded OSC 10/11/4 probe on startup so both `auto` theme AND `dimGrid`
     // receive real terminal foreground/background colors

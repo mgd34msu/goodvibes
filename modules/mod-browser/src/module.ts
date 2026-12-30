@@ -472,8 +472,8 @@ export function createBrowserModule(
           textOffset: z.number().int().nonnegative().optional().describe('Go on with the text at this character'),
         }),
         activityLabel: (i) => {
-          const { pageId, query } = i as { pageId?: string; query?: string };
-          return query ? `Looking for “${query}” on ${pageId ?? 'page'}` : `Snapshotting controls on ${pageId ?? 'page'}`;
+          const { query } = i as { query?: string };
+          return query ? `Searching a page in the browser for “${query}”` : 'Reading a page in the browser';
         },
         execute: async (input, toolCtx) => {
           const p = input as { pageId: string } & PageView;

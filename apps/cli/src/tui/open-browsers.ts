@@ -1,5 +1,5 @@
 /** The pages that agents have open in the browser. The web app shows them; here is the way to it, and the one back to the agent. */
-import { isUnknownMethod, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { isUnknownMethod, whyNotDone } from '@goodvibes/client-runtime';
 import {
   askedInBrowser, browserPath, browsersOf, haveBrowser, isAskedInBrowser, type ChatsBrowser,
 } from '@goodvibes/client-runtime/browsed-chats';
@@ -19,12 +19,12 @@ export class OpenBrowsers {
   private last: { readonly of: readonly unknown[]; readonly here: readonly ChatsBrowser[] } | undefined;
 
   /** To be called at the start, whenever a page was opened, closed or taken over, and when the service is back. */
-  read(client: GoodVibesClient, renderNow: () => void): void {
+  read({ client, deps }: TuiSessionState, renderNow: () => void): void {
     this.turn += 1;
     const { turn } = this;
-    // With limited rights nobody sees the pages.
-    if (client.getState().rights !== undefined) return;
-    void client.call<{ readonly chats: readonly BrowsedChat[] }>('browser.view.chats', {}, { isRepeatable: true }).then(({ chats }) => {
+    // With limited rights nobody sees the pages, and an agent that works over SSH has none.
+    if (deps.sshActive || client.getState().rights !== undefined) return;
+    void client.call<{ readonly chats?: readonly BrowsedChat[] }>('browser.view.chats', {}, { isRepeatable: true }).then(({ chats = NONE }) => {
       if (turn !== this.turn) return;
       this.chats = chats;
       renderNow();

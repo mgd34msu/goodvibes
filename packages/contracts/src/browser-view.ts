@@ -240,6 +240,15 @@ export interface BrowserFilePiece {
 /** The step of a reply with which an agent asks the user to use the browser. */
 export const ASK_USER_TOOL = 'browser_ask_user';
 
+/** What a notification says of it. */
+export const BROWSER_ASKS_TITLE = 'An agent needs you in the browser';
+
+export interface BrowserAsksNote {
+  /** The chat with the button that opens the page. */
+  readonly sessionId: string;
+  readonly text: string;
+}
+
 /** Whether a step uses the browser, so that its row leads to the page. */
 export const usesBrowser = (toolName: string): boolean => (
   (toolName.startsWith('browser_') && toolName !== 'browser_history_read')

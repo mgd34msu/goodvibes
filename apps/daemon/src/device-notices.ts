@@ -10,7 +10,7 @@ import type { PhoneCommandStore } from './phone-command-store.ts';
 
 /** Of two about the same, only the later one is still brought to a device that was away. */
 export type NoticeAbout =
-  | `${'approval' | 'assistant' | 'bank' | 'chat' | 'ci' | 'request' | 'mail' | 'dates'}:${string}`
+  | `${'approval' | 'assistant' | 'bank' | 'browser' | 'chat' | 'ci' | 'request' | 'mail' | 'dates'}:${string}`
   | 'memories'
   | 'decisions';
 
@@ -33,7 +33,9 @@ const UndeliveredSchema = z.object({
 export class DeviceNotices implements NoticeHooks {
   constructor(
     private readonly sink: EventSink,
-    private readonly live: Pick<DaemonLiveServices, 'remoteAccessService' | 'ciWatchService' | 'dateReminders' | 'activePaymentsHandle' | 'assistant'>,
+    private readonly live: Pick<
+      DaemonLiveServices, 'remoteAccessService' | 'ciWatchService' | 'dateReminders' | 'activeBrowserHandle' | 'activePaymentsHandle' | 'assistant'
+    >,
     private readonly requests: Pick<PhoneCommandStore, 'get'>,
     private readonly now: () => number,
   ) {}
@@ -44,6 +46,8 @@ export class DeviceNotices implements NoticeHooks {
       case 'approval': return this.sink.getApproval(id)?.status === 'pending';
       case 'assistant': return this.live.assistant?.isUnread(id) === true;
       case 'bank': return this.live.activePaymentsHandle?.windows.getWindow(id)?.state === 'awaiting_security_code';
+      case 'browser': return this.live.activeBrowserHandle?.views.list()
+        .some(({ sessionId, asks, takenOverAt }) => sessionId === id && asks !== undefined && takenOverAt === undefined) === true;
       case 'chat': return this.isLastWord(id, createdAt);
       case 'ci': return this.live.ciWatchService?.get(id)?.lastStatus === 'failing';
       case 'request': return this.requests.get(id, this.now())?.status === 'pending';

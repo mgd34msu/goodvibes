@@ -402,6 +402,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly onBrowserReady?: ((ctrl: BrowserController | null) => void) | undefined;
   /** The user has done in the browser what the agent of a chat asked them to, and the chat goes on by itself with `told`. */
   readonly onBrowserHandedBack?: ((sessionId: string, told: string) => void) | undefined;
+  /** An agent asks the user to do something in the browser, and `wait` ends once that is over. Undefined for a chat with the user. */
+  readonly whileAskedInBrowser?: ((sessionId: string, request: string, wait: () => Promise<string>) => Promise<string> | undefined) | undefined;
   readonly sharedCardRedactor?: CardMaterialRedactor | undefined;
   readonly optInRuntimes?: DaemonOptInRuntimes | undefined;
   readonly getHostCeiling?: (() => PermissionMode) | undefined;
@@ -1080,6 +1082,7 @@ export function createDefaultOptInCatalog(deps: {
       }), {
         device: () => passkeyHolder(requestPrincipalStorage.getStore()),
         onHandedBack: deps.onBrowserHandedBack,
+        whileAsked: deps.whileAskedInBrowser,
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,

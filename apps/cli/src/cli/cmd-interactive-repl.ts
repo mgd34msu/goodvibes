@@ -594,6 +594,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       return;
     }
+    if (env.event.type === 'browser.asked') {
+      writeInline(`\n${sanitizeDisplayText(env.event.text)}\nThe page opens in the web app: goodvibes web --open\n`);
+      repaintPromptFn?.();
+      return;
+    }
     if (env.event.type === 'purchases.updated') {
       const { bankAsks } = env.event;
       // Its own chat says it itself.

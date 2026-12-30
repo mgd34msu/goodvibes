@@ -59,8 +59,8 @@ interface ChatUse {
   /** The page the agent used last. */
   agentPage?: string | undefined;
   taken?: Taken | undefined;
-  /** What the agent asked the user to do, and where. */
-  asks?: { readonly pageId: string; readonly text: string } | undefined;
+  /** What the agent asked the user to do, and where. A step that waits for it hears with `over` what came of it. */
+  asks?: { readonly pageId: string; readonly text: string; readonly at: number; readonly over?: ((told: string) => void) | undefined } | undefined;
   /** The user was there since the agent's last step, and whether they did something. */
   was?: 'there' | 'busy' | undefined;
   /** The steps of the agent that wait. */
@@ -95,6 +95,11 @@ interface LookingWindow {
 
 export const WAS_THERE = 'The user was in the browser since your last step, and it is yours again. What was typed or chosen there meanwhile is theirs.';
 export const WAS_BUSY = `${WAS_THERE} They did something in it, so this step was not done. This is the page as it is now; go on from here, and do only what is still to be done.`;
+
+/** What came of it when the agent waited for the user. */
+const WRITTEN_INSTEAD = 'Something was written to you in this chat meanwhile, so this waits no longer, and the user is not asked any more. If you haven\'t read it yet, it comes once your reply has ended.';
+const WRITTEN_MEANWHILE = 'Something was written to you in this chat while the user has the browser. If you haven\'t read it yet, it comes once your reply has ended. The next step in the browser waits until they hand it back.';
+const PAGE_CLOSED = 'The page was closed, so the user can\'t do it there any more. Open it again if it is still to be done.';
 
 /** What the agent is told of the user before its step. */
 export interface UserWas {
@@ -210,7 +215,8 @@ export class BrowserViews {
   async beforeStep(chat: string, step: StepCalls): Promise<UserWas | undefined> {
     const use = this.chats.get(chat);
     if (!use) return undefined;
-    if (use.asks) {
+    // One that waits for the user goes on doing so while the agent does something else at the same time.
+    if (use.asks && !use.asks.over) {
       use.asks = undefined;
       this.changed();
       this.wakeChat(chat);
@@ -278,9 +284,44 @@ export class BrowserViews {
   }
 
   /** The agent can't go on without the user. */
-  ask(chat: string, pageId: string, text: string): void {
-    this.use(chat).asks = { pageId, text };
+  ask(chat: string, pageId: string, text: string, over?: (told: string) => void): void {
+    const use = this.use(chat);
+    const before = use.asks?.over;
+    use.asks = {
+      pageId, text, at: Date.now(),
+      over: over && before ? (told) => {
+        before(told);
+        over(told);
+      } : over ?? before,
+    };
     this.agentIsAt(chat, pageId);
+    this.wakeChat(chat);
+    this.changed();
+  }
+
+  /** Asks, and waits until the user is done with it. Settles with what the agent is told then. */
+  async askAndWait(chat: string, pageId: string, text: string, { signal, onProgress }: StepCalls): Promise<string> {
+    signal?.throwIfAborted();
+    onProgress?.(text);
+    return new Promise<string>((resolve, reject) => {
+      const over = (told: string): void => {
+        signal?.removeEventListener('abort', stopped);
+        resolve(told);
+      };
+      const stopped = (): void => {
+        reject(signal?.reason);
+        const use = this.chats.get(chat);
+        if (use?.asks?.over) this.endAsk(chat, use, '');
+      };
+      signal?.addEventListener('abort', stopped, { once: true });
+      this.ask(chat, pageId, text, over);
+    });
+  }
+
+  private endAsk(chat: string, use: ChatUse, told: string): void {
+    const { asks } = use;
+    use.asks = undefined;
+    asks?.over?.(told);
     this.wakeChat(chat);
     this.changed();
   }
@@ -288,10 +329,20 @@ export class BrowserViews {
   /** The chat goes on with something else, as when the user has answered in it. */
   asksNoMore(chat: string): void {
     const use = this.chats.get(chat);
-    if (!use?.asks || use.taken) return;
-    use.asks = undefined;
-    this.wakeChat(chat);
-    this.changed();
+    if (!use?.asks) return;
+    if (!use.taken) this.endAsk(chat, use, WRITTEN_INSTEAD);
+    // What waits for it goes on and reads what was written, and the agent hears of the browser once that is handed back.
+    else if (use.asks.over) {
+      const { over, ...asks } = use.asks;
+      use.asks = asks;
+      over(WRITTEN_MEANWHILE);
+    }
+  }
+
+  /** Something was written in the chat. That is for a step that waits there; what follows in a reply of its own is told with `asksNoMore`. */
+  written(chat: string, at: number): void {
+    const asks = this.chats.get(chat)?.asks;
+    if (asks?.over && at >= asks.at) this.asksNoMore(chat);
   }
 
   /* The pages */
@@ -319,6 +370,7 @@ export class BrowserViews {
     for (const each of this.windowsOf(chat)) if (each.pinned === pageId) each.pinned = openedBy !== undefined && this.host().pages.has(openedBy) ? openedBy : undefined;
     const use = this.chats.get(chat);
     if (use && this.pagesOf(chat).length === 0) {
+      use.asks?.over?.(PAGE_CLOSED);
       use.asks = undefined;
       use.agentPage = undefined;
       this.release(chat);
@@ -341,6 +393,7 @@ export class BrowserViews {
 
   forgetChat(chat: string): void {
     this.release(chat);
+    this.chats.get(chat)?.asks?.over?.(PAGE_CLOSED);
     this.chats.delete(chat);
   }
 
@@ -646,10 +699,11 @@ export class BrowserViews {
     this.release(chat);
     this.placeWindowsOf(chat);
     this.changed();
-    if (asks && !isAwaited) {
-      this.options.onDone?.(chat, `The user has handed the browser back${was === 'busy' ? '' : ', without doing anything on the page'}. You had asked them: "${asks.text}" `
-        + `Look at page ${this.agentPageOf(chat) ?? asks.pageId} again with browser_snapshot, and go on from there.`);
-    }
+    if (!asks || (isAwaited && !asks.over)) return;
+    const told = `The user has handed the browser back${was === 'busy' ? '' : ', without doing anything on the page'}. You had asked them: "${asks.text}" `
+      + `Look at page ${this.agentPageOf(chat) ?? asks.pageId} again with browser_snapshot, and go on from there.`;
+    if (asks.over) asks.over(told);
+    else this.options.onDone?.(chat, told);
   }
 
   /** Lets the agent's steps go on that wait. */
@@ -717,8 +771,7 @@ export class BrowserViews {
   clear(): void {
     for (const watched of this.watched.values()) watched.end();
     this.watched.clear();
-    for (const chat of this.chats.keys()) this.release(chat);
-    this.chats.clear();
+    for (const chat of [...this.chats.keys()]) this.forgetChat(chat);
     for (const timer of this.leaving.values()) clearTimeout(timer);
     this.leaving.clear();
     clearTimeout(this.namesTimer);

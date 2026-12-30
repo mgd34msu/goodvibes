@@ -77,6 +77,11 @@ export class AssistantWork {
       && (this.assistant.isChat(parentSessionId) || this.assistant.wasLook(parentSessionId));
   }
 
+  /** Those that are at work, whether it started them in its chat or in a look. */
+  agentsAtWork(): string[] {
+    return this.assistant.store.list<Run>(RUN).map(({ id }) => id).filter((id) => this.daemon.sink.isAgentSession(id));
+  }
+
   /** Whether agents that were started in this chat of the assistant are still at work. */
   hasAgents(sessionId: string): boolean {
     return this.assistant.isChat(sessionId)

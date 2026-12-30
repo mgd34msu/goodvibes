@@ -27,7 +27,11 @@ interface FromElsewhere {
 }
 
 interface Waiting extends Pick<DelegateToolRequest, 'title' | 'prompt' | 'driverId' | 'model'> {
-  /** What the chat of its agent will be called by, so that no second one begins when GoodVibes ends at the wrong moment. */
+  /**
+   * What the chat of its agent will be called by, so that no second one begins when GoodVibes ends at the wrong moment.
+   * It never changes: two machines that can't see each other both have it begin, and by this the one that does it knows
+   * that it is the same work.
+   */
   readonly sessionId: string;
   /** The project's key; missing for work in the assistant's own folder. */
   readonly project?: string | undefined;
@@ -362,7 +366,7 @@ export class AssistantHandoff {
         return;
       }
       // The machine has gone again, so it goes on waiting.
-      assistant.keep(item, () => assistant.store.put(WAITS, item.id, { ...waiting, sessionId: randomUUID() } satisfies Waiting));
+      assistant.keep(item, () => assistant.store.put(WAITS, item.id, waiting));
     }
   }
 

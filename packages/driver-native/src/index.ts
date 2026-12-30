@@ -2078,9 +2078,10 @@ export class NativeAgentDriver implements AgentDriver {
             const llmCallbacks: ModelCallbacks = {
               onDelta: (delta: string) => {
                 if (!delta) return;
-                if (needsSemanticRepairSeparator && !emittedSemanticSepThisRound && isInLine(fullText) && endOfShown) {
+                if (needsSemanticRepairSeparator && !emittedSemanticSepThisRound) {
+                  // Only before the first word: with nothing above it in its message, none is needed.
                   emittedSemanticSepThisRound = true;
-                  write('\n\n');
+                  if (isInLine(fullText) && endOfShown) write('\n\n');
                 }
                 deliveredOutput = true;
                 unfinishedText += write(delta);
@@ -2589,6 +2590,7 @@ export class NativeAgentDriver implements AgentDriver {
             if (truncated && roundToolCalls.length > 0) {
               toolRoundsExecuted += 1;
               appendFullText(res.text);
+              needsSemanticRepairSeparator = true;
               addAnswer({
                 id: nextMessageId(),
                 content: res.text,
@@ -2852,6 +2854,8 @@ export class NativeAgentDriver implements AgentDriver {
             toolsExecutedThisTurn = true;
             toolRoundsExecuted += 1;
             answerSoFar = '';
+            // What it says after its tools is a text of its own, also for whoever reads the reply as one.
+            needsSemanticRepairSeparator = true;
 
             const isReadOnlySession = (): boolean =>
               (this.options.permissionModeOf?.(sessionOpts.sessionId) ?? sessionOpts.permissionMode) === 'plan'

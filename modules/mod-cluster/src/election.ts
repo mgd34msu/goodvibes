@@ -482,6 +482,8 @@ export interface GateRules {
   isAble(): boolean;
   /** Whether it has all it needs to take the surface, when nobody has it or from the machine that has it. */
   isReady(): boolean;
+  /** Whether no machine has the surface any more. It is asked at the moment this one takes it, unless the one that had it has just said so. */
+  isFree(): boolean;
 }
 
 export interface ElectionTiming {
@@ -521,6 +523,8 @@ interface SurfaceTracker {
   transitionEpoch: number;
   contestStartedMono: number | null;
   holderNodeId: string | null;
+  /** The one that is to have it, as of the last time it was settled. */
+  nextNodeId: string | null;
   fencingToken: number;
   highestSeenFencingToken: number;
   highestRemoteFencingToken: number;
@@ -540,8 +544,8 @@ export interface ElectionNodeOptions {
   readonly initialFencingTokens?: Readonly<Record<string, number>> | undefined;
   readonly onFencingTokenAdvance?: ((surfaceId: string, token: number) => void) | undefined;
   readonly resolvePeerVersion?: ((nodeId: string, reportedVersion: string) => string | null) | undefined;
-  /** Whether this machine may take the lead of that surface now, when no other one has it. */
-  readonly mayLead?: ((surfaceId: string) => boolean) | undefined;
+  /** Whether this machine may take the lead of that surface now, when no other one has it. `isLeft`: the one that had it has just said so. */
+  readonly mayLead?: ((surfaceId: string, isLeft: boolean) => boolean) | undefined;
   /** Whether this machine may hand that surface on to that one only because it has less to do. */
   readonly mayHandOn?: ((surfaceId: string, nodeId: string) => boolean) | undefined;
   /** How much this machine counts as holding when it is settled who takes that surface; undefined for what it holds. */
@@ -639,6 +643,7 @@ export class ElectionNode {
       transitionEpoch: 0,
       contestStartedMono: null,
       holderNodeId: null,
+      nextNodeId: null,
       fencingToken: 0,
       highestSeenFencingToken: initialToken,
       highestRemoteFencingToken: 0,
@@ -703,6 +708,11 @@ export class ElectionNode {
     if (tracker && this.started && !this.disposed) this.announce(tracker);
   }
 
+  /** The same for each surface, for a machine that is linked just now: it is about to take what it believes nobody has. */
+  announceEach(): void {
+    for (const surfaceId of this.surfaces.keys()) this.announceAgain(surfaceId);
+  }
+
   private isHoldingLeaseActive(tracker: SurfaceTracker, nowMono = this.opts.clock.monotonicNow()): boolean {
     if (tracker.state !== 'holding') return false;
     if (tracker.leaseExpiresAtMono !== null && nowMono >= tracker.leaseExpiresAtMono) {
@@ -733,6 +743,11 @@ export class ElectionNode {
       return this.isHoldingLeaseActive(tracker) ? this.opts.nodeId : null;
     }
     return tracker.holderNodeId;
+  }
+
+  /** The machine that has the surface, or is to have it while nobody has. */
+  holderOrNextOf(surfaceId: string): string | null {
+    return this.holderOf(surfaceId) ?? this.surfaces.get(surfaceId)?.nextNodeId ?? null;
   }
 
   fencingTokenOf(surfaceId: string): number {
@@ -1216,6 +1231,7 @@ export class ElectionNode {
     ];
     candidates.sort((a, b) => -this.compareClaims(a, b, tracker.surfaceId) || compareSpreadRank(a, b, tracker.surfaceId));
     const best = candidates[0];
+    tracker.nextNodeId = best?.nodeId ?? null;
 
     if (best?.nodeId !== this.opts.nodeId) {
       if (tracker.starting) {
@@ -1259,7 +1275,7 @@ export class ElectionNode {
     if (
       tracker.contestStartedMono !== null &&
       (isSettled || nowMono - tracker.contestStartedMono >= this.timing.contestWindowMs) &&
-      this.opts.mayLead?.(tracker.surfaceId) !== false
+      this.opts.mayLead?.(tracker.surfaceId, isLeft) !== false
     ) {
       tracker.contestStartedMono = null;
       void this.enqueueTransition(tracker, 'holding').catch(() => {});

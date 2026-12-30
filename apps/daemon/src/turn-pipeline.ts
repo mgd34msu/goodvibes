@@ -100,6 +100,7 @@ import {
 } from './auth-principals.ts';
 import { GO_ON_AFTER_RESTART, lastReplyText, leftOff, WORK_GOES_ON } from './after-restart.ts';
 import { waitForAgent } from './agent-wait.ts';
+import { manageAgents } from './agents-in-hand.ts';
 import { keepToolFile } from './arriving-files.ts';
 import { replyAsAsked } from './asked-program-reply.ts';
 import { MAX_IN_A_ROW } from './cut-off-work.ts';
@@ -1289,6 +1290,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         return spawnDelegatedSession({ ...asked, ...(project ? { projectId: project.id, ...(isSameFolder(folder, project.path) ? {} : { startIn: folder }) } : {}) });
       },
       onDelegateWait: (req) => waitForAgent(daemon, req),
+      onDelegateManage: (req) => manageAgents(daemon, req),
     });
     tools.registerAll(
       builtinCoreTools.map((tool) =>
@@ -1356,7 +1358,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           ? `You are GoodVibes, an autonomous coding and operations assistant running on ${process.platform}/${process.arch}.`
           : `You work in GoodVibes, on ${process.platform}/${process.arch}.`,
         `Workspace root: ${cwd}`,
-        'Tool guidance: inspect files with `read` (use startLine/endLine for large files) or `grep`/`glob` before editing; prefer targeted `edit`/`multi_edit` over full rewrites; verify changes with `exec` tests/builds; use `delegate` + `delegate_wait` for parallel sub-tasks.',
+        'Tool guidance: inspect files with `read` (use startLine/endLine for large files) or `grep`/`glob` before editing; prefer targeted `edit`/`multi_edit` over full rewrites; verify changes with `exec` tests/builds; use `delegate` + `delegate_wait` for parallel sub-tasks, and `delegate_manage` to see how far they are, to tell them something or to stop them.',
+        'The user can write to you while you work. What you have running then, such as a command or the wait for an agent, goes on beside the conversation, and you get its result once it is there. '
+          + 'So don\'t put off long work for the sake of the conversation, or the conversation for the sake of the work: say in a sentence what you begin, answer when the user writes, and tell them when something turns out that matters to them.',
         DELETE_BY_FULL_PATH,
       ].join('\n'),
     ])];

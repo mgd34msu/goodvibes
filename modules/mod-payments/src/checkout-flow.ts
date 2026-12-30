@@ -511,6 +511,14 @@ export class PurchaseWindowManager {
     ).all().map((r) => this.mapWindow(r));
   }
 
+  /** Whether a purchase of this session waits for the user or for its order to be sent. That can only go on where it was begun. */
+  isBuyingIn(sessionId: string): boolean {
+    return this.db.query(`
+      SELECT 1 FROM mod_payment_windows
+      WHERE session_id = ? AND (state = 'filling' OR (state IN ('pending_approval', 'awaiting_security_code', 'approved', 'filled') AND expires_at > ?)) LIMIT 1
+    `).get(sessionId, Date.now()) !== null;
+  }
+
   /** Until when a purchase waits for the user, and from when it may be bought without an answer. */
   setWait(windowId: string, wait: { readonly buysAt?: number | undefined; readonly expiresAt: number }): PurchaseWindowRecord {
     this.db.query("UPDATE mod_payment_windows SET buys_at = ?, expires_at = ? WHERE id = ? AND state = 'pending_approval'")

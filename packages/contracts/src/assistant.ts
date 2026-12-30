@@ -296,6 +296,8 @@ export interface AssistantPart {
   isAtWork(): boolean;
   /** Called at once when that has ended, before the next reply begins. Gives the way to stop. */
   onRest(listener: () => void): () => void;
+  /** To be called right before the assistant goes to another machine: the copy says what it was at last. */
+  leave(): void;
 }
 
 /** What the assistant asks the part that knows the machines. Without a group it is always here. */
@@ -313,8 +315,8 @@ export interface AssistantMachines {
   /** Called when the assistant comes to this machine or goes from it. Gives the way to stop. */
   onMove(listener: (isHere: boolean) => void): () => void;
   /**
-   * The machine this one has taken the assistant over from although that one didn't hand it over, for as long as it can't
-   * be reached. Nobody knows what it did last: before a mail goes out or something is bought for an entry it may have been
+   * The machine this one has taken the assistant over from although that one didn't hand it over, or was stopped in the
+   * middle of something. Nobody knows what it did last: before a mail goes out or something is bought for an entry it may have been
    * at, the sent mails and the orders say it.
    */
   cutOffFrom(): { readonly nodeId: string; readonly name: string; readonly lastOnAt?: number | undefined } | undefined;

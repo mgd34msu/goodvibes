@@ -188,7 +188,14 @@ export interface ModuleRegistryBridges {
   readonly whyMissing?: ((method: string) => string | undefined) | undefined;
   /** Does what a call asks for and comes back once the keys that it stored are in their file. */
   readonly untilKept?: (<T>(run: () => Promise<T>) => Promise<T>) | undefined;
+  /**
+   * Whether a call is done somewhere else, or here with other parameters. `key` is what its client has named it with, the
+   * same one when it calls again. Undefined for one that is done here as it is.
+   */
+  readonly placeOf?: ((method: string, params: unknown, call: RpcCall, key: string | undefined) => PlaceOfCall | undefined) | undefined;
 }
+
+export type PlaceOfCall = { readonly answer: Promise<unknown> } | { readonly params: unknown };
 
 type RouteSegment =
   | { readonly kind: 'static'; readonly value: string }
@@ -430,6 +437,7 @@ export class ModuleRegistry {
   private readonly onListChanged?: ((list: ChangingList) => void) | undefined;
   private readonly whyMissing?: ((method: string) => string | undefined) | undefined;
   private readonly untilKept?: ModuleRegistryBridges['untilKept'];
+  private readonly placeOf?: ModuleRegistryBridges['placeOf'];
   private readonly listNotices = new Map<ChangingList, ChangeNotice>();
 
   constructor(
@@ -453,6 +461,7 @@ export class ModuleRegistry {
       this.onListChanged = toolBridgeOrBridges.onListChanged;
       this.whyMissing = toolBridgeOrBridges.whyMissing;
       this.untilKept = toolBridgeOrBridges.untilKept;
+      this.placeOf = toolBridgeOrBridges.placeOf;
     } else {
       this.toolBridge = toolBridgeOrBridges;
       this.outboxBridge = outboxBridge;
@@ -1015,7 +1024,11 @@ export class ModuleRegistry {
     let isSaved = true;
     const run = (async (): Promise<RpcOutcome> => {
       try {
-        const run = async (): Promise<unknown> => reg.handler(params, call);
+        const run = async (): Promise<unknown> => {
+          const place = this.placeOf?.(method, params, call, nameOfKey?.idempotencyKey);
+          if (place && 'answer' in place) return place.answer;
+          return reg.handler(place ? place.params : params, call);
+        };
         const result = await (this.untilKept?.(run) ?? run());
         if (scopedIdemKey) isSaved = this.saveAnswer(scopedIdemKey, reg, result);
         return { ok: true, result };

@@ -30,6 +30,10 @@ interface ChatTurn {
   readonly messageId?: string | undefined;
 }
 
+/** Whether nobody has asked for the reply to this message. What only has the agent go on with a reply says nothing about that. */
+const isFromNobody = (message: MessageRecord | undefined): boolean => (
+  message?.ownTurn !== undefined || (message?.happened !== undefined && !goesOnAfterRestart(message)));
+
 /** Stands in the place of a message for all that no message asked for. */
 const LATER = '';
 
@@ -82,6 +86,8 @@ export class ChannelReplies {
     private readonly hasWork: (sessionId: string) => boolean,
     /** The channels the user has chosen for what the assistant writes by itself, when this is its chat. */
     private readonly chosenFor: (sessionId: string, isUrgent: boolean) => readonly string[] = () => [],
+    /** The chat of the assistant while it works on another machine, which says there what is to be said of it. */
+    private readonly isShownOnly: (sessionId: string) => boolean = () => false,
   ) {
     sink.keepWithEvents((event) => this.follow(event));
     engine.onLateReply(({ sessionId, turnId, text }) => {
@@ -97,10 +103,15 @@ export class ChannelReplies {
   /** The channels are there now. First goes what GoodVibes had no time to send before it ended. */
   start(): void {
     this.hasStarted = true;
-    const asked = this.sink.db.query<Chat & { readonly sessionId: string; readonly messageId: string }, []>(
-      "SELECT session_id AS sessionId, message_id AS messageId, channel_id AS channelId, sender FROM daemon_channel_replies WHERE message_id <> ''",
-    ).all();
-    for (const { sessionId, messageId, ...chat } of asked) {
+    this.takeUp();
+    this.sendWaiting();
+  }
+
+  /** What chats still wait for: in all sessions, or in one that another machine was at work in until now. */
+  takeUp(only?: string): void {
+    if (!this.hasStarted) return;
+    for (const { sessionId, messageId, ...chat } of this.awaited()) {
+      if (this.isShownOnly(sessionId) || (only !== undefined && only !== sessionId)) continue;
       const turnId = this.sink.getMessage(messageId)?.turnId;
       if (turnId === undefined) continue;
       const reply = this.cutOffIn(sessionId, turnId)?.reply;
@@ -115,7 +126,6 @@ export class ChannelReplies {
         this.turns.set(turnId, { chats: this.withChosen(sessionId, messageId, chat), messageId });
       }
     }
-    this.sendWaiting();
   }
 
   /** The channels are there, at the start or turned on again: what waits for them is sent. */
@@ -222,7 +232,7 @@ export class ChannelReplies {
   private sayCutOff(sessionId: string, { to, reply }: CutOffReply): Chat | undefined {
     const asked = this.chatOf(sessionId, to.id);
     if (asked) this.forget(sessionId, to.id);
-    const chat = asked ?? (to.ownTurn || to.happened ? this.chatOf(sessionId, LATER) : undefined);
+    const chat = asked ?? (isFromNobody(to) ? this.chatOf(sessionId, LATER) : undefined);
     this.sayIn(this.withChosen(sessionId, to.id, chat), reply.content, sessionId, reply.turnId ?? reply.id);
     return chat;
   }
@@ -240,8 +250,7 @@ export class ChannelReplies {
       const message = this.sink.getMessage(id);
       return message?.ownTurn !== undefined || goesOnAfterRestart(message);
     };
-    const about = this.sink.aboutMessage(messageId);
-    if (about?.happened || !goesOn(messageId)) return about?.happened;
+    if (!goesOn(messageId)) return this.sink.aboutMessage(messageId)?.happened;
     let isBefore = false;
     return this.sink.lastMessage(sessionId, ({ id, role }) => {
       if (id === messageId) isBefore = true;
@@ -266,12 +275,12 @@ export class ChannelReplies {
         this.forget(event.sessionId, event.itemId);
         return;
       case 'turn.started':
-        this.begin(event);
+        if (!this.isShownOnly(event.sessionId)) this.begin(event);
         return;
       case 'turn.completed':
       case 'turn.failed':
       case 'turn.cancelled':
-        this.sayEnd(event);
+        if (!this.isShownOnly(event.sessionId)) this.sayEnd(event);
         return;
       case 'session.deleted':
         this.sink.db.query('DELETE FROM daemon_channel_replies WHERE session_id = ?').run(event.sessionId);
@@ -282,8 +291,8 @@ export class ChannelReplies {
   private sayEnd(event: Extract<SessionEvent, { type: 'turn.completed' | 'turn.failed' | 'turn.cancelled' }>): void {
     const { sessionId, turnId } = event;
     if (event.type === 'turn.cancelled') {
-      // A reply that is paused is said once it has gone on, also after a restart.
-      if (event.isPaused) return;
+      // A reply that is paused is said once it has gone on, also after a restart. So is one that another machine was at.
+      if (event.isPaused || event.isCutOff) return;
       const turn = this.end(event) ?? this.endPaused(event);
       const [chat] = turn?.messageId === undefined ? [] : turn.chats;
       if (!chat) return;
@@ -316,11 +325,10 @@ export class ChannelReplies {
       return;
     }
     const chat = this.chatOf(sessionId, LATER);
-    const about = this.sink.aboutMessage(messageId);
-    const isFromNobody = Boolean(about?.ownTurn || about?.happened);
-    const chats = this.withChosen(sessionId, messageId, isFromNobody ? chat : undefined);
+    const isNobodys = isFromNobody(this.sink.getMessage(messageId));
+    const chats = this.withChosen(sessionId, messageId, isNobodys ? chat : undefined);
     if (chats.length > 0) this.turns.set(turnId, { chats });
-    if (isFromNobody || chats.length > 0 || !chat) return;
+    if (isNobodys || chats.length > 0 || !chat) return;
     // The user goes on in the app. What the chat asked for and is still at work is told there all the same, but
     // nothing more is said to someone else.
     const isOthers = this.engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other';
@@ -351,9 +359,9 @@ export class ChannelReplies {
   }
 
   /** The messages that chats wait for a reply to. */
-  awaited(): readonly (Chat & { readonly messageId: string })[] {
-    return this.sink.db.query<Chat & { readonly messageId: string }, []>(
-      "SELECT message_id AS messageId, channel_id AS channelId, sender FROM daemon_channel_replies WHERE message_id <> ''",
+  awaited(): readonly (Chat & { readonly sessionId: string; readonly messageId: string })[] {
+    return this.sink.db.query<Chat & { readonly sessionId: string; readonly messageId: string }, []>(
+      "SELECT session_id AS sessionId, message_id AS messageId, channel_id AS channelId, sender FROM daemon_channel_replies WHERE message_id <> ''",
     ).all();
   }
 

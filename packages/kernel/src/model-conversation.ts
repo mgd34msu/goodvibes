@@ -149,7 +149,7 @@ type PartWithBody = PartRow & { readonly body: Uint8Array };
 const READ_PART = 'SELECT turn_id, seq, summary_id, body FROM conversation_parts WHERE session_id = ? AND turn_id = ? AND seq = ?';
 
 /** A packed text with the new name in it. */
-function packedWithNewName(body: Uint8Array, renamed: Renamed | undefined): Uint8Array {
+export function packedWithNewName(body: Uint8Array, renamed: Renamed | undefined): Uint8Array {
   if (!renamed) return body;
   const text = Bun.zstdDecompressSync(new Uint8Array(body));
   return text.includes(renamed.from) ? Bun.zstdCompressSync(text.toString('utf8').replaceAll(renamed.from, () => renamed.to)) : body;

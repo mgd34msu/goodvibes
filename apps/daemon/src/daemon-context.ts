@@ -80,6 +80,7 @@ import type {
 import type { AnswersAhead } from './answers-ahead.ts';
 import type { AnswersInCalls } from './answers-in-calls.ts';
 import type { AssistantHandoff } from './assistant-handoff.ts';
+import type { AssistantPlace } from './assistant-place.ts';
 import type { AssistantWork } from './assistant-work.ts';
 import type { DaemonAuthManager, WorkspaceContainmentTools } from './auth-principals.ts';
 import type { DaemonAutoUpdater, DaemonAutoUpdaterOptions } from './auto-updater.ts';
@@ -475,6 +476,8 @@ export interface DaemonLiveServices {
   dateReminders: OutsideReminders | null;
   /** Set up or not; null while its module is off. */
   assistant: Assistant | null;
+  /** Whether it is at work here, and its chat as the other machines get it. */
+  assistantPlace: AssistantPlace | null;
   /** Follows for it what works without the user. */
   assistantWork: AssistantWork | null;
   /** Hands work off for it, into any project on any machine. */

@@ -32,6 +32,8 @@ const PlaceSchema = z.object({
   isHere: z.boolean(),
   /** It is the main machine and has all it needs, but another one still has the assistant. */
   isWaiting: z.boolean(),
+  /** GoodVibes was stopped there in the middle of what the assistant was at. */
+  isCutOff: z.boolean().optional(),
 });
 type Place = z.infer<typeof PlaceSchema>;
 const PassedSchema = z.object({ method: z.string().min(1), params: z.unknown() });
@@ -47,6 +49,8 @@ export interface AssistantMachinesPort {
   /** The id of this machine, also outside of a group. */
   nodeId(): string;
   invoke(method: string, params: unknown): Promise<RpcOutcome>;
+  /** Whether a call changes the chat of the assistant, or answers something it has asked in it. */
+  isForChat(method: string, params: unknown): boolean;
   /** Settles once it is clear whether this machine is linked with others. */
   whenStarted(): Promise<void>;
   isEnding(): boolean;
@@ -73,6 +77,8 @@ export class GroupAssistant implements AssistantMachines {
   private place: 'here' | 'elsewhere' | 'unclear' = 'unclear';
   private hadChat = false;
   private wasHere = false;
+  /** GoodVibes was stopped here in the middle of what the assistant was at. */
+  private isCutOff = false;
   private leaving: Promise<void> | undefined;
   /** Ends the wait for the reply that is being written while the assistant is to go. */
   private goNow: (() => void) | undefined;
@@ -151,11 +157,20 @@ export class GroupAssistant implements AssistantMachines {
       changesSince: (cursor, maxBytes) => part.copy.changesSince(cursor, maxBytes),
       onChange: (listener) => part.copy.onChange(listener),
       take: (changes) => {
+        const before = this.hadChat || part.chat() !== undefined ? undefined : this.place;
+        if (before !== undefined) {
+          // Should another machine have set it up, it works there.
+          this.hadChat = true;
+          this.place = 'unclear';
+        }
         part.copy.take(changes);
-        if (this.hadChat || part.chat() === undefined) return;
-        // Another machine has set it up, so it works there.
-        this.hadChat = true;
-        if (this.place === 'here') this.place = 'unclear';
+        if (before === undefined) return;
+        if (part.chat() !== undefined) {
+          this.wasHere = false;
+        } else {
+          this.hadChat = false;
+          this.place = before;
+        }
       },
     });
   }
@@ -194,8 +209,12 @@ export class GroupAssistant implements AssistantMachines {
   private take(svc: ClusterService): void {
     this.move('here');
     this.tell();
+    this.becomeMain(svc);
+  }
+
+  /** The machine the user has set it up on is the main one, until they choose another. */
+  private becomeMain(svc: ClusterService): void {
     if (!this.part || this.part.mainMachine() !== undefined) return;
-    // It is the machine the user has set it up on.
     void this.change({ mainMachine: svc.group.nodeId }, 'The main machine of the assistant could not be stored');
   }
 
@@ -217,6 +236,11 @@ export class GroupAssistant implements AssistantMachines {
       const go = (): void => {
         stopHearing();
         this.goNow = undefined;
+        // Once it has gone, only the machine it is on says what it does.
+        if (this.place === 'here') {
+          this.isCutOff = part?.isAtWork() === true;
+          part?.leave();
+        }
         this.move('elsewhere');
         resolve();
       };
@@ -237,6 +261,8 @@ export class GroupAssistant implements AssistantMachines {
     if (!svc || this.place !== 'here' || svc.otherMemberIds().length === 0) return;
     this.goNow?.();
     await this.leave(svc);
+    // Whoever takes it knows by then whether something was cut off here.
+    await svc.copies.untilTaken('group');
     svc.giveUpAssistant();
     await svc.copies.untilTaken('group');
   }
@@ -245,7 +271,8 @@ export class GroupAssistant implements AssistantMachines {
   private tell(isWaiting = false): void {
     const { svc } = this;
     if (!svc || !this.isInGroup(svc) || this.part?.chat() === undefined) return;
-    svc.rows.put(PLACE_KIND, this.own, { isHere: this.place === 'here', isWaiting } satisfies Place);
+    const isHere = this.place === 'here';
+    svc.rows.put(PLACE_KIND, this.own, { isHere, isWaiting, ...(this.isCutOff && !isHere ? { isCutOff: true } : {}) } satisfies Place);
   }
 
   private move(place: 'here' | 'elsewhere'): void {
@@ -283,6 +310,9 @@ export class GroupAssistant implements AssistantMachines {
       this.hadChat = true;
       // The user has set it up on this machine right now, so it begins here.
       if (this.place === 'unclear') this.move('here');
+      const { svc } = this;
+      // After the call that has set it up.
+      if (svc && this.isInGroup(svc)) queueMicrotask(() => this.becomeMain(svc));
     }
     return this.place === 'here';
   }
@@ -311,7 +341,8 @@ export class GroupAssistant implements AssistantMachines {
     const { svc } = this;
     if (!svc || this.place !== 'here') return undefined;
     const lost = svc.rows.list(PLACE_KIND).flatMap(({ id: nodeId, value }) => {
-      if (nodeId === this.own || !PlaceSchema.safeParse(value).data?.isHere || svc.known.isOn(nodeId)) return [];
+      const place = PlaceSchema.safeParse(value).data;
+      if (nodeId === this.own || !place || !(place.isCutOff || (place.isHere && !svc.known.isOn(nodeId)))) return [];
       return [{ nodeId, name: machineName(svc, nodeId), lastOnAt: svc.known.lastOnAt(nodeId) }];
     });
     return lost.sort((a, b) => (b.lastOnAt ?? 0) - (a.lastOnAt ?? 0))[0];
@@ -341,10 +372,7 @@ export class GroupAssistant implements AssistantMachines {
   }
 
   private async doPassed({ method, params }: z.infer<typeof PassedSchema>): Promise<Done> {
-    const chat = this.part?.chat();
-    const isOfAssistant = method.startsWith('assistant.')
-      || (chat !== undefined && params !== null && typeof params === 'object' && 'sessionId' in params && params.sessionId === chat);
-    if (!isOfAssistant) throw new Error(`"${method}" has nothing to do with the assistant`);
+    if (!method.startsWith('assistant.') && !this.port.isForChat(method, params)) throw new Error(`"${method}" has nothing to do with the assistant`);
     if (!this.isHere()) return { isNotHere: true };
     return asDone(await this.port.invoke(method, params));
   }

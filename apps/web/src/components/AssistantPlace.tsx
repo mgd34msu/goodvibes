@@ -1,8 +1,8 @@
 /** Where the assistant is reached: above the chats, at the top of a phone, and in the head of its chat and its list. */
 import { Suspense } from 'react';
 import { ListTodo, MessageSquare, Pause, Play, SlidersHorizontal } from 'lucide-react';
-import { assistantLine, placeLine } from '@goodvibes/client-runtime';
-import type { AssistantState, SessionRecord } from '@goodvibes/contracts';
+import { assistantDoes, assistantLine, placeLine, type AssistantDoes } from '@goodvibes/client-runtime';
+import type { AssistantState } from '@goodvibes/contracts';
 import { useAssistant, type AssistantHere } from '../lib/assistant-here.ts';
 import { useActiveClientStore, useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { lazy } from '../lib/lazy-part.ts';
@@ -10,14 +10,11 @@ import { AssistantFace, type FaceMood } from './AssistantFace.tsx';
 
 const AssistantCall = lazy(() => import('./AssistantCall.tsx').then((m) => ({ default: m.AssistantCall })));
 
-const isAtWork = (session: SessionRecord | undefined): boolean => session?.status === 'running' || session?.status === 'waiting_approval';
+const useDoes = (store: ClientStore, state: AssistantState | undefined): AssistantDoes =>
+  useClientStore(store, ({ sessions }) => assistantDoes(sessions, state?.chat?.sessionId));
 
-/** Its chat, as far as this window knows it. */
-const useItsChat = (store: ClientStore, state: AssistantState | undefined): SessionRecord | undefined =>
-  useClientStore(store, ({ sessions }) => state?.chat && sessions.find(({ id }) => id === state.chat?.sessionId));
-
-const moodOf = (state: AssistantState | undefined, isAnswering: boolean): FaceMood =>
-  ((state?.needsYou ?? 0) > 0 ? 'needsYou' : isAnswering || (state?.doing.length ?? 0) > 0 ? 'work' : undefined);
+const moodOf = (state: AssistantState | undefined, does: AssistantDoes): FaceMood =>
+  (placeLine(state, does).needsUser ? 'needsYou' : does === 'writes' || (state?.doing.length ?? 0) > 0 ? 'work' : undefined);
 
 const Unread = ({ count, needsUser = false }: { readonly count: number; readonly needsUser?: boolean }) => (count > 0
   ? <span className={`gv-assistant-unread ${needsUser ? 'needs-you' : ''}`} aria-hidden="true">{count > 99 ? '99+' : count}</span>
@@ -31,11 +28,11 @@ type Where = 'sidebar' | 'rail' | 'top';
 
 function Place({ here, store, where, isActive }: { readonly here: AssistantHere; readonly store: ClientStore; readonly where: Where; readonly isActive: boolean }) {
   const { state, name, look, picture, reading, begins } = here;
-  const isAnswering = isAtWork(useItsChat(store, state));
-  const line = placeLine(state, isAnswering);
+  const does = useDoes(store, state);
+  const line = placeLine(state, does);
   const text = state ? line.text : begins ? 'Set it up' : reading?.isOff ? 'Switched off' : reading?.problem ? 'It could not be loaded' : '';
   const unread = state?.unread ?? 0;
-  const mood = moodOf(state, isAnswering);
+  const mood = moodOf(state, does);
   const about = { type: 'button', 'aria-label': placeLabel(name, text, unread), 'aria-current': isActive ? 'page' : undefined, onClick: here.open } as const;
   if (where !== 'sidebar') {
     if (where === 'top' && !state?.chat) return null;
@@ -69,14 +66,18 @@ export function AssistantPlace({ where, isActive }: { readonly where: 'sidebar' 
 
 function Head({ here, store }: { readonly here: AssistantHere; readonly store: ClientStore }) {
   const { state, name, look, picture } = here;
-  const isAnswering = isAtWork(useItsChat(store, state));
-  const line = state?.chat ? assistantLine(state, isAnswering) : '';
+  const does = useDoes(store, state);
+  const line = state?.chat ? assistantLine(state, does) : [];
   return (
     <button type="button" className="gv-assistant-who" title={state?.chat ? `Customize ${name}` : name} disabled={!state?.chat} onClick={here.openSettings}>
-      <AssistantFace look={look} picture={picture} size={30} mood={moodOf(state, isAnswering)} />
+      <AssistantFace look={look} picture={picture} size={30} mood={moodOf(state, does)} />
       <span className="gv-assistant-texts">
         <span className="gv-assistant-name gv-truncate">{name}</span>
-        {line && <span className="gv-assistant-last gv-truncate">{line}</span>}
+        {line.length > 0 && (
+          <span className="gv-assistant-last gv-assistant-now">
+            {line.map((part, i) => <span key={i} className="gv-truncate">{i > 0 ? `· ${part}` : part}</span>)}
+          </span>
+        )}
       </span>
     </button>
   );

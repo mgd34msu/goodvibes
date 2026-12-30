@@ -165,6 +165,7 @@ function makeHost(levels: Record<string, AutonomyLevel>, waitMs: number) {
     tellCutOffOrders: () => {},
     changed: () => {},
     started: async () => {},
+    goesOnHere: async () => true,
     isEnding: () => false,
   };
   return {

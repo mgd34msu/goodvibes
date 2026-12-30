@@ -7,7 +7,7 @@ import {
   type MessagingChannel,
 } from '@goodvibes/client-runtime';
 import { VOICE_CHOICE_WORDS } from '@goodvibes/client-runtime/speech-voices';
-import { firstChars, type AssistantItem, type AssistantLook, type AssistantSettings, type AssistantState } from '@goodvibes/contracts';
+import { firstChars, type AssistantAbout, type AssistantItem, type AssistantLook, type AssistantSettings, type AssistantState } from '@goodvibes/contracts';
 import { ASSISTANT_MANNERS, ASSISTANT_MODULE, ASSISTANT_NAME, BRIEFING_TIME, FIRST_LOOK, isOpenItem, MAX_ASSISTANT_NAME } from '@goodvibes/contracts/assistant-calls';
 import { openAbout } from './assistant-about.ts';
 import type { ChosenAtFirst } from './assistant-here.ts';
@@ -53,6 +53,8 @@ class AssistantScreen extends PagesScreen<Page> {
   private lastBriefing: string = BRIEFING_TIME;
   /** Counts the changes of its settings, as only the answer to the last one says how they are. */
   private changes = 0;
+  /** What the service said last, while a change is on its way to it. */
+  private saved: AssistantState | undefined;
   private folder = '';
   private readonly picker = new FilePicker({
     screen: this.screen,
@@ -331,7 +333,7 @@ class AssistantScreen extends PagesScreen<Page> {
       rows: [
         ...(isAgentThere ? [{ id: 'agent', label: 'Open Agent', run: () => this.openAgent(agentSessionId) }] : []),
         ...(about && canOpenAbout(about) && about.source !== 'agent'
-          ? [{ id: 'about', label: openAboutLabel(about), detail: about.title, run: () => openAbout(this.tui, this.actions, about, () => this.show()) }] : []),
+          ? [{ id: 'about', label: openAboutLabel(about), detail: about.title, run: () => this.openAbout(about) }] : []),
         ...(isOpenItem(item) ? [
           { id: 'done', label: 'Done', run: set('done', 'Done') },
           { id: 'change', label: 'Change…', run: () => this.openForm(item) },
@@ -340,6 +342,11 @@ class AssistantScreen extends PagesScreen<Page> {
       ],
       written,
     };
+  }
+
+  private openAbout(about: AssistantAbout): void {
+    const problem = openAbout(this.tui, this.actions, about, () => this.show());
+    if (problem !== undefined) this.say(failedNotice(problem));
   }
 
   private openAgent(sessionId: string): void {
@@ -394,13 +401,18 @@ class AssistantScreen extends PagesScreen<Page> {
 
   // Its settings
 
-  /** Shows a change at once and sends it. */
+  /** Shows a change at once and sends it. What was typed for one that can't be saved stands in its line again. */
   private change(changed: Partial<AssistantSettings>): void {
     const { assistant } = this.tui;
     const { state } = assistant;
     if (!state) return;
+    const openAgain = this.openAgain();
+    this.saved ??= state;
     this.keepingRows(() => assistant.put(withSettings(state, changed)));
-    this.attempt(() => this.send(() => changeAssistant(this.call, changed)));
+    this.attempt(() => this.send(() => changeAssistant(this.call, changed)).catch((err: unknown) => {
+      openAgain();
+      throw err;
+    }));
   }
 
   private async send(ask: () => Promise<AssistantState>): Promise<void> {
@@ -409,11 +421,16 @@ class AssistantScreen extends PagesScreen<Page> {
     const { assistant } = this.tui;
     try {
       const state = await ask();
+      this.saved = state;
       if (changes === this.changes) this.keepingRows(() => assistant.put(state));
     } catch (err) {
-      // What is saved stands there again
+      // What is saved stands there again, also while the service can't be asked for it
+      const { saved } = this;
+      if (saved && changes === this.changes) this.keepingRows(() => assistant.put(saved));
       assistant.read(this.tui, this.renderNow);
       throw err;
+    } finally {
+      if (changes === this.changes) this.saved = undefined;
     }
   }
 
@@ -475,7 +492,7 @@ class AssistantScreen extends PagesScreen<Page> {
     const change = (now: AssistantFigureLook): void => this.change({ look: now });
     return {
       title: 'Look',
-      lines: [{ text: 'It looks like this in the web app and on your phone. Here its name has the color.' }],
+      lines: [{ text: `It looks like this in the web app and on your phone.${look.kind === 'figure' ? ' Here its name has the color.' : ''}` }],
       rows: [
         ...(look.kind === 'picture' ? [{ id: 'figure', label: 'Back to a Figure', run: () => change(FIRST_LOOK) }] : [
           this.anotherLook(look, change),

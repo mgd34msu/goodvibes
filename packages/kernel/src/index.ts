@@ -3,6 +3,8 @@ export { chatsInOrder, type ChatSearch, type FoundText, type FoundTexts } from '
 export {
   buildFts5MatchQuery,
   EventSink,
+  readRunTurn,
+  type CommitEntry,
   type EventSinkDiagnostics,
   type EventSinkOptions,
   type EventSubscriber,
@@ -39,6 +41,7 @@ export { type PluginValue, type PluginValueStore, type TakeRoom } from './plugin
 export { importedHome, onceAfterImport, type ImportedHome } from './imported-home.ts';
 export { addChatSummary, dropChatSummaries, listChatSummaries, readSummaryPieces, type ChatSummary } from './chat-summaries.ts';
 export { deleteAside, type ChatChanges, type MessagePlace, type MessagesChange } from './chat-changes.ts';
+export { CHAT_SETTINGS, CHAT_STATE, ONE_ROW, copiedId, isCopiedRow, keyInCopiedId, type CopiedChat, type CopiedRow } from './copied-chat.ts';
 export {
   addModelMessages,
   changeModelMessages,
@@ -144,7 +147,7 @@ export {
   type TurnExecutor,
 } from './session-engine.ts';
 export { withUnseenNamed } from './shown-question.ts';
-export { KernelWsHub, ModuleRegistry, WS_FRAME_TOO_LARGE, type KernelWsHubMetrics, type WsConnectionAdapter } from './module-registry.ts';
+export { KernelWsHub, ModuleRegistry, WS_FRAME_TOO_LARGE, type KernelWsHubMetrics, type PlaceOfCall, type WsConnectionAdapter } from './module-registry.ts';
 export {
   buildDeltaAckEnvelope,
   ClientLiveDeltaTracker,

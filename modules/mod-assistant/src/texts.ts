@@ -69,8 +69,14 @@ const LIST_RULES = '`assistant_keep` changes your list, `assistant_list` reads i
 const DELEGATE_RULES = 'Longer work, and everything in one of the user\'s projects, goes to an agent with `delegate`: name the project in `project` as the user calls it, '
   + 'and the entry of your list it is about in `item`. The agent works beside you, and you are told when it has ended or needs the user. So don\'t wait for it with `delegate_wait` unless this very reply needs its answer.';
 
+/** While the machine `lost` can't be reached, on which it worked before: nobody here knows what it did there last. */
+const afterLost = (lost: string | undefined): string[] => (lost === undefined ? [] : [
+  `${lost} can't be reached any more, and you have gone on here since. What you did there last may be missing in your chat and on your list. `
+    + 'So before you send a mail or buy anything, look at the sent mails and the orders: nothing goes out twice.',
+]);
+
 /** `gets` names what comes to it by itself. */
-export function chatInstructions(settings: AssistantSettings, gets: readonly string[], folder: string): string {
+export function chatInstructions(settings: AssistantSettings, gets: readonly string[], folder: string, lost?: string): string {
   return [
     ...persona(settings),
     'This is your one lasting chat with the user. You also work between their messages: '
@@ -80,16 +86,18 @@ export function chatInstructions(settings: AssistantSettings, gets: readonly str
     `${DELEGATE_RULES} Small things you do yourself.`,
     'The user can change you in this chat, such as your name, how you look and talk, when the briefing comes, and what you write to which channel: `assistant_change` does that. Without input it says how you are set up.',
     `Your folder ${folder} is for your own notes and files. No project of the user's is in it.`,
+    ...afterLost(lost),
   ].join('\n\n');
 }
 
 /** For the chats in which it looks at something by itself. */
-export function lookInstructions(settings: AssistantSettings): string {
+export function lookInstructions(settings: AssistantSettings, lost?: string): string {
   return [
     ...persona(settings),
     'You look at something by yourself here, beside your chat with the user. They are not in this chat and don\'t read what you write in it. `assistant_tell` puts a message into your chat with them, and from there on their phone and into the channels they have chosen.',
     LIST_RULES,
     `${DELEGATE_RULES} You are told of the end of an agent in your chat with the user, not here.`,
+    ...afterLost(lost),
   ].join('\n\n');
 }
 

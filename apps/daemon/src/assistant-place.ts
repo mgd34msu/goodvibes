@@ -1,6 +1,13 @@
-/** Follows the chat of the assistant and what it has started: when it rests, and that nothing begins here while it works on another machine. */
-import type { AssistantPart, SessionEvent } from '@goodvibes/contracts';
+/**
+ * Follows the chat of the assistant and what it has started: when it rests, and that nothing begins here while it works on
+ * another machine. When that one can't be reached any more, what it was at goes on here.
+ */
+import { ASSISTANT_ELSEWHERE, type AssistantPart, type SessionEvent } from '@goodvibes/contracts';
+import { readRunTurn } from '@goodvibes/kernel';
 import type { Assistant, AssistantChat } from '@goodvibes/mod-assistant';
+import type { AssistantChatCopy } from './assistant-chat-copy.ts';
+import type { ChannelReplies } from './channel-replies.ts';
+import { askAgain } from './cut-off-work.ts';
 import type { DaemonContext } from './daemon-context.ts';
 
 /** What can change what the assistant does right now, or lets it go on. */
@@ -15,19 +22,24 @@ export class AssistantPlace implements AssistantPart {
   private letGo: (() => void) | undefined;
 
   constructor(
-    private readonly daemon: Pick<DaemonContext, 'sink' | 'engine' | 'assistantMachines'>,
+    private readonly daemon: Pick<DaemonContext, 'sink' | 'engine' | 'live' | 'assistantMachines' | 'cutOffWork' | 'nativeDriver' | 'idleDriverSessions'>,
     private readonly assistant: Assistant,
+    /** The chat, the list and the settings, as they go to the other machines. */
+    readonly copy: AssistantChatCopy,
+    private readonly channelReplies: Pick<ChannelReplies, 'takeUp'>,
     changed: () => void,
   ) {
     const { sink, assistantMachines } = daemon;
     this.endings.push(
+      () => copy.dispose(),
       assistantMachines.onMove(() => this.hold()),
       // Another machine can have set it up.
       assistant.store.onChange(() => { if (!this.letGo) this.hold(); }),
       sink.subscribe(({ event, sessionId }) => {
         if (sessionId === undefined || !MOVES_IT.has(event.type) || !this.isOfIt(event, sessionId, assistant.chat)) return;
         changed();
-        if (!this.isAtWork()) for (const listener of [...this.resting]) listener();
+        // Whoever else has something to do at the end of a reply does it while the assistant is still here.
+        if (this.resting.size > 0) sink.whenAllTold(() => this.lookRest());
         // What it writes comes after everything that hears of this event.
         queueMicrotask(() => assistant.goOn());
       }),
@@ -38,6 +50,12 @@ export class AssistantPlace implements AssistantPart {
   begin(): void {
     this.hold();
     this.holdLooks();
+  }
+
+  /** To be called when something ends that holds it here. */
+  lookRest(): void {
+    if (this.isAtWork()) return;
+    for (const listener of [...this.resting]) listener();
   }
 
   /** What a restart has cut off goes on here only when the assistant is here, so that waits until it is clear. */
@@ -58,18 +76,66 @@ export class AssistantPlace implements AssistantPart {
   }
 
   private hold(): void {
-    if (this.daemon.assistantMachines.isHere()) {
+    const { chat } = this.assistant;
+    const { sink, engine, assistantMachines } = this.daemon;
+    if (assistantMachines.isHere()) {
+      if (chat && sink.hasSetting(ASSISTANT_ELSEWHERE)) {
+        this.takeOver(chat.sessionId);
+        this.channelReplies.takeUp(chat.sessionId);
+      }
       this.letGo?.();
       return;
     }
-    const { chat } = this.assistant;
     if (!chat || this.letGo) return;
-    void this.daemon.engine.whileNoTurnBegins(chat.sessionId, () => new Promise<void>((resolve) => {
+    if (!sink.hasSetting(ASSISTANT_ELSEWHERE)) sink.setSetting(ASSISTANT_ELSEWHERE, {});
+    void engine.whileNoTurnBegins(chat.sessionId, () => new Promise<void>((resolve) => {
       this.letGo = () => {
         this.letGo = undefined;
         resolve();
       };
     }), () => {}).catch(() => {});
+  }
+
+  /**
+   * It works here from now on. What it was at on another machine, or here when GoodVibes was stopped, ends as cut off and
+   * goes on here.
+   */
+  private takeOver(sessionId: string): void {
+    const { sink, engine, assistantMachines, cutOffWork, nativeDriver, idleDriverSessions } = this.daemon;
+    // What a program here knows of the chat ends where the assistant was here last.
+    void nativeDriver?.evictSession(sessionId).catch(() => {});
+    void idleDriverSessions.closeOf(sessionId).catch(() => {});
+    this.copy.look();
+    const on = assistantMachines.cutOffFrom()?.name;
+    sink.db.transaction(() => {
+      const turn = readRunTurn(sink.getSetting<{ readonly turn?: unknown }>(ASSISTANT_ELSEWHERE, {}).turn);
+      const reply = sink.newestMessages(sessionId, ({ role }) => role === 'assistant')[0];
+      sink.deleteSetting(ASSISTANT_ELSEWHERE);
+      const asked = sink.endWorkOfElsewhere(sessionId, on === undefined ? undefined : `${on} can't be reached any more, so nothing waits for this answer`);
+      this.copy.endPrompts();
+      // Should that machine have gone on after all, what it did counts.
+      this.copy.look({ isLeft: true, isAnew: true });
+      // When this machine has left the group, that one goes on with the assistant, and this one rests.
+      if (on === undefined && this.assistant.settings.isPaused) return;
+      if (reply?.deliveryState === 'streaming' && reply.turnId !== undefined) {
+        cutOffWork.takeOver({
+          ...(turn?.turnId === reply.turnId ? turn : { explicitOwnerTurn: false, beganByItself: false, isStopped: false }),
+          sessionId,
+          turnId: reply.turnId,
+          assistantMessageId: reply.id,
+          asked,
+          on,
+        });
+      } else if (on !== undefined && asked !== undefined) {
+        engine.sendMessage(sessionId, askAgain(on, asked), {
+          explicitOwnerTurn: false,
+          beganByItself: false,
+          happened: { source: 'machine', text: `${on} can't be reached any more, and nobody can answer there` },
+        });
+      }
+    })();
+    // What the user has sent meanwhile, on any machine.
+    engine.drainSessionQueue(sessionId);
   }
 
   dispose(): void {
@@ -78,10 +144,6 @@ export class AssistantPlace implements AssistantPart {
   }
 
   // What the part that knows the machines asks
-
-  get copy(): AssistantPart['copy'] {
-    return this.assistant.store;
-  }
 
   chat(): string | undefined {
     return this.assistant.chat?.sessionId;
@@ -92,13 +154,28 @@ export class AssistantPlace implements AssistantPart {
   }
 
   isAtWork(): boolean {
-    const { chat } = this.assistant;
-    const session = chat && this.daemon.sink.getSession(chat.sessionId);
-    return session?.status === 'running' || session?.status === 'waiting_approval' || this.assistant.isLooking();
+    const { daemon: { sink, live, assistantMachines }, assistant } = this;
+    if (!assistantMachines.isHere()) return false;
+    const { chat } = assistant;
+    const session = chat && sink.getSession(chat.sessionId);
+    if (!session) return false;
+    return session.status === 'running' || session.status === 'waiting_approval' || assistant.isLooking()
+      // A question can stand after the reply, and a purchase goes to its end where it was begun.
+      || sink.listApprovals(true).some(({ sessionId }) => sessionId === chat.sessionId)
+      || live.activePaymentsHandle?.windows.isBuyingIn(chat.sessionId) === true;
   }
 
   onRest(listener: () => void): () => void {
     this.resting.add(listener);
     return () => { this.resting.delete(listener); };
+  }
+
+  leave(): void {
+    const chat = this.chat();
+    if (chat === undefined) return;
+    const { sink } = this.daemon;
+    const turn = sink.turnAtWork(chat);
+    this.copy.look({ isAnew: true });
+    sink.setSetting(ASSISTANT_ELSEWHERE, turn ? { turn } : {});
   }
 }

@@ -1,0 +1,396 @@
+/**
+ * The chat of the assistant on all of the user's machines. The one it works on says what has changed in it, and the others
+ * put that into theirs, row by row, and show it as it comes. When that machine can't be reached any more, one of them has
+ * everything it needs to go on in the middle of a reply.
+ */
+import {
+  ASSISTANT_CHAT_ID,
+  ASSISTANT_ELSEWHERE,
+  type AssistantChange,
+  type AssistantCopy,
+  type AssistantMachines,
+  type AttachmentRecord,
+  type MessagePart,
+  type MessageRecord,
+  type OneUseSecretPromptRecord,
+  type SessionEvent,
+} from '@goodvibes/contracts';
+import { CHAT_SETTINGS, CHAT_STATE, isCopiedRow, keyInCopiedId, ONE_ROW, readRunTurn, type CommitEntry, type CopiedRow } from '@goodvibes/kernel';
+import type { AssistantStore, LiveKind, LiveRows } from '@goodvibes/mod-assistant';
+import { assistantFolder } from '@goodvibes/sandbox';
+import { attachmentFilesDir } from './attachment-files.ts';
+import type { DaemonContext } from './daemon-context.ts';
+
+/** How often it goes to the other machines while a reply grows. A long one goes less often, so that it doesn't fill a slow line. */
+const EVERY_MS = 300;
+const LENGTH_PER_MS = 100;
+/** When so many messages come at once, an app that shows the chat reads it again. */
+const MANY_MESSAGES = 50;
+
+type Change = Parameters<LiveRows['write']>[0][number];
+type Settings = NonNullable<Parameters<DaemonContext['engine']['setSessionOverrides']>[1]>;
+
+/** The chat of the assistant while it works on another machine: that one does what follows from what happens in it. */
+export const isOnlyShown = ({ assistantMachines }: { readonly assistantMachines: Pick<AssistantMachines, 'isHere'> }, sessionId: string | undefined): boolean => (
+  sessionId === ASSISTANT_CHAT_ID && !assistantMachines.isHere());
+
+const asEntry = (event: SessionEvent, at?: number): CommitEntry => ({ sessionId: ASSISTANT_CHAT_ID, event, ...(at !== undefined ? { at } : {}) });
+
+/** What was added to a text at its end; undefined when it has become another one. */
+const addedTo = (before = '', after = ''): string | undefined => (after.startsWith(before) ? after.slice(before.length) : undefined);
+
+const isSame = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+
+const isOwnPart = ({ kind }: MessagePart): boolean => kind === 'agent' || kind === 'workflow';
+
+function endOf({ id, turnId, sessionId, content, deliveryState, error, isSteered }: MessageRecord, isCutOff: boolean): SessionEvent | undefined {
+  if (turnId === undefined) return undefined;
+  const turn = { sessionId, turnId, assistantMessageId: id };
+  switch (deliveryState) {
+    case 'sent': return { type: 'turn.completed', ...turn, content };
+    case 'cancelled': return { type: 'turn.cancelled', ...turn, partialContent: content, ...(isSteered ? { isSteered } : {}), ...(isCutOff ? { isCutOff } : {}) };
+    case 'failed': return { type: 'turn.failed', ...turn, error: error ?? content };
+    default: return undefined;
+  }
+}
+
+/** What has come to a reply that is still being written, in pieces; undefined when it has to be shown anew as a whole. */
+function growthOf(before: MessageRecord, after: MessageRecord): SessionEvent[] | undefined {
+  const { sessionId, id: assistantMessageId, turnId, parts = [] } = after;
+  const text = addedTo(before.content, after.content);
+  const thinking = addedTo(before.thinking, after.thinking);
+  if (turnId === undefined || text === undefined || thinking === undefined) return undefined;
+  if (!isSame((before.parts ?? []).filter(isOwnPart), parts.filter(isOwnPart))) return undefined;
+  const turn = { sessionId, turnId };
+  const known = new Map((before.tools ?? []).map((tool) => [tool.callId, tool]));
+  const tools = (after.tools ?? []).filter((tool) => !isSame(known.get(tool.callId), tool));
+  const files = (after.attachments ?? []).filter(({ id }) => !before.attachments?.some((file) => file.id === id));
+  const division = { parts, text: after.content.length, thinking: after.thinking?.length ?? 0 };
+  return [
+    ...tools.map((tool): SessionEvent => ({ type: 'turn.tool_call', ...turn, tool })),
+    ...(files.length > 0 ? [{ type: 'turn.files', ...turn, attachments: files } satisfies SessionEvent] : []),
+    ...(thinking ? [{ type: 'turn.thinking_delta', ...turn, assistantMessageId, delta: thinking, offset: before.thinking?.length ?? 0, division } satisfies SessionEvent] : []),
+    ...(text ? [{ type: 'turn.delta', ...turn, assistantMessageId, delta: text, offset: before.content.length, division } satisfies SessionEvent] : []),
+  ];
+}
+
+/** The hashes under which the files of these messages are kept beside the chat. */
+export function filesOf(messages: readonly { readonly attachments?: readonly AttachmentRecord[] | undefined }[]): string[] {
+  return [...new Set(messages.flatMap(({ attachments = [] }) => attachments.flatMap(({ storedAs }) => storedAs ?? [])))];
+}
+
+export class AssistantChatCopy implements AssistantCopy, LiveRows {
+  private hearers = 0;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private lookedAt = 0;
+  /** Those that the chat shows here, while they are given to another machine. */
+  private shown: ReadonlySet<string> | undefined | null = null;
+  /** The program that writes a reply right now doesn't know all messages before it. */
+  private isOutdated = false;
+  private readonly endings: (() => void)[] = [];
+  /** Called with the files that messages of another machine name. */
+  onFiles: ((storedAs: readonly string[]) => void) | undefined;
+
+  constructor(
+    private readonly daemon: Pick<DaemonContext, 'sink' | 'engine' | 'exposure' | 'dataDir' | 'assistantMachines' | 'activeDriverSessions' | 'idleDriverSessions'>,
+    private readonly store: AssistantStore,
+    /** Makes the chat, when another machine has set the assistant up. */
+    private readonly openChat: () => void,
+  ) {
+    store.live = this;
+    const { sink, engine, dataDir } = daemon;
+    sink.copiedChat.setOwnFolders([
+      { from: assistantFolder(dataDir), to: '{{folder of the assistant}}' },
+      { from: attachmentFilesDir(dataDir, ASSISTANT_CHAT_ID), to: '{{attachments of the assistant}}' },
+    ]);
+    sink.copiedChat.follow('channelReply', { name: 'daemon_channel_replies', keys: ['message_id'] });
+    // What asked for these passwords is gone with the last end of GoodVibes.
+    for (const id of store.own('prompt')) if (!this.promptWith(id)) store.touch('prompt', id, { isGone: true });
+    this.endings.push(
+      sink.subscribe(({ event, sessionId }) => {
+        if (sessionId !== ASSISTANT_CHAT_ID) return;
+        if (event.type === 'secret_prompt.requested') this.promptChanged(event.prompt.id, false);
+        else if (event.type === 'secret_prompt.resolved') this.promptChanged(event.promptId, true);
+        const hasEnded = event.type === 'turn.completed' || event.type === 'turn.failed' || event.type === 'turn.cancelled';
+        if (hasEnded && this.isOutdated) sink.whenAllTold(() => this.readAnew());
+        this.lookSoon(hasEnded);
+      }),
+      engine.onOverridesChanged((sessionId) => { if (sessionId === ASSISTANT_CHAT_ID) this.lookSoon(); }),
+    );
+  }
+
+  dispose(): void {
+    for (const end of this.endings.splice(0)) end();
+    clearTimeout(this.timer);
+    if (this.store.live === this) this.store.live = undefined;
+  }
+
+  // ---------------------------------------------------------------------------
+  // For the other machines
+  // ---------------------------------------------------------------------------
+
+  changesSince(cursor: string | undefined, maxBytes: number): ReturnType<AssistantCopy['changesSince']> {
+    this.look();
+    this.shown = null;
+    return this.store.changesSince(cursor, maxBytes);
+  }
+
+  take(changes: readonly AssistantChange[]): void {
+    // What was changed here before that counts as such.
+    this.look();
+    this.store.take(changes);
+    if (this.daemon.assistantMachines.isHere() && changes.some(({ kind }) => kind === 'queued')) this.daemon.engine.drainSessionQueue(ASSISTANT_CHAT_ID);
+  }
+
+  onChange(listener: () => void): () => void {
+    this.hearers += 1;
+    const stop = this.store.onChange(listener);
+    this.lookSoon();
+    return () => {
+      this.hearers -= 1;
+      stop();
+    };
+  }
+
+  /** Tells the other machines what has changed in the chat. `isLeft`: another machine has left it so. `isAnew`: also what it does now, which they may have otherwise. */
+  look({ isLeft = false, isAnew = false }: { readonly isLeft?: boolean; readonly isAnew?: boolean } = {}): boolean {
+    const { store, daemon: { sink, assistantMachines } } = this;
+    this.lookedAt = performance.now();
+    if (sink.isClosed()) return false;
+    let hasChanged = false;
+    store.together(() => {
+      if (isAnew) sink.copiedChat.noteChange(CHAT_STATE, ONE_ROW);
+      for (const { kind, id } of sink.copiedChat.takeChanges()) {
+        // What it does right now, the machine it works on says.
+        if (kind === CHAT_STATE && !assistantMachines.isHere()) continue;
+        store.touch(kind as LiveKind, id, { isGone: !sink.copiedChat.isThere(kind, id), isLeft });
+        hasChanged = true;
+      }
+    });
+    return hasChanged;
+  }
+
+  private lookSoon(hasEnded = false): void {
+    if (this.hearers === 0 || (this.timer !== undefined && !hasEnded)) return;
+    clearTimeout(this.timer);
+    const every = hasEnded ? EVERY_MS : Math.max(EVERY_MS, this.daemon.sink.copiedChat.lengthInWriting() / LENGTH_PER_MS);
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      // Something more may be stored after what was told of.
+      if (this.look()) this.lookSoon();
+    }, Math.max(0, this.lookedAt + every - performance.now()));
+  }
+
+  /**
+   * Messages that stand before others which a program here already has in its conversation are unknown to it. So the next
+   * reply begins one that reads the whole chat.
+   */
+  private readAnew(): void {
+    const { sink, activeDriverSessions, idleDriverSessions } = this.daemon;
+    this.isOutdated = sink.turnAtWork(ASSISTANT_CHAT_ID) !== undefined && this.daemon.assistantMachines.isHere();
+    if (this.isOutdated) return;
+    const entry = activeDriverSessions.get(ASSISTANT_CHAT_ID);
+    if (entry) entry.seenThrough = undefined;
+    void idleDriverSessions.closeOf(ASSISTANT_CHAT_ID).catch(() => {});
+    for (const { program } of idleDriverSessions.conversations.programIds(ASSISTANT_CHAT_ID)) idleDriverSessions.conversations.delete(ASSISTANT_CHAT_ID, program);
+  }
+
+  private promptWith(id: string): OneUseSecretPromptRecord | undefined {
+    return this.daemon.sink.listSecretPrompts().find((prompt) => prompt.id === id);
+  }
+
+  private promptChanged(id: string, isGone: boolean): void {
+    // One of another machine is told of here by `write`.
+    if (this.daemon.assistantMachines.isHere()) this.store.touch('prompt', id, { isGone });
+  }
+
+  read(kind: LiveKind, id: string): unknown {
+    const { sink, engine } = this.daemon;
+    if (kind === 'prompt') return this.promptWith(id);
+    const row = sink.copiedChat.read(kind, id);
+    if (!row) return undefined;
+    if (kind === CHAT_SETTINGS) return { ...row, overrides: engine.getSessionOverrides(ASSISTANT_CHAT_ID) ?? null };
+    if (kind === CHAT_STATE) return { ...row, turn: sink.turnAtWork(ASSISTANT_CHAT_ID) };
+    if (kind !== 'message') return row;
+    if (this.shown === null) this.shown = sink.copiedChat.shownIds();
+    const { delivery_state: state, turn_id: turnId } = row.row;
+    return {
+      ...row,
+      ...(this.shown && !this.shown.has(keyInCopiedId(id)) ? { isAside: true } : {}),
+      ...(state === 'cancelled' && typeof turnId === 'string' && sink.wasCutOff(ASSISTANT_CHAT_ID, turnId) ? { isCutOff: true } : {}),
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // From the other machines
+  // ---------------------------------------------------------------------------
+
+  /** In the step that stores which changes these are. */
+  write(all: readonly Change[]): void {
+    const { sink, assistantMachines } = this.daemon;
+    const { copiedChat } = sink;
+    if (!sink.getSession(ASSISTANT_CHAT_ID)) {
+      const isDeleted = all.some(({ kind, value }) => kind === CHAT_SETTINGS && value === undefined);
+      if (isDeleted || all.every(({ value }) => value === undefined)) return;
+      this.openChat();
+    } else if (all.some(({ kind, value }) => kind === CHAT_SETTINGS && value === undefined)) {
+      this.daemon.engine.deleteSession(ASSISTANT_CHAT_ID);
+      copiedChat.forgetChanges();
+      return;
+    }
+
+    // A chat that is new here is none of this machine's, and that is only known once it is there.
+    const isHere = assistantMachines.isHere();
+    const rows = all.filter(({ kind }) => kind !== 'prompt' && (kind !== CHAT_STATE || !isHere));
+    const messages = rows.filter(({ kind }) => kind === 'message');
+    const ids = messages.map(({ id }) => keyInCopiedId(id));
+    const cutOff = new Set(messages.filter(({ value }) => hasMark(value, 'isCutOff')).map(({ id }) => keyInCopiedId(id)));
+    const { known, lastAt } = copiedChat.whichOf(ids);
+    const added = messages.filter(({ id, value }) => value !== undefined && !known.has(keyInCopiedId(id)) && !hasMark(value, 'isAside'));
+    const before = new Map(ids.map((id) => [id, messages.length > MANY_MESSAGES ? undefined : sink.getMessage(id)]));
+    const putIn = (): void => {
+      // The messages in the order they were written in, and what it does now at the end.
+      for (const { kind, id, value } of rows) if (kind !== 'message' && kind !== CHAT_STATE) copiedChat.write(kind, id, value);
+      for (const { kind, id, value } of [...messages].sort((a, b) => writtenAt(a) - writtenAt(b))) copiedChat.write(kind, id, value);
+      for (const { kind, id, value } of rows) if (kind === CHAT_STATE) copiedChat.write(kind, id, value);
+      copiedChat.forgetChanges();
+    };
+    const cards = new Set(rows.filter(({ kind, value }) => kind === 'card' && value !== undefined).map(({ id }) => keyInCopiedId(id)));
+    const cardsBefore = new Set([...cards].filter((id) => sink.getApproval(id) !== undefined));
+    const queuedBefore = new Map(sink.listQueued(ASSISTANT_CHAT_ID).map((item) => [item.id, item]));
+    putIn();
+
+    if (!isHere) this.keepWork(all);
+    const isBetween = added.some((message) => writtenAt(message) < lastAt);
+    const isReadAgain = isBetween || messages.length > MANY_MESSAGES || messages.some(({ value }, at) => value === undefined && known.has(ids[at]!));
+    const told = [
+      ...(isReadAgain ? [] : ids.flatMap((id) => {
+        const message = sink.getMessage(id);
+        return message ? this.eventsOf(before.get(id), message, { isHere, isCutOff: cutOff.has(id) }) : [];
+      })),
+      ...this.eventsOfQueue(rows, queuedBefore),
+      ...[...cards].flatMap((id) => {
+        const approval = sink.getApproval(id);
+        if (!approval) return [];
+        return asEntry({ type: approval.status === 'pending' && !cardsBefore.has(id) ? 'approval.requested' : 'approval.resolved', approval });
+      }),
+      ...rows.flatMap(({ kind, id, value }) => {
+        const note = kind === 'note' && value !== undefined ? sink.listNotes(ASSISTANT_CHAT_ID).find((known) => known.id === keyInCopiedId(id)) : undefined;
+        return note ? asEntry({ type: 'session.noted', note }) : [];
+      }),
+      ...this.eventsOfPrompts(all),
+    ];
+    const session = sink.getSession(ASSISTANT_CHAT_ID);
+    if (session && (isReadAgain || rows.some(({ kind }) => kind === CHAT_SETTINGS || kind === CHAT_STATE))) {
+      told.push(asEntry({ type: 'session.updated', session, ...(isReadAgain ? { branchSwitched: true as const } : {}) }));
+    }
+    // An event changes the rows once more, as if this happened here now.
+    if (told.length > 0) sink.commit(told, [], putIn);
+
+    for (const { kind, value } of rows) if (kind === CHAT_SETTINGS) this.takeSettings(value);
+    if (rows.some(({ kind }) => kind === 'source')) this.daemon.exposure.readAgain(ASSISTANT_CHAT_ID);
+    const files = filesOf(ids.flatMap((id) => sink.getMessage(id) ?? []));
+    if (files.length > 0) this.onFiles?.(files);
+    if (isBetween) this.readAnew();
+    if (!isHere) return;
+    // The others are told what it does here, not what another machine believes.
+    if (all.some(({ kind }) => kind === CHAT_STATE)) copiedChat.noteChange(CHAT_STATE, ONE_ROW);
+    this.weaveIn(added.map(({ id }) => keyInCopiedId(id)));
+  }
+
+  /** When both machines had the assistant, its chat goes on with what either has written. */
+  private weaveIn(ids: readonly string[]): void {
+    const { sink } = this.daemon;
+    if (ids.length === 0 || !sink.getSession(ASSISTANT_CHAT_ID)?.activeLeafId) return;
+    sink.copiedChat.weaveIn(ids);
+    const session = sink.getSession(ASSISTANT_CHAT_ID);
+    if (session) sink.commit([asEntry({ type: 'session.updated', session, branchSwitched: true })]);
+    this.lookSoon();
+  }
+
+  /** The machine it works on may go off at any time. What it is at now is kept, for the one that goes on with it. */
+  private keepWork(changes: readonly Change[]): void {
+    const state = changes.find(({ kind }) => kind === CHAT_STATE)?.value;
+    if (state === undefined) return;
+    const turn = readRunTurn((state as { readonly turn?: unknown }).turn);
+    this.daemon.sink.setSetting(ASSISTANT_ELSEWHERE, turn ? { turn } : {});
+  }
+
+  private takeSettings(value: unknown): void {
+    const { sink, engine } = this.daemon;
+    if (!isCopiedRow(value)) return;
+    const { overrides } = value as CopiedRow & { readonly overrides?: Settings | null };
+    const wanted = overrides ?? undefined;
+    if (!isSame(wanted, engine.getSessionOverrides(ASSISTANT_CHAT_ID))) {
+      engine.setSessionOverrides(ASSISTANT_CHAT_ID, wanted);
+      sink.copiedChat.forgetChanges();
+    }
+    const session = sink.getSession(ASSISTANT_CHAT_ID);
+    const project = session && sink.getProject(session.projectId);
+    if (project && project.name !== session.title) engine.upsertProject({ id: project.id, path: project.path, assistant: true, name: session.title });
+  }
+
+  private eventsOf(
+    before: MessageRecord | undefined, message: MessageRecord, { isHere, isCutOff }: { readonly isHere: boolean; readonly isCutOff: boolean },
+  ): CommitEntry[] {
+    const { sink } = this.daemon;
+    const { id, sessionId, role, turnId, deliveryState, driverId } = message;
+    const whole = asEntry({ type: 'message.upserted', message });
+    // A reply of another machine isn't one that is being written here.
+    if (isHere || role !== 'assistant' || turnId === undefined) return [whole];
+    const wasWritten = before?.deliveryState === 'streaming';
+    if (deliveryState !== 'streaming') {
+      const end = before === undefined || wasWritten ? endOf(message, isCutOff) : undefined;
+      return end ? [whole, asEntry(end)] : [whole];
+    }
+    if (before && wasWritten) return growthOf(before, message)?.map((event) => asEntry(event)) ?? [whole];
+    const userMessageId = sink.db.query<{ id: string }, [string, string]>(
+      "SELECT id FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'user' ORDER BY created_at LIMIT 1",
+    ).get(sessionId, turnId)?.id ?? message.parentId;
+    if (userMessageId === undefined || driverId === undefined) return [whole];
+    return [asEntry({ type: 'turn.started', sessionId, turnId, userMessageId, assistantMessageId: id, driverId }, message.createdAt), whole];
+  }
+
+  private eventsOfQueue(rows: readonly Change[], before: ReadonlyMap<string, { readonly position: number }>): CommitEntry[] {
+    const { sink } = this.daemon;
+    const changed = new Set(rows.filter(({ kind }) => kind === 'queued').map(({ id }) => keyInCopiedId(id)));
+    if (changed.size === 0) return [];
+    const sessionId = ASSISTANT_CHAT_ID;
+    const queued = sink.listQueued(sessionId);
+    const gone = [...changed].filter((id) => before.has(id) && !queued.some((item) => item.id === id));
+    return [
+      ...gone.map((itemId) => {
+        const turnId = sink.getMessage(itemId)?.turnId;
+        return asEntry(turnId === undefined ? { type: 'queue.deleted', sessionId, itemId } : { type: 'queue.dequeued', sessionId, itemId, turnId });
+      }),
+      // The first place moves the others back, so the last goes first.
+      ...queued.toReversed().filter(({ id }) => changed.has(id)).map((item) => asEntry(before.get(item.id)?.position === item.position
+        ? { type: 'queue.edited', sessionId, itemId: item.id, content: item.content, attachments: [...item.attachments ?? []] }
+        : { type: 'queue.enqueued', item })),
+    ];
+  }
+
+  private eventsOfPrompts(changes: readonly Change[]): CommitEntry[] {
+    return changes.flatMap(({ kind, id, value }) => {
+      if (kind !== 'prompt' || (value !== undefined) === (this.promptWith(id) !== undefined)) return [];
+      return asEntry(value === undefined ? promptEnded(id) : { type: 'secret_prompt.requested', prompt: value as OneUseSecretPromptRecord });
+    });
+  }
+
+  /** Nothing waits any more for the passwords that another machine has asked for. */
+  endPrompts(): void {
+    const { sink } = this.daemon;
+    const open = sink.listSecretPrompts().filter(({ sessionId }) => sessionId === ASSISTANT_CHAT_ID);
+    if (open.length > 0) sink.commit(open.map(({ id }) => asEntry(promptEnded(id))));
+    for (const { id } of open) this.store.touch('prompt', id, { isGone: true, isLeft: true });
+  }
+}
+
+const promptEnded = (promptId: string): SessionEvent => ({
+  type: 'secret_prompt.resolved', sessionId: ASSISTANT_CHAT_ID, promptId, status: 'cancelled', resolvedAt: Date.now(),
+});
+
+/** `isAside`: the chat doesn't show it, as it is on another branch. `isCutOff`: the reply ended because its machine did. */
+const hasMark = (value: unknown, mark: 'isAside' | 'isCutOff'): boolean => (
+  value !== null && typeof value === 'object' && (value as Readonly<Record<string, unknown>>)[mark] === true);
+const writtenAt = ({ value }: Change): number => (isCopiedRow(value) ? Number(value.row['created_at']) : 0);

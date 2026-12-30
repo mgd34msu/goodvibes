@@ -114,6 +114,8 @@ import {
 import { AnswersAhead } from './answers-ahead.ts';
 import { AnswersInCalls } from './answers-in-calls.ts';
 import { ARRIVED_CALL, chosenChannels } from './assistant-channels.ts';
+import { isForAssistant, placeOfAssistantCall } from './assistant-chat-calls.ts';
+import { isOnlyShown } from './assistant-chat-copy.ts';
 import { GroupAssistant } from './assistant-machines.ts';
 import { assistantTeller } from './assistant-sources.ts';
 import { BootRollbackCoordinator, BootRollbackTriggeredError } from './boot-rollback.ts';
@@ -394,6 +396,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     mailFiles: null,
     dateReminders: null,
     assistant: null,
+    assistantPlace: null,
     assistantWork: null,
     assistantHandoff: null,
     areSshCommandsRunning: false,
@@ -796,6 +799,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         unregisterRoute: (method, path) => { registeredModuleHttpRoutes.delete(`${method} ${path}`); },
       },
       untilKept: (run) => secrets.following(run),
+      placeOf: (method, params, call, key) => daemonCtxRef && placeOfAssistantCall(sink, daemonCtxRef.assistantMachines, method, params, call, key),
       onListChanged: (list) => {
         if (live.daemonStopped) return;
         if (list === 'watchers') copiedHome.changed();
@@ -899,7 +903,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       (sessionId) => live.hub?.isSessionOpen(sessionId) === true,
       (sessionId) => { void programActivities.refresh(sessionId); },
     );
-    const finishedTurns = new FinishedTurns(sink, (turn) => channelBridge.announceFinished(turn));
+    /** The chat of the assistant, while it works on another machine. */
+    const isShownOnly = (sessionId: string): boolean => daemonCtxRef !== undefined && isOnlyShown(daemonCtxRef, sessionId);
+    const finishedTurns = new FinishedTurns(sink, (turn) => channelBridge.announceFinished(turn), isShownOnly);
     const programActivities = new ProgramActivities(engine, sink, activeDriverSessions, idleDriverSessions, finishedTurns, (event) => {
       cleanupRefs.auth?.broadcastCustomEvent({ ...event });
     });
@@ -1453,6 +1459,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       pluginHost,
       (sessionId) => programActivities.of(sessionId)?.background !== undefined || live.assistantWork?.hasAgents(sessionId) === true,
       (sessionId, isUrgent) => (live.assistant?.isChat(sessionId) ? chosenChannels(live, isUrgent) : []),
+      isShownOnly,
     );
     const cutOffWork = new CutOffWork(engine, sink, idleDriverSessions.conversations, (session, conversation) => {
       const program = modelChoices.programOf(session);
@@ -1628,13 +1635,15 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       isBackgroundService: true,
     });
 
+    const isReplying = (statuses: readonly SessionRecord['status'][]): boolean =>
+      sink.listSessions().some(({ id, status }) => statuses.includes(status) && !isShownOnly(id));
+    const isAsking = (): boolean => sink.listApprovals(true).some(({ sessionId }) => !isShownOnly(sessionId));
     const isDaemonIdle = (): boolean => {
       if (live.daemonStopped || sink.isClosed()) return false;
       if (live.activeTurnCount > 0 || live.areSshCommandsRunning || engine.getOutboxWorkerStats().activeEffects > 0) return false;
       if (sink.getNextOutboxDelayMs() !== null) return false;
       // A card asked after a reply leaves its session idle, and a restart would drop it.
-      if (sink.listApprovals(true).length > 0) return false;
-      return !sink.listSessions().some((s) => s.status === 'running' || s.status === 'waiting_approval');
+      return !isAsking() && !isReplying(['running', 'waiting_approval']);
     };
     let stopDaemonRef: (() => Promise<void>) | undefined;
     const runningModules = (): string[] => runningOptInModules(enabledModules, registry);
@@ -1646,6 +1655,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       dataDir,
       runningModules,
       isDaemonIdle,
+      isShownOnly,
       getStopDaemon: () => stopDaemonRef,
     });
     cleanupRefs.autoUpdater = autoUpdater;
@@ -1659,8 +1669,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       runningModules,
       isIdle: isDaemonIdle,
       waitsFor: () => {
-        if (sink.listSessions().some((s) => s.status === 'running')) return 'Waiting until the running replies are finished';
-        if (sink.listApprovals(true).length > 0) return 'Waiting for your answer to an open question';
+        if (isReplying(['running'])) return 'Waiting until the running replies are finished';
+        if (isAsking()) return 'Waiting for your answer to an open question';
         return 'Waiting until the running work is finished';
       },
       forbidden: () => policy.requiresOsContainment()
@@ -1763,6 +1773,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const assistantMachines = new GroupAssistant({
       nodeId: ownNodeId,
       invoke: (method, params) => (method === ARRIVED_CALL ? channelBridge.takeArrived(params) : registry.invoke(method, params)),
+      isForChat: (method, params) => isForAssistant(sink, method, params),
       whenStarted: () => started.promise,
       isEnding: () => live.daemonStopped || sink.isClosed(),
       projects: async () => knownProjects.list(),

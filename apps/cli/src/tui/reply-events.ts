@@ -76,6 +76,8 @@ export interface ReplyLook {
   readonly workOf: (sessionId: string) => AgentWork | undefined;
   /** The agents a session has started, first those at work and then the newest. */
   readonly agentsOf?: ((sessionId: string) => ReadonlyArray<{ readonly id: string; readonly title: string }>) | undefined;
+  /** Who has started what no reply has, when that isn't the user. */
+  readonly startedBy?: string | undefined;
 }
 
 export interface ReplyEvents {
@@ -690,7 +692,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
   const head: LaneEvent = {
     kind: 'head',
     id: `turn:${reply.id}`,
-    ...(holdsOnlyStarted(reply) ? { label: 'started by you' } : {
+    ...(holdsOnlyStarted(reply) ? { label: `started by ${look.startedBy ?? 'you'}` } : {
       label: reply.model ?? look.model,
       // An imported reply has a single time when its program does not say how long it took.
       ...(isOver && reply.updatedAt === reply.createdAt ? {} : timesOf(reply.createdAt, isOver ? reply.updatedAt : undefined)),

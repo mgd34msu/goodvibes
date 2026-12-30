@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { resolvePathThroughSymlinks, runStatements } from '@goodvibes/sandbox';
+import { COPIED_CHAT_DDL } from './copied-chat.ts';
 import { rejoinLostBranches } from './lost-parents.ts';
 import { noteTextsToMend } from './torn-texts.ts';
 
@@ -1245,6 +1246,12 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       ensureColumn(db, 'messages', 'unasked_json', 'TEXT');
       ensureColumn(db, 'queued_messages', 'happened_json', 'TEXT');
     },
+  },
+  {
+    version: 34,
+    name: 'core_v4_copied_chat',
+    checksumSource: COPIED_CHAT_DDL,
+    up: (db) => runStatements(db, COPIED_CHAT_DDL),
   },
 ];
 

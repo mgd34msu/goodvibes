@@ -36,6 +36,7 @@ import { redactExportText, redactValue } from '@goodvibes/redaction';
 import { Pace } from '@goodvibes/sandbox';
 import { z } from 'zod';
 import { ARRIVED_CALL } from './assistant-channels.ts';
+import { isOnlyShown } from './assistant-chat-copy.ts';
 import { checkThing, notRunThing } from './assistant-sources.ts';
 import {
   buildDefaultExportRedactionContext,
@@ -878,6 +879,7 @@ export function createDaemonChannelBridge(deps: {
   const handleTriggerBusEvent: DaemonChannelBridge['handleTriggerBusEvent'] = (env) => {
     if (live.daemonStopped || sink.isClosed() || !live.triggersEngine || !env.sessionId) return;
     const ev = env.event;
+    if (isShownOnly(env.sessionId)) return;
     const isUntrustedTriggerSource = Boolean(
       isTriggerOrigin(env.sessionId)
       || engine.getSessionOverrides(env.sessionId)?.turnInputParty?.party === 'other',
@@ -1296,6 +1298,9 @@ export function createDaemonChannelBridge(deps: {
     return chat !== undefined && chat.sessionId !== sessionId && engine.userSessionOf(sessionId) === chat.sessionId;
   };
 
+  /** The chat of the assistant while it works on another machine: that one says what there is to say of it. */
+  const isShownOnly = (sessionId: string | undefined): boolean => isOnlyShown({ assistantMachines: getAssistantMachines() }, sessionId);
+
   const attachRuntimeEventSubscription: DaemonChannelBridge['attachRuntimeEventSubscription'] = () => {
     // Seed sessionCwdCache for any sessions persisted before daemon restart so `post-session` hooks always see `cwd`
     const folders = new Map(sink.allProjects().map(({ id, path }) => [id, path]));
@@ -1319,7 +1324,8 @@ export function createDaemonChannelBridge(deps: {
           sessionCwdCache.set(ev.session.id, sessCwd);
         }
       }
-      if (pluginHost.isLoading() || pluginHost.hasEventSubscribers(ev.type)) {
+      const isHere = !isShownOnly(env.sessionId);
+      if (isHere && (pluginHost.isLoading() || pluginHost.hasEventSubscribers(ev.type))) {
         void pluginHost.emitDaemonEvent(ev.type, env).catch(() => {});
       }
       if (ev.type === 'session.deleted') {
@@ -1426,7 +1432,7 @@ export function createDaemonChannelBridge(deps: {
         if (wasPaused) fleet.showPause(ev.sessionId, 'idle');
         releaseDelegatedChild(ev.sessionId);
       }
-      if (live.remoteAccessService) {
+      if (live.remoteAccessService && isHere) {
         if (ev.type === 'approval.requested') {
           dispatchScopedPush({
             title: ev.approval.toolName === PURCHASE_TOOL ? 'Approve a purchase?' : `Approval needed: ${ev.approval.toolName}`,

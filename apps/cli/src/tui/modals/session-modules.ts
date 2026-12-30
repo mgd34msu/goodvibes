@@ -14,6 +14,7 @@ import {
   fitModalPresetHeight,
   inset,
   insetLines,
+  readableOn,
   resolveKitTokens,
   scrollCountText,
   searchRow,
@@ -213,14 +214,14 @@ export const CHAT_SCREENS = Object.keys(ABOUT_CHAT_SCREENS) as readonly ChatScre
 const assistantRow = ({ name, color, text, needsUser, unread, isOpen }: ListedAssistant, tokens: TuiThemeTokens): KitRow => ({
   ...(isOpen ? { mark: '●', markFg: tokens.success } : {}),
   spans: [
-    { text: name, bold: true, ...(color ? { fg: color } : {}) },
+    { text: name, bold: true, ...(color ? { fg: readableOn(tokens.backgroundPanel, color) } : {}) },
     ...(text ? [{ text: `  ${text}`, fg: needsUser ? tokens.warning : tokens.textMuted }] : []),
   ],
   ...(unread > 0 ? { right: `${unread} unread`, rightFg: tokens.brand } : {}),
 });
 
 const aboutAssistant = ({ name, color, text, needsUser, does, problem }: ListedAssistant, tokens: TuiThemeTokens): InsetLine[] => [
-  { text: name, style: { fg: color ?? tokens.text, bold: true } },
+  { text: name, style: { fg: color ? readableOn(tokens.backgroundPanel, color) : tokens.text, bold: true } },
   ...(does ? [{ text: does, style: { fg: tokens.textMuted } }] : []),
   ...(problem ? [{ text: problem, style: { fg: tokens.warning } }] : []),
   { text: '' },

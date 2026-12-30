@@ -2,7 +2,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { chmodSync } from 'node:fs';
-import { CUT_OFF_REPLIES } from '@goodvibes/contracts';
+import { ASSISTANT_ELSEWHERE, CUT_OFF_REPLIES } from '@goodvibes/contracts';
 import { isMessageIndexWhole, renewMessageIndex, runStatements } from '@goodvibes/sandbox';
 import { assertNotSymlinkIfExists } from './backup-archive.ts';
 import type { BackupProgress } from './backup-files.ts';
@@ -152,7 +152,8 @@ function noteCutOffSessions(db: Database, now: number): void {
       UNION SELECT value ->> '$.sessionId' FROM json_each((SELECT value_json FROM settings WHERE key = ?3))
     )
   `).run(CUT_OFF_BY_BACKUP_SETTING, Math.floor(now), CUT_OFF_REPLIES);
-  db.query('DELETE FROM settings WHERE key = ?').run(CUT_OFF_REPLIES);
+  // The machine it is brought to isn't linked with the others.
+  db.query('DELETE FROM settings WHERE key IN (?, ?)').run(CUT_OFF_REPLIES, ASSISTANT_ELSEWHERE);
 }
 
 /** What came here in an earlier backup and waits for the user, by the column that says so. */

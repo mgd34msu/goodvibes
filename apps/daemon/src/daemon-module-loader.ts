@@ -563,6 +563,12 @@ export function populateOptInCatalog(deps: {
   });
   messageSharing?.answersPurchases(purchaseChats);
   channelReplies.sendOver(purchaseChats);
+  const resolveProject = createProjectResolver({
+    listProjects: () => sink.listProjects(),
+    listSessions: () => sink.listSessions(),
+    getSession: (sessionId) => sink.getSession(sessionId),
+    resolveTargetProject: daemonCtx.resolveTargetProject,
+  });
 
   for (const entry of createDefaultOptInCatalog({
     db: sink.db,
@@ -731,12 +737,11 @@ export function populateOptInCatalog(deps: {
     projectFolderOf: (sessionId) => projectFolderOf(sink, sessionId),
     textOfReply: (sessionId, turnId) => sink.textOfReply(sessionId, turnId),
     projectFolderFor: (folder) => projectFolderFor(sink, folder),
-    resolveProject: createProjectResolver({
-      listProjects: () => sink.listProjects(),
-      listSessions: () => sink.listSessions(),
-      getSession: (sessionId) => sink.getSession(sessionId),
-      resolveTargetProject: daemonCtx.resolveTargetProject,
-    }),
+    resolveProject,
+    projectOfSchedule: (from) => {
+      const madeIn = from.projectId || from.sessionId === undefined ? undefined : sink.getSession(from.sessionId)?.projectId;
+      return madeIn !== undefined && sink.getProject(madeIn)?.assistant ? madeIn : resolveProject(from);
+    },
     defaultTriggerCwd: resolvePrimaryWorkspaceRoot,
     hasDecisionId: (id) => Boolean(decisionLog.get(id)),
     onContractsReady: (eng) => {
@@ -766,7 +771,7 @@ export function populateOptInCatalog(deps: {
       live.workflowsEngine = eng;
       daemonCtx.clusterBridges?.onWorkflowsReady(eng);
       // What the user has stopped is no news for them.
-      if (eng) eng.onOwnRunOver = (run, workflow) => { if (run.status !== 'cancelled') tellAssistant([workflowThing(run, workflow)]); };
+      if (eng) eng.onOwnRunOver = (run, workflow) => { if (run.status !== 'cancelled') tellAssistant([workflowThing(daemonCtx, run, workflow)]); };
     },
     whenToolsReady: (toolNames) => daemonCtx.whenToolsReady(toolNames),
     resolveWorkflowParentRunId: workflowRunOf,

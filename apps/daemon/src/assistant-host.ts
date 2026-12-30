@@ -13,7 +13,7 @@ import {
 } from '@goodvibes/contracts';
 import { isLost } from '@goodvibes/documents/pages';
 import { picturesWithin } from '@goodvibes/documents/pictures';
-import type { AssistantModuleHost, AssistantModuleOptions, LookState } from '@goodvibes/mod-assistant';
+import type { AssistantModuleHost, AssistantModuleOptions, LookState, OutsideText } from '@goodvibes/mod-assistant';
 import { assistantFolder } from '@goodvibes/sandbox';
 import { chosenChannels } from './assistant-channels.ts';
 import { AssistantChatCopy } from './assistant-chat-copy.ts';
@@ -21,6 +21,7 @@ import { dayForBriefing } from './assistant-day.ts';
 import { AssistantFiles } from './assistant-files.ts';
 import { AssistantHandoff } from './assistant-handoff.ts';
 import { AssistantPlace } from './assistant-place.ts';
+import { readFromIn } from './assistant-sources.ts';
 import { AssistantWork } from './assistant-work.ts';
 import type { ChannelReplies } from './channel-replies.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
@@ -86,10 +87,19 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
     if (session.status === 'waiting_approval' || session.status === 'suspended' || engine.isCutOffByPause(lookId)) return 'waits';
     if (session.status === 'running' || session.activeTurnId || sink.listQueued(lookId).length > 0) return 'works';
     const reply = sink.lastMessage(lookId);
-    if (reply?.role !== 'assistant' || reply.deliveryState === 'failed') return 'failed';
+    if (reply?.role !== 'assistant') return 'unanswered';
+    if (reply.deliveryState === 'failed') return reply.turnId !== undefined && sink.wasUnanswered(lookId, reply.turnId) ? 'unanswered' : 'failed';
     // The user has stopped it, or GoodVibes ended.
     if (reply.deliveryState !== 'cancelled' || reply.turnId === undefined || !sink.wasCutOff(lookId, reply.turnId)) return 'done';
-    return daemon.cutOffWork.isOpen(lookId) ? 'works' : 'failed';
+    return daemon.cutOffWork.isOpen(lookId) ? 'works' : 'unanswered';
+  };
+
+  const noteRead = (sessionId: string, texts: readonly OutsideText[]): void => {
+    const known = new Set(policy.taintLedger.getSources(sessionId).map(({ surface, origin, text }) => [surface, origin, text].join('\0')));
+    for (const { surface, origin, text } of texts) {
+      exposure.record(sessionId, surface, origin);
+      if (!known.has([surface, origin, text].join('\0'))) policy.taintLedger.recordRead(sessionId, surface, origin, text);
+    }
   };
 
   return {
@@ -142,7 +152,7 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
       });
     },
 
-    look: async ({ sessionId, projectId }, { id, title, prompt, things }) => {
+    look: async ({ sessionId, projectId }, { id, title, prompt, outside }) => {
       const chat = sink.getSession(sessionId);
       await begin({
         parentSessionId: sessionId,
@@ -154,15 +164,11 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
         // Its folder is no repository, and it changes nothing there that another one would work on.
         worktree: false,
         session: { id, options: chat?.options, acpAgentId: engine.getSessionOverrides(sessionId)?.acpAgentId },
-        onSessionCreated: (lookId) => {
-          for (const { from, title: subject, text } of things) {
-            if (!from) continue;
-            exposure.record(lookId, from.surface, from.origin);
-            policy.taintLedger.recordRead(lookId, from.surface, from.origin, `${subject}\n${text}`);
-          }
-        },
+        onSessionCreated: (lookId) => noteRead(lookId, outside),
       });
     },
+    readIn: (sessionId) => readFromIn(exposure, sessionId),
+    noteRead,
     stateOf,
     stop: (lookId) => { engine.cancelTurn(lookId); },
     forget: (lookId) => {
@@ -196,6 +202,9 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
       } : undefined;
     },
     timeOf: (messageId) => sink.db.query<{ at: number }, [string]>('SELECT created_at AS at FROM messages WHERE id = ?').get(messageId)?.at,
+    answeredAt: ({ sessionId }) => sink.db.query<{ at: number }, [string]>(
+      "SELECT updated_at AS at FROM messages WHERE session_id = ? AND role = 'assistant' AND delivery_state = 'sent' AND unasked_json IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    ).get(sessionId)?.at ?? 0,
     unreadSince: ({ sessionId }, at) => sink.db.query<{ count: number }, [string, number]>(
       "SELECT COUNT(*) AS count FROM messages WHERE session_id = ? AND created_at > ? AND role = 'assistant' AND delivery_state <> 'streaming' AND is_summary IS NOT 1",
     ).get(sessionId, at)!.count,

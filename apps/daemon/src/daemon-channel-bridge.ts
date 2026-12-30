@@ -954,6 +954,26 @@ export function createDaemonChannelBridge(deps: {
     return true;
   };
 
+  /** What the assistant has planned it does itself, on the machine it works on. False when it isn't there. */
+  const runAsAssistant = async (sched: ScheduleRecord, runCtx: ScheduleRunContext | undefined, hasBegun: () => void): Promise<boolean> => {
+    const { assistant } = live;
+    if (!assistant?.chat) return false;
+    const id = runCtx?.runId ?? randomUUID();
+    const isOver = assistant.doPlanned(id, { title: `Schedule: ${sched.name}`, prompt: sched.prompt });
+    hasBegun();
+    const machine = getAssistantMachines().where();
+    if (machine && !machine.isThisOne) runCtx?.addNote(`On ${machine.name}`);
+    const stops = [daemonShutdownAbort.signal, ...(runCtx ? [runCtx.signal] : [])];
+    try {
+      await orAborted(isOver, AbortSignal.any(stops));
+    } catch (err) {
+      if (!stops.some(({ aborted }) => aborted)) throw err;
+      // When GoodVibes ends here, it goes on after the next start.
+      if (!live.daemonStopped && !sink.isClosed() && !daemonShutdownAbort.signal.aborted) assistant.leavePlanned(id);
+    }
+    return true;
+  };
+
   const handleScheduleDue: DaemonChannelBridge['handleScheduleDue'] = async (sched, runCtx) => {
     let isThere = false;
     try {
@@ -968,6 +988,7 @@ export function createDaemonChannelBridge(deps: {
   const runSchedule = async (sched: ScheduleRecord, runCtx: ScheduleRunContext | undefined, hasBegun: () => void): Promise<void> => {
     if (live.daemonStopped || sink.isClosed() || runCtx?.signal.aborted || daemonShutdownAbort.signal.aborted) return;
     const project = resolveTargetProject(sched.projectId, `dispatch schedule "${sched.name}"`);
+    if (project.assistant && await runAsAssistant(sched, runCtx, hasBegun)) return;
     if (!isSurfaceLeader('schedules') && await runScheduleOnLeader(sched, project, runCtx, hasBegun)) return;
     if (live.daemonStopped || sink.isClosed() || runCtx?.signal.aborted || daemonShutdownAbort.signal.aborted) return;
     const hookAbortSentinel = Symbol('schedule-hook-abort');

@@ -390,6 +390,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     turnId: z.string(),
     assistantMessageId: z.string(),
     error: z.string(),
+    /** It has nothing to do with what was asked: the model could not be reached or takes nothing from this account now, or the reply could not be stored. */
+    isUnanswered: z.boolean().optional(),
   }),
   z.object({ type: z.literal('approval.requested'), approval: ApprovalRecordSchema }),
   z.object({ type: z.literal('approval.resolved'), approval: ApprovalRecordSchema }),

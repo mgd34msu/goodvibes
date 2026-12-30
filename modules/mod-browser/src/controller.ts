@@ -14,7 +14,7 @@ import {
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
-import { BrowserViews } from './browser-views.ts';
+import { BrowserViews, UserHasBrowserError } from './browser-views.ts';
 import { ANSWER_LIMIT_MS, type CdpSessionClient } from './cdp-client.ts';
 import {
   ManagedChromiumManager,
@@ -334,6 +334,7 @@ export class BrowserController {
     options?: FrameAddress & {
       readonly knownFrameId?: string | undefined;
       readonly action?: boolean | undefined;
+      readonly isStep?: boolean | undefined;
       readonly isHeard?: boolean | undefined;
       readonly reading?: PageReading | undefined;
     },
@@ -392,12 +393,16 @@ export class BrowserController {
       if (options?.action && err instanceof PageBoxOpenError && err.interrupted) return { result: { value: 'ok' } };
       throw err;
     });
+    /** True when the user had the browser meanwhile, and the page can be another one by now. */
+    const isOther = async (): Promise<boolean> => Boolean(options?.action || options?.isStep) && this.views.untilAgents();
     stop?.throwIfAborted();
+    if (await isOther()) return this.evaluateInIsolatedWorld(cdp, expression, options, stop);
     let evalRes = await evaluate();
     for (const from = Date.now(); isHeard && isHeld(evalRes); evalRes = await evaluate()) {
       if (Date.now() - from >= ANSWER_LIMIT_MS) throw new PageHeldError();
       await new Promise<void>((resolve) => { setTimeout(resolve, HELD_CHECK_MS); });
       stop?.throwIfAborted();
+      if (await isOther()) return this.evaluateInIsolatedWorld(cdp, expression, options, stop);
     }
     return {
       evalRes,
@@ -694,6 +699,7 @@ export class BrowserController {
     };
     return {
       stop,
+      untilAgents: (isAnswer) => this.views.untilAgents(isAnswer),
       controllerGuardTag: this.controllerGuardTag,
       pages: this.pages,
       cdpClients: this.cdpClients,
@@ -956,7 +962,7 @@ export class BrowserController {
     try {
       return { ...await actRefInternalImpl(this.getHost(), pageId, { ref, action: 'click', confirmed: true }, paymentActionToken, pinnedOrigin, press), ...(kind ? { kind } : {}) };
     } catch (err) {
-      if (err instanceof PageHeldError) press.mayBePressed = false;
+      if (err instanceof PageHeldError || err instanceof UserHasBrowserError) press.mayBePressed = false;
       // The press itself can take the frame or the window away, and with it the answer to the press.
       if (press.mayBePressed && (frame || !this.pages.has(pageId))) return { ok: true, ref, action: 'click', ...(kind ? { kind } : {}) };
       const why = err instanceof Error ? err.message : String(err);

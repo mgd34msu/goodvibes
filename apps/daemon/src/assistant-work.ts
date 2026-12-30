@@ -7,6 +7,7 @@ import type { MessageRecord, SessionEvent, SessionRecord } from '@goodvibes/cont
 import type { EventSink } from '@goodvibes/kernel';
 import type { Assistant } from '@goodvibes/mod-assistant';
 import { lastReplyText } from './after-restart.ts';
+import { readFromIn } from './assistant-sources.ts';
 import { isToldLater, MAX_SHOWN_CHARS } from './cluster-jobs-elsewhere.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { TURN_HUNG } from './turn-hang.ts';
@@ -41,6 +42,12 @@ export function howItEnded(sink: Pick<EventSink, 'wasCutOff'>, sessionId: string
   return turnId !== undefined && sink.wasCutOff(sessionId, turnId)
     ? { how: 'GoodVibes was restarted while it worked, and it did not go on by itself. A message to it lets it go on.', short: 'was cut off by a restart', hasFailed: true }
     : { how: 'It was stopped before it was done.', short: 'was stopped', hasFailed: false };
+}
+
+/** One chat gets to read what another one has written: what that one had read from outside, it has too now. */
+export function noteReadIn({ exposure, policy }: Pick<DaemonContext, 'exposure' | 'policy'>, from: string, to: string): void {
+  exposure.inherit(from, to);
+  policy.taintLedger.inherit(from, to);
 }
 
 export class AssistantWork {
@@ -206,6 +213,7 @@ export class AssistantWork {
       title: session.title,
       text: [this.endOf(session, reply).how, text && `This is what it wrote:\n${text}`].filter(Boolean).join('\n'),
       at: Date.now(),
+      readFrom: readFromIn(this.daemon.exposure, session.id),
     }]);
     this.assistant.store.drop(RUN, session.id);
   }
@@ -232,8 +240,7 @@ export class AssistantWork {
     }
     if (this.telling.has(id)) return;
     this.telling.add(id);
-    exposure.inherit(session.id, chat.id);
-    policy.taintLedger.inherit(session.id, chat.id);
+    noteReadIn({ exposure, policy }, session.id, chat.id);
     const { how, short } = this.endOf(session, reply);
     const written = lastReplyText(sink, session.id).trim();
     const items = assistant.openItems().filter(({ agentSessionId }) => agentSessionId === session.id);
@@ -275,6 +282,7 @@ export class AssistantWork {
     if (!session) return;
     const { assistant } = this;
     const isLook = assistant.isLook(session.id);
+    if (assistant.chat) noteReadIn(this.daemon, sessionId, assistant.chat.sessionId);
     assistant.noteAgent(session.id, 'needsYou');
     assistant.happened(cardId(id), [
       `${isLook ? `Your look at "${session.title}"` : `The agent "${session.title}"`} (session ${session.id}) can't go on without the user. It asks: ${what}`,

@@ -28,12 +28,17 @@ import {
   type StartAssistant,
 } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
+import { FailedLooks, type Piece } from './failed-looks.ts';
+import {
+  cantRead, MISSED_BRIEFING, momentHasCome, plannedNotDone, plannedPrompt, WITHOUT_DAY, WITHOUT_LIST, withoutThings, type Planned,
+} from './look-notes.ts';
+import { notAmong, OutsideNotes, type OutsideSource, type OutsideText } from './outside.ts';
 import type { AssistantStore, Kept } from './store.ts';
 import { briefingPrompt, chatInstructions, happenedText, lookInstructions, lookPrompt, shortened } from './texts.ts';
-import { isLookedAt, sortThing, type NewThing, type Thing } from './things.ts';
+import { isLookedAt, outsideOf, sortThing, type NewThing, type Thing } from './things.ts';
 
 const MINUTE_MS = 60_000;
-/** Without the decision model everything new is looked at together this often, and a look that failed is made again after it. */
+/** Without the decision model everything new is looked at together this often, and a look that got no answer is made again after it. */
 const TOGETHER_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * TOGETHER_MS;
 /** The chats of its looks are kept this long. */
@@ -42,6 +47,10 @@ const LOOKS_KEPT_MS = 7 * DAY_MS;
 const LAST_WRITTEN = 5;
 /** So many new things a look can still tell apart. The others have one right after it. */
 const THINGS_AT_ONCE = 200;
+/** About so many new things the decision model is asked at the same time, as by everything else that has many questions for it. */
+const SORTED_AT_ONCE = 8;
+/** What has to be looked at waits so long for the answers about what came in with it, so that one look takes them all. */
+const SORTED_WITH_IT_MS = 1_000;
 
 export interface AssistantChat {
   readonly sessionId: string;
@@ -57,8 +66,12 @@ export interface UnaskedMessage {
   readonly lookId: string;
 }
 
-/** How it stands with a look. One that `waits` goes on when the user has answered a card, and `gone` is one that isn't here. */
-export type LookState = 'works' | 'waits' | 'done' | 'failed' | 'gone';
+/**
+ * How it stands with a look. One that `waits` goes on when the user has answered a card, and `gone` is one that isn't here.
+ * `failed` can be because of what it was about. That has nothing to do with one that is `unanswered`: the model could not
+ * be reached or takes nothing now, or GoodVibes ended.
+ */
+export type LookState = 'works' | 'waits' | 'done' | 'failed' | 'unanswered' | 'gone';
 
 /** What the assistant needs of the service around it. */
 export interface AssistantHost {
@@ -82,8 +95,17 @@ export interface AssistantHost {
   sayOutside(chat: AssistantChat, message: UnaskedMessage, settings: AssistantSettings): void;
   /** Begins the work that waited for a machine which is on now. */
   beginWaiting(): void;
-  /** Begins a look in a chat of its own, with this id. */
-  look(chat: AssistantChat, look: { readonly id: string; readonly title: string; readonly prompt: string; readonly things: readonly Thing[] }): Promise<void>;
+  /** Begins a look in a chat of its own, with this id. `outside` is what its prompt has from outside. */
+  look(chat: AssistantChat, look: {
+    readonly id: string;
+    readonly title: string;
+    readonly prompt: string;
+    readonly outside: readonly OutsideText[];
+  }): Promise<void>;
+  /** What a chat counts as having read from outside. */
+  readIn(sessionId: string): readonly OutsideSource[];
+  /** It has read these too. */
+  noteRead(sessionId: string, texts: readonly OutsideText[]): void;
   stateOf(lookId: string): LookState;
   /** Stops a look that another machine makes now. */
   stop(lookId: string): void;
@@ -94,9 +116,11 @@ export interface AssistantHost {
   lastWritten(chat: AssistantChat, count: number): readonly { readonly at: number; readonly text: string }[];
   lastShown(chat: AssistantChat): AssistantState['last'];
   timeOf(messageId: string): number | undefined;
+  /** When its model last answered the user, or something that has happened. */
+  answeredAt(chat: AssistantChat): number;
   unreadSince(chat: AssistantChat, at: number): number;
   atWork(chat: AssistantChat): AssistantState['doing'];
-  /** What the calendar, the dates, the agents, failures and open questions have for a briefing. `since` is when the last one was written. */
+  /** What the calendar, the dates, the agents, failures and open questions have for a briefing. `since` is when the work on the last one that came began. */
   day(chat: AssistantChat, since: number, signal: AbortSignal): Promise<string>;
   /** Tells the open screens that something in `assistant.state` or in the list is different now. */
   changed(): void;
@@ -108,13 +132,20 @@ interface Look {
   readonly things: readonly string[];
   /** The entries whose time it was, which it was begun for as well. */
   readonly items: readonly string[];
+  readonly beganAt: number;
   readonly isBriefing?: boolean | undefined;
   /** The day whose briefing it writes. */
   readonly day?: string | undefined;
+  /** What this briefing does without. */
+  readonly without?: Without | undefined;
+  /** What was planned for its time, which is all it is about. */
+  readonly planned?: string | undefined;
   /** Its chat is there. */
   readonly hasBegun?: boolean | undefined;
   readonly hasSpoken?: boolean | undefined;
   readonly endedAt?: number | undefined;
+  /** What was planned came to nothing. */
+  readonly hasFailed?: boolean | undefined;
 }
 
 interface ToTell {
@@ -128,18 +159,38 @@ interface Told {
   readonly ids: readonly string[];
 }
 
+/** What a briefing leaves out right after it has failed: at first what came in, as one of these things can be the reason, and then the day too. */
+interface Without {
+  readonly things: readonly string[];
+  readonly day?: boolean | undefined;
+}
+
 interface Briefing {
   /** When it is tried again, after it failed. */
   readonly againAt?: number | undefined;
+  readonly without?: Without | undefined;
 }
 
 interface Moment {
   readonly at: number;
 }
 
-/** So many new things go into the next look, after one with more of them has failed. */
-interface Room {
-  readonly count: number;
+/** The user has asked for a briefing. */
+interface Wish extends Moment {
+  readonly without?: Without | undefined;
+}
+
+/** The moment of an entry that a look was made for, as it stands there. */
+interface Brought {
+  readonly due: string;
+  /** That look failed. */
+  readonly hasFailed?: boolean | undefined;
+}
+
+/** Something the model can't read, which the next briefing tells the user of. */
+interface CantRead {
+  readonly about: AssistantAbout;
+  readonly text: string;
 }
 
 interface KeptPicture extends AssistantPicture {
@@ -154,9 +205,12 @@ const ITEM = 'item';
 const READ = 'read';
 const THING = 'thing';
 const LOOK = 'look';
+const PLANNED = 'planned';
 const SAY = 'say';
 const TELL = 'tell';
 const BRIEFING = 'briefing';
+const BROUGHT = 'brought';
+const CANT_READ = 'cantRead';
 const LAST = 'last';
 /** Of each of the kinds there is only one of. */
 const ONE = 'one';
@@ -194,9 +248,21 @@ export class Assistant {
   private readonly stop = new AbortController();
   private minute: ReturnType<typeof setTimeout> | undefined;
   private hasBegun = false;
-  private working: Promise<void> | undefined;
+  private isWorking = false;
   private isAsked = false;
-  private sorting: Promise<void> | undefined;
+  /** What the decision model is asked about just now. */
+  private readonly asking = new Map<string, Promise<void>>();
+  /** What it is asked about next, the newest first, until something else comes in. */
+  private unasked: Kept<Thing>[] | undefined;
+  /** What it is told of the list. */
+  private titles: string[] | undefined;
+  /** What is known to need a look goes into one, though others are still being sorted. */
+  private mayLook = false;
+  private lookSoon: ReturnType<typeof setTimeout> | undefined;
+  private readonly failed: FailedLooks;
+  private readonly outside: OutsideNotes;
+  /** Those who wait here for the end of something planned. */
+  private readonly awaited = new Map<string, { readonly resolve: () => void; readonly reject: (err: Error) => void }>();
   private readonly endings: (() => void)[] = [];
 
   constructor(
@@ -204,7 +270,11 @@ export class Assistant {
     private readonly host: AssistantHost,
     private readonly now: () => number = Date.now,
   ) {
+    this.failed = new FailedLooks(store, () => this.now());
+    this.outside = new OutsideNotes(store);
     store.onTaken = () => {
+      this.unasked = undefined;
+      this.titles = undefined;
       host.changed();
       this.goOn();
     };
@@ -234,7 +304,11 @@ export class Assistant {
   dispose(): void {
     this.stop.abort();
     clearTimeout(this.minute);
+    clearTimeout(this.lookSoon);
     for (const end of this.endings.splice(0)) end();
+    // It goes on, and nobody here follows it any more.
+    for (const { resolve } of this.awaited.values()) resolve();
+    this.awaited.clear();
   }
 
   // ---------------------------------------------------------------------------
@@ -284,7 +358,7 @@ export class Assistant {
       if (wasThere) return;
       this.store.put(LAST, 'setUp', { at: this.now() } satisfies Moment);
       // The first briefing comes at its next time, not at once because that of today has passed.
-      this.passBriefing(settings);
+      this.beginBriefings(settings);
     });
     return this.change(wanted);
   }
@@ -295,7 +369,7 @@ export class Assistant {
     this.store.together(() => {
       this.store.put(SETTINGS, ONE, settings);
       if (settings.look.kind === 'figure') this.store.drop(PICTURE, ONE);
-      if (before.briefingTime === null) this.passBriefing(settings);
+      if (before.briefingTime === null) this.beginBriefings(settings);
     });
     const { chat } = this;
     if (chat && settings.name !== before.name) this.host.rename(chat, settings.name);
@@ -385,7 +459,7 @@ export class Assistant {
     if (at !== undefined && !(at > this.now())) {
       throw new Error(Number.isNaN(at) ? `"${lookAt}" is no time. Write it like \`2027-01-01 09:00\`.` : `${lookAt} has passed. It is ${clockText(this.now(), zone)}. Give a \`lookAt\` that is still to come.`);
     }
-    const thing = look && about !== undefined ? this.aboutOf(look, about) : undefined;
+    const thing = look && about !== undefined ? this.aboutOf(sessionId, look, about) : undefined;
     const { note: oldNote, due: oldDue, lookAt: oldLookAt, project: oldProject, machine, ...rest } = before ?? this.newItem();
     const newNote = note === undefined ? oldNote : note;
     const newDue = due === undefined ? oldDue : due === null ? null : dueOf(due, zone);
@@ -402,7 +476,29 @@ export class Assistant {
       ...(newDue ? { due: newDue } : {}),
       ...(newLookAt !== undefined ? { lookAt: newLookAt } : {}),
       ...(newProject ? { project: newProject } : {}),
-    });
+    }, title === undefined && !note ? undefined : () => this.noteWrittenIn(sessionId, rest.id, about));
+  }
+
+  /**
+   * An entry was written in this chat. What the look has read from outside is behind it, or with `about` what that thing has
+   * and what the look has found beside the things. What the assistant's own chat has read, every look counts as read anyway.
+   */
+  noteWrittenIn(sessionId: string, itemId: string, about?: number): void {
+    const look = this.store.get<Look>(LOOK, sessionId);
+    const { chat } = this;
+    if (!look || !chat) return;
+    const sourcesOf = (key: string | undefined): OutsideSource[] => {
+      const thing = key === undefined ? undefined : this.store.get<Thing>(THING, key);
+      return thing ? outsideOf(thing) : [];
+    };
+    const found = notAmong(this.host.readIn(sessionId), this.host.readIn(chat.sessionId));
+    const key = about === undefined ? undefined : look.things[about - 1];
+    this.outside.add(itemId, key === undefined ? found : [...sourcesOf(key), ...notAmong(found, look.things.flatMap(sourcesOf))]);
+  }
+
+  /** These entries were read in this chat. */
+  noteRead(sessionId: string, items: readonly AssistantItem[]): void {
+    this.host.noteRead(sessionId, this.outside.in(items));
   }
 
   setItemState(id: string, state: AssistantItemState): AssistantItem {
@@ -424,8 +520,15 @@ export class Assistant {
   /** `also` is stored with it, or nothing is. */
   keep(item: AssistantItem, also?: () => void): AssistantItem {
     const kept = AssistantItemSchema.parse({ ...item, updatedAt: this.now() });
+    const { id, due } = kept;
+    const before = this.store.get<AssistantItem>(ITEM, id);
+    this.titles = undefined;
     this.store.together(() => {
-      this.store.put(ITEM, kept.id, kept);
+      this.store.put(ITEM, id, kept);
+      // Whoever puts it there with a moment that has passed, or opens it again after that, knows of it.
+      if (due !== undefined && hasMoment(due) && Date.parse(due) <= kept.updatedAt && !(before && before.due === due && isOpenItem(before))) {
+        this.store.put(BROUGHT, id, { due } satisfies Brought);
+      }
       also?.();
     });
     this.host.changed();
@@ -463,7 +566,35 @@ export class Assistant {
         this.store.put(THING, keyOf(thing.source, key), { ...thing, text: shortened(text), state: 'new' } satisfies Thing);
       }
     });
+    this.unasked = undefined;
     this.goOn();
+  }
+
+  /**
+   * Does what was planned for now in a look of its own, beside everything else and also while it is paused, on the machine it
+   * works on. Settles when that is over, and fails when it came to nothing.
+   */
+  doPlanned(id: string, planned: Planned): Promise<void> {
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    this.awaited.set(id, { resolve, reject });
+    this.store.put(PLANNED, id, planned);
+    this.goOn();
+    return promise;
+  }
+
+  /** The user has stopped it. */
+  leavePlanned(id: string): void {
+    this.store.drop(PLANNED, id);
+    this.goOn();
+  }
+
+  private tellAwaited(): void {
+    for (const [id, { resolve, reject }] of this.awaited) {
+      if (this.store.get<Planned>(PLANNED, id)) continue;
+      this.awaited.delete(id);
+      if (this.looks().some(({ value }) => value.planned === id && value.hasFailed)) reject(new Error(`${this.settings.name} could not do it. Its chat under Work says why.`));
+      else resolve();
+    }
   }
 
   /** The assistant is told of this in its chat, and answers. `id` is the same for the same thing, so it is told once. */
@@ -548,7 +679,7 @@ export class Assistant {
     const now = this.now();
     const told = new Set(items);
     this.store.together(() => {
-      this.store.put(SAY, id, { id, text, about: this.aboutOf(look, about), isUrgent, lookId } satisfies UnaskedMessage);
+      this.store.put(SAY, id, { id, text, about: this.aboutOf(lookId, look, about), isUrgent, lookId } satisfies UnaskedMessage);
       this.store.put(LOOK, lookId, { ...look, hasSpoken: true } satisfies Look);
       for (const item of this.itemsThat((each) => told.has(each.id))) this.store.put(ITEM, item.id, { ...item, toldAt: now, updatedAt: now });
     });
@@ -556,11 +687,12 @@ export class Assistant {
     this.goOn();
   }
 
-  private aboutOf(look: Look, about: number | undefined): AssistantAbout {
+  private aboutOf(lookId: string, look: Look, about: number | undefined): AssistantAbout {
     if (look.isBriefing) return { source: 'briefing' };
+    if (look.planned !== undefined) return { source: 'automation', id: lookId, title: this.store.get<Planned>(PLANNED, look.planned)?.title };
     const key = look.things[(about ?? 1) - 1];
     const thing = key === undefined ? undefined : this.store.get<Thing>(THING, key);
-    if (thing) return { source: thing.source, ...(thing.id ? { id: thing.id } : {}), title: thing.title };
+    if (thing) return aboutThing(thing);
     const item = this.itemsThat(({ id }) => id === look.items[0])[0];
     return item?.about ?? { source: 'chat', ...(item ? { title: item.title } : {}) };
   }
@@ -573,8 +705,10 @@ export class Assistant {
   goOn(): void {
     if (!this.hasBegun || this.stop.signal.aborted) return;
     this.isAsked = true;
-    this.working ??= this.work().finally(() => {
-      this.working = undefined;
+    if (this.isWorking) return;
+    this.isWorking = true;
+    void this.work().finally(() => {
+      this.isWorking = false;
       if (this.isAsked) this.goOn();
     });
   }
@@ -589,6 +723,7 @@ export class Assistant {
         // Everything it had to do is still stored. It is looked at again in a minute.
         console.error(`[goodvibes-daemon] The assistant could not go on: ${err instanceof Error ? err.message : String(err)}`);
       }
+      this.tellAwaited();
     }
   }
 
@@ -600,23 +735,51 @@ export class Assistant {
     this.host.beginWaiting();
     const isLooking = this.settleLooks(chat);
     this.forgetLooks();
-    const { isPaused } = this.settings;
+    await this.beginPlanned(chat);
+    if (this.stop.signal.aborted) return;
+    const { isPaused, briefingTime } = this.settings;
+    // No briefing will name it.
+    if (briefingTime === null) this.sayWhatItCantRead(chat.sessionId);
     if (!isPaused) this.sort();
     if (isLooking) return;
     // The user has asked for it, so it also comes while the assistant is paused.
-    if (this.store.get(LAST, 'briefingAsked') !== undefined) return this.brief(chat, undefined);
+    const wish = this.store.get<Wish>(LAST, 'briefingAsked');
+    if (wish !== undefined) return this.brief(chat, undefined, wish.without);
     if (isPaused) return;
     const now = this.now();
     const next = this.nextBriefing();
-    if (next && next.at <= now) return this.brief(chat, next.day);
-    // What comes in close together is looked at together.
-    if (this.sorting) return;
-    const due = this.dueItems(now);
-    const things = this.things();
+    if (next && next.at <= now) return this.brief(chat, next.day, next.without);
+    const upNext = this.upNext(chat, now);
+    // What comes in close together is looked at together, and an entry of the list has its own time.
+    if (this.sorting && !this.mayLook && upNext.due.length === 0) return;
+    if (upNext.due.length + upNext.things.length > 0) await this.look(chat, upNext);
+  }
+
+  /** What the next look is about: what is new and what is due, and otherwise some of what a look has failed at before. */
+  private upNext(chat: AssistantChat, now: number): {
+    readonly things: readonly Kept<Thing>[];
+    readonly due: readonly AssistantItem[];
+    readonly withoutList?: boolean;
+    readonly missedBriefing?: boolean;
+  } {
+    const allDue = this.dueItems(now);
+    const all = this.things().filter(({ value }) => value.state === 'look' || value.state === 'unsorted');
+    const due = allDue.filter(({ id }) => !this.failed.has(asItem(id)));
+    const things = all.filter(({ id }) => !this.failed.has(asThing(id)));
     const wanted = things.filter(({ value }) => value.state === 'look');
     // Those the decision model has not sorted go along with whatever is looked at.
     const unsorted = wanted.length > 0 || due.length > 0 || now >= this.togetherAt() ? things.filter(({ value }) => value.state === 'unsorted') : [];
-    if (due.length + wanted.length + unsorted.length > 0) await this.look(chat, { things: [...wanted, ...unsorted], due });
+    if (due.length + wanted.length + unsorted.length > 0) return { things: [...wanted, ...unsorted], due };
+    if (due.length === allDue.length && things.length === all.length) return { things: [], due: [] };
+    this.failed.answeredAt(this.host.answeredAt(chat));
+    const { pieces, missedBriefing } = this.failed.next([...all.map(({ id }) => asThing(id)), ...allDue.map(({ id }) => asItem(id))]);
+    const isIn = new Set(pieces.map(({ kind, id }) => `${kind}:${id}`));
+    return {
+      things: all.filter(({ id }) => isIn.has(`thing:${id}`)),
+      due: allDue.filter(({ id }) => isIn.has(`item:${id}`)),
+      withoutList: pieces.length === 1,
+      missedBriefing,
+    };
   }
 
   /** What has happened while a reply was being written is told together, so that it answers once. */
@@ -658,13 +821,30 @@ export class Assistant {
     }
   }
 
-  /** Takes note of the looks that have ended. Whether one is still at work. */
+  private async beginPlanned(chat: AssistantChat): Promise<void> {
+    const planned = this.store.list<Planned>(PLANNED);
+    if (planned.length === 0) return;
+    const inHand = new Set(this.looks().flatMap(({ value }) => (value.endedAt === undefined ? [value.planned] : [])));
+    for (const { id: which, value } of planned) {
+      if (inHand.has(which) || this.stop.signal.aborted) continue;
+      const id = randomUUID();
+      const look: Look = { on: this.store.origin, things: [], items: [], beganAt: this.now(), planned: which };
+      this.store.put(LOOK, id, look);
+      await this.beginLook(chat, id, look, { title: value.title, prompt: plannedPrompt(value, clockText(this.now(), this.host.timeZone())), outside: [] });
+    }
+  }
+
+  /** Takes note of the looks that have ended. Whether one is still at work that the next one waits for. */
   private settleLooks(chat: AssistantChat): boolean {
     let isLooking = false;
     for (const { id, value } of this.looks()) {
       if (value.endedAt !== undefined) continue;
+      const { planned } = value;
       const state = value.on === this.store.origin ? this.host.stateOf(id) : 'gone';
-      if (state === 'works') isLooking = true;
+      if (planned !== undefined && !this.store.get<Planned>(PLANNED, planned)) {
+        if (state === 'works' || state === 'waits') this.host.stop(id);
+        this.settle(chat, id, value, 'done');
+      } else if (state === 'works') isLooking ||= planned === undefined;
       // The user has deleted its chat.
       else if (state === 'gone' && value.hasBegun && value.on === this.store.origin) this.settle(chat, id, value, 'done');
       else if (state !== 'waits') this.settle(chat, id, value, state);
@@ -673,32 +853,23 @@ export class Assistant {
   }
 
   private settle(chat: AssistantChat, id: string, look: Look, end: Exclude<LookState, 'works' | 'waits'>): void {
-    const now = this.now();
-    // After a failure all of it is looked at once more, and that look is told what this one has written.
-    const isDone = end === 'done' || (look.isBriefing === true && look.hasSpoken === true);
-    const againAt = end === 'gone' ? now : now + TOGETHER_MS;
+    let isBriefingOver = false;
+    const { planned } = look;
+    const hasOneTask = look.isBriefing || planned !== undefined;
     this.store.together(() => {
-      for (const key of look.things) {
-        if (isDone) this.store.drop(THING, key);
-        else this.setThing(key, end === 'gone' ? 'look' : 'unsorted');
-      }
-      if (isDone) {
-        this.store.drop(LAST, 'room');
-      } else {
-        if (end === 'failed') {
-          this.store.put(LAST, 'together', { at: now } satisfies Moment);
-          // It may have been too much for the model.
-          if (look.things.length > 1) this.store.put(LAST, 'room', { count: Math.ceil(look.things.length / 2) } satisfies Room);
-        }
-        const items = new Set(look.items);
-        for (const item of this.itemsThat((each) => items.has(each.id) && isOpenItem(each))) this.store.put(ITEM, item.id, { ...item, lookAt: againAt });
-        if (look.day !== undefined) this.store.put(BRIEFING, look.day, { againAt } satisfies Briefing);
-        else if (look.isBriefing && end === 'gone') this.store.put(LAST, 'briefingAsked', { at: now } satisfies Moment);
-      }
+      // What was the one thing to write is written. After another failure all of it is looked at once more, and that look is told what this one has written.
+      const isDone = end === 'done' || (hasOneTask && look.hasSpoken === true);
+      const hasFailed = planned !== undefined && !isDone && end !== 'gone';
+      if (isDone) this.settleDone(id, look);
+      else if (look.isBriefing) isBriefingOver = !this.settleBriefing(look, end);
+      else if (planned === undefined) this.settleFailed(look, end);
       if (end === 'gone') this.store.drop(LOOK, id);
-      else this.store.put(LOOK, id, { ...look, endedAt: now } satisfies Look);
+      else this.store.put(LOOK, id, { ...look, endedAt: this.now(), ...(hasFailed ? { hasFailed } : {}) } satisfies Look);
+      if (planned === undefined || (end === 'gone' && !isDone)) return;
+      if (hasFailed) this.tellNotDone(id, planned, end);
+      this.store.drop(PLANNED, planned);
     });
-    if (end === 'failed' && !isDone && look.isBriefing) {
+    if (isBriefingOver) {
       this.host.note(chat, `briefing_${look.day ?? id}`, [
         'The briefing could not be written.', ...(look.day === undefined ? [] : ['It is tried again in an hour.']), 'Open "Briefing" under Work to see why.',
       ].join(' '));
@@ -706,34 +877,160 @@ export class Assistant {
     this.host.changed();
   }
 
-  /** Has the decision model sort what is new, one after the other, beside everything else. */
-  private sort(): void {
-    if (this.sorting) return;
-    const nextNew = (): Kept<Thing> | undefined => this.things().find(({ value }) => value.state === 'new');
-    const first = nextNew();
-    if (!first) return;
-    const sortAll = async (): Promise<void> => {
-      for (let thing: Kept<Thing> | undefined = first; thing; thing = nextNew()) {
-        const fate = await sortThing(this.host.judgmentPort(), thing.value, {
-          now: clockText(this.now(), this.host.timeZone()),
-          list: this.openItems().slice(0, 50).map(({ title }) => title),
-        }, this.stop.signal);
-        if (this.stop.signal.aborted) return;
-        if (fate === 'unsorted') {
-          // Without it, none of the others is asked about either.
-          for (const { id, value } of this.things()) if (value.state === 'new') this.setThing(id, fate);
-          return;
-        }
-        // It can have gone into a briefing meanwhile.
-        if (this.store.get<Thing>(THING, thing.id)?.state !== 'new') continue;
-        if (fate === 'nothing') this.store.drop(THING, thing.id);
-        else this.setThing(thing.id, fate);
+  private tellNotDone(id: string, which: string, end: LookState): void {
+    const planned = this.store.get<Planned>(PLANNED, which);
+    if (!planned) return;
+    this.arrived([{
+      source: 'automation', key: id, id, title: planned.title, text: plannedNotDone(end === 'unanswered' ? planned.prompt : undefined), at: this.now(),
+    }]);
+  }
+
+  private settleDone(id: string, look: Look): void {
+    for (const piece of piecesOf(look)) this.failed.drop(piece);
+    for (const key of look.things) this.store.drop(THING, key);
+    if (look.isBriefing) {
+      // The next one tells what has been since. What this one had to do without is still to be told.
+      if (look.hasSpoken && !look.without?.day) this.store.put(LAST, 'briefed', { at: look.beganAt } satisfies Moment);
+      const left = (look.without?.things ?? []).filter((key) => this.store.get<Thing>(THING, key) !== undefined);
+      for (const key of left) this.setThing(key, 'look');
+      this.failed.leftOut(left.map(asThing));
+      this.sayWhatItCantRead(id);
+    }
+    this.failed.answered();
+  }
+
+  /** A briefing that has failed. Whether it is tried again at once: something in it may have been the reason, and then it comes without that. */
+  private settleBriefing({ day, things, items, without }: Look, end: 'failed' | 'unanswered' | 'gone'): boolean {
+    const now = this.now();
+    const less: Without | undefined = without?.day ? undefined : { things: without?.things ?? things, day: without !== undefined || things.length === 0 };
+    const next = end === 'gone' ? without : end === 'failed' ? less : undefined;
+    const isAtOnce = end === 'gone' || next !== undefined;
+    if (end === 'failed') this.failed.failed([]);
+    else if (end === 'unanswered') this.failed.noAnswer();
+    for (const key of things) this.setThing(key, end === 'gone' ? 'look' : 'unsorted');
+    if (!isAtOnce) this.store.put(LAST, 'together', { at: now } satisfies Moment);
+    const againAt = isAtOnce ? now : now + TOGETHER_MS;
+    this.lookAgain(items, againAt);
+    if (day !== undefined) this.store.put(BRIEFING, day, { againAt, ...(next ? { without: next } : {}) } satisfies Briefing);
+    else if (isAtOnce) this.store.put(LAST, 'briefingAsked', { at: now, ...(next ? { without: next } : {}) } satisfies Wish);
+    return isAtOnce;
+  }
+
+  private settleFailed(look: Look, end: 'failed' | 'unanswered' | 'gone'): void {
+    const now = this.now();
+    for (const key of look.things) this.setThing(key, end === 'unanswered' ? 'unsorted' : 'look');
+    this.lookAgain(look.items, end === 'unanswered' ? now + TOGETHER_MS : now);
+    if (end === 'unanswered') {
+      this.failed.noAnswer();
+      this.store.put(LAST, 'together', { at: now } satisfies Moment);
+    } else if (end === 'failed') {
+      const givenUp = this.failed.failed(piecesOf(look));
+      if (givenUp) this.giveUp(givenUp);
+    }
+  }
+
+  private lookAgain(ids: readonly string[], at: number): void {
+    const items = new Set(ids);
+    for (const item of this.itemsThat((each) => items.has(each.id) && isOpenItem(each))) {
+      this.store.put(ITEM, item.id, { ...item, lookAt: at });
+      const { id, due } = item;
+      if (due !== undefined && this.store.get<Brought>(BROUGHT, id)?.due === due) this.store.put(BROUGHT, id, { due, hasFailed: true } satisfies Brought);
+    }
+  }
+
+  /** The model can't get through this, so it isn't looked at any more. The next briefing says so. */
+  private giveUp({ kind, id }: Piece): void {
+    if (kind === 'thing') {
+      const thing = this.store.get<Thing>(THING, id);
+      if (!thing) return;
+      this.store.put(CANT_READ, `thing:${id}`, { about: aboutThing(thing), text: cantRead(thing.source) } satisfies CantRead);
+      this.store.drop(THING, id);
+      return;
+    }
+    const item = this.store.get<AssistantItem>(ITEM, id);
+    if (!item) return;
+    const { lookAt: _lookAt, ...rest } = item;
+    this.store.put(CANT_READ, `item:${id}`, { about: item.about ?? { source: 'chat' }, text: cantRead('chat', item.title) } satisfies CantRead);
+    this.store.put(ITEM, id, rest);
+  }
+
+  private sayWhatItCantRead(lookId: string): void {
+    const all = this.store.list<CantRead>(CANT_READ);
+    if (all.length === 0) return;
+    this.store.together(() => {
+      for (const { id, value } of all) {
+        const messageId = randomUUID();
+        this.store.put(SAY, messageId, { id: messageId, ...value, isUrgent: false, lookId } satisfies UnaskedMessage);
+        this.store.drop(CANT_READ, id);
       }
-    };
-    this.sorting = sortAll().catch(() => {}).finally(() => {
-      this.sorting = undefined;
-      this.goOn();
     });
+    this.goOn();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sorting what is new
+  // ---------------------------------------------------------------------------
+
+  private get sorting(): boolean {
+    return this.asking.size > 0;
+  }
+
+  /** Has the decision model sort what is new, the newest first, beside everything else. */
+  private sort(): void {
+    const port = this.host.judgmentPort();
+    if (!port) {
+      for (const { id, value } of this.things()) if (value.state === 'new' && !this.asking.has(id)) this.setThing(id, 'unsorted');
+      return;
+    }
+    while (this.asking.size < SORTED_AT_ONCE) {
+      const thing = this.nextNew();
+      if (!thing) return;
+      this.asking.set(thing.id, this.sortOne(port, thing));
+    }
+  }
+
+  private nextNew(): Kept<Thing> | undefined {
+    this.unasked ??= this.things().filter(({ id, value }) => value.state === 'new' && !this.asking.has(id)).sort((a, b) => b.value.at - a.value.at);
+    for (let thing = this.unasked.shift(); thing; thing = this.unasked.shift()) {
+      // It can have gone into a briefing meanwhile.
+      if (this.store.get<Thing>(THING, thing.id)?.state === 'new') return thing;
+    }
+    this.unasked = undefined;
+    return undefined;
+  }
+
+  private async sortOne(port: JudgmentPort, { id, value }: Kept<Thing>): Promise<void> {
+    this.titles ??= this.openItems().slice(0, 50).map(({ title }) => title);
+    const fate = await sortThing(port, value, { now: clockText(this.now(), this.host.timeZone()), list: this.titles }, this.stop.signal);
+    this.asking.delete(id);
+    if (this.stop.signal.aborted) return;
+    if (this.store.get<Thing>(THING, id)?.state === 'new') {
+      if (fate === 'nothing') this.store.drop(THING, id);
+      else this.setThing(id, fate);
+    }
+    if (fate === 'unsorted') {
+      // Without the decision model none of the others is asked about either.
+      for (const { id: other, value: { state } } of this.things()) if (state === 'new' && !this.asking.has(other)) this.setThing(other, fate);
+    } else {
+      if (fate === 'look') this.lookWithOthers();
+      if (!this.settings.isPaused) this.sort();
+    }
+    if (!this.sorting) this.goOn();
+  }
+
+  /** What came in at the same time is just being sorted. It goes into the same look, unless that takes long. */
+  private lookWithOthers(): void {
+    if (this.lookSoon || this.mayLook) return;
+    const look = (): void => {
+      if (!this.lookSoon) return;
+      clearTimeout(this.lookSoon);
+      this.lookSoon = undefined;
+      this.mayLook = true;
+      this.goOn();
+    };
+    this.lookSoon = setTimeout(look, SORTED_WITH_IT_MS);
+    unrefTimer(this.lookSoon);
+    void Promise.all(this.asking.values()).then(look);
   }
 
   private setThing(key: string, state: Thing['state']): void {
@@ -749,61 +1046,95 @@ export class Assistant {
     return this.store.list<Look>(LOOK);
   }
 
-  private dueItems(now: number): AssistantItem[] {
-    return this.openItems().filter(({ lookAt }) => lookAt !== undefined && lookAt <= now);
+  /** The moment that stands at an entry, until it is brought up then. */
+  private momentOf({ id, due }: AssistantItem): number | undefined {
+    return due !== undefined && hasMoment(due) && this.store.get<Brought>(BROUGHT, id)?.due !== due ? Date.parse(due) : undefined;
   }
 
-  private async brief(chat: AssistantChat, day: string | undefined): Promise<void> {
-    const now = this.now();
-    const text = await this.host.day(chat, this.lastAt(LAST, 'briefed') || now - DAY_MS, this.stop.signal);
+  private dueItems(now: number): AssistantItem[] {
+    return this.openItems().filter((item) => (item.lookAt ?? NEVER) <= now || (this.momentOf(item) ?? NEVER) <= now);
+  }
+
+  private async brief(chat: AssistantChat, day: string | undefined, without: Without | undefined): Promise<void> {
+    const beganAt = this.now();
+    const text = [
+      without?.day ? WITHOUT_DAY : await this.host.day(chat, this.lastAt(LAST, 'briefed') || beganAt - DAY_MS, this.stop.signal),
+      ...(without && without.things.length > 0 ? [withoutThings(without.things.length)] : []),
+    ].join('\n\n');
     await this.look(chat, {
-      things: this.things().filter(({ value }) => value.state !== 'inLook'), due: this.dueItems(now), briefing: { day, text },
+      things: without ? [] : this.things().filter(({ id, value }) => value.state !== 'inLook' && !this.failed.has(asThing(id))),
+      due: without?.day ? [] : this.dueItems(beganAt).filter(({ id }) => !this.failed.has(asItem(id))),
+      withoutList: without?.day,
+      briefing: { day, text, without, beganAt },
     });
   }
 
-  private async look(chat: AssistantChat, { things: all, due, briefing }: {
+  private async look(chat: AssistantChat, { things: all, due, withoutList = false, missedBriefing = false, briefing }: {
     readonly things: readonly Kept<Thing>[];
     readonly due: readonly AssistantItem[];
-    readonly briefing?: { readonly day: string | undefined; readonly text: string } | undefined;
+    readonly withoutList?: boolean | undefined;
+    readonly missedBriefing?: boolean | undefined;
+    readonly briefing?: { readonly day: string | undefined; readonly text: string; readonly without: Without | undefined; readonly beganAt: number } | undefined;
   }): Promise<void> {
+    this.mayLook = false;
     const projects = await this.host.machines.projects();
     if (this.stop.signal.aborted) return;
-    const most = this.store.get<Room>(LAST, 'room')?.count ?? THINGS_AT_ONCE;
-    const things = all.slice(0, most);
-    const later = all.slice(most);
+    const things = all.slice(0, THINGS_AT_ONCE);
+    const later = all.slice(THINGS_AT_ONCE);
     const id = randomUUID();
     const now = this.now();
     const about = {
-      now, zone: this.host.timeZone(), projects, things, due, open: this.openItems(), lastWritten: this.host.lastWritten(chat, LAST_WRITTEN),
+      now, zone: this.host.timeZone(), projects, things, due,
+      open: withoutList ? [] : this.openItems(),
+      lastWritten: withoutList ? [] : this.host.lastWritten(chat, LAST_WRITTEN),
     };
-    const prompt = briefing ? briefingPrompt(about, briefing.text) : lookPrompt(about);
+    const isTime = due.filter((item) => (this.momentOf(item) ?? NEVER) <= now || this.store.get<Brought>(BROUGHT, item.id)?.hasFailed);
+    const prompt = briefing ? briefingPrompt(about, briefing.text) : [
+      lookPrompt(about),
+      ...(withoutList ? [WITHOUT_LIST] : []),
+      ...(missedBriefing ? [MISSED_BRIEFING] : []),
+      ...(isTime.length > 0 ? [momentHasCome(isTime)] : []),
+    ].join('\n\n');
     const look: Look = {
       on: this.store.origin,
       things: things.map((thing) => thing.id),
       items: due.map((item) => item.id),
-      ...(briefing ? { isBriefing: true, ...(briefing.day !== undefined ? { day: briefing.day } : {}) } : {}),
+      beganAt: briefing?.beganAt ?? now,
+      ...(briefing ? {
+        isBriefing: true, ...(briefing.day !== undefined ? { day: briefing.day } : {}), ...(briefing.without ? { without: briefing.without } : {}),
+      } : {}),
     };
     this.store.together(() => {
       this.store.put(LOOK, id, look);
       for (const thing of things) this.setThing(thing.id, 'inLook');
       // Each time is looked at once, whatever the look makes of it.
-      for (const { lookAt: _looked, ...item } of due) this.store.put(ITEM, item.id, item);
+      for (const { lookAt, ...item } of due) {
+        this.store.put(ITEM, item.id, lookAt !== undefined && lookAt > now ? { ...item, lookAt } : item);
+      }
+      for (const { id: item, due: moment } of isTime) if (moment !== undefined) this.store.put(BROUGHT, item, { due: moment } satisfies Brought);
       if (later.length === 0 && things.some(({ value }) => value.state === 'unsorted')) this.store.put(LAST, 'together', { at: now } satisfies Moment);
       if (!briefing) return;
       // What had no room in it is looked at with what comes next.
       for (const thing of later) this.setThing(thing.id, 'unsorted');
       this.store.drop(LAST, 'briefingAsked');
-      this.store.put(LAST, 'briefed', { at: now } satisfies Moment);
       if (briefing.day !== undefined) this.store.put(BRIEFING, briefing.day, {} satisfies Briefing);
     });
     const names = [...things.map(({ value }) => value.title), ...due.map(({ title }) => title)];
+    await this.beginLook(chat, id, look, {
+      prompt, title: briefing ? 'Briefing' : names.length === 1 ? names[0]! : `${names.length} new things`,
+      outside: [
+        ...things.flatMap(({ value }) => outsideOf(value).map((source) => ({ ...source, text: `${value.title}\n${value.text}` }))),
+        ...this.outside.in([...new Map([...due, ...about.open].map((item) => [item.id, item])).values()]),
+      ],
+    });
+  }
+
+  private async beginLook(chat: AssistantChat, id: string, look: Look, told: Omit<Parameters<AssistantHost['look']>[1], 'id'>): Promise<void> {
     try {
-      await this.host.look(chat, {
-        id, prompt, things: things.map(({ value }) => value), title: briefing ? 'Briefing' : names.length === 1 ? names[0]! : `${names.length} new things`,
-      });
+      await this.host.look(chat, { id, ...told });
     } catch (err) {
       if (this.stop.signal.aborted) return;
-      this.settle(chat, id, look, 'failed');
+      this.settle(chat, id, look, 'unanswered');
       throw err;
     }
     const begun = this.store.get<Look>(LOOK, id);
@@ -830,7 +1161,7 @@ export class Assistant {
   }
 
   /** The next briefing, in the past when it is due, and the day it is for. */
-  private nextBriefing({ briefingTime } = this.settings): { readonly at: number; readonly day: string } | undefined {
+  private nextBriefing({ briefingTime } = this.settings): { readonly at: number; readonly day: string; readonly without?: Without | undefined } | undefined {
     if (briefingTime === null) return undefined;
     const zone = this.host.timeZone();
     const [hour = 0, minute = 0] = briefingTime.split(':').map(Number);
@@ -839,20 +1170,30 @@ export class Assistant {
     const given = this.store.get<Briefing>(BRIEFING, today);
     if (!given) return { at: momentIn(zone, Date.UTC(year, month - 1, day, hour, minute)), day: today };
     const tomorrow = momentIn(zone, Date.UTC(year, month - 1, day + 1, hour, minute));
-    return given.againAt !== undefined && given.againAt < tomorrow ? { at: given.againAt, day: today } : { at: tomorrow, day: dayText(year, month, day + 1) };
+    return given.againAt !== undefined && given.againAt < tomorrow
+      ? { at: given.againAt, day: today, without: given.without }
+      : { at: tomorrow, day: dayText(year, month, day + 1) };
   }
 
-  /** Lets the briefing of today go when its time has passed. */
-  private passBriefing(settings: AssistantSettings): void {
+  /** Lets the briefing of today go when its time has passed. The first one tells what has been since the day before now, whenever it comes. */
+  private beginBriefings(settings: AssistantSettings): void {
     const next = this.nextBriefing(settings);
-    if (next && next.at <= this.now()) this.store.put(BRIEFING, next.day, {} satisfies Briefing);
+    if (!next) return;
+    const now = this.now();
+    if (next.at <= now) this.store.put(BRIEFING, next.day, {} satisfies Briefing);
+    this.store.put(LAST, 'briefed', { at: Math.max(this.lastAt(LAST, 'briefed'), now - DAY_MS) } satisfies Moment);
   }
 
   private nextLookAt(open: readonly AssistantItem[]): number | undefined {
+    const now = this.now();
+    const things = this.things().filter(({ value }) => value.state === 'look' || value.state === 'unsorted');
+    const again = [...things.map(({ id }) => asThing(id)), ...open.filter(({ lookAt }) => (lookAt ?? NEVER) <= now).map(({ id }) => asItem(id))]
+      .filter((piece) => this.failed.has(piece));
     const times = [
       this.nextBriefing()?.at,
-      ...open.map(({ lookAt }) => lookAt),
-      this.things().some(({ value }) => value.state === 'unsorted') ? this.togetherAt() : undefined,
+      ...open.filter(({ id, lookAt }) => (lookAt ?? 0) > now || !this.failed.has(asItem(id))).flatMap((item) => [item.lookAt, this.momentOf(item)]),
+      things.some(({ id, value }) => value.state === 'unsorted' && !this.failed.has(asThing(id))) ? this.togetherAt() : undefined,
+      this.failed.nextAt(again),
     ].filter((at) => at !== undefined);
     return times.length > 0 ? Math.min(...times) : undefined;
   }
@@ -860,6 +1201,12 @@ export class Assistant {
 
 const pick = (settings: AssistantSettings, names: ReadonlySet<string>): Partial<AssistantSettings> =>
   Object.fromEntries(Object.entries(settings).filter(([name]) => names.has(name)));
+const asThing = (id: string): Piece => ({ kind: 'thing', id });
+const asItem = (id: string): Piece => ({ kind: 'item', id });
+const piecesOf = ({ things, items }: Look): Piece[] => [...things.map(asThing), ...items.map(asItem)];
+const aboutThing = ({ source, id, title }: Thing): AssistantAbout => ({ source, ...(id ? { id } : {}), title });
+/** Not only a day. */
+const hasMoment = (due: string): boolean => due.length > 10;
 const keyOf = (source: string, key: string): string => `${source}:${key}`;
 const shortHash = (text: string): string => createHash('sha256').update(text).digest('hex').slice(0, 32);
 
@@ -873,7 +1220,7 @@ function dueOf(written: string, zone: string): string {
 
 /** The moment a `due` is over: the end of its day, or the moment itself. */
 export function dueAt(due: string, zone: string): number {
-  if (due.length > 10) return Date.parse(due);
+  if (hasMoment(due)) return Date.parse(due);
   const [year = 0, month = 1, day = 1] = due.split('-').map(Number);
   return momentIn(zone, Date.UTC(year, month - 1, day + 1));
 }

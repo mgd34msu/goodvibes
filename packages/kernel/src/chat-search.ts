@@ -18,6 +18,15 @@ export interface ChatSearch {
   readonly offset: number;
   /** Only these sessions count. Without it all do. */
   readonly sessionIds?: readonly string[] | undefined;
+  /** These don't count, because no list shows them. */
+  readonly leftOut?: readonly string[] | undefined;
+}
+
+/** Whether a session counts for this search. */
+export function countsIn({ sessionIds, leftOut }: ChatSearch): (sessionId: string) => boolean {
+  const allowed = sessionIds && new Set(sessionIds);
+  const out = new Set(leftOut);
+  return (sessionId) => !out.has(sessionId) && (!allowed || allowed.has(sessionId));
 }
 
 type ReadAll = <Row>(sql: string, params: readonly SQLQueryBindings[]) => Row[];
@@ -102,17 +111,18 @@ export function chatsInOrder<T extends { readonly isTitle: boolean; readonly upd
 }
 
 /** The chats whose title or messages hold all words of the search. */
-export function findChats(all: ReadAll, { query: typed, limit, offset, sessionIds }: ChatSearch, words: NextWord | undefined, onBroken: () => void): FoundChats {
+export function findChats(all: ReadAll, search: ChatSearch, words: NextWord | undefined, onBroken: () => void): FoundChats {
+  const { query: typed, limit, offset } = search;
   const query = typed.trim();
   const terms = foldedSearchTerms(query);
   if (terms.length === 0) return { chats: [], total: 0 };
-  const allowed = sessionIds && new Set(sessionIds);
+  const counts = countsIn(search);
   const hits = hitsPerChat(all, query, words, onBroken);
   const chats = chatsInOrder(all<{ id: string; title: string; updated_at: number }>('SELECT id, title, updated_at FROM sessions', [])
     .flatMap(({ id, title, updated_at: updatedAt }) => {
       const best = hits.get(id);
       const isTitle = holdsEveryTerm(foldSearchText(title), terms);
-      return (isTitle || best) && (!allowed || allowed.has(id)) ? [{ id, title, updatedAt, isTitle, best }] : [];
+      return (isTitle || best) && counts(id) ? [{ id, title, updatedAt, isTitle, best }] : [];
     }));
   return {
     total: chats.length,

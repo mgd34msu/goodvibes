@@ -312,7 +312,7 @@ export async function fillSecretBatchImpl(
           if (!isSeen(el)) return 'unseen';
           ${forms === undefined ? 'return \'found\';' : `${markCardFrame(cardMark)} ${TYPE_HELPER} return ${typedOnlyThere(fieldName, `typeInto(el, ${JSON.stringify(forms)}, ${JSON.stringify(!TEXT_FIELDS.has(fieldName ?? ''))})`)} ? 'typed' : 'rejected';`}
         })()`;
-        const { evalRes, frameUrl } = await host.evaluateInIsolatedWorld(cdp, expr, { ...placed.address, isHeard: forms !== undefined });
+        const { evalRes, frameUrl } = await host.evaluateInIsolatedWorld(cdp, expr, { ...placed.address, isHeard: forms !== undefined, isStep: forms !== undefined });
         if (frameUrl !== undefined && frameUrl !== placed.url) return 'moved';
         return (evalRes['result'] as { value?: FrameFieldAnswer } | undefined)?.value ?? 'rejected';
       };
@@ -357,6 +357,7 @@ export async function fillSecretBatchImpl(
               }
               const look = frame && await lookInFrame(frame, fieldName);
               if (look && look !== 'found') return asProblem(look);
+              await host.untilAgents();
               const hadTyped = typedAny;
               typedAny = true;
               const filledSelectors = host.secretFilledSelectorsByPage.get(pageId) ?? new Set<string>();
@@ -389,7 +390,7 @@ export async function fillSecretBatchImpl(
                 return true;
               })()`)};
             })()`;
-              const { evalRes: res, frameUrl } = await host.evaluateInIsolatedWorld(cdp, expr, { isHeard: true });
+              const { evalRes: res, frameUrl } = await host.evaluateInIsolatedWorld(cdp, expr, { isHeard: true, isStep: true });
               if (frameUrl !== undefined && parsePinnedHttpsOrigin(frameUrl) !== pageOrigin) {
                 return false;
               }

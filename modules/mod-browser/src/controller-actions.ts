@@ -467,11 +467,10 @@ export async function answerPageBoxImpl(
       submits: true,
       paymentActionToken,
     });
-    if (isDestructiveSubmitLabel(box.message)) {
-      await assertSafeSubmissionActionImpl(host, page, 'click', box.message, answer.confirmed);
-      if (cdp.openBox() !== box) throw new Error('The box on this page has changed; read it again with browser_snapshot.');
-    }
+    if (isDestructiveSubmitLabel(box.message)) await assertSafeSubmissionActionImpl(host, page, 'click', box.message, answer.confirmed);
   }
+  await host.untilAgents(true);
+  if (cdp.openBox() !== box) throw new Error('The box on this page has changed; read it again with browser_snapshot.');
   await cdp.answerBox(answer.accept, box.type === 'prompt' && answer.accept ? answer.text ?? box.defaultText ?? '' : undefined);
   // The page goes on where it stopped, which may bring up the next box at once.
   await withinLimit(cdp.send('Runtime.evaluate', { expression: '0', returnByValue: true }), host.stop).catch(() => {});
@@ -830,14 +829,17 @@ export async function actRefInternalImpl(
             const count = (evalRes['result'] as { value?: unknown } | undefined)?.value;
             return typeof count === 'string' ? count : undefined;
           };
-          const strike = async (): Promise<void> => {
-            await cdp.send('Input.dispatchKeyEvent', { type: 'text' in event ? 'keyDown' : 'rawKeyDown', ...event });
-            await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...event });
-          };
+          // Both at once, so that the key doesn't come up between those of the user
+          const strike = (): Promise<unknown> => Promise.all([
+            cdp.send('Input.dispatchKeyEvent', { type: 'text' in event ? 'keyDown' : 'rawKeyDown', ...event }),
+            cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...event }),
+          ]);
           try {
             const before = await heard();
             // A page that is held still for a moment, as while another one opens a window, drops the key without a word.
             for (const from = Date.now(); ;) {
+              // Something else may have the focus by now
+              if (await host.untilAgents()) return actRefInternalImpl(host, pageId, input, paymentActionToken, expectedOrigin, press);
               await withinLimit(strike(), host.stop);
               if (before === undefined || await heard().catch(() => undefined) !== before) break;
               if (Date.now() - from >= ANSWER_LIMIT_MS) throw new PageHeldError();
@@ -853,7 +855,7 @@ export async function actRefInternalImpl(
         const expr = ctrl
           ? `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(rawTargetSelector)}); if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center' }); else window.scrollBy(0, ${dy}); return true; })()`
           : `(() => { window.scrollBy(0, ${dy}); return true; })()`;
-        await host.evaluateInIsolatedWorld(cdp, expr, frame);
+        await host.evaluateInIsolatedWorld(cdp, expr, { ...frame, isStep: true });
         return { ok: true, ref: input.ref, action: 'scroll', ...(ctrl ? { control: ctrl } : {}) };
       }
     }

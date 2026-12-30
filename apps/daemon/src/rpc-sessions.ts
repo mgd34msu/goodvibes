@@ -112,6 +112,7 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import { waitForAgent } from './agent-wait.ts';
+import { looksIn } from './assistant-looks.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { addPiece, attachFromDisk, readPiece, storedFiles } from './arriving-files.ts';
 import { pictureToShow, shownFile } from './attachment-files.ts';
@@ -328,6 +329,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertDriverAllowedByManagedPolicy(requestedDriverId);
       const project = sink.listProjects().find((pr) => pr.id === p.projectId);
       if (!project) {
+        if (sink.getProject(p.projectId)?.assistant) {
+          throw new RefusedError('NO_PROJECT', 'This folder belongs to the assistant, which has one chat of its own. Write to it in that chat, or choose a project for the new one.');
+        }
         throw new Error(`Project not found: ${p.projectId}`);
       }
       const safeWorktreePath = p.worktreePath !== undefined
@@ -666,18 +670,21 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     }),
     handler: async (p, call) => {
       const caller = requestPrincipalStorage.getStore();
+      const leftOut = looksIn(sink.db);
       if (p.byChat) {
-        const search = { query: p.query, limit: p.limit ?? 50, offset: p.offset ?? 0, sessionIds: getPrincipalAllowedSessionIds(caller, sink) };
+        const search = { query: p.query, limit: p.limit ?? 50, offset: p.offset ?? 0, sessionIds: getPrincipalAllowedSessionIds(caller, sink), leftOut };
         if (!isRestrictedDevicePrincipal(caller)) return sink.searchChats(search, call?.signal);
         const exportCtx = buildExportRedactionContext();
         return findCleanedChats(sink, search, (text) => cleanValue(text, exportCtx), call?.signal);
       }
       const rawResults = await sink.searchSessionsAndMessagesAsync(p.query, p.limit ?? 50);
       const exportCtx = buildExportRedactionContext();
+      const looks = new Set(leftOut);
+      const counts = (s: SessionRecord): boolean => !looks.has(s.id) && isPrincipalAllowedSession(caller, s);
       const filteredSessions = rawResults.sessions
-        .filter((s) => isPrincipalAllowedSession(caller, s))
+        .filter(counts)
         .map((s) => sanitizeSessionRecordForPrincipal(s, caller, exportCtx));
-      const allowedSids = new Set(sink.listSessions().filter((s) => isPrincipalAllowedSession(caller, s)).map((s) => s.id));
+      const allowedSids = new Set(sink.listSessions().filter(counts).map((s) => s.id));
       const scopedResults = {
         sessions: filteredSessions,
         messages: rawResults.messages.filter((m) => allowedSids.has(m.sessionId)),

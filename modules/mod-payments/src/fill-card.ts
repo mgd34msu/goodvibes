@@ -49,6 +49,15 @@ export interface CheckoutFrames {
   readonly isCardGone: boolean;
 }
 
+/** A step of the agent on a page of the purchase. */
+export interface ShopStep {
+  readonly chat: string;
+  readonly signal?: AbortSignal | undefined;
+  readonly onProgress?: ((said: string, since?: number) => void) | undefined;
+  readonly isOnlyForNow: true;
+  isCutShort?: boolean | undefined;
+}
+
 /**
  * Structural browser checkout port — zero import coupling to `@goodvibes/mod-browser`.
  */
@@ -59,6 +68,8 @@ export interface CheckoutBrowserEngine {
       readonly signal?: AbortSignal | undefined;
       readonly onProgress?: ((said: string, since?: number) => void) | undefined;
     }): Promise<{ readonly wasBusy: boolean } | undefined>;
+    /** Does a step. With `isOnlyForNow` it ends when the user takes over in its middle, and `isCutShort` is set. */
+    inStep<T>(step: ShopStep, act: () => Promise<T>): Promise<T>;
   } | undefined;
   cardFieldGuard(): CardFieldGuard;
   getPageUrl(pageId: string): string | undefined;

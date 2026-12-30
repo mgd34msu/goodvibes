@@ -925,6 +925,7 @@ export function AutomationView(props: {
           isConnected={state.connection === 'connected'}
           projects={state.projects}
           activeProjectId={activeProjectId}
+          assistant={state.assistantProject}
           fleet={state.fleet}
           changes={state.listChanges?.schedules}
           onNotify={onNotify}

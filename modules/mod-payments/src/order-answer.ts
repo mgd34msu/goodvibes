@@ -295,7 +295,7 @@ export async function waitForOrderAnswer(input: {
   let elsewhere: readonly AnswerElsewhere[] = [];
   let strangers: readonly SeenStranger[] = [];
   let next: NextStep | undefined;
-  const start = Date.now();
+  let start = Date.now();
   let changedAt = start;
   let strangersChangedAt = start;
   let askedAt: number | undefined;
@@ -359,9 +359,11 @@ export async function waitForOrderAnswer(input: {
       let accept = box.type === 'alert' || box.type === 'beforeunload';
       if (box.type === 'alert') messages.push(box.message);
       if (box.type === 'confirm') accept = await input.belongsToOrder(box.message);
-      if (!accept) refusedQuestion = scrub(box.message);
-      await engine.answerCheckoutBox!(id, sessionId, accept).catch(() => {});
+      // While the user has the browser this waits, and they may answer it themselves
+      const from = Date.now();
+      await engine.answerCheckoutBox!(id, sessionId, accept).then(() => { if (!accept) refusedQuestion = scrub(box.message); }, () => {});
       changedAt = Date.now();
+      start += changedAt - from;
     } else {
       const isClosed = !isOpen(pageId);
       const snap = isClosed ? null : await (engine.observeCheckoutSnapshot

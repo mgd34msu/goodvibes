@@ -1,7 +1,9 @@
 /**
  * The user looks at the pages that agents have open, and takes the browser over. Control belongs to a chat: while the user
- * has it, the next step of its agent in the browser waits, however long that takes, and is told of it afterwards.
+ * has it, its agent does nothing in the browser. The next step waits, and so does one that has begun, however long that takes,
+ * and is told of it afterwards.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { RefusedError, unrefTimer } from '@goodvibes/contracts';
 import {
   LOOK_WAIT_MS,
@@ -100,6 +102,33 @@ export interface UserWas {
   readonly wasBusy: boolean;
 }
 
+/** How a step hears of a Stop, and says what it waits for. */
+export interface StepCalls {
+  readonly signal?: AbortSignal | undefined;
+  readonly onProgress?: ((said: string, since?: number) => void) | undefined;
+}
+
+/** A step of the agent, for as long as it is being done. */
+export interface AgentStep extends StepCalls {
+  readonly chat: string;
+  /** What the user does in the browser is nothing to it, as to reading a page or opening another one. */
+  readonly isRead?: boolean | undefined;
+  /** What it has looked at before it presses holds only for that moment, so it ends when the user takes over. */
+  readonly isOnlyForNow?: boolean | undefined;
+  /** What it found on its way. */
+  was?: UserWas | undefined;
+  /** It has ended because the user took over. */
+  isCutShort?: boolean | undefined;
+}
+
+/** The user has taken over in the middle of a step, and the rest of it wasn't done. */
+export class UserHasBrowserError extends Error {
+  constructor() {
+    super('The user has taken the browser over meanwhile, so this was not done.');
+    this.name = 'UserHasBrowserError';
+  }
+}
+
 export interface BrowserViewsOptions {
   /** The device whose call is being worked on. */
   readonly device?: (() => string) | undefined;
@@ -123,6 +152,8 @@ export class BrowserViews {
   private names = new Map<string, { readonly title: string; readonly url: string }>();
   private namesTimer?: ReturnType<typeof setTimeout> | undefined;
   private lastNumber = Date.now();
+  /** The step of the agent in which something is done. What the user and programs do in the browser belongs to none. */
+  private readonly steps = new AsyncLocalStorage<AgentStep>();
   options: BrowserViewsOptions = {};
 
   constructor(
@@ -176,7 +207,7 @@ export class BrowserViews {
    * To be awaited before a step of the agent in the browser. While the user has the browser it waits. The answer says that
    * the user was there since the last step, once to each step that waited, or else to the next one.
    */
-  async beforeStep(chat: string, step: { readonly signal?: AbortSignal | undefined; readonly onProgress?: ((said: string, since?: number) => void) | undefined }): Promise<UserWas | undefined> {
+  async beforeStep(chat: string, step: StepCalls): Promise<UserWas | undefined> {
     const use = this.chats.get(chat);
     if (!use) return undefined;
     if (use.asks) {
@@ -209,6 +240,32 @@ export class BrowserViews {
     was ??= use.was;
     use.was = undefined;
     return was && { wasBusy: was === 'busy' };
+  }
+
+  /** Does a step of the agent. `beforeStep` comes first. */
+  inStep<T>(step: AgentStep, act: () => Promise<T>): Promise<T> {
+    return this.steps.run(step, act);
+  }
+
+  /**
+   * To be awaited right before anything is done on a page. While the user has the browser, a step of the agent waits here in
+   * its middle. True when the user was there since it began, so that the page has to be looked at anew. When they did something,
+   * the rest of the step isn't done any more. `isAnswer` is for the box on a page: in a purchase it can come up after the order
+   * was sent, and then it is answered as soon as the user is done, if it is still there.
+   */
+  async untilAgents(isAnswer = false): Promise<boolean> {
+    const step = this.steps.getStore();
+    const use = step && this.chats.get(step.chat);
+    if (!step || !use || (!use.taken && !use.was)) return false;
+    const goesOn = step.isRead === true || (step.isOnlyForNow === true && isAnswer);
+    if (step.isOnlyForNow && !goesOn && (use.taken || use.was === 'busy')) {
+      step.isCutShort = true;
+      throw new UserHasBrowserError();
+    }
+    const wasBusy = (await this.beforeStep(step.chat, step))?.wasBusy === true;
+    step.was = { wasBusy: wasBusy || step.was?.wasBusy === true };
+    if (wasBusy && !goesOn) throw new UserHasBrowserError();
+    return true;
   }
 
   /** The agent is at this page now. */

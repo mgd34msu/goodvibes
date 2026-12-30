@@ -1,6 +1,6 @@
 /** Which pages of the browser belong to a chat, and what the apps say of them. */
-import type { BrowsedChat } from '@goodvibes/contracts/browser-view';
-import type { SessionRecord } from '@goodvibes/contracts';
+import { ASK_USER_TOOL, usesBrowser, type BrowsedChat } from '@goodvibes/contracts/browser-view';
+import type { LimitedRights, MessageRecord, SessionRecord } from '@goodvibes/contracts';
 
 export interface ChatsBrowser extends BrowsedChat {
   /** What the agent is called, when it isn't the one of the chat itself but one that this has started. */
@@ -34,6 +34,20 @@ export const isAskedInBrowser = ({ asks, takenOverAt }: BrowsedChat): boolean =>
 export const theAgent = (agent: string | undefined): string => (agent === undefined ? 'The agent' : `The agent "${agent}"`);
 
 export const askedInBrowser = ({ agent, asks = '' }: ChatsBrowser): string => `${theAgent(agent)} asks you: ${asks}`;
+
+/** On a connection that can't show the browser: what the agent asks the user to do there, as long as nothing has followed in the chat. */
+export function askedWithoutBrowser(rights: LimitedRights | undefined, messages: readonly MessageRecord[] | undefined): string | undefined {
+  const last = messages?.at(-1);
+  if (rights === undefined || last?.role !== 'assistant') return undefined;
+  // One reply can have several messages.
+  const steps = messages!.filter(({ id, role, turnId }) => role === 'assistant' && (id === last.id || (turnId !== undefined && turnId === last.turnId)))
+    .flatMap(({ tools = [] }) => tools);
+  const asked = steps.findLast(({ toolName }) => usesBrowser(toolName));
+  const request = asked?.toolName !== ASK_USER_TOOL ? undefined : asked.status === 'running' ? asked.progress : asked.status === 'done' ? asked.detail : undefined;
+  if (!request) return undefined;
+  return `${askedInBrowser({ sessionId: last.sessionId, pages: 1, title: '', asks: request })}${/[.!?…]$/.test(request) ? '' : '.'} `
+    + 'The browser opens on the computer GoodVibes runs on, or on a device with full rights.';
+}
 
 export const haveBrowser = ({ agent }: ChatsBrowser): string => `You have the browser${agent === undefined ? '' : ` of the agent "${agent}"`}. The agent waits with its next step in it until you hand it back.`;
 

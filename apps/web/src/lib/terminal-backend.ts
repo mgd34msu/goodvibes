@@ -103,12 +103,14 @@ export function readTerminalTheme(): TerminalThemePalette {
   }
   const styles = getComputedStyle(document.documentElement);
   const v = (name: string, fallback: string): string => styles.getPropertyValue(name).trim() || fallback;
+  const accent = v('--accent', '#2dd4bf');
   return {
     background: v('--bg-canvas', '#0b0e14'),
     foreground: v('--text-primary', '#e8edf5'),
-    cursor: v('--accent', '#2dd4bf'),
+    cursor: accent,
     cursorAccent: v('--bg-canvas', '#0b0e14'),
-    selectionBackground: v('--accent-soft', 'rgba(45, 212, 191, 0.28)'),
+    // xterm reads a color that lets something through only as #rrggbbaa or with commas, not as --accent-soft is written.
+    selectionBackground: /^#[0-9a-f]{6}$/i.test(accent) ? `${accent}47` : 'rgba(45, 212, 191, 0.28)',
     black: '#1e293b',
     red: v('--danger', '#f87171'),
     green: v('--success', '#34d399'),

@@ -2,7 +2,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type React
 import { flushSync } from 'react-dom';
 import {
   chooseReasoningEffort, deleteChatText, folderOfChat, heldLevelText, isRefused, levelOfChat, modeOfChat, moveChat, newIdempotencyKey, ofThisChat, replyToStop,
-  SIGNED_OUT, type ClientRuntimeState, type GoodVibesClient, type LeftWorktree, type LevelPicked,
+  SIGNED_OUT, whenLoaded, type ClientRuntimeState, type GoodVibesClient, type LeftWorktree, type LevelPicked,
 } from '@goodvibes/client-runtime';
 import { permissionModeToAutonomyLevel, type AutonomyLevel, type PermissionMode, type ReasoningChoice, type SessionRecord } from '@goodvibes/contracts';
 import { ASSISTANT_CHAT_ID } from '@goodvibes/contracts/assistant-chat';
@@ -949,28 +949,32 @@ export function App() {
   const ensureSession = useCallback(async (): Promise<string | undefined> => {
     const client = clientRef.current;
     if (!client) return undefined;
-    const hasLiveActiveSession = Boolean(
+    const reqEpoch = hostEpochRef.current;
+    const isGone = (): boolean => hostEpochRef.current !== reqEpoch || clientRef.current !== client;
+    // While the chats there aren't known yet, what is written goes to the one that was open before.
+    const isUnknown = client.getState().isLoaded === false;
+    if (
       activeSessionId
       && (
-        sessions.some((s) => s.id === activeSessionId)
+        isUnknown
+        || sessions.some((s) => s.id === activeSessionId)
         || (
           recentlyCreatedSessionRef.current?.id === activeSessionId
-          && recentlyCreatedSessionRef.current.hostEpoch === hostEpochRef.current
+          && recentlyCreatedSessionRef.current.hostEpoch === reqEpoch
           && deletedAtCursorBySession?.[activeSessionId] === undefined
         )
-      ),
-    );
-    if (activeSessionId && hasLiveActiveSession) return activeSessionId;
-    const reqEpoch = hostEpochRef.current;
+      )
+    ) return activeSessionId;
     try {
-      let projectId = projects[0]?.id;
+      let projectId = (await whenLoaded(client)).projects[0]?.id;
+      if (isGone()) return undefined;
       if (!projectId) {
         const p = await callWithStepUp<{ id: string }>(
           'project.upsert',
           { name: 'Workspace', path: newProjectPath.trim() || '.' },
           { idempotencyKey: newIdempotencyKey() },
         );
-        if (hostEpochRef.current !== reqEpoch || clientRef.current !== client) return undefined;
+        if (isGone()) return undefined;
         projectId = p.id;
       }
       const created = await callWithStepUp<SessionRecord>('session.create', {
@@ -978,17 +982,17 @@ export function App() {
         title: 'New chat',
         driverId: defaultDriver,
       }, { idempotencyKey: newIdempotencyKey() });
-      if (hostEpochRef.current !== reqEpoch || clientRef.current !== client) return undefined;
+      if (isGone()) return undefined;
       recentlyCreatedSessionRef.current = { id: created.id, hostEpoch: reqEpoch };
       setFreshSessionId(created.id);
-      // Another chat may have been opened meanwhile, and that one stays open.
-      setActiveSessionId((now) => (now === activeSessionId ? created.id : now));
+      // Another chat may have been opened meanwhile, and that one stays open. The first list opens one by itself, though.
+      setActiveSessionId((now) => (isUnknown || now === activeSessionId ? created.id : now));
       return created.id;
     } catch (err) {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
       return undefined;
     }
-  }, [activeSessionId, callWithStepUp, newProjectPath, notify, defaultDriver, deletedAtCursorBySession, projects, sessions]);
+  }, [activeSessionId, callWithStepUp, newProjectPath, notify, defaultDriver, deletedAtCursorBySession, sessions]);
 
   /** Sends to the chat what was written on another page. When that fails, it stands in the message box of the computer it was for. */
   const sendToChat = async (text: string): Promise<void> => {

@@ -19,6 +19,7 @@ import { NoAnswerError, wasConnectionLost, type DnsLookupFn } from '@goodvibes/s
 import {
   getToolJsonSchema,
   type CoreToolDefinition,
+  type ImageWish,
   type ToolRegistry,
 } from '@goodvibes/tools-core';
 import {
@@ -93,6 +94,7 @@ import {
   ProviderHealthTracker,
   ProviderHttpError,
   statedRoomForAnswer,
+  withRetry,
 } from './retry.ts';
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './tool-batch.ts';
 import { isCallMissing, noteStopped, StoppedByRules, withoutStopped } from './answer-end.ts';
@@ -147,6 +149,7 @@ import { shorter, type WishedFields } from './wished-fields.ts';
 import { callOpenAi, forgetRefusals } from './wire-openai.ts';
 import { callAnthropic } from './wire-anthropic.ts';
 import { callGemini } from './wire-gemini.ts';
+import { askForPictures, isNotThere, type MadePictures } from './wire-images.ts';
 import {
   assertNotKept,
   connectionKey,
@@ -840,6 +843,61 @@ export class NativeAgentDriver implements AgentDriver {
       inputTokens: Math.max(0, inputTokens - cacheReadTokens - cacheWriteTokens), outputTokens, cacheReadTokens, cacheWriteTokens, cacheWriteLongTokens,
     }, this.prices());
     return cost ?? undefined;
+  }
+
+  /** The models to ask for pictures, as `provider/model`, the first one first. */
+  private async imageModelsFor({ providerId, modelId }: Pick<ImageWish, 'providerId' | 'modelId'>, chatModel: string | undefined): Promise<readonly string[]> {
+    const providers = await this.listProvidersAsync();
+    const known = new Set(providers.map(({ id }) => id.toLowerCase()));
+    const provider = providerId?.trim().toLowerCase();
+    const model = modelId?.trim();
+    if (model) {
+      if (provider) return [model.toLowerCase().startsWith(`${provider}/`) ? model : `${provider}/${model}`];
+      if (known.has(parseProviderModel(model, known).provider ?? '')) return [model];
+    }
+    if (provider) {
+      const models = this.modelCatalog.imageModels(provider);
+      if (models.length > 0) return models;
+      throw new Error(`No model of ${providers.find(({ id }) => id.toLowerCase() === provider)?.displayName ?? `"${provider}"`} is known to make pictures. Name the model too, or leave the provider out.`);
+    }
+    const ofChat = chatModel === undefined ? undefined : parseProviderModel(chatModel, known).provider;
+    // The provider that answers in the chat, then those that are paid for already.
+    const rank = (id: string): number => (id === ofChat ? 0 : SUBSCRIPTION_PROVIDERS.has(id) ? 1 : 2);
+    const connected = providers.filter(({ configured, isConnection }) => configured && !isConnection).map(({ id }) => id.toLowerCase());
+    const models = connected.toSorted((a, b) => rank(a) - rank(b)).flatMap((id) => this.modelCatalog.imageModels(id));
+    if (model) {
+      const named = models.filter((one) => one.toLowerCase().endsWith(`/${model.toLowerCase()}`));
+      return named.length > 0 ? named : [...new Set(models.map((one) => one.slice(0, one.indexOf('/'))))].map((id) => `${id}/${model}`);
+    }
+    return models;
+  }
+
+  /**
+   * Has a picture made. Of the providers that are connected, the next one is asked when one doesn't have the model.
+   * `chatModel` is the one that answers in the chat: its provider comes first.
+   */
+  async generateImages(wish: ImageWish, chatModel: string | undefined, signal: AbortSignal): Promise<MadePictures & { readonly model: string }> {
+    const models = await this.imageModelsFor(wish, chatModel);
+    if (models.length === 0) {
+      throw new Error('None of the connected providers makes pictures. The user can connect OpenAI, Google Gemini, OpenRouter or xAI in the settings, or sign in with ChatGPT there.');
+    }
+    const env = this.options.env ?? process.env;
+    const fetchImpl = this.options.fetchImpl ?? fetch;
+    const problems: string[] = [];
+    for (const model of models) {
+      try {
+        const endpoint = (await this.resolveLiveEndpoint(model, env, fetchImpl, signal))?.ep;
+        if (!endpoint || !canReach(endpoint)) throw new Error(`${endpoint?.name ?? model} has no key.`);
+        const made = await withRetry(() => askForPictures({
+          endpoint, model: model.slice(model.indexOf('/') + 1), wish, signal, fetchImpl, secretValues: this.getEffectiveSecretValues(),
+        }), { signal, maxRetries: this.options.maxRetries ?? 2, initialDelayMs: this.options.retryBaseDelayMs ?? 250 });
+        return { ...made, model };
+      } catch (err) {
+        if (signal.aborted || !isNotThere(err)) throw err;
+        problems.push(err instanceof Error ? err.message : String(err));
+      }
+    }
+    throw new Error([...new Set(problems)].join(' '));
   }
 
   /** Resolve a live endpoint for `model`, transparently exchanging GitHub Copilot OAuth tokens when needed. */

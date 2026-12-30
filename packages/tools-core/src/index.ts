@@ -17,6 +17,7 @@ import {
   detectBubblewrapPath,
   endCommand,
   hasFinished,
+  hasNetworkIsolationBackend,
   hasOsContainmentBackend,
   hasRoomForText,
   JoinedOutput,
@@ -327,10 +328,12 @@ export function resolveToolContainment(
   },
 ): ToolContainmentResolution {
   const requireBoundary = Boolean(input?.requireSandbox) || Boolean(ctx.requireOsContainment);
-  const isolateNetwork = ctx.isolateNetwork === true || input?.isolateNetwork === true;
   const hasOsContainment = ctx.hasOsContainment
     ? ctx.hasOsContainment()
     : hasOsContainmentBackend();
+  // The decision model only says that a command doesn't need the network. Where nothing can keep it off, it runs all the same.
+  const isolateNetwork = input?.isolateNetwork === true
+    || (ctx.isolateNetwork === true && (ctx.hasOsContainment ? hasOsContainment : hasNetworkIsolationBackend()));
   const needsOsContainment = requireBoundary || isolateNetwork;
   // Only the sandbox keeps a command from writing where the session may only read.
   const isPartReadOnly = ctx.isReadOnlySession === true || (ctx.readOnlyWorkspaceRoots?.length ?? 0) > 0;
@@ -592,6 +595,8 @@ export interface DelegateToolPlacement {
 
 export interface DelegateToolRequest {
   readonly parentSessionId: string;
+  /** The folder the one that asks works in. */
+  readonly folder: string;
   readonly title: string;
   readonly prompt: string;
   readonly driverId?: string | undefined;
@@ -1644,6 +1649,7 @@ export function createBuiltinCoreTools(options?: {
         : undefined;
       const res = await options.onDelegate({
         parentSessionId: ctx.sessionId,
+        folder: ctx.workspaceRoot,
         title: input.title,
         prompt: input.prompt,
         ...(input.driverId ? { driverId: input.driverId } : {}),

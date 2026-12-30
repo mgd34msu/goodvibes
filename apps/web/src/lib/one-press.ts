@@ -80,7 +80,8 @@ function onKeyDown(event: KeyboardEvent): void {
     countPress(false);
   }
   if (key !== 'Enter' && key !== ' ' && key !== 'Escape') return;
-  const isNew = performance.now() - movedAt < APPROVAL_HOTKEY_GRACE_MS;
+  // Whoever has written something there since then means that place
+  const isNew = performance.now() - movedAt < APPROVAL_HOTKEY_GRACE_MS && !(target && lastTypedAt(target) > movedAt);
   isTaken = repeat
     ? !(target === pressedIn && isWriting(target, key))
     : isNew && !(key === ' ' && isWriting(target, key));

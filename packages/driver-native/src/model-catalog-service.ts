@@ -15,6 +15,7 @@ import { orAborted, SharedQuestions } from '@goodvibes/driver-core';
 import { listedPrice, readListedPrice, readPriceList, savedPriceList, type ListedPrice, type PriceList } from '@goodvibes/driver-core/price-list';
 import { listedModels, resolveModelPricing, type ModelLimits, type ModelPrice } from './catalog.ts';
 import { ConnectionListError, readConnectionModels, whySilent } from './connection-check.ts';
+import { imageModelsOf, savedImageModels, type ImageModel } from './image-models.ts';
 import knownModels from './known-models.json.gz' with { type: 'file' };
 import { NO_THINKING, readListedThinking, savedThinking, type ListedThinking } from './listed-thinking.ts';
 import { inputsOfKinds, KnownInputs, type ModelInputs } from './model-inputs.ts';
@@ -139,6 +140,8 @@ interface ModelsDevCacheFile {
   readonly ttlMs: number;
   readonly etag?: string | undefined;
   readonly models: readonly StoredModelsDevEntry[];
+  /** Those that make pictures. One that also writes is among `models` too. */
+  readonly imageModels: readonly ImageModel[];
   /** What the makers take for all models in the list. */
   readonly prices: PriceList;
 }
@@ -155,7 +158,7 @@ interface ProviderModelsCacheFile {
 const MODELS_DEV = 'models.dev';
 export const DEFAULT_MODELS_DEV_URL = 'https://models.dev/api.json';
 /** A file of an earlier version is not read: it says less about the models than the list that comes with GoodVibes. */
-const MODELS_DEV_CACHE_VERSION = 3;
+const MODELS_DEV_CACHE_VERSION = 4;
 export const SYNTHETIC_MULTI_PROVIDER_ID = 'multi';
 export const CLOUD_PROVIDERS: ReadonlySet<string> = new Set(['amazon-bedrock', 'amazon-bedrock-mantle', 'anthropic-vertex']);
 const MODELS_DEV_TTL_MS = 24 * 60 * 60 * 1000;
@@ -514,6 +517,26 @@ function isNonChatModel(rawId: string, outputModalities?: readonly string[]): bo
   return false;
 }
 
+/** Of a `models.dev/api.json`, the models that make pictures at the providers GoodVibes knows. */
+function readImageModels(payload: unknown, knownProviderIds: ReadonlySet<string>): ImageModel[] {
+  return Object.entries(asRecord(payload) ?? {}).flatMap(([key, value]) => {
+    const { id = key, models } = asRecord(value) ?? {};
+    const provider = normalizeProviderId(String(id));
+    if (!knownProviderIds.has(provider) || LOCAL_PROVIDERS.has(provider)) return [];
+    return Object.entries(asRecord(models) ?? {}).flatMap(([name, about]): ImageModel[] => {
+      const { modalities, release_date: releaseDate, status } = asRecord(about) ?? {};
+      const kinds = asRecord(modalities)?.['output'];
+      if (!Array.isArray(kinds) || !kinds.includes('image')) return [];
+      return [{
+        provider,
+        rawId: name,
+        ...(typeof releaseDate === 'string' ? { releaseDate } : {}),
+        ...(typeof status === 'string' ? { status } : {}),
+      }];
+    });
+  });
+}
+
 /** Parse a `models.dev/api.json` payload into normalized `StoredModelsDevEntry[]`. */
 export function parseModelsDevApiJson(
   payload: unknown,
@@ -611,6 +634,7 @@ export function keptOfModelsDev(payload: unknown, knownProviderIds: ReadonlySet<
     fetchedAt,
     ttlMs: MODELS_DEV_TTL_MS,
     models: parseModelsDevApiJson(payload, knownProviderIds),
+    imageModels: readImageModels(payload, knownProviderIds),
     prices: readPriceList(payload, fetchedAt),
   };
 }
@@ -620,13 +644,15 @@ function savedModelsDev(text: string): ModelsDevCacheFile | null {
   if (rec?.['version'] !== MODELS_DEV_CACHE_VERSION) return null;
   const { fetchedAt, ttlMs, etag, models } = rec;
   const prices = savedPriceList(rec['prices']);
-  if (typeof fetchedAt !== 'number' || !Number.isFinite(fetchedAt) || !Array.isArray(models) || !prices) return null;
+  const imageModels = savedImageModels(rec['imageModels']);
+  if (typeof fetchedAt !== 'number' || !Number.isFinite(fetchedAt) || !Array.isArray(models) || !imageModels || !prices) return null;
   return {
     version: MODELS_DEV_CACHE_VERSION,
     fetchedAt,
     ttlMs: typeof ttlMs === 'number' && Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : MODELS_DEV_TTL_MS,
     ...(typeof etag === 'string' ? { etag } : {}),
     models: models.map(sanitizeStoredModelsDevEntry).filter((entry) => entry !== null),
+    imageModels,
     prices,
   };
 }
@@ -878,6 +904,13 @@ export class ModelCatalogService {
       return `${displayName}: ${why}${/[.!?]$/.test(why) ? '' : '.'}`;
     });
     return lists.length === 0 ? undefined : `No model was found to answer with. ${lists.join(' ')}`;
+  }
+
+  /** The models of a provider that make pictures, the best first, as `provider/model`. */
+  imageModels(providerId: string): readonly string[] {
+    this.hydrateFromDisk();
+    const id = providerId.toLowerCase();
+    return imageModelsOf(this.modelsDevCache?.imageModels ?? [], id).map((model) => `${id}/${model}`);
   }
 
   /** What the downloaded list says about how much a model can read and answer. */

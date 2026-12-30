@@ -20,6 +20,7 @@ import {
   type DriverId,
   type OptionValue,
   type PermissionMode,
+  type ProjectRecord,
   type RiskClass,
   type SessionRecord,
   type ToolActivitySummary,
@@ -77,7 +78,7 @@ import {
   type ToolRunOutput,
 } from '@goodvibes/tools-core';
 import {
-  askGitBeforehand, assertLeadsWhereAdded, escapesRelative, notesOnChanges, realPath, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
+  askGitBeforehand, assertLeadsWhereAdded, escapesRelative, hasNetworkIsolationBackend, notesOnChanges, realPath, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
   untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
 import {
@@ -98,6 +99,7 @@ import {
   writeSessionCeiling,
 } from './auth-principals.ts';
 import { GO_ON_AFTER_RESTART, lastReplyText, leftOff } from './after-restart.ts';
+import { waitForAgent } from './agent-wait.ts';
 import { keepToolFile } from './arriving-files.ts';
 import { replyAsAsked } from './asked-program-reply.ts';
 import { MAX_IN_A_ROW } from './cut-off-work.ts';
@@ -114,6 +116,7 @@ import type {
 } from './daemon-context.ts';
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
 import { fetchKeys, READ_AT_ONCE } from './keys-before-calls.ts';
+import { makePictures } from './made-pictures.ts';
 import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
 import { PagesOfTurn } from './mcp-pages.ts';
 import type { BegunAhead, Recalled } from './answers-ahead.ts';
@@ -124,7 +127,7 @@ import { folderInWorktree } from './project-places.ts';
 import { removeUnheldFiles } from './seen-files.ts';
 import type { SessionWaits } from './session-waits.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
-import { projectFolderOf, projectOfFolder } from './work-project.ts';
+import { isSameFolder, projectFolderOf, projectOfFolder } from './work-project.ts';
 import { instructionsHash, knownPosition, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
 import { aboutOwnTools, isForOwnTool, labelOfOwnCall, type UseOwnTool } from './own-tools.ts';
 import { asHistory } from './own-turns.ts';
@@ -511,6 +514,26 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     return unique.length === 1 ? unique[0]! : AbortSignal.any(unique);
   };
 
+  /**
+   * Where the work that a chat starts in `project` is done: in the worktree that the chat has of it, or else in the
+   * project's folder, and with the folders attached to the chat.
+   */
+  const placeOfWork = (starterId: string | undefined, project: ProjectRecord): {
+    readonly folder: string;
+    readonly shared: Pick<SessionRecord, 'worktreePath' | 'branchName' | 'workspaceRoots'>;
+  } => {
+    const starter = starterId ? sink.getSession(starterId) : undefined;
+    const attached = starter ? sink.listSessionWorkspaces(starter.id).filter(({ role }) => role === 'attached') : [];
+    const from = starter?.projectId === project.id ? starter : attached.find(({ projectId }) => projectId === project.id);
+    return {
+      folder: from?.worktreePath ?? project.path,
+      shared: {
+        ...(from?.worktreePath ? { worktreePath: from.worktreePath, ...(from.branchName ? { branchName: from.branchName } : {}) } : {}),
+        ...(attached.length > 0 ? { workspaceRoots: attached } : {}),
+      },
+    };
+  };
+
   // Unified subagent delegation helper shared by the `delegate` tool, `mod-contracts`, and `delegate.spawn` RPC
   const spawnDelegatedSession = async (req: DelegateRequest): Promise<SpawnDelegatedSessionResult> => {
     const parentDepth = req.parentSessionId ? (delegationDepth.get(req.parentSessionId) ?? 0) : 0;
@@ -542,6 +565,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         throw notAllowed(MAY_ONLY.ofOtherComputer);
       }
 
+      const { folder: startFolder, shared } = req.startIn ? { folder: req.startIn, shared: { worktreePath: req.startIn } } : placeOfWork(parent?.id, project);
+      /** The worktree it has for itself. */
       let effectiveWorktreePath = req.worktreePath;
       let effectiveBranchName = req.branchName;
       let provisionedWorktree = false;
@@ -554,8 +579,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         && !effectiveWorktreePath
         && (req.worktree === true || (req.worktree !== false && hasConcurrentSubagent));
       if (wantsWorktree) {
-        let whyNoWorktree = `"${project.path}" is not inside a git repository.`;
-        const resolvedRepoRoot = await findGitRepoRoot(project.path, {
+        let whyNoWorktree = `"${startFolder}" is not inside a git repository.`;
+        const resolvedRepoRoot = await findGitRepoRoot(startFolder, {
           requireOsContainment: () => policy.requiresOsContainment(),
         }).catch((err: unknown) => {
           whyNoWorktree = err instanceof Error ? err.message : String(err);
@@ -565,14 +590,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         const hasFiles = resolvedRepoRoot !== null
           && await hasFirstCommit(resolvedRepoRoot, { requireOsContainment: () => policy.requiresOsContainment() }).catch(() => true);
         if (resolvedRepoRoot && !hasFiles) {
-          // One that nobody asked for shares the folder of the project, so that the agent finds the files.
+          // One that nobody asked for shares the folder it is started from, so that the agent finds the files.
           if (req.worktree === true) throw new Error(NEEDS_FIRST_COMMIT);
         } else if (resolvedRepoRoot) {
-          let canonProjectPath = resolve(project.path);
-          try { canonProjectPath = realPath(canonProjectPath); } catch { /* ignore */ }
+          let canonStartFolder = resolve(startFolder);
+          try { canonStartFolder = realPath(canonStartFolder); } catch { /* ignore */ }
           let canonRepoRoot = resolve(resolvedRepoRoot);
           try { canonRepoRoot = realPath(canonRepoRoot); } catch { /* ignore */ }
-          const relSubdir = relative(canonRepoRoot, canonProjectPath);
+          const relSubdir = relative(canonRepoRoot, canonStartFolder);
           const hasSubdir =
             relSubdir.length > 0
             && relSubdir !== '.'
@@ -581,6 +606,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const branch = `gv/subagent-${slug}`;
           const targetPath = join(dataDir, 'worktrees', `subagent-${slug}`);
           try {
+            // It begins with the last commit of the checkout it is started from.
             const wt = await createWorktree({
               repoRoot: resolvedRepoRoot,
               branchName: branch,
@@ -598,7 +624,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             if (req.worktree === true) {
               throw err;
             }
-            // One that nobody asked for shares the folder of the project then.
+            // One that nobody asked for shares the folder it is started from then.
           }
         } else if (req.worktree === true) {
           worktreeWarning = `Worktree isolation was requested, but the subagent is sharing the workspace folder: ${whyNoWorktree}`;
@@ -611,7 +637,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         const tellWarnings = await runPreSessionHooks({
           projectId,
           title: req.title,
-          cwd: effectiveWorktreePath ?? project.path,
+          cwd: effectiveWorktreePath ?? startFolder,
           driverId: effectiveDelegateDriver,
           ...(req.model ? { model: req.model } : {}),
           source: 'delegate',
@@ -623,8 +649,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           ...(parsedDriver?.data ? { driverId: parsedDriver.data } : {}),
           ...(req.model ? { model: req.model } : {}),
           ...req.session,
-          ...(effectiveWorktreePath ? { worktreePath: effectiveWorktreePath } : {}),
-          ...(effectiveBranchName ? { branchName: effectiveBranchName } : {}),
+          ...shared,
+          ...(effectiveWorktreePath ? { worktreePath: effectiveWorktreePath, branchName: effectiveBranchName } : {}),
         });
         createdChildId = child.id;
         const acpAgentId = req.session?.acpAgentId;
@@ -639,6 +665,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           }
         }
         narrowSessionCeiling(child.id, req.parentSessionId);
+        if (req.ownLevel) {
+          engine.setSessionOverrides(child.id, {
+            ...engine.getSessionOverrides(child.id),
+            permissionMode: policy.clampPermissionMode(req.ownLevel),
+            autonomyLevel: policy.clampAutonomyLevel(permissionModeToAutonomyLevel(req.ownLevel)),
+          });
+        }
         markDelegatedChild(child.id, isForLook ? parentDepth : parentDepth + 1);
         fleet.upsertNode({
           id: `sub_${child.id}`,
@@ -1122,7 +1155,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
       goodvibesHomes: [dataDir],
       sandboxed: await hasOsContainment() && !isSandboxOff(),
-      canIsolateNetwork: await hasOsContainment(),
+      canIsolateNetwork: await hasOsContainment() && hasNetworkIsolationBackend(),
       autonomous: isUnattended(ctx.sessionId),
       signal: ctx.signal,
     };
@@ -1247,156 +1280,15 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       readAttachment: (sessionId, idAndName, signal) => readAttachment(sink, dataDir, sessionId, idAndName, signal),
       titleOfAgent: (sessionId) => (sink.isAgentSession(sessionId) ? sink.getSession(sessionId)?.title : undefined),
       handsOffAs: (sessionId) => live.assistantHandoff?.whoAsks(sessionId),
-      onDelegate: async (req) => (live.assistantHandoff?.whoAsks(req.parentSessionId) ? live.assistantHandoff.handOff(req) : spawnDelegatedSession(req)),
-      onDelegateWait: async (req) => {
-        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-          return { sessionId: req.childSessionId, status: 'cancelled', content: '' };
-        }
-        const child = sink.getSession(req.childSessionId);
-        if (!child) throw new Error(`Unknown child session: ${req.childSessionId}`);
-        // Security invariant: only allow waiting on sessions descended from the calling parent session
-        let isDescendant = false;
-        let cursor: typeof child | undefined = child;
-        for (let depth = 0; depth < 16 && cursor?.parentSessionId; depth += 1) {
-          if (cursor.parentSessionId === req.parentSessionId) {
-            isDescendant = true;
-            break;
-          }
-          cursor = sink.getSession(cursor.parentSessionId);
-        }
-        if (!isDescendant) {
-          throw new Error(`Session "${req.childSessionId}" is not a delegated child of "${req.parentSessionId}"`);
-        }
-        /** The answer the waiting agent gets. One whose machine was lost may still finish. */
-        const answerOf = (status: string, content: string): string => (
-          status === 'timeout' || status === 'cancelled' || status === 'deleted' ? content
-            : daemon.clusterBridges?.answerFor(req.parentSessionId, child.id, content) ?? content
-        );
-        const readLastAssistant = (): { readonly content: string; readonly status: 'completed' | 'failed' | 'cancelled' } => {
-          if (live.daemonStopped || sink.isClosed()) {
-            return { content: '', status: 'cancelled' };
-          }
-          try {
-            exposure.inherit(child.id, req.parentSessionId);
-            policy.taintLedger.inherit(child.id, req.parentSessionId);
-            narrowSessionCeiling(req.parentSessionId, child.id);
-            const last = sink.lastMessage(req.childSessionId, (m) => m.role === 'assistant');
-            const status: 'completed' | 'failed' | 'cancelled' =
-              last?.deliveryState === 'failed'
-                ? 'failed'
-                : last?.deliveryState === 'cancelled'
-                  ? 'cancelled'
-                  : 'completed';
-            return { content: lastReplyText(sink, req.childSessionId), status };
-          } catch {
-            return { content: '', status: 'cancelled' };
-          }
-        };
-        const resolveChildWorktreeMeta = (): {
-          readonly worktreePath?: string | undefined;
-          readonly branchName?: string | undefined;
-        } => {
-          const currentChild = (!live.daemonStopped && !sink.isClosed() ? sink.getSession(child.id) : undefined) ?? child;
-          return {
-            ...(currentChild.worktreePath ? { worktreePath: currentChild.worktreePath } : {}),
-            ...(currentChild.branchName ? { branchName: currentChild.branchName } : {}),
-          };
-        };
-        if ((child.status === 'idle' || child.status === 'closed') && !child.activeTurnId && !engine.isCutOffByPause(child.id)) {
-          const last = readLastAssistant();
-          const status = child.status === 'closed' && last.status !== 'completed' ? 'cancelled' : last.status;
-          live.assistantWork?.heard(child.id);
-          return { sessionId: child.id, status, content: answerOf(status, last.content), ...resolveChildWorktreeMeta() };
-        }
-        if (req.signal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped) {
-          return {
-            sessionId: child.id,
-            status: 'cancelled',
-            content: readLastAssistant().content,
-            ...resolveChildWorktreeMeta(),
-          };
-        }
-        // The reply of an agent on another machine is no turn of this one.
-        const isElsewhere = daemon.clusterBridges?.worksElsewhere(child.id) === true;
-        return daemon.sessionWaits.whileAgentWorks(req.parentSessionId, child.id, () => engine.whileOthersWork(req.parentSessionId, () => new Promise((resolveWait) => {
-          let settled = false;
-          const finish = (res: { sessionId: string; status: string; content: string }, isAgentOver = true): void => {
-            if (settled) return;
-            settled = true;
-            if (isAgentOver) live.assistantWork?.heard(child.id);
-            clearTimeout(timer);
-            unsub();
-            req.signal?.removeEventListener('abort', onAbort);
-            daemonShutdownAbort.signal.removeEventListener('abort', onAbort);
-            if (!live.daemonStopped && !sink.isClosed()) {
-              try {
-                exposure.inherit(child.id, req.parentSessionId);
-                policy.taintLedger.inherit(child.id, req.parentSessionId);
-                narrowSessionCeiling(req.parentSessionId, child.id);
-              } catch { /* ignore if sink closed during shutdown */ }
-            }
-            resolveWait({ ...res, content: answerOf(res.status, res.content), ...resolveChildWorktreeMeta() });
-          };
-          const onAbort = (): void => {
-            finish({ sessionId: child.id, status: 'cancelled', content: readLastAssistant().content }, false);
-          };
-          const timer = req.timeoutMs === undefined ? undefined : setTimeout(() => {
-            finish({ sessionId: child.id, status: 'timeout', content: readLastAssistant().content }, false);
-          }, req.timeoutMs);
-          unrefTimer(timer);
-          const unsub = sink.subscribe((env) => {
-            if (env.sessionId !== child.id && !(env.event.type === 'session.deleted' && env.event.sessionId === child.id)) return;
-            if (env.event.type === 'turn.completed') {
-              finish({ sessionId: child.id, status: 'completed', content: lastReplyText(sink, child.id) });
-            } else if (env.event.type === 'turn.failed') {
-              finish({ sessionId: child.id, status: 'failed', content: env.event.error });
-            } else if (env.event.type === 'turn.cancelled') {
-              // Stopped for an instruction, it goes on with that; paused, it goes on when it is resumed.
-              if (!env.event.isSteered && !env.event.isPaused) finish({ sessionId: child.id, status: 'cancelled', content: env.event.partialContent });
-            } else if (env.event.type === 'session.deleted') {
-              finish({ sessionId: child.id, status: 'deleted', content: '' });
-            } else if (
-              env.event.type === 'session.updated'
-              && env.event.session.id === child.id
-              && env.event.session.status === 'closed'
-              && !env.event.session.activeTurnId
-            ) {
-              const last = readLastAssistant();
-              finish({
-                sessionId: child.id,
-                status: last.status === 'completed' ? 'completed' : 'cancelled',
-                content: last.content,
-              });
-            } else if (
-              isElsewhere
-              && env.event.type === 'session.updated'
-              && env.event.session.id === child.id
-              && env.event.session.status === 'idle'
-            ) {
-              finish({ sessionId: child.id, ...readLastAssistant() });
-            }
-          });
-          req.signal?.addEventListener('abort', onAbort, { once: true });
-          daemonShutdownAbort.signal.addEventListener('abort', onAbort, { once: true });
-          if (req.signal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped) {
-            onAbort();
-            return;
-          }
-          const latestChild = sink.isClosed() ? undefined : sink.getSession(child.id);
-          if (!latestChild) {
-            finish({ sessionId: child.id, status: 'deleted', content: '' });
-          } else if (
-            (latestChild.status === 'idle' || latestChild.status === 'closed') && !latestChild.activeTurnId && !engine.isCutOffByPause(child.id)
-          ) {
-            const last = readLastAssistant();
-            finish({
-              sessionId: child.id,
-              status: latestChild.status === 'closed' && last.status !== 'completed' ? 'cancelled' : last.status,
-              content: last.content,
-            });
-          }
-        })));
+      onDelegate: async (req) => {
+        if (live.assistantHandoff?.whoAsks(req.parentSessionId)) return live.assistantHandoff.handOff(req);
+        if (sink.getSession(req.parentSessionId)) return spawnDelegatedSession(req);
+        // A program that the user has connected is no chat here. The agent works in the folder that it works in.
+        const { folder, parentSessionId: _program, ...asked } = req;
+        const project = projectOfFolder(folder, sink.listProjects(), sink.listSessions());
+        return spawnDelegatedSession({ ...asked, ...(project ? { projectId: project.id, ...(isSameFolder(folder, project.path) ? {} : { startIn: folder }) } : {}) });
       },
+      onDelegateWait: (req) => waitForAgent(daemon, req),
     });
     tools.registerAll(
       builtinCoreTools.map((tool) =>
@@ -1444,7 +1336,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           if (!out.ok) throw new Error(toolFailureText(toolName, out));
           return `${out.output}${more}`;
         },
-      }).filter((t) => t.name !== 'codemode_generate_images'),
+        generateImages: (wish, ctx) => makePictures(daemon, wish, ctx, (model, usage) => { bookUsage(ctx.sessionId, 'native', model, usage); }),
+      }),
     );
     daemon.execution?.registerExecutionTools();
   };
@@ -2487,7 +2380,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
               goodvibesHomes: [dataDir],
               sandboxed: await hasOsContainment() && !(driver.id === 'native' && isSandboxOff()),
-              canIsolateNetwork: driver.id === 'native' && await hasOsContainment(),
+              canIsolateNetwork: driver.id === 'native' && await hasOsContainment() && hasNetworkIsolationBackend(),
               autonomous: isTurnAutonomous,
               signal: effectiveSignal,
             });
@@ -3129,6 +3022,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         ? Math.floor(rawStepTimeout)
         : undefined;
     const project = resolveTargetProject(context?.projectId, `run workflow step "${step.name}"`);
+    const { folder: startFolder, shared } = placeOfWork(context?.callerSessionId, project);
     const priorSummary = Object.entries(readableOutputs(priorOutputs)).map(([k, v]) => `[${k}]: ${v}`).join('\n');
     const fullPrompt = priorSummary ? `Previous step outputs:\n${priorSummary}\n\nTask (${step.name}):\n${step.prompt}` : step.prompt;
     const earlier = context?.continueIn ? sink.getSession(context.continueIn) : undefined;
@@ -3136,10 +3030,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const tellWarnings = interrupted ? undefined : await runPreSessionHooks({
       projectId: project.id,
       title: `Workflow: ${step.name}`,
-      cwd: project.path,
+      cwd: startFolder,
       source: 'workflow',
     });
-    const sess = interrupted ?? engine.createSession({ projectId: project.id, title: `Workflow: ${step.name}` });
+    const sess = interrupted ?? engine.createSession({ projectId: project.id, title: `Workflow: ${step.name}`, ...shared });
     // The steps of a run find what the ones before them have put into `/tmp`.
     const sharesWith = context?.callerSessionId ?? context?.runId;
     if (sharesWith) shareSessionFolder(sharesWith, sess.id, dataDir);
@@ -3339,6 +3233,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     if (tool.project !== undefined && tool.project !== project.path) {
       throw new Error(`Workflow tool step "${step.name}" uses "${toolName}", which is only for the project ${tool.project}`);
     }
+    const { folder: startFolder, shared } = placeOfWork(context.callerSessionId, project);
     const isRunAgain = tool.riskClass === 'read' || tool.isRepeatable === true;
     const before = context.continueIn === undefined ? undefined : cutOffTool(context.continueIn);
     // How often in a row GoodVibes has ended while the tool was at work, without being stopped.
@@ -3362,10 +3257,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const tellWarnings = await runPreSessionHooks({
       projectId: project.id,
       title: `Workflow tool: ${step.name}`,
-      cwd: project.path,
+      cwd: startFolder,
       source: 'workflow-tool',
     });
-    const sess = engine.createSession({ projectId: project.id, title: `Workflow tool: ${step.name}` });
+    const sess = engine.createSession({ projectId: project.id, title: `Workflow tool: ${step.name}`, ...shared });
     shareSessionFolder(context.callerSessionId ?? context.runId, sess.id, dataDir);
     tellWarnings(sess.id);
     context.onSession?.(sess.id);
@@ -3375,7 +3270,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     noteToolBegun(sess.id, 0);
     if (isAnsweredStep(context)) markAnsweredByUser(sess.id);
     const wfWsCtx = daemon.execution?.getSessionWorkspaceContext(sess.id);
-    const desc = tool.describeActivity(parsed, { sessionId: sess.id, workspaceRoot: project.path, additionalWorkspaceRoots: wfWsCtx?.additionalWorkspaceRoots });
+    const desc = tool.describeActivity(parsed, { sessionId: sess.id, workspaceRoot: startFolder, additionalWorkspaceRoots: wfWsCtx?.additionalWorkspaceRoots });
     const parsedInputObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : rawArgs;
@@ -3413,7 +3308,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       sessionId: sess.id,
       turnId,
       callId,
-      workspaceRoot: project.path,
+      workspaceRoot: startFolder,
       toolName: tool.name,
       riskClass: wfRiskClass,
       summary: desc.label,
@@ -3424,7 +3319,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       whyNot: desc.whyNot,
       rawInput: parsedInputObj,
       describe: (input) => describeCall(tool, input, {
-        sessionId: sess.id, workspaceRoot: project.path, additionalWorkspaceRoots: wfWsCtx?.additionalWorkspaceRoots, signal: combinedSignal,
+        sessionId: sess.id, workspaceRoot: startFolder, additionalWorkspaceRoots: wfWsCtx?.additionalWorkspaceRoots, signal: combinedSignal,
       }),
       ownsItsInput: tool.ownsItsInput,
       rawCommandUnverifiable: wfUnverifiable,
@@ -3435,7 +3330,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ...(wfOwnerEmail ? { ownerAddresses: [wfOwnerEmail] } : {}),
       goodvibesHomes: [dataDir],
       sandboxed: await hasOsContainment() && !isSandboxOff(),
-      canIsolateNetwork: await hasOsContainment(),
+      canIsolateNetwork: await hasOsContainment() && hasNetworkIsolationBackend(),
       autonomous: isUnattended(sess.id),
       signal: combinedSignal,
     };
@@ -3451,7 +3346,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const wfToolStartedAt = Date.now();
     const called = {
       toolName: tool.name,
-      cwd: project.path,
+      cwd: startFolder,
       sessionId: sess.id,
       input: gate.updatedInput ?? parsedInputObj,
       effectClass: wfRiskClass,
@@ -3464,7 +3359,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       toolEnded = beginToolOfStep(sess.id, crashes + 1);
       result = await tool.execute(input, {
         sessionId: sess.id,
-        workspaceRoot: project.path,
+        workspaceRoot: startFolder,
         ...(wfWsCtx && wfWsCtx.additionalWorkspaceRoots.length > 0 ? { additionalWorkspaceRoots: wfWsCtx.additionalWorkspaceRoots } : {}),
         ...(wfWsCtx && wfWsCtx.readOnlyWorkspaceRoots.length > 0 ? { readOnlyWorkspaceRoots: wfWsCtx.readOnlyWorkspaceRoots } : {}),
         ...(isReadOnlySession({ engine, sink, policy }, sess.id) ? { isReadOnlySession: true } : {}),

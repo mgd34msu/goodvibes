@@ -243,6 +243,7 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
       }
       await allDone;
       expect(maxObservedInFlight).toBe(2);
+      for (let turns = 0; turns < 100 && engine.getOutboxWorkerStats().activeEffects > 0; turns += 1) await Promise.resolve();
       expect(engine.getOutboxWorkerStats().activeEffects).toBe(0);
 
       // 2. Transient retryable error succeeds on 3rd attempt

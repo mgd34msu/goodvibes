@@ -38,6 +38,7 @@ import {
   type RiskClass,
   type SessionNote,
   type SessionRecord,
+  type SessionWorkspaceRoot,
   type ToolActivitySummary,
   type ToolOutput,
   type TurnUsage,
@@ -65,7 +66,7 @@ import {
   type RuleWarning,
   type TurnInputParty,
 } from '@goodvibes/policy';
-import { rest, withReason } from '@goodvibes/sandbox';
+import { isDiskFull, rest, withReason } from '@goodvibes/sandbox';
 import { readTurnContinuation, type CommitEntry, type CutOffTurn, type EventSink, type OutboxLine, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
 import { branchLeftOf } from './lost-parents.ts';
 import { copyContextEdits, copyTurns, keysOfTurns, withNewName, type Renamed } from './model-conversation.ts';
@@ -136,6 +137,8 @@ interface NewSession {
   readonly options?: readonly OptionValue[] | undefined;
   readonly worktreePath?: string | undefined;
   readonly branchName?: string | undefined;
+  /** The folders attached to it from the beginning. */
+  readonly workspaceRoots?: readonly SessionWorkspaceRoot[] | undefined;
   readonly acpAgentId?: string | undefined;
   /** A reply of the parent session starts it, as an agent. */
   readonly agent?: boolean | undefined;
@@ -407,6 +410,8 @@ export class SessionEngine {
   /** The rows whose chat says that they wait for a place. */
   private readonly saidToWait = new Set<number>();
   private readonly activeTurnEffectIds = new Map<string, number>();
+  /** The end of a turn that could not be stored, for whoever stores it later. */
+  private readonly unstoredEnds = new Map<string, () => void>();
   /** Of the rows at work, those that only wait, with how many answers of the user and how much other work each waits for. */
   private readonly waitingEffects = new Map<number, Readonly<Record<EffectWait, number>>>();
   /** The sessions that show the failure of the decision model that lasts now. */
@@ -875,6 +880,7 @@ export class SessionEngine {
       ...(options.length > 0 ? { options: [...options] } : {}),
       ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
       ...(input.branchName ? { branchName: input.branchName } : {}),
+      ...(input.workspaceRoots?.length ? { workspaceRoots: [...input.workspaceRoots] } : {}),
       status: 'idle',
       activeTurnId: null,
       createdAt: now,
@@ -1837,7 +1843,21 @@ export class SessionEngine {
     return !sess || sess.status === 'closed' || sess.status === 'suspended' || sess.activeTurnId !== turnId;
   }
 
+  /** Runs `store`, and keeps it when nothing can be written, so that the turn ends the same way as soon as something can. */
+  private storeEnd(sessionId: string, turnId: string, store: () => void): void {
+    try {
+      store();
+    } catch (err) {
+      if (isStorageError(err)) this.unstoredEnds.set(SessionEngine.turnKey(sessionId, turnId), store);
+      throw err;
+    }
+  }
+
   settleTurnCompleted(sessionId: string, turnId: string, assistantMessageId: string, content: string): void {
+    this.storeEnd(sessionId, turnId, () => this.storeCompleted(sessionId, turnId, assistantMessageId, content));
+  }
+
+  private storeCompleted(sessionId: string, turnId: string, assistantMessageId: string, content: string): void {
     this.abortAndClearControllerForTurn(sessionId, turnId);
     this.denyPendingApprovalsForTurn(sessionId, turnId, 'The agent finished without waiting for your answer', true);
     this.clearToolMetaForTurn(sessionId, turnId);
@@ -1850,14 +1870,20 @@ export class SessionEngine {
   }
 
   settleTurnCancelled(sessionId: string, turnId: string, assistantMessageId: string, partialContent: string): void {
+    this.storeEnd(sessionId, turnId, () => this.storeCancelled(sessionId, turnId, assistantMessageId, partialContent));
+  }
+
+  private storeCancelled(sessionId: string, turnId: string, assistantMessageId: string, partialContent: string): void {
     this.abortAndClearControllerForTurn(sessionId, turnId);
     this.denyPendingApprovalsForTurn(sessionId, turnId, STOPPED_BEFORE_ANSWER);
     this.clearToolMetaForTurn(sessionId, turnId);
     const isPaused = this.pausedTurns.has(sessionId, turnId);
     const isSteered = this.isStoppedForMessage(sessionId, turnId) && !isPaused && !this.isSessionPaused?.(sessionId) && !this.isSessionTerminated?.(sessionId);
-    this.steeredTurns.delete(turnId);
     const cutOffFor = isPaused ? 'pause' : isSteered ? 'message' : undefined;
-    if (this.isSupersededTurn(sessionId, turnId)) return;
+    if (this.isSupersededTurn(sessionId, turnId)) {
+      this.steeredTurns.delete(turnId);
+      return;
+    }
     const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'idle', true);
     this.sink.commit([
       {
@@ -1869,11 +1895,16 @@ export class SessionEngine {
       },
       fleetUpdate.entry,
     ]);
+    this.steeredTurns.delete(turnId);
     void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'cancelled', content: partialContent, cutOffFor })).catch(() => {});
     if (!fleetUpdate.isTerminated) this.drainNextQueuedTurn(sessionId);
   }
 
   settleTurnFailed(sessionId: string, turnId: string, assistantMessageId: string, error: string): void {
+    this.storeEnd(sessionId, turnId, () => this.storeFailed(sessionId, turnId, assistantMessageId, error));
+  }
+
+  private storeFailed(sessionId: string, turnId: string, assistantMessageId: string, error: string): void {
     if (this.pausedTurns.has(sessionId, turnId)) {
       this.settleTurnCancelled(sessionId, turnId, assistantMessageId, this.sink.getMessage(assistantMessageId)?.content ?? '');
       return;
@@ -2901,7 +2932,9 @@ export class SessionEngine {
         if (claimed.length === 0 && problems.length === 0) break;
         for (const { row, line } of claimed) {
           this.activeEffects.set(row.id, line);
-          void runDetachedFromAsyncContext(() => this.runEffectRow(row)).finally(() => {
+          void runDetachedFromAsyncContext(() => this.runEffectRow(row)).catch((err: unknown) => {
+            if (!this.disposed && !this.sink.isClosed()) console.error('[goodvibes:session-engine] How a piece of work ended could not be stored:', err);
+          }).finally(() => {
             this.activeEffects.delete(row.id);
             this.saidToWait.delete(row.id);
             this.waitingEffects.delete(row.id);
@@ -2928,51 +2961,60 @@ export class SessionEngine {
     }
   }
 
+  /**
+   * Runs `store` until it goes through. While nothing can be written, as on a full disk, it is tried again. `failures` says
+   * how often it was in vain. Nothing comes back when GoodVibes ends before.
+   */
+  private async untilStored<T>(store: () => T): Promise<{ readonly value: T; readonly failures: number } | undefined> {
+    for (let failures = 0; !this.disposed && !this.sink.isClosed();) {
+      try {
+        return { value: store(), failures };
+      } catch (err) {
+        if (this.disposed || this.sink.isClosed()) return undefined;
+        if (!isStorageError(err)) throw err;
+        failures += 1;
+        if (failures === 1) {
+          console.error(`[goodvibes:session-engine] ${withReason('What was done can\'t be stored yet, and that is tried again', err, dirname(this.sink.db.filename))}`);
+        }
+        const delayMs = this.computeOutboxBackoffMs(failures);
+        await new Promise<void>((resolve) => { unrefTimer(setTimeout(resolve, delayMs)); });
+      }
+    }
+    return undefined;
+  }
+
   private async runCustomEffectRow(row: OutboxRow): Promise<void> {
     const registered = this.outboxHandlers.get(row.kind);
     if (!registered) {
       if (this.skipUnregisteredOutboxKinds) {
         // Handler was unregistered concurrently (e.g. opt-in module disabled); release claim without burning attempts or dead-lettering.
-        try {
+        await this.untilStored(() => {
           this.sink.db
             .query("UPDATE outbox SET status = 'pending', attempts = MAX(0, attempts - 1), owner_epoch = NULL WHERE id = ? AND status = 'running'")
             .run(row.id);
-        } catch {
-          // Ignore if DB is closing
-        }
+        });
         return;
       }
       const errMsg = `No outbox handler registered for kind "${row.kind}"`;
-      const outcome = this.sink.retryOrDeadLetterOutbox(
-        row.id,
-        errMsg,
-        this.computeOutboxBackoffMs(row.attempts),
-      );
-      if (outcome.status === 'pending') {
-        this.scheduleNextOutboxWakeup();
-      }
+      await this.untilStored(() => { this.sink.retryOrDeadLetterOutbox(row.id, errMsg, this.computeOutboxBackoffMs(row.attempts)); });
       return;
     }
+    let failure: { readonly error: unknown } | undefined;
     try {
       await registered.handler(row);
-      if (this.disposed || this.sink.isClosed()) return;
-      this.sink.markOutboxDone(row.id);
     } catch (error) {
-      if (this.disposed || this.sink.isClosed()) return;
-      const errMsg = error instanceof Error ? error.message : String(error);
-      if (isTransientEffectError(error)) {
-        const outcome = this.sink.retryOrDeadLetterOutbox(
-          row.id,
-          errMsg,
-          this.computeOutboxBackoffMs(row.attempts),
-        );
-        if (outcome.status === 'pending') {
-          this.scheduleNextOutboxWakeup();
-        }
-      } else {
-        this.sink.deadLetterOutbox(row.id, errMsg);
-      }
+      failure = { error };
     }
+    // Work that is done does not run again because that could not be stored.
+    await this.untilStored(() => {
+      if (!failure) {
+        this.sink.markOutboxDone(row.id);
+        return;
+      }
+      const errMsg = failure.error instanceof Error ? failure.error.message : String(failure.error);
+      if (isTransientEffectError(failure.error)) this.sink.retryOrDeadLetterOutbox(row.id, errMsg, this.computeOutboxBackoffMs(row.attempts));
+      else this.sink.deadLetterOutbox(row.id, errMsg);
+    });
   }
 
   private async runEffectRow(row: OutboxRow): Promise<void> {
@@ -2980,8 +3022,9 @@ export class SessionEngine {
       await this.runCustomEffectRow(row);
       return;
     }
-    if (!this.turnExecutor) {
-      this.sink.markOutboxDone(row.id);
+    const executor = this.turnExecutor;
+    if (!executor) {
+      await this.untilStored(() => this.sink.markOutboxDone(row.id));
       return;
     }
     const sessionId = String(row.payload['sessionId'] ?? '');
@@ -2991,16 +3034,27 @@ export class SessionEngine {
     // What stored a very long message has taken its time, so the rest of its turn comes after everything else.
     if (row.payload['prompt'] === undefined) await rest();
     if (this.disposed || this.sink.isClosed()) return;
-    const prompt = String(row.payload['prompt'] ?? this.sink.getMessage(userMessageId)?.content ?? '');
+    const read = (): { readonly prompt: string; readonly session: SessionRecord | undefined } => ({
+      prompt: String(row.payload['prompt'] ?? this.sink.getMessage(userMessageId)?.content ?? ''),
+      session: this.sink.getSession(sessionId),
+    });
+    let known: ReturnType<typeof read>;
+    try {
+      known = read();
+    } catch {
+      const later = await this.untilStored(read);
+      if (!later) return;
+      known = later.value;
+    }
+    const { prompt, session } = known;
     const explicitOwnerTurn = row.payload['explicitOwnerTurn'] === true;
     const rawAtts = row.payload['attachments'];
     const attachments = Array.isArray(rawAtts) ? (rawAtts as AttachmentRecord[]) : undefined;
     const options = OptionValueSchema.array().safeParse(row.payload['options']).data;
     const continuation = readTurnContinuation(row.payload['continuation']);
     const ownTurn = readOwnTurn(row.payload['ownTurn']);
-    const session = this.sink.getSession(sessionId);
     if (!session || session.status === 'closed' || session.status === 'suspended' || session.activeTurnId !== turnId) {
-      this.sink.markOutboxDone(row.id);
+      await this.untilStored(() => this.sink.markOutboxDone(row.id));
       return;
     }
     // Register AbortController BEFORE awaiting async onPreTurn so cancelTurn/deleteSession always signals cleanly
@@ -3008,9 +3062,12 @@ export class SessionEngine {
     const turnKey = SessionEngine.turnKey(sessionId, turnId);
     this.activeAbortControllers.set(sessionId, { turnId, controller, explicitOwnerTurn, startedAt: performance.now() });
     this.activeTurnEffectIds.set(turnKey, row.id);
-    if (this.saidToWait.has(row.id) || row.payload['beganByItself'] === true) this.endPlaceWait(sessionId, turnId, assistantMessageId, 'done');
-    if (this.isModelSilent) this.showModelFailure(sessionId, 'targets-slow');
-    try {
+    this.unstoredEnds.delete(turnKey);
+
+    /** Runs the turn, and gives back what stores its end. That may have to be tried again, so it finds what is stored already. */
+    const run = async (): Promise<() => void> => {
+      if (this.saidToWait.has(row.id) || row.payload['beganByItself'] === true) this.endPlaceWait(sessionId, turnId, assistantMessageId, 'done');
+      if (this.isModelSilent) this.showModelFailure(sessionId, 'targets-slow');
       let effectivePrompt = prompt;
       // A hook changes or refuses what is sent, and a turn the program already does is sent nothing.
       if (this.lifecycleHooks?.onPreTurn && !ownTurn?.isHeld) {
@@ -3023,21 +3080,24 @@ export class SessionEngine {
             cwd: session.worktreePath ?? project?.path ?? '',
             signal: controller.signal,
           });
-          if (this.disposed || this.sink.isClosed()) return;
+          if (this.disposed || this.sink.isClosed()) return () => {};
           const liveAfterHook = this.sink.getSession(sessionId);
           if (controller.signal.aborted || !liveAfterHook || liveAfterHook.status === 'closed' || liveAfterHook.status === 'suspended' || liveAfterHook.activeTurnId !== turnId) {
-            if (liveAfterHook?.status === 'suspended') {
-              this.settleSuspendedTurnMessage(sessionId, assistantMessageId);
-            } else if (liveAfterHook && liveAfterHook.status !== 'closed' && liveAfterHook.activeTurnId === turnId) {
-              this.settleTurnCancelled(sessionId, turnId, assistantMessageId, '');
-            }
-            this.sink.markOutboxDone(row.id);
-            return;
+            return () => {
+              const now = this.sink.getSession(sessionId);
+              if (now?.status === 'suspended') {
+                this.settleSuspendedTurnMessage(sessionId, assistantMessageId);
+              } else if (now && now.status !== 'closed' && now.activeTurnId === turnId) {
+                this.settleTurnCancelled(sessionId, turnId, assistantMessageId, '');
+              }
+              this.sink.markOutboxDone(row.id);
+            };
           }
           if (!hookRes.allow || hookRes.decision === 'deny') {
-            this.settleTurnFailed(sessionId, turnId, assistantMessageId, hookRes.reason ?? REFUSED_BY_HOOK);
-            this.sink.markOutboxDone(row.id);
-            return;
+            return () => {
+              this.settleTurnFailed(sessionId, turnId, assistantMessageId, hookRes.reason ?? REFUSED_BY_HOOK);
+              this.sink.markOutboxDone(row.id);
+            };
           }
           if (hookRes.updatedInput && typeof hookRes.updatedInput['prompt'] === 'string' && hookRes.updatedInput['prompt'].trim()) {
             effectivePrompt = hookRes.updatedInput['prompt'];
@@ -3046,22 +3106,23 @@ export class SessionEngine {
             effectivePrompt = `[Pre-Turn Hook Context]\n${hookRes.additionalContext.trim()}\n\n${effectivePrompt}`;
           }
         } catch (err) {
-          if (this.disposed || this.sink.isClosed()) return;
-          const liveAfterErr = this.sink.getSession(sessionId);
-          if (liveAfterErr?.status === 'suspended') {
-            this.settleSuspendedTurnMessage(sessionId, assistantMessageId);
-          } else if (liveAfterErr && liveAfterErr.status !== 'closed' && liveAfterErr.activeTurnId === turnId) {
-            if (controller.signal.aborted) {
-              this.settleTurnCancelled(sessionId, turnId, assistantMessageId, '');
-            } else {
-              this.settleTurnFailed(sessionId, turnId, assistantMessageId, `The hooks before this reply failed: ${err instanceof Error ? err.message : String(err)}`);
+          const wasStopped = controller.signal.aborted;
+          return () => {
+            const liveAfterErr = this.sink.getSession(sessionId);
+            if (liveAfterErr?.status === 'suspended') {
+              this.settleSuspendedTurnMessage(sessionId, assistantMessageId);
+            } else if (liveAfterErr && liveAfterErr.status !== 'closed' && liveAfterErr.activeTurnId === turnId) {
+              if (wasStopped) {
+                this.settleTurnCancelled(sessionId, turnId, assistantMessageId, '');
+              } else {
+                this.settleTurnFailed(sessionId, turnId, assistantMessageId, `The hooks before this reply failed: ${err instanceof Error ? err.message : String(err)}`);
+              }
             }
-          }
-          this.sink.markOutboxDone(row.id);
-          return;
+            this.sink.markOutboxDone(row.id);
+          };
         }
       }
-      await this.turnExecutor({
+      await executor({
         session,
         turnId,
         userMessageId,
@@ -3074,65 +3135,91 @@ export class SessionEngine {
         ...(ownTurn ? { ownTurn } : {}),
         signal: controller.signal,
       });
-      if (this.disposed || this.sink.isClosed()) return;
-      const afterExec = this.sink.getSession(sessionId);
-      if (afterExec?.status === 'suspended') {
-        this.settleSuspendedTurnMessage(sessionId, assistantMessageId);
-        const existingFleet = this.sink.listFleetNodes().find((n) => n.id === `session:${sessionId}`);
-        if (existingFleet?.status === 'running') {
-          this.sink.commit([this.buildSessionFleetUpsertEvent(sessionId, 'waiting').entry]);
-        }
-      } else if (afterExec && afterExec.status !== 'closed' && afterExec.activeTurnId === turnId) {
-        const accumulated = this.sink.getMessage(assistantMessageId)?.content ?? '';
-        if (controller.signal.aborted) this.settleTurnCancelled(sessionId, turnId, assistantMessageId, accumulated);
-        else this.settleTurnCompleted(sessionId, turnId, assistantMessageId, accumulated);
-      }
-      this.sink.markOutboxDone(row.id);
-    } catch (error) {
-      if (this.disposed || this.sink.isClosed()) return;
-      const errMsg = error instanceof Error ? error.message : String(error);
-      const current = this.sink.getSession(sessionId);
-      // Aborted, closed, or superseded turns must NEVER be re-queued as pending
-      if (controller.signal.aborted || !current || current.status === 'closed' || current.status === 'suspended' || current.activeTurnId !== turnId) {
-        if (current?.status === 'suspended') {
+      const wasStopped = controller.signal.aborted;
+      return () => {
+        const afterExec = this.sink.getSession(sessionId);
+        if (afterExec?.status === 'suspended') {
           this.settleSuspendedTurnMessage(sessionId, assistantMessageId);
           const existingFleet = this.sink.listFleetNodes().find((n) => n.id === `session:${sessionId}`);
           if (existingFleet?.status === 'running') {
             this.sink.commit([this.buildSessionFleetUpsertEvent(sessionId, 'waiting').entry]);
           }
-        } else if (controller.signal.aborted && current && current.status !== 'closed' && current.activeTurnId === turnId) {
-          const partial = this.sink.getMessage(assistantMessageId)?.content ?? '';
-          this.settleTurnCancelled(sessionId, turnId, assistantMessageId, partial);
+        } else if (afterExec && afterExec.status !== 'closed' && afterExec.activeTurnId === turnId) {
+          const accumulated = this.sink.getMessage(assistantMessageId)?.content ?? '';
+          if (wasStopped) this.settleTurnCancelled(sessionId, turnId, assistantMessageId, accumulated);
+          else this.settleTurnCompleted(sessionId, turnId, assistantMessageId, accumulated);
         }
         this.sink.markOutboxDone(row.id);
-        return;
+      };
+    };
+
+    /** What stores the end of a turn that ended with `error`. */
+    const endOf = (error: unknown): (() => void) => {
+      const unstored = this.unstoredEnds.get(turnKey);
+      if (unstored) {
+        return () => {
+          unstored();
+          this.sink.markOutboxDone(row.id);
+        };
       }
-      // Never automatically rerun an entire turn after any tool has already been gated/emitted/executed,
-      // because repeating the turn would duplicate non-idempotent tool side effects.
-      const hasExecutedTools =
-        this.turnsWithExecutedTools.has(SessionEngine.turnKey(sessionId, turnId))
-        || (this.sink.getMessage(assistantMessageId)?.tools?.some((tool) => !isWaitRow(tool)) ?? false);
-      const isRetryable = isTransientEffectError(error) && !hasExecutedTools && !ownTurn?.isHeld;
-      if (isRetryable) {
-        const outcome = this.sink.retryOrDeadLetterOutbox(
-          row.id,
-          errMsg,
-          this.computeOutboxBackoffMs(row.attempts),
-        );
-        if (outcome.status === 'pending') {
-          this.denyPendingApprovalsForTurn(sessionId, turnId, 'The agent starts again and asks anew if it needs to');
-          this.sink.resetAssistantMessageForRetry(sessionId, turnId, userMessageId, assistantMessageId, current.driverId);
-          this.scheduleNextOutboxWakeup();
-          return;
+      const wasStopped = controller.signal.aborted;
+      const errMsg = isStorageError(error)
+        ? withReason('The agent could not go on', error, dirname(this.sink.db.filename))
+        : error instanceof Error ? error.message : String(error);
+      let isGivenUp = false;
+      return () => {
+        const current = this.sink.getSession(sessionId);
+        if (!isGivenUp) {
+          // Aborted, closed, or superseded turns must NEVER be re-queued as pending
+          if (wasStopped || !current || current.status === 'closed' || current.status === 'suspended' || current.activeTurnId !== turnId) {
+            if (current?.status === 'suspended') {
+              this.settleSuspendedTurnMessage(sessionId, assistantMessageId);
+              const existingFleet = this.sink.listFleetNodes().find((n) => n.id === `session:${sessionId}`);
+              if (existingFleet?.status === 'running') {
+                this.sink.commit([this.buildSessionFleetUpsertEvent(sessionId, 'waiting').entry]);
+              }
+            } else if (wasStopped && current && current.status !== 'closed' && current.activeTurnId === turnId) {
+              const partial = this.sink.getMessage(assistantMessageId)?.content ?? '';
+              this.settleTurnCancelled(sessionId, turnId, assistantMessageId, partial);
+            }
+            this.sink.markOutboxDone(row.id);
+            return;
+          }
+          // Never automatically rerun an entire turn after any tool has already been gated/emitted/executed,
+          // because repeating the turn would duplicate non-idempotent tool side effects.
+          const hasExecutedTools =
+            this.turnsWithExecutedTools.has(turnKey)
+            || (this.sink.getMessage(assistantMessageId)?.tools?.some((tool) => !isWaitRow(tool)) ?? false);
+          if (isTransientEffectError(error) && !hasExecutedTools && !ownTurn?.isHeld) {
+            // It can begin again as soon as it is pending, so that comes last.
+            if (row.attempts < row.maxAttempts) {
+              this.denyPendingApprovalsForTurn(sessionId, turnId, 'The agent starts again and asks anew if it needs to');
+              this.sink.resetAssistantMessageForRetry(sessionId, turnId, userMessageId, assistantMessageId, current.driverId);
+            }
+            if (this.sink.retryOrDeadLetterOutbox(row.id, errMsg, this.computeOutboxBackoffMs(row.attempts)).status === 'pending') return;
+          } else {
+            this.sink.deadLetterOutbox(row.id, errMsg);
+          }
+          isGivenUp = true;
         }
-      } else {
-        this.sink.deadLetterOutbox(row.id, errMsg);
-      }
-      const after = this.sink.getSession(sessionId);
-      if (after?.activeTurnId === turnId) {
-        this.settleTurnFailed(sessionId, turnId, assistantMessageId, errMsg);
+        if (current?.activeTurnId === turnId) this.settleTurnFailed(sessionId, turnId, assistantMessageId, errMsg);
+      };
+    };
+
+    const store = async (end: () => void): Promise<void> => {
+      const stored = await this.untilStored(end);
+      // When only a part of the end went through at first, what waits in the queue has not begun.
+      if (stored && stored.failures > 0) await this.untilStored(() => this.drainSessionQueue(sessionId));
+    };
+    try {
+      try {
+        await store(await run());
+      } catch (error) {
+        if (this.disposed || this.sink.isClosed()) return;
+        await store(endOf(error));
       }
     } finally {
+      this.unstoredEnds.delete(turnKey);
       if (this.activeTurnEffectIds.get(turnKey) === row.id) {
         this.activeTurnEffectIds.delete(turnKey);
       }
@@ -3144,6 +3231,12 @@ export class SessionEngine {
       }
     }
   }
+}
+
+/** Nothing can be written or read at the moment, and the same can go through later. What SQLite refuses for good is none of these. */
+function isStorageError(error: unknown): boolean {
+  const code = String((error as { readonly code?: unknown } | null | undefined)?.code);
+  return isDiskFull(error) || /^SQLITE_(?!CONSTRAINT|ERROR|MISMATCH|MISUSE|RANGE|SCHEMA|TOOBIG)/.test(code);
 }
 
 function isTransientEffectError(error: unknown): boolean {

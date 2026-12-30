@@ -198,7 +198,9 @@ export class AssistantStore implements AssistantCopy {
     const changes: AssistantChange[] = [];
     let bytes = 0;
     let isAll = true;
-    for (const row of this.db.query<Row, [number]>(`SELECT * FROM ${this.rows} WHERE seq > ? ORDER BY seq`).iterate(last)) {
+    // Left before its end, it would keep everything from being written once another thread has written.
+    using rows = this.db.prepare<Row, [number]>(`SELECT * FROM ${this.rows} WHERE seq > ? ORDER BY seq`);
+    for (const row of rows.iterate(last)) {
       if (bytes >= maxBytes) {
         isAll = false;
         break;

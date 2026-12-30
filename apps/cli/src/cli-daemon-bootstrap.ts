@@ -5,7 +5,7 @@ import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync
 import { networkInterfaces } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
-import { nameOfProgram, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { nameOfProgram, type ClientAccess, type GoodVibesClient, type GoodVibesRpcCallOptions } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
   isThisComputer,
@@ -1655,6 +1655,14 @@ export async function bootstrapDaemonConnection(input: {
   return { wsUrl, token, embeddedDaemon, ephemeralStandaloneDir };
 }
 
+/** Every start of the service has its own key: whoever has lost the connection reads it again with this. */
+export const accessNow = (dataDir: string) => async (): Promise<ClientAccess | null> => {
+  const live = await readLiveDiscovery(dataDir);
+  return live ? { wsUrl: live.wsUrl, token: live.token } : null;
+};
+
+export type CallRpc =<R>(method: string, params: Record<string, unknown>, options?: Pick<GoodVibesRpcCallOptions, 'signal' | 'isRepeatable'>) => Promise<R>;
+
 /**
  * Connect to the running daemon (or an embedded daemon when configured), execute one or more RPCs within a single shared session, and disconnect cleanly.
  * Ctrl+C stops what is asked for. `errOut` gets a line when that takes long.
@@ -1668,7 +1676,7 @@ export async function withDaemonRpcSession<T>(
     readonly requireLiveDaemon?: boolean | undefined;
     readonly reconnect?: boolean | undefined;
   },
-  fn: (callRpc: <R>(method: string, params: Record<string, unknown>) => Promise<R>) => Promise<T>,
+  fn: (callRpc: CallRpc) => Promise<T>,
 ): Promise<T> {
   const { standalone, dataDir, errOut, standaloneDaemonOptions, requireLiveDaemon, reconnect } = input;
   if (requireLiveDaemon && !standalone && !standaloneDaemonOptions) {
@@ -1681,10 +1689,16 @@ export async function withDaemonRpcSession<T>(
     dataDir,
     standaloneDaemonOptions,
   });
-  const client = new CommandClient({ wsUrl: conn.wsUrl, token: conn.token, reconnect: reconnect ?? false, compact: true }, errOut);
+  const client = new CommandClient({
+    wsUrl: conn.wsUrl,
+    token: conn.token,
+    ...(conn.embeddedDaemon ? {} : { renewAccess: accessNow(standaloneDaemonOptions?.dataDir ?? dataDir) }),
+    reconnect: reconnect ?? false,
+    compact: true,
+  }, errOut);
   try {
     await client.connect();
-    return await fn(<R>(method: string, params: Record<string, unknown>) => client.call<R>(method, params));
+    return await fn((method, params, options) => client.call(method, params, options));
   } finally {
     client.disconnect();
     try {

@@ -117,7 +117,9 @@ export class GroupRows implements AssistantCopy {
     const changes: AssistantChange[] = [];
     let bytes = 0;
     let isAll = true;
-    for (const row of this.db.query<StoredRow, [number]>('SELECT * FROM mod_cluster_rows WHERE seq > ? ORDER BY seq').iterate(seq)) {
+    // Left before its end, it would keep everything from being written once another thread has written.
+    using rows = this.db.prepare<StoredRow, [number]>('SELECT * FROM mod_cluster_rows WHERE seq > ? ORDER BY seq');
+    for (const row of rows.iterate(seq)) {
       if (bytes >= maxBytes) {
         isAll = false;
         break;

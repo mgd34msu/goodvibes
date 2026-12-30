@@ -332,7 +332,7 @@ export class VoiceService {
         throw new Error(`The key is not sent to ${dest.url.hostname} without encryption. Use an https:// address.`);
       }
       return this.serverAt(name, dest, within, key);
-    });
+    }, kept.hasOnlyItsOwn);
     const validateSpokenProvider = (raw?: string): VoiceTtsProvider | undefined => {
       if (raw === undefined) return undefined;
       const trimmed = raw.trim().toLowerCase();
@@ -637,7 +637,7 @@ export class VoiceService {
   }
 
   private ownServices(): VoiceProviderStatus[] {
-    return this.servers.listed().flatMap(({ id, name, can, address, hasKey, problem }) => {
+    return this.servers.told().flatMap(({ id, name, can, address, hasKey, problem }) => {
       // Only this kind goes by the model it is asked for
       const modelsOf = (models: readonly string[] = []) => (models.length > 0 || can?.kind === 'openai' ? models : undefined);
       return isOwnServer(id) ? [{

@@ -233,6 +233,7 @@ import { completeServiceEntry } from './service-entry.ts';
 import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
 import { markedList, SharedLists } from './shared-lists.ts';
+import { WaysToMachines } from './ways-to-machines.ts';
 import { IS_STARTING, KEEPS_COPY, StartNotice } from './start-notice.ts';
 import { isDaemonSupervised, resolveGoodVibesV4Home } from './supervised.ts';
 import { TailscaleOrigins } from './tailscale-origins.ts';
@@ -946,6 +947,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       getBoundPort,
       isDaemonStopped: () => live.daemonStopped,
       tailscaleOrigins,
+      getOriginsOfGroup: () => daemonCtxRef?.waysToMachines.origins() ?? [],
       isShareLinkActive: (id) => daemonCtxRef?.shareAndRooms?.isShareLinkActive(id) ?? false,
       onSignedOut: (isGone) => {
         live.mailFiles?.forget(isGone);
@@ -1757,6 +1759,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       isEnding: () => live.daemonStopped || sink.isClosed(),
       projects: async () => knownProjects.list(),
     });
+    const waysToMachines = new WaysToMachines({
+      sink, live, host, managedPolicy, tailscaleOrigins, getBoundPort, relayUrl: readConfiguredRelayUrl, onSetting: subscribeSetting,
+    });
     let programConversations: ProgramConversations | undefined;
     let programAdditions: ProgramAdditions | undefined;
     let leftCalls: LeftCalls | undefined;
@@ -1818,7 +1823,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         assistantMachines.connect(svc);
         knownProjects.connect(svc);
         sharedLists.connect(svc);
+        waysToMachines.connect(svc);
       },
+      waysToMachines,
       sharedLists,
       shareList,
       projectHere: (projectId) => knownProjects.idHere(projectId),

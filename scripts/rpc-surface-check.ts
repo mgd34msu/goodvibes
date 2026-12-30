@@ -432,6 +432,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'linear.issues.update': 'agent',
   'linear.teams.list': 'ui',
   'machines.wake': 'ui',
+  'machines.ways': 'ui',
   'mcp.apps.callTool': 'ui',
   'mcp.apps.ofCall': 'ui',
   'mcp.apps.readResource': 'ui',

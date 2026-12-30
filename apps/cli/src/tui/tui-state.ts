@@ -8,6 +8,7 @@ import {
   endingLine,
   formatRunning,
   isOfService,
+  isSameDay,
   isStopping,
   keptOfDeleted,
   modeOfChat,
@@ -34,6 +35,7 @@ import {
   costText,
   MAX_SESSION_NOTE_CHARS,
   firstChars,
+  isWrittenByUser,
   partsOf,
   partTexts,
   permissionModeToAutonomyLevel,
@@ -100,6 +102,8 @@ import {
   type ScreenFrame,
 } from './compositor.ts';
 import type { ContextUse } from './context-use.ts';
+import { AssistantHere } from './assistant-here.ts';
+import { asideRows, type Aside } from './assistant-rows.ts';
 import { DateReminders } from './date-reminders.ts';
 import { EnteredLines, type EnteredLine } from './entered-lines.ts';
 import { messageFileRows } from './file-rows.ts';
@@ -477,6 +481,8 @@ export type ActiveWorkspaceModal =
       /** New mail is being fetched from the accounts. */
       isSyncing: boolean;
       readonly filesOnTheWay: Set<string>;
+      /** Shows again what it was opened from. */
+      readonly goBack: (() => void) | undefined;
     })
   | (UsageScreen & {
       readonly kind: 'usage';
@@ -558,6 +564,8 @@ export type TranscriptBlock =
   }
   /** A reply that did more than write: its rows are painted at render time, so it holds none of `transcriptLines`. */
   | { readonly kind: 'tree'; readonly tree: TurnTree; renderedCount: 0 }
+  /** What stands above a message in the chat of the assistant, or in its place. */
+  | { readonly kind: 'aside'; readonly aside: Aside; renderedCount: number }
   | { readonly kind: 'end'; readonly endOf: string; readonly end: ReplyEnd; renderedCount: number };
 
 export interface FullScreenTuiController {
@@ -784,6 +792,8 @@ export interface TuiSessionState extends KeptChats {
   readonly lostAgents: Set<string>;
   /** Messages that are or were in the transcript, by id. */
   readonly shownMessages: Set<string>;
+  /** When the last of them was written. */
+  shownDay: number | undefined;
   /** Notes that are in the transcript, so the daemon's copy of one is not shown again. */
   readonly shownNotes: Set<string>;
   /** The sessions an opened agent was reached from, to go back to. */
@@ -897,6 +907,7 @@ export interface TuiSessionState extends KeptChats {
   /** The usage history as the machines last gave it, also while its screen is closed. */
   readonly usage: UsageHistories;
   readonly dateReminders: DateReminders;
+  readonly assistant: AssistantHere;
   readonly openBrowsers: OpenBrowsers;
   /** What sessions used since they began, in a few words, and the one this was asked for after its last reply. */
   readonly conversationTotals: { askedFor: string | undefined; readonly known: Map<string, string> };
@@ -1150,6 +1161,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     loadingAgents: new Set(),
     lostAgents: new Set(),
     shownMessages: new Set(),
+    shownDay: undefined,
     shownNotes: new Set(),
     openedFrom: [],
     drafts: new Map(),
@@ -1220,6 +1232,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     sayingItself: 0,
     usage: new UsageHistories(),
     dateReminders: new DateReminders(),
+    assistant: new AssistantHere(),
     openBrowsers: new OpenBrowsers(),
     conversationTotals: { askedFor: undefined, known: new Map() },
     watchedAgents: undefined,
@@ -1769,7 +1782,7 @@ function refreshTrees(s: TuiSessionState): void {
   const st = s.client.getState();
   const messages = activeMessages(s);
   const at = new Map(messages.map((m, i) => [m.id, i]));
-  const lastAsked = messages.findLastIndex((m) => m.role === 'user' && !m.ownTurn);
+  const lastAsked = messages.findLastIndex(isWrittenByUser);
   const session = getActiveSession(s);
   const workOf = agentWorkReader(s);
   const agentsOf = agentsReader(s);
@@ -2009,8 +2022,17 @@ export function showLateTexts(s: TuiSessionState, before: readonly MessageHere[]
   else hydrateSessionTranscript(s);
 }
 
+/** In the chat of the assistant a day begins with its first message, and what nobody asked for says what it is about. */
+function showAside(s: TuiSessionState, { id, createdAt, unasked, happened }: MessageRecord): void {
+  const isNewDay = getActiveSession(s).assistant === true && (s.shownDay === undefined || !isSameDay(s.shownDay, createdAt));
+  s.shownDay = createdAt;
+  if (isNewDay || unasked || happened) putBlock(s, { kind: 'aside', aside: { messageId: id, at: createdAt, isNewDay, unasked, happened }, renderedCount: 0 });
+}
+
 function showMessage(s: TuiSessionState, m: MessageHere, newest: MessageRecord | undefined, tree?: TurnTree): void {
-  if (m.ownTurn) showOwnTurn(s, m);
+  showAside(s, m);
+  if (m.happened) s.shownMessages.add(m.id);
+  else if (m.ownTurn) showOwnTurn(s, m);
   else if (m.isSummary) showSummary(s, m, tree);
   else if (m.role === 'user') showUserMessage(s, m);
   else if (m.role === 'assistant') showReply(s, m, isWhole(m) || m !== newest, tree);
@@ -2199,7 +2221,7 @@ function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows:
   const inBrowser = toBrowser.length > 0 ? lastInBrowser(s.transcriptBlocks) : undefined;
   const wayOn = [...(inBrowser ? [] : toBrowser), ...waitRows(s, offeredLook, focusKey), ...browserRows(s, offeredLook, focusKey)];
   const canSelect = (row: TranscriptRow): row is Line =>
-    isLine(row) && (row[0]?.opens ?? row[0]?.folds ?? row[0]?.offers?.way ?? row[0]?.file) !== undefined;
+    isLine(row) && (row[0]?.opens ?? row[0]?.folds ?? row[0]?.offers?.way ?? row[0]?.file ?? row[0]?.about) !== undefined;
   const mayHaveLinks = (row: TranscriptRow): boolean => (isRowGroup(row) ? row.links().length > 0 || row.hidesLinks() : canSelect(row));
   s.blockStarts = undefined;
   if (wayOn.length === 0 && !s.transcriptBlocks.some((b) => b.kind === 'tree') && !s.transcriptLines.some(mayHaveLinks)) {
@@ -2229,8 +2251,8 @@ function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows:
     group.select(selected, selectedLook);
   };
   const pushSelectable = (line: Line): void => {
-    const { opens, folds, offers, file } = line[0]!;
-    const source = (opens ?? folds)?.id ?? (file ? `${file.messageId}:${file.fileId}` : `${offers?.replyId}:${offers?.way}`);
+    const { opens, folds, offers, file, about } = line[0]!;
+    const source = (opens ?? folds)?.id ?? about?.messageId ?? (file ? `${file.messageId}:${file.fileId}` : `${offers?.replyId}:${offers?.way}`);
     const nth = (timesSeen.get(source) ?? 0) + 1;
     timesSeen.set(source, nth);
     const block = textRowBlock(line, `${source}:${nth}`, treeLines.length)!;
@@ -2310,7 +2332,8 @@ function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows:
 function noteStart(starts: BlockStart[], block: TranscriptBlock, item: number): void {
   const known = block.kind === 'tree' ? block.tree.id
     : block.kind === 'card' ? block.messageId
-      : block.kind === 'end' ? `end:${block.endOf}` : block.replyId;
+      : block.kind === 'aside' ? block.aside.messageId
+        : block.kind === 'end' ? `end:${block.endOf}` : block.replyId;
   const id = known ?? block;
   if (starts.at(-1)?.id !== id) starts.push({ id, item });
 }
@@ -2488,6 +2511,7 @@ function drawBlock(s: TuiSessionState, block: TranscriptBlock): readonly Transcr
       case 'markdown': return renderMarkdownBlock(s, block);
       case 'card': return cardRows(s, block);
       case 'end': return drawReplyEnd(s, block);
+      case 'aside': return asideRows(block.aside, { theme: getTuiTheme(s), isPlain: s.deps.noColor, cols: s.getSize().cols });
       case 'tree': return [];
     }
   })();
@@ -2503,7 +2527,7 @@ function drawReplyEnd(s: TuiSessionState, { endOf, end: { usage, state, error } 
       id: endOf,
       reason,
       isOfProgram: programOf(getActiveSession(s)) !== undefined,
-      canRetry: asked !== undefined && !asked.ownTurn,
+      canRetry: asked !== undefined && isWrittenByUser(asked),
       isLimited: s.client.getState().rights !== undefined,
       key: keyOfAction(s.keybindings, 'work-tree.focus', `${ALT_KEY}+Up`),
     }, theme, s.deps.noColor, s.getSize().cols);
@@ -2631,6 +2655,7 @@ export function hydrateSessionTranscript(s: TuiSessionState): void {
   s.replyId = null;
   stopStream(s);
   s.shownMessages.clear();
+  s.shownDay = undefined;
   s.shownNotes.clear();
   s.lostAgents.clear();
   for (const tree of trees.values()) {

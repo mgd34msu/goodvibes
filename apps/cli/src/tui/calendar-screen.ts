@@ -92,7 +92,12 @@ interface Month {
   readonly problem?: string | undefined;
 }
 
+/** What is shown first. */
+type CalendarStart = { readonly at: 'month' | 'calendars' } | { readonly at: 'event'; readonly eventId: string };
+
 const MODULE = 'mod-calendar';
+/** An event that is told of is in this month or in one of the next. */
+const MONTHS_LOOKED_THROUGH = 3;
 const NEW_FEED = { label: '', url: '' };
 const PROVIDERS = Object.keys(CALENDAR_PROVIDERS) as ReadonlyArray<CalendarAccount['provider']>;
 
@@ -163,8 +168,12 @@ class CalendarScreen extends PagesScreen<Page> {
 
   private readonly saving: Saving;
 
-  constructor(tui: TuiSessionState, private readonly actions: Actions) {
-    super(tui, actions.renderNow, { at: 'month' });
+  /** The event to open once it is read, and the months that are still looked through for it. */
+  private wanted: { readonly eventId: string; months: number } | undefined;
+
+  constructor(tui: TuiSessionState, private readonly actions: Actions, first: CalendarStart) {
+    super(tui, actions.renderNow, { at: first.at === 'calendars' ? 'calendars' : 'month' });
+    if (first.at === 'event') this.wanted = { eventId: first.eventId, months: MONTHS_LOOKED_THROUGH };
     this.saving = savingIn(tui);
   }
 
@@ -205,11 +214,30 @@ class CalendarScreen extends PagesScreen<Page> {
       if (!isShown()) return;
       const isFirstLook = this.month.events === undefined;
       this.keepingRows(() => { this.month = { ...this.monthOf(first, events), isPartial, notRead: isPartial ? this.month.notRead : notRead }; });
-      if (isFirstLook) this.toNextEvent();
-      if (isPartial) void this.load(true);
+      if (this.wanted && !this.isTouched && this.page.at === 'month') this.openWanted(events, isPartial);
+      else if (isFirstLook) this.toNextEvent();
+      if (isPartial && isShown()) void this.load(true);
     } catch (err) {
       const problem = whyNotLoaded(err);
       if (isShown()) this.keepingRows(() => { this.month = { ...this.month, isPartial: false, problem }; });
+    }
+  }
+
+  /** Opens the event that was asked for. It is told of ahead of its time, so it is in this month or in one that follows. */
+  private openWanted(events: readonly CalendarEvent[], isPartial: boolean): void {
+    const { wanted } = this;
+    const event = events.find(({ id }) => id === wanted?.eventId);
+    if (event) {
+      this.wanted = undefined;
+      this.open({ at: 'event', event });
+    } else if (wanted && !isPartial) {
+      wanted.months -= 1;
+      if (wanted.months > 0) this.goTo(monthAt(this.month.first, 1));
+      else {
+        this.wanted = undefined;
+        this.goTo(thisMonth());
+        this.say('This event is no longer in the calendar.');
+      }
     }
   }
 
@@ -826,6 +854,7 @@ class CalendarScreen extends PagesScreen<Page> {
   }
 }
 
-export function openCalendarScreen(tui: TuiSessionState, actions: Actions): void {
-  new CalendarScreen(tui, actions).begin();
+/** Shows the events of this month, one of them, or the calendars that are connected. */
+export function openCalendarScreen(tui: TuiSessionState, actions: Actions, first: CalendarStart = { at: 'month' }): void {
+  new CalendarScreen(tui, actions, first).begin();
 }

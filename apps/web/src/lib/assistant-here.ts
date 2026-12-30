@@ -1,14 +1,20 @@
 /** The assistant as this window knows it, for every part of the page that shows it. `AssistantKeeper.tsx` reads it. */
 import { useSyncExternalStore } from 'react';
-import type { AssistantAbout, AssistantSettings, AssistantState } from '@goodvibes/contracts';
+import type { AssistantAbout, AssistantLook, AssistantSettings, AssistantState } from '@goodvibes/contracts';
 import type { Reading } from './readings.ts';
 
 export interface AssistantHere {
   /** Missing until it was read, and while the assistant is switched off. */
   readonly state: AssistantState | undefined;
+  /** What it is called, also while the rest isn't known. */
+  readonly name: string;
+  /** Missing as long as it isn't known how it looks. */
+  readonly look: AssistantLook | undefined;
   /** Its picture as a data address, when it has one and that is loaded. */
   readonly picture: string | undefined;
   readonly reading: Reading | undefined;
+  /** There was never one here, and its part of GoodVibes is off like everything optional, or being switched on. */
+  readonly begins: 'new' | 'switchingOn' | undefined;
   /** Changes its settings. They show at once, and are as they were again when the service refuses that. */
   readonly change: (settings: Partial<AssistantSettings>) => void;
   /** Shows what another call has answered, before the service tells of it. */
@@ -17,6 +23,7 @@ export interface AssistantHere {
   readonly load: () => void;
   /** Its chat, or the page to set it up while there is none. */
   readonly open: () => void;
+  /** Its list, or the same page. */
   readonly openList: () => void;
   readonly openSettings: () => void;
   readonly openMemory: () => void;

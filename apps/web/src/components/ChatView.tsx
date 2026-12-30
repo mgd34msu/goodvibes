@@ -618,7 +618,7 @@ export function ChatView(props: {
   }, [isPlaceLoaded, placeToFind]);
   const isAssistants = activeSession?.assistant === true;
   const assistant = useAssistant();
-  const assistantName = isAssistants ? assistant?.state?.settings.name ?? activeSession.title : undefined;
+  const assistantName = isAssistants ? assistant?.name ?? activeSession.title : undefined;
   const opening = useOpeningPlace({
     client, isConnected: connection === 'connected', sessionId: activeSessionId, isAssistants, messages, olderCount, isLoading, scroll, rowsRef: msgRefs,
   });

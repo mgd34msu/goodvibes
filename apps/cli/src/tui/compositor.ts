@@ -216,6 +216,8 @@ export class TerminalInputDecoder {
   private pasteBuf = '';
   private discardingCtrlString: { readonly isOsc: boolean; sawEsc: boolean } | null = null;
   private discardingCsi = false;
+  /** Whether the person is at this window, as the terminal said last. Undefined until it has said so: many never do. */
+  hasFocus: boolean | undefined;
 
   isInPaste(): boolean {
     return this.inPaste;
@@ -714,7 +716,7 @@ export class TerminalInputDecoder {
           data = data.slice(csiMatch[0].length);
 
           // Ignore CSI sequences with intermediate bytes (e.g. DECRPM `\x1b[?2026;2$y`, XTVERSION),
-          // private terminal responses (`?`, `>`, `=`, `<`), or focus events (`\x1b[I`, `\x1b[O`).
+          // and private terminal responses (`?`, `>`, `=`, `<`). Focus events (`\x1b[I`, `\x1b[O`) are only noted.
           if (
             intermediates.length > 0
             || params.startsWith('?')
@@ -725,6 +727,7 @@ export class TerminalInputDecoder {
             continue;
           }
           if (final === 'I' || final === 'O') {
+            this.hasFocus = final === 'I';
             continue;
           }
 
@@ -952,6 +955,8 @@ export interface CompositorHeaderState {
   readonly turnRunning: boolean;
   readonly statusMessage?: string | undefined;
   readonly sessionTitle?: string | undefined;
+  /** In the chat of the assistant: the color of its figure, and what it does right now. A click on the title opens its list. */
+  readonly assistant?: { readonly color?: string | undefined; readonly does: string; readonly doesShort: string } | undefined;
   readonly version?: string | undefined;
   readonly where?: string | undefined;
   readonly contextPercent?: number | undefined;
@@ -1044,6 +1049,8 @@ export interface CompositorRenderState {
   readonly secretPrompt?: SecretPromptRow | undefined;
   readonly queued: readonly QueuedMessageRecord[];
   readonly waitsWhilePaused?: boolean | undefined;
+  /** What the assistant has written while another chat is open. */
+  readonly assistantNews?: { readonly name: string; readonly color?: string | undefined; readonly text: string; readonly needsUser: boolean; readonly unread: number } | undefined;
   readonly fleetPaneOpen: boolean;
   readonly fleetNodes: ReadonlyArray<Omit<FleetNodeRecord, 'status'> & { readonly status: FleetNodeRecord['status'] | 'paused' }>;
   readonly pluginWidgets?: readonly PluginText[] | undefined;
@@ -1320,8 +1327,13 @@ export function buildScreenFrame(
     .find((parts) => cols - leftBaseWidth - widthOf(parts) - 2 >= 2) ?? [];
   const rightWidth = widthOf(rightParts);
   const availableTitleWidth = cols - leftBaseWidth - rightWidth - 6;
-  const titlePart = safeTitle && availableTitleWidth >= 8
-    ? `  ${fg(tokens.textMuted)}${truncateDisplay(safeTitle, availableTitleWidth)}${rst}`
+  const { assistant } = state.header;
+  const shownTitle = safeTitle && availableTitleWidth >= 8 ? truncateDisplay(safeTitle, availableTitleWidth) : '';
+  const roomForDoes = availableTitleWidth - getDisplayWidth(shownTitle) - 3;
+  const doesNow = sanitizeDisplayText((getDisplayWidth(assistant?.does ?? '') <= roomForDoes ? assistant?.does : assistant?.doesShort) ?? '');
+  const does = shownTitle && doesNow && roomForDoes >= 6 ? ` · ${truncateDisplay(doesNow, roomForDoes)}` : '';
+  const titlePart = shownTitle
+    ? `  ${assistant ? fg(assistant.color ?? tokens.text, { bold: true }) : fg(tokens.textMuted)}${shownTitle}${rst}${does ? `${fg(tokens.textMuted)}${does}${rst}` : ''}`
     : '';
   const leftFull = `${leftBase}${titlePart}`;
   const leftFullWidth = getDisplayWidth(stripAnsi(leftFull));
@@ -1540,7 +1552,7 @@ export function buildScreenFrame(
   const pluginWidgetRowsCount = Math.min(MAX_PLUGIN_TEXTS_BELOW, state.pluginWidgets?.length ?? 0);
   // Between the output and what is running stands an empty row. A low window keeps it for the output.
   const emptyRows = (hasLiveThrobber || state.waiting) && useComposerPadRows ? 1 : 0;
-  const reservedNonFleetFooterPre = emptyRows + approvalBarRows.length + (state.queued.length > 0 ? 1 : 0) + (hasLiveThrobber ? 1 : 0) + (state.secretPrompt ? 1 : 0) + (state.troubles?.length ?? 0) + (state.waiting ? 1 : 0) + pluginWidgetRowsCount;
+  const reservedNonFleetFooterPre = emptyRows + approvalBarRows.length + (state.queued.length > 0 ? 1 : 0) + (state.assistantNews ? 1 : 0) + (hasLiveThrobber ? 1 : 0) + (state.secretPrompt ? 1 : 0) + (state.troubles?.length ?? 0) + (state.waiting ? 1 : 0) + pluginWidgetRowsCount;
   const footerPreRows: string[] = emptyRows > 0 ? [' '.repeat(cols)] : [];
   /** Rows of them that open something when they are clicked. */
   const openingRows: Array<{ readonly id: string; readonly offset: number }> = [];
@@ -1621,6 +1633,15 @@ export function buildScreenFrame(
     footerPreRows.push(
       fitDisplayWidth(`   ${fg(tokens.accent)}▸ ${until} (${state.queued.length}):${rst} ${fg(tokens.textMuted)}${preview}${rst}`, cols),
     );
+  }
+
+  if (state.assistantNews) {
+    const { name, color, text, needsUser, unread } = state.assistantNews;
+    openingRows.push({ id: 'assistant', offset: footerPreRows.length });
+    const end = unread > 1 ? ` · ${unread} unread` : '';
+    const start = `${sanitizeDisplayText(name)}: `;
+    const words = truncateDisplay(singleLine(sanitizeDisplayText(text)), Math.max(8, cols - 6 - getDisplayWidth(start) - end.length));
+    footerPreRows.push(fitDisplayWidth(`   ${fg(color ?? tokens.accent, { bold: true })}${start}${rst}${fg(needsUser ? tokens.warning : tokens.textMuted)}${words}${end}${rst}`, cols));
   }
 
   const widgets = state.pluginWidgets ?? [];
@@ -1743,6 +1764,7 @@ export function buildScreenFrame(
     ? `Type a follow-up (queued)${throbberKey && isStopFree ? ` or press ${throbberKey.key === 'esc' ? 'Esc' : 'Ctrl+C'} to cancel` : ''}`
     : state.nextMessage
       ? `Tab: ${state.nextMessage}`
+      : assistant ? `Write to ${safeTitle}`
       : composerInnerWidth >= 53 ? 'Ask anything, or type / for commands and @ for files' : 'Ask anything, / for commands, @ for files';
 
   const composerBoxRows: string[] = [];
@@ -2209,6 +2231,7 @@ export function buildScreenFrame(
     for (const c of secretRow.controls) modalHitTargets.push({ id: `secret:${c.id}`, x: c.x, y: secretRowY, width: c.width, height: 1 });
   }
   if (!state.modal && !state.search?.active) {
+    if (assistant && shownTitle) modalHitTargets.push({ id: 'assistant-list', x: leftBaseWidth + 2, y: 0, width: getDisplayWidth(`${shownTitle}${does}`), height: 1 });
     for (const { id, offset } of openingRows) {
       const y = screenRowOf(offset);
       if (y >= 0) modalHitTargets.push({ id, x: 0, y, width: cols, height: 1 });

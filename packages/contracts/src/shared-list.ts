@@ -1,9 +1,11 @@
 /** A list that a person has on all machines of a group once it is set up on one of them, such as the connected mailboxes. */
 export interface SharedList {
   readonly name: string;
+  /** What is in it goes to each machine sealed for that one, as the keys do, and the others only hear that it is there. */
+  readonly isSealed?: true | undefined;
   /**
    * All that is in it, by its id. What is given for one goes to the other machines, so there is never a key in it, only
-   * `hasKey` when one belongs to it, which goes there with the other keys.
+   * `hasKey` when one belongs to it, which goes there with the other keys. A list that is sealed may have keys in it.
    */
   all(): ReadonlyMap<string, unknown>;
   /** One of them, as `all` gives it; undefined when it isn't there. */

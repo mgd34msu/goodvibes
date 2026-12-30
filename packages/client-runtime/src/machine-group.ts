@@ -1,5 +1,7 @@
 /** The user's machines as a group: what both apps read of it, do in it and say about it. */
 import { compareNames, typedSecret } from '@goodvibes/contracts';
+import { loadAssistant, loadProjectsEverywhere, wakeMachine } from './assistant.ts';
+import { lastUsedText } from './conversation-list.ts';
 import { StoppedWaitingError } from './not-reached.ts';
 import type { ProgramRpcCall } from './program-models.ts';
 import { isUnknownMethod } from './rpc-error.ts';
@@ -95,19 +97,47 @@ export interface WorkingMachine {
   readonly loadScore: number;
   /** Of one that was entered by hand: whether an access token of it is stored here. An older service doesn't say. */
   readonly hasToken?: boolean | undefined;
+  /** Of one of the group that isn't connected with this one: whether another one is. An older service doesn't say. */
+  readonly isOn?: boolean | undefined;
+  /** Of one that is off: when any machine of the group last heard of it. */
+  readonly lastOnAt?: number | undefined;
+  /** Of one that is off: why it can't be turned on over the network now, and what helps. */
+  readonly whyNoWake?: string | undefined;
 }
 
 export interface Machines {
   readonly group: MachineGroup;
   readonly workers: readonly WorkingMachine[];
+  /** By the ID of the machine: what its projects are called, in order. */
+  readonly projects: ReadonlyMap<string, readonly string[]>;
+  /** The assistant, once it is set up, and the machine it works on. */
+  readonly assistant?: { readonly name: string; readonly machineId: string } | undefined;
 }
 
+/** Nothing for a service that doesn't know the call, or has that feature switched off. */
+const ifKnown = <T>(asked: Promise<T>): Promise<T | undefined> => asked.catch((err: unknown) => {
+  if (isUnknownMethod(err)) return undefined;
+  throw err;
+});
+
 export async function readMachines(call: ProgramRpcCall): Promise<Machines> {
-  const [group, { nodes }] = await Promise.all([
+  const [group, { nodes }, known = [], assistant] = await Promise.all([
     readMachineGroup(call),
     call('cluster.listNodes', {}) as Promise<{ readonly nodes: readonly WorkingMachine[] }>,
+    ifKnown(loadProjectsEverywhere(call)),
+    ifKnown(loadAssistant(call)),
   ]);
-  return { group, workers: nodes };
+  const projects = new Map<string, string[]>();
+  for (const { name, machines } of known) {
+    for (const { nodeId } of machines) projects.set(nodeId, [...projects.get(nodeId) ?? [], name]);
+  }
+  for (const names of projects.values()) names.sort(compareNames);
+  return {
+    group,
+    workers: nodes,
+    projects,
+    ...(assistant?.chat && assistant.machine ? { assistant: { name: assistant.settings.name, machineId: assistant.machine.nodeId } } : {}),
+  };
 }
 
 /** Those that stand in the list only because somebody once entered them there. */
@@ -127,7 +157,7 @@ export async function readGroupOfAnother(call: ProgramRpcCall): Promise<MachineG
 }
 
 export const MACHINE_GROUP_WORDS = {
-  about: 'Machines in a group share your schedules, chat channels and never-run rules, and can take work from each other.',
+  about: 'Machines in a group share your assistant, your keys and accounts, channels, cards, schedules and never-run rules, and can take work from each other.',
   reachable: 'Reachable for the other machines',
   aboutReachable: 'They connect by themselves then. Of two machines, one that is reachable is enough.',
   port: 'Port',
@@ -146,6 +176,8 @@ export const MACHINE_GROUP_WORDS = {
   answer: 'Answer for the new machine',
   typedAnswer: 'Answer from the machine of the group',
   disconnect: 'Disconnect',
+  wake: 'Wake',
+  waking: 'Waking…',
   connectAgain: 'Connect',
   connect: 'Connect by address…',
   aboutAddress: 'As this machine reaches it: its name or number in your network, or the end of a tunnel.',
@@ -196,16 +228,33 @@ export const aboutAnswer = (newMachine: string): string => `Copy it, and paste i
 export const aboutRemovingMachine = (name: string): string =>
   `"${name}" no longer gets anything from the group. To let it in again later, make a new join key first.`;
 
-export function machineLine({ isThis, isConnected, isTried, isDisconnected }: GroupMachine): string {
+export function machineLine({ workers }: Machines, { id, isThis, isConnected, isTried, isDisconnected }: GroupMachine): string {
   if (isThis) return 'this machine';
   if (isDisconnected) return 'disconnected';
   if (isConnected) return 'connected';
+  const { isOn, lastOnAt } = workers.find((worker) => worker.id === id) ?? {};
+  if (isOn) return 'connected with another machine of the group';
+  if (lastOnAt !== undefined) return `not connected, last on ${lastUsedText(lastOnAt)}`;
   return isTried ? 'not connected; GoodVibes keeps trying' : 'not connected';
 }
 
-/** Said about the machines that have no link with this one. An address of theirs is known also when they aren't reachable. */
-export function unreachableLine({ machines, reachable }: MachineGroup): string | undefined {
-  const away = machines.filter((machine) => !machine.isThis && !machine.isConnected && !machine.isDisconnected);
+/** Said beside the machine the assistant works on. */
+export const worksHereLine = ({ assistant }: Machines, { id }: GroupMachine): string | undefined =>
+  (assistant?.machineId === id ? `${assistant.name} works here` : undefined);
+
+/** Whether the machine can be woken, and why not. Undefined for one that is on, and for a service that doesn't know of it. */
+export function wakeOf({ workers }: Machines, { id, isThis, isConnected, isDisconnected }: GroupMachine): { readonly whyNot?: string | undefined } | undefined {
+  // One the user has disconnected may well be on.
+  const worker = isThis || isConnected || isDisconnected ? undefined : workers.find((one) => one.id === id);
+  return worker?.isOn === false ? { whyNot: worker.whyNoWake } : undefined;
+}
+
+export const projectsOf = ({ projects }: Machines, { id }: GroupMachine): readonly string[] => projects.get(id) ?? [];
+
+/** Said about the machines that no machine of the group can be reached over. An address of theirs is known also when they aren't reachable. */
+export function unreachableLine({ group: { machines, reachable }, workers }: Machines): string | undefined {
+  const away = machines.filter((machine) => !machine.isThis && !machine.isConnected && !machine.isDisconnected
+    && !workers.some(({ id, isOn }) => id === machine.id && isOn));
   if (away.length === 0 || (reachable.isOn && reachable.problem)) return undefined;
   const names = away.map(({ name }) => `"${name}"`).join(', ');
   return reachable.isOn
@@ -319,6 +368,15 @@ export async function connectMachine(call: ProgramRpcCall, { id, name }: GroupMa
   const where = address === undefined ? {} : { url: machineAddress(address) };
   const { connected } = await call('cluster.mesh.connectPeer', { peerId: id, ...where }) as { readonly connected: boolean };
   return connected ? `"${name}" is connected.` : `GoodVibes connects "${name}" again as soon as one of the two reaches the other.`;
+}
+
+/** Answers when the machine is there, or when it is clear that it doesn't come. That can take minutes. */
+export async function turnOnMachine(call: ProgramRpcCall, { id, name }: GroupMachine): Promise<string> {
+  const answer = await wakeMachine(call, id);
+  if (answer.is === 'on') return `"${name}" is on.`;
+  throw new Error(answer.is === 'unreachable'
+    ? answer.why
+    : `The signal went to "${name}" again and again, and GoodVibes there has not answered. Look whether the computer has power, waits for you to sign in, or has Wake-on-LAN switched off in its BIOS.`);
 }
 
 export async function disconnectMachine(call: ProgramRpcCall, { id, name }: GroupMachine): Promise<string> {

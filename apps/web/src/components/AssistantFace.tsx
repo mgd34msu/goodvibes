@@ -2,7 +2,6 @@
 import { memo, type ReactNode } from 'react';
 import { FIGURE_COLORS, type AssistantFigureLook } from '@goodvibes/client-runtime';
 import type { AssistantLook } from '@goodvibes/contracts';
-import { FIRST_LOOK } from '@goodvibes/contracts/assistant-calls';
 import '../styles/assistant.css';
 
 /** For what stands on the figure. */
@@ -136,8 +135,9 @@ const Figure = memo(function Figure({ look, size }: { readonly look: AssistantFi
   );
 });
 
-export function AssistantFace({ look = FIRST_LOOK, picture, size, mood }: {
-  readonly look?: AssistantLook | undefined;
+export function AssistantFace({ look, picture, size, mood }: {
+  /** Until it is known there is only its place. */
+  readonly look: AssistantLook | undefined;
   /** As a data address; missing until it is loaded. */
   readonly picture?: string | undefined;
   readonly size: number;
@@ -145,7 +145,7 @@ export function AssistantFace({ look = FIRST_LOOK, picture, size, mood }: {
 }) {
   return (
     <span className="gv-face" data-mood={mood} style={{ width: size, height: size }} aria-hidden="true">
-      {look.kind === 'figure' ? <Figure look={look} size={size} />
+      {look?.kind === 'figure' ? <Figure look={look} size={size} />
         : picture ? <img src={picture} width={size} height={size} alt="" /> : <span className="gv-face-empty" />}
     </span>
   );

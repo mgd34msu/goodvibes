@@ -21,6 +21,8 @@ export const LOOKS_AT_EVERYTHING: AssistantLooksAt = { mail: true, calendar: tru
 /** The time the daily briefing comes at until the user chooses another one. */
 export const BRIEFING_TIME = '08:00';
 
+export { ASSISTANT_CHAT_ID } from './assistant-chat.ts';
+
 /** Those that aren't over. */
 export const isOpenItem = ({ state }: { readonly state: AssistantItemState }): boolean => state !== 'done' && state !== 'dropped';
 

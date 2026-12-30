@@ -59,7 +59,7 @@ export function assistantLine(state: AssistantState, isAnswering: boolean, now =
     : first ? `${first.title}${more.length > 0 ? ` and ${more.length} more` : ''}`
       : settings.isPaused ? 'Paused, it only answers'
         // Within a day the time alone says when
-        : nextLookAt !== undefined && nextLookAt > now ? `Looks again ${nextLookAt - now < DAY_MS ? `at ${clockTime(nextLookAt)}` : momentText(nextLookAt, now)}` : '';
+        : nextLookAt !== undefined && nextLookAt > now ? `Next look ${nextLookAt - now < DAY_MS ? clockTime(nextLookAt) : momentText(nextLookAt, now)}` : '';
   const on = machine && !machine.isThisOne ? `On ${machine.name}` : '';
   return [does, on].filter(Boolean).join(' · ');
 }

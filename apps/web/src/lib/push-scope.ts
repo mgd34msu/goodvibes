@@ -1,4 +1,5 @@
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { ASSISTANT_CHAT_ID } from '@goodvibes/contracts/assistant-chat';
 import { safeGetLocalStorage } from './safe-browser.ts';
 
 export const PUSH_DEVICE_ID_KEY = 'gv_push_device_id';
@@ -52,6 +53,11 @@ export function resolvePushHostScope(
   const raw = route.httpBaseUrl || route.url;
   return raw ? normalizePushScopeString(raw) : null;
 }
+
+/** The page is on another machine of the group because its own is off. Both have the same assistant, and nothing else in common. */
+let standsIn = false;
+export const notePageStandsIn = (is: boolean): void => { standsIn = is; };
+export const isAssistantHereToo = (route: string): boolean => standsIn && route.includes(`/${ASSISTANT_CHAT_ID}`);
 
 export function getPushOwnerScope(): string | null {
   return safeGetLocalStorage(PUSH_OWNER_SCOPE_KEY)?.trim() || null;

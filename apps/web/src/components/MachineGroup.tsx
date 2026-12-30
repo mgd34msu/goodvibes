@@ -26,6 +26,7 @@ import {
   MACHINE_GROUP_WORDS as WORDS,
   machineLine,
   makeNewJoinKey,
+  projectsOf,
   readGroupOfAnother,
   readMachines,
   removeEnteredByHand,
@@ -36,9 +37,12 @@ import {
   storeAccessToken,
   tokenFieldOf,
   tokenLine,
+  turnOnMachine,
   typedPort,
   unreachableLine,
+  wakeOf,
   whyNotDone,
+  worksHereLine,
   type GoodVibesClient,
   type GroupMachine,
   type MachineGroup as Group,
@@ -284,10 +288,49 @@ function LetIn({ call, others, knownKey, isOff, act, onNotify, onDone }: {
   );
 }
 
-function MachineRow({ machine, worker, isOff, onConnect, onDisconnect, onWork, onRename, onRemove }: {
+/** Takes minutes, so nothing else on the page waits for it. */
+function WakeButton({ client, call, machine, isOff, onNotify, onDone }: {
+  readonly client: GoodVibesClient | null;
+  readonly call: ProgramRpcCall;
   readonly machine: GroupMachine;
+  readonly isOff: boolean;
+  readonly onNotify: Notify;
+  readonly onDone: () => void;
+}) {
+  const { act, isBusy } = useAct(client, onNotify);
+  return (
+    <button
+      type="button"
+      className="gv-btn"
+      disabled={isOff || isBusy}
+      aria-label={`${WORDS.wake} ${machine.name}`}
+      onClick={() => void act(() => turnOnMachine(call, machine)).then(onDone)}
+    >
+      {isBusy ? WORDS.waking : WORDS.wake}
+    </button>
+  );
+}
+
+/** What there is on a machine, also on one that is off. */
+function ProjectsThere({ names, machine }: { readonly names: readonly string[]; readonly machine: string }) {
+  const [isOpen, setOpen] = useState(false);
+  return (
+    <div className="gv-muted" style={{ ...SMALL, overflowWrap: 'anywhere' }}>
+      <button type="button" className="gv-btn" aria-expanded={isOpen} aria-label={`Projects on ${machine}`} onClick={() => setOpen((now) => !now)}>
+        {names.length === 1 ? '1 project' : `${names.length} projects`}
+      </button>
+      {isOpen && <div style={{ marginTop: 4 }}>{names.join(', ')}</div>}
+    </div>
+  );
+}
+
+function MachineRow({ machine, machines, worker, isOff, wake, onConnect, onDisconnect, onWork, onRename, onRemove }: {
+  readonly machine: GroupMachine;
+  readonly machines: Machines;
   readonly worker: WorkingMachine | undefined;
   readonly isOff: boolean;
+  /** The button that turns it on. */
+  readonly wake: ReactNode;
   /** Without an address wherever it can be reached. Settles with whether that worked. */
   readonly onConnect: (address?: string) => Promise<boolean>;
   readonly onDisconnect: () => void;
@@ -300,13 +343,18 @@ function MachineRow({ machine, worker, isOff, onConnect, onDisconnect, onWork, o
   const [newName, setNewName] = usePlaceState<string | undefined>(`typed.machines.name ${machine.id}`, undefined);
   const { name, isThis, isConnected, isDisconnected } = machine;
   const isAway = !isConnected && !isDisconnected;
+  const waking = wakeOf(machines, machine);
+  const projects = projectsOf(machines, machine);
+  const assistant = worksHereLine(machines, machine);
   return (
     <div className="gv-dest-stack" data-row={machine.id} style={{ gap: 4 }}>
       <div className="gv-row-between" style={SMALL}>
         <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-          <strong>{name}</strong> <span className={isThis || isConnected ? 'gv-muted' : undefined}>{machineLine(machine)}</span>
+          <strong>{name}</strong> <span className={isThis || isConnected ? 'gv-muted' : undefined}>{machineLine(machines, machine)}</span>
+          {assistant && <span className="gv-muted">. {assistant}.</span>}
         </span>
         <span className="gv-row-wrap" style={{ justifyContent: 'flex-end' }}>
+          {waking && waking.whyNot === undefined && wake}
           {!isThis && isDisconnected && (
             <button type="button" className="gv-btn" disabled={isOff} aria-label={`Connect ${name}`} onClick={() => void onConnect()}>{WORDS.connectAgain}</button>
           )}
@@ -332,6 +380,8 @@ function MachineRow({ machine, worker, isOff, onConnect, onDisconnect, onWork, o
           onSave={() => void onRename(newName).then((isDone) => { if (isDone) setNewName(undefined); })}
         />
       )}
+      {waking?.whyNot && <div className="gv-muted" style={SMALL}>{waking.whyNot}</div>}
+      {projects.length > 0 && <ProjectsThere names={projects} machine={name} />}
       {worker && (
         <label className="gv-row" style={SMALL}>
           <Switch label={`${WORDS.takesWork}: ${name}`} isOn={!worker.draining} disabled={isOff} onChange={() => onWork(worker)} />
@@ -531,7 +581,7 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
   const group = machines?.group;
   const isInGroup = group?.name !== undefined;
   const strangers = machines ? enteredByHand(machines) : [];
-  const unreachable = group && unreachableLine(group);
+  const unreachable = machines && unreachableLine(machines);
   const keyShown = shownKey !== undefined && (
     <div className="gv-dest-stack" style={{ gap: 4 }}>
       <div style={SMALL}>{WORDS.shownKey}</div>
@@ -554,15 +604,17 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
           {open === 'join' && !isOlder && <JoinGroup call={call} others={others} isOff={isOff} act={change} onNotify={onNotify} onDone={close} />}
         </>
       )}
-      {group && isInGroup && (
+      {machines && group && isInGroup && (
         <>
           {keyShown}
           {group.machines.map((machine) => (
             <MachineRow
               key={machine.id}
               machine={machine}
-              worker={machines?.workers.find(({ id }) => id === machine.id)}
+              machines={machines}
+              worker={machines.workers.find(({ id }) => id === machine.id)}
               isOff={isOff}
+              wake={<WakeButton client={client} call={call} machine={machine} isOff={!isConnected} onNotify={onNotify} onDone={() => read({ isChanged: true })} />}
               onConnect={(address) => change(() => connectMachine(call, machine, address))}
               onDisconnect={() => void change(() => disconnectMachine(call, machine))}
               onWork={(worker) => void change(() => changeTakesWork(call, worker, machine.name))}

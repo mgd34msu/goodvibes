@@ -478,6 +478,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly getClusterRoutes?: (() => unknown) | undefined;
   readonly onPeerLinksReady?: ((store: PeerLinkStore | null) => void) | undefined;
   readonly onDevicePaired?: (() => void) | undefined;
+  /** Hears when devices came from another machine of the group, or were removed there. */
+  readonly onDevicesOfGroup?: (() => void) | undefined;
   readonly onDeviceRevoked?: ((deviceId: string, authKind?: 'device' | 'peer') => void) | undefined;
   readonly getCallerPrincipal?: (() => import('@goodvibes/mod-remote-access').RemoteAccessCallerPrincipal | undefined) | undefined;
   readonly onTriggersReady?: ((engine: TriggerEngine | null) => void) | undefined;
@@ -1747,6 +1749,8 @@ export function createDefaultOptInCatalog(deps: {
           isStillSo: deps.noticeHooks?.isStillSo,
           onArrived: deps.noticeHooks?.onArrived,
           onUndelivered: deps.noticeHooks?.onUndelivered,
+          shareList: deps.shareList,
+          onDevicesOfGroup: deps.onDevicesOfGroup,
         },
       );
       return {

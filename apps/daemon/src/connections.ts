@@ -232,9 +232,10 @@ export class Connections {
   /** The connections as the other machines of the group have them too. A server on this computer is not on the others. */
   shared(onPut: () => void): SharedList {
     const { path, native, secrets, isTaken, onChanged } = this.options;
+    const isOnlyHere = ({ spec }: ConnectionEntry): boolean => !spec || isThisComputer(new URL(spec.defaultBaseUrl).hostname);
     const entries = (): ReadonlyMap<string, SharedConnection> => new Map(readConnectionFile(path).entries.flatMap((entry) => {
-      const { id, name, address, format, keyName, models, unchecked, spec } = entry;
-      if (!spec || isThisComputer(new URL(spec.defaultBaseUrl).hostname)) return [];
+      const { id, name, address, format, keyName, models, unchecked } = entry;
+      if (isOnlyHere(entry)) return [];
       return [[id, {
         name, address, format, models: [...models], hasKey: secrets.has(connectionKeyName(id)),
         ...(keyName === undefined ? {} : { keyName }), ...(unchecked ? { unchecked } : {}),
@@ -259,6 +260,9 @@ export class Connections {
         return 'put';
       }),
       remove: async (id) => { if (isThere(id)) await this.remove(id); },
+      isOnlyHere: (id) => readConnectionFile(path).entries.some((entry) => entry.id === id && isOnlyHere(entry)),
+      ofKey: (name) => (name.startsWith('provider.connection.')
+        ? readConnectionFile(path).entries.find(({ id }) => connectionKeyName(id) === name)?.id : undefined),
       onPut,
     };
   }

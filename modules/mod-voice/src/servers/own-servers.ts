@@ -94,7 +94,6 @@ export class OwnServers {
     const address = speechServerAddress(typed);
     if (!URL.canParse(address)) throw new Error('This is no address. Write it like 192.168.1.20:8000 or https://speech.example.com.');
     const before = this.find(id);
-    if (key !== undefined) await this.kept.setKey(id, key);
     const isSame = before?.address === address;
     const server: SpeechServer = {
       id,
@@ -102,7 +101,20 @@ export class OwnServers {
       address,
       ...(isSame && before.can ? { can: before.can } : {}),
     };
-    this.store(before ? this.all().map((one) => (one.id === id ? server : one)) : [...this.all(), server]);
+    const write = (as: SpeechServer): void => this.store(this.find(id) ? this.all().map((one) => (one.id === id ? as : one)) : [...this.all(), as]);
+    if (before && key !== undefined) {
+      // The address first: it decides whether the other machines get the key too.
+      write(server);
+      try {
+        await this.kept.setKey(id, key);
+      } catch (err) {
+        write(before);
+        throw err;
+      }
+    } else {
+      if (key !== undefined) await this.kept.setKey(id, key);
+      write(server);
+    }
     if (!isSame || key !== undefined) {
       this.problems.delete(id);
       this.looks.delete(id);

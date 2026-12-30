@@ -48,6 +48,7 @@ export * from './assistant.ts';
 export * from './shared-list.ts';
 export * from './autonomy.ts';
 export * from './branch-names.ts';
+export * from './changes-by-part.ts';
 export * from './changing-lists.ts';
 export * from './chat-state.ts';
 export * from './code-fence.ts';

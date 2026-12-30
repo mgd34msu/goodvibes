@@ -6,6 +6,7 @@ import {
   AssistantPictureSchema,
   assistantRoute,
   firstChars,
+  isTimeZone,
   shortTitle,
   userTimeZone,
   type AssistantPicture,
@@ -53,7 +54,8 @@ export interface AssistantParts {
   readonly channelReplies: Pick<ChannelReplies, 'tell' | 'takeUp'>;
 }
 
-const timeZoneOf = ({ live }: AssistantParts['daemon']): string => userTimeZone(live.ownerProfileStore?.get()?.timezone);
+const timeZoneOf = ({ live, assistantMachines }: AssistantParts['daemon']): string =>
+  userTimeZone([live.ownerProfileStore?.get()?.timezone?.trim(), assistantMachines.mainZone()].find((zone) => zone !== undefined && isTimeZone(zone)));
 
 /** Makes its chat, or opens the one that is there. */
 function openChat({ sink, engine, dataDir }: AssistantParts['daemon'], name: string): { readonly sessionId: string; readonly projectId: string } {

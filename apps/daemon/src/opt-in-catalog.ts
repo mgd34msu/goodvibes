@@ -1423,6 +1423,7 @@ export function createDefaultOptInCatalog(deps: {
           isKnownSession: resolveEffectiveIsKnownSession(),
           resolveCallerSessionId: deps.resolveCallerSessionId ?? (() => requestPrincipalStorage.getStore()?.sessionId),
           judgmentPort: deps.judgmentPort,
+          shareList: deps.shareList,
         },
       );
     }),

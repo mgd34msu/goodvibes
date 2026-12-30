@@ -1,5 +1,5 @@
 /** The connected mailboxes as the other machines of the group have them too. Their sign-ins go there with the other keys. */
-import { isThisComputer, type SharedList } from '@goodvibes/contracts';
+import { entryOfKey, isThisComputer, type SharedList } from '@goodvibes/contracts';
 import { z } from 'zod';
 import type { EmailAccountRecord } from './accounts.ts';
 import type { EmailService } from './service.ts';
@@ -41,6 +41,11 @@ export function sharedMailboxes(service: () => EmailService, onPut: (ids: readon
       return 'put';
     },
     remove: (id) => { service().removeAccount(id); },
+    isOnlyHere: (id) => {
+      const account = service().accounts.getAccount(id);
+      return account !== null && isOnlyHere(account);
+    },
+    ofKey: entryOfKey('email.account.', (id) => service().accounts.getAccount(id) !== null),
     onPut,
   };
 }

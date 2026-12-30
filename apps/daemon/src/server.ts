@@ -1970,6 +1970,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       collectDriverMcpSpecs: () => [],
       narrowSessionCeiling: () => {},
       spawnDelegatedSession: async () => { throw new Error('Turn pipeline not initialized'); },
+      useOwnTool: async () => { throw new Error('Turn pipeline not initialized'); },
     };
     daemonCtxRef = daemonCtx;
     attachDistributedAndExecutionServices(daemonCtx, cleanupRefs);
@@ -1995,6 +1996,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     clearCoreToolSessionRef = turnPipeline.clearCoreToolSession;
     daemonCtx.narrowSessionCeiling = turnPipeline.narrowSessionCeiling;
     daemonCtx.spawnDelegatedSession = turnPipeline.spawnDelegatedSession;
+    daemonCtx.useOwnTool = turnPipeline.useOwnTool;
 
     turnPipeline.wireLifecycleHooks();
     turnPipeline.registerCoreTools();

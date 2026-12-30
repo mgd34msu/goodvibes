@@ -109,6 +109,7 @@ import type { LentDevices } from './lent-devices.ts';
 import type { ModelChoices } from './model-choices.ts';
 import type { ContextEdits } from './model-conversation.ts';
 import type { NextMessages } from './next-message.ts';
+import type { UseOwnTool } from './own-tools.ts';
 import type { OwnTurns } from './own-turns.ts';
 import type { OutsidePrograms } from './outside-programs.ts';
 import type { ProgramActivities } from './program-activity.ts';
@@ -789,6 +790,8 @@ export interface DaemonContext {
     extraOverrides?: NarrowSessionCeilingOverrides,
   ) => void;
   spawnDelegatedSession: (req: SpawnDelegatedSessionRequest) => Promise<SpawnDelegatedSessionResult>;
+  /** Runs one of GoodVibes' own tools for an outside program, judged as it is for GoodVibes' own agent. */
+  useOwnTool: UseOwnTool;
   // Distributed cluster, handoff v2, share/rooms, and OIDC services
   clusterBridges?: DaemonClusterBridges | undefined;
   handoffV2?: DaemonHandoffV2Service | undefined;

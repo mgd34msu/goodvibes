@@ -72,6 +72,9 @@ import {
   toolAttachments,
   toolFailureText,
   type EndedCommand,
+  type ScriptCall,
+  type ToolExecutionContext,
+  type ToolRunOutput,
 } from '@goodvibes/tools-core';
 import {
   askGitBeforehand, assertLeadsWhereAdded, escapesRelative, notesOnChanges, realPath, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
@@ -95,6 +98,7 @@ import {
   writeSessionCeiling,
 } from './auth-principals.ts';
 import { GO_ON_AFTER_RESTART, lastReplyText, leftOff } from './after-restart.ts';
+import { keepToolFile } from './arriving-files.ts';
 import { replyAsAsked } from './asked-program-reply.ts';
 import { MAX_IN_A_ROW } from './cut-off-work.ts';
 import { holdToStartedFrom, StartedFromSchema } from './cluster-started-from.ts';
@@ -121,6 +125,7 @@ import type { SessionWaits } from './session-waits.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
 import { instructionsHash, knownPosition, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
+import { aboutOwnTools, isForOwnTool, labelOfOwnCall, type UseOwnTool } from './own-tools.ts';
 import { asHistory } from './own-turns.ts';
 import { CHAT_IS_PAUSED, conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 import { connectionTools } from './rpc-connections.ts';
@@ -302,6 +307,7 @@ export interface DaemonTurnPipeline {
   readonly runWorkflowToolInDaemon: WorkflowToolRunner;
   /** An agent gets to read what the steps of a run said: what they have read from outside, it has too. */
   readonly noteRunRead: (sessionId: string, runId: string, text: string) => void;
+  readonly useOwnTool: UseOwnTool;
 }
 
 export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipeline {
@@ -1049,6 +1055,176 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     });
   };
 
+  /**
+   * Runs a tool that a script, or an outside program that works as the assistant, asks for, through the full
+   * `engine.gateToolAction` (hooks, turnInputParty, goodvibesHomes, PolicyGate). `more` is what hooks add for the model.
+   */
+  const useToolFor = async (
+    toolName: string,
+    args: Record<string, unknown>,
+    ctx: ToolExecutionContext,
+    call: ScriptCall,
+    { callId, what }: { readonly callId: string; readonly what: string },
+  ): Promise<{ readonly out: ToolRunOutput; readonly more: string }> => {
+    const tool = tools.get(toolName, ctx.sessionId);
+    if (!tool) throw new Error(`Unknown tool "${toolName}"`);
+    const repaired = await tools.prepareArguments(toolName, args, { judgmentPort: ctx.judgmentPort, signal: ctx.signal, sessionId: ctx.sessionId });
+    const parsed = readToolInput(tool.inputSchema, repaired.args);
+    const { additionalWorkspaceRoots } = ctx;
+    const desc = await call.begin(tool, () =>
+      tool.describeActivity(parsed, { sessionId: ctx.sessionId, workspaceRoot: ctx.workspaceRoot, additionalWorkspaceRoots }));
+    const sess = sink.getSession(ctx.sessionId);
+    const rawInputObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+    const hasCommands = Boolean(desc.command?.trim()) || extractHarnessApprovalTargets({
+      toolName: tool.name,
+      riskClass: tool.riskClass,
+      command: desc.command,
+      rawInput: rawInputObj,
+      ownsItsInput: tool.ownsItsInput,
+    }).commands.length > 0;
+    const riskClass = resolveEffectiveHarnessRiskClass(tool.riskClass, hasCommands, hasHarnessWritePayload(rawInputObj));
+    const unverifiable = detectUnverifiableCommand({
+      toolName: tool.name,
+      riskClass,
+      command: desc.command,
+      rawInput: rawInputObj,
+      ownsItsInput: tool.ownsItsInput,
+    });
+    const taintSpec = rawInputObj ? extractOutgoingTaintSpecForTool(tool.name, rawInputObj) : undefined;
+    const ownerEmail = live.ownerProfileStore?.get()?.email?.trim();
+    reclampSessionCeilingForLiveGlobal(sink, engine, policy, ctx.sessionId);
+    const party = engine.getSessionOverrides(ctx.sessionId)?.turnInputParty;
+    const asked: Parameters<typeof engine.gateToolAction>[0] = {
+      sessionId: ctx.sessionId,
+      turnId: sess?.activeTurnId ?? 'codemode',
+      callId,
+      workspaceRoot: ctx.workspaceRoot,
+      toolName: tool.name,
+      riskClass,
+      summary: desc.label,
+      ...(desc.command !== undefined ? { command: desc.command } : {}),
+      ...(desc.targetPaths !== undefined ? { targetPaths: desc.targetPaths } : {}),
+      placesThere: desc.placesThere,
+      temporaryFolders: desc.temporaryFolders,
+      whyNot: desc.whyNot,
+      rawInput: rawInputObj,
+      describe: (input) => describeCall(tool, input, { sessionId: ctx.sessionId, workspaceRoot: ctx.workspaceRoot, additionalWorkspaceRoots, signal: ctx.signal }),
+      ownsItsInput: tool.ownsItsInput,
+      rawCommandUnverifiable: unverifiable,
+      ...(party ? { turnInputParty: party } : {}),
+      ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
+      ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
+      ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
+      ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
+      goodvibesHomes: [dataDir],
+      sandboxed: await hasOsContainment() && !isSandboxOff(),
+      canIsolateNetwork: await hasOsContainment(),
+      autonomous: isUnattended(ctx.sessionId),
+      signal: ctx.signal,
+    };
+    const gate = await call.judged((cardTurn) => engine.gateToolAction({ ...asked, cardTurn }));
+    if (!gate.allowed) {
+      throw new Error(gate.deniedByUser ? `The user denied "${tool.name}".` : `${what} "${tool.name}" blocked by policy: ${gate.reason}`);
+    }
+    const effectiveArgs = gate.updatedInput
+      ? readToolInput(tool.inputSchema, gate.updatedInput)
+      : parsed;
+    const requireOsContainment = ctx.requireOsContainment || policy.requiresOsContainment();
+    const allowNetworkOnce = gate.allowNetworkOnce === true && gate.isolateNetwork === false && ctx.isolateNetwork !== true;
+    const mustIsolateNetwork = !allowNetworkOnce && (ctx.isolateNetwork === true || gate.isolateNetwork === true);
+    const { isolateNetwork: _ignoredIsolateNetwork, ...baseCtx } = ctx;
+    const startedAt = Date.now();
+    const called = {
+      toolName: tool.name,
+      cwd: ctx.workspaceRoot,
+      sessionId: ctx.sessionId,
+      input: gate.updatedInput ?? rawInputObj,
+      effectClass: tool.riskClass,
+      signal: resolveHookSignal(sess?.activeTurnId ?? undefined, ctx.signal, ctx.sessionId),
+    };
+    const recordSpan = (status: 'ok' | 'error', endedAt: number): void => {
+      live.observeService?.recordSpan({
+        name: `tool.${tool.name}`,
+        kind: 'tool',
+        startTimeMs: startedAt,
+        endTimeMs: endedAt,
+        status,
+        attributes: {
+          'session.id': ctx.sessionId,
+          'tool.name': tool.name,
+          'duration.ms': Math.max(0, endedAt - startedAt),
+        },
+      });
+    };
+    let out: ToolRunOutput;
+    try {
+      out = await tool.execute(effectiveArgs, {
+        ...baseCtx,
+        judged: {
+          targetPaths: desc.targetPaths ?? [],
+          again: ({ label, ...found }) => call.judged(
+            (cardTurn) => engine.gateToolAction({ ...asked, rawInput: called.input, describe: undefined, whyNot: undefined, summary: label, ...found, cardTurn }),
+          ),
+        },
+        ...(requireOsContainment ? { requireOsContainment: true } : {}),
+        ...(allowNetworkOnce ? { isolateNetwork: false } : mustIsolateNetwork ? { isolateNetwork: true } : {}),
+        confirmedByUser: gate.confirmedByUser,
+      });
+    } catch (execErr) {
+      const endedAt = Date.now();
+      const thrownMsg = execErr instanceof Error ? execErr.message : String(execErr);
+      await runHooksAfterTool({ ...called, status: 'error', summary: firstChars(thrownMsg, 300), error: thrownMsg });
+      recordSpan('error', endedAt);
+      throw new Error(thrownMsg);
+    }
+    const endedAt = Date.now();
+    if (out.ok && (tool.name === 'write' || tool.name === 'edit' || tool.name === 'multi_edit' || tool.name === 'undo_edit' || tool.writesPath)) {
+      const reindexInput = tool.name === 'undo_edit' && out.summary ? { path: out.summary } : effectiveArgs;
+      codeIndexSchedulers.get(resolve(ctx.workspaceRoot))?.notifyToolWrite(reindexInput);
+      const argPath = effectiveArgs && typeof effectiveArgs === 'object' && !Array.isArray(effectiveArgs)
+        && typeof (effectiveArgs as Record<string, unknown>)['path'] === 'string'
+        ? (effectiveArgs as Record<string, unknown>)['path'] as string
+        : undefined;
+      const writtenRel = tool.name === 'undo_edit' ? (out.summary ?? argPath) : (argPath ?? out.summary);
+      if (writtenRel) live.watchersRegistry?.noteOwnWrite(resolve(ctx.workspaceRoot, writtenRel));
+    }
+    const told = await runHooksAfterTool({
+      ...called,
+      status: out.ok ? 'done' : 'error',
+      summary: out.summary ?? desc.detail ?? desc.label,
+      error: out.ok ? undefined : out.error || out.output || `Tool "${tool.name}" failed`,
+    });
+    recordSpan(out.ok ? 'ok' : 'error', endedAt);
+    const added = [gate.additionalContext, told].filter(Boolean);
+    return { out, more: added.length > 0 ? `\n\n[Hook context]\n${added.join('\n')}` : '' };
+  };
+
+  const useOwnTool: UseOwnTool = async ({ sessionId, toolName, input, callId, signal, onProgress }) => {
+    const folders = daemon.execution?.getSessionWorkspaceContext(sessionId);
+    const { out, more } = await useToolFor(toolName, input, {
+      sessionId,
+      workspaceRoot: folders?.primaryCwd ?? dataDir,
+      ...(folders?.additionalWorkspaceRoots.length ? { additionalWorkspaceRoots: folders.additionalWorkspaceRoots } : {}),
+      ...(folders?.readOnlyWorkspaceRoots.length ? { readOnlyWorkspaceRoots: folders.readOnlyWorkspaceRoots } : {}),
+      ...(isReadOnlySession({ engine, sink, policy }, sessionId) ? { isReadOnlySession: true } : {}),
+      workingCopiesDir: workingCopiesDir(dataDir, sessionId),
+      signal,
+      ...(onProgress ? { onProgress } : {}),
+      keepFile: (name, bytes) => keepToolFile(dataDir, sessionId, name, bytes),
+      exposure,
+      taintLedger: policy.taintLedger,
+      judgmentPort: live.currentJudgmentPort,
+      ...(isSandboxOff() ? { isSandboxOff: true } : {}),
+    }, {
+      // A program makes its calls when it wants them: none waits for another one, and neither do their cards.
+      begin: async (_tool, describe) => describe(),
+      judged: (judge) => judge(async () => false),
+    }, { callId: callId ?? `own_${randomUUID()}`, what: 'Tool' });
+    return more ? { ...out, output: `${out.output}${more}` } : out;
+  };
+
   const registerCoreTools = (): void => {
     tools.sessionFiles = {
       contextOf: (sessionId) => {
@@ -1254,165 +1430,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     tools.registerAll(createCodebaseTools(getCodeIndexForWorkspace));
     if (daemon.connections) tools.registerAll(connectionTools(daemon.connections));
 
-    // QuickJS-WASM codemode tools routed through full `engine.gateToolAction` (hooks, turnInputParty, goodvibesHomes, PolicyGate)
+    // QuickJS-WASM codemode tools
     tools.registerAll(
       createCodemodeTools({
         registry: tools,
         journal: sink,
         memory: sink.toolMemory,
         invokeTool: async (toolName, args, ctx, call) => {
-          const tool = tools.get(toolName, ctx.sessionId);
-          if (!tool) throw new Error(`Unknown tool "${toolName}"`);
-          const repaired = await tools.prepareArguments(toolName, args, { judgmentPort: ctx.judgmentPort, signal: ctx.signal, sessionId: ctx.sessionId });
-          const parsed = readToolInput(tool.inputSchema, repaired.args);
-          const { additionalWorkspaceRoots } = ctx;
-          const desc = await call.begin(tool, () =>
-            tool.describeActivity(parsed, { sessionId: ctx.sessionId, workspaceRoot: ctx.workspaceRoot, additionalWorkspaceRoots }));
-          const sess = sink.getSession(ctx.sessionId);
-          const rawInputObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-            ? (parsed as Record<string, unknown>)
-            : undefined;
-          const codemodeHasCommands = Boolean(desc.command?.trim()) || extractHarnessApprovalTargets({
-            toolName: tool.name,
-            riskClass: tool.riskClass,
-            command: desc.command,
-            rawInput: rawInputObj,
-            ownsItsInput: tool.ownsItsInput,
-          }).commands.length > 0;
-          const codemodeRiskClass = resolveEffectiveHarnessRiskClass(
-            tool.riskClass,
-            codemodeHasCommands,
-            hasHarnessWritePayload(rawInputObj),
-          );
-          const codemodeUnverifiable = detectUnverifiableCommand({
-            toolName: tool.name,
-            riskClass: codemodeRiskClass,
-            command: desc.command,
-            rawInput: rawInputObj,
-            ownsItsInput: tool.ownsItsInput,
-          });
-          const taintSpec = rawInputObj ? extractOutgoingTaintSpecForTool(tool.name, rawInputObj) : undefined;
-          const ownerEmail = live.ownerProfileStore?.get()?.email?.trim();
-          reclampSessionCeilingForLiveGlobal(sink, engine, policy, ctx.sessionId);
-          const codemodeParty = engine.getSessionOverrides(ctx.sessionId)?.turnInputParty;
-          const asked: Parameters<typeof engine.gateToolAction>[0] = {
-            sessionId: ctx.sessionId,
-            turnId: sess?.activeTurnId ?? 'codemode',
-            callId: `cm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
-            workspaceRoot: ctx.workspaceRoot,
-            toolName: tool.name,
-            riskClass: codemodeRiskClass,
-            summary: desc.label,
-            ...(desc.command !== undefined ? { command: desc.command } : {}),
-            ...(desc.targetPaths !== undefined ? { targetPaths: desc.targetPaths } : {}),
-            placesThere: desc.placesThere,
-            temporaryFolders: desc.temporaryFolders,
-            whyNot: desc.whyNot,
-            rawInput: rawInputObj,
-            describe: (input) => describeCall(tool, input, { sessionId: ctx.sessionId, workspaceRoot: ctx.workspaceRoot, additionalWorkspaceRoots, signal: ctx.signal }),
-            ownsItsInput: tool.ownsItsInput,
-            rawCommandUnverifiable: codemodeUnverifiable,
-            ...(codemodeParty ? { turnInputParty: codemodeParty } : {}),
-            ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
-            ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
-            ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
-            ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
-            goodvibesHomes: [dataDir],
-            sandboxed: await hasOsContainment() && !isSandboxOff(),
-            canIsolateNetwork: await hasOsContainment(),
-            autonomous: isUnattended(ctx.sessionId),
-            signal: ctx.signal,
-          };
-          const gate = await call.judged((cardTurn) => engine.gateToolAction({ ...asked, cardTurn }));
-          if (!gate.allowed) {
-            throw new Error(gate.deniedByUser ? `The user denied "${tool.name}".` : `Codemode sub-tool "${tool.name}" blocked by policy: ${gate.reason}`);
-          }
-          const effectiveArgs = gate.updatedInput
-            ? readToolInput(tool.inputSchema, gate.updatedInput)
-            : parsed;
-          const requireOsContainment = ctx.requireOsContainment || policy.requiresOsContainment();
-          const allowSubToolNetworkOnce = gate.allowNetworkOnce === true && gate.isolateNetwork === false && ctx.isolateNetwork !== true;
-          const mustIsolateNetwork = !allowSubToolNetworkOnce && (ctx.isolateNetwork === true || gate.isolateNetwork === true);
-          const { isolateNetwork: _ignoredIsolateNetwork, ...baseCtx } = ctx;
-          const subToolStartedAt = Date.now();
-          const called = {
-            toolName: tool.name,
-            cwd: ctx.workspaceRoot,
-            sessionId: ctx.sessionId,
-            input: gate.updatedInput ?? rawInputObj,
-            effectClass: tool.riskClass,
-            signal: resolveHookSignal(sess?.activeTurnId ?? undefined, ctx.signal, ctx.sessionId),
-          };
-          let out: Awaited<ReturnType<typeof tool.execute>>;
-          try {
-            out = await tool.execute(effectiveArgs, {
-              ...baseCtx,
-              judged: {
-                targetPaths: desc.targetPaths ?? [],
-                again: ({ label, ...found }) => call.judged(
-                  (cardTurn) => engine.gateToolAction({ ...asked, rawInput: called.input, describe: undefined, whyNot: undefined, summary: label, ...found, cardTurn }),
-                ),
-              },
-              ...(requireOsContainment ? { requireOsContainment: true } : {}),
-              ...(allowSubToolNetworkOnce ? { isolateNetwork: false } : mustIsolateNetwork ? { isolateNetwork: true } : {}),
-              confirmedByUser: gate.confirmedByUser,
-            });
-          } catch (execErr) {
-            const toolEndMs = Date.now();
-            const thrownMsg = execErr instanceof Error ? execErr.message : String(execErr);
-            await runHooksAfterTool({ ...called, status: 'error', summary: firstChars(thrownMsg, 300), error: thrownMsg });
-            if (live.observeService) {
-              live.observeService.recordSpan({
-                name: `tool.${tool.name}`,
-                kind: 'tool',
-                startTimeMs: subToolStartedAt,
-                endTimeMs: toolEndMs,
-                status: 'error',
-                attributes: {
-                  'session.id': ctx.sessionId,
-                  'tool.name': tool.name,
-                  'duration.ms': Math.max(0, toolEndMs - subToolStartedAt),
-                },
-              });
-            }
-            throw new Error(thrownMsg);
-          }
-          const toolEndMs = Date.now();
-          if (out.ok && (tool.name === 'write' || tool.name === 'edit' || tool.name === 'multi_edit' || tool.name === 'undo_edit' || tool.writesPath)) {
-            const reindexInput = tool.name === 'undo_edit' && out.summary ? { path: out.summary } : effectiveArgs;
-            codeIndexSchedulers.get(resolve(ctx.workspaceRoot))?.notifyToolWrite(reindexInput);
-            const argPath = effectiveArgs && typeof effectiveArgs === 'object' && !Array.isArray(effectiveArgs)
-              && typeof (effectiveArgs as Record<string, unknown>)['path'] === 'string'
-              ? (effectiveArgs as Record<string, unknown>)['path'] as string
-              : undefined;
-            const writtenRel = tool.name === 'undo_edit' ? (out.summary ?? argPath) : (argPath ?? out.summary);
-            if (writtenRel) live.watchersRegistry?.noteOwnWrite(resolve(ctx.workspaceRoot, writtenRel));
-          }
-          const told = await runHooksAfterTool({
-            ...called,
-            status: out.ok ? 'done' : 'error',
-            summary: out.summary ?? desc.detail ?? desc.label,
-            error: out.ok ? undefined : out.error || out.output || `Tool "${tool.name}" failed`,
-          });
-          if (live.observeService) {
-            live.observeService.recordSpan({
-              name: `tool.${tool.name}`,
-              kind: 'tool',
-              startTimeMs: subToolStartedAt,
-              endTimeMs: toolEndMs,
-              status: out.ok ? 'ok' : 'error',
-              attributes: {
-                'session.id': ctx.sessionId,
-                'tool.name': tool.name,
-                'duration.ms': Math.max(0, toolEndMs - subToolStartedAt),
-              },
-            });
-          }
-          if (!out.ok) throw new Error(toolFailureText(tool.name, out));
-          const contextParts = [gate.additionalContext, told].filter(Boolean);
-          return contextParts.length > 0
-            ? `${out.output}\n\n[Hook context]\n${contextParts.join('\n')}`
-            : out.output;
+          const callId = `cm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+          const { out, more } = await useToolFor(toolName, args, ctx, call, { callId, what: 'Codemode sub-tool' });
+          if (!out.ok) throw new Error(toolFailureText(toolName, out));
+          return `${out.output}${more}`;
         },
       }).filter((t) => t.name !== 'codemode_generate_images'),
     );
@@ -1425,9 +1453,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
   /** `window` is how much the model reads at once, in tokens, where that is known. */
   const buildSystemPromptForSession = async (cwd: string, driverId: DriverId, sessionId?: string, window?: number): Promise<string> => {
-    // An outside program has its own instructions and its own tools.
+    // An outside program has its own instructions and its own tools. As the assistant it also gets those of GoodVibes.
     const asAssistant = sessionId === undefined ? undefined : live.assistant?.instructionsFor(sessionId);
-    const parts: string[] = [asAssistant ?? '', ...(driverId !== 'native' ? [] : [
+    const parts: string[] = [asAssistant ?? '', ...(driverId !== 'native' ? [sessionId ? aboutOwnTools(daemon, sessionId) : ''] : [
       [
         asAssistant === undefined
           ? `You are GoodVibes, an autonomous coding and operations assistant running on ${process.platform}/${process.arch}.`
@@ -2338,6 +2366,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               return { approved: false, scope: 'once' as const };
             }
             if (asksOwner) {
+              if (isForOwnTool(daemon, ctx.session.id, req)) return { approved: true, scope: 'once' as const };
               const command = req.command ?? extractHarnessApprovalTargets(req).primaryCommand;
               const detail = req.detail ?? command;
               const detailKind = req.detailKind ?? (req.detail === undefined && command !== undefined ? 'command' as const : undefined);
@@ -2605,6 +2634,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             if (prepared.without) answersInCalls.tellInstead(ctx.session, prepared.without.session, prepared.without.why);
           };
           const pages = new PagesOfTurn(daemon.mcpClients, sink, { sessionId: ctx.session.id, turnId: ctx.turnId });
+          /** What the calls of a program do with GoodVibes' own tools. */
+          const labels = new Map<string, string>();
           // GoodVibes' own agent says itself what its calls brought.
           if (driver.id !== 'native') callsToServers = daemon.execution?.mcpGateway.beginReply(ctx.session.id, ctx.turnId);
           const turnCallbacks: NativeDriverTurnCallbacks = {
@@ -2677,6 +2708,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               if (notice) sayNote(`options-moved-${ctx.turnId}`, notice);
             },
             onCompaction: (state, reason) => {
+              // Instructions that came with a message may be gone from the shortened conversation, so they go with the next one again.
+              if (state === 'done' && !program.session.hasInstructions) program.instructionsHash = '';
               if (!isCurrentTurnActive()) return;
               const running = compactionRow?.status === 'running' ? compactionRow : undefined;
               // Reported twice.
@@ -2755,9 +2788,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               if (!isCurrentTurnActive()) return;
               pages.note(callId, call);
               callsToServers?.show(callId, call);
+              const label = driver.id === 'native' ? undefined : labelOfOwnCall(daemon, ctx.session.id, call);
+              if (label !== undefined) labels.set(callId, label);
             },
-            onToolCall: (tool) => {
+            onToolCall: (shown) => {
               if (!isCurrentTurnActive()) return;
+              const label = labels.get(shown.callId);
+              const tool = label === undefined ? shown : { ...shown, label };
               hasBegun();
               endRetry('done');
               callsToServers?.showRow(tool);
@@ -3471,5 +3508,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     runWorkflowStepInDaemon,
     runWorkflowToolInDaemon,
     noteRunRead,
+    useOwnTool,
   };
 }

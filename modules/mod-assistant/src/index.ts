@@ -25,12 +25,12 @@ import {
 } from '@goodvibes/contracts';
 import { z } from 'zod';
 import { Assistant, type AssistantHost } from './assistant.ts';
-import { ASSISTANT_TABLES, AssistantStore } from './store.ts';
+import { ASSISTANT_TABLES, AssistantStore, type StoreClock } from './store.ts';
 import { listText, settingsText, type ListAround } from './texts.ts';
 
 export { Assistant, NOT_SET_UP, type AssistantChat, type AssistantHost, type LookState, type UnaskedMessage } from './assistant.ts';
 export { assistantDecisionBatteries, newThingBattery } from './batteries.ts';
-export { AssistantStore, type Kept, type LiveKind, type LiveRows } from './store.ts';
+export { AssistantStore, type Kept, type LiveKind, type LiveRows, type StoreClock } from './store.ts';
 export type { OutsideSource, OutsideText } from './outside.ts';
 export type { NewThing, Thing } from './things.ts';
 
@@ -47,6 +47,9 @@ export interface AssistantModuleHost extends AssistantHost {
 export interface AssistantModuleOptions {
   /** Names this machine in each change. */
   readonly origin: string;
+  /** What time it is for the assistant, and for the list of its files. */
+  readonly clock: StoreClock & { now(): number };
+  readonly clockOfFiles: StoreClock;
   /** `changed` tells the open screens. */
   readonly host: (changed: () => void) => AssistantModuleHost;
   /** The assistant and the list of its files when the module comes on, and null when it goes off. */
@@ -357,9 +360,10 @@ export function createAssistantModule(db: Database, options: AssistantModuleOpti
       registerTools(ctx);
       if (!options) return;
       around = options.host(() => ctx.listChanged?.('assistant'));
-      const mine = new Assistant(new AssistantStore(db, options.origin), around);
+      const { origin, clock, clockOfFiles } = options;
+      const mine = new Assistant(new AssistantStore(db, origin, 'assistant', clock), around, () => clock.now());
       assistant = mine;
-      options.onReady({ assistant: mine, files: new AssistantStore(db, options.origin, 'files') });
+      options.onReady({ assistant: mine, files: new AssistantStore(db, origin, 'files', clockOfFiles) });
       void options.whenStarted().then(() => mine.begin(), () => {});
     },
     dispose() {

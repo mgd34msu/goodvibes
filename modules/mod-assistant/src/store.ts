@@ -4,8 +4,9 @@
  */
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { changedHere, joinedWith, type AssistantChange, type AssistantCopy, type ChangeMark, type InParts, type PartRules, type PartTimes } from '@goodvibes/contracts';
-import { z } from 'zod';
+import {
+  changedHere, joinedWith, movedInTime, type AssistantChange, type AssistantCopy, type ChangeMark, type InParts, type PartRules, type PartTimes,
+} from '@goodvibes/contracts';
 
 /** Its files have a list of their own: a large one doesn't keep a message waiting on its way to another machine. */
 const TABLES = {
@@ -46,8 +47,50 @@ const BY_TIME: ReadonlyMap<string, PartRules | undefined> = new Map<string, Part
   ['read', undefined],
   ['file', undefined],
 ]);
-/** A file, and the message up to which the user has read, say themselves of when they are. */
-const MadeAtSchema = z.object({ at: z.number() });
+/**
+ * When GoodVibes itself has noted something, by the names this has in each kind. All machines keep that by their common
+ * time, and whoever reads it here gets it as the clock here has it. A time that the user or the assistant has named stays
+ * as it was written.
+ */
+const NOTED_AT: ReadonlyMap<string, readonly string[]> = new Map([
+  ['item', ['createdAt', 'updatedAt', 'toldAt']],
+  ['read', ['at']],
+  ['last', ['at']],
+  ['look', ['beganAt', 'endedAt']],
+  ['again', ['at']],
+  ['briefing', ['againAt']],
+  ['told', ['at']],
+  ['later', ['when']],
+  ['failed', ['at']],
+  ['answering', ['failedAt']],
+  ['agentTold', ['at']],
+]);
+
+/** By what the rows of all machines are told apart in time, and how that is on the clock that this machine goes by. */
+export interface StoreClock {
+  /** The common time, for something that is stored now. */
+  stamp(): number;
+  /** A time on the clock here as the common one, and the other way round. */
+  toCommon(at: number): number;
+  toHere(at: number): number;
+  /** `take` is called when times that some machines have noted turn out to be wrong, and says by how much each has to move. */
+  hold(take: (moveOf: (origin: string, at: number) => number) => void): void;
+}
+
+/** For one machine alone. */
+const OWN_CLOCK: StoreClock = { stamp: () => Date.now(), toCommon: (at) => at, toHere: (at) => at, hold: () => {} };
+
+/** The same with other times. Without a time there was none yet. */
+function withTimes(kind: string, value: unknown, change: (at: number) => number): unknown {
+  const names = NOTED_AT.get(kind);
+  if (!names || typeof value !== 'object' || value === null) return value;
+  const now: Record<string, unknown> = { ...value };
+  for (const name of names) {
+    const at = now[name];
+    if (typeof at === 'number' && at > 0) now[name] = change(at);
+  }
+  return now;
+}
 
 /** Reads and writes what is kept somewhere else. */
 export interface LiveRows {
@@ -98,7 +141,7 @@ export class AssistantStore implements AssistantCopy {
   private readonly place: string;
 
   /** `origin` names this machine in each change. */
-  constructor(private readonly db: Database, readonly origin: string, of: keyof typeof TABLES = 'assistant') {
+  constructor(private readonly db: Database, readonly origin: string, of: keyof typeof TABLES = 'assistant', private readonly clock: StoreClock = OWN_CLOCK) {
     ({ rows: this.rows, place: this.place } = TABLES[of]);
     db.exec(`
       CREATE TABLE IF NOT EXISTS ${this.rows} (
@@ -122,13 +165,36 @@ export class AssistantStore implements AssistantCopy {
     `);
     db.query(`INSERT OR IGNORE INTO ${this.place} (one, store_id, last_seq) VALUES (1, ?, 0)`).run(randomUUID());
     this.storeId = db.query<{ store_id: string }, []>(`SELECT store_id FROM ${this.place}`).get()!.store_id;
+    clock.hold((moveOf) => this.moveTimes(moveOf));
+  }
+
+  private moveTimes(moveOf: (origin: string, at: number) => number): void {
+    this.together(() => {
+      for (const kind of new Set([...BY_TIME.keys(), ...NOTED_AT.keys()])) {
+        for (const row of this.db.query<Row, [string]>(`SELECT * FROM ${this.rows} WHERE kind = ?`).all(kind)) {
+          const { id, origin } = row;
+          const before = asParts(row);
+          const value = withTimes(kind, before.value, (at) => at + moveOf(origin, at));
+          const moved = BY_TIME.has(kind) ? movedInTime(before, moveOf) : undefined;
+          if (moved) this.write(kind, id, { ...moved, value });
+          // The machines that have it already do the same with it.
+          else if (value !== undefined && JSON.stringify(value) !== row.value_json) {
+            this.db.query(`UPDATE ${this.rows} SET value_json = ? WHERE kind = ? AND id = ?`).run(JSON.stringify(value), kind, id);
+          }
+        }
+      }
+    });
+  }
+
+  private read<T>(kind: string, valueJson: string): T {
+    return withTimes(kind, JSON.parse(valueJson), (at) => this.clock.toHere(at)) as T;
   }
 
   get<T>(kind: string, id: string): T | undefined {
     const row = this.db.query<{ value_json: string | null }, [string, string]>(
       `SELECT value_json FROM ${this.rows} WHERE kind = ? AND id = ? AND is_deleted = 0`,
     ).get(kind, id);
-    return row?.value_json ? JSON.parse(row.value_json) as T : undefined;
+    return row?.value_json ? this.read<T>(kind, row.value_json) : undefined;
   }
 
   /** Whether there ever was one with this id, also one that is gone. */
@@ -140,14 +206,14 @@ export class AssistantStore implements AssistantCopy {
   list<T>(kind: string): Kept<T>[] {
     return this.db.query<{ id: string; value_json: string }, [string]>(
       `SELECT id, value_json FROM ${this.rows} WHERE kind = ? AND is_deleted = 0 AND value_json IS NOT NULL ORDER BY seq`,
-    ).all(kind).map(({ id, value_json }) => ({ id, value: JSON.parse(value_json) as T }));
+    ).all(kind).map(({ id, value_json }) => ({ id, value: this.read<T>(kind, value_json) }));
   }
 
   /** Those of a kind whose ids begin with this. What follows it are letters and digits. */
   under<T>(kind: string, start: string): Kept<T>[] {
     return this.db.query<{ id: string; value_json: string }, [string, string]>(
       `SELECT id, value_json FROM ${this.rows} WHERE kind = ?1 AND id > ?2 AND id < ?2 || '~' AND is_deleted = 0 AND value_json IS NOT NULL ORDER BY id`,
-    ).all(kind, start).map(({ id, value_json }) => ({ id, value: JSON.parse(value_json) as T }));
+    ).all(kind, start).map(({ id, value_json }) => ({ id, value: this.read<T>(kind, value_json) }));
   }
 
   private known(kind: string, id: string): KnownRow | undefined {
@@ -161,13 +227,16 @@ export class AssistantStore implements AssistantCopy {
     return this.known(kind, id)?.origin;
   }
 
-  put(kind: string, id: string, value: unknown): void {
+  /** `madeAt` is when it became so on the clock here, if that was before now. */
+  put(kind: string, id: string, given: unknown, madeAt?: number): void {
+    const { clock, origin } = this;
+    const value = withTimes(kind, given, (at) => clock.toCommon(at));
     const before = this.known(kind, id);
     if (before && !before.is_deleted && before.value_json === JSON.stringify(value)) return;
     const rules = BY_TIME.get(kind);
     const changed = rules && typeof value === 'object' && value !== null
-      ? changedHere(before && asParts(before), value, { at: Date.now(), origin: this.origin, rules })
-      : { rev: this.nextRev(kind, before, value), origin: this.origin, value };
+      ? changedHere(before && asParts(before), value, { at: clock.stamp(), origin, rules })
+      : { rev: this.nextRev(kind, before, madeAt), origin, value };
     if (changed) this.write(kind, id, changed);
   }
 
@@ -190,9 +259,11 @@ export class AssistantStore implements AssistantCopy {
     if (before && !before.is_deleted) this.write(kind, id, { rev: this.nextRev(kind, before), origin: this.origin, value: undefined });
   }
 
-  private nextRev(kind: string, before: KnownRow | undefined, value?: unknown): number {
-    const at = BY_TIME.has(kind) ? MadeAtSchema.safeParse(value).data?.at ?? Date.now() : 0;
-    return Math.max(Math.floor(Math.min(at, Date.now())), (before?.rev ?? 0) + 1);
+  private nextRev(kind: string, before: KnownRow | undefined, madeAt?: number): number {
+    const next = (before?.rev ?? 0) + 1;
+    if (!BY_TIME.has(kind)) return next;
+    const now = this.clock.stamp();
+    return Math.max(madeAt === undefined ? now : Math.min(Math.floor(this.clock.toCommon(madeAt)), now), next);
   }
 
   /** Those of a kind that nothing needs any more, without a word to the other machines: each of them does the same. */

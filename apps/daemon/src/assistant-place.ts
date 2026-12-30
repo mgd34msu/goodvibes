@@ -6,7 +6,7 @@ import {
   ASSISTANT_CHAT_ID, ASSISTANT_ELSEWHERE, isWrittenByUser, PURCHASE_TOOL, withoutMiddle,
   type AssistantChange, type AssistantPart, type MessageRecord, type SessionEvent, type StateOfLook,
 } from '@goodvibes/contracts';
-import { readRunTurn, type EndOfLeftCall } from '@goodvibes/kernel';
+import { groupTimeOf, readRunTurn, type EndOfLeftCall } from '@goodvibes/kernel';
 import type { Assistant, AssistantChat } from '@goodvibes/mod-assistant';
 import type { AssistantAbility } from './assistant-ability.ts';
 import type { AssistantChatCopy } from './assistant-chat-copy.ts';
@@ -41,9 +41,10 @@ export class AssistantPlace implements AssistantPart {
     readonly files: AssistantFiles,
     private readonly ability: AssistantAbility,
     private readonly channelReplies: Pick<ChannelReplies, 'takeOver' | 'letGo' | 'sendWaiting'>,
-    changed: () => void,
+    private readonly changed: () => void,
   ) {
     const { sink, assistantMachines } = daemon;
+    const time = groupTimeOf(sink.db);
     copy.onFiles = (hashes) => files.await(hashes);
     copy.onTexts = () => {
       this.hasTexts = true;
@@ -56,6 +57,8 @@ export class AssistantPlace implements AssistantPart {
         this.hold();
         this.sendTexts();
       }),
+      time.watch(),
+      time.onChange(() => this.noteClock()),
       // Another machine can have set it up.
       assistant.store.onChange(() => { if (!this.letGo) this.hold(); }),
       sink.subscribe(({ event, sessionId }) => {
@@ -68,6 +71,12 @@ export class AssistantPlace implements AssistantPart {
         queueMicrotask(() => assistant.goOn());
       }),
     );
+  }
+
+  noteClock(): void {
+    this.changed();
+    // Something can be due now.
+    this.assistant.goOn();
   }
 
   /** To be called once the part that knows the machines has this. Until it is clear where the assistant is, nothing begins. */

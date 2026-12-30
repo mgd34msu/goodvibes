@@ -11,7 +11,7 @@ import {
 } from '@goodvibes/contracts';
 import { assertProviderDriverCompatible } from '@goodvibes/driver-core';
 import { HOSTED_BASE_URL } from '@goodvibes/judgment';
-import type { EventSink, ModuleRegistry, SessionEngine } from '@goodvibes/kernel';
+import { groupTimeOf, type EventSink, type ModuleRegistry, type SessionEngine } from '@goodvibes/kernel';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type { PolicyGate } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -251,7 +251,7 @@ export function createDaemonAuthoritySync(deps: {
   const noteForLater = (what: 'setting' | 'feature' | 'rule', name: string): void => {
     if (sink.isClosed() || !sink.hasSetting(SHARED_WITH)) return;
     const noted = sink.getSetting<Record<string, number>>(CHANGED_WHILE_OFF, {});
-    sink.setSetting(CHANGED_WHILE_OFF, { ...noted, [`${what} ${name}`]: Date.now() });
+    sink.setSetting(CHANGED_WHILE_OFF, { ...noted, [`${what} ${name}`]: groupTimeOf(sink.db).stamp() });
   };
 
   const syncClusterSetting = (key: string, value: unknown | undefined, at?: number): void => {

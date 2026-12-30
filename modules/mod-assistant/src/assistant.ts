@@ -199,8 +199,8 @@ interface Moment {
 /** The user has asked for a briefing. It comes at that time. */
 interface Wish extends Moment {
   readonly without?: Without | undefined;
-  /** The name of what they asked for, once a try has failed. */
-  readonly name?: string | undefined;
+  /** The same on all machines. */
+  readonly name: string;
 }
 
 /** Something that a look came to no answer about, and not because of what it is. Until then it isn't looked at again. */
@@ -465,7 +465,7 @@ export class Assistant {
   markRead(upTo: string): AssistantState {
     const at = this.host.timeOf(upTo);
     if (at !== undefined && at > this.lastAt(READ, ONE)) {
-      this.store.put(READ, ONE, { messageId: upTo, at });
+      this.store.put(READ, ONE, { messageId: upTo, at }, at);
       this.host.changed();
     }
     return this.state();
@@ -477,7 +477,8 @@ export class Assistant {
 
   briefNow(): AssistantState {
     if (!this.chat) throw new Error(NOT_SET_UP);
-    this.store.put(LAST, 'briefingAsked', { at: this.now() } satisfies Moment);
+    const now = this.now();
+    this.store.put(LAST, 'briefingAsked', { at: now, name: `asked:${now}` } satisfies Wish);
     this.goOn();
     return this.state();
   }
@@ -630,7 +631,9 @@ export class Assistant {
     const { looksAt } = this.settings;
     // What came before the user has set it up is over for them. The clocks of others can go a bit wrong.
     const from = this.lastAt(LAST, 'setUp') - TOGETHER_MS;
-    const wanted = things.filter(({ source, key, at }) => at >= from && isLookedAt(source, looksAt) && !this.store.knows(THING, keyOf(source, key)));
+    const now = this.now();
+    const wanted = things.map((thing) => ({ ...thing, at: thing.at ?? now }))
+      .filter(({ source, key, at }) => at >= from && isLookedAt(source, looksAt) && !this.store.knows(THING, keyOf(source, key)));
     if (wanted.length === 0) return;
     this.store.together(() => {
       for (const { key, text, ...thing } of wanted) {
@@ -842,6 +845,10 @@ export class Assistant {
     this.leaveOneOfEach();
     const isLooking = this.settleLooks(chat);
     if (!machines.isHere()) return;
+    this.told.goByClock((id, was, now) => {
+      const item = this.store.get<AssistantItem>(ITEM, id);
+      if (item?.lookAt === was) this.store.put(ITEM, id, { ...item, lookAt: now });
+    });
     this.host.beginWaiting();
     this.forgetLooks();
     // What has just come in is asked about at once, whatever else there is to do.
@@ -855,7 +862,7 @@ export class Assistant {
     // The user has asked for it, so it also comes while the assistant is paused.
     const wish = this.store.get<Wish>(LAST, 'briefingAsked');
     const now = this.now();
-    if (wish !== undefined && wish.at <= now) return this.brief(chat, undefined, wish.without, wish.name ?? `asked:${wish.at}`);
+    if (wish !== undefined && wish.at <= now) return this.brief(chat, undefined, wish.without, wish.name);
     if (isPaused) return;
     const next = this.nextBriefing();
     if (next && next.at <= now) return this.brief(chat, next.day, next.without, `briefing:${next.day}`);
@@ -1059,7 +1066,7 @@ export class Assistant {
     const planned = this.store.get<Planned>(PLANNED, which);
     if (!planned) return;
     this.arrived([{
-      source: 'automation', key: id, id, title: planned.title, text: plannedNotDone(end === 'unanswered' ? planned.prompt : undefined), at: this.now(),
+      source: 'automation', key: id, id, title: planned.title, text: plannedNotDone(end === 'unanswered' ? planned.prompt : undefined),
     }]);
   }
 
@@ -1095,7 +1102,7 @@ export class Assistant {
     this.lookAgain(items, occasions, againAt);
     const name = occasions.find(({ of }) => of === undefined)?.name;
     if (day !== undefined) this.store.put(BRIEFING, day, { againAt, ...(next ? { without: next } : {}) } satisfies Briefing);
-    else if (goesOn) this.store.put(LAST, 'briefingAsked', { at: againAt, ...(next ? { without: next } : {}), ...(name === undefined ? {} : { name }) } satisfies Wish);
+    else if (goesOn && name !== undefined) this.store.put(LAST, 'briefingAsked', { at: againAt, ...(next ? { without: next } : {}), name } satisfies Wish);
     return goesOn;
   }
 
@@ -1293,7 +1300,8 @@ export class Assistant {
       occasions: this.told.beginWith([
         ...(briefing ? [{ name: briefing.name }] : []), ...things.map(({ id: of }) => ({ name: `thing:${of}`, of })), ...due.map((item) => this.told.timeOf(item, now)),
       ]),
-      beganAt: briefing?.beganAt ?? now,
+      // The clock can have been set back meanwhile.
+      beganAt: Math.min(briefing?.beganAt ?? now, now),
       ...(briefing ? {
         isBriefing: true, ...(briefing.day !== undefined ? { day: briefing.day } : {}), ...(briefing.without ? { without: briefing.without } : {}),
       } : {}),

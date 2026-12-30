@@ -44,7 +44,6 @@ export const calendarThing = ({ what, event, text }: CalendarNews): NewThing => 
     id,
     title: title.trim() || '(no title)',
     text,
-    at: Date.now(),
     from: { surface: 'calendar', origin: organizer ?? calendarId },
   };
 };
@@ -55,7 +54,6 @@ export const dateThing = (due: DueOccasion, isShown: boolean): NewThing => ({
   id: due.id,
   title: due.title,
   text: lines(reminderText(due), isShown && ON_THEIR_DEVICES),
-  at: Date.now(),
 });
 
 /** `runs` are the runs that failed, as the forge names them. */
@@ -69,13 +67,12 @@ export const checkThing = ({ id, owner, repo, ref, updatedAt }: CiWatchTarget, {
   id,
   title: `Failed: ${owner}/${repo}@${ref}`,
   text: lines(summary, isShown && ON_THEIR_DEVICES),
-  at: Date.now(),
   from: { surface: 'ci', origin: `${owner}/${repo}` },
 });
 
 /** Something that runs by itself and did not get as far as a chat, or whose chat hung. */
 export const notRunThing = (key: string, title: string, why: string, sessionId?: string): NewThing => ({
-  source: 'automation', key, ...(sessionId === undefined ? {} : { id: sessionId }), title, text: `This did not work: ${why.trim() || 'no reason was given.'}`, at: Date.now(),
+  source: 'automation', key, ...(sessionId === undefined ? {} : { id: sessionId }), title, text: `This did not work: ${why.trim() || 'no reason was given.'}`,
 });
 
 export function workflowThing(
@@ -100,7 +97,6 @@ export function workflowThing(
       }),
       last && `What came last:\n${last.output}`,
     ),
-    at: Date.now(),
     readFrom,
   };
 }

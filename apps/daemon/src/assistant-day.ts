@@ -1,6 +1,8 @@
 /** What a day has for the briefing of the assistant, beside its list and what came in: calendar, dates, agents, failures, open questions. */
 import { calendarDayIn, firstChars, momentIn, type SessionRecord } from '@goodvibes/contracts';
+import { CLOCKS_AGREE_MS } from '@goodvibes/kernel';
 import type { AssistantChat, OutsideSource } from '@goodvibes/mod-assistant';
+import type { AssistantClock } from './assistant-clock.ts';
 import { howItEnded, noteReadIn } from './assistant-work.ts';
 import type { DaemonContext } from './daemon-context.ts';
 
@@ -25,10 +27,10 @@ const oneLine = (text: string): string => firstChars(text.replaceAll(/\s+/g, ' '
 export async function dayForBriefing(
   { sink, tools, live, exposure, policy, isUnattended }: Daemon,
   chat: AssistantChat,
-  { since, now, zone, workspaceRoot, signal }: {
+  { since, clock, zone, workspaceRoot, signal }: {
     /** When the work on the last briefing that came began. */
     readonly since: number;
-    readonly now: number;
+    readonly clock: Pick<AssistantClock, 'now' | 'toOwn'>;
     readonly zone: string;
     readonly workspaceRoot: string;
     readonly signal: AbortSignal;
@@ -45,13 +47,16 @@ export async function dayForBriefing(
       return `(it could not be read: ${err instanceof Error ? err.message : String(err)})`;
     }
   };
+  const now = clock.now();
   const { year, month, day } = calendarDayIn(zone, new Date(now));
   const [calendar, dates] = await Promise.all([
     read('calendar_range', { fromIso: new Date(now).toISOString(), toIso: new Date(momentIn(zone, Date.UTC(year, month - 1, day + 1, 12))).toISOString() }),
     read('occasions_upcoming', { withinDays: DATES_DAYS }),
   ]);
 
-  const changed = sink.db.query<{ id: string }, [number]>('SELECT id FROM sessions WHERE updated_at >= ? ORDER BY updated_at DESC').all(since)
+  // One from a time that is still to come was changed before the clock was set back, and would come again each day until then.
+  const changed = sink.db.query<{ id: string }, [number, number]>('SELECT id FROM sessions WHERE updated_at BETWEEN ? AND ? ORDER BY updated_at DESC')
+    .all(clock.toOwn(since), clock.toOwn(now) + CLOCKS_AGREE_MS)
     .flatMap(({ id }) => sink.getSession(id) ?? []);
   const nameOf = ({ title, projectId, assistant }: SessionRecord): string => {
     const project = sink.getProject(projectId);

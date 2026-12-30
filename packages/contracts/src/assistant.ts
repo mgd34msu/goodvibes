@@ -359,6 +359,8 @@ export interface AssistantPart {
   askedOn(cardId: string): string | undefined;
   /** How it stands with a look on this machine, for another one. */
   stateOfLook(lookId: string): StateOfLook;
+  /** Another clock counts than before, as a machine whose clock is right has come on or gone off. */
+  noteClock(): void;
 }
 
 /** A look that `waits` goes on when the user has answered a card. One that is `gone` isn't known where it was begun, or that machine can't be reached. */

@@ -309,6 +309,7 @@ export class GroupAssistant implements AssistantMachines {
         this.placeChat();
       }),
       known.onWays(() => this.placeChat()),
+      svc.clocks.onChange(() => this.part?.noteClock()),
     );
     this.startCopying();
     if (!this.isInGroup(svc) && this.place === 'unclear') this.move('here');

@@ -341,7 +341,6 @@ export class AssistantWork {
       id: session.id,
       title: session.title,
       text: [this.endOf(session, reply).how, text && `This is what it wrote:\n${text}`].filter(Boolean).join('\n'),
-      at: Date.now(),
       readFrom: readFromIn(this.daemon.exposure, session.id),
     }]);
     this.assistant.store.drop(RUN, session.id);

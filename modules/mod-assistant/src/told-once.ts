@@ -27,7 +27,10 @@ export interface Told {
 
 /** An entry whose look has failed is looked at again at this time, still for the same. */
 interface Later {
+  /** As it stands at the entry. */
   readonly at: number;
+  /** The same moment, wherever the clock is put. */
+  readonly when: number;
   readonly name: string;
 }
 
@@ -36,6 +39,8 @@ const TOLD = 'told';
 /** The messages the user has answered. */
 const ANSWERED = 'answered';
 const LATER = 'later';
+/** The clocks of two machines that are both right can be so far apart. */
+const CLOCKS_DIFFER_MS = 60_000;
 
 const ofItem = (id: string, at: number | string | undefined): string => `item:${id}@${at}`;
 const startOf = (name: string): string => `${createHash('sha256').update(name).digest('hex').slice(0, 32)}:`;
@@ -72,7 +77,19 @@ export class ToldOnce {
   /** The look at this entry has failed, and it is looked at again then. */
   isLater(id: string, occasions: readonly Occasion[], at: number): void {
     const name = occasions.find((occasion) => occasion.of === id)?.name;
-    if (name !== undefined) this.store.put(LATER, id, { at, name } satisfies Later);
+    if (name !== undefined) this.store.put(LATER, id, { at, when: at, name } satisfies Later);
+  }
+
+  /** The clock may have been set since these times were noted, which were an hour or a day away then. `move` puts each to where it is now. */
+  goByClock(move: (id: string, was: number, now: number) => void): void {
+    for (const { id, value } of this.store.list<Later>(LATER)) {
+      const { at, when } = value;
+      if (Math.abs(when - at) <= CLOCKS_DIFFER_MS) continue;
+      this.store.together(() => {
+        move(id, at, when);
+        this.store.put(LATER, id, { ...value, at: when } satisfies Later);
+      });
+    }
   }
 
   /** Those a look begins with. */

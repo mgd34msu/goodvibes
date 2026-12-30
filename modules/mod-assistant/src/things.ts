@@ -16,14 +16,16 @@ export interface NewThing {
   readonly id?: string | undefined;
   readonly title: string;
   readonly text: string;
-  readonly at: number;
+  /** When it came, if that was before now. */
+  readonly at?: number | undefined;
   /** Which way the text came and who wrote it, when that is somebody outside. */
   readonly from?: OutsideSource | undefined;
   /** For a text that an agent wrote: what that agent had read from outside. */
   readonly readFrom?: readonly OutsideSource[] | undefined;
 }
 
-export interface Thing extends Omit<NewThing, 'key'> {
+export interface Thing extends Omit<NewThing, 'key' | 'at'> {
+  readonly at: number;
   readonly state:
     | 'new'
     /** The decision model hasn't said what to do with it: it is looked at with all others like it. */

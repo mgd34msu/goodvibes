@@ -110,12 +110,37 @@ const TimeChangeSchema = z.object({
 });
 export type TimeChange = z.infer<typeof TimeChangeSchema>;
 
-const ChangesSchema = z.object({ last: z.number().int(), all: z.array(TimeChangeSchema.extend({ no: z.number().int() })) });
+const NumberedChangeSchema = TimeChangeSchema.extend({ no: z.number().int() });
+type NumberedChange = z.infer<typeof NumberedChangeSchema>;
+const ChangesSchema = z.object({ last: z.number().int(), all: z.array(NumberedChangeSchema) });
 const HeldSchema = z.record(z.string(), z.number().int());
+/** The last change that each holder has heard of. */
+type Held = z.infer<typeof HeldSchema>;
 
 /** Those who keep times of the group. Each of them hears of every change once, also of one from before it was there. */
 const HOLDERS = ['group', 'rows', 'assistant', 'files', 'chat'] as const;
 type Holder = typeof HOLDERS[number];
+
+/**
+ * What is still to be told. Two changes become one where nobody has heard of the first alone and at most one of them moves
+ * anything, or the list would grow with every setting of the clock while one of the holders is switched off.
+ */
+function stillToTell(changes: readonly NumberedChange[], held: Held): NumberedChange[] {
+  const heardLast = new Set(Object.values(held));
+  const heardByAll = Math.min(...HOLDERS.map((holder) => held[holder] ?? 0));
+  const all: NumberedChange[] = [];
+  for (const change of changes) {
+    if (change.no <= heardByAll) continue;
+    const before = all.at(-1);
+    if (before && !heardLast.has(before.no) && (before.by === 0 || change.by === 0)) {
+      const { by, since } = before.by === 0 ? change : before;
+      all[all.length - 1] = { no: change.no, from: before.from, to: change.to, by, since };
+    } else {
+      all.push(change);
+    }
+  }
+  return all;
+}
 
 /** By how much a time moves that was noted by that machine. */
 export const moveOf = ({ by, since }: Pick<TimeChange, 'by' | 'since'>, origin: string, at: number): number => (
@@ -173,13 +198,15 @@ export class GroupTime {
     // What has happened to the clock meanwhile is noticed with the next look at it.
     if (isSameStart || Math.abs(wall - kept.wall - (up - kept.up)) < CLOCK_WAS_SET_MS) return kept;
     const { boot: _boot, ...rest } = kept;
-    const isPossible = wall + kept.shift >= kept.last;
-    const now = { ...rest, ...seen, shift: isPossible ? kept.shift : kept.last - Math.floor(wall) };
+    // Something was noted at the last time before, and that one is right.
+    const last = kept.last + 1;
+    const isPossible = wall + kept.shift >= last;
+    const now = { ...rest, ...seen, last, shift: isPossible ? kept.shift : last - Math.floor(wall) };
     return kept.isNew ? now : {
       ...now,
       isSure: false,
       by: isPossible ? OWN : undefined,
-      since: { ...kept.since, [OWN]: Math.min(kept.since[OWN] ?? Infinity, kept.last) },
+      since: { ...kept.since, [OWN]: Math.min(kept.since[OWN] ?? Infinity, last) },
     };
   }
 
@@ -195,7 +222,10 @@ export class GroupTime {
     if (Math.abs(set) >= CLOCK_WAS_SET_MS) {
       kept.shift -= set;
       // Nobody has, but the computer can also have stood still.
-      if (kept.isSure) Object.assign(kept, { isSure: false, by: OWN, since: { [OWN]: kept.last } });
+      if (kept.isSure) {
+        kept.last += 1;
+        Object.assign(kept, { isSure: false, by: OWN, since: { [OWN]: kept.last } });
+      }
     }
     kept.wall = wall;
     kept.up = up;
@@ -370,7 +400,7 @@ export class GroupTime {
     kept.ahead = change.to;
     const { last, all } = this.changes();
     this.db.transaction(() => {
-      this.write(CHANGES_KEY, { last: last + 1, all: [...all, { no: last + 1, ...change }] });
+      this.write(CHANGES_KEY, { last: last + 1, all: stillToTell([...all, { no: last + 1, ...change }], this.held()) });
       this.save();
     })();
     for (const name of this.holders.keys()) this.bring(name);
@@ -381,19 +411,22 @@ export class GroupTime {
     return ChangesSchema.safeParse(this.read(CHANGES_KEY)).data ?? { last: 0, all: [] };
   }
 
+  private held(): Held {
+    return HeldSchema.safeParse(this.read(HELD_KEY)).data ?? {};
+  }
+
   private bring(name: Holder): void {
     const take = this.holders.get(name)!;
     try {
       this.db.transaction(() => {
         const { last, all } = this.changes();
-        const held = HeldSchema.safeParse(this.read(HELD_KEY)).data ?? {};
-        const from = held[name] ?? 0;
-        if (from === last && held[name] !== undefined) return;
+        const before = this.held();
+        const from = before[name] ?? 0;
+        if (from === last && before[name] !== undefined) return;
         for (const change of all) if (change.no > from) take(change);
-        held[name] = last;
+        const held = { ...before, [name]: last };
         this.write(HELD_KEY, held);
-        const heard = Math.min(...HOLDERS.map((holder) => held[holder] ?? 0));
-        const left = all.filter(({ no }) => no > heard);
+        const left = stillToTell(all, held);
         if (left.length < all.length) this.write(CHANGES_KEY, { last, all: left });
       })();
     } catch (err) {

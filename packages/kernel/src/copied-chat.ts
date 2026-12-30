@@ -5,6 +5,7 @@
  */
 import type { Database, SQLQueryBindings } from 'bun:sqlite';
 import type { SessionEvent } from '@goodvibes/contracts';
+import { z } from 'zod';
 import type { CommitEntry } from './event-sink.ts';
 import { packedWithNewName, type Renamed } from './model-conversation.ts';
 
@@ -85,6 +86,22 @@ function withNames(value: unknown, names: readonly Renamed[]): SQLQueryBindings 
   return PACKED.equals(value.subarray(0, PACKED.length)) ? names.reduce(packedWithNewName, value) : value;
 }
 
+/** The columns that say when something was. */
+const isTime = (column: string): boolean => column === 'at' || column.endsWith('_at');
+const movedBy = <T>(at: T, by: (at: number) => number): T | number => (typeof at === 'number' && at > 0 ? at + by(at) : at);
+
+const ToolsSchema = z.array(z.object({ startedAt: z.number(), finishedAt: z.number().optional(), progressSince: z.number().optional() }).passthrough());
+
+/** How long a call has been at work, or has taken, is told from these. */
+function toolsWithTimes(json: string, by: number): string {
+  const tools = ToolsSchema.safeParse(JSON.parse(json)).data;
+  return tools ? JSON.stringify(tools.map(({ startedAt, finishedAt, progressSince, ...tool }) => ({
+    ...tool, startedAt: startedAt + by,
+    ...(finishedAt === undefined ? {} : { finishedAt: finishedAt + by }),
+    ...(progressSince === undefined ? {} : { progressSince: progressSince + by }),
+  }))) : json;
+}
+
 export const isCopiedRow = (value: unknown): value is CopiedRow => (
   value !== null && typeof value === 'object' && 'row' in value && value.row !== null && typeof value.row === 'object');
 
@@ -93,6 +110,7 @@ export class CopiedChat {
   private readonly columns = new Map<string, ReadonlyMap<string, number>>();
   private outward: readonly Renamed[] = [];
   private inward: readonly Renamed[] = [];
+  private now: () => number = Date.now;
 
   constructor(private readonly db: Database, readonly sessionId: string) {
     for (const [kind, table] of Object.entries(TABLES)) this.follow(kind, table);
@@ -254,27 +272,92 @@ export class CopiedChat {
    * the clocks of two machines are never quite the same.
    */
   inOrder(entries: readonly CommitEntry[], now: number): readonly CommitEntry[] {
-    if (!entries.some(({ event }) => this.beginsMessage(event))) return entries;
+    if (!entries.some(({ event }) => this.placesSomething(event))) return entries;
     let last = this.lastAt();
-    return entries.map((entry) => {
+    // They say when it was by the clock of this computer, which somebody may have set just now.
+    const by = this.now() - now;
+    const next = (at: number): number => {
+      last = Math.max(at + by, last + 1);
+      return last;
+    };
+    return entries.map((entry): CommitEntry => {
       const { event } = entry;
-      if (!this.beginsMessage(event)) return entry;
-      const messageId = event.type === 'turn.started' ? event.assistantMessageId : event.message.id;
-      if (this.db.query('SELECT 1 FROM messages WHERE id = ?').get(messageId) !== null) return entry;
-      if (event.type === 'turn.started') {
-        last = Math.max(entry.at ?? now, last + 1);
-        return { ...entry, at: last };
+      if (!this.placesSomething(event)) return entry;
+      switch (event.type) {
+        case 'turn.started': return this.timeOfMessage(event.assistantMessageId) === undefined ? { ...entry, at: next(entry.at ?? now) } : entry;
+        case 'message.moved': return this.timeOfMessage(event.messageId) === event.at ? entry : { ...entry, event: { ...event, at: next(event.at) } };
+        case 'message.upserted': {
+          const { message } = event;
+          if (this.timeOfMessage(message.id) !== undefined) return entry;
+          const createdAt = next(message.createdAt);
+          return { ...entry, event: { ...event, message: { ...message, createdAt, updatedAt: Math.max(createdAt, message.updatedAt + by) } } };
+        }
+        case 'session.noted': {
+          const { note } = event;
+          return this.isThere('note', copiedId(note.id)) ? entry : { ...entry, event: { ...event, note: { ...note, createdAt: note.createdAt + by } } };
+        }
       }
-      const { message } = event;
-      last = Math.max(message.createdAt, last + 1);
-      return { ...entry, event: { ...event, message: { ...message, createdAt: last, updatedAt: Math.max(last, message.updatedAt) } } };
     });
   }
 
-  private beginsMessage(event: SessionEvent): event is Extract<SessionEvent, { type: 'turn.started' | 'message.upserted' }> {
-    if (event.type === 'turn.started') return event.sessionId === this.sessionId;
-    // These two are put where they belong.
-    return event.type === 'message.upserted' && event.message.sessionId === this.sessionId && !event.message.isFromElsewhere && !event.message.isSummary;
+  private placesSomething(event: SessionEvent): event is Extract<SessionEvent, { type: 'turn.started' | 'message.moved' | 'message.upserted' | 'session.noted' }> {
+    switch (event.type) {
+      case 'turn.started':
+      case 'message.moved': return event.sessionId === this.sessionId;
+      // These two are put where they belong.
+      case 'message.upserted': return event.message.sessionId === this.sessionId && !event.message.isFromElsewhere && !event.message.isSummary;
+      case 'session.noted': return event.note.sessionId === this.sessionId;
+      default: return false;
+    }
+  }
+
+  private timeOfMessage(id: string): number | undefined {
+    return this.db.query<{ at: number }, [string]>('SELECT created_at AS at FROM messages WHERE id = ?').get(id)?.at;
+  }
+
+  /** What time it is in this chat, instead of what the clock of this computer says at that very moment. */
+  goBy(now: () => number): void {
+    this.now = now;
+  }
+
+  /**
+   * The clock of this computer is set, and so much further ahead now of the time that all machines go by: the times in this
+   * chat go along. `moveOf` says by how much one of them was wrong besides, where that can be.
+   */
+  moveTimes(by: number, moveOf?: (kind: string, id: string, at: number) => number): void {
+    for (const [kind, { name, keys }] of this.tables) {
+      const times = [...this.columnsOf(name).keys()].filter(isTime);
+      if (times.length === 0) continue;
+      if (moveOf) {
+        const rows = this.db.query<Record<string, string | number | null>, [string]>(
+          `SELECT rowid AS row_id, ${[...keys, ...times].join(', ')} FROM ${name} WHERE session_id = ?`,
+        ).all(this.sessionId);
+        const move = this.db.query(`UPDATE ${name} SET ${times.map((time) => `${time} = ?`).join(', ')} WHERE rowid = ?`);
+        for (const row of rows) {
+          const id = JSON.stringify(keys.map((key) => row[key]));
+          const moved = times.map((time) => movedBy(row[time] ?? null, (at) => moveOf(kind, id, at)));
+          if (moved.some((at, i) => at !== row[times[i]!])) move.run(...moved, row['row_id']!);
+        }
+      }
+      if (by !== 0) this.moveAll(name, times, 'session_id', by);
+    }
+    if (by !== 0) this.moveAll('sessions', ['created_at', 'updated_at'], 'id', by);
+  }
+
+  private moveAll(table: string, times: readonly string[], whose: string, by: number): void {
+    this.db.query(`UPDATE ${table} SET ${times.map((time) => `${time} = CASE WHEN ${time} > 0 THEN ${time} + ?1 ELSE ${time} END`).join(', ')} WHERE ${whose} = ?2`)
+      .run(by, this.sessionId);
+  }
+
+  /** A row of a machine whose clock is so far behind this one, as it is here. */
+  withTimes(value: CopiedRow, by: number): CopiedRow {
+    if (by === 0) return value;
+    const row: Record<string, Cell> = { ...value.row };
+    for (const [column, cell] of Object.entries(row)) {
+      if (isTime(column) && typeof cell === 'number') row[column] = movedBy(cell, () => by);
+      else if (column === 'tools_json' && typeof cell === 'string') row[column] = toolsWithTimes(cell, by);
+    }
+    return { ...value, row };
   }
 
   isThere(kind: string, id: string): boolean {

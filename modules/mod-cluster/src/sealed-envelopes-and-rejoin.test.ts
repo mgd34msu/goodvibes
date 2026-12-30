@@ -632,6 +632,12 @@ describe('mod-cluster regression suite', () => {
     expect(receiver.verify(JSON.stringify(fAfterRestart), groupId, restartTime).ok).toBe(true);
     // Replaying pre-restart frame f1 MUST still be rejected!
     expect(receiver.verify(JSON.stringify(f1), groupId, restartTime).ok).toBe(false);
+    // One that has just started, and remembers no frame, takes none from before the two were linked
+    const startedReceiver = new ClusterKeyring([{ gen: 1, keyBase64Url: symKey, createdAt: baseTime }]);
+    startedReceiver.begunWith('peer-1', senderAfterRestart.sentUpTo(), restartTime);
+    for (const old of [f1, f2, fAfterRestart]) expect(startedReceiver.verify(JSON.stringify(old), groupId, restartTime).ok).toBe(false);
+    const next = senderAfterRestart.seal({ groupId, senderId: 'peer-1', kind: 'ping', payload: { n: 'next' }, nowMs: restartTime });
+    expect(startedReceiver.verify(JSON.stringify(next), groupId, restartTime).ok).toBe(true);
 
     // 3. Post-4096-frame replay rejection: sending >4096 frames MUST NOT evict seq floor to reopen replay
     const ring = new ClusterKeyring([{ gen: 1, keyBase64Url: symKey, createdAt: baseTime }], { maxReplayEntries: 4096 });

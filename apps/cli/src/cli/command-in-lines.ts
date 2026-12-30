@@ -11,9 +11,9 @@ const MAX_NAME_CHARS = 40;
 /** A begun line that is as long is written without its end. */
 const MAX_BEGUN_CHARS = 8192;
 
-/** Whether a new line begins after `text`. Undefined when that has only colors. */
+/** Whether a new line begins after `text`. Undefined when that has only colors, or says when to show what was drawn. */
 export function endsLine(text: string): boolean | undefined {
-  const end = text.slice(-200).replace(/\x1b\[[\d;:]*m/g, '');
+  const end = text.slice(-200).replace(/\x1b\[(?:[\d;:]*m|\?2026[hl])/g, '');
   return end === '' ? undefined : end.endsWith('\n');
 }
 

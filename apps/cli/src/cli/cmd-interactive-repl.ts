@@ -283,8 +283,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   const onInlineImage =
     !inlineAccessible && !parsed.noColor
       ? (payload: InlineImagePayload): void => {
-          inlineViewport.clearInline();
-          emitToolResultImages([payload], out, { accessible: false });
+          printAbove(() => {
+            inlineViewport.clearInline();
+            emitToolResultImages([payload], out, { accessible: false });
+          });
         }
       : undefined;
   const mdStream = new StreamingMarkdownRenderer(() => getEffectiveTheme(state.themeId), undefined, {
@@ -292,14 +294,24 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     inlineImages: false,
     ...(onInlineImage ? { onInlineImage } : {}),
   });
-  /** The line that is being written is drawn anew under what was printed since. */
-  let onPrinted: (() => void) | undefined;
+  /** Takes the line that is being written off the screen, and gives back what draws it again. */
+  let takeLineOff: (() => (() => void) | undefined) | undefined;
+  /** What came while a menu is open, which has the screen until it is closed. */
+  let behindMenu: Array<() => void> | undefined;
+  /** The line that is being written stands below everything that is printed. */
+  const printAbove = (print: () => void): void => {
+    if (behindMenu) {
+      behindMenu.push(print);
+      return;
+    }
+    const drawLine = takeLineOff?.();
+    print();
+    drawLine?.();
+  };
   const writeInline = (chunk: string): void => {
-    if (!chunk) return;
-    onPrinted?.();
-    if (inlineAccessible) {
-      const clean = sanitizeTerminalPlainText(chunk);
-      if (!clean) return;
+    const clean = inlineAccessible ? sanitizeTerminalPlainText(chunk) : stripInlineColor ? stripAllAnsi(chunk) : stripDangerousAnsi(chunk);
+    if (!clean) return;
+    printAbove(() => {
       // Preserve inline prompts without a trailing newline (e.g. accessible picker prompt)
       if (!chunk.endsWith('\n')) {
         out(clean);
@@ -307,31 +319,22 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       const lines = clean.replace(/\r\n?/g, '\n').split('\n').filter((l, i, arr) => !(i === arr.length - 1 && l === ''));
       inlineViewport.commitLines(lines);
-    } else {
-      const clean = stripInlineColor ? stripAllAnsi(chunk) : stripDangerousAnsi(chunk);
-      if (!clean) return;
-      if (!chunk.endsWith('\n')) {
-        out(clean);
-        return;
-      }
-      const lines = clean.replace(/\r\n?/g, '\n').split('\n').filter((l, i, arr) => !(i === arr.length - 1 && l === ''));
-      inlineViewport.commitLines(lines);
-    }
+    });
   };
   const writeInlineErr = (chunk: string): void => {
     if (!chunk) return;
-    onPrinted?.();
-    if (inlineAccessible) {
-      errOut(sanitizeTerminalPlainText(chunk));
-    } else {
-      errOut(stripInlineColor ? stripAllAnsi(chunk) : stripDangerousAnsi(chunk));
-    }
+    printAbove(() => errOut(inlineAccessible ? sanitizeTerminalPlainText(chunk) : stripInlineColor ? stripAllAnsi(chunk) : stripDangerousAnsi(chunk)));
   };
   /** Writes what a command puts out, which is clean but for colors. After `\r` the terminal itself writes over the line. */
   const writeOutput = (text: string, isError: boolean): void => {
-    onPrinted?.();
-    const shown = inlineAccessible || stripInlineColor ? text.split('\r').map(stripAllAnsi).join('\r') : text;
-    (isError ? errOut : out)(shown);
+    const print = (): void => {
+      // Its view draws the line again, once no more comes.
+      takeLineOff?.();
+      const shown = inlineAccessible || stripInlineColor ? text.split('\r').map(stripAllAnsi).join('\r') : text;
+      (isError ? errOut : out)(shown);
+    };
+    if (behindMenu) behindMenu.push(print);
+    else print();
   };
 
   const chatInUse = () => activeClient.getState().sessions.find(({ id }) => id === state.activeSessionId);
@@ -748,8 +751,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           imgs.push({ mediaType: imgM[1]!, base64: imgM[2]!, alt: prev?.label ?? env.event.callId });
         }
         if (imgs.length > 0) {
-          inlineViewport.clearInline();
-          emitToolResultImages(imgs, out, { accessible: false });
+          printAbove(() => {
+            inlineViewport.clearInline();
+            emitToolResultImages(imgs, out, { accessible: false });
+          });
         }
       }
       if (isPersonsLine()) repaintPromptFn?.();
@@ -869,8 +874,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     let runningCommand: AbortController | undefined;
     /** What was typed with `!` and runs now. */
     let shellCommand: RunningCommand | undefined;
-    /** Its name stands in front of the line that is being typed. */
-    let isShellPromptShown = false;
+    /** The line that is being typed is on the screen, with what stands in front of it. */
+    let isLineDrawn = false;
+    /** What was being typed when a menu opened. It is in the line again once the menu is closed. */
+    let besideMenu: { readonly line: string; readonly cursor: number } | undefined;
     /** Nobody is here any more who could stop a command. */
     let hasLeft = false;
     const leave = (): void => {
@@ -922,7 +929,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           // A plugin doesn't say when it asks for something secret.
           isSecret: pluginPrompt !== undefined || secretAsked(),
           at: Infinity,
-          wasWriting: rl.line !== '' || longLines?.isEmpty === false,
+          wasWriting: rl.line !== '' || besideMenu !== undefined || longLines?.isEmpty === false,
         };
       }
       if (!asked) return;
@@ -974,6 +981,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       rl._writeToOutput = (text: string): void => {
         const isHidden = lineAsked ? lineAsked.isHidden : isSecretLeft || secretAsked();
         const prompt = text.startsWith(rl.getPrompt()) ? rl.getPrompt() : '';
+        isLineDrawn ||= prompt !== '';
         writeEcho(isHidden ? `${prompt}${text.slice(prompt.length).replace(/[^\r\n]/g, '•')}` : text);
       };
       if (isTyped && !inlineAccessible) {
@@ -984,10 +992,15 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           rl.prompt(true);
         };
         pastes = new PastesInLine(rl, process.stdin, typedAhead.length, (text) => { process.stdout.write(text); }, persistedHistory);
-        onPrinted = () => {
-          if (isShellPromptShown) process.stdout.write(`${rl.prevRows ? `\x1b[${rl.prevRows}A` : ''}\r\x1b[J`);
-          isShellPromptShown = false;
+        takeLineOff = () => {
+          const wasDrawn = isLineDrawn;
+          // What is typed while a command runs has nothing in front of it.
+          if (rlClosed || !(wasDrawn || (rl.line !== '' && isAtLineStart))) return undefined;
+          const { rows } = wasDrawn ? rl.getCursorPos() : { rows: 0 };
+          process.stdout.write(`${rows > 0 ? `\x1b[${rows}A` : ''}\r\x1b[J`);
+          isLineDrawn = false;
           rl.prevRows = 0;
+          return () => { if (wasDrawn && isAtLineStart && !rlClosed && !modalActive) rl.prompt(true); };
         };
         const goOnAfterStop = (): void => {
           // What stands above the cursor now is no longer the line but what the shell has shown since.
@@ -1026,6 +1039,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       else rl.write(text);
     };
     const canPutInLine = !inlineAccessible || longLines !== undefined;
+    /** Puts a text into the line that was chosen in a menu. What stood there comes back with the up arrow. */
+    const putInsteadOfLine = (text: string): void => {
+      if (rl.line !== '') takeBegun();
+      putInLine(text);
+    };
 
     const readAccessibleLine = (): Promise<string | null> => {
       if (queuedAccessibleLines.length > 0) {
@@ -1041,16 +1059,18 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     };
 
     const rawInvokePicker = options.pickerImpl ?? runInteractivePicker;
-    const invokePicker: typeof runInteractivePicker = (pickerOpts) => {
-      if (!inlineAccessible) {
-        inlineViewport.clearInline();
+    const invokePicker: typeof runInteractivePicker = async (pickerOpts) => {
+      const stdin = options.stdin ? { stdin: options.stdin } : {};
+      if (inlineAccessible) return rawInvokePicker({ ...pickerOpts, ...stdin, out: writeInline, readLine: readAccessibleLine });
+      inlineViewport.clearInline();
+      const waiting: Array<() => void> = [];
+      behindMenu = waiting;
+      try {
+        return await rawInvokePicker({ ...pickerOpts, ...stdin, out });
+      } finally {
+        behindMenu = undefined;
+        for (const print of waiting) printAbove(print);
       }
-      return rawInvokePicker({
-        ...pickerOpts,
-        out: inlineAccessible ? writeInline : out,
-        ...(options.stdin ? { stdin: options.stdin } : {}),
-        ...(inlineAccessible ? { readLine: readAccessibleLine } : {}),
-      });
     };
 
     const runWithModalPaused = async <T>(fn: () => Promise<T>): Promise<T> => {
@@ -1064,10 +1084,15 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           modalActive = false;
         }
       }
-      // Clear any stray partial line (e.g. from Ctrl+P) BEFORE detaching readline's stdin keypress listeners
-      try { rl.write(null, { ctrl: true, name: 'u' }); } catch { /* ignore */ }
+      // An answer that was begun may be for a question that is over by then.
+      const mayBeAnswer = isAnswerLeft || asked?.wasWriting === false;
+      besideMenu = rl.line === '' || mayBeAnswer ? undefined : { line: rl.line, cursor: rl.cursor };
+      takeLineOff?.();
+      // The line is emptied BEFORE detaching readline's stdin keypress listeners
+      try { for (const name of ['e', 'u']) rl.write(null, { ctrl: true, name }); } catch { /* ignore */ }
       // That draws the prompt anew, and what comes up now would begin beside it.
       if (process.stdout.isTTY) process.stdout.write('\r\x1b[J');
+      isLineDrawn = false;
       rl.pause();
       const savedKeypress = process.stdin.isTTY
         ? (process.stdin.rawListeners('keypress') as Array<(...args: unknown[]) => void>)
@@ -1086,6 +1111,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             }
           }
           rl.resume();
+          if (besideMenu && isLineEditor(rl)) Object.assign(rl, besideMenu);
+          besideMenu = undefined;
           safePrompt();
         }
       }
@@ -1489,7 +1516,6 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           if (rlClosed || modalActive || lineAsked) return;
           rl.setPrompt(label);
           rl.prompt(true);
-          isShellPromptShown = true;
         },
       });
       return {
@@ -1957,7 +1983,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         await runLine(pickedAction.line);
         if (!inlineAccessible) safePrompt();
       } else if (pickedAction?.kind === 'prefill' && !inlineAccessible) {
-        putInLine(pickedAction.text);
+        putInsteadOfLine(pickedAction.text);
       }
     };
 
@@ -1994,7 +2020,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         if (!inlineAccessible) safePrompt();
       } else if (pickedAction?.kind === 'prefill' && !inlineAccessible) {
         // Load into prompt buffer for inspection/editing before pressing Enter
-        putInLine(pickedAction.line);
+        putInsteadOfLine(pickedAction.line);
       }
     };
 
@@ -2043,6 +2069,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           safePrompt();
         });
     };
+    /**
+     * The line before the key that is pressed now. Readline takes the keys that open a menu as well: Ctrl+P brings back
+     * an earlier message, and Ctrl+K deletes what stands behind the cursor.
+     */
+    let beforeKey: { readonly line: string; readonly cursor: number; readonly historyIndex: number | undefined } | undefined;
     // Live keypress shortcuts on interactive TTY (case-sensitive grace-windowed y/a/w/n approval, d for all it says, Shift+Tab w/ 2-step yolo confirm, Ctrl+K/Ctrl+P palette, Ctrl+R history, Ctrl+O/F2 fleet)
     const onKeypress = (ch: string, key?: { name?: string; shift?: boolean; ctrl?: boolean; meta?: boolean }): void => {
       if (rlClosed || modalActive || lineAsked || pastes?.isComing || !key) return;
@@ -2170,6 +2201,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (pendingInlineScopeConfirm) {
         pendingInlineScopeConfirm = null;
       }
+      if (key.ctrl && beforeKey && isLineEditor(rl) && ['k', 'p', 'r'].includes(key.name ?? '')) {
+        takeLineOff?.();
+        Object.assign(rl, beforeKey);
+      }
       if (key.ctrl && (key.name === 'k' || key.name === 'p')) {
         void openCommandPaletteModal().catch((err) => {
           writeInlineErr(`\n${failedLine("That didn't work", err)}`);
@@ -2202,6 +2237,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     };
     if (process.stdin.isTTY && !inlineAccessible) {
       emitKeypressEvents(process.stdin, rl);
+      process.stdin.prependListener('keypress', () => {
+        if (isLineEditor(rl)) beforeKey = { line: rl.line, cursor: rl.cursor, historyIndex: rl.historyIndex };
+      });
       process.stdin.on('keypress', onKeypress);
     }
 
@@ -2503,7 +2541,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     rl.on('line', (typed) => {
       if (hasTerminalEnded) return;
       isAtLineStart = true;
-      isShellPromptShown = false;
+      isLineDrawn = false;
       const line = linesTogether ? linesTogether.take(typed) : pastes?.unfold(typed) ?? typed;
       if (line === undefined) return;
       if (inlineAccessible) {

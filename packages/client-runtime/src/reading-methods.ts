@@ -10,7 +10,7 @@ const READING = new RegExp(`\\.(?:${[
   'items', 'ledger', 'lent', 'list(?:[A-Z][A-Za-z]*)?', 'logs', 'metrics', 'models', 'notWatched', 'ofCall', 'older', 'outcome', 'output', 'packet',
   'panelRows', 'pdf', 'peers', 'picture', 'pinned', 'prices', 'programs', 'providers', 'range', 'read', 'readResource', 'receipts',
   'remotes', 'renderPanel', 'rooms', 'routes', 'runDetail', 'running', 'runs', 'search', 'serveList', 'setup', 'sleepHistory', 'snapshots?',
-  'states?', 'status', 'toolOutputs', 'tree', 'turnInjections', 'usage', 'usedBy', 'volume',
+  'states?', 'status', 'toolOutputs', 'tree', 'turnInjections', 'usage', 'usedBy', 'voices', 'volume',
 ].join('|')})$|^(?:session\\.(?:commands|reply)|workspace\\.files)$`);
 
 /** Whether a method changes nothing, so that nobody has to know whether it still came to its end. */

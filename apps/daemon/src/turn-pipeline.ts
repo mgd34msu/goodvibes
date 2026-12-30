@@ -2433,6 +2433,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           if (triggeredSkillsBlock) promptBlocks.push(triggeredSkillsBlock);
           const fromPages = isHeld ? new Map<string, string>() : daemon.pageContexts.waiting(ctx.session.id);
           promptBlocks.push(...fromPages.values());
+          const ofCall = isHeld ? undefined : live.voice?.calls.noteFor(ctx.session.id, ctx.turnId);
+          if (ofCall) promptBlocks.push(ofCall);
           if (!isHeld) await programAdditions.beforeMessage(ctx.session.id, cached!, ctx.signal);
           const program = cached!;
           // Messages of turns that were stopped or failed first go to the program with this one, those that

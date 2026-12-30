@@ -7,6 +7,7 @@ import {
   EventDomainSchema,
   eventWithFilesUpTo,
   getEventDomain,
+  SPOKEN_CALLS,
   STREAM_FILES_CHARS,
   unrefTimer,
   type EventDomain,
@@ -1377,7 +1378,9 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         ),
       );
       const stream = url.searchParams.get('stream');
-      if (callId && stream && await takesLongerThan(work, REQUEST_HELD_MS) && auth.eventStreams.has(livePrincipal, stream)) {
+      // Who is on a call hears the answer one request sooner when this one waits for it
+      const isHeld = methodName === SPOKEN_CALLS.next;
+      if (callId && stream && !isHeld && await takesLongerThan(work, REQUEST_HELD_MS) && auth.eventStreams.has(livePrincipal, stream)) {
         const tellEnd = (): void => auth.eventStreams.tell(livePrincipal, stream, {
           seq: 0,
           eventId: `live_${randomUUID().slice(0, 12)}`,

@@ -60,6 +60,8 @@ export interface MeshLinkPort {
   disconnect(peerId: string): void;
   /** Something the user sees has changed: a link, or whether this machine listens. */
   changed(): void;
+  /** The links have been looked at, which happens every few seconds. One of them may have been silent for long by now. */
+  looked(): void;
 }
 
 export class MeshLinks {
@@ -413,6 +415,7 @@ export class MeshLinks {
     if (this.place && !this.port.isListening() && this.isDue('')) this.listen(this.place);
     // Whichever side opened the link: a machine that is there opens it again.
     for (const peerId of [...this.links.keys()]) if (this.isSilent(peerId)) this.port.disconnect(peerId);
+    this.port.looked();
     for (const peerId of this.waitingFor(this.port.connectedPeerIds())) {
       if (this.isDue(peerId) && !this.dialing.has(peerId)) void this.dial(peerId);
     }

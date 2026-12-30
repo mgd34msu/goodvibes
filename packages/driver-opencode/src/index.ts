@@ -231,6 +231,8 @@ interface OpenCodeTurnState {
   readonly finishedCalls: Set<string>;
   /** The newest of OpenCode's messages that was told of; each step of a reply is one. */
   lastReplyId?: string;
+  /** The message of the user that one is an answer to. */
+  answers?: string;
   /** What the user wrote in OpenCode and nothing has followed yet. */
   unanswered?: string | undefined;
   /** OpenCode has finished the reply, and only the answer to the request is on its way: `next` once the user has written again. */
@@ -1098,7 +1100,15 @@ export class OpenCodeAgentDriver implements AgentDriver {
         }
         const replyId = ofMessage ?? (infoRec?.['role'] === 'assistant' ? firstString(infoRec['id']) : undefined);
         if (replyId && turnState) {
-          if (replyId !== turnState.lastReplyId) turnState.unanswered = undefined;
+          if (replyId !== turnState.lastReplyId) {
+            turnState.unanswered = undefined;
+            // Each step names the newest message it has read.
+            const answers = firstNonEmptyString(infoRec?.['parentID']);
+            if (answers !== undefined && answers !== turnState.answers) {
+              if (turnState.steered && turnState.answers !== undefined) safeInvokeCallback(() => { callbacks.onTakenIn?.(); });
+              turnState.answers = answers;
+            }
+          }
           turnState.lastReplyId = replyId;
           shownReplies.add(replyId);
         }

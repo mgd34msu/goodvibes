@@ -1311,7 +1311,8 @@ export class ClaudeConversation implements DriverSession {
       clearTimeout(turn.beginTimer);
     }
     this.watchSilence(turn, frame);
-    for (const id of answered) turn.pendingSteers.delete(id);
+    let isSteerRead = false;
+    for (const id of answered) isSteerRead = turn.pendingSteers.delete(id) || isSteerRead;
     if (type === 'system' && frame['subtype'] === 'api_retry') {
       this.tellRetry(turn, frame);
       return;
@@ -1353,6 +1354,7 @@ export class ClaudeConversation implements DriverSession {
       this.handleResult(turn, frame, cost, turn.isOwn ? running.repeatsIds : answered.length > 0);
       return;
     }
+    if (isSteerRead) this.tellTakenIn(turn);
     if (isRoot && (type === 'assistant' || type === 'stream_event' || type === 'user') && running.repeatsIdsBeforeResult && !turn.promptSeen) {
       turn.heldFrames.push(frame);
       return;
@@ -1363,8 +1365,12 @@ export class ClaudeConversation implements DriverSession {
   /** Claude Code says what becomes of each message it was sent. One it throws away has to be sent again. */
   private noteSentMessage(turn: Turn, { command_uuid: id, state }: Frame): void {
     if (typeof id !== 'string') return;
-    if (state === 'started') turn.pendingSteers.delete(id);
+    if (state === 'started' && turn.pendingSteers.delete(id)) this.tellTakenIn(turn);
     if (state === 'cancelled' || state === 'discarded' || state === 'refused') this.resendSteers(turn, [id]);
+  }
+
+  private tellTakenIn({ callbacks }: Turn): void {
+    isolated(() => { callbacks.onTakenIn?.(); });
   }
 
   private noteSession(running: Running, frame: Frame): void {

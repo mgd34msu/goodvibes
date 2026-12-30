@@ -746,6 +746,7 @@ export class CodexConversation implements DriverSession {
       }
       assertSteerable();
     }
+    if (turn) turn.isSteered = true;
     await this.askAside('turn/steer', {
       threadId: this.threadId,
       expectedTurnId: turn?.id,

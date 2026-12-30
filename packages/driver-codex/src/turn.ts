@@ -36,6 +36,8 @@ export class CodexTurn {
   stopping: { readonly as: 'cancelled' | Error; readonly finished: Promise<void> } | undefined;
   /** Set while Codex has ended one turn for its goal and has not begun the next. */
   isBetween = false;
+  /** The user has written into the reply. */
+  isSteered = false;
   /** Codex has said that the reply came to its end, though it was to be stopped. */
   isComplete = false;
   /** Set once it was stopped and what it has started is being ended, which the end of the turn waits for. */
@@ -54,6 +56,8 @@ export class CodexTurn {
   private isSeparatorDue = false;
   /** Codex can write several messages in one turn. */
   private lastMessage: unknown;
+  /** The newest message of the user that the model has come to. */
+  private lastRead: unknown;
   private usage: DriverTurnUsage | undefined;
   /** The last error Codex does not get over by itself; the end of the turn can say less. */
   private lastError: { readonly reason: string | undefined; readonly isLimit: boolean; readonly needsSignIn: boolean } | undefined;
@@ -195,7 +199,17 @@ export class CodexTurn {
     this.open.clear();
   }
 
+  /** Codex names each message as the model comes to it, first the one that asked for the reply. */
+  private noteRead(item: Fields): void {
+    const { id } = item;
+    if (item['type'] !== 'userMessage' || id === this.lastRead) return;
+    const isSteer = this.isSteered && (this.lastRead !== undefined || this.content !== '');
+    this.lastRead = id;
+    if (isSteer) this.tell((callbacks) => { callbacks.onTakenIn?.(); });
+  }
+
   private onItemStart(item: Fields): void {
+    this.noteRead(item);
     const type = String(item['type'] ?? 'tool');
     this.open.set(String(item['id']), type);
     if (type === 'contextCompaction') this.tell((callbacks) => { callbacks.onCompaction?.('running'); });
@@ -222,6 +236,7 @@ export class CodexTurn {
   }
 
   private onItemEnd(item: Fields): void {
+    this.noteRead(item);
     const type = String(item['type'] ?? 'tool');
     if (type === 'contextCompaction') this.tell((callbacks) => { callbacks.onCompaction?.('done'); });
     const callId = String(item['id'] ?? '');

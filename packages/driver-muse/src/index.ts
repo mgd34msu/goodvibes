@@ -681,6 +681,9 @@ export class MuseAgentDriver implements AgentDriver {
       output: string;
       /** The message that `output` ends with. */
       lastMessage?: string;
+      /** The newest message of the user that Muse has come to, and whether one was sent into this reply. */
+      lastRead?: string;
+      isSteered?: boolean;
       usage?: DriverTurnUsage | undefined;
       /** Only shortens the conversation: it ends with that item, whatever turn Muse counts it to. */
       readonly isCompaction: boolean;
@@ -1353,6 +1356,12 @@ export class MuseAgentDriver implements AgentDriver {
             : undefined;
         const kind = explicitKind ?? (callId ? itemKinds.get(callId) : undefined) ?? 'tool';
         if (callId && kind) setBoundedMap(itemKinds, callId, kind);
+        if (kind === 'userMessage' && callId && callId !== activeTurn.lastRead) {
+          const { callbacks, lastRead, isSteered, output } = activeTurn;
+          activeTurn.lastRead = callId;
+          // The first is the one that asked for the reply.
+          if (isSteered && (lastRead !== undefined || output)) safeInvokeCallback(() => { callbacks.onTakenIn?.(); });
+        }
         if (kind === 'userMessage' || kind === 'reminderChild') return;
         if (kind === 'compaction') {
           const turnRef = activeTurn;
@@ -2213,6 +2222,7 @@ export class MuseAgentDriver implements AgentDriver {
           throw new SteerNotPossibleError(`Cannot steer Muse session "${sessionOpts.sessionId}": no active turn in flight`);
         }
         if (!activeTurnId) throw new SteerNotPossibleError('Muse has not started this turn yet');
+        activeTurn.isSteered = true;
         await request('turn/steer', {
           sessionId: museSessionId,
           expectedTurnId: activeTurnId,

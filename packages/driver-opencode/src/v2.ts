@@ -1550,6 +1550,7 @@ class OpenCodeV2Conversation implements DriverSession {
         turn.delivered.add(itemId);
         turn.queued.delete(itemId);
         if (itemId === turn.messageId) turn.hasBegun = true;
+        else if (!typed && item['type'] === 'user' && turn.sending) isolated(() => { turn.callbacks.onTakenIn?.(); });
         return;
       }
       default:

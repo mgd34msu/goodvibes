@@ -1371,6 +1371,8 @@ export class AcpAgentDriver implements AgentDriver {
       if (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk' || kind === 'tool_call' || kind === 'tool_call_update' || kind === 'plan') {
         replyBegan = true;
       }
+      // Some repeat each message as they come to it, the one that asks for the reply before they begin.
+      if (kind === 'user_message_chunk' && replyBegan) activeCallbacks.onTakenIn?.();
       if (kind === 'tool_call' || kind === 'user_message_chunk') paragraphDue = true;
       if (kind === 'agent_message_chunk') {
         const said = messageChunkText(update);
@@ -2219,8 +2221,10 @@ export class AcpAgentDriver implements AgentDriver {
                   try { callbacks.onUsage?.(total); } catch { /* isolate observer callback error */ }
                 }
                 // What an earlier prompt ended with does not count once a later one steers the turn.
-                if (promptNumber !== lastPrompt) paragraphDue = true;
-                else if (!turnSettled) promptAnswered(String(res?.['stopReason'] ?? 'end_turn'));
+                if (promptNumber !== lastPrompt) {
+                  paragraphDue = true;
+                  if (!turnSettled) try { callbacks.onTakenIn?.(); } catch { /* isolate observer callback error */ }
+                } else if (!turnSettled) promptAnswered(String(res?.['stopReason'] ?? 'end_turn'));
               },
               (err: unknown) => {
                 if (abortHandled && !closed && !stopping) {

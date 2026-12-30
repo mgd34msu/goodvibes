@@ -83,6 +83,7 @@ const BITBUCKET_PR_STATES: ReadonlySet<string> = new Set(['OPEN', 'MERGED', 'DEC
 const BITBUCKET_ISSUE_STATES: ReadonlySet<string> = new Set([
   'new', 'open', 'resolved', 'on hold', 'invalid', 'duplicate', 'wontfix', 'closed', 'all',
 ]);
+const NO_ISSUES_ANY_MORE = 'Bitbucket has no issues any more. Atlassian took them out in August 2026.';
 /** What "open" stands for. At Bitbucket every issue starts as "new". */
 const OPEN_ISSUE_STATES = ['new', 'open', 'on hold'] as const;
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
@@ -330,6 +331,7 @@ export class BitbucketForgeService {
     try {
       return await this.pageOfList(access, `${repository}/issues`, query, cursor, readIssue, ({ id }) => id);
     } catch (err) {
+      if (err instanceof ServiceRefusedError && err.status === 410) throw new RefusedError('NOT_ON_THIS_SERVER', NO_ISSUES_ANY_MORE);
       if (!(await this.isMissingIn(access, repository, err, [404]))) throw err;
       throw new RefusedError('NOT_ON_THIS_SERVER', `${workspace.trim()}/${repoSlug.trim()} has no issues at Bitbucket.`);
     }

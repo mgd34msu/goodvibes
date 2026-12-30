@@ -366,7 +366,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     name: 'Bitbucket',
     version: '4.5.0',
     kind: 'forge',
-    description: 'Pull requests, checks and issues at Bitbucket, in the cloud or on a server of your own',
+    description: 'Pull requests and their checks at Bitbucket, in the cloud or on a server of your own',
     capabilities: ['bitbucket.prs.list', 'bitbucket.prs.create', 'bitbucket.checks.get', 'bitbucket.issues.list', 'bitbucket.webhooks.verify', 'bitbucket.configure'],
   },
   'forge-azure-devops': {

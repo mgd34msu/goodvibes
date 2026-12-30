@@ -221,6 +221,26 @@ export type KnownProject = z.infer<typeof KnownProjectSchema>;
 export const findProject = (projects: readonly KnownProject[], key: string): KnownProject | undefined =>
   projects.find((project) => project.key === key) ?? projects.find(({ formerKeys }) => formerKeys?.includes(key));
 
+/**
+ * The project that a model names, by its name or its key. Never one that only sounds like it: the work would be done in
+ * the wrong place, and with the names in the error the model finds the right one.
+ */
+export function projectCalled(projects: readonly KnownProject[], called: string): KnownProject {
+  const byKey = findProject(projects, called);
+  if (byKey) return byKey;
+  const plain = (name: string): string => name.toLowerCase().replaceAll(/[\s_-]+/g, '');
+  const exact = projects.filter(({ name }) => name === called);
+  const found = exact.length > 0 ? exact : projects.filter(({ name }) => plain(name) === plain(called));
+  const [first, ...others] = found;
+  if (first && others.length === 0) return first;
+  if (first) {
+    const all = found.map(({ key, machines }) => `${key} (on ${machines.map(({ name }) => name).join(', ')})`).join(', ');
+    throw new Error(`There are ${found.length} projects that are called "${called}". Name the one you mean by its ID: ${all}.`);
+  }
+  const names = projects.map(({ name }) => `"${name}"`).join(', ');
+  throw new Error(`The user has no project called "${called}" on any of their machines. ${names ? `They have ${names}.` : 'They have none yet.'}`);
+}
+
 /** How it went to turn on a machine over the network. */
 export const WakeAnswerSchema = z.discriminatedUnion('is', [
   z.object({ is: z.literal('on') }),

@@ -5,6 +5,7 @@ import {
   assistantRoute,
   firstChars,
   shortTitle,
+  userTimeZone,
   type AssistantPicture,
 } from '@goodvibes/contracts';
 import { isLost } from '@goodvibes/documents/pages';
@@ -12,6 +13,7 @@ import { picturesWithin } from '@goodvibes/documents/pictures';
 import type { AssistantModuleHost, AssistantModuleOptions, LookState } from '@goodvibes/mod-assistant';
 import { assistantFolder } from '@goodvibes/sandbox';
 import { dayForBriefing } from './assistant-day.ts';
+import { AssistantHandoff } from './assistant-handoff.ts';
 import { AssistantPlace } from './assistant-place.ts';
 import { AssistantWork } from './assistant-work.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
@@ -35,11 +37,13 @@ export interface AssistantParts {
   readonly daemon: Pick<
     DaemonContext,
     'sink' | 'engine' | 'tools' | 'policy' | 'exposure' | 'live' | 'dataDir' | 'assistantMachines' | 'clusterBridges' | 'nativeDriver' | 'idleDriverSessions' | 'execution'
-    | 'cutOffWork' | 'isUnattended' | 'worksByItself' | 'whenToolsReady' | 'onAssistantPart'
+    | 'cutOffWork' | 'isUnattended' | 'worksByItself' | 'whenToolsReady' | 'onAssistantPart' | 'projectStands'
   >;
   readonly begin: DaemonTurnPipeline['spawnDelegatedSession'];
   readonly tellDevices: DaemonChannelBridge['dispatchScopedPush'];
 }
+
+const timeZoneOf = ({ live }: AssistantParts['daemon']): string => userTimeZone(live.ownerProfileStore?.get()?.timezone);
 
 async function smallPicture(bytes: Uint8Array): Promise<AssistantPicture> {
   const [picture] = await picturesWithin(bytes, { maxSide: PICTURE_SIDE, maxBytes: PICTURE_BYTES, alsoTakes: ['image/webp'] });
@@ -50,7 +54,7 @@ async function smallPicture(bytes: Uint8Array): Promise<AssistantPicture> {
 function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () => void): AssistantModuleHost {
   const { sink, engine, policy, exposure, live, dataDir } = daemon;
   const folder = assistantFolder(dataDir);
-  const timeZone = (): string => live.ownerProfileStore?.get()?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const timeZone = (): string => timeZoneOf(daemon);
 
   const stateOf = (lookId: string): LookState => {
     const session = sink.getSession(lookId);
@@ -163,6 +167,7 @@ function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () 
       void daemon.nativeDriver?.evictSession(lookId).catch(() => {});
       void daemon.execution?.cleanupSessionResources(lookId, session, workspaces, {}).catch(() => {});
     },
+    beginWaiting: () => { live.assistantHandoff?.beginWaiting(); },
     note: ({ sessionId }, id, text) => engine.addNote({ sessionId, id, text, tone: 'plain' }),
 
     lastWritten: ({ sessionId }, count) => sink.db.query<{ at: number; text: string }, [string, number]>(
@@ -203,6 +208,8 @@ export function assistantOptions(parts: AssistantParts): AssistantModuleOptions 
       place = assistant ? new AssistantPlace(daemon, assistant, tellApps) : undefined;
       daemon.live.assistantWork?.dispose();
       daemon.live.assistantWork = assistant && new AssistantWork(daemon, assistant);
+      daemon.live.assistantHandoff?.dispose();
+      daemon.live.assistantHandoff = assistant && new AssistantHandoff(daemon, assistant, parts.begin, () => timeZoneOf(daemon));
       daemon.live.assistant = assistant;
       daemon.onAssistantPart(place);
       place?.begin();

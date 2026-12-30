@@ -1,5 +1,5 @@
 /** The assistant in words: what it does right now, what a message of it is about, and what stands on its list. */
-import type { AssistantAbout, AssistantItem, AssistantSource, AssistantState, MessageRecord } from '@goodvibes/contracts';
+import { firstChars, type AssistantAbout, type AssistantItem, type AssistantSource, type AssistantState, type MessageRecord } from '@goodvibes/contracts';
 import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
 
 const DAY_MS = 86_400_000;
@@ -9,7 +9,8 @@ const dayStart = (at: number): number => new Date(at).setHours(0, 0, 0, 0);
 /** How many days from today a moment is on this device's clock: 0 for today, 1 for tomorrow. */
 const daysAway = (at: number, now: number): number => Math.round((dayStart(at) - dayStart(now)) / DAY_MS);
 
-const timeText = (at: number): string => new Date(at).toLocaleTimeString(DATE_LANGUAGE, { hour: 'numeric', minute: '2-digit' });
+/** "9:14 AM" */
+export const clockTime = (at: number): string => new Date(at).toLocaleTimeString(DATE_LANGUAGE, { hour: 'numeric', minute: '2-digit' });
 
 function dateText(at: number, now: number): string {
   const isThisYear = new Date(at).getFullYear() === new Date(now).getFullYear();
@@ -32,7 +33,7 @@ export const isSameDay = (a: number, b: number): boolean => dayStart(a) === dayS
 
 /** "at 2:30 PM", "tomorrow at 8:00 AM", "Jan 1 at 9:00 AM". */
 export function momentText(at: number, now = Date.now()): string {
-  const time = `at ${timeText(at)}`;
+  const time = `at ${clockTime(at)}`;
   return daysAway(at, now) === 0 ? time : `${nearDay(at, now)} ${time}`;
 }
 
@@ -44,7 +45,7 @@ export const dueAt = (due: string): number => Date.parse(isDay(due) ? `${due}T00
 /** "today", "tomorrow", "Jan 1", and with a time "tomorrow at 9:30 AM". */
 export function dueText(due: string, now = Date.now()): string {
   const at = dueAt(due);
-  return isDay(due) ? nearDay(at, now) : `${nearDay(at, now)} at ${timeText(at)}`;
+  return isDay(due) ? nearDay(at, now) : `${nearDay(at, now)} at ${clockTime(at)}`;
 }
 
 /** What it does right now, for the line below its name. Nothing when there is nothing to say. */
@@ -57,6 +58,24 @@ export function assistantLine(state: AssistantState, isAnswering: boolean, now =
         : nextLookAt !== undefined && nextLookAt > now ? `Looks again ${momentText(nextLookAt, now)}` : '';
   const on = machine && !machine.isThisOne ? `On ${machine.name}` : '';
   return [does, on].filter(Boolean).join(' · ');
+}
+
+/** The first words of a message in one line, without the marks of its formatting. */
+export const plainWords = (text: string): string => firstChars(text, 400)
+  .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+  .replace(/^\s*(?:#{1,6}|>|[-*+]|\d+\.)\s+/gm, '')
+  .replace(/`+/g, '')
+  .replace(/(?<!\w)[*_~]{1,3}(?=\S)|(?<=\S)[*_~]{1,3}(?!\w)/g, '')
+  .replace(/\s+/g, ' ')
+  .trim();
+
+/** What stands below its name above the chats. `needsUser` for what can't go on without the user. */
+export function placeLine(state: AssistantState | undefined, isAnswering: boolean): { readonly text: string; readonly needsUser: boolean } {
+  if (!state) return { text: '', needsUser: false };
+  const { chat, needsYou, last } = state;
+  if (needsYou > 0) return { text: needsYou === 1 ? 'Something needs you' : `${needsYou} things need you`, needsUser: true };
+  const said = last && `${last.isFromUser ? 'You: ' : ''}${plainWords(last.text)}`;
+  return { text: !chat ? 'Set it up' : isAnswering ? 'Writing…' : said ?? 'Say what it should keep an eye on', needsUser: false };
 }
 
 const ABOUT: Readonly<Record<AssistantSource, { readonly one: string; readonly named: string; readonly open: string }>> = {

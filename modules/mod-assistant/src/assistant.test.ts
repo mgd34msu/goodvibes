@@ -43,7 +43,7 @@ function service() {
     unreadSince: () => 0,
     atWork: () => [],
     changed: () => {},
-  } as Partial<AssistantHost> as AssistantHost;
+  } as Pick<AssistantHost, 'write' | 'tell' | 'look' | 'hasMessage' | 'stateOf'> as AssistantHost;
   const start = (): Assistant => {
     assistant = new Assistant(new AssistantStore(db, 'laptop'), host, () => now.is);
     assistant.begin();

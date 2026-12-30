@@ -82,6 +82,7 @@ class Call {
   /** What the browser has understood of a thought itself. */
   private phrases: string[] = [];
   private hasWords = false;
+  private wordsSince = 0;
   private isOverSpeech = false;
   private phraseTimer: ReturnType<typeof setTimeout> | undefined;
   private recognition: AbortController | undefined;
@@ -440,6 +441,7 @@ class Call {
     if (this.isOver) return;
     if (!this.hasWords) {
       this.hasWords = true;
+      this.wordsSince = performance.now();
       this.isOverSpeech = this.speaker !== undefined && !this.speaker.isSilent;
       this.speaker?.hold();
     }
@@ -451,20 +453,20 @@ class Call {
       const text = joinSpoken(this.phrases);
       this.phrases = [];
       this.hasWords = false;
-      this.sayAsNext(text, this.isOverSpeech).catch((err: unknown) => this.onError(err));
+      this.sayAsNext(text, this.isOverSpeech, Math.round(performance.now() - this.wordsSince)).catch((err: unknown) => this.onError(err));
       this.update();
     }, AFTER_PHRASE_MS);
   }
 
-  private async sayAsNext(text: string, isOverSpeech: boolean): Promise<void> {
+  private async sayAsNext(text: string, isOverSpeech: boolean, begunMsAgo = 0): Promise<void> {
     this.index += 1;
     // It was only its own voice
-    if (!await this.say(text, isOverSpeech) && !this.isHearing) this.speaker?.goOn();
+    if (!await this.say(text, isOverSpeech, begunMsAgo) && !this.isHearing) this.speaker?.goOn();
   }
 
-  private async say(text: string, isOverSpeech = false): Promise<boolean> {
+  private async say(text: string, isOverSpeech = false, begunMsAgo = 0): Promise<boolean> {
     const { taken } = await callUntilAnswered<{ readonly taken: boolean }>(this.client, SPOKEN_CALLS.say, {
-      callId: this.callId, utterance: Math.max(0, this.index), text, ...(isOverSpeech ? { isOverSpeech } : {}),
+      callId: this.callId, utterance: Math.max(0, this.index), text, begunMsAgo, ...(isOverSpeech ? { isOverSpeech } : {}),
     });
     return taken;
   }

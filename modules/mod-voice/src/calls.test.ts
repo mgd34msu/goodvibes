@@ -20,9 +20,9 @@ function onCall(more: Partial<CallServices> = {}) {
     chats: {
       send: async (_, text, goesOn) => {
         sent.push({ text, goesOn });
-        return { isTakenIn: false, messageId: `message-${sent.length}` };
+        return { isTakenIn: false, messageId: `message-${sent.length}`, text: goesOn ? `${goesOn.text} ${text}` : text };
       },
-      isNewest: () => true,
+      canGoOn: () => true,
       beginAhead: () => {},
       dropAhead: () => {},
       follow: (_, onEvent) => {
@@ -74,6 +74,25 @@ describe('calls', () => {
       ['that I come on Friday.', 'Write to my brother'],
       ['And at eight.', undefined],
     ]);
+    calls.dispose();
+  });
+
+  test('after an answer was silenced or stopped, what is said next takes no place of it in the chat', async () => {
+    const { calls, sent, news, says, agent } = onCall();
+    const isDone = (): Promise<CallNews> => news(isSent);
+    says(1, 'What is the weather like?');
+    await isDone();
+    agent({ type: 'turn.started' });
+    agent({ type: 'turn.delta', delta: 'It is sunny. ' });
+    await news(({ type }) => type === 'speech');
+    says(1, '');
+    says(2, 'And who is there?');
+    await isDone();
+    agent({ type: 'turn.started', turnId: 'turn-2' });
+    agent({ type: 'turn.cancelled', turnId: 'turn-2' });
+    says(3, 'What is it called?');
+    await isDone();
+    expect(sent).toEqual(['What is the weather like?', 'And who is there?', 'What is it called?'].map((text) => ({ text, goesOn: undefined })));
     calls.dispose();
   });
 

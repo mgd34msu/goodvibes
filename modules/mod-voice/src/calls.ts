@@ -201,11 +201,7 @@ class SpokenCall {
     server?: { readonly open: OpensEar; readonly writesDown: boolean },
   ) {
     const { sessionId, language } = begun;
-    const onInstead = (instead: InsteadOf): void => {
-      const { of, by, why } = instead;
-      if (this.toldInstead.size === this.toldInstead.add(`${of}\n${by}\n${why}`).size) return;
-      this.tell({ type: 'instead', instead });
-    };
+    const onInstead = (instead: InsteadOf): void => this.tellInstead(instead);
     const writeDown = (sound: SpeechPart): Promise<string> => services.writeDown(sound, onInstead);
     const listener: Listener = {
       begins: () => this.begins(),
@@ -262,6 +258,13 @@ class SpokenCall {
     this.asCaller = (work) => inContext(work);
     this.gone = setTimeout(() => this.end(true), GONE_AFTER_MS);
     unrefTimer(this.gone);
+  }
+
+  /** Something chosen can't do its part right now. The same is told once. */
+  tellInstead(instead: InsteadOf): void {
+    const { of, by, why } = instead;
+    if (this.toldInstead.size === this.toldInstead.add(`${of}\n${by}\n${why}`).size) return;
+    this.tell({ type: 'instead', instead });
   }
 
   private tell(item: CallNewsItem): number {
@@ -663,7 +666,16 @@ export class SpokenCalls {
 
   /** What the agent of a chat has to be told in this turn. Nothing when nobody is on a call with it, or it knows. */
   noteFor(sessionId: string, turnId: string): string | undefined {
-    for (const call of this.all.values()) if (!call.isOver && call.begun.sessionId === sessionId) return call.noteFor(turnId);
+    return this.ofChat(sessionId)?.noteFor(turnId);
+  }
+
+  /** Another model answers than the one that was chosen for calls. */
+  tellInstead(sessionId: string, instead: InsteadOf): void {
+    this.ofChat(sessionId)?.tellInstead(instead);
+  }
+
+  private ofChat(sessionId: string): SpokenCall | undefined {
+    for (const call of this.all.values()) if (!call.isOver && call.begun.sessionId === sessionId) return call;
     return undefined;
   }
 

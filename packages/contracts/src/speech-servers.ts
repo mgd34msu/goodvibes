@@ -21,6 +21,14 @@ export const VOICE_SETTINGS = {
   early: 'voice.early',
 } as const;
 
+/** The models that answer in calls, for each program by its `programKey`: what is missing there is as in the chat. */
+export const AnsweringModelsSchema = z.record(z.string().min(1), z.object({
+  model: z.string().min(1).optional(),
+  /** How much it thinks, as the program names it. */
+  effort: z.string().min(1).optional(),
+}));
+export type AnsweringModels = z.infer<typeof AnsweringModelsSchema>;
+
 /** What was chosen could not do it, and what did it in its place. All are names to read. */
 export interface InsteadOf {
   readonly of: string;

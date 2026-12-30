@@ -60,7 +60,7 @@ The Tauri v2 Desktop shell (`apps/desktop/src-tauri`) wraps `apps/web` with stri
 Everything that was said stands in the chat, and you can type during a call too. The agent knows that it is spoken with, so it answers briefly and leaves out tables and code. When it works for longer, it says that it is at it and stays on the line; you can go on talking. Approvals and questions come as cards in the chat, as always, and you answer them by pressing. On other pages, a line shows the call and leads back to its chat. A browser is on one call at a time; a call that you begin in another window ends the one before.
 
 - **On a phone**, the call keeps the screen on. With the screen locked or another app in front it goes on as far as the browser lets it, and says so when you weren't heard meanwhile. While a phone call comes in, it is on hold and goes on afterwards. The button of a headset stops the speaking or mutes you. When the network changes, the call goes on by itself. The microphone needs an address with `https`, as for dictation.
-- **Without a speech service**, the browser writes down what you say and reads the answers aloud, where it can. The panel offers to set up a service right there.
+- **Without a speech service**, the browser writes down what you say and reads the answers aloud, where it can. The desktop app on Linux can't, so a call there needs a speech service. The panel offers to set up a service right there.
 
 #### The Parts
 

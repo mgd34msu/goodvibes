@@ -1,5 +1,5 @@
 /** The microphone of a call: open all the time, with GoodVibes' own voice taken out as far as the browser can do that. */
-import { errMsg } from '../../rpc-helpers.ts';
+import { isDesktopShell } from '../../desktop-bridge.ts';
 import { microphoneProblem } from '../microphone-problem.ts';
 import { soundReaderUrl } from '../recording.ts';
 
@@ -17,7 +17,7 @@ export interface MicrophoneUse {
 /** Why this browser can't give one, before it is asked. */
 export function noMicrophone(): string | undefined {
   if (window.isSecureContext === false) return 'This browser gives GoodVibes the microphone only when you open it over https';
-  if (!('mediaDevices' in navigator) || typeof AudioWorkletNode === 'undefined') return 'This browser gives GoodVibes no microphone';
+  if (!('mediaDevices' in navigator) || typeof AudioWorkletNode === 'undefined') return `This ${isDesktopShell() ? 'computer' : 'browser'} gives GoodVibes no microphone`;
   return undefined;
 }
 
@@ -84,7 +84,7 @@ export class Microphone {
         this.use.onTaken(false);
       }
     } catch (err) {
-      if (isGone && !this.isClosed) this.use.onGone(err instanceof DOMException ? microphoneProblem(err) : errMsg(err));
+      if (isGone && !this.isClosed) this.use.onGone(microphoneProblem(err));
     } finally {
       this.isLooking = false;
     }

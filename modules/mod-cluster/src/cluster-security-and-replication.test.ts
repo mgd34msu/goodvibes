@@ -715,11 +715,13 @@ describe('mod-cluster — full v3 parity & security proofs', () => {
       }),
     ).toBeNull();
 
-    // 4. CRDT merge: deletion beats write at equal revision, wall-clock updatedAt ignored
-    const w = { path: 'surfaces.ntfy.enabled', revision: 3, origin: 'node-z', deleted: false, value: true, updatedAt: 999_999 };
-    const d = { path: 'surfaces.ntfy.enabled', revision: 3, origin: 'node-a', deleted: true, updatedAt: 1 };
-    expect(mergeConfigEntry(w, d).deleted).toBe(true);
-    expect(mergeConfigEntry(d, w).deleted).toBe(true);
+    // 4. The last change counts, however often another machine had changed the setting before
+    const w = { path: 'surfaces.ntfy.enabled', revision: 3, origin: 'node-z', deleted: false, value: true, updatedAt: 2 };
+    const d = { path: 'surfaces.ntfy.enabled', revision: 9, origin: 'node-a', deleted: true, updatedAt: 1 };
+    expect(mergeConfigEntry(w, d)).toEqual(w);
+    expect(mergeConfigEntry(d, w)).toEqual(w);
+    // At the same moment, deleted beats changed
+    expect(mergeConfigEntry(w, { ...d, revision: 3, updatedAt: 2 }).deleted).toBe(true);
 
     // 5. Multi-chunk SHA-256 snapshot transfer, tamper refusal, replay refusal & anti-downgrade epoch check
     const bigEntries: Record<string, ConfigReplicaState['entries'][string]> = {};

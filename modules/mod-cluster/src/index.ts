@@ -61,6 +61,7 @@ export * from './mesh-transport.ts';
 export * from './job-lease.ts';
 export * from './memory-replication.ts';
 export * from './session-replication.ts';
+export * as settingsInParts from './settings-in-parts.ts';
 export {
   AdmissionBundleSchema,
   AuthorityEntrySchema,

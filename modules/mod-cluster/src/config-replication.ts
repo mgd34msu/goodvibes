@@ -15,8 +15,8 @@ import { canonicalJson, MAX_DATAGRAM_SKEW_MS } from './protocol-envelope.ts';
  * - Fail-closed path classification: only allowlisted group-owned domains replicate;
  *   `cluster.*`, `controlPlane.*`, machine ports (`*.port`, `listenPort`, `bindHost`),
  *   and unclassified paths are strictly refused.
- * - Logical CRDT merge: strictly `(revision, deleted beats write at equal rev, origin tiebreak)` —
- *   wall-clock timestamps are NEVER compared for conflict resolution.
+ * - The change made last counts, for each path by itself (see `mergeConfigEntry`). Settings that hold several things
+ *   the user changes one by one have a path for each of them (see `settings-in-parts.ts`).
  * - Privacy guard: raw credential literals are refused in replicated config values; only
  *   `goodvibes://secrets/goodvibes/<key>` pointers may appear in config, while secret payloads
  *   cross the wire ONLY X25519-sealed per active member under `CONFIG_SECRET_SEAL_CONTEXT`.
@@ -439,7 +439,8 @@ export interface ConfigReplicaEntry {
   readonly origin: string;
   readonly deleted: boolean;
   readonly value?: unknown;
-  readonly updatedAt: number; // display metadata ONLY — never used in merge ordering
+  /** When it was changed. Always later than the change before it, also when the clock of the machine that made that one is ahead. */
+  readonly updatedAt: number;
 }
 
 export interface ConfigReplicaState {
@@ -489,11 +490,10 @@ const ALLOWED_CONFIG_SNAPSHOT_CHUNK_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Pure revision-ordered per-path CRDT merge:
- * 1. Strictly higher `revision` wins.
- * 2. At equal `revision`, deletion (`deleted: true`) ALWAYS beats a write.
- * 3. At equal `(revision, deleted)`, lexicographic `origin` tiebreaks deterministically.
- * Wall-clock `updatedAt` is NEVER consulted for conflict resolution.
+ * Which of two versions of a setting counts, the same on every machine:
+ * 1. The one that was changed last. How often it was changed says nothing about that: two machines that can't see each
+ *    other count their changes each for itself.
+ * 2. Changed at the same moment, the one with the higher `revision`, then one that was deleted, then by `origin`.
  */
 export function mergeConfigEntry(a: ConfigReplicaEntry, b: ConfigReplicaEntry): ConfigReplicaEntry {
   assertValidConfigReplicaEntry(a.path, a);
@@ -506,6 +506,7 @@ export function mergeConfigEntry(a: ConfigReplicaEntry, b: ConfigReplicaEntry): 
 
 /** The one of two valid entries for the same path that counts. */
 function laterConfigEntry(a: ConfigReplicaEntry, b: ConfigReplicaEntry): ConfigReplicaEntry {
+  if (a.updatedAt !== b.updatedAt) return a.updatedAt > b.updatedAt ? a : b;
   if (a.revision !== b.revision) return a.revision > b.revision ? a : b;
   if (a.deleted !== b.deleted) return a.deleted ? a : b;
   if (a.origin !== b.origin) return a.origin > b.origin ? a : b;
@@ -517,7 +518,6 @@ function laterConfigEntry(a: ConfigReplicaEntry, b: ConfigReplicaEntry): ConfigR
     const bVal = canonicalJson(b.value);
     if (aVal !== bVal) return aVal > bVal ? a : b;
   }
-  if (a.updatedAt !== b.updatedAt) return a.updatedAt > b.updatedAt ? a : b;
   return a;
 }
 

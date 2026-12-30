@@ -1369,7 +1369,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
           continue;
         }
         try {
-          this.setReplicatedConfig(edit.path, edit.value, edit.deleted);
+          this.setReplicatedConfig(edit.path, edit.value, edit.deleted, edit.queuedAt);
           if (
             this.disposed ||
             !this.synced ||
@@ -2119,6 +2119,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
           if (res.changedPaths.length > 0) {
             this.persistStagedState({ configState: res.state });
             this.configState = res.state;
+            this.passOnConfig(res.changedPaths, env.senderId);
           }
         } catch (err) {
           applyFailed = true;
@@ -2140,6 +2141,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
             if (hasNews) this.configState = res.state;
             this.synced = true;
             snapshotApplied = true;
+            this.passOnConfig(res.changedPaths, env.senderId);
           } catch (err) {
             applyFailed = true;
             this.rejectedFrames += 1;

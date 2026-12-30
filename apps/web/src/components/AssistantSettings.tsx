@@ -1,8 +1,9 @@
 /** Customize: all that the user can make of the assistant, in one place. */
 import { useState, type ReactNode } from 'react';
 import {
-  askForBriefing, ASSISTANT_WORDS, MANNER_WORDS, readMachineGroup, setAssistantPicture, type MachineGroup,
+  askForBriefing, ASSISTANT_WORDS, assistantVoiceLine, MANNER_WORDS, readMachineGroup, setAssistantPicture, type MachineGroup,
 } from '@goodvibes/client-runtime';
+import { VOICE_CHOICE_WORDS } from '@goodvibes/client-runtime/speech-voices';
 import type { AssistantState } from '@goodvibes/contracts';
 import { ASSISTANT_MANNERS, BRIEFING_TIME, MAX_ASSISTANT_NAME } from '@goodvibes/contracts/assistant-calls';
 import { callOf } from '../lib/asking-in-turn.ts';
@@ -15,6 +16,7 @@ import { AssistantFace } from './AssistantFace.tsx';
 import { AssistantAway, BriefingTime, ChannelChoices, FigureChoices, LookButtons, LooksAt, useChannels, type AssistantPart } from './AssistantParts.tsx';
 import { Field } from './FormField.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
+import { VoiceChooser } from './VoiceChooser.tsx';
 
 /** Text of the user's own, which is there only once it is saved. What is typed stays while something else is open. */
 function OwnWords({ name, label, help, example, saved, rows, onSave }: {
@@ -83,6 +85,26 @@ function Card({ title, about, children }: { readonly title: string; readonly abo
         {about && <div className="gv-muted" style={{ fontSize: 12 }}>{about}</div>}
       </div>
       {children}
+    </div>
+  );
+}
+
+/** The voices are many, so they come only once they are asked for. */
+function Voice({ client, isConnected, onNotify, voice, onChoose }: Pick<AssistantPart, 'client' | 'isConnected' | 'onNotify'> & {
+  readonly voice: AssistantState['settings']['voice'];
+  readonly onChoose: (voice: AssistantState['settings']['voice']) => void;
+}) {
+  const [isOpen, setOpen] = useState(false);
+  return (
+    <div className="gv-card">
+      <div className="gv-setting-row">
+        <span>
+          <strong>{VOICE_CHOICE_WORDS.title}</strong>
+          <small>{assistantVoiceLine(voice)}</small>
+        </span>
+        <button type="button" className="gv-btn" aria-expanded={isOpen} onClick={() => setOpen(!isOpen)}>{isOpen ? 'Done' : 'Choose'}</button>
+      </div>
+      {isOpen && client && <VoiceChooser client={client} call={callOf(client)} isConnected={isConnected} onNotify={onNotify} value={voice} onChoose={onChoose} />}
     </div>
   );
 }
@@ -188,6 +210,8 @@ function Customize({ here, state, onClose, ...page }: CustomizeProps & { readonl
           onSave={(instructions) => change({ instructions })}
         />
       </Card>
+
+      <Voice client={client} isConnected={isConnected} onNotify={onNotify} voice={settings.voice} onChoose={(voice) => change({ voice })} />
 
       <Card title="What it does by itself">
         <div className="gv-setting-row">

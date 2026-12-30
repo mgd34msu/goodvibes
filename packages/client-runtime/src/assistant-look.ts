@@ -4,6 +4,7 @@ import { ASSISTANT_COLORS, ASSISTANT_EXTRAS, ASSISTANT_EYES, ASSISTANT_SHAPES } 
 import { loadCalendars, type Calendars } from './calendar.ts';
 import type { GoodVibesClient } from './client.ts';
 import { loadMailAccounts, type MailAccounts } from './mail-accounts.ts';
+import { speechServiceName } from './speech-services.ts';
 
 export type AssistantFigureLook = Extract<AssistantLook, { readonly kind: 'figure' }>;
 
@@ -73,6 +74,11 @@ export const ASSISTANT_WORDS = {
   memory: 'Memory',
   aboutMemory: 'What GoodVibes remembers of you, for the assistant and all other chats. You can read, change and delete it.',
 } as const;
+
+/** Which voice it speaks with. A service may name one by letters and numbers, so its name stands only in the list of them. */
+export const assistantVoiceLine = (voice: AssistantSettings['voice']): string => (
+  `It reads its messages aloud and speaks in calls with ${voice ? `a voice of ${speechServiceName(voice.service)}` : 'the voice of all other chats'}.`
+);
 
 /** What an empty chat with it offers to begin with, and what that puts into the message box. */
 export const ASSISTANT_SUGGESTIONS = [

@@ -127,8 +127,8 @@
 .gv-assistant-look { display: flex; align-items: center; gap: 18px; }
 .gv-assistant-look > :last-child { flex: 1; min-width: 0; }
 
-/* As many beside each other as there are, so that no row breaks */
-.gv-look-choices { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 44px); gap: 4px; }
+/* No part has more than seven, so no row breaks and all of them are of one size */
+.gv-look-choices { display: grid; grid-template-columns: repeat(7, minmax(0, 44px)); gap: 4px; }
 .gv-look-choice {
   display: grid;
   place-items: center;

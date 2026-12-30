@@ -22,7 +22,9 @@ interface HistoryEntry {
 /** What the user typed as an address. A site can be named without `https://`. */
 export function asAddress(typed: string): string {
   const text = typed.trim();
-  return /^[a-z][a-z0-9+.-]*:(?!\d+(?:\/|$))/i.test(text) ? text : `https://${text}`;
+  const address = /^[a-z][a-z0-9+.-]*:(?!\d+(?:\/|$))/i.test(text) ? text : `https://${text}`;
+  if (!URL.canParse(address)) throw new Error(`"${text}" is not a web address.`);
+  return address;
 }
 
 export class WatchedPage {

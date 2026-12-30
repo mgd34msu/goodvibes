@@ -14,11 +14,13 @@ import { isLost } from '@goodvibes/documents/pages';
 import { picturesWithin } from '@goodvibes/documents/pictures';
 import type { AssistantModuleHost, AssistantModuleOptions, LookState } from '@goodvibes/mod-assistant';
 import { assistantFolder } from '@goodvibes/sandbox';
+import { chosenChannels } from './assistant-channels.ts';
 import { AssistantChatCopy } from './assistant-chat-copy.ts';
 import { dayForBriefing } from './assistant-day.ts';
 import { AssistantHandoff } from './assistant-handoff.ts';
 import { AssistantPlace } from './assistant-place.ts';
 import { AssistantWork } from './assistant-work.ts';
+import type { ChannelReplies } from './channel-replies.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
@@ -43,6 +45,7 @@ export interface AssistantParts {
   >;
   readonly begin: DaemonTurnPipeline['spawnDelegatedSession'];
   readonly tellDevices: DaemonChannelBridge['dispatchScopedPush'];
+  readonly channelReplies: Pick<ChannelReplies, 'tell' | 'takeUp'>;
 }
 
 const timeZoneOf = ({ live }: AssistantParts['daemon']): string => userTimeZone(live.ownerProfileStore?.get()?.timezone);
@@ -68,7 +71,7 @@ async function smallPicture(bytes: Uint8Array): Promise<AssistantPicture> {
   return AssistantPictureSchema.parse({ type: picture.mimeType, base64: Buffer.from(picture.bytes).toString('base64') });
 }
 
-function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () => void): AssistantModuleHost {
+function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantParts, changed: () => void): AssistantModuleHost {
   const { sink, engine, policy, exposure, live, dataDir } = daemon;
   const folder = assistantFolder(dataDir);
   const timeZone = (): string => timeZoneOf(daemon);
@@ -125,7 +128,8 @@ function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () 
     tell: ({ sessionId }, { id, content, happened }) => {
       engine.sendMessage(sessionId, content, { explicitOwnerTurn: false, beganByItself: false, messageId: id, happened });
     },
-    sayOutside: ({ sessionId }, { id, text }, { name }) => {
+    sayOutside: ({ sessionId }, { id, text, isUrgent }, { name }) => {
+      for (const channelId of chosenChannels(live, isUrgent)) channelReplies.tell(channelId, text);
       tellDevices({
         title: name,
         body: text,
@@ -202,7 +206,6 @@ function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () 
 export function assistantOptions(parts: AssistantParts): AssistantModuleOptions {
   const { daemon } = parts;
   let tellApps = (): void => {};
-  let place: AssistantPlace | undefined;
   return {
     origin: daemon.sink.serviceId ?? 'here',
     host: (changed) => {
@@ -210,16 +213,21 @@ export function assistantOptions(parts: AssistantParts): AssistantModuleOptions 
       return createHost(parts, changed);
     },
     onReady: (assistant) => {
-      place?.dispose();
-      place = assistant ? new AssistantPlace(
-        daemon, assistant, new AssistantChatCopy(daemon, assistant.store, () => { openChat(daemon, assistant.settings.name); }), tellApps,
-      ) : undefined;
+      daemon.live.assistantPlace?.dispose();
+      const place = assistant && new AssistantPlace(
+        daemon,
+        assistant,
+        new AssistantChatCopy(daemon, assistant.store, () => { openChat(daemon, assistant.settings.name); }),
+        parts.channelReplies,
+        tellApps,
+      );
+      daemon.live.assistantPlace = place;
       daemon.live.assistantWork?.dispose();
       daemon.live.assistantWork = assistant && new AssistantWork(daemon, assistant);
       daemon.live.assistantHandoff?.dispose();
       daemon.live.assistantHandoff = assistant && new AssistantHandoff(daemon, assistant, parts.begin, () => timeZoneOf(daemon));
       daemon.live.assistant = assistant;
-      daemon.onAssistantPart(place);
+      daemon.onAssistantPart(place ?? undefined);
       place?.begin();
     },
     whenStarted: () => daemon.whenToolsReady([]),

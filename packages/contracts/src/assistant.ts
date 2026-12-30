@@ -157,7 +157,6 @@ export const AssistantSettingsSchema = z.object({
   /** `HH:MM` in the user's time zone; null for no briefing. */
   briefingTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/).nullable(),
   looksAt: AssistantLooksAtSchema,
-  /** What is written in these channels comes into its chat. */
   channels: z.array(AssistantChannelSchema),
   /** The machine it works on whenever that one is on. Missing without a group. */
   mainMachine: z.string().min(1).optional(),
@@ -195,7 +194,11 @@ export const SaveItemSchema = AssistantItemSchema
 export type SaveItem = z.infer<typeof SaveItemSchema>;
 
 /** On a message that no person wrote: it tells the assistant what has happened, and the apps show it as one line. */
-export const HappenedSchema = AssistantAboutSchema.extend({ text: z.string().min(1) });
+export const HappenedSchema = AssistantAboutSchema.extend({
+  text: z.string().min(1),
+  /** Something can't go on without the user. */
+  needsUser: z.boolean().optional(),
+});
 export type Happened = z.infer<typeof HappenedSchema>;
 
 /** A project of the user on any of their machines, also on one that is off. */

@@ -525,6 +525,7 @@ pre.gv-reply-note {
 }
 
 @media (max-width: 720px) {
+  .gv-background-work { flex-wrap: wrap; }
   .gv-background-work .gv-truncate {
     white-space: normal;
   }

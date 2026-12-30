@@ -5,9 +5,11 @@ import {
   firstChars,
   PURCHASE_TOOL,
   shortTitle,
+  type AssistantMachines,
   type DriverId,
   type EventEnvelope,
   type ProjectRecord,
+  type RpcOutcome,
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { orAborted } from '@goodvibes/driver-core';
@@ -32,6 +34,8 @@ import {
 } from '@goodvibes/policy';
 import { redactExportText, redactValue } from '@goodvibes/redaction';
 import { Pace } from '@goodvibes/sandbox';
+import { z } from 'zod';
+import { ARRIVED_CALL } from './assistant-channels.ts';
 import { checkThing, notRunThing } from './assistant-sources.ts';
 import {
   buildDefaultExportRedactionContext,
@@ -65,6 +69,17 @@ const PUSH_BODY_CHARS = 180;
 const PUSH_READ_CHARS = 4_000;
 /** What the history of a trigger says about an event. All of it stands in its chat. */
 const TRIGGER_ABOUT_CHARS = 300;
+
+/** A message from a channel, as one machine passes it on to the one the assistant works on. */
+const ArrivedSchema = z.object({
+  id: z.string().min(1),
+  channelId: z.string().min(1),
+  sender: z.string(),
+  content: z.string(),
+  /** Where its files are, as JSON. */
+  files: z.string().optional(),
+});
+type Arrived = z.infer<typeof ArrivedSchema>;
 
 /** What a session gets of a message from a chat. */
 interface Taken extends Pick<GotFiles, 'files' | 'missing'> {
@@ -122,6 +137,8 @@ export interface DaemonChannelBridge {
   readonly noteInChannelSession: (channelId: string, text: string) => boolean;
   /** Whether a session here has this message already, or keeps it for later. */
   readonly isInSession: (messageId: string) => boolean;
+  /** A message for the assistant that another machine of the group got, which passes it on because the assistant works here. */
+  readonly takeArrived: (arrived: unknown) => Promise<RpcOutcome>;
   readonly handleTriggerBusEvent: (env: EventEnvelope) => void;
   readonly handleScheduleDue: (
     sched: ScheduleRecord,
@@ -190,6 +207,7 @@ export function createDaemonChannelBridge(deps: {
   readonly clearCoreToolSession: (sessionId: string) => void;
   /** Something is new, and nobody's chat has told of it. */
   readonly tellAssistant: (things: readonly NewThing[]) => void;
+  readonly getAssistantMachines: () => Pick<AssistantMachines, 'isHere' | 'where' | 'passOn'>;
 }): DaemonChannelBridge {
   const {
     dataDir,
@@ -234,6 +252,7 @@ export function createDaemonChannelBridge(deps: {
     narrowSessionCeiling,
     clearCoreToolSession,
     tellAssistant,
+    getAssistantMachines,
   } = deps;
 
   let sourceScreeningSeq = 0;
@@ -601,10 +620,11 @@ export function createDaemonChannelBridge(deps: {
     // The second of two quick messages goes into the session that the first one begins.
     return withKeyedLock(arrivals, `${msg.channelId}\0${safeSender}`, async () => {
       assertNotEnding();
-      let got: Taken = { text: outside?.text ?? msg.content, holdReason: outside?.holdReason, files: [], missing: [] };
       try {
-        got = await withFiles(msg, got, fromOutside);
-        return await bringIntoSession(msg, { ...got, safeSender, fromOutside }, opts);
+        if (!fromOutside && !opts?.onlyForBank && isForAssistant(msg) && !getAssistantMachines().isHere() && !isBankCode(msg.content)) {
+          return await passToAssistant({ ...msg, sender: safeSender });
+        }
+        return await takeIn(msg, { text: outside?.text ?? msg.content, holdReason: outside?.holdReason, safeSender, fromOutside }, opts);
       } catch (err) {
         // The channel gives it again after the next start.
         assertNotEnding();
@@ -614,10 +634,58 @@ export function createDaemonChannelBridge(deps: {
           channelReplies.tellNotTaken({ channelId: msg.channelId, sender: safeSender }, `The message was not taken: ${err instanceof Error ? err.message : String(err)}`);
         }
         return true;
-      } finally {
-        await removeFiles(got.files);
       }
     });
+  };
+
+  const takeIn = async (
+    msg: Parameters<DaemonChannelBridge['handleChannelInbound']>[0],
+    { text, holdReason, safeSender, fromOutside }: Pick<Taken, 'text' | 'holdReason'> & { readonly safeSender: string; readonly fromOutside: boolean },
+    opts: Parameters<DaemonChannelBridge['handleChannelInbound']>[1],
+  ): Promise<boolean> => {
+    let got: Taken = { text, holdReason, files: [], missing: [] };
+    try {
+      got = await withFiles(msg, got, fromOutside);
+      return await bringIntoSession(msg, { ...got, safeSender, fromOutside }, opts);
+    } finally {
+      await removeFiles(got.files);
+    }
+  };
+
+  /** Whether the user writes to the assistant: the channel has no project of its own, and they have set the assistant up. */
+  const isForAssistant = ({ channelId, sessionId }: { readonly channelId: string; readonly sessionId?: string | undefined }): boolean => {
+    if (!live.assistant?.chat) return false;
+    const named = sessionId ? sink.getSession(sessionId) : undefined;
+    return named && named.status !== 'closed' ? named.assistant === true : resolveChannelProjectId(channelId) === undefined;
+  };
+
+  /** A code for a purchase of this machine is needed here, wherever the assistant is. */
+  const isBankCode = (text: string): boolean => live.activePaymentsHandle?.chatForCode(text, undefined) !== undefined;
+
+  /** The assistant works on another machine of the group, which has the same channels and answers there itself. */
+  const passToAssistant = async (
+    { id = randomUUID(), channelId, sender, content, files }: Parameters<DaemonChannelBridge['handleChannelInbound']>[0],
+  ): Promise<boolean> => {
+    const arrived: Arrived = { id, channelId, sender, content, ...(files ? { files: JSON.stringify(files) } : {}) };
+    const stop = daemonShutdownAbort.signal;
+    return await orAborted(getAssistantMachines().passOn(ARRIVED_CALL, arrived, stop), stop) === true;
+  };
+
+  const takeArrived: DaemonChannelBridge['takeArrived'] = async (params) => {
+    const { files, ...msg } = ArrivedSchema.parse(params);
+    const { channelManager } = live;
+    try {
+      if (!channelManager?.getProfile(msg.channelId)) {
+        const where = `on ${getAssistantMachines().where()?.name ?? 'the computer'}, where your assistant works`;
+        throw new Error(channelManager ? `This channel isn't set up ${where}.` : `The channels are turned off ${where}.`);
+      }
+      const said = { text: msg.content, holdReason: undefined, safeSender: msg.sender, fromOutside: false };
+      return { ok: true, result: await takeIn({ ...msg, files: files === undefined ? undefined : channelManager.readFiles(files) }, said, undefined) };
+    } catch (err) {
+      // Without an answer it is passed on again, to the machine that has the assistant by then.
+      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return new Promise(() => {});
+      return { ok: false, code: 'NOT_TAKEN', message: err instanceof Error ? err.message : String(err), status: 409 };
+    }
   };
 
   /** Gets the files of a message. What is said in a voice message, and why something is missing, comes into its text. */
@@ -644,11 +712,11 @@ export function createDaemonChannelBridge(deps: {
   const noteInChannelSession: DaemonChannelBridge['noteInChannelSession'] = (channelId, text) => {
     if (live.daemonStopped || sink.isClosed()) return false;
     ensureChannelSessionBindingsSchema(sink.db);
-    const session = sink.db.query<{ session_id: string }, [string]>(
+    const sessionId = isForAssistant({ channelId }) ? live.assistant?.chat?.sessionId : sink.db.query<{ session_id: string }, [string]>(
       'SELECT session_id FROM channel_session_bindings WHERE channel_id = ? ORDER BY created_at DESC, rowid DESC',
-    ).all(channelId).map(({ session_id }) => sink.getSession(session_id)).find((found) => found && found.status !== 'closed');
-    if (!session) return false;
-    engine.addNote({ sessionId: session.id, id: `channel_${randomUUID()}`, text, tone: 'plain' });
+    ).all(channelId).map(({ session_id }) => sink.getSession(session_id)).find((found) => found && found.status !== 'closed')?.id;
+    if (sessionId === undefined) return false;
+    engine.addNote({ sessionId, id: `channel_${randomUUID()}`, text, tone: 'plain' });
     return true;
   };
 
@@ -672,10 +740,14 @@ export function createDaemonChannelBridge(deps: {
     const canImplicitBindExistingSession =
       opts?.allowAdminImplicitBind === true && !isRestrictedDevicePrincipal(inboundCaller);
     const namedSession = msg.sessionId ? sink.getSession(msg.sessionId) : undefined;
-    const existingTarget = namedSession?.status === 'closed' ? undefined : namedSession;
+    // Text from outside never comes into the chat of the assistant, which would only be allowed to read from then on.
+    const existingTarget = namedSession?.status === 'closed' || namedSession?.assistant ? undefined : namedSession;
     if (msg.sessionId && !existingTarget && !canImplicitBindExistingSession) return false;
+    const assistantChat = !fromOutside && !opts?.onlyForBank && isForAssistant(msg) ? live.assistant?.chat?.sessionId : undefined;
     // A session the user's own channel was tied to can be closed by now. Then it goes on as any other chat.
-    if (existingTarget) {
+    if (assistantChat !== undefined) {
+      targetSessionId = assistantChat;
+    } else if (existingTarget) {
       const bound = sink.db.query<{ channel_id: string }, [string, string]>(
         'SELECT channel_id FROM channel_session_bindings WHERE channel_id = ? AND session_id = ?',
       ).get(msg.channelId, existingTarget.id);
@@ -778,8 +850,8 @@ export function createDaemonChannelBridge(deps: {
         if (!postStopSess || postStopSess.status === 'closed') return false;
       }
       if (!fromOutside) {
-        // What else was said there is for the session the channel goes on in.
-        if (!isForBank) await sharedChats.bringUp(lockedTargetSessionId, chat, { isNew: isNewlyBoundSession, messageId: msg.id });
+        // What else was said there is for the session the channel goes on in. The assistant has the same chat on all machines.
+        if (!isForBank && assistantChat === undefined) await sharedChats.bringUp(lockedTargetSessionId, chat, { isNew: isNewlyBoundSession, messageId: msg.id });
         assertNotEnding();
         const status = sink.getSession(lockedTargetSessionId)?.status;
         if (status === undefined || status === 'closed') return false;
@@ -1406,6 +1478,7 @@ export function createDaemonChannelBridge(deps: {
     handleChannelInbound,
     noteInChannelSession,
     isInSession,
+    takeArrived,
     handleTriggerBusEvent,
     handleScheduleDue,
     handleWatcherChanges,

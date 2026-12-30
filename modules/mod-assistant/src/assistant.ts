@@ -639,6 +639,7 @@ export class Assistant {
       happened: all.length === 1 ? first.value.happened : {
         source: happened.every(({ source }) => source === happened[0]?.source) ? first.value.happened.source : 'agent',
         text: happened.map(({ text }) => text).join(' · '),
+        ...(happened.some(({ needsUser }) => needsUser) ? { needsUser: true } : {}),
       },
     });
     settle(told);

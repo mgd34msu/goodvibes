@@ -1,10 +1,14 @@
 /** Where the assistant is reached: above the chats, at the top of a phone, and in the head of its chat and its list. */
+import { Suspense } from 'react';
 import { ListTodo, MessageSquare, Pause, Play, SlidersHorizontal } from 'lucide-react';
 import { assistantLine, placeLine } from '@goodvibes/client-runtime';
 import type { AssistantState, SessionRecord } from '@goodvibes/contracts';
 import { useAssistant, type AssistantHere } from '../lib/assistant-here.ts';
 import { useActiveClientStore, useClientStore, type ClientStore } from '../lib/client-store.ts';
+import { lazy } from '../lib/lazy-part.ts';
 import { AssistantFace, type FaceMood } from './AssistantFace.tsx';
+
+const AssistantCall = lazy(() => import('./AssistantCall.tsx').then((m) => ({ default: m.AssistantCall })));
 
 const isAtWork = (session: SessionRecord | undefined): boolean => session?.status === 'running' || session?.status === 'waiting_approval';
 
@@ -91,7 +95,7 @@ export function AssistantInBar({ shows, isListOpen = false }: { readonly shows: 
   return <Place here={here} store={store} where="top" isActive={false} />;
 }
 
-/** Its list, its settings and the pause. */
+/** The call with it, its list, its settings and the pause. */
 function Tools({ here, isListOpen }: { readonly here: AssistantHere; readonly isListOpen: boolean }) {
   const { state } = here;
   if (!state?.chat) return null;
@@ -99,6 +103,7 @@ function Tools({ here, isListOpen }: { readonly here: AssistantHere; readonly is
   const list = state.open > 0 ? `List of ${name} (${state.open})` : `List of ${name}`;
   return (
     <>
+      <Suspense fallback={null}><AssistantCall here={here} /></Suspense>
       <button
         type="button"
         className="gv-icon-btn"

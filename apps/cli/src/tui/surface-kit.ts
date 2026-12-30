@@ -55,6 +55,7 @@ export interface TypedText {
 }
 
 export interface KitRow {
+  /** Empty for a gap. */
   readonly header?: string | undefined;
   readonly headerAsWritten?: boolean | undefined;
   readonly headerRight?: string | undefined;
@@ -818,6 +819,7 @@ export function drawRow(
   x1: number,
 ): number {
   const t = canvas.tokens;
+  if (row.header === '') return 1;
   if (row.header !== undefined) {
     const label = row.headerAsWritten ? row.header : row.header.toLowerCase();
     canvas.put(Math.max(0, x0 - MODAL_MARK_INSET), y, '✦', { fg: t.brandEnd });

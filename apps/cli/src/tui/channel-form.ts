@@ -58,6 +58,10 @@ class ChannelForm extends PagesScreen<Page> {
     }
   }
 
+  private get withoutProject(): string {
+    return this.tui.assistant.inChannels ?? LAST_USED;
+  }
+
   private newView(): View {
     const { draft } = this;
     const about = CHANNEL_KINDS[draft.kind];
@@ -75,7 +79,7 @@ class ChannelForm extends PagesScreen<Page> {
           value: draft.target,
           help: about && `For example ${about.example}`,
         }, (target) => type({ target })),
-        { id: 'project', label: 'Project its messages are for', right: project?.name ?? LAST_USED, run: () => this.open({ at: 'project' }) },
+        { id: 'project', label: this.tui.assistant.inChannels ? 'Who answers there' : 'Project its messages are for', right: project?.name ?? this.withoutProject, run: () => this.open({ at: 'project' }) },
         { id: 'add', label: 'Add it', decides: true, run: () => this.add() },
       ],
     };
@@ -121,10 +125,10 @@ class ChannelForm extends PagesScreen<Page> {
       this.back();
     };
     return {
-      title: 'Project of the new channel',
+      title: this.tui.assistant.inChannels ? 'Who answers in the new channel' : 'Project of the new channel',
       lines: [],
       search: this.screen.search,
-      rows: [{ id: '', name: LAST_USED, path: undefined }, ...projects]
+      rows: [{ id: '', name: this.withoutProject, path: undefined }, ...projects]
         .filter(({ name, path }) => !query || name.toLowerCase().includes(query) || path?.toLowerCase().includes(query))
         .map(({ id, name, path }): Row => ({ id: `project:${id}`, label: name, detail: path, right: id === this.draft.projectId ? '✓' : undefined, run: choose(id) })),
     };

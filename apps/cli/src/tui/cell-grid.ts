@@ -1,3 +1,4 @@
+import type { AssistantAbout } from '@goodvibes/contracts';
 import { safeTerminalLink } from './ansi-sanitize.ts';
 import { getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } from './width.ts';
 
@@ -28,6 +29,12 @@ export interface Cell {
   folds?: FoldedCode | undefined; // on row[0]: the last row of long code in a reply, where the rest is shown or put away
   offers?: OfferedWay | undefined; // on row[0]: a row under a failed reply or a chat that waits, which does something about it
   file?: MessageFile | undefined; // on row[0]: a row under a message that stands for one of its files
+  about?: MessageAbout | undefined; // on row[0]: a row above a message of the assistant, which opens what it is about
+}
+
+export interface MessageAbout {
+  readonly messageId: string;
+  readonly about: AssistantAbout;
 }
 
 /** Long code in a reply. */
@@ -157,6 +164,7 @@ export function cloneCell(c: Cell): Cell {
     ...(c.folds !== undefined ? { folds: c.folds } : {}),
     ...(c.offers !== undefined ? { offers: c.offers } : {}),
     ...(c.file !== undefined ? { file: c.file } : {}),
+    ...(c.about !== undefined ? { about: c.about } : {}),
   };
 }
 

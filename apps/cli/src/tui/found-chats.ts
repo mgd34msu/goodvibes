@@ -89,8 +89,11 @@ export const screenRows = ({ query, screens }: Pick<Shown, 'query' | 'screens'>)
 export const listRows = (wm: Shown): readonly ListRow[] => [...screenRows(wm), ...shownSessions(wm)];
 
 /** Which row is selected at first: the open chat, or with a search what fits best. */
-export function firstRow(wm: Shown, openSessionId: string): number {
-  return wm.query.trim() === '' ? Math.max(wm.screens.length, listRows(wm).findIndex((row) => rowId(row) === openSessionId)) : 0;
+export function firstRow(wm: Shown, { activeSessionId, assistant }: Pick<TuiSessionState, 'activeSessionId' | 'assistant'>): number {
+  if (wm.query.trim() !== '') return 0;
+  const open = assistant.chatId === activeSessionId ? 'assistant' : activeSessionId;
+  const at = listRows(wm).findIndex((row) => rowId(row) === open);
+  return at >= 0 ? at : wm.screens.length;
 }
 
 /** How many archived chats there are, as long as the list can show them instead of the others. */
@@ -100,10 +103,10 @@ export const archivedToShow = ({ sessions, query, isArchive }: Shown): number | 
 };
 
 /** Goes from the chats to the archived ones and back. */
-export function showArchive(tui: Pick<TuiSessionState, 'activeSessionId'>, actions: Actions, wm: SessionsModal, isArchive: boolean): void {
+export function showArchive(tui: Pick<TuiSessionState, 'activeSessionId' | 'assistant'>, actions: Actions, wm: SessionsModal, isArchive: boolean): void {
   if (archivedToShow(wm) === undefined) return;
   wm.isArchive = isArchive;
-  wm.selectedIndex = firstRow(wm, tui.activeSessionId);
+  wm.selectedIndex = firstRow(wm, tui);
   actions.renderNow();
 }
 

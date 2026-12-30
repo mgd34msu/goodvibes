@@ -34,6 +34,8 @@ export interface SplashOptions {
   readonly provider?: string | undefined;
   readonly toolCount?: number | undefined;
   readonly lastSessionId?: string | undefined;
+  /** What to write here. */
+  readonly about?: string | undefined;
   readonly version?: string | undefined;
   readonly hint?: string | undefined;
   readonly noColor?: boolean | undefined;
@@ -135,7 +137,10 @@ export function buildSplashLines(
   if (opts.lastSessionId) {
     rows.push({ text: metaLine('↩ Your last chat is in the menu, under Chats', columns), style: 'meta' });
   }
-  if (contextBits.length > 0 || opts.workingDir || opts.lastSessionId) {
+  if (opts.about) {
+    rows.push({ text: metaLine(sanitizeDisplayText(opts.about), columns), style: 'meta' });
+  }
+  if (contextBits.length > 0 || opts.workingDir || opts.lastSessionId || opts.about) {
     rows.push({ text: '', style: 'blank' });
   }
   const hintText = opts.hint !== undefined

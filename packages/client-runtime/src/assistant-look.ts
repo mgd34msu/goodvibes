@@ -59,16 +59,18 @@ export const MANNER_WORDS: Readonly<Record<AssistantSettings['manner'], { readon
 };
 
 export const ASSISTANT_WORDS = {
+  whatItIs: 'One lasting chat with an agent that also works between your messages: it keeps an eye on your mail, your calendar and your checks, and writes to you when something matters.',
+  isOff: 'The assistant is switched off. Its chat, its list and its settings are kept.',
   character: 'What it is like, in your own words',
   characterExample: 'Such as: You have worked in ship repair for thirty years. You tell me what you think, also when I won’t like it.',
   instructions: 'How it works',
   instructionsExample: 'Such as: Tell me of mails from my landlord at once. Put bills into the calendar without asking. Money comes first in the briefing.',
   aboutInstructions: 'What it tells you of, what it does without being asked, and what it shows first.',
   briefing: 'Daily briefing',
-  aboutBriefing: 'What is on your calendar, what came in, what is due soon and what waits for you.',
+  aboutBriefing: 'Your day, what came in and what waits for you',
   briefNow: 'Brief Me Now',
   works: 'Works by itself',
-  aboutWorks: 'Paused, it answers in its chat and does nothing by itself.',
+  aboutWorks: 'Paused, it only answers in its chat.',
   mainMachine: 'Main machine',
   aboutMainMachine: 'It works there whenever that machine is on. When it is off, another machine of the group goes on in the same chat.',
   memory: 'Memory',
@@ -172,7 +174,7 @@ export function lookedAtParts(sources: AssistantSources | undefined): readonly L
       ? { text: 'No mailbox is connected yet.', connect: 'Connect a Mailbox' }
       : { text: mailboxes ? (mailboxes.length < 3 ? mailboxes.join(', ') : counted(mailboxes.length, 'mailbox', 'mailboxes')) : 'New mails' }),
     row('calendar', 'Calendar', 'mod-calendar', 'The calendar is switched off.', calendars === 0
-      ? { text: 'What you write into it here. No other calendar is connected yet.', connect: 'Connect a Calendar' }
+      ? { text: 'Only the one here, no other is connected yet', connect: 'Connect a Calendar' }
       : { text: calendars ? counted(calendars, 'connected calendar', 'connected calendars') : 'What is coming up, and what changes' }),
     row('dates', 'Dates', 'mod-occasions', 'Dates are switched off.', {
       text: sources?.dates ? `${counted(sources.dates, 'birthday, holiday or other date', 'birthdays, holidays and other dates')}` : 'Birthdays, holidays and other dates',
@@ -180,7 +182,7 @@ export function lookedAtParts(sources: AssistantSources | undefined): readonly L
     row('checks', 'GitHub checks', 'mod-ci-watch', 'Watching GitHub checks is switched off.', sources?.watched === 0
       ? { text: 'No checks are watched yet.', connect: 'Watch Checks' }
       : { text: sources?.watched ? counted(sources.watched, 'watched branch', 'watched branches') : 'Whether they fail or pass again' }),
-    { part: 'automation', name: 'Schedules and agents', text: 'What schedules, triggers, watched files, workflows and agents have done' },
+    { part: 'automation', name: 'Schedules and agents', text: 'What they, workflows and triggers have done' },
   ];
 }
 

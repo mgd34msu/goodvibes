@@ -141,9 +141,14 @@ async function readMails(tui: TuiSessionState, actions: TuiSessionActions, scree
   if (!tui.closed && tui.activeWorkspaceModal === screen) draw(actions, screen);
 }
 
-export function openMailScreen(tui: TuiSessionState, actions: TuiSessionActions): void {
+/** Shows the inbox, or the mail with this id above it. With `goBack` it leads back to where it was opened from. */
+export function openMailScreen(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  { mailId, goBack }: { readonly mailId?: string | undefined; readonly goBack?: (() => void) | undefined } = {},
+): void {
   const screen: MailModal = {
-    kind: 'mail', change: 0, isSyncing: false, filesOnTheWay: new Set(),
+    kind: 'mail', change: 0, isSyncing: false, filesOnTheWay: new Set(), goBack,
     folder: 'inbox', mails: mailsOf(tui, actions, 'inbox', '', () => screen), query: '', mailboxProblems: 0, opened: undefined, notice: undefined,
     hasUnsent: (mailId = NEW_MAIL) => unsentMail(tui, mailId) !== undefined,
     drawAgain: (mailId) => {
@@ -155,6 +160,18 @@ export function openMailScreen(tui: TuiSessionState, actions: TuiSessionActions)
   tui.activeWorkspaceModal = screen;
   draw(actions, screen);
   void readMails(tui, actions, screen);
+  if (mailId !== undefined) void showMailById(tui, actions, screen, mailId);
+}
+
+/** One that need not be in the list that is shown. */
+async function showMailById(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, id: string): Promise<void> {
+  const isWaitedFor = (): boolean => !tui.closed && tui.activeWorkspaceModal === screen && !screen.opened;
+  try {
+    const mail = await tui.client.call<Mail>('email.read', { id });
+    if (isWaitedFor()) await showMail(tui, actions, screen, mail);
+  } catch (err) {
+    if (isWaitedFor()) say(tui, actions, screen, messageOf(err), true);
+  }
 }
 
 /** Reads the open list again after mails changed or the service was away. */
@@ -401,7 +418,10 @@ export function leaveMailPart(actions: TuiSessionActions, screen: MailModal): bo
   if (screen.opened?.shownFile) screen.opened = { ...screen.opened, shownFile: undefined, scroll: 0 };
   else if (screen.opened) screen.opened = undefined;
   else if (screen.query) searchMails(actions, screen, '');
-  else return false;
+  else if (screen.goBack) {
+    screen.goBack();
+    return true;
+  } else return false;
   screen.notice = undefined;
   draw(actions, screen);
   return true;

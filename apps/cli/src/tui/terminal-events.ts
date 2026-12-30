@@ -27,6 +27,7 @@ import { clickChannel, typeInChannel } from './channel-screen.ts';
 import { refreshDecisionModel } from './decision-model-screen.ts';
 import { clickContractChange, typeInContractChange } from './contract-change.ts';
 import { insertFile, moveInFiles, pickFile } from './file-search.ts';
+import { openAbout } from './assistant-about.ts';
 import { handleImportHit, searchImport } from './import-screen.ts';
 import {
   activateSettingsEntry,
@@ -270,6 +271,8 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
     openProgramServer(tui, actions, action.openServer);
   } else if (action.openFile) {
     openMessageFile(tui, actions, action.openFile);
+  } else if (action.openAbout) {
+    openAbout(tui, actions, action.openAbout);
   } else {
     if (action.scrollToRow !== undefined) scrollToTreeRow(tui, action.scrollToRow);
     if (!action.handled) return false;
@@ -307,6 +310,8 @@ function clickTreeRow(tui: TuiSessionState, actions: TuiSessionActions, historyR
   } else if (block.table && shown?.[col]?.underline) {
     // The link itself opens at the first click, as links do.
     runTreeAction(tui, actions, { handled: true, openTable: block.table });
+  } else if (block.about && shown?.[col]?.underline) {
+    runTreeAction(tui, actions, { handled: true, openAbout: block.about });
   } else if (block.offers) {
     const { from, to } = textColumns(shown ?? []);
     if (col >= from && col < to) runTreeAction(tui, actions, { handled: true, takeWay: block.offers });
@@ -801,8 +806,8 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         clickSecretPrompt(tui, actions, hit.id.slice('secret:'.length));
         return;
       }
-      if (hit?.id === 'waiting') {
-        void actions.openWorkspaceModal('queue').catch((err) => {
+      if (hit?.id === 'waiting' || hit?.id === 'assistant' || hit?.id === 'assistant-list') {
+        void actions.openWorkspaceModal(hit.id === 'waiting' ? 'queue' : hit.id).catch((err) => {
           if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
         });
         return;
@@ -1065,7 +1070,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         wm.query += singleLinePaste;
         wm.selectedIndex = 0;
         if (wm.kind === 'sessions') {
-          wm.selectedIndex = firstRow(wm, tui.activeSessionId);
+          wm.selectedIndex = firstRow(wm, tui);
           searchMessages(tui, actions, wm);
         }
         actions.renderNow();

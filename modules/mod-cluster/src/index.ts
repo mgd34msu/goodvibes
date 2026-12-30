@@ -4,6 +4,7 @@ import { availableParallelism, loadavg } from 'node:os';
 import { z } from 'zod';
 import { callOtherService, RefusedThereError } from '@goodvibes/client-runtime/other-service';
 import { defineModule, unrefTimer, type GoodVibesModule } from '@goodvibes/contracts';
+import { setForwardBy } from '@goodvibes/kernel';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   ANY_ADDRESS,
@@ -32,6 +33,7 @@ import { GroupCopies } from './group-copies.ts';
 import { GroupJoining } from './group-joining.ts';
 import { GroupRows } from './group-rows.ts';
 import { KnownMachines } from './known-machines.ts';
+import { CLOCK_KIND, MachineClocks, type ClockOff } from './machine-clocks.ts';
 import { MAX_MACHINE_NAME_CHARS } from './machine-names.ts';
 import { MemberWorkers } from './member-workers.ts';
 import { MeshLinks } from './mesh-links.ts';
@@ -206,6 +208,12 @@ export class ClusterCoordinator {
       .run(now, id).changes > 0;
   }
 
+  /** The clock by which this list goes was set. How long ago each machine was heard of stays the same. */
+  clockSetForward(by: number): void {
+    if (by === 0) return;
+    this.db.query('UPDATE mod_cluster_nodes SET last_heartbeat_at = last_heartbeat_at + ? WHERE last_heartbeat_at > 0').run(by);
+  }
+
   setPowerState(id: string, powerState: ClusterNodePowerState): boolean {
     if (!VALID_CLUSTER_POWER_STATES.has(powerState)) {
       throw new Error(`Invalid cluster node powerState: ${String(powerState)}`);
@@ -359,6 +367,8 @@ export interface ListedMachine extends ClusterNodeRecord {
   readonly lastOnAt?: number;
   /** For one that is off: why it can't be turned on over the network now, and what helps. */
   readonly whyNoWake?: string;
+  /** For one of the group that is on: how wrong its clock is, when it is by more than a minute. */
+  readonly clockOff?: ClockOff;
 }
 
 export interface ClusterServiceOptions {
@@ -413,6 +423,9 @@ export class ClusterService {
   /** What the machines have each other do. */
   readonly calls = new GroupCalls();
   readonly known: KnownMachines;
+  readonly clocks: MachineClocks;
+  /** A machine that is there has said something by then when it is asked. */
+  readonly answersWithinMs = DEFAULT_ELECTION_TIMING.contestWindowMs;
   /** Called when a machine has come into the group or gone from it, this one too. What it told is still known then. */
   readonly onMembers = new Set<() => void>();
   /** Called when something that the machine screens show has changed. */
@@ -430,21 +443,18 @@ export class ClusterService {
   private disposePromise: Promise<void> | null = null;
   private readonly links: MeshLinks;
   private readonly dnsLookupFn: DnsLookupFn | undefined;
-  private readonly clock: ClusterClock | undefined;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private unsubEnvelopeLiveness: (() => void) | null = null;
+  private readonly stops: Array<() => void> = [];
 
   constructor(
     db: Database,
     options?: ClusterServiceOptions,
   ) {
     this.dnsLookupFn = options?.dnsLookupFn;
-    this.clock = options?.clock;
-    this.coordinator = new ClusterCoordinator(
-      db,
-      options?.clock ? () => options.clock!.now() : undefined,
-      options?.dnsLookupFn,
-    );
+    // The list of the machines goes by the clock of this computer.
+    const ownNow = (): number => (options?.clock ?? Date).now();
+    this.coordinator = new ClusterCoordinator(db, ownNow, options?.dnsLookupFn);
     const secretStore = options?.secretStore ?? createEphemeralClusterSecretStore();
     this.group = new ClusterGroupRuntime({
       db,
@@ -465,6 +475,8 @@ export class ClusterService {
       isDisconnected: (nodeId) => this.links.isClosed(nodeId),
       farewellFor: (attempt) => this.farewells.answer(attempt),
     });
+    const { time } = this.group;
+    const now = (): number => time.now();
     const leftLead = {
       read: () => db.query<{ value_json: string }, [string]>('SELECT value_json FROM mod_cluster_meta WHERE key = ?').get(LEFT_LEAD_KEY)?.value_json,
       write: (json: string) => db.query('INSERT OR REPLACE INTO mod_cluster_meta (key, value_json) VALUES (?, ?)').run(LEFT_LEAD_KEY, json),
@@ -484,7 +496,7 @@ export class ClusterService {
     this.farewells = new Farewells({
       nodeId: this.group.nodeId,
       secretStore,
-      now: () => (options?.clock ?? Date).now(),
+      now,
       groupId: () => {
         const { inGroup, groupId } = this.group.getStatus();
         return inGroup && !this.isLeaving ? groupId : null;
@@ -493,7 +505,7 @@ export class ClusterService {
       isMember: (nodeId) => this.otherMembers().has(nodeId),
       isInUse: (address) => this.ownAddresses().includes(address)
         || [...this.otherMembers().keys()].some((nodeId) => this.links.addressesOf(nodeId).includes(address)),
-      openTransport: () => new WsMeshTransport(undefined, this.dnsLookupFn, this.clock ? { nowFn: () => this.clock!.now() } : undefined),
+      openTransport: () => this.newTransport(),
     });
 
     this.knownMembers = [...this.otherMembers().keys()];
@@ -511,7 +523,7 @@ export class ClusterService {
     });
     this.cards = new AddressCards({
       nodeId: this.group.nodeId,
-      now: () => (options?.clock ?? Date).now(),
+      now,
       groupId: () => this.group.getStatus().groupId,
       keyOf: (nodeId) => this.memberKeys().get(nodeId),
       sign: (payload) => this.group.signAsMember(payload),
@@ -532,14 +544,14 @@ export class ClusterService {
       db,
       group: this.group,
       secretStore,
-      now: () => (options?.clock ?? Date).now(),
+      now: ownNow,
       addressesOf: (nodeId) => (nodeId === this.group.nodeId ? this.ownAddresses() : this.links.addressesOf(nodeId)),
     });
     this.joining = new GroupJoining({
       db,
       group: this.group,
       secretStore,
-      clock: options?.clock ?? Date,
+      clock: this.group.clock,
       ownAddresses: () => this.ownAddresses(),
       keepLink: (peerId, addresses) => this.links.keep(peerId, addresses),
       cards: () => {
@@ -549,23 +561,45 @@ export class ClusterService {
       takeCards: (cards) => { for (const card of cards) this.cards.hear(card); },
     });
     this.workers.sync();
-    const now = (): number => (options?.clock ?? Date).now();
-    this.rows = new GroupRows(db, () => this.group.nodeId, now);
+    this.rows = new GroupRows(db, () => this.group.nodeId, () => time.stamp());
+    this.stops.push(time.hold('rows', (change) => { this.rows.moveTimes(change); }));
     this.copies = new GroupCopies(db, (err) => {
       if (!this.disposed) console.error('What another machine of the group has could not be copied:', err instanceof Error ? err.message : err);
     });
     this.copies.add('group', this.rows);
+    const nameOf = (nodeId: string): string => this.coordinator.listNodes().find(({ id }) => id === nodeId)?.label ?? 'That machine';
     this.known = new KnownMachines({
       nodeId: this.group.nodeId,
       rows: this.rows,
       calls: this.calls,
+      time,
       isInGroup: () => !this.disposed && this.group.isInGroup(),
       isMember: (nodeId) => this.group.isInGroup() && this.memberKeys().has(nodeId),
-      nameOf: (nodeId) => this.coordinator.listNodes().find(({ id }) => id === nodeId)?.label ?? 'That machine',
+      nameOf,
       heardAt: (nodeId) => this.coordinator.listNodes().find(({ id }) => id === nodeId)?.lastHeartbeatAt ?? 0,
       linked: () => this.connectedPeerIds(),
       answering: () => this.answeringPeerIds(),
     });
+    this.clocks = new MachineClocks({
+      nodeId: this.group.nodeId,
+      rows: this.rows,
+      time,
+      isInGroup: () => !this.disposed && this.group.isInGroup(),
+      others: () => this.otherMemberIds().filter((nodeId) => this.known.isOn(nodeId)),
+      nameOf,
+    });
+    this.stops.push(
+      time.onChange((change) => {
+        this.coordinator.clockSetForward(setForwardBy(change));
+        this.clocks.tell();
+        this.tellChanged();
+      }),
+      this.known.onWays(() => {
+        this.clocks.look();
+        this.tellChanged();
+      }),
+      this.rows.onTaken(CLOCK_KIND, () => this.tellChanged()),
+    );
 
     // Refresh worker node liveness whenever verified encrypted mesh traffic arrives from a peer.
     this.unsubEnvelopeLiveness = this.group.onEnvelope((env) => {
@@ -614,6 +648,8 @@ export class ClusterService {
 
   /** Opens the listener and the links to the other machines again that were open when GoodVibes ended. */
   openLinksAgain(): void {
+    this.stops.push(this.group.time.watch());
+    this.clocks.tell();
     this.tellNetworkCards();
     this.links.start();
     this.workers.sync();
@@ -643,7 +679,7 @@ export class ClusterService {
           nodeId: localNodeId,
           ...(localRec ? { loadScore: localRec.loadScore, powerState: localRec.powerState } : {}),
           takesParts: true,
-          sentAt: this.clock ? this.clock.now() : Date.now(),
+          sentAt: this.group.clock.now(),
         },
         '*',
       );
@@ -714,16 +750,16 @@ export class ClusterService {
     return this.connectedPeerIds().filter((peerId) => !this.links.isSilent(peerId, DEFAULT_ELECTION_TIMING.peerTimeoutMs));
   }
 
+  private newTransport(): WsMeshTransport {
+    return new WsMeshTransport(undefined, this.dnsLookupFn, { nowFn: () => this.group.clock.elapsed() });
+  }
+
   private ensureWsMesh(): WsMeshTransport {
     if (this.disposed) {
       throw new Error(SWITCHED_OFF);
     }
     if (!this.wsMesh) {
-      const created = new WsMeshTransport(
-        undefined,
-        this.dnsLookupFn,
-        this.clock ? { nowFn: () => this.clock!.now() } : undefined,
-      );
+      const created = this.newTransport();
       // Before the group hears of it: whoever it tells asks whether that machine may be linked again.
       created.onPeerDisconnected((peerId) => {
         this.links.disconnected(peerId);
@@ -747,6 +783,7 @@ export class ClusterService {
         this.earlier.linked(peerId);
         this.cards.tell(this.ownAddresses());
         this.cards.greet(peerId);
+        this.clocks.tell();
         this.copies.met(peerId);
         this.known.met(peerId);
         this.group.announceLeads();
@@ -844,7 +881,9 @@ export class ClusterService {
    */
   listMachines(staleAfterMs?: number): ListedMachine[] {
     const others = this.otherMembers();
-    return this.coordinator.listNodes(staleAfterMs).map((node) => {
+    return this.coordinator.listNodes(staleAfterMs).map((listed) => {
+      const clockOff = this.clocks.offOf(listed.id);
+      const node = { ...listed, ...(clockOff ? { clockOff } : {}) };
       if (!others.has(node.id)) return { ...node, hasToken: this.workers.hasToken(node.id) };
       if (this.isPeerReachableOnMesh(node.id)) return { ...node, isConnected: true };
       if (this.known.isOn(node.id)) return { ...node, isConnected: false, isOn: true };
@@ -988,8 +1027,8 @@ export class ClusterService {
     const { inGroup, groupName } = this.group.getStatus();
     const { droppedOversizedFrames: _, ...mesh } = this.getMeshStatus();
     const members = this.group.listMembers().map(({ nodeId, label, version, revoked }) => [nodeId, label, version, revoked]);
-    const workers = this.listMachines().map(({ id, label, draining, isOn, lastOnAt, whyNoWake }) => (
-      [id, label, draining, isOn, lastOnAt, whyNoWake].join('\n'))).sort();
+    const workers = this.listMachines().map(({ id, label, draining, isOn, lastOnAt, whyNoWake, clockOff }) => (
+      [id, label, draining, isOn, lastOnAt, whyNoWake, clockOff?.by, clockOff?.than].join('\n'))).sort();
     const shown = JSON.stringify([inGroup, groupName, members, workers, mesh]);
     if (shown === this.shown) return;
     this.shown = shown;
@@ -1022,6 +1061,7 @@ export class ClusterService {
   dispose(): Promise<void> {
     if (this.disposePromise) return this.disposePromise;
     this.disposed = true;
+    for (const stop of this.stops) stop();
     this.links.stop();
     this.farewells.stop();
     if (this.heartbeatTimer !== null) {

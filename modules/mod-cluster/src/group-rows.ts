@@ -5,7 +5,10 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { Database } from 'bun:sqlite';
-import { changedHere, joinedWith, type AssistantChange, type AssistantCopy, type InParts, type PartRules, type PartTimes } from '@goodvibes/contracts';
+import {
+  changedHere, joinedWith, movedInTime, type AssistantChange, type AssistantCopy, type InParts, type PartRules, type PartTimes,
+} from '@goodvibes/contracts';
+import { moveOf, type TimeChange } from '@goodvibes/kernel';
 
 export interface GroupRow extends InParts {
   readonly id: string;
@@ -42,6 +45,7 @@ export class GroupRows implements AssistantCopy {
   constructor(
     private readonly db: Database,
     private readonly nodeId: () => string,
+    /** The time of the group, by which the later one of two changes is told. */
     private readonly now: () => number,
   ) {}
 
@@ -87,6 +91,16 @@ export class GroupRows implements AssistantCopy {
   forgetKind(kind: string): void {
     this.db.query('DELETE FROM mod_cluster_rows WHERE kind = ?').run(kind);
     this.db.query('DELETE FROM mod_cluster_marks WHERE kind = ?').run(kind);
+  }
+
+  /** What was changed by a wrong clock counts as changed when it really was. */
+  moveTimes(change: TimeChange): void {
+    if (change.by === 0) return;
+    for (const { kind, ...row } of this.db.query<StoredRow, []>('SELECT * FROM mod_cluster_rows ORDER BY seq').all()) {
+      const moved = movedInTime(asRow({ kind, ...row }), (origin, at) => moveOf(change, origin, at));
+      if (moved) this.write(kind, { ...moved, id: row.id });
+    }
+    this.tell();
   }
 
   /** What was noted on this machine for the rows of a kind, by id. The others don't get it. */

@@ -5,7 +5,7 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
 import { unrefTimer } from '@goodvibes/contracts';
-import { elapsedMs } from './clock.ts';
+import { elapsedMs } from '@goodvibes/kernel';
 import { DEFAULT_ELECTION_TIMING } from './election.ts';
 import { OtherProgramError, type WsMeshPeerConfig } from './mesh-types.ts';
 import { ownNetworks } from './network-cards.ts';

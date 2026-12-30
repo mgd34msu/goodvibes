@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { CLOCK_WAS_SET_MS } from '@goodvibes/kernel';
 import {
   authorityDigest,
   authorityEntryKey,
@@ -10,6 +11,7 @@ import {
   isPrototypeAuthorityKey,
   logicalMemberNodeId,
   MAX_AUTHORITY_CLOCK_SKEW_MS,
+  notAfter,
   selectAuthoritativeMemberSlot,
   verifyAndApplyAuthorityDelta,
   type AuthorityDocument,
@@ -65,11 +67,13 @@ import {
   MAX_RETIRED_AUTHORITY_TRANSFERS,
   MAX_REVISION_JUMP,
   MAX_WIRE_FRAME_BYTES,
+  MeshTimeSchema,
   RESERVED_MESH_CONTROL_KINDS,
   RETIRED_AUTHORITY_TRANSFER_TTL_MS,
   SWITCHED_OFF,
   type InboundAuthAttempt,
   type InboundAuthDecision,
+  type MeshTime,
   type OutboundAuthAttempt,
   type OutboundAuthDecision,
   type PersistedGroupMaterial,
@@ -180,12 +184,17 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       !secretsMatch(frame.challenge, attempt.challenge) ||
       typeof frame.ts !== 'number' ||
       !Number.isFinite(frame.ts) ||
-      Math.abs(this.clock.now() - frame.ts) > MAX_DATAGRAM_SKEW_MS ||
       typeof frame.signature !== 'string' ||
       frame.signature.length === 0
     ) {
       this.rejectedFrames += 1;
       this.lastRejectionReason = 'Malformed or invalid mesh.auth handshake';
+      return { authenticated: false, consumed: true };
+    }
+    const time = this.timeIn(frame);
+    if (time === null) {
+      this.rejectedFrames += 1;
+      this.lastRejectionReason = 'Malformed or impossible time on mesh.auth handshake';
       return { authenticated: false, consumed: true };
     }
     if (typeof frame.targetNodeId !== 'string' || frame.targetNodeId !== this.nodeId) {
@@ -211,17 +220,20 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       challenge: frame.challenge,
       ...(typeof frame.clientChallenge === 'string' ? { clientChallenge: frame.clientChallenge } : {}),
       ts: frame.ts,
+      ...(time ? { time: frame.time, sentUpTo: frame.sentUpTo } : {}),
     };
     const senderNodeId = frame.nodeId;
     const senderSignature = frame.signature;
+    // A machine that isn't in the group any more doesn't get its time, and believes nothing that comes from later than its own.
+    const noticeAt = Math.max(0, Math.floor(frame.ts));
     const buildNoticeRaw = (entries: readonly AuthorityEntry[]): string => {
       const revocationDelta = buildSignedAuthorityDelta({
         groupId: this.material!.groupId,
         senderNodeId: this.nodeId,
         senderIdentityPrivatePem: this.material!.nodeKeys.identityPrivatePem,
-        entries,
-        issuedAt: this.clock.now(),
-        ...(this.authorityCompactionHorizonMs > 0
+        entries: entries.map((entry) => notAfter(entry, noticeAt)),
+        issuedAt: noticeAt,
+        ...(this.authorityCompactionHorizonMs > 0 && this.authorityCompactionHorizonMs < noticeAt
           ? { compactionHorizonMs: this.authorityCompactionHorizonMs }
           : {}),
       });
@@ -293,6 +305,8 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       return { authenticated: false, consumed: true, ...(newest ? { rejectionNoticeRaw: buildNoticeRaw([newest]), closeAfterNotice: true } : {}) };
     }
     if (this.opts.isDisconnected?.(frame.nodeId)) return { authenticated: false, consumed: true, closeNow: true };
+    if (time) this.settleTime(frame.nodeId, time);
+    else this.goByGroupTime.delete(frame.nodeId);
     const ackUnsigned = {
       kind: 'mesh.auth.ok' as const,
       groupId: this.material.groupId,
@@ -300,7 +314,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       targetNodeId: frame.nodeId,
       challenge: frame.challenge,
       ...(typeof frame.clientChallenge === 'string' ? { clientChallenge: frame.clientChallenge } : {}),
-      ts: this.clock.now(),
+      ...(time ? this.toldTime() : { ts: this.clock.now() }),
     };
     const ackSignature = signWithIdentity(this.material.nodeKeys.identityPrivatePem, canonicalJson(ackUnsigned));
     return {
@@ -341,11 +355,11 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
         return { authenticated: false, consumed: true };
       }
     }
-    const now = this.clock.now();
+    const now = this.clock.elapsed();
     const peerChallengeMap = this.pendingOutboundClientChallenges.get(attempt.expectedPeerId);
     if (peerChallengeMap) {
       for (const [srvChallenge, entry] of [...peerChallengeMap.entries()]) {
-        if (now - entry.createdAt > MAX_DATAGRAM_SKEW_MS || now < entry.createdAt - MAX_DATAGRAM_SKEW_MS) {
+        if (now - entry.createdAt > MAX_DATAGRAM_SKEW_MS) {
           peerChallengeMap.delete(srvChallenge);
         }
       }
@@ -353,6 +367,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
         this.pendingOutboundClientChallenges.delete(attempt.expectedPeerId);
       }
     }
+    const time = this.timeIn(frame);
     let matchedClientChallenge: string | null = null;
     if (peerChallengeMap && typeof frame.challenge === 'string' && typeof frame.clientChallenge === 'string') {
       for (const [srvChallenge, entry] of peerChallengeMap.entries()) {
@@ -374,8 +389,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       typeof frame.clientChallenge !== 'string' ||
       matchedClientChallenge === null ||
       typeof frame.ts !== 'number' ||
-      !Number.isFinite(frame.ts) ||
-      Math.abs(now - frame.ts) > MAX_DATAGRAM_SKEW_MS ||
+      time === null ||
       typeof frame.signature !== 'string' ||
       frame.signature.length === 0
     ) {
@@ -405,6 +419,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       challenge: frame.challenge,
       clientChallenge: frame.clientChallenge,
       ts: frame.ts,
+      ...(time ? { time: frame.time, sentUpTo: frame.sentUpTo } : {}),
     };
     if (!verifyWithIdentity(identityPublicPem, canonicalJson(unsigned), frame.signature)) {
       this.rejectedFrames += 1;
@@ -413,7 +428,20 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     }
     this.pendingOutboundClientChallenges.delete(attempt.expectedPeerId);
     this.pendingPeerChallenges.delete(attempt.expectedPeerId);
-    return { authenticated: true, peerId: frame.nodeId, consumed: true };
+    const before = this.clock.now();
+    if (time) this.settleTime(frame.nodeId, time);
+    else this.goByGroupTime.delete(frame.nodeId);
+    const isTimeMoved = Math.abs(this.clock.now() - before) >= CLOCK_WAS_SET_MS;
+    return { authenticated: true, peerId: frame.nodeId, consumed: true, ...(isTimeMoved ? { isTimeMoved } : {}) };
+  }
+
+  /**
+   * What the other machine says of its time in a handshake, whatever its clock says. Undefined for one of an earlier
+   * version, whose clock has to be about right; null when that or what it says can't be.
+   */
+  private timeIn(frame: Record<string, unknown>): MeshTime | undefined | null {
+    if (frame.time !== undefined || frame.sentUpTo !== undefined) return MeshTimeSchema.safeParse(frame).data ?? null;
+    return typeof frame.ts === 'number' && Math.abs(this.clock.now() - frame.ts) <= MAX_DATAGRAM_SKEW_MS ? undefined : null;
   }
 
   protected handlePeerAuthenticated(peerId: string): void {
@@ -1851,6 +1879,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     if (!verified.ok) {
       this.rejectedFrames += 1;
       this.lastRejectionReason = verified.reason;
+      if (verified.isAhead) this.settleAnew(fromPeerId);
       return;
     }
     const env = verified.envelope;
@@ -1864,6 +1893,13 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     if (!this.findActiveMemberEntry(env.senderId)) {
       this.rejectedFrames += 1;
       this.lastRejectionReason = `Rejected frame from unknown or revoked member "${env.senderId}"`;
+      return;
+    }
+    const isFromSure = this.goByGroupTime.get(env.senderId);
+    if (isFromSure !== undefined && !this.time.heard(env.sentAt, isFromSure)) {
+      this.rejectedFrames += 1;
+      this.lastRejectionReason = `The time of "${env.senderId}" is ahead of the one here`;
+      this.settleAnew(env.senderId);
       return;
     }
 

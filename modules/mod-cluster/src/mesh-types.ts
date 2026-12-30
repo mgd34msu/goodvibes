@@ -1,4 +1,6 @@
 import type { Database } from 'bun:sqlite';
+import { ToldTimeSchema } from '@goodvibes/kernel';
+import { z } from 'zod';
 import type { AuthorityEntry } from './authority-record.ts';
 import type { ClusterClock } from './clock.ts';
 import type { ClusterRoleName, ElectionMessage, SurfaceElectionSnapshot } from './election.ts';
@@ -59,6 +61,8 @@ export interface OutboundAuthDecision {
   readonly authenticated: boolean;
   readonly peerId?: string | undefined;
   readonly consumed: boolean;
+  /** What still waits to go out over this link was said at a time that is wrong now. */
+  readonly isTimeMoved?: boolean | undefined;
 }
 
 export type OutboundPeerAuthenticator = (attempt: OutboundAuthAttempt) => OutboundAuthDecision;
@@ -72,6 +76,8 @@ export interface ClusterTransport {
   setCanAuthenticateOutboundPeer?(checker: ((peerId: string) => boolean) | null): void;
   onPeerAuthenticated?(handler: (peerId: string) => void): () => void;
   onPeerDisconnected?(handler: (peerId: string) => void): () => void;
+  /** Closes the link to that machine. Whoever opened it does so again. */
+  disconnectPeer?(peerId: string): void;
   sendHandshakeFrame?(peerId: string, rawFrame: string): void;
   revokePeerAuth?(peerId: string): void;
   revokeAllPeers?(): void;
@@ -309,6 +315,22 @@ export const ALLOWED_KEY_EPOCH_ENTRY_KEYS: ReadonlySet<string> = new Set([
   'revoked',
 ]);
 
+/**
+ * The random number of a machine that also wants to know what time the other one has begins with this. Those of earlier
+ * versions refuse a handshake that says more than they know of.
+ */
+export const ASKS_THE_TIME = 't.';
+
+/** What a machine says of its time in the signed handshake. */
+export const MeshTimeSchema = z.object({
+  /** What time it has. */
+  ts: z.number().int().nonnegative(),
+  time: ToldTimeSchema,
+  /** Up to which number it has numbered its envelopes so far: one with a lower number comes from before this link. */
+  sentUpTo: z.number().int().nonnegative(),
+});
+export type MeshTime = z.infer<typeof MeshTimeSchema>;
+
 export const ALLOWED_MESH_AUTH_FRAME_KEYS: ReadonlySet<string> = new Set([
   'kind',
   'groupId',
@@ -317,6 +339,8 @@ export const ALLOWED_MESH_AUTH_FRAME_KEYS: ReadonlySet<string> = new Set([
   'challenge',
   'clientChallenge',
   'ts',
+  'time',
+  'sentUpTo',
   'signature',
 ]);
 
@@ -328,6 +352,8 @@ export const ALLOWED_MESH_AUTH_OK_FRAME_KEYS: ReadonlySet<string> = new Set([
   'challenge',
   'clientChallenge',
   'ts',
+  'time',
+  'sentUpTo',
   'signature',
 ]);
 

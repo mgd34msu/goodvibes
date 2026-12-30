@@ -38,6 +38,7 @@ export { HERE, type MessageForElsewhere, type PlaceOfTurn, type SentBy, type Tur
 export { noteAwaited } from './call-book.ts';
 export { ChangeNotice } from './change-notice.ts';
 export { EventFeed, type EventReader } from './event-feed.ts';
+export * from './group-time.ts';
 export { GO_ON_AFTER_PAUSE } from './paused-turns.ts';
 export { type PluginValue, type PluginValueStore, type TakeRoom } from './plugin-values.ts';
 export { importedHome, onceAfterImport, type ImportedHome } from './imported-home.ts';

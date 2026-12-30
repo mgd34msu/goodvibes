@@ -5,11 +5,14 @@
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { unrefTimer } from '@goodvibes/contracts';
-import { isValidAuthorityEntry, logicalMemberNodeId, type AuthorityEntry } from './authority-record.ts';
+import { elapsedMs } from '@goodvibes/kernel';
+import { isValidAuthorityEntry, logicalMemberNodeId, notAfter, type AuthorityEntry } from './authority-record.ts';
 import { signWithIdentity, verifyWithIdentity } from './group-crypto.ts';
 import type { WsMeshTransport } from './mesh-transport.ts';
-import type { ClusterSecretStore, Goodbye, InboundAuthAttempt, InboundAuthDecision } from './mesh-types.ts';
-import { canonicalJson, MAX_DATAGRAM_SKEW_MS } from './protocol-envelope.ts';
+import {
+  ASKS_THE_TIME, type ClusterSecretStore, type Goodbye, type InboundAuthAttempt, type InboundAuthDecision, type MeshTime,
+} from './mesh-types.ts';
+import { canonicalJson } from './protocol-envelope.ts';
 
 const FAREWELLS_SECRET_KEY = 'GOODVIBES_CLUSTER_FAREWELLS';
 
@@ -38,7 +41,6 @@ const FarewellSchema = z.object({
   gone: z.string().min(1),
   /** The proof of it. */
   entries: z.array(z.custom<AuthorityEntry>(isValidAuthorityEntry)).min(1),
-  since: z.number(),
   /** Only when that is this machine: the key by which the others know it. */
   privatePem: z.string().optional(),
   to: z.array(RecipientSchema),
@@ -48,6 +50,7 @@ type Farewell = z.infer<typeof FarewellSchema>;
 export interface FarewellsPort {
   readonly nodeId: string;
   readonly secretStore: ClusterSecretStore;
+  /** The time of the group this machine is in or was in. */
   now(): number;
   /** The group this machine belongs to. */
   groupId(): string | null;
@@ -96,7 +99,7 @@ export class Farewells {
   }
 
   start(): void {
-    this.tryingSince = this.port.now();
+    this.tryingSince = elapsedMs();
     this.plan(0);
   }
 
@@ -112,7 +115,7 @@ export class Farewells {
     const entries = tombstones.slice(0, MAX_ENTRIES);
     if (groupId === null || entries.length === 0 || addresses.length === 0) return;
     const publicPems = entries.flatMap(({ state }) => (typeof state['identityPublicPem'] === 'string' ? [state['identityPublicPem']] : []));
-    this.add({ groupId, gone, entries, since: this.port.now(), to: [{ id: gone, publicPems, addresses: [...addresses] }] });
+    this.add({ groupId, gone, entries, to: [{ id: gone, publicPems, addresses: [...addresses] }] });
     this.plan(0);
   }
 
@@ -122,10 +125,10 @@ export class Farewells {
    */
   async left(goodbye: Goodbye, to: readonly FarewellRecipient[], tellLinked: (peerId: string, notice: string) => Promise<boolean>): Promise<void> {
     const entries = goodbye.entries.slice(0, MAX_ENTRIES);
-    const farewell: Farewell = { ...goodbye, entries, gone: this.port.nodeId, since: this.port.now(), to: to.map((recipient) => ({ ...recipient })) };
+    const farewell: Farewell = { ...goodbye, entries, gone: this.port.nodeId, to: to.map((recipient) => ({ ...recipient })) };
     // Kept first: this machine may end in the middle.
     this.add(farewell);
-    const notice = this.notice(farewell);
+    const notice = this.notice(farewell, this.port.now());
     await Promise.all([...farewell.to].map(async (recipient) => {
       if (await tellLinked(recipient.id, notice)) this.settle(farewell, recipient);
     }));
@@ -143,12 +146,13 @@ export class Farewells {
     if (this.farewells.length === 0) return undefined;
     const frame = parseFrame(raw);
     if (frame?.['kind'] !== 'mesh.auth' || frame['targetNodeId'] !== this.port.nodeId || frame['challenge'] !== challenge) return undefined;
-    if (typeof frame['ts'] !== 'number' || Math.abs(this.port.now() - frame['ts']) > MAX_DATAGRAM_SKEW_MS) return undefined;
+    const { ts } = frame;
+    if (typeof ts !== 'number') return undefined;
     for (const farewell of this.farewells) {
       if (farewell.groupId !== frame['groupId'] || this.isOver(farewell)) continue;
       const recipient = farewell.to.find(({ id, publicPems }) => id === frame['nodeId'] && isSignedBy(publicPems, frame));
       if (!recipient) continue;
-      const rejectionNoticeRaw = this.notice(farewell);
+      const rejectionNoticeRaw = this.notice(farewell, ts);
       this.settle(farewell, recipient);
       this.keep();
       return { authenticated: false, consumed: true, rejectionNoticeRaw, closeAfterNotice: true };
@@ -160,7 +164,7 @@ export class Farewells {
     this.farewells = this.farewells.filter(({ groupId, gone }) => groupId !== farewell.groupId || gone !== farewell.gone);
     this.farewells.push(farewell);
     this.keep();
-    this.tryingSince = Math.max(this.tryingSince, farewell.since);
+    this.tryingSince = elapsedMs();
   }
 
   /** That machine need not be told any more. */
@@ -192,14 +196,14 @@ export class Farewells {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     if (!this.farewells.some(({ to }) => to.some(({ addresses }) => addresses.length > 0))) return;
-    this.dueAt = this.port.now() + delay;
+    this.dueAt = elapsedMs() + delay;
     this.timer = setTimeout(() => void this.tryAll(), delay);
     unrefTimer(this.timer);
   }
 
   private async tryAll(): Promise<void> {
     this.timer = null;
-    const now = this.port.now();
+    const now = elapsedMs();
     // This machine was asleep: the others may be there again only a moment later.
     if (now - this.dueAt > 5 * FIRST_DELAY_MS) this.tryingSince = now;
     this.prune();
@@ -215,7 +219,7 @@ export class Farewells {
       if (!this.isStopped) this.keep();
     } finally {
       this.isTrying = false;
-      const sinceStart = (this.port.now() - this.tryingSince) / TRIES_PER_TIME_AWAY;
+      const sinceStart = (elapsedMs() - this.tryingSince) / TRIES_PER_TIME_AWAY;
       this.plan(isOneToldNow ? FIRST_DELAY_MS : Math.min(MAX_DELAY_MS, Math.max(FIRST_DELAY_MS, sinceStart)));
     }
   }
@@ -241,9 +245,11 @@ export class Farewells {
     return privatePem === undefined ? (payload) => this.port.sign(payload) : (payload) => signWithIdentity(privatePem, payload);
   }
 
-  private notice(farewell: Farewell): string {
-    const { groupId, entries } = farewell;
-    const delta = { groupId, senderNodeId: this.port.nodeId, entries, issuedAt: this.port.now() };
+  /** `at`: what time it is to the machine that gets it. */
+  private notice(farewell: Farewell, at: number): string {
+    const issuedAt = Math.max(0, Math.floor(at));
+    const { groupId } = farewell;
+    const delta = { groupId, senderNodeId: this.port.nodeId, entries: farewell.entries.map((entry) => notAfter(entry, issuedAt)), issuedAt };
     return JSON.stringify({ kind: 'authority.signed', delta: { ...delta, signature: this.signerOf(farewell)(canonicalJson(delta)) } });
   }
 
@@ -253,6 +259,7 @@ export class Farewells {
     const { nodeId } = this.port;
     const clientChallenge = randomBytes(16).toString('base64url');
     let challenge: unknown;
+    let theirTime = this.port.now();
     let hasHeard = false;
     const transport = this.port.openTransport();
     try {
@@ -263,13 +270,19 @@ export class Farewells {
         if (frame?.['kind'] !== 'mesh.auth.ok') return { authenticated: false, consumed: false };
         const isAnswer = frame['groupId'] === groupId && frame['nodeId'] === id && frame['targetNodeId'] === nodeId
           && challenge !== undefined && frame['challenge'] === challenge && frame['clientChallenge'] === clientChallenge;
+        if (typeof frame['ts'] === 'number') theirTime = frame['ts'];
         return { authenticated: isAnswer && isSignedBy(publicPems, frame), peerId: id, consumed: true };
       });
       transport.onMessage((_, raw) => {
         const frame = parseFrame(raw);
         if (frame?.['kind'] === 'mesh.challenge' && typeof frame['challenge'] === 'string' && challenge === undefined) {
           ({ challenge } = frame);
-          const auth = { kind: 'mesh.auth', groupId, nodeId, targetNodeId: id, challenge, clientChallenge, ts: this.port.now() };
+          const ts = this.port.now();
+          // That one keeps its own time: this machine may be in another group by now.
+          const time: MeshTime | { readonly ts: number } = frame['challenge'].startsWith(ASKS_THE_TIME)
+            ? { ts, time: { isSure: false, isNew: true }, sentUpTo: 0 }
+            : { ts };
+          const auth = { kind: 'mesh.auth', groupId, nodeId, targetNodeId: id, challenge, clientChallenge, ...time };
           transport.sendHandshakeFrame(id, JSON.stringify({ ...auth, signature: sign(canonicalJson(auth)) }));
         } else if (frame?.['kind'] === 'authority.signed') {
           hasHeard ||= this.saysGone(frame['delta'], gone, publicPems);
@@ -277,7 +290,7 @@ export class Farewells {
       });
       const isClosed = new Promise<void>((resolve) => { transport.onPeerDisconnected(() => resolve()); });
       await transport.connectPeer({ peerId: id, url }, { localNodeId: nodeId });
-      transport.send(id, this.notice(farewell));
+      transport.send(id, this.notice(farewell, theirTime));
       let timer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([isClosed, new Promise<void>((resolve) => { timer = setTimeout(resolve, HEARD_MS); })]);
       clearTimeout(timer);

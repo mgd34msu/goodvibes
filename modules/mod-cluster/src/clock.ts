@@ -1,26 +1,10 @@
-import { uptime } from 'node:os';
 import { unrefTimer } from '@goodvibes/contracts';
-
-/** The computer says to the second for how long it has been on, so two such times are off by less than two. */
-const UPTIME_STEP_MS = 2_000;
-const upMs = (): number => uptime() * 1000;
-let sleptMs = upMs() - performance.now();
-
-/**
- * How much time has passed, whatever is done to the clock of the computer. Unlike `performance.now()` it goes on while the
- * computer sleeps, on every system.
- */
-export function elapsedMs(): number {
-  const passed = performance.now();
-  const sleptSince = upMs() - passed - sleptMs;
-  if (Math.abs(sleptSince) >= UPTIME_STEP_MS) sleptMs += sleptSince;
-  return passed + sleptMs;
-}
+import { elapsedMs, type GroupTime } from '@goodvibes/kernel';
 
 /**
  * Dual wall + monotonic clock abstraction:
  * - `now()`: wall-clock epoch ms (envelope timestamps, display)
- * - `monotonicNow()`: monotonic uptime ms (sleep-gap detection: wall jump without monotonic jump = host suspend)
+ * - `monotonicNow()`: monotonic uptime ms (sleep-gap detection: `elapsed()` goes on without it = host suspend)
  * - `FakeClusterClock`: deterministic zero-sleep clock with `advance(ms)` and `advanceWallOnly(ms)` for tests
  */
 
@@ -31,6 +15,8 @@ export interface ClusterTimerHandle {
 export interface ClusterClock {
   now(): number;
   monotonicNow(): number;
+  /** How much time has passed, with that in which the computer slept, and whatever is done to its clock. */
+  elapsed(): number;
   setTimeout(fn: () => void, delayMs: number): ClusterTimerHandle;
   setInterval(fn: () => void, intervalMs: number): ClusterTimerHandle;
 }
@@ -40,6 +26,7 @@ export function createSystemClusterClock(): ClusterClock {
   return {
     now: () => Date.now(),
     monotonicNow: () => Number((process.hrtime.bigint() - startHr) / 1_000_000n),
+    elapsed: elapsedMs,
     setTimeout(fn, delayMs) {
       const id = setTimeout(fn, Math.max(0, delayMs));
       unrefTimer(id);
@@ -53,6 +40,15 @@ export function createSystemClusterClock(): ClusterClock {
   };
 }
 
+/** The same clock with the time of the group. */
+export const withGroupTime = (clock: ClusterClock, time: GroupTime): ClusterClock => ({
+  now: () => time.now(),
+  monotonicNow: () => clock.monotonicNow(),
+  elapsed: () => clock.elapsed(),
+  setTimeout: (fn, delayMs) => clock.setTimeout(fn, delayMs),
+  setInterval: (fn, intervalMs) => clock.setInterval(fn, intervalMs),
+});
+
 interface ScheduledTimer {
   readonly id: number;
   readonly fn: () => void;
@@ -64,6 +60,8 @@ interface ScheduledTimer {
 export class FakeClusterClock implements ClusterClock {
   private wallMs: number;
   private monoMs: number;
+  /** By how much the clock was set, all in all. */
+  private setMs = 0;
   private nextId = 1;
   private readonly timers = new Map<number, ScheduledTimer>();
 
@@ -78,6 +76,10 @@ export class FakeClusterClock implements ClusterClock {
 
   monotonicNow(): number {
     return this.monoMs;
+  }
+
+  elapsed(): number {
+    return this.wallMs - this.setMs;
   }
 
   pendingTimers(): number {
@@ -150,6 +152,12 @@ export class FakeClusterClock implements ClusterClock {
   /** Advance ONLY wall clock (simulating laptop/host suspend without monotonic progress). */
   advanceWallOnly(ms: number): void {
     this.wallMs += ms;
+  }
+
+  /** Somebody sets the clock of the computer forward by this, or back. No time passes with it. */
+  setForward(ms: number): void {
+    this.wallMs += ms;
+    this.setMs += ms;
   }
 }
 

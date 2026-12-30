@@ -529,6 +529,15 @@ export interface AuthorityEntry {
   readonly revoked?: AuthorityRevocation | undefined;
 }
 
+/** The same for a machine to which it is only `at`, and which believes nothing that comes from later than that. */
+export function notAfter(entry: AuthorityEntry, at: number): AuthorityEntry {
+  return {
+    ...entry,
+    ...(entry.createdAt === undefined ? {} : { createdAt: Math.min(entry.createdAt, at) }),
+    ...(entry.revoked === undefined ? {} : { revoked: { ...entry.revoked, at: Math.min(entry.revoked.at, at) } }),
+  };
+}
+
 export interface AuthorityDocument {
   readonly groupId: string;
   readonly entries: Readonly<Record<string, AuthorityEntry>>;

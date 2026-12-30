@@ -735,6 +735,8 @@ const resultName = (job: { readonly jobId: string; readonly fencingEpoch: number
 
 export interface ClusterJobLeaseManagerOptions {
   readonly nowFn?: (() => number) | undefined;
+  /** How much time has passed, whatever is done to that clock. Without it that is what the clock says. */
+  readonly elapsedFn?: (() => number) | undefined;
   readonly defaultLeaseTtlMs?: number | undefined;
   readonly controlDispatcher?: ((frame: JobControlFrame) => void | Promise<void>) | undefined;
   /** Does one write of a very long text, so that nothing else waits for the disk because of it. */
@@ -798,8 +800,9 @@ export class ClusterJobLeaseManager {
     this.defaultLeaseTtlMs = clampLeaseTtl(options?.defaultLeaseTtlMs);
     this.controlDispatcher = options?.controlDispatcher;
     this.writeLarge = options?.writeLarge ?? ((write) => write());
-    this.chunkAssembler = new MeshFrameChunkAssembler(this.nowFn);
-    this.longFrames = new LongFrames(sendMeshExecutionFrame, MESH_EXECUTION_MAX_REASSEMBLED_BYTES, this.nowFn);
+    const elapsedFn = options?.elapsedFn ?? this.nowFn;
+    this.chunkAssembler = new MeshFrameChunkAssembler(elapsedFn);
+    this.longFrames = new LongFrames(sendMeshExecutionFrame, MESH_EXECUTION_MAX_REASSEMBLED_BYTES, elapsedFn);
 
     runSchemaMigrations(this.db, 'mod-cluster-mesh', MOD_CLUSTER_MESH_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
@@ -1046,6 +1049,18 @@ export class ClusterJobLeaseManager {
       UPDATE mod_cluster_job_leases SET expires_at = ? + lease_ttl_ms
       WHERE worker_node_id = ? AND status IN ('active', 'paused') AND expires_at BETWEEN ? AND ? + lease_ttl_ms / 2
     `).run(now, workerNodeId, now, now);
+  }
+
+  /** The clock by which the jobs go was set. How much time each of them has left stays the same. */
+  clockSetForward(by: number): void {
+    this.db.query(`
+      UPDATE mod_cluster_job_leases SET last_heartbeat_at = last_heartbeat_at + ?1, expires_at = expires_at + ?1 WHERE status IN ('active', 'paused')
+    `).run(by);
+    for (const [jobId, sent] of this.sending) this.sending.set(jobId, { ...sent, againAt: sent.againAt + by });
+    for (const machine of this.earlierVersions.values()) {
+      machine.heardAt += by;
+      machine.silentSince += by;
+    }
   }
 
   /** Gives every job, or one, more time to be heard of. */

@@ -23,6 +23,7 @@ import type { ClusterService } from '@goodvibes/mod-cluster';
 import { z } from 'zod';
 import { ARRIVED_CALL } from './assistant-channels.ts';
 import { machineName } from './mesh-asker.ts';
+import type { OwnChoices } from './own-choices.ts';
 
 /** What is copied, and the call that is passed on, under these names. */
 const COPY = 'assistant';
@@ -64,6 +65,7 @@ export interface AssistantMachinesPort {
   whenStarted(): Promise<void>;
   isEnding(): boolean;
   projects(): Promise<readonly KnownProject[]>;
+  readonly ownChoices: Pick<OwnChoices, 'ofAssistant' | 'keepOfAssistant'>;
 }
 
 export const asDone = (outcome: RpcOutcome): Done => (
@@ -457,6 +459,14 @@ export class GroupAssistant implements AssistantMachines {
   mainZone(): string | undefined {
     const main = this.part?.mainMachine();
     return main === undefined || main === this.own ? undefined : this.placeOf(this.svc, main)?.zone;
+  }
+
+  chosenHere(): ReturnType<AssistantMachines['chosenHere']> {
+    return this.port.ownChoices.ofAssistant();
+  }
+
+  keepChosen(wanted: StartAssistant): StartAssistant {
+    return this.port.ownChoices.keepOfAssistant(wanted);
   }
 
   /**

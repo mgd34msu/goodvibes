@@ -1070,11 +1070,7 @@ export function populateOptInCatalog(deps: {
     onOwnerProfileReady: (st) => { live.ownerProfileStore = st; },
     readSetting: (key) => sink.getSetting<unknown>(key, undefined),
     writeSetting: (key, value) => { sink.setSetting(key, value); },
-    unsetSetting: (key) => {
-      if (!sink.deleteSetting(key)) return;
-      daemonCtx.notifySettingChanged(key, undefined);
-      daemonCtx.syncClusterSetting(key, undefined);
-    },
+    unsetGone: daemonCtx.unsetGone,
     subscribeSetting,
     onPowerReady: (mgr) => {
       live.powerManager = mgr;

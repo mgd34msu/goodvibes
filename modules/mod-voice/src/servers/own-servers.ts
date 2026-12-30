@@ -19,8 +19,8 @@ export interface KeepsServers {
   readonly key: (id: string) => Promise<string | undefined>;
   /** Null removes it. */
   readonly setKey: (id: string, key: string | null) => Promise<void>;
-  /** No part of speech is done by it any more. */
-  readonly unchoose: (id: string) => void;
+  /** No part of speech is done by it any more. `isElsewhere`: it was removed on another machine. */
+  readonly unchoose: (id: string, isElsewhere: boolean) => void;
 }
 
 /** For a service that stores nothing. */
@@ -123,10 +123,9 @@ export class OwnServers {
     return id;
   }
 
-  /** What was chosen on another machine comes from there. */
   async remove(id: string, isElsewhere = false): Promise<boolean> {
     if (!this.find(id)) return false;
-    if (!isElsewhere) this.kept.unchoose(id);
+    this.kept.unchoose(id, isElsewhere);
     this.store(this.all().filter((one) => one.id !== id));
     await this.kept.setKey(id, null);
     this.problems.delete(id);

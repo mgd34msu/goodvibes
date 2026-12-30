@@ -13,7 +13,7 @@ import {
   MAX_ASSISTANT_NAME,
 } from './assistant-calls.ts';
 import { PartTimesSchema } from './changes-by-part.ts';
-import { AnsweringModelsSchema } from './voice-settings.ts';
+import { AnsweringModelsSchema, type AnsweringModels } from './voice-settings.ts';
 
 export * from './assistant-calls.ts';
 
@@ -190,7 +190,10 @@ export const AssistantStateSchema = z.object({
 export type AssistantState = z.infer<typeof AssistantStateSchema>;
 
 /** What `assistant.start` and `assistant.change` take. What is missing stays as it is. */
-export const StartAssistantSchema = AssistantSettingsSchema.partial();
+export const StartAssistantSchema = AssistantSettingsSchema.partial().extend({
+  /** The machine it was chosen on has kept what counts for that one alone. */
+  isForAll: z.boolean().optional(),
+});
 export type StartAssistant = z.infer<typeof StartAssistantSchema>;
 
 /** What `assistant.saveItem` takes. With an `id` it changes that one, as the user has left it: what is missing, such as its day, it has no longer. */
@@ -318,6 +321,12 @@ export interface AssistantPart {
   leave(): void;
 }
 
+/** What the user has chosen for the assistant on one machine alone, because only that one has it. */
+export interface ChosenHere {
+  readonly voice?: AssistantVoice;
+  readonly answering?: AnsweringModels;
+}
+
 /** What the assistant asks the part that knows the machines. Without a group it is always here. */
 export interface AssistantMachines {
   /**
@@ -329,7 +338,12 @@ export interface AssistantMachines {
   /** The machine it works on now, as `AssistantState` shows it. */
   where(): AssistantState['machine'];
   /** The time zone of its main machine, when that is another one: the user's, as long as their profile names none. */
-  mainZone(): string | undefined;  /** The machine the assistant works on, as soon as that is clear; undefined when it is this one. */
+  mainZone(): string | undefined;
+  /** What counts on this machine alone, such as a voice of the speech server that runs on it. */
+  chosenHere(): ChosenHere;
+  /** Takes note of such a choice that is made on this machine now, and gives what counts for all of them. */
+  keepChosen(wanted: StartAssistant): StartAssistant;
+  /** The machine the assistant works on, as soon as that is clear; undefined when it is this one. */
   whenClear(signal: AbortSignal | undefined): Promise<string | undefined>;
   /** Called when the assistant comes to this machine or goes from it. Gives the way to stop. */
   onMove(listener: (isHere: boolean) => void): () => void;

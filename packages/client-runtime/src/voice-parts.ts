@@ -4,7 +4,7 @@
  */
 import { acpSelection, programKey, THINKING_OPTION, type DriverId, type OptionValue, type ProgramRef } from '@goodvibes/contracts/programs';
 import { SPEECH_LANGUAGE_SETTING } from '@goodvibes/contracts/speech-language';
-import { AnsweringModelsSchema, isSpeechServerId, VOICE_SETTINGS, type AnsweringModels } from '@goodvibes/contracts/voice-settings';
+import { AnsweringModelsSchema, isSpeechServerId, settingsOfChoice, VOICE_SETTINGS, type AnsweringModels } from '@goodvibes/contracts/voice-settings';
 import type { ProgramRpcCall } from './program-models.ts';
 import { isNotInstalled, nameOfProgram } from './program-state.ts';
 import { readSpeechServices, speechServiceName, SPEECH_WORDS, type SpeechService } from './speech-services.ts';
@@ -92,14 +92,16 @@ export async function readVoiceParts(call: ProgramRpcCall): Promise<VoiceParts> 
 const isUsual = (value: VoiceParts[keyof VoiceParts]): boolean =>
   value === '' || value === 1 || value === false || (typeof value === 'object' && Object.keys(value).length === 0);
 
-/** What is taken back goes first, so that nothing is asked of a service that belonged to the one before. */
+/** What belonged to another service goes before that one, or in the same moment, so that nothing is asked of the next one that it doesn't have. */
 export async function saveVoiceParts(call: ProgramRpcCall, change: Partial<VoiceParts>): Promise<void> {
   const changes = (Object.keys(change) as (keyof VoiceParts)[]).flatMap((part) => {
     const value = change[part];
     return value === undefined ? [] : [{ key: KEYS[part], value, isTakenBack: isUsual(value) }];
   });
-  for (const { key } of changes.filter(({ isTakenBack }) => isTakenBack)) await call('settings.delete', { key });
-  for (const { key, value } of changes.filter(({ isTakenBack }) => !isTakenBack)) await call('settings.set', { key, value });
+  const set = changes.filter(({ isTakenBack }) => !isTakenBack);
+  const goAlong = set.flatMap(({ key }) => settingsOfChoice(key));
+  for (const { key } of changes.filter(({ key, isTakenBack }) => isTakenBack && !goAlong.includes(key)).reverse()) await call('settings.delete', { key });
+  for (const { key, value } of set) await call('settings.set', { key, value, ...(settingsOfChoice(key).length > 0 ? { isOtherService: true } : {}) });
 }
 
 /** Another service for a part. The model and the voice of the one before are not its own. */

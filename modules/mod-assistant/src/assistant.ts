@@ -317,7 +317,12 @@ export class Assistant {
   // What the screens ask for
   // ---------------------------------------------------------------------------
 
+  /** As they count on this machine. */
   get settings(): AssistantSettings {
+    return { ...this.sharedSettings, ...this.host.machines.chosenHere() };
+  }
+
+  private get sharedSettings(): AssistantSettings {
     const kept = { ...FIRST_SETTINGS, ...this.store.get<Partial<AssistantSettings>>(SETTINGS, ONE) };
     const whole = AssistantSettingsSchema.safeParse(kept);
     if (whole.success) return whole.data;
@@ -350,8 +355,17 @@ export class Assistant {
     };
   }
 
+  /** Takes note of what is chosen for this machine alone, and gives what of it all of them get. */
+  forAll(chosen: StartAssistant): StartAssistant {
+    if (chosen.isForAll) return chosen;
+    const wanted = this.host.machines.keepChosen(chosen);
+    if (wanted !== chosen) this.host.changed();
+    return { ...wanted, isForAll: true };
+  }
+
   /** Makes the chat, or takes it up again, with these settings. */
-  start(wanted: StartAssistant): AssistantState {
+  start(chosen: StartAssistant): AssistantState {
+    const wanted = this.forAll(chosen);
     const wasThere = this.chat !== undefined;
     const settings = this.changed(wanted);
     const chat = this.host.openChat(settings.name);
@@ -365,7 +379,8 @@ export class Assistant {
     return this.change(wanted);
   }
 
-  change(wanted: StartAssistant): AssistantState {
+  change(chosen: StartAssistant): AssistantState {
+    const wanted = this.forAll(chosen);
     const before = this.settings;
     const settings = this.changed(wanted);
     this.store.together(() => {
@@ -382,7 +397,7 @@ export class Assistant {
 
   /** The settings with these changes. */
   private changed(wanted: StartAssistant): AssistantSettings {
-    const settings = AssistantSettingsSchema.parse({ ...this.settings, ...(wanted.mainMachine === undefined ? {} : { isMainChosen: true }), ...wanted });
+    const settings = AssistantSettingsSchema.parse({ ...this.sharedSettings, ...(wanted.mainMachine === undefined ? {} : { isMainChosen: true }), ...wanted });
     if (wanted.look?.kind === 'picture' && this.store.get<KeptPicture>(PICTURE, ONE)?.id !== wanted.look.picture) {
       throw new Error('This picture is not there any more. Choose it again.');
     }
@@ -398,7 +413,7 @@ export class Assistant {
     const id = randomUUID();
     this.store.together(() => {
       this.store.put(PICTURE, ONE, { id, type, base64 } satisfies KeptPicture);
-      this.store.put(SETTINGS, ONE, { ...this.settings, look: { kind: 'picture', picture: id } } satisfies AssistantSettings);
+      this.store.put(SETTINGS, ONE, { ...this.sharedSettings, look: { kind: 'picture', picture: id } } satisfies AssistantSettings);
     });
     this.host.changed();
     return this.state();

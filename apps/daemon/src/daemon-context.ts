@@ -709,6 +709,8 @@ export interface DaemonContext {
   /** Aborted when the running reply of this session is stopped or paused. */
   readonly getActiveTurnSignal: (sessionId: string) => AbortSignal | undefined;
   readonly syncClusterSetting: (key: string, value: unknown | undefined) => void;
+  /** Takes these settings back, because what they name is gone. `isElsewhere`: it was removed on another machine. */
+  readonly unsetGone: (keys: readonly string[], isElsewhere: boolean) => void;
   readonly syncClusterFeature: (moduleId: string, isOn: boolean) => void;
   readonly syncClusterNeverRunRule: (pattern: string) => void;
   readonly syncClusterDevices: () => void;

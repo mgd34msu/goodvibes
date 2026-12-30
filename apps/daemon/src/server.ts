@@ -209,6 +209,7 @@ import { NextMessages } from './next-message.ts';
 import { forgetOldDecisions } from './old-decisions.ts';
 import { OwnTurns } from './own-turns.ts';
 import { OutsidePrograms } from './outside-programs.ts';
+import { OwnChoices } from './own-choices.ts';
 import { ProgramActivities } from './program-activity.ts';
 import { ProgramAccounts } from './program-accounts.ts';
 import { ProgramAdditions } from './program-additions.ts';
@@ -1692,6 +1693,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       ended: daemonShutdownAbort.signal,
     });
 
+    const ownChoices = new OwnChoices(sink, sharedLists);
     const authoritySync = createDaemonAuthoritySync({
       options,
       sink,
@@ -1699,6 +1701,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       policy,
       registry,
       live,
+      ownChoices,
       auth,
       daemonShutdownAbort,
       optInMap,
@@ -1785,6 +1788,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       whenStarted: () => started.promise,
       isEnding: () => live.daemonStopped || sink.isClosed(),
       projects: async () => knownProjects.list(),
+      ownChoices,
     });
     const assistantCards = new AssistantCards({ sink, live }, (method, params) => registry.invoke(method, params));
     const waysToMachines = new WaysToMachines({
@@ -1944,6 +1948,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       runPreTurnHooksForSteer,
       getActiveTurnSignal: (sid) => getActiveTurnSignalRef(sid),
       syncClusterSetting: authoritySync.syncClusterSetting,
+      unsetGone: authoritySync.unsetGone,
       syncClusterFeature: authoritySync.syncClusterFeature,
       syncClusterNeverRunRule: authoritySync.syncClusterNeverRunRule,
       syncClusterDevices: authoritySync.syncClusterDevices,

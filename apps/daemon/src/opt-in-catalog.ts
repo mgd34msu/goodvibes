@@ -499,8 +499,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly powerManagerOptions?: PowerManagerOptions | undefined;
   readonly readSetting?: ((key: string) => unknown) | undefined;
   readonly writeSetting?: ((key: string, value: unknown) => void) | undefined;
-  /** Takes back what was chosen, on all machines of the group. */
-  readonly unsetSetting?: ((key: string) => void) | undefined;
+  /** Takes back what was chosen, wherever it counts, because it is gone. `isElsewhere`: it was removed on another machine. */
+  readonly unsetGone?: ((keys: readonly string[], isElsewhere: boolean) => void) | undefined;
   readonly subscribeSetting?: ((key: string, cb: (newValue: unknown) => void) => () => void) | undefined;
   readonly onCiFailure?: ((target: CiWatchTarget, checks?: readonly CiCheckRun[]) => Promise<void> | void) | undefined;
   readonly ciRepairSessions?: CiRepairSessions | undefined;
@@ -1292,9 +1292,7 @@ export function createDefaultOptInCatalog(deps: {
             setKey: async (id, key) => {
               await resolvedSecretPort?.setAll({ [speechServerKey(id)]: key });
             },
-            unchoose: (id) => {
-              for (const key of settingsOfService(id, (name) => deps.readSetting?.(name))) deps.unsetSetting?.(key);
-            },
+            unchoose: (id, isElsewhere) => deps.unsetGone?.(settingsOfService(id, (name) => deps.readSetting?.(name)), isElsewhere),
           },
         );
         deps.onVoiceReady?.(service);

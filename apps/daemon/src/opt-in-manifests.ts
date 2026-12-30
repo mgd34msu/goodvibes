@@ -351,7 +351,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.5.0',
     kind: 'forge',
     description: 'Merge requests, their checks, and issues at GitLab',
-    capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.pipelines.list', 'gitlab.issues.list'],
+    capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.pipelines.list', 'gitlab.issues.list', 'gitlab.issues.create'],
   },
   'forge-forgejo': {
     id: 'forge-forgejo',
@@ -359,7 +359,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.5.0',
     kind: 'forge',
     description: 'Pull requests, their checks, and issues at Forgejo and Gitea',
-    capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.checks.get', 'forgejo.issues.list'],
+    capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.checks.get', 'forgejo.issues.list', 'forgejo.issues.create'],
   },
   'forge-bitbucket': {
     id: 'forge-bitbucket',
@@ -375,7 +375,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.5.0',
     kind: 'forge',
     description: 'Pull requests and work items at Azure DevOps',
-    capabilities: ['azdo.prs.list', 'azdo.prs.create', 'azdo.workItems.list', 'azdo.webhooks.verify', 'azdo.configure'],
+    capabilities: ['azdo.prs.list', 'azdo.prs.create', 'azdo.workItems.list', 'azdo.workItems.create', 'azdo.workItemTypes.list', 'azdo.webhooks.verify', 'azdo.configure'],
   },
   'tracker-linear': {
     id: 'tracker-linear',

@@ -861,10 +861,11 @@ describe('createForgeGitHubModule RPC surface', () => {
       title: 'Fix regression',
       body: 'Steps to reproduce',
       labels: ['bug', 'p1'],
-    })) as { number: number; title: string; url: string };
+    })) as { number: number; title: string; state: string; url: string };
     expect(createdIssue).toEqual({
       number: 77,
       title: 'Fix regression',
+      state: 'open',
       url: 'https://github.com/octo/app/issues/77',
     });
     const issuePost = requests.find((r) => r.url.endsWith('/repos/octo/app/issues') && r.method === 'POST');

@@ -38,6 +38,28 @@ export interface NewPullRequest {
   readonly description?: string | undefined;
 }
 
+export interface NewIssue {
+  readonly title: string;
+  readonly description?: string | undefined;
+  /** The name of a type, where there are several. */
+  readonly type?: string | undefined;
+}
+
+/** What a new issue can be, such as a bug or a task. */
+export interface ForgeIssueTypes {
+  readonly types: readonly string[];
+  /** What it is when none is chosen. */
+  readonly preset: string;
+}
+
+/** What is made in place of an issue, or an issue itself. */
+export interface ForgeIssues {
+  readonly noun: 'issue' | 'work item';
+  readonly create: (call: ProgramRpcCall, repository: string, issue: NewIssue) => Promise<ForgeItem>;
+  /** Only where a new one can be of several types. */
+  readonly readTypes?: ((call: ProgramRpcCall, repository: string) => Promise<ForgeIssueTypes>) | undefined;
+}
+
 export type Verdict = 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT';
 
 /** With their names, the harmless one first. */
@@ -67,6 +89,8 @@ export interface Forge {
   /** What has checked a branch, or the newest state of the repository when none is named. */
   readonly readChecks?: ((call: ProgramRpcCall, repository: string, branch: string | undefined) => Promise<readonly ForgeCheck[]>) | undefined;
   readonly createPullRequest: (call: ProgramRpcCall, repository: string, pullRequest: NewPullRequest) => Promise<ForgeItem>;
+  /** Missing where there are none. They are the second of the lists. */
+  readonly issues?: ForgeIssues | undefined;
   readonly sendReview?: ((call: ProgramRpcCall, repository: string, review: Review) => Promise<void>) | undefined;
   readonly signIn: readonly AccessField[];
   /** The field of the sign-in for the address of a server of one's own, as it stands in the browser. */
@@ -101,6 +125,16 @@ interface Described extends Pick<Forge, 'id' | 'name' | 'moduleId' | 'example' |
     readonly ask: (pullRequest: NewPullRequest) => Readonly<Record<string, unknown>>;
     readonly item: (row: unknown) => ForgeItem;
   };
+  readonly newIssue?: {
+    readonly noun: ForgeIssues['noun'];
+    readonly method: string;
+    readonly ask: (issue: NewIssue) => Readonly<Record<string, unknown>>;
+    readonly item: (row: unknown) => ForgeItem;
+    /** Leaves out the parts of the repository that the calls don't take. */
+    readonly parts?: readonly string[] | undefined;
+    /** The call that reads what a new one can be. */
+    readonly types?: string | undefined;
+  } | undefined;
   readonly review?: { readonly method: string; readonly ask: (review: Review) => Readonly<Record<string, unknown>> } | undefined;
   readonly configure?: string | undefined;
 }
@@ -125,12 +159,13 @@ function readParts(parts: readonly string[], typed: string): Record<string, stri
 
 type Answer = Readonly<Record<string, unknown>>;
 
-function forge({ parts, lists, checks, newPullRequest, review, configure, ...known }: Described): Forge {
+function forge({ parts, lists, checks, newPullRequest, newIssue, review, configure, ...known }: Described): Forge {
   const placeOf = (repository: string, wanted = parts): Record<string, string> => {
     const place = readParts(parts, repository);
     if (!place) throw new Error(`A repository on ${known.name} is written as ${known.example}.`);
     return Object.fromEntries(Object.entries(place).filter(([part]) => wanted.includes(part)));
   };
+  const { types: typesMethod } = newIssue ?? {};
   return {
     ...known,
     isRepository: (typed) => readParts(parts, typed) !== undefined,
@@ -150,6 +185,15 @@ function forge({ parts, lists, checks, newPullRequest, review, configure, ...kno
     createPullRequest: async (call, repository, pullRequest) => (
       newPullRequest.item(await call(newPullRequest.method, { ...placeOf(repository), ...newPullRequest.ask(pullRequest) }))
     ),
+    issues: newIssue && {
+      noun: newIssue.noun,
+      create: async (call, repository, issue) => (
+        newIssue.item(await call(newIssue.method, { ...placeOf(repository, newIssue.parts), ...newIssue.ask(issue) }))
+      ),
+      readTypes: typesMethod === undefined ? undefined : (call, repository) => (
+        call(typesMethod, placeOf(repository, newIssue.parts)) as Promise<ForgeIssueTypes>
+      ),
+    },
     sendReview: review && (async (call, repository, written) => {
       await call(review.method, { ...placeOf(repository), ...review.ask(written) });
     }),
@@ -237,6 +281,8 @@ const WEBHOOK_SECRET: AccessField = { key: 'webhookSecret', label: 'Webhook secr
 
 const headAndBase = ({ title, sourceBranch: head, targetBranch: base, description: body }: NewPullRequest) => ({ title, head, base, ...(body ? { body } : {}) });
 const sourceAndTarget = ({ description, ...pullRequest }: NewPullRequest) => ({ ...pullRequest, ...(description ? { description } : {}) });
+const titleAndBody = ({ title, description: body }: NewIssue) => ({ title, ...(body ? { body } : {}) });
+const titleAndDescription = ({ title, description, type }: NewIssue) => ({ title, ...(description ? { description } : {}), ...(type ? { type } : {}) });
 
 export const FORGES: readonly Forge[] = [
   forge({
@@ -260,10 +306,11 @@ export const FORGES: readonly Forge[] = [
       },
     },
     newPullRequest: { method: 'github.pr.create', ask: headAndBase, item: numbered },
+    newIssue: { noun: 'issue', method: 'github.issues.create', ask: titleAndBody, item: numbered },
     review: { method: 'github.pr.review', ask: ({ number, verdict: event, text: body }) => ({ number, event, body }) },
     signIn: [
       {
-        key: 'GITHUB_TOKEN', label: 'Access token', isSecret: true, help: 'For private repositories, and to send reviews and new pull requests. What is public shows without it.',
+        key: 'GITHUB_TOKEN', label: 'Access token', isSecret: true, help: 'For private repositories, and to send reviews, new pull requests and new issues. What is public shows without it.',
       },
       { key: 'GITHUB_API_BASE', label: 'Address of your own server', help: 'Only for a GitHub of your own, as https://github.example.com.' },
     ],
@@ -291,6 +338,7 @@ export const FORGES: readonly Forge[] = [
       isNewestOnly: true,
     },
     newPullRequest: { method: 'gitlab.mrs.create', ask: sourceAndTarget, item: atGitLab('!') },
+    newIssue: { noun: 'issue', method: 'gitlab.issues.create', ask: titleAndDescription, item: atGitLab('#') },
     signIn: [
       { key: 'GITLAB_TOKEN', label: 'Access token', isSecret: true },
       { key: 'GITLAB_API_BASE', label: 'Address of your own server', help: 'Only for a GitLab of your own, as https://gitlab.example.com.' },
@@ -318,6 +366,7 @@ export const FORGES: readonly Forge[] = [
       },
     },
     newPullRequest: { method: 'forgejo.prs.create', ask: headAndBase, item: numbered },
+    newIssue: { noun: 'issue', method: 'forgejo.issues.create', ask: titleAndBody, item: numbered },
     signIn: [
       { key: 'FORGEJO_API_BASE', label: 'Address of the server', help: 'As https://codeberg.org.' },
       { key: 'FORGEJO_TOKEN', label: 'Access token', isSecret: true },
@@ -365,6 +414,9 @@ export const FORGES: readonly Forge[] = [
       { label: 'Work items', method: 'azdo.workItems.list', rows: 'workItems', item: azureWorkItem, parts: AZURE_PROJECT },
     ],
     newPullRequest: { method: 'azdo.prs.create', ask: sourceAndTarget, item: azurePullRequest },
+    newIssue: {
+      noun: 'work item', method: 'azdo.workItems.create', ask: titleAndDescription, item: azureWorkItem, parts: AZURE_PROJECT, types: 'azdo.workItemTypes.list',
+    },
     signIn: [
       { key: 'pat', label: 'Personal access token', isSecret: true },
       { key: 'apiBase', label: 'Address of your own server', help: 'Only for an Azure DevOps Server of your own, as https://devops.example.com.' },

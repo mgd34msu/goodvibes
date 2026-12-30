@@ -112,6 +112,15 @@ function pipelineOf(row: Record<string, unknown>): GitLabPipelineCheck {
   };
 }
 
+function issueOf(row: Record<string, unknown>): GitLabIssue {
+  return {
+    iid: Number(row['iid'] ?? 0),
+    title: String(row['title'] ?? ''),
+    state: String(row['state'] ?? ''),
+    webUrl: String(row['web_url'] ?? ''),
+  };
+}
+
 function newestOf<T extends { readonly id: number }>(pipelines: readonly T[]): T | undefined {
   return pipelines.reduce<T | undefined>((newest, one) => (newest && newest.id >= one.id ? newest : one), undefined);
 }
@@ -531,12 +540,15 @@ export class GitLabForgeService {
     }
     // Counting pages ends at 50,000 issues. Since 18.3 GitLab goes on from the last issue instead; older ones count.
     const query = { state, per_page: '100', pagination: 'keyset', order_by: 'created_at', sort: 'desc' };
-    return this.pageOfList(`/projects/${encoded}/issues`, query, cursor, (r) => ({
-      iid: Number(r['iid'] ?? 0),
-      title: String(r['title'] ?? ''),
-      state: String(r['state'] ?? ''),
-      webUrl: String(r['web_url'] ?? ''),
-    }), ({ iid }) => iid);
+    return this.pageOfList(`/projects/${encoded}/issues`, query, cursor, issueOf, ({ iid }) => iid);
+  }
+
+  async createIssue(input: { readonly projectPath: string; readonly title: string; readonly description?: string | undefined }): Promise<GitLabIssue> {
+    const made = await this.request<unknown>(`/projects/${validateProjectPath(input.projectPath)}/issues`, {
+      method: 'POST',
+      body: { title: input.title, ...(input.description !== undefined ? { description: input.description } : {}) },
+    });
+    return issueOf(isRecord(made) ? made : {});
   }
 }
 
@@ -562,7 +574,7 @@ export function createGitLabForgeModule(
       version: '4.5.0',
       kind: 'forge',
       description: 'GitLab merge requests, pipeline status checks, and issues via GitLab REST API v4',
-      capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.pipelines.list', 'gitlab.issues.list'],
+      capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.pipelines.list', 'gitlab.issues.list', 'gitlab.issues.create'],
     },
     setup(ctx) {
       const chats = chatsOf(options, 'your GitLab account');
@@ -654,6 +666,21 @@ export function createGitLabForgeModule(
             recordRead(sid, `gitlab:issues:${p.projectPath.trim()}`, summary);
           }
           return { issues, nextCursor };
+        },
+      });
+      ctx.registerRpc({
+        method: 'gitlab.issues.create',
+        riskClass: 'network',
+        description: 'Create an issue in a GitLab project',
+        inputSchema: z.object({
+          projectPath: z.string().min(3).max(256),
+          title: z.string().trim().min(1).max(512),
+          description: z.string().max(65_536).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
+        handler: async (p) => {
+          chats.ofCall(p.sessionId);
+          return service.createIssue(p);
         },
       });
       ctx.registerTool?.({

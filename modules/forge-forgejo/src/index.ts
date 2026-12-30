@@ -381,14 +381,24 @@ export class ForgejoService {
     if (typeof state !== 'string' || !FORGEJO_STATES.has(state)) {
       throw new Error(`Invalid Forgejo issue state: "${String(state)}"`);
     }
-    return this.pageOfList(`/api/v1/repos/${o}/${r}/issues`, { state, type: 'issues', limit: '50' }, cursor, (row) => ({
-      number: Number(row['number'] ?? 0),
-      title: String(row['title'] ?? ''),
-      state: String(row['state'] ?? ''),
-      url: String(row['html_url'] ?? ''),
-    }));
+    return this.pageOfList(`/api/v1/repos/${o}/${r}/issues`, { state, type: 'issues', limit: '50' }, cursor, issueOf);
+  }
+
+  async createIssue(input: { readonly owner: string; readonly repo: string; readonly title: string; readonly body?: string | undefined }): Promise<ForgejoIssue> {
+    const made = await this.request<unknown>(`/api/v1/repos/${assertSlug(input.owner, 'owner')}/${assertSlug(input.repo, 'repository')}/issues`, {
+      method: 'POST',
+      body: { title: input.title, ...(input.body !== undefined ? { body: input.body } : {}) },
+    });
+    return issueOf(isRecord(made) ? made : {});
   }
 }
+
+const issueOf = (row: Record<string, unknown>): ForgejoIssue => ({
+  number: Number(row['number'] ?? 0),
+  title: String(row['title'] ?? ''),
+  state: String(row['state'] ?? ''),
+  url: String(row['html_url'] ?? ''),
+});
 
 export interface ForgejoModuleOptions {
   readonly exposure?: {
@@ -412,7 +422,7 @@ export function createForgejoModule(
       version: '4.5.0',
       kind: 'forge',
       description: 'Forgejo and Gitea pull requests, commit status checks, and issues via REST API v1',
-      capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.checks.get', 'forgejo.issues.list'],
+      capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.checks.get', 'forgejo.issues.list', 'forgejo.issues.create'],
     },
     setup(ctx) {
       const chats = chatsOf(options, 'your Forgejo account');
@@ -507,6 +517,22 @@ export function createForgejoModule(
             recordRead(sid, `forgejo:issues:${p.owner.trim()}/${p.repo.trim()}`, summary);
           }
           return { issues, nextCursor };
+        },
+      });
+      ctx.registerRpc({
+        method: 'forgejo.issues.create',
+        riskClass: 'network',
+        description: 'Create an issue in a Forgejo repository',
+        inputSchema: z.object({
+          owner: z.string().min(1).max(100),
+          repo: z.string().min(1).max(100),
+          title: z.string().trim().min(1).max(512),
+          body: z.string().max(65_536).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
+        handler: async (p) => {
+          chats.ofCall(p.sessionId);
+          return service.createIssue(p);
         },
       });
       ctx.registerTool?.({

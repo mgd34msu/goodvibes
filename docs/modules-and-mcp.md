@@ -12,9 +12,9 @@ When a module that is switched on does not start, GoodVibes runs without it, and
 
 | Module | Package | Capabilities |
 | --- | --- | --- |
-| `forge-gitlab` | `@goodvibes/forge-gitlab` | GitLab projects, issues, merge requests, pipelines |
-| `forge-forgejo` | `@goodvibes/forge-forgejo` | Forgejo / Gitea repositories, issues, pull requests |
-| `forge-azure-devops` | `@goodvibes/forge-azure-devops` | Azure DevOps pull requests and work items |
+| `forge-gitlab` | `@goodvibes/forge-gitlab` | GitLab merge requests and issues, also new ones, and pipelines |
+| `forge-forgejo` | `@goodvibes/forge-forgejo` | Forgejo / Gitea pull requests and issues, also new ones, and the checks of a branch |
+| `forge-azure-devops` | `@goodvibes/forge-azure-devops` | Azure DevOps pull requests and work items, also new ones of any type the project has |
 | `forge-bitbucket` | `@goodvibes/forge-bitbucket` | Bitbucket pull requests, also new ones, and checks of a branch, at bitbucket.org or on a Bitbucket Data Center. Bitbucket has had no issues since August 2026 |
 | `tracker-linear` | `@goodvibes/tracker-linear` | Linear teams and issues: a list of them, new ones for a team you choose, state updates |
 | `tracker-jira` | `@goodvibes/tracker-jira` | Jira issues: a search with JQL, new ones of any type a project has with the fields it demands, issue transitions |
@@ -24,7 +24,7 @@ When a module that is switched on does not start, GoodVibes runs without it, and
 | `mod-observe` | `@goodvibes/mod-observe` | Telemetry, spans and metrics (tier-3 redacted). The [usage history](providers-and-models.md#usage-history) works without it |
 | `mod-ssh` | `@goodvibes/mod-ssh` | Remote SSH hosts, remote tool execution, and `--ssh` workspaces |
 
-GitHub needs no module. It can also be a GitHub Enterprise Server or a company's own address at `ghe.com`: enter the address as it stands in the browser, together with an access token made there. Lists, checks, new pull requests, reviews and the watch on what you push then are of that server.
+GitHub needs no module. It can also be a GitHub Enterprise Server or a company's own address at `ghe.com`: enter the address as it stands in the browser, together with an access token made there. Lists, checks, new pull requests and issues, reviews and the watch on what you push then are of that server.
 
 ### Memory, Knowledge & Reuse (6)
 

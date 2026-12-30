@@ -14,6 +14,8 @@ import {
   whyNotLoaded,
   type Forge,
   type ForgeCheck,
+  type ForgeIssues,
+  type ForgeIssueTypes,
   type ForgeItem,
   type ForgeList,
   type NewPullRequest,
@@ -32,6 +34,7 @@ import { sessionFolder, type TuiSessionActions, type TuiSessionState } from './t
 type Page =
   | { readonly at: 'start' }
   | { readonly at: 'repository' | 'checks' | 'new' | 'signIn'; readonly shown: Repository }
+  | { readonly at: 'newIssue' | 'issueType'; readonly shown: Repository; readonly issues: ForgeIssues }
   | { readonly at: 'list'; readonly shown: Repository; readonly list: Rows }
   | { readonly at: 'item' | 'review' | 'verdict'; readonly shown: Repository; readonly item: ForgeItem; readonly canBeReviewed: boolean };
 type Row = PagesRow<unknown>;
@@ -45,6 +48,7 @@ const ROW_CHARS = 200;
 const lower = (text: string): string => `${text.charAt(0).toLowerCase()}${text.slice(1)}`;
 
 const NO_REVIEW: { readonly verdict: Verdict; readonly text: string } = { verdict: 'COMMENT', text: '' };
+const NO_ISSUE: { readonly title: string; readonly description: string; readonly type?: string | undefined } = { title: '', description: '' };
 
 /** A repository that is looked at, with what was read of it and what is typed for it. */
 class Repository {
@@ -53,6 +57,10 @@ class Repository {
   checksFailure: Failure | undefined;
   typed: { readonly title: string; readonly from: string; readonly into: string; readonly description: string };
   review = NO_REVIEW;
+  issue = NO_ISSUE;
+  /** What a new issue can be, once that was read. */
+  issueTypes: ForgeIssueTypes | undefined;
+  typesFailure: Failure | undefined;
   signIn: Readonly<Record<string, string>>;
 
   constructor(
@@ -89,7 +97,7 @@ class Repository {
   }
 }
 
-/** This server has nothing of the kind, as a Bitbucket of one's own has no issues. */
+/** This server has nothing of the kind, as Bitbucket has no issues any more. */
 const isMissingThere = (failure: Failure | undefined): boolean => failure?.code === 'NOT_ON_THIS_SERVER';
 
 class ForgeScreen extends PagesScreen<Page> {
@@ -184,6 +192,17 @@ class ForgeScreen extends PagesScreen<Page> {
     );
   }
 
+  private readTypes(shown: Repository): void {
+    const { forge, name } = shown;
+    shown.issueTypes = undefined;
+    shown.typesFailure = undefined;
+    forge.issues?.readTypes?.(this.callFor(forge), name).then(
+      (types) => this.keepingRows(() => { shown.issueTypes = types; }),
+      (err: unknown) => this.keepingRows(() => { shown.typesFailure = failureOf(err); }),
+    );
+    this.renderNow();
+  }
+
   /** Once the service is back, what could not be loaded without it is loaded. */
   override onChanges(kind?: ChangeKind): void {
     if (kind !== undefined) return;
@@ -191,6 +210,7 @@ class ForgeScreen extends PagesScreen<Page> {
     for (const shown of new Set(this.screen.path.flatMap(({ page }) => (page.at === 'start' ? [] : [page.shown])))) {
       for (const list of shown.lists) if (loadsByItself(list.failure?.problem ?? '')) list.goOn();
       if (loadsByItself(shown.checksFailure?.problem ?? '')) this.readChecks(shown);
+      if (loadsByItself(shown.typesFailure?.problem ?? '')) this.readTypes(shown);
     }
   }
 
@@ -200,12 +220,14 @@ class ForgeScreen extends PagesScreen<Page> {
 
   protected override isFilledIn(page: Page): boolean {
     if (page.at === 'new') return `${page.shown.typed.title}${page.shown.typed.description}`.trim() !== '';
+    if (page.at === 'newIssue') return `${page.shown.issue.title}${page.shown.issue.description}`.trim() !== '';
     if (page.at === 'review') return page.shown.review.text.trim() !== '';
     return page.at === 'signIn' && page.shown.forge.signIn.some(({ key, isSecret }) => isSecret && page.shown.signIn[key]);
   }
 
   protected override drop(page: Page): void {
     if (page.at === 'new') page.shown.typed = page.shown.newPullRequest;
+    else if (page.at === 'newIssue') page.shown.issue = NO_ISSUE;
     else if (page.at === 'review') page.shown.review = NO_REVIEW;
     else if (page.at === 'signIn') page.shown.signIn = page.shown.newSignIn;
   }
@@ -220,6 +242,8 @@ class ForgeScreen extends PagesScreen<Page> {
       case 'review': return this.reviewView(page);
       case 'verdict': return this.verdictView(page);
       case 'new': return this.newView(page.shown);
+      case 'newIssue': return this.newIssueView(page.shown, page.issues);
+      case 'issueType': return this.issueTypeView(page.shown, page.issues);
       case 'signIn': return this.signInView(page.shown);
     }
   }
@@ -276,6 +300,7 @@ class ForgeScreen extends PagesScreen<Page> {
     const others = (checks?.length ?? 0) - failed - passed;
     const counted = [failed > 0 ? `${failed} failed` : '', others > 0 ? `${others} without a result` : '', passed > 0 ? `${passed} passed` : ''].filter(Boolean).join(', ');
     const needsSignIn = [...lists.map(({ failure }) => failure), checksFailure].some((failure) => failure?.code === 'SIGN_IN_NEEDED');
+    const issues = isMissingThere(lists[1]?.failure) ? undefined : forge.issues;
     return {
       title,
       lines: problems.flatMap((problem) => warned(problem)),
@@ -294,6 +319,14 @@ class ForgeScreen extends PagesScreen<Page> {
         }] : []),
         ...headed('Do', [
           { id: 'new', label: `New ${forge.pullRequest}…`, run: () => this.open({ at: 'new', shown }) },
+          ...(issues ? [{
+            id: 'newIssue',
+            label: `New ${issues.noun}…`,
+            run: () => {
+              if (!shown.issueTypes) this.readTypes(shown);
+              this.open({ at: 'newIssue', shown, issues });
+            },
+          }] : []),
           ...(needsSignIn ? [] : [signIn]),
         ]),
       ],
@@ -435,6 +468,60 @@ class ForgeScreen extends PagesScreen<Page> {
     });
   }
 
+  private newIssueView(shown: Repository, issues: ForgeIssues): View {
+    const { name, issue, issueTypes, typesFailure } = shown;
+    const type = (part: Partial<Repository['issue']>): void => { shown.issue = { ...shown.issue, ...part }; };
+    return {
+      title: `New ${issues.noun} in ${name}`,
+      lines: warned(typesFailure && whyNotDone('The types could not be loaded', typesFailure.problem)),
+      rows: [
+        this.field({ id: 'title', label: 'Title', value: issue.title }, (title) => type({ title })),
+        ...(issues.readTypes ? [{
+          id: 'type',
+          label: 'Type',
+          right: issueTypeOf(shown) ?? (typesFailure ? 'the usual one' : '…'),
+          ...(typesFailure ? { run: () => this.readTypes(shown) } : issueTypes ? { run: () => this.open({ at: 'issueType', shown, issues }) } : {}),
+        }] : []),
+        this.field({ id: 'description', label: 'Description', value: issue.description, whenEmpty: 'if you like', isLong: true }, (description) => type({ description })),
+        { id: 'create', label: 'Create it', decides: true, run: () => this.createIssue(shown, issues) },
+      ],
+    };
+  }
+
+  private issueTypeView(shown: Repository, { noun }: ForgeIssues): View {
+    return {
+      title: `Type of the new ${noun}`,
+      lines: [],
+      rows: (shown.issueTypes?.types ?? []).map((type): Row => ({
+        id: type,
+        label: type,
+        right: type === issueTypeOf(shown) ? 'chosen' : undefined,
+        run: () => {
+          shown.issue = { ...shown.issue, type };
+          this.back();
+        },
+      })),
+    };
+  }
+
+  private createIssue(shown: Repository, issues: ForgeIssues): void {
+    const { forge, name, issue } = shown;
+    if (!issue.title.trim()) {
+      this.say(failedNotice('Fill in the title first.'));
+      return;
+    }
+    const back = this.backFromHere();
+    this.work(`Creating the ${issues.noun}`, async () => {
+      const created = await this.sending(shown, () => issues.create(this.callFor(forge), name, {
+        title: issue.title.trim(), description: issue.description.trim(), type: issueTypeOf(shown),
+      }));
+      if (shown.issue === issue) shown.issue = NO_ISSUE;
+      shown.lists = shown.lists.map((list, i) => (i === 1 && forge.lists[1] ? this.readList(shown, forge.lists[1]) : list));
+      back();
+      return `Created ${issues.noun === 'issue' ? `the issue ${created.name}` : created.name}`;
+    });
+  }
+
   private signInView(shown: Repository): View {
     const { forge, signIn } = shown;
     return {
@@ -496,6 +583,10 @@ class ForgeScreen extends PagesScreen<Page> {
 
 /** Those that failed come first, those that passed last. */
 const rank = ({ hasFailed, hasPassed }: ForgeCheck): number => (hasFailed ? 0 : hasPassed ? 2 : 1);
+
+/** The type of a new issue: the chosen one, as long as there is such a one, and otherwise the preset one. */
+const issueTypeOf = ({ issue: { type }, issueTypes }: Repository): string | undefined =>
+  issueTypes && (type !== undefined && issueTypes.types.includes(type) ? type : issueTypes.preset);
 
 const verdictLabel = (verdict: Verdict): string => FORGE_VERDICTS.find(([one]) => one === verdict)?.[1] ?? '';
 

@@ -61,7 +61,7 @@ export class BrokenOffError extends ProviderHttpError {
   readonly retryable: boolean = true;
 }
 
-export const TRANSIENT_HTTP_STATUSES =new Set([408, 429, 500, 502, 503, 504, 529]);
+export const TRANSIENT_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504, 529]);
 export const MAX_HONOURED_RETRY_AFTER_MS = 60_000;
 export const DEFAULT_MAX_RETRIES = 3;
 export const DEFAULT_INITIAL_RETRY_DELAY_MS = 1_000;

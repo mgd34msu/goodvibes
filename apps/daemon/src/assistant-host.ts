@@ -17,6 +17,7 @@ import { assistantFolder } from '@goodvibes/sandbox';
 import { chosenChannels } from './assistant-channels.ts';
 import { AssistantChatCopy } from './assistant-chat-copy.ts';
 import { dayForBriefing } from './assistant-day.ts';
+import { AssistantFiles } from './assistant-files.ts';
 import { AssistantHandoff } from './assistant-handoff.ts';
 import { AssistantPlace } from './assistant-place.ts';
 import { AssistantWork } from './assistant-work.ts';
@@ -212,12 +213,14 @@ export function assistantOptions(parts: AssistantParts): AssistantModuleOptions 
       tellApps = changed;
       return createHost(parts, changed);
     },
-    onReady: (assistant) => {
+    onReady: (made) => {
       daemon.live.assistantPlace?.dispose();
-      const place = assistant && new AssistantPlace(
+      const assistant = made && made.assistant;
+      const place = made && new AssistantPlace(
         daemon,
-        assistant,
-        new AssistantChatCopy(daemon, assistant.store, () => { openChat(daemon, assistant.settings.name); }),
+        made.assistant,
+        new AssistantChatCopy(daemon, made.assistant.store, () => { openChat(daemon, made.assistant.settings.name); }),
+        new AssistantFiles(daemon, made.files),
         parts.channelReplies,
         tellApps,
       );

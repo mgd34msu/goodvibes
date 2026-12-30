@@ -500,6 +500,9 @@ export const DEFAULT_ELECTION_TIMING: ElectionTiming = {
   yieldCooldownMs: 8_000,
 };
 
+/** So much a time can be off by the rounding of its beginning and its end. */
+const CLOCK_STEP_MS = 10;
+
 interface PeerSurfaceObservation {
   readonly nodeId: string;
   readonly version: string;
@@ -925,13 +928,14 @@ export class ElectionNode {
     }
 
     if (msg.type === 'yield') {
+      const wasTheirs = tracker.holderNodeId === msg.nodeId;
       tracker.peers.delete(msg.nodeId);
       this.holdingsLedger.noteReleased(msg.surfaceId, msg.nodeId);
-      if (tracker.holderNodeId === msg.nodeId) {
+      if (wasTheirs) {
         tracker.holderNodeId = null;
         tracker.leaseExpiresAtMono = null;
       }
-      this.evaluateSurface(tracker, nowMono);
+      this.evaluateSurface(tracker, nowMono, wasTheirs);
       return;
     }
 
@@ -1067,7 +1071,16 @@ export class ElectionNode {
     return !this.givenUp.has(surfaceId) && this.opts.isAble?.(surfaceId) !== false;
   }
 
-  private evaluateSurface(tracker: SurfaceTracker, nowMono: number): void {
+  /** For a surface somebody waits for: the others hear of this at once, and it is settled as soon as they had time to answer. */
+  private contestAtOnce(tracker: SurfaceTracker): void {
+    this.announce(tracker);
+    this.opts.clock.setTimeout(() => {
+      if (this.started && !this.disposed && tracker.state === 'contesting') this.evaluateSurface(tracker, this.opts.clock.monotonicNow());
+    }, this.timing.contestWindowMs + CLOCK_STEP_MS);
+  }
+
+  /** `isLeft`: the machine that had it has just said that it is free. */
+  private evaluateSurface(tracker: SurfaceTracker, nowMono: number, isLeft = false): void {
     // Terminal `fenced` surfaces NEVER contest or start again; `resigning` surfaces never re-enter resignation.
     if (tracker.state === 'fenced' || tracker.state === 'resigning') {
       return;
@@ -1231,15 +1244,21 @@ export class ElectionNode {
 
     if (tracker.starting) return;
 
+    const { rules } = tracker.gate;
+    // It belongs to this machine, or there is no other one that could take it.
+    const isSettled = isLeft && rules !== undefined && (rules.owner() === this.opts.nodeId || rebalanceEligiblePeers.length === 0);
     if (tracker.state !== 'contesting') {
       tracker.state = 'contesting';
       tracker.contestStartedMono = nowMono;
-      return;
+      if (!isSettled) {
+        if (rules) this.contestAtOnce(tracker);
+        return;
+      }
     }
 
     if (
       tracker.contestStartedMono !== null &&
-      nowMono - tracker.contestStartedMono >= this.timing.contestWindowMs &&
+      (isSettled || nowMono - tracker.contestStartedMono >= this.timing.contestWindowMs) &&
       this.opts.mayLead?.(tracker.surfaceId) !== false
     ) {
       tracker.contestStartedMono = null;

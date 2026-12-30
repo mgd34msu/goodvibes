@@ -10,6 +10,7 @@ import {
   CHAT_IS_CLOSED,
   describeToolOutput,
   endedInCopy,
+  goingOn,
   MAX_SESSION_NOTE_CHARS,
   modelSettingKey,
   noSuchChat,
@@ -1937,7 +1938,10 @@ export class SessionEngine {
     const pausedTurn = this.pausedTurns.get(sessionId);
     if (pausedTurn && (!pausedTurn.instructionId || queued[0]?.id !== pausedTurn.instructionId)) {
       const { explicitOwnerTurn, beganByItself } = pausedTurn;
-      this.startTurnInternal(session, GO_ON_AFTER_PAUSE, undefined, explicitOwnerTurn, undefined, { continuesReply: false, crashes: 0 }, undefined, undefined, beganByItself);
+      this.startTurnInternal(
+        session, GO_ON_AFTER_PAUSE, undefined, explicitOwnerTurn, undefined, { continuesReply: false, crashes: 0 }, undefined, undefined, beganByItself, undefined,
+        goingOn('The pause is over, and the reply goes on'),
+      );
       return true;
     }
     for (const next of queued) {

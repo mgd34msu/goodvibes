@@ -57,6 +57,7 @@ import {
   permissionModeToAutonomyLevel,
   providerStandingLine,
   REASONING_CHOICES,
+  isAskedFor,
   isWrittenByUser,
   shownMessage,
   splitCommandLine,
@@ -469,13 +470,13 @@ function backToBefore(messages: readonly { readonly id: string }[], index: numbe
 /**
  * The last turn: where it begins, and what the user said in it, with what was sent into it while it ran.
  * An instruction a reply was stopped for (`withSteered`) belongs to the turn of that reply, though it is answered in one of its own.
- * `isTyped` passes over what a program went on with by itself, in which the user has said nothing.
+ * `isAsked` passes over what a program went on with by itself, for which the user has asked nothing.
  */
 function lastTurn(
   messages: readonly MessageRecord[],
-  options: { readonly withSteered: boolean; readonly isTyped: boolean },
+  options: { readonly withSteered: boolean; readonly isAsked: boolean },
 ): { readonly start: number; readonly typed: readonly MessageRecord[] } | undefined {
-  let start = messages.findLastIndex((m) => (options.isTyped ? isWrittenByUser(m) : m.role === 'user'));
+  let start = messages.findLastIndex((m) => (options.isAsked ? isAskedFor(m) : m.role === 'user'));
   if (start < 0) return undefined;
   for (; start > 0; start -= 1) {
     const before = messages[start - 1]!;
@@ -785,7 +786,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(_args, ctx) {
         await ctx.client.loadSessionDetail(ctx.sessionId);
         const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
-        const turn = lastTurn(msgs, { withSteered: true, isTyped: false });
+        const turn = lastTurn(msgs, { withSteered: true, isAsked: false });
         if (!turn) {
           ctx.write('Nothing to undo.\n');
           return;
@@ -821,12 +822,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         await ctx.client.loadSessionDetail(ctx.sessionId);
         const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
-        const turn = lastTurn(msgs, { withSteered: false, isTyped: true });
+        const turn = lastTurn(msgs, { withSteered: false, isAsked: true });
         if (!turn) { ctx.write('There is no message of yours to answer again.\n'); return; }
         const replacement = typedAfter(ctx, args);
         const first = msgs[turn.start]!;
         // The files of a single message go along by themselves.
-        const last = turn.typed.length === 1 && turn.typed[0] === first
+        const last = turn.typed.length === 0 || (turn.typed.length === 1 && turn.typed[0] === first)
           ? { content: first.content, attachments: [] }
           : await wholeTurn(ctx.client, turn.typed);
         const said = await sayingItself(ctx, async () => {
@@ -835,6 +836,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             attachments: last.attachments,
             inPlaceOf: {
               messageId: first.id,
+              // GoodVibes had the reply before it go on, and does so again.
+              asItWas: first.happened !== undefined && !replacement,
               restoreWorkspace: whyFilesStay(ctx) === undefined,
               onRestored: (restored) => {
                 const leftAlone = formatLeftAlone(restored);

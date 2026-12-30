@@ -4,6 +4,7 @@ export * from './wire-compact.ts';
 export * from './pool.ts';
 export * from './ranking.ts';
 export * from './model-lists.ts';
+export * from './effort-of-all.ts';
 export * from './model-options.ts';
 export * from './pinned-models.ts';
 export * from './board.ts';

@@ -13,6 +13,8 @@ export interface InPlaceOf {
   readonly messageId: string;
   /** Also puts the files of the project back as they were before it. */
   readonly restoreWorkspace: boolean;
+  /** That one goes out once more as the service has it. */
+  readonly asItWas?: boolean | undefined;
   readonly onRestored: (restored: RestoreAnswer) => void;
 }
 
@@ -211,7 +213,7 @@ async function send(
   outbox.onTheWay = [...outbox.onTheWay, text];
   try {
     const [call, params] = inPlaceOf
-      ? ['turn.resend', { ...message, messageId: inPlaceOf.messageId, restoreWorkspace: inPlaceOf.restoreWorkspace }] as const
+      ? ['turn.resend', { ...(inPlaceOf.asItWas ? { sessionId } : message), messageId: inPlaceOf.messageId, restoreWorkspace: inPlaceOf.restoreWorkspace }] as const
       : [method, message] as const;
     const answer = await client.call<{ readonly messageId: string; readonly paused?: boolean; readonly restored?: RestoreAnswer }>(call, params, {
       idempotencyKey: sent.key,

@@ -95,7 +95,7 @@ GoodVibes v4.5.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | --- | --- |
 | `--cwd`, `--working-dir`, `--cd`, `-C <dir>` | Target workspace directory (exit `2` if it doesn't exist) |
 | `--trust` | Trust the folder this command works in, before it starts |
-| `--continue` | Continue the most recent daemon session, on the default host when you have one and it can be reached (cannot be combined with `--resume`/`--session`) |
+| `--continue` | Continue the most recent daemon session, on the default host when you have one and it can be reached (cannot be combined with `--resume`/`--session`). A window that was only opened, with nothing written in it, leaves no session behind |
 | `-r`, `--resume <id>`, `-s`, `--session <id>` | Resume a specific daemon session. One that isn't on this computer is looked for on the default host |
 | `--fork` | Fork the target session when combined with `--continue` or `--resume` |
 | `--standalone` | Run against an isolated ephemeral in-process daemon (ideal for CI and scripts) |

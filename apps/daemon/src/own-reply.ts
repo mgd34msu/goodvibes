@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { AttachmentRecord, EventEnvelope, MessageRecord, QueuedMessageRecord, TurnUsage } from '@goodvibes/contracts';
+import type { AttachmentRecord, EventEnvelope, Happened, MessageRecord, QueuedMessageRecord, TurnUsage } from '@goodvibes/contracts';
 import type { AskedAnswer, AskedReply, ReplyWishes } from '@goodvibes/driver-native';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { ProgramActivities } from './program-activity.ts';
@@ -104,6 +104,8 @@ export class OwnReply {
       readonly explicitOwnerTurn?: boolean;
       readonly attachments?: readonly AttachmentRecord[] | undefined;
       readonly wishes?: ReplyWishes | undefined;
+      /** When GoodVibes itself has worded the message: the line that is read of it. */
+      readonly happened?: Happened | undefined;
     } = {},
   ): OwnReply {
     const earlier: EventEnvelope[] = [];
@@ -111,10 +113,10 @@ export class OwnReply {
     const messageId = randomUUID();
     let reply: OwnReply | undefined;
     try {
-      const { explicitOwnerTurn = true, attachments, wishes } = options;
+      const { explicitOwnerTurn = true, attachments, wishes, happened } = options;
       // The reply may begin at once, so what is asked of it is there before the message.
       if (wishes) deps.askedReplies.set(messageId, { wishes, onAnswers: (answers) => { if (reply) reply.given = answers; } });
-      const sent = deps.engine.sendMessage(sessionId, prompt, { explicitOwnerTurn, beganByItself: false, attachments, messageId });
+      const sent = deps.engine.sendMessage(sessionId, prompt, { explicitOwnerTurn, beganByItself: false, attachments, messageId, happened });
       reply = new OwnReply(deps, sessionId, sent.messageId, sent.turnId, options, earlier, undefined, wishes);
       return reply;
     } finally {

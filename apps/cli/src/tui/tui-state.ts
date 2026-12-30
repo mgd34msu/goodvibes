@@ -36,6 +36,7 @@ import {
   costText,
   MAX_SESSION_NOTE_CHARS,
   firstChars,
+  isAskedFor,
   isWrittenByUser,
   partsOf,
   partTexts,
@@ -2527,7 +2528,7 @@ function drawReplyEnd(s: TuiSessionState, { endOf, end: { usage, state, error } 
       id: endOf,
       reason,
       isOfProgram: programOf(getActiveSession(s)) !== undefined,
-      canRetry: asked !== undefined && isWrittenByUser(asked),
+      canRetry: asked !== undefined && isAskedFor(asked),
       isLimited: s.client.getState().rights !== undefined,
       key: keyOfAction(s.keybindings, 'work-tree.focus', `${ALT_KEY}+Up`),
     }, theme, s.deps.noColor, s.getSize().cols);

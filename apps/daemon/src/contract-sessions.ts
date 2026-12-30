@@ -2,7 +2,7 @@ import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { SessionRecord } from '@goodvibes/contracts';
 import type { ContractAttemptSessions } from '@goodvibes/mod-contracts';
-import { GO_ON_AFTER_RESTART, leftOff } from './after-restart.ts';
+import { GO_ON_AFTER_RESTART, leftOff, WORK_GOES_ON } from './after-restart.ts';
 import type { ActiveDriverSessionEntry, DaemonContext } from './daemon-context.ts';
 
 /** How long a stopped session gets to end its commands. */
@@ -55,7 +55,7 @@ export function createContractAttemptSessions(deps: {
       if (!session) throw new Error('Its session is gone.');
       return daemonCtx.cutOffWork.takeUp(sessionId, (continuation) => {
         showAtWork(session);
-        engine.sendMessage(sessionId, GO_ON_AFTER_RESTART, { explicitOwnerTurn: false, continuation });
+        engine.sendMessage(sessionId, GO_ON_AFTER_RESTART, { explicitOwnerTurn: false, continuation, happened: WORK_GOES_ON });
       });
     },
     isPaused: (sessionId) => pausedSessions.has(sessionId),

@@ -95,6 +95,21 @@ async function removeUnusedChat(client: GoodVibesClient, { id: sessionId, update
   if (messages.length === 0 || session.updatedAt === updatedAt) await client.call('session.delete', { sessionId });
 }
 
+/**
+ * The window closes, and nothing was written or done in the chat that was made for it. It would only stand empty in the
+ * list, and `--continue` would open it. It stays when anything about it was changed, from whichever app.
+ */
+export async function removeEmptyChat(client: GoodVibesClient, { id: sessionId, updatedAt }: SessionRecord): Promise<void> {
+  try {
+    const { session, messages, queued } = await client.call<{
+      session: SessionRecord; messages: readonly unknown[]; queued: readonly unknown[];
+    }>('session.detail', { sessionId, maxChars: 1 });
+    if (messages.length + queued.length === 0 && session.updatedAt === updatedAt) await client.call('session.delete', { sessionId });
+  } catch {
+    // It can't be reached any more, or the chat is gone already.
+  }
+}
+
 /** Leaves a computer the window doesn't stay on: what was made and set there for this start goes with it. */
 export async function leaveHost({ lifecycle, client, session, isNewChat }: {
   readonly lifecycle: DaemonSessionLifecycleState;

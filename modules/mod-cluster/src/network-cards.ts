@@ -84,7 +84,7 @@ async function ask(argv: readonly string[]): Promise<string> {
   const { exitCode, stdout } = await runContained(argv, {
     cwd: homedir(),
     env: { PATH: process.env['PATH'] ?? '' },
-    sandboxPolicy: 'host',
+    useBubblewrap: false,
     timeoutMs: QUESTION_MS,
   }).catch(() => ({ exitCode: 1, stdout: '' }));
   return exitCode === 0 ? stdout : '';

@@ -1219,7 +1219,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
    */
   const readyToSend = async (
     session: SessionRecord,
-    message: { readonly content: string; readonly attachments?: readonly AttachmentRecord[] | undefined; readonly happened?: MessageRecord['happened'] },
+    message: {
+      readonly content: string;
+      readonly attachments?: readonly AttachmentRecord[] | undefined;
+      readonly messageId?: string | undefined;
+      readonly happened?: MessageRecord['happened'];
+    },
   ) => {
     if (!/\S/.test(message.content)) throw new Error('Message content cannot be empty');
     await assertSessionTurnDriverAllowed(session, message.content);
@@ -1233,8 +1238,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!message.happened) offerToPurchase(sessionId, message.content);
       const paused = pausedFleetSessions.has(sessionId);
       if (!paused) fleet.clearSessionTerminated(sessionId);
-      const { happened } = message;
-      const sent = nextMessages.typedBy(engine.sendMessage(sessionId, content, { attachments, explicitOwnerTurn: happened === undefined, after, happened }));
+      const { happened, messageId } = message;
+      const sent = nextMessages.typedBy(engine.sendMessage(sessionId, content, {
+        attachments, explicitOwnerTurn: happened === undefined, after, happened, messageId,
+      }));
       return { ...sent, ...(paused ? { paused } : {}), ...(filesNotWhole.length > 0 ? { filesNotWhole } : {}) };
     };
   };
@@ -1247,6 +1254,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       sessionId: z.string().min(1),
       content: z.string().min(1),
       attachments: z.array(AttachmentRecordSchema).optional(),
+      /** Its id. When the chat has a message with it already, that one was sent before, and nothing is sent again. */
+      messageId: z.string().min(1).max(128).optional(),
     }),
     // Serialize admission + active-turn registration only; `engine.sendMessage` returns synchronously
     // without awaiting LLM turn completion, so `turn.cancel` and `turn.steer` can never deadlock.
@@ -1254,6 +1263,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertSessionScope(p.sessionId);
       const targetSession = sink.getSession(p.sessionId);
       if (!targetSession) throw noSuchChat();
+      const { messageId } = p;
+      if (messageId !== undefined) {
+        const sent = sink.getMessage(messageId);
+        if (sent) return { queued: false, messageId, ...(sent.turnId ? { turnId: sent.turnId } : {}) };
+        if (sink.listQueued(p.sessionId).some(({ id }) => id === messageId)) return { queued: true, messageId };
+      }
       if (targetSession.status === 'closed') throw new Error(CHAT_IS_CLOSED);
       return (await readyToSend(targetSession, p))(p.sessionId);
     }),

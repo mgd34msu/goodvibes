@@ -25,6 +25,7 @@ import {
 import type { ClusterClock } from './clock.ts';
 import { AddressCards } from './address-cards.ts';
 import { EarlierMachines, LEAD } from './earlier-machines.ts';
+import { providerSurface, surfaceIdFor, type ClusterConsumerGate } from './election.ts';
 import { Farewells, HEARD_MS } from './farewells.ts';
 import { GroupCalls } from './group-calls.ts';
 import { GroupCopies } from './group-copies.ts';
@@ -372,6 +373,8 @@ export interface ClusterServiceOptions {
 const DEFAULT_CLUSTER_HEARTBEAT_INTERVAL_MS = 20_000;
 const ADDRESSES_KIND = 'node.addresses';
 const LEFT_LEAD_KEY = 'lead.left';
+/** Stays with one machine, and isn't spread among them like the others. */
+const ASSISTANT = providerSurface('custom', 'assistant');
 
 /** How busy this computer is, from 0 to 100, over the last minute. */
 const ownLoad = (): number => Math.min(100, Math.round((loadavg()[0]! / availableParallelism()) * 100));
@@ -409,7 +412,7 @@ export class ClusterService {
   /** What the machines have each other do. */
   readonly calls = new GroupCalls();
   readonly known: KnownMachines;
-  /** Called when a machine has come into the group or gone from it, this one too. */
+  /** Called when a machine has come into the group or gone from it, this one too. What it told is still known then. */
   readonly onMembers = new Set<() => void>();
   /** Called when something that the machine screens show has changed. */
   onChanged: (() => void) | undefined;
@@ -418,6 +421,7 @@ export class ClusterService {
   private readonly farewells: Farewells;
   /** The other machines of the group as of its last change. */
   private knownMembers: readonly string[];
+  private toldMembers = '';
   private isLeaving = false;
   private shown = '';
   private wsMesh: WsMeshTransport | null = null;
@@ -555,8 +559,8 @@ export class ClusterService {
       nodeId: this.group.nodeId,
       rows: this.rows,
       calls: this.calls,
-      isInGroup: () => !this.disposed && this.group.getStatus().inGroup,
-      isMember: (nodeId) => this.memberKeys().has(nodeId),
+      isInGroup: () => !this.disposed && this.group.isInGroup(),
+      isMember: (nodeId) => this.group.isInGroup() && this.memberKeys().has(nodeId),
       nameOf: (nodeId) => this.coordinator.listNodes().find(({ id }) => id === nodeId)?.label ?? 'That machine',
       heardAt: (nodeId) => this.coordinator.listNodes().find(({ id }) => id === nodeId)?.lastHeartbeatAt ?? 0,
       linked: () => this.connectedPeerIds(),
@@ -677,7 +681,7 @@ export class ClusterService {
   }
 
   /** The machines that are connected and have been heard of lately; one that is frozen keeps its connection open. */
-  private connectedPeerIds(): string[] {
+  connectedPeerIds(): string[] {
     return this.wsMesh?.connectedPeerIds().filter((peerId) => !this.links.isSilent(peerId)) ?? [];
   }
 
@@ -884,7 +888,11 @@ export class ClusterService {
   /** A machine that was removed from the group while it was away doesn't know it yet. */
   private noticeRemoved(): void {
     const others = this.otherMembers();
-    const isSame = this.knownMembers.length === others.size && this.knownMembers.every((nodeId) => others.has(nodeId));
+    const members = JSON.stringify([this.group.isInGroup(), ...[...others.keys()].sort()]);
+    if (members !== this.toldMembers) {
+      this.toldMembers = members;
+      for (const listener of [...this.onMembers]) listener();
+    }
     for (const nodeId of this.knownMembers) {
       if (others.has(nodeId)) continue;
       this.copies.forget(nodeId);
@@ -893,12 +901,26 @@ export class ClusterService {
       if (tombstones[0]?.revoked?.reason !== LEFT_REASON) this.farewells.removed(nodeId, tombstones, this.links.addressesOf(nodeId));
     }
     this.knownMembers = [...others.keys()];
-    if (!isSame) for (const listener of [...this.onMembers]) listener();
   }
 
   /** The other machines of the group, also those that are off. */
   otherMemberIds(): readonly string[] {
-    return [...this.otherMembers().keys()];
+    return this.group.isInGroup() ? [...this.otherMembers().keys()] : [];
+  }
+
+  /** From now on this machine is one of those that may have the assistant. */
+  shareAssistant(gate: Required<Pick<ClusterConsumerGate, 'start' | 'stop' | 'rules'>>): void {
+    this.group.registerGate({ id: 'assistant', surface: ASSISTANT, ...gate });
+  }
+
+  /** The machine that has the assistant, as far as this one hears of it. */
+  assistantHolder(): string | undefined {
+    return this.group.leadOf(surfaceIdFor(ASSISTANT));
+  }
+
+  /** Before this machine ends: another one has it from now on. */
+  giveUpAssistant(): void {
+    this.group.giveUpLead(surfaceIdFor(ASSISTANT));
   }
 
   private closeMesh(): void {

@@ -111,6 +111,7 @@ import { registerAllowedOriginRpcs } from './rpc-allowed-origins.ts';
 import { registerConnectionRpcs } from './rpc-connections.ts';
 import { registerDecisionModelRpcs } from './rpc-decision-model.ts';
 import { registerConversationRpcs } from './rpc-conversations.ts';
+import { registerMachineRpcs } from './rpc-machines.ts';
 import { registerProgramAccountRpcs } from './rpc-program-accounts.ts';
 import { registerProgramSignInRpcs } from './rpc-program-sign-ins.ts';
 import { registerProviderRpcs } from './rpc-providers.ts';
@@ -1313,6 +1314,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       registerSystemRpcs(monitoredCtx, daemonCtx);
       registerAllowedOriginRpcs(monitoredCtx, daemonCtx);
       registerDeviceAddressRpc(monitoredCtx, daemonCtx);
+      registerMachineRpcs(monitoredCtx, daemonCtx);
       registerUsageRpcs(monitoredCtx, daemonCtx);
       registerCopiedHomeRpcs(monitoredCtx, daemonCtx.copiedHome);
       daemonCtx.handoffV2?.registerRpcs(monitoredCtx);

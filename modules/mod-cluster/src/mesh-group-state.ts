@@ -1864,6 +1864,16 @@ export abstract class ClusterGroupStateBase {
     return this.collectCurrentFencingTokens()[surfaceId] ?? 0;
   }
 
+  /** Whether this machine is in a group now. */
+  isInGroup(): boolean {
+    return !this.disposed && this.material !== null && !this.isMemberRevoked(this.nodeId);
+  }
+
+  /** The machine that has the surface, as far as this one hears of it. */
+  leadOf(surfaceId: string): string | undefined {
+    return this.election?.holderOf(surfaceId) ?? undefined;
+  }
+
   giveUpLead(surfaceId: string): void {
     this.election?.giveUp(surfaceId);
   }

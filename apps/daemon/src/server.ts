@@ -109,7 +109,7 @@ import {
   toPrincipalKey,
   type SessionScopeLookup,
 } from './auth-principals.ts';
-import { onlyThisMachine } from './assistant-machines.ts';
+import { GroupAssistant } from './assistant-machines.ts';
 import { BootRollbackCoordinator, BootRollbackTriggeredError } from './boot-rollback.ts';
 import { createDaemonAuthoritySync } from './daemon-authority-sync.ts';
 import {
@@ -206,6 +206,7 @@ import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { createDaemonJudgmentTools } from './judgment-wiring.ts';
 import { KeptDatabases, makeReadable, whatIsKept } from './kept-database.ts';
 import { mainDatabase, otherDatabases } from './known-databases.ts';
+import { KnownProjects } from './known-projects.ts';
 import { createDaemonMcpManager } from './mcp-manager.ts';
 import { PageContexts } from './mcp-pages.ts';
 import { PhoneCommandStore } from './phone-command-store.ts';
@@ -1728,6 +1729,15 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     daemonShutdownAbort.signal.addEventListener('abort', () => usageHistory.dispose(), { once: true });
 
     const started = Promise.withResolvers<void>();
+    const ownNodeId = (): string => live.clusterService?.group.nodeId ?? sink.serviceId ?? 'here';
+    const knownProjects = new KnownProjects({ sink, policy }, ownNodeId, computer);
+    const assistantMachines = new GroupAssistant({
+      nodeId: ownNodeId,
+      invoke: (method, params) => registry.invoke(method, params),
+      whenStarted: () => started.promise,
+      isEnding: () => live.daemonStopped || sink.isClosed(),
+      projects: async () => knownProjects.list(),
+    });
     let programConversations: ProgramConversations | undefined;
     let programAdditions: ProgramAdditions | undefined;
     let leftCalls: LeftCalls | undefined;
@@ -1783,7 +1793,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       cutOffWork,
       sharedChats,
       ownTurns,
-      assistantMachines: onlyThisMachine(sink, computer),
+      assistantMachines,
+      onAssistantPart: (part) => assistantMachines.setPart(part),
+      connectMachines: (svc) => {
+        assistantMachines.connect(svc);
+        knownProjects.connect(svc);
+      },
       get programConversations() {
         return (programConversations ??= new ProgramConversations(daemonCtx));
       },
@@ -2265,6 +2280,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       idleDriverSessions,
       channelReplies,
       handOverChats: () => daemonCtxRef?.clusterBridges?.messages.handOver(),
+      handOverAssistant: () => assistantMachines.handOver(),
       nativeDriver,
       claudeDriver,
       drivers,

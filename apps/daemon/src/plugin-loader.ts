@@ -2408,6 +2408,11 @@ export class DaemonPluginHost {
     this.logs.clear(pluginId);
   }
 
+  /** Whether a plugin has something to say at this stage, as far as they are loaded. */
+  hasHooks(stage: PluginHookStage, target: string): boolean {
+    return this.host.hasHooks(stage, target);
+  }
+
   /**
    * Run matching plugin callback hooks AND active `hook-pack` declarative rules across ALL 9
    * lifecycle stages directly on `PluginRuntimeHost` — works even when `mod-hooks` is disabled!

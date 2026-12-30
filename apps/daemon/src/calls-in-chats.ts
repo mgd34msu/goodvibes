@@ -12,7 +12,7 @@ interface Steered {
 }
 
 export function chatsOfCalls(
-  { sink, registry, live, answersInCalls }: Pick<DaemonContext, 'sink' | 'registry' | 'live' | 'answersInCalls'>,
+  { sink, registry, live, answersInCalls, answersAhead }: Pick<DaemonContext, 'sink' | 'registry' | 'live' | 'answersInCalls' | 'answersAhead'>,
 ): ChatsOfCalls {
   const call = async (method: string, params: object): Promise<unknown> => {
     const answer = await registry.invoke(method, params);
@@ -39,10 +39,14 @@ export function chatsOfCalls(
     look();
   });
 
+  const isNewest = (sessionId: string, messageId: string): boolean =>
+    (sink.listQueued(sessionId).at(-1)?.id ?? sink.lastMessage(sessionId, ({ role }) => role === 'user')?.id) === messageId;
+
   return {
+    isNewest,
     send: async (sessionId, more, first) => {
       const whole = first && joinSpoken([first.text, more]);
-      if (!first || !whole) return send(sessionId, more);
+      if (!first || !whole || !isNewest(sessionId, first.messageId)) return send(sessionId, more);
       const { messageId } = first;
       if (sink.listQueued(sessionId).some(({ id }) => id === messageId)) {
         // Unless its turn has just come
@@ -62,6 +66,8 @@ export function chatsOfCalls(
         return send(sessionId, more);
       }
     },
+    beginAhead: (sessionId, text) => answersAhead.begin(sessionId, text),
+    dropAhead: (sessionId) => answersAhead.drop(sessionId),
     follow: (sessionId, onEvent) => {
       const session = sink.getSession(sessionId);
       if (!session) throw noSuchChat();

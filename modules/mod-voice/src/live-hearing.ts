@@ -103,6 +103,8 @@ export class LiveHearing implements Ear {
       this.awaited = [];
       this.isOverSpeech = this.listener.isSpeaking();
       this.listener.begins();
+    } else {
+      this.listener.goesOn();
     }
     this.listener.hears(true);
   }

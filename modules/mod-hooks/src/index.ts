@@ -701,6 +701,11 @@ export class HookChainEngine {
     return [...this.rules.values()].sort((a, b) => a.priority - b.priority);
   }
 
+  /** Whether a rule has something to say at this stage, or may have, depending on what it is about. */
+  hasRules(stage: HookStage, toolName: string, eventPath?: string): boolean {
+    return this.listInternal().some((rule) => rule.stage === stage && matchesHookPattern(rule.toolPattern, toolName, { eventPath }));
+  }
+
   list(): HookRule[] {
     return this.listInternal().map((r) => this.toPublicRule(r));
   }

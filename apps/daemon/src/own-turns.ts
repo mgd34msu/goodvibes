@@ -42,9 +42,10 @@ export function typedContent(dataDir: string, sessionId: string, text: string, f
 
 /**
  * A message as an outside program reads it that was not there: the user did not say what stands for an own turn or tells
- * what has happened, and a summary goes to every model as a message of the user's.
+ * what has happened, and a summary goes to every model as a message of the user's. `turnId` is the turn that reads it.
  */
-export function asHistory(message: MessageRecord): MessageRecord {
+export function asHistory(message: MessageRecord, turnId: string): MessageRecord {
+  if (isWrittenElsewhere(message, turnId)) return { ...message, content: [message.content, WRITTEN_ELSEWHERE].filter(Boolean).join('\n\n') };
   if (message.ownTurn || message.happened) return { ...message, role: 'system' };
   if (message.unasked) return { ...message, content: `${WRITTEN_UNASKED}\n\n${message.content}` };
   return message.isSummary ? { ...message, role: 'user' } : message;
@@ -52,6 +53,13 @@ export function asHistory(message: MessageRecord): MessageRecord {
 
 /** What the assistant's model is told of a message that the assistant wrote by itself. */
 export const WRITTEN_UNASKED = '[Nobody asked for this. You had looked at something by yourself and then wrote it to the user.]';
+
+/** Two machines that couldn't reach each other have both gone on with the chat, and the other one is still at this reply. */
+export const isWrittenElsewhere = ({ role, deliveryState, turnId }: MessageRecord, activeTurnId: string | undefined): boolean => (
+  role === 'assistant' && deliveryState === 'streaming' && turnId !== undefined && turnId !== activeTurnId);
+
+/** What the model is told of such a reply. */
+export const WRITTEN_ELSEWHERE = '[You are still at work on this reply on another computer, as that one and this one could not reach each other when it began. It goes on there to its end, and then it stands here. So do nothing of it here.]';
 
 export class OwnTurns implements OwnTurnOwner {
   /** Those that have not started, by the id their message gets. */

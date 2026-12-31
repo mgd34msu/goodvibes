@@ -21,7 +21,7 @@ import {
 import { doInSteps } from '@goodvibes/sandbox';
 import { imagesOfCall, type ReadImage } from '@goodvibes/tools-core';
 import { withAttachedTexts } from './attachment-files.ts';
-import { WRITTEN_UNASKED } from './own-turns.ts';
+import { isWrittenElsewhere, WRITTEN_ELSEWHERE, WRITTEN_UNASKED } from './own-turns.ts';
 import { keepSeenFile, readSeenFile, withContentsNow } from './seen-files.ts';
 
 /** A message for the model as it is kept: without what the store has in another place. */
@@ -180,6 +180,7 @@ function* readConversation(sink: EventSink, dataDir: string, sessionId: string, 
   const summary = groups.findLastIndex(({ turnId, messages }) =>
     turnId !== undefined && kept.get(turnId)?.some(({ summaryId }) => summaryId !== undefined) && lastSummary(messages, keptOf(turnId)) !== undefined);
   const conversation: ConversationMessage[] = [];
+  const activeTurnId = sink.getSession(sessionId)?.activeTurnId ?? undefined;
   /** What the assistant wrote by itself while it was at work can stand below the reply that has taken it in. */
   const takenIn = new Set<string | undefined>();
   for (const { turnId, messages: stored } of groups.slice(Math.max(0, summary))) {
@@ -187,11 +188,12 @@ function* readConversation(sink: EventSink, dataDir: string, sessionId: string, 
     const messages = stored.filter(({ id }) => !takenIn.has(id)).map(whole);
     if (turnId === undefined || !kept.has(turnId)) {
       for (const m of messages) conversation.push(...fromStoredMessage(sink, m));
-      continue;
+    } else {
+      const parts = keptOf(turnId);
+      for (const m of keptTurn(sink, { sessionId, turnId }, messages, parts, messageOf, contentOf)) conversation.push(m);
+      for (const m of parts.flatMap((part) => part.messages)) if (m.takenIn) takenIn.add(m.id);
     }
-    const parts = keptOf(turnId);
-    for (const m of keptTurn(sink, { sessionId, turnId }, messages, parts, messageOf, contentOf)) conversation.push(m);
-    for (const m of parts.flatMap((part) => part.messages)) if (m.takenIn) takenIn.add(m.id);
+    if (messages.some((m) => isWrittenElsewhere(m, activeTurnId))) conversation.push({ id: `${turnId}_elsewhere`, role: 'user', content: WRITTEN_ELSEWHERE, written: '' });
   }
   // The chat has no filler after a summary.
   return conversation.flatMap((m, i) => (m.id !== undefined && byId.get(m.id)?.isSummary ? [m, ...fillerBefore(conversation[i + 1])] : [m]));
@@ -407,9 +409,10 @@ function fromReply(sink: EventSink, reply: MessageRecord, keptCalls: ReadonlySet
 
 function resultOf(sink: EventSink, reply: MessageRecord, call: ToolActivitySummary): ConversationMessage {
   const output = reply.turnId === undefined ? undefined : outputOf(sink, { sessionId: reply.sessionId, turnId: reply.turnId }, call.callId);
-  const failed = call.status !== 'done' || call.error !== undefined;
+  const isAtWork = call.status === 'running';
+  const failed = !isAtWork && (call.status !== 'done' || call.error !== undefined);
   // Without a result or an error the details of a call only say what it was to do.
-  const result = output || call.error || (failed ? 'It did not finish.' : call.detail ?? '');
+  const result = output || call.error || (isAtWork ? 'It is still at work.' : failed ? 'It did not finish.' : call.detail ?? '');
   const { images, droppedCount } = boundToolImages(imagesOfCall(call.callId, reply.attachments));
   return {
     id: `tool_${call.callId}`,

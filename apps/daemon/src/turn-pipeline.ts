@@ -134,7 +134,7 @@ import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { isSameFolder, projectFolderOf, projectOfFolder } from './work-project.ts';
 import { instructionsHash, knownPosition, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
 import { aboutOwnTools, isForOwnTool, labelOfOwnCall, type UseOwnTool } from './own-tools.ts';
-import { asHistory } from './own-turns.ts';
+import { asHistory, isWrittenElsewhere } from './own-turns.ts';
 import { CHAT_IS_PAUSED, conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 import { connectionTools } from './rpc-connections.ts';
 import {
@@ -1940,13 +1940,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 && !isOutstanding(m.id)
                 && (
                   m.content.trim().length > 0
+                  || isWrittenElsewhere(m, ctx.turnId)
                   || (m.tools !== undefined && m.tools.length > 0)
                   || (m.attachments !== undefined && m.attachments.length > 0)
                 ),
             );
           const before: Pick<DriverSessionOptions, 'history' | 'historyTokens'> = driver.id === 'native'
             ? { history: await readingFiles(withFileTexts(dataDir, ctx.session.id, await storedConversation(sink, dataDir, ctx.session.id, ctx.turnId), windowOf(effectiveModel), ctx.signal)) }
-            : await readingFiles(earlierMessages(dataDir, ctx.session.id, priorRecords.map(asHistory), modelChoices.historyTokens(ctx.session), ctx.signal));
+            : await readingFiles(earlierMessages(dataDir, ctx.session.id, priorRecords.map((m) => asHistory(m, ctx.turnId)), modelChoices.historyTokens(ctx.session), ctx.signal));
           const MAX_STARTUP_SECURITY_RETRIES = 2;
           let startedSession: DriverSession | undefined;
           let startedPlace: string | undefined;
@@ -2477,7 +2478,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             m.role === 'assistant' && !m.unasked && m.turnId !== undefined && m.turnId === recent[seen]?.turnId;
           const unseen = recent.filter((m, i) =>
             (untold.has(m.id) || (seen >= 0 && i > seen))
-            && m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && (m.content.trim() || m.attachments?.length)
+            && m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && (m.content.trim() || m.attachments?.length || isWrittenElsewhere(m, ctx.turnId))
             && !isOfItsReply(m) && !handed.some((h) => h.id === m.id));
           const hasMissedMessage = unseen.some((m) => m.unasked || (m.role === 'user' && !m.ownTurn));
           if (driver.id !== 'native' && !isHeld) {
@@ -2488,7 +2489,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ? await readingFiles(earlierMessages(
                   dataDir,
                   ctx.session.id,
-                  unseen.map((m) => (untold.has(m.id) && !m.unasked ? { ...m, content: `${MAY_BE_READ}\n\n${m.content}` } : asHistory(m))),
+                  unseen.map((m) => (untold.has(m.id) && !m.unasked ? { ...m, content: `${MAY_BE_READ}\n\n${m.content}` } : asHistory(m, ctx.turnId))),
                   modelChoices.historyTokens(ctx.session),
                   ctx.signal,
                 ))

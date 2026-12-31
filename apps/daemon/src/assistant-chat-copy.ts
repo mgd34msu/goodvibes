@@ -411,7 +411,9 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
     if (rows.some(({ kind }) => kind === 'source')) this.daemon.exposure.readAgain(ASSISTANT_CHAT_ID);
     const files = filesOf(ids.flatMap((id) => sink.getMessage(id) ?? []));
     if (files.length > 0) this.onFiles?.(files);
-    if (isBetween) this.readAnew();
+    // A model may have read of a reply or a call that it is still at work on another machine.
+    const hasEnded = ids.some((id, at) => isAtWork(before.get(id)) && writtenAt(messages[at]!) < lastAt && !isAtWork(sink.getMessage(id)));
+    if (isBetween || hasEnded || messages.length > MANY_MESSAGES) this.readAnew();
     if (!isHere) {
       const changed = new Set(sink.transcript.placeLate(Date.now()));
       if (changed.size > 0) sink.commit([...changed].flatMap((id) => sink.getMessage(id) ?? []).map((message) => asEntry({ type: 'message.upserted', message })));
@@ -572,4 +574,6 @@ const isPrompt = (value: unknown): value is OfClock<OneUseSecretPromptRecord> =>
 /** `isAside`: the chat doesn't show it, as it is on another branch. `isCutOff`: the reply ended because its machine did. */
 const hasMark = (value: unknown, mark: 'isAside' | 'isCutOff'): boolean => (
   value !== null && typeof value === 'object' && (value as Readonly<Record<string, unknown>>)[mark] === true);
+const isAtWork = (message: MessageRecord | undefined): boolean => (
+  message !== undefined && (message.deliveryState === 'streaming' || message.tools?.some(({ status }) => status === 'running') === true));
 const writtenAt = ({ value }: Change): number => (isCopiedRow(value) ? Number(value.row['created_at']) : 0);

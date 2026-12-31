@@ -197,7 +197,7 @@ export class IntoReplies {
       const message = onTheirWay?.includes(id) ? undefined : sink.getMessage(id);
       return message?.unasked ? [message] : [];
     });
-    const first = [...own.map((message) => asHistory(message).content), ...(ofCall ? [ofCall] : [])];
+    const first = [...own.map((message) => asHistory(message, turnId).content), ...(ofCall ? [ofCall] : [])];
     const prompt = first.length > 0 ? `${first.join('\n\n')}\n\n${happened ? '' : '[User Request]\n'}${ready.text}` : ready.text;
     let storedAs: string | undefined;
     const store = (): string => {

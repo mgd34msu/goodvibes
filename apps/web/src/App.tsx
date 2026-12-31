@@ -519,8 +519,19 @@ export function App() {
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
+    let isNarrow = isMobileViewport(900);
+    // Whether the sidebar stands beside the page when there is room for it. On a narrow page it would cover the chat.
+    let isBesidePage = true;
     const onResize = (): void => {
-      setIsNarrowViewport(isMobileViewport(900));
+      if (isMobileViewport(900) === isNarrow) return;
+      isNarrow = !isNarrow;
+      setIsNarrowViewport(isNarrow);
+      if (isNarrow) {
+        setSidebarOpen((isOpen) => {
+          isBesidePage = isOpen;
+          return false;
+        });
+      } else setSidebarOpen(isBesidePage);
     };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);

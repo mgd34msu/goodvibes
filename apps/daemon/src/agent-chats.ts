@@ -39,7 +39,7 @@ const OF_CHAT = /^(?:session|message|queue|turn|workflow|contract|checkpoints?)\
 /** So many events of a chat wait at most until the other machine has those before them. Then it gets the next ones from the log. */
 const MOST_WAITING = 64;
 
-const CHAT_CALL = 'agent.chat';
+const CHAT_CALL = 'agent.inChat';
 const FOLLOW_CALL = 'agent.follow';
 const NEWS_CALL = 'agent.news';
 

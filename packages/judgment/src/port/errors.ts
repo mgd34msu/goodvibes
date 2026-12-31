@@ -72,6 +72,13 @@ export type JudgmentFailureReason = keyof typeof JUDGMENT_FAILURE_REASONS;
 export const isJudgmentFailureReason = (value: unknown): value is JudgmentFailureReason =>
   typeof value === 'string' && Object.hasOwn(JUDGMENT_FAILURE_REASONS, value);
 
+const OF_THE_SERVER: ReadonlySet<string> = new Set<JudgmentFailureReason>([
+  'key-refused', 'endpoint-status', 'endpoint-moved', 'unreachable', 'endpoint-timeout', 'deadline-missed', 'targets-slow', 'rate-limited',
+]);
+
+/** Whether it failed because of the server and not because of what was asked, so that an answer to any other question ends it. */
+export const isServerFailure = (reason: string): boolean => OF_THE_SERVER.has(reason);
+
 /** What a server does whose answer leads to another address. That goes on however often it is asked. */
 export const sendsElsewhere = (status: number | undefined): string | undefined =>
   (status !== undefined && status >= 300 && status < 400 ? `sends requests on to another address (HTTP ${status})` : undefined);

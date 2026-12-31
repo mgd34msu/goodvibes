@@ -1,7 +1,6 @@
 import {
   AUTONOMY_LEVELS,
   isAgentGone,
-  isModelFailureNote,
   pastedSecret,
   unrefTimer,
   type ApprovalScope,
@@ -1762,8 +1761,8 @@ export function handleDaemonEvent(
   const noteId = env.seq > 0 ? `event:${env.seq}` : undefined;
   if (handlePluginDaemonEvent(tui, actions, env.event, noteId)) return;
   if (handleTuiSessionControlEvent(tui, actions, env.event, noteId)) return;
-  // It failed or answers again, which the level below the chat shows too, whichever chat it was said in.
-  if (env.event.type === 'session.noted' && isModelFailureNote(env.event.note.id)) actions.refreshAutonomyFallback();
+  // The level below the chat shows how it acts while the model fails.
+  if (env.event.type === 'list.updated' && env.event.list === 'decisionModel') actions.refreshAutonomyFallback();
 
   if (env.event.type === 'settings.updated') {
     tui.sawSettingsUpdate = true;

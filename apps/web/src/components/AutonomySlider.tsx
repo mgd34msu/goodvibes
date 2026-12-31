@@ -8,6 +8,8 @@ import {
 } from '@goodvibes/contracts';
 import { lazy } from '../lib/lazy-part.ts';
 import { YOLO_MESSAGE } from '../lib/permission-mode-guard.ts';
+import type { ModelFailure } from '../lib/use-model-failure.ts';
+import { WARNING } from './FormField.tsx';
 
 const ConfirmDialog = lazy(() =>
   import('./Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })),
@@ -18,6 +20,8 @@ const SHOWN_AFTER_CHOICE_MS = 1_500;
 
 export function AutonomySlider(props: {
   readonly value: AutonomyLevel;
+  /** While the decision model that `value` needs does not answer. */
+  readonly failure?: ModelFailure | undefined;
   readonly onChange: (level: AutonomyLevel) => void | Promise<void>;
   readonly disabled?: boolean | undefined;
   readonly hostEpoch?: string | number | undefined;
@@ -222,6 +226,7 @@ export function AutonomySlider(props: {
         <div className="gv-muted" style={{ fontSize: 12 }}>
           {spec.description}
         </div>
+        {props.failure && <div role="status" style={WARNING}>{props.failure.why}</div>}
       </div>
 
       {pendingYolo && (

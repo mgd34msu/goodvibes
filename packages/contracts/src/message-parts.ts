@@ -88,7 +88,7 @@ export const ruleNoteId = (turnId: string, ruleId: string): string => `${RULE_NO
 /** The id of the note after a message that says that the decision model fails, and what happens instead. With `*` it fits all of them. */
 export const modelFailureNoteId = (messageId: string): string => `${MODEL_FAILURE_NOTE}${messageId}`.slice(0, 128);
 
-export const isModelFailureNote = (id: string): boolean => id.startsWith(MODEL_FAILURE_NOTE);
+const isModelFailureNote = (id: string): boolean => id.startsWith(MODEL_FAILURE_NOTE);
 
 /** What GoodVibes says about a reply while it runs. It belongs to the reply, so it is shown with it. */
 export const isReplyNote = ({ id }: { readonly id: string }): boolean => id.startsWith(RULE_NOTE) || isModelFailureNote(id);

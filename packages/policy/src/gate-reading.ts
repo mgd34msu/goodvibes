@@ -165,14 +165,15 @@ export function describeModelUnavailableReason(
   return 'decision-model-error';
 }
 
-/** What the user is told when the decision model that is set stops answering. */
-export function modelFailureText(reason: string): string {
+/** What the user is told when the decision model that is set stops answering, and how Medium and High act meanwhile. */
+export function modelFailureText(reason: string, level: 'max' | 'low'): string {
   const why = isJudgmentFailureReason(reason) ? JUDGMENT_FAILURE_REASONS[reason] : `The decision model did not answer (${reason}).`;
-  return `${why} Until it answers again, Medium and High act like Max.`;
+  return `${why} Until it answers again, Medium and High act like ${level === 'max' ? 'Max' : 'Low'}.`;
 }
 
 /** What stands there instead once that is over. */
-export const PAST_MODEL_FAILURE = 'For a time the decision model did not answer, and Medium and High acted like Max.';
+export const pastModelFailure = (level: 'max' | 'low'): string =>
+  `For a time the decision model did not answer, and Medium and High acted like ${level === 'max' ? 'Max' : 'Low'}.`;
 
 const MUTATING_FETCH_BODY_KEYS: ReadonlySet<string> = new Set([
   'body',

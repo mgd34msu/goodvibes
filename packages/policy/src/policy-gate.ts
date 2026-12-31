@@ -5,7 +5,7 @@
 
 import { homedir } from 'node:os';
 import type { ApprovalScope, AutonomyLevel, CallHost, PermissionMode } from '@goodvibes/contracts';
-import type { JudgmentPort } from '@goodvibes/judgment';
+import { isServerFailure, type JudgmentPort } from '@goodvibes/judgment';
 import {
   applyCalibratedRecordsToStakesPorts,
   applyCalibrationToStakesPorts,
@@ -64,6 +64,7 @@ export class PolicyGate {
   private readonly ownerApprovals = new Map<string, OwnerApproval[]>();
   private jev?: JevEvaluator | undefined;
   private modelFailure: string | undefined;
+  private readonly onModelFailure: (() => void) | undefined;
   private rawTaintPort?: JudgmentPort | undefined;
   private taintPort?: JudgmentPort | undefined;
   private taintPortEndpoint?: string | undefined;
@@ -96,8 +97,12 @@ export class PolicyGate {
     readonly hostOf?: ((toolName: string, input: Readonly<Record<string, unknown>>) => CallHost | undefined) | undefined;
     /** Whether a call only runs once the user has confirmed exactly this one. */
     readonly needsUser?: ((toolName: string, input: Readonly<Record<string, unknown>>) => boolean) | undefined;
+    /** Told when the decision model begins to fail, fails for another reason, or answers again. */
+    readonly onModelFailure?: (() => void) | undefined;
   }) {
     this.jev = options?.jev;
+    this.modelFailure = options?.jev?.cannotAnswer;
+    this.onModelFailure = options?.onModelFailure;
     this.findHost = options?.hostOf;
     this.isForUser = options?.needsUser;
     this.dataDir = options?.dataDir;
@@ -503,7 +508,7 @@ export class PolicyGate {
 
   setJevEvaluator(jev: JevEvaluator | undefined): void {
     this.jev = jev;
-    this.modelFailure = jev?.cannotAnswer;
+    this.setModelFailure(jev?.cannotAnswer);
     this.semanticAllowCache.clear();
   }
 
@@ -512,10 +517,13 @@ export class PolicyGate {
    * Where the managed policy allows no level as high as Max, Medium and High act like Low instead.
    */
   runsLikeMax(mode: PermissionMode): boolean {
-    if (mode === 'jev-decides') {
-      return (!this.jev || this.isModelFailing()) && this.clampPermissionMode('just-vibes') === 'just-vibes';
-    }
+    if (mode === 'jev-decides') return (!this.jev || this.isModelFailing()) && this.levelWithoutModel() === 'max';
     return mode === 'yolo' || mode === 'just-vibes';
+  }
+
+  /** How Medium and High act while no decision model answers. */
+  levelWithoutModel(): 'max' | 'low' {
+    return this.clampPermissionMode('just-vibes') === 'just-vibes' ? 'max' : 'low';
   }
 
   /** The decision model that is set did not answer the last time it was asked. */
@@ -530,7 +538,18 @@ export class PolicyGate {
 
   /** Something else than a check of an action found out whether the decision model answers. */
   noteModelAnswers(answers: boolean): void {
-    this.modelFailure = answers ? undefined : 'targets-slow';
+    this.setModelFailure(answers ? undefined : 'targets-slow');
+  }
+
+  /** The model answered another question. That ends what its server failed with, but not what it can't do with an action. */
+  noteModelAnswered(): void {
+    if (this.modelFailure !== undefined && isServerFailure(this.modelFailure)) this.setModelFailure(undefined);
+  }
+
+  private setModelFailure(reason: string | undefined): void {
+    if (reason === this.modelFailure) return;
+    this.modelFailure = reason;
+    this.onModelFailure?.();
   }
 
   listRules(): readonly RememberedRule[] {
@@ -756,7 +775,7 @@ export class PolicyGate {
         managedPolicy: this.managedPolicy,
         jev: this.jev,
         modelFailing: this.isModelFailing(),
-        setModelFailing: (reason) => { this.modelFailure = reason; },
+        setModelFailing: (reason) => this.setModelFailure(reason),
         semanticAllowCache: this.semanticAllowCache,
         matchMemory: (req, filterAction, precomputed) => this.matchMemory(req, filterAction, precomputed),
         matchTool: (req, action, scope) => this.matchTool(req, action, scope),

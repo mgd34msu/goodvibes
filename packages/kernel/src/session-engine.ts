@@ -58,7 +58,7 @@ import {
   grantOwnerApproval,
   keptAnswerFor,
   modelFailureText,
-  PAST_MODEL_FAILURE,
+  pastModelFailure,
   PolicyGate,
   runsOnAnotherMachine,
   type KeptAnswer,
@@ -520,18 +520,25 @@ export class SessionEngine {
     else for (const sessionId of this.activeAbortControllers.keys()) this.showModelFailure(sessionId, 'targets-slow');
   }
 
+  /** The decision model answered a question, whatever that was about. */
+  noteModelAnswered(): void {
+    if (!this.policy.isModelFailing()) return;
+    this.policy.noteModelAnswered();
+    this.endModelFailure();
+  }
+
   /** What the chats say about a failure of the decision model is past, unless it lasts. */
   endModelFailure(): void {
     if (this.disposed || this.sink.isClosed() || this.policy.isModelFailing()) return;
     this.modelFailureShown.clear();
-    this.sink.changeFailureNotes(PAST_MODEL_FAILURE);
+    this.sink.changeFailureNotes(pastModelFailure(this.policy.levelWithoutModel()));
   }
 
   private showModelFailure(sessionId: string, reason: string): void {
     const shownIn = this.userSessionOf(sessionId);
     if (this.modelFailureShown.has(shownIn)) return;
     this.modelFailureShown.add(shownIn);
-    this.sink.addFailureNote(shownIn, modelFailureText(reason));
+    this.sink.addFailureNote(shownIn, modelFailureText(reason, this.policy.levelWithoutModel()));
   }
 
   /** Dynamically wire or clear the predicate indicating whether a session is terminated (e.g. via `fleet.kill` / `fleet.interrupt` / `fleet.stop`). */

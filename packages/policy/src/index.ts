@@ -16,7 +16,7 @@ export {
   fusedExecGateBattery,
   fusedToolGateBattery,
   modelFailureText,
-  PAST_MODEL_FAILURE,
+  pastModelFailure,
   readGateAction,
   selectPortForStakes,
   type GateReadingSummary,

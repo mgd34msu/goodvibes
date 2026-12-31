@@ -863,7 +863,7 @@ function drawFrame(s: TuiSessionState): void {
       browser: browserInHeader(s),
       ...(contextPercent !== undefined ? { contextPercent } : {}),
       conversationTotal: shownConversationTotal(s),
-      fallbackActive: s.decisionModel.fallbackActive,
+      fallbackLevel: s.decisionModel.fallbackActive ? s.decisionModel.effectiveLevel : undefined,
       ...(files
         ? {
             throbberText: `Sending ${Math.floor((files.sentBytes / files.totalBytes) * 100)}% of ${fileSizeText(files.totalBytes)}`,

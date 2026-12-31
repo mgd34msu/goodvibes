@@ -63,6 +63,8 @@ export const CHANGING_LISTS = [
   'speech',
   /** The modules: one was switched on or off, by whichever app. Whatever a screen shows of it is read again. */
   'modules',
+  /** Whether the decision model that is set answers, and so how Medium and High act. */
+  'decisionModel',
 ] as const;
 
 export const ChangingListSchema = z.enum(CHANGING_LISTS);

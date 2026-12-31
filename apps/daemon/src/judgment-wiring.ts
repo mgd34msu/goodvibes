@@ -40,6 +40,8 @@ export interface DaemonJudgmentDeps {
   readonly runningSince: () => number | undefined;
   /** Told when the decision model stops answering and when it answers again. */
   readonly onAnswering: (answers: boolean) => void;
+  /** Told each time it has answered a question. */
+  readonly onAnswered: () => void;
 }
 
 export interface DaemonJudgmentTools {
@@ -202,6 +204,7 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
         ...(fallbacks.length > 0 ? { fallbacks } : {}),
         runningSince: deps.runningSince,
         onAnswering: deps.onAnswering,
+        onAnswered: deps.onAnswered,
         watches,
       };
       const rawHighPort = withDecisionLog(createSystemOnePort(cfg), decisionLog);

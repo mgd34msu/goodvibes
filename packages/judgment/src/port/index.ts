@@ -13,7 +13,7 @@ export {
   isPinnedJudgmentModel,
 } from './config.ts';
 export {
-  JudgmentError, JudgmentContextLimitError, JUDGMENT_FAILURE_REASONS, isJudgmentFailureReason, isTooLongToRead, sendsElsewhere,
+  JudgmentError, JudgmentContextLimitError, JUDGMENT_FAILURE_REASONS, isJudgmentFailureReason, isServerFailure, isTooLongToRead, sendsElsewhere,
   type JudgmentErrorKind, type JudgmentFailureReason,
 } from './errors.ts';
 export type { ShorterState } from './long-state.ts';

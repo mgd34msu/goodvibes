@@ -715,7 +715,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     const decisionModelAvailable = Boolean(live.currentJudgmentPort) && !failing;
     const withoutModel = (configuredLevel === 'medium' || configuredLevel === 'high') && !decisionModelAvailable;
     // An organisation's limit below Max keeps these levels from running things unasked.
-    const levelWithoutModel = policy.clampPermissionMode('just-vibes') === 'just-vibes' ? 'max' : 'low';
+    const levelWithoutModel = policy.levelWithoutModel();
     return {
       configuredLevel,
       effectiveLevel: withoutModel ? levelWithoutModel : configuredLevel,

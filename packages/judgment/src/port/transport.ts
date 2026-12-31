@@ -405,6 +405,7 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
                   answers: projectAnswers(part.questions, result.answers), model: result.model,
                   inputTokens: result.usage.input_tokens, outputTokens: result.usage.output_tokens, requestId,
                 });
+                config.onAnswered?.();
                 return;
               } catch (error) {
                 if (dispatched && isAnswer(error)) watch.answered();

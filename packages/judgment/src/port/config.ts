@@ -66,6 +66,8 @@ export interface JudgmentConfig {
   readonly runningSince?: () => number | undefined;
   /** Told whether the models answer: when the port is built, when the last of them stops answering, and when one has answered a question again. */
   readonly onAnswering?: (answers: boolean) => void;
+  /** Told each time one of them has answered what it was asked. */
+  readonly onAnswered?: () => void;
   /** What an earlier port has learnt about the same models. A port keeps its own in here. */
   readonly watches?: AnswerWatches;
 }

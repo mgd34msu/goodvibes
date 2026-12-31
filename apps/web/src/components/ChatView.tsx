@@ -147,6 +147,7 @@ import {
   savePersistedTurnFailures,
 } from '../lib/turn-failure.ts';
 import { useBegunMention } from '../lib/use-begun-mention.ts';
+import { useModelFailure } from '../lib/use-model-failure.ts';
 import { useModelOptions } from '../lib/use-model-options.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -1431,6 +1432,7 @@ export function ChatView(props: {
     call: callWithStepUp,
     onError: notifyRpcErr,
   });
+  const modelFailure = useModelFailure({ client, isConnected: connection === 'connected', level: autonomyLevel, sessionId: activeSession?.id });
   const { view: optionsView, onKey: onThinkingKey } = modelOptions;
   useEffect(() => {
     window.addEventListener('keydown', onThinkingKey);
@@ -2479,6 +2481,7 @@ export function ChatView(props: {
               )}
               <AutonomyChoice
                 level={autonomyLevel}
+                failure={modelFailure}
                 chatKey={`${hostId}/${activeSessionId ?? ''}`}
                 isOff={connection !== 'connected' || !onChangeAutonomy}
                 onChange={(level) => onChangeAutonomy?.(level)}

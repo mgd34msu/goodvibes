@@ -45,6 +45,7 @@ import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { COLOR_THEMES, type UiTheme } from '../lib/themes.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useWhyFailed } from '../lib/use-client-calls.ts';
+import { useModelFailure } from '../lib/use-model-failure.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { useSubscriptionSignIn } from '../lib/use-subscription-sign-in.ts';
 import { useWantedRow } from '../lib/use-wanted-row.ts';
@@ -296,6 +297,11 @@ export function SettingsModal(props: {
     onNotify,
     onError: notifyRpcErr,
     onChanged: (driverId) => void refreshUsageOf(driverId),
+  });
+  const modelFailure = useModelFailure({
+    client,
+    isConnected: open && section === 'permissions' && state.connection === 'connected',
+    level: state.autonomyLevel,
   });
   const decisionModel = useDecisionModel({
     client,
@@ -872,6 +878,7 @@ export function SettingsModal(props: {
                   <AutonomySlider
                     hostEpoch={hostEpoch}
                     value={state.autonomyLevel}
+                    failure={modelFailure}
                     disabled={state.connection !== 'connected'}
                     onChange={async (level) => {
                       const reqClient = client;

@@ -268,6 +268,8 @@ export interface DecisionModelState {
   readonly decisionModelAvailable?: boolean | undefined;
   /** One is set, does not answer, and is needed at the level that counts. */
   readonly fallbackActive?: boolean | undefined;
+  /** The level that counts meanwhile. */
+  readonly effectiveLevel?: AutonomyLevel | undefined;
   /** Why there is none, and what Medium and High do then. */
   readonly fallbackReason?: string | undefined;
 }

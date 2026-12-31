@@ -650,6 +650,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       secretValuesProvider,
       runningSince: () => cleanupRefs.engine?.runningSince(),
       onAnswering: (answers) => { cleanupRefs.engine?.noteModelAnswers(answers); },
+      onAnswered: () => { cleanupRefs.engine?.noteModelAnswered(); },
       onCalibrationApplied: (records, endpoint) => {
         latestCalibrationRecords = records;
         latestCalibrationEndpoint = endpoint;
@@ -693,6 +694,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       hostOf: (toolName, input) => tools.get(toolName)?.hostOf?.(input),
       needsUser: (toolName, input) => tools.get(toolName)?.needsUser?.(input) === true,
+      onModelFailure: () => {
+        if (!live.daemonStopped) cleanupRefs.auth?.broadcastCustomEvent({ type: 'list.updated', list: 'decisionModel' });
+      },
     });
     for (const entry of savedNeverRun) {
       try {

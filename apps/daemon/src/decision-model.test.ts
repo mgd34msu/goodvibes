@@ -41,6 +41,7 @@ test('a decision model keeps its key at another address, however that is changed
     getCalibrationRecords: () => [],
     runningSince: () => undefined,
     onAnswering: () => {},
+    onAnswered: () => {},
   });
   const ask = async (): Promise<void> => {
     await buildJevEvaluatorAsync();

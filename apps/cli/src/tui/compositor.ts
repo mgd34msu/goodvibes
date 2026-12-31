@@ -964,7 +964,8 @@ export interface CompositorHeaderState {
   readonly contextPercent?: number | undefined;
   /** What the session used since it began, in a few words. */
   readonly conversationTotal?: string | undefined;
-  readonly fallbackActive?: boolean | undefined;
+  /** How the level acts while the decision model that it needs does not answer. */
+  readonly fallbackLevel?: AutonomyLevel | undefined;
   readonly throbberText?: string | undefined;
   readonly throbberElapsedMs?: number | undefined;
   readonly throbberKey?: RunningKey | undefined;
@@ -1820,12 +1821,12 @@ export function buildScreenFrame(
       ? 'YOLO!'
       : lvl === 'off'
         ? 'off (plan)'
-        : state.header.fallbackActive
-          ? `${lvl}→max`
+        : state.header.fallbackLevel
+          ? `${lvl}→${state.header.fallbackLevel}`
           : lvl;
     const labelStyled = lvl === 'yolo'
       ? `${fg(spinnerTick % 2 === 0 ? tokens.error : '#ff4fd8', { bold: true })}${labelText}${rst}`
-      : state.header.fallbackActive
+      : state.header.fallbackLevel
         ? `${fg(tokens.warning)}${labelText}${rst}`
         : `${fg(tokens.text)}${labelText}${rst}`;
     return `${fg(tokens.textFaint)}Autonomy:${rst} ${bar} ${labelStyled}`;

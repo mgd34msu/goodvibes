@@ -64,7 +64,7 @@ GoodVibes v4.5.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 
 | Flag | Description |
 | --- | --- |
-| `--output`, `-o <text\|json\|stream-json>` | Output format (`json` and `stream-json` include `schemaVersion: 1` and `stopReason`) |
+| `--output`, `-o <text\|json\|stream-json>` | Output format (`json` and `stream-json` include `schemaVersion: 1` and `stopReason`). When the model's answer breaks off and begins anew, `text` has the whole new one below what came of the first, and the error output says so; `json` has only the new one, and in `stream-json` it follows another `turn.started` |
 | `--json` | Shorthand for `--output json` |
 | `--omit-accumulated` | Omit accumulated text field from `stream-json` delta frames (`goodvibes run` only) |
 | `-p`, `--prompt <text>` / `--print` | Run headless with the given prompt (cannot be combined with a positional prompt or `--prompt-file`) |

@@ -1935,10 +1935,10 @@ export function ChatView(props: {
               >
                 <div className="gv-approval-head">
                   <strong>{app.askedBy ? `${app.askedBy} asks` : 'Approval Required'} ({approvalKind(app)})</strong>
-                  <span className="gv-row" style={{ gap: 6 }}>
+                  <span className="gv-row" style={{ gap: 6, minWidth: 0 }}>
                     {app.elsewhere ? <span className="gv-pill">{askerElsewhere(app)}</span> : isOtherSession && (
-                      <button type="button" className="gv-pill" onClick={() => onSelectSession(app.sessionId)}>
-                        Chat: {appSession?.title ?? app.sessionId}
+                      <button type="button" className="gv-pill" style={{ minWidth: 0 }} title={appSession?.title} onClick={() => onSelectSession(app.sessionId)}>
+                        <span className="gv-truncate">Chat: {appSession?.title ?? app.sessionId}</span>
                       </button>
                     )}
                     <span className="gv-pill">{app.toolName}</span>

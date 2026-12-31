@@ -51,7 +51,7 @@ export function WakeBanner(props: {
         <span className={`gv-wake-dot ${state === 'armed' || state === 'capturing' ? 'pulsing' : ''}`} />
         <strong>{bannerText(state, phrase, detail)}</strong>
       </span>
-      <button type="button" className="gv-btn" onClick={onDisable}>
+      <button type="button" className="gv-btn" style={{ whiteSpace: 'nowrap' }} onClick={onDisable}>
         Turn Off
       </button>
     </div>

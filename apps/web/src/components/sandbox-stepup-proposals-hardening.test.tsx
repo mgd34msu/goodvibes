@@ -1480,7 +1480,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     });
     const resendCalls = rawClient.calls.filter((c) => c.method === 'turn.resend');
     expect(resendCalls).toHaveLength(2);
-    expect(resendCalls[1]?.params).toEqual({ sessionId: session.id, messageId: 'msg_u1', inCopy: false });
+    expect(resendCalls[1]?.params).toEqual({ sessionId: session.id, messageId: 'msg_u1', inCopy: false, goOn: true });
     expect(resendCalls[1]?.options?.stepUpAssertion).toBeTruthy();
     expect(notices.some((n) => n.tone === 'error')).toBe(false);
 

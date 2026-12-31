@@ -13,11 +13,14 @@ export interface CalendarNews {
   readonly text: string;
 }
 
-interface Found extends Omit<CalendarNews, 'text'> {
+interface Note extends Omit<CalendarNews, 'text'> {
   /** The id of the series, or of the event itself. */
   readonly series: string;
   /** One date of a series that is stored beside it, and not the series. */
   readonly isDate: boolean;
+}
+
+interface Found extends Note {
   /** Everything it stands for, itself included. */
   readonly ids: Set<string>;
 }
@@ -34,6 +37,10 @@ function looksTheSame(a: CalendarEventRecord, b: CalendarEventRecord): boolean {
   return seen(a) === seen(b);
 }
 
+/** Its dates are at other times now, so those that were changed one by one belong to nothing any more. */
+const isMovedSeries = ({ what, event, before, isDate }: Note): boolean =>
+  what === 'changed' && !isDate && before !== undefined && isSeries(before) && (before.startIso !== event.startIso || before.rrule !== event.rrule);
+
 const withoutDates = (series: CalendarEventRecord): CalendarEventRecord => ({ ...series, rdates: undefined, exdates: undefined });
 
 const notAmong = (dates: readonly string[] = [], others: readonly string[] = []): string[] => dates.filter((iso) => !others.includes(iso));
@@ -42,7 +49,7 @@ const howOften = ({ rrule, rdates }: CalendarEventRecord): string =>
   (rrule ? `It repeats by the rule ${rrule}.` : rdates?.length ? 'It is on dates of its own choice.' : 'It doesn\'t repeat.');
 
 export class NewsOfCalendars {
-  private readonly found = new Map<string, Found>();
+  private notes: Note[] = [];
   /** The changed dates that are gone, by the time their series had for them. */
   private readonly goneDates = new Set<string>();
 
@@ -102,26 +109,39 @@ export class NewsOfCalendars {
     const { isStillToCome } = this.around;
     const { what, event, before } = news;
     if (!isStillToCome(event) && !(before && isStillToCome(before))) return;
-    // The dates of a series can come one by one. The first of them stands for all.
-    const key = `${what}\0${series}\0${isDate}`;
-    const known = this.found.get(key);
-    const ids = known?.ids ?? new Set<string>();
-    ids.add(event.id);
-    if (!known || event.startIso < known.event.startIso) this.found.set(key, { ...news, series, isDate, ids });
+    this.notes.push({ what, event, before, series, isDate });
+  }
+
+  /** The dates of a series can come one by one. The first of them stands for all. */
+  private together(): Found[] {
+    const { notes } = this;
+    // What becomes of its changed dates goes without saying when a whole series has come or gone.
+    const whole = new Set(notes.filter(({ what, event, isDate }) => what !== 'changed' && !isDate && isSeries(event)).map(({ series }) => series));
+    const moved = new Set(notes.filter(isMovedSeries).map(({ series }) => series));
+    const goneOfMoved = notes.filter(({ what, series, isDate }) => what === 'gone' && isDate && moved.has(series));
+    const goesWithoutSaying = ({ what, event, series, isDate }: Note): boolean => isDate && (whole.has(series) || (moved.has(series)
+      && (what === 'gone' || goneOfMoved.some((one) => one.series === series && looksTheSame(one.event, event)))));
+    const found = new Map<string, Found>();
+    for (const note of notes) {
+      if (goesWithoutSaying(note)) continue;
+      const key = `${note.what}\0${note.series}\0${note.isDate}`;
+      const known = found.get(key);
+      const ids = known?.ids ?? new Set<string>();
+      ids.add(note.event.id);
+      if (!known || note.event.startIso < known.event.startIso) found.set(key, { ...note, ids });
+    }
+    return [...found.values()];
   }
 
   /** To be called when what was going on is stored. */
   send(): void {
-    if (this.found.size === 0) return;
-    const all = [...this.found.values()];
-    // What becomes of its changed dates goes without saying when a whole series has come or gone.
-    const whole = new Set(all.filter(({ what, event, isDate }) => what !== 'changed' && !isDate && isSeries(event)).map(({ series }) => series));
-    const news = all.filter(({ isDate, series }) => !isDate || !whole.has(series)).flatMap((found): CalendarNews[] => {
+    if (this.notes.length === 0) return;
+    const news = this.together().flatMap((found): CalendarNews[] => {
       const { what, event, before } = found;
       const text = this.textOf(found);
       return text === undefined ? [] : [{ what, event, before, text }];
     });
-    this.found.clear();
+    this.notes = [];
     this.goneDates.clear();
     if (news.length > 0) this.tell(news);
   }

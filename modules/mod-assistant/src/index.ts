@@ -253,8 +253,10 @@ export function createAssistantModule(db: Database, options: AssistantModuleOpti
 
   const registerTools = (ctx: ModuleContext): void => {
     const forAssistant = (sessionId: string): string | undefined => (assistant?.isChat(sessionId) || assistant?.isLook(sessionId) ? undefined : NOT_HERE);
-    const forLooks = (sessionId: string): string | undefined => (assistant?.isLook(sessionId) ? undefined : NOT_HERE);
-    const forChat = (sessionId: string): string | undefined => (assistant?.isChat(sessionId) ? undefined : NOT_HERE);
+    const forLooks = (sessionId: string): string | undefined => (
+      assistant?.isLook(sessionId) ? undefined : assistant?.isChat(sessionId) ? 'The user reads what you write in this chat, so write it here.' : NOT_HERE);
+    const forChat = (sessionId: string): string | undefined => (
+      assistant?.isChat(sessionId) ? undefined : assistant?.isLook(sessionId) ? 'This is only for your chat with the user.' : NOT_HERE);
     const listAround = async (): Promise<ListAround> => ({ zone: host().timeZone(), projects: await host().machines.projects() });
     ctx.registerTool?.({
       name: 'assistant_list',

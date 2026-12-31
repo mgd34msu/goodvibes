@@ -16,6 +16,7 @@ import {
   type CallSound,
   type CallWords,
   type InsteadOf,
+  type MessageRecord,
   type SessionEvent,
   type TakenSound,
 } from '@goodvibes/contracts';
@@ -205,6 +206,15 @@ class SpokenCall {
   /** What was said is with the agent, which has not begun to answer. */
   private isAwaited = false;
   private reply: FollowedReply | undefined;
+  private readonly startedAt = Date.now();
+  /** The replies that have ended in this call. */
+  private readonly past = new Map<string, FollowedReply>();
+  /** The computer with the chat can't be reached, and whether that was said. */
+  private away: 'unsaid' | 'said' | undefined;
+  /** The other computer that has the chat. */
+  private on: string | undefined;
+  /** In the middle of a reply it goes on with the chat that the agent has on another one, where the messages have other names. */
+  private hasMoved = false;
   /** GoodVibes' own voice has come back out of the loudspeaker in this call. */
   private hasHeardItself = false;
   /** The cards that wait for an answer. */
@@ -452,11 +462,20 @@ class SpokenCall {
 
   private onEvent(event: SessionEvent): void {
     switch (event.type) {
+      case 'session.updated': {
+        const { id, machine } = event.session;
+        if (id !== this.begun.sessionId) return;
+        if (this.reply && this.on !== undefined && machine?.nodeId !== this.on) this.hasMoved = true;
+        this.on = machine?.nodeId;
+        if (!machine?.isAway) this.away = undefined;
+        else this.away ??= 'unsaid';
+        this.watchSilence();
+        return;
+      }
       case 'turn.started':
         clearTimeout(this.reply?.settles);
-        this.reply = this.reply?.turnId === event.turnId && this.reply.messageId === event.assistantMessageId
-          ? this.beginsAnew(this.reply)
-          : replyFrom(event.turnId, event.assistantMessageId);
+        this.reply = this.startedAgain(event.turnId, event.assistantMessageId) ?? replyFrom(event.turnId, event.assistantMessageId);
+        this.hasMoved = false;
         this.isAwaited = false;
         this.tryAgain();
         this.watchSilence();
@@ -509,6 +528,10 @@ class SpokenCall {
       case 'message.upserted': {
         const { id, role, content, unasked, turnId, deliveryState } = event.message;
         if (role !== 'assistant') return;
+        if (turnId !== undefined && this.hasBegunUnheard(event.message)) {
+          this.reply = replyFrom(turnId, id);
+          this.isAwaited = false;
+        }
         if (turnId !== undefined && this.reply?.turnId === turnId) {
           if (deliveryState === 'streaming') this.reply = this.followIn(this.reply, id);
           // One that has failed ends with the reason. The reply can go on in another message.
@@ -545,7 +568,27 @@ class SpokenCall {
   }
 
   private followIn(reply: FollowedReply, messageId: string): FollowedReply {
-    return reply.messageId === messageId ? reply : this.beginAnew(reply, messageId);
+    if (reply.messageId === messageId) return reply;
+    return this.hasMoved ? this.goesOnThere(reply, messageId) : this.beginAnew(reply, messageId);
+  }
+
+  /** The other computer tells all of the reply once more. What was given of it already isn't said again. */
+  private goesOnThere(reply: FollowedReply, messageId: string): FollowedReply {
+    this.hasMoved = false;
+    return { ...(reply.given ? this.beginsAnew(reply) : reply), messageId };
+  }
+
+  /** A reply on another computer that began in this call while that one, or the one before it, couldn't be reached. */
+  private hasBegunUnheard({ turnId = '', createdAt, unasked, deliveryState }: MessageRecord): boolean {
+    return this.on !== undefined && !this.reply && !unasked && deliveryState !== 'cancelled' && createdAt > this.startedAt && !this.past.has(turnId);
+  }
+
+  /** A reply that was heard of before. */
+  private startedAgain(turnId: string, messageId: string): FollowedReply | undefined {
+    const reply = this.reply?.turnId === turnId ? this.reply : this.past.get(turnId);
+    if (!reply) return undefined;
+    if (reply.messageId === messageId) return this.beginsAnew(reply);
+    return this.hasMoved || reply !== this.reply ? this.goesOnThere(reply, messageId) : undefined;
   }
 
   /** The agent has read what was said into the reply, and what comes now is for that. */
@@ -595,7 +638,9 @@ class SpokenCall {
     if (reply?.turnId !== turnId) return;
     last(reply);
     clearTimeout(reply.settles);
+    this.past.set(turnId, reply);
     this.reply = undefined;
+    this.hasMoved = false;
     this.watchSilence();
   }
 
@@ -662,7 +707,7 @@ class SpokenCall {
   /** Work without a word is told now and then, so that nobody thinks the line is dead. */
   private watchSilence(): void {
     if (this.isOver) return;
-    const isWorking = this.isAwaited || (this.reply !== undefined && !this.reply.isHushed && !this.reply.isWaiting);
+    const isWorking = this.away !== 'said' && (this.isAwaited || (this.reply !== undefined && !this.reply.isHushed && !this.reply.isWaiting));
     if (!isWorking || this.aloud.isSpeaking || this.hearing.isAtIt || this.cards.size > 0) {
       this.endSilence();
       return;
@@ -670,6 +715,11 @@ class SpokenCall {
     if (this.still !== undefined) return;
     this.still = setTimeout(() => {
       this.still = undefined;
+      if (this.away) {
+        this.away = 'said';
+        this.say('failed');
+        return;
+      }
       this.stillCount += 1;
       this.say('still');
     }, this.stillCount === 0 ? this.services.waits?.still ?? STILL_AFTER_MS : STILL_AGAIN_AFTER_MS * 2 ** (this.stillCount - 1));

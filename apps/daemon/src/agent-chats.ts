@@ -1,14 +1,16 @@
 /**
- * The chat of an agent of the assistant stays on the machine that the agent works or worked on. The apps on the user's other
+ * The chat of an agent of the assistant stays on the machine that the agent was started on. The apps on the user's other
  * machines open it from there: this one passes on what an app does in it, and while apps have it open, that machine tells
- * what happens in it. Nothing of it is stored here.
+ * what happens in it. Nothing of it is stored here. An agent that works for that machine on yet another one has a chat there
+ * too: an app that has the first one open goes on with this while the first can't be reached, and notices nothing of it.
  */
 import { randomUUID } from 'node:crypto';
-import { ASSISTANT_CHAT_ID, RefusedError, type EventEnvelope, type RpcCall, type RpcOutcome, type SessionDetailSnapshot, type SessionEvent, type SessionRecord } from '@goodvibes/contracts';
+import { ASSISTANT_CHAT_ID, RefusedError, type EventEnvelope, type MessageRecord, type RpcCall, type RpcOutcome, type SessionDetailSnapshot, type SessionEvent, type SessionRecord } from '@goodvibes/contracts';
 import { noSuchChat } from '@goodvibes/contracts/rpc-parts';
 import { withTimesMoved } from '@goodvibes/kernel';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import { z } from 'zod';
+import type { ChatOfAgent } from './assistant-agents.ts';
 import { asDone, DoneSchema, resultOf } from './assistant-machines.ts';
 import { requestPrincipalStorage } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
@@ -67,6 +69,8 @@ const NewsSchema = z.object({
   sessionId: id,
   session: z.custom<SessionRecord>(isObject).optional(),
   isAnew: z.boolean().optional(),
+  /** With `isAnew` the newest reply, for a call that has heard a part of it. */
+  reply: z.custom<MessageRecord>(isObject).optional(),
   events: z.array(z.object({ seq: z.number(), eventId: z.string(), ts: z.number(), event: z.custom<SessionEvent>(isObject) })),
 });
 type News = z.infer<typeof NewsSchema>;
@@ -80,14 +84,11 @@ interface Place {
   readonly name: string;
 }
 
-interface PlaceOfChat extends Place {
-  /** By how much the clock here is ahead of the one there. */
-  readonly ahead: number;
-}
-
 /** A chat on another machine that apps here have open. */
 interface Followed extends Place {
   readonly id: string;
+  /** Its session there. */
+  readonly chatId: string;
   /** The last event of that machine that the apps have. */
   after: number | undefined;
   /** As that machine has it. */
@@ -106,11 +107,19 @@ interface Listener {
 }
 
 export interface AgentChatsPort {
+  /** Settles once all parts have been started here, or have failed. */
+  whenStarted(): Promise<void>;
   /** Done with all rights; the machine that asks has looked who may. */
   invoke(method: string, params: unknown, key: string | undefined, signal: AbortSignal): Promise<RpcOutcome>;
   onlyReads(method: string): boolean;
   /** Gives an event to the apps with full rights, and `whenFull` to those that have too much to read. Returns to how many. */
   tellApps(event: SessionEvent, beside: { readonly eventId: string; readonly ts: number; readonly sessionId: string }, whenFull: SessionEvent | undefined): number;
+}
+
+/** The same with the chat called by another name, wherever it stands. */
+function calledAs<T>(value: T, from: string, to: string): T {
+  if (from === to || value === undefined) return value;
+  return JSON.parse(JSON.stringify(value), (_key, one: unknown) => (one === from ? to : one)) as T;
 }
 
 const awayText = (name: string): string => `The chat of this agent is on ${name}, which can't be reached right now.`;
@@ -139,14 +148,33 @@ export class AgentChats {
         this.goOn();
       };
       this.stops.push(
-        svc.calls.handle(CHAT_CALL, (raw, _from, signal) => this.doHere(InChatSchema.parse(raw), signal)),
-        svc.calls.handle(FOLLOW_CALL, (raw, _from, signal) => this.tellOf(svc, FollowSchema.parse(raw), signal)),
-        svc.calls.handle(NEWS_CALL, (raw) => Promise.resolve(this.hear(NewsSchema.parse(raw)))),
+        ...[CHAT_CALL, FOLLOW_CALL, NEWS_CALL].map((name) => svc.calls.handle(name, (raw, _from, signal) => this.doFor(svc, name, raw, signal))),
         svc.known.onWays(goOn),
         this.daemon.assistantMachines.onMove(goOn),
       );
     }
     this.goOn();
+  }
+
+  private doFor(svc: ClusterService, name: string, raw: unknown, signal: AbortSignal): Promise<unknown> {
+    switch (name) {
+      case CHAT_CALL: return this.doHere(InChatSchema.parse(raw), signal);
+      case FOLLOW_CALL: return this.tellOf(svc, FollowSchema.parse(raw), signal);
+      default: return Promise.resolve(this.hear(NewsSchema.parse(raw)));
+    }
+  }
+
+  /** Asks another machine, or this one, which has a chat of its own of an agent that was started on another one. */
+  private askAt(svc: ClusterService, nodeId: string, name: string, params: unknown, signal = new AbortController().signal): Promise<unknown> {
+    return this.isHere(nodeId) ? this.doFor(svc, name, params, signal) : askWhileThere(svc, this.daemon.assistantMachines, nodeId, name, params, signal);
+  }
+
+  private isHere(nodeId: string): boolean {
+    return nodeId === this.svc?.group.nodeId;
+  }
+
+  private isOn(nodeId: string): boolean {
+    return this.isHere(nodeId) || this.svc?.known.isAnswering(nodeId) === true;
   }
 
   // ---------------------------------------------------------------------------
@@ -159,8 +187,7 @@ export class AgentChats {
     if (sink.getSession(agentId)) return { sessionId: agentId };
     const chats = live.assistantAgents?.chatsOf(agentId) ?? [];
     const { svc } = this;
-    const isHere = ({ nodeId }: Place): boolean => nodeId === svc?.group.nodeId;
-    const isThere = (chat: Place): boolean => isHere(chat) || svc?.known.isAnswering(chat.nodeId) === true;
+    const isThere = ({ nodeId }: Place): boolean => this.isOn(nodeId);
     // The link to one may just have been lost, or still be made after a start.
     if (svc && !chats.some(isThere)) await lookNow(svc, chats.map(({ nodeId }) => nodeId));
     const [first] = chats;
@@ -171,7 +198,7 @@ export class AgentChats {
   }
 
   /** The other machine that has this chat, for those that may open it from here. */
-  private machineOf(sessionId: string): PlaceOfChat | undefined {
+  private machineOf(sessionId: string): ChatOfAgent | undefined {
     if (this.daemon.sink.getSession(sessionId) || isRestrictedDevicePrincipal(requestPrincipalStorage.getStore())) return undefined;
     return this.daemon.live.assistantAgents?.chatElsewhere(sessionId);
   }
@@ -186,7 +213,12 @@ export class AgentChats {
     if (!at) return undefined;
     const listener: Listener = { sessionId, tell: onEvent };
     this.listeners.add(listener);
-    if (!this.followed.has(sessionId)) this.follow(sessionId, at, { after: undefined, record: undefined });
+    const chat = this.followed.get(sessionId);
+    if (!chat) this.follow(sessionId, at, { after: undefined, record: undefined });
+    else if (chat.record) {
+      const event: SessionEvent = { type: 'session.updated', session: this.shown(chat.record, chat, chat.isAway) };
+      queueMicrotask(() => { if (this.listeners.has(listener)) onEvent(event); });
+    }
     return () => { this.listeners.delete(listener); };
   }
 
@@ -196,37 +228,43 @@ export class AgentChats {
     const { sessionId } = params as { readonly sessionId?: unknown };
     const at = typeof sessionId === 'string' ? this.machineOf(sessionId) : undefined;
     if (!at || typeof sessionId !== 'string') return undefined;
-    if (ONLY_THERE.has(method)) return Promise.reject(new Error(`This can only be done on ${at.name}, where this chat is.`));
+    if (ONLY_THERE.has(method) && !this.isHere(at.nodeId)) return Promise.reject(new Error(`This can only be done on ${at.name}, where this chat is.`));
     // Only a call whose signal somebody has asked for says that it can be stopped.
     return this.passOn(at, { sessionId, method, params, ...(key === undefined ? {} : { key }) }, call.signal);
   }
 
-  private async passOn(at: PlaceOfChat, call: z.infer<typeof InChatSchema>, signal: AbortSignal | undefined): Promise<unknown> {
+  private async passOn(known: ChatOfAgent, call: z.infer<typeof InChatSchema>, signal: AbortSignal | undefined): Promise<unknown> {
     const { sessionId, method } = call;
+    const { live: { assistantAgents }, sink } = this.daemon;
     const isWhole = method === 'session.detail' && (call.params as { readonly before?: unknown }).before === undefined;
-    const answer = await this.ask(at, call, signal).catch((err: unknown) => {
+    let at = known;
+    // Its link may just have been lost, or still be made after a start.
+    if (this.svc && assistantAgents && !this.isOn(at.nodeId)) {
+      await lookNow(this.svc, assistantAgents.chatsOf(sessionId).map(({ nodeId }) => nodeId));
+      at = assistantAgents.chatElsewhere(sessionId) ?? at;
+    }
+    if ((this.followed.get(sessionId)?.chatId ?? at.sessionId) !== at.sessionId) this.goOn();
+    const answer = await this.ask(at, { ...call, sessionId: at.sessionId, params: calledAs(call.params, sessionId, at.sessionId) }, signal).catch((err: unknown) => {
       // An app that has asked for it gets it as soon as that machine can be reached.
       if (isWhole && isLinkLost(err)) this.follow(sessionId, at, { after: undefined, record: undefined });
       throw err;
     });
     // What a page of another program gets is none of ours.
-    const result = withTimesMoved(resultOf(DoneSchema.parse(answer)), method.startsWith('mcp.') ? 0 : at.ahead);
+    const result = calledAs(withTimesMoved(resultOf(DoneSchema.parse(answer)), method.startsWith('mcp.') ? 0 : at.ahead), at.sessionId, sessionId);
     if (method !== 'session.detail') return this.shownIn(sessionId, result, at);
     const { programServers: _servers, programAccounts: _accounts, ...detail } = result as SessionDetailSnapshot;
     if (isWhole) this.follow(sessionId, at, { after: detail.cursor, record: detail.session });
     // The apps number everything by the events of this machine.
-    return { ...detail, cursor: this.daemon.sink.getCurrentSeq(), session: this.shown(detail.session, at) } satisfies SessionDetailSnapshot;
+    return { ...detail, cursor: sink.getCurrentSeq(), session: this.shown(detail.session, at) } satisfies SessionDetailSnapshot;
   }
 
   private async ask(at: Place, call: z.infer<typeof InChatSchema>, signal: AbortSignal | undefined): Promise<unknown> {
-    const { svc, daemon: { assistantMachines } } = this;
+    const { svc } = this;
     const away = new RefusedError('LINK_LOST', awayText(at.name));
-    if (!svc) throw away;
-    const isThere = (): boolean => svc.known.isAnswering(at.nodeId);
-    await lookNow(svc, [at.nodeId]);
-    if (!isThere()) throw away;
+    const isThere = (): boolean => this.isOn(at.nodeId);
+    if (!svc || !isThere()) throw away;
     const { stream: _stream, ...params } = call.params as Readonly<Record<string, unknown>>;
-    const ask = (): Promise<unknown> => askWhileThere(svc, assistantMachines, at.nodeId, CHAT_CALL, { ...call, params } satisfies z.infer<typeof InChatSchema>, signal);
+    const ask = (): Promise<unknown> => this.askAt(svc, at.nodeId, CHAT_CALL, { ...call, params } satisfies z.infer<typeof InChatSchema>, signal);
     const isRead = this.port.onlyReads(call.method);
     try {
       return await ask().catch((err: unknown) => {
@@ -270,30 +308,37 @@ export class AgentChats {
   // What happens in it, while apps here have it open
   // ---------------------------------------------------------------------------
 
-  private follow(sessionId: string, { nodeId, name }: Place, { after, record }: Pick<Followed, 'after' | 'record'>): void {
+  private follow(sessionId: string, { nodeId, name, sessionId: chatId }: ChatOfAgent, { after, record }: Pick<Followed, 'after' | 'record'>): void {
     const before = this.followed.get(sessionId);
-    if (before?.stop) return;
+    if (before?.stop && before.chatId === chatId) return;
     this.followed.set(sessionId, {
-      id: randomUUID(), nodeId, name, after, record: record ?? before?.record, isAway: after === undefined, isAskedAgain: false,
+      id: randomUUID(), nodeId, name, chatId, after, record: record ?? before?.record, isAway: after === undefined, isAskedAgain: false,
     });
+    before?.stop?.abort();
     this.goOn();
   }
 
   private goOn(): void {
-    for (const [sessionId, chat] of this.followed) {
+    for (const [sessionId, chat] of [...this.followed]) {
+      const at = this.daemon.live.assistantAgents?.chatElsewhere(sessionId);
+      // The apps load it anew from where it is now.
+      if (at && at.sessionId !== chat.chatId && this.isOn(at.nodeId)) {
+        this.follow(sessionId, at, { after: undefined, record: undefined });
+        return;
+      }
       if (chat.stop) continue;
-      if (this.svc?.known.isAnswering(chat.nodeId)) void this.listen(this.svc, sessionId, chat);
+      if (this.svc && this.isOn(chat.nodeId)) void this.listen(this.svc, sessionId, chat);
       else this.showAway(sessionId, chat);
     }
   }
 
   private async listen(svc: ClusterService, sessionId: string, chat: Followed): Promise<void> {
-    const { assistantMachines, live, sink } = this.daemon;
+    const { live, sink } = this.daemon;
     const stop = new AbortController();
     chat.stop = stop;
-    const { id: name, nodeId, after, isAway } = chat;
-    const asked: Follow = { id: name, sessionId, to: svc.group.nodeId, ...(after ? { after } : {}), ...(isAway ? { wasAway: true } : {}) };
-    const isGone = await askWhileThere(svc, assistantMachines, nodeId, FOLLOW_CALL, asked, stop.signal)
+    const { id: name, nodeId, chatId, after, isAway } = chat;
+    const asked: Follow = { id: name, sessionId: chatId, to: svc.group.nodeId, ...(after ? { after } : {}), ...(isAway ? { wasAway: true } : {}) };
+    const isGone = await this.askAt(svc, nodeId, FOLLOW_CALL, asked, stop.signal)
       .then(() => false, (err: unknown) => err instanceof RefusedError && err.code === 'SESSION_NOT_FOUND');
     chat.stop = undefined;
     if (this.followed.get(sessionId) !== chat || live.daemonStopped || sink.isClosed()) return;
@@ -301,7 +346,7 @@ export class AgentChats {
       this.followed.delete(sessionId);
       return;
     }
-    if (this.svc?.known.isAnswering(nodeId) && chat.isAskedAgain) return;
+    if (this.isOn(nodeId) && chat.isAskedAgain) return;
     chat.isAskedAgain = true;
     this.goOn();
   }
@@ -309,33 +354,38 @@ export class AgentChats {
   private showAway(sessionId: string, chat: Followed): void {
     if (chat.isAway || !chat.record || this.daemon.live.daemonStopped) return;
     chat.isAway = true;
-    const isShown = this.port.tellApps(
-      { type: 'session.updated', session: this.shown(chat.record, chat, true) }, { eventId: `away_${randomUUID()}`, ts: Date.now(), sessionId }, undefined,
-    ) > 0;
-    if (!isShown) this.followed.delete(sessionId);
+    const isHeard = this.tellHere(sessionId, { type: 'session.updated', session: this.shown(chat.record, chat, true) }, { eventId: `away_${randomUUID()}`, ts: Date.now() });
+    if (!isHeard) this.followed.delete(sessionId);
+  }
+
+  /** Gives it to the apps and to the calls in this chat. @returns whether there are any */
+  private tellHere(sessionId: string, event: SessionEvent, beside: { readonly eventId: string; readonly ts: number }, whenFull?: SessionEvent): boolean {
+    let isHeard = this.port.tellApps(event, { ...beside, sessionId }, whenFull) > 0;
+    for (const listener of this.listeners) {
+      if (listener.sessionId !== sessionId) continue;
+      isHeard = true;
+      listener.tell(event);
+    }
+    return isHeard;
   }
 
   private hear(news: News): z.infer<typeof HeardSchema> {
-    const { id: name, sessionId } = news;
-    const chat = this.followed.get(sessionId);
-    if (chat?.id !== name) return { isOver: true };
-    const { session, isAnew, events } = withTimesMoved(news, this.daemon.live.assistantAgents?.chatElsewhere(sessionId)?.ahead ?? 0);
+    const [sessionId, chat] = [...this.followed].find(([, { id: name }]) => name === news.id) ?? [];
+    if (sessionId === undefined || !chat) return { isOver: true };
+    const moved = withTimesMoved(news, this.daemon.live.assistantAgents?.chatElsewhere(sessionId)?.ahead ?? 0);
+    const { session, isAnew, reply, events } = calledAs(moved, chat.chatId, sessionId);
     chat.isAskedAgain = false;
     let isHeard = true;
     const tell = (event: SessionEvent, eventId: string, ts: number): void => {
       const whenFull: SessionEvent | undefined = chat.record && { type: 'session.updated', session: this.shown(chat.record, chat), branchSwitched: true };
-      isHeard = this.port.tellApps(event, { eventId, ts, sessionId }, whenFull) > 0;
-      for (const listener of this.listeners) {
-        if (listener.sessionId !== sessionId) continue;
-        isHeard = true;
-        listener.tell(event);
-      }
+      isHeard = this.tellHere(sessionId, event, { eventId, ts }, whenFull);
     };
     if (session) {
       chat.record = session;
       chat.isAway = false;
       tell({ type: 'session.updated', session: this.shown(session, chat), ...(isAnew ? { branchSwitched: true } : {}) }, `now_${randomUUID()}`, Date.now());
     }
+    if (reply) this.tellCalls(sessionId, reply);
     for (const { seq, eventId, ts, event } of events) {
       if (seq > 0) chat.after = seq;
       if (event.type === 'session.updated' && event.session.id === sessionId) chat.record = event.session;
@@ -347,6 +397,19 @@ export class AgentChats {
     return { isOver: true };
   }
 
+  /** The apps load the chat anew, and the calls in it only have what they are told: how the newest reply stands. */
+  private tellCalls(sessionId: string, message: MessageRecord): void {
+    const { id: assistantMessageId, turnId, content, deliveryState } = message;
+    const events: SessionEvent[] = [{ type: 'message.upserted', message }];
+    if (turnId !== undefined) {
+      const its = { sessionId, turnId, assistantMessageId };
+      if (deliveryState === 'sent') events.push({ type: 'turn.completed', ...its, content });
+      else if (deliveryState === 'cancelled') events.push({ type: 'turn.cancelled', ...its, partialContent: content });
+      else if (deliveryState === 'failed') events.push({ type: 'turn.failed', ...its, error: '' });
+    }
+    for (const { sessionId: of, tell } of this.listeners) if (of === sessionId) for (const event of events) tell(event);
+  }
+
   // ---------------------------------------------------------------------------
   // For the other machines
   // ---------------------------------------------------------------------------
@@ -354,7 +417,8 @@ export class AgentChats {
   private async doHere({ sessionId, method, params, key }: z.infer<typeof InChatSchema>, signal: AbortSignal): Promise<z.infer<typeof DoneSchema>> {
     const { live, sink } = this.daemon;
     const wanted = params as Readonly<Record<string, unknown>>;
-    if (!IN_CHAT.has(method) || wanted['sessionId'] !== sessionId) throw new Error(`"${method}" can't be done from another computer.`);
+    if (!(IN_CHAT.has(method) || ONLY_THERE.has(method)) || wanted['sessionId'] !== sessionId) throw new Error(`"${method}" can't be done from another computer.`);
+    if (!live.assistantAgents) await this.port.whenStarted();
     const session = sink.getSession(sessionId);
     if (!session || !live.assistantAgents?.isChatOfAgent(sessionId)) throw noSuchChat();
     // The app only knows folders of its own computer.
@@ -368,8 +432,10 @@ export class AgentChats {
   }
 
   /** Tells another machine what happens in a chat here, until that one stops it or no app there has it open any more. */
-  private tellOf(svc: ClusterService, { id: name, sessionId, to, after, wasAway }: Follow, signal: AbortSignal): Promise<Record<string, never>> {
-    const { assistantMachines, live, sink } = this.daemon;
+  private async tellOf(svc: ClusterService, { id: name, sessionId, to, after, wasAway }: Follow, signal: AbortSignal): Promise<Record<string, never>> {
+    const { live, sink } = this.daemon;
+    if (!live.assistantAgents) await this.port.whenStarted();
+    if (signal.aborted) return {};
     const { hub } = live;
     if (!hub || !live.assistantAgents?.isChatOfAgent(sessionId)) throw noSuchChat();
     return new Promise((resolve, reject) => {
@@ -393,10 +459,13 @@ export class AgentChats {
             // What happens at the same moment goes together.
             await new Promise<void>((resolveNow) => { setImmediate(resolveNow); });
             const session = isWanted ? sink.getSession(sessionId) : undefined;
-            const news: News = { id: name, sessionId, ...(session ? { session } : {}), ...(isAnew ? { isAnew } : {}), events: waiting.splice(0) };
+            const reply = isAnew ? sink.lastMessage(sessionId, ({ role }) => role === 'assistant') : undefined;
+            const news: News = {
+              id: name, sessionId, ...(session ? { session } : {}), ...(isAnew ? { isAnew } : {}), ...(reply ? { reply } : {}), events: waiting.splice(0),
+            };
             isAnew = false;
             isWanted = false;
-            const { isOver } = HeardSchema.parse(await askWhileThere(svc, assistantMachines, to, NEWS_CALL, news, signal));
+            const { isOver } = HeardSchema.parse(await this.askAt(svc, to, NEWS_CALL, news, signal));
             if (isOver) return end();
             feed.onRoom();
           }

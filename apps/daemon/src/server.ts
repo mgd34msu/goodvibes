@@ -1835,6 +1835,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       changed: () => registry.listChanged('browser'),
     });
     const agentChats = new AgentChats({ sink, live, assistantMachines }, {
+      whenStarted: () => daemonCtx.whenToolsReady([]),
       invoke: (method, params, key, signal) => invokeUntil(method, params, signal, key),
       onlyReads: (method) => registry.onlyReads(method),
       tellApps: (event, beside, whenFull) => auth.broadcastCustomEvent({ ...event }, { adminOnly: true, beside, whenFull: whenFull && { ...whenFull } }),

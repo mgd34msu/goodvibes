@@ -113,6 +113,15 @@ interface Place {
   readonly name: string;
 }
 
+/** A chat of an agent, on the machine that has it. */
+export interface ChatPlace extends Place {
+  readonly sessionId: string;
+}
+
+export interface ChatOfAgent extends ChatPlace {
+  readonly ahead: number;
+}
+
 /** What is known of an agent, also while its machines are off. */
 interface KnownAgent {
   readonly agentId: string;
@@ -394,10 +403,21 @@ export class AssistantAgents {
     return this.isOwn(sessionId);
   }
 
-  /** The other machine that has this chat of an agent, and by how much the clock here is ahead of the one there. */
-  chatElsewhere(sessionId: string): (Place & { readonly ahead: number }) | undefined {
-    const row = this.assistant.store.get<AgentRow>(AGENT, sessionId);
-    return row && !this.isHere(row.nodeId) ? { nodeId: row.nodeId, name: row.name, ahead: this.aheadOf(row) } : undefined;
+  /**
+   * Where this chat of an agent on another machine is read and written in, and by how much the clock here is ahead of the one
+   * there. While its own machine can't be reached, or when the agent has gone on without that one, it is the chat that the
+   * agent has where it works, which can be this machine.
+   */
+  chatElsewhere(sessionId: string): ChatOfAgent | undefined {
+    const { store } = this.assistant;
+    const own = store.get<AgentRow>(AGENT, sessionId);
+    if (!own || this.isHere(own.nodeId)) return undefined;
+    const isOwn = (chat: ChatPlace): boolean => chat.sessionId === sessionId;
+    const chats = this.chatsOf(sessionId);
+    const there = chats.filter(({ nodeId }) => this.isOn(nodeId));
+    const at = there.find(isOwn) ?? there[0] ?? chats.find(isOwn) ?? chats[0];
+    const row = at && store.get<AgentRow>(AGENT, at.sessionId);
+    return row ? { ...at, ahead: this.aheadOf(row) } : { nodeId: own.nodeId, name: own.name, sessionId, ahead: this.aheadOf(own) };
   }
 
   private aheadOf(row: AgentRow): number {
@@ -405,7 +425,7 @@ export class AssistantAgents {
   }
 
   /** The chats of this agent, the one that has all of it first. Each stands on a machine of its own. */
-  chatsOf(id: string): readonly (Place & { readonly sessionId: string })[] {
+  chatsOf(id: string): readonly ChatPlace[] {
     const rows = this.rows();
     const known = this.known(id, rows);
     return known?.places.flatMap(({ nodeId, name }) => {

@@ -119,9 +119,22 @@ Selecting a model or driver in **any** surface — TUI `/model`, `/driver`, `Mod
 - The driver is kept as `drivers.default`. New sessions (`/new`, fresh `goodvibes` launch, WebUI New Chat, `goodvibes run`) start with it.
 - The model and the thinking level belong to the program that answers the session. GoodVibes' own agent keeps them as `model.default` and `model.reasoningEffort`. While its level is `auto`, each model thinks as much as it does by itself. A chat that was started with `--effort`, or brought its own level along from another computer, shows and uses that one until you pick another level in it, which then counts for all chats. Every other program, and every ACP agent, keeps its own, for example `drivers.codex.model`, together with the other [options of its models](#working-with-another-agent-program). When you switch the program, you get the model and the options you last picked for it.
 - GoodVibes' own agent asks an OpenAI model for the thinking level you chose. A model that does not have it gets the nearest one it has, by what `models.dev` says; one that has none, or whose provider refuses the level, answers without. The chat says so once.
-- <a id="the-model-of-new-chats-and-agents"></a>To set what new chats and agents begin with, without opening a chat, choose the program and its model under **Settings → Programs → New chats and agents** in the web app, or the model under **Model for New Chats and Agents** in `/settings` of the terminal app. A chat or an agent that has begun keeps its model, whatever you change there. An agent that works on another of your computers begins with the default model of that one, unless you or the agent that starts it name another model. Its chat shows the model it has.
+- <a id="the-model-of-new-chats-and-agents"></a>To set what new chats and agents begin with, without opening a chat, choose the program and its model under **Settings → Programs → New chats and agents** in the web app, or the model under **Model for New Chats and Agents** in `/settings` of the terminal app. A chat or an agent that has begun keeps its model, whatever you change there. An agent that works on another of your computers begins with the default model of that one. For agents you can also choose [models of their own](#models-for-agents). The chat of an agent shows the model it has.
 - Explicit `--model <id>` or `--driver <id>` CLI flags override a single invocation without overwriting your saved defaults.
 - `/model default` goes back to automatic selection, or to the default of the program that answers the session.
+
+### Models for Agents
+
+Agents can have other models than the chat that starts them, of other providers and other programs too. So your main chat can run on Claude while its agents run on Gemini and on Codex.
+
+- **Your list**: Add the models under **Settings → Programs → Models for agents** in the web app, or under **Models for Agents** in `/settings` of the terminal app. Beside each you can write what it's good for, such as "design" or "long code".
+- **Who chooses**: The model of your main chat reads the list with your notes and gives each agent it starts the model that suits the task. When you name one in the chat, such as "have GPT write the tests", the agent gets that one, whether it is on the list or not.
+- **Changing the list from a chat**: Say it there, for example "use Gemini for design work from now on".
+- **When none is named**, an agent gets the first model of the list that can be used on the computer it works on. When none of them can, it gets the default model. While the list is empty, agents begin like new chats.
+- **An agent you start yourself**: The form under **Fleet** begins with the first model of your list. You can choose any other there.
+- **Which one an agent has** stands at its row under **Fleet**, at the step that started it, and in its chat.
+- **Chats with Claude Code, Codex and other programs** start agents of GoodVibes in the same way, with every model you have, and not only their own.
+- **On all your computers**: In a group the list is the same everywhere. A model that a computer has no key or no program for says so there.
 
 ---
 

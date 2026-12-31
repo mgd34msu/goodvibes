@@ -178,7 +178,7 @@ Manage servers interactively in `/mcp` or via the CLI (`goodvibes mcp list|impor
 goodvibes mcp serve [--mode <mode> | --autonomy <level>] [--cwd <dir>]
 ```
 
-Another program that starts this gets the tools of GoodVibes for that folder, at the level you give it here. With `delegate` it also starts agents, and with `delegate_wait` it waits for what they answer. An agent works in the GoodVibes that is running, in the project of the folder, and you see its chat in the apps. The level you gave goes for the agent too, whatever the general one is. When GoodVibes isn't running, the program is told so. When GoodVibes starts again while the program waits, the agent goes on, and the program gets its answer all the same.
+Another program that starts this gets the tools of GoodVibes for that folder, at the level you give it here. With `delegate` it also starts agents, and with `delegate_wait` it waits for what they answer. It gets your [models for agents](providers-and-models.md#models-for-agents) to choose from, `agent_models` lists all others, and with `agent_models_change` it changes your list when you tell it to. An agent works in the GoodVibes that is running, in the project of the folder, and you see its chat in the apps. The level you gave goes for the agent too, whatever the general one is. When GoodVibes isn't running, the program is told so. When GoodVibes starts again while the program waits, the agent goes on, and the program gets its answer all the same.
 
 ---
 

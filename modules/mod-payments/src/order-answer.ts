@@ -230,6 +230,35 @@ export interface AnswerElsewhere {
   readonly reading?: OrderReading | undefined;
 }
 
+const BEATS_EVERY_MS = 1_000;
+/** No beat comes so much later than the one before it, unless the computer slept. */
+const SLEPT_MS = 5_000;
+
+/** Notices how long the computer slept, also in the middle of a look at a page. */
+class SleepWatch {
+  private slept = 0;
+  private awakeAt = Date.now();
+  private readonly timer = setInterval(() => this.beat(), BEATS_EVERY_MS);
+
+  private beat(): void {
+    const now = Date.now();
+    if (now - this.awakeAt >= SLEPT_MS) this.slept += now - this.awakeAt;
+    this.awakeAt = now;
+  }
+
+  /** How long it slept since this was asked last. */
+  take(): number {
+    this.beat();
+    const { slept } = this;
+    this.slept = 0;
+    return slept;
+  }
+
+  end(): void {
+    clearInterval(this.timer);
+  }
+}
+
 const pageAddress = (url: string): string => url.replace(/#.*$/s, '');
 const isSameHost = (a: string, b: string): boolean => URL.parse(a)?.host === URL.parse(b)?.host;
 
@@ -252,14 +281,7 @@ export function shownPage(snap: Snapshot): ShownPage {
   return { url: snap.url, title: snap.title, text, asks: snap.asks ?? [], hasField: snap.hasField ?? false, isEmpty: !text.trim() && snap.controls.length === 0 };
 }
 
-/**
- * Waits for the shop's answer after the order button was pressed: a new page, a changed part of the same page or of a
- * frame in it, or a message box. A window of a payment service can also close itself, and the page that opened it answers.
- * It stops as soon as the wording shows the outcome or the checkout goes on to its next step, once the bank has asked for a
- * while, and otherwise when the page stays as it is and a decision model can read it, or when the time is up. A frame or a
- * page that goes away has no answer in it, and what is there then counts.
- */
-export async function waitForOrderAnswer(input: {
+export interface AwaitedAnswer {
   readonly engine: CheckoutBrowserEngine;
   readonly sessionId: string;
   readonly order: Pick<SentOrder, 'pageId' | 'ledBy' | 'before'>;
@@ -281,7 +303,25 @@ export async function waitForOrderAnswer(input: {
   readonly scrub: (raw: string) => string;
   readonly modelReads: boolean;
   readonly timing?: OrderAnswerTiming | undefined;
-}): Promise<OrderAnswer> {
+}
+
+/**
+ * Waits for the shop's answer after the order button was pressed: a new page, a changed part of the same page or of a
+ * frame in it, or a message box. A window of a payment service can also close itself, and the page that opened it answers.
+ * It stops as soon as the wording shows the outcome or the checkout goes on to its next step, once the bank has asked for a
+ * while, and otherwise when the page stays as it is and a decision model can read it, or when the time is up. A frame or a
+ * page that goes away has no answer in it, and what is there then counts.
+ */
+export async function waitForOrderAnswer(input: AwaitedAnswer): Promise<OrderAnswer> {
+  const sleep = new SleepWatch();
+  try {
+    return await lookForAnswer(input, sleep);
+  } finally {
+    sleep.end();
+  }
+}
+
+async function lookForAnswer(input: AwaitedAnswer, sleep: SleepWatch): Promise<OrderAnswer> {
   const { engine, sessionId, scrub, bank, order: { pageId, ledBy, before } } = input;
   const { settleMs, maxMs } = input.timing ?? ORDER_ANSWER_TIMING;
   const oldLines = new Set(textLines(before.text));
@@ -407,6 +447,12 @@ export async function waitForOrderAnswer(input: {
         if (still && next && !isNextWorking()) break;
         if (still && !working && !elsewhere.some(isWorking) && (isAnswered ? input.modelReads : refusedQuestion !== undefined)) break;
       }
+    }
+    // What was seen before the computer slept is old, and the page needs its time after that.
+    const slept = sleep.take();
+    if (slept > 0) {
+      start += slept;
+      changedAt = Date.now();
     }
     const waited = Date.now() - start;
     if (waited >= maxMs) break;

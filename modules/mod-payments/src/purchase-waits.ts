@@ -364,7 +364,9 @@ export class PurchaseWaits {
     const dollars = win.currency === 'USD' || isWithoutRate(win) ? '' : ` (about $${win.amountUsd.toFixed(2)})`;
     const total = `${formatMinorUnits(win.totalMinor, win.currency)}${dollars}`;
     const receiver = win.cardGoesTo === undefined ? '' : ` ${sayWhoGetsCard(win.cardGoesTo, win.merchantDomain)}`;
-    const what = `Buy at ${win.merchantName} (${win.merchantDomain}): ${win.summary.replace(/[.\s]+$/, '')}. Total ${total}${card ? `, card •••• ${card.last4}` : ''}.${receiver}`;
+    const other = this.host.mayBeOrderedOn(win);
+    const twice = other === undefined ? '' : ` ${other} can't be reached and may have ordered this already.`;
+    const what = `Buy at ${win.merchantName} (${win.merchantDomain}): ${win.summary.replace(/[.\s]+$/, '')}. Total ${total}${card ? `, card •••• ${card.last4}` : ''}.${receiver}${twice}`;
     const buysAt = this.buysAt(win);
     if (buysAt !== undefined) return `${what} If you don't answer by ${this.host.timeOf(buysAt)}, the agent buys it by itself.`;
     const rule = buysWithoutAnswer(this.host.levelOf(win.sessionId)) ? this.exceededRule(win) : null;

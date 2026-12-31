@@ -5,6 +5,7 @@
 import { statSync } from 'node:fs';
 import {
   AttachmentRecordSchema, AutonomyLevelSchema, DriverIdSchema, OptionValueSchema, PermissionModeSchema, writtenOf, type AttachmentRecord, type MessageRecord,
+  type SessionRecord,
 } from '@goodvibes/contracts';
 import { orAborted } from '@goodvibes/driver-core';
 import { HERE, type MessageForElsewhere, type PlaceOfTurn, type SentBy, type TurnsElsewhere } from '@goodvibes/kernel';
@@ -13,7 +14,7 @@ import { z } from 'zod';
 import { readPieceAt } from './arriving-files.ts';
 import { replyOf } from './cluster-agent-replies.ts';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
-import { ChosenSchema } from './handoff-security.ts';
+import { chosenFor, ChosenSchema } from './handoff-security.ts';
 import { machineName } from './mesh-asker.ts';
 import { heldFilePath } from './seen-files.ts';
 
@@ -55,6 +56,18 @@ export const WorksWithSchema = ChosenSchema.extend({
 });
 export type WorksWith = z.infer<typeof WorksWithSchema>;
 
+/** Which program answers for an agent, and with which model. */
+export const ProgramOfAgentSchema = WorksWithSchema.pick({ driverId: true, model: true, options: true, acpAgentId: true });
+export type ProgramOfAgent = z.infer<typeof ProgramOfAgentSchema>;
+
+export const programOf = (daemon: Parameters<typeof chosenFor>[0], { id, driverId, model, options }: SessionRecord): ProgramOfAgent => {
+  const { acpAgentId } = chosenFor(daemon, id);
+  return { driverId, ...(model ? { model } : {}), ...(options?.length ? { options } : {}), ...(acpAgentId ? { acpAgentId } : {}) };
+};
+
+export const isSameProgram = (one: ProgramOfAgent, other: ProgramOfAgent): boolean =>
+  Bun.deepEquals([one.driverId, one.model, one.options, one.acpAgentId], [other.driverId, other.model, other.options, other.acpAgentId]);
+
 const AboutSchema = z.object({
   nodeId: z.string(),
   /** What that machine was called then. */
@@ -68,7 +81,7 @@ const AboutSchema = z.object({
   /** The messages here that the agent got for it, the newest at the end. */
   messageIds: z.array(z.string()).min(1),
   with: WorksWithSchema,
-  /** It has the program and the model of that machine, whatever the chat here says. */
+  /** It has the program and the model of that machine, which has not said yet what these are. */
   isOwnProgram: z.boolean().optional(),
   /** That machine was not linked with this one any more when the link was turned off here. */
   isRemoved: z.boolean().optional(),
@@ -182,6 +195,19 @@ export class ChatsElsewhere implements TurnsElsewhere {
     this.hasAny = true;
     this.db.query('INSERT OR REPLACE INTO daemon_agents_elsewhere (job_id, session_id, about_json) VALUES (?, ?, ?)')
       .run(jobId, sessionId, JSON.stringify(about satisfies About));
+  }
+
+  /** The program and the model with which the agent works there. Gives what was known of them before, and nothing when that is the same. */
+  noteProgram(jobId: string, program: ProgramOfAgent): ProgramOfAgent | undefined {
+    const work = this.work(jobId);
+    if (!work) return undefined;
+    const { jobId: _job, sessionId: _session, isOwnProgram, with: before, ...about } = work;
+    const isSame = isSameProgram(before, program);
+    if (isSame && !isOwnProgram) return undefined;
+    const { driverId: _driver, model: _model, options: _options, acpAgentId: _agent, ...rest } = before;
+    this.db.query('UPDATE daemon_agents_elsewhere SET about_json = ? WHERE job_id = ?')
+      .run(JSON.stringify({ ...about, with: { ...rest, ...program } } satisfies About), jobId);
+    return isSame ? undefined : before;
   }
 
   /** A reply of the agent is in its chat here. */

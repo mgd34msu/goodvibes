@@ -25,7 +25,7 @@ import {
   endedSteps, endOfTurn, FROM_AGENT, OUTPUTS_CALL, OutputsSchema, partsFor, readReplies, readStep, repliesOf, replyId, replyOf, stepHere, stepsGoingOn, underway,
   type KeptOutput, type OutputsWantedSchema, type ReplyThere, type StepThere,
 } from './cluster-agent-replies.ts';
-import { isRemoved, type ChatsElsewhere } from './chats-elsewhere.ts';
+import { isRemoved, isSameProgram, programOf, ProgramOfAgentSchema, type ChatsElsewhere } from './chats-elsewhere.ts';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
 import { readPlaces } from './cluster-started-from.ts';
 import { machineName } from './mesh-asker.ts';
@@ -174,6 +174,8 @@ export interface AgentElsewhere {
   /** A Pause or Resume its machine has not followed yet. */
   wanted?: 'pause' | 'resume' | undefined;
   askedAt: number;
+  /** What its machine has said last of its program and its model. */
+  worksWith?: unknown;
   /** How often GoodVibes was restarted there and the agent went on after that, as far as is known here. */
   restarts?: number | undefined;
   /** The session has gone on here while the agent could not be followed: it only gets what the agent writes. */
@@ -401,6 +403,20 @@ export class JobsElsewhere {
     this.agents.set(agent.jobId, agent);
     const session = daemon.sink.getSession(agent.sessionId);
     if (!session) return;
+    this.showRow(agent, session, label, parentNodeId);
+    if (agent.isBeside) return;
+    const running: SessionRecord = { ...session, status: 'running' };
+    if (agent.turnId !== undefined && agent.replies.length === 0) {
+      agent.replies.push({ messageId: replyId(agent.jobId, 0), turnId: agent.turnId, startsAt: 0 });
+      agent.writtenTo = 0;
+    }
+    daemon.sink.commit(this.beginningOfTurn(agent, running)
+      ?? [{ sessionId: session.id, event: { type: 'session.updated', session: { ...running, updatedAt: daemon.clockNow() } } }]);
+  }
+
+  /** Its row in the list of agents. */
+  private showRow(agent: AgentElsewhere, session: SessionRecord, label: string, parentNodeId: string | undefined): void {
+    const { daemon } = this;
     const id = `sub_${session.id}`;
     const { driverId } = session;
     const row = daemon.fleet.getProcessNode(id);
@@ -420,14 +436,6 @@ export class JobsElsewhere {
       remoteSessionId: agent.remoteSessionId,
       fencingToken: agent.fencingEpoch,
     });
-    if (agent.isBeside) return;
-    const running: SessionRecord = { ...session, status: 'running' };
-    if (agent.turnId !== undefined && agent.replies.length === 0) {
-      agent.replies.push({ messageId: replyId(agent.jobId, 0), turnId: agent.turnId, startsAt: 0 });
-      agent.writtenTo = 0;
-    }
-    daemon.sink.commit(this.beginningOfTurn(agent, running)
-      ?? [{ sessionId: session.id, event: { type: 'session.updated', session: { ...running, updatedAt: daemon.clockNow() } } }]);
   }
 
   /** For all who wait for a reply in this chat, it begins here too. Undefined when nobody can wait for one. */
@@ -980,6 +988,7 @@ export class JobsElsewhere {
     }
     const agent = this.current(beat);
     if (!agent) return;
+    this.takeProgram(agent, beat.worksWith);
     this.showWaiting(agent, beat.waitingForUser === true);
     const wasPaused = agent.isPaused;
     agent.isPaused = beat.paused === true;
@@ -992,6 +1001,38 @@ export class JobsElsewhere {
       this.daemon.fleet.showPause(agent.sessionId, agent.isPaused ? 'paused' : 'running', { isElsewhere: true });
     }
     this.showAgent(agent);
+  }
+
+  /** Its chat here shows the program and the model it has on its machine. What was chosen in the chat meanwhile is for its next work. */
+  private takeProgram(agent: AgentElsewhere, said: unknown): void {
+    if (said === undefined || Bun.deepEquals(said, agent.worksWith)) return;
+    const isFirst = agent.worksWith === undefined;
+    agent.worksWith = said;
+    const { daemon } = this;
+    const program = ProgramOfAgentSchema.safeParse(said).data;
+    if (!program) return;
+    const before = this.chats.noteProgram(agent.jobId, program);
+    const { sink } = daemon;
+    const { driverId, model = null, options = [], acpAgentId } = program;
+    const session = sink.getSession(agent.sessionId);
+    if (!session) return;
+    // A reply that began before this was known says now what writes it.
+    const replies = isFirst ? agent.replies.flatMap(({ messageId }) => sink.getMessage(messageId) ?? []).filter((reply) => before || !reply.driverId) : [];
+    if (replies.length > 0) {
+      sink.commit(replies.map((reply) => ({
+        sessionId: session.id, event: { type: 'message.upserted', message: { ...reply, driverId, ...(model ? { model } : {}) } },
+      })));
+    }
+    if (!before || session.status === 'closed' || agent.isBeside || agent !== this.agentOf(session.id)) return;
+    if (!isSameProgram(programOf(daemon, session), before)) return;
+    const shown = daemon.engine.updateSession(session.id, { driverId, model, options });
+    if (acpAgentId !== before.acpAgentId) {
+      const { acpAgentId: _before, ...chosen } = daemon.engine.getSessionOverrides(session.id) ?? {};
+      const overrides = { ...chosen, ...(acpAgentId ? { acpAgentId } : {}) };
+      daemon.engine.setSessionOverrides(session.id, Object.keys(overrides).length > 0 ? overrides : undefined);
+    }
+    const row = daemon.fleet.getProcessNode(`sub_${session.id}`);
+    if (row && row.driverId !== driverId) this.showRow(agent, shown, row.label, undefined);
   }
 
   private applyDelta(frame: JobDeltaFrame): void {
@@ -1236,8 +1277,9 @@ export class JobsElsewhere {
     };
     const createdAt = known?.createdAt ?? begunAt();
     const isOver = next !== undefined || state === 'sent' || state === 'failed' || state === 'cancelled';
+    const { driverId, model } = ProgramOfAgentSchema.safeParse(agent.worksWith).data ?? {};
     const message: MessageRecord = {
-      ...(known ?? { id: messageId, sessionId: agent.sessionId, role: 'assistant', createdAt }),
+      ...(known ?? { id: messageId, sessionId: agent.sessionId, role: 'assistant', createdAt, ...(driverId ? { driverId } : {}), ...(model ? { model } : {}) }),
       ...(turnId === undefined ? {} : { turnId }),
       content,
       parts: [...parts],

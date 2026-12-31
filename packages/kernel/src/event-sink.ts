@@ -1725,6 +1725,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             turn_id = COALESCE(excluded.turn_id, messages.turn_id),
+            driver_id = COALESCE(excluded.driver_id, messages.driver_id),
             is_steered = COALESCE(excluded.is_steered, messages.is_steered),
             is_cut_off = COALESCE(excluded.is_cut_off, messages.is_cut_off),
             own_turn_json = COALESCE(excluded.own_turn_json, messages.own_turn_json),

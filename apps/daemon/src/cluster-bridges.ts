@@ -40,7 +40,9 @@ import type {
 } from '@goodvibes/mod-workflows';
 import { redactKnownValues } from '@goodvibes/redaction';
 import { buildDefaultExportRedactionContext } from './auth-principals.ts';
-import { CHAT_CALL, ChatsElsewhere, FILE_CALL, toAgent, type MoreWork, type WorkElsewhere, type WorksWith } from './chats-elsewhere.ts';
+import {
+  CHAT_CALL, ChatsElsewhere, FILE_CALL, isSameProgram, programOf, toAgent, type MoreWork, type WorkElsewhere, type WorksWith,
+} from './chats-elsewhere.ts';
 import { OUTPUTS_CALL, replyOf, type KeptOutput } from './cluster-agent-replies.ts';
 import { CiFailures, type CiRepair } from './cluster-ci-failures.ts';
 import { GO_ON, type GoOn } from './cluster-goes-on.ts';
@@ -809,8 +811,11 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     if (parsedDriver && !parsedDriver.success) {
       throw new Error(`Invalid driverId for remote delegate: "${req.driverId}"`);
     }
-    const effectiveDriver: DriverId = parsedDriver?.data ?? daemon.sink.getSetting<DriverId>('drivers.default', 'native');
-    daemon.assertDriverAllowedByManagedPolicy(effectiveDriver);
+    // Without a name it gets the program and the model that new chats have on that machine, which says what these are.
+    // A model named without a program is one of the program that new chats have here.
+    const driverId = parsedDriver?.data ?? (req.model ? daemon.sink.getSetting<DriverId>('drivers.default', 'native') : undefined);
+    const named = driverId ? { driverId } : {};
+    if (driverId) daemon.assertDriverAllowedByManagedPolicy(driverId);
     // The hooks of that machine run there, before its session begins. One that is cut off here can take longer to end than GoodVibes.
     const tellWarnings = await orAborted(daemon.runPreSessionHooks({
       projectId: project.id,
@@ -818,7 +823,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       cwd: project.path,
       ...(run
         ? { source: run.ci ? 'ci-watch' : 'schedule' }
-        : { driverId: effectiveDriver, ...(req.model ? { model: req.model } : {}), source: 'delegate' }),
+        : { ...named, ...(req.model ? { model: req.model } : {}), source: 'delegate' }),
     }, req.signal), req.signal);
 
     const link = linkOn();
@@ -829,7 +834,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       projectId: project.id,
       ...(req.parentSessionId ? { parentSessionId: req.parentSessionId, agent: true } : {}),
       title: req.title,
-      driverId: effectiveDriver,
+      ...named,
       ...(req.model ? { model: req.model } : {}),
       ...req.session,
     });
@@ -843,7 +848,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       sessionId: child.id,
       role: 'user',
       content: req.prompt,
-      driverId: effectiveDriver,
+      driverId: child.driverId,
       deliveryState: 'sent',
       createdAt: now,
       updatedAt: now,
@@ -877,11 +882,11 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         isProjectHere: !project.assistant || projectIdThere === project.id,
         messageIds: [messageId],
         with: worksWith(clusterRt, child),
-        ...(run ? { isOwnProgram: true } : {}),
+        ...(driverId ? {} : { isOwnProgram: true }),
       },
       params: {
-        // What GoodVibes starts by itself uses the program and model of that machine.
-        ...(run ? { origin: 'schedule' } : { driverId: effectiveDriver, depth }),
+        ...named,
+        ...(run ? { origin: 'schedule' } : { depth }),
         ...(run?.ci ? { ci: run.ci } : {}),
         prompt: req.prompt,
         ...(req.model ? { model: req.model } : {}),
@@ -903,8 +908,9 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
   };
 
   /** What an agent has here, for the machine it works on: its level is the one it would have here, High and Medium apart. */
-  const worksWith = (clusterRt: ClusterRuntimePort, { id, driverId, model, options }: SessionRecord): WorksWith => {
+  const worksWith = (clusterRt: ClusterRuntimePort, session: SessionRecord): WorksWith => {
     const daemon = getDaemon();
+    const { id } = session;
     const hostMode = daemon.policy.clampPermissionMode(daemon.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'));
     const level = daemon.engine.getSessionOverrides(id);
     const { effectiveMode } = clusterRt.computeEffectiveSessionPermissionMode({
@@ -915,9 +921,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     });
     return {
       ...chosenFor(daemon, id),
-      driverId,
-      ...(model ? { model } : {}),
-      ...(options?.length ? { options } : {}),
+      ...programOf(daemon, session),
       permissionMode: effectiveMode,
       autonomyLevel: daemon.policy.clampAutonomyLevel(
         level?.autonomyLevel
@@ -1018,11 +1022,12 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const newest = messages.at(-1);
     if (!session || !newest) return;
     if (!link || !clusterRt) throw new Error(`${LINK_IS_OFF}.`);
-    daemon.assertDriverAllowedByManagedPolicy(session.driverId);
     const { work, places, since } = from;
     const now = worksWith(clusterRt, session);
     const { driverId, model, options, acpAgentId } = now;
-    const isOtherProgram = !Bun.deepEquals([driverId, model, options, acpAgentId], [work.with.driverId, work.with.model, work.with.options, work.with.acpAgentId]);
+    const isOtherProgram = !isSameProgram(now, work.with);
+    // What that machine has by itself is a matter of its own rules
+    if (isOtherProgram) daemon.assertDriverAllowedByManagedPolicy(driverId);
     const isOwnProgram = work.isOwnProgram === true && !isOtherProgram;
     const depth = daemon.delegationDepth.get(sessionId);
     daemon.fleet.clearSessionTerminated(sessionId);

@@ -1640,8 +1640,8 @@ export function createBuiltinCoreTools(options?: {
   const delegateInput = {
     title: z.string().trim().min(1).max(120).describe('Short descriptive role or task title for the subagent'),
     prompt: z.string().trim().min(1).describe('Full instructions for the child subagent'),
-    driverId: z.string().optional().describe('Optional driver override (native, claude-code, codex, opencode, muse, acp)'),
-    model: z.string().optional().describe('Optional model override for the child subagent'),
+    driverId: z.string().optional().describe('Optional driver override (native, claude-code, codex, opencode, muse, acp). Without it: what new chats have on the computer it runs on'),
+    model: z.string().optional().describe('Optional model override for the child subagent. Without it: the default model of the computer it runs on'),
   };
   const delegateTool: CoreToolDefinition<{
     title: string;

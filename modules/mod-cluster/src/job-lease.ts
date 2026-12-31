@@ -108,6 +108,8 @@ export interface JobHeartbeatFrame {
   readonly paused?: true | undefined;
   /** The `issuedAt` of the last Pause or Resume the worker's machine has followed. */
   readonly followed?: number | undefined;
+  /** The program and the model the agent has on the worker's machine. */
+  readonly worksWith?: unknown;
   readonly sentAt: number;
 }
 

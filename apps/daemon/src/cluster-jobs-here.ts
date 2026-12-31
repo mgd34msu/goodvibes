@@ -31,6 +31,7 @@ import type {
 import { leftOff } from './after-restart.ts';
 import { deleteSessionCeiling, stepCallStorage } from './auth-principals.ts';
 import { changeLevelOf } from './chat-level.ts';
+import { programOf } from './chats-elsewhere.ts';
 import { OutputsWantedSchema, replyThere, type KeptOutput, type ReplyThere } from './cluster-agent-replies.ts';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
 import { CiRepairSchema, type CiRepair } from './cluster-ci-failures.ts';
@@ -881,6 +882,7 @@ export class JobsHere {
     const { frame } = job;
     this.leases.keepOwnLease(frame.jobId, frame.workerNodeId);
     job.saidToAsk = job.questions.isAsking();
+    const works = job.agentSessionId === undefined ? undefined : this.daemon.sink.getSession(job.agentSessionId);
     const isSent = this.send(frame.ownerNodeId, {
       kind: 'job.heartbeat',
       jobId: frame.jobId,
@@ -890,6 +892,7 @@ export class JobsHere {
       ...(job.saidToAsk ? { waitingForUser: true as const } : {}),
       ...(this.isPaused(job) ? { paused: true as const } : {}),
       ...(job.followed !== undefined ? { followed: job.followed } : {}),
+      ...(works ? { worksWith: programOf(this.daemon, works) } : {}),
       sentAt: this.daemon.clockNow(),
     });
     if (!isSent) job.isBehind = true;

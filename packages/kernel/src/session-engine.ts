@@ -358,6 +358,8 @@ interface HeldSession {
   readonly waiting: (() => void)[];
   /** The messages sent to it, by id. */
   readonly sent: string[];
+  /** Its queue was to go on. */
+  isQueueNext?: boolean;
 }
 
 /** The title of a session nobody has named. */
@@ -1205,14 +1207,14 @@ export class SessionEngine {
     else goOn();
   }
 
-  private letTurnsBegin(sessionId: string, { waiting, sent }: HeldSession): void {
+  private letTurnsBegin(sessionId: string, { waiting, sent, isQueueNext = false }: HeldSession): void {
     for (const goOn of waiting) {
       try { goOn(); } catch { /* it takes nothing from what was done before it, nor from the others */ }
     }
     // A turn that had not begun yet when this was held.
     void this.drainOutbox();
     // While GoodVibes starts, what a restart cut off is first, and then all queues go on.
-    if (sent.length === 0 || this.bootDrainDeferred || this.disposed || this.sink.isClosed() || this.drainSessionQueue(sessionId)) return;
+    if ((sent.length === 0 && !isQueueNext) || this.bootDrainDeferred || this.disposed || this.sink.isClosed() || this.drainSessionQueue(sessionId)) return;
     // One that the user has stopped does not go on by itself, but takes what is sent to it.
     const session = this.sink.getSession(sessionId);
     if (session?.status !== 'idle' || !this.mayTurnBegin(sessionId)) return;
@@ -2222,8 +2224,9 @@ export class SessionEngine {
   drainSessionQueue(sessionId: string): boolean {
     if (this.disposed || this.sink.isClosed()) return false;
     const mayBegin = this.mayBegin?.(sessionId) !== false;
-    if (this.held.has(sessionId)) {
-      this.whenTurnsMayBegin(sessionId, () => { this.drainSessionQueue(sessionId); });
+    const held = this.held.get(sessionId);
+    if (held) {
+      held.isQueueNext = true;
       return false;
     }
     if (!mayBegin || this.isSessionPaused?.(sessionId)) return false;

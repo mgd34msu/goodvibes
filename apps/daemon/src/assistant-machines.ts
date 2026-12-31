@@ -770,15 +770,13 @@ export class GroupAssistant implements AssistantMachines {
     const others = this.others(svc);
     if (own.size === 0 && left.size === 0 && !others.some(({ tookOver }) => tookOver)) return;
     const leaving: { readonly on: string; readonly ids: ReadonlySet<string> }[] = [];
-    for (const { nodeId, isHere, tookOver = [] } of others) {
+    for (const { nodeId, isHere, tookOver = [], left: leftThere = [] } of others) {
       const ids = tookOver.filter((id) => {
-        if (left.has(id)) return false;
-        if (!own.has(id)) return true;
-        // Two have taken over the same. The one that keeps the assistant goes on with it.
-        if (this.place === 'here' && isHere) return false;
-        const isOurs = this.place === 'here' || (!isHere && this.own < nodeId);
-        if (isOurs) left.add(id);
-        return !isOurs;
+        if (!own.has(id)) return !left.has(id);
+        // Two have taken over the same. The one that keeps the assistant goes on with it and says so. Only then the other one leaves it.
+        if (leftThere.includes(id)) return !left.has(id) || nodeId < this.own;
+        if (!isHere && (this.place === 'here' || this.own < nodeId)) left.add(id);
+        return false;
       });
       if (ids.length === 0) continue;
       leaving.push({ on: machineName(svc, nodeId), ids: new Set(ids) });

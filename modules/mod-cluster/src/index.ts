@@ -582,6 +582,7 @@ export class ClusterService {
       heardAt: (nodeId) => this.coordinator.listNodes().find(({ id }) => id === nodeId)?.lastHeartbeatAt ?? 0,
       linked: () => this.connectedPeerIds(),
       answering: () => this.answeringPeerIds(),
+      isHeard: (nodeId) => this.copies.isHeard('group', nodeId),
     });
     this.clocks = new MachineClocks({
       nodeId: this.group.nodeId,
@@ -794,6 +795,7 @@ export class ClusterService {
         this.clocks.tell();
         this.copies.met(peerId);
         this.known.met(peerId);
+        void this.copies.untilHeard('group', peerId).then(() => { if (!this.disposed) this.known.heard(); });
         this.group.announceLeads();
         // It may be the first of a group that has just been made.
         this.tellNetworkCards();

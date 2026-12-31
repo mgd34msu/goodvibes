@@ -81,6 +81,8 @@ export interface KnownMachinesPort {
   linked(): readonly string[];
   /** Those of them that would still have what they lead. */
   answering(): readonly string[];
+  /** Whether all rows of that linked machine have come since it was linked. */
+  isHeard(nodeId: string): boolean;
 }
 
 export class KnownMachines {
@@ -132,6 +134,11 @@ export class KnownMachines {
     for (const comer of [...this.comers]) comer(nodeId);
   }
 
+  /** What that linked machine says of its links is as it is now. */
+  heard(): void {
+    this.tellWatchers();
+  }
+
   /** Called when a machine is linked with this one again. Gives the way to stop. */
   onMet(listener: (nodeId: string) => void): () => void {
     this.comers.add(listener);
@@ -180,6 +187,8 @@ export class KnownMachines {
     if (linked.includes(nodeId)) return nodeId;
     if (nodeId === this.port.nodeId || !this.port.isMember(nodeId)) return undefined;
     return linked.find((over) => {
+      // What it said before it was linked again is of a time when others may still have been on.
+      if (!this.port.isHeard(over)) return false;
       const theirs = this.port.rows.get(LINKS_KIND, over)?.value;
       return Array.isArray(theirs) && theirs.includes(nodeId);
     });
@@ -208,7 +217,7 @@ export class KnownMachines {
     const { promise: isThere, resolve: come } = Promise.withResolvers<void>();
     const comeIfOn = (): void => { if (this.isOn(nodeId)) come(); };
     const stopHearing = this.onMet(comeIfOn);
-    const stopTaking = this.port.rows.onTaken(LINKS_KIND, comeIfOn);
+    const stopWatching = this.onWays(comeIfOn);
     signal?.addEventListener('abort', () => come(), { once: true });
     try {
       for (let left = COMES_WITHIN_MS; left > 0 && !this.isOn(nodeId) && !signal?.aborted; left -= SIGNAL_EVERY_MS) {
@@ -222,7 +231,7 @@ export class KnownMachines {
       }
     } finally {
       stopHearing();
-      stopTaking();
+      stopWatching();
     }
     return { is: this.isOn(nodeId) ? 'on' : 'called' };
   }
@@ -275,7 +284,11 @@ export class KnownMachines {
 
   /** To be called every few seconds: no event says that a linked machine has fallen silent. */
   noticeSilence(): void {
-    if (this.port.isInGroup() && this.putLinks()) for (const watcher of [...this.watchers]) watcher();
+    if (this.port.isInGroup() && this.putLinks()) this.tellWatchers();
+  }
+
+  private tellWatchers(): void {
+    for (const watcher of [...this.watchers]) watcher();
   }
 
   /** Tells the others which machines can be reached over this one. One that says nothing any more can't, though its link is still open. */
@@ -287,6 +300,6 @@ export class KnownMachines {
     if (!this.port.isInGroup()) return;
     this.putLinks(lost);
     // By then a lost link doesn't count any more.
-    queueMicrotask(() => { for (const watcher of [...this.watchers]) watcher(); });
+    queueMicrotask(() => this.tellWatchers());
   }
 }

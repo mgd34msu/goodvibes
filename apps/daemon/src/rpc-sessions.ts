@@ -2459,6 +2459,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             ? `Unified diff:\n\`\`\`diff\n${p.gitDiff.unifiedDiff}\n\`\`\``
             : '',
         ].filter(Boolean).join('\n');
+        // The clock of the machine it comes from can be ahead.
+        const createdAt = Math.max(now + idx + persistedCheckpointCount, ...p.messages.slice(-1).map((m) => m.createdAt ?? 0));
         batch.push({
           sessionId: created.id,
           event: {
@@ -2470,8 +2472,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
               role: 'user',
               content: diffSummary,
               deliveryState: 'sent',
-              createdAt: now + idx + persistedCheckpointCount,
-              updatedAt: now + idx + persistedCheckpointCount,
+              createdAt,
+              updatedAt: createdAt,
             },
           },
         });

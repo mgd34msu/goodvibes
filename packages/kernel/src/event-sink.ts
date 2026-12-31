@@ -1792,10 +1792,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         const sessRow = this.db.query<{ status: string }, [string]>('SELECT status FROM sessions WHERE id = ?').get(event.sessionId);
         if (sessRow?.status === 'closed' || sessRow?.status === 'suspended') break;
         const userRow = event.userMessageId
-          ? this.db.query<{ id: string; branch_id: string | null }, [string, string]>(
-              'SELECT id, branch_id FROM messages WHERE session_id = ? AND id = ?',
+          ? this.db.query<{ id: string; branch_id: string | null; created_at: number }, [string, string]>(
+              'SELECT id, branch_id, created_at FROM messages WHERE session_id = ? AND id = ?',
             ).get(event.sessionId, event.userMessageId)
           : null;
+        const createdAt = Math.max(now, userRow?.created_at ?? 0);
         const effectiveBranchId = event.branchId ?? userRow?.branch_id ?? null;
         // A reply that begins again stays where it is, and something can stand below it by now.
         const endsBranch = !leadsToLeaf(this.db, event.sessionId, event.assistantMessageId);
@@ -1811,7 +1812,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
             parent_id = COALESCE(messages.parent_id, excluded.parent_id), branch_id = COALESCE(excluded.branch_id, messages.branch_id),
             role = excluded.role, content = excluded.content, driver_id = excluded.driver_id,
             delivery_state = excluded.delivery_state, tools_json = excluded.tools_json, updated_at = excluded.updated_at
-        `).run(event.assistantMessageId, event.sessionId, event.turnId, userRow ? event.userMessageId : null, effectiveBranchId, event.driverId, event.sessionId, now, now);
+        `).run(event.assistantMessageId, event.sessionId, event.turnId, userRow ? event.userMessageId : null, effectiveBranchId, event.driverId, event.sessionId, createdAt, createdAt);
         this.transcript.restarted(event.assistantMessageId);
         break;
       }
@@ -2927,16 +2928,23 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return undefined;
   }
 
-  /** A message as the newest of the conversation shown, which can be one of several branches. */
+  /**
+   * A message as the newest of the conversation shown, which can be one of several branches. Messages stand in the order of their
+   * times, so it is never older than the one above it, also when the clock was set back.
+   */
   asNewestMessage(message: MessageRecord): CommitEntry[] {
     const session = this.getSession(message.sessionId);
     const parentId = newestMessageId(this.db, message.sessionId);
-    const branchId = parentId ? this.getMessage(parentId)?.branchId : undefined;
+    const parent = parentId ? this.getMessage(parentId) : undefined;
+    const branchId = parent?.branchId;
+    const createdAt = Math.max(message.createdAt, parent?.createdAt ?? 0);
     return [
       {
         event: {
           type: 'message.upserted',
-          message: { ...message, ...(parentId ? { parentId } : {}), ...(branchId ? { branchId } : {}) },
+          message: {
+            ...message, ...(parentId ? { parentId } : {}), ...(branchId ? { branchId } : {}), createdAt, updatedAt: Math.max(message.updatedAt, createdAt),
+          },
         },
         sessionId: message.sessionId,
       },

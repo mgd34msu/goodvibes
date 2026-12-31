@@ -1,5 +1,5 @@
 /** A reply that takes in what the user writes while it runs, and goes on below that. */
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, setSystemTime, test } from 'bun:test';
 import type { MessageRecord } from '@goodvibes/contracts';
 import { PolicyGate } from '@goodvibes/policy';
 import { EventSink } from './event-sink.ts';
@@ -25,6 +25,8 @@ async function running(sink: EventSink) {
 }
 
 const lines = (messages: readonly MessageRecord[]): string[] => messages.map(({ role, content }) => `${role}: ${content}`);
+
+afterEach(() => { setSystemTime(); });
 
 describe('a reply that goes on below a message', () => {
   test('what it had said stays above, and a tool that still runs gets its result there', async () => {
@@ -92,6 +94,27 @@ describe('a reply that goes on below a message', () => {
     expect(lines(messages)).toEqual(['user: Build it.', 'user: With tests.', 'assistant: I do both.', 'user: What is 2 + 2?', 'assistant: ']);
     expect(messages.map(({ parentId }) => parentId)).toEqual([undefined, ...messages.slice(0, -1).map(({ id }) => id)]);
     expect(messages[2]?.tools).toMatchObject([{ callId: 'call_1', status: 'cancelled' }]);
+    engine.dispose();
+    sink.close();
+  });
+
+  test('all stands in the order it was written in, also when the clock is set back meanwhile', async () => {
+    const start = Date.now();
+    setSystemTime(start);
+    const sink = new EventSink(':memory:');
+    const { engine, sessionId, turnId, first, write, end } = await running(sink);
+    write('more', 'With tests.');
+    engine.goOnBelow(sessionId, turnId);
+    engine.emitDelta(sessionId, turnId, first, 'I do both.');
+    write('sum', 'What is 2 + 2?');
+    engine.goOnBelow(sessionId, turnId);
+    engine.settleTurnCompleted(sessionId, turnId, first, '4.');
+    setSystemTime(start - 3_600_000);
+    engine.sendMessage(sessionId, 'Thanks.');
+    end();
+    expect(lines(sink.listMessages(sessionId))).toEqual([
+      'user: Build it.', 'user: With tests.', 'assistant: I do both.', 'user: What is 2 + 2?', 'assistant: 4.', 'user: Thanks.', 'assistant: ',
+    ]);
     engine.dispose();
     sink.close();
   });

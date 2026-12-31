@@ -81,6 +81,7 @@ GoodVibes has an assistant of its own now: one lasting chat with an agent that a
 - **Issues at Bitbucket**: The side panel no longer shows an error for them. Bitbucket has had none since August 20, 2026.
 - **After you stop an agent on another machine**, the messages that wait in its chat go out. Before, they stayed there.
 - **How long an agent on another machine worked** is right also when the link to that machine was lost meanwhile. Before, the time until the link was back counted too.
+- **When the clock of your computer is set back**, new messages stand below the ones before them. Before, they appeared above them until the clock had caught up.
 - **How long a step, a reply, a hook or an SSH command has been running** is right also where the clock of your phone or browser differs from that of the computer GoodVibes runs on. Before, it was wrong by that difference.
 - **Home Assistant** continues the same conversation in the same chat, also after a restart. Before, every sentence began a new chat.
 - **Contracts**: A task can't be completed before the ones it depends on, and an order that goes in a circle is refused. Both say the reason.

@@ -1350,6 +1350,7 @@ export function applySessionEvent(
       const prev = getOwn(state.messagesBySession, ev.sessionId) ?? [];
       const restarted = prev.find((m) => m.id === ev.assistantMessageId);
       const branchId = ev.branchId ?? restarted?.branchId;
+      const at = Math.max(effectiveTs, prev.find((m) => m.id === ev.userMessageId)?.createdAt ?? 0);
       const reply: MessageRecord = {
         id: ev.assistantMessageId,
         sessionId: ev.sessionId,
@@ -1363,8 +1364,8 @@ export function applySessionEvent(
         tools: [],
         parts: [],
         ...(session?.model ? { model: session.model } : {}),
-        createdAt: restarted?.createdAt ?? effectiveTs,
-        updatedAt: effectiveTs,
+        createdAt: restarted?.createdAt ?? at,
+        updatedAt: at,
       };
       const nextThinking = deleteOwnRecordEntry(state.thinkingByMessage, ev.assistantMessageId);
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);

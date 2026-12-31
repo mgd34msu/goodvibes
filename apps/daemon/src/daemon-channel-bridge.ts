@@ -831,21 +831,16 @@ export function createDaemonChannelBridge(deps: {
       if (holdReason !== undefined) {
         if (isNewlyBoundSession) lockOutsideSession(lockedTargetSessionId, chat);
         // Fail closed: quarantine held channel sender/content without killing any active turn or injecting into a model turn
-        sink.commit([{
+        const now = Date.now();
+        sink.commit(sink.asNewestMessage({
+          id: `ch_hold_${randomUUID()}`,
           sessionId: lockedTargetSessionId,
-          event: {
-            type: 'message.upserted',
-            message: {
-              id: `ch_hold_${randomUUID()}`,
-              sessionId: lockedTargetSessionId,
-              role: 'system',
-              content: `[Inbound channel "${msg.channelId}" message from ${safeSender} quarantined by security screening: ${holdReason}]`,
-              deliveryState: 'sent',
-              createdAt: Date.now(),
-              updatedAt: Date.now(),
-            },
-          },
-        }]);
+          role: 'system',
+          content: `[Inbound channel "${msg.channelId}" message from ${safeSender} quarantined by security screening: ${holdReason}]`,
+          deliveryState: 'sent',
+          createdAt: now,
+          updatedAt: now,
+        }));
         return true;
       }
       const attachments = await attachFiles(dataDir, lockedTargetSessionId, files);

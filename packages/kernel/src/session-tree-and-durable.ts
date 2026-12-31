@@ -1415,11 +1415,15 @@ export function appendMessageWithBridge(
     if (sess?.status === 'closed') throw new Error(CHAT_IS_CLOSED);
     const fallbackParentId = sess?.activeLeafId ?? newestMessagesInDb(bridge.db, input.sessionId).next().value?.id;
     const parentId = input.parentId ?? fallbackParentId;
+    // As with `asNewestMessage`: the clock can have been set back since the one above.
+    const above = parentId === undefined ? undefined
+      : bridge.db.query<{ created_at: number }, [string, string]>('SELECT created_at FROM messages WHERE session_id = ? AND id = ?').get(input.sessionId, parentId);
+    const createdAt = input.createdAt ?? Math.max(now, above?.created_at ?? 0);
     message = {
       ...input,
       ...(parentId ? { parentId } : {}),
-      createdAt: input.createdAt ?? now,
-      updatedAt: input.updatedAt ?? now,
+      createdAt,
+      updatedAt: input.updatedAt ?? Math.max(now, createdAt),
     };
     const events: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = [
       { sessionId: message.sessionId, event: { type: 'message.upserted', message } },

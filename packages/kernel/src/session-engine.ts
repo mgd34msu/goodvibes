@@ -1562,6 +1562,8 @@ export class SessionEngine {
         : (activeLeaf && activeLeaf.sessionId === session.id ? activeLeaf : undefined) ?? this.sink.lastMessage(session.id);
     // A second beginning of the chat has to say that nothing comes before it.
     const activeBranchId = parentMessage?.branchId ?? (beginsBranch && !parentMessage ? randomUUID() : undefined);
+    // As with `asNewestMessage`: the clock can have been set back since the one above.
+    const createdAt = Math.max(now, parentMessage?.createdAt ?? 0);
     const userMessage = {
       id: userMessageId, sessionId: session.id, turnId,
       ...(parentMessage ? { parentId: parentMessage.id } : {}),
@@ -1570,7 +1572,7 @@ export class SessionEngine {
       ...(resolvedAttachments && resolvedAttachments.length > 0 ? { attachments: [...resolvedAttachments] } : {}),
       ...(ownTurn && !ownTurn.isTyped ? { ownTurn: storedOwnTurn(ownTurn.reason) } : {}),
       ...(happened ? { happened } : {}),
-      createdAt: now, updatedAt: now,
+      createdAt, updatedAt: createdAt,
     } satisfies MessageRecord;
     const events: CommitEntry[] = after === undefined ? [] : [this.sink.rewindEntry(session.id, after)];
     const goesOnFrom = this.pausedTurns.take(session.id)?.turnId;

@@ -16,13 +16,11 @@ import {
   X,
 } from 'lucide-react';
 import {
-  AGENT_WORDS,
   describeLeftAlone,
   elsewhereLine,
   fleetNodeStatus,
   folderOfChat,
   isNotInstalled,
-  nameOfProgram,
   stateWords,
   type ClientRuntimeState,
   type GoodVibesClient,
@@ -30,7 +28,7 @@ import {
   type RestoreAnswer,
 } from '@goodvibes/client-runtime';
 import {
-  agentsInOrder, controlAgent, endedAgents, isOnlyWatched, isPlaced, listedAgents, startAgent, tellAgent, type NewAgent,
+  aboutAgent, agentsInOrder, controlAgent, endedAgents, isOnlyWatched, isPlaced, listedAgents, modelOfNewAgent, startAgent, tellAgent, type NewAgent,
 } from '@goodvibes/client-runtime/agents-at-work';
 import { firstChars, isAtWork, isBranchName, mayCall, shortTitle, toBranchName, type DriverId, type FleetNodeRecord, type StageResult } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
@@ -57,6 +55,7 @@ import {
   type PreviewTunnelClientHandle,
   type PreviewTunnelState,
 } from '../lib/preview-tunnel-client.ts';
+import { useAgentModels } from '../lib/agent-models.ts';
 import { useOtherMachines, useOutsideAgents } from '../lib/machines.ts';
 import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
 import { hasInspectorTab, mayDoEverything } from '../lib/rights.ts';
@@ -69,6 +68,7 @@ import { useTypedFor } from '../lib/typed-for.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
 import type { WayIn } from '../lib/work-deeplink.ts';
+import { AgentModelChoice } from './AgentModelChoice.tsx';
 import { CommitBox } from './CommitBox.tsx';
 import { DiffFileCard, type BegunComment } from './DiffFileCard.tsx';
 import { ForgeCards } from './ForgeCards.tsx';
@@ -206,14 +206,19 @@ export function InspectorPanels(props: {
   const [delegateTitle, setDelegateTitle] = useTypedFor('typed.fleet.title', agentIn, '');
   const [delegatePrompt, setDelegatePrompt] = useTypedFor('typed.fleet.task', agentIn, '');
   const [chosenDriver, setDelegateDriver] = usePlaceState<DriverId | undefined>('typed.fleet.program', undefined);
-  const delegateDriver = chosenDriver ?? state.defaultDriver;
+  const { models: agentModels } = useAgentModels(client, state.connection === 'connected', state.listChanges?.agentModels, activeTab === 'fleet');
+  const ofNewAgent = modelOfNewAgent(agentModels, state.defaultDriver, chosenDriver);
+  const delegateDriver = ofNewAgent.driverId;
+  /** Only for the program it was chosen for */
+  const [chosenModel, setDelegateModel] = usePlaceState<{ readonly driverId: DriverId; readonly model: string | undefined } | undefined>('typed.fleet.model', undefined);
+  const delegateModel = chosenModel?.driverId === delegateDriver ? chosenModel.model : ofNewAgent.model;
   const [delegateTargetNodeId, setDelegateTargetNodeId] = useTypedFor('typed.fleet.computer', agentIn, '');
   const [delegateRequiredCaps, setDelegateRequiredCaps] = useTypedFor('typed.fleet.needs', agentIn, '');
   const [delegateFallbackLocal, setDelegateFallbackLocal] = useTypedFor('typed.fleet.mayRunHere', agentIn, true);
   const otherMachines = useOtherMachines(client, state.connection === 'connected', state.listChanges?.machines, activeTab === 'fleet');
   useOutsideAgents(client, state.connection === 'connected', activeTab === 'fleet');
   const newAgent: NewAgent = {
-    title: delegateTitle, task: delegatePrompt, driverId: delegateDriver,
+    title: delegateTitle, task: delegatePrompt, driverId: delegateDriver, model: delegateModel,
     machineId: delegateTargetNodeId, needs: delegateRequiredCaps, canRunHere: delegateFallbackLocal,
   };
   const isNewAgentPlaced = otherMachines.machines.length > 0 && isPlaced(newAgent);
@@ -909,7 +914,7 @@ export function InspectorPanels(props: {
                       </div>
                     </div>
                     <div className="gv-muted" style={{ fontSize: 12 }}>
-                      {AGENT_WORDS[node.kind]}{node.driverId ? ` · ${nameOfProgram(node.driverId)}` : ''}
+                      {aboutAgent(state, node)}
                     </div>
                     {node.sessionId && elsewhereLine(state, node.sessionId) && (
                       <div role="status" style={{ fontSize: 12 }}>{elsewhereLine(state, node.sessionId)}</div>
@@ -1040,7 +1045,7 @@ export function InspectorPanels(props: {
                   )}
                 </div>
               )}
-              <div className="gv-row-between">
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 6 }}>
                 <ProgramChoice
                   label="Program of the new agent"
                   client={client}
@@ -1050,6 +1055,16 @@ export function InspectorPanels(props: {
                   value={delegateDriver}
                   onChange={setDelegateDriver}
                 />
+                <AgentModelChoice
+                  client={client}
+                  models={agentModels}
+                  driverId={delegateDriver}
+                  model={delegateModel}
+                  reasoningEffort={state.reasoningEffort ?? 'auto'}
+                  onChange={(model) => setDelegateModel({ driverId: delegateDriver, model })}
+                />
+              </div>
+              <div className="gv-row" style={{ justifyContent: 'flex-end' }}>
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"

@@ -61,6 +61,7 @@ import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PairDevice } from './PairDevice.tsx';
 import { ProgramSetupLine, useProgramSetups } from './ProgramSetup.tsx';
 import { ProgramAccounts } from './ProgramAccounts.tsx';
+import { AgentModels } from './AgentModels.tsx';
 import { DefaultModel } from './DefaultModel.tsx';
 import { ProgramChoice } from './ProgramChoice.tsx';
 import { HistorySize, ProgramSwitches } from './ProgramSwitches.tsx';
@@ -664,7 +665,7 @@ export function SettingsModal(props: {
                 <div className="gv-card">
                   <strong>New chats and agents</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
-                    They begin with this program and this model, and keep them when you change it here. What you choose in a chat becomes this too.
+                    New chats begin with this program and this model, and agents too as long as there are no models for agents below. They keep them when you change it here. What you choose in a chat becomes this too.
                   </div>
                   <ProgramChoice
                     label="Program for new chats"
@@ -693,6 +694,14 @@ export function SettingsModal(props: {
                     />
                   )}
                 </div>
+
+                <AgentModels
+                  client={client}
+                  state={state}
+                  reasoningEffort={reasoningEffort}
+                  onChange={(change) => callWithStepUp('agents.changeModels', change)}
+                  onError={notifyRpcErr}
+                />
 
                 <div className="gv-card">
                   <strong>Programs by provider</strong>

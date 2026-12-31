@@ -794,6 +794,7 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
       {
         'fleet.pause': () => ({ ok: true }),
         'fleet.resume': () => ({ ok: true }),
+        'agents.models': () => ({ models: [] }),
         'delegate.spawn': () => ({ sessionId: 'sess_remote_1', hostNodeId: 'gpu-box' }),
         'cluster.listNodes': () => ({ nodes: [{ id: 'gpu-box', label: 'Workshop', online: true, draining: false }], thisId: 'here' }),
         'git.status': () => ({ branch: 'main', dirty: false, totalAdditions: 0, totalDeletions: 0, files: [] }),

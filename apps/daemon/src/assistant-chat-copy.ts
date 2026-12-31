@@ -26,6 +26,7 @@ import type { AssistantStore, LiveKind, LiveRows } from '@goodvibes/mod-assistan
 import { assistantFolder } from '@goodvibes/sandbox';
 import { attachmentFilesDir } from './attachment-files.ts';
 import type { DaemonContext } from './daemon-context.ts';
+import { isCallAtWork } from './own-turns.ts';
 
 /** How often it goes to the other machines while a reply grows. A long one goes less often, so that it doesn't fill a slow line. */
 const EVERY_MS = 300;
@@ -575,5 +576,5 @@ const isPrompt = (value: unknown): value is OfClock<OneUseSecretPromptRecord> =>
 const hasMark = (value: unknown, mark: 'isAside' | 'isCutOff'): boolean => (
   value !== null && typeof value === 'object' && (value as Readonly<Record<string, unknown>>)[mark] === true);
 const isAtWork = (message: MessageRecord | undefined): boolean => (
-  message !== undefined && (message.deliveryState === 'streaming' || message.tools?.some(({ status }) => status === 'running') === true));
+  message !== undefined && (message.deliveryState === 'streaming' || message.tools?.some((call) => isCallAtWork(message, call)) === true));
 const writtenAt = ({ value }: Change): number => (isCopiedRow(value) ? Number(value.row['created_at']) : 0);

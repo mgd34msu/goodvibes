@@ -21,7 +21,7 @@ import {
 import { doInSteps } from '@goodvibes/sandbox';
 import { imagesOfCall, type ReadImage } from '@goodvibes/tools-core';
 import { withAttachedTexts } from './attachment-files.ts';
-import { isWrittenElsewhere, WRITTEN_ELSEWHERE, WRITTEN_UNASKED } from './own-turns.ts';
+import { isCallAtWork, isWrittenElsewhere, WRITTEN_ELSEWHERE, WRITTEN_UNASKED } from './own-turns.ts';
 import { keepSeenFile, readSeenFile, withContentsNow } from './seen-files.ts';
 
 /** A message for the model as it is kept: without what the store has in another place. */
@@ -409,7 +409,7 @@ function fromReply(sink: EventSink, reply: MessageRecord, keptCalls: ReadonlySet
 
 function resultOf(sink: EventSink, reply: MessageRecord, call: ToolActivitySummary): ConversationMessage {
   const output = reply.turnId === undefined ? undefined : outputOf(sink, { sessionId: reply.sessionId, turnId: reply.turnId }, call.callId);
-  const isAtWork = call.status === 'running';
+  const isAtWork = isCallAtWork(reply, call);
   const failed = !isAtWork && (call.status !== 'done' || call.error !== undefined);
   // Without a result or an error the details of a call only say what it was to do.
   const result = output || call.error || (isAtWork ? 'It is still at work.' : failed ? 'It did not finish.' : call.detail ?? '');

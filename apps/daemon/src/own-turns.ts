@@ -10,6 +10,7 @@ import {
   type AttachmentRecord,
   type DriverId,
   type MessageRecord,
+  type ToolActivitySummary,
 } from '@goodvibes/contracts';
 import type { DriverOwnTurn, DriverOwnTurnContent, DriverTypedMessage } from '@goodvibes/driver-core';
 import type { EventSink, OwnTurnOwner, OwnTurnRequest, SessionEngine, TurnExecutionContext } from '@goodvibes/kernel';
@@ -57,6 +58,10 @@ export const WRITTEN_UNASKED = '[Nobody asked for this. You had looked at someth
 /** Two machines that couldn't reach each other have both gone on with the chat, and the other one is still at this reply. */
 export const isWrittenElsewhere = ({ role, deliveryState, turnId }: MessageRecord, activeTurnId: string | undefined): boolean => (
   role === 'assistant' && deliveryState === 'streaming' && turnId !== undefined && turnId !== activeTurnId);
+
+/** A call that was open when its reply was cut off stays running in the store, and isn't at work any more. */
+export const isCallAtWork = ({ deliveryState }: MessageRecord, { status, goesOn }: ToolActivitySummary): boolean => (
+  status === 'running' && (deliveryState === 'streaming' || goesOn === true));
 
 /** What the model is told of such a reply. */
 export const WRITTEN_ELSEWHERE = '[You are still at work on this reply on another computer, as that one and this one could not reach each other when it began. It goes on there to its end, and then it stands here. So do nothing of it here.]';

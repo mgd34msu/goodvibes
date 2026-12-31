@@ -87,7 +87,9 @@ import {
   type PromptCacheWarmerUpdate,
 } from './prompt-cache.ts';
 import {
+  abortableSleep,
   CONTEXT_REFUSAL_STATUSES,
+  delayBeforeRetry,
   extractStatedContextLimit,
   isContextSizeExceededError,
   isTooLongWithoutNumbers,
@@ -141,6 +143,7 @@ import {
   answerAs,
   askForForm,
   GO_ON_FROM_CUT,
+  GO_ON_FROM_LOST,
   MAX_FORM_REPAIRS,
   WishKeeper,
   type AskedAnswer,
@@ -1434,6 +1437,8 @@ export class NativeAgentDriver implements AgentDriver {
         let turnProactiveCompactionCount = 0;
         let proactiveCompactionSuppressedThisTurn = false;
         let completionRepairsUsed = 0;
+        /** So many answers in a row broke off in their middle. */
+        let lostAnswers = 0;
         let pendingRepairContext: string | undefined;
         let needsSemanticRepairSeparator = false;
         let toolsExecutedThisTurn = false;
@@ -2255,6 +2260,26 @@ export class NativeAgentDriver implements AgentDriver {
               }
               const resolvedProvider = parseProviderModel(resolvedModel, this.getCustomProviderIds()).provider;
               const primaryProv = normalizeHealthProviderKey(resolvedProvider ?? endpoint.kind);
+              // The first answer begins anew when it breaks off. After that the reply has done something, so it goes on from where it stopped.
+              const lostDelay = deliveredOutput && round > 0 && round + 1 < lastRound && lostAnswers < retryOpts.maxRetries
+                ? delayBeforeRetry(primaryErr, lostAnswers, { initialDelayMs: retryOpts.baseDelayMs })
+                : undefined;
+              if (lostDelay !== undefined) {
+                lostAnswers += 1;
+                pendingRepairContext = activeRepairContext;
+                noteOutcome(primaryProv, primaryErr);
+                if (unfinishedText.trim()) {
+                  appendFullText(unfinishedText);
+                  answerSoFar += unfinishedText;
+                  addAnswer({ id: nextMessageId(), content: unfinishedText });
+                  const goOnId = nextMessageId();
+                  history.push({ id: goOnId, turnMessageId: turnAssistantMessageId, role: 'user', written: '', content: GO_ON_FROM_LOST });
+                  pendingRepairUserMessageId = goOnId;
+                }
+                unfinishedText = '';
+                await abortableSleep(lostDelay, localAbort.signal);
+                continue;
+              }
               let recoveredFromPrimary: ParsedLlmResponse | undefined;
               let effectivePrimaryErr: unknown = primaryErr;
 
@@ -2603,6 +2628,7 @@ export class NativeAgentDriver implements AgentDriver {
             }
 
             stoppedFor = undefined;
+            lostAnswers = 0;
 
             if (res.usage && !recoveredUsageAccounted) {
               accountRoundUsage(res.usage, resolvedModel, activeWireMessageCount, preCallMutationSeq);

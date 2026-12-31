@@ -40,6 +40,8 @@ export const askForForm = (wrong: string): string =>
 
 export const GO_ON_FROM_CUT = '[Completion Repair] Your previous response was truncated at the token limit. Continue seamlessly from exactly where you stopped without repeating earlier text.';
 
+export const GO_ON_FROM_LOST = '[Completion Repair] The connection was lost in the middle of your previous response. Continue seamlessly from exactly where it stopped without repeating earlier text.';
+
 export interface ModelCallbacks {
   readonly onDelta: (delta: string) => void;
   readonly onThinkingDelta?: ((delta: string) => void) | undefined;

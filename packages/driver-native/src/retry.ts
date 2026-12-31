@@ -291,7 +291,7 @@ function createAbortError(signal?: AbortSignal): Error {
   return err;
 }
 
-function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) {
     return signal?.aborted ? Promise.reject(createAbortError(signal)) : Promise.resolve();
   }
@@ -312,14 +312,12 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-export async function withRetry<T>(
-  operation: (attempt: number) => Promise<T>,
-  options: RetryPolicyOptions = {},
-): Promise<T> {
-  const rawMaxRetries = options.maxRetries !== undefined && Number.isFinite(options.maxRetries)
-    ? options.maxRetries
-    : DEFAULT_MAX_RETRIES;
-  const maxRetries = Math.max(0, Math.min(100, Math.floor(rawMaxRetries)));
+/** How long to wait before a request goes out once more. Undefined when that is of no use after this failure. `attempt` counts those there were, from 0. */
+export function delayBeforeRetry(
+  err: unknown,
+  attempt: number,
+  options: Pick<RetryPolicyOptions, 'initialDelayMs' | 'maxDelayMs' | 'maxHonouredRetryAfterMs' | 'jitterImpl'> = {},
+): number | undefined {
   const rawInitialDelay = options.initialDelayMs !== undefined && Number.isFinite(options.initialDelayMs)
     ? options.initialDelayMs
     : DEFAULT_INITIAL_RETRY_DELAY_MS;
@@ -331,8 +329,26 @@ export async function withRetry<T>(
   const maxRetryAfter = options.maxHonouredRetryAfterMs !== undefined && Number.isFinite(options.maxHonouredRetryAfterMs)
     ? Math.max(0, options.maxHonouredRetryAfterMs)
     : MAX_HONOURED_RETRY_AFTER_MS;
-  const sleeper = options.sleepImpl ?? abortableSleep;
   const jitter = options.jitterImpl ?? ((maxExclusive: number) => (maxExclusive <= 1 ? 0 : randomInt(0, maxExclusive)));
+
+  const { retryable, category, statusCode, retryAfterMs } = classifyProviderFailure(err);
+  if (!retryable || category === 'billing' || statusCode === 402) return undefined;
+  if (retryAfterMs !== undefined && retryAfterMs > maxRetryAfter) return undefined;
+  const jitterWindow = initialDelayMs > 0 ? Math.max(1, Math.floor(initialDelayMs) + 1) : 0;
+  const jitterMs = jitterWindow > 0 ? jitter(jitterWindow) : 0;
+  const backoffMs = Math.min(initialDelayMs * (2 ** attempt) + jitterMs, maxDelayMs);
+  return retryAfterMs !== undefined ? Math.max(backoffMs, retryAfterMs) : backoffMs;
+}
+
+export async function withRetry<T>(
+  operation: (attempt: number) => Promise<T>,
+  options: RetryPolicyOptions = {},
+): Promise<T> {
+  const rawMaxRetries = options.maxRetries !== undefined && Number.isFinite(options.maxRetries)
+    ? options.maxRetries
+    : DEFAULT_MAX_RETRIES;
+  const maxRetries = Math.max(0, Math.min(100, Math.floor(rawMaxRetries)));
+  const sleeper = options.sleepImpl ?? abortableSleep;
 
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
@@ -354,20 +370,8 @@ export async function withRetry<T>(
       if (options.signal?.aborted) throw err;
       if (options.canRetry && !options.canRetry()) throw err;
 
-      const classified = classifyProviderFailure(err);
-      if (!classified.retryable || classified.category === 'billing' || classified.statusCode === 402) {
-        throw err;
-      }
-      if (classified.retryAfterMs !== undefined && classified.retryAfterMs > maxRetryAfter) {
-        throw err;
-      }
-
-      const jitterWindow = initialDelayMs > 0 ? Math.max(1, Math.floor(initialDelayMs) + 1) : 0;
-      const jitterMs = jitterWindow > 0 ? jitter(jitterWindow) : 0;
-      const backoffMs = Math.min(initialDelayMs * (2 ** attempt) + jitterMs, maxDelayMs);
-      const delayMs = classified.retryAfterMs !== undefined
-        ? Math.max(backoffMs, classified.retryAfterMs)
-        : backoffMs;
+      const delayMs = delayBeforeRetry(err, attempt, options);
+      if (delayMs === undefined) throw err;
 
       options.onRetry?.(attempt + 1, maxRetries, delayMs, err);
       await sleeper(delayMs, options.signal);

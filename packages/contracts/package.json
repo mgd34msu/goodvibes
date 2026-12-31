@@ -80,6 +80,10 @@
       "types": "./src/fleet-rows.ts",
       "default": "./src/fleet-rows.ts"
     },
+    "./given-text": {
+      "types": "./src/given-text.ts",
+      "default": "./src/given-text.ts"
+    },
     "./hook-runs": {
       "types": "./src/hook-runs.ts",
       "default": "./src/hook-runs.ts"

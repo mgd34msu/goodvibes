@@ -20,6 +20,7 @@ import {
   type TakenSound,
 } from '@goodvibes/contracts';
 import { CALL_NOTE, cutShortNote } from '@goodvibes/contracts/call-notes';
+import { GivenText } from '@goodvibes/contracts/given-text';
 import { Aloud } from './aloud.ts';
 import { endingOf, phraseIn, type CallPhrase } from './call-words.ts';
 import type { SpeechPart } from './capture/recordings.ts';
@@ -152,7 +153,11 @@ interface FollowedReply {
   readonly turnId: string;
   /** The message it is written in: another one after each message that was said into it. */
   readonly messageId: string;
-  readonly chunker: TtsTextChunker;
+  chunker: TtsTextChunker;
+  /** The text of it. Not known of one that was begun before the call. */
+  readonly given: GivenText | undefined;
+  /** So many sentences of it were to be said. */
+  sentences: number;
   /** So much of its text is here, and this is the end of that. */
   end: number;
   last: string;
@@ -170,7 +175,7 @@ interface FollowedReply {
 /** What the agent says of its code itself is enough, so nothing is said in place of it. */
 const newChunker = (): TtsTextChunker => new TtsTextChunker('', true);
 const replyFrom = (turnId: string, messageId: string, end = 0): FollowedReply =>
-  ({ turnId, messageId, chunker: newChunker(), end, last: '', isHushed: false, unheard: end > 0 ? '' : undefined });
+  ({ turnId, messageId, chunker: newChunker(), given: end > 0 ? undefined : new GivenText(), sentences: 0, end, last: '', isHushed: false, unheard: end > 0 ? '' : undefined });
 
 const wholeText = (text: string): string[] => {
   const chunker = newChunker();
@@ -449,7 +454,9 @@ class SpokenCall {
     switch (event.type) {
       case 'turn.started':
         clearTimeout(this.reply?.settles);
-        this.reply = replyFrom(event.turnId, event.assistantMessageId);
+        this.reply = this.reply?.turnId === event.turnId && this.reply.messageId === event.assistantMessageId
+          ? this.beginsAnew(this.reply)
+          : replyFrom(event.turnId, event.assistantMessageId);
         this.isAwaited = false;
         this.tryAgain();
         this.watchSilence();
@@ -549,6 +556,32 @@ class SpokenCall {
     return replyFrom(reply.turnId, messageId);
   }
 
+  /** The model was lost in the middle of its answer. What comes now is another one, or the same once more. */
+  private beginsAnew(reply: FollowedReply): FollowedReply {
+    if (!reply.given) {
+      this.saysAnew(reply);
+      return { ...replyFrom(reply.turnId, reply.messageId), isHushed: reply.isHushed };
+    }
+    reply.given.beginsAnew();
+    reply.end = 0;
+    reply.last = '';
+    return reply;
+  }
+
+  /** What was not said yet of the answer that broke off isn't said any more. */
+  private saysAnew(reply: FollowedReply): void {
+    clearTimeout(reply.settles);
+    reply.chunker = newChunker();
+    const isBegun = reply.sentences > this.aloud.drop((of) => of === reply.messageId);
+    if (isBegun && !reply.isHushed) this.say('again');
+    reply.sentences = 0;
+  }
+
+  private sayOf(reply: FollowedReply, sentences: readonly string[]): void {
+    reply.sentences += sentences.length;
+    this.aloud.add(sentences, reply.messageId);
+  }
+
   private sayFailed(reply: FollowedReply): void {
     if (reply.hasFailed) return;
     reply.hasFailed = true;
@@ -578,7 +611,7 @@ class SpokenCall {
 
   private isAnswered(card: string): void {
     this.cards.delete(card);
-    this.aloud.drop((ofCard) => ofCard === card);
+    this.aloud.drop((of) => of === card);
     this.watchSilence();
   }
 
@@ -591,15 +624,17 @@ class SpokenCall {
     reply.end += fresh.length;
     if (fresh) reply.last = lastChars(fresh, LAST_CHARS);
     if (!reply.isHushed && fresh.trim()) this.answerIsThere();
-    this.write(reply, fresh);
+    const { text, isAnew } = reply.given?.next(fresh) ?? { text: fresh, isAnew: false };
+    if (isAnew) this.saysAnew(reply);
+    this.write(reply, text);
   }
 
   private write(reply: FollowedReply, text: string): void {
     if (reply.isHushed || !text) return;
     if (reply.unheard === undefined) {
-      this.aloud.add(reply.chunker.push(text));
+      this.sayOf(reply, reply.chunker.push(text));
       clearTimeout(reply.settles);
-      reply.settles = setTimeout(() => { if (this.reply === reply && !reply.isHushed) this.aloud.add(reply.chunker.settle()); }, SETTLED_AFTER_MS);
+      reply.settles = setTimeout(() => { if (this.reply === reply && !reply.isHushed) this.sayOf(reply, reply.chunker.settle()); }, SETTLED_AFTER_MS);
       unrefTimer(reply.settles);
       return;
     }
@@ -611,7 +646,7 @@ class SpokenCall {
   }
 
   private flush(reply: FollowedReply): void {
-    if (!reply.isHushed) this.aloud.add(reply.chunker.flush());
+    if (!reply.isHushed) this.sayOf(reply, reply.chunker.flush());
   }
 
   private say(phrase: CallPhrase, ofCard?: string): void {

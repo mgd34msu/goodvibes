@@ -1,5 +1,6 @@
 import { approvalChoices, isNotReached, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { ApprovalRecord, EventEnvelope, SessionEvent } from '@goodvibes/contracts';
+import { ANSWER_BEGINS_ANEW, GivenText, type GivenPiece } from '@goodvibes/contracts/given-text';
 import type { TurnOutcome } from '@goodvibes/contracts/rpc-parts';
 import type { AcpHostTurnHandler, AcpPromptOutcome } from '@goodvibes/driver-acp';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
@@ -37,8 +38,10 @@ export class AcpReply {
   /** The turn that replies. None while the message waits, or when the next turn is to go on with it. */
   private turnId: string | undefined;
   /** By reply, what the editor has of it. */
-  private readonly given = new Map<string, string>();
+  private readonly given = new Map<string, GivenText>();
   private readonly thoughts = new StreamingDeltaDeduplicator();
+  /** The editor has thoughts, and those that come now belong to another beginning. */
+  private thinksAnew: boolean | undefined;
   /** What came while it isn't known how the reply stands. */
   private held: EventEnvelope[] | undefined = [];
   private isAsking = false;
@@ -161,18 +164,22 @@ export class AcpReply {
     if (this.isCancelled) void this.stop();
   }
 
-  private give(messageId: string, text: string): void {
+  private give(messageId: string, text: string, next: (given: GivenText) => GivenPiece): void {
     if (!text || this.isAnswered) return;
-    const has = this.given.get(messageId);
-    if (has === undefined && this.given.size > 0) this.editor.onDelta('\n\n');
-    this.given.set(messageId, (has ?? '') + text);
-    this.editor.onDelta(text);
+    let given = this.given.get(messageId);
+    if (!given) {
+      if (this.given.size > 0) this.editor.onDelta('\n\n');
+      given = new GivenText();
+      this.given.set(messageId, given);
+    }
+    const piece = next(given);
+    if (piece.isAnew) this.editor.onDelta(`\n\n${ANSWER_BEGINS_ANEW}\n\n`);
+    if (piece.text) this.editor.onDelta(piece.text);
   }
 
   /** The rest of a reply that the editor has the beginning of. */
-  private giveRest(messageId: string, content: string): void {
-    const has = this.given.get(messageId) ?? '';
-    if (content.startsWith(has)) this.give(messageId, content.slice(has.length));
+  private giveRest(messageId: string, content: string, mayBeAnother = false): void {
+    this.give(messageId, content, (given) => given.rest(content, mayBeAnother));
   }
 
   private readState({ connection, approvals }: ReturnType<GoodVibesClient['getState']>): void {
@@ -212,7 +219,7 @@ export class AcpReply {
   private goOnFrom({ state, replies, error, isCutOff }: TurnOutcome): void {
     this.isAsking = false;
     if (this.isOver) return;
-    for (const { messageId, content } of replies) this.giveRest(messageId, content);
+    for (const { messageId, content } of replies) this.giveRest(messageId, content, true);
     const turnId = replies.at(-1)?.turnId;
     if (turnId !== this.turnId) this.endTools('failed');
     switch (state) {
@@ -266,12 +273,19 @@ export class AcpReply {
     if (this.turnId !== undefined && ofTurn !== undefined && ofTurn !== this.turnId) return;
     const { editor } = this;
     switch (event.type) {
+      case 'turn.started':
+        if (!this.thoughts.process(envelope)) return;
+        this.given.get(event.assistantMessageId)?.beginsAnew();
+        if (this.thinksAnew === false) this.thinksAnew = true;
+        return;
       case 'turn.delta':
         this.giveDelta(event, envelope);
         return;
       case 'turn.thinking_delta': {
         const thought = this.isAnswered ? null : this.thoughts.process(envelope);
-        if (thought?.event.type === 'turn.thinking_delta') editor.extra?.onThinkingDelta?.(thought.event.delta);
+        if (thought?.event.type !== 'turn.thinking_delta') return;
+        editor.extra?.onThinkingDelta?.(`${this.thinksAnew ? '\n\n' : ''}${thought.event.delta}`);
+        this.thinksAnew = false;
         return;
       }
       case 'turn.tool_call':
@@ -306,7 +320,7 @@ export class AcpReply {
   }
 
   private giveDelta({ assistantMessageId, delta, offset }: Extract<SessionEvent, { type: 'turn.delta' }>, envelope: EventEnvelope): void {
-    const has = this.given.get(assistantMessageId)?.length ?? 0;
+    const has = this.given.get(assistantMessageId)?.end ?? 0;
     const at = offset ?? has;
     const piece = `${assistantMessageId} ${at}`;
     // What comes before it is not here. Asked for once, it either is there afterwards or can't be had.
@@ -316,7 +330,8 @@ export class AcpReply {
       this.held?.push(envelope);
       return;
     }
-    this.give(assistantMessageId, delta.slice(Math.max(0, has - at)));
+    const fresh = delta.slice(Math.max(0, has - at));
+    this.give(assistantMessageId, fresh, (given) => given.next(fresh));
   }
 
   /** Whether a card is of this reply: of its turn, or of an agent that works for this chat. */

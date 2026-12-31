@@ -21,6 +21,7 @@ import { sanitizeDisplayText, StreamingAnsiStripper, stripAllAnsi } from './tui/
 import { filesNotice, type NamedInMessage } from './tui-helpers.ts';
 import { wasStopped } from './waiting-note.ts';
 import { unrefTimer } from '@goodvibes/contracts';
+import { ANSWER_BEGINS_ANEW, GivenText, type GivenPiece } from '@goodvibes/contracts/given-text';
 import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
 import type { TurnOutcome } from '@goodvibes/contracts/rpc-parts';
 import { endAsInterrupted, endSignals } from '@goodvibes/sandbox/program-end';
@@ -728,6 +729,7 @@ export async function executeHeadlessRun(
       if (writtenIn !== undefined && writtenIn !== messageId) {
         earlierParts.push(written);
         written = '';
+        given = new GivenText();
         isAfterCut = true;
       }
       writtenIn = messageId;
@@ -741,6 +743,19 @@ export async function executeHeadlessRun(
     const usageByTurnKey = new Map<string, TurnUsage>();
     const headlessDeltaDedup = new StreamingDeltaDeduplicator();
     let emittedTextDelta = false;
+    /** What the terminal has of the message that is being written. */
+    let given = new GivenText();
+    const giveText = ({ text, isAnew }: GivenPiece): void => {
+      if (isAnew) {
+        errOut(stdoutIsTty ? `\n\n${ANSWER_BEGINS_ANEW}` : `${ANSWER_BEGINS_ANEW}\n`);
+        isAfterCut = true;
+      }
+      if (!text) return;
+      if (isAfterCut && emittedTextDelta) out('\n\n');
+      isAfterCut = false;
+      emittedTextDelta = true;
+      out(ttyAnsiStripper ? ttyAnsiStripper.feed(text) : text);
+    };
     const stdoutIsTty = isTty ?? Boolean(process.stdout.isTTY);
     const ttyAnsiStripper = stdoutIsTty ? new StreamingAnsiStripper() : null;
 
@@ -1209,15 +1224,17 @@ export async function executeHeadlessRun(
       const evTurnId = extractEventTurnId(env.event);
       if (targetTurnId && evTurnId && evTurnId !== targetTurnId) return;
 
+      if (env.event.type === 'turn.started' && env.event.assistantMessageId === writtenIn) {
+        written = '';
+        given.beginsAnew();
+      }
       if (env.event.type === 'turn.delta' || env.event.type === 'turn.completed' || env.event.type === 'turn.cancelled') goOnIn(env.event.assistantMessageId);
       if (env.event.type === 'turn.delta') written += env.event.delta;
       if (parsed.output === 'stream-json') {
         out(streamJsonLine(env, Boolean(parsed.omitAccumulated)));
-      } else if (parsed.output === 'text' && env.event.type === 'turn.delta') {
-        if (isAfterCut && emittedTextDelta) out('\n\n');
-        isAfterCut = false;
-        emittedTextDelta = true;
-        out(ttyAnsiStripper ? ttyAnsiStripper.feed(env.event.delta) : env.event.delta);
+      } else if (parsed.output === 'text') {
+        if (env.event.type === 'turn.delta') giveText(given.next(env.event.delta));
+        else if (env.event.type === 'turn.completed' && emittedTextDelta) giveText(given.rest(env.event.content));
       }
 
       const end = endOfChat(env.event);
@@ -1373,6 +1390,7 @@ export async function executeHeadlessRun(
         if (env.event.isPaused) pausedTurnId = env.event.turnId;
         written = '';
         writtenIn = undefined;
+        given = new GivenText();
         isAfterCut = true;
         targetTurnId = queuedMessageId = undefined;
       } else if (env.event.type === 'turn.cancelled') {

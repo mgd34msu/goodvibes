@@ -60,6 +60,7 @@ import {
 } from '@goodvibes/contracts';
 import { copiedHomeText } from '@goodvibes/contracts/copied-home';
 import { isSwitchedOn } from '@goodvibes/contracts/failed-modules';
+import { ANSWER_BEGINS_ANEW, GivenText, type GivenPiece } from '@goodvibes/contracts/given-text';
 import { followBegunCommits } from '../begun-commits.ts';
 import {
   CLI_VERSION,
@@ -412,6 +413,16 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   const inlineDeltaDedup = new StreamingDeltaDeduplicator();
   const activeTools = new Map<string, { label: string; startedAt: number }>();
   let streamedRawTurn = false;
+  /** What stands here of the message that is being written. */
+  let given = new GivenText();
+  const writeAnswer = ({ text, isAnew }: GivenPiece): void => {
+    if (isAnew) {
+      writeInline(`${mdStream.flush()}\n${ansiWrap(getEffectiveTheme().muted, ANSWER_BEGINS_ANEW)}\n\n`);
+      mdStream.reset();
+    }
+    const rendered = text && mdStream.push(text);
+    if (rendered) writeInline(rendered);
+  };
   let inlineTurnActive = false;
   let pendingInlineUsage: string | null = null;
   const flushPendingInlineUsage = (): void => {
@@ -686,13 +697,19 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       writeFiles(message.attachments);
       if (isPersonsLine()) repaintPromptFn?.();
     } else if (env.event.type === 'turn.started') {
-      printedMessages.add(env.event.assistantMessageId);
+      const { userMessageId, assistantMessageId } = env.event;
+      const isAgain = printedMessages.has(assistantMessageId);
+      printedMessages.add(assistantMessageId);
       activeTools.clear();
-      streamedRawTurn = false;
       inlineTurnActive = true;
       pendingInlineUsage = null;
+      if (isAgain) {
+        if (parsed.verbose) writeInline('\n');
+        if (streamedRawTurn) given.beginsAnew();
+        return;
+      }
+      streamedRawTurn = false;
       mdStream.reset();
-      const { userMessageId } = env.event;
       const asked = activeClient.getState().messagesBySession[state.activeSessionId]?.findLast((m) => m.id === userMessageId);
       if (asked?.ownTurn) writeInline(`\n${ansiWrap(theme.muted, sanitizeDisplayText(shownMessage(asked)))}\n`);
     } else if (env.event.type === 'session.updated' && env.event.branchSwitched) {
@@ -710,10 +727,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       // Below what was written into the reply it goes on in another message.
       const before = streamedRawTurn && !printedMessages.has(assistantMessageId) ? mdStream.flush() : undefined;
       if (before !== undefined) writeInline(`${before}\n`);
+      if (!streamedRawTurn || before !== undefined) given = new GivenText();
       streamedRawTurn = true;
       printedMessages.add(assistantMessageId);
-      const rendered = mdStream.push(env.event.delta);
-      if (rendered) writeInline(rendered);
+      writeAnswer(given.next(env.event.delta));
     } else if (env.event.type === 'turn.tool_call') {
       inlineTurnActive = true;
       const flushed = mdStream.flush();
@@ -796,6 +813,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     } else if (env.event.type === 'turn.completed') {
       activeTools.clear();
       if (streamedRawTurn) {
+        if (printedMessages.has(env.event.assistantMessageId)) writeAnswer(given.rest(env.event.content));
         const tail = mdStream.flush();
         if (tail) writeInline(tail);
         else writeInline('\n');

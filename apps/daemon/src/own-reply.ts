@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { AttachmentRecord, EventEnvelope, Happened, MessageRecord, QueuedMessageRecord, TurnUsage } from '@goodvibes/contracts';
+import { ANSWER_BEGINS_ANEW, GivenText, type GivenPiece } from '@goodvibes/contracts/given-text';
 import type { AskedAnswer, AskedReply, ReplyWishes } from '@goodvibes/driver-native';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { ProgramActivities } from './program-activity.ts';
@@ -17,6 +18,11 @@ export interface OwnReplyListeners {
   readonly onChange?: ((reply: OwnReply) => void) | undefined;
   /** Called with each piece that `written` has got longer by. */
   readonly onDelta?: ((delta: string, reply: OwnReply) => void) | undefined;
+  /**
+   * Called when the model was lost in the middle of its answer. Of what was given only `before` belongs to the reply, and all
+   * of the new answer comes next. Without it `onDelta` gets a line that says so.
+   */
+  readonly onAnew?: ((before: string) => void) | undefined;
 }
 
 export interface ReplyTokens {
@@ -58,6 +64,10 @@ export class OwnReply {
   private pausedTurnId: string | undefined;
   /** What was written before a pause. */
   private beforePause = '';
+  /** What there is of the message it writes in. */
+  private inMessage = new GivenText();
+  /** The reply is this and what was written from there on. Between them stands the beginning of an answer that broke off. */
+  private whole: { readonly before: string; readonly from: number } = { before: '', from: 0 };
   /** What each turn of the reply said last that it has used, missing as long as it has said nothing. */
   private readonly usedByTurn = new Map<string, TurnUsage | undefined>();
   /** The answers the agent gave for what the program asked. */
@@ -145,7 +155,7 @@ export class OwnReply {
 
   /** What has been written so far, and at the end the whole reply. */
   get content(): string {
-    return this.ending ?? this.written;
+    return this.ending ?? this.whole.before + this.written.slice(this.whole.from);
   }
 
   /** What the program that asked gets of the whole reply: the answer in the chat, and those it wanted beside it. */
@@ -161,7 +171,7 @@ export class OwnReply {
     if (!this.wishes) return;
     const { askedReplies } = this.deps;
     const { longest } = this.wishes;
-    const wishes = longest === undefined ? this.wishes : { ...this.wishes, longest: Math.max(1, longest - Math.ceil(this.written.length / 4)) };
+    const wishes = longest === undefined ? this.wishes : { ...this.wishes, longest: Math.max(1, longest - Math.ceil(this.content.length / 4)) };
     askedReplies.delete(this.askedFor);
     askedReplies.set(messageId, { wishes, onAnswers: (answers) => { this.given = answers; } });
     this.askedFor = messageId;
@@ -209,7 +219,7 @@ export class OwnReply {
 
   private settle(status: 'completed' | 'failed' | 'canceled', content: string | undefined, error?: string): void {
     this.status = status;
-    if (content && content !== this.written) this.ending = content;
+    if (content && content !== this.content) this.ending = content;
     this.error = error;
     this.detach();
     this.listeners.onChange?.(this);
@@ -224,16 +234,33 @@ export class OwnReply {
   private goesOnIn(messageId: string): void {
     if (this.writesIn !== undefined && this.writesIn !== messageId) {
       if (this.written.length > this.messageFrom) this.write('\n\n');
-      this.messageFrom = this.written.length;
+      this.beginMessage();
     }
     this.writesIn = messageId;
   }
 
   /** The last of a very long text comes only with the end of it, and so does all of one that was not written piece by piece. */
   private writeRest(messageId: string, content: string): void {
-    if (content) this.goesOnIn(messageId);
-    const soFar = this.written.length - this.messageFrom;
-    if (content.length > soFar && content.startsWith(this.written.slice(this.messageFrom))) this.write(content.slice(soFar));
+    if (!content) return;
+    this.goesOnIn(messageId);
+    this.give(this.inMessage.rest(content));
+  }
+
+  private beginMessage(): void {
+    this.messageFrom = this.written.length;
+    this.inMessage = new GivenText();
+  }
+
+  private give({ text, isAnew }: GivenPiece): void {
+    if (isAnew) {
+      const { before, from } = this.whole;
+      const above = before + this.written.slice(from, this.messageFrom);
+      if (this.listeners.onAnew) this.listeners.onAnew(above);
+      else this.write(`\n\n${ANSWER_BEGINS_ANEW}\n\n`);
+      this.messageFrom = this.written.length;
+      this.whole = { before: above, from: this.messageFrom };
+    }
+    if (text) this.write(text);
   }
 
   /** All that a turn has said, of which `last` stands in its last message. */
@@ -255,7 +282,7 @@ export class OwnReply {
         if (event.itemId !== this.messageId) return;
         this.turnId = event.turnId;
         this.usedByTurn.set(event.turnId, undefined);
-        this.messageFrom = this.written.length;
+        this.beginMessage();
         this.writesIn = undefined;
         this.status = 'running';
         this.listeners.onChange?.(this);
@@ -266,7 +293,7 @@ export class OwnReply {
       case 'turn.delta':
         if (event.turnId !== this.turnId) return;
         this.goesOnIn(event.assistantMessageId);
-        this.write(event.delta);
+        this.give(this.inMessage.next(event.delta));
         return;
       case 'message.upserted': {
         // It ends here, and the reply goes on below what was written into it.
@@ -280,6 +307,7 @@ export class OwnReply {
         if (this.usedByTurn.has(event.turnId) && event.usage.inputTokens + event.usage.outputTokens > 0) this.usedByTurn.set(event.turnId, event.usage);
         return;
       case 'turn.started':
+        if (event.turnId === this.turnId && event.assistantMessageId === this.writesIn) this.inMessage.beginsAnew();
         if (event.goesOnFrom === undefined || event.goesOnFrom !== this.pausedTurnId) return;
         this.pausedTurnId = undefined;
         this.turnId = event.turnId;
@@ -291,7 +319,7 @@ export class OwnReply {
           this.beforePause += '\n\n';
           this.write('\n\n');
         }
-        this.messageFrom = this.written.length;
+        this.beginMessage();
         this.writesIn = undefined;
         return;
       case 'turn.completed':

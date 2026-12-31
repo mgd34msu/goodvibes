@@ -1623,7 +1623,12 @@ export class ExternalProtocolsHandler {
               session.id,
               prompt,
               signal,
-              { attachments, onChange: followTask, onDelta: sendText },
+              {
+                attachments,
+                onChange: followTask,
+                onDelta: sendText,
+                onAnew: (text) => send(() => answerOf({ artifact: { parts: [{ type: 'text', text }], append: false } })),
+              },
             ).then((outcome) => {
               if (!revalidate()) {
                 this.withholdReply(task);

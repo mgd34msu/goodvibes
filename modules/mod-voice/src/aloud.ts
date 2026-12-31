@@ -15,8 +15,8 @@ const MESSAGE_CHARS = 2_000;
 interface Sentence {
   readonly text: string;
   readonly stop: AbortController;
-  /** The card that it belongs to. */
-  readonly ofCard?: string | undefined;
+  /** The card or the message that it belongs to. */
+  readonly of?: string | undefined;
   /** It broke off when it was read the first time, for this reason. */
   brokeOff?: unknown;
   isBegun?: boolean;
@@ -57,8 +57,8 @@ export class Aloud {
 
   constructor(private readonly how: MakesSound) {}
 
-  add(texts: readonly string[], ofCard?: string): void {
-    this.waiting.push(...texts.map((text): Sentence => ({ text, ofCard, stop: new AbortController(), sounds: [] })));
+  add(texts: readonly string[], of?: string): void {
+    this.waiting.push(...texts.map((text): Sentence => ({ text, of, stop: new AbortController(), sounds: [] })));
     this.goOn();
   }
 
@@ -88,9 +88,12 @@ export class Aloud {
     return this.given.filter(({ n }) => n >= this.playedTo).map(({ text }) => text).join(' ');
   }
 
-  drop(isIt: (ofCard: string | undefined) => boolean): void {
-    for (const { ofCard, stop } of this.waiting) if (isIt(ofCard)) stop.abort(new Error('Nobody listens to it any more'));
-    this.waiting = this.waiting.filter(({ ofCard }) => !isIt(ofCard));
+  /** Gives how many of them were still to be said. */
+  drop(isIt: (of: string | undefined) => boolean): number {
+    const { length } = this.waiting;
+    for (const { of, stop } of this.waiting) if (isIt(of)) stop.abort(new Error('Nobody listens to it any more'));
+    this.waiting = this.waiting.filter(({ of }) => !isIt(of));
+    return length - this.waiting.length;
   }
 
   /** Nothing of all this is said any more. Gives what was heard of it when it was not the whole. */
@@ -164,7 +167,7 @@ export class Aloud {
       if (signal.aborted) return;
       // It broke off in the middle, and nobody knows where: it is said once more
       if (one.n !== undefined || one.sounds.length > 0) {
-        const again: Sentence = { text: one.text, ofCard: one.ofCard, stop: new AbortController(), sounds: [], brokeOff: one.brokeOff ?? err };
+        const again: Sentence = { text: one.text, of: one.of, stop: new AbortController(), sounds: [], brokeOff: one.brokeOff ?? err };
         if (one.n === undefined) this.waiting = this.waiting.map((other) => (other === one ? again : other));
         else this.waiting.unshift(again);
         if (one.brokeOff === undefined) return;

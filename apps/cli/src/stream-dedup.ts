@@ -10,23 +10,27 @@ const MAX_TRACKED_STREAMS = 512;
  * This guard tracks the highest delivered character offset per
  * `(eventType, turnId, assistantMessageId)` so no consumer ever duplicates text
  * or thinking deltas even if a transport or replay emits overlapping frames.
+ *
+ * When the model is lost in the middle of an answer the reply begins anew under the same ids, and all of its text comes once
+ * more. A `turn.started` that only comes again after a reconnect is dropped.
  */
 export class StreamingDeltaDeduplicator {
   private readonly delivered = new Map<string, number>();
   private readonly lastDurableSeq = new Map<string, number>();
+  private readonly begunAt = new Map<string, number>();
 
   process(envelope: EventEnvelope): EventEnvelope | null {
     const ev = envelope.event;
     if (ev.type === 'turn.started') {
       const deltaKey = `turn.delta:${ev.turnId}:${ev.assistantMessageId}`;
       const thinkKey = `turn.thinking_delta:${ev.turnId}:${ev.assistantMessageId}`;
-      // Do not reset an already-tracked stream offset if `turn.started` is replayed after reconnect.
-      if (!this.delivered.has(deltaKey)) {
-        this.delivered.set(deltaKey, 0);
-      }
-      if (!this.delivered.has(thinkKey)) {
-        this.delivered.set(thinkKey, 0);
-      }
+      const begunAt = this.begunAt.get(deltaKey);
+      if (begunAt !== undefined && envelope.seq <= begunAt) return null;
+      this.begunAt.set(deltaKey, envelope.seq);
+      this.delivered.set(deltaKey, 0);
+      this.delivered.set(thinkKey, 0);
+      this.lastDurableSeq.delete(deltaKey);
+      this.lastDurableSeq.delete(thinkKey);
       this.prune();
       return envelope;
     }
@@ -114,6 +118,7 @@ export class StreamingDeltaDeduplicator {
   reset(): void {
     this.delivered.clear();
     this.lastDurableSeq.clear();
+    this.begunAt.clear();
   }
 
   private prune(): void {
@@ -122,6 +127,11 @@ export class StreamingDeltaDeduplicator {
       if (oldest === undefined) break;
       this.delivered.delete(oldest);
       this.lastDurableSeq.delete(oldest);
+    }
+    while (this.begunAt.size > MAX_TRACKED_STREAMS) {
+      const oldest = this.begunAt.keys().next().value;
+      if (oldest === undefined) break;
+      this.begunAt.delete(oldest);
     }
   }
 }

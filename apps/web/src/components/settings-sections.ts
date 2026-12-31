@@ -77,6 +77,7 @@ export const SETTINGS_SEARCH_INDEX: ReadonlyArray<{
   readonly keywords: string;
 }> = [
   { section: 'harnesses', title: 'Which program does the work', keywords: 'harness driver program routing claude codex opencode muse acp antigravity subscription quota usage tool rounds steps unlimited install update' },
+  { section: 'harnesses', title: 'Program and model for new chats and agents', keywords: 'default model main start begin with new chat agent automatic' },
   { section: 'harnesses', title: 'ACP agents and context windows', keywords: 'acp agent add remove context window size tokens of a model' },
   { section: 'providers', title: 'Keys and subscriptions', keywords: 'provider api key openai anthropic gemini ollama groq deepseek reasoning effort sign in' },
   { section: 'providers', title: 'Connections', keywords: 'connection proxy model server local address base url custom provider openai compatible' },

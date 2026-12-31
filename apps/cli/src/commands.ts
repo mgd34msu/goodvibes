@@ -305,6 +305,8 @@ export type WorkspaceModalKind =
   | ResourceInspectorModalKind;
 
 export interface WorkspaceModalOptions {
+  /** The model is chosen for new chats and agents, not for this chat. */
+  readonly isForNew?: boolean | undefined;
   readonly initialQuery?: string | undefined;
   readonly initialTab?: string | undefined;
   readonly autoConfigure?: boolean | undefined;

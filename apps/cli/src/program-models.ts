@@ -16,10 +16,12 @@ import {
   acpSelection,
   findProgramModel,
   LEFT_TO_PROGRAM,
+  modelSettingKey,
   PROGRAM_NAMES,
   REASONING_CHOICES,
   THINKING_OPTION,
   type AutonomyLevel,
+  type DriverId,
   type LimitedRights,
   type ProgramModels,
   type ProgramRef,
@@ -112,6 +114,22 @@ export function programModelItems(
     },
   ];
 }
+
+/** The row of the settings for it. */
+export const NEW_MODEL_ENTRY = 'open:new-model';
+export const AUTOMATIC_MODEL_ENTRY = 'open:new-model-automatic';
+
+/** The program that new chats and agents begin with. An ACP agent has models of its own, so none can be set for all of them. */
+export const programOfNewChats = (client: Pick<GoodVibesClient, 'getState'>): DriverId | undefined => {
+  const { defaultDriver } = client.getState();
+  return defaultDriver === 'acp' ? undefined : defaultDriver;
+};
+
+export const newChatsBeginWith = (model: string): string => `New chats and agents begin with ${sanitizeDisplayText(model)}`;
+
+/** What new chats and agents begin with; nothing leaves it to GoodVibes or to the program. */
+export const setModelOfNewChats = (client: Client, driverId: DriverId, model: string | undefined): Promise<unknown> =>
+  client.call('settings.set', { key: modelSettingKey(driverId), value: model ?? null });
 
 /** The model a picker item stands for: a program's id, or none for its own default. Undefined for other items. */
 export function pickedProgramModel(item: PickerItem): { readonly modelId: string | undefined } | undefined {

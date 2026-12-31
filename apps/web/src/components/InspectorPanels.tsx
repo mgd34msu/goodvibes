@@ -205,7 +205,8 @@ export function InspectorPanels(props: {
   const agentIn = activeProjectId ?? '';
   const [delegateTitle, setDelegateTitle] = useTypedFor('typed.fleet.title', agentIn, '');
   const [delegatePrompt, setDelegatePrompt] = useTypedFor('typed.fleet.task', agentIn, '');
-  const [delegateDriver, setDelegateDriver] = usePlaceState<DriverId>('typed.fleet.program', 'native');
+  const [chosenDriver, setDelegateDriver] = usePlaceState<DriverId | undefined>('typed.fleet.program', undefined);
+  const delegateDriver = chosenDriver ?? state.defaultDriver;
   const [delegateTargetNodeId, setDelegateTargetNodeId] = useTypedFor('typed.fleet.computer', agentIn, '');
   const [delegateRequiredCaps, setDelegateRequiredCaps] = useTypedFor('typed.fleet.needs', agentIn, '');
   const [delegateFallbackLocal, setDelegateFallbackLocal] = useTypedFor('typed.fleet.mayRunHere', agentIn, true);

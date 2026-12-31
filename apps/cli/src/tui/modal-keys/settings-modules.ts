@@ -11,7 +11,7 @@ import {
 } from '@goodvibes/contracts';
 import type { WorkspaceModalKind } from '../../commands.ts';
 import { keepChoice, keepOrSay } from '../../limited-rights.ts';
-import { modelNames, setSessionModel } from '../../program-models.ts';
+import { AUTOMATIC_MODEL_ENTRY, modelNames, NEW_MODEL_ENTRY, newChatsBeginWith, setModelOfNewChats, setSessionModel } from '../../program-models.ts';
 import {
   filterModuleModalEntries,
   filterSettingsEntries,
@@ -66,18 +66,36 @@ export function activateSettingsEntry(
     chooseVersionEntry(tui, actions, wm, entry.id);
     return;
   }
+  const readAgain = async (selectedIndex: number): Promise<void> => {
+    const { query, topicIndex, focusRegion } = wm;
+    await actions.openWorkspaceModal('settings');
+    const again = tui.activeWorkspaceModal;
+    if (again?.kind !== 'settings') return;
+    Object.assign(again, { query, selectedIndex, topicIndex, focusRegion });
+    actions.renderNow();
+  };
   if (entry.isNotRead) {
-    const { query, selectedIndex, topicIndex, focusRegion } = wm;
-    void actions.openWorkspaceModal('settings').then(() => {
-      const again = tui.activeWorkspaceModal;
-      if (again?.kind !== 'settings') return;
-      Object.assign(again, { query, selectedIndex, topicIndex, focusRegion });
-      actions.renderNow();
-    });
+    void readAgain(wm.selectedIndex);
+    return;
+  }
+  if (entry.id === AUTOMATIC_MODEL_ENTRY) {
+    const { hostGen } = tui;
+    setModelOfNewChats(tui.client, 'native', undefined).then(async () => {
+      if (tui.closed || tui.hostGen !== hostGen) return;
+      actions.setTransientStatus(newChatsBeginWith('a model that GoodVibes chooses itself'));
+      // Its row is gone then. The one above it shows what holds now.
+      if (tui.activeWorkspaceModal === wm) await readAgain(Math.max(0, wm.selectedIndex - 1));
+    }).catch((err: unknown) => tellFailure(tui, actions, wm, 'The model stays as it was', err));
     return;
   }
   if (entry.id === DECISION_MODEL_ENTRY) {
     openDecisionModel(tui, actions, wm);
+    return;
+  }
+  if (entry.id === NEW_MODEL_ENTRY) {
+    void actions.openWorkspaceModal('model', { isForNew: true }).catch((err) => {
+      if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
+    });
     return;
   }
   if (entry.kind === 'action') {

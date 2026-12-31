@@ -272,6 +272,10 @@ export type ActiveWorkspaceModal =
   | {
       readonly kind: 'model';
       readonly sessionId?: string | undefined;
+      /** Chosen for new chats and agents, not for a chat. */
+      readonly isForNew?: boolean | undefined;
+      /** With which they begin until another one is chosen. */
+      readonly modelOfNew?: string | undefined;
       models: readonly ModelCatalogEntry[];
       /** Those that are pinned and those chosen last. They have their places in `models`. */
       places?: PinnedModels | undefined;

@@ -8,13 +8,14 @@ import {
 } from '@goodvibes/contracts';
 import { approvalChoices, approvalsIn, approvedText, goOnNow, limitedLine, listedChats, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
-import { programOf, setSessionModel } from '../program-models.ts';
+import { programOf } from '../program-models.ts';
 import { otherMessagesText } from '../tree-and-checkpoints.ts';
 import {
   handlePluginDaemonEvent,
   handlePluginsPanelsMouseHit,
   typeInPanel,
 } from './modal-keys/plugins-panels.ts';
+import { useModel } from './modal-keys/mcp-models-providers.ts';
 import { chooseTheme, typeInSetup } from './modal-keys/settings-modules.ts';
 import { typedInLine } from './typed-line.ts';
 import { clickSecretPrompt, handleTuiSessionControlEvent, handleTuiSecretPromptInput, isInSecretField } from './secret-prompt-handler.ts';
@@ -600,18 +601,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
                     tui.activeWorkspaceModal.selectedIndex = 0;
                     actions.renderNow();
                   } else {
-                    const hostGen = tui.hostGen;
-                    const targetSessionId = tui.activeWorkspaceModal.sessionId ?? tui.activeSessionId;
-                    actions.closeModal(null);
-                    void setSessionModel(tui.client, { id: targetSessionId, driverId: 'native' }, target.model.id)
-                      .then(() => {
-                        if (tui.closed || tui.hostGen !== hostGen) return;
-                        actions.setTransientStatus(`"${target.model.id}" answers from now on`);
-                      })
-                      .catch((err) => {
-                        if (tui.closed || tui.hostGen !== hostGen) return;
-                        actions.setTransientStatus(whyNotDone('The model stays as it was', err));
-                      });
+                    useModel(tui, actions, tui.activeWorkspaceModal, target.model.id);
                   }
                 } else {
                   tui.activeWorkspaceModal.selectedIndex = idx;

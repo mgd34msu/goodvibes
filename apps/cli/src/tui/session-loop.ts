@@ -29,6 +29,7 @@ import {
   PERMISSION_MODE_MEANINGS,
   mayCall,
   modelFromNowhere,
+  modelSettingKey,
   PERMISSION_MODES,
   permissionModeToAutonomyLevel,
   PROGRAM_SWITCHES,
@@ -41,6 +42,7 @@ import {
   type ApprovalRecord,
   type AttachmentRecord,
   type AutonomyLevel,
+  type DriverId,
   type EventEnvelope,
   type KeyHold,
   type KeyPlace,
@@ -76,6 +78,9 @@ import {
 import {
   effortItems,
   loadPrograms,
+  AUTOMATIC_MODEL_ENTRY,
+  NEW_MODEL_ENTRY,
+  newChatsBeginWith,
   OPTIONS_ITEM,
   pickedProgramModel,
   pickModelOptions,
@@ -83,6 +88,8 @@ import {
   programOf,
   programTitle,
   REFRESH_ITEM,
+  programOfNewChats,
+  setModelOfNewChats,
   setSessionEffort,
   setSessionModel,
   SIGN_IN_ITEM,
@@ -475,27 +482,34 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     renderNow();
   };
 
+  const modelOfNewChats = async (driverId: DriverId): Promise<string | undefined> => {
+    const { value } = await tui.client.call<{ value?: unknown }>('settings.get', { key: modelSettingKey(driverId) }).catch(() => ({ value: undefined }));
+    return typeof value === 'string' && value !== '' ? value : undefined;
+  };
+
   /** Offers the models an outside program lists: the last list at once, then the one it gives now. */
-  const pickProgramModel = async (program: ProgramRef, forceRefresh = false): Promise<void> => {
-    const session = getActiveSession(tui);
+  const pickProgramModel = async (program: ProgramRef, isForNew: boolean, forceRefresh = false): Promise<void> => {
     const hostGen = tui.hostGen;
+    const session = isForNew ? { id: '', driverId: program.driverId, model: await modelOfNewChats(program.driverId) } : getActiveSession(tui);
+    if (tui.closed || tui.hostGen !== hostGen) return;
     let list: ProgramModels | undefined;
     const { rights } = tui.client.getState();
+    const itemsNow = (isAsking: boolean, loadError?: string): PickerItem[] =>
+      programModelItems(program, session, list, isAsking, rights, loadError).filter(({ id }) => !isForNew || id !== OPTIONS_ITEM);
     const picking = openModalPicker({
-      title: `${programTitle(program)}: models of your account`,
-      items: programModelItems(program, session, undefined, true, rights),
+      title: isForNew ? `${programTitle(program)}: the model for new chats and agents` : `${programTitle(program)}: models of your account`,
+      items: itemsNow(true),
       placeholder: 'Search the models',
     });
     const opened = tui.modalGen;
-    const show = (isAsking: boolean, loadError?: string): void =>
-      showNewItems(opened, programModelItems(program, session, list, isAsking, rights, loadError));
+    const show = (isAsking: boolean, loadError?: string): void => showNewItems(opened, itemsNow(isAsking, loadError));
     loadPrograms(tui.client, program, (next, isAsking) => {
       list = next;
       show(isAsking);
     }, forceRefresh).catch((err: unknown) => show(false, err instanceof Error ? err.message : String(err)));
     const picked = await picking;
     if (!picked || tui.closed || tui.hostGen !== hostGen) return;
-    if (picked.id === REFRESH_ITEM) return pickProgramModel(program, true);
+    if (picked.id === REFRESH_ITEM) return pickProgramModel(program, isForNew, true);
     if (picked.id === SIGN_IN_ITEM) {
       await openWorkspaceModal('providers', { initialQuery: program.acpAgentId ?? program.driverId });
       return;
@@ -517,6 +531,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const choice = pickedProgramModel(picked);
     if (!choice) return;
     try {
+      if (isForNew) {
+        await setModelOfNewChats(tui.client, program.driverId, choice.modelId);
+        setTransientStatus(newChatsBeginWith(choice.modelId ?? `the model ${programTitle(program)} chooses itself`));
+        return;
+      }
       const notice = await setSessionModel(tui.client, session, choice.modelId);
       const changed = choice.modelId ? `"${choice.modelId}" answers from now on` : `${programTitle(program)} takes the model it chooses itself`;
       setTransientStatus(notice ? `${changed}. ${notice}` : changed);
@@ -644,11 +663,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     resolver?.(picked);
   };
 
-  const buildFallbackModelsFromProviders = async (): Promise<ModelCatalogEntry[]> => {
+  /** The one that the window shows as chosen. */
+  const chosenIn = (wm: Extract<ActiveWorkspaceModal, { kind: 'model' }>): string | undefined => (wm.isForNew ? wm.modelOfNew : getActiveSession(tui).model);
+
+  const buildFallbackModelsFromProviders = async (curModel: string | undefined): Promise<ModelCatalogEntry[]> => {
     const cat = await tui.client.call<{
       providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; localOnly?: boolean; defaultModels?: string[] }>;
     }>('providers.list', {}).catch(() => ({ providers: [] }));
-    const curModel = getActiveSession(tui).model;
     const models: ModelCatalogEntry[] = [];
     for (const p of cat.providers) {
       for (const m of p.defaultModels ?? []) {
@@ -671,11 +692,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     return models;
   };
 
-  const discoverModelsViaLegacyRpcs = async (): Promise<{ models: ModelCatalogEntry[]; discoveredCount: number }> => {
+  const discoverModelsViaLegacyRpcs = async (curModel: string | undefined): Promise<{ models: ModelCatalogEntry[]; discoveredCount: number }> => {
     const provRes = await tui.client.call<{
       providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; localOnly?: boolean; defaultModels?: string[] }>;
     }>('providers.list', {}).catch(() => ({ providers: [] }));
-    const curModel = getActiveSession(tui).model;
     const configuredProviders = provRes.providers.filter((p) => p.configured);
     const discoveredByProv = new Map<string, string[]>();
     let discoveredCount = 0;
@@ -748,7 +768,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     void tui.client.call<RpcModelCatalogResponse>('models.refresh', { force })
       .then(async (res) => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
-        const curModel = getActiveSession(tui).model;
+        const curModel = chosenIn(wm);
         if (res && Array.isArray(res.models) && res.models.length > 0) {
           showModels(wm, { models: res.models.map((m) => mapRpcModelToEntry(m, curModel)) });
           wm.lists = modelListsOf(res);
@@ -765,7 +785,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           return;
         }
         // Running daemon may predate `models.refresh` — fall back to `providers.discoverModels` directly
-        const fallback = await discoverModelsViaLegacyRpcs();
+        const fallback = await discoverModelsViaLegacyRpcs(curModel);
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
         if (fallback.models.length > 0) {
           showModels(wm, { models: fallback.models });
@@ -780,7 +800,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       .catch(async (err) => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
         if (isUnknownMethod(err)) {
-          const fallback = await discoverModelsViaLegacyRpcs();
+          const fallback = await discoverModelsViaLegacyRpcs(chosenIn(wm));
           if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
           if (fallback.models.length > 0) {
             showModels(wm, { models: fallback.models });
@@ -893,7 +913,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (wm.kind === 'model') {
       const res = await tui.client.call<RpcModelCatalogResponse>('models.catalog', { waitForPlugins: false }).catch(() => null);
       if (isPast() || !res?.models?.length) return;
-      const curModel = getActiveSession(tui).model;
+      const curModel = chosenIn(wm);
       showModels(wm, { models: res.models.map((m) => mapRpcModelToEntry(m, curModel)) });
       wm.lists = modelListsOf(res);
     } else {
@@ -1116,7 +1136,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     if (!screen || opened?.screen !== screen || !mustFillAgain(screen, opened.isUnfilled)) return;
     const { kind, opts } = opened;
-    await openWorkspaceModal(kind, { initialQuery: opts?.initialQuery, initialTab: opts?.initialTab }, screen);
+    await openWorkspaceModal(kind, { initialQuery: opts?.initialQuery, initialTab: opts?.initialTab, isForNew: opts?.isForNew }, screen);
     const filled = tui.activeWorkspaceModal;
     if (tui.closed || !filled || filled === screen || filled.kind !== screen.kind) return;
     Object.assign(filled, whatStays(screen));
@@ -1295,6 +1315,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       /** Otherwise only rows are shown that need none of this. */
       const isEverythingHere = rights === undefined;
       const stored = (key: string): ReturnType<typeof read> => (isEverythingHere ? read(key) : Promise.resolve(undefined));
+      const newChatsDriver = isEverythingHere ? programOfNewChats(tui.client) : undefined;
       const [
         compactRes,
         maxToolRoundsRes,
@@ -1312,6 +1333,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         historyRes,
         languageRes,
         decisionModel,
+        newModelRes,
       ] = await Promise.all([
         stored('context.autoCompactThreshold'),
         stored('agent.maxToolRounds'),
@@ -1337,10 +1359,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         stored(HISTORY_AS_TEXT.key),
         isEverythingHere ? ask('open:speech-language', tui.client.call<{ value?: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING })) : undefined,
         isEverythingHere ? ask(DECISION_MODEL_ENTRY, loadDecisionModel((method, params) => tui.client.call(method, params))) : undefined,
+        newChatsDriver === undefined ? undefined : ask(NEW_MODEL_ENTRY, tui.client.call<{ value?: unknown }>('settings.get', { key: modelSettingKey(newChatsDriver) })),
       ]);
       if (isStaleOpen()) return;
       const signInProvider = signInProviderIn(signInRes);
       tui.decisionModel = autonomyRes ?? {};
+      const newModel = typeof newModelRes?.value === 'string' && newModelRes.value ? newModelRes.value : undefined;
       const optInMods = modRes?.modules?.filter((m) => !m.builtIn);
       const enabledModCount = optInMods?.filter((m) => m.enabled).length;
       const mcpServerCount = mcpRes?.servers?.length;
@@ -1414,6 +1438,23 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           value: cur.driverId,
           choices: [...DRIVER_IDS],
         },
+        ...(newChatsDriver === undefined ? [] : [{
+          id: NEW_MODEL_ENTRY,
+          category: 'Models',
+          label: 'Model for New Chats and Agents',
+          description: `They begin with this model of ${nameOfProgram(newChatsDriver)} and keep it when you change it here. A model you choose in a chat becomes this one too.`,
+          kind: 'action' as const,
+          value: newModel ?? (newChatsDriver === 'native' ? 'automatic' : 'its own default'),
+        }]),
+        // The list of another program's models has its own default in it.
+        ...(newChatsDriver !== 'native' || newModel === undefined ? [] : [{
+          id: AUTOMATIC_MODEL_ENTRY,
+          category: 'Models',
+          label: 'Automatic Model for New Chats and Agents',
+          description: `GoodVibes then takes one that is ready, instead of ${newModel}.`,
+          kind: 'action' as const,
+          value: 'switch to it',
+        }]),
         {
           id: LEVEL_ROW,
           category: 'Models',
@@ -1830,12 +1871,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
 
     if (kind === 'model') {
-      const program = programOf(getActiveSession(tui));
+      const isForNew = opts?.isForNew === true;
+      const program = isForNew ? programOf({ driverId: programOfNewChats(tui.client) ?? 'native', model: undefined }) : programOf(getActiveSession(tui));
       if (program) {
-        await pickProgramModel(program);
+        await pickProgramModel(program, isForNew);
         return;
       }
-      const curModel = getActiveSession(tui).model;
+      const curModel = isForNew ? await modelOfNewChats('native') : getActiveSession(tui).model;
       const [{ answer: catRes, problem }, provListRes, places] = await Promise.all([
         answered('The models', tui.client.call<RpcModelCatalogResponse>('models.catalog', { waitForPlugins: false })),
         tui.client.call<{ providers?: Array<{ id: string; displayName?: string; name?: string }> }>('providers.list', { waitForPlugins: false }).catch(() => null),
@@ -1849,7 +1891,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       }
       const models: ModelCatalogEntry[] = catRes && Array.isArray(catRes.models) && catRes.models.length > 0
         ? catRes.models.map((m) => mapRpcModelToEntry(m, curModel))
-        : await buildFallbackModelsFromProviders();
+        : await buildFallbackModelsFromProviders(curModel);
       if (isStaleOpen()) return;
       const ticket = ++tui.modelCatalogLoadSeq;
       const initQ = opts?.initialQuery?.trim() ?? '';
@@ -1859,6 +1901,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const nextModelModal: Extract<ActiveWorkspaceModal, { kind: 'model' }> = {
         kind: 'model',
         sessionId: openSessionId,
+        isForNew,
+        ...(isForNew ? { modelOfNew: curModel } : {}),
         models: places ? placeModels(models, places) : models,
         places,
         providerNames,

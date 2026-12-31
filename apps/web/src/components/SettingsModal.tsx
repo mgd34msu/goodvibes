@@ -61,6 +61,7 @@ import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PairDevice } from './PairDevice.tsx';
 import { ProgramSetupLine, useProgramSetups } from './ProgramSetup.tsx';
 import { ProgramAccounts } from './ProgramAccounts.tsx';
+import { DefaultModel } from './DefaultModel.tsx';
 import { ProgramChoice } from './ProgramChoice.tsx';
 import { HistorySize, ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProviderList } from './ProviderList.tsx';
@@ -661,8 +662,10 @@ export function SettingsModal(props: {
             <Tab id="harnesses" shown={section}>{section === 'harnesses' && (
               <div className="gv-dest-stack">
                 <div className="gv-card">
-                  <strong>Program for new chats</strong>
-                  <div className="gv-muted" style={{ fontSize: 12 }}>The one you choose in a chat becomes this one.</div>
+                  <strong>New chats and agents</strong>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>
+                    They begin with this program and this model, and keep them when you change it here. What you choose in a chat becomes this too.
+                  </div>
                   <ProgramChoice
                     label="Program for new chats"
                     client={client}
@@ -678,6 +681,17 @@ export function SettingsModal(props: {
                       });
                     }}
                   />
+                  {/* Each ACP agent has models of its own */}
+                  {state.defaultDriver !== 'acp' && (
+                    <DefaultModel
+                      client={client}
+                      isConnected={state.connection === 'connected'}
+                      driverId={state.defaultDriver}
+                      reasoningEffort={reasoningEffort}
+                      onSet={(key, value) => callWithStepUp('settings.set', { key, value })}
+                      onError={notifyRpcErr}
+                    />
+                  )}
                 </div>
 
                 <div className="gv-card">

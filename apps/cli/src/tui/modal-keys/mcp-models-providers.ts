@@ -14,7 +14,7 @@ import {
   type McpServerSignIn,
 } from '@goodvibes/contracts';
 import { keepOrSay } from '../../limited-rights.ts';
-import { setSessionModel } from '../../program-models.ts';
+import { newChatsBeginWith, setModelOfNewChats, setSessionModel } from '../../program-models.ts';
 import {
   driverSetupKeys,
   filterMcpServers,
@@ -502,6 +502,21 @@ export function handleMcpModalKey(
   return;
 }
 
+/** For the chat the window was opened in, or for new ones. */
+export function useModel(
+  tui: TuiSessionState, actions: Pick<TuiSessionActions, 'closeModal' | 'setTransientStatus'>, wm: Extract<ActiveWorkspaceModal, { kind: 'model' }>, model: string,
+): void {
+  const { hostGen } = tui;
+  const sessionId = wm.sessionId ?? tui.activeSessionId;
+  const { isForNew } = wm;
+  const say = (text: string): void => { if (!tui.closed && tui.hostGen === hostGen) actions.setTransientStatus(text); };
+  actions.closeModal(null);
+  (isForNew ? setModelOfNewChats(tui.client, 'native', model) : setSessionModel(tui.client, { id: sessionId, driverId: 'native' }, model)).then(
+    () => say(isForNew ? newChatsBeginWith(model) : `"${model}" answers from now on`),
+    (err: unknown) => say(whyNotDone('The model stays as it was', err)),
+  );
+}
+
 export function handleModelModalKey(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -585,18 +600,7 @@ export function handleModelModalKey(
       actions.renderNow();
       return;
     }
-    const hostGen = tui.hostGen;
-    const targetSessionId = wm.sessionId ?? tui.activeSessionId;
-    actions.closeModal(null);
-    void setSessionModel(tui.client, { id: targetSessionId, driverId: 'native' }, chosen.model.id)
-      .then(() => {
-        if (tui.closed || tui.hostGen !== hostGen) return;
-        actions.setTransientStatus(`"${chosen.model.id}" answers from now on`);
-      })
-      .catch((err) => {
-        if (tui.closed || tui.hostGen !== hostGen) return;
-        actions.setTransientStatus(whyNotDone('The model could not be chosen', err));
-      });
+    useModel(tui, actions, wm, chosen.model.id);
   } else if (ev.ctrl && ev.name === 'g') {
     const order: readonly ModelGroupBy[] = ['provider', 'family', 'pricingTier', 'qualityTier'];
     wm.groupBy = order[(order.indexOf(wm.groupBy) + 1) % order.length]!;

@@ -155,7 +155,7 @@ class FleetScreen extends PagesScreen<Page> {
   }
 
   private fillIn(): void {
-    this.draft = NEW_AGENT;
+    this.draft = { ...NEW_AGENT, driverId: this.client.getState().defaultDriver };
     this.open({ at: 'new' });
   }
 

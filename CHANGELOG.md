@@ -8,6 +8,107 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 
 ---
 
+## [4.6.0] - 2026-12-31
+
+GoodVibes has an assistant of its own now: one lasting chat with an agent that also works between your messages, on whichever of your machines is on. You can call it, and the agent of any other chat too. While an agent works you go on talking with it, and you see its browser and can take it over.
+
+### Added
+
+- **Your assistant**: One lasting chat above all others, in the web app, the desktop app, the terminal app and on the phone. It looks at new mails, your calendar, dates, GitHub checks, and what schedules and agents have done, and writes to you when something is worth it. Once a day, at the time you choose, it writes a briefing. What has a day or needs another look later stands on its list, which you can read and change. You need nothing but a click on its place to set it up.
+- **What you make of it**: Its name, its figure or a picture of your own, how it talks, its voice, and in your own words how it works. You choose the program, the model and the autonomy level in its chat, as in any other. All of it can be changed under **Customize**, or by telling it.
+- **Work for other agents**: The assistant gives longer work to agents, in any project on any of your machines, and tells you when it is done or when one of them asks something. When the machine with that project is off, GoodVibes wakes it, or the assistant says which one has to be turned on, and the work begins once it is.
+- **The assistant in your chat channels**: For each channel you choose who answers there, the assistant or a project, and which channels get what it writes by itself.
+- **The assistant on all your machines**: In a group of machines, its chat, its list, its settings and its files are on all of them. It works on one at a time. When that one goes off, another one goes on after a few seconds, also in the middle of a reply, and when its main machine is back, it returns to it.
+- **Calls**: Press the phone in any chat and talk. The agent hears when you have finished and answers aloud, without another press. When you speak, it falls silent and listens. It says in a word or two what it is doing while it works, and everything that was said stands in the chat. Calls work in the web app, on the phone and in the desktop app.
+- **Each part of a conversation chosen for itself**: What listens, what writes down, which model answers and what speaks, in the voice settings of the web app and under **Speech Services** in the terminal app. A smaller, quicker model can answer in calls while the chat keeps its own. **Begin the answer in the first pause** makes answers come sooner; it is off until you switch it on.
+- **Speech servers of your own**: Enter the address of a server on your computer or in your network, such as Speaches, vLLM, Kokoro, LocalAI, whisper.cpp or Piper. GoodVibes finds out what it can do and uses it for what you choose: dictation, reading aloud, calls and the voice of the assistant.
+- **Talking while the agent works**: What you write while a reply runs goes into it, in the web app, the terminal app, calls and chat channels. GoodVibes' own agent answers at once, and its command, the agent it waits for or a step that needs your approval goes on meanwhile. The answer stands below your message, and the result comes by itself when it is there. Claude Code, Codex, OpenCode, Muse and ACP programs take messages in the same way, as soon as they can.
+- **Agents in hand**: The agent of a chat sees what the agents it has started are doing, passes on what you say about their work, and stops them when you ask for it.
+- **The agent's browser**: See the page an agent is at live beside its chat, or on the whole screen of a phone. With **Take Over** you use it yourself, for example to sign in or enter a code, and with **Hand Back** the agent goes on. The terminal app leads there too.
+- **Waking a machine over the network**: **Wake** in the list of your machines turns one on that is off or asleep, when another one is on in the same network. When a machine can't be woken, the list says what to switch on there.
+- **The projects of all machines**: The list of your machines shows which projects each one has, also one that is off, and when it was last on.
+- **One group, one setup**: Keys, mailboxes, calendars, channels, model servers, speech servers, cards and orders that you set up on one machine of a group are there on all of them.
+- **A phone for the whole group**: A phone or browser that is paired with one machine is let in by all of them, and goes on with another one by itself when its own can't be reached.
+- **Your profile**: Your name, a picture, a few words about you and links, with a calendar of the tokens you used in the past year, by day, by week or in all. Below it stand all tokens so far, the day with the most, your longest reply, your streaks, how much ran in fast mode, the thinking level used most, and the skills and plugins your agents used. It opens from your name at the bottom left of the web app and from the menu of the terminal app, and only you see it. The thinking level is counted from this version on.
+- **Models for agents**: Agents can have other models than the chat that starts them, of other providers and programs too: your main chat can run on Claude while its agents run on Gemini and on Codex. Choose the models in the settings and write what each is good for. The model of your main chat picks the one that suits the task, takes another one when you name it, and changes the list when you say so. The list is the same on all machines of a group.
+- **Agents from chats with Claude Code, Codex and other programs**: They start agents of GoodVibes too, with every model you have, and you see them at work like all others.
+- **Pull requests and issues by the agent**: The agent opens a pull request or an issue for the project at GitHub, GitLab, Forgejo, Gitea or Azure DevOps, a pull request also at Bitbucket, and an issue also at Jira and Linear. The autonomy level decides whether you are asked first, as for everything it sends out.
+- **New issues** at GitHub, GitLab, Forgejo and Gitea, and work items at Azure DevOps, are made in the side panel of the web app and in the terminal app too.
+- **Memories in the agent's hands**: Tell the agent that something it remembers has changed or is to be forgotten, and it changes or deletes that memory.
+- **Triggers the agent can read**: Ask it which triggers there are, what each one did and why one failed.
+- **Triggers in the terminal app**: Make them there, and the commands they run.
+- **Web addresses in the terminal app** open with a click, also those that stand in a text as they are or go over several rows.
+- **Projects as folders in the sidebar**: A click opens a project and shows its chats. Drag a chat onto a project to move it there, or press the folder button of the chat; in the terminal app, open the chat from the list. Pinned chats have a part of their own above the projects.
+- **Five more themes in the web app**: Tokyo Night, Catppuccin, Nord, Gruvbox and Solarized Light.
+- **Help** in the account menu of the web app: the docs, what is new, the keyboard shortcuts, a way to report a bug, and your version.
+
+### Changed
+
+- **`Enter` while a reply runs** sends your message into the reply. To send it when the reply has ended, use **Send After** or `Ctrl+Enter` in the web app, or **Write a Message** in the window **Waiting to Be Sent** (`/queue`) in the terminal app.
+- **Each agent is one row**, in both apps. It says what the agent is doing just now and later how it went, and opens to its steps. What an agent does no longer stands between the steps of the reply that started it, and waiting for one no longer takes a row each time. A turning mark shows that it is at work.
+- **Agents on another of your machines** show their steps in their chat, each in its place among the texts, as on this machine, and what a step gave back is loaded when you open it. An agent that has ended there and gets more to do goes on there, with its files and all it knows. When that machine can't be reached, your message waits for it, and the chat says so. Before, only the texts were shown, and the agent began anew on this machine.
+- **Rows of buttons in the web app** no longer break in a window of usual width: the answers of an approval card, the tabs of Places and of its Machines, the buttons above the calendar, and the suggestions of an empty chat.
+- **A reply that ended because its machine or GoodVibes went off**, or because the chat was paused, says "cut off". "Cancelled" now only means that you stopped it.
+- **The autonomy level in the web app** stands below the message box. Its slider opens for a choice and closes by itself.
+- **Settings in the web app**: All buttons have one size, and the parts of a page stand on one row. The providers you have set up come first, and a mark beside one only says what is wrong with it.
+- **The message box of the web app** has no colored outline any more while you write, and its controls have the same height on a phone. Listening for the wake word is switched on with a button like the ones beside it. The word "connected" is gone from the sidebar: a notice says when there is no connection.
+- **The model for new chats and agents** can be set by itself, in the settings of the web app beside their program and in those of the terminal app. Before, it only changed when you picked a model in a chat. What has begun keeps its model.
+- **An agent on another of your machines** for which you have chosen no model begins with the default model of that machine, and its chat shows the model it has. Before, it began with the program that new chats have on the machine it was started from, and its chat could show another model than the one that answered. The form for a new agent begins with the program for new chats, no longer always with GoodVibes' own agent.
+- **A reply in a chat for which no model was chosen** says which model wrote it. Before, it only said that GoodVibes' own agent did.
+
+### When you update
+
+- In a group of machines, what you have set up on each one comes to all of them once they are updated and linked. Where two machines have a different key, mailbox or channel under the same name, each keeps its own until you change one of them.
+- `Enter` in a running reply now sends into it, see **Changed**.
+
+### Fixed
+
+- **The row that shows what is running** in the terminal app has an empty row above it. Before, it stood directly below the output.
+- **The left arrow in the terminal app** closes the part of the reply the selected row is in. Before, it could jump to the beginning of the chat.
+- **An agent that is still working** is no longer shown in red as if it had failed, and one that is done no longer shows the time it was started as if that were how long it took.
+- **When the decision model answers again**, the chat says so and the level goes back by itself. GoodVibes tests one that gave no answer until it does, and after a refused key or an error any answer ends it. Before, the red line stayed for good, and the level kept showing "max".
+- **While the decision model fails**, the web app shows below the message box how the level acts meanwhile, such as "Auto: Med → Max", and says why in the menu of the levels and in the settings. Before, only the terminal app did. Where your organization allows no level as high as Max, both now say "Low", which is how Medium and High act there.
+- **Two texts of one reply with a step between them** are kept apart also where the reply is read as one text, such as in the answer an agent gives to the one that started it. Before, they stood together without a space.
+- **Agents and workflow steps in a worktree**: They work in the worktree of the chat that started them, with its changes, and with the folders attached to that chat. Folders attached for reading stay that way. Before, they worked in the project's main folder and didn't see the others.
+- **Messages after a reload without a connection** go to the chat that was open. Before, one could begin a new chat in a new project called "Workspace". When that chat has been deleted meanwhile, the message stands in the message box again, and the web app says why.
+- **Commands at Medium with a decision model** run on Linux computers that can't close the network for a single command. Before, they were refused there when the decision model judged that they don't need the network.
+- **Pictures from code mode**: The agent makes them with OpenAI, ChatGPT, Google, OpenRouter or xAI, whichever you have connected, and the usage shows what they cost. Before, this always failed.
+- **Agents for other programs**: `delegate` and `delegate_wait` in `goodvibes mcp serve` start agents in your running GoodVibes and wait for them, also through a restart. Before, they always failed.
+- **A machine that is linked with the group only over a third one** gets new keys of the group, its new name, and the devices that were paired or removed. Before, it heard nothing of the group any more once the keys had been changed, until its link was opened anew.
+- **Machines with a wrong clock** stay together with the others. Before, two machines whose clocks were more than five minutes apart lost sight of each other. The list of your machines says which clock is wrong.
+- **An answer that broke off** because a proxy or a model server of your own lost its model in the middle of it is no longer taken for a whole one. The reply begins anew, or says that it was cut off.
+- **Skills in the chat**: When Claude Code or OpenCode takes in a skill, its row says which one.
+- **Issues at Bitbucket**: The side panel no longer shows an error for them. Bitbucket has had none since August 20, 2026.
+- **After you stop an agent on another machine**, the messages that wait in its chat go out. Before, they stayed there.
+- **How long an agent on another machine worked** is right also when the link to that machine was lost meanwhile. Before, the time until the link was back counted too.
+- **How long a step, a reply, a hook or an SSH command has been running** is right also where the clock of your phone or browser differs from that of the computer GoodVibes runs on. Before, it was wrong by that difference.
+- **Home Assistant** continues the same conversation in the same chat, also after a restart. Before, every sentence began a new chat.
+- **Contracts**: A task can't be completed before the ones it depends on, and an order that goes in a circle is refused. Both say the reason.
+- **A full disk or another storage error** while a failed reply is recorded no longer ends GoodVibes. The reply is stored once the disk can be written again.
+- **Enter right after a chat opens** sends what you have written. Before, nothing happened for a bit more than half a second.
+- **When a reply goes on by itself**, after a restart, a pause or an answer about a purchase, the chat says so in one line. Before, the instructions GoodVibes gives the agent for that stood in the chat as if you had written them.
+- **A terminal window in which you wrote nothing** leaves no empty chat behind when you close it, so `goodvibes --continue` opens the last chat you worked in. A chat with a text you haven't sent stays.
+- **A large file that the agent uploads to a page** over plain `http` arrives whole. Before, it could stop half way for good.
+- **A new share link** stays marked when you click it in the desktop app and Safari, so that you can copy it.
+- **What is selected in the terminal panel** can be seen in the light theme too.
+- **What you write in `goodvibes --inline` while an answer comes** stays in its own line below the answer. Before, both were mixed, and the answer began behind `gv>`. With a menu open, no rows of the answer get lost any more, and what you had begun to write is still there afterwards.
+- **Retry** after a reply that failed goes on from what the agent had done by then. Before, the agent did all of it once more, and its first steps were gone from the chat.
+- **When the connection to the model is lost in the middle of an answer**, the reply goes on by itself, also after the agent has used a tool. Before, such a reply ended with an error.
+- **When an answer breaks off and begins anew**, `goodvibes run`, `goodvibes --inline`, editors and connected programs get the whole new answer, below a line that says so. Before, the beginning of the first answer and the end of the second were mixed into one text.
+- **Shortening a chat by hand** keeps the replies that failed below your last question.
+- **The buttons below a reply** stay on one row on a phone, also where the reply is marked as failed or names its program.
+- **An approval card for another chat** keeps a long chat name inside the card, and on a phone its title stands on one row.
+- **The sidebar of the web app** closes when the window gets narrow, and comes back when it is wide again. Before, it covered the chat until you closed it.
+- **The web app in Firefox** is connected again as soon as GoodVibes is back after a restart or an update. Before, it could take another half minute, with "You are not signed in" above the chat.
+- **A computer that sleeps right after an order was sent** reads the shop's answer when it wakes. Before, GoodVibes stopped waiting at once, and the purchase stayed without an outcome.
+- **A dictation that was kept** says "Not in a message yet" in the web app. Before, it said "Nobody has used" it.
+- **After a trip**, a GoodVibes that kept running goes by the time zone your computer has now: briefings, schedules, the calendar, and the commands of the agent. Before, it kept the old one until it was started again.
+- **The sign-in of a chat channel**: When it is missing, the channel says so in words, such as "The bot token is missing", and in the web app a button beside it leads to the field. Before, it named the key, such as `TELEGRAM_BOT_TOKEN`, and the web app didn't lead there.
+- **Themes in the terminal app**: Code on a tinted ground, the signs and numbers of changed lines, the title of an approval card, and **Back to bottom** can be read in every theme. Solarized Light has the darker colors of the web app.
+- **Sign-ins in the agent's browser** stay when GoodVibes starts again, also at sites that tie them to the running browser. Before, you had to sign in there anew after each restart and update.
+- **A click right after the settings or a linked page open** counts. Before, the app could jump back to the section or the tab it had opened with.
+- **Fields to choose in and links** in the web app and the desktop app: Fields to choose in look the same in every browser. Before, the desktop app on Linux drew gray boxes. Links in a chat have a color of the theme.
+
 ## [4.5.0] - 2026-12-29
 
 GoodVibes keeps your files, conversations and replies through restarts, updates and changes of machine, and says plainly what happened when something could not be done. Each provider and each agent program now has one account. You add your own proxies and model servers in the settings, sign in at MCP servers from every app, and update GoodVibes from the web app and the terminal app, whatever the size of a release.

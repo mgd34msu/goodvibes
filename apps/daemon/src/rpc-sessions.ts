@@ -2018,7 +2018,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           throw new Error('GoodVibes is stopping.');
         }
         stop?.throwIfAborted();
-        await storeSummary(sink, dataDir, made, stored, stateBefore, compacted, stop);
+        await storeSummary(sink, dataDir, made, stored, stateBefore, { source: sourceMsgs, compacted }, stop);
         call?.goesThrough();
         await evictCachedDriver(p.sessionId);
         if (live.hooksEngine) {

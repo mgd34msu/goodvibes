@@ -343,8 +343,9 @@ function changedSince(sink: EventSink, sessionId: string, messages: readonly Mes
 
 /**
  * Store the summary in the place of the messages it stands for, and keep those with it. The messages the model still has,
- * in whole or in part, stay as they are with all that belongs to them. `before` are those the chat showed when the summary
- * was made, and `state` what it was like then.
+ * in whole or in part, stay as they are with all that belongs to them, and so does what the model never had of the chat from
+ * there on, such as a reply that failed at once. `before` are those the chat showed when the summary was made, `state` is what
+ * it was like then, and `source` what the model had.
  */
 export async function storeSummary(
   sink: EventSink,
@@ -352,7 +353,7 @@ export async function storeSummary(
   made: CompactionSnapshot,
   before: readonly MessageRecord[],
   state: ChatState,
-  compacted: readonly CompactableMessage[],
+  { source, compacted }: { readonly source: readonly CompactableMessage[]; readonly compacted: readonly CompactableMessage[] },
   signal?: AbortSignal,
 ): Promise<void> {
   const { sessionId, snapshotId: summaryId } = made;
@@ -360,8 +361,11 @@ export async function storeSummary(
   const byId = new Map(before.map((m) => [m.id, m]));
   const storedOf = (m: CompactableMessage): MessageRecord | undefined => byId.get(m.turnMessageId ?? '') ?? byId.get(m.id ?? '');
   // The result of a call that went on beside the conversation can stay where the message with the call leaves.
-  const keptIds = new Set(compacted.flatMap((m) => (m.endsCall === undefined ? storedOf(m)?.id ?? [] : [])));
-  const kept = before.filter((m) => keptIds.has(m.id));
+  const stillHad = new Set(compacted.flatMap((m) => (m.endsCall === undefined ? storedOf(m)?.id ?? [] : [])));
+  const had = new Set(source.flatMap((m) => storedOf(m)?.id ?? []));
+  const from = before.findIndex((m) => stillHad.has(m.id) && isInConversation(m));
+  const kept = before.filter(({ id }, i) => stillHad.has(id) || (from >= 0 && i > from && !had.has(id)));
+  const keptIds = new Set(idsOf(kept));
   const firstKept = kept.findIndex(isInConversation);
   const at = firstKept < 0 ? kept.length : firstKept;
   const firstKeptId = kept[firstKept]?.id;

@@ -58,6 +58,10 @@ export interface MeshLinkPort {
   /** When the user asked for it, it fails with an `OtherProgramError` if something answers there that is no GoodVibes. */
   connect(peer: WsMeshPeerConfig, isAsked: boolean): Promise<void>;
   disconnect(peerId: string): void;
+  /** Asks that machine whether it is there. Its answer comes to `hasAnswered`. */
+  ask(peerId: string): void;
+  /** That machine says something again after it had been silent for so long that it counted as one that can't be reached. */
+  back(peerId: string): void;
   /** Something the user sees has changed: a link, or whether this machine listens. */
   changed(): void;
   /** The links have been looked at, which happens every few seconds. One of them may have been silent for long by now. */
@@ -371,12 +375,33 @@ export class MeshLinks {
   }
 
   heard(peerId: string): void {
+    this.noticeSleep();
     const link = this.links.get(peerId);
-    if (!link) return;
-    link.heardAt = elapsedMs();
-    if (!link.isUnheard) return;
-    delete link.isUnheard;
-    this.tellLookers();
+    // What comes in the first moments after a sleep may have lain in the connection since before it.
+    if (!link || (link.isUnheard && elapsedMs() - this.lookingSince < ANSWERS_WITHIN_MS)) return;
+    this.isThere(peerId, link);
+  }
+
+  /** That machine has answered something it was asked at that time, by `elapsedMs`. */
+  hasAnswered(peerId: string, askedAt: number): void {
+    const link = this.links.get(peerId);
+    if (link?.isUnheard && askedAt >= this.lookingSince) this.isThere(peerId, link);
+  }
+
+  private isThere(peerId: string, link: { heardAt: number; isUnheard?: boolean }): void {
+    const now = elapsedMs();
+    const wasSilent = now - link.heardAt > DEFAULT_ELECTION_TIMING.peerTimeoutMs;
+    link.heardAt = now;
+    if (link.isUnheard) {
+      delete link.isUnheard;
+      this.tellLookers();
+    }
+    if (wasSilent) this.port.back(peerId);
+  }
+
+  /** Whether a link to that machine is open, and nothing has proved yet that it is still there since this one was asleep. */
+  isUnheard(peerId: string): boolean {
+    return this.links.get(peerId)?.isUnheard === true;
   }
 
   disconnected(peerId: string): void {
@@ -401,6 +426,7 @@ export class MeshLinks {
     this.gone.clear();
     this.lookingSince = now;
     this.tickedAt = now;
+    for (const peerId of [...this.links.keys()]) this.port.ask(peerId);
   }
 
   private tellLookers(): void {

@@ -17,6 +17,7 @@ const LINKS_KIND = 'machine.links';
 /** Has a machine do a call at one that is linked with it and not with the one that asks. */
 const PASS_CALL = 'pass';
 const WAKE_CALL = 'wake';
+const THERE_CALL = 'there';
 /** A computer listens for the signal at any port. These two are the usual ones, so nothing on the way holds them up. */
 const SIGNAL_PORTS = [9, 7];
 /** The cards are looked at again after so many times, in case the user has switched the waking on. */
@@ -97,6 +98,12 @@ export class KnownMachines {
       return port.calls.call(to, name, params, signal);
     });
     port.calls.handle(WAKE_CALL, (raw) => this.signal(WakeSchema.parse(raw).nodeId));
+    port.calls.handle(THERE_CALL, async () => null);
+  }
+
+  /** Asks a linked machine whether it is there. Whoever looks after the links hears of any answer. */
+  ask(nodeId: string): void {
+    void this.port.calls.call(nodeId, THERE_CALL, {}).catch(() => {});
   }
 
   /** Tells the group how this machine can be turned on, when that is different from before. */

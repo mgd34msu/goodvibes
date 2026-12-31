@@ -1,11 +1,20 @@
 /** What a call does in its chat: what was said goes the way of a typed message, and the answers are heard as they are written. */
-import { joinSpoken, noSuchChat } from '@goodvibes/contracts';
+import { joinSpoken, noSuchChat, type AskingMachine, type SessionEvent } from '@goodvibes/contracts';
 import type { ChatsOfCalls } from '@goodvibes/mod-voice';
 import { requestPrincipalStorage } from './auth-principals.ts';
 import { isOnlyShown } from './assistant-chat-copy.ts';
 import { untilIdle } from './chat-idle.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { assertPrincipalCanAccessSession } from './principal-isolation.ts';
+
+/** A question or a request for a password, as the screens show it. */
+interface Card {
+  readonly id: string;
+  readonly sessionId: string;
+  readonly elsewhere?: AskingMachine | undefined;
+}
+
+const notIn = <T extends Card>(cards: readonly T[], others: readonly Card[]): T[] => cards.filter(({ id }) => !others.some((other) => other.id === id));
 
 /** What `turn.steer` answers. */
 interface Steered {
@@ -50,6 +59,42 @@ export function chatsOfCalls(
     return before?.turnId !== turnId || sink.callsOfTurn(sessionId, turnId).length === 0;
   };
 
+  /**
+   * Hears what an agent asks that works for this chat on another machine than the one with the chat. Its cards come with those
+   * of all machines, or stand here when it works here.
+   */
+  const followAsked = (sessionId: string, onEvent: (event: SessionEvent) => void): (() => void) => {
+    const isOfAgent = (asks: string): boolean => live.assistantHandoff?.agentElsewhere(asks) === sessionId;
+    const isIts = ({ sessionId: asks, elsewhere }: Card): boolean => asks === sessionId || elsewhere?.agentId === sessionId;
+    let before = sink.listAskedElsewhere();
+    return sink.subscribe(({ event }) => {
+      switch (event.type) {
+        case 'approval.requested':
+        case 'approval.resolved':
+          if (isOfAgent(event.approval.sessionId)) onEvent(event);
+          return;
+        case 'secret_prompt.requested':
+          if (isOfAgent(event.prompt.sessionId)) onEvent(event);
+          return;
+        case 'secret_prompt.resolved':
+          if (isOfAgent(event.sessionId)) onEvent(event);
+          return;
+        case 'approvals.elsewhere': {
+          const { approvals, secretPrompts } = event;
+          for (const approval of notIn(approvals, before.approvals)) if (isIts(approval)) onEvent({ type: 'approval.requested', approval });
+          for (const prompt of notIn(secretPrompts, before.secretPrompts)) if (isIts(prompt)) onEvent({ type: 'secret_prompt.requested', prompt });
+          for (const approval of notIn(before.approvals, approvals)) if (isIts(approval)) onEvent({ type: 'approval.resolved', approval });
+          // How it has ended is only known there, and it is all the same for a call
+          const ended = { status: 'cancelled', resolvedAt: Date.now() } as const;
+          for (const { id, sessionId: asks } of notIn(before.secretPrompts, secretPrompts).filter(isIts)) {
+            onEvent({ type: 'secret_prompt.resolved', promptId: id, sessionId: asks, ...ended });
+          }
+          before = event;
+        }
+      }
+    });
+  };
+
   return {
     canGoOn,
     send: async (sessionId, more, first) => {
@@ -90,14 +135,17 @@ export function chatsOfCalls(
     },
     follow: (sessionId, onEvent) => {
       const leave = agentChats.subscribe(sessionId, onEvent);
-      if (leave) return leave;
-      const session = sink.getSession(sessionId);
-      if (!session) throw noSuchChat();
-      assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), session);
-      // The words of a reply come live first, and once more when they are stored
-      const stops = [sink.subscribeLiveDelta, sink.subscribe].map((subscribe) => subscribe.call(sink, (envelope) => {
-        if (envelope.sessionId === sessionId) onEvent(envelope.event);
-      }));
+      const stops = leave ? [leave] : [];
+      if (!leave) {
+        const session = sink.getSession(sessionId);
+        if (!session) throw noSuchChat();
+        assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), session);
+        // The words of a reply come live first, and once more when they are stored
+        stops.push(...[sink.subscribeLiveDelta, sink.subscribe].map((subscribe) => subscribe.call(sink, (envelope) => {
+          if (envelope.sessionId === sessionId) onEvent(envelope.event);
+        })));
+      }
+      stops.push(followAsked(sessionId, onEvent));
       return () => { for (const stop of stops) stop(); };
     },
     ownVoiceOf: (sessionId) => {

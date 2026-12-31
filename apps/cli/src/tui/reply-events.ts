@@ -60,8 +60,8 @@ export interface AgentWork {
   readonly task?: string | undefined;
   readonly startedAt?: number | undefined;
   /**
-   * Its first reply, in the messages it is written in, each with what the model thought. There are none while it has not
-   * begun, and for older agents until they are asked for.
+   * Its first reply and what goes on with that, in the messages it is written in, each with what the model thought. There are
+   * none while it has not begun, and for older agents until they are asked for.
    */
   readonly reply: ReadonlyArray<{ readonly message: MessageRecord; readonly thinking: string }>;
   readonly run?: AgentRunRecord | undefined;
@@ -530,7 +530,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
   /** How an agent is getting on. */
   const agentStands = (work: AgentWork, status: RunStatus): RowFacts => (status === 'running' && work.holds
     ? { result: [{ text: work.holds, tone: 'live' }] }
-    : { ...timesOf(work.startedAt, endOf(work, status)), result: lastOf(work)?.isCutOff ? CUT_OFF : RUN_RESULT[status] });
+    : { ...timesOf(work.startedAt, endOf(work, status)), result: (lastOf(work) ?? work.run)?.isCutOff ? CUT_OFF : RUN_RESULT[status] });
 
   /** The row of an agent in a reply that did not start it. */
   const agentRow = (sessionId: string, id: string, lane: string): Bead | undefined => {

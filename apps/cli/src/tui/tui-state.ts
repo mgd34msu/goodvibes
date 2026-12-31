@@ -1744,6 +1744,13 @@ const hasEnded = (m: MessageRecord): boolean => m.deliveryState !== 'streaming';
 /** Whether a reply has ended, and all of its text is here. */
 const isWhole = (m: MessageHere): boolean => hasEnded(m) && !m.isTextOnItsWay;
 
+/** The reply with which one goes on that was cut off or has failed, in the messages it is written in. */
+function goingOnWith(reply: MessageRecord, messages: readonly MessageHere[]): MessageHere[] {
+  if (reply.deliveryState !== 'cancelled' && reply.deliveryState !== 'failed') return [];
+  const asked = messages.find((m) => m.role === 'user' && m.createdAt > reply.createdAt && m.turnId !== undefined && m.turnId !== reply.turnId);
+  return asked?.happened?.goesOn ? messages.filter((m) => m.role === 'assistant' && m.turnId === asked.turnId) : [];
+}
+
 /** Reads what is known of an agent: what arrived of it live, or else what was read back of it. */
 function agentWorkReader(s: TuiSessionState): (sessionId: string) => AgentWork | undefined {
   const st = s.client.getState();
@@ -1755,14 +1762,15 @@ function agentWorkReader(s: TuiSessionState): (sessionId: string) => AgentWork |
     if (!session && !run) return undefined;
     // Once its chat on another machine is loaded, all that happens there is told here, and what was read of it before is older.
     const isTold = session !== undefined && !session.machine?.isAway && st.loadedSessions?.[sessionId] === true;
-    // Only its first reply was work for this session, and that may not be among the messages that are here.
+    // Only its first reply, and what goes on with that, was work for this session, and it may not be among the messages that are here.
     const known = run?.machine && isTold ? [] : run?.messages ?? [];
     // The machine it works on has a chat of its own for it. What is here of the one that can't be reached is older than that.
     const messages = known[0] && known[0].sessionId !== sessionId ? undefined : st.messagesBySession[sessionId];
     const here = messages?.find((m) => m.role === 'assistant');
     const first = known[0] ?? (here && (run?.finishedAt === undefined || (hasEnded(here) && here.createdAt <= run.finishedAt)) ? here : undefined);
     // It goes on in a further message below each that was written into it.
-    const live = first ? (messages ?? []).filter((m) => m.role === 'assistant' && (m.id === first.id || (m.turnId !== undefined && m.turnId === first.turnId))) : [];
+    const turns = new Set([...first ? [first] : [], ...known].flatMap(({ turnId }) => turnId ?? []));
+    const live = first ? (messages ?? []).filter((m) => m.role === 'assistant' && (m.id === first.id || (m.turnId !== undefined && turns.has(m.turnId)))) : [];
     const reply = [
       ...known.map((m) => {
         const now = live.find(({ id }) => id === m.id);
@@ -1770,8 +1778,14 @@ function agentWorkReader(s: TuiSessionState): (sessionId: string) => AgentWork |
       }),
       ...live.filter(({ id }) => !known.some((m) => m.id === id)),
     ];
+    for (let last = reply.at(-1); last;) {
+      const more = goingOnWith(last, messages ?? []);
+      reply.push(...more);
+      last = more.at(-1);
+    }
     const last = reply.at(-1);
     const isRunning = last ? !hasEnded(last) : (run?.status ?? 'running') === 'running';
+    const isElsewhere = !isTold && (run?.machine ?? session?.machine) !== undefined;
     const machine = isRunning && !isTold ? run?.machine ?? session?.machine : undefined;
     const asksUser = session?.status === 'waiting_approval' || (!isTold && run?.machine?.asksUser);
     return {
@@ -1781,7 +1795,9 @@ function agentWorkReader(s: TuiSessionState): (sessionId: string) => AgentWork |
       reply: reply.map((message) => ({ message, thinking: st.thinkingByMessage[message.id] ?? message.thinking ?? '' })),
       run,
       holds: machine?.isAway ? 'out of reach' : asksUser ? 'waiting for you' : undefined,
-      ...(machine ? { isUntold: true, ...(machine.isAway ? { awayOn: machine.name } : {}) } : {}),
+      // One that was cut off can go on there.
+      ...(isElsewhere && (isRunning || (last ? last.isCutOff : run?.isCutOff)) ? { isUntold: true } : {}),
+      ...(machine?.isAway ? { awayOn: machine.name } : {}),
     };
   };
 }

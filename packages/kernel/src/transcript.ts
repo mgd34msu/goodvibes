@@ -79,6 +79,34 @@ function statusWithoutReply(db: Database, sessionId: string): AgentRunRecord['st
   return found?.failed ? 'failed' : 'cancelled';
 }
 
+const cutShort: ReadonlySet<string> = new Set(['cancelled', 'failed']);
+
+/**
+ * An agent's part in this is its first reply, which goes on in a further message below each that was written into it. Where
+ * it was cut off or has failed, the one that goes on with it belongs to it too. Anything else was asked of the agent directly.
+ */
+function workRows(db: Database, sessionId: string): RawMessageRowWithTree[] {
+  const rows = all<RawMessageRowWithTree>(db, `
+    WITH first AS (SELECT id, turn_id FROM messages WHERE session_id = ?1 AND role = 'assistant' ORDER BY created_at, rowid LIMIT 1)
+    SELECT * FROM messages
+    WHERE session_id = ?1 AND role = 'assistant' AND (id = (SELECT id FROM first) OR turn_id = (SELECT turn_id FROM first))
+    ORDER BY created_at, rowid`, sessionId);
+  for (let last = rows.at(-1); last?.turn_id && cutShort.has(last.delivery_state);) {
+    const more = all<RawMessageRowWithTree>(db, `
+      WITH asked AS (
+        SELECT turn_id, happened_json FROM messages
+        WHERE session_id = ?1 AND role = 'user' AND turn_id <> ?3 AND (created_at, rowid) > (SELECT created_at, rowid FROM messages WHERE id = ?2)
+        ORDER BY created_at, rowid LIMIT 1
+      )
+      SELECT * FROM messages
+      WHERE session_id = ?1 AND role = 'assistant' AND turn_id = (SELECT turn_id FROM asked WHERE json_extract(happened_json, '$.goesOn') = 1)
+      ORDER BY created_at, rowid`, sessionId, last.id, last.turn_id);
+    rows.push(...more);
+    last = more.at(-1);
+  }
+  return rows;
+}
+
 /** Reads an agent and those it started in turn into `runs`, each with its work when that is wanted or it did not end well. */
 function runReader(db: Database, runs: Map<string, AgentRunRecord>): (sessionId: string, wanted: boolean, depth?: number) => AgentRunRecord | undefined {
   const read = (sessionId: string, wanted: boolean, depth = 0): AgentRunRecord | undefined => {
@@ -91,14 +119,7 @@ function runReader(db: Database, runs: Map<string, AgentRunRecord>): (sessionId:
     const [asked] = all<{ content: string }>(
       db, `SELECT SUBSTR(content, 1, ${MAX_TASK_CHARS}) AS content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY created_at, rowid LIMIT 1`, sessionId,
     );
-    // An agent's part in this ends with its first reply; anything after that was asked of it directly.
-    // That one goes on in a further message below each that was written into it.
-    const rows = all<RawMessageRowWithTree>(db, `
-      WITH first AS (SELECT id, turn_id FROM messages WHERE session_id = ?1 AND role = 'assistant' ORDER BY created_at, rowid LIMIT 1)
-      SELECT * FROM messages
-      WHERE session_id = ?1 AND role = 'assistant' AND (id = (SELECT id FROM first) OR turn_id = (SELECT turn_id FROM first))
-      ORDER BY created_at, rowid`, sessionId);
-    const work = withParts(db, sessionId, rows.map(rowToMessageWithTree));
+    const work = withParts(db, sessionId, workRows(db, sessionId).map(rowToMessageWithTree));
     const last = work.at(-1);
     const status = last ? RUN_STATUS[last.deliveryState] ?? 'running' : statusWithoutReply(db, sessionId);
     const shown = wanted || status !== 'completed';
@@ -107,6 +128,7 @@ function runReader(db: Database, runs: Map<string, AgentRunRecord>): (sessionId:
     const nested = work.flatMap(startedSessions).flatMap((id) => read(id, shown, depth + 1) ?? []);
     const run: AgentRunRecord = {
       ...own,
+      ...(status === 'cancelled' && last?.isCutOff ? { isCutOff: true } : {}),
       ...(asked ? { task: asked.content } : {}),
       tools: [...work.map((message) => (message.tools?.length ?? 0) - startingCalls(message).size), ...nested.map(({ tools }) => tools)].reduce((sum, n) => sum + n, 0),
       ...addCosts(...work.flatMap(({ usage }) => usage ?? []), ...nested),

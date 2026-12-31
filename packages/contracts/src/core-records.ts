@@ -346,13 +346,15 @@ export const AgentRunRecordSchema = z.object({
   /** What it was asked to do. */
   task: z.string().optional(),
   status: z.enum(['running', 'completed', 'failed', 'cancelled']),
+  /** Nobody has stopped it: GoodVibes ended before it did, or it was paused. It can still go on. */
+  isCutOff: z.literal(true).optional(),
   /** With those of the agents it started. */
   tools: z.number().int().nonnegative(),
   costUsd: z.number().nonnegative().optional(),
   costIs: z.enum(COST_KINDS).optional(),
   startedAt: z.number().int(),
   finishedAt: z.number().int().optional(),
-  /** Its work, when that was asked for: its first reply, which can be written in several messages. */
+  /** Its work, when that was asked for: its first reply, which can be written in several messages, and what goes on with that. */
   messages: z.array(MessageRecordSchema).min(1).optional(),
   /** The other computer of the user that it works or worked on, when its session isn't on this one. */
   machine: z.object({

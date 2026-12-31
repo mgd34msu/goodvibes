@@ -1,23 +1,45 @@
 /** Agents that a program starts over `goodvibes mcp serve`. They work in the GoodVibes that runs, where the user sees them. */
-import { basename } from 'node:path';
+import { Database } from 'bun:sqlite';
+import { basename, join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { isRefused } from '@goodvibes/client-runtime';
-import type { PermissionMode } from '@goodvibes/contracts';
+import { AGENT_MODEL_SETTINGS, storedAgentModels, type AgentModel, type PermissionMode } from '@goodvibes/contracts';
 import type { DelegateToolRequest, DelegateToolResponse, DelegateWaitRequest, DelegateWaitResponse } from '@goodvibes/tools-core';
+import { toldOfAgentModels, type ModelsForTools } from '../../daemon/src/rpc-agent-models.ts';
 import { runningService, withDaemonRpcSession, type CallRpc } from './cli-daemon-bootstrap.ts';
 import type { StartedIn } from './session-folder.ts';
 
 /** Between two questions to a GoodVibes that is ending. */
 const ASK_AGAIN_MS = 500;
 
-interface Begun extends Pick<DelegateToolResponse, 'sessionId' | 'worktreePath' | 'branchName' | 'hostNodeId'> {
-  readonly warning?: string | undefined;
-  readonly whyHere?: string | undefined;
+type Begun = Pick<DelegateToolResponse, 'sessionId' | 'worktreePath' | 'branchName' | 'hostNodeId' | 'summary'>;
+
+interface ModelsThere {
+  readonly models: readonly AgentModel[];
+  readonly usable?: readonly AgentModel[];
 }
 
 export interface AgentsInService {
+  /** Which models the user wants for agents, in words. It is read where they are stored, so GoodVibes needn't run for it. */
+  readonly modelsForAgents: () => string;
+  readonly models: ModelsForTools;
   readonly onDelegate: (req: DelegateToolRequest) => Promise<DelegateToolResponse>;
   readonly onDelegateWait: (req: DelegateWaitRequest) => Promise<DelegateWaitResponse>;
+}
+
+function toldOfModels(dataDir: string): string {
+  let db: Database | undefined;
+  try {
+    db = new Database(join(dataDir, 'goodvibes.db'), { readonly: true });
+    db.exec('PRAGMA busy_timeout = 2000;');
+    const rows = db.query<{ key: string; value_json: string }, [string, string]>('SELECT key, value_json FROM settings WHERE substr(key, 1, length(?)) = ?').all(AGENT_MODEL_SETTINGS, AGENT_MODEL_SETTINGS);
+    return toldOfAgentModels(storedAgentModels(rows.map((row) => [row.key.slice(AGENT_MODEL_SETTINGS.length), JSON.parse(row.value_json) as unknown])).map(({ entry }) => entry));
+  } catch {
+    // Without a database there are none yet. Agents get what the service gives them in any case.
+    return '';
+  } finally {
+    db?.close();
+  }
 }
 
 /** @param level what the program itself may do, which goes for its agents too */
@@ -26,10 +48,23 @@ export function agentsInService(dataDir: string, level: PermissionMode, errOut: 
     if (!await runningService(dataDir)) throw new Error('Agents work in GoodVibes, and it is not running. Start it with `goodvibes serve`, then try again.');
     return withDaemonRpcSession({ standalone: false, dataDir, errOut, requireLiveDaemon: true }, work);
   };
+  const modelsThere = (withUsable: boolean, signal?: AbortSignal): Promise<ModelsThere> => inService((callRpc) => callRpc('agents.models', { withUsable }, { signal }));
+  const changeModels = (change: { readonly add?: AgentModel; readonly remove?: AgentModel }): Promise<void> => inService(async (callRpc) => {
+    await callRpc('agents.changeModels', change);
+  });
   return {
-    onDelegate: ({ folder, title, prompt, driverId, model, targetNodeId, placement, signal }) => inService(async (callRpc) => {
+    modelsForAgents: () => toldOfModels(dataDir),
+    models: {
+      all: async () => (await modelsThere(false)).models,
+      usable: async (signal) => (await modelsThere(true, signal)).usable ?? [],
+      add: (add) => changeModels({ add }),
+      remove: ({ driverId, model }) => changeModels({ remove: { driverId, model } }),
+    },
+    onDelegate: ({ folder, title, prompt, driverId, model: named, targetNodeId, placement, signal }) => inService(async (callRpc) => {
       const project = await callRpc<StartedIn>('project.upsert', { name: basename(folder) || 'workspace', path: folder, orProjectAbove: true }, { signal });
-      const { warning, whyHere, ...begun } = await callRpc<Begun>('delegate.spawn', {
+      // Of a program that is named alone it is the model the user has chosen for agents.
+      const model = named ?? (driverId ? (await callRpc<ModelsThere>('agents.models', {}, { signal })).models.find((one) => one.driverId === driverId)?.model : undefined);
+      const begun = await callRpc<Begun>('delegate.spawn', {
         projectId: project.id,
         ...(project.startIn ? { startIn: project.startIn } : {}),
         title,
@@ -40,7 +75,7 @@ export function agentsInService(dataDir: string, level: PermissionMode, errOut: 
         ...(placement ? { placement } : {}),
         permissionMode: level,
       }, { signal });
-      return { ...begun, status: 'running', summary: [title, warning, whyHere].filter(Boolean).join(' — ') };
+      return { ...begun, status: 'running' };
     }),
     onDelegateWait: ({ childSessionId: sessionId, timeoutMs, signal }) => inService(async (callRpc) => {
       const endsAt = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;

@@ -22,6 +22,7 @@ import {
 } from '@goodvibes/policy';
 import { endSignals, hasOsContainmentBackend, letCommandsFinish, markWhatIsStarted, writeFileAtomic } from '@goodvibes/sandbox';
 import { createBuiltinCoreTools, McpStdioServer, stopAllBackgroundProcesses, tooLargeAnswer, ToolRegistry } from '@goodvibes/tools-core';
+import { agentModelTools } from '../../daemon/src/rpc-agent-models.ts';
 import { agentsInService } from './agents-in-service.ts';
 import { emitUsageError, type ParsedCliArgs } from './cli-args.ts';
 import {
@@ -234,7 +235,8 @@ export async function handleMcpServeCommand(input: {
     const shutdownController = new AbortController();
     const mcpMode: PermissionMode = parsed.mode ?? (parsed.autonomy ? autonomyLevelToPermissionMode(parsed.autonomy) : 'ask');
     const tools = new ToolRegistry();
-    for (const baseTool of createBuiltinCoreTools(agentsInService(dataDir, mcpMode, (text) => { process.stderr.write(text); }))) {
+    const { models, ...agents } = agentsInService(dataDir, mcpMode, (text) => { process.stderr.write(text); });
+    for (const baseTool of [...createBuiltinCoreTools(agents), ...agentModelTools(models)]) {
       tools.register({
         ...baseTool,
         execute: (rawInput, ctx) => {

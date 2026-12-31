@@ -111,6 +111,7 @@ import { PurchaseChats } from './purchase-chats.ts';
 import { createPurchaseHost } from './purchase-host.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
+import { registerAgentModelRpcs } from './rpc-agent-models.ts';
 import { registerAllowedOriginRpcs } from './rpc-allowed-origins.ts';
 import { registerConnectionRpcs } from './rpc-connections.ts';
 import { registerDecisionModelRpcs } from './rpc-decision-model.ts';
@@ -1334,6 +1335,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       registerSessionRpcs(monitoredCtx, daemonCtx);
       registerProviderRpcs(monitoredCtx, daemonCtx);
       registerConnectionRpcs(monitoredCtx, daemonCtx.connections);
+      registerAgentModelRpcs(monitoredCtx, daemonCtx);
       registerDecisionModelRpcs(monitoredCtx, daemonCtx);
       registerConversationRpcs(monitoredCtx, daemonCtx);
       registerProgramSignInRpcs(monitoredCtx, daemonCtx);

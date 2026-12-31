@@ -429,7 +429,7 @@ describe('regressions', () => {
       await done;
       expect(extStartCount).toBe(2);
       expect(extStopCount).toBe(1);
-      expect(extStartMcpSnapshots[1]).toEqual([]);
+      expect(extStartMcpSnapshots[1]?.map(({ id }) => id)).toEqual(['goodvibes']);
       expect(JSON.stringify(extStartMcpSnapshots[1])).not.toContain('ext-mcp');
       expect(JSON.stringify(extStartMcpSnapshots[1])).not.toContain('synthetic-ext-mcp-header-val');
 
@@ -473,7 +473,7 @@ describe('regressions', () => {
       // Attempt 1 was stopped due to mcpConfigGeneration mismatch and attempt 2 started with empty mcpServers
       expect(extStartCount).toBe(4);
       expect(extStopCount).toBe(3);
-      expect(extStartMcpSnapshots[3]).toEqual([]);
+      expect(extStartMcpSnapshots[3]?.map(({ id }) => id)).toEqual(['goodvibes']);
     } finally {
       await daemon.stop();
       mcpServer.stop(true);

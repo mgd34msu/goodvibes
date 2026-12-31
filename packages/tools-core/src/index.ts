@@ -690,6 +690,8 @@ export function createBuiltinCoreTools(options?: {
   readonly onDelegate?: ((req: DelegateToolRequest) => Promise<DelegateToolResponse | DelegatedForLater>) | undefined;
   /** Whether a session is one of the assistant's own, or an agent of it: those hand work off into any project of the user. */
   readonly handsOffAs?: ((sessionId: string) => 'assistant' | 'agent' | undefined) | undefined;
+  /** The models the user has chosen for agents, in words for the one that starts them. Empty when there are none. */
+  readonly modelsForAgents?: (() => string) | undefined;
   readonly onDelegateWait?: ((req: DelegateWaitRequest) => Promise<DelegateWaitResponse>) | undefined;
   /** Gives what the model reads. Without it there is no tool for it. */
   readonly onDelegateManage?: ((req: DelegateManageRequest) => Promise<string>) | undefined;
@@ -1640,9 +1642,13 @@ export function createBuiltinCoreTools(options?: {
   const delegateInput = {
     title: z.string().trim().min(1).max(120).describe('Short descriptive role or task title for the subagent'),
     prompt: z.string().trim().min(1).describe('Full instructions for the child subagent'),
-    driverId: z.string().optional().describe('Optional driver override (native, claude-code, codex, opencode, muse, acp). Without it: what new chats have on the computer it runs on'),
-    model: z.string().optional().describe('Optional model override for the child subagent. Without it: the default model of the computer it runs on'),
+    driverId: z.string().optional().describe('What answers as the subagent: native (GoodVibes itself), claude-code, codex, opencode, muse, acp or antigravity. It can be another one than yours'),
+    model: z.string().optional().describe('The model of the subagent, which can be of another provider than yours; `agent_models` lists those there are. '
+      + 'Without it: the first of those the user has chosen for agents, or else the default model of the computer it runs on'),
   };
+  const DELEGATES = 'Spawn an isolated child subagent session in the Fleet tree to run a parallel or specialized task (with optional remote cluster placement).';
+  /** With the models the user has chosen for agents, as they are when it is read. */
+  const withModels = (about: string): string => [about, options?.modelsForAgents?.()].filter(Boolean).join('\n');
   const delegateTool: CoreToolDefinition<{
     title: string;
     prompt: string;
@@ -1656,7 +1662,7 @@ export function createBuiltinCoreTools(options?: {
   }> = {
     name: 'delegate',
     riskClass: 'exec',
-    description: 'Spawn an isolated child subagent session in the Fleet tree to run a parallel or specialized task (with optional remote cluster placement).',
+    get description() { return withModels(DELEGATES); },
     inputSchema: z.object({
       ...delegateInput,
       targetNodeId: z.string().trim().min(1).max(128).optional().describe('Optional name or id of another machine of the user\'s group that is to do it'),
@@ -1665,12 +1671,13 @@ export function createBuiltinCoreTools(options?: {
     }),
     forSession: (sessionId) => {
       const as = options?.handsOffAs?.(sessionId);
-      return as && delegateAnywhere[as];
+      return as && { ...delegateAnywhere[as], description: withModels(delegateAnywhere[as].description) };
     },
     describeActivity(input) {
-      const program = input.driverId ?? 'native';
-      const place = input.targetNodeId ? `${program} @ ${input.targetNodeId}` : program;
-      return { label: startsAgentLabel(input.title), detail: input.project ? `${input.project}, ${place}` : place };
+      const program = [input.driverId, input.model].filter(Boolean).join(' ');
+      const place = [program, input.targetNodeId && `@ ${input.targetNodeId}`].filter(Boolean).join(' ');
+      const detail = [input.project, place].filter(Boolean).join(', ');
+      return { label: startsAgentLabel(input.title), ...(detail ? { detail } : {}) };
     },
     async execute(input, ctx) {
       if (!options?.onDelegate) {

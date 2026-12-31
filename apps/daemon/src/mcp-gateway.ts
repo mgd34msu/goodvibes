@@ -539,7 +539,7 @@ export class McpUpstreamGateway {
     });
   }
 
-  /** GoodVibes itself is the server, for a program that works as the assistant. */
+  /** GoodVibes itself is the server, for the program that answers in the chat. */
   private async answerAsOwnServer(record: GatewayTokenRecord, { id = null, method = '', params: given }: JsonRpcRequest, ctx: GatewayCallContext): Promise<Response> {
     const { sessionId, serverName } = record;
     if (method === 'initialize') {

@@ -1,5 +1,5 @@
-/** Whether the assistant could answer on this machine: with the outside program of its chat, or the provider of its model. */
-import { ADDRESS_FIELD, type ProgramRef } from '@goodvibes/contracts';
+/** Whether the assistant, or an agent, could answer on this machine: with the outside program of its chat, or the provider of its model. */
+import { ADDRESS_FIELD, type DriverId, type ProgramRef } from '@goodvibes/contracts';
 import { accountEnv, discoverHostedHarnesses, inferProviderFamily, resolveHarnessBinary } from '@goodvibes/driver-core';
 import { parseProviderModel, type NativeAgentDriver } from '@goodvibes/driver-native';
 import type { DaemonContext } from './daemon-context.ts';
@@ -14,11 +14,20 @@ export class AssistantAbility {
 
   /** It is asked every few seconds, so nothing is started and nothing is sent for it. */
   async canAnswerIn(sessionId: string): Promise<boolean> {
-    const { sink, modelChoices, nativeDriver } = this.daemon;
+    const { sink, modelChoices } = this.daemon;
     const session = sink.getSession(sessionId);
-    if (!session) return false;
-    if (session.driverId !== 'native') return this.isProgramHere(modelChoices.programOf(session));
-    return nativeDriver !== undefined && this.isProviderHere(nativeDriver, session.model);
+    return session !== undefined && this.canUse(modelChoices.programOf(session), session.model);
+  }
+
+  /** `model` undefined: whichever new chats with this program have. */
+  async canUse(program: ProgramRef, model: string | undefined): Promise<boolean> {
+    const { sink, nativeDriver } = this.daemon;
+    if (program.driverId !== 'native') return this.isProgramHere(program);
+    const provider = inferProviderFamily(model);
+    const given = provider && sink.getSetting<Readonly<Record<string, DriverId>>>('drivers.providers', {})[provider];
+    // The models of a provider that is given to a program run in that one.
+    if (given && given !== 'native') return this.isProgramHere({ driverId: given });
+    return nativeDriver !== undefined && this.isProviderHere(nativeDriver, model);
   }
 
   private isProgramHere(program: ProgramRef): boolean {

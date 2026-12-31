@@ -216,7 +216,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
     const dir = makeTempDir('gv-c10-f5-');
     const ws = join(dir, 'ws');
     mkdirSync(ws, { recursive: true });
-    const observedMcpStarts: Array<{ sessionId: string; permissionMode?: string | undefined; mcpCount: number }> = [];
+    const observedMcpStarts: Array<{ sessionId: string; permissionMode?: string | undefined; servers: readonly string[] }> = [];
 
     // Spin up a minimal loopback MCP HTTP JSON-RPC server so `mcp.connect` registers a live MCP server
     const mcpServer = Bun.serve({
@@ -283,7 +283,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
         observedMcpStarts.push({
           sessionId: opts.sessionId,
           permissionMode: opts.permissionMode,
-          mcpCount: specs.length,
+          servers: specs.map(({ id }) => id),
         });
         return {
           driverId: 'codex',
@@ -325,17 +325,17 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
         await done;
       };
 
-      // 1. Owner session in `ask` mode receives MCP servers
+      // 1. Owner session in `ask` mode receives MCP servers, and GoodVibes itself as one for its agents
       const ownerSess = daemon.engine.createSession({ projectId: proj.id, title: 'Owner Ask', driverId: 'codex', model: 'stub-codex' });
       expect((await callRpc(daemon.url, daemon.token, 'permissions.setMode', { mode: 'ask' })).ok).toBe(true);
       await runStubTurn(ownerSess.id);
-      expect(observedMcpStarts.find((s) => s.sessionId === ownerSess.id)?.mcpCount).toBe(1);
+      expect(observedMcpStarts.find((s) => s.sessionId === ownerSess.id)?.servers).toEqual(['goodvibes', 'owner-mcp']);
 
       // 2. Another program keeps the MCP servers at Off: its own plan mode asks before using one
       const planSess = daemon.engine.createSession({ projectId: proj.id, title: 'Plan Mode', driverId: 'codex', model: 'stub-codex' });
       expect((await callRpc(daemon.url, daemon.token, 'session.tightenCeiling', { sessionId: planSess.id, permissionMode: 'plan' })).ok).toBe(true);
       await runStubTurn(planSess.id);
-      expect(observedMcpStarts.find((s) => s.sessionId === planSess.id)?.mcpCount).toBe(1);
+      expect(observedMcpStarts.find((s) => s.sessionId === planSess.id)?.servers).toEqual(['goodvibes', 'owner-mcp']);
 
       // 3. Non-owner session in `just-vibes` mode receives ZERO MCP servers
       expect((await callRpc(daemon.url, daemon.token, 'permissions.setMode', { mode: 'just-vibes' })).ok).toBe(true);
@@ -345,7 +345,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
         turnInputParty: { party: 'other', who: 'external-guest' },
       })).ok).toBe(true);
       await runStubTurn(nonOwnerSess.id);
-      expect(observedMcpStarts.find((s) => s.sessionId === nonOwnerSess.id)?.mcpCount).toBe(0);
+      expect(observedMcpStarts.find((s) => s.sessionId === nonOwnerSess.id)?.servers).toEqual([]);
     } finally {
       await daemon.stop();
       mcpServer.stop(true);

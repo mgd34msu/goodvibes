@@ -25,6 +25,7 @@ export const REPLICATED_CONFIG_DOMAINS: readonly string[] = Object.freeze([
   'permissions.',
   'drivers.',
   'model.',
+  'agents.',
   'routing.',
   'promptCache.',
   'embeddings.',

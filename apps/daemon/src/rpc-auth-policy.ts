@@ -518,6 +518,8 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'memory.turnInjections': SCOPED_READ_SESSION_REQUIRED,
   'memory.usageStats': SCOPED_READ_FORBIDDEN,
   'memory.vectorStats': SCOPED_READ_FORBIDDEN,
+  'agents.changeModels': SCOPED_WRITE_FORBIDDEN,
+  'agents.models': SCOPED_READ_FORBIDDEN,
   'models.catalog': SCOPED_READ_PEER_SESSION_FILTERED,
   'models.pin': SCOPED_WRITE_FORBIDDEN,
   // An app that may not pin them keeps a list of its own.

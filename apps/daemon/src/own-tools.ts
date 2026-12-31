@@ -1,12 +1,13 @@
 /**
- * GoodVibes' own tools for an outside program that works as the assistant. The program has tools of its own for files and
- * commands. What only GoodVibes can do, such as the assistant's list, mail, the calendar, purchases and agents, it finds at a
- * server that GoodVibes is for it.
+ * GoodVibes' own tools for an outside program. The program has tools of its own for files and commands. What only GoodVibes
+ * can do it finds at a server that GoodVibes is for it: in every chat agents with any model the user has, and as the
+ * assistant also its list, mail, the calendar and purchases.
  */
 import type { DriverApprovalRequest, DriverMcpCall } from '@goodvibes/driver-core';
 import { parseToolInput, type CoreToolDefinition, type ToolRunOutput } from '@goodvibes/tools-core';
 import type { DaemonContext } from './daemon-context.ts';
 import { namesOfTool } from './mcp-pages.ts';
+import { toldOfAgentModels } from './rpc-agent-models.ts';
 
 /** What GoodVibes is called as a server of a program. */
 const NAMES = ['goodvibes', 'goodvibes-tools'] as const;
@@ -18,7 +19,10 @@ const OF_PROGRAMS: ReadonlySet<string> = new Set([
   'codebase_status', 'codebase_build', 'codebase_search', 'codebase_keep_current',
 ]);
 
-type Tools = Pick<DaemonContext, 'mcpClients' | 'tools' | 'live'>;
+/** What a program has of them in a chat of the user's. Its own agents only have its own models, and are not seen in GoodVibes. */
+const FOR_AGENTS: ReadonlySet<string> = new Set(['delegate', 'delegate_wait', 'delegate_manage', 'agent_models', 'agent_models_change']);
+
+type Tools = Pick<DaemonContext, 'agentModels' | 'mcpClients' | 'tools' | 'live'>;
 
 export interface OwnToolCall {
   readonly sessionId: string;
@@ -35,23 +39,30 @@ export type UseOwnTool = (call: OwnToolCall) => Promise<ToolRunOutput>;
 /** The name of the server. A server of the user keeps its own. */
 export const ownServerName = ({ mcpClients }: Pick<Tools, 'mcpClients'>): string => (mcpClients.has(NAMES[0]) ? NAMES[1] : NAMES[0]);
 
-/** The tools an outside program gets from GoodVibes in this session: none where it doesn't work as the assistant. */
-export function ownToolsFor({ tools, live }: Tools, sessionId: string): CoreToolDefinition[] {
-  if (live.assistant?.instructionsFor(sessionId) === undefined) return [];
+const isAssistant = ({ live }: Pick<Tools, 'live'>, sessionId: string): boolean => live.assistant?.instructionsFor(sessionId) !== undefined;
+
+/** The tools an outside program gets from GoodVibes in this session. */
+export function ownToolsFor(daemon: Pick<Tools, 'tools' | 'live'>, sessionId: string): CoreToolDefinition[] {
   // Those of MCP servers come from the server they belong to.
-  return tools.listDirectTools(sessionId).filter(({ name }) => !OF_PROGRAMS.has(name) && !name.startsWith('mcp:'));
+  const isForIt = isAssistant(daemon, sessionId) ? (name: string) => !OF_PROGRAMS.has(name) && !name.startsWith('mcp:') : (name: string) => FOR_AGENTS.has(name);
+  return daemon.tools.listDirectTools(sessionId).filter(({ name }) => isForIt(name));
 }
 
 /** What a program is told of them: the assistant's instructions call them by the names they have here. */
 export function aboutOwnTools(daemon: Tools, sessionId: string): string {
   const names = ownToolsFor(daemon, sessionId).map(({ name }) => `\`${name}\``);
   if (names.length === 0) return '';
+  if (!isAssistant(daemon, sessionId)) {
+    const chosen = toldOfAgentModels(daemon.agentModels.all());
+    return `The MCP server "${ownServerName(daemon)}" is GoodVibes, the app the user talks to you in. With ${names.join(', ')} it has agents work beside you that can have any model and any program the user has, not only yours, and the user sees them at work. `
+      + (chosen ? `Use these rather than subagents of your own.\n${chosen}` : 'Use these when the user wants an agent, or wants something done by another model or program than you.');
+  }
   return `The MCP server "${ownServerName(daemon)}" has these tools, and they are what is meant wherever one of them is named here: ${names.join(', ')}. `
     + 'For what they do, use them and nothing of your own: it goes on in GoodVibes, where the user sees it.';
 }
 
 /** The tool a program shows, or asks for, under this name. */
-export function ownToolShownAs(daemon: Tools, sessionId: string, shownAs: string): string | undefined {
+export function ownToolShownAs(daemon: Omit<Tools, 'agentModels'>, sessionId: string, shownAs: string): string | undefined {
   const own = ownToolsFor(daemon, sessionId);
   const server = own.length === 0 ? '' : ownServerName(daemon);
   return own.find(({ name }) => namesOfTool(server, name).has(shownAs))?.name;

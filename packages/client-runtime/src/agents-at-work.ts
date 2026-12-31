@@ -1,13 +1,16 @@
 /** The agents at work and the machines they can work on, as every app lists them. */
 import { compareNames, type FleetNodeRecord } from '@goodvibes/contracts';
+import type { ListedAgentModel } from '@goodvibes/contracts/agent-models';
 import { agentRowId, isAtWork } from '@goodvibes/contracts/fleet-rows';
+import { acpSelection, type DriverId } from '@goodvibes/contracts/programs';
 import type { GoodVibesClient } from './client.ts';
 import type { ProgramRpcCall } from './program-models.ts';
-import { isNotInstalled, notInstalled } from './program-state.ts';
+import { isNotInstalled, nameOfProgram, notInstalled } from './program-state.ts';
 import { isRefused, isUnknownMethod, newIdempotencyKey } from './rpc-error.ts';
 import { unrefTimer } from './runtime-helpers.ts';
 import { fleetNodeStatus } from './state-lines.ts';
 import { getOwn, type ClientRuntimeState } from './state-reducer.ts';
+import { AGENT_WORDS } from './state-words.ts';
 
 /** How far agents of agents are moved in at most. */
 const DEEPEST = 4;
@@ -159,10 +162,48 @@ export const otherMachinesOf = ({ nodes = [], thisId }: ListedMachines): readonl
   .map((node) => ({ id: node.id, name: node.label, state: stateOf(node) }))
   .sort((a, b) => compareNames(a.name, b.name));
 
+/** What stands at the models for agents in the settings, in every app. */
+export const AGENT_MODEL_WORDS = {
+  title: 'Models for agents',
+  about: 'Agents can have other models than the chat that starts them. The chat chooses among these by what you write about each, or takes the one you name in it. An agent that nothing is chosen for gets the first.',
+  none: 'None are chosen. Agents begin like new chats.',
+  note: "What it's good for, such as design",
+  notHere: "can't be used on this computer",
+  usual: 'Default model',
+} as const;
+
+/** What one of them is called, without its program. */
+export const agentModelName = ({ driverId, model, name }: ListedAgentModel): string =>
+  name ?? (driverId === 'acp' ? acpSelection(model).model : model) ?? AGENT_MODEL_WORDS.usual;
+
+export async function readAgentModels(call: ProgramRpcCall): Promise<readonly ListedAgentModel[]> {
+  try {
+    return (await call('agents.models', {}) as { readonly models: readonly ListedAgentModel[] }).models;
+  } catch (err) {
+    // A connection that may not do everything isn't told of them.
+    if (isUnknownMethod(err) || isRefused(err, 'FORBIDDEN')) return [];
+    throw err;
+  }
+}
+
+/** What an agent is, for its row in a list: its kind, its program and its model. */
+export function aboutAgent({ sessions }: Pick<ClientRuntimeState, 'sessions'>, { kind, driverId, sessionId }: FleetNodeRecord): string {
+  const model = sessionId === undefined ? undefined : sessions.find(({ id }) => id === sessionId)?.model;
+  return [AGENT_WORDS[kind], driverId && nameOfProgram(driverId), acpSelection(model).model ?? model].filter(Boolean).join(' · ');
+}
+
+/** What a form for a new agent holds of program and model before anything is chosen, or once another program is. */
+export function modelOfNewAgent(models: readonly ListedAgentModel[], usual: DriverId, chosen?: DriverId): Pick<NewAgent, 'driverId' | 'model'> {
+  const first = models.find(({ driverId, canBeUsed }) => canBeUsed && (chosen === undefined || driverId === chosen));
+  return first ? { driverId: first.driverId, model: first.model } : { driverId: chosen ?? usual };
+}
+
 export interface NewAgent {
   readonly title: string;
   readonly task: string;
-  readonly driverId: string;
+  readonly driverId: DriverId;
+  /** Missing for the one that new chats with the program have. */
+  readonly model?: string | undefined;
   /** Empty for no particular one. */
   readonly machineId: string;
   /** What its machine needs, divided by commas. */
@@ -188,7 +229,7 @@ export async function startAgent(
   chat: { readonly projectId: string; readonly sessionId?: string | null | undefined },
   hasMachines: boolean,
 ): Promise<string | undefined> {
-  const { driverId, machineId } = agent;
+  const { driverId, model, machineId } = agent;
   const mayWorkElsewhere = hasMachines && isPlaced(agent);
   const isMissing = (): boolean => isNotInstalled(client.getState().drivers, driverId);
   // It can have been installed since the service last looked.
@@ -202,6 +243,7 @@ export async function startAgent(
     title: agent.title.trim(),
     prompt: agent.task.trim(),
     driverId,
+    ...(model === undefined ? {} : { model }),
     ...(mayWorkElsewhere ? {
       placement: {
         ...(machineId ? { nodeId: machineId } : {}),

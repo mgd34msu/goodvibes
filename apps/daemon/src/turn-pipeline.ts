@@ -37,6 +37,7 @@ import {
 import {
   DELETE_BY_FULL_PATH,
   DENIED_BY_YOU,
+  assertDriverModelCompatible,
   detectUnverifiableCommand,
   doneOrAborted,
   extractHarnessApprovalTargets,
@@ -136,6 +137,7 @@ import { instructionsHash, knownPosition, resumeFor, sharedPart, type Reopenable
 import { aboutOwnTools, isForOwnTool, labelOfOwnCall, type UseOwnTool } from './own-tools.ts';
 import { asHistory, isWrittenElsewhere } from './own-turns.ts';
 import { CHAT_IS_PAUSED, conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
+import { agentModelTools, toldOfAgentModels } from './rpc-agent-models.ts';
 import { connectionTools } from './rpc-connections.ts';
 import {
   attachmentFilesDir, earlierMessages, fileOfConversation, keepNotesFile, readAttachment, removeAttachmentFiles, tidyAttachmentFiles, withAttachedFiles,
@@ -539,7 +541,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   };
 
   // Unified subagent delegation helper shared by the `delegate` tool, `mod-contracts`, and `delegate.spawn` RPC
-  const spawnDelegatedSession = async (req: DelegateRequest): Promise<SpawnDelegatedSessionResult> => {
+  const spawnDelegatedSession = async (asked: DelegateRequest): Promise<SpawnDelegatedSessionResult> => {
+    const req = asked.model && !asked.driverId ? { ...asked, driverId: daemon.agentModels.programFor(asked.model) } : asked;
     const parentDepth = req.parentSessionId ? (delegationDepth.get(req.parentSessionId) ?? 0) : 0;
     if (parentDepth >= MAX_DELEGATE_DEPTH) {
       throw new Error(`Delegation depth limit (${MAX_DELEGATE_DEPTH}) reached; cannot spawn nested subagent`);
@@ -561,8 +564,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       if (parsedDriver && !parsedDriver.success) {
         throw new Error(`Invalid driverId for delegate: "${req.driverId}"`);
       }
-      const effectiveDelegateDriver = parsedDriver?.data ?? sink.getSetting<DriverId>('drivers.default', 'native');
+      // A look goes on with what the assistant's chat has.
+      const { driverId, model, whyDefault } = isForLook ? { driverId: parsedDriver?.data, model: req.model, whyDefault: undefined }
+        : await daemon.agentModels.forAgent({ driverId: parsedDriver?.data, model: req.model || undefined });
+      const effectiveDelegateDriver = driverId ?? sink.getSetting<DriverId>('drivers.default', 'native');
       assertDriverAllowedByManagedPolicy(effectiveDelegateDriver);
+      assertDriverModelCompatible(effectiveDelegateDriver, model);
 
       const callerIsPeer = isPeerPrincipal(requestPrincipalStorage.getStore());
       if (callerIsPeer && req.worktree === true) {
@@ -643,15 +650,15 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           title: req.title,
           cwd: effectiveWorktreePath ?? startFolder,
           driverId: effectiveDelegateDriver,
-          ...(req.model ? { model: req.model } : {}),
+          ...(model ? { model } : {}),
           source: 'delegate',
         }, req.signal);
         const child = engine.createSession({
           projectId,
           ...(req.parentSessionId ? { parentSessionId: req.parentSessionId, agent: true, isAside: isForLook } : {}),
           title: req.title,
-          ...(parsedDriver?.data ? { driverId: parsedDriver.data } : {}),
-          ...(req.model ? { model: req.model } : {}),
+          ...(driverId ? { driverId } : {}),
+          ...(model ? { model } : {}),
           ...req.session,
           ...shared,
           ...(effectiveWorktreePath ? { worktreePath: effectiveWorktreePath, branchName: effectiveBranchName } : {}),
@@ -689,7 +696,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         });
         const prompt = req.longTexts?.length ? await withLongTexts(dataDir, child, req.prompt, req.longTexts) : req.prompt;
         const sent = engine.sendMessage(child.id, prompt, { explicitOwnerTurn: false });
-        const resultSummary = [req.title, worktreeWarning && `Warning: ${worktreeWarning}`, whyHere].filter(Boolean).join(' — ');
+        const madeWith = [PROGRAM_NAMES[child.driverId], child.model].filter(Boolean).join(', ');
+        const resultSummary = [req.title, madeWith, worktreeWarning && `Warning: ${worktreeWarning}`, whyHere, whyDefault].filter(Boolean).join(' — ');
         const delegateResult: SpawnDelegatedSessionResult & { readonly warning?: string | undefined } = {
           sessionId: child.id,
           turnId: sent.turnId,
@@ -1288,7 +1296,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       readAttachment: (sessionId, idAndName, signal) => readAttachment(sink, dataDir, sessionId, idAndName, signal),
       titleOfAgent: (sessionId) => (sink.isAgentSession(sessionId) ? sink.getSession(sessionId)?.title : live.assistantAgents?.titleOf(sessionId)),
       handsOffAs: (sessionId) => live.assistantHandoff?.whoAsks(sessionId),
-      onDelegate: async (req) => {
+      modelsForAgents: () => toldOfAgentModels(daemon.agentModels.all()),
+      onDelegate: async (named) => {
+        const model = named.model ?? (named.driverId === undefined ? undefined : daemon.agentModels.modelFor(named.driverId));
+        const req = { ...named, model };
         if (live.assistantHandoff?.whoAsks(req.parentSessionId)) return live.assistantHandoff.handOff(req);
         if (sink.getSession(req.parentSessionId)) return spawnDelegatedSession(req);
         // A program that the user has connected is no chat here. The agent works in the folder that it works in.
@@ -1333,6 +1344,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     };
     tools.registerAll(createCodebaseTools(getCodeIndexForWorkspace));
     if (daemon.connections) tools.registerAll(connectionTools(daemon.connections));
+    tools.registerAll(agentModelTools(daemon.agentModels));
 
     // QuickJS-WASM codemode tools
     tools.registerAll(
@@ -1358,9 +1370,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
   /** `window` is how much the model reads at once, in tokens, where that is known. */
   const buildSystemPromptForSession = async (cwd: string, driverId: DriverId, sessionId?: string, window?: number): Promise<string> => {
-    // An outside program has its own instructions and its own tools. As the assistant it also gets those of GoodVibes.
+    // An outside program has its own instructions and its own tools, and those of GoodVibes where it gets any servers.
     const asAssistant = sessionId === undefined ? undefined : live.assistant?.instructionsFor(sessionId);
-    const parts: string[] = [asAssistant ?? '', ...(driverId !== 'native' ? [sessionId ? aboutOwnTools(daemon, sessionId) : ''] : [
+    const isNonOwner = Boolean(sessionId && engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other');
+    const parts: string[] = [asAssistant ?? '', ...(driverId !== 'native' ? [sessionId && !isNonOwner ? aboutOwnTools(daemon, sessionId) : ''] : [
       [
         asAssistant === undefined
           ? `You are GoodVibes, an autonomous coding and operations assistant running on ${process.platform}/${process.arch}.`
@@ -1372,7 +1385,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         DELETE_BY_FULL_PATH,
       ].join('\n'),
     ])];
-    const isNonOwner = Boolean(sessionId && engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other');
     const disclosure = 'open';
     const profile = isNonOwner ? undefined : live.ownerProfileStore;
     // Never bulk-inject closed-tier identity/contact PII (displayName, email, phone) into turn system prompts.

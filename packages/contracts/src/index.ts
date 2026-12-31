@@ -43,6 +43,7 @@ import type { LimitedRights } from './limited-rights.ts';
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { ReplyDivisionSchema, SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
+export * from './agent-models.ts';
 export * from './approval-questions.ts';
 export * from './assistant.ts';
 export * from './shared-list.ts';

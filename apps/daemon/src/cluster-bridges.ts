@@ -237,6 +237,7 @@ export type ClusterBridgeDaemonPort = Pick<
   | 'whenToolsReady'
   | 'sessionWaits'
 > & {
+  readonly agentModels: Pick<DaemonContext['agentModels'], 'forAgent'>;
   readonly tools: Pick<DaemonContext['tools'], 'answerForModel'>;
   readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ownerProfileStore' | 'ciWatchService'> & Partial<Pick<DaemonContext['live'], 'activePaymentsHandle' | 'assistant' | 'assistantHandoff' | 'assistantWork'>>;
   readonly dataDir: string;

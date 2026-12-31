@@ -113,6 +113,7 @@ import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { IntoReplies } from './into-replies.ts';
 import type { LeftCalls } from './left-calls.ts';
 import type { LentDevices } from './lent-devices.ts';
+import type { AgentModels } from './agent-models.ts';
 import type { ModelChoices } from './model-choices.ts';
 import type { ContextEdits } from './model-conversation.ts';
 import type { NextMessages } from './next-message.ts';
@@ -634,6 +635,7 @@ export interface DaemonContext {
   readonly checkpointLists: CheckpointLists;
   readonly nextMessages: NextMessages;
   readonly modelChoices: ModelChoices;
+  readonly agentModels: AgentModels;
   readonly activeSubscriptionFlows: Map<string, ActiveSubscriptionFlow>;
   readonly cleanupSubscriptionFlow: (flowId: string, opts?: { readonly graceful?: boolean | undefined }) => void;
   readonly activeMcpToolCallStorage: AsyncLocalStorage<ActiveMcpToolCallContext>;

@@ -144,6 +144,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       const limits = new Map<string, object>();
       const unattended: string[] = [];
       const daemonPort: ClusterBridgeDaemonPort = {
+        agentModels: { forAgent: async (named) => named },
         sink: daemon.sink,
         dataDir: daemon.dataDir,
         sessionWaits: new SessionWaits(daemon.sink),
@@ -343,6 +344,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
     const proj = daemon.engine.upsertProject({ name: 'Lifecycle Repo', path: projDir });
 
     const daemonPort: ClusterBridgeDaemonPort = {
+      agentModels: { forAgent: async (named) => named },
       sink: daemon.sink,
       dataDir: daemon.dataDir,
       sessionWaits: new SessionWaits(daemon.sink),
@@ -612,6 +614,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
       d: Awaited<ReturnType<typeof startDaemon>>,
       fallbackProj: { id: string; name: string; path: string; createdAt: number; updatedAt: number },
     ): ClusterBridgeDaemonPort => ({
+      agentModels: { forAgent: async (named) => named },
       sink: d.sink,
       dataDir: d.dataDir,
       sessionWaits: new SessionWaits(d.sink),

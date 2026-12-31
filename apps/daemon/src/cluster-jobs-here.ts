@@ -616,16 +616,18 @@ export class JobsHere {
   }
 
   /** The session of an agent that has none here yet. Undefined when the job was stopped, or GoodVibes ends. */
-  private async makeSession(job: JobHere, { driverId: named, model, options, acpAgentId }: Program): Promise<SessionRecord | undefined> {
+  private async makeSession(job: JobHere, { driverId: named, model: asked, options, acpAgentId }: Program): Promise<SessionRecord | undefined> {
     const { daemon } = this;
     const { frame, ci } = job;
     const params = paramsOf(frame);
     const parsedDriver = named ? DriverIdSchema.safeParse(named) : undefined;
     if (parsedDriver && !parsedDriver.success) throw new Error(`GoodVibes there does not know the program "${named}". Update it there.`);
-    const driverId: DriverId = parsedDriver?.data ?? daemon.sink.getSetting<DriverId>('drivers.default', 'native');
+    const isSchedule = isOfSchedule(frame);
+    // An agent gets one of the models for agents that this machine has. What runs by itself has the model of new chats.
+    const { driverId: chosen, model } = isSchedule ? { driverId: parsedDriver?.data, model: asked } : await daemon.agentModels.forAgent({ driverId: parsedDriver?.data, model: asked });
+    const driverId: DriverId = chosen ?? daemon.sink.getSetting<DriverId>('drivers.default', 'native');
     daemon.assertDriverAllowedByManagedPolicy(driverId);
     const title = textOf(params['title']) ?? `Cluster job ${frame.jobId}`;
-    const isSchedule = isOfSchedule(frame);
     const project = projectOfJob(daemon, params);
     const tellWarnings = await daemon.runPreSessionHooks({
       projectId: project.id,

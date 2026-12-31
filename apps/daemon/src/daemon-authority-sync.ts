@@ -36,6 +36,7 @@ import {
   isAllowedEmbeddingsSecretKey,
 } from './judgment-wiring.ts';
 import { isChoice, type OwnChoices } from './own-choices.ts';
+import { bringAgentModels } from './agent-models.ts';
 import { bringPinnedModels } from './pinned-models.ts';
 
 type SharedConfigEntry = ReturnType<ClusterService['group']['getConfigReplica']>['entries'][string];
@@ -290,12 +291,14 @@ export function createDaemonAuthoritySync(deps: {
   };
 
   /**
-   * What a machine that joins or begins a group brings along: its pinned models, its never-run rules, the features that are
-   * on, and the models for decisions, search and speech as far as the group has none.
+   * What a machine that joins or begins a group brings along: its pinned models and those for agents, its never-run rules,
+   * the features that are on, and the models for decisions, search and speech as far as the group has none.
    */
   const bringSettings = (cluster: ClusterService): void => {
     const { entries } = cluster.group.getConfigReplica();
-    bringPinnedModels({ sink, notifySettingChanged, syncClusterSetting }, (setting) => entries[setting]?.deleted === false);
+    const hasInGroup = (setting: string): boolean => entries[setting]?.deleted === false;
+    bringPinnedModels({ sink, notifySettingChanged, syncClusterSetting }, hasInGroup);
+    bringAgentModels({ sink, syncClusterSetting }, hasInGroup);
     for (const prefix of BROUGHT_AS_A_WHOLE) {
       if (Object.values(entries).some(({ path, deleted }) => !deleted && path.startsWith(prefix))) continue;
       for (const [name, value] of sink.settingsBelow(prefix)) syncClusterSetting(prefix + name, value);

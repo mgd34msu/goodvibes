@@ -49,6 +49,8 @@ export const CHANGING_LISTS = [
   'models',
   /** Also those that were chosen last. */
   'pinnedModels',
+  /** Those the user has chosen for agents. */
+  'agentModels',
   /** What someone staged, committed or took back in one of the apps, and the worktrees they made or removed there. */
   'git',
   /** The pages that agents have open in the browser, and whether the user has it or an agent asks them to. */

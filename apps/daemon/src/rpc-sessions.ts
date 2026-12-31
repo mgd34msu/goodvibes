@@ -1801,6 +1801,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(!hideTopology && spawned.worktreePath ? { worktreePath: spawned.worktreePath } : {}),
         ...(spawned.branchName ? { branchName: spawned.branchName } : {}),
         ...(spawnedWarning ? { warning: spawnedWarning } : {}),
+        ...(hideTopology ? {} : { summary: spawned.summary }),
         ...(!hideTopology && spawned.hostNodeId ? { hostNodeId: spawned.hostNodeId, hostName: spawned.hostName } : {}),
         ...(!hideTopology && spawned.whyHere ? { whyHere: spawned.whyHere } : {}),
         ...(!hideTopology && spawned.remoteSessionId ? { remoteSessionId: spawned.remoteSessionId } : {}),

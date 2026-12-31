@@ -207,6 +207,7 @@ import { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { IntoReplies } from './into-replies.ts';
 import { LeftCalls } from './left-calls.ts';
 import { LentDevices } from './lent-devices.ts';
+import { AgentModels, isOfAgentModels } from './agent-models.ts';
 import { ModelChoices } from './model-choices.ts';
 import { storedContextEdits } from './model-conversation.ts';
 import { logProblem } from './log-problem.ts';
@@ -1319,7 +1320,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       }
       if (key === 'modules.enabled') bootRollback.noteRunningModules();
       if (isOfPinnedModels(key)) pinnedModelsNotice.changed();
-      const list = isSpeechSetting(key) ? 'speech' : LISTS_OF_SETTINGS.get(key);
+      const list = isSpeechSetting(key) ? 'speech' : isOfAgentModels(key) ? 'agentModels' : LISTS_OF_SETTINGS.get(key);
       if (list) registry.listChanged(list);
       const subs = settingSubscribers.get(key);
       if (!subs) return;
@@ -1847,6 +1848,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     let programConversations: ProgramConversations | undefined;
     let programAdditions: ProgramAdditions | undefined;
     let leftCalls: LeftCalls | undefined;
+    let agentModels: AgentModels | undefined;
     let checkpointLists: CheckpointLists | undefined;
     // Assemble typed DaemonContext shared cleanly across MCP manager, Turn pipeline, RPC modules, and HTTP router
     const daemonCtx: DaemonContext = {
@@ -1941,6 +1943,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       nextMessages,
       modelChoices,
+      get agentModels() {
+        return (agentModels ??= new AgentModels(daemonCtx));
+      },
       activeSubscriptionFlows: subscriptionFlows.activeSubscriptionFlows,
       cleanupSubscriptionFlow: subscriptionFlows.cleanupSubscriptionFlow,
       activeMcpToolCallStorage,

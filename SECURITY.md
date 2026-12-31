@@ -4,7 +4,7 @@
 
 | Version | Branch | Supported |
 | --- | --- | --- |
-| GoodVibes v4 (`4.5.x`) | `main` | :white_check_mark: |
+| GoodVibes v4 (`4.6.x`) | `main` | :white_check_mark: |
 | GoodVibes v3 (`v3.11.1`, archived maintenance line) | `v3-archive` | :white_check_mark: |
 | Earlier minor or major lines | — | :x: |
 
@@ -35,9 +35,9 @@ Include:
 
 Reporters will be notified when the vulnerability is confirmed, when a fix is staged, and when a release ships.
 
-## Security Architecture (v4.5.0)
+## Security Architecture (v4.6.0)
 
-The full v4.5.0 security model is documented in [docs/security.md](./docs/security.md):
+The full v4.6.0 security model is documented in [docs/security.md](./docs/security.md):
 
 - **Spine Isolation & Canonical Containment**: Core spine packages (`contracts`, `redaction`, `judgment`, `policy`, `sandbox`, `secrets`, `kernel`) never import upward from `modules/` or `apps/`. All process containment, symlink/workspace boundary validation, Windows UNC normalization, and SSRF/DNS-rebinding validators live canonically in `@goodvibes/sandbox`.
 - **OS Sandboxing (`@goodvibes/sandbox`)**: Shell tools and out-of-process stdio MCP servers of GoodVibes' own agent run via `runContained` / `wrapContainedCommand` using Linux `bubblewrap` (`--unshare-pid/ipc/uts`, a session without a terminal, `--die-with-parent`, read-only system mounts, sensitive `$HOME` overlays) with Linux Landlock / cgroup v2 fallback and macOS Seatbelt `(deny default)` allowlists (Windows runs via WSL2), plus stripped dynamic-linker and secret environments. Other agent programs (Claude Code, Codex, OpenCode, Muse, Antigravity, ACP agents) run as they do in your terminal, without this sandbox, unless a managed policy requires it.

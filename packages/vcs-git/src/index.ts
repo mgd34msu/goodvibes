@@ -2162,7 +2162,7 @@ export function createVcsGitModule(options?: {
     manifest: {
       id: 'vcs-git',
       name: 'Git & Worktrees',
-      version: '4.5.0',
+      version: '4.6.0',
       kind: 'vcs',
       description: 'Git status, unified diffs, per-thread worktrees, and hidden-ref checkpoints',
       capabilities: [

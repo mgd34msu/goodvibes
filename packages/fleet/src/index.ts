@@ -2292,7 +2292,7 @@ export function createFleetModule(
     manifest: {
       id: 'fleet',
       name: 'Fleet',
-      version: '4.5.0',
+      version: '4.6.0',
       kind: 'core',
       description: 'The agents and programs at work, with pausing and stopping each',
       capabilities: [

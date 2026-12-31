@@ -16,6 +16,7 @@ import {
   type AgentInHand, type AgentsInHand, type AgentStand,
 } from './agents-in-hand.ts';
 import { assistantClock, type AssistantClock } from './assistant-clock.ts';
+import type { AgentToCome } from './assistant-handoff.ts';
 import { noteTextsRead } from './assistant-work.ts';
 import { isRemoved } from './chats-elsewhere.ts';
 import { readPlaces, StartedFromSchema } from './cluster-started-from.ts';
@@ -416,7 +417,8 @@ export class AssistantAgents {
   }
 
   titleOf(id: string): string | undefined {
-    return this.assistant.store.get<AgentRow>(AGENT, id)?.title;
+    const agentId = this.called(ASSISTANT_CHAT_ID, id);
+    return this.assistant.store.get<AgentRow>(AGENT, agentId)?.title ?? this.daemon.live.assistantHandoff?.oneToCome(agentId)?.title;
   }
 
   /** How these agents get on whose session isn't here, as far as that is known on this machine. */
@@ -500,8 +502,56 @@ export class AssistantAgents {
     return this.assistant.isChat(sessionId) && this.svc?.group.isInGroup() === true;
   }
 
-  async manage(req: DelegateManageRequest): Promise<string> {
-    const { parentSessionId: chatId, action, childSessionId } = req;
+  /** The one that the assistant calls by the entry of its list on which it works, or by its own id. */
+  private called(chatId: string, id: string): string {
+    return (this.assistant.isChat(chatId) ? this.daemon.live.assistantHandoff?.agentOf(id) : undefined) ?? id;
+  }
+
+  /** One of which nothing is known yet on any machine, as it is still to begin. */
+  private toCome(chatId: string, agentId: string): AgentToCome | undefined {
+    if (!this.assistant.isChat(chatId) || this.known(agentId) || this.here(agentId)) return undefined;
+    return this.daemon.live.assistantHandoff?.oneToCome(agentId);
+  }
+
+  private toldTo(agentId: string): Kept<ForAgent>[] {
+    return this.assistant.store.list<ForAgent>(TOLD).filter(({ value }) => value.agentId === agentId).sort((a, b) => a.value.at - b.value.at);
+  }
+
+  /** Whether the assistant has stopped it, and it doesn't know that yet. */
+  isToStop(agentId: string): boolean {
+    return this.toldTo(agentId).some(({ value }) => value.message === undefined);
+  }
+
+  /** It was stopped before it began. */
+  neverCame(agentId: string): void {
+    for (const { id } of this.toldTo(agentId)) this.assistant.store.drop(TOLD, id);
+  }
+
+  private manageToCome({ agentId, item, title, stand }: AgentToCome, { action, message }: DelegateManageRequest): string {
+    const { store } = this.assistant;
+    const before = this.toldTo(agentId);
+    const tell = (words?: string): void => store.put(TOLD, randomUUID(), { agentId, title, ...(words === undefined ? {} : { message: words }), at: this.clock.now() } satisfies ForAgent);
+    if (action === 'tell') {
+      tell(wordsFor(message));
+      return `"${title}": ${stand} It gets this then. You are told when it is done.`;
+    }
+    if (action === 'stop') {
+      store.together(() => {
+        for (const { id } of before) store.drop(TOLD, id);
+        tell();
+      });
+      this.daemon.live.assistantHandoff?.beginWaiting();
+      return `"${title}" had not begun, and doesn't begin any more. It stands on your list as [${item}], and nobody works on it.`;
+    }
+    return [`"${title}": ${stand}`, ...before.flatMap(({ value }) => (value.message === undefined ? [] : [`It gets this then: ${value.message}`]))].join('\n');
+  }
+
+  async manage(asked: DelegateManageRequest): Promise<string> {
+    const { parentSessionId: chatId, action } = asked;
+    const childSessionId = asked.childSessionId === undefined ? undefined : this.called(chatId, asked.childSessionId);
+    const req = { ...asked, childSessionId };
+    const toCome = childSessionId === undefined || action === 'list' ? undefined : this.toCome(chatId, childSessionId);
+    if (toCome) return this.manageToCome(toCome, req);
     if (!this.isForAll(chatId)) return manageAgents(this.daemon, req);
     if (action === 'list') return this.list(chatId);
     const known = this.known(childSessionId);
@@ -605,9 +655,13 @@ export class AssistantAgents {
     return why ?? `${at.name} was sent the signal that turns it on over the network. You are told if it doesn't come.`;
   }
 
-  async wait(req: DelegateWaitRequest): Promise<DelegateWaitResponse> {
+  async wait(asked: DelegateWaitRequest): Promise<DelegateWaitResponse> {
     const { engine, sessionWaits } = this.daemon;
-    const { parentSessionId: chatId, childSessionId, timeoutMs, signal } = req;
+    const { parentSessionId: chatId, timeoutMs, signal } = asked;
+    const childSessionId = this.called(chatId, asked.childSessionId);
+    const req = { ...asked, childSessionId };
+    const toCome = this.toCome(chatId, childSessionId);
+    if (toCome) return { sessionId: childSessionId, status: 'waiting', content: `"${toCome.title}": ${toCome.stand}\nYou are told when it has ended.` };
     const known = this.isForAll(chatId) ? this.known(childSessionId) : undefined;
     const { agentId } = known ?? { agentId: childSessionId };
     const here = this.isForAll(chatId) ? this.here(agentId) : undefined;
@@ -702,6 +756,10 @@ export class AssistantAgents {
       if (this.isOff()) return;
       if (waiting.has(agentId) || store.get(TOLD, id) === undefined) continue;
       const known = this.known(agentId);
+      if (!known && this.isToCome(agentId)) {
+        waiting.add(agentId);
+        continue;
+      }
       let why = known ? undefined : 'its chat isn\'t there any more';
       try {
         if (known && await this.give(id, value, known) === undefined) waiting.add(agentId);
@@ -715,6 +773,11 @@ export class AssistantAgents {
         source: 'agent', id: agentId, title, text: `"${title}" did not get a message`,
       });
     }
+  }
+
+  /** It has not begun yet, or nothing was heard of it so far. One that was deleted doesn't come any more. */
+  private isToCome(agentId: string): boolean {
+    return !this.assistant.store.knows(AGENT, agentId) && this.daemon.live.assistantHandoff?.isExpected(agentId) === true;
   }
 
   /** Gives it to the agent, wherever that is. Undefined when it waits on for a machine. */

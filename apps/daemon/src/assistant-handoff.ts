@@ -45,6 +45,17 @@ interface Waiting extends Pick<DelegateToolRequest, 'title' | 'prompt' | 'driver
   readonly askedIn: string;
 }
 
+/** An agent for work that has not begun, or has only just begun on another machine. */
+export interface AgentToCome {
+  /** What its chat is called by from its first moment on. */
+  readonly agentId: string;
+  /** The entry of the list. */
+  readonly item: string;
+  readonly title: string;
+  /** How it stands, for the assistant. */
+  readonly stand: string;
+}
+
 /** Where a piece of work can be done. */
 interface Places {
   readonly project: KnownProject | undefined;
@@ -287,7 +298,7 @@ export class AssistantHandoff {
         ...problems,
         unlinked ? `${unlinked.name} is on, but this machine can't reach it right now.`
           : called ? `${called.name} was sent the signal that turns it on over the network. You are told if it doesn't come.` : `Somebody has to turn on ${list(names, 'or')}.`,
-        `The work begins by itself as soon as ${list(names, 'or')} can be reached. It stands on the list as [${item.id}].`,
+        `The work begins by itself as soon as ${list(names, 'or')} can be reached. It stands on the list as [${item.id}], and with this ID \`delegate_manage\` tells the agent more or stops it.`,
       ].join(' '),
       summary: `Waits for ${list(names, 'or')}`,
     };
@@ -335,6 +346,36 @@ export class AssistantHandoff {
     return this.assistant.store.list<Waiting>(WAITS);
   }
 
+  /** The agents for all work that waits. */
+  toCome(): AgentToCome[] {
+    return this.waiting().flatMap(({ id, value: { sessionId: agentId, title } }) => {
+      const item = this.isToStop(agentId) ? undefined : this.itemOf(id);
+      const on = item?.machine?.name ?? 'its computer';
+      return item ? [{ agentId, item: id, title, stand: `It has not begun. It waits until ${on} can be reached, and then begins by itself.` }] : [];
+    });
+  }
+
+  /** One of these, or one that has just begun and of which nothing is known here yet. */
+  oneToCome(agentId: string): AgentToCome | undefined {
+    const item = this.assistant.openItems().find(({ agentSessionId }) => agentSessionId === agentId);
+    return this.toCome().find((one) => one.agentId === agentId)
+      ?? (item && { agentId, item: item.id, title: item.title, stand: 'It is just beginning.' });
+  }
+
+  /** The agent for the work of an entry of the list. */
+  agentOf(itemId: string): string | undefined {
+    return this.assistant.store.get<Waiting>(WAITS, itemId)?.sessionId ?? this.assistant.openItems().find(({ id }) => id === itemId)?.agentSessionId;
+  }
+
+  /** Whether an entry of the list is for this agent. */
+  isExpected(agentId: string): boolean {
+    return this.waiting().some(({ value }) => value.sessionId === agentId) || this.assistant.openItems().some(({ agentSessionId }) => agentSessionId === agentId);
+  }
+
+  private isToStop(agentId: string): boolean {
+    return this.daemon.live.assistantAgents?.isToStop(agentId) === true;
+  }
+
   /** The entry, as long as its work is to wait: the user or the assistant can have settled it or taken it up themselves. */
   private itemOf(id: string): AssistantItem | undefined {
     return this.assistant.openItems().find((item) => item.id === id && item.state === 'waiting');
@@ -370,6 +411,14 @@ export class AssistantHandoff {
         this.settle(item, value);
         continue;
       }
+      if (this.isToStop(value.sessionId)) {
+        const { machine: _machine, ...open } = item;
+        this.assistant.keep({ ...open, state: 'open' }, () => {
+          this.assistant.store.drop(WAITS, id);
+          this.daemon.live.assistantAgents?.neverCame(value.sessionId);
+        });
+        continue;
+      }
       await this.beginOne(item, value);
     }
   }
@@ -387,7 +436,7 @@ export class AssistantHandoff {
     if (waiting.project !== undefined && !project) return;
     const places = this.placesOf(project, waiting.nodeId);
     const place = await this.choose(places.machines, this.stops.signal);
-    if (!place || this.isOff() || !this.itemOf(item.id)) return;
+    if (!place || this.isOff() || !this.itemOf(item.id) || this.isToStop(waiting.sessionId)) return;
     try {
       await this.beginAt({
         parentSessionId: chat.sessionId, title: waiting.title, prompt: waiting.prompt, driverId: waiting.driverId, model: waiting.model,

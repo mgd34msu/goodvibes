@@ -177,12 +177,13 @@ export function agentsInHand(daemon: Daemon, startedBy: string, on?: string): Ag
 
 /** For this chat to read. `away` are those whose machine can't be reached and that were at work there last. */
 export function listOfAgents(
-  { exposure, policy, sink }: Pick<Daemon, 'exposure' | 'policy' | 'sink'>,
+  { exposure, live, policy, sink }: Pick<Daemon, 'exposure' | 'live' | 'policy' | 'sink'>,
   chatId: string,
   { agents, more }: AgentsInHand,
   away: readonly AgentInHand[] = [],
 ): string {
-  if (agents.length + away.length === 0) return 'You have started no agents.';
+  const toCome = live.assistant?.isChat(chatId) ? live.assistantHandoff?.toCome() ?? [] : [];
+  if (agents.length + away.length + toCome.length === 0) return 'You have started no agents.';
   const textOf = (some: readonly AgentInHand[]): string => some.toSorted(newestFirst).map(({ text }) => text).join('\n');
   const working = agents.filter((agent) => agent.isAtWork);
   const all = agents.filter((agent) => !agent.isAtWork).toSorted(newestFirst);
@@ -198,6 +199,7 @@ export function listOfAgents(
   return [
     working.length > 0 ? `At work:\n${textOf(working)}` : 'None of your agents is at work.',
     ...(away.length > 0 ? [`On computers that can't be reached now:\n${textOf(away)}`] : []),
+    ...(toCome.length > 0 ? [`Still to begin:\n${toCome.map(({ item, title, stand }) => `- ${item} "${title}": ${stand}`).join('\n')}`] : []),
     ...(ended.length > 0 ? [`Ended:\n${textOf(ended)}`] : []),
     ...(before > 0 ? [`${before} more have ended before these.`] : []),
   ].join('\n\n');

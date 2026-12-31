@@ -2,7 +2,7 @@
  * Goes on with what GoodVibes' own agent and outside programs were doing when GoodVibes or the program ended: a
  * reply that was cut off, and work a program left in the background whose result it waits for.
  */
-import { ASSISTANT_CHAT_ID, CONTINUE_AFTER_RESTART, goingOn, isSwitchOn, programKey, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
+import { ASSISTANT_CHAT_ID, CONTINUE_AFTER_RESTART, goingOn, isSwitchOn, programKey, withoutMiddle, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { bringsResult, isCompactCommand } from '@goodvibes/driver-core';
 import type { CutOffTurn, EventSink, SessionEngine, TurnContinuation } from '@goodvibes/kernel';
 import { WORK_GOES_ON } from './after-restart.ts';
@@ -18,11 +18,15 @@ const SWITCHED_OFF = `"${CONTINUE_AFTER_RESTART.label}" is turned off`;
 const CONTINUE_HERE = 'Go on here with the reply that was cut off on ';
 
 /** What the assistant is told when it goes on here with what it was at on a machine that can't be reached any more, or on this one, which couldn't be. */
-const continueHere = (on: string, asked: string | undefined, isBack: boolean): string => [
+const continueHere = (on: string, isBack: boolean): string => [
   `${CONTINUE_HERE}${on}, which ${isBack ? 'couldn\'t be reached for a while' : 'can\'t be reached any more'}. What you had started there by then may be done, half done or still at work: look before you do anything again that changes something.`,
   'Before you send a mail or buy anything for it, look at the sent mails and the orders. If you cannot find out, tell me and leave it.',
-  ...(asked === undefined ? [] : [stillNeeded(asked)]),
 ].join(' ');
+
+/** Calls that went on beside the conversation. They stand far above, and the answer to them may be written already. */
+const cutOffToo = (labels: readonly string[]): string => (
+  `This went on beside the conversation. It was cut off too, and no result of it comes any more: ${labels.map((label) => `"${withoutMiddle(label, MAX_LABEL_CHARS)}"`).join(', ')}.`);
+const MAX_LABEL_CHARS = 200;
 
 const stillNeeded = (asked: string): string => `You were waiting for my answer to ${asked}. I can't answer that any more, so ask again if you still need it.`;
 
@@ -352,12 +356,16 @@ export class CutOffWork {
     return this.chats.goOn(sessionId, { to, reply }, () => {
       this.sayTo(sessionId);
       const continuation = { continuesReply: true, crashes };
-      const [text, happened] = on === undefined
-        ? [[CONTINUE_REPLY, ...(asked === undefined ? [] : [stillNeeded(asked)]), ...foundOut].join('\n\n'), WORK_GOES_ON] as const
-        : [continueHere(on, asked, isBack), {
-            source: 'machine', text: isBack ? `${on} couldn't be reached for a while, so the reply goes on anew` : `${on} can't be reached any more, so the reply goes on here`, goesOn: true,
-          }] as const;
-      const goesOn = this.engine.continueWork(sessionId, text, turn, continuation, happened);
+      const beside = this.sink.callsOfTurn(sessionId, turn.turnId).filter((call) => call.goesOn && call.isCutOff);
+      const text = [
+        on === undefined ? CONTINUE_REPLY : continueHere(on, isBack),
+        ...(beside.length === 0 ? [] : [cutOffToo(beside.map(({ label }) => label))]),
+        ...(asked === undefined ? [] : [stillNeeded(asked)]),
+        ...foundOut,
+      ].join('\n\n');
+      const goesOn = this.engine.continueWork(sessionId, text, turn, continuation, on === undefined ? WORK_GOES_ON : {
+        source: 'machine', text: isBack ? `${on} couldn't be reached for a while, so the reply goes on anew` : `${on} can't be reached any more, so the reply goes on here`, goesOn: true,
+      });
       // Machines that can't see each other may both go on with it, whatever has cut it off.
       if (goesOn && sessionId === ASSISTANT_CHAT_ID) this.wentOnHere(turn.turnId);
       return goesOn;

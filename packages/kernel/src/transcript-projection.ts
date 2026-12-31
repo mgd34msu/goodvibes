@@ -26,6 +26,10 @@ function writeParts(db: Database, messageId: string, parts: Parts): void {
 export class TranscriptProjection {
   /** What a message is in the middle of, so most deltas need no look at its parts. */
   private readonly open = new Map<string, 'text' | 'thinking'>();
+  /** The agents that began while another machine wrote the reply they belong to, each with the chat that has started it. */
+  private readonly late = new Map<string, string>();
+  /** Whether another machine is at work in a chat. The reply it writes changes there alone. */
+  isElsewhere: (sessionId: string) => boolean = () => false;
 
   constructor(private readonly db: Database) {}
 
@@ -89,11 +93,31 @@ export class TranscriptProjection {
 
   agentStarted(parentSessionId: string, agentSessionId: string, now: number): void {
     const messageId = this.currentReply(parentSessionId);
-    if (messageId) this.put(messageId, { kind: 'agent', sessionId: agentSessionId }, now);
+    if (!messageId) return;
+    if (this.isWrittenElsewhere(parentSessionId)) this.late.set(agentSessionId, parentSessionId);
+    else this.put(messageId, { kind: 'agent', sessionId: agentSessionId }, now);
+  }
+
+  /** To be called when a reply on another machine may have ended. Gives the replies that have such agents from now on. */
+  placeLate(now: number): string[] {
+    return [...this.late].flatMap(([agentSessionId, parentSessionId]) => {
+      if (this.isWrittenElsewhere(parentSessionId)) return [];
+      this.late.delete(agentSessionId);
+      const messageId = this.currentReply(parentSessionId);
+      if (!messageId) return [];
+      this.put(messageId, { kind: 'agent', sessionId: agentSessionId }, now);
+      return [messageId];
+    });
+  }
+
+  private isWrittenElsewhere(sessionId: string): boolean {
+    return this.isElsewhere(sessionId)
+      && this.db.query('SELECT 1 FROM sessions WHERE id = ? AND active_turn_id IS NOT NULL').get(sessionId) !== null;
   }
 
   workflowUpdated(sessionId: string, run: WorkflowRunView, now: number): void {
-    const messageId = this.replyWithRun(sessionId, run.runId) ?? this.currentReply(sessionId);
+    // Its next state comes into the reply once that has ended.
+    const messageId = this.replyWithRun(sessionId, run.runId) ?? (this.isWrittenElsewhere(sessionId) ? undefined : this.currentReply(sessionId));
     if (messageId) this.put(messageId, { kind: 'workflow', run }, now);
   }
 

@@ -115,6 +115,7 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
   ) {
     store.live = this;
     const { sink, engine, dataDir } = daemon;
+    sink.transcript.isElsewhere = (sessionId) => isOnlyShown(daemon, sessionId);
     sink.copiedChat.setOwnFolders([
       { from: assistantFolder(dataDir), to: '{{folder of the assistant}}' },
       { from: attachmentFilesDir(dataDir, ASSISTANT_CHAT_ID), to: '{{attachments of the assistant}}' },
@@ -321,7 +322,6 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
     return { ...change, value: change.kind === 'channelText' ? { ...here, row: { ...here.row, from_machine_at: Date.now() } } : here };
   }
 
-  /** In the step that stores which changes these are. */
   /**
    * A machine that comes back after another one has gone on with its reply still says that it writes it, until it hears of
    * that. The reply stays over here meanwhile, as nothing more comes of it.
@@ -338,6 +338,7 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
     });
   }
 
+  /** In the step that stores which changes these are. */
   write(given: readonly Change[]): void {
     const all = this.withoutOver(given.map((change) => this.asHere(change)));
     const { sink, assistantMachines } = this.daemon;
@@ -411,7 +412,11 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
     const files = filesOf(ids.flatMap((id) => sink.getMessage(id) ?? []));
     if (files.length > 0) this.onFiles?.(files);
     if (isBetween) this.readAnew();
-    if (!isHere) return;
+    if (!isHere) {
+      const changed = new Set(sink.transcript.placeLate(Date.now()));
+      if (changed.size > 0) sink.commit([...changed].flatMap((id) => sink.getMessage(id) ?? []).map((message) => asEntry({ type: 'message.upserted', message })));
+      return;
+    }
     if (all.some(({ kind }) => kind === CHAT_STATE)) this.repeatStateSoon();
     this.weaveIn(added.map(({ id }) => keyInCopiedId(id)));
   }

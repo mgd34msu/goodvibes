@@ -370,7 +370,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   onUndelivered?: (() => void) | undefined;
   private readonly undelivered = new ChangeNotice(() => this.onUndelivered?.(), LIST_TOLD_EVERY_MS);
   private readonly deltaCoalescer = new StreamingDeltaCoalescer();
-  private readonly transcript: TranscriptProjection;
+  readonly transcript: TranscriptProjection;
   private readonly stepwise: StepwiseWrites;
   /** Takes many messages into a chat or out of it. */
   readonly chatChanges: ChatChanges;

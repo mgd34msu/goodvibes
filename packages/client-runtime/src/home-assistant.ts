@@ -1,5 +1,5 @@
 /** The devices of Home Assistant: how the apps show them, read them and switch them. */
-import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
+import { clockFormat } from '@goodvibes/contracts/date-language';
 import { foldSearchText } from '@goodvibes/contracts/search-text';
 import type { GoodVibesClient } from './client.ts';
 
@@ -39,7 +39,7 @@ const NO_ROOM = 'No room';
 const PAUSE_MS = 10_000;
 
 const POINT_IN_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d/;
-const TIME = new Intl.DateTimeFormat(DATE_LANGUAGE, { dateStyle: 'medium', timeStyle: 'short' });
+const TIME = clockFormat({ dateStyle: 'medium', timeStyle: 'short' });
 
 const textOf = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
 

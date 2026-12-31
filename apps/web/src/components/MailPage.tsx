@@ -23,6 +23,7 @@ import {
   type UnsentMail,
 } from '@goodvibes/client-runtime';
 import { mailRemarks, sendingRemark, type MailState } from '@goodvibes/contracts';
+import { clockFormat } from '@goodvibes/contracts/date-language';
 import type { AskedFor } from '../lib/asked-for.ts';
 import { fileAtHand } from '../lib/file-at-hand.ts';
 import { filesOfMails, mailInWork, useMailFiles } from '../lib/mail-files.ts';
@@ -85,7 +86,7 @@ const NEW_MAIL = 'new';
 const keptAs = (opened: Opened): string => (opened.kind === 'mail' ? opened.mail.id : NEW_MAIL);
 
 /** Made once, because that takes longer than drawing a row. */
-const MAIL_TIME = new Intl.DateTimeFormat([], { dateStyle: 'medium', timeStyle: 'short' });
+const MAIL_TIME = clockFormat({ dateStyle: 'medium', timeStyle: 'short' });
 
 /** So long that more than a few lines are needed for everyone a mail goes to. */
 const isToMany = ({ toAddr }: Mail): boolean => toAddr.length > 400;

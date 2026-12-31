@@ -207,9 +207,11 @@ const BROWSER_NON_SECRET_ENV_KEYS = [
 ] as const;
 
 function buildBrowserChildEnv(sourceEnv: Readonly<Record<string, string | undefined>> = process.env): Record<string, string> {
+  // The time zone this program follows isn't listed in its environment: the browser follows the computer's by itself.
+  const listed: Readonly<Record<string, string | undefined>> = { ...sourceEnv };
   const preserved: Record<string, string> = {};
   for (const key of BROWSER_NON_SECRET_ENV_KEYS) {
-    const value = sourceEnv[key];
+    const value = listed[key];
     if (value !== undefined) preserved[key] = value;
   }
   return buildSanitizedEnv(sourceEnv, preserved);

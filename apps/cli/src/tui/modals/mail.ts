@@ -1,6 +1,6 @@
 /** The mail in the terminal: the mails of a folder, and one of them with its files and its text. */
 import { olderMailLines, whyNotDone, type MailOnServer, type OlderMailLine } from '@goodvibes/client-runtime';
-import { DATE_LANGUAGE, fileSizeText, firstChars, mailRemarks, mailTextWithFiles, type MailState } from '@goodvibes/contracts';
+import { clockFormat, DATE_LANGUAGE, fileSizeText, firstChars, mailRemarks, mailTextWithFiles, type MailState } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import { rowsInView, type RowsView } from '../paged-rows.ts';
 import {
@@ -172,9 +172,9 @@ function openedHints(screen: MailScreen, opened: OpenedMail, size: ScreenSize): 
 }
 
 // Kept, because a list of thousands is made anew for every key press
-const TIME = new Intl.DateTimeFormat(DATE_LANGUAGE, { hour: 'numeric', minute: '2-digit' });
-const DAY = new Intl.DateTimeFormat(DATE_LANGUAGE, { day: 'numeric', month: 'short' });
-const DAY_AND_YEAR = new Intl.DateTimeFormat(DATE_LANGUAGE, { day: 'numeric', month: 'short', year: 'numeric' });
+const TIME = clockFormat({ hour: 'numeric', minute: '2-digit' });
+const DAY = clockFormat({ day: 'numeric', month: 'short' });
+const DAY_AND_YEAR = clockFormat({ day: 'numeric', month: 'short', year: 'numeric' });
 
 export function dayOrTime(at: number): string {
   const date = new Date(at);

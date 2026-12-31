@@ -39,6 +39,7 @@ import {
   clearWaiting,
   CORE_MIGRATIONS,
   EventSink,
+  followComputerZone,
   KernelWsHub,
   ModuleRegistry,
   noteAwaited,
@@ -2215,6 +2216,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const browserSessionSweepTimer = setInterval(auth.sweepExpiredBrowserSessions, browserSessionSweepIntervalMs);
     unrefTimer(browserSessionSweepTimer);
     cleanupRefs.browserSessionSweepTimer = browserSessionSweepTimer;
+    daemonShutdownAbort.signal.addEventListener('abort', followComputerZone(() => {
+      for (const list of ['assistant', 'schedules'] as const) auth.broadcastCustomEvent({ type: 'list.updated', list });
+    }), { once: true });
     cleanupRefs.idleMaintenanceTimer = startDaemonIdleMaintenanceTimer({ sink, isDaemonIdle, intervalMs: options.idleMaintenanceIntervalMs });
     forgetOldDecisions({ log: decisionLog, path: decisionsDbPath, dataDir, stop: daemonShutdownAbort.signal });
 

@@ -54,7 +54,7 @@ import {
   type EventDraft,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
-import { DATE_LANGUAGE, momentOfText } from '@goodvibes/contracts';
+import { clockFormat, DATE_LANGUAGE, momentOfText } from '@goodvibes/contracts';
 import { monthFormat } from '@goodvibes/contracts/month-names';
 import { SAID_ELSEWHERE_MS, sayBelowChat } from './below-chat.ts';
 import { withModule } from './modal-keys/loaders.ts';
@@ -102,8 +102,8 @@ const NEW_FEED = { label: '', url: '' };
 const PROVIDERS = Object.keys(CALENDAR_PROVIDERS) as ReadonlyArray<CalendarAccount['provider']>;
 
 const MONTH = monthFormat({ month: 'long', year: 'numeric' });
-const DAY = new Intl.DateTimeFormat(DATE_LANGUAGE, { weekday: 'long', month: 'long', day: 'numeric' });
-const TIME = new Intl.DateTimeFormat(DATE_LANGUAGE, { timeStyle: 'short' });
+const DAY = clockFormat({ weekday: 'long', month: 'long', day: 'numeric' });
+const TIME = clockFormat({ timeStyle: 'short' });
 const LAST_DATE = new Intl.DateTimeFormat(DATE_LANGUAGE, { month: 'short', day: 'numeric', timeZone: 'UTC' });
 
 const monthAt = (from: Date, months: number): Date => new Date(from.getFullYear(), from.getMonth() + months, 1);

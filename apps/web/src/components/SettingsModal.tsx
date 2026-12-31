@@ -25,6 +25,7 @@ import {
   type PermissionMode,
   type ReasoningChoice,
 } from '@goodvibes/contracts';
+import { clockFormat } from '@goodvibes/contracts/date-language';
 import { isSwitchedOn, START_AGAIN } from '@goodvibes/contracts/failed-modules';
 import { PROGRAM_SWITCHES, programOfKey } from '@goodvibes/contracts/programs';
 import { savedAccess } from '@goodvibes/contracts/provider-settings';
@@ -113,7 +114,7 @@ interface Exposure {
 
 const exposuresOf = (sessionId: string): string => `exposures:${sessionId}`;
 // Kept, because a long list is drawn anew for every key typed in the settings
-const READ_AT = new Intl.DateTimeFormat([], { dateStyle: 'medium', timeStyle: 'short' });
+const READ_AT = clockFormat({ dateStyle: 'medium', timeStyle: 'short' });
 /** A command or an address without a blank wraps, so that what stands beside it stays in the row. */
 const LONG_TEXT = { minWidth: 0, overflowWrap: 'anywhere' } as const;
 const PROVIDERS_WITH_A_PROGRAM = [['openai', 'OpenAI'], ['anthropic', 'Anthropic'], ['meta', 'Meta'], ['google', 'Google']] as const;

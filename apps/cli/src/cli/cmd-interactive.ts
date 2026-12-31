@@ -12,7 +12,7 @@ import {
   type SessionRecord,
   type ShellSnapshot,
 } from '@goodvibes/contracts';
-import { withUnseenNamed } from '@goodvibes/kernel';
+import { followComputerZone, withUnseenNamed } from '@goodvibes/kernel';
 import { runContained } from '@goodvibes/sandbox';
 import {
   CLI_VERSION,
@@ -141,6 +141,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     errOut,
   } = input;
   const embeddedDaemon = lifecycle.embeddedDaemon;
+  followComputerZone();
 
   const state: InteractiveMutableState = {
     startedIn: project,

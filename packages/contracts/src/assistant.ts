@@ -396,6 +396,8 @@ export interface AssistantMachines {
    * only the next reply begins where the assistant is now.
    */
   isChatHere(): boolean;
+  /** Whether a machine has gone on with this reply in another one. Where it was begun, that may not be known yet. */
+  isGoneOnWith(turnId: string): boolean;
   /** The machine its chat is at work on, this one when it is here; undefined when none of those that can be reached is. */
   chatIsOn(): string | undefined;
   /**

@@ -322,8 +322,24 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
   }
 
   /** In the step that stores which changes these are. */
+  /**
+   * A machine that comes back after another one has gone on with its reply still says that it writes it, until it hears of
+   * that. The reply stays over here meanwhile, as nothing more comes of it.
+   */
+  private withoutOver(changes: readonly Change[]): Change[] {
+    const { assistantMachines } = this.daemon;
+    return changes.flatMap((change) => {
+      const { kind, value } = change;
+      if ((kind !== 'message' && kind !== CHAT_STATE) || !isCopiedRow(value)) return change;
+      const { delivery_state: state, turn_id: turnId, active_turn_id: atWork } = value.row;
+      if (kind === CHAT_STATE) return typeof atWork === 'string' && assistantMachines.isGoneOnWith(atWork) ? [] : change;
+      if (state !== 'streaming' || typeof turnId !== 'string' || !assistantMachines.isGoneOnWith(turnId)) return change;
+      return { ...change, value: { ...value, isCutOff: true, row: { ...value.row, delivery_state: 'cancelled' } } };
+    });
+  }
+
   write(given: readonly Change[]): void {
-    const all = given.map((change) => this.asHere(change));
+    const all = this.withoutOver(given.map((change) => this.asHere(change)));
     const { sink, assistantMachines } = this.daemon;
     const { copiedChat } = sink;
     if (!sink.getSession(ASSISTANT_CHAT_ID)) {

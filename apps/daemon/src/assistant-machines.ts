@@ -802,6 +802,11 @@ export class GroupAssistant implements AssistantMachines {
   }
 
   /** The chat goes to the others as soon as nothing goes on in it here any more. Settles once they have it, and at once when something still does. */
+  isGoneOnWith(turnId: string): boolean {
+    const { svc } = this;
+    return svc !== undefined && [this.placeOf(svc, this.own), ...this.others(svc)].some((place) => place?.tookOver?.includes(turnId));
+  }
+
   private giveChat(svc: ClusterService): Promise<void> {
     if (!this.hasChat) return this.chatGoes ?? Promise.resolve();
     const { part } = this;

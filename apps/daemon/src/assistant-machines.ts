@@ -377,7 +377,9 @@ export class GroupAssistant implements AssistantMachines {
     this.isChecking = true;
     try {
       const canAnswer = await part.canAnswer();
-      if (this.part !== part || this.port.isEnding() || canAnswer === this.canAnswer) return;
+      if (this.part !== part || this.port.isEnding()) return;
+      // This computer may also have been taken to another time zone.
+      if (canAnswer === this.canAnswer && this.placeOf(this.svc, this.own)?.zone === computerTimeZone()) return;
       this.canAnswer = canAnswer;
       this.tell();
     } catch (err) {
@@ -881,7 +883,7 @@ export class GroupAssistant implements AssistantMachines {
     const others = svc && this.isInGroup(svc) ? svc.otherMemberIds().toSorted() : [];
     const silent = others.filter((nodeId) => !svc!.known.isAnswering(nodeId));
     const lost = others.length > 0 ? this.others(svc!).filter((other) => this.isGone(svc!, other)).map(({ nodeId }) => nodeId) : [];
-    const now = JSON.stringify([this.place === 'here', this.hasChat, this.isSaidHere(), this.isUpToDate(), this.isSure(), silent, lost]);
+    const now = JSON.stringify([this.place === 'here', this.hasChat, this.isSaidHere(), this.isUpToDate(), this.isSure(), silent, lost, this.mainZone()]);
     if (now === this.noticed) return;
     this.noticed = now;
     this.tellMovers();

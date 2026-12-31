@@ -899,6 +899,12 @@ export class CalendarStore {
       }, Date.now()) : Date.parse(ev.endIso) >= Date.now()),
       wasTimeRead: (ev) => this.wasTimeRead(ev),
       seriesOf: (ev) => ev.seriesUid ?? CalendarStore.seriesIdOf(ev),
+      asPlanned: (date) => {
+        const series = this.seriesOf(date);
+        return series ? CalendarStore.dateAt(series, Date.parse(date.recurrenceId!)) : undefined;
+      },
+      dateAt: (series, startIso) => CalendarStore.dateAt(series, Date.parse(startIso)),
+      nextDate: (series) => this.nextDate(series),
       describe: (events) => this.listForAgent(events),
     });
     this.notice = new ChangeNotice(() => {
@@ -3025,6 +3031,32 @@ export class CalendarStore {
 
   private static isSeries(ev: CalendarEventRecord): boolean {
     return Boolean(ev.rrule) || (ev.rdates?.length ?? 0) > 0;
+  }
+
+  /** One date of a series, as an event of its own. Undefined when the series has none then. */
+  private static dateAt(series: CalendarEventRecord, startMs: number): CalendarEventRecord | undefined {
+    if (!CalendarStore.isSeries(series) || startsOfSeries(series, startMs, startMs, 1).starts.length === 0) return undefined;
+    const firstMs = Date.parse(series.startIso);
+    return {
+      ...series,
+      id: startMs === firstMs ? series.id : `${series.id}#${startMs}`,
+      startIso: new Date(startMs).toISOString(),
+      endIso: new Date(startMs + Date.parse(series.endIso) - firstMs).toISOString(),
+      rrule: undefined, rdates: undefined, exdates: undefined,
+    };
+  }
+
+  /** The next date of a series that isn't over yet: one that was changed only when no other is left. */
+  private nextDate(series: CalendarEventRecord): CalendarEventRecord | undefined {
+    const now = Date.now();
+    const changed = this.changedDatesOf(series);
+    const { starts: [next], isRuleUnread } = startsOfSeries(
+      series, now - (Date.parse(series.endIso) - Date.parse(series.startIso)), MAX_SAFE_DATE_MS, 1, new Set(changed.map((ev) => Date.parse(ev.recurrenceId!))),
+    );
+    if (isRuleUnread) return { ...series, unreadRule: true };
+    return next === undefined
+      ? changed.filter((ev) => !ev.cancelled && Date.parse(ev.endIso) >= now).sort((a, b) => a.startIso.localeCompare(b.startIso))[0]
+      : CalendarStore.dateAt(series, next);
   }
 
   /** The dates of a series that were changed: each is stored as an event of its own, next to the series. */

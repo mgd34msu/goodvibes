@@ -37,10 +37,10 @@ export const mailThing = ({ id, messageId, fromAddr, subject, text, receivedAt, 
 });
 
 export const calendarThing = ({ what, event, text }: CalendarNews): NewThing => {
-  const { id, title, startIso, endIso, location, cancelled, etag, organizer, calendarId } = event;
+  const { id, title, startIso, endIso, location, cancelled, rrule, rdates, exdates, etag, organizer, calendarId } = event;
   return {
     source: 'calendar',
-    key: `${id}:${hash(what, title, startIso, endIso, location, cancelled, etag)}`,
+    key: `${id}:${hash(what, title, startIso, endIso, location, cancelled, rrule, rdates, exdates, etag)}`,
     id,
     title: title.trim() || '(no title)',
     text,

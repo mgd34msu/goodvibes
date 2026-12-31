@@ -78,6 +78,7 @@ import {
 import {
   effortItems,
   loadPrograms,
+  AGENT_MODELS_ENTRY,
   AUTOMATIC_MODEL_ENTRY,
   NEW_MODEL_ENTRY,
   newChatsBeginWith,
@@ -94,6 +95,7 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
+import { agentModelName, readAgentModels } from '@goodvibes/client-runtime/agents-at-work';
 import { Closing } from '../closing.ts';
 import { COPIED_HOME_ABOUT, COPIED_HOME_ENTRY } from '../copied-home.ts';
 import { withMentionedFiles } from '../mentioned-files.ts';
@@ -1333,6 +1335,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         historyRes,
         languageRes,
         decisionModel,
+        agentModels,
         newModelRes,
       ] = await Promise.all([
         stored('context.autoCompactThreshold'),
@@ -1359,6 +1362,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         stored(HISTORY_AS_TEXT.key),
         isEverythingHere ? ask('open:speech-language', tui.client.call<{ value?: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING })) : undefined,
         isEverythingHere ? ask(DECISION_MODEL_ENTRY, loadDecisionModel((method, params) => tui.client.call(method, params))) : undefined,
+        isEverythingHere ? ask(AGENT_MODELS_ENTRY, readAgentModels((method, params) => tui.client.call(method, params))) : undefined,
         newChatsDriver === undefined ? undefined : ask(NEW_MODEL_ENTRY, tui.client.call<{ value?: unknown }>('settings.get', { key: modelSettingKey(newChatsDriver) })),
       ]);
       if (isStaleOpen()) return;
@@ -1442,7 +1446,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: NEW_MODEL_ENTRY,
           category: 'Models',
           label: 'Model for New Chats and Agents',
-          description: `They begin with this model of ${nameOfProgram(newChatsDriver)} and keep it when you change it here. A model you choose in a chat becomes this one too.`,
+          description: `New chats begin with this model of ${nameOfProgram(newChatsDriver)}, and agents too as long as there are no Models for Agents. They keep it when you change it here. A model you choose in a chat becomes this one too.`,
           kind: 'action' as const,
           value: newModel ?? (newChatsDriver === 'native' ? 'automatic' : 'its own default'),
         }]),
@@ -1455,6 +1459,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           kind: 'action' as const,
           value: 'switch to it',
         }]),
+        ...(isEverythingHere ? [{
+          id: AGENT_MODELS_ENTRY,
+          category: 'Models',
+          label: 'Models for Agents',
+          description: 'Agents can have other models than the chat that starts them. The chat chooses among these.',
+          kind: 'action' as const,
+          value: agentModels === undefined ? '' : agentModels.length === 0 ? 'like new chats' : agentModels.map(agentModelName).join(', '),
+        }] : []),
         {
           id: LEVEL_ROW,
           category: 'Models',

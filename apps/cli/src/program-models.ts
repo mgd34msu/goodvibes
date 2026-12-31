@@ -118,6 +118,7 @@ export function programModelItems(
 /** The row of the settings for it. */
 export const NEW_MODEL_ENTRY = 'open:new-model';
 export const AUTOMATIC_MODEL_ENTRY = 'open:new-model-automatic';
+export const AGENT_MODELS_ENTRY = 'open:agent-models';
 
 /** The program that new chats and agents begin with. An ACP agent has models of its own, so none can be set for all of them. */
 export const programOfNewChats = (client: Pick<GoodVibesClient, 'getState'>): DriverId | undefined => {

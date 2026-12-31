@@ -11,7 +11,7 @@ import {
 } from '@goodvibes/contracts';
 import type { WorkspaceModalKind } from '../../commands.ts';
 import { keepChoice, keepOrSay } from '../../limited-rights.ts';
-import { AUTOMATIC_MODEL_ENTRY, modelNames, NEW_MODEL_ENTRY, newChatsBeginWith, setModelOfNewChats, setSessionModel } from '../../program-models.ts';
+import { AGENT_MODELS_ENTRY, AUTOMATIC_MODEL_ENTRY, modelNames, NEW_MODEL_ENTRY, newChatsBeginWith, setModelOfNewChats, setSessionModel } from '../../program-models.ts';
 import {
   filterModuleModalEntries,
   filterSettingsEntries,
@@ -21,6 +21,7 @@ import {
   type ModuleModalEntry,
   type SettingsModalEntry,
 } from '../modals.ts';
+import { openAgentModels } from '../agent-models-screen.ts';
 import { openChatScreen } from '../chat-screen.ts';
 import { DECISION_MODEL_ENTRY, openDecisionModel } from '../decision-model-screen.ts';
 import { firstRow, isSearching, listRows, readMoreFound, searchMessages, showArchive, togglePlace, type ListRow } from '../found-chats.ts';
@@ -90,6 +91,10 @@ export function activateSettingsEntry(
   }
   if (entry.id === DECISION_MODEL_ENTRY) {
     openDecisionModel(tui, actions, wm);
+    return;
+  }
+  if (entry.id === AGENT_MODELS_ENTRY) {
+    openAgentModels(tui, actions, () => void readAgain(wm.selectedIndex));
     return;
   }
   if (entry.id === NEW_MODEL_ENTRY) {

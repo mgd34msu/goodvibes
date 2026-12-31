@@ -416,6 +416,7 @@ const CHANGES = {
   calendar: ({ calendarChanges }: ClientRuntimeState) => calendarChanges,
   dates: ({ occasionChanges }: ClientRuntimeState) => occasionChanges,
   machines: ({ listChanges }: ClientRuntimeState) => listChanges?.['machines'],
+  agentModels: ({ listChanges }: ClientRuntimeState) => listChanges?.['agentModels'],
   linkedComputers: ({ listChanges }: ClientRuntimeState) => listChanges?.['linkedComputers'],
   devices: ({ listChanges }: ClientRuntimeState) => listChanges?.['devices'],
   passkeys: ({ listChanges }: ClientRuntimeState) => listChanges?.['passkeys'],

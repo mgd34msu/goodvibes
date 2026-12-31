@@ -1,6 +1,5 @@
 /** The agents at work, as pages of the terminal app: open the chat of one, pause or stop it, tell it something, or start another one. */
 import {
-  AGENT_WORDS,
   elsewhereLine,
   fleetNodeStatus,
   isNotInstalled,
@@ -15,14 +14,19 @@ import {
   whyNotLoaded,
 } from '@goodvibes/client-runtime';
 import {
+  aboutAgent,
+  AGENT_MODEL_WORDS,
+  agentModelName,
   agentsInOrder,
   controlAgent,
   endedAgents,
   isOnlyWatched,
   isPlaced,
   listedAgents,
+  modelOfNewAgent,
   NEW_AGENT,
   otherMachinesOf,
+  readAgentModels,
   startAgent,
   tellAgent,
   watchOutsideAgents,
@@ -30,9 +34,10 @@ import {
   type NewAgent,
   type OtherMachine,
 } from '@goodvibes/client-runtime/agents-at-work';
-import { DRIVER_IDS, isAtWork, mayCall, type FleetNodeRecord } from '@goodvibes/contracts';
+import { DRIVER_IDS, isAtWork, mayCall, type DriverId, type FleetNodeRecord, type ListedAgentModel } from '@goodvibes/contracts';
+import { ModelPages } from './model-page.ts';
 import { openChatOfAgent, type OpenChatActions } from './open-chat.ts';
-import { askFirst } from './page-parts.ts';
+import { askFirst, foundRows, headed } from './page-parts.ts';
 import { PagesScreen, type ChangeKind, type Row, type View as PagesView } from './pages.ts';
 import { getActiveSession, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';
 
@@ -40,6 +45,7 @@ type Page =
   | { readonly at: 'agents' }
   | { readonly at: 'new' }
   | { readonly at: 'program' }
+  | { readonly at: 'model' }
   | { readonly at: 'machine' }
   | { readonly at: 'agent' | 'stop'; readonly id: string };
 type View = PagesView<unknown>;
@@ -54,6 +60,10 @@ class FleetScreen extends PagesScreen<Page> {
   private machines: readonly OtherMachine[] = [];
   private machinesProblem: unknown;
   private draft: NewAgent = NEW_AGENT;
+  private agentModels: readonly ListedAgentModel[] = [];
+  /** Program or model of the new agent was chosen on its form. */
+  private isModelChosen = false;
+  private readonly toChoose = new ModelPages(this.call, (change) => this.keepingRows(change));
 
   constructor(tui: TuiSessionState, private readonly actions: Actions) {
     super(tui, actions.renderNow, { at: 'agents' });
@@ -63,6 +73,7 @@ class FleetScreen extends PagesScreen<Page> {
     this.show();
     if (agentId !== undefined) this.open({ at: 'agent', id: agentId });
     void this.loadMachines();
+    void this.loadAgentModels();
   }
 
   protected leave(): void {
@@ -71,6 +82,7 @@ class FleetScreen extends PagesScreen<Page> {
 
   override onChanges(kind?: ChangeKind): void {
     if (kind === undefined || kind === 'machines') void this.loadMachines();
+    if (kind === undefined || kind === 'agentModels') void this.loadAgentModels();
   }
 
   protected override isFilledIn({ at }: Page): boolean {
@@ -90,14 +102,29 @@ class FleetScreen extends PagesScreen<Page> {
     if (!this.isOver()) this.renderNow();
   }
 
+  private async loadAgentModels(): Promise<void> {
+    if (this.tui.deps.sshActive) return;
+    // Without them the form begins as new chats do
+    const agentModels = await readAgentModels(this.call).catch(() => undefined);
+    if (!agentModels) return;
+    this.keepingRows(() => {
+      this.agentModels = agentModels;
+      if (!this.isModelChosen) this.fill(this.usualModel());
+    });
+  }
+
+  private usualModel(chosen?: DriverId): Pick<NewAgent, 'driverId' | 'model'> {
+    return modelOfNewAgent(this.agentModels, this.client.getState().defaultDriver, chosen);
+  }
+
   private stateOf(node: FleetNodeRecord): string {
     return stateWords(fleetNodeStatus(this.client.getState(), node));
   }
 
-  private about({ kind, driverId, hostNodeId }: FleetNodeRecord): string {
+  private about(node: FleetNodeRecord): string {
+    const { hostNodeId } = node;
     return [
-      AGENT_WORDS[kind],
-      ...(driverId ? [nameOfProgram(driverId)] : []),
+      aboutAgent(this.client.getState(), node),
       ...(hostNodeId ? [`on ${this.machines.find(({ id }) => id === hostNodeId)?.name ?? 'another machine'}`] : []),
     ].join(' · ');
   }
@@ -106,6 +133,7 @@ class FleetScreen extends PagesScreen<Page> {
     if (page.at === 'agents') return this.agentsView();
     if (page.at === 'new') return this.newView();
     if (page.at === 'program') return this.programView();
+    if (page.at === 'model') return this.modelView();
     if (page.at === 'machine') return this.machineView();
     const { id } = page;
     const node = this.client.getState().fleet.find((agent) => agent.id === id);
@@ -155,7 +183,8 @@ class FleetScreen extends PagesScreen<Page> {
   }
 
   private fillIn(): void {
-    this.draft = { ...NEW_AGENT, driverId: this.client.getState().defaultDriver };
+    this.isModelChosen = false;
+    this.draft = { ...NEW_AGENT, ...this.usualModel() };
     this.open({ at: 'new' });
   }
 
@@ -228,6 +257,14 @@ class FleetScreen extends PagesScreen<Page> {
           id: 'program', label: 'Program', detail: programInList(drivers, draft.driverId, this.mayWorkElsewhere()),
           run: () => this.openPrograms(),
         },
+        {
+          id: 'model', label: 'Model', detail: this.modelName(draft),
+          run: () => {
+            this.open({ at: 'model' });
+            // Each ACP agent has models of its own
+            if (draft.driverId !== 'acp') void this.toChoose.load({ driverId: draft.driverId });
+          },
+        },
         ...(machines.length === 0 ? [] : [
           {
             id: 'machine', label: 'Machine', detail: machines.find(({ id }) => id === draft.machineId)?.name ?? 'no particular one',
@@ -270,10 +307,41 @@ class FleetScreen extends PagesScreen<Page> {
           label: nameOfProgram(driverId),
           right: stateInList(drivers, driverId, mayWorkElsewhere),
           isMuted: isMissing,
-          run: () => (isMissing ? this.say(notInstalled(driverId)) : this.choose({ driverId })),
+          run: () => (isMissing ? this.say(notInstalled(driverId)) : this.chooseModel(this.usualModel(driverId))),
         };
       }),
     };
+  }
+
+  private modelName({ driverId, model }: Pick<NewAgent, 'driverId' | 'model'>): string {
+    if (model === undefined) return AGENT_MODEL_WORDS.usual;
+    const listed = this.agentModels.find((one) => one.driverId === driverId && one.model === model);
+    return listed ? agentModelName(listed) : this.toChoose.nameOf({ driverId }, model);
+  }
+
+  private modelView(): View {
+    const { driverId, model: chosen } = this.draft;
+    const { search } = this.screen;
+    const choose = (model: string | undefined): void => this.chooseModel({ driverId, model });
+    const all = this.toChoose.view({ program: { driverId }, title: 'Model of the new agent', search, unset: AGENT_MODEL_WORDS.usual, chosen, choose });
+    const forAgents = this.agentModels.flatMap((entry): Row<unknown>[] => (entry.driverId !== driverId || entry.model === undefined ? [] : [{
+      id: `model:${entry.model}`,
+      label: agentModelName(entry),
+      detail: entry.note,
+      right: entry.model === chosen ? '✓' : entry.canBeUsed ? undefined : AGENT_MODEL_WORDS.notHere,
+      run: () => choose(entry.model),
+    }]));
+    const others = all.rows.filter(({ id }) => !forAgents.some((row) => row.id === id));
+    return {
+      ...all,
+      ...(driverId === 'acp' ? { lines: [], search: undefined } : {}),
+      rows: [...headed(AGENT_MODEL_WORDS.title, foundRows(forAgents, search)), ...(forAgents.length > 0 ? headed('Others', others) : others)],
+    };
+  }
+
+  private chooseModel(change: Pick<NewAgent, 'driverId' | 'model'>): void {
+    this.isModelChosen = true;
+    this.choose({ driverId: change.driverId, model: change.model });
   }
 
   private machineView(): View {

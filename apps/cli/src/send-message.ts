@@ -17,6 +17,8 @@ export interface InPlaceOf {
   readonly asItWas?: boolean | undefined;
   /** What was there stays as another branch of the chat. */
   readonly isKept?: boolean | undefined;
+  /** The reply to it has failed. When that had done something, it all stays and the agent goes on from there. */
+  readonly goesOn?: boolean | undefined;
   readonly onRestored: (restored: RestoreAnswer) => void;
 }
 
@@ -222,6 +224,7 @@ async function send(
         messageId: inPlaceOf.messageId,
         restoreWorkspace: inPlaceOf.restoreWorkspace,
         ...(inPlaceOf.isKept ? { inCopy: true } : {}),
+        ...(inPlaceOf.goesOn ? { goOn: true } : {}),
       }] as const
       : [method, message] as const;
     const answer = await client.call<{ readonly messageId: string; readonly paused?: boolean; readonly restored?: RestoreAnswer }>(call, params, {

@@ -229,6 +229,8 @@ const PASSKEY_WANTED = 'Your confirmation with the passkey is still needed. Send
 /** A message that was sent in the place of an earlier one. `session` is the copy of the chat it went to, when it went to one. */
 interface Resent {
   readonly messageId?: string | undefined;
+  /** Nothing was taken out: the agent goes on from what its reply had done. */
+  readonly goesOn?: true | undefined;
   readonly session?: SessionRecord | undefined;
 }
 
@@ -1277,8 +1279,8 @@ export function ChatView(props: {
    * Sends an earlier message again, or another text in its place, and its files along. The service does all of it in one call. So
    * whatever ends meanwhile, the page or the connection, the message is not lost between two.
    */
-  const resend = (messageId: string, inCopy: boolean, content?: string, idempotencyKey = newIdempotencyKey()): Promise<Resent> =>
-    callWithStepUp<Resent>('turn.resend', { sessionId: activeSessionId, messageId, ...(content === undefined ? {} : { content }), inCopy }, { idempotencyKey })
+  const resend = (messageId: string, how: { readonly inCopy: boolean; readonly goOn?: true; readonly content?: string | undefined }, idempotencyKey = newIdempotencyKey()): Promise<Resent> =>
+    callWithStepUp<Resent>('turn.resend', { sessionId: activeSessionId, messageId, ...how }, { idempotencyKey })
       .catch((err: unknown) => {
         throw isRpcNotFound(err) ? new Error('GoodVibes on that computer is too old to send a message again. Update it there first.') : err;
       });
@@ -1298,7 +1300,7 @@ export function ChatView(props: {
     branchActionInFlightRef.current = true;
     setBranchActionBusy(true);
     try {
-      const { session: branch, messageId } = await resend(message.id, true, sent && withOtherText(message.content, sent.text.trim()), sent?.key);
+      const { session: branch, messageId } = await resend(message.id, { inCopy: true, content: sent && withOtherText(message.content, sent.text.trim()) }, sent?.key);
       isSent = true;
       if (sent) endEdited(message.id, sent.text);
       if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
@@ -1367,9 +1369,9 @@ export function ChatView(props: {
       if (!prompt || !isStillActiveSession()) return;
       // What the assistant has written by itself since stays, as another branch of its chat.
       const isKept = known?.at(-1)?.unasked !== undefined;
-      await resend(prompt.id, isKept);
+      const { goesOn } = await resend(prompt.id, { inCopy: isKept, goOn: true });
       if (isStillActiveSession()) {
-        onNotify(isKept ? 'Trying it again… What was there before is kept under Branches.' : 'Trying it again…', 'info');
+        onNotify(isKept && !goesOn ? 'Trying it again… What was there before is kept under Branches.' : 'Trying it again…', 'info');
       } else if (!unmountedRef.current && isSameHost()) {
         onNotify('Trying it again in the other chat…', 'info');
       }

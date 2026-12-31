@@ -37,6 +37,7 @@ import {
 import { agentsNow } from '@goodvibes/client-runtime/agents-at-work';
 import { HostNotPairedError, hostToPair } from '@goodvibes/client-runtime/hosts';
 import type { TailscaleState } from '@goodvibes/client-runtime/tailscale';
+import { failedAtTheEnd } from '@goodvibes/client-runtime/turn-failure';
 import {
   type ApprovalRecord,
   type ApprovalScope,
@@ -826,6 +827,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const turn = lastTurn(msgs, { withSteered: false, isAsked: true });
         if (!turn) { ctx.write('There is no message of yours to answer again.\n'); return; }
         const replacement = typedAfter(ctx, args);
+        const goesOn = !replacement && failedAtTheEnd(msgs) !== undefined;
         const first = msgs[turn.start]!;
         // The files of a single message go along by themselves.
         const last = turn.typed.length === 0 || (turn.typed.length === 1 && turn.typed[0] === first)
@@ -842,13 +844,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
               // GoodVibes had the reply before it go on, and does so again.
               asItWas: first.happened !== undefined && !replacement,
               isKept,
+              goesOn,
               restoreWorkspace: whyFilesStay(ctx) === undefined,
               onRestored: (restored) => {
                 const leftAlone = formatLeftAlone(restored);
                 if (leftAlone) ctx.write(leftAlone);
               },
             },
-          }, `${replacement ? 'Sent the changed message.' : 'Sent it again.'}${isKept ? ' What was there before is kept: /tree shows it.' : ''}`);
+          }, goesOn ? 'Trying it again.' : `${replacement ? 'Sent the changed message.' : 'Sent it again.'}${isKept ? ' What was there before is kept: /tree shows it.' : ''}`);
           if (sent !== undefined) await ctx.client.loadSessionDetail(ctx.sessionId).catch(() => {});
           return sent;
         });

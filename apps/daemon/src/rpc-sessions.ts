@@ -14,8 +14,11 @@ import {
   DriverIdSchema,
   foldedSearchTerms,
   foldSearchText,
+  goingOn,
   HandoffSecurityStateSchema,
+  isAskedFor,
   isInConversation,
+  isWaitRow,
   isWrittenByUser,
   MessageMarksSchema,
   NO_LONGER_WAITS,
@@ -154,6 +157,9 @@ const SENT_BY_OLDER_MESSAGES = 200;
 const SENT_BY_OLDER_DIFF_CHARS = 64 * 1024;
 const ONLY_FOR_THE_CHAT = 'From here you can allow this once or for this chat, but not for more.';
 const LINKS_ARE_OFF = switchedOffText({ name: 'Linked Computers' });
+/** What a session hears when the user has a reply that failed tried again, and it had done something already. */
+const GO_ON_AFTER_ERROR = 'Your last reply ended with an error. Go on from where it stopped: what you had done by then stands above with its results, so do not do it again. '
+  + 'If I wrote something meanwhile that has no answer yet, answer that too.';
 
 export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
   const {
@@ -1354,7 +1360,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       + 'with restoreWorkspace together with what was changed in the project since. With inCopy all of that stays, and the message goes out in a copy of the '
       + 'session that ends before it. The assistant has only one chat, so there it goes out on a branch of that chat, and a running reply is stopped for it. '
       + 'That also happens without inCopy when the assistant has written something by itself since. Without attachments it takes the files of the earlier one '
-      + 'along. Without content the earlier one goes out again, as one message with those that were sent into its reply',
+      + 'along. Without content the earlier one goes out again, as one message with those that were sent into its reply. With goOn, for a reply that failed, '
+      + 'nothing is taken out when that had done something already: the agent goes on from there',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       messageId: z.string().min(1),
@@ -1362,6 +1369,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       attachments: z.array(AttachmentRecordSchema).optional(),
       inCopy: z.boolean().optional(),
       restoreWorkspace: z.boolean().optional(),
+      goOn: z.literal(true).optional(),
       /** The id of the message that takes its place. */
       newMessageId: z.string().min(1).max(128).optional(),
       /** The end of it was said in a call that another machine of the group has. */
@@ -1377,6 +1385,18 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const messages = sink.listMessages(p.sessionId);
       const named = messages.find(({ id }) => id === p.messageId);
       if (!named) throw noSuchMessage();
+      if (p.goOn && named.turnId !== undefined) {
+        // It was tried again in another window already.
+        const next = messages.slice(messages.indexOf(named) + 1).find((message) => isAskedFor(message) && message.turnId !== named.turnId);
+        if (next) return { queued: false, messageId: next.id, ...(next.turnId ? { turnId: next.turnId } : {}), goesOn: true };
+        const reply = messages.filter(({ role, turnId, unasked }) => role === 'assistant' && !unasked && turnId === named.turnId);
+        const hasDone = reply.length > 1 || reply.some(({ tools }) => tools?.some((tool) => !isWaitRow(tool)));
+        if (hasDone && reply.at(-1)?.deliveryState === 'failed') {
+          const { send } = await readyToSend(session, { content: GO_ON_AFTER_ERROR, messageId: p.newMessageId, happened: goingOn('Tried again, and the reply goes on from there') });
+          assertStillHere(daemon, p.sessionId);
+          return { ...send(p.sessionId), goesOn: true };
+        }
+      }
       // What the assistant has written by itself since then is not taken out with a reply that failed.
       const isBranch = session.assistant === true && (p.inCopy === true || messages.slice(messages.indexOf(named)).some(({ unasked }) => unasked));
       if (p.inCopy && !isBranch && caller?.sessionId !== undefined) throw notAllowed(whyNot(caller));

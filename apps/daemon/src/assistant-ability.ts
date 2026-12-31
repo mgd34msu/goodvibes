@@ -35,8 +35,22 @@ export class AssistantAbility {
 
   /** `model` undefined: any that can be used. */
   private async isProviderHere(native: NativeAgentDriver, model: string | undefined): Promise<boolean> {
-    const { modelCatalog } = native;
+    const isKnown = this.isModelHere(native, model);
+    if (isKnown !== undefined || model === undefined) return isKnown ?? false;
     const { pluginHost } = this.daemon;
+    await pluginHost.whenLoaded(['register.provider']);
+    return [...pluginHost.listProviders().map(({ name }) => name), ...pluginHost.listVirtualModels().map(({ id }) => id)]
+      .some((name) => [this.providerOf(native, model), model.toLowerCase()].includes(name.toLowerCase()));
+  }
+
+  private providerOf(native: NativeAgentDriver, model: string): string {
+    const { provider } = parseProviderModel(model, new Set(native.listProviders().map(({ id }) => id.toLowerCase())));
+    return provider ?? inferProviderFamily(model) ?? 'openai';
+  }
+
+  /** Whether GoodVibes' own agent can use this model here. Undefined when only the plugins can say it. */
+  isModelHere(native: NativeAgentDriver, model: string | undefined): boolean | undefined {
+    const { modelCatalog } = native;
     const providers = native.listProviders();
     const usable = providers.filter(({ configured }) => configured).map(({ id }) => id.toLowerCase());
     if (model === undefined) return usable.length > 0 || modelCatalog.getSnapshot().models.some(({ available }) => available);
@@ -48,14 +62,10 @@ export class AssistantAbility {
       }
       return this.pool.isHere;
     }
-    const { provider } = parseProviderModel(model, new Set(providers.map(({ id }) => id.toLowerCase())));
-    const wanted = provider ?? inferProviderFamily(model) ?? 'openai';
+    const wanted = this.providerOf(native, model);
     if (usable.includes(wanted)) return true;
     // One that runs on this computer needs no key. It is here when it has answered with its models.
     if (modelCatalog.getSnapshot({ providerId: wanted }).models.some(({ available }) => available)) return true;
-    if (providers.some(({ id }) => id.toLowerCase() === wanted)) return false;
-    await pluginHost.whenLoaded(['register.provider']);
-    return [...pluginHost.listProviders().map(({ name }) => name), ...pluginHost.listVirtualModels().map(({ id }) => id)]
-      .some((name) => [wanted, model.toLowerCase()].includes(name.toLowerCase()));
+    return providers.some(({ id }) => id.toLowerCase() === wanted) ? false : undefined;
   }
 }

@@ -200,6 +200,7 @@ export class AssistantPlace implements AssistantPart {
       const open = this.openIn(sessionId, () => true);
       // With no other machine in the group, nothing was done yet of a reply that hasn't begun: it begins once this is over.
       const waiting = assistantMachines.where() === undefined && sink.isTurnWaiting(sessionId) ? reply?.id : undefined;
+      if (reply && !this.copy.isFromHere('message', reply.id)) this.keepModel(sessionId);
       const asked = sink.endWorkOfElsewhere(
         sessionId, on === undefined ? undefined : `${on} can't be reached any more, so nothing waits for this answer`,
         waiting === undefined ? undefined : (_kind, id) => id !== waiting,
@@ -213,6 +214,15 @@ export class AssistantPlace implements AssistantPart {
     })();
     // What the user has sent meanwhile, on any machine.
     engine.drainSessionQueue(sessionId);
+  }
+
+  /** A chat for which no model was chosen goes on with the one that has answered in it, not with what this machine would take. */
+  private keepModel(sessionId: string): void {
+    const { sink, engine, nativeDriver } = this.daemon;
+    const session = sink.getSession(sessionId);
+    const model = session?.lastUsage?.model;
+    if (!nativeDriver || session?.driverId !== 'native' || session.model !== undefined || !model) return;
+    if (this.ability.isModelHere(nativeDriver, model)) engine.updateSession(sessionId, { model });
   }
 
   /** The cards and the requests for a password that wait in the chat for an answer on these machines. */

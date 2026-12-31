@@ -969,7 +969,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const execution = requireExecution();
       const resolved = execution.secretPrompts.resolveSecretPrompt(p.promptId, p.value);
       if (!resolved.ok) {
-        throw new Error(resolved.error);
+        throw new RefusedError('NOT_ASKED_NOW', resolved.error);
       }
       let savedToVault = false;
       if (p.saveToVaultKey) {

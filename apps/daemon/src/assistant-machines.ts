@@ -14,6 +14,7 @@ import {
   STOPPED_CODE,
   StoppedError,
   computerTimeZone,
+  notAskedNow,
   unrefTimer,
   type AssistantMachines,
   type AssistantPart,
@@ -801,12 +802,12 @@ export class GroupAssistant implements AssistantMachines {
     this.tell(before?.isWaiting, { tookOver: [...new Set([...before?.tookOver ?? [], ...ids])].slice(-MAX_TAKEN_OVER) });
   }
 
-  /** The chat goes to the others as soon as nothing goes on in it here any more. Settles once they have it, and at once when something still does. */
   isGoneOnWith(turnId: string): boolean {
     const { svc } = this;
     return svc !== undefined && [this.placeOf(svc, this.own), ...this.others(svc)].some((place) => place?.tookOver?.includes(turnId));
   }
 
+  /** The chat goes to the others as soon as nothing goes on in it here any more. Settles once they have it, and at once when something still does. */
   private giveChat(svc: ClusterService): Promise<void> {
     if (!this.hasChat) return this.chatGoes ?? Promise.resolve();
     const { part } = this;
@@ -1226,7 +1227,10 @@ export class GroupAssistant implements AssistantMachines {
   }
 
   private async doPassed({ method, params, caller, isAgain }: z.infer<typeof PassedSchema>, signal: AbortSignal): Promise<Done> {
-    if (!method.startsWith('assistant.') && !this.port.isForChat(method, params)) throw new Error(`"${method}" has nothing to do with the assistant`);
+    if (!method.startsWith('assistant.') && !this.port.isForChat(method, params)) {
+      if (answeredCard(method, params) !== undefined) return { error: { code: 'NOT_ASKED_NOW', message: notAskedNow().message } };
+      throw new Error(`"${method}" has nothing to do with the assistant`);
+    }
     // It may have lain in the connection while this machine was asleep, and the one that sent it has taken it back since.
     await this.untilSure(signal);
     if (signal.aborted) throw new StoppedError();

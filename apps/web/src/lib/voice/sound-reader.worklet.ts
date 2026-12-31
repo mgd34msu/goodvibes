@@ -54,10 +54,13 @@ registerProcessor('sound-reader', class extends AudioWorkletProcessor {
   private samples = new Int16Array(SAMPLES);
   private count = 0;
   private readonly fewer = sampleRate === WANTED_RATE ? undefined : new Fewer();
+  /** There is nothing to hand on until the microphone gives something. After that, Firefox gives nothing where it is silent. */
+  private silence: Float32Array | undefined;
 
   process(inputs: readonly (readonly Float32Array[])[]): boolean {
-    const sound = inputs[0]?.[0];
-    // There is none until the microphone gives something
+    const given = inputs[0]?.[0];
+    if (given) this.silence ??= new Float32Array(given.length);
+    const sound = given ?? this.silence;
     if (sound) {
       for (const sample of this.fewer?.take(sound) ?? sound) {
         this.samples[this.count] = Math.max(-1, Math.min(1, sample)) * 32_767;

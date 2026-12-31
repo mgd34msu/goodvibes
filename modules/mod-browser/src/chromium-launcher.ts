@@ -132,10 +132,13 @@ function ensureSafeProfileDirectory(profilesRoot: string, profileName: string): 
   return realProfile;
 }
 
-/** Version 4.4.0 put an empty file where Chromium keeps the open pages and what stands in their forms. Without it, they are kept again. */
-function letOpenPagesBeKept(profileDir: string): void {
-  const sessions = join(profileDir, 'Default', 'Sessions');
-  if (isExistingRegularFile(sessions)) rmSync(sessions, { force: true });
+/**
+ * A browser with a window goes on with the pages of last time. Without one nobody would see them, and they would load for
+ * nothing. Version 4.4.0 put an empty file in the place of their folder, which Chromium can't write to.
+ */
+function preparePagesOfLastTime(profileDir: string, isHeadless: boolean): void {
+  const pages = join(profileDir, 'Default', 'Sessions');
+  if (isHeadless || isExistingRegularFile(pages)) rmSync(pages, { recursive: true, force: true });
 }
 
 function assertSafeActivePortFilePath(activePortFile: string, profileDir: string): void {
@@ -273,6 +276,8 @@ export function buildChromiumLaunchArgs(params: {
     '--disable-blink-features=AutomationControlled',
     '--no-first-run',
     '--no-default-browser-check',
+    // A site can tie a sign-in to the browser that is running. Chromium keeps it only when it goes on where it was.
+    '--restore-last-session',
     '--disable-background-networking',
     '--disable-features=ServiceWorkerBypassFetchHandler,BackgroundFetch',
     '--disable-sync',
@@ -1076,7 +1081,8 @@ export class ManagedChromiumManager {
     try {
       rmSync(activePortFile, { force: true });
     } catch { /* ignore */ }
-    letOpenPagesBeKept(profileDir);
+    const headless = options?.headless ?? true;
+    preparePagesOfLastTime(profileDir, headless);
 
     // Never silently attach to a pre-existing process listening on a fixed debugPort!
     if (requestedPort > 0) {
@@ -1129,7 +1135,6 @@ export class ManagedChromiumManager {
     }
     this.pinningProxy = localProxy;
 
-    const headless = options?.headless ?? true;
     const args = buildChromiumLaunchArgs({
       profileDir,
       debugPort: requestedPort,

@@ -836,7 +836,7 @@ export class BrowserController {
       const closed = this.closedForMemory.get(pageId);
       throw new Error(closed && closed.sessionId === callerSessionId
         ? `The page ${pageId} was closed because this computer was short of memory. Open it again: ${closed.url}`
-        : `Unknown browser page: ${pageId}`);
+        : `No page ${pageId} is open. When GoodVibes starts again, all pages are closed: open the address again.`);
     }
     if (callerSessionId !== undefined && page.sessionId !== callerSessionId && !this.checksAt(pageId).some(({ chat }) => chat === callerSessionId)) {
       throw new Error(

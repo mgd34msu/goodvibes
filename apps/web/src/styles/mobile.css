@@ -218,7 +218,8 @@
     justify-content: center;
   }
 
-  .gv-msg-actions { opacity: 1; flex-wrap: wrap; }
+  .gv-message-meta { flex-wrap: wrap; }
+  .gv-msg-actions { opacity: 1; flex-wrap: wrap; margin-left: auto; }
   .gv-session-row.active {
     flex-wrap: wrap;
     padding-right: 0;

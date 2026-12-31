@@ -1429,6 +1429,14 @@ export class SessionEngine {
     return its.length > 0;
   }
 
+  /** The questions that something here still waits for, though another machine has ended them. */
+  endedElsewhere(sessionId: string): ApprovalRecord[] {
+    return [...this.pendingApprovals.keys()].flatMap((id) => {
+      const card = this.sink.getApproval(id);
+      return card?.sessionId === sessionId && card.status !== 'pending' ? [card] : [];
+    });
+  }
+
   /** What had asked these questions goes on on another machine, and asks them there. */
   withdrawApprovals(ids: ReadonlySet<string>, reason: string): void {
     this.endApprovals(({ id }) => ids.has(id), reason);

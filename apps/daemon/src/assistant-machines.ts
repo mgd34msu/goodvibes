@@ -19,6 +19,7 @@ import {
   type AssistantMachines,
   type AssistantPart,
   type ChangeMark,
+  type HandedOff,
   type KnownProject,
   type RefusalCode,
   type RpcOutcome,
@@ -77,6 +78,10 @@ const PlaceSchema = z.object({
   zone: z.string().optional(),
   /** The replies, messages and cards it has gone on with, as the machine that was at them couldn't be reached. They stay here until all others have them in `left`. */
   tookOver: z.array(z.string()).optional(),
+  /** The entries of the work that was handed off in these before, waits for a machine, and was known to this one. */
+  knew: z.array(z.string()).optional(),
+  /** Those of `tookOver` that it has brought to their end. */
+  done: z.array(z.string()).optional(),
   /** Those that others have taken over, and that this one is at no more. */
   left: z.array(z.string()).optional(),
 });
@@ -765,18 +770,21 @@ export class GroupAssistant implements AssistantMachines {
   private leaveTaken(svc: ClusterService): void {
     const { part } = this;
     if (part?.chat() === undefined) return;
-    const { isWaiting, tookOver: ownBefore = [], left: leftBefore = [] } = this.placeOf(svc, this.own) ?? {};
+    const { isWaiting, tookOver: ownBefore = [], left: leftBefore = [], done = [] } = this.placeOf(svc, this.own) ?? {};
     const own = new Set(ownBefore);
     const left = new Set(leftBefore);
     const others = this.others(svc);
     if (own.size === 0 && left.size === 0 && !others.some(({ tookOver }) => tookOver)) return;
     const leaving: { readonly on: string; readonly ids: ReadonlySet<string> }[] = [];
-    for (const { nodeId, isHere, tookOver = [], left: leftThere = [] } of others) {
+    for (const { nodeId, isHere, tookOver = [], left: leftThere = [], done: doneThere = [] } of others) {
       const ids = tookOver.filter((id) => {
         if (!own.has(id)) return !left.has(id);
-        // Two have taken over the same. The one that keeps the assistant goes on with it and says so. Only then the other one leaves it.
+        // Two have taken over the same. The one that has finished it already keeps it, else the one that keeps the assistant,
+        // and says so. Only then the other one leaves it.
         if (leftThere.includes(id)) return !left.has(id) || nodeId < this.own;
-        if (!isHere && (this.place === 'here' || this.own < nodeId)) left.add(id);
+        const isDone = done.includes(id);
+        const keeps = isDone === doneThere.includes(id) ? !isHere && (this.place === 'here' || this.own < nodeId) : isDone;
+        if (keeps) left.add(id);
         return false;
       });
       if (ids.length === 0) continue;
@@ -799,7 +807,34 @@ export class GroupAssistant implements AssistantMachines {
     const { svc } = this;
     if (!svc || ids.length === 0) return;
     const before = this.placeOf(svc, this.own);
-    this.tell(before?.isWaiting, { tookOver: [...new Set([...before?.tookOver ?? [], ...ids])].slice(-MAX_TAKEN_OVER) });
+    this.tell(before?.isWaiting, {
+      tookOver: [...new Set([...before?.tookOver ?? [], ...ids])].slice(-MAX_TAKEN_OVER),
+      knew: [...new Set([...before?.knew ?? [], ...this.part?.waitingFrom(ids) ?? []])],
+    });
+  }
+
+  isHandedOffAgain({ on, replies, entry }: HandedOff): boolean {
+    const { svc } = this;
+    const own = this.placeOf(svc, this.own);
+    if (!svc || !own) return false;
+    const here = { ...own, nodeId: this.own };
+    const others = this.others(svc);
+    const isFromHere = own.origin === on;
+    const from = isFromHere ? here : others.find(({ origin }) => origin === on);
+    // Of two others this one may not have heard the newest yet.
+    return (isFromHere ? others : [here]).some(({ nodeId, tookOver, left, knew }) => (
+      (entry === undefined || !knew?.includes(entry)) && replies.some((id) => {
+        if (!tookOver?.includes(id)) return false;
+        // When both have gone on with it, the one that keeps it has said so.
+        return !from?.tookOver?.includes(id) || (left?.includes(id) === true && (!from.left?.includes(id) || nodeId < from.nodeId));
+      })));
+  }
+
+  finished(ids: Iterable<string>): void {
+    const { isWaiting, tookOver = [], done: doneBefore = [] } = this.placeOf(this.svc, this.own) ?? {};
+    if (tookOver.every((id) => doneBefore.includes(id))) return;
+    const done = [...ids].filter((id) => tookOver.includes(id) && !doneBefore.includes(id));
+    if (done.length > 0) this.tell(isWaiting, { done: [...doneBefore, ...done] });
   }
 
   isGoneOnWith(turnId: string): boolean {
@@ -847,7 +882,7 @@ export class GroupAssistant implements AssistantMachines {
   }
 
   /** What this machine says of itself to all of the group. `taken` is only given when it has changed. */
-  private tell(isWaiting = false, taken: Pick<Place, 'tookOver' | 'left'> = {}): void {
+  private tell(isWaiting = false, taken: Pick<Place, 'tookOver' | 'left' | 'done' | 'knew'> = {}): void {
     const { svc } = this;
     if (!svc || !this.isInGroup(svc)) return;
     const hasChat = this.part?.chat() !== undefined;
@@ -855,7 +890,8 @@ export class GroupAssistant implements AssistantMachines {
     if (!hasChat && svc.rows.get(PLACE_KIND, this.own) === undefined) return;
     const isHere = hasChat && this.place === 'here';
     const before = this.placeOf(svc, this.own);
-    const { tookOver = [], left = [] } = { ...before, ...taken };
+    const { tookOver = [], left = [], done: ended = [], knew = [] } = { ...before, ...taken };
+    const done = ended.filter((id) => tookOver.includes(id));
     const origin = this.part?.origin ?? before?.origin;
     svc.rows.put(PLACE_KIND, this.own, {
       isHere,
@@ -867,6 +903,8 @@ export class GroupAssistant implements AssistantMachines {
       ...(origin !== undefined ? { origin } : {}),
       zone: computerTimeZone(),
       ...(tookOver.length > 0 ? { tookOver } : {}),
+      ...(tookOver.length > 0 && knew.length > 0 ? { knew } : {}),
+      ...(done.length > 0 ? { done } : {}),
       ...(left.length > 0 ? { left } : {}),
     } satisfies Place);
   }
@@ -1306,6 +1344,13 @@ export class GroupAssistant implements AssistantMachines {
     if (nodeId === this.own) return Promise.resolve({ is: 'on' });
     if (!this.svc) return Promise.resolve({ is: 'unreachable', why: 'This computer is in no group with others, so it can\'t turn one on.' });
     return this.svc.known.wake(nodeId, signal);
+  }
+
+  async hearOthers(): Promise<void> {
+    const { svc } = this;
+    if (!svc || !this.isInGroup(svc)) return;
+    await Promise.all(svc.answeringPeerIds().map((nodeId) => this.catchUp(svc, nodeId)));
+    if (this.svc === svc) this.placeChat();
   }
 
   onMachineBack(listener: (machine: { readonly nodeId: string; readonly name: string }) => void): () => void {

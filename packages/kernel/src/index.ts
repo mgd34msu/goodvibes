@@ -3,6 +3,7 @@ export { chatsInOrder, countsIn, type ChatSearch, type FoundText, type FoundText
 export {
   buildFts5MatchQuery,
   EventSink,
+  askedWith,
   readRunTurn,
   type AskedElsewhere,
   type CommitEntry,

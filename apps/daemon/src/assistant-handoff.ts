@@ -5,11 +5,12 @@
  * with the assistant.
  */
 import { randomUUID } from 'node:crypto';
-import { clockText, findProject, projectCalled, type AssistantItem, type KnownProject } from '@goodvibes/contracts';
+import { clockText, findProject, projectCalled, type AssistantItem, type HandedOff, type KnownProject } from '@goodvibes/contracts';
 import { orAborted } from '@goodvibes/driver-core';
 import type { Assistant, Kept } from '@goodvibes/mod-assistant';
 import type { DelegatedForLater, DelegateToolRequest } from '@goodvibes/tools-core';
 import { isClusterNodeAwake } from './cluster-bridges.ts';
+import { goesOnWith } from './cut-off-work.ts';
 import type { DaemonContext, SpawnDelegatedSessionResult } from './daemon-context.ts';
 import { machineIdOf, machineName } from './mesh-asker.ts';
 import type { MissingWork, ProjectMachine } from './project-stands.ts';
@@ -30,7 +31,7 @@ interface FromElsewhere {
   readonly isItsOwn: boolean;
 }
 
-interface Waiting extends Pick<DelegateToolRequest, 'title' | 'prompt' | 'driverId' | 'model'> {
+interface Waiting extends Pick<DelegateToolRequest, 'title' | 'prompt' | 'driverId' | 'model'>, Omit<HandedOff, 'entry'> {
   /**
    * What the chat of its agent will be called by, so that no second one begins when GoodVibes ends at the wrong moment.
    * It never changes: two machines that can't see each other both have it begin, and by this the one that does it knows
@@ -43,6 +44,8 @@ interface Waiting extends Pick<DelegateToolRequest, 'title' | 'prompt' | 'driver
   readonly nodeId?: string | undefined;
   /** The chat in which it was handed off. */
   readonly askedIn: string;
+  /** The entry of the list is there only for this. */
+  readonly isNewEntry: boolean;
 }
 
 /** An agent for work that has not begun, or has only just begun on another machine. */
@@ -70,6 +73,8 @@ const inAMoment = (): Promise<undefined> => new Promise((resolve) => { setTimeou
 export class AssistantHandoff {
   private readonly stops = new AbortController();
   private readonly stopHearing: () => void;
+  /** What is being handed off right now, with its reply and those that one goes on with. */
+  private readonly handing = new Map<AbortController, readonly string[]>();
   private isBeginning = false;
   private isAskedAgain = false;
 
@@ -132,6 +137,50 @@ export class AssistantHandoff {
   }
 
   async handOff(req: DelegateToolRequest): Promise<SpawnDelegatedSessionResult | DelegatedForLater> {
+    const { sink } = this.daemon;
+    const turnId = sink.getSession(req.parentSessionId)?.activeTurnId ?? undefined;
+    const replies = turnId === undefined ? [] : [...goesOnWith(sink, req.parentSessionId, turnId)];
+    const own = new AbortController();
+    this.handing.set(own, replies);
+    try {
+      return await this.handOffIn(replies, { ...req, signal: req.signal ? AbortSignal.any([own.signal, req.signal]) : own.signal });
+    } finally {
+      this.handing.delete(own);
+    }
+  }
+
+  /** The entries of what was handed off in these replies and waits. */
+  waitingFrom(ids: readonly string[]): string[] {
+    return this.waiting().flatMap(({ id, value: { replies } }) => (replies.some((reply) => ids.includes(reply)) ? [id] : []));
+  }
+
+  /** Another machine has gone on with a reply of this one. What was handed off here in it, and has not begun, is handed off again there. */
+  withdraw(): void {
+    const { assistant } = this;
+    const on = assistant.store.origin;
+    for (const [own, replies] of this.handing) {
+      if (this.daemon.assistantMachines.isHandedOffAgain({ on, replies })) own.abort(new Error('Another computer has gone on with this reply.'));
+    }
+    for (const { id, value } of this.waiting()) if (value.on === on && this.isHandedOffAgain(id, value)) this.dropWaiting(id, value);
+  }
+
+  private isHandedOffAgain(entry: string, { on, replies }: Waiting): boolean {
+    return this.daemon.assistantMachines.isHandedOffAgain({ on, replies, entry });
+  }
+
+  private dropWaiting(id: string, { sessionId, isNewEntry }: Waiting): void {
+    const { assistant } = this;
+    const item = this.itemOf(id);
+    const drop = (): void => {
+      assistant.store.drop(WAITS, id);
+      this.daemon.live.assistantAgents?.neverCame(sessionId);
+    };
+    if (!item) return drop();
+    const { machine: _machine, ...entry } = item;
+    assistant.keep({ ...entry, state: isNewEntry ? 'dropped' : 'open' }, drop);
+  }
+
+  private async handOffIn(replies: readonly string[], req: DelegateToolRequest & { readonly signal: AbortSignal }): Promise<SpawnDelegatedSessionResult | DelegatedForLater> {
     const { assistant, daemon } = this;
     const { project: called, item: itemId, ...asked } = req;
     const item = itemId === undefined ? undefined : assistant.itemWith(itemId);
@@ -147,10 +196,11 @@ export class AssistantHandoff {
     if (places.machines.length === 0) {
       throw new Error(`"${called}" is not on "${req.targetNodeId}". It is on ${list((project?.machines ?? []).map(({ name }) => name))}.`);
     }
-    const signal = req.signal ? AbortSignal.any([this.stops.signal, req.signal]) : this.stops.signal;
+    const signal = AbortSignal.any([this.stops.signal, req.signal]);
     const place = await this.choose(places.machines, signal);
-    if (!place) return this.wait(req, item, places, nodeId);
+    if (!place) return this.wait(req, replies, item, places, nodeId);
     const missing = await this.missingAt(place, project, signal);
+    signal.throwIfAborted();
     const result = await this.beginAt(asked, place, places, (id) => this.noteBegun(item, id, project?.key));
     return { ...result, summary: [result.summary, this.whereText(place, project), ...missing.map((work) => this.missingText(work, place))].join(' ') };
   }
@@ -191,7 +241,11 @@ export class AssistantHandoff {
     const svc = this.daemon.live.clusterService;
     const canBegin = ({ nodeId, isThisOne }: ProjectMachine): boolean => isThisOne || svc?.isPeerReachableOnMesh(nodeId) === true;
     // One whose link was just lost, or is still being made after a start, may be there in a moment.
-    if (svc && !machines.some(canBegin)) await orAborted(Promise.all(machines.map(({ nodeId }) => svc.lookForPeer(nodeId))), signal);
+    if (svc && !machines.some(canBegin)) {
+      await orAborted(Promise.all(machines.map(({ nodeId }) => svc.lookForPeer(nodeId))), signal);
+      // Another machine can have gone on with this reply meanwhile, and have begun the same.
+      await orAborted(this.daemon.assistantMachines.hearOthers(), signal);
+    }
     const reachable = machines.filter(canBegin);
     const nodes = svc?.coordinator.listNodes() ?? [];
     const takeWork = reachable.filter(({ nodeId, isThisOne }) => isThisOne || nodes.some((node) => node.id === nodeId && isClusterNodeAwake(node)));
@@ -264,7 +318,10 @@ export class AssistantHandoff {
   // What waits
   // ---------------------------------------------------------------------------
 
-  private async wait(req: DelegateToolRequest, before: AssistantItem | undefined, { project, machines }: Places, nodeId: string | undefined): Promise<DelegatedForLater> {
+  private async wait(
+    req: DelegateToolRequest & { readonly signal: AbortSignal }, replies: readonly string[], before: AssistantItem | undefined, { project, machines }: Places,
+    nodeId: string | undefined,
+  ): Promise<DelegatedForLater> {
     const { assistant } = this;
     const problems: string[] = [];
     const inOrder = await this.byLastWork(machines);
@@ -278,6 +335,7 @@ export class AssistantHandoff {
       }
       problems.push(why);
     }
+    req.signal.throwIfAborted();
     const unlinked = inOrder.find(({ isOn }) => isOn);
     const awaited = called ?? unlinked ?? inOrder[0]!;
     const { agentSessionId: _agent, ...item } = before ?? { ...assistant.newItem(), title: req.title, about: { source: 'chat' as const } };
@@ -287,6 +345,7 @@ export class AssistantHandoff {
       assistant.store.put(WAITS, item.id, {
         sessionId: randomUUID(), ...belongsTo, ...(nodeId !== undefined ? { nodeId } : {}),
         title: req.title, prompt: req.prompt, driverId: req.driverId, model: req.model, askedIn: req.parentSessionId,
+        on: assistant.store.origin, replies, isNewEntry: before === undefined,
       } satisfies Waiting);
     });
     const names = machines.map(({ name }) => name);
@@ -436,7 +495,10 @@ export class AssistantHandoff {
     if (waiting.project !== undefined && !project) return;
     const places = this.placesOf(project, waiting.nodeId);
     const place = await this.choose(places.machines, this.stops.signal);
+    // A machine that is back can have begun this meanwhile, or have handed it off in a reply that goes on in another way here.
+    if (place) await daemon.assistantMachines.hearOthers();
     if (!place || this.isOff() || !this.itemOf(item.id) || this.isToStop(waiting.sessionId)) return;
+    if (this.isHandedOffAgain(item.id, waiting)) return this.dropWaiting(item.id, waiting);
     try {
       await this.beginAt({
         parentSessionId: chat.sessionId, title: waiting.title, prompt: waiting.prompt, driverId: waiting.driverId, model: waiting.model,

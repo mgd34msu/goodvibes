@@ -228,6 +228,14 @@ export interface CutOffTurn {
   readonly continuation?: TurnContinuation | undefined;
   /** What the machine is called that it ran on, when that was another one, which can't be reached any more. */
   readonly on?: string | undefined;
+  /** That is this machine, which couldn't be reached for a while: another one had ended what the reply asked. */
+  readonly isBack?: boolean | undefined;
+}
+
+/** What these cards have asked, in the words that the user has read. */
+export function askedWith(cards: readonly ApprovalRecord[]): string | undefined {
+  const asked = cards.flatMap(({ questions, summary }) => questions?.map(({ question }) => question) ?? [summary]);
+  return asked.length > 0 ? asked.map((text) => `"${text}"`).join(', ') : undefined;
 }
 
 export function readTurnContinuation(value: unknown): TurnContinuation | undefined {
@@ -885,8 +893,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     if (session && !isIts && (session.activeTurnId || session.status === 'running' || session.status === 'waiting_approval')) {
       this.commit([{ sessionId, event: { type: 'session.updated', session: { ...session, status: 'idle', activeTurnId: null, updatedAt: now } } }]);
     }
-    const asked = cards.flatMap(({ questions, summary }) => questions?.map(({ question }) => question) ?? [summary]);
-    return asked.length > 0 ? asked.map((text) => `"${text}"`).join(', ') : undefined;
+    return askedWith(cards);
   }
 
   private keptCutOffTurns(): CutOffTurn[] {
@@ -894,8 +901,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return (Array.isArray(kept) ? kept as readonly unknown[] : []).flatMap((value) => {
       const turn = readRunTurn(value);
       if (!turn) return [];
-      const { asked, on } = value as { readonly asked?: unknown; readonly on?: unknown };
-      return [{ ...turn, asked: typeof asked === 'string' ? asked : undefined, on: typeof on === 'string' ? on : undefined }];
+      const { asked, on, isBack } = value as { readonly asked?: unknown; readonly on?: unknown; readonly isBack?: unknown };
+      return [{ ...turn, asked: typeof asked === 'string' ? asked : undefined, on: typeof on === 'string' ? on : undefined, isBack: isBack === true }];
     });
   }
 

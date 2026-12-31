@@ -353,6 +353,8 @@ export interface AssistantPart {
    * `isOwn` says of which of them this machine has taken over itself.
    */
   leaveTaken(ids: ReadonlySet<string>, on: string, isOwn: (id: string) => boolean): void;
+  /** The work that was handed off in these replies and waits for a machine, by its entries of the list. */
+  waitingFrom(ids: readonly string[]): readonly string[];
   /** Stops what is still at work in its chat here, or with a `turnId` only that reply. Gives whether there was something. */
   stop(turnId?: string): Promise<boolean>;
   /** Where a card or a request for a password in its chat waits for its answer; undefined when it is none that is known. */
@@ -370,6 +372,16 @@ export type StateOfLook = 'works' | 'waits' | 'gone';
 export interface ChosenHere {
   readonly voice?: AssistantVoice;
   readonly answering?: AnsweringModels;
+}
+
+/** Work that was handed off in a reply of the assistant's chat. */
+export interface HandedOff {
+  /** Where that was, by its origin. */
+  readonly on: string;
+  /** That reply and what it answers, then the reply it goes on with and what that one answers, and so on. */
+  readonly replies: readonly string[];
+  /** Its entry of the list, once it has one. */
+  readonly entry?: string | undefined;
 }
 
 /** What the assistant asks the part that knows the machines. Without a group it is always here. */
@@ -396,8 +408,12 @@ export interface AssistantMachines {
    * only the next reply begins where the assistant is now.
    */
   isChatHere(): boolean;
+  /** A reply of its chat has come to its end here. `ids` are the messages and the replies it went on with. */
+  finished(ids: Iterable<string>): void;
   /** Whether a machine has gone on with this reply in another one. Where it was begun, that may not be known yet. */
   isGoneOnWith(turnId: string): boolean;
+  /** Whether another machine has gone on with the reply this was handed off in, and didn't know of it. So it is handed off again there. */
+  isHandedOffAgain(work: HandedOff): boolean;
   /** The machine its chat is at work on, this one when it is here; undefined when none of those that can be reached is. */
   chatIsOn(): string | undefined;
   /**
@@ -447,6 +463,8 @@ export interface AssistantMachines {
   passOn(method: string, params: unknown, signal: AbortSignal | undefined): Promise<unknown>;
   projects(): Promise<readonly KnownProject[]>;
   wake(nodeId: string, signal: AbortSignal | undefined): Promise<WakeAnswer>;
+  /** Settles when this machine knows all that those linked with it know by now. */
+  hearOthers(): Promise<void>;
   /** Called when a machine of the group is on again. Gives the way to stop. */
   onMachineBack(listener: (machine: { readonly nodeId: string; readonly name: string }) => void): () => void;
 }

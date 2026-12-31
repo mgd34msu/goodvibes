@@ -1,5 +1,5 @@
 /** The tokens of every day of the past year as a calendar: a column for each week, and the darker a day, the more was used. */
-import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
+import { useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
 import {
   ACTIVITY_LEVELS, ACTIVITY_VIEW_NAMES, ACTIVITY_VIEWS, activityCalendar, type ActivityView, type JoinedActivity,
 } from '@goodvibes/client-runtime/usage-activity';
@@ -23,10 +23,7 @@ export function ActivityCalendar({ activity, now }: { readonly activity: JoinedA
   const weeks = useMemo(() => activityCalendar(activity, view, now), [activity, view, now]);
   const cells = weeks.flatMap(({ days }) => days);
   const frame = useRef<HTMLDivElement>(null);
-  const scroller = useRef<HTMLDivElement>(null);
   const grid = useRef<HTMLDivElement>(null);
-  // Today is what counts, also where the year has no room
-  useLayoutEffect(() => { scroller.current?.scrollTo({ left: scroller.current.scrollWidth }); }, []);
 
   const point = (index: number): void => {
     const cell = grid.current?.children[index]?.getBoundingClientRect();
@@ -65,7 +62,6 @@ export function ActivityCalendar({ activity, now }: { readonly activity: JoinedA
       </div>
       <div ref={frame} className="gv-activity">
         <div
-          ref={scroller}
           className="gv-activity-scroll"
           role="group"
           tabIndex={0}

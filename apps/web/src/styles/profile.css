@@ -49,9 +49,10 @@
 .gv-profile-list dd { flex: none; margin: 0; font-variant-numeric: tabular-nums; }
 
 .gv-activity { position: relative; }
-.gv-activity-scroll { overflow-x: auto; padding: 2px; scrollbar-width: none; }
+/* Today is what counts: where the year has no room, its end is what shows, also when the room gets less later */
+.gv-activity-scroll { direction: rtl; overflow-x: auto; padding: 2px; scrollbar-width: none; }
 .gv-activity-scroll:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--radius-xs); }
-.gv-activity-days, .gv-activity-months { display: grid; grid-template-columns: repeat(var(--weeks), minmax(11px, 1fr)); gap: 3px; }
+.gv-activity-days, .gv-activity-months { direction: ltr; min-width: calc(var(--weeks) * 14px - 3px); display: grid; grid-template-columns: repeat(var(--weeks), minmax(11px, 1fr)); gap: 3px; }
 .gv-activity-days { grid-template-rows: repeat(7, auto); grid-auto-flow: column; }
 .gv-activity-days > i { aspect-ratio: 1; }
 .gv-activity i { border-radius: 3px; }

@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { markAssistantRead, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord } from '@goodvibes/contracts';
 import { callOf } from './asking-in-turn.ts';
-import { useAssistant } from './assistant-here.ts';
+import { tellAssistantEnd, useAssistant } from './assistant-here.ts';
 import type { ChatScroll } from './chat-scroll.ts';
 import { unwrapStepUpRawClient } from './step-up-rpc.ts';
 import { useAskedFor } from './use-asked-for.ts';
@@ -99,6 +99,9 @@ export function useOpeningPlace({ client, isConnected, sessionId, isAssistants, 
   };
   const latest = useRef(note);
   latest.current = note;
+  const isShown = state !== undefined;
+  // A chat that something else stands in front of has no height
+  useEffect(() => (isShown ? tellAssistantEnd(() => isInFrontNow() && scroll.isAtEnd() && (scroll.boxRef.current?.offsetHeight ?? 0) > 0) : undefined), [isShown]);
   const noteSoon = (): void => {
     timer.current ??= setTimeout(() => latest.current(), NOTE_MS);
   };

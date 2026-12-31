@@ -47,6 +47,15 @@ export function showAssistant(next: AssistantHere | undefined): void {
   for (const listener of listeners) listener();
 }
 
+/** Whether somebody has the end of its chat in sight. The chat knows it, while it is open. */
+let seesEnd: (() => boolean) | undefined;
+export function tellAssistantEnd(isSeen: () => boolean): () => void {
+  seesEnd = isSeen;
+  return () => { if (seesEnd === isSeen) seesEnd = undefined; };
+}
+/** So many of its messages nobody has seen. What comes at the end of the chat while that is in sight is read as it comes. */
+export const unseenOf = (state: AssistantState | undefined): number => (state && state.unread > 0 && !seesEnd?.() ? state.unread : 0);
+
 /** For something that is pressed. */
 export const assistantNow = (): AssistantHere | undefined => here;
 

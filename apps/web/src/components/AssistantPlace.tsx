@@ -3,7 +3,7 @@ import { Suspense } from 'react';
 import { ListTodo, MessageSquare, Pause, Play, SlidersHorizontal } from 'lucide-react';
 import { assistantDoes, assistantLine, placeLine, type AssistantDoes } from '@goodvibes/client-runtime';
 import type { AssistantState } from '@goodvibes/contracts';
-import { useAssistant, type AssistantHere } from '../lib/assistant-here.ts';
+import { unseenOf, useAssistant, type AssistantHere } from '../lib/assistant-here.ts';
 import { useActiveClientStore, useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { AssistantFace, type FaceMood } from './AssistantFace.tsx';
@@ -31,7 +31,7 @@ function Place({ here, store, where, isActive }: { readonly here: AssistantHere;
   const does = useDoes(store, state);
   const line = placeLine(state, does);
   const text = state ? line.text : begins ? 'Set it up' : reading?.isOff ? 'Switched off' : reading?.problem ? 'It could not be loaded' : '';
-  const unread = state?.unread ?? 0;
+  const unread = unseenOf(state);
   const mood = moodOf(state, does);
   const about = { type: 'button', 'aria-label': placeLabel(name, text, unread), 'aria-current': isActive ? 'page' : undefined, onClick: here.open } as const;
   if (where !== 'sidebar') {

@@ -24,6 +24,7 @@ import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
+import '../styles/calendar.css';
 
 const NOTES_CHARS = 300;
 const WEEKDAYS = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];

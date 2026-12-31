@@ -330,6 +330,17 @@ html, body, #root {
   transition: border-color var(--motion-fast) ease-out, box-shadow var(--motion-fast) ease-out;
 }
 
+/* Looks the same in every browser: that of the desktop app on Linux would draw a gray box */
+select:is(.gv-select, .gv-input, .gv-composer-harness-select) {
+  appearance: none;
+  padding-right: 24px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23888' stroke-width='2.5'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-position: right 6px center;
+  background-size: 14px;
+  background-repeat: no-repeat;
+  text-overflow: ellipsis;
+}
+
 /* Fields beside each other share the room there is, which is little on a phone */
 .gv-row > .gv-input { min-width: 0; }
 

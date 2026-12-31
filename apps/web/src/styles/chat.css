@@ -362,6 +362,7 @@ pre.gv-reply-note {
 
 /* Markdown prose inside chat. A word longer than a line goes on in the next one. */
 .gv-markdown { overflow-wrap: break-word; }
+.gv-markdown a { color: var(--info); }
 .gv-markdown p { margin: 0 0 12px; }
 .gv-markdown p:last-child { margin-bottom: 0; }
 .gv-markdown ul, .gv-markdown ol { margin: 0 0 12px; padding-left: 22px; }
@@ -718,7 +719,7 @@ pre.gv-reply-note {
 
 .gv-composer-harness-select:hover,
 .gv-composer-harness-select:focus {
-  background: var(--surface-2);
+  background-color: var(--surface-2);
   color: var(--text);
 }
 

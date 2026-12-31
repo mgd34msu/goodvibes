@@ -1,0 +1,34 @@
+/* Calendar grid */
+.gv-cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 4px;
+  margin-bottom: 10px;
+}
+
+.gv-cal-head {
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--text-3);
+  padding: 4px 0;
+}
+
+.gv-cal-cell {
+  text-align: center;
+  padding: 6px 2px;
+  border-radius: var(--radius-xs);
+  font-size: var(--text-xs);
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+
+.gv-cal-cell.today {
+  border: 1px solid var(--accent);
+  color: var(--text);
+  font-weight: var(--weight-semibold);
+}
+
+.gv-cal-cell.has-event {
+  background: var(--accent-soft);
+  color: var(--accent);
+}

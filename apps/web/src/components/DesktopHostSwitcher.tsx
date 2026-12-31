@@ -12,7 +12,7 @@ export function DesktopHostSwitcher() {
       aria-label="Host"
       title={calling ? `Calling ${calling.label}…` : 'The computer this window is on'}
       data-testid="desktop-host-switcher"
-      style={{ maxWidth: 160, fontSize: 12, padding: '3px 6px' }}
+      style={{ maxWidth: 160, fontSize: 12, padding: '3px 24px 3px 6px' }}
       aria-busy={calling !== undefined}
       value={shownId ?? ''}
       onChange={({ target }) => {

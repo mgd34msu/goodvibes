@@ -1,4 +1,4 @@
-import { Mic, MicOff } from 'lucide-react';
+import { Ear, Mic } from 'lucide-react';
 import type { WakeRuntimeState } from '../lib/voice/wake-runtime.ts';
 
 export function WakeChip(props: {
@@ -7,24 +7,20 @@ export function WakeChip(props: {
   readonly onToggle: () => void;
 }) {
   const { state, phrase, onToggle } = props;
-  const active = state === 'armed' || state === 'capturing' || state === 'transcribing' || state === 'waiting';
+  const label = state === 'off' ? `Listen for "${phrase}", after which you speak your message` : 'Stop listening for the wake word';
+  // Only while the microphone is on does it say so with words. Otherwise it is a button like those beside it.
+  if (state !== 'armed' && state !== 'capturing' && state !== 'transcribing' && state !== 'waiting') {
+    return <button type="button" className="gv-icon-btn" title={label} aria-label={label} onClick={onToggle}><Ear size={15} /></button>;
+  }
   return (
-    <button
-      type="button"
-      className={`gv-pill gv-wake-chip ${active ? 'active' : ''}`}
-      style={{ cursor: 'pointer' }}
-      title={active ? 'Stop listening for the wake word' : `Listen for "${phrase}", after which you speak your message`}
-      onClick={onToggle}
-    >
-      {active ? <Mic size={11} /> : <MicOff size={11} />}
+    <button type="button" className="gv-pill gv-wake-chip active" style={{ cursor: 'pointer' }} title={label} onClick={onToggle}>
+      <Mic size={11} />
       <span>
         {state === 'capturing'
           ? 'Listening…'
           : state === 'transcribing'
             ? 'Writing it down…'
-            : state === 'armed'
-              ? `Say "${phrase}"`
-              : state === 'waiting' ? 'Wake word waits' : 'Wake word off'}
+            : state === 'armed' ? `Say "${phrase}"` : 'Wake word waits'}
       </span>
     </button>
   );

@@ -1384,7 +1384,7 @@ export function buildScreenFrame(
     const barHex = isHighRisk ? tokens.error : tokens.warning;
     const barFg = fg(barHex);
     const elemBg = bg(tokens.backgroundElement);
-    const riskFg = fg(isHighRisk ? tokens.error : tokens.warning, { bold: true });
+    const riskFg = fg(readableOn(tokens.backgroundElement, barHex), { bold: true });
 
     // The kind stands before the tool, so a long name of a tool can't push it off the screen.
     const riskBadge = `[${safeRisk}]`;
@@ -2011,7 +2011,7 @@ export function buildScreenFrame(
       const pillPlain = ` ↓ Back to bottom (${clampedScroll} line${clampedScroll === 1 ? '' : 's'} below · End) `;
       const pill = noColor
         ? pillPlain
-        : `${bg(tokens.backgroundSelected)}${fg(tokens.primary, { bold: true })}${pillPlain}${rst}`;
+        : `${bg(tokens.backgroundSelected)}${fg(readableOn(tokens.backgroundSelected, tokens.primary), { bold: true })}${pillPlain}${rst}`;
       const padLeft = Math.max(0, cols - getDisplayWidth(pillPlain) - 3);
       const pillRow = fitDisplayWidth(`${' '.repeat(padLeft)}${pill}`, cols);
       viewportRows.push(pillRow);

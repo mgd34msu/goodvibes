@@ -13,6 +13,7 @@ import {
   type SyntaxHighlighter,
 } from './syntax-highlighter.ts';
 import { isLongText, PIECE_CHARS, PIECE_LINES, rowsOfLine, textGroups, type TextPiece } from './text-pieces.ts';
+import { readableOn } from './surface-kit.ts';
 import type { TuiThemeTokens } from './themes.ts';
 import { linkedCells } from './web-addresses.ts';
 import { getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } from './width.ts';
@@ -143,7 +144,7 @@ function codeRows(text: Line, { width, indent, lead, fill, tag }: CodeRowOptions
   const room = Math.max(2, end - indent - lead.length);
   return wrapCells(linkedCells(text), room).map((piece, i) => {
     const head = i === 0 ? lead : blank(lead.length, fill);
-    const row = [...blank(indent), ...head, ...piece.map((c) => ({ ...c, bg: c.bg || fill }))];
+    const row = [...blank(indent), ...head, ...piece.map((c) => ({ ...c, fg: onTint(c.bg || fill, c.fg), bg: c.bg || fill }))];
     const pad = blank(end - row.length, fill);
     // A blank line is still a line of what is copied.
     if (piece.length === 0 && pad[0]) pad[0].chrome = false;
@@ -164,7 +165,7 @@ function codeRows(text: Line, { width, indent, lead, fill, tag }: CodeRowOptions
 /** `… 14 more lines`, and at the right the key that shows them. */
 function moreRow(text: string, width: number, indent: number, tokens: TuiThemeTokens, key: string, does: string, fill = ''): Line {
   const end = Math.max(indent, width - RIGHT_MARGIN);
-  const left = chrome(text, tokens.textFaint, fill);
+  const left = chrome(text, onTint(fill, tokens.textFaint), fill);
   const keys = [...chrome(` ${key} `, tokens.text, tokens.backgroundElement, true), ...chrome(` ${does}`, tokens.textMuted, fill)];
   const gap = end - indent - 1 - left.length - keys.length;
   const row = [...blank(indent), ...blank(1, fill), ...left, ...(gap >= 2 ? [...blank(gap, fill), ...keys] : blank(end - indent - 1 - left.length, fill))];
@@ -179,6 +180,17 @@ const countLines = (n: number, which: string, what = 'line'): string => `… ${n
 function changeFill(tone: string, look: CodeLook, amount: number): string {
   const base = look.terminalBg ?? mixHex(look.tokens.backgroundPanel, look.isLight ? '#ffffff' : '#000000', 0.5);
   return mixHex(base, tone, amount);
+}
+
+const onTints = new Map<string, string>();
+
+/** The colour of a word on the tint of a change, darker or lighter where it could hardly be read there. */
+function onTint(tint: string, color: string): string {
+  if (!tint || !color) return color;
+  const pair = `${tint}${color}`;
+  let shown = onTints.get(pair);
+  if (shown === undefined) onTints.set(pair, shown = readableOn(tint, color));
+  return shown;
 }
 
 /** The tint reply code stands on: a little off the terminal's own background, which many themes also use for their panels. */
@@ -361,7 +373,7 @@ function diffLead(line: DiffLine, digits: number, look: CodeLook, goesOn = false
   const number = String(line.newLine !== undefined ? line.newLine : line.oldLine ?? '').padStart(digits);
   const lead = goesOn
     ? blank(digits + 4, fill)
-    : [...blank(1, fill), ...chrome(number, tone || tokens.textFaint, fill), ...chrome(` ${sign} `, tone, fill, true)];
+    : [...blank(1, fill), ...chrome(number, tone ? onTint(fill, tone) : tokens.textFaint, fill), ...chrome(` ${sign} `, onTint(fill, tone), fill, true)];
   return { lead, fill, tone };
 }
 
@@ -643,10 +655,10 @@ export interface ReplyCodeRow {
 
 /** The label at the right of reply code's first row. */
 const tagCells = (lang: string, look: CodeLook, fill: string): Cell[] =>
-  chrome(PLAIN_LANGUAGES.has(lang) ? '' : lang.slice(0, 20), look.tokens.textFaint, fill);
+  chrome(PLAIN_LANGUAGES.has(lang) ? '' : lang.slice(0, 20), onTint(fill, look.tokens.textFaint), fill);
 
 const replyLead = (n: number, digits: number, look: CodeLook, fill: string): Cell[] =>
-  [...blank(1, fill), ...chrome(String(n).padStart(digits), look.tokens.textFaint, fill), ...blank(2, fill)];
+  [...blank(1, fill), ...chrome(String(n).padStart(digits), onTint(fill, look.tokens.textFaint), fill), ...blank(2, fill)];
 
 /** Columns for the line numbers of reply code. */
 export const replyDigits = (last: number): number => Math.max(2, String(last).length);
@@ -702,7 +714,7 @@ export function paintReplyCodeWaiting(lines: number, width: number, look: CodeLo
   const left = lines - REPLY_CODE_LINES;
   if (left <= 0) return [];
   const fill = codeTint(look);
-  const row = [...blank(1, fill), ...chrome(countLines(left, 'more'), look.tokens.textFaint, fill)];
+  const row = [...blank(1, fill), ...chrome(countLines(left, 'more'), onTint(fill, look.tokens.textFaint), fill)];
   return [{ line: [...row, ...blank(width - row.length, fill), ...blank(RIGHT_MARGIN)] }];
 }
 

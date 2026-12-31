@@ -36,6 +36,7 @@ import { useFollowing } from '../lib/following.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { usePlaceState } from '../lib/page-place.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from '../lib/permission-mode-guard.ts';
 import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
 import { isRead, isUpToDate, useReadings } from '../lib/readings.ts';
@@ -360,9 +361,10 @@ export function SettingsModal(props: {
     if (section !== 'providers') setProviderToSet(null);
   }, [section]);
 
-  useEffect(() => {
+  // It comes up with that section by itself. Setting it again then would undo a click made in the meantime.
+  useOnChange([open, props.initialSection], () => {
     if (open && props.initialSection) setSection(props.initialSection);
-  }, [open, props.initialSection]);
+  });
 
   // The snapshot holds the drivers' status from when this client connected; ask again on opening.
   useEffect(() => {

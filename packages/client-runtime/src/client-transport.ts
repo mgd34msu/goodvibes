@@ -1,6 +1,6 @@
 import type { WsClientFrame, WsServerFrame } from '@goodvibes/contracts';
 import { DEVICE_REMOVED } from '@goodvibes/contracts/device-removed';
-import { addressRefusalIn } from './address-refused.ts';
+import { addressRefusalIn, askNothing } from './address-refused.ts';
 import { askWhyRefused, DeviceRemovedError, removalIn, removalSaidIn, saidIn } from './device-removed.ts';
 import { StepQueue } from './in-steps.ts';
 import { unrefTimer } from './runtime-helpers.ts';
@@ -18,8 +18,9 @@ import {
   dialSseRoute,
   goOnAfterNoStream,
   scheduleSseReconnect,
+  whyNotLetIn,
 } from './client-sse.ts';
-import { asNotConnected, mostTelling, NOT_REACHED, NotConnectedError, NotReachedError } from './not-reached.ts';
+import { asNotConnected, fromService, mostTelling, NOT_REACHED, NotConnectedError, NotReachedError } from './not-reached.ts';
 import {
   relayDialer,
   validateClientRelayUrl,
@@ -409,6 +410,19 @@ async function prepareBrowserWsProtocols(
   return undefined;
 }
 
+/**
+ * After a socket that did not open, Firefox holds back the next ones to that address, each time for longer and up to a minute,
+ * and says nothing about it. It never does that with a request. So the service is asked with one, until it answers, and
+ * what it says about not letting anybody in counts as the reason why there is no socket.
+ */
+async function askBeforeSocket(ctx: ClientTransportContext, route: ClientRoute | null, base: string, signal: AbortSignal): Promise<void> {
+  if (!ctx.hasSocketFailed || !hasBrowserWindow()) return;
+  const { connectGen } = ctx;
+  const answer = await fromService(askNothing(ctx, route, base, signal), signal);
+  if (answer.status === 401 || answer.status >= 500) throw await whyNotLetIn(ctx, connectGen, answer);
+  await answer.text();
+}
+
 /** After a socket that did not open, which gives no reason. Where a stream is tried next, that one tells. */
 function askIfRemoved(ctx: ClientTransportContext, route: ClientRoute | null): void {
   const token = ctx.getTokenForRoute(route);
@@ -442,12 +456,15 @@ export async function dialWsRoute(
   }
   const routeToken = ctx.getTokenForRoute(route);
   let protocols: string[] | undefined;
-  if (hasBrowserWindow() && routeToken) {
+  if (hasBrowserWindow() && (routeToken || ctx.hasSocketFailed)) {
     const preAuthTimeoutMs = ctx.options.preAuthTimeoutMs ?? 15_000;
     const preAuthSignal = preAuthTimeoutMs > 0
       ? AbortSignal.any([signal, AbortSignal.timeout(preAuthTimeoutMs)])
       : signal;
-    protocols = await prepareBrowserWsProtocols(ctx, route, preAuthSignal, sessionsUntil).catch(() => undefined);
+    [protocols] = await Promise.all([
+      prepareBrowserWsProtocols(ctx, route, preAuthSignal, sessionsUntil).catch(() => undefined),
+      askBeforeSocket(ctx, route, deriveHttpBaseUrl(route.url, route.httpBaseUrl), preAuthSignal),
+    ]);
   }
   if (signal.aborted) {
     throw new Error('WebSocket dial aborted');
@@ -483,6 +500,7 @@ export async function dialWsRoute(
     signal.addEventListener('abort', onAbort, { once: true });
 
     ws.addEventListener('open', () => {
+      ctx.hasSocketFailed = false;
       if (settled) {
         try { ws.close(); } catch { /* ignore */ }
         return;
@@ -494,6 +512,7 @@ export async function dialWsRoute(
     ws.addEventListener('error', () => {
       if (settled) return;
       settled = true;
+      ctx.hasSocketFailed = true;
       cleanup();
       askIfRemoved(ctx, route);
       reject(new NotReachedError(new Error(`WebSocket failed to open (${route.url})`)));
@@ -501,6 +520,7 @@ export async function dialWsRoute(
     ws.addEventListener('close', () => {
       if (settled) return;
       settled = true;
+      ctx.hasSocketFailed = true;
       cleanup();
       reject(new NotReachedError(new Error(`WebSocket closed before open (${route.url})`)));
     }, { once: true });
@@ -1032,7 +1052,7 @@ export function openSocket(ctx: ClientTransportContext, singleAttempt = false): 
     return;
   }
   const routeToken = ctx.getTokenForRoute(ctx.activeRoute);
-  if (hasBrowserWindow() && routeToken) {
+  if (hasBrowserWindow() && (routeToken || ctx.hasSocketFailed)) {
     const preAuthAbort = new AbortController();
     const pendingOpenReject = ctx.openReject;
     const settleAbortedOpen = (reason: string): void => {
@@ -1053,27 +1073,87 @@ export function openSocket(ctx: ClientTransportContext, singleAttempt = false): 
     const preAuthSignal = preAuthTimeoutMs > 0
       ? AbortSignal.any([preAuthAbort.signal, AbortSignal.timeout(preAuthTimeoutMs)])
       : preAuthAbort.signal;
-    void prepareBrowserWsProtocols(ctx, ctx.activeRoute ?? undefined, preAuthSignal)
-      .catch(() => undefined)
-      .then((protocols) => {
-        if (ctx.activeRaceAbort === abortPreAuth) {
-          ctx.activeRaceAbort = prevRaceAbort;
-        }
-        if (ctx.closed || ctx.disposed || ctx.connectGen !== gen || preAuthAbort.signal.aborted) {
-          settleAbortedOpen(
-            ctx.disposed
-              ? 'GoodVibesClient is disposed'
-              : ctx.closed
-                ? 'Client is closed'
-                : 'Superseded by resume() or disconnect',
-          );
-          return;
-        }
-        attachSocket(ctx, protocols, singleAttempt);
-      });
+    /** False when there is no need for the socket any more. */
+    const isStillWanted = (): boolean => {
+      if (ctx.activeRaceAbort === abortPreAuth) {
+        ctx.activeRaceAbort = prevRaceAbort;
+      }
+      if (!ctx.closed && !ctx.disposed && ctx.connectGen === gen && !preAuthAbort.signal.aborted) return true;
+      settleAbortedOpen(
+        ctx.disposed
+          ? 'GoodVibesClient is disposed'
+          : ctx.closed
+            ? 'Client is closed'
+            : 'Superseded by resume() or disconnect',
+      );
+      return false;
+    };
+    Promise.all([
+      prepareBrowserWsProtocols(ctx, ctx.activeRoute ?? undefined, preAuthSignal).catch(() => undefined),
+      askBeforeSocket(ctx, ctx.activeRoute, ctx.resolveCurrentHttpBaseUrl(), preAuthSignal),
+    ]).then(([protocols]) => {
+      if (isStillWanted()) attachSocket(ctx, protocols, singleAttempt);
+    }, (why: unknown) => {
+      if (isStillWanted()) goOnWithoutSocket(ctx, asNotConnected(why), singleAttempt);
+    });
     return;
   }
   attachSocket(ctx, undefined, singleAttempt);
+}
+
+/** No socket could be begun: goes on with an event stream, tells who waits for the connection, or tries again later. */
+function goOnWithoutSocket(ctx: ClientTransportContext, lastError: NotConnectedError, singleAttempt: boolean): void {
+  const transportPref = ctx.options.transport ?? 'ws';
+  if (!singleAttempt && !ctx.closed && transportPref === 'auto' && (!ctx.hasOpenedWsOnce || ctx.reconnectAttempt >= 2)) {
+    ctx.activeTransport = 'sse';
+    const resolvePending = ctx.openResolve;
+    const rejectPending = ctx.openReject;
+    ctx.openResolve = null;
+    ctx.openReject = null;
+    const expectedGen = ctx.connectGen;
+    void connectSse(ctx).then(
+      () => {
+        resolvePending?.();
+      },
+      (sseErr: unknown) => {
+        const why = mostTelling([sseErr, lastError]);
+        if (rejectPending) {
+          if (!ctx.closed && ctx.connectGen === expectedGen) {
+            ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: why });
+          }
+          rejectPending(why);
+          return;
+        }
+        if (ctx.closed || ctx.connectGen !== expectedGen) return;
+        ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: why });
+        goOnAfterNoStream(ctx, sseErr);
+      },
+    );
+    return;
+  }
+  if (ctx.openReject) {
+    const rej = ctx.openReject;
+    ctx.openResolve = null;
+    ctx.openReject = null;
+    // With one of several tries that belongs to whoever makes them
+    if (!singleAttempt) ctx.setState({ ...ctx.state, connection: 'disconnected', lastError });
+    rej(lastError);
+    return;
+  }
+  if (!ctx.closed && ctx.options.reconnect !== false) {
+    ctx.setState({ ...ctx.state, connection: 'reconnecting', lastError });
+    const delay = computeReconnectDelayMs(ctx);
+    ctx.reconnectAttempt += 1;
+    const expectedGen = ctx.connectGen;
+    ctx.reconnectTimer = setTimeout(() => {
+      ctx.reconnectTimer = null;
+      if (ctx.closed || ctx.connectGen !== expectedGen) return;
+      openSocket(ctx);
+    }, delay);
+    unrefTimer(ctx.reconnectTimer);
+    return;
+  }
+  ctx.setState({ ...ctx.state, connection: 'disconnected', lastError });
 }
 
 function attachSocket(
@@ -1094,57 +1174,7 @@ function attachSocket(
         : new WsCtor(buildWsUrl(ctx));
     tellReads(ws);
   } catch (err) {
-    const lastError = whyNoSocket(err);
-    const transportPref = ctx.options.transport ?? 'ws';
-    if (!singleAttempt && !ctx.closed && transportPref === 'auto' && (!ctx.hasOpenedWsOnce || ctx.reconnectAttempt >= 2)) {
-      ctx.activeTransport = 'sse';
-      const resolvePending = ctx.openResolve;
-      const rejectPending = ctx.openReject;
-      ctx.openResolve = null;
-      ctx.openReject = null;
-      const expectedGen = ctx.connectGen;
-      void connectSse(ctx).then(
-        () => {
-          resolvePending?.();
-        },
-        (sseErr: unknown) => {
-          const why = mostTelling([sseErr, lastError]);
-          if (rejectPending) {
-            if (!ctx.closed && ctx.connectGen === expectedGen) {
-              ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: why });
-            }
-            rejectPending(why);
-            return;
-          }
-          if (ctx.closed || ctx.connectGen !== expectedGen) return;
-          ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: why });
-          goOnAfterNoStream(ctx, sseErr);
-        },
-      );
-      return;
-    }
-    if (ctx.openReject) {
-      const rej = ctx.openReject;
-      ctx.openResolve = null;
-      ctx.openReject = null;
-      ctx.setState({ ...ctx.state, connection: 'disconnected', lastError });
-      rej(lastError);
-      return;
-    }
-    if (!ctx.closed && ctx.options.reconnect !== false) {
-      ctx.setState({ ...ctx.state, connection: 'reconnecting', lastError });
-      const delay = computeReconnectDelayMs(ctx);
-      ctx.reconnectAttempt += 1;
-      const expectedGen = ctx.connectGen;
-      ctx.reconnectTimer = setTimeout(() => {
-        ctx.reconnectTimer = null;
-        if (ctx.closed || ctx.connectGen !== expectedGen) return;
-        openSocket(ctx);
-      }, delay);
-      unrefTimer(ctx.reconnectTimer);
-      return;
-    }
-    ctx.setState({ ...ctx.state, connection: 'disconnected', lastError });
+    goOnWithoutSocket(ctx, whyNoSocket(err), singleAttempt);
     return;
   }
   ctx.ws = ws;
@@ -1155,6 +1185,7 @@ function attachSocket(
 
   ws.addEventListener('open', () => {
     wasOpen = true;
+    ctx.hasSocketFailed = false;
     if (ctx.ws !== ws || ctx.closed || ctx.disposed) return;
     try {
       ctx.sendFrame(subscribeFrame(ctx));
@@ -1238,7 +1269,10 @@ function attachSocket(
       p.reject(new NotReachedError());
     }
     ctx.pendingRpc.clear();
-    if (!wasOpen) askIfRemoved(ctx, ctx.activeRoute);
+    if (!wasOpen) {
+      ctx.hasSocketFailed = true;
+      askIfRemoved(ctx, ctx.activeRoute);
+    }
     if (singleAttempt && ctx.openReject) {
       const rej = ctx.openReject;
       ctx.openResolve = null;

@@ -40,10 +40,10 @@ function buildSseUrl(ctx: ClientTransportContext): string {
 /** Said by GoodVibes while it stops, or by a proxy in front of it when it isn't there or has too much to do. */
 const isAway = (status: number): boolean => status === 408 || status === 429 || (status >= 502 && status <= 504) || (status >= 520 && status <= 530);
 
-/** Why there is no stream. While GoodVibes gets ready to start, it says itself what it is doing. */
-async function whyNoStream(ctx: ClientTransportContext, connectGen: number, res: Response): Promise<NotConnectedError> {
+/** Why the service lets nobody in with that answer. While GoodVibes gets ready to start, it says itself what it is doing. */
+export async function whyNotLetIn(ctx: ClientTransportContext, connectGen: number, res: Response): Promise<NotConnectedError> {
   const { status } = res;
-  const cause = new Error(`The event stream was answered with HTTP ${status}`);
+  const cause = new Error(`It was answered with HTTP ${status}`);
   if (status === 401) {
     const removal = await removalIn(res);
     if (removal) ctx.endAsRemoved(removal, connectGen);
@@ -112,7 +112,7 @@ export async function dialSseRoute(
       throw new Error('Aborted');
     }
     if (!res.ok || !res.body) {
-      const why = await whyNoStream(ctx, connectGen, res);
+      const why = await whyNotLetIn(ctx, connectGen, res);
       abort.abort();
       throw why;
     }
@@ -193,7 +193,7 @@ export async function connectSse(
       throw new Error('SSE connection aborted');
     }
     if (!res.ok || !res.body) {
-      const why = await whyNoStream(ctx, startGen, res);
+      const why = await whyNotLetIn(ctx, startGen, res);
       try { abort.abort(); } catch { /* ignore */ }
       throw why;
     }

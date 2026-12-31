@@ -272,6 +272,7 @@ export class GoodVibesClient {
       connectGen: 0,
       closed: false,
       hasOpenedWsOnce: false,
+      hasSocketFailed: false,
       reconnectAttempt: 0,
       reconnectTimer: null,
       heartbeatTimer: null,

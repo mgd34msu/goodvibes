@@ -4,6 +4,7 @@
  */
 import { saidIn } from './device-removed.ts';
 import { hasBrowserWindow, resolveFetchImpl } from './mobile-adapter.ts';
+import type { ClientRoute } from './routes.ts';
 import { newIdempotencyKey } from './rpc-error.ts';
 import { shareHeaders } from './share-sign-in.ts';
 import type { ClientTransportContext } from './ws-framing.ts';
@@ -17,19 +18,22 @@ export function addressRefusalIn(status: number, text: string): string | undefin
   return code === REFUSED && typeof message === 'string' ? message : undefined;
 }
 
-/** Asks with a call that does nothing whether the address was added meanwhile. */
+/** Asks the service with a call that does nothing. */
+export function askNothing(ctx: ClientTransportContext, route: ClientRoute | null, base: string, signal: AbortSignal): Promise<Response> {
+  const token = ctx.getTokenForRoute(route);
+  return resolveFetchImpl(ctx.options.fetchImpl)(`${base}/api/rpc`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...shareHeaders(ctx.options, base) },
+    body: JSON.stringify({ method: 'calls.follow', params: { callId: newIdempotencyKey(), method: 'calls.follow', waitMs: 0 } }),
+    ...(hasBrowserWindow() ? { credentials: 'include' as RequestCredentials } : {}),
+    signal,
+  });
+}
+
+/** Whether the address was added meanwhile. */
 export async function isAnsweredNow(ctx: ClientTransportContext, signal: AbortSignal): Promise<boolean> {
-  const base = ctx.resolveCurrentHttpBaseUrl();
-  const token = ctx.getTokenForRoute(ctx.activeRoute);
-  const id = newIdempotencyKey();
   try {
-    const answer = await resolveFetchImpl(ctx.options.fetchImpl)(`${base}/api/rpc`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...shareHeaders(ctx.options, base) },
-      body: JSON.stringify({ method: 'calls.follow', params: { callId: id, method: 'calls.follow', waitMs: 0 } }),
-      ...(hasBrowserWindow() ? { credentials: 'include' as RequestCredentials } : {}),
-      signal,
-    });
+    const answer = await askNothing(ctx, ctx.activeRoute, ctx.resolveCurrentHttpBaseUrl(), signal);
     const text = await answer.text();
     return answer.ok || (answer.status < 500 && addressRefusalIn(answer.status, text) === undefined);
   } catch {

@@ -332,6 +332,8 @@ export interface ClientTransportContext {
   connectGen: number;
   closed: boolean;
   hasOpenedWsOnce: boolean;
+  /** Whether the last socket did not open. */
+  hasSocketFailed: boolean;
   reconnectAttempt: number;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   heartbeatTimer: ReturnType<typeof setInterval> | null;

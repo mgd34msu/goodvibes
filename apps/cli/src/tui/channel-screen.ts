@@ -14,6 +14,7 @@ import {
   missingSecretsText,
   sendMessageAgain,
   sendToChannel,
+  signInOfChannel,
   startListening,
   typedAccountIds,
   undeliveredMessages,
@@ -25,7 +26,7 @@ import {
   type UndeliveredMessage,
 } from '@goodvibes/client-runtime';
 import { DATE_LANGUAGE } from '@goodvibes/contracts';
-import { openChannelSignIn, openNewChannel, signInOfChannel } from './channel-form.ts';
+import { openChannelSignIn, openNewChannel } from './channel-form.ts';
 import { reloadList, type InspectorModal } from './modal-keys/inspector-items.ts';
 import {
   channelAccountLines,

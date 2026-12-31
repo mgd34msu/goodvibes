@@ -293,7 +293,7 @@ function channelItem(channel: MessagingChannel, projects: readonly ProjectRecord
     label: label || id,
     desc: [channelKindName(kind), ...(code ? [`send ${code}`] : []), project].join(' · '),
     // Two names would leave no room for the label. The code of an account can only arrive in one that is listened to.
-    right: missingSecretsText({ missingSecrets: channel.missingSecrets?.slice(0, 1) })
+    right: missingSecretsText({ kind, missingSecrets: channel.missingSecrets?.slice(0, 1) })
       ?? (needsAccount(channel) && !channel.listenProblem ? 'no account' : !enabled ? 'off' : !channelListener(channel) ? 'on' : listeningText(channel)),
     status: problems.length > 0 || needsAccount(channel) ? 'warn' : enabled ? 'ok' : 'off',
     channel,

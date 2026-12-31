@@ -1,10 +1,8 @@
 /** The forms of the messaging channels as pages of the terminal app: a new channel, and the sign-in its service needs. */
 import {
   CHANNEL_KINDS,
-  CHANNEL_SIGN_INS,
   saveChannelSignIn,
   type ChannelSignIn,
-  type MessagingChannel,
 } from '@goodvibes/client-runtime';
 import { typedSecret } from '@goodvibes/contracts';
 import { withModule } from './modal-keys/loaders.ts';
@@ -19,12 +17,6 @@ type Actions = Pick<TuiSessionActions, 'renderNow'>;
 
 const LAST_USED = 'The one you used last';
 const EMPTY = { kind: 'slack', label: '', target: '', projectId: '' };
-
-/** The sign-in that a channel uses. A channel that only sends to the address of a webhook needs none. */
-export function signInOfChannel({ kind, target }: Pick<MessagingChannel, 'kind' | 'target'>): ChannelSignIn | undefined {
-  const onlySends = ['slack', 'discord', 'mattermost'].includes(kind) && /^https?:\/\/[^|]*$/i.test(target.trim());
-  return onlySends ? undefined : CHANNEL_SIGN_INS.find((signIn) => signIn.kind === kind);
-}
 
 class ChannelForm extends PagesScreen<Page> {
   readonly name = 'Channels';

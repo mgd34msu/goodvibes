@@ -11,6 +11,7 @@ import {
   listeningText,
   missingSecretsText,
   sendToChannel,
+  signInOfChannel,
   startListening,
   typedAccountIds,
   type ChannelListener,
@@ -134,7 +135,7 @@ function NewChannel({ call, isOff, projects, change }: {
   );
 }
 
-function ChannelRow({ channel, call, isOff, projects, typedIds, onTypeIds, change, save, onRemove }: {
+function ChannelRow({ channel, call, isOff, projects, typedIds, onTypeIds, change, save, onSignIn, onRemove }: {
   readonly channel: MessagingChannel;
   readonly call: ProgramRpcCall;
   readonly isOff: boolean;
@@ -145,6 +146,8 @@ function ChannelRow({ channel, call, isOff, projects, typedIds, onTypeIds, chang
   readonly change: Change;
   /** The same, while everything else can be pressed on. Nothing is said when there is nothing to say. */
   readonly save: (work: () => Promise<string | undefined>) => Promise<boolean>;
+  /** Leads to the form for the sign-in of its service. */
+  readonly onSignIn: (kind: string) => void;
   readonly onRemove: () => void;
 }) {
   const { id, kind, label, target, enabled, projectId, accountRequired, quarantineNonOwner } = channel;
@@ -155,6 +158,7 @@ function ChannelRow({ channel, call, isOff, projects, typedIds, onTypeIds, chang
   const [isStarting, setStarting] = useState(false);
   const state = listeningText(channel);
   const missing = missingSecretsText(channel);
+  const signIn = missing === undefined ? undefined : signInOfChannel(channel);
   const isTelegram = kind === 'telegram' && listener !== undefined;
   /** What is being written to it, while the field is open. */
   const [message, setMessage] = usePlaceState<string | undefined>(`typed.channels.message ${id}`, undefined);
@@ -231,7 +235,12 @@ function ChannelRow({ channel, call, isOff, projects, typedIds, onTypeIds, chang
         </div>
       </div>
       {[missing, channel.listenProblem, channel.missedProblem].map((problem) => problem && (
-        <div key={problem} style={{ flexBasis: '100%' }}><span className="gv-pill gv-pill-warn" style={{ whiteSpace: 'normal' }}>{problem}</span></div>
+        <div key={problem} className="gv-row-wrap" style={{ flexBasis: '100%' }}>
+          <span className="gv-pill gv-pill-warn" style={{ whiteSpace: 'normal' }}>{problem}</span>
+          {signIn && problem === missing && (
+            <button type="button" className="gv-btn" onClick={() => onSignIn(signIn.kind)}>Sign-in for {signIn.name}…</button>
+          )}
+        </div>
       ))}
       <div className="gv-dest-stack" style={{ flexBasis: '100%', gap: 4 }}>
         {enabled && message !== undefined && (
@@ -328,6 +337,10 @@ export function Channels({ client, call, isConnected, changes, projects, onNotif
 }) {
   const [channels, setChannels] = useState<readonly MessagingChannel[]>([]);
   const shown = useRef(channels);
+  /** The service whose sign-in is open below. */
+  const [signInKind, setSignInKind] = usePlaceState('channels.signIn', 'slack');
+  /** How often a channel has led to the form for its sign-in. */
+  const [signInsAsked, setSignInsAsked] = useState(0);
   /** Only what is being typed; the field shows what is saved otherwise. */
   const [typedIds, setTypedIds] = usePlaceState<Readonly<Record<string, string | undefined>>>('typed.channels.senders', {});
   const typedNow = useRef(typedIds);
@@ -404,6 +417,10 @@ export function Channels({ client, call, isConnected, changes, projects, onNotif
               onTypeIds={(next) => setTypedIds((all) => ({ ...all, [channel.id]: next(all[channel.id]) }))}
               change={change}
               save={save}
+              onSignIn={(kind) => {
+                setSignInKind(kind);
+                setSignInsAsked((times) => times + 1);
+              }}
               onRemove={() => setRemoving(channel)}
             />
           ))}
@@ -413,7 +430,7 @@ export function Channels({ client, call, isConnected, changes, projects, onNotif
       <UnknownSenderMessages {...waiting} />
       <UndeliveredMessages {...waiting} />
       <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
-        <ChannelSignIns client={client} call={call} onNotify={onNotify} />
+        <ChannelSignIns client={client} call={call} kind={signInKind} onKind={setSignInKind} timesAsked={signInsAsked} onNotify={onNotify} />
       </Suspense>
       <ConfirmDialog
         open={removing !== undefined}

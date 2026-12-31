@@ -226,9 +226,18 @@ export async function startListening(call: ProgramRpcCall, { start }: ChannelLis
   return started && isConnecting !== true;
 }
 
-/** Which secrets a channel still waits for, if any. */
-export function missingSecretsText({ missingSecrets: missing = [] }: Pick<MessagingChannel, 'missingSecrets'>): string | undefined {
-  return missing.length > 0 ? `${missing.join(' and ')} ${missing.length > 1 ? 'are' : 'is'} missing` : undefined;
+/** The sign-in that a channel uses. A channel that only sends to the address of a webhook needs none. */
+export function signInOfChannel({ kind, target }: Pick<MessagingChannel, 'kind' | 'target'>): ChannelSignIn | undefined {
+  const onlySends = ['slack', 'discord', 'mattermost'].includes(kind) && /^https?:\/\/[^|]*$/i.test(target.trim());
+  return onlySends ? undefined : CHANNEL_SIGN_INS.find((signIn) => signIn.kind === kind);
+}
+
+/** What of its sign-in a channel still waits for, if anything, by the names the fields for it have. */
+export function missingSecretsText({ kind, missingSecrets: missing = [] }: Pick<MessagingChannel, 'kind' | 'missingSecrets'>): string | undefined {
+  if (missing.length === 0) return undefined;
+  const fields = CHANNEL_SIGN_INS.find((signIn) => signIn.kind === kind)?.fields ?? [];
+  const names = missing.map((key) => fields.find((field) => field.key === key)?.label.toLowerCase() ?? key);
+  return `The ${names.join(' and the ')} ${names.length > 1 ? 'are' : 'is'} missing`;
 }
 
 /** Several account IDs typed in one line. A phone number may be written with spaces. */

@@ -1,27 +1,37 @@
 /** The sign-ins of the messaging services whose channels need one of their own. */
+import { useRef } from 'react';
 import { CHANNEL_SIGN_INS, saveChannelSignIn, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
-import { usePlaceState } from '../lib/page-place.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { SignInForm } from './SignInForm.tsx';
 import { Tab } from './Tab.tsx';
 
-export function ChannelSignIns({ client, call, onNotify }: {
+export function ChannelSignIns({ client, call, kind, onKind, timesAsked, onNotify }: {
   readonly client: GoodVibesClient | null;
   /** Asks for the passkey when the host wants that. */
   readonly call: ProgramRpcCall;
+  /** The service whose sign-in is open. */
+  readonly kind: string;
+  readonly onKind: (kind: string) => void;
+  /** How often a channel has led here. Each time its form comes into view, ready to type in. */
+  readonly timesAsked: number;
   readonly onNotify: Notify;
 }) {
   const { act, isBusy } = useAct(client, onNotify);
-  const [kind, setKind] = usePlaceState('channels.signIn', CHANNEL_SIGN_INS[0]?.kind);
+  const card = useRef<HTMLDivElement>(null);
+  useOnChange([timesAsked], () => {
+    card.current?.scrollIntoView({ block: 'center' });
+    card.current?.querySelector<HTMLElement>(`[data-tab="${kind}"] input`)?.focus();
+  });
   const chosen = CHANNEL_SIGN_INS.find((signIn) => signIn.kind === kind);
   if (!chosen) return null;
   const { name } = chosen;
   return (
-    <div className="gv-card gv-dest-stack" style={{ gap: 8 }}>
+    <div ref={card} className="gv-card gv-dest-stack" style={{ gap: 8 }}>
       <div className="gv-row-between">
         <strong>Sign-in for {name}</strong>
-        <select aria-label="Messaging service" className="gv-select" value={kind} onChange={(event) => setKind(event.target.value)}>
+        <select aria-label="Messaging service" className="gv-select" value={kind} onChange={(event) => onKind(event.target.value)}>
           {CHANNEL_SIGN_INS.map((signIn) => <option key={signIn.kind} value={signIn.kind}>{signIn.name}</option>)}
         </select>
       </div>

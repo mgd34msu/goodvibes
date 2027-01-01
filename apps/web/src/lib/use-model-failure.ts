@@ -1,9 +1,10 @@
-/** Whether a level goes without the decision model that is set, because it does not answer. */
+/** Whether a level acts like another one, because no decision model answers. */
 import { useEffect, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AutonomyLevel } from '@goodvibes/contracts';
 
 interface LevelNow {
+  readonly decisionModelFails?: boolean;
   readonly fallbackActive?: boolean;
   readonly fallbackReason?: string;
   readonly effectiveLevel?: AutonomyLevel;
@@ -13,6 +14,8 @@ export interface ModelFailure {
   /** The level that counts meanwhile. */
   readonly actsLike: AutonomyLevel;
   readonly why: string;
+  /** One is set and does not answer. Having none set is no fault. */
+  readonly isFault: boolean;
 }
 
 /** @param sessionId the chat that has this level; the general one is meant without it */
@@ -32,7 +35,7 @@ export function useModelFailure({ client, isConnected, level, sessionId }: {
       const at = ++last;
       void client.call<LevelNow>('autonomy.get', sessionId ? { sessionId } : {}).then((now) => {
         if (at !== last) return;
-        setFailure(now?.fallbackActive && now.fallbackReason && now.effectiveLevel ? { actsLike: now.effectiveLevel, why: now.fallbackReason } : undefined);
+        setFailure(now?.fallbackActive && now.fallbackReason && now.effectiveLevel ? { actsLike: now.effectiveLevel, why: now.fallbackReason, isFault: now.decisionModelFails === true } : undefined);
       }, () => {});
     };
     read();

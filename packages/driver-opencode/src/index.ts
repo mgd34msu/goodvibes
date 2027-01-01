@@ -1454,6 +1454,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           const decide = async (reason: string | undefined) => {
             let decision: 'once' | 'always' | 'reject' = 'reject';
             let fromCard = false;
+            let message: string | undefined;
             const elsewhere = new AbortController();
             const waiting = AbortSignal.any([permAbortSignal, elsewhere.signal]);
             const hardDenyReadOnly =
@@ -1476,6 +1477,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
                 if (callbacks.onApprovalDetailed) {
                   const res = await callbacks.onApprovalDetailed(card, waiting);
                   decision = !res.approved ? 'reject' : res.scope === 'workspace' ? 'always' : 'once';
+                  message = res.deniedWhy;
                 } else {
                   decision = await callbacks.onApproval(card, waiting) ? 'once' : 'reject';
                 }
@@ -1484,13 +1486,13 @@ export class OpenCodeAgentDriver implements AgentDriver {
                 decision = 'reject';
               }
               openCards.delete(permId);
-              if (elsewhere.signal.aborted) return { decision: 'closed' as const, fromCard: true };
+              if (elsewhere.signal.aborted) return { decision: 'closed' as const, fromCard: true, message: undefined };
             }
             // Fence post-await allow against turn completion/abort or session close
             if (permAbortSignal.aborted || closed) {
               decision = 'reject';
             }
-            return { decision, fromCard };
+            return { decision, fromCard, ...(decision === 'reject' && message ? { message } : {}) };
           };
           let encodedPermId: string;
           try {
@@ -1505,12 +1507,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
           void answerOpenCodeRequest({
             ask: decide,
             // Answered somewhere else, there is nothing left to send.
-            reply: async ({ decision }) => (decision === 'closed' ? undefined : sendOpenCodeReply(
+            reply: async ({ decision, message }) => (decision === 'closed' ? undefined : sendOpenCodeReply(
               fetchImpl,
               `${baseClean}${path}`,
               'POST',
               headers,
-              generation === 'v2' ? { decision } : { reply: decision },
+              { ...(generation === 'v2' ? { decision } : { reply: decision }), ...(message ? { message } : {}) },
               isOver,
             )),
             fromCard: (answer) => answer.fromCard,

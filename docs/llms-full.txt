@@ -147,7 +147,7 @@ Slide live between autonomy stops with `Shift+Tab`, `/autonomy`, `/settings`, or
 | --- | --- | --- |
 | `off` | `plan` | Read-only planning & exploration; writes and mutating commands are refused. |
 | `low` | `ask` | Prompts before writes, shell execution, network egress, and admin actions. |
-| `medium` | `jev-decides` | An optional System One / Jev decision model runs what it is sure about and asks you about the rest. Without a model it acts like `max`. |
+| `medium` | `jev-decides` | An optional System One / Jev decision model runs what it is sure about and asks you about the rest. Without a model it asks you about everything but reading. |
 | `high` | `jev-decides` | The decision model decides alone and asks you only about extremely serious damage that can't be undone. Without a model it acts like `max`. |
 | `max` | `just-vibes` | Runs everything but purchases without asking, except what is on the `never-run` list, such as wiping the system, and what your own rules refuse. |
 | `yolo` | `yolo` | Like `max`, and it also skips your saved deny rules. |
@@ -540,7 +540,7 @@ The menu also opens **Purchases**, which shows [what the agent buys](autonomy-an
 - **Chats & Replies**: `/new`, `/clear`, `/switch` (`/resume`), `/rename`, `/delete`, `/fork`, `/tree`, `/undo`, `/redo`, `/retry`, `/rewind`, `/steer`, `/queue`, `/copy`, `/export`, `/search`
 - **Agents & Other Computers**: `/fleet`, `/agent`, `/delegate`, `/hosts` (`/host`: [the computers GoodVibes runs on](web-desktop-and-remote.md#other-computers-hosts): go to another one, add, change or remove one, or choose where the terminal app opens)
 - **Workspace & Checkpoints**: `/trust` and `/untrust` (trust the folder of the chat, or trust it no more), `/checkpoint [create|list|restore <id>]`, `/rollback <checkpointId>`, `/worktrees`
-- **Permissions & Secrets**: `/approve <id>`, `/deny <id>`, `/secret` (sensitive arguments are automatically redacted from command history)
+- **Permissions & Secrets**: `/approve <id>`, `/deny <id> [why]`, `/secret` (sensitive arguments are automatically redacted from command history)
 - **Plugins & System**: `/plugins` (`/plugin`: install, start, stop or remove one), `/panels` (`/panel`: open and use the pages plugins bring along), `/reload` (read plugins and lists again), `/tailscale`, `/bug`, `/status`, `/update` ([update GoodVibes](installation.md#updating); `/update check` only shows the installed and the newest version), `/quit` (`/exit`)
 
 ---
@@ -583,7 +583,8 @@ On a Mac, `Alt` is the `Option` key, and the app names it so there. Terminal typ
 | `Shift+Arrows` | Select text (`y` copy, `Esc` clear) |
 | `?` (empty message box) | Show the keys |
 | `y` / `a` / `w` / `A` / `n` (when you are asked for approval, empty message box) | Approve once / for this chat / for this project, which is this folder / always / deny |
-| `d` (when you are asked for approval, empty message box) | Show all that is asked: the whole command, and every path it deletes |
+| `N` (when you are asked for approval, empty message box) | Deny with a reason, which the agent reads |
+| `d` (when you are asked for approval, empty message box) | Show all that is asked: the whole command, and every path it deletes. The keys above answer there too |
 | A number or an answer, then `Enter` (while a question is open) | Answer it. An answer goes out as you typed it, also when it begins with `/`; `n` alone declines. `Esc` stops the reply, or `Ctrl+C` with `--inline` and `--accessible` |
 | `Ctrl+S` or click (while the agent asks for a secret) | Go to the hidden field for the secret, and back to your message. With `--inline` and `--accessible`, `Enter` on an empty line does this. With `--accessible` it does so too when another program asks a question whose answer is a secret; `--inline` shows dots for that answer |
 | `Ctrl+C` or `Ctrl+D` (empty message box) | Leave GoodVibes. What you copied last still goes on the clipboard. When that takes a moment, a line says so, and `Ctrl+C` stops it: the clipboard then keeps what it had |
@@ -944,13 +945,19 @@ The stop counts for every chat that has none of its own. A chat has its own when
 - When it isn't sure, or thinks the action goes against what you asked, there is no card: the agent is told why and looks for another way.
 - What a fixed rule notices is information for the model, not a question for you.
 
+### What a card says, and your answer
+
+A card says why you are asked. You can deny it with a reason, in the web app with **Deny With a Reason…**, in the terminal app with `N`. The agent reads what you write and goes by it, so "Use the staging server" spares you the next message. GoodVibes' own agent, Claude Code and OpenCode get it together with the refusal. Codex, Muse, Antigravity and ACP agents only know allowed and denied, so it is sent to them as your next message.
+
 ### Without a decision model
 
-With no decision model set, `medium` and `high` act like `max`. The same goes for one that is set but doesn't answer: GoodVibes waits for it once, 30 seconds at most, tells you, and goes on without it everywhere. Meanwhile it tests in the background whether the model answers, and goes back to it as soon as it does. The red line in the chat then changes to one that says the failure is past. If a managed policy allows no level as high as `max`, they act like `low` instead.
+With no decision model set, `medium` asks you about everything but reading, as `low` does, and `high` acts like `max`. The apps show which of the two holds. The card of such a question says that it is asked because no decision model is set up, and in the web app it has a button that leads to where you set one up.
+
+The same goes for one that is set but doesn't answer: GoodVibes waits for it once, 30 seconds at most, tells you, and goes on without it everywhere. Meanwhile it tests in the background whether the model answers, and goes back to it as soon as it does. The red line in the chat then changes to one that says the failure is past. If a managed policy allows no level as high as `max`, `high` asks you as well.
 
 ### Runs nobody is watching
 
-A level means the same in a run started by a schedule, a trigger, a watcher or a failed CI check as in a session you work in. Only the cards are different: nobody can answer one there, so an action that would get a card is not run. The agent is told so, and the run shows it. At `max` and `yolo`, and at `medium` and `high` without a decision model, there are no cards, so nothing is held back for that reason. At `high` only extremely serious damage is. The one card that waits for you there too is the one about a [purchase](#purchases).
+A level means the same in a run started by a schedule, a trigger, a watcher or a failed CI check as in a session you work in. Only the cards are different: nobody can answer one there, so an action that would get a card is not run. The agent is told so, and the run shows it. At `max` and `yolo`, and at `high` without a decision model, there are no cards, so nothing is held back for that reason. At `high` with one, only extremely serious damage is. At `medium` without a decision model such a run can only read, so set one up, or choose a higher level. The one card that waits for you there too is the one about a [purchase](#purchases).
 
 ### Purchases
 
@@ -1031,7 +1038,7 @@ GoodVibes asks it the same fixed questions each time, never in words of the mome
 
 - A confident no **denies**.
 - An unsure answer **asks you** at `medium`. At `high` the agent is told why and finds another way.
-- When the main model fails or hangs, the models in `decision.fallbacks` answer in its place, in order. One that hangs is left out for a while. When none answers, `medium` and `high` act like `max`, as described above.
+- When the main model fails or hangs, the models in `decision.fallbacks` answer in its place, in order. One that hangs is left out for a while. When none answers, `medium` asks you and `high` acts like `max`, as described above.
 - Calibrate local decision models with `bun scripts/calibrate.ts`.
 
 ---
@@ -1749,10 +1756,10 @@ GoodVibes v4.6.1 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 
 | Command | Description |
 | --- | --- |
-| `goodvibes setup` | Open the setup: which program and model answer, what is asked before, theme and modules |
+| `goodvibes setup` | Open the setup: which program answers, and how much it may do on its own |
 | `goodvibes auth [status\|set <KEY> [--stdin]\|delete <KEY> [--yes]\|login github-copilot\|poll github-copilot <codeId>]` | Manage encrypted credentials and OAuth device-code sign-in (reads secrets via `--stdin` or hidden TTY prompt rather than argv) |
 | `goodvibes trust [<folder>]` / `goodvibes untrust [<folder>]` | Trust a folder, or trust it no more; without a folder, the one you are in. In a folder you trust, GoodVibes' own agent follows its [`AGENTS.md` or `CLAUDE.md`](modules-and-mcp.md#instructions-of-a-project), its skills are on, and its Git hooks run when you commit |
-| `goodvibes status` | Show live daemon connectivity, cursor, mode, default driver, sessions, and active Fleet count, and the version of GoodVibes with the reason why a newer one could not be installed |
+| `goodvibes status` | Show whether the service runs, without starting it, and its autonomy level, the program for new chats, the chats and the agents at work, and the version of GoodVibes with the reason why a newer one could not be installed |
 | `goodvibes doctor [explain <tool\|cmd>\|routing\|hooks] [--strict] [--json]` | Run workspace, daemon, routing, hook, and live policy diagnostics |
 | `goodvibes service <print\|status\|check\|install\|start\|stop\|restart\|uninstall> [systemd\|launchd]` | Manage the OS user background daemon service (`systemd --user` / `launchd`) |
 | `goodvibes service refresh` | Once the running replies are finished, restart GoodVibes with the installed version |
@@ -1914,7 +1921,7 @@ GoodVibes v4.6.1 enforces defense in depth across its spine, drivers, tools, dae
 - **Bounded Shell AST Walker (`packages/policy/src/shell-ast/`)**: Every shell command is parsed through a bounded AST tokenizer and walker (`walkShellCommand`) before evaluation. It unwraps nested wrappers and execution chains (`sudo`, `env`, `sh -c`, `bash -c`, `zsh -c`, `eval`, `xargs`, `find -exec`, `parallel`, `nohup`, `nice`, `time`, `command`, `exec`, `systemd-run`, `strace`), tracks variable assignments, `$(...)` / backtick substitutions, unquoted heredocs, redirections, `cd`/`pushd` transitions, and bounded local script reads, failing conservatively on opaque control flow.
 - **`ProductReachProbe` (`packages/policy/src/product-reach.ts`)**: Inspects parsed programs, path candidates, container bind mounts, `tar`/`rsync`/`socat`/remote-shell arguments, inline interpreters, and environment mutations to prevent untrusted commands from reaching or modifying GoodVibes state directories (`~/.goodvibes/`), vault files, daemon credentials, or policy configuration.
 - **Owner & Built-In `never-run` Hard Safety Rail**: Built-in catastrophic patterns (`rm -rf /`, `rm -rf ~`, fork bombs, `mkfs`, raw block-device `dd` / redirection, `chmod -R 777 /`) and owner-registered `permissions.neverRun` patterns are unconditionally denied **across every autonomy level — including `yolo`**.
-- **Model-Agnostic Decisions System**: Supports hosted Jev or any self-hosted System One-compatible decision model, with others that answer in its place in a set order. At `medium` a confident no denies and an unsure answer asks you. At `high` the model decides alone and asks you only about extremely serious damage that can't be undone. `max` and `yolo` use no model. With no decision model set, or while it doesn't answer, `medium` and `high` act like `max`. See [Autonomy Slider & Permissions](autonomy-and-permissions.md).
+- **Model-Agnostic Decisions System**: Supports hosted Jev or any self-hosted System One-compatible decision model, with others that answer in its place in a set order. At `medium` a confident no denies and an unsure answer asks you. At `high` the model decides alone and asks you only about extremely serious damage that can't be undone. `max` and `yolo` use no model. With no decision model set, or while it doesn't answer, `medium` asks you about everything but reading, and `high` acts like `max`. See [Autonomy Slider & Permissions](autonomy-and-permissions.md).
 - **Deletions By Their Actual Path**: At every level, `yolo` included, a deletion that names its target by a wildcard, a `{…}` pattern, a variable, a `$(...)` or a loop value, or that doesn't show it at all (`find -delete`, `xargs rm`, `git clean -fd`), is not run. The same goes for deletions in Python, JavaScript, Perl, Ruby and PHP code in the command. The agent is told to name the paths. The real location, with links followed, is checked against the `never-run` list.
 - **Managed Policy & Tiered Durable Permission Rules**: Immutable operator/enterprise policy ceilings (`managed-policy.ts`) layer above session settings. What you allow for a chat, a project or always is kept in SQLite (`permission_rules`) and never covers more than the card said: commands with the same first two words, exactly one command, a website, a file, or a tool with its target. An answer about a command on an SSH host counts for that host only.
 - **Persistent Taint & Exposure Boundaries**: Reading untrusted external content (web fetch, browser pages, email, MCP tool outputs) records a durable SQLite `session_exposure` entry (`ExposureTracker` and `UntrustedContentLedger`) that survives daemon restarts and propagates via `exposure.inherit` to forked sessions and spawned child subagents until explicitly cleared by the owner (`exposure.clear`) or a fresh session is started. It has no limit on the number of sources. It labels what comes from outside and is no reason by itself to ask, refuse or lock a session.
@@ -2000,13 +2007,13 @@ Some things in GoodVibes look unusual at first and are meant that way. This page
 
 ## How Much the Agent Does by Itself
 
-### `medium` and `high` act like `max` without a decision model
+### Without a decision model `medium` asks you, and `high` acts like `max`
 
-At these two levels the decision model is what decides. While none is set, or the one you set doesn't answer, the agent's actions run without a card, as at `max`. The `never-run` list and your own deny rules still refuse.
+At these two levels the decision model is what decides. While none is set, or the one you set doesn't answer, `medium` asks you about everything but reading. At `high` the agent's actions run without a card. The `never-run` list and your own deny rules refuse at both.
 
-- **Why**: GoodVibes has to work on the day you install it, and go on working when a model fails. Asking you about everything instead would be `low` under another name, and stopping would make a decision model a requirement.
-- **How you notice**: The level below the message box of the web app says so when you point at it. When a model you have set fails, the level reads `Auto: Med → Max`, and a red line in the chat says why.
-- **What you can set**: `low` asks you before each action. A decision model is set in the settings, under **Autonomy**. See [Without a decision model](autonomy-and-permissions.md#without-a-decision-model).
+- **Why**: `medium` is the level you begin with, and it promises that what is unsure is put to you. Without a model everything is unsure. Whoever picks `high` has said that the agent is to decide alone, and asking about everything would be the opposite of that.
+- **How you notice**: The level below the message box of the web app and in the bottom line of the terminal app says so, and so does each card. When a model you have set fails, a red line in the chat says why.
+- **What you can set**: A decision model, in the web app under **Settings → Permissions → Decision model**, in the terminal app under **Decision Model** in `/settings`. Without one, `high` or `max` lets the agent work without asking. See [Without a decision model](autonomy-and-permissions.md#without-a-decision-model).
 
 ### One level for all chats
 
@@ -2201,7 +2208,7 @@ After importing:
 - `/exposure [clear]` — What this chat has read from outside: see it or empty the list (permissions)
 - `/rules [list|add <allow|deny> <tool> [workspace|always]|revoke <id>]` — The rules that allow or deny: see, add or remove one (permissions)
 - `/approve <id> [once|session|workspace|always]` — Approve what the agent asks for (permissions)
-- `/deny <id>` — Deny what the agent asks for (permissions)
+- `/deny <id> [why]` — Deny what the agent asks for (permissions)
 - `/trust [path]` — Trust a folder, this one when you name none (permissions)
 - `/untrust [path]` — Trust a folder no more, this one when you name none (permissions)
 - `/diff` — What changed in this folder: review, stage, revert and commit it (workspace)
@@ -2236,7 +2243,7 @@ After importing:
 - `/plugins [status|reload [<id>]|unload <id>]` — Plugins: install, start, stop or remove one (modules)
 - `/panels [panelId] [actionId]` — The pages plugins bring with them (modules)
 - `/hosts [nodeId|url]` — The machines GoodVibes runs on: see them or go to another one (fleet)
-- `/status` — Whether GoodVibes is connected, its permission mode and its program (system)
+- `/status` — Whether GoodVibes is connected, the autonomy of this chat and the program for new ones (system)
 - `/quit` — Leave GoodVibes (system)
 
 ## Built-In Native Model Providers (54)

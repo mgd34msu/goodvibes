@@ -10,7 +10,7 @@ import { levelCountsFor } from '@goodvibes/client-runtime';
 import { lazy } from '../lib/lazy-part.ts';
 import { YOLO_MESSAGE } from '../lib/permission-mode-guard.ts';
 import type { ModelFailure } from '../lib/use-model-failure.ts';
-import { WARNING } from './FormField.tsx';
+import { NOTE, WARNING } from './FormField.tsx';
 
 const ConfirmDialog = lazy(() =>
   import('./Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })),
@@ -229,7 +229,7 @@ export function AutonomySlider(props: {
         <div className="gv-muted" style={{ fontSize: 12 }}>
           {spec.description} {levelCountsFor(props.isOfChat)}
         </div>
-        {props.failure && <div role="status" style={WARNING}>{props.failure.why}</div>}
+        {props.failure && <div role="status" style={props.failure.isFault ? WARNING : NOTE}>{props.failure.why}</div>}
       </div>
 
       {pendingYolo && (

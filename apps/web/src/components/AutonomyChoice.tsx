@@ -34,7 +34,7 @@ export function AutonomyChoice({ level, isOfChat, failure, chatKey, isOff, onCha
         type="button"
         className="gv-composer-model-btn gv-composer-autonomy-btn"
         title={`Autonomy: ${spec.label}. ${failure?.why ?? spec.description}`}
-        style={failure && { color: 'var(--warn)' }}
+        style={failure?.isFault ? { color: 'var(--warn)' } : undefined}
         aria-haspopup="dialog"
         disabled={isOff}
         onClick={() => setIsOpen(true)}

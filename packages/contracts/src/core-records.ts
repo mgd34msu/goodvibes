@@ -444,8 +444,12 @@ export const ApprovalRecordSchema = z.object({
   covers: z.string().optional(),
   /** The program that asks, and its subagent if known. */
   askedBy: z.string().optional(),
-  /** The program's own reason. */
+  /** Why it is asked: the program's own reason, or the rule that has you confirm it. */
   reason: z.string().optional(),
+  /** It is asked because no decision model is set up. */
+  needsDecisionModel: z.literal(true).optional(),
+  /** You can say why you refuse. The agent reads it with the answer, or as your message when its program knows only "allow" and "deny". */
+  takesWhy: z.enum(['with-answer', 'as-message']).optional(),
   folder: z.string().optional(),
   /** What `detail` holds. */
   detailKind: ApprovalDetailKindSchema.optional(),

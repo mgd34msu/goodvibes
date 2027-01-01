@@ -6,6 +6,7 @@ import {
   answerValues,
   askQuestions,
   canShowMcpPrompt,
+  deniedByUser,
   doneOrAborted,
   mcpPromptAnswer,
   mcpPromptRequest,
@@ -232,7 +233,7 @@ export function claudeRequestHandlers(context: ClaudeRequestContext): ClaudeRequ
     });
     if (!outcome) return refuse(REFUSED.unasked, asker);
     if (!outcome.approved) {
-      const words = [outcome.reason, outcome.additionalContext].map((said) => said?.trim()).filter(Boolean).join(' — ');
+      const words = [outcome.deniedWhy ? deniedByUser('this', outcome.deniedWhy) : outcome.reason, outcome.additionalContext].map((said) => said?.trim()).filter(Boolean).join(' — ');
       return refuse(words || REFUSED.byUser);
     }
     const isForSession = mayMakeRules && outcome.scope === 'session';

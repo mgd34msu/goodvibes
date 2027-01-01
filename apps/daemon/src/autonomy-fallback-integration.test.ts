@@ -773,7 +773,7 @@ describe('& + model-free autonomy fallback', () => {
     }
   });
 
-  test('Medium and High act like Max without a decision model, silently when none is set and with one note while a set one fails', async () => {
+  test('without a decision model Medium asks and High acts like Max, silently when none is set and with one note while a set one fails', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-mk-autonomy-'));
     const dataDir = join(dir, 'data');
     const wsDir = join(dir, 'ws');
@@ -833,18 +833,20 @@ describe('& + model-free autonomy fallback', () => {
         readonly effectiveLevel: string;
         readonly decisionModelAvailable: boolean;
         readonly fallbackActive: boolean;
+        readonly decisionModelFails?: boolean | undefined;
         readonly fallbackReason?: string | undefined;
       };
 
-      // Without a decision model Medium (the default) and High act like Max, and nothing warns about it.
+      // Without a decision model Medium (the default) asks, which the apps say, and High acts like Max. Neither is a fault.
       const medGet = await callRpc<AutonomyGetResult>(daemon.url, daemon.token, 'autonomy.get', {});
       expect(medGet.ok).toBe(true);
       expect(medGet.result?.level).toBe('medium');
       expect(medGet.result?.configuredLevel).toBe('medium');
-      expect(medGet.result?.effectiveLevel).toBe('max');
+      expect(medGet.result?.effectiveLevel).toBe('low');
       expect(medGet.result?.decisionModelAvailable).toBe(false);
-      expect(medGet.result?.fallbackActive).toBe(false);
-      expect(medGet.result?.fallbackReason).toBe('No decision model is set, so Medium and High act like Max.');
+      expect(medGet.result?.fallbackActive).toBe(true);
+      expect(medGet.result?.decisionModelFails).toBeUndefined();
+      expect(medGet.result?.fallbackReason).toBe('No decision model is set, so Medium asks you about everything but reading, and High acts like Max.');
 
       await callRpc(daemon.url, daemon.token, 'autonomy.set', { level: 'high' });
       const highGet = await callRpc<AutonomyGetResult>(daemon.url, daemon.token, 'autonomy.get', {});
@@ -885,8 +887,8 @@ describe('& + model-free autonomy fallback', () => {
         await callRpc(daemon.url, daemon.token, 'autonomy.set', { level: lvl });
         await runTurn(`test ${lvl}`);
       }
-      expect(approvalResults.map((r) => r.approved)).toEqual([true, true]);
-      expect(cards).toBe(0);
+      expect(approvalResults.map((r) => r.approved)).toEqual([false, true]);
+      expect(cards).toBe(1);
       expect(failureNotes).toEqual([]);
 
       // A decision model that is set and fails: the same, said once and not for every action.
@@ -913,15 +915,15 @@ describe('& + model-free autonomy fallback', () => {
         await runTurn('test failing judge');
         await runTurn('test failing judge again');
         expect(approvalResults.map((r) => r.approved)).toEqual([true, true]);
-        expect(cards).toBe(0);
+        expect(cards).toBe(1);
         expect(failureNotes).toHaveLength(1);
         const failingGet = await callRpc<AutonomyGetResult>(daemon.url, daemon.token, 'autonomy.get', {});
-        expect(failingGet.result).toMatchObject({ effectiveLevel: 'max', decisionModelAvailable: false, fallbackActive: true });
+        expect(failingGet.result).toMatchObject({ effectiveLevel: 'max', decisionModelAvailable: false, decisionModelFails: true, fallbackActive: true });
 
         // Once that is over, the chat says so where it said that the model fails.
         await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'decision.baseUrl', value: '' });
         expect(daemon.sink.listNotes(sess.id)).toMatchObject([
-          { tone: 'plain', text: 'For a time the decision model did not answer, and Medium and High acted like Max.' },
+          { tone: 'plain', text: 'For a time the decision model did not answer. Medium asked you about everything but reading, and High acted like Max.' },
         ]);
       } finally {
         failingJudgeServer.stop(true);

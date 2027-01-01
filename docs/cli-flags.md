@@ -22,10 +22,10 @@ GoodVibes v4.6.1 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 
 | Command | Description |
 | --- | --- |
-| `goodvibes setup` | Open the setup: which program and model answer, what is asked before, theme and modules |
+| `goodvibes setup` | Open the setup: which program answers, and how much it may do on its own |
 | `goodvibes auth [status\|set <KEY> [--stdin]\|delete <KEY> [--yes]\|login github-copilot\|poll github-copilot <codeId>]` | Manage encrypted credentials and OAuth device-code sign-in (reads secrets via `--stdin` or hidden TTY prompt rather than argv) |
 | `goodvibes trust [<folder>]` / `goodvibes untrust [<folder>]` | Trust a folder, or trust it no more; without a folder, the one you are in. In a folder you trust, GoodVibes' own agent follows its [`AGENTS.md` or `CLAUDE.md`](modules-and-mcp.md#instructions-of-a-project), its skills are on, and its Git hooks run when you commit |
-| `goodvibes status` | Show live daemon connectivity, cursor, mode, default driver, sessions, and active Fleet count, and the version of GoodVibes with the reason why a newer one could not be installed |
+| `goodvibes status` | Show whether the service runs, without starting it, and its autonomy level, the program for new chats, the chats and the agents at work, and the version of GoodVibes with the reason why a newer one could not be installed |
 | `goodvibes doctor [explain <tool\|cmd>\|routing\|hooks] [--strict] [--json]` | Run workspace, daemon, routing, hook, and live policy diagnostics |
 | `goodvibes service <print\|status\|check\|install\|start\|stop\|restart\|uninstall> [systemd\|launchd]` | Manage the OS user background daemon service (`systemd --user` / `launchd`) |
 | `goodvibes service refresh` | Once the running replies are finished, restart GoodVibes with the installed version |

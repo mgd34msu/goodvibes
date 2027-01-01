@@ -46,6 +46,8 @@ import {
   secretPromptIn,
   suggestedNextMessage,
   whyNotDone,
+  needsGuide,
+  NO_LOCAL_MODEL,
   type ClientRuntimeState,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
@@ -55,6 +57,7 @@ import {
   acpSelection,
   beforeQuestions,
   isAgentGone,
+  NO_MODEL_YET,
   PROGRAM_NAMES,
   programKey,
   type ApprovalRecord,
@@ -148,6 +151,7 @@ import {
   savePersistedTurnFailures,
 } from '../lib/turn-failure.ts';
 import { useBegunMention } from '../lib/use-mention-input.ts';
+import { useCanAnswer } from '../lib/use-can-answer.ts';
 import { useModelFailure } from '../lib/use-model-failure.ts';
 import { useModelOptions } from '../lib/use-model-options.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
@@ -195,6 +199,7 @@ const BranchCompareDrawer = lazy(() =>
 const FileMentionList = lazy(() =>
   import('./FileMentionList.tsx').then((m) => ({ default: m.FileMentionList })),
 );
+const ModelGuide = lazy(() => import('./ModelGuide.tsx'));
 const ModelPicker = lazy(() =>
   import('./ModelPicker.tsx').then((m) => ({ default: m.ModelPicker })),
 );
@@ -796,6 +801,7 @@ export function ChatView(props: {
     scope?: 'once' | 'session' | 'workspace' | 'always',
     allowNetworkOnce?: boolean,
     answers?: readonly ApprovalAnswer[],
+    reason?: string,
   ): Promise<void> => {
     const reqClient = client;
     if (!reqClient || inFlightApprovalIdsRef.current.has(approvalId)) return;
@@ -809,6 +815,7 @@ export function ChatView(props: {
         ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
         ...(allowNetworkOnce ? { scope: 'once', allowNetworkOnce: true } : scope ? { scope } : {}),
         ...(answers ? { answers } : {}),
+        ...(reason ? { reason } : {}),
       });
       if (approved && !unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
         onNotify(answers ? 'Answer sent' : approvedText(res?.scope), 'success');
@@ -1488,6 +1495,35 @@ export function ChatView(props: {
     else setSignInTo(program);
   };
 
+  const chooseProgram = async (driverId: DriverId): Promise<void> => {
+    const sessionId = activeSessionId ?? await onEnsureSession();
+    if (!sessionId || !client) return;
+    try {
+      await callWithStepUp('session.update', { sessionId, driverId });
+      if (hasEverything) await callWithStepUp('settings.set', { key: 'drivers.default', value: driverId }).catch(() => {});
+    } catch (err) {
+      notifyRpcErr(err);
+    }
+  };
+
+  const answering = useCanAnswer({ client, isConnected: connection === 'connected', driverId: activeDriverId, model: activeSession?.model, sessionId: activeSessionId });
+  const modelGuide = (isKept: boolean): ReactNode => (
+    <Suspense fallback={null}>
+      <ModelGuide
+        client={client}
+        programs={drivers}
+        isKept={isKept}
+        onSendNow={isKept && answering?.canAnswer && !retryingTurn ? () => void handleRetryFailedTurn() : undefined}
+        onUse={(driverId) => void chooseProgram(driverId)}
+        onSetUp={hasEverything ? (row) => {
+          if (row === 'local') onNotify(NO_LOCAL_MODEL, 'info');
+          onOpenSettings('providers', row);
+        } : undefined}
+        onProblem={notifyRpcErr}
+      />
+    </Suspense>
+  );
+
   const greeting = useMemo(() => {
     const hour = new Date().getHours();
     if (hour < 12) return 'Good morning';
@@ -1569,7 +1605,7 @@ export function ChatView(props: {
     return {
       reply, display,
       isAbove: reply !== undefined && messages.at(-1) !== lastAsked,
-      card: (
+      card: errorText === NO_MODEL_YET && activeDriverId === 'native' ? modelGuide(true) : (
         <TurnFailureRow
           errorText={errorText}
           retrying={retryingTurn}
@@ -1959,6 +1995,9 @@ export function ChatView(props: {
                 {app.detail && <pre className="gv-code">{app.detail}</pre>}
                 {app.folder && <div className="gv-muted" style={{ fontSize: 12 }}>Folder: {app.folder}</div>}
                 {app.reason && <div className="gv-muted" style={{ fontSize: 12 }}>Reason: {app.reason}</div>}
+                {app.needsDecisionModel && hasEverything && (
+                  <button type="button" className="gv-btn" style={{ alignSelf: 'flex-start' }} onClick={() => onOpenSettings('permissions', 'decision-model')}>Set Up a Decision Model</button>
+                )}
                 <ApprovalNetwork approval={app} />
                 {app.covers && (
                   <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>Longer answers cover: {app.covers}</div>
@@ -2406,18 +2445,7 @@ export function ChatView(props: {
                 programs={drivers}
                 className="gv-composer-harness-select"
                 value={activeDriverId}
-                onChange={(nextDriver) => {
-                  void (async () => {
-                    const sid = activeSessionId ?? await onEnsureSession();
-                    if (!sid || !client) return;
-                    try {
-                      await callWithStepUp('session.update', { sessionId: sid, driverId: nextDriver });
-                      if (hasEverything) await callWithStepUp('settings.set', { key: 'drivers.default', value: nextDriver }).catch(() => {});
-                    } catch (err) {
-                      notifyRpcErr(err);
-                    }
-                  })();
-                }}
+                onChange={(nextDriver) => void chooseProgram(nextDriver)}
               />
               {activeDriverId === 'acp' && (
                 <select
@@ -2525,14 +2553,15 @@ export function ChatView(props: {
           </div>
         </div>
 
-        {isNewChat && isAssistants && (
+        {isNewChat && needsGuide(answering) && modelGuide(false)}
+        {isNewChat && !needsGuide(answering) && isAssistants && (
           <div className="gv-suggestions">
             {ASSISTANT_SUGGESTIONS.map(([label, text]) => (
               <button key={label} type="button" className="gv-suggestion-chip" onClick={() => { setComposer(text); messageField()?.focus(); }}>{label}</button>
             ))}
           </div>
         )}
-        {isNewChat && !isAssistants && (
+        {isNewChat && !needsGuide(answering) && !isAssistants && (
           <div className="gv-suggestions">
             <button
               type="button"

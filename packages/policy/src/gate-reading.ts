@@ -165,15 +165,21 @@ export function describeModelUnavailableReason(
   return 'decision-model-error';
 }
 
+/** How Medium and High act while no decision model answers, for the end of a sentence. */
+export const levelsWithoutModel = (high: 'max' | 'low'): string => high === 'max'
+  ? 'Medium asks you about everything but reading, and High acts like Max'
+  : 'Medium and High ask you about everything but reading';
+
 /** What the user is told when the decision model that is set stops answering, and how Medium and High act meanwhile. */
-export function modelFailureText(reason: string, level: 'max' | 'low'): string {
+export function modelFailureText(reason: string, high: 'max' | 'low'): string {
   const why = isJudgmentFailureReason(reason) ? JUDGMENT_FAILURE_REASONS[reason] : `The decision model did not answer (${reason}).`;
-  return `${why} Until it answers again, Medium and High act like ${level === 'max' ? 'Max' : 'Low'}.`;
+  return `${why} Until it answers again, ${levelsWithoutModel(high)}.`;
 }
 
 /** What stands there instead once that is over. */
-export const pastModelFailure = (level: 'max' | 'low'): string =>
-  `For a time the decision model did not answer, and Medium and High acted like ${level === 'max' ? 'Max' : 'Low'}.`;
+export const pastModelFailure = (high: 'max' | 'low'): string => high === 'max'
+  ? 'For a time the decision model did not answer. Medium asked you about everything but reading, and High acted like Max.'
+  : 'For a time the decision model did not answer, and Medium and High asked you about everything but reading.';
 
 const MUTATING_FETCH_BODY_KEYS: ReadonlySet<string> = new Set([
   'body',

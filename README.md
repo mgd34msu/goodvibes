@@ -142,7 +142,7 @@ Slide live between autonomy stops with `Shift+Tab`, `/autonomy`, `/settings`, or
 | --- | --- | --- |
 | `off` | `plan` | Read-only planning & exploration; writes and mutating commands are refused. |
 | `low` | `ask` | Prompts before writes, shell execution, network egress, and admin actions. |
-| `medium` | `jev-decides` | An optional System One / Jev decision model runs what it is sure about and asks you about the rest. Without a model it acts like `max`. |
+| `medium` | `jev-decides` | An optional System One / Jev decision model runs what it is sure about and asks you about the rest. Without a model it asks you about everything but reading. |
 | `high` | `jev-decides` | The decision model decides alone and asks you only about extremely serious damage that can't be undone. Without a model it acts like `max`. |
 | `max` | `just-vibes` | Runs everything but purchases without asking, except what is on the `never-run` list, such as wiping the system, and what your own rules refuse. |
 | `yolo` | `yolo` | Like `max`, and it also skips your saved deny rules. |

@@ -33,6 +33,7 @@ import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { useOtherMachines } from '../lib/machines.ts';
 import { usePlaceState } from '../lib/page-state.ts';
 import { folderPlaces, projectPlaces, useProjectOfForm } from '../lib/form-project.ts';
+import { useModelFailure } from '../lib/use-model-failure.ts';
 import { countOf, isRead, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -356,6 +357,11 @@ export function AutomationView(props: {
   useReadingByItself(client, state.connection === 'connected', news, (why) => void loadTab(why), tab);
   const isTabOff = offTab === tab || readings[tab]?.isOff === true;
   const shown = client && isTabOff ? undefined : tab;
+  const modelFailure = useModelFailure({
+    client,
+    isConnected: state.connection === 'connected' && (shown === 'schedules' || shown === 'triggers' || shown === 'watchers'),
+    level: state.autonomyLevel,
+  });
   const workflowPart = { client, hostId, machines: otherMachines, onSaved: () => loadTab(), onNotify };
 
   return (
@@ -400,6 +406,11 @@ export function AutomationView(props: {
         </ModuleOffNotice>
       )}
         <>
+          {modelFailure?.actsLike === 'low' && (shown === 'schedules' || shown === 'triggers' || shown === 'watchers') && (
+            <div className="gv-muted" role="note" style={{ fontSize: 12 }}>
+              What starts here can only read for now: no decision model answers, and nobody is there to be asked. With one, or at a higher autonomy level, it can do its work.
+            </div>
+          )}
           {shown === 'watchers' && (
             <ProgramSwitches
               title="Schedules and Watchers"

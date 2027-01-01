@@ -217,6 +217,8 @@ export interface DriverApprovalOutcome {
   readonly reason?: string | undefined;
   /** The user said no; it is missing when something else refused. */
   readonly deniedByUser?: true | undefined;
+  /** What the user said with it. */
+  readonly deniedWhy?: string | undefined;
   /** The user approved exactly this call; it is missing when something else let it run. */
   readonly confirmedByUser?: true | undefined;
   readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
@@ -225,7 +227,10 @@ export interface DriverApprovalOutcome {
 }
 
 /** What the row of a call says that the user denied. */
-export const DENIED_BY_YOU = 'You denied this.';
+export const deniedByYou = (why: string | undefined): string => (why ? `You denied this: ${why}` : 'You denied this.');
+
+/** What the agent reads of it. */
+export const deniedByUser = (what: string, why: string | undefined): string => `The user denied ${what}${why ? `, and says: ${why}` : '.'}`;
 
 /** What one request to a model used. */
 export interface RequestTokens {

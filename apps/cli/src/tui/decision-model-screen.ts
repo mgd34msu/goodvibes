@@ -284,13 +284,13 @@ class DecisionModelScreen extends PagesScreen<DecisionPage> {
   }
 
   private mainView(settings: DecisionModelSettings): View {
-    const { fallbackReason, fallbackActive } = this.tui.decisionModel;
+    const { fallbackReason, decisionModelFails } = this.tui.decisionModel;
     return {
       title: '',
       lines: [
         ...(this.problem ? [{ text: this.problem, isWarning: true }] : []),
         { text: 'At Medium and High it decides what the agent may do without asking you.' },
-        ...(fallbackReason ? [{ text: fallbackReason, isWarning: fallbackActive }] : []),
+        ...(fallbackReason ? [{ text: fallbackReason, isWarning: decisionModelFails }] : []),
       ],
       rows: [
         ...this.targetRows('main', settings, settings.main),

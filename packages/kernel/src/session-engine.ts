@@ -283,6 +283,7 @@ export interface AskOwnerInput {
   readonly detailKind?: ApprovalDetailKind | undefined;
   readonly folder?: string | undefined;
   readonly reason?: string | undefined;
+  readonly takesWhy?: ApprovalRecord['takesWhy'];
   readonly askedBy: string;
   readonly scopes: readonly ApprovalScope[];
   readonly questions?: readonly ApprovalQuestion[] | undefined;
@@ -296,6 +297,8 @@ export interface AskOwnerResult {
   readonly answered?: true | undefined;
   readonly scope: ApprovalScope;
   readonly reason?: string | undefined;
+  /** What the user said with the refusal. */
+  readonly deniedWhy?: string | undefined;
   readonly answers?: readonly ApprovalAnswer[] | undefined;
 }
 
@@ -307,6 +310,8 @@ interface OwnerOutcome {
   readonly inAdvance?: boolean | undefined;
   /** Why a call was refused that nobody has looked at. */
   readonly whyRefused?: string | undefined;
+  /** What the user said with the refusal. */
+  readonly deniedWhy?: string | undefined;
   readonly scope: ApprovalScope;
   readonly ownerApproval?: OwnerApproval | undefined;
   readonly allowNetworkOnce?: boolean | undefined;
@@ -538,14 +543,14 @@ export class SessionEngine {
   endModelFailure(): void {
     if (this.disposed || this.sink.isClosed() || this.policy.isModelFailing()) return;
     this.modelFailureShown.clear();
-    this.sink.changeFailureNotes(pastModelFailure(this.policy.levelWithoutModel()));
+    this.sink.changeFailureNotes(pastModelFailure(this.policy.highWithoutModel()));
   }
 
   private showModelFailure(sessionId: string, reason: string): void {
     const shownIn = this.userSessionOf(sessionId);
     if (this.modelFailureShown.has(shownIn)) return;
     this.modelFailureShown.add(shownIn);
-    this.sink.addFailureNote(shownIn, modelFailureText(reason, this.policy.levelWithoutModel()));
+    this.sink.addFailureNote(shownIn, modelFailureText(reason, this.policy.highWithoutModel()));
   }
 
   /** Dynamically wire or clear the predicate indicating whether a session is terminated (e.g. via `fleet.kill` / `fleet.interrupt` / `fleet.stop`). */
@@ -831,8 +836,8 @@ export class SessionEngine {
   }
 
   /** The level one session runs at: its own, else the global one, within the managed policy. */
-  effectiveAutonomyLevel(sessionId: string): AutonomyLevel {
-    const overrides = this.getSessionOverrides(sessionId);
+  effectiveAutonomyLevel(sessionId: string | undefined): AutonomyLevel {
+    const overrides = sessionId === undefined ? undefined : this.getSessionOverrides(sessionId);
     return this.policy.clampAutonomyLevel(
       overrides?.autonomyLevel
         ?? (overrides?.permissionMode ? permissionModeToAutonomyLevel(overrides.permissionMode) : this.sink.getAutonomyLevel()),
@@ -2339,12 +2344,15 @@ export class SessionEngine {
      * when the one before is answered. `true` when there was one, whose answer can hold for this call too.
      */
     readonly cardTurn?: (() => Promise<boolean>) | undefined;
+    readonly takesWhy?: ApprovalRecord['takesWhy'];
   }): Promise<{
     readonly allowed: boolean;
     readonly scope: ApprovalScope;
     readonly reason: string;
     /** The user said no on the card; it is missing when something else refused, or when the card went away unanswered. */
     readonly deniedByUser?: true | undefined;
+    /** What the user said with it. */
+    readonly deniedWhy?: string | undefined;
     /** The user approved exactly this call, on its card or for longer before. It is missing when a level or a wider rule let it run. */
     readonly confirmedByUser?: true | undefined;
     readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
@@ -2570,7 +2578,7 @@ export class SessionEngine {
     const runsLikeMax = decision.action === 'allow' && decision.modelUnavailableReason !== undefined;
     if (!this.policy.isModelFailing()) {
       if (this.modelFailureShown.size > 0) this.endModelFailure();
-    } else if (decision.action === 'allow' && decision.modelUnavailableReason !== undefined) {
+    } else if (decision.action !== 'deny' && decision.modelUnavailableReason !== undefined) {
       this.showModelFailure(input.sessionId, decision.modelUnavailableReason);
     }
     if (decision.action === 'deny') return { allowed: false, scope: 'once', reason: decision.reason, ...hookExtras };
@@ -2612,7 +2620,9 @@ export class SessionEngine {
       return {
         allowed: false,
         scope: 'once',
-        reason: `Not run: it needs the user's approval, and they can't be asked here. ${decision.reason}`,
+        reason: `Not run: it needs the user's approval, and they can't be asked here. ${decision.modelUnavailableReason === 'unconfigured'
+          ? 'No decision model is set up that could decide instead. With one, or at a higher autonomy level, it can run.'
+          : decision.reason}`,
         needsApproval: true,
         ...hookExtras,
       };
@@ -2677,6 +2687,9 @@ export class SessionEngine {
       ...(decision.detectedDestinations?.length ? { detectedDestinations: [...decision.detectedDestinations] } : {}),
       ...(decision.deletes && decision.deletes.length > MAX_PATHS_NAMED ? { deletes: [...decision.deletes] } : {}),
       covers: keep.covers,
+      reason: decision.reason,
+      ...(decision.modelUnavailableReason === 'unconfigured' ? { needsDecisionModel: true as const } : {}),
+      takesWhy: input.takesWhy ?? 'with-answer',
       scopes: [...APPROVAL_SCOPES],
       status: 'pending',
       createdAt: Date.now(),
@@ -2702,7 +2715,7 @@ export class SessionEngine {
       reason: outcome.approved
         ? (grantedNetworkOnce ? 'Approved once with network by owner.' : 'Approved by owner.')
         : outcome.whyRefused ?? (outcome.answered ? 'The user denied this.' : OVER_BEFORE_ANSWER),
-      ...(!outcome.approved && outcome.answered && outcome.whyRefused === undefined ? { deniedByUser: true } : {}),
+      ...(!outcome.approved && outcome.answered && outcome.whyRefused === undefined ? { deniedByUser: true, deniedWhy: outcome.deniedWhy } : {}),
       ...(outcome.approved && !outcome.inAdvance && isCallOnCard ? { confirmedByUser: true } : {}),
       ...hookExtras,
       ...(grantedNetworkOnce
@@ -2757,6 +2770,7 @@ export class SessionEngine {
       ...(input.detailKind ? { detailKind: input.detailKind } : {}),
       ...(input.folder ? { folder: input.folder } : {}),
       ...(input.reason ? { reason: input.reason } : {}),
+      ...(input.takesWhy ? { takesWhy: input.takesWhy } : {}),
       askedBy: input.askedBy,
       scopes: [...input.scopes],
       ...(input.questions ? { questions: [...input.questions] } : {}),
@@ -2790,6 +2804,7 @@ export class SessionEngine {
       ...(outcome.answered ? { answered: true } : {}),
       scope: outcome.scope,
       ...(outcome.whyRefused !== undefined ? { reason: outcome.whyRefused } : {}),
+      deniedWhy: outcome.deniedWhy,
       ...(outcome.answers !== undefined ? { answers: outcome.answers } : {}),
     };
   }
@@ -2952,6 +2967,7 @@ export class SessionEngine {
       ...(sessionClosed ? {} : { answered: true }),
       ...(options?.inAdvance ? { inAdvance: true } : {}),
       ...(options?.inAdvance && !effectiveApproved ? { whyRefused: options.reason ?? 'Nobody was asked about this.' } : {}),
+      ...(!options?.inAdvance && !effectiveApproved && !sessionClosed ? { deniedWhy: options?.reason?.trim() || undefined } : {}),
       scope: effectiveScope,
       ...(ownerApproval !== undefined ? { ownerApproval } : {}),
       ...(allowNetworkOnce ? { allowNetworkOnce: true } : {}),

@@ -9,6 +9,8 @@ const EXTRA_FIELDS = [
   'covers',
   'askedBy',
   'reason',
+  'needsDecisionModel',
+  'takesWhy',
   'folder',
   'detailKind',
   'scopes',

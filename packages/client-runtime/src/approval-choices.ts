@@ -32,6 +32,10 @@ export function approvalSummary({ summary, detail, detailKind }: Pick<ApprovalRe
   return [begin.startsWith('Starting') ? 'In the background' : '', deletes].filter(Boolean).join('. ');
 }
 
+/** Why it is asked, for an app that can't put a button beside it. */
+export const approvalReasonText = ({ reason, needsDecisionModel }: Pick<ApprovalRecord, 'reason' | 'needsDecisionModel'>): string | undefined =>
+  reason && `Reason: ${reason}${needsDecisionModel ? ' You can set one up in the settings, under Decision Model.' : ''}`;
+
 /** Whether the command will have the network. Nothing for a card where that is no question. */
 export function approvalNetworkText(
   record: Pick<ApprovalRecord, 'networkIsolated' | 'networkIsolationUnavailable' | 'detectedDestinations'>,

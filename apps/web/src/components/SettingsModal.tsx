@@ -483,7 +483,8 @@ export function SettingsModal(props: {
   const filteredModules = modules.filter((m) => !q || m.name.toLowerCase().includes(q) || m.description.toLowerCase().includes(q) || m.id.includes(q));
   const { initialRow } = props;
   const wantedProgram = initialRow === undefined ? undefined : programOfKey(initialRow);
-  const goneProvider = !wantedProgram && isRead(readings['providers']) && !providers.some(({ id }) => id === initialRow) ? initialRow : undefined;
+  const isPartWanted = initialRow === 'keys' || initialRow === 'local' || initialRow === 'decision-model';
+  const goneProvider = !wantedProgram && !isPartWanted && isRead(readings['providers']) && !providers.some(({ id }) => id === initialRow) ? initialRow : undefined;
   const filteredProviders = providers.filter(
     (p) => !p.isConnection && (!q
       || resolveProviderDisplayName(p).toLowerCase().includes(q)
@@ -962,7 +963,7 @@ export function SettingsModal(props: {
                     </div>
                   )}
                 </div>
-                <DecisionModel {...decisionModel} />
+                <div data-row="decision-model"><DecisionModel {...decisionModel} /></div>
 
                 <div className="gv-card">
                   <strong>Rules{isRead(readings['rules']) ? ` (${rules.length})` : ''}</strong>

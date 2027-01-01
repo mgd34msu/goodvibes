@@ -40,6 +40,7 @@ import {
   gateRegistry,
   givenNote,
   isRelativePath,
+  levelsWithoutModel,
   notInManagedPolicy,
   platformDecisionRegistry,
   remarkOnRule,
@@ -717,18 +718,19 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           : 'The decision model does not answer';
     const decisionModelAvailable = Boolean(live.currentJudgmentPort) && !failing;
     const withoutModel = (configuredLevel === 'medium' || configuredLevel === 'high') && !decisionModelAvailable;
-    // An organisation's limit below Max keeps these levels from running things unasked.
-    const levelWithoutModel = policy.levelWithoutModel();
+    const highWithoutModel = policy.highWithoutModel();
     return {
       configuredLevel,
-      effectiveLevel: withoutModel ? levelWithoutModel : configuredLevel,
+      effectiveLevel: !withoutModel ? configuredLevel : configuredLevel === 'high' ? highWithoutModel : 'low',
       decisionModelAvailable,
-      /** Only while a model that is set does not answer: having none set needs no warning. */
-      fallbackActive: withoutModel && failing,
+      /** One is set and does not answer. That is a fault, and having none set is not. */
+      ...(failing ? { decisionModelFails: true } : {}),
+      /** While a model that is set does not answer, and at Medium also while none is set, since it asks about more then. */
+      fallbackActive: withoutModel && (failing || configuredLevel === 'medium'),
       /** Given at every level: where the level is chosen it says what Medium and High would do. */
       ...(decisionModelAvailable
         ? {}
-        : { fallbackReason: `${why}, so Medium and High act like ${levelWithoutModel === 'max' ? 'Max' : 'Low'}.` }),
+        : { fallbackReason: `${why}, so ${levelsWithoutModel(highWithoutModel)}.` }),
     };
   };
 

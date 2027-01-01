@@ -571,7 +571,7 @@ const PURCHASE_TOOLS: ReadonlySet<string> = new Set([
   'payments_window_bank_check',
 ]);
 
-/** Medium and High without a decision model that answers. */
+/** High without a decision model that answers. */
 function runsLikeMax(modelUnavailableReason: string): PolicyDecision {
   return {
     action: 'allow',
@@ -1234,9 +1234,8 @@ async function decideByRules(
   if (forOwner && (req.mode === 'just-vibes' || req.mode === 'yolo')) {
     return { action: 'allow', reason: `Runs at ${req.mode === 'yolo' ? 'YOLO' : 'Max'}.`, decidedBy: 'rule' };
   }
-  // Medium and High do the same when no decision model is set, or the one that is set does not answer.
-  const canRunLikeMax = forOwner
-    && req.mode === 'jev-decides'
+  // High does the same when no decision model is set, or the one that is set does not answer. Medium asks the user then.
+  const canRunLikeMax = modelDecidesAlone(req)
     && applyManagedPolicyToPermissionMode('just-vibes', ctx.managedPolicy) === 'just-vibes';
   if (canRunLikeMax && !ctx.jev) return runsLikeMax('unconfigured');
 
@@ -1259,9 +1258,8 @@ async function decideByRules(
   if (request.reach === undefined && allRawCommands.some(({ length }) => length > LONG_COMMAND)) return decideInSteps(ctx, request, aside);
 
   // The rules below ask the user. At High they tell the decision model what they noticed instead, and it decides.
-  // At Medium they still ask, but while the model is failing it is asked first, as they only count when it answers again.
   const decidesAlone = modelDecidesAlone(req);
-  const goesToModel = ctx.jev !== undefined && (decidesAlone || (canRunLikeMax && ctx.modelFailing));
+  const goesToModel = ctx.jev !== undefined && decidesAlone;
   let noticed: { readonly rule: PolicyDecision; readonly concern: string } | undefined;
   const held = (rule: PolicyDecision, concern: string): PolicyDecision | undefined => {
     if (!goesToModel) return rule;
@@ -1620,7 +1618,6 @@ async function decideByRules(
       } else {
         ctx.setModelFailing(undefined);
       }
-      if (noticed && !decidesAlone) return noticed.rule;
       const decision: PolicyDecision = res.verdict === 'ask'
         ? {
             action: 'ask',
@@ -1661,7 +1658,6 @@ async function decideByRules(
     }
   }
 
-  // Only for what isn't the owner's work, or where an organisation's limit rules out Max.
   return {
     action: 'ask',
     reason: `No decision model is set up, so you confirm this: ${WHAT_IT_DOES[effectiveRiskClass]}.`,

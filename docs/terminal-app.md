@@ -100,7 +100,7 @@ The menu also opens **Purchases**, which shows [what the agent buys](autonomy-an
 - **Chats & Replies**: `/new`, `/clear`, `/switch` (`/resume`), `/rename`, `/delete`, `/fork`, `/tree`, `/undo`, `/redo`, `/retry`, `/rewind`, `/steer`, `/queue`, `/copy`, `/export`, `/search`
 - **Agents & Other Computers**: `/fleet`, `/agent`, `/delegate`, `/hosts` (`/host`: [the computers GoodVibes runs on](web-desktop-and-remote.md#other-computers-hosts): go to another one, add, change or remove one, or choose where the terminal app opens)
 - **Workspace & Checkpoints**: `/trust` and `/untrust` (trust the folder of the chat, or trust it no more), `/checkpoint [create|list|restore <id>]`, `/rollback <checkpointId>`, `/worktrees`
-- **Permissions & Secrets**: `/approve <id>`, `/deny <id>`, `/secret` (sensitive arguments are automatically redacted from command history)
+- **Permissions & Secrets**: `/approve <id>`, `/deny <id> [why]`, `/secret` (sensitive arguments are automatically redacted from command history)
 - **Plugins & System**: `/plugins` (`/plugin`: install, start, stop or remove one), `/panels` (`/panel`: open and use the pages plugins bring along), `/reload` (read plugins and lists again), `/tailscale`, `/bug`, `/status`, `/update` ([update GoodVibes](installation.md#updating); `/update check` only shows the installed and the newest version), `/quit` (`/exit`)
 
 ---
@@ -143,7 +143,8 @@ On a Mac, `Alt` is the `Option` key, and the app names it so there. Terminal typ
 | `Shift+Arrows` | Select text (`y` copy, `Esc` clear) |
 | `?` (empty message box) | Show the keys |
 | `y` / `a` / `w` / `A` / `n` (when you are asked for approval, empty message box) | Approve once / for this chat / for this project, which is this folder / always / deny |
-| `d` (when you are asked for approval, empty message box) | Show all that is asked: the whole command, and every path it deletes |
+| `N` (when you are asked for approval, empty message box) | Deny with a reason, which the agent reads |
+| `d` (when you are asked for approval, empty message box) | Show all that is asked: the whole command, and every path it deletes. The keys above answer there too |
 | A number or an answer, then `Enter` (while a question is open) | Answer it. An answer goes out as you typed it, also when it begins with `/`; `n` alone declines. `Esc` stops the reply, or `Ctrl+C` with `--inline` and `--accessible` |
 | `Ctrl+S` or click (while the agent asks for a secret) | Go to the hidden field for the secret, and back to your message. With `--inline` and `--accessible`, `Enter` on an empty line does this. With `--accessible` it does so too when another program asks a question whose answer is a secret; `--inline` shows dots for that answer |
 | `Ctrl+C` or `Ctrl+D` (empty message box) | Leave GoodVibes. What you copied last still goes on the clipboard. When that takes a moment, a line says so, and `Ctrl+C` stops it: the clipboard then keeps what it had |

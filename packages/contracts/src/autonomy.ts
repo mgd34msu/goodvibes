@@ -7,7 +7,7 @@ export type PermissionMode = (typeof PERMISSION_MODES)[number];
 export const PERMISSION_MODE_MEANINGS: Readonly<Record<PermissionMode, string>> = {
   plan: 'Reads and plans, and changes nothing',
   ask: 'Asks you before it writes, runs commands or goes online',
-  'jev-decides': 'The decision model decides. Without one it is like just-vibes',
+  'jev-decides': 'The decision model decides. Without one it asks you, or at High runs like just-vibes',
   'just-vibes': 'Runs everything but purchases without asking you',
   yolo: 'Like just-vibes, and your own refusals don\'t count either',
 };
@@ -55,7 +55,7 @@ export const AUTONOMY_LEVEL_SPECS: readonly AutonomyLevelSpec[] = Object.freeze(
     shortLabel: 'Med',
     permissionMode: 'jev-decides',
     hitlProfile: 'assisted',
-    description: 'The decision model runs what it is sure about and asks you about the rest. Without a model it acts like Max.',
+    description: 'The decision model runs what it is sure about and asks you about the rest. Without a model it asks you about everything but reading.',
   },
   {
     level: 'high',

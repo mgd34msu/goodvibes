@@ -139,7 +139,7 @@ describe('Kernel without a decision model', () => {
     }
   });
 
-  test('Medium and High run like Max, and off, low, max and yolo make no model calls', async () => {
+  test('Medium asks and High runs like Max, and off, low, max and yolo make no model calls', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-k-kernel-fallback-'));
     try {
       const sink = new EventSink(':memory:');
@@ -161,7 +161,7 @@ describe('Kernel without a decision model', () => {
         },
       ];
 
-      // 1. Without a model, and with every broken one, Medium and High act like Max, watched or not
+      // 1. Without a model, and with every broken one, Medium asks, which nobody answers in an unwatched run, and High acts like Max
       const configs: ReadonlyArray<{ readonly label: string; readonly port?: JudgmentPortLike | undefined }> = [
         { label: 'unconfigured' },
         ...brokenPorts.map((p) => ({ label: p.model, port: p })),
@@ -195,10 +195,10 @@ describe('Kernel without a decision model', () => {
               targetPaths: [join(dir, 'a.ts')],
               autonomous,
             });
-            expect(res.allowed, `${cfg.label}/${level} runs, unwatched: ${autonomous}`).toBe(true);
+            expect(res.allowed, `${cfg.label}/${level} runs, unwatched: ${autonomous}`).toBe(level === 'high');
           }
           unsub();
-          expect(prompts, `${cfg.label}/${level} cards`).toBe(0);
+          expect(prompts, `${cfg.label}/${level} cards`).toBe(level === 'high' ? 0 : 1);
         }
       }
 

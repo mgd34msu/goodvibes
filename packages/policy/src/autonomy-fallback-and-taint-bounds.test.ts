@@ -141,21 +141,18 @@ describe('& Graceful Model-Free Autonomy Fallback', () => {
     expect(denyRes.action).toBe('deny');
   });
 
-  test('Medium and High act like Max on every way the decision model can be missing or fail, and still ask when nothing says whose work it is', async () => {
+  test('however the decision model is missing or fails, Medium asks and High acts like Max, but for work of which nothing says whose it is', async () => {
     const unknown = makeBaseReq({ mode: 'jev-decides' });
-    const levels = [
-      makeBaseReq({ mode: 'jev-decides', turnInputParty: { party: 'owner' }, autonomyLevel: 'medium' }),
-      makeBaseReq({ mode: 'jev-decides', turnInputParty: { party: 'owner' }, autonomyLevel: 'high' }),
-    ];
-    const expectLikeMax = async (gate: PolicyGate, label: string, reason: string): Promise<void> => {
-      for (const req of levels) {
-        expect(await gate.evaluate(req), `${label} ${req.autonomyLevel}`).toMatchObject({ action: 'allow', modelUnavailableReason: reason });
-      }
+    const medium = makeBaseReq({ mode: 'jev-decides', turnInputParty: { party: 'owner' }, autonomyLevel: 'medium' });
+    const high = makeBaseReq({ mode: 'jev-decides', turnInputParty: { party: 'owner' }, autonomyLevel: 'high' });
+    const expectFallback = async (gate: PolicyGate, label: string, reason: string): Promise<void> => {
+      expect(await gate.evaluate(medium), `${label} medium`).toMatchObject({ action: 'ask', modelUnavailableReason: reason });
+      expect(await gate.evaluate(high), `${label} high`).toMatchObject({ action: 'allow', modelUnavailableReason: reason });
       expect(await gate.evaluate(unknown), `${label} unknown`).toMatchObject({ action: 'ask', modelUnavailableReason: reason });
     };
 
     // 1. Unconfigured evaluator (`jev: undefined`)
-    await expectLikeMax(new PolicyGate(), 'unconfigured', 'unconfigured');
+    await expectFallback(new PolicyGate(), 'unconfigured', 'unconfigured');
 
     // 2. All JudgmentPort failure modes via createJudgmentPolicyEvaluator -> readGateAction -> PolicyGate
     const failureCases: ReadonlyArray<{ readonly label: string; readonly port: JudgmentPort; readonly expectedReason: string }> = [
@@ -267,7 +264,7 @@ describe('& Graceful Model-Free Autonomy Fallback', () => {
 
     for (const fc of failureCases) {
       const gate = new PolicyGate({ jev: createJudgmentPolicyEvaluator(fc.port) });
-      await expectLikeMax(gate, fc.label, fc.expectedReason);
+      await expectFallback(gate, fc.label, fc.expectedReason);
       expect(gate.isModelFailing(), fc.label).toBe(true);
     }
 
@@ -277,14 +274,14 @@ describe('& Graceful Model-Free Autonomy Fallback', () => {
         return { verdict: 'allow-everything-invalid' as 'allow', reason: 'bogus' };
       },
     };
-    await expectLikeMax(new PolicyGate({ jev: malformedJev }), 'malformed verdict', 'malformed-response');
+    await expectFallback(new PolicyGate({ jev: malformedJev }), 'malformed verdict', 'malformed-response');
 
     const throwingJev: JevEvaluator = {
       async evaluate() {
         throw new Error('custom evaluator exploded');
       },
     };
-    await expectLikeMax(new PolicyGate({ jev: throwingJev }), 'throwing evaluator', 'custom evaluator exploded');
+    await expectFallback(new PolicyGate({ jev: throwingJev }), 'throwing evaluator', 'custom evaluator exploded');
   });
 
   test('Model-free autonomy modes (off/plan, low/ask, max/just-vibes, yolo) NEVER call JevEvaluator', async () => {

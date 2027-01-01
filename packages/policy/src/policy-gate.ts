@@ -513,16 +513,16 @@ export class PolicyGate {
   }
 
   /**
-   * Whether a level runs without waiting for anyone: Max and YOLO, and Medium and High while no decision model answers.
-   * Where the managed policy allows no level as high as Max, Medium and High act like Low instead.
+   * Whether a level runs without waiting for anyone: Max and YOLO, and High while no decision model answers.
+   * Where the managed policy allows no level as high as Max, High asks then as well.
    */
-  runsLikeMax(mode: PermissionMode): boolean {
-    if (mode === 'jev-decides') return (!this.jev || this.isModelFailing()) && this.levelWithoutModel() === 'max';
+  runsLikeMax(mode: PermissionMode, level: AutonomyLevel | undefined): boolean {
+    if (mode === 'jev-decides') return level === 'high' && (!this.jev || this.isModelFailing()) && this.highWithoutModel() === 'max';
     return mode === 'yolo' || mode === 'just-vibes';
   }
 
-  /** How Medium and High act while no decision model answers. */
-  levelWithoutModel(): 'max' | 'low' {
+  /** The level High acts like while no decision model answers. Medium always asks then, as Low does. */
+  highWithoutModel(): 'max' | 'low' {
     return this.clampPermissionMode('just-vibes') === 'just-vibes' ? 'max' : 'low';
   }
 

@@ -1,5 +1,5 @@
 import { firstChars, lastChars, MAX_ATTACHMENT_BASE64_CHARS, type CallDescription, type DescribeCall, type ToolOutput } from '@goodvibes/contracts';
-import { DENIED_BY_YOU, type DriverMcpCall, type DriverTurnCallbacks } from '@goodvibes/driver-core';
+import { deniedByUser, deniedByYou, type DriverMcpCall, type DriverTurnCallbacks } from '@goodvibes/driver-core';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { describeCall, parseToolInput, toolAttachments, toolFailureText, withFileIds, type CoreToolDefinition, type ReadImage, type ToolRegistry } from '@goodvibes/tools-core';
@@ -413,6 +413,7 @@ export async function executeToolCallRound(
                 readonly aborted?: boolean | undefined;
                 readonly reason?: string | undefined;
                 readonly deniedByUser?: true | undefined;
+                readonly deniedWhy?: string | undefined;
                 readonly confirmedByUser?: true | undefined;
                 readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
                 readonly additionalContext?: string | undefined;
@@ -452,7 +453,7 @@ export async function executeToolCallRound(
                     return {
                       approved: decision.approved,
                       ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
-                      ...(decision.deniedByUser ? { deniedByUser: true } : {}),
+                      ...(decision.deniedByUser ? { deniedByUser: true, deniedWhy: decision.deniedWhy } : {}),
                       ...(decision.confirmedByUser ? { confirmedByUser: true } : {}),
                       ...(decision.updatedInput !== undefined ? { updatedInput: decision.updatedInput } : {}),
                       ...(decision.additionalContext !== undefined ? { additionalContext: decision.additionalContext } : {}),
@@ -508,10 +509,10 @@ export async function executeToolCallRound(
                   item.callId,
                   'cancelled',
                   undefined,
-                  approvalOutcome.deniedByUser ? DENIED_BY_YOU : reason ? `Denied: ${reason}` : 'Denied by policy or operator',
+                  approvalOutcome.deniedByUser ? deniedByYou(approvalOutcome.deniedWhy) : reason ? `Denied: ${reason}` : 'Denied by policy or operator',
                 );
                 const deniedBase = approvalOutcome.deniedByUser
-                  ? 'Tool execution denied by the user.'
+                  ? deniedByUser('this', approvalOutcome.deniedWhy)
                   : reason
                     ? `Tool execution denied: ${reason}`
                     : 'Tool execution denied by policy or operator.';

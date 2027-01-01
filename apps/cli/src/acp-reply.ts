@@ -393,7 +393,7 @@ export class AcpReply {
       approvalId: card.id,
       approved: decision.approved,
       scope: decision.scope,
-      reason: decision.approved ? 'Approved via ACP client' : 'Denied via ACP client',
+      ...(decision.approved ? { reason: 'Approved via ACP client' } : {}),
     });
   }
 }

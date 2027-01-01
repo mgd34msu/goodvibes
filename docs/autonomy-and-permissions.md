@@ -29,13 +29,19 @@ The stop counts for every chat that has none of its own. A chat has its own when
 - When it isn't sure, or thinks the action goes against what you asked, there is no card: the agent is told why and looks for another way.
 - What a fixed rule notices is information for the model, not a question for you.
 
+### What a card says, and your answer
+
+A card says why you are asked. You can deny it with a reason, in the web app with **Deny With a Reason…**, in the terminal app with `N`. The agent reads what you write and goes by it, so "Use the staging server" spares you the next message. GoodVibes' own agent, Claude Code and OpenCode get it together with the refusal. Codex, Muse, Antigravity and ACP agents only know allowed and denied, so it is sent to them as your next message.
+
 ### Without a decision model
 
-With no decision model set, `medium` and `high` act like `max`. The same goes for one that is set but doesn't answer: GoodVibes waits for it once, 30 seconds at most, tells you, and goes on without it everywhere. Meanwhile it tests in the background whether the model answers, and goes back to it as soon as it does. The red line in the chat then changes to one that says the failure is past. If a managed policy allows no level as high as `max`, they act like `low` instead.
+With no decision model set, `medium` asks you about everything but reading, as `low` does, and `high` acts like `max`. The apps show which of the two holds. The card of such a question says that it is asked because no decision model is set up, and in the web app it has a button that leads to where you set one up.
+
+The same goes for one that is set but doesn't answer: GoodVibes waits for it once, 30 seconds at most, tells you, and goes on without it everywhere. Meanwhile it tests in the background whether the model answers, and goes back to it as soon as it does. The red line in the chat then changes to one that says the failure is past. If a managed policy allows no level as high as `max`, `high` asks you as well.
 
 ### Runs nobody is watching
 
-A level means the same in a run started by a schedule, a trigger, a watcher or a failed CI check as in a session you work in. Only the cards are different: nobody can answer one there, so an action that would get a card is not run. The agent is told so, and the run shows it. At `max` and `yolo`, and at `medium` and `high` without a decision model, there are no cards, so nothing is held back for that reason. At `high` only extremely serious damage is. The one card that waits for you there too is the one about a [purchase](#purchases).
+A level means the same in a run started by a schedule, a trigger, a watcher or a failed CI check as in a session you work in. Only the cards are different: nobody can answer one there, so an action that would get a card is not run. The agent is told so, and the run shows it. At `max` and `yolo`, and at `high` without a decision model, there are no cards, so nothing is held back for that reason. At `high` with one, only extremely serious damage is. At `medium` without a decision model such a run can only read, so set one up, or choose a higher level. The one card that waits for you there too is the one about a [purchase](#purchases).
 
 ### Purchases
 
@@ -116,7 +122,7 @@ GoodVibes asks it the same fixed questions each time, never in words of the mome
 
 - A confident no **denies**.
 - An unsure answer **asks you** at `medium`. At `high` the agent is told why and finds another way.
-- When the main model fails or hangs, the models in `decision.fallbacks` answer in its place, in order. One that hangs is left out for a while. When none answers, `medium` and `high` act like `max`, as described above.
+- When the main model fails or hangs, the models in `decision.fallbacks` answer in its place, in order. One that hangs is left out for a while. When none answers, `medium` asks you and `high` acts like `max`, as described above.
 - Calibrate local decision models with `bun scripts/calibrate.ts`.
 
 ---

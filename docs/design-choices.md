@@ -6,13 +6,13 @@ Some things in GoodVibes look unusual at first and are meant that way. This page
 
 ## How Much the Agent Does by Itself
 
-### `medium` and `high` act like `max` without a decision model
+### Without a decision model `medium` asks you, and `high` acts like `max`
 
-At these two levels the decision model is what decides. While none is set, or the one you set doesn't answer, the agent's actions run without a card, as at `max`. The `never-run` list and your own deny rules still refuse.
+At these two levels the decision model is what decides. While none is set, or the one you set doesn't answer, `medium` asks you about everything but reading. At `high` the agent's actions run without a card. The `never-run` list and your own deny rules refuse at both.
 
-- **Why**: GoodVibes has to work on the day you install it, and go on working when a model fails. Asking you about everything instead would be `low` under another name, and stopping would make a decision model a requirement.
-- **How you notice**: The level below the message box of the web app says so when you point at it. When a model you have set fails, the level reads `Auto: Med → Max`, and a red line in the chat says why.
-- **What you can set**: `low` asks you before each action. A decision model is set in the settings, under **Autonomy**. See [Without a decision model](autonomy-and-permissions.md#without-a-decision-model).
+- **Why**: `medium` is the level you begin with, and it promises that what is unsure is put to you. Without a model everything is unsure. Whoever picks `high` has said that the agent is to decide alone, and asking about everything would be the opposite of that.
+- **How you notice**: The level below the message box of the web app and in the bottom line of the terminal app says so, and so does each card. When a model you have set fails, a red line in the chat says why.
+- **What you can set**: A decision model, in the web app under **Settings → Permissions → Decision model**, in the terminal app under **Decision Model** in `/settings`. Without one, `high` or `max` lets the agent work without asking. See [Without a decision model](autonomy-and-permissions.md#without-a-decision-model).
 
 ### One level for all chats
 

@@ -15,6 +15,7 @@ export {
   describeModelUnavailableReason,
   fusedExecGateBattery,
   fusedToolGateBattery,
+  levelsWithoutModel,
   modelFailureText,
   pastModelFailure,
   readGateAction,

@@ -1,8 +1,22 @@
 /** All that a question says, for the key `d`: the card itself has room for the beginning only. */
-import { approvalDetailLabel, approvalKind, approvalNetworkText, approvalSummary, askerElsewhere, deletedPaths } from '@goodvibes/client-runtime';
+import { approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, approvalSummary, askerElsewhere, deletedPaths } from '@goodvibes/client-runtime';
 import type { ApprovalRecord } from '@goodvibes/contracts';
 import { formatQuestionLines } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
+
+/** The keys that answer it, in words. */
+export function approvalKeysText(approval: ApprovalRecord): string {
+  const choices = approvalChoices(approval);
+  const keys = [
+    ...(choices.includes('once') ? ['y approves it once'] : []),
+    ...(choices.includes('session') ? ['a for this chat'] : []),
+    ...(choices.includes('workspace') ? ['w for this project'] : []),
+    ...(choices.includes('always') ? ['A always'] : []),
+    'n denies it',
+    ...(approval.takesWhy ? ['N denies it with a reason'] : []),
+  ];
+  return keys.join(', ');
+}
 
 export function approvalDetailLines(approval: ApprovalRecord): string[] {
   const networkText = approvalNetworkText(approval);

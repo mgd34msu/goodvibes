@@ -332,6 +332,8 @@ export interface ActiveDriverSessionEntry {
   isWorkStopped?: boolean | undefined;
   /** The newest message the program has; none while it has not been given one. */
   seenThrough?: string | undefined;
+  /** What was added to its conversation in a terminal and it has not read: all behind `after`, its `seenThrough` then, up to `through`. */
+  unread?: { readonly after: string; readonly through: string } | undefined;
   /**
    * What the assistant has written by itself beside its replies, and the program hasn't been told of yet, the oldest first. And
    * what the user wrote into a reply and the program hasn't shown that it has read.

@@ -49,8 +49,8 @@ import { ClaudeConversation, normalizeClaudeModelId } from './conversation.ts';
 import { claudeStoredConversations, hasGoneOn } from './history.ts';
 import { SlowMcpServers } from './launch.ts';
 import { claudeLaunch, type ClaudeLaunch } from './launch-arguments.ts';
-import type { CountPdfPages } from './prompt-content.ts';
 import { claudeProjectsDir, findClaudeTranscript } from './memory-notes.ts';
+import type { CountPdfPages } from './prompt-content.ts';
 import { claudeInstaller } from './updates.ts';
 
 export {

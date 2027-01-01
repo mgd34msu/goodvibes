@@ -574,7 +574,8 @@ export class ClaudeConversation implements DriverSession {
   /** What the user added in a terminal. Behind a place the conversation has gone back to, it is no longer part of it. */
   async readAdded(): Promise<AddedMessages | undefined> {
     const { known, claudeSessionId: sessionId, running, setup: { env, session: { cwd } } } = this;
-    if (this.closed || this.turn || !known || sessionId === undefined || this.resumeAt !== undefined || this.hasBackgroundWork()) return undefined;
+    const isReplying = this.ownReply !== undefined || running?.isInOwnReply === true;
+    if (this.closed || this.turn || !known || sessionId === undefined || this.resumeAt !== undefined || isReplying) return undefined;
     const transcript = running?.transcript ?? await findClaudeTranscript(claudeProjectsDir(env, cwd), sessionId);
     if (running) running.transcript = transcript;
     const hasMore = transcript !== undefined && (this.isBehind || await hasGoneOn(transcript, known, running?.knownUuids));
@@ -583,13 +584,16 @@ export class ClaudeConversation implements DriverSession {
     const ours = [...idsOfTurns(this.turnPoints), ...(running?.sentUuids ?? [])];
     const added = await readClaudeAdditions({ sessionId, cwd, known, ours }, env);
     if (added.messages.length === 0) this.isBehind = false;
-    return added;
+    // With nothing left to do, Claude Code starts again before the next message and has read them then.
+    return running && this.hasWork(running) ? { ...added, isUnread: true } : added;
   }
 
-  noteAdded(turns: readonly AddedTurn[], position: KnownPosition): void {
+  noteAdded(turns: readonly AddedTurn[], position: KnownPosition, isUnread = false): void {
     this.turnPoints = withAdded(this.turnPoints, turns, (turn) => ({ ...turn, isAdded: true }));
     this.known = position;
     this.isBehind = false;
+    // The next message brings them, so Claude Code need not start again for them.
+    if (isUnread && position.lastId !== undefined) this.running?.knownUuids.add(position.lastId);
   }
 
   /** What stands before it is known too, unless there is something that could not be read. */

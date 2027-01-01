@@ -17,7 +17,7 @@ import {
   CloudflareService,
   CloudflareTunnelConnector,
   DNS_RECORD_COMMENT,
-  discoverCloudflaredBinary,
+  findCloudflared,
   formatVaultSecretRef,
   resolveAccessCredentials,
   resolveApiToken,
@@ -474,7 +474,7 @@ describe('mod-cloudflare access rotation, SSRF, custody, and teardown guards', (
     db.close();
   });
 
-  test('discoverCloudflaredBinary honors baseEnv.PATH & enforces custody checks; probeTokenFileSupport runs contained', async () => {
+  test('findCloudflared honors baseEnv.PATH & enforces custody checks; probeTokenFileSupport runs contained', async () => {
     const root = mkdtempSync(join(tmpdir(), 'gv-c8-bin-'));
     try {
       const safeBinDir = join(root, 'safe-bin');
@@ -497,23 +497,23 @@ sleep 10
       chmodSync(safeBin, 0o755);
 
       // 1. baseEnv.PATH is honored; empty PATH does not fall back to process.env.PATH
-      expect(discoverCloudflaredBinary(undefined, { PATH: safeBinDir })).toBe(safeBin);
-      expect(discoverCloudflaredBinary(undefined, { PATH: '' })).toBeNull();
+      expect(findCloudflared(undefined, { PATH: safeBinDir })).toEqual({ file: safeBin });
+      expect(findCloudflared(undefined, { PATH: '' }).file).toBeNull();
 
-      // 2. Group/world-writable binary is rejected
+      // 2. A binary that every account may change is rejected, and it is said which one
       const wwBin = join(safeBinDir, 'cloudflared-ww');
       writeFileSync(wwBin, '#!/bin/sh\nexit 0\n');
       chmodSync(wwBin, 0o777);
-      expect(discoverCloudflaredBinary(wwBin)).toBeNull();
+      expect(findCloudflared(wwBin)).toEqual({ file: null, whyNot: expect.stringContaining(wwBin) });
 
-      // 3. Binary inside group/world-writable parent directory is rejected (and skipped in PATH!)
+      // 3. Binary inside a directory that every account may change is rejected (and skipped in PATH!)
       const shadowedBin = join(unsafeBinDir, 'cloudflared');
       writeFileSync(shadowedBin, '#!/bin/sh\nexit 0\n');
       chmodSync(shadowedBin, 0o755);
       chmodSync(unsafeBinDir, 0o777);
-      expect(discoverCloudflaredBinary(shadowedBin)).toBeNull();
+      expect(findCloudflared(shadowedBin)).toEqual({ file: null, whyNot: expect.stringContaining(unsafeBinDir) });
       // Even when unsafeBinDir appears earlier in PATH, custody check skips it and picks safeBin!
-      expect(discoverCloudflaredBinary(undefined, { PATH: `${unsafeBinDir}:${safeBinDir}` })).toBe(safeBin);
+      expect(findCloudflared(undefined, { PATH: `${unsafeBinDir}:${safeBinDir}` }).file).toBe(safeBin);
 
       // 4. Cold start() with tokenDelivery='auto' probes --token-file through contained launcher and uses --token-file
       const connector = new CloudflareTunnelConnector({
@@ -878,6 +878,7 @@ sleep 10
       accountId: 'acc_57a',
       zoneName: 'example.com',
       daemonHostname: 'daemon.example.com',
+      tunnelName: 'goodvibes-daemon',
       tunnelServiceUrl: 'http://127.0.0.1:4242',
       components: { zeroTrustTunnel: true, dns: true, zeroTrustAccess: false },
     });

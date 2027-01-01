@@ -407,6 +407,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly sharedCardRedactor?: CardMaterialRedactor | undefined;
   readonly optInRuntimes?: DaemonOptInRuntimes | undefined;
   readonly getHostCeiling?: (() => PermissionMode) | undefined;
+  /** Where the service is reached on its own computer. */
+  readonly getLocalUrl?: (() => string) | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   /** The same for logs, traces and support bundles, where the names of the user's own servers can be read. */
   readonly getSecretsForLogs?: (() => readonly string[]) | undefined;
@@ -917,6 +919,7 @@ export function createDefaultOptInCatalog(deps: {
         CiWatchService,
         createCiWatchModule,
         formatFailingCheckSummary,
+        gitLabPipelineName,
         mapForgejoStatusToCiCheck,
         mapGitLabStatusToCiCheck,
         runOfForgejoStatus,
@@ -946,7 +949,7 @@ export function createDefaultOptInCatalog(deps: {
           return pipelines.map((pl) => {
             const mapped = mapGitLabStatusToCiCheck(pl.status);
             return {
-              name: `gitlab-pipeline-${pl.id}`,
+              name: gitLabPipelineName(pl.id),
               status: mapped.status,
               conclusion: mapped.conclusion,
               run: runOfGitLabPipeline(pl.id, pl.failedAt),
@@ -965,7 +968,7 @@ export function createDefaultOptInCatalog(deps: {
           return Promise.all(checks.map(async (c) => {
             const mapped = mapForgejoStatusToCiCheck(c.status);
             const check = {
-              name: c.context || 'forgejo-status',
+              name: c.context || 'Check',
               status: mapped.status,
               conclusion: mapped.conclusion,
               run: runOfForgejoStatus(c.context, c.createdAt),
@@ -1002,9 +1005,8 @@ export function createDefaultOptInCatalog(deps: {
         return { means: await (await forgejoService()).meaningOfFailedJob(owner, repo, check.detailsUrl) };
       };
       const newestCommit = async ({ forge, owner, repo, ref, prNumber }: CiRef): Promise<string | undefined> => {
-        // GitLab names the commit with the pipelines that decide.
-        if (forge === 'gitlab') return undefined;
         await keysFor(forge);
+        if (forge === 'gitlab') return (await gitlabService()).newestCommit(`${owner}/${repo}`, ref);
         return (forge === 'github' ? githubForge : await forgejoService()).newestCommit(owner, repo, ref, prNumber);
       };
       const askerOf = async (forge: CiForgeKind): Promise<string> => {
@@ -1440,17 +1442,12 @@ export function createDefaultOptInCatalog(deps: {
       return createTailscaleModule();
     }),
     entry('mod-cloudflare', async () => {
-      const { CloudflareService, createCloudflareModule, discoverCloudflaredBinary } = await import('@goodvibes/mod-cloudflare');
+      const { CloudflareService, createCloudflareModule } = await import('@goodvibes/mod-cloudflare');
       const cfSvc = new CloudflareService(fetch, process.env, {
         db: deps.db,
         secretStore: asyncVaultSecretStore,
+        getLocalUrl: deps.getLocalUrl,
         getExtraSecrets: deps.getExtraSecrets,
-        connectorOptions: {
-          findBinary: () => {
-            const found = Bun.which('cloudflared', { PATH: process.env['PATH'] ?? '' });
-            return found ? discoverCloudflaredBinary(found) : null;
-          },
-        },
       });
       const inner = createCloudflareModule(cfSvc);
       return {

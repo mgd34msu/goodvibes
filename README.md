@@ -116,7 +116,7 @@ Full migration details: [docs/migration-v3.md](docs/migration-v3.md).
 
 ### Your Own Assistant
 
-One lasting chat above all others, with an agent that also works between your messages. It looks at new mails, your calendar, dates, GitHub checks, and what schedules and agents have done, writes to you when something is worth it, and sends a briefing once a day. You choose its name, how it looks and talks, and its voice. ([what it does by itself](docs/modules-and-mcp.md#what-your-assistant-does-by-itself))
+One lasting chat above all others, with an agent that also works between your messages. It looks at new mails, your calendar, dates, the checks of your code, and what schedules and agents have done, writes to you when something is worth it, and sends a briefing once a day. You choose its name, how it looks and talks, and its voice. ([what it does by itself](docs/modules-and-mcp.md#what-your-assistant-does-by-itself))
 
 - **On whichever of your machines is on:** It gives longer work to agents, in any project on any machine of your group, and [wakes the machine](docs/web-desktop-and-remote.md#wake-a-machine) when it is off. When the one it works on goes off, [another one goes on](docs/web-desktop-and-remote.md#when-the-machine-of-your-assistant-goes-off) in the same chat.
 - **Talk with it, and with the agent of any chat:** Press **Call** and speak; it answers aloud and falls silent when you speak. What listens, writes down, answers and speaks is [chosen part by part](docs/web-desktop-and-remote.md#talking-with-goodvibes), also from speech servers of your own.

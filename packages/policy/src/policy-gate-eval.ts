@@ -4,7 +4,7 @@
 
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { basename, relative } from 'node:path';
+import { relative } from 'node:path';
 import { notRunUnchecked, type ApprovalScope, type RiskClass } from '@goodvibes/contracts';
 import { hasSeveralNames, isPathAtOrInside, otherNamesIn } from '@goodvibes/sandbox';
 import { Aside, Kept, WasStopped } from './command-judging-thread.ts';
@@ -39,6 +39,7 @@ import {
   type RememberedRule,
   type RuleWarning,
 } from './policy-types.ts';
+import { findPattern, type FoundRule, type ReadOfRequest } from './remembered-rules.ts';
 import { inputWithPaths } from './tool-input.ts';
 import { findDeletions, type Deletions } from './deletion-paths.ts';
 import { plainCommand, plainRequest, theOneCommand, withFoldersWrittenOut } from './command-normalization.ts';
@@ -64,14 +65,12 @@ import {
   OPAQUE_DYNAMIC_EXEC_RE,
   pathMatchesSensitivePattern,
   resolveCandidateWorkingDirs,
-  unquoteShellRuleWord,
 } from './command-expansion.ts';
 import { withoutHarmlessCode } from './harmless-code.ts';
-import type { FoundRule, ReadOfRequest } from './remembered-rules.ts';
 import { detectRunByItselfMutation, RUN_BY_ITSELF_WRITER_PROGS } from './autorun-mutation.ts';
 import { mayChangeGitHook } from './git-hook-changes.ts';
-import { codeLanguageOf, extractInlineCodeForTool, inspectInlineCode } from './inline-code-inspection.ts';
-import { hasWordsOf, namesNeverRun } from './never-run-in-code.ts';
+import { extractInlineCodeForTool, inspectInlineCode } from './inline-code-inspection.ts';
+import { codeLanguageOf, namesNeverRun } from './never-run-in-code.ts';
 import { isAboutText, withoutTextsOf } from './never-run-in-texts.ts';
 
 export interface SemanticAllowCacheEntry {
@@ -516,53 +515,27 @@ function checkOwnNeverRun(
   const { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, leftOut, runsScripts } = read;
   let { notGiven: unread } = read;
   if (cmdCandidates.length === 0 && allPrograms.length === 0) return undefined;
+  const codes = codeSnippets.map(({ code }) => code);
   let without: CountingTexts | undefined;
   const withoutTexts = (): CountingTexts => {
     if (without === undefined) {
       const cwd = resolveCandidateWorkingDirs(workspaceRoot, rawInput).dirs.at(-1);
       const rest = withoutTextsOf(command, cwd, allPrograms, codeSnippets, runsScripts);
       without = rest === undefined
-        ? { candidates: cmdCandidates, codes: codeSnippets.map(({ code }) => code) }
+        ? { candidates: cmdCandidates, codes }
         : { candidates: [...expandShellCommandCandidates(rest.command, workspaceRoot, rawInput, true, true), ...rest.codes], codes: rest.codes };
     }
     return without;
   };
-  for (const { re, pattern, label } of own) {
-    if (cmdCandidates.some((c) => re.test(c)) && (isAboutText(pattern) || withoutTexts().candidates.some((c) => re.test(c)))) {
-      return `Blocked by ${label}.`;
+  for (const entry of own) {
+    let found = findPattern(entry, { commands: cmdCandidates, programs: allPrograms, codeTexts: codes });
+    if (typeof found === 'string' && !isAboutText(entry.pattern)) {
+      const { candidates, codes: codeTexts } = withoutTexts();
+      found = findPattern(entry, { commands: candidates, programs: allPrograms, codeTexts });
     }
-    // AST program + in-order argument subsequence matching (catches `git -C repo push`, `X=push; git "$X"`, `echo push | xargs git`)
-    const ruleTokens = pattern
-      .trim()
-      .split(/\s+/)
-      .map((tok) => unquoteShellRuleWord(tok).toLowerCase())
-      .filter(Boolean);
-    if (ruleTokens.length > 0) {
-      const ruleProg = basename(ruleTokens[0]!);
-      const ruleArgs = ruleTokens.slice(1);
-      for (const prog of allPrograms) {
-        if (prog.program.toLowerCase() !== ruleProg) continue;
-        if (ruleArgs.length === 0) {
-          return `Blocked by ${label}.`;
-        }
-        // In-order arg subsequence check (skips interleaved flags like `git -C repo push`)
-        let matchedIdx = 0;
-        for (const arg of prog.args) {
-          if (arg.toLowerCase() === ruleArgs[matchedIdx]) {
-            matchedIdx += 1;
-            if (matchedIdx === ruleArgs.length) {
-              return `Blocked by ${label}.`;
-            }
-          }
-        }
-        // Fail closed if the matching program receives any dynamically-built argument (`X=push; git "$X"`, `xargs git`)
-        if (prog.words.slice(1).some((w) => w.built)) {
-          return `Blocked by ${label}: what "${prog.program}" gets here is only known when it runs.`;
-        }
-      }
-      // Code for another language: `subprocess.run(["npm", "publish", "--access=public"])`
-      if (codeSnippets.some(({ code }) => hasWordsOf(pattern, code)) && withoutTexts().codes.some((text) => hasWordsOf(pattern, text))) return `Blocked by ${label}: a script or code in this command names it.`;
-    }
+    if (found === 'written') return `Blocked by ${entry.label}.`;
+    if (found === 'code') return `Blocked by ${entry.label}: a script or code in this command names it.`;
+    if (found) return `Blocked by ${entry.label}: what "${found.program}" gets here is only known when it runs.`;
   }
   // Detect GNU sed/gsed shell execution (`e` / `s///e` / unreadable or same-command-modified `-f`) so piped/scripted sed cannot evade owner never-run rules.
   if (!unread) {
@@ -970,8 +943,9 @@ const youSaid = (rule: RememberedRule): string => `You ${rule.action === 'deny' 
 /** What a rule has to do with a request that doesn't name what the rule is about. `said` is who made it, and for what. */
 function whyItCounts({ rule, as }: FoundRule<RememberedRule | CompiledPolicyPackRule>, said: string): string | undefined {
   if (as === 'around') return `What this deletes, moves or copies has "${rule.pathPrefix}" in it, which ${said}.`;
+  const command = rule.commandPrefix ?? ('commandPattern' in rule ? rule.commandPattern : undefined);
   return as === 'unsure'
-    ? `Part of this command can't be read, so it can't be told whether it is the "${rule.commandPrefix}" that ${said}.`
+    ? `Part of this command can't be read, so it can't be told whether it is the "${command}" that ${said}.`
     : undefined;
 }
 

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   ACCESS_APP_NAME,
-  ACCESS_SERVICE_TOKEN_NAME,
+  SHARED_SERVICE_TOKEN_NAME,
   CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY,
   CLOUDFLARE_TUNNEL_TOKEN_KEY,
   CloudflareControlPlaneManager,
@@ -357,10 +357,10 @@ describe('mod-cloudflare Access teardown order, fail-closed Access guard, probe 
         if (method === 'GET' && path === '/accounts/acc_f09a/cfd_tunnel/tun_f09a/token') {
           return Response.json({ success: true, result: ['tun', 'f09a', 'tok', '1111'].join('_') });
         }
-        if (method === 'GET' && path === '/accounts/acc_f09a/access/service_tokens') {
+        if (method === 'POST' && path === '/accounts/acc_f09a/access/service_tokens') {
           return Response.json({
             success: true,
-            result: [{ id: 'st_f09a', name: ACCESS_SERVICE_TOKEN_NAME, expires_at: '2030-01-01T00:00:00Z' }],
+            result: { id: 'st_f09a', name: 'GoodVibes on laptop', client_id: 'cid_f09a', client_secret: ['csec', 'f09a', '1111'].join('_'), expires_at: '2030-01-01T00:00:00Z' },
           });
         }
         if (method === 'GET' && path === '/accounts/acc_f09a/access/apps') {
@@ -751,12 +751,12 @@ describe('mod-cloudflare Access teardown order, fail-closed Access guard, probe 
     }
   });
 
-  test('F-21: ensureAccess() refuses silently reusing expired Access service tokens (discovered by name or configured by ID) and rotates to a fresh non-expired token', async () => {
+  test('F-21: ensureAccess() uses neither the service token of another computer nor an expired one, and makes one of its own', async () => {
     const fixedNowMs = Date.parse('2026-06-01T12:00:00Z');
     const createdTokenNames: string[] = [];
     const createdPolicyBodies: Array<{ name: string; include: Array<{ service_token?: { token_id: string } }> }> = [];
     let listedTokens: Array<{ id: string; name: string; expires_at?: string }> = [
-      { id: 'st_expired_1', name: ACCESS_SERVICE_TOKEN_NAME, expires_at: '2026-05-01T00:00:00Z' },
+      { id: 'st_elsewhere', name: SHARED_SERVICE_TOKEN_NAME, expires_at: '2027-05-01T00:00:00Z' },
     ];
     let createSeq = 0;
 
@@ -828,10 +828,11 @@ describe('mod-cloudflare Access teardown order, fail-closed Access guard, probe 
       secretStore: vault,
       fetchImpl: mockFetch,
       env: { CLOUDFLARE_API_TOKEN: ['cf', 'f21', 'api', '9999'].join('_') },
+      computer: 'laptop',
       nowFn: () => fixedNowMs,
     });
 
-    // 1. Expired service token discovered by name MUST NOT be reused; emits warning and rotates to non-colliding fresh token
+    // 1. The one that is there belongs to another computer, so a new one is made
     const first = await mgr.provision({
       accountId: 'acc_f21',
       zoneName: 'example.com',
@@ -840,8 +841,7 @@ describe('mod-cloudflare Access teardown order, fail-closed Access guard, probe 
     });
     expect(first.ok).toBe(true);
     expect(first.access?.serviceTokenId).toBe('st_fresh_1');
-    expect(first.steps.some((s) => s.name === 'zero-trust-access-service-token-expired' && s.status === 'warning' && s.resourceId === 'st_expired_1')).toBe(true);
-    expect(createdTokenNames).toEqual([`${ACCESS_SERVICE_TOKEN_NAME} (2026-06-01)`]);
+    expect(createdTokenNames).toEqual(['GoodVibes on laptop']);
     expect(createdPolicyBodies.at(-1)?.include).toEqual([{ service_token: { token_id: 'st_fresh_1' } }]);
     expect(mgr.state.readConfig().accessServiceTokenId).toBe('st_fresh_1');
     expect(JSON.parse(vault.data.get(CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY) ?? '{}')).toEqual({
@@ -874,25 +874,9 @@ describe('mod-cloudflare Access teardown order, fail-closed Access guard, probe 
     expect(third.ok).toBe(true);
     expect(third.access?.serviceTokenId).toBe('st_fresh_2');
     expect(third.steps.some((s) => s.name === 'zero-trust-access-service-token-expired' && s.status === 'warning' && s.resourceId === 'st_fresh_1')).toBe(true);
-    expect(createdTokenNames).toEqual([
-      `${ACCESS_SERVICE_TOKEN_NAME} (2026-06-01)`,
-      `${ACCESS_SERVICE_TOKEN_NAME} (2026-06-01-2)`,
-    ]);
+    expect(createdTokenNames).toEqual(['GoodVibes on laptop', 'GoodVibes on laptop (2026-06-01)']);
     expect(createdPolicyBodies.at(-1)?.include).toEqual([{ service_token: { token_id: 'st_fresh_2' } }]);
     expect(mgr.state.readConfig().accessServiceTokenId).toBe('st_fresh_2');
-
-    // 4. Discovery without configured ID when expired + active tokens coexist reuses the active one without creating another
-    mgr.state.updateConfig({ accessServiceTokenId: '' });
-    const fourth = await mgr.provision({
-      accountId: 'acc_f21',
-      zoneName: 'example.com',
-      daemonHostname: 'daemon.example.com',
-      components: { zeroTrustAccess: true },
-    });
-    expect(fourth.ok).toBe(true);
-    expect(fourth.access?.serviceTokenId).toBe('st_fresh_2');
-    expect(createdTokenNames).toHaveLength(2);
-    expect(fourth.steps.some((s) => s.name === 'zero-trust-access-service-token-expired' && s.status === 'warning')).toBe(true);
 
     await mgr.dispose();
     db.close();

@@ -25,6 +25,8 @@ export interface AddedMessages {
   readonly unfinished: readonly string[];
   /** Where to go on the next time. */
   readonly position: KnownPosition;
+  /** The program at work has not read them and could do so only by starting again, so the next message brings them. */
+  readonly isUnread?: boolean | undefined;
   /** What became of the `openCalls` the conversation was left with. */
   readonly results?: readonly DriverCallResult[] | undefined;
 }

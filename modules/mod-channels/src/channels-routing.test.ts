@@ -1516,7 +1516,7 @@ describe('mod-channels', () => {
       expect(seenDevices).toEqual(['dev-tablet', 'dev-phone', 'unauthenticated', 'dev-tablet']);
 
       // Typed or spoken, none of it counts as text read from outside
-      expect(exposure.hasAnyExposed()).toBe(false);
+      expect(exposure['bySession'].size).toBe(0);
       expect(taintLedger.hasSources('ha:conv-tablet')).toBe(false);
 
       await mod.dispose?.();

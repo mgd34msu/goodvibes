@@ -1,6 +1,7 @@
 /** What a person reads of the lists of the modules: on the command line, and in a chat that runs line by line. */
 import { clockOffText, stateWords, type WorkingMachine } from '@goodvibes/client-runtime';
 import { WATCHED_BRANCH_WORDS, watchedCheckWords, watchEndText, type WatchedCheck, type WatchEnd } from '@goodvibes/client-runtime/ci-check-text';
+import { watchedForgeName, type WatchedForgeId } from '@goodvibes/client-runtime/watched-branch-form';
 import { tailscaleText, type TailscaleState } from '@goodvibes/client-runtime/tailscale';
 import { compareNames, firstChars, hookText, SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedHook, type ScheduleList } from '@goodvibes/contracts';
 import { sshSignInText } from '@goodvibes/contracts/ssh-runs';
@@ -205,6 +206,7 @@ export const pageLines = (pages: readonly OpenPage[]): string =>
 
 export interface WatchedChecks extends InProject {
   readonly id: string;
+  readonly forge: WatchedForgeId;
   readonly owner: string;
   readonly repo: string;
   readonly ref: string;
@@ -216,9 +218,9 @@ export interface WatchedChecks extends InProject {
 }
 
 export const watchedChecksLines = (watched: readonly WatchedChecks[]): string =>
-  linesOf(watched, 'Nothing is watched yet.', ({ id, owner, repo, ref, lastStatus, endedBy, failingChecks = [], lastError, project }) => [
+  linesOf(watched, 'Nothing is watched yet.', ({ id, forge, owner, repo, ref, lastStatus, endedBy, failingChecks = [], lastError, project }) => [
     id,
-    `${owner}/${repo} ${ref}: ${endedBy
+    `${owner}/${repo} ${ref} at ${watchedForgeName(forge)}: ${endedBy
       ? `${watchEndText(endedBy)}, so the watch has ended`
       : `${WATCHED_BRANCH_WORDS[lastStatus]}${lastStatus === 'failing' && failingChecks.length > 0 ? ` (${failingChecks.join(', ')})` : ''}`}`,
     inProject(project),

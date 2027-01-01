@@ -50,6 +50,7 @@ import { claudeStoredConversations, hasGoneOn } from './history.ts';
 import { SlowMcpServers } from './launch.ts';
 import { claudeLaunch, type ClaudeLaunch } from './launch-arguments.ts';
 import { claudeProjectsDir, findClaudeTranscript } from './memory-notes.ts';
+import type { CountPdfPages } from './prompt-content.ts';
 import { claudeInstaller } from './updates.ts';
 
 export {
@@ -90,6 +91,8 @@ export interface ClaudeCodeDriverOptions {
   readonly compactAt?: number | undefined;
   /** `false` where a managed policy sets a highest level, which no launch argument may pass. */
   readonly mayLeaveLevel?: (() => boolean) | undefined;
+  /** Without it, a PDF that has to be opened to count its pages goes only by its path. */
+  readonly countPdfPages?: CountPdfPages | undefined;
 }
 
 const SIGNED_IN_KEPT_MS = 5 * 60_000;
@@ -397,6 +400,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       toldAboutServers: this.toldAboutServers,
       stoppedWork: this.stoppedWork,
       staying: this.staying,
+      countPdfPages: this.options.countPdfPages,
       noteLimit: (info) => this.noteLimit(info),
     });
   }

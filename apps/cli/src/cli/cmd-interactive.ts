@@ -757,7 +757,11 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       onAutonomyLevelChanged: (level) => {
         state.activeAutonomyLevel = level;
       },
-      getActiveHostSummary: () => hostController.getActiveHostSummary(),
+      getActiveHostSummary: () => {
+        const host = hostController.getActiveHostSummary();
+        // The service is on this computer, and all the work is done on the other one.
+        return sshTargetDestination ? { ...host, label: sshTargetDestination, routeTier: 'ssh' } : host;
+      },
       listHosts: () => hostController.refreshFromClusterRoutes(),
       switchHost: (target) => switchInteractiveHost(target, async (nextSid) => {
         state.activeModeOverride = undefined;

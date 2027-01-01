@@ -280,7 +280,7 @@ export { hangUp } from './terminal-hangup.ts';
 export { carriedWith, hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './process-ownership.ts';
 export { forgetOpenFile } from './mac-process-marker.ts';
 export {
-  canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, numbersBelow, processorTime, readProcesses, readUntold, readWithHolders, saysItHelps,
+  argumentsOf, canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, numbersBelow, processorTime, readProcesses, readUntold, readWithHolders, saysItHelps,
   signalProcesses, stillRunning, withChildren, type SeenProcess,
 } from './processes.ts';
 export {

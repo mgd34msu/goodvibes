@@ -37,6 +37,7 @@ class Cloudflare {
 
 const start = (cloudflare: Cloudflare, db: Database, saved: Map<string, string>): CloudflareControlPlaneManager => new CloudflareControlPlaneManager({
   db,
+  computer: 'laptop',
   fetchImpl: cloudflare.fetch,
   env: { CLOUDFLARE_API_TOKEN: ['cf', 'lost', 'tok'].join('_') },
   secretStore: { get: (key) => saved.get(key), set: (key, value) => { saved.set(key, value); }, delete: (key) => saved.delete(key) },
@@ -74,7 +75,7 @@ test('what a set-up made before it broke off is used by the next one, and delete
   const saved = new Map<string, string>();
   const first = start(cloudflare, db, saved);
   cloudflare.loses = 'connection';
-  await expect(first.provision({ ...ONLY_A_TUNNEL, startConnector: false })).rejects.toThrow('It is not known yet whether the tunnel goodvibes-daemon was made');
+  await expect(first.provision({ ...ONLY_A_TUNNEL, startConnector: false })).rejects.toThrow('It is not known yet whether the tunnel goodvibes-laptop was made');
   await first.dispose();
 
   cloudflare.isGone = false;

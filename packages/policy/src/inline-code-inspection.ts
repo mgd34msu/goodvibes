@@ -100,12 +100,6 @@ function normalizeBaseToolName(toolName: string): string {
   return colonIdx >= 0 ? trimmed.slice(colonIdx + 1) : trimmed;
 }
 
-/** The language of the code that `extractInlineCodeForTool` finds. */
-export function codeLanguageOf({ toolName, rawInput }: { readonly toolName: string; readonly rawInput?: Readonly<Record<string, unknown>> | undefined }): string {
-  const runtime = rawInput?.['runtime'];
-  return /python/i.test(toolName) ? 'python' : typeof runtime === 'string' ? runtime : 'javascript';
-}
-
 /**
  * Extract inline source code strings from `python_ptc` (`code`) or `repl` (`expression` / `code`,
  * skipping `mode: 'history'`).

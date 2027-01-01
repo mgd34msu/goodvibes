@@ -1,8 +1,8 @@
-import { appendFileSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { firstChars, type PluginLog, type PluginLogLine } from '@goodvibes/contracts';
+import { firstChars, pluginLogName, type PluginLog, type PluginLogLine } from '@goodvibes/contracts';
 import { ensurePrivateDir } from '@goodvibes/sandbox';
-import { pluginLogFile } from '@goodvibes/tools-core';
+import { pluginLogFile, type InstalledBundleReceipt } from '@goodvibes/tools-core';
 import { logProblem } from './log-problem.ts';
 
 /** Of each plugin, so that one that writes a lot takes nothing away from the others. */
@@ -30,14 +30,28 @@ function cut(text: string, leftOut = 0): string {
   return text.length <= LONGEST_TEXT ? text : `${firstChars(text, LONGEST_TEXT)}… (${text.length - LONGEST_TEXT + leftOut} more characters)`;
 }
 
+/** Up to 4.7.1 the log of a pack was kept under its bare ID. It stays the log of a plugin that has the same. */
+export function keepLogsOfPacks(dataDir: string, installed: readonly Pick<InstalledBundleReceipt, 'id' | 'kind'>[]): void {
+  for (const { id, kind } of installed) {
+    if (kind === 'plugin' || installed.some((other) => other.kind === 'plugin' && other.id === id)) continue;
+    const earlier = pluginLogFile(dataDir, id);
+    const own = pluginLogFile(dataDir, pluginLogName(id, kind));
+    try {
+      if (existsSync(earlier) && !existsSync(own)) renameSync(earlier, own);
+    } catch (err) {
+      logProblem(`The earlier log of "${id}" can't be read`, err, dataDir);
+    }
+  }
+}
+
 function asRow(value: PluginLogLine | Pick<PluginLog, 'dropped'>): string {
   return `${JSON.stringify(value)}\n`;
 }
 
 /**
- * The last lines of each plugin's log. They are written to the plugin's file at once, so that those before a
- * crash of the service are there afterwards. Of the many that come in one turn of the service, only the first is written
- * alone, and those that would be left out again anyway cost nothing but their number.
+ * The last lines of each log, of a plugin or a pack, by the name that `pluginLogName` gives. They are written to its
+ * file at once, so that those before a crash of the service are there afterwards. Of the many that come in one turn of
+ * the service, only the first is written alone, and those that would be left out again anyway cost nothing but their number.
  */
 export class PluginLogs {
   private readonly logs = new Map<string, KeptLog>();

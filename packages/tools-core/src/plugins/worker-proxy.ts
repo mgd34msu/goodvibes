@@ -594,9 +594,9 @@ export async function loadLimitedPluginInWorker(
             id: d.id,
             surface: d.surface,
             webhookPath: d.webhookPath,
-            handleWebhook: (body, headers) => {
+            handleWebhook: (body, headers, query) => {
               if (unregistered) return Promise.reject(new Error(`Channel plugin "${d.id}" has been unregistered`));
-              return invokeWorker({ op: 'channelWebhook', handleId: d.handleId, body, headers });
+              return invokeWorker({ op: 'channelWebhook', handleId: d.handleId, body, headers, query });
             },
             ...(d.hasSend
               ? {

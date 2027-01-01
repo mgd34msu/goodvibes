@@ -84,6 +84,15 @@ const MOD_CI_WATCH_V7_DDL = `
 /** When a failure was found that the user has not been told of yet. */
 const MOD_CI_WATCH_V8_DDL = 'ALTER TABLE mod_ci_watch_targets ADD COLUMN untold_since INTEGER;';
 
+/**
+ * The commit where everything had passed, as long as nothing has failed since: the repairs of the next one count anew. And
+ * whether the project is known to be the right one: a watch from before can have the one that was open when it was made.
+ */
+const MOD_CI_WATCH_V9_DDL = `
+  ALTER TABLE mod_ci_watch_targets ADD COLUMN passed_commit TEXT;
+  ALTER TABLE mod_ci_watch_targets ADD COLUMN is_project_right INTEGER NOT NULL DEFAULT 0;
+`;
+
 const CI_WATCH_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
   ['forge', "TEXT NOT NULL DEFAULT 'github'"],
   ['project_id', 'TEXT'],
@@ -168,6 +177,14 @@ export const MOD_CI_WATCH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_CI_WATCH_V8_DDL,
     up(db: Database): void {
       db.exec(MOD_CI_WATCH_V8_DDL);
+    },
+  },
+  {
+    version: 9,
+    name: 'mod_ci_watch_v9_goes_on_after_passing',
+    checksumSource: MOD_CI_WATCH_V9_DDL,
+    up(db: Database): void {
+      runStatements(db, MOD_CI_WATCH_V9_DDL);
     },
   },
 ];

@@ -330,7 +330,7 @@ describe('mod-email', () => {
       callerSession = undefined;
       expect((await listTool({}, { sessionId: 'mcp_ephemeral' })).isError).toBe(true);
       expect((await readTool({ id: mail.id }, { sessionId: 'mcp_ephemeral' })).isError).toBe(true);
-      expect(exposure.hasAnyExposed()).toBe(false);
+      expect(exposure['bySession'].size).toBe(0);
 
       expect((await readTool({ id: mail.id }, { sessionId: 'owner_sess' })).isError).toBeFalsy();
       expect(exposure.isExposed('owner_sess')).toBe(true);

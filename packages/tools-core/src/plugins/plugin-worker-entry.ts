@@ -765,7 +765,7 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
           case 'channelWebhook': {
             const ch = channelByHandle.get(call.handleId);
             if (!ch) throw new Error('Channel handle not found or unregistered');
-            const value = await ch.handleWebhook(call.body, call.headers);
+            const value = await ch.handleWebhook(call.body, call.headers, call.query);
             post({ type: 'vm-res', callId, ok: true, value });
             return;
           }

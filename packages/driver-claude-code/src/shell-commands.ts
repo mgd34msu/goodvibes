@@ -48,6 +48,12 @@ export class ClaudeShellCommands {
     }
   }
 
+  /** The command a task runs. `callId`: the call that has started it, as far as Claude said. */
+  textOf(taskId: string, callId: string | undefined): string | undefined {
+    const id = callId ?? this.calls.get(taskId);
+    return id === undefined ? undefined : this.commands.textOf(id);
+  }
+
   private goOnAt(folder: string, output: unknown): void {
     // Claude goes back by itself from a folder that is none of the conversation's.
     if (folder !== this.folder && !JSON.stringify(output ?? '').includes('Shell cwd was reset to')) this.folder = folder;

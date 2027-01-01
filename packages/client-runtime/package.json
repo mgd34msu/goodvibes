@@ -30,7 +30,8 @@
     "./turn-failure": "./src/turn-failure.ts",
     "./usage-activity": "./src/usage-activity.ts",
     "./usage-history": "./src/usage-history.ts",
-    "./voice-pipeline": "./src/voice-pipeline.ts"
+    "./voice-pipeline": "./src/voice-pipeline.ts",
+    "./watched-branch-form": "./src/watched-branch-form.ts"
   },
   "dependencies": {
     "@goodvibes/contracts": "workspace:*",

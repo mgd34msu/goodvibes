@@ -182,6 +182,7 @@ describe('mod-cloudflare blocked provision and persistConfig=false guards', () =
       // Blocked provision targeting alternate existing tunnel tun_alt_2, zone_b, team-b, and foreign Access app on b.other-demo.dev
       const res = await mgr.provision({
         accountId: 'acc_1',
+        zoneName: 'other-demo.dev',
         tunnelId: 'tun_alt_2',
         daemonHostname: 'b.other-demo.dev',
         tunnelServiceUrl: 'http://127.0.0.1:5000',

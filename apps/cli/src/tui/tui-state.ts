@@ -467,6 +467,8 @@ export type ActiveWorkspaceModal =
       activeTabId?: string | undefined;
       formEditing: boolean;
       formValues: Record<string, string | boolean>;
+      /** A button that the plugin calls dangerous was pressed, and it is asked whether it is meant. */
+      pressedDanger?: { readonly panelKey: string; readonly actionId: string; readonly label: string } | undefined;
       statusNotice?: string | undefined;
     }
   | {

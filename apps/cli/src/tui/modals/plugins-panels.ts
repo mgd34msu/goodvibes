@@ -453,6 +453,15 @@ export function extractPanelInteractiveTargets(rendered: RenderedPluginPanelData
   return out;
 }
 
+/** The name of the field that what is typed goes into. */
+export function selectedTextField(rendered: RenderedPluginPanelData | null, selectedActionIndex: number): string | undefined {
+  const targets = extractPanelInteractiveTargets(rendered);
+  const target = targets[Math.max(0, Math.min(targets.length - 1, selectedActionIndex))];
+  if (target?.kind !== 'form-field' || target.fieldIndex === undefined) return undefined;
+  const field = rendered?.structured?.form?.fields[target.fieldIndex];
+  return field && field.kind !== 'toggle' && field.kind !== 'select' ? target.id : undefined;
+}
+
 /** A text with the lines and columns it has. */
 const wrapAsWritten = (raw: string, maxW: number): string[] => plainLines(raw).flatMap((line) => {
   const segs = wrapAnsiLine(line, Math.max(4, maxW));
@@ -801,6 +810,8 @@ export function buildPanelsModal(input: {
   readonly formEditing?: boolean | undefined;
   readonly formValues?: Readonly<Record<string, string | boolean>> | undefined;
   readonly cursorOf?: CursorOf | undefined;
+  /** The button that the plugin calls dangerous, while it is asked whether it is meant. */
+  readonly pressedDanger?: string | undefined;
   readonly statusNotice?: string | undefined;
   readonly cols: number;
   readonly rows: number;
@@ -814,12 +825,17 @@ export function buildPanelsModal(input: {
   const activePanel = input.panels[clampedPanelIdx];
   const formEditing = Boolean(input.formEditing);
 
-  const hints: KitHint[] = formEditing
-    ? [['⏎/esc', 'done']]
+  // In a text a number is typed.
+  const buttons = selectedTextField(input.renderedPanel, input.selectedActionIndex) === undefined
+    ? input.renderedPanel?.structured?.actions?.length ?? 0
+    : 0;
+  const hints: KitHint[] = input.pressedDanger !== undefined ? [['y/⏎', 'press it'], ['n/esc', 'leave it']]
+    : formEditing ? [['⏎/esc', 'done']]
     : [
         ['↑↓', 'page'],
         ['tab', 'button or field'],
         ['⏎', 'press'],
+        ...(buttons === 0 ? [] : [[buttons === 1 ? '1' : `1-${Math.min(9, buttons)}`, 'press a button'] as const]),
         ['pgup/dn', 'scroll'],
         ['ctrl+r', 'refresh'],
         ['esc', 'close'],
@@ -841,6 +857,10 @@ export function buildPanelsModal(input: {
 
   const noneText = isFailure(input.statusNotice) ? 'No pages to show.' : 'No plugin has a page.';
   const noticeLines = (width: number): PanelLine[] => {
+    if (input.pressedDanger !== undefined) {
+      const question = `${sanitizeDisplayText(input.pressedDanger)}? The plugin says that this can delete or change something for good. (y/⏎ press it · n/esc leave it)`;
+      return wrapLines(question, width).map((line) => ({ text: line, style: { fg: tokens.warning, bold: true } }));
+    }
     if (!input.statusNotice) return [];
     const { text, style } = noticeLine(input.statusNotice, tokens);
     return wrapLines(text, width).map((line) => ({ text: line, style }));
@@ -867,25 +887,24 @@ export function buildPanelsModal(input: {
     const detailH = Math.max(4, frame.bottom - bodyTop + 1);
     const p = inset(frame.canvas, detailX, bodyTop, detailW, detailH);
     const contentW = Math.max(6, p.r - p.l + 1);
-    const allLines: PanelLine[] = [
-      ...noticeLines(contentW),
-      ...(input.statusNotice ? [{ text: '' }] : []),
-      ...input.panels.length === 0 ? [] : buildRenderedPanelContentLines({
-        rendered: input.renderedPanel,
-        loading: input.loading,
-        error: input.error,
-        maxWidth: contentW,
-        selectedActionIndex: input.selectedActionIndex,
-        activeTabId: input.activeTabId,
-        formEditing,
-        formValues: input.formValues ?? {},
-        cursorOf: input.cursorOf,
-        tokens,
-      }),
-    ];
+    // It stays in sight, however far down the page somebody is.
+    const notice = noticeLines(contentW);
+    const top = notice.length === 0 ? p.top : insetLines(frame.canvas, p, p.l, p.top, notice) + 1;
+    const allLines = input.panels.length === 0 ? [] : buildRenderedPanelContentLines({
+      rendered: input.renderedPanel,
+      loading: input.loading,
+      error: input.error,
+      maxWidth: contentW,
+      selectedActionIndex: input.selectedActionIndex,
+      activeTabId: input.activeTabId,
+      formEditing,
+      formValues: input.formValues ?? {},
+      cursorOf: input.cursorOf,
+      tokens,
+    });
 
-    const { shown, countText, reach } = shownPart(allLines, Math.max(1, p.bottom - p.top + 1), input.scrollOffset);
-    insetLines(frame.canvas, p, p.l, p.top, shown);
+    const { shown, countText, reach } = shownPart(allLines, Math.max(1, p.bottom - top + 1), input.scrollOffset);
+    insetLines(frame.canvas, p, p.l, top, shown);
     frame.hintRight = countText;
     input.onReach?.(reach);
   } else {

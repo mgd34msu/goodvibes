@@ -438,6 +438,13 @@ function folderNamed(ctx: SlashCommandContext, args: readonly string[]): string 
   return /^~(?:\/|$)/.test(path) ? path : resolve(ctx.cwd, path);
 }
 
+/** The ID that was typed, or that of the one chat whose ID begins with it. */
+function chatIdOf(ctx: SlashCommandContext, typed: string): string {
+  const ids = ctx.client.getState().sessions.map(({ id }) => id).filter((id) => id.startsWith(typed));
+  if (ids.length > 1 && !ids.includes(typed)) throw new Error(`More than one chat has an ID that begins with "${typed}". Type more of it.`);
+  return ids.length === 1 ? ids[0]! : typed;
+}
+
 const SEE_STARTS = 'See how it goes in /mcp.';
 
 /** The session a command works on, with the program that answers it. */
@@ -658,8 +665,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       summary: 'Go to a chat by its ID',
       usage: '/switch <sessionId>',
       async run(args, ctx) {
-        const id = args[0];
-        if (!id) { ctx.write('Usage: /switch <sessionId>\n'); return; }
+        if (!args[0]) { ctx.write('Usage: /switch <sessionId>\n'); return; }
+        const id = chatIdOf(ctx, args[0]);
         const detail = await ctx.client.loadSessionDetail(id);
         const targetSess = detail?.session ?? ctx.client.getState().sessions.find((s) => s.id === id);
         if (ctx.sshActive && (!targetSess || targetSess.driverId !== 'native')) {
@@ -698,7 +705,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             targetIdArg = arg;
           }
         }
-        const targetId = targetIdArg ?? ctx.sessionId;
+        const targetId = targetIdArg === undefined ? ctx.sessionId : chatIdOf(ctx, targetIdArg);
+        const title = ctx.client.getState().sessions.find(({ id }) => id === targetId)?.title;
         const delRes = await ctx.client.call<{
           ok?: boolean;
           worktreePreserved?: boolean;
@@ -720,7 +728,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.refreshStatus?.();
           ctx.write('The chat is deleted, and you are in a new one.\n');
         } else {
-          ctx.write(`The chat ${sanitizeDisplayText(targetId)} is deleted.\n`);
+          ctx.write(`The chat ${sanitizeDisplayText(title ? `"${title}"` : targetId)} is deleted.\n`);
         }
         if (delRes?.worktreePreserved) {
           const detail = delRes.warning

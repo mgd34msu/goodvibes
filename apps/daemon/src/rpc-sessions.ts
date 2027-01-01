@@ -911,11 +911,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         throw notAllowed(`A worktree with unmerged work can't be thrown away from here. ${whyNot(caller)}`);
       }
       const existingBeforeDelete = sink.getSession(p.sessionId);
-      if (p.forceDeleteWorktree === true && !existingBeforeDelete && !p.worktreePath) {
-        throw new Error(
-          `Cannot discard preserved worktree: session "${p.sessionId}" no longer exists and no worktreePath was provided`,
-        );
-      }
+      // A worktree can be left of a chat that is deleted already.
+      if (!existingBeforeDelete && !p.worktreePath) throw noSuchChat();
       const existingWorkspacesBeforeDelete = sink.listSessionWorkspaces(p.sessionId);
       const existingProject = existingBeforeDelete && sink.getProject(existingBeforeDelete.projectId);
       const preDeleteCwd = existingBeforeDelete?.worktreePath ?? existingProject?.path;
@@ -2187,12 +2184,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         resolvedTargetMessageId = trimmedTargetId;
         const isSyntheticSystemId = /^sys_\d+$/i.test(trimmedTargetId);
         const matchesStoredSystem = storedMessages.some((m) => m.id === trimmedTargetId && !isInConversation(m));
-        const matchesLiveSystem = Boolean(
-          liveNative?.getHistoryMessageIds?.().some(
-            (m) => m.id === trimmedTargetId && m.role === 'system',
-          ),
-        );
-        if (isSyntheticSystemId || matchesStoredSystem || matchesLiveSystem) {
+        const live = liveNative?.getHistoryMessageIds?.().find((m) => m.id === trimmedTargetId);
+        if (isSyntheticSystemId || matchesStoredSystem || live?.role === 'system') {
           throw notAllowed('The instructions of GoodVibes itself can\'t be left out or changed.');
         }
       }

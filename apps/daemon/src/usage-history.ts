@@ -129,6 +129,11 @@ export class DaemonUsageHistory {
     this.ledger.recordReply(work);
   }
 
+  /** What a chat has cost here, as far as it is known. */
+  spentIn(sessionId: string): number {
+    return this.ledger.spentIn(sessionId);
+  }
+
   /** Those of these chats in which a reply was given here, also when they have been deleted since. */
   withReplies(sessionIds: readonly string[]): readonly string[] {
     return this.ledger.withReplies(sessionIds);

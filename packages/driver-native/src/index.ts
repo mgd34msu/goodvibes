@@ -1092,7 +1092,7 @@ export class NativeAgentDriver implements AgentDriver {
     let turnOneCompleted = from?.turnOneCompleted ?? false;
     let pinnedWireTools: CoreToolDefinition[] | undefined = from?.pinnedWireTools && [...from.pinnedWireTools];
     let lastToolNames: string[] = [...from?.lastToolNames ?? []];
-    let sessionSpendUsd = 0;
+    let sessionSpendUsd = sessionOpts.spentUsd ?? 0;
     let notShortened = from?.notShortened;
     const compactionManager = new CompactionManager({
       sessionId: sessionOpts.sessionId,

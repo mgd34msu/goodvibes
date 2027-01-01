@@ -146,6 +146,7 @@ import {
   withAttachedTexts, withLongTexts,
 } from './attachment-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
+import { bookUsage } from './usage-booking.ts';
 import { noteReadOutside, readableOutputs, workflowSources } from './workflow-sources.ts';
 import { removeOldWorkingCopies, removeWorkingCopies, workingCopiesDir } from './working-copies.ts';
 
@@ -1343,7 +1344,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           if (!out.ok) throw new Error(toolFailureText(toolName, out));
           return `${out.output}${more}`;
         },
-        generateImages: (wish, ctx) => makePictures(daemon, wish, ctx, (model, usage) => { bookUsage(ctx.sessionId, 'native', model, usage); }),
+        generateImages: (wish, ctx) => makePictures(daemon, wish, ctx, (model, usage) => { bookUsage(daemon, ctx.sessionId, 'native', model, usage); }),
       }),
     );
     daemon.execution?.registerExecutionTools();
@@ -1485,31 +1486,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
   };
 
-  /** Counts what a turn has used, or a program outside any turn, for the session. The answer is the id of the record. */
-  const bookUsage = (sessionId: string, driverId: DriverId, model: string, { byModel, ...said }: DriverTurnUsage): string | undefined => {
-    if (byModel) {
-      for (const part of byModel) bookUsage(sessionId, driverId, part.model ?? model, part);
-      return undefined;
-    }
-    const usage = { ...said, ...usageHistory.costOf(said) };
-    if (sink.isClosed() || !(usage.inputTokens > 0 || usage.outputTokens > 0 || (usage.costUsd ?? 0) > 0)) return undefined;
-    const entry = activeDriverSessions.get(sessionId);
-    const program = driverId !== 'native' && entry?.session.driverId === driverId ? entry : undefined;
-    try {
-      return usageHistory.record({
-        ...usage,
-        sessionId,
-        driverId,
-        agent: program?.acpAgentId,
-        conversation: program?.session.resumeState?.()?.sessionId,
-        folder: resolveSessionCwd(sessionId),
-        model,
-      });
-    } catch {
-      return undefined;
-    }
-  };
-
   const wireTurnExecutor = (): void => {
     /**
      * No program has the message yet, and it goes to another one: a program or folder was chosen before the one for this
@@ -1559,7 +1535,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     answersAhead.turns = {
       begin: (turn, one) => answer(answersInCalls.withChosen(turn) ?? turn, { notesOnFiles: 0 }, one),
       hasHooks: () => live.hooksEngine?.hasRules('pre-turn', 'turn', 'pre:turn:start') === true || pluginHost.hasHooks('pre-turn', 'turn'),
-      bookUsage: ({ session, model }, usage) => { bookUsage(session.id, 'native', model ?? 'native', usage); },
+      bookUsage: ({ session, model }, usage) => { bookUsage(daemon, session.id, 'native',model ?? 'native', usage); },
     };
     /** @param into only as far as its model is asked, and nothing of it is shown or stored */
     const answer = async (ctx: AnsweredTurn, prepared: Prepared, into?: BegunAhead): Promise<void> => {
@@ -2012,7 +1988,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               isGoneOnWith: () => !ctx.session.agent && !isUnattended(ctx.session.id),
               onUsageOutsideTurn: (usage) => {
                 const model = usage.model ?? activeDriverSessions.get(ctx.session.id)?.model ?? effectiveModel ?? driver.id;
-                bookUsage(ctx.session.id, driver.id, model, usage);
+                bookUsage(daemon, ctx.session.id, driver.id, model, usage);
               },
               ...(resume ? { resumeSessionId: resume.sessionId } : {}),
               ...(resume?.totalCostUsd !== undefined ? { resumeTotalCostUsd: resume.totalCostUsd } : {}),
@@ -2960,7 +2936,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             });
           } catch { /* ignore span write failure */ }
         }
-        if (latestUsage) usageRecordId = bookUsage(ctx.session.id, resolvedDriverId, loggedModel, latestUsage);
+        if (latestUsage) usageRecordId = bookUsage(daemon, ctx.session.id, resolvedDriverId, loggedModel, latestUsage);
         if (thinking !== undefined && !sink.isClosed()) {
           try {
             usageHistory.recordReply({ turnId: ctx.turnId, thinking, tookMs: Date.now() - turnStartedAt, isWhole, tools: callsMade.used() });

@@ -62,6 +62,7 @@ import {
   programCommand,
   SteerNotSentError,
   type DriverCommand,
+  type DriverTurnUsage,
 } from '@goodvibes/driver-core';
 import {
   applyContextEdits,
@@ -150,6 +151,7 @@ import { roomForTexts } from './file-text-budget.ts';
 import { withoutHeld, withoutHeldTexts } from './text-delta-dedup.ts';
 import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 import { turnOutcome } from './turn-outcome.ts';
+import { bookUsage } from './usage-booking.ts';
 import { copyWorkingCopies, removeWorkingCopies } from './working-copies.ts';
 
 /** Up to here nobody has to look for the model that would be chosen. */
@@ -1984,6 +1986,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
                         ? `${distillReq.systemPrompt}\n\nPrioritize preserving details relevant to the following compaction focus:\n${focusNote}`
                         : distillReq.systemPrompt,
                     });
+                    let used: DriverTurnUsage | undefined;
                     try {
                       const res = await tempSession.sendTurn(
                         distillReq.transcript,
@@ -1992,11 +1995,15 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
                           onToolCall: () => {},
                           onToolResult: () => {},
                           onApproval: async () => false,
+                          onUsage: (usage) => { used = usage; },
                         },
                         distillReq.signal ?? new AbortController().signal,
                       );
+                      used = res.usage ?? used;
                       return res.content;
                     } finally {
+                      // Also what a summary has used that was stopped or came to nothing.
+                      if (used) bookUsage(daemon, p.sessionId, 'native', used.model ?? effectiveModel, used);
                       await tempSession.stop().catch(() => {});
                     }
                   },

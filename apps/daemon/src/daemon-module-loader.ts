@@ -97,6 +97,7 @@ import type {
 import { registerDeviceAddressRpc } from './device-addresses.ts';
 import { createRepositoryFinder, forgeAddresses } from './forge-addresses.ts';
 import { resolveEffectiveStepUpScope } from './http/shared.ts';
+import { whyNoWebApp } from './http/web-page.ts';
 import { afterKeys, fetchKeys, READ_AT_ONCE } from './key-prefetch.ts';
 import { namesInEnvironment } from './environment-keys.ts';
 import { MailNotices } from './mail-notices.ts';
@@ -1013,6 +1014,7 @@ export function populateOptInCatalog(deps: {
     onDevicePaired: () => {
       authoritySync.syncClusterDevices();
     },
+    whyNoWebApp: () => whyNoWebApp(options.webDistDir),
     // What they may do can be different now.
     onDevicesOfGroup: () => { auth.invalidateAuthCache(); },
     onDeviceRevoked: (deviceId, authKind) => {

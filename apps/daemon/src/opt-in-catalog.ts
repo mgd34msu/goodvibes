@@ -485,6 +485,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly getClusterRoutes?: (() => unknown) | undefined;
   readonly onPeerLinksReady?: ((store: PeerLinkStore | null) => void) | undefined;
   readonly onDevicePaired?: (() => void) | undefined;
+  /** Why the link of a pairing code opens nothing in a browser. */
+  readonly whyNoWebApp?: (() => string | undefined) | undefined;
   /** Hears when devices came from another machine of the group, or were removed there. */
   readonly onDevicesOfGroup?: (() => void) | undefined;
   readonly onDeviceRevoked?: ((deviceId: string, authKind?: 'device' | 'peer') => void) | undefined;
@@ -1785,6 +1787,13 @@ export function createDefaultOptInCatalog(deps: {
                     try { deps.onDevicePaired?.(); } catch { /* ignore */ }
                     return res;
                   },
+                });
+                return;
+              }
+              if (reg.method === 'remote.pairingQr') {
+                ctx.registerRpc({
+                  ...reg,
+                  handler: async (input, call) => ({ ...(await reg.handler(input, call) as object), warning: deps.whyNoWebApp?.() }),
                 });
                 return;
               }

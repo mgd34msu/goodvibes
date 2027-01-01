@@ -27,7 +27,8 @@ export interface ResolveDaemonWebDistDirOptions {
  * 1. `GOODVIBES_WEB_DIST_DIR`
  * 2. `<dirname(process.execPath)>/web-dist`
  * 3. `<dirname(process.execPath)>/../web-dist`
- * 4. Repo checkout `../../web/dist` relative to `apps/daemon/src`
+ * 4. Where the packages of the desktop app have it: `../lib/GoodVibes/web-dist` in the .deb and the AppImage, `../Resources/web-dist` in the app on a Mac
+ * 5. Repo checkout `../../web/dist` relative to `apps/daemon/src`
  */
 export function resolveDaemonWebDistDir(opts?: ResolveDaemonWebDistDirOptions): string | undefined {
   const env = opts?.env ?? process.env;
@@ -44,6 +45,8 @@ export function resolveDaemonWebDistDir(opts?: ResolveDaemonWebDistDirOptions): 
     const execDir = dirname(resolve(execPath));
     candidates.push(resolve(execDir, 'web-dist'));
     candidates.push(resolve(execDir, '..', 'web-dist'));
+    candidates.push(resolve(execDir, '..', 'lib', 'GoodVibes', 'web-dist'));
+    candidates.push(resolve(execDir, '..', 'Resources', 'web-dist'));
   }
   candidates.push(resolve(moduleDir, '../../web/dist'));
 

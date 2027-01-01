@@ -31,6 +31,7 @@ import {
   stateWords,
   versionLine,
   withNewestVersion,
+  type PairingCode,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import { runningAgents } from '@goodvibes/client-runtime/agent-list';
@@ -1040,15 +1041,15 @@ export async function handleDaemonManagementCommand(input: {
     const reached = wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '');
     const found = isNamed ? [] : await readDeviceAddresses((method, params) => client.call(method, params), reached);
     const baseUrl = pairOriginOverride ?? found[0] ?? reached;
-    const qr = await ensureModuleRpc<{ code: string; url: string; ascii: string; expiresAt: number }>(client, 'mod-remote-access', 'remote.pairingQr', {
+    const { warning: whyNoWebApp, ...qr } = await ensureModuleRpc<PairingCode & { readonly expiresAt: number }>(client, 'mod-remote-access', 'remote.pairingQr', {
       baseUrl,
       ttlMs: 300_000,
     });
     const isOnlyHere = (address: string): boolean => addressForDevices(address)?.isOnlyHere === true;
     // Who names localhost can have a tunnel there on the other computer. Nobody has anything at 0.0.0.0.
-    const warning = isNamed
+    const warning = whyNoWebApp ?? (isNamed
       ? (/^https?:\/\/(0\.0\.0\.0|\[::\])/.test(baseUrl) ? NO_COMPUTER : undefined)
-      : (isOnlyHere(baseUrl) ? ONLY_THIS_COMPUTER : undefined);
+      : (isOnlyHere(baseUrl) ? ONLY_THIS_COMPUTER : undefined));
     // The code works at each of them
     const others = isNamed ? [] : [...new Set([...found, reached])].filter((address) => address !== baseUrl)
       .map((address) => ({ url: `${address}/#pair=${encodeURIComponent(qr.code)}`, isOnlyHere: isOnlyHere(address) }));

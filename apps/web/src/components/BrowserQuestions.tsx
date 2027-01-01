@@ -184,7 +184,18 @@ function Files({ look, asked, onDone, onError }: {
             {asked.isSeveral ? 'Choose Files' : 'Choose a File'}
           </button>
         )}
-        <input ref={picker} type="file" hidden multiple={asked.isSeveral} accept={asked.accept} onChange={(event) => void send([...event.target.files ?? []])} />
+        <input
+          ref={picker}
+          type="file"
+          hidden
+          multiple={asked.isSeveral}
+          accept={asked.accept}
+          onChange={(event) => {
+            void send([...event.target.files ?? []]);
+            // When it could not be sent, the same file can be chosen again.
+            event.target.value = '';
+          }}
+        />
         <button
           type="button"
           className="gv-btn"

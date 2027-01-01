@@ -15,6 +15,8 @@ export interface BrowserControlSnapshot {
   readonly value?: string | undefined;
   /** What can be chosen in a list of the browser's own. */
   readonly choices?: readonly string[] | undefined;
+  /** More than one of them can be chosen. */
+  readonly takesSeveral?: boolean | undefined;
   readonly states?: readonly ControlState[] | undefined;
   readonly disabled: boolean;
   readonly submits: boolean;
@@ -32,7 +34,7 @@ export interface BrowserControlSnapshot {
 export type ControlPlace = 'screen' | 'hidden';
 
 /** As it is shown to the agent. */
-export type ControlState = 'checked' | 'not checked' | 'partly checked' | 'chosen' | 'open' | 'closed';
+export type ControlState = 'checked' | 'not checked' | 'partly checked' | 'chosen' | 'open' | 'closed' | 'read-only';
 
 export interface BrowserPageControlSnapshot {
   readonly pageId: string;
@@ -72,6 +74,7 @@ export interface RawDomControl {
   readonly autocomplete?: string;
   readonly value?: string;
   readonly choices?: readonly string[];
+  readonly takesSeveral?: boolean;
   readonly states?: readonly ControlState[];
   readonly disabled?: boolean;
   readonly submits?: boolean;
@@ -196,8 +199,9 @@ const BUTTON_TYPES: readonly string[] = ['submit', 'button', 'reset', 'image'];
 const WITH_CONTENT: readonly string[] = ['textbox', 'searchbox', 'combobox', 'spinbutton', 'slider'];
 
 /** What sort of control it is, in a word for the agent, such as `checkbox`, `date` or `choice`. */
-export function kindOf({ tag, role, inputType = 'text' }: Pick<BrowserControlSnapshot, 'tag' | 'role' | 'inputType'>): string {
+export function kindOf({ tag, role, inputType = 'text', takesSeveral }: Pick<BrowserControlSnapshot, 'tag' | 'role' | 'inputType' | 'takesSeveral'>): string {
   if (tag === 'input' && role === 'input') return BUTTON_TYPES.includes(inputType) ? 'button' : inputType === 'range' ? 'slider' : inputType;
+  if (takesSeveral) return 'multiple choice';
   if (tag === 'select' && role === 'combobox') return 'choice';
   if (role !== tag || tag === 'button' || tag === 'textarea') return role;
   return tag === 'summary' ? 'fold-out' : 'clickable';
@@ -244,26 +248,69 @@ const NAMED_KEYS: Readonly<Record<string, readonly [key: string, code: string, k
   arrowright: ['ArrowRight', 'ArrowRight', 39],
 };
 
-const KEY_MODIFIERS: Readonly<Record<string, number>> = { alt: 1, control: 2, ctrl: 2, meta: 4, cmd: 4, command: 4, shift: 8 };
+const SHIFT = 8;
+const KEY_MODIFIERS: Readonly<Record<string, number>> = { alt: 1, control: 2, ctrl: 2, meta: 4, cmd: 4, command: 4, shift: SHIFT };
+
+/** The keys that write something other than a letter, as on a US keyboard. */
+const SIGN_KEYS: ReadonlyArray<readonly [alone: string, withShift: string, code: string, keyCode: number]> = [
+  ...[...')!@#$%^&*('].map((sign, digit) => [String(digit), sign, `Digit${digit}`, 48 + digit] as const),
+  [';', ':', 'Semicolon', 186],
+  ['=', '+', 'Equal', 187],
+  [',', '<', 'Comma', 188],
+  ['-', '_', 'Minus', 189],
+  ['.', '>', 'Period', 190],
+  ['/', '?', 'Slash', 191],
+  ['`', '~', 'Backquote', 192],
+  ['[', '{', 'BracketLeft', 219],
+  ['\\', '|', 'Backslash', 220],
+  [']', '}', 'BracketRight', 221],
+  ['\'', '"', 'Quote', 222],
+];
+
+/** The key for one character. One that a US keyboard doesn't have has no number: with a wrong one Chromium takes it for another key. */
+function keyOf(character: string, isShifted: boolean): readonly [key: string, code: string, keyCode: number] {
+  if (/^[a-z]$/i.test(character)) {
+    const upper = character.toUpperCase();
+    return [isShifted ? upper : character, `Key${upper}`, upper.charCodeAt(0)];
+  }
+  const found = SIGN_KEYS.find(([alone, withShift]) => alone === character || withShift === character);
+  if (!found) return [isShifted ? character.toUpperCase() : character, '', 0];
+  const [, withShift, code, keyCode] = found;
+  return [isShifted ? withShift : character, code, keyCode];
+}
+
+interface KeyPress {
+  readonly key: string;
+  readonly code?: string;
+  readonly windowsVirtualKeyCode?: number;
+  readonly modifiers: number;
+  readonly text?: string;
+  readonly unmodifiedText?: string;
+}
 
 /** What Chromium needs to press this key as a person would, e.g. `Enter`, `a` or `Control+Enter`. */
-export function keyPressEvent(spelling: string): Record<string, string | number> {
+export function keyPressEvent(spelling: string): KeyPress {
   const isPlus = spelling.length > 1 && spelling.endsWith('+');
   const parts = isPlus ? spelling.slice(0, -1).split('+') : spelling.split('+');
   const last = isPlus || spelling === '+' ? '+' : parts.pop() ?? spelling;
-  const modifiers = parts.reduce((sum, name) => sum | (KEY_MODIFIERS[name.trim().toLowerCase()] ?? 0), 0);
-  const isShifted = (modifiers & KEY_MODIFIERS['shift']!) !== 0;
+  const named = parts.reduce((sum, name) => sum | (KEY_MODIFIERS[name.trim().toLowerCase()] ?? 0), 0);
+  const functionKey = /^f([1-9]|1[0-2])$/i.exec(last)?.[1];
   const [key, code, keyCode] = NAMED_KEYS[last.toLowerCase()]
-    ?? [isShifted && last.length === 1 ? last.toUpperCase() : last, /^[a-z]$/i.test(last) ? `Key${last.toUpperCase()}` : '', last.length === 1 ? last.toUpperCase().charCodeAt(0) : 0];
+    ?? (functionKey ? [`F${functionKey}`, `F${functionKey}`, 111 + Number(functionKey)] : last.length === 1 ? keyOf(last, (named & SHIFT) !== 0) : [last, '', 0]);
+  // A capital letter, and a sign such as "%", are written with Shift held.
+  const modifiers = named === 0 && (/^[A-Z]$/.test(key) || SIGN_KEYS.some(([, withShift]) => withShift === key)) ? SHIFT : named;
   const text = key === 'Enter' ? '\r' : key.length === 1 ? key : undefined;
   return {
     key,
     ...(code ? { code } : {}),
     ...(keyCode ? { windowsVirtualKeyCode: keyCode } : {}),
     modifiers,
-    ...(text !== undefined && (modifiers & ~8) === 0 ? { text, unmodifiedText: text } : {}),
+    ...(text !== undefined && (modifiers & ~SHIFT) === 0 ? { text, unmodifiedText: text } : {}),
   };
 }
+
+export const noControl = (pageId: string, ref: string): string =>
+  `No control on page "${pageId}" has the ref "${ref}" now. The page may have changed: take a new snapshot (browser_snapshot) and use the ref from it.`;
 
 /**
  * Determine whether an action on a snapshot control can trigger an outward form submission
@@ -711,6 +758,7 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
     if (said('selected') === 'true') states.push('chosen');
     const isOpen = el.tagName === 'SUMMARY' && el.parentElement && el.parentElement.tagName === 'DETAILS' ? String(el.parentElement.open) : said('expanded');
     if (isOpen === 'true' || isOpen === 'false') states.push(isOpen === 'true' ? 'open' : 'closed');
+    if (el.readOnly && !/^(?:checkbox|radio|range|color|file|button|submit|reset|image)$/.test(inputType)) states.push('read-only');
     return states.length > 0 ? states : undefined;
   }
 
@@ -853,6 +901,7 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
         autocomplete: (el.__gv_autocomplete ?? el.getAttribute('autocomplete')) || undefined,
         value: beginning(contentOf(el, inputType, isRich)),
         choices: tag === 'select' ? choicesOf(el) : undefined,
+        takesSeveral: (tag === 'select' && el.multiple) || undefined,
         states: statesOf(el, inputType, role),
         disabled: isSwitchedOff(el) || el.getAttribute('aria-disabled') === 'true',
         submits,
@@ -993,6 +1042,7 @@ export function* snapshotInSteps(params: PageAsRead): Steps<BrowserPageControlSn
       disabled: Boolean(raw.disabled),
       // No choice has a line break in it.
       ...(raw.choices ? { choices: raw.choices.length > 0 ? scrub(raw.choices.join('\n')).split('\n') : [] } : {}),
+      ...(raw.takesSeveral ? { takesSeveral: true } : {}),
       ...(raw.states ? { states: raw.states } : {}),
       submits: Boolean(raw.submits),
       sensitive,

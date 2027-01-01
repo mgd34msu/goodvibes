@@ -128,7 +128,7 @@ export const PreparedSchema = z.object({
 });
 export type Prepared = z.infer<typeof PreparedSchema>;
 
-const real = (path: string): string => {
+export const real = (path: string): string => {
   try { return realPath(path); } catch { return resolve(path); }
 };
 
@@ -220,11 +220,11 @@ export async function findSameProject(daemon: Pick<DaemonContext, 'sink' | 'poli
   return undefined;
 }
 
-/** The session and every one below it, each after the one it belongs to. */
+/** The session with its agents and theirs, each after the one that started it. A chat forked from one of them is a chat of its own. */
 export function handoffTree(sessions: readonly SessionRecord[], rootId: string, maxDepth = Infinity): SessionRecord[] {
   const startedBy = new Map<string, SessionRecord[]>();
   for (const s of sessions) {
-    if (s.parentSessionId === undefined || s.id === rootId) continue;
+    if (!s.agent || s.parentSessionId === undefined || s.id === rootId) continue;
     const others = startedBy.get(s.parentSessionId);
     if (others) others.push(s);
     else startedBy.set(s.parentSessionId, [s]);
@@ -254,6 +254,12 @@ export interface DescribedFolders {
   /** Empty when files don't go along. */
   readonly repositories: readonly RepositoryHere[];
   readonly warnings: readonly string[];
+}
+
+/** The tops of the worktrees that were packed. */
+export function topsOfPacked({ repositories }: DescribedFolders, packed: ReadonlyMap<string, PackedHandoffRepository>): string[] {
+  const ids = new Set([...packed.values()].flatMap(({ worktrees }) => worktrees.map(({ id }) => id)));
+  return repositories.flatMap(({ worktrees }) => worktrees.filter(({ id }) => ids.has(id)).map(({ worktree }) => worktree));
 }
 
 /** Without the checkpoints that don't travel. */

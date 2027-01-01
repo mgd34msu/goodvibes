@@ -536,6 +536,13 @@ export class SessionEngine {
     else for (const sessionId of this.activeAbortControllers.keys()) this.showModelFailure(sessionId, 'targets-slow');
   }
 
+  /** A question got no answer, because of the decision model's server. Every session at work shows it once, whatever was asked. */
+  noteModelFails(reason: string): void {
+    if (this.disposed || this.sink.isClosed()) return;
+    this.policy.noteModelFails(reason);
+    for (const sessionId of this.activeAbortControllers.keys()) this.showModelFailure(sessionId, reason);
+  }
+
   /** The decision model answered a question, whatever that was about. */
   noteModelAnswered(): void {
     if (!this.policy.isModelFailing()) return;

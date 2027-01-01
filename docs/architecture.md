@@ -44,7 +44,7 @@ All engines implement the single `AgentDriver` contract in `@goodvibes/driver-co
 
 - `@goodvibes/tools-core` — Built-in core tools (`read`, `write`, `edit`, `multi_edit`, `exec`, `glob`, `grep`, `fetch`, `web_search`, `repl`), semantic code index, Worker-isolated QuickJS-WASM sandboxed plugin host with persistent SQLite KV (`api.storage`), opt-in `--bundle-npm` bundler, opt-in dev hot reload, Ed25519-signed SHA-256 pinned capability bundles, and out-of-process MCP client/server (stdio, HTTP, SSE, OAuth 2.1 discovery/DCR/PKCE, SHA-256 tool digest pinning, `elicitation/create`).
 - `@goodvibes/plugin-sdk` — Typed public SDK and contracts for authoring capability-gated GoodVibes plugins, panels, tools, hooks, and channels.
-- `@goodvibes/relay-protocol` — Shared zero-knowledge E2EE Noise-NK handshake (`P-256` and `X25519`), `aes-256-gcm` / `chacha20-poly1305` framed tunnel, SAS verification codes, and bounded wire protocol shared by daemon and clients.
+- `@goodvibes/relay-protocol` — Shared zero-knowledge E2EE Noise-NK handshake (`P-256` and `X25519`), `aes-256-gcm` / `chacha20-poly1305` framed tunnel, and bounded wire protocol shared by daemon and clients.
 - `@goodvibes/vcs-git` — Hardened Git execution (`GitHardeningError`), status/diff/stage/unstage/commit, hunk staging/reversion, per-thread worktrees, and hidden-ref turn checkpoints synchronized with conversation rollback.
 - `@goodvibes/forge-github` — GitHub issues, pull requests, checks, webhooks, and reviews.
 - `@goodvibes/pty` — Managed VT100 PTY terminal sessions with live output.
@@ -57,7 +57,7 @@ All engines implement the single `AgentDriver` contract in `@goodvibes/driver-co
 
 ### 4. Unified Applications (`apps/`)
 
-- `apps/daemon` — Single-process WAL SQLite daemon serving 812 classified HTTP/WS RPCs, cursor-resumable delta streams, SSE fallback, WAL read worker, versioned schema migrations, multi-user OIDC/SSO & rooms, moving chats of any size to other computers, unified MCP Gateway, `/v1` + A2A endpoints for other programs (chats of any length, with pictures and other files), per-principal auth isolation, seamless loopback same-origin browser bootstrap, dual-stack (`127.0.0.1` + `::1`) OAuth callbacks, durable `PhoneCommandStore`, multi-binary auto-updater with boot rollback, and live module/plugin lifecycles.
+- `apps/daemon` — Single-process WAL SQLite daemon serving 809 classified HTTP/WS RPCs, cursor-resumable delta streams, SSE fallback, WAL read worker, versioned schema migrations, multi-user OIDC/SSO & rooms, moving chats of any size to other computers, unified MCP Gateway, `/v1` + A2A endpoints for other programs (chats of any length, with pictures and other files), per-principal auth isolation, seamless loopback same-origin browser bootstrap, dual-stack (`127.0.0.1` + `::1`) OAuth callbacks, durable `PhoneCommandStore`, multi-binary auto-updater with boot rollback, and live module/plugin lifecycles.
 - `apps/web` — Code-split React WebUI & installable mobile PWA (Chat, Work, Library, Personal, Automation, Places, Fleet DAG, Diff Multibuffer, Multi-tab xterm PTY, Live Preview, Service Worker offline/update lifecycle) enforced under a 550 KB eager JS bundle budget.
 - `apps/desktop` — Thin Tauri v2 (Rust) desktop shell wrapping `apps/web` with hardened CSP, single-instance handoff, multi-monitor window-state clamping, deep-link validation, host switcher, dedicated preview window, native screenshot capture + annotator, native speech dictation hook, and workspace-contained file reveal/open.
 - `apps/cli` — Unified `goodvibes` CLI/TUI (with `--agent` and legacy `goodvibes-agent` alias), 2D cell-grid ANSI TUI compositor with frame coalescing, borderless modal kit, 73 declarative slash commands, `--inline`/`--accessible`/`--ssh`/`--standalone` modes, `/hosts` multi-host switching, `db salvage` / `backup` CLI, and headless `goodvibes run`.
@@ -123,7 +123,7 @@ Never run plain `bun test`; always use `bun run test` or `bun run validate` (`sc
 | `contracts:check` | `bun run contracts:check` | Core Zod schemas, 7 driver IDs, 5 permission modes |
 | `ddl:check` | `bun run ddl:check` | Every SQLite table is made in one place only |
 | `module-abi:check` | `bun run module-abi:check` | All 38 opt-in modules use `ModuleContext` ABI with zero cross-module queries and zero eager `mod_*` tables at boot |
-| `rpc-auth:check` | `bun run rpc-auth:check` | All 812 RPC methods classified across owner-only, admin, and scoped principals |
+| `rpc-auth:check` | `bun run rpc-auth:check` | All 809 RPC methods classified across owner-only, admin, and scoped principals |
 | `rpc-surface:check` | `bun run rpc-surface:check` | Every RPC method for people is called by an app; the others are marked as for the agent, webhooks, administration or internal use |
 | `shortcuts:check` | `bun run shortcuts:check` | Zero WebUI/TUI keyboard shortcut collisions and allowlisted `keydown` listeners |
 | `llms:check` | `bun run llms:check` | `docs/llms-full.txt` matches `bun run llms:generate` |

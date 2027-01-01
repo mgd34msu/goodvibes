@@ -1,8 +1,9 @@
 /** The pages that are open in the browser GoodVibes uses, seeing and using them, and opening another one. */
-import { Suspense, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import type { BrowserDownload } from '@goodvibes/contracts/browser-view';
 import { renderInModalPortal, useModalPortalTarget } from '../lib/body-portal.ts';
+import { closeLook } from '../lib/browser-view-state.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { countOf, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { emptiedSince } from '../lib/form-reset.ts';
@@ -18,7 +19,7 @@ const BrowserDownloads = lazy(() => import('./BrowserDownloads.tsx').then((m) =>
 
 interface OpenPage {
   readonly pageId: string;
-  /** The chat whose agent has opened it. */
+  /** The chat whose agent has opened it, or was the first to use it. */
   readonly sessionId?: string | undefined;
   readonly url: string;
   readonly title: string;
@@ -47,12 +48,19 @@ export function BrowserPages({ client, call, isConnected, changes, onNotify }: S
   });
   const reading = readings['pages'];
   const isOff = isBusy || !isConnected;
+  // The first chat whose agent uses a page that was opened here has it from then on, and the view goes along.
+  const shownNow = pages.find(({ pageId }) => pageId === shown?.pageId);
+  useEffect(() => {
+    if (!shown || !shownNow || shown.sessionId === shownNow.sessionId) return;
+    closeLook(shown.sessionId);
+    setShown(shownNow);
+  }, [shown, shownNow]);
   const load = (why: WhyRead): void => void read<Partial<BrowserList>>('pages', 'browser.list', {}, (answer) => setList({ ...NOTHING, ...answer }), why);
   useReadingByItself(client, isConnected, changes, load);
 
   const open = (): Promise<boolean> => act(async () => {
     const emptied = emptiedSince();
-    await call('browser.open', { url: address.trim() });
+    await call('browser.open', { url: address });
     setAddress(emptied(address));
     load({ isChanged: true });
     return 'The page is open.';
@@ -82,7 +90,7 @@ export function BrowserPages({ client, call, isConnected, changes, onNotify }: S
         <strong>Open a Page</strong>
         <Field label="Address" help="It opens in the browser on the computer GoodVibes runs on, where the agent can use it.">
           <span className="gv-row">
-            <input {...AS_TYPED} className="gv-input" style={{ flex: 1, minWidth: 0 }} placeholder="https://example.com" value={address} onChange={(event) => setAddress(event.target.value)} />
+            <input {...AS_TYPED} className="gv-input" style={{ flex: 1, minWidth: 0 }} placeholder="example.com" value={address} onChange={(event) => setAddress(event.target.value)} />
             <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !address.trim()}>Open</button>
           </span>
         </Field>

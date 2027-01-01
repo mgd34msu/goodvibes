@@ -5,6 +5,7 @@ import {
   addCosts,
   agentRowId,
   autonomyLevelToPermissionMode,
+  COPY_BRANCH,
   DriverIdSchema,
   effortSettingKey,
   firstChars,
@@ -72,6 +73,7 @@ import {
   readToolInput,
   toolAttachments,
   toolFailureText,
+  type DelegateManageRequest,
   type EndedCommand,
   type ScriptCall,
   type ToolExecutionContext,
@@ -82,7 +84,7 @@ import {
   untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
 import {
-  createWorktree,
+  createWorktreeCopy,
   findGitRepoRoot,
   hasFirstCommit,
   NEEDS_FIRST_COMMIT,
@@ -101,6 +103,7 @@ import {
 import { GO_ON_AFTER_RESTART, lastReplyText, leftOff, WORK_GOES_ON } from './resume-message-text.ts';
 import { waitForAgent } from './agent-wait.ts';
 import { manageAgents } from './agent-control.ts';
+import { aboutCopy, isAgentAtWorkIn } from './agent-copies.ts';
 import { keepFileAt, keepToolFile } from './file-upload-chunks.ts';
 import { replyAsAsked } from './v1-reply-constraints.ts';
 import { MAX_IN_A_ROW } from './interrupted-work-resume.ts';
@@ -144,6 +147,7 @@ import {
   withAttachedTexts, withLongTexts,
 } from './attachment-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
+import { bookUsage } from './usage-booking.ts';
 import { noteReadOutside, readableOutputs, workflowSources } from './workflow-sources.ts';
 import { removeOldWorkingCopies, removeWorkingCopies, workingCopiesDir } from './working-copies.ts';
 
@@ -501,8 +505,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
   };
 
-  // In-flight delegation slot reservations (prevents concurrency-cap TOCTOU across async worktree/hook awaits)
-  const pendingDelegateReservations = new Set<string>();
+  /** The folders in which agents begin that are not at work yet, by a key for each. */
+  const beginningIn = new Map<string, string>();
   const coreToolState = new CoreToolSessionState({ memory: sink.toolMemory, folderOf: (sessionId) => sessionFolder(sessionId, dataDir) });
   const activeTurnSignalsByTurnId = new Map<string, AbortSignal>();
   const activeTurnSignalsBySessionId = new Map<string, { readonly turnId: string; readonly signal: AbortSignal }>();
@@ -547,11 +551,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       throw new Error(`Delegation depth limit (${MAX_DELEGATE_DEPTH}) reached; cannot spawn nested subagent`);
     }
     // A chat in which the assistant looks at something changes no project, and is no agent the user or another agent has started.
-    const isLook = (sessionId: string): boolean => live.assistant?.isLook(sessionId) === true;
-    const isForLook = req.session !== undefined && isLook(req.session.id);
-    const hasConcurrentSubagent = pendingDelegateReservations.size > 0 || [...delegatedChildSessions].some((id) => !isLook(id));
-    const reservationId = `pending_${randomUUID()}`;
-    if (!isForLook) pendingDelegateReservations.add(reservationId);
+    const isForLook = req.session !== undefined && live.assistant?.isLook(req.session.id) === true;
+    const beginning = randomUUID();
     try {
       const elsewhere = req.targetNodeId || req.placement ? await daemon.clusterBridges?.trySpawnRemoteDelegatedSession(req) : undefined;
       if (elsewhere && 'sessionId' in elsewhere) return elsewhere;
@@ -584,10 +585,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       let provisionedWorktreeRoot: string | undefined;
       let folderInRepository: string | undefined;
       let worktreeWarning: string | undefined;
+      // Both at once, or two that are started together would each find the folder free.
+      const isFolderTaken = isAgentAtWorkIn(daemon, startFolder, parent?.id) || [...beginningIn.values()].some((folder) => isSameFolder(folder, startFolder));
+      if (!isForLook && !effectiveWorktreePath) beginningIn.set(beginning, startFolder);
       const wantsWorktree =
         !callerIsPeer
         && !effectiveWorktreePath
-        && (req.worktree === true || (req.worktree !== false && hasConcurrentSubagent));
+        && (req.worktree === true || (req.worktree !== false && isFolderTaken));
       if (wantsWorktree) {
         let whyNoWorktree = `"${startFolder}" is not inside a git repository.`;
         const resolvedRepoRoot = await findGitRepoRoot(startFolder, {
@@ -613,17 +617,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             && relSubdir !== '.'
             && !escapesRelative(relSubdir);
           const slug = `${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
-          const branch = `gv/subagent-${slug}`;
+          const branch = `${COPY_BRANCH}${slug}`;
           const targetPath = join(dataDir, 'worktrees', `subagent-${slug}`);
           try {
-            // It begins with the last commit of the checkout it is started from.
-            const wt = await createWorktree({
+            const wt = await createWorktreeCopy({
               repoRoot: resolvedRepoRoot,
               branchName: branch,
               worktreePath: targetPath,
               ownership: 'subagent',
               requireOsContainment: () => policy.requiresOsContainment(),
             });
+            beginningIn.delete(beginning);
             provisionedRepoRoot = resolvedRepoRoot;
             provisionedWorktreeRoot = wt.path;
             effectiveWorktreePath = wt.path;
@@ -738,7 +742,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         throw err;
       }
     } finally {
-      pendingDelegateReservations.delete(reservationId);
+      beginningIn.delete(beginning);
     }
   };
 
@@ -1288,6 +1292,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       attached: (sessionId, idAndName) => fileOfConversation(sink, dataDir, sessionId, idAndName),
       keep: (sessionId, name, path) => keepFileAt(dataDir, sessionId, name, path),
     };
+    const lookAfterAgents = (req: DelegateManageRequest): Promise<string> => live.assistantAgents?.manage(req) ?? manageAgents(daemon, req);
     // Register built-in core tools with live secretResolver (+ async op:// warming for web_search) + bounded `delegate` & `delegate_wait` subagent tools
     const builtinCoreTools = createBuiltinCoreTools({
       secretResolver: (k) => secrets.resolveRef(k),
@@ -1310,7 +1315,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       },
       // Those of the assistant can be on any machine.
       onDelegateWait: (req) => live.assistantAgents?.wait(req) ?? waitForAgent(daemon, req),
-      onDelegateManage: (req) => live.assistantAgents?.manage(req) ?? manageAgents(daemon, req),
+      onDelegateManage: lookAfterAgents,
+      onDelegateBring: (req) => lookAfterAgents({ ...req, action: 'bring' }),
     });
     tools.registerAll(
       builtinCoreTools.map((tool) =>
@@ -1342,7 +1348,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           if (!out.ok) throw new Error(`${toolFailureText(toolName, out)}${more}`);
           return `${out.output}${more}`;
         },
-        generateImages: (wish, ctx) => makePictures(daemon, wish, ctx, (model, usage) => { bookUsage(ctx.sessionId, 'native', model, usage); }),
+        generateImages: (wish, ctx) => makePictures(daemon, wish, ctx, (model, usage) => { bookUsage(daemon, ctx.sessionId, 'native', model, usage); }),
       }),
     );
     daemon.execution?.registerExecutionTools();
@@ -1363,12 +1369,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           ? `You are GoodVibes, an autonomous coding and operations assistant running on ${process.platform}/${process.arch}.`
           : `You work in GoodVibes, on ${process.platform}/${process.arch}.`,
         `Workspace root: ${cwd}`,
-        'Tool guidance: inspect files with `read` (use startLine/endLine for large files) or `grep`/`glob` before editing; prefer targeted `edit`/`multi_edit` over full rewrites; verify changes with `exec` tests/builds; use `delegate` + `delegate_wait` for parallel sub-tasks, and `delegate_manage` to see how far they are, to tell them something or to stop them.',
+        'Tool guidance: inspect files with `read` (use startLine/endLine for large files) or `grep`/`glob` before editing; prefer targeted `edit`/`multi_edit` over full rewrites; verify changes with `exec` tests/builds; use `delegate` + `delegate_wait` for parallel sub-tasks, `delegate_manage` to see how far they are, to tell them something or to stop them, and `delegate_bring` to bring in the work of an agent that has a copy of the project.',
         'The user can write to you while you work. What you have running then, such as a command or the wait for an agent, goes on beside the conversation, and you get its result once it is there. '
           + 'So don\'t put off long work for the sake of the conversation, or the conversation for the sake of the work: say in a sentence what you begin, answer when the user writes, and tell them when something turns out that matters to them.',
         DELETE_BY_FULL_PATH,
       ].join('\n'),
     ])];
+    const session = sessionId === undefined ? undefined : sink.getSession(sessionId);
+    if (session) parts.push(aboutCopy(session));
     if (driverId === 'native' && !isNonOwner) {
       const attached = sessionId ? daemon.execution?.getSessionWorkspaceContext(sessionId)?.additionalWorkspaceRoots ?? [] : [];
       parts.push(await projectInstructions(sink, [cwd, ...attached], window));
@@ -1482,31 +1490,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
   };
 
-  /** Counts what a turn has used, or a program outside any turn, for the session. The answer is the id of the record. */
-  const bookUsage = (sessionId: string, driverId: DriverId, model: string, { byModel, ...said }: DriverTurnUsage): string | undefined => {
-    if (byModel) {
-      for (const part of byModel) bookUsage(sessionId, driverId, part.model ?? model, part);
-      return undefined;
-    }
-    const usage = { ...said, ...usageHistory.costOf(said) };
-    if (sink.isClosed() || !(usage.inputTokens > 0 || usage.outputTokens > 0 || (usage.costUsd ?? 0) > 0)) return undefined;
-    const entry = activeDriverSessions.get(sessionId);
-    const program = driverId !== 'native' && entry?.session.driverId === driverId ? entry : undefined;
-    try {
-      return usageHistory.record({
-        ...usage,
-        sessionId,
-        driverId,
-        agent: program?.acpAgentId,
-        conversation: program?.session.resumeState?.()?.sessionId,
-        folder: resolveSessionCwd(sessionId),
-        model,
-      });
-    } catch {
-      return undefined;
-    }
-  };
-
   const wireTurnExecutor = (): void => {
     /**
      * No program has the message yet, and it goes to another one: a program or folder was chosen before the one for this
@@ -1558,7 +1541,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     answersAhead.turns = {
       begin: (turn, one) => answer(answersInCalls.withChosen(turn) ?? turn, { notesOnFiles: 0 }, one),
       hasHooks: () => live.hooksEngine?.hasRules('pre-turn', 'turn', 'pre:turn:start') === true || pluginHost.hasHooks('pre-turn', 'turn'),
-      bookUsage: ({ session, model }, usage) => { bookUsage(session.id, 'native', model ?? 'native', usage); },
+      bookUsage: ({ session, model }, usage) => { bookUsage(daemon, session.id, 'native',model ?? 'native', usage); },
     };
     /** @param into only as far as its model is asked, and nothing of it is shown or stored */
     const answer = async (ctx: AnsweredTurn, prepared: Prepared, into?: BegunAhead): Promise<void> => {
@@ -2015,7 +1998,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               isGoneOnWith: () => !ctx.session.agent && !isUnattended(ctx.session.id),
               onUsageOutsideTurn: (usage) => {
                 const model = usage.model ?? activeDriverSessions.get(ctx.session.id)?.model ?? effectiveModel ?? driver.id;
-                bookUsage(ctx.session.id, driver.id, model, usage);
+                bookUsage(daemon, ctx.session.id, driver.id, model, usage);
               },
               ...(resume ? { resumeSessionId: resume.sessionId } : {}),
               ...(resume?.totalCostUsd !== undefined ? { resumeTotalCostUsd: resume.totalCostUsd } : {}),
@@ -2023,13 +2006,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(resume?.headId ? { resumeHeadId: resume.headId } : {}),
               ...(resume?.title ? { resumeTitle: resume.title } : {}),
               ...(resume?.mode ? { resumeMode: resume.mode } : {}),
+              ...(resume?.hasModel ? { resumeHasModel: true } : {}),
               ...(resume?.attached ? { resumeAttached: resume.attached } : {}),
               ...(resume ? { resumeKnown: knownPosition(resume, storedMessages.find((m) => m.id === shared?.lastMessageId)) } : {}),
               ...(resume?.backgroundWork ? { resumeBackgroundWork: resume.backgroundWork } : {}),
               ...(resume?.stoppedOnFailure ? { resumeStoppedOnFailure: true } : {}),
               ...(resume?.openCalls ? { resumeOpenCalls: resume.openCalls } : {}),
               ...(driver.id === 'native'
-                ? {}
+                ? { spentUsd: usageHistory.spentIn(ctx.session.id) }
                 : {
                     promptSuggestions: wantsSuggestion === true,
                     // A daemon that ends in the middle of this reply goes on with it in the same conversation.
@@ -2957,7 +2941,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             });
           } catch { /* ignore span write failure */ }
         }
-        if (latestUsage) usageRecordId = bookUsage(ctx.session.id, resolvedDriverId, loggedModel, latestUsage);
+        if (latestUsage) usageRecordId = bookUsage(daemon, ctx.session.id, resolvedDriverId, loggedModel, latestUsage);
         if (thinking !== undefined && !sink.isClosed()) {
           try {
             usageHistory.recordReply({ turnId: ctx.turnId, thinking, tookMs: Date.now() - turnStartedAt, isWhole, tools: callsMade.used() });

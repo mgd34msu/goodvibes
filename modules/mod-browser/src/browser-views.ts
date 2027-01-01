@@ -156,7 +156,7 @@ export interface BrowserViewsOptions {
 }
 
 const notInControl = (): RefusedError =>
-  new RefusedError('NOT_IN_CONTROL', 'The agent has the browser again, so nothing was done. Take over once more to go on.');
+  new RefusedError('NOT_IN_CONTROL', 'You don\'t have the browser any more, so nothing was done. Take over once more to go on.');
 
 const within = (value: number, least: number, most: number): number => (Number.isFinite(value) ? Math.min(Math.max(value, least), most) : least);
 
@@ -417,6 +417,19 @@ export class BrowserViews {
     this.changed();
   }
 
+  /** A page belongs to another chat than before. The windows at it stay there until they ask for that chat. */
+  moved(pageId: string, before: string): void {
+    for (const each of this.windowsOf(before)) if (each.pageId === pageId) each.pinned = pageId;
+    this.placeWindowsOf(before);
+    this.changed();
+  }
+
+  /** What a page is called, and its address, as far as that is known right now. */
+  nowAt({ pageId, title, url }: BrowserPageSession): { readonly title: string; readonly url: string } {
+    const now = this.names.get(pageId);
+    return { title: now?.title || title, url: now?.url || url };
+  }
+
   /** Something is new about it that stands beside its picture. */
   noted(pageId: string): void {
     for (const each of this.windows.values()) if (each.pageId === pageId) each.wake?.();
@@ -612,9 +625,11 @@ export class BrowserViews {
 
   private stateOf(window: LookingWindow): Omit<BrowserState, 'version'> {
     const host = this.host();
-    const { chat, pageId, viewId } = window;
+    const { pageId, viewId } = window;
+    const chat = (pageId === undefined ? undefined : host.pages.get(pageId)?.sessionId) ?? window.chat;
     const use = this.chats.get(chat);
-    const agentPage = this.agentPageOf(chat);
+    // At the pages of no chat there is no agent, as long as none has done anything there.
+    const agentPage = chat === '' ? use?.agentPage : this.agentPageOf(chat);
     const watched = pageId === undefined ? undefined : this.watched.get(pageId);
     const who: BrowserControl['who'] = !use?.taken ? 'agent' : use.taken.by.has(viewId) ? 'here' : 'elsewhere';
     const isUsed = who === 'here';
@@ -623,8 +638,7 @@ export class BrowserViews {
     return {
       tabs: this.pagesOf(chat).map((page) => ({
         pageId: page.pageId,
-        title: this.names.get(page.pageId)?.title || page.title,
-        url: this.names.get(page.pageId)?.url || page.url,
+        ...this.nowAt(page),
         ...(page.pageId === agentPage ? { isAgents: true } : {}),
       })),
       pageId,

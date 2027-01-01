@@ -12,7 +12,7 @@ const SHOWS_WITHIN_MS = 1_500;
 const LOOK_AGAIN_MS = 50;
 
 /** The key that a page hears of when text comes from something else than keys, such as an input method. */
-const NO_KEY = { key: 'Process', windowsVirtualKeyCode: 229 };
+export const NO_KEY = { key: 'Process', windowsVirtualKeyCode: 229 };
 
 const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms); });
 

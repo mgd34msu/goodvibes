@@ -21,6 +21,8 @@ export interface AcpProgramTraits {
 export interface AcpAgentTraits {
   /** The agent asks GoodVibes for the text of files instead of opening them. */
   readonly readsFilesThroughUs?: boolean | undefined;
+  /** The agent takes MCP servers over HTTP, also in a version whose opening answer says nothing about them. */
+  readonly takesHttpServers?: boolean | undefined;
   readonly program?: (() => AcpProgramTraits) | undefined;
   /**
    * The sign-in page named in a line the agent writes, between its messages or on stderr. Throws for

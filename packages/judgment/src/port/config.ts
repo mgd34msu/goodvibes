@@ -1,7 +1,7 @@
 import type { DnsLookupFn } from '@goodvibes/sandbox';
 import type { Fetch } from './wire-types.ts';
 import type { AnswerWatches } from './recovery-probe.ts';
-import { JudgmentError } from './errors.ts';
+import { JudgmentError, type JudgmentFailureReason } from './errors.ts';
 import { retryPolicy, type JudgmentRetryPolicy } from './retry.ts';
 import { validEndpointURL } from './endpoint-validation.ts';
 import { captureJudgmentBackendSettings, type JudgmentBackendSettings } from './backend-settings.ts';
@@ -68,6 +68,8 @@ export interface JudgmentConfig {
   readonly onAnswering?: (answers: boolean) => void;
   /** Told each time one of them has answered what it was asked. */
   readonly onAnswered?: () => void;
+  /** Told each time a question got no answer because of their servers, with what the last of them failed with. That all are silent is told above. */
+  readonly onServerFailure?: (reason: JudgmentFailureReason) => void;
   /** What an earlier port has learnt about the same models. A port keeps its own in here. */
   readonly watches?: AnswerWatches;
 }

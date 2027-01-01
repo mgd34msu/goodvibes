@@ -1,9 +1,8 @@
-import { commitDoneLine, commitRunLine, followCommit, limitedLine, splitCommitError, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
+import { commitDoneLine, commitRunLine, describeWayBack, followCommit,limitedLine, splitCommitError, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
 import { mayCall, splitCommandLine, type CommitOutcome, type CommitRun, type CommitState, type StageResult } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { commitAndKeep } from '../../pending-commits.ts';
 import { folderOfSession, isOnThisComputer } from '../../session-folder.ts';
-import { formatLeftAlone } from '../../tree-and-checkpoints.ts';
 import { stripAllAnsi } from '../ansi-sanitize.ts';
 import { openBranchComparison } from '../branch-comparison.ts';
 import { describeChangesError, loadCutFile } from '../git-changes.ts';
@@ -938,7 +937,7 @@ export function handleInspectorModalKey(
         const opKey = `insp:restore:${target.id}`;
         if (isModalInFlight(wm, opKey)) return;
         if (!checkOrArmModalConfirm(tui, wm, opKey)) {
-          wm.statusNotice = `Press Enter again within 5s to go back to "${focused.label}" (Esc to stay)`;
+          wm.statusNotice = `Press Enter again within 5s: the files and the chat go back to "${focused.label}", without the messages from after it (Esc to stay)`;
           actions.renderNow();
           return;
         }
@@ -949,7 +948,7 @@ export function handleInspectorModalKey(
         void tui.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: restoreCwd, checkpoint: target })
           .then((res) => {
             if (tui.closed || tui.hostGen !== hostGen) return;
-            actions.setTransientStatus([`The files are as they were at "${focused.label}"`, formatLeftAlone(res).trim()].filter(Boolean).join('. '));
+            actions.setTransientStatus(describeWayBack(target.label || target.id, res));
           })
           .catch((err) => {
             if (!tui.closed && tui.hostGen === hostGen) actions.setTransientStatus(whyNotDone('The files could not be put back', err));

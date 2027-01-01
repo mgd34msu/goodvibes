@@ -24,7 +24,7 @@ import {
   type SessionWorkspaceRoot,
   firstChars,
 } from '@goodvibes/contracts';
-import { discoverAcpPresets, resolveHarnessBinary } from '@goodvibes/driver-core';
+import { accountEnv, discoverAcpPresets, resolveHarnessBinary } from '@goodvibes/driver-core';
 import { redactExportInSteps } from '@goodvibes/redaction';
 import { assertWithinWorkspace, doInSteps } from '@goodvibes/sandbox';
 import { validateMcpResourceUri } from '@goodvibes/tools-core';
@@ -452,11 +452,12 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
   // Dynamic ACP Registry (`acp.agents.*`)
   // =========================================================================
 
-  /** Says whether the program of an agent is on this computer. */
-  const withInstalled = <A extends { readonly binary: string }>(agent: A): A & { readonly installed: boolean } => ({
-    ...agent,
-    installed: resolveHarnessBinary(agent.binary) !== null,
-  });
+  /** Says whether the program of an agent is on this computer, looked for where its chats look. */
+  const withInstalled = <A extends { readonly id: string; readonly binary: string }>(agent: A): A & { readonly installed: boolean } => {
+    const set = daemon.programAccounts.startNow({ driverId: 'acp', acpAgentId: agent.id });
+    const env = accountEnv(process.env, set?.variables ?? {});
+    return { ...agent, installed: resolveHarnessBinary(set?.path ?? agent.binary, { env }) !== null };
+  };
 
   ctx.registerRpc({
     method: 'acp.agents.list',

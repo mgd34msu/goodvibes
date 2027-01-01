@@ -10,6 +10,7 @@ import {
 import { firstChars, lastChars, sentParts } from '@goodvibes/contracts';
 import { registerDecisionBatteries } from '@goodvibes/policy';
 import { PICTURE_TOKENS } from '@goodvibes/tools-core';
+import { tokensOfReasoning } from './chat-reasoning-replay.ts';
 import { tokensOfOutput } from './openai-reasoning-replay.ts';
 import { teller, type Told } from './summary-source.ts';
 import type { ThinkingBlockRecord } from './wire-shared.ts';
@@ -588,8 +589,9 @@ export function estimateMessageTokens(msg: CompactableMessage): number {
       } else if (typeof tbRec['data'] === 'string' && tbRec['data'].length > 0) {
         total += estimateTextTokens(tbRec['data']);
       }
-      const { output } = tb as ThinkingBlockRecord;
+      const { output, chat } = tb as ThinkingBlockRecord;
       if (output) total += tokensOfOutput(output);
+      if (chat) total += tokensOfReasoning(chat);
     }
   }
   if (msg.toolCalls && msg.toolCalls.length > 0) {
@@ -1736,7 +1738,7 @@ export async function compactStructured(
   const toolLines: string[] = [];
   let toolChars = 0;
   const maxToolChars = Math.min(budgets.toolResultsBudget * 4, Math.floor(summaryBudgetCapChars * 0.25));
-  for (const m of toolCandidates.slice(-16)) {
+  for (const m of toolCandidates.slice(-16).reverse()) {
     const clean = m.content.trim();
     if (!clean) continue;
     let keep = true;
@@ -1762,6 +1764,7 @@ export async function compactStructured(
     toolLines.push(entry);
     toolChars += entry.length;
   }
+  toolLines.reverse();
   if (toolLines.length > 0) {
     sections.push(`## Key Tool Results\n${toolLines.join('\n')}`);
     included.push('tool-results');
@@ -1775,7 +1778,7 @@ export async function compactStructured(
     const problemCandidates = said.filter(
       (m) => (m.role === 'assistant' || m.role === 'tool') && /\b(?:fix(?:ed)?|resolv(?:ed)?|root cause|error|bug|fail(?:ed)?)\b/i.test(m.content),
     );
-    for (const m of problemCandidates.slice(-6)) {
+    for (const m of problemCandidates.slice(-6).reverse()) {
       if (callsUsed >= 24) break;
       const clean = stripReinjectedInstructions(m.content).trim();
       if (!clean || clean.length >= 4_000) continue;
@@ -1800,6 +1803,7 @@ export async function compactStructured(
         // Skip on judgment unavailability
       }
     }
+    resolvedLines.reverse();
     if (resolvedLines.length > 0) {
       sections.push(`## Resolved Problems\n${resolvedLines.join('\n')}`);
       included.push('resolved-problems');
@@ -1811,7 +1815,7 @@ export async function compactStructured(
     const depCandidates = convCandidates.filter(
       (m) => /\b(?:actually|instead|scratch|alias|rename|correction|never|must|do not)\b/i.test(m.content),
     );
-    for (const m of depCandidates.slice(-6)) {
+    for (const m of depCandidates.slice(-6).reverse()) {
       if (callsUsed >= 24) break;
       const clean = stripReinjectedInstructions(m.content).trim();
       if (!clean || clean.length >= 4_000) continue;
@@ -1836,6 +1840,7 @@ export async function compactStructured(
         // Skip on judgment unavailability
       }
     }
+    depLines.reverse();
     if (depLines.length > 0) {
       sections.push(`## Evidence Dependencies\n${depLines.join('\n')}`);
       included.push('evidence-dependencies');
@@ -2016,24 +2021,34 @@ export async function distillConversation(
   const units = groupAtomicUnits(nonSystem);
   const unread = new Set(units.slice(firstUnread(units)).flat());
   const told = teller(nonSystem, older);
-  const formattedLines = older.flatMap((m) => told(m).map((one) => {
-    const text = stripReinjectedInstructions(one.role === 'earlier summary' ? withoutUserMessages(m) : one.content);
-    // One that was too long to be read is not read by the way of its summary either.
-    return toldLine({ ...one, content: unread.has(m) ? clipHeadTail(text, MAX_UNREAD_CHARS) : text }, 300);
-  }));
+  const earlierSummaries: string[] = [];
+  const formattedLines: string[] = [];
+  for (const m of older) {
+    for (const one of told(m)) {
+      const isEarlierSummary = one.role === 'earlier summary';
+      const text = stripReinjectedInstructions(isEarlierSummary ? withoutUserMessages(m) : one.content);
+      // One that was too long to be read is not read by the way of its summary either.
+      const line = toldLine({ ...one, content: unread.has(m) ? clipHeadTail(text, MAX_UNREAD_CHARS) : text }, 300);
+      (isEarlierSummary ? earlierSummaries : formattedLines).push(line);
+    }
+  }
+  // All that is left of what came before it is in there, so it stays when lines have to go.
+  const earlier = clipHeadTail(earlierSummaries.join('\n'), Math.floor(maxTranscriptChars / 2));
+  const roomForLines = maxTranscriptChars - earlier.length - 1;
 
-  // Drop oldest lines first to fit maxTranscriptChars; clip oversized final line so transcript is never empty
-  let transcript = '';
+  // Drop oldest lines first to fit the room; clip oversized final line so transcript is never empty
+  let lines = '';
   for (let i = formattedLines.length - 1; i >= 0; i -= 1) {
     const candidate = formattedLines[i]!;
-    if (transcript.length + candidate.length + (transcript ? 1 : 0) > maxTranscriptChars) {
-      if (!transcript) {
-        transcript = clipHeadTail(candidate, maxTranscriptChars);
+    if (lines.length + candidate.length + (lines ? 1 : 0) > roomForLines) {
+      if (!lines) {
+        lines = clipHeadTail(candidate, roomForLines);
       }
       break;
     }
-    transcript = transcript ? `${candidate}\n${transcript}` : candidate;
+    lines = lines ? `${candidate}\n${lines}` : candidate;
   }
+  const transcript = [earlier, lines].filter(Boolean).join('\n');
 
   try {
     const distilledRaw = (await options.callDistiller({

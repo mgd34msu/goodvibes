@@ -34,10 +34,10 @@ import {
 } from './posix-orphans.ts';
 import {
   type EscapeStripState,
-  lastOutput,
   sanitizeTerminalOutput,
   stripDangerousTerminalEscapesStreaming,
 } from './sanitizer.ts';
+import { TerminalOutput } from './terminal-output.ts';
 
 export interface PtyAccessContext {
   /** Authenticated principal identity (e.g. `owner`, `device:<id>`, `session:<id>`). */
@@ -151,8 +151,7 @@ interface ActivePty {
   processesAbove: number;
   terminal?: BunTerminalLike | undefined;
   stdinPipe?: { write(data: string | Uint8Array): unknown; end?: () => unknown } | undefined;
-  buffer: string;
-  totalChars: number;
+  output: TerminalOutput;
   /** Active pipe reader cancellation callbacks so kill/exit can never hang drainPromise. */
   cancelReaders?: Array<() => void> | undefined;
   /** Active pipe drain promise so kill() can await cancellation before resolving. */
@@ -172,8 +171,7 @@ interface ActivePty {
 interface ExitedPtySnapshot {
   readonly info: PtySessionInfo;
   readonly isUnlisted?: boolean | undefined;
-  readonly buffer: string;
-  readonly totalChars: number;
+  readonly output: TerminalOutput;
 }
 
 interface KillingPtyEntry {
@@ -417,7 +415,6 @@ export class PtyManager {
   private readonly killing = new Map<string, KillingPtyEntry>();
   private readonly exitingCleanups = new Set<Promise<void>>();
   private readonly exitedSessions = new Map<string, ExitedPtySnapshot>();
-  private readonly maxBufferChars = 128 * 1024;
   /** One was opened, ended, or was closed. */
   onListChanged: (() => void) | undefined;
 
@@ -471,8 +468,7 @@ export class PtyManager {
     this.exitedSessions.set(ptyId, {
       info: entry.info,
       isUnlisted: entry.isUnlisted,
-      buffer: entry.buffer,
-      totalChars: entry.totalChars,
+      output: entry.output,
     });
     while (this.exitedSessions.size > MAX_EXITED_PTY_SNAPSHOTS) {
       const oldestKey = this.exitedSessions.keys().next().value;
@@ -637,9 +633,8 @@ export class PtyManager {
       if (!decoded || entry.killed) return;
       const chunk = stripDangerousTerminalEscapesStreaming(escapeState, decoded);
       if (!chunk) return;
-      const prevTotal = entry.totalChars;
-      entry.buffer = lastOutput(entry.buffer + chunk, this.maxBufferChars);
-      entry.totalChars += chunk.length;
+      const prevTotal = entry.output.totalChars;
+      entry.output.add(chunk);
       this.emitBoundedChunks(ptyId, prevTotal, chunk);
     };
     const nativeEscapeState: EscapeStripState = {};
@@ -702,8 +697,7 @@ export class PtyManager {
         sandboxedWithBwrap: wrapped.sandboxedWithBwrap,
         processesAbove: wrapped.processesAbove,
         stdinPipe: proc.stdin,
-        buffer: '',
-        totalChars: 0,
+        output: new TerminalOutput({ cols, rows }, true),
         cancelReaders,
         ...(rootStat?.startTime !== undefined ? { rootStartTime: rootStat.startTime } : {}),
         isProcessGroupLeader,
@@ -809,8 +803,7 @@ export class PtyManager {
             sandboxedWithBwrap: wrapped.sandboxedWithBwrap,
             processesAbove: wrapped.processesAbove,
             terminal: term,
-            buffer: '',
-            totalChars: 0,
+            output: new TerminalOutput({ cols, rows }, false),
             ...(rootStat?.startTime !== undefined ? { rootStartTime: rootStat.startTime } : {}),
             isProcessGroupLeader: true,
             exited: false,
@@ -1020,6 +1013,7 @@ export class PtyManager {
     if (entry.terminal && entry.info.running && !entry.exited && !entry.killed) {
       try { entry.terminal.resize(safeCols, safeRows); } catch { /* exited */ }
     }
+    entry.output.resize(safeCols, safeRows);
     entry.info = { ...entry.info, cols: safeCols, rows: safeRows };
     return entry.info;
   }
@@ -1030,24 +1024,19 @@ export class PtyManager {
     if (entry) {
       this.assertPtyAccess(entry.info, caller);
     }
-    return sanitizeTerminalOutput(entry?.buffer ?? '');
+    return sanitizeTerminalOutput(entry?.output.text ?? '');
   }
 
   readBufferSnapshot(
     ptyId: string,
     accessContext?: PtyAccessContext,
-  ): { readonly buffer: string; readonly vtBuffer: string; readonly totalChars: number } {
+  ): { readonly buffer: string; readonly vtBuffer: string; readonly totalChars: number; readonly cols?: number; readonly rows?: number } {
     const caller = this.resolveCaller(accessContext);
     const entry = this.sessions.get(ptyId) ?? this.exitedSessions.get(ptyId);
-    if (entry) {
-      this.assertPtyAccess(entry.info, caller);
-    }
-    const raw = entry?.buffer ?? '';
-    return {
-      buffer: sanitizeTerminalOutput(raw),
-      vtBuffer: stripDangerousTerminalEscapesStreaming({}, raw),
-      totalChars: entry?.totalChars ?? 0,
-    };
+    if (!entry) return { buffer: '', vtBuffer: '', totalChars: 0 };
+    this.assertPtyAccess(entry.info, caller);
+    const { output, info: { cols, rows } } = entry;
+    return { buffer: sanitizeTerminalOutput(output.text), vtBuffer: output.replay(), totalChars: output.totalChars, cols, rows };
   }
 
   private listed(): readonly { readonly info: PtySessionInfo }[] {

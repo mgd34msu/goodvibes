@@ -40,7 +40,7 @@ interface StepInWords {
 
 const oneLine = (text: string): string => stripInvisibleFormatChars(text).replace(/\s+/g, ' ').trim();
 /** A page gives its buttons any name, which must not read like the words around it. */
-const named = (name: string): string => `"${shortTitle(oneLine(name), MOST_NAME_CHARS).replaceAll('"', '\'')}"`;
+export const named = (name: string): string => `"${shortTitle(oneLine(name), MOST_NAME_CHARS).replaceAll('"', '\'')}"`;
 
 function typed(text: string): string {
   const line = oneLine(text);
@@ -56,9 +56,10 @@ function doing({ action, saved, text, value, key, deltaY, accept }: StepOnPage, 
       if (saved !== undefined) return `${action === 'type' ? 'Type' : 'Paste'} the saved ${named(saved)} into ${it}`;
       return action === 'type' && !text ? `Empty ${it}` : `${action === 'type' ? 'Type' : 'Paste'} into ${it}`;
     }
-    case 'select': return `Choose ${named(value ?? text ?? '')} in ${it}`;
+    // In a list that takes several, one that is chosen already is taken back.
+    case 'select': return `Choose ${control?.takesSeveral ? 'or take back ' : ''}${named(value ?? text ?? '')} in ${it}`;
     case 'press': return `Press ${key ?? 'Enter'} ${control && hasContent(control) ? 'in' : 'on'} ${it}`;
-    case 'scroll': return control ? `Scroll to ${it}` : `Scroll ${(deltaY ?? 0) < 0 ? 'up' : 'down'}`;
+    case 'scroll': return it && deltaY === undefined ? `Scroll to ${it}` : `Scroll ${(deltaY ?? 0) < 0 ? 'up' : 'down'}${it ? ` at ${it}` : ''}`;
     case 'answer': {
       if (box?.type === 'alert') return `Close the message ${named(box.message)}`;
       if (box?.type === 'beforeunload') return accept ? 'Leave the page' : 'Stay on the page';

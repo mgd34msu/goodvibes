@@ -39,6 +39,14 @@ export const KEY_FIELD = 'apiKey';
 export const PROJECT_FIELD = 'project';
 export const LOCATION_FIELD = 'location';
 
+/** The ways to sign in to Antigravity, by its own names for them, and what each is called in every list. */
+export const ANTIGRAVITY_METHOD_LABELS = {
+  'oauth-personal': 'Google account',
+  'oauth-business': 'Google account for work (Gemini Enterprise)',
+  'gemini-api-key': 'Gemini API key',
+  'agent-platform': 'Agent Platform (Google Cloud)',
+} as const;
+
 function pathField(command: string, or = ''): AccountField {
   return {
     id: PATH_FIELD,
@@ -111,10 +119,7 @@ const FIELDS: Readonly<Partial<Record<DriverId, readonly AccountField[]>>> = {
       label: 'Sign-in method',
       choices: [
         { value: '', label: 'The one last used to sign in' },
-        { value: 'oauth-personal', label: 'Google account' },
-        { value: 'oauth-business', label: 'Google account for work' },
-        { value: 'gemini-api-key', label: 'Gemini API key' },
-        { value: 'agent-platform', label: 'Agent platform (Google Cloud)' },
+        ...Object.entries(ANTIGRAVITY_METHOD_LABELS).map(([value, label]) => ({ value, label })),
       ],
     },
     {

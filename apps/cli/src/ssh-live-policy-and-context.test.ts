@@ -159,7 +159,7 @@ describe('ssh live policy and context', () => {
         // 2. Mid-session `permissions.neverRun.add` immediately blocks subsequent matching exec calls
         await client.call('permissions.neverRun.add', { pattern: 'forbidden-r7' });
         await expect(
-          sshClient.invokeTool('exec', { command: 'echo forbidden-r7' }),
+          sshClient.invokeTool('exec', { command: 'test -n forbidden-r7' }),
         ).rejects.toThrow(/denied locally|never-run/i);
 
         // 3. Mid-session `permissions.rules.add` deny on `ssh.read` immediately blocks `read`
@@ -284,7 +284,7 @@ describe('ssh live policy and context', () => {
 
     const outBeforeNeverRun = stdoutBuf.length;
     const errBeforeNeverRun = stderrBuf.length;
-    stdinStream.write('!!echo poison-r7-token\n');
+    stdinStream.write('!!test -n poison-r7-token\n');
     await waitForPromptCount(4);
     expect(stripAnsi(stdoutBuf.slice(outBeforeNeverRun))).not.toContain('poison-r7-token');
     expect(stripAnsi(stderrBuf.slice(errBeforeNeverRun))).toContain('Not run on ');

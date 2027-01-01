@@ -23,7 +23,7 @@ const LEAST_FOR_NAMES = 600;
 const ALWAYS = ['read', 'write', 'edit', 'exec'];
 const NEXT = [['grep'], ['glob'], ['web_search'], ['fetch']];
 /** After the ones used most, those of one group together. */
-const THEN: ReadonlyArray<readonly string[]> = [['todo'], ['delegate', 'delegate_wait', 'delegate_manage'], ['multi_edit'], ['bg_exec']];
+const THEN: ReadonlyArray<readonly string[]> = [['todo'], ['delegate', 'delegate_wait', 'delegate_manage', 'delegate_bring'], ['multi_edit'], ['bg_exec']];
 
 export const tokensOfTools = (tools: readonly CoreToolDefinition[]): number =>
   estimateTextTokens(JSON.stringify(tools.map((tool) => [tool.name, tool.description, getToolJsonSchema(tool)])));

@@ -36,7 +36,7 @@ function openStandIn(answers: {
     sessionOpts: { sessionId: 'gv_1', cwd: '/tmp/ws', ...(answers.onOwnTurn ? { onOwnTurn: answers.onOwnTurn } : {}) },
     remoteSessionId: 'ses_own',
     reopened: false,
-    choices: new OpenCodeChoices({}, { models: async () => [], agents: async () => [] }),
+    choices: new OpenCodeChoices({}, { models: async () => [], agents: async () => [], defaultModel: async () => undefined }),
     commands: () => [],
     loadCommands: async () => [],
     hasServerExited: () => exited.signal.aborted,

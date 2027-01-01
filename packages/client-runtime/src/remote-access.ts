@@ -64,7 +64,7 @@ export interface MadeRelayCode {
 
 export const RELAY_WORDS = {
   about: 'A relay passes on what a device and this computer say to each other when they can\'t reach each other directly. It can\'t read any of it.',
-  own: 'You can run one yourself, on any computer both can reach:',
+  own: 'You can run one yourself, behind a web server that has a public name and a certificate for it:',
   ownCommand: 'goodvibes relay serve',
   example: 'wss://relay.example.com/ws',
   isOn: 'GoodVibes connects to the relay now.',

@@ -115,6 +115,20 @@ export const documentOf = (text: string): Entry => ({
 
 const quoted = (text: string): string => `"${firstChars(text, 120)}"`;
 
+/** The options in a text with commas between them. An option whose name has a comma is found whole. */
+function optionsNamed(text: string, options: NonNullable<JiraIssueField['options']>): readonly string[] {
+  const known = options.flatMap(({ id, name }) => [id, name]).filter(Boolean).sort((a, b) => b.length - a.length);
+  const named: string[] = [];
+  let rest = text;
+  while (rest !== '') {
+    const whole = known.find((one) => rest.slice(0, one.length).toLowerCase() === one.toLowerCase() && /^\s*(?:,|$)/.test(rest.slice(one.length)));
+    const length = whole?.length ?? (rest.includes(',') ? rest.indexOf(',') : rest.length);
+    named.push(rest.slice(0, length).trim());
+    rest = rest.slice(length).replace(/^[\s,]+/, '');
+  }
+  return named.filter(Boolean);
+}
+
 /** What Jira is given for the text that was entered. */
 export async function valueOf(
   { name, kind, options = [], given, holds, system, isSprint }: KnownField,
@@ -132,7 +146,7 @@ export async function valueOf(
   const named = (asked: string): unknown => (HAS_NAME.has(holds) ? { name: asked } : holds === 'option' ? { value: asked } : asked);
   switch (kind) {
     case 'choice': return chosen(text);
-    case 'choices': return listed.map(chosen);
+    case 'choices': return optionsNamed(text, options).map(chosen);
     case 'words': return text.split(/[\s,]+/).filter(Boolean);
     case 'names': return listed.map(named);
     case 'person': return personCalled(text);

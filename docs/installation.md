@@ -190,6 +190,8 @@ goodvibes doctor --strict
 
 When something in GoodVibes goes wrong that it wasn't ready for, it goes on: your other chats, agents and terminals don't notice. What it was doing at that moment may not be done. Each such error stands under **Settings → Diagnostics → Unexpected errors** in the web and desktop app, under **Diagnostics** in the menu of the terminal app, and in `goodvibes doctor`, with how often it came and when, and in the log. The same error many times is one entry. The list is kept over a restart, and an update empties it. GoodVibes only ends when something goes wrong while it starts, or when it can't open its database any more.
 
+On a full disk, a reply that can't be stored ends with a message that says so. What it did until then is kept and stored as soon as there is room, and your next message goes on from there.
+
 ---
 
 ## Uninstalling

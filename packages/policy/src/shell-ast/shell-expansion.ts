@@ -66,7 +66,7 @@ import { SHELL_RESERVED_WORDS, decodeAnsiCBody, findAnsiCQuoteClose, findBacktic
 import { isNumber, partsOfScript, withoutPacked, type End, type ScriptPart } from './script-end.ts';
 import { CLASSES, PatternWithLists, ShellPattern, type Around, type PatternList, type PatternPart, type PatternPlace, type PatternSet } from './shell-pattern.ts';
 import { printsNothing } from './silent-programs.ts';
-import { AUTOSSH_VALUE_FLAG_CHARS, SSH_VALUE_FLAG_CHARS, consumeSshClusteredFlag } from './ssh-recipients.ts';
+import { AUTOSSH_VALUE_FLAG_CHARS, SSH_VALUE_FLAG_CHARS, consumeSshClusteredFlag } from './ssh-options.ts';
 import { sumIn, type Sum } from './arithmetic.ts';
 import { otherReadings, tokenizeShell, type ShellWord } from './word-parser.ts';
 import { WRAPPER_SPECS } from './wrapper-specs.ts';

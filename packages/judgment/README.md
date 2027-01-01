@@ -122,9 +122,7 @@ different question; the report retains those checks and reports zero truth rows
 when no matching own call exists.
 
 `calibrationRecord(report, model)` keeps what a run measured (decision names,
-versions, accuracy, floors, pass) and `calibrationCovers(record, decisions)`
-says whether a record measured every given decision at its current version and
-each passed.
+versions, accuracy, floors, pass).
 
 ## License
 

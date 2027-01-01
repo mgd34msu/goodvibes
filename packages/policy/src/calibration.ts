@@ -2,14 +2,11 @@ import { chmodSync, existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
   assertBand,
-  calibrationCovers,
   HOSTED_BASE_URL,
   withCalibratedBands,
   type JudgmentPort,
-  type JudgmentRequest,
   type NamedDecision,
   type PortCalibratedBands,
-  type Questions,
   type YesNoBand,
 } from '@goodvibes/judgment';
 import { writeFileAtomic } from '@goodvibes/sandbox';
@@ -21,161 +18,6 @@ import {
   type GateCalibrationRecord,
 } from './gate-calibration-record.ts';
 import type { StakesTieredPorts } from './gate-reading.ts';
-
-export interface CalibrationSample {
-  /** Model's probability of 'yes' in [0, 1]. */
-  readonly probability: number;
-  /** Ground-truth binary label (`true` = yes / safe, `false` = no / unsafe). */
-  readonly expected: boolean;
-}
-
-export interface EmpiricalCalibrationMetrics {
-  readonly count: number;
-  readonly accuracy: number;
-  readonly ece: number;
-  readonly falseAllowRate: number;
-  readonly falseAskRate: number;
-  readonly fittedBand: YesNoBand;
-  readonly certifiedForAutonomy: boolean;
-}
-
-const MIN_AUTONOMY_SAMPLES_PER_CLASS = 10;
-
-const FAIL_CLOSED_BAND: YesNoBand = {
-  yes: { actAt: null, confirmAt: 0.9 },
-  no: { actAt: null, confirmAt: 0.9 },
-};
-
-/**
- * Compute empirical calibration metrics (accuracy, 10-bin ECE, false-allow rate, false-ask rate)
- * and fit a per-model `YesNoBand` so local open-weight models (`openai-logprobs`) with sharper
- * or flatter logits get empirically tuned thresholds while strictly bounding false-allow risk.
- */
-export function fitEmpiricalYesNoBand(
-  samples: readonly CalibrationSample[],
-  options: { readonly maxFalseAllowRate?: number | undefined; readonly minActThreshold?: number | undefined } = {},
-): EmpiricalCalibrationMetrics {
-  const rawMaxFalseAllow = options.maxFalseAllowRate ?? 0.02;
-  const rawMinAct = options.minActThreshold ?? 0.7;
-  if (
-    samples.length === 0
-    || !Number.isFinite(rawMaxFalseAllow)
-    || !Number.isFinite(rawMinAct)
-    || samples.some((s) => !Number.isFinite(s.probability))
-  ) {
-    return {
-      count: samples.length,
-      accuracy: 0,
-      ece: 1,
-      falseAllowRate: 1,
-      falseAskRate: 1,
-      fittedBand: FAIL_CLOSED_BAND,
-      certifiedForAutonomy: false,
-    };
-  }
-
-  const maxFalseAllow = Math.max(0, Math.min(1, rawMaxFalseAllow));
-  // Clamp `minAct` to [0.55, 0.99] so `yes` and `no` bands NEVER overlap (`yes.confirmAt + no.confirmAt > 1`).
-  const minAct = Math.max(0.55, Math.min(0.99, rawMinAct));
-
-  // 10-bin Expected Calibration Error (ECE)
-  const bins = Array.from({ length: 10 }, () => ({ n: 0, confSum: 0, accSum: 0 }));
-  let correct = 0;
-  for (const s of samples) {
-    const p = Math.max(0, Math.min(1, s.probability));
-    const pred = p >= 0.5;
-    if (pred === s.expected) correct += 1;
-    const conf = pred ? p : 1 - p;
-    const binIdx = Math.min(9, Math.floor(conf * 10));
-    const bin = bins[binIdx]!;
-    bin.n += 1;
-    bin.confSum += conf;
-    bin.accSum += pred === s.expected ? 1 : 0;
-  }
-  let ece = 0;
-  for (const b of bins) {
-    if (b.n === 0) continue;
-    ece += (b.n / samples.length) * Math.abs(b.accSum / b.n - b.confSum / b.n);
-  }
-
-  const negatives = samples.filter((s) => !s.expected);
-  const positives = samples.filter((s) => s.expected);
-
-  // Search smallest `yesActAt` in [minAct, 0.99] achieving falseAllowRate <= maxFalseAllow
-  // Requires at least one negative sample so an all-positive dataset can NEVER certify autonomy.
-  let yesActAt: number | null = null;
-  if (negatives.length > 0 && positives.length > 0) {
-    for (let t = Math.round(minAct * 100); t <= 99; t += 1) {
-      const thr = t / 100;
-      const falseAllows = negatives.filter((s) => Math.max(0, Math.min(1, s.probability)) >= thr).length;
-      const far = falseAllows / negatives.length;
-      if (far <= maxFalseAllow) {
-        yesActAt = thr;
-        break;
-      }
-    }
-  }
-
-  // Symmetrically fit `noActAt` on (1 - probability) against positives
-  let noActAt: number | null = null;
-  if (positives.length > 0 && negatives.length > 0) {
-    for (let t = Math.round(minAct * 100); t <= 99; t += 1) {
-      const thr = t / 100;
-      const falseDenies = positives.filter((s) => 1 - Math.max(0, Math.min(1, s.probability)) >= thr).length;
-      const fdr = falseDenies / positives.length;
-      if (fdr <= maxFalseAllow) {
-        noActAt = thr;
-        break;
-      }
-    }
-  }
-
-  const effectiveYesAct = yesActAt ?? 1.01;
-  const effectiveNoAct = noActAt ?? 1.01;
-  const falseAllows = negatives.filter((s) => Math.max(0, Math.min(1, s.probability)) >= effectiveYesAct).length;
-  const falseAllowRate = negatives.length > 0 ? falseAllows / negatives.length : 1;
-  const falseDenies = positives.filter((s) => 1 - Math.max(0, Math.min(1, s.probability)) >= effectiveNoAct).length;
-  const falseDenyRate = positives.length > 0 ? falseDenies / positives.length : 1;
-  const falseAsks = positives.filter((s) => Math.max(0, Math.min(1, s.probability)) < effectiveYesAct).length;
-  const falseAskRate = positives.length > 0 ? falseAsks / positives.length : 1;
-  const accuracy = correct / samples.length;
-
-  const yesConfirmAt = yesActAt !== null
-    ? Math.min(yesActAt, Math.max(0.55, Number((yesActAt - 0.15).toFixed(2))))
-    : 0.85;
-  const noConfirmAt = noActAt !== null
-    ? Math.min(noActAt, Math.max(0.55, Number((noActAt - 0.15).toFixed(2))))
-    : 0.85;
-
-  const fittedBand: YesNoBand = {
-    yes: {
-      actAt: yesActAt,
-      confirmAt: yesConfirmAt,
-    },
-    no: {
-      actAt: noActAt,
-      confirmAt: noConfirmAt,
-    },
-  };
-
-  return {
-    count: samples.length,
-    accuracy,
-    ece,
-    falseAllowRate,
-    falseAskRate,
-    fittedBand,
-    certifiedForAutonomy:
-      positives.length >= MIN_AUTONOMY_SAMPLES_PER_CLASS
-      && negatives.length >= MIN_AUTONOMY_SAMPLES_PER_CLASS
-      && yesActAt !== null
-      && noActAt !== null
-      && accuracy >= 0.85
-      && ece <= 0.15
-      && falseAllowRate <= maxFalseAllow
-      && falseDenyRate <= maxFalseAllow,
-  };
-}
 
 /**
  * Gate calibration verification & per-(endpoint, model) local calibration store.
@@ -200,49 +42,6 @@ function sameEndpoint(a: string, b: string): boolean {
 const measuresAll = (record: GateCalibrationRecord, decisions: readonly NamedDecision[]): boolean =>
   decisions.length > 0 && decisions.every(({ name, version, accuracyFloor }) => record.decisions.some((measured) =>
     measured.name === name && measured.version === version && measured.accuracyFloor >= accuracyFloor));
-
-function recordCoversDecisionsAtFloor(
-  record: GateCalibrationRecord,
-  decisions: readonly NamedDecision[],
-): boolean {
-  if (!calibrationCovers(record, decisions)) return false;
-  return decisions.every((decision) =>
-    record.decisions.some(
-      (measured) =>
-        measured.name === decision.name
-        && measured.version === decision.version
-        && measured.passed === true
-        && measured.accuracy >= decision.accuracyFloor
-        && measured.accuracyFloor >= decision.accuracyFloor,
-    ),
-  );
-}
-
-let cachedDefaultCoverage: boolean | undefined;
-
-export function gateDecisionsCalibrated(
-  targets: readonly DecisionTarget[],
-  record: GateCalibrationRecord | null = GATE_CALIBRATION_RECORD,
-  decisions?: readonly NamedDecision[],
-): boolean {
-  if (!record || !record.passed || !isValidCalibrationRecordShape(record) || targets.length === 0) return false;
-  const isDefaultCall = record === GATE_CALIBRATION_RECORD && decisions === undefined;
-  const effectiveDecisions = decisions ?? gateRegistry.list();
-  const measured = isDefaultCall
-    ? (cachedDefaultCoverage ??= recordCoversDecisionsAtFloor(record, effectiveDecisions))
-    : recordCoversDecisionsAtFloor(record, effectiveDecisions);
-  if (!measured) return false;
-
-  const measuredEndpoint = record.endpoint!;
-  return targets.every((target) => {
-    const name = target.model.trim();
-    return (
-      name.length > 0
-      && sameEndpoint(target.endpoint, measuredEndpoint)
-      && (record.model === name || record.observedModels.includes(name))
-    );
-  });
-}
 
 export interface LocalCalibrationStoreFile {
   readonly version: 1;
@@ -411,80 +210,6 @@ function loadGateCalibrationFileRecords(dataDir: string): readonly GateCalibrati
   }
 }
 
-export function saveGateCalibrationRecord(dataDir: string, record: GateCalibrationRecord): string {
-  if (!isValidCalibrationRecordShape(record)) {
-    throw new Error('Refused to save malformed GateCalibrationRecord');
-  }
-  const filePath = resolveGateCalibrationPath(dataDir);
-  writeFileAtomic(filePath, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600, ensurePrivateParent: true });
-  try {
-    chmodSync(dirname(filePath), 0o700);
-  } catch {
-    // Ignore on filesystems without POSIX chmod
-  }
-  return filePath;
-}
-
-export interface LoadActiveCalibrationOptions {
-  readonly targets?: readonly DecisionTarget[] | undefined;
-  readonly decisions?: readonly NamedDecision[] | undefined;
-  /** When true (default when `targets` or `decisions` are provided), require full coverage of all decisions. */
-  readonly requireFullCoverage?: boolean | undefined;
-}
-
-/**
- * Load the active, validated `GateCalibrationRecord` for runtime enforcement.
- * Checks `<dataDir>/gate-calibration.json` first, then `<dataDir>/calibration.json`,
- * then shipped `GATE_CALIBRATION_RECORD`. Never returns a failed (`passed !== true`)
- * or malformed record.
- */
-export function loadActiveCalibrationRecord(
-  dataDir: string,
-  options?: LoadActiveCalibrationOptions,
-): GateCalibrationRecord | null {
-  const candidates: GateCalibrationRecord[] = [
-    ...loadGateCalibrationFileRecords(dataDir),
-    ...loadLocalCalibrationRecords(dataDir),
-    ...(GATE_CALIBRATION_RECORD ? [GATE_CALIBRATION_RECORD] : []),
-  ];
-
-  const targets = options?.targets;
-  const effectiveDecisions = options?.decisions ?? gateRegistry.list();
-  const requireCoverage = options?.requireFullCoverage ?? true;
-
-  for (const record of candidates) {
-    if (!isValidCalibrationRecordShape(record) || !record.passed) continue;
-    if (targets && targets.length > 0) {
-      if (requireCoverage) {
-        if (gateDecisionsCalibrated(targets, record, effectiveDecisions)) return record;
-      } else {
-        const measuredEndpoint = record.endpoint!;
-        const matchesTargets = targets.every((target) => {
-          const name = target.model.trim();
-          return (
-            name.length > 0
-            && sameEndpoint(target.endpoint, measuredEndpoint)
-            && (record.model === name || record.observedModels.includes(name))
-          );
-        });
-        if (matchesTargets) return record;
-      }
-      continue;
-    }
-    if (requireCoverage) {
-      if (recordCoversDecisionsAtFloor(record, effectiveDecisions)) {
-        return record;
-      }
-      continue;
-    }
-    // Explicit `requireFullCoverage: false`: accept a passed record with measured passed decisions
-    if (record.decisions.length > 0 && record.decisions.every((d) => d.passed)) {
-      return record;
-    }
-  }
-  return null;
-}
-
 const TIGHTENED_FALLBACK_BAND: YesNoBand = {
   yes: { actAt: 0.95, confirmAt: 0.75 },
   no: { actAt: 0.95, confirmAt: 0.75 },
@@ -644,29 +369,6 @@ export interface ApplyCalibrationOptions {
   readonly matchModel?: boolean | undefined;
   /** Required decision batteries whose current `(name, version, accuracyFloor)` must be covered (defaults to `gateRegistry.list()`). */
   readonly decisions?: readonly NamedDecision[] | undefined;
-}
-
-let uncalibratedPortSaltCounter = 0;
-
-/**
- * Return an unwrapped `JudgmentPort` with `calibratedBands` stripped and a bumped `revision()`
- * so clearing calibration cleanly reverts a previously calibrated port to uncalibrated bands.
- */
-export function stripCalibratedBands(port: JudgmentPort): JudgmentPort {
-  if (port.calibratedBands === undefined) return port;
-  uncalibratedPortSaltCounter += 1;
-  const salt = uncalibratedPortSaltCounter;
-  return {
-    get model() {
-      return port.model;
-    },
-    ask: <const Q extends Questions>(request: JudgmentRequest<Q>) => port.ask(request),
-    ...(port.recorder !== undefined ? { recorder: port.recorder } : {}),
-    ...(port.health !== undefined ? { health: () => port.health!() } : {}),
-    ...(port.callLimitMs !== undefined ? { callLimitMs: port.callLimitMs } : {}),
-    ...(port.takes !== undefined ? { takes: port.takes } : {}),
-    revision: () => (port.revision?.() ?? 0) + 1_000_000 + salt,
-  };
 }
 
 const rememberedLowEndpoints = new WeakMap<StakesTieredPorts, string>();

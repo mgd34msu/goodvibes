@@ -6,11 +6,7 @@ export {
   type BundledPublicSuffixRules,
   type BundledPublicSuffixSnapshot,
 } from '@goodvibes/sandbox';
-export {
-  createJudgmentPolicyEvaluator,
-  createSystemOnePolicyEvaluator,
-  type JudgmentPolicyEvaluatorOptions,
-} from './evaluator.ts';
+export { createJudgmentPolicyEvaluator, type JudgmentPolicyEvaluatorOptions } from './evaluator.ts';
 export {
   describeModelUnavailableReason,
   fusedExecGateBattery,
@@ -35,66 +31,25 @@ export {
   applyCalibrationToStakesPorts,
   extractCalibratedBandsFromRecord,
   findLocalCalibrationRecord,
-  fitEmpiricalYesNoBand,
-  gateDecisionsCalibrated,
-  loadActiveCalibrationRecord,
   loadAllActiveCalibrationRecords,
   loadLocalCalibrationRecords,
   resolveCalibrationStorePath,
   resolveGateCalibrationPath,
-  saveGateCalibrationRecord,
   saveLocalCalibrationRecord,
   selectCalibrationRecordForTarget,
-  stripCalibratedBands,
   type ApplyCalibrationOptions,
-  type CalibrationSample,
   type DecisionTarget,
-  type EmpiricalCalibrationMetrics,
-  type LoadActiveCalibrationOptions,
 } from './calibration.ts';
 export {
-  assertJudgmentInput,
-  captureOwnedJson,
-  judgmentInputProblem,
-} from './judgment-input.ts';
-export { askEach, eachKey, type AskEachOptions, type AskEachResult } from './batteries/ask-each.ts';
-export {
-  agentReadScopeBattery,
   autonomousDispositionBattery,
   boundaryBattery,
   executionPurposeBattery,
-  ledgerArgBattery,
-  policyBreadthBattery,
   riskFamilyBattery,
-  sandboxAdvisoryBattery,
   sandboxNeedsBattery,
   sideEffectBattery,
 } from './batteries/gate.ts';
-export {
-  cardFieldBattery,
-  cardTalkBattery,
-  contentDerivationBattery,
-  credentialKeyBattery,
-  DERIVATION_PIECE_OVERLAP,
-  derivationField,
-  derivationPieces,
-  derivationSource,
-  exceedsDerivationBudget,
-  linkHostBattery,
-  MAX_DERIVATION_CHARS,
-  researchReferenceParameterRoleBattery,
-} from './batteries/security.ts';
-export {
-  credentialHeaderBattery,
-  exportPrivacyBattery,
-  secretFindingBattery,
-} from './batteries/redaction.ts';
-export {
-  approvalReplyBattery,
-  inboundMessageBattery,
-  parseReplySubjectMarker,
-  surfaceControlBattery,
-} from './batteries/daemon.ts';
+export { linkHostBattery } from './batteries/security.ts';
+export { exportPrivacyBattery } from './batteries/redaction.ts';
 export {
   gateRegistry,
   platformDecisionRegistry,
@@ -173,9 +128,7 @@ export {
 export {
   type JevEvaluator,
   type NeverRunPattern,
-  type PermissionRule,
   type PolicyBatteryKind,
-  type PolicyCalibrationUpdate,
   type PolicyDecision,
   type PolicyPackRule,
   type PolicyRequest,

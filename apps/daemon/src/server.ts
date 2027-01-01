@@ -54,14 +54,11 @@ import type { SkillsIndexDeltaTracker } from '@goodvibes/mod-skills';
 import {
   ExposureTracker,
   isDriverAllowedByManagedPolicy,
-  loadAllActiveCalibrationRecords,
   loadManagedPolicy,
   notInManagedPolicy,
   pluginsAllowedByManagedPolicy,
   parseManagedPolicyObject,
   PolicyGate,
-  stripCalibratedBands,
-  type GateCalibrationRecord,
   type ManagedPolicy,
 } from '@goodvibes/policy';
 import { PreviewRegistry } from '@goodvibes/preview';
@@ -630,9 +627,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     cleanupRefs.decisionLog = decisionLog;
     bootTimer.endPhase('sqliteMs');
 
-    let latestCalibrationRecords: readonly GateCalibrationRecord[] = loadAllActiveCalibrationRecords(dataDir);
-    let latestCalibrationEndpoint: string | undefined;
-    let policyRef: PolicyGate | null = null;
     const readCalibrationDiskFingerprint = (): string => {
       const files = [join(dataDir, 'calibration.json'), join(dataDir, 'gate-calibration.json')];
       return files
@@ -657,18 +651,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       runningSince: () => cleanupRefs.engine?.runningSince(),
       onAnswering: (answers) => { cleanupRefs.engine?.noteModelAnswers(answers); },
       onAnswered: () => { cleanupRefs.engine?.noteModelAnswered(); },
-      onCalibrationApplied: (records, endpoint) => {
-        latestCalibrationRecords = records;
-        latestCalibrationEndpoint = endpoint;
-        lastCalibrationDiskFingerprint = readCalibrationDiskFingerprint();
-        if (policyRef) {
-          if (records.length === 0) {
-            policyRef.updateCalibration({ record: null, records: [], endpoint });
-          } else {
-            policyRef.updateCalibration({ records, endpoint });
-          }
-        }
-      },
+      onCalibrationApplied: () => { lastCalibrationDiskFingerprint = readCalibrationDiskFingerprint(); },
     });
     const jevEvaluator = buildJevEvaluator();
 
@@ -687,12 +670,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const policy = new PolicyGate({
       exposure,
       jev: jevEvaluator,
-      taintPort: live.currentJudgmentPort ? stripCalibratedBands(live.currentJudgmentPort) : undefined,
       neverRunPatterns: [],
       managedPolicy,
-      calibrationRecords: latestCalibrationRecords,
-      ...(latestCalibrationEndpoint !== undefined ? { calibrationEndpoint: latestCalibrationEndpoint } : {}),
-      dataDir,
       ruleStore: {
         load: () => sink.listPermissionRules(),
         save: (rule) => sink.savePermissionRule(rule),
@@ -713,7 +692,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         console.warn(`[goodvibes-daemon] Skipped invalid persisted permissions.neverRun pattern "${entry.id}": ${msg}`);
       }
     }
-    policyRef = policy;
     const isSandboxOff = (): boolean => sink.getSetting<unknown>('safety.sandbox', true) === false && !policy.requiresOsContainment();
     // Until it is known whether there is a sandbox, nothing is done in a folder that leads somewhere else now.
     const projectPlaces = new ProjectPlaces(sink, dataDir, () => !sink.isClosed() && (isSandboxBeingTried() || hasOsContainmentBackend()) && !isSandboxOff());
@@ -725,13 +703,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         const nextEval = await buildJevEvaluatorAsync();
         if (live.daemonStopped || sink.isClosed()) return;
         policy.setJevEvaluator(nextEval);
-        const rawTaintPort = live.currentJudgmentPort ? stripCalibratedBands(live.currentJudgmentPort) : undefined;
-        policy.setTaintPort(rawTaintPort, { endpoint: latestCalibrationEndpoint });
-        if (latestCalibrationRecords.length === 0) {
-          policy.updateCalibration({ record: null, records: [], endpoint: latestCalibrationEndpoint });
-        } else {
-          policy.updateCalibration({ records: latestCalibrationRecords, endpoint: latestCalibrationEndpoint });
-        }
       });
       judgmentRefreshChain = run.then(() => undefined, () => undefined);
       return run;
@@ -2210,7 +2181,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       fleet,
       sessionMutationLocks,
       sessionScopeLookup,
-      getLatestCalibrationEndpoint: () => latestCalibrationEndpoint,
       buildJevEvaluator,
       refreshJudgmentAndCalibration,
       refreshEmbeddingProviders: embeddings.refreshEmbeddingProviders,

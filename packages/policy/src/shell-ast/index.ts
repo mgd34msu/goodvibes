@@ -56,10 +56,3 @@ export {
   type ParallelOptionMatch,
   type WalkedProgram,
 } from './command-walk.ts';
-export {
-  extractSendRecipientsFromProgram,
-  extractShellSendRecipients,
-  inspectShellSendRecipients,
-  type ShellSendInspection,
-  type ShellSendRecipient,
-} from './send-recipients.ts';

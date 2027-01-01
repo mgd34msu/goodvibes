@@ -35,7 +35,8 @@ export interface DaemonJudgmentDeps {
   readonly live: DaemonLiveServices;
   readonly secretValuesProvider: () => readonly string[];
   readonly getCalibrationRecords?: (() => readonly GateCalibrationRecord[]) | undefined;
-  readonly onCalibrationApplied?: ((records: readonly GateCalibrationRecord[], endpoint: string | undefined) => void) | undefined;
+  /** Told when the stored measurements are in use. */
+  readonly onCalibrationApplied?: (() => void) | undefined;
   /** When the longest running reply began, by `performance.now()`; undefined while none runs. */
   readonly runningSince: () => number | undefined;
   /** Told when the decision model stops answering and when it answers again. */
@@ -104,8 +105,6 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
   const commitJudgmentState = (
     nextPort: JudgmentPort | undefined,
     nextTarget: DaemonLiveServices['currentDecisionTarget'],
-    records: readonly GateCalibrationRecord[],
-    endpoint: string | undefined,
   ): void => {
     live.currentJudgmentPort = nextPort;
     live.currentDecisionTarget = nextTarget;
@@ -114,7 +113,7 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
       watches.clear();
       deps.onAnswering(true);
     }
-    deps.onCalibrationApplied?.(records, endpoint);
+    deps.onCalibrationApplied?.();
   };
 
   /** The key for each address that is asked; those of the fallbacks also by the name their entry gives. */
@@ -140,7 +139,7 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
     const { main, usual, fallbacks: setFallbacks } = decisionModel.settings();
     /** Every question to a model that is set but can't be asked fails, which is shown. */
     const cannotAsk = (reason: 'no-credential' | 'target-configuration', message: string): NonNullable<ReturnType<typeof createJudgmentPolicyEvaluator>> => {
-      commitJudgmentState(undefined, undefined, activeCalibrationRecords, undefined);
+      commitJudgmentState(undefined, undefined);
       return { cannotAnswer: reason, evaluate: () => Promise.reject(new JudgmentError('invalid-request', message, { reason })) };
     };
 
@@ -175,7 +174,7 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
       const [first, ...fallbacks] = targets;
       if (first === undefined) {
         if (main.address || main.model || setFallbacks.length > 0) return cannotAsk('no-credential', 'The server of the decision model has no key.');
-        commitJudgmentState(undefined, undefined, activeCalibrationRecords, undefined);
+        commitJudgmentState(undefined, undefined);
         return undefined;
       }
       const { model, endpoint } = first;
@@ -251,7 +250,7 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
         ...(resolvedLowUrl !== undefined ? { lowEndpoint: resolvedLowUrl } : {}),
         calibrationRecord: null,
       });
-      commitJudgmentState(highPort, nextTarget, activeCalibrationRecords, safeBaseUrl);
+      commitJudgmentState(highPort, nextTarget);
       return evaluator;
     } catch {
       return cannotAsk('target-configuration', 'The decision model settings cannot be used.');

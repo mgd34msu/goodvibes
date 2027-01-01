@@ -26,7 +26,6 @@ import type { RelayReachabilityController, RemoteAccessService } from '@goodvibe
 import {
   notInManagedPolicy,
   pluginsAllowedByManagedPolicy,
-  stripCalibratedBands,
   type ExposureTracker,
   type ManagedPolicy,
   type PolicyGate,
@@ -1288,7 +1287,6 @@ export async function registerCoreAndBuiltinModules(deps: {
   readonly fleet: FleetCoordinator;
   readonly sessionMutationLocks: Map<string, Promise<void>>;
   readonly sessionScopeLookup: SessionScopeLookup;
-  readonly getLatestCalibrationEndpoint: () => string | undefined;
   readonly buildJevEvaluator: DaemonContext['buildJevEvaluator'];
   readonly refreshJudgmentAndCalibration: () => Promise<void>;
   readonly refreshEmbeddingProviders: () => void;
@@ -1314,7 +1312,6 @@ export async function registerCoreAndBuiltinModules(deps: {
     fleet,
     sessionMutationLocks,
     sessionScopeLookup,
-    getLatestCalibrationEndpoint,
     buildJevEvaluator,
     refreshJudgmentAndCalibration,
     refreshEmbeddingProviders,
@@ -1365,10 +1362,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       for (const listener of live.secretListeners) listener(name);
       daemonCtx.execution?.onSecretChanged(name);
     }
-    const syncEval = buildJevEvaluator();
-    policy.setJevEvaluator(syncEval);
-    const rawTaintPort = live.currentJudgmentPort ? stripCalibratedBands(live.currentJudgmentPort) : undefined;
-    policy.setTaintPort(rawTaintPort, { endpoint: getLatestCalibrationEndpoint() });
+    policy.setJevEvaluator(buildJevEvaluator());
     nativeDriver?.providerHealth.clearAll();
     refreshEmbeddingProviders();
     // What it leads to can be another one by now. The others stay as they are.

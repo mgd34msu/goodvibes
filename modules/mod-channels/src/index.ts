@@ -1344,8 +1344,8 @@ export class ChannelManager implements MessageTaker {
   }
 
   /** What is written in a chat while the user has it stopped is not for GoodVibes. Slack, Discord and ntfy begin anew after that. */
-  private noteTurned(channelId: string): void {
-    if (!this.disposed && this.readProfileRow(channelId)?.kind === 'telegram') this.heard.turned(channelId, !this.isListenerWanted(channelId));
+  private noteTurned(channelId: string, from?: number): void {
+    if (!this.disposed && this.readProfileRow(channelId)?.kind === 'telegram') this.heard.turned(channelId, !this.isListenerWanted(channelId), from);
   }
 
   private setTelegramBot(token: string): string {
@@ -1842,6 +1842,9 @@ export class ChannelManager implements MessageTaker {
     if (this.disposed) return { started, skipped };
     this.isRunning = true;
     this.bringWaiting();
+    // Up to 4.7.1, nothing was noted when the user stopped one. Everything was fetched before that, so what waits came after it.
+    const inTelegram = this.db.query<{ id: string }, []>("SELECT id FROM mod_channel_profiles WHERE kind = 'telegram'").all();
+    for (const { id } of inTelegram) this.noteTurned(id, 0);
     const rows = this.db.query<{ id: string }, []>('SELECT id FROM mod_channel_profiles WHERE enabled = 1 ORDER BY created_at ASC').all();
     const isListening = await Promise.all(rows.map(({ id }) => this.listen(id)));
     rows.forEach(({ id }, idx) => (isListening[idx] ? started : skipped).push(id));

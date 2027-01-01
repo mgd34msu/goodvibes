@@ -206,7 +206,7 @@ For a Git checkout, in its folder:
 
 This ends GoodVibes, waits until it has stored everything, and then removes its commands, its programs and the background service. Your data stays, and so does the folder of the checkout. Run it in a terminal of your system, not in one inside GoodVibes.
 
-To delete your data as well, export the sessions and backups you want to keep, and add `--purge-state` (`| bash -s -- --purge-state` for a release). This deletes `~/.goodvibes/v4/` (or `$GOODVIBES_HOME`) and the copies of attached files in `~/.cache/goodvibes/files`. `~/.goodvibes/v3/` always stays.
+To delete your data as well, export the sessions and backups you want to keep, and add `--purge-state` (`| bash -s -- --purge-state` for a release). This deletes the folder with your data and the copies of attached files in `~/.cache/goodvibes/files`. That folder is the one in `$GOODVIBES_HOME`, otherwise the one that the background service uses, otherwise `~/.goodvibes/v4/`. When there is data in another one of these folders too, it stays, and the uninstaller names the folder and the command that deletes it. `~/.goodvibes/v3/` always stays.
 
 The uninstaller finds the folders that you chose when you installed GoodVibes by its commands and its background service. If it doesn't, name them with `--bin-dir <folder of the commands>` and `--install-dir <folder of the programs>`.
 

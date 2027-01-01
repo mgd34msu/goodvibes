@@ -342,6 +342,12 @@ describe('ssh overrides and acp', () => {
         title: 'Pre-existing session',
         permissionMode: 'just-vibes',
       });
+      daemon.sink.appendMessage({ id: 'acp-asked', sessionId: sess.id, turnId: 't1', role: 'user', content: 'What is there?', deliveryState: 'sent' });
+      daemon.sink.appendMessage({
+        id: 'acp-reply', sessionId: sess.id, turnId: 't1', parentId: 'acp-asked', role: 'assistant', content: 'I look.Two files.', thinking: 'A folder.', deliveryState: 'sent',
+        tools: [{ callId: 'call_1', toolName: 'exec', status: 'done', label: 'ls', startedAt: 1, finishedAt: 2 }],
+        parts: [{ kind: 'thinking', at: 0 }, { kind: 'text', at: 0 }, { kind: 'tool', callId: 'call_1' }, { kind: 'text', at: 7 }],
+      });
 
       const cliEntry = join(import.meta.dir, 'index.ts');
       const proc = spawnContainedProcess(
@@ -373,7 +379,7 @@ describe('ssh overrides and acp', () => {
       let buf = '';
       const responses: Array<{ id?: number; result?: Record<string, unknown>; error?: { code: number; message: string } }> = [];
       try {
-        while (responses.length < 3) {
+        while (responses.filter(({ id }) => id !== undefined).length < 3) {
           const { value, done } = await reader.read();
           if (done) break;
           buf += dec.decode(value, { stream: true });
@@ -395,6 +401,15 @@ describe('ssh overrides and acp', () => {
       const loadOk = responses.find((r) => r.id === 2);
       expect(loadOk?.error).toBeUndefined();
       expect(loadOk?.result?.['sessionId']).toBe(sess.id);
+      // The editor has the messages of the chat before it hears that the chat is loaded.
+      const updates = responses.slice(0, responses.indexOf(loadOk!)).flatMap((line) => ('params' in line ? [(line.params as { update: unknown }).update] : []));
+      expect(updates).toEqual([
+        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'What is there?' } },
+        { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'A folder.' } },
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'I look.' } },
+        { sessionUpdate: 'tool_call', toolCallId: 't1:call_1', title: 'ls', kind: 'exec', status: 'completed' },
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Two files.' } },
+      ]);
 
       const loadMissing = responses.find((r) => r.id === 3);
       expect(loadMissing?.error?.code).toBe(-32602);

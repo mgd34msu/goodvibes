@@ -37,6 +37,11 @@ export interface AcpHostToolUpdate {
   readonly isStart?: boolean | undefined;
 }
 
+/** A piece of a message that a loaded session has already. */
+export type AcpHostHistoryPart =
+  | { readonly from: 'user' | 'agent' | 'thought'; readonly text: string }
+  | (AcpHostToolUpdate & { readonly from: 'tool' });
+
 export interface AcpHostPermissionRequest {
   readonly sessionId: string;
   readonly toolCallId: string;
@@ -65,7 +70,12 @@ export type AcpPromptOutcome =
 
 export interface AcpHostTurnHandler {
   createSession(cwd: string, mcpServers?: readonly DriverMcpServerSpec[]): Promise<string>;
-  loadSession?(sessionId: string, mcpServers?: readonly DriverMcpServerSpec[]): Promise<boolean>;
+  /** `onHistory` takes what the session has already, oldest first. The editor gets that before it hears that the session is loaded. */
+  loadSession?(
+    sessionId: string,
+    mcpServers: readonly DriverMcpServerSpec[] | undefined,
+    onHistory: (part: AcpHostHistoryPart) => void,
+  ): Promise<boolean>;
   closeSession?(sessionId: string): Promise<void>;
   cancelSession?(sessionId: string): Promise<void>;
   supportsHttpMcp?: boolean | undefined;
@@ -105,6 +115,20 @@ const MAX_ACP_HOST_ERROR_CHARS = 512;
 function sanitizeDriverErrorText(raw: unknown): string {
   const str = (raw instanceof Error ? raw.message : String(raw ?? '')).trim();
   return str.length <= MAX_ACP_HOST_ERROR_CHARS ? str : `${firstChars(str, MAX_ACP_HOST_ERROR_CHARS - 3)}...`;
+}
+
+const HISTORY_CHUNKS = { user: 'user_message_chunk', agent: 'agent_message_chunk', thought: 'agent_thought_chunk' } as const;
+
+function historyUpdate(part: AcpHostHistoryPart): Readonly<Record<string, unknown>> {
+  if (part.from !== 'tool') return { sessionUpdate: HISTORY_CHUNKS[part.from], content: { type: 'text', text: part.text } };
+  return {
+    sessionUpdate: 'tool_call',
+    toolCallId: part.callId,
+    title: part.title,
+    ...(part.kind ? { kind: part.kind } : {}),
+    status: part.status,
+    ...(part.error ? { content: [{ type: 'content', content: { type: 'text', text: sanitizeDriverErrorText(part.error) } }] } : {}),
+  };
 }
 
 const FORBIDDEN_RECORD_KEYS = FORBIDDEN_MCP_RECORD_KEYS;
@@ -535,7 +559,9 @@ export function createAcpStdioHost(
             return;
           }
           const loaded = handler.loadSession
-            ? await handler.loadSession(sessionId, parsedMcp.servers)
+            ? await handler.loadSession(sessionId, parsedMcp.servers, (part) => {
+              if (!disposed) send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: historyUpdate(part) } });
+            })
             : false;
           if (disposed) {
             if (loaded && handler.closeSession) {

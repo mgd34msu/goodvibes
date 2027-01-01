@@ -171,6 +171,7 @@ export { AcpAccounts, type AcpAccountsOptions } from './sign-in.ts';
 export {
   createAcpStdioHost,
   type AcpHostPermissionRequest,
+  type AcpHostHistoryPart,
   type AcpHostToolUpdate,
   type AcpHostTurnHandler,
   type AcpPromptOutcome,

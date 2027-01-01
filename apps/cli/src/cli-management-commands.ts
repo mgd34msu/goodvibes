@@ -46,6 +46,7 @@ import {
   providerStandingLine,
   readListPage,
   type ListedKeys,
+  type MessageRecord,
   type PermissionMode,
   type ProgramModels,
   type ProgramSetup,
@@ -61,6 +62,7 @@ import { homeHolder, quickCheck, whyItWaits } from '@goodvibes/kernel';
 import { loadManagedPolicy, PolicyGate, type ManagedPolicy } from '@goodvibes/policy';
 import { detectWhatConfines, endSignals, stripDynamicLinkerEnv, type SandboxBackend } from '@goodvibes/sandbox';
 import { newerDataText, newerVersionIn } from '../../daemon/src/newer-data.ts';
+import { historyFor } from './acp-history.ts';
 import { AcpReply } from './acp-reply.ts';
 import { CLI_VERSION, emitUsageError, type ParsedCliArgs } from './cli-args.ts';
 import { runImportConversations } from './cli-import-conversations.ts';
@@ -1205,9 +1207,11 @@ export async function handleAcpCommand(input: {
         }
         return s.id;
       },
-      async loadSession(sid) {
-        const res = await client!.call<{ session?: SessionRecord }>('session.detail', { sessionId: sid }).catch(() => null);
+      async loadSession(sid, _servers, onHistory) {
+        const res = await client!.call<{ session?: SessionRecord; messages?: readonly MessageRecord[] }>('session.detail', { sessionId: sid, filesLater: true })
+          .catch(() => null);
         if (!res?.session) return false;
+        for (const part of historyFor(res.messages ?? [])) onHistory(part);
         if (acpParty.party === 'other') {
           await client!.call('session.tightenCeiling', {
             sessionId: sid,

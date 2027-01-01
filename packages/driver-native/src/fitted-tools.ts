@@ -185,6 +185,7 @@ function kindOf({ description: _, ...schema }: Schema): string {
   if (Array.isArray(schema['enum'])) return `one of ${schema['enum'].map((value) => JSON.stringify(value)).join(', ')}`;
   const type = String(schema['type']);
   if (type in SIMPLE) return type;
+  if (Object.keys(schema).length === 0) return 'any value';
   const items = type === 'array' ? asRecord(schema['items']) : undefined;
   return items && (items['enum'] || String(items['type']) in SIMPLE) ? `list, each ${kindOf(items)}` : JSON.stringify(schema);
 }

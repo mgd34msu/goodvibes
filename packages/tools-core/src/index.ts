@@ -126,7 +126,8 @@ export { readWebPage } from './web-page.ts';
 export { SEARCH_KEYS } from './web-search.ts';
 export { fromColumn, MAX_READ_OUTPUT_CHARS, rangeOf, showFolder, type ReadInput, type SomeLines } from './text-lines.ts';
 
-export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
+export { jsonSchemaToGeminiSchema } from './gemini-schema.ts';
+export { zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 export * from './batteries.ts';
 export * from './edit-match.ts';
 export * from './auto-repair.ts';

@@ -79,6 +79,21 @@ export function runOfForgejoStatus(context: string, createdAt: unknown): RunOfCh
   return at === undefined ? undefined : { id: `status ${context}`, attempt: at };
 }
 
+/**
+ * What an event of Forgejo or Gitea about a run is about, without `ref` as long as the run goes on. Forgejo has
+ * everything in `run`, and names a pull request like a branch there, as `#7`. Gitea has it in `workflow_run` or `workflow_job`.
+ */
+function forgejoRunOf(payload: Record<string, unknown>): { readonly repository: unknown; readonly ref?: string | undefined; readonly commit?: string | undefined } | undefined {
+  const run = [payload['run'], payload['workflow_run'], payload['workflow_job']].find(isRecord);
+  if (!run) return undefined;
+  const textIn = (...fields: readonly string[]): string | undefined =>
+    fields.map((field) => run[field]).find((value): value is string => typeof value === 'string' && value.trim() !== '')?.trim();
+  const commit = textIn('commit_sha', 'head_sha');
+  const branch = [textIn('head_branch'), textIn('prettyref')].find((name) => name !== undefined && !/^#\d+$/.test(name));
+  const isOver = !['queued', 'waiting', 'blocked', 'running', 'in_progress', 'pending', 'requested'].includes(textIn('status')?.toLowerCase() ?? '');
+  return { repository: run['repository'], ...(isOver ? { ref: branch ?? commit, commit } : {}) };
+}
+
 /** The pipeline that a pipeline or job event of GitLab is about. */
 function gitLabPipelineOf(payload: Record<string, unknown>, project: string): CiWebhookPipeline | undefined {
   const numberIn = (from: Record<string, unknown> | undefined, field: string): number | undefined => {
@@ -392,7 +407,8 @@ export function registerCiWatchAbiHandlers(
           body: { ok: false, code: 'INVALID_WEBHOOK', message: 'Expected JSON object payload' },
         };
       }
-      const repoObj = isRecord(payload['repository']) ? payload['repository'] : undefined;
+      const ended = forgejoRunOf(payload);
+      const repoObj = [payload['repository'], ended?.repository].find(isRecord);
       const ownerObj = repoObj && isRecord(repoObj['owner']) ? repoObj['owner'] : undefined;
       const fullName = typeof repoObj?.['full_name'] === 'string' ? repoObj['full_name'].trim() : '';
       const [fullOwner, fullRepo] = fullName.includes('/') ? fullName.split('/', 2) : ['', ''];
@@ -427,17 +443,32 @@ export function registerCiWatchAbiHandlers(
       let matchedCount = 0;
       let newlyFailingCount = 0;
       const svc = opts.getActiveService();
-      if (svc && owner && repo && ref) {
+      if (svc && owner && repo && ended) {
+        try {
+          const matched = ended.ref === undefined ? [] : await svc.lookAfterWebhook(
+            { forge: 'forgejo', owner, repo, ref: ended.ref, commit: ended.commit },
+            (target, checks, newlyFailing) => {
+              if (!opts.isActive()) return;
+              publishCiWatchFleetEvent(ctx, target);
+              if (newlyFailing) dispatchFailure(target, checks);
+            },
+          );
+          matchedCount = matched.length;
+        } catch (err) {
+          if (opts.isValidationError(err)) return { status: 400, body: { ok: false, code: 'INVALID_WEBHOOK', message: err.message } };
+          throw err;
+        }
+      } else if (svc && owner && repo && ref) {
         const mapped = mapForgejoStatusToCiCheck(rawState);
         const rawCheckName =
           (typeof payload['context'] === 'string' && payload['context'].trim())
-          || 'forgejo-status';
+          || 'Check';
         let checkName = rawCheckName;
         if (opts.screenUntrustedContent) {
           const screenedName = await opts.screenUntrustedContent(`forgejo-webhook-name:${owner}/${repo}`, rawCheckName);
           if (screenedName.held) {
             excerptHeld = true;
-            checkName = 'forgejo-status';
+            checkName = 'Check';
           } else {
             checkName = screenedName.text;
           }

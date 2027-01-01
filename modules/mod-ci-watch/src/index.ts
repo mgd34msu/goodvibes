@@ -140,6 +140,8 @@ export interface CiWebhookCheckEvent {
   readonly repo: string;
   /** A branch, or the commit itself where the event names no branch. */
   readonly ref: string;
+  /** More branches that have the commit. */
+  readonly otherRefs?: readonly string[] | undefined;
   readonly commit?: string | undefined;
   /** The watches it is about, when `weighFailures` has found them. */
   readonly watches?: readonly string[] | undefined;
@@ -1850,21 +1852,20 @@ export class CiWatchService {
     return typeof this.options?.onFailure === 'function';
   }
 
-  /** The running watches an event is about. */
-  private watchesOf(event: CiWebhookCheckEvent): CiWatchTarget[] {
+  /** The running watches of what an event names, or with `inRepository` all of its repository. */
+  private watchesOf(event: CiWebhookCheckEvent, inRepository = false): CiWatchTarget[] {
     const forge = parseForgeKind(event.forge);
     const safeOwner = validateRepoSlug(event.owner, 'owner', forge === 'gitlab');
     const safeRepo = validateRepoSlug(event.repo, 'repo');
-    const safeRef = validateWatchRef(event.ref);
+    const safeRefs = [event.ref, ...(event.otherRefs ?? [])].map(validateWatchRef);
     const eventProjectId = event.projectId !== undefined ? event.projectId.trim() : undefined;
     if (event.projectId !== undefined && !eventProjectId) {
       throw new CiWatchValidationError('Invalid webhook projectId: must be non-empty when provided');
     }
     const at = { forge, owner: safeOwner, repo: safeRepo };
     return this.list().filter((candidate) => {
-      if (event.watches && !event.watches.includes(candidate.id)) return false;
-      const isMeant = isSameBranch(branchOf(candidate), branchOf({ ...at, ref: safeRef }))
-        || (event.prNumber !== undefined && candidate.prNumber === event.prNumber && isSameBranch(branchOf(candidate), branchOf({ ...at, ref: candidate.ref })));
+      const isMeant = event.watches?.includes(candidate.id) ?? (isSameBranch(branchOf(candidate), branchOf({ ...at, ref: candidate.ref }))
+        && (inRepository || safeRefs.includes(candidate.ref) || (event.prNumber !== undefined && candidate.prNumber === event.prNumber)));
       if (!isMeant) return false;
       return eventProjectId !== undefined
         ? candidate.projectId === eventProjectId
@@ -1873,12 +1874,42 @@ export class CiWatchService {
   }
 
   /**
+   * For an event that names a commit and no branch: what is watched that is at this commit, which the forge is asked
+   * about. Only Forgejo and Gitea leave the branch out. At GitHub it is then one of a fork.
+   */
+  private async watchesAt(event: CiWebhookCheckEvent): Promise<readonly CiWatchTarget[]> {
+    const { forge, ref, commit, checks } = event;
+    if (forge !== 'forgejo' || commit === undefined || ref !== commit) return [];
+    const isKnown = ({ id }: CiWatchTarget): boolean => this.newestCommits.get(id) === commit && !checks.some(isFailingCheck);
+    const found = await Promise.all(this.watchesOf(event, true).map(async (watch) =>
+      (watch.ref !== commit && (isKnown(watch) || await this.newestCommitOf(watch) === commit) ? [watch] : [])));
+    return found.flat();
+  }
+
+  /**
+   * For an event that only says that a run has ended: looks at the checks of what it is about, and answers what that is.
+   * Where the forge can't be asked, the next look tells.
+   */
+  async lookAfterWebhook(
+    about: Omit<CiWebhookCheckEvent, 'checks' | 'pipeline'>,
+    report: (target: CiWatchTarget, checks: readonly CiCheckRun[], newlyFailing: boolean) => void,
+  ): Promise<readonly CiWatchTarget[]> {
+    const event = { ...about, checks: [] };
+    const watches = [...this.watchesOf(event), ...await this.watchesAt(event)];
+    for (const { id } of watches) {
+      void this.check(id).then(({ target, checks, newlyFailing }) => report(target, checks, newlyFailing)).catch(() => {});
+    }
+    return watches;
+  }
+
+  /**
    * The event as it counts: a job that is allowed to fail or will be started again is reported as failed all the same,
    * and an older commit than the newest one of the branch says nothing about it. The forge is asked about that only for
    * a watched ref; where it can't be asked, a failure is a failure.
    */
   async weighFailures(event: CiWebhookCheckEvent, more?: Pick<ReportedFailure, 'suiteId' | 'endedAt' | 'job'>): Promise<CiWebhookCheckEvent> {
-    const watches = this.watchesOf(event);
+    const atCommit = await this.watchesAt(event);
+    const watches = [...this.watchesOf(event), ...atCommit];
     if (watches.length === 0) return event;
     const ask = this.options?.meaningOfFailure;
     const { forge, owner, repo, commit } = event;
@@ -1891,8 +1922,16 @@ export class CiWatchService {
       return asItCounts(run ? { ...check, run } : check, means);
     }));
     if (commit === undefined) return { ...event, checks };
-    const concerned = await Promise.all(watches.map(async (watch) => (await this.isOfNewestCommit(watch, commit, checks) ? [watch.id] : [])));
+    const concerned = await Promise.all(watches.map(async (watch) =>
+      (atCommit.includes(watch) || await this.isOfNewestCommit(watch, commit, checks) ? [watch.id] : [])));
     return { ...event, checks, watches: concerned.flat() };
+  }
+
+  /** The commit that what is watched is at. Undefined when the forge doesn't tell. */
+  private async newestCommitOf(target: CiWatchTarget): Promise<string | undefined> {
+    const newest = await this.ask(target.forge, async () => this.options?.newestCommit?.(target), (answer) => answer !== undefined).catch(() => undefined);
+    if (newest !== undefined && !this.disposed && this.targets.has(target.id)) this.newestCommits.set(target.id, newest);
+    return newest;
   }
 
   /**
@@ -1900,15 +1939,12 @@ export class CiWatchService {
    * name in a fork. The forge is asked for the first ones of a commit, and before a failure counts as a new one.
    */
   private async isOfNewestCommit(target: CiWatchTarget, commit: string, checks: readonly CiCheckRun[]): Promise<boolean> {
-    const ask = this.options?.newestCommit;
     // At GitLab the pipeline decides, which can be of a commit that only its merge request has.
-    if (!ask || commit === target.ref || target.forge === 'gitlab') return true;
+    if (!this.options?.newestCommit || commit === target.ref || target.forge === 'gitlab') return true;
     const { isNew } = noteFailures(this.failedRuns.get(target.id) ?? [], checks.filter(isFailingCheck), target.lastStatus === 'failing');
     if (!isNew && this.newestCommits.get(target.id) === commit) return true;
-    const newest = await this.ask(target.forge, () => ask(target), (answer) => answer !== undefined).catch(() => undefined);
-    if (newest === undefined) return true;
-    if (!this.disposed && this.targets.has(target.id)) this.newestCommits.set(target.id, newest);
-    return newest === commit;
+    const newest = await this.newestCommitOf(target);
+    return newest === undefined || newest === commit;
   }
 
   /**

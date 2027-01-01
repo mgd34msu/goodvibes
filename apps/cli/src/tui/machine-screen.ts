@@ -84,6 +84,8 @@ const OLDER_READ_MS = 5_000;
 
 const headed = (heading: string, rows: readonly Row[]): Row[] => rows.map((row, at) => (at === 0 ? { ...row, heading } : row));
 const onOrOff = (isOn: boolean): string => (isOn ? 'on' : 'off');
+const problemOfGroupName = (text: string): string | undefined =>
+  (!text.trim() ? 'Enter a name for the group.' : text.trim().length > LONGEST_GROUP_NAME ? `At most ${LONGEST_GROUP_NAME} characters.` : undefined);
 
 class MachineScreen extends PagesScreen<Page> {
   readonly name = 'Your Machines';
@@ -368,10 +370,9 @@ class MachineScreen extends PagesScreen<Page> {
       label: WORDS.groupName,
       before: '',
       enter: 'create it',
-      problemOf: (text) => (text.trim().length > LONGEST_GROUP_NAME ? `At most ${LONGEST_GROUP_NAME} characters.` : undefined),
+      problemOf: problemOfGroupName,
       save: (_, text) => {
         const name = text.trim();
-        if (!name) return;
         this.screen.editor = undefined;
         this.change('Creating the group', async () => {
           const { joinKey, said } = await createMachineGroup(this.call, name);
@@ -480,9 +481,8 @@ class MachineScreen extends PagesScreen<Page> {
       label: newNameFor(before),
       help: WORDS.aboutGroupName,
       before,
-      problemOf: (text) => (text.trim().length > LONGEST_GROUP_NAME ? `At most ${LONGEST_GROUP_NAME} characters.` : undefined),
+      problemOf: problemOfGroupName,
       save: (_, text) => {
-        if (!text.trim()) return;
         this.screen.editor = undefined;
         this.change('Renaming the group', () => renameMachineGroup(this.call, before, text));
       },

@@ -349,7 +349,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.7.1',
     kind: 'forge',
     description: 'Merge requests, their checks, and issues at GitLab',
-    capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.pipelines.list', 'gitlab.issues.list', 'gitlab.issues.create'],
+    capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.checks.get', 'gitlab.issues.list', 'gitlab.issues.create'],
   },
   'forge-forgejo': {
     id: 'forge-forgejo',

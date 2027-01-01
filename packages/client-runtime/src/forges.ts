@@ -117,8 +117,6 @@ interface Described extends Pick<Forge, 'id' | 'name' | 'moduleId' | 'example' |
     readonly rows: string;
     readonly ask: (branch: string | undefined) => Readonly<Record<string, string>>;
     readonly check: (row: unknown) => ForgeCheck;
-    /** The rows are one after the other of the same, and the first is the one that counts. */
-    readonly isNewestOnly?: boolean | undefined;
   } | undefined;
   readonly newPullRequest: {
     readonly method: string;
@@ -179,8 +177,7 @@ function forge({ parts, lists, checks, newPullRequest, newIssue, review, configu
     })),
     readChecks: checks && (async (call, repository, branch) => {
       const answer = await call(checks.method, { ...placeOf(repository), ...checks.ask(branch) }) as Answer;
-      const rows = answer[checks.rows] as readonly unknown[];
-      return (checks.isNewestOnly ? rows.slice(0, 1) : rows).map(checks.check);
+      return (answer[checks.rows] as readonly unknown[]).map(checks.check);
     }),
     createPullRequest: async (call, repository, pullRequest) => (
       newPullRequest.item(await call(newPullRequest.method, { ...placeOf(repository), ...newPullRequest.ask(pullRequest) }))
@@ -328,14 +325,13 @@ export const FORGES: readonly Forge[] = [
       { label: 'Issues', method: 'gitlab.issues.list', rows: 'issues', item: atGitLab('#') },
     ],
     checks: {
-      method: 'gitlab.pipelines.list',
-      rows: 'pipelines',
+      method: 'gitlab.checks.get',
+      rows: 'checks',
       ask: (branch) => (branch ? { ref: branch } : {}),
       check: (row) => {
-        const { id, status, webUrl } = row as { readonly id: number; readonly status: string; readonly webUrl: string };
-        return checked(`Pipeline ${id}`, status, webUrl);
+        const { id, status, webUrl, of } = row as { readonly id: number; readonly status: string; readonly webUrl: string; readonly of?: string };
+        return checked(`Pipeline ${id}${of ? ` of ${of}` : ''}`, status, webUrl);
       },
-      isNewestOnly: true,
     },
     newPullRequest: { method: 'gitlab.mrs.create', ask: sourceAndTarget, item: atGitLab('!') },
     newIssue: { noun: 'issue', method: 'gitlab.issues.create', ask: titleAndDescription, item: atGitLab('#') },

@@ -1486,7 +1486,10 @@ export class NativeAgentDriver implements AgentDriver {
         };
         /** What came of a request, unless a key was changed in the meantime: then it was sent with the former one. */
         const noteOutcome = (provider: string, err?: unknown): void => {
-          if (this.providerHealth.changes === keysSeen) this.providerHealth.recordCallOutcome(provider, err);
+          if (this.providerHealth.changes !== keysSeen) return;
+          this.providerHealth.recordCallOutcome(provider, err);
+          const held = err === undefined ? undefined : this.providerHealth.getProviderStatus(provider);
+          if (held) this.rateLimitTracker.refusedUntil(held.provider, held.until);
         };
 
         let turnUsage: DriverTurnUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };

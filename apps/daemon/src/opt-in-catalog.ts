@@ -1442,17 +1442,11 @@ export function createDefaultOptInCatalog(deps: {
       return createTailscaleModule();
     }),
     entry('mod-cloudflare', async () => {
-      const { CloudflareService, createCloudflareModule, discoverCloudflaredBinary } = await import('@goodvibes/mod-cloudflare');
+      const { CloudflareService, createCloudflareModule } = await import('@goodvibes/mod-cloudflare');
       const cfSvc = new CloudflareService(fetch, process.env, {
         db: deps.db,
         secretStore: asyncVaultSecretStore,
         getExtraSecrets: deps.getExtraSecrets,
-        connectorOptions: {
-          findBinary: () => {
-            const found = Bun.which('cloudflared', { PATH: process.env['PATH'] ?? '' });
-            return found ? discoverCloudflaredBinary(found) : null;
-          },
-        },
       });
       const inner = createCloudflareModule(cfSvc);
       return {

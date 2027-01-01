@@ -92,8 +92,8 @@ export function tunnelLine({ enabled, config, tunnelConnector, configured }: Clo
   switch (tunnelConnector?.state) {
     case 'connected': return enabled && config.daemonHostname ? `GoodVibes can be reached at https://${config.daemonHostname}.` : 'The tunnel is open.';
     case 'starting': return tunnelConnector.isRetrying ? `GoodVibes can't be reached through Cloudflare now. ${tunnelConnector.detail}` : 'The tunnel is being opened…';
-    case 'failed': return `The tunnel is not open. ${tunnelConnector.detail}`;
-    case 'not-installed': return 'The tunnel is not open, because the program cloudflared is not installed on the computer of GoodVibes.';
+    case 'failed':
+    case 'not-installed': return `The tunnel is not open. ${tunnelConnector.detail}`;
     default: return configured.tunnel ? 'The tunnel is closed. GoodVibes can\'t be reached through Cloudflare.' : 'Nothing is set up yet.';
   }
 }

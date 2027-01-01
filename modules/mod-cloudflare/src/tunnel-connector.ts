@@ -1,4 +1,4 @@
-import { accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, type Stats } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
@@ -264,67 +264,80 @@ const MAX_PROBE_OUTPUT_BYTES = 64 * 1024;
 
 class TokenInCommandError extends Error {}
 
-function isCustodialDir(dirPath: string, uid: number): boolean {
+/** The administrators of a Mac, who own the folders of Homebrew there and may do everything anyway. */
+const MAC_ADMINISTRATORS = 80;
+
+/** Many systems give each account a group of its own, which has its name and nobody else in it. */
+function isOwnGroup(gid: number, self: number): boolean {
   try {
-    const st = statSync(dirPath);
-    if (!st.isDirectory()) return false;
-    if (st.uid !== 0 && st.uid !== uid) return false;
-    if ((st.mode & 0o022) !== 0) return false;
-    return true;
+    const entriesOf = (file: string): readonly string[][] => readFileSync(file, 'utf8').split('\n').map((line) => line.split(':'));
+    const accounts = entriesOf('/etc/passwd');
+    const own = accounts.find(([, , uid]) => uid === String(self))?.[0];
+    const group = entriesOf('/etc/group').find(([, , id]) => id === String(gid));
+    if (!own || group?.[0] !== own) return false;
+    const added = (group[3] ?? '').split(',').map((name) => name.trim()).filter(Boolean);
+    const withIt = accounts.filter(([, , , main]) => main === String(gid)).map(([name]) => name);
+    return [...added, ...withIt].every((name) => name === own);
   } catch {
     return false;
   }
 }
 
-function isExecutableFile(candidate: string): boolean {
+const isTrustedGroup = (gid: number, self: number): boolean =>
+  gid === 0 || (process.platform === 'darwin' ? gid === MAC_ADMINISTRATORS : isOwnGroup(gid, self));
+
+/** Why a program or its folder isn't safe from the other accounts of the computer. */
+function whyUnsafe(path: string, { uid, gid, mode }: Pick<Stats, 'uid' | 'gid' | 'mode'>, self: number): string | undefined {
+  if (uid !== 0 && uid !== self) return `${path} belongs to another account there. Install it under your own`;
+  const who = (mode & 0o002) !== 0 ? 'every account' : (mode & 0o020) !== 0 && !isTrustedGroup(gid, self) ? 'a whole group of accounts' : undefined;
+  return who && `${who} there may change ${path} (its rights are ${(mode & 0o777).toString(8)}). Take that right away, or install it in another folder`;
+}
+
+export interface FoundCloudflared {
+  readonly file: string | null;
+  /** Why one that is there isn't used, and what helps. */
+  readonly whyNot?: string | undefined;
+}
+
+function lookAtProgram(candidate: string): FoundCloudflared {
   try {
     const abs = resolve(candidate);
     const realPath = realpathSync(abs);
     const st = statSync(realPath);
-    if (!st.isFile()) return false;
+    if (!st.isFile()) return { file: null };
     accessSync(realPath, fsConstants.X_OK);
     if (process.platform !== 'win32' && typeof process.getuid === 'function') {
-      const uid = process.getuid();
-      if (st.uid !== 0 && st.uid !== uid) return false;
-      if ((st.mode & 0o022) !== 0) return false;
+      const self = process.getuid();
       const lst = lstatSync(abs);
-      if (lst.isSymbolicLink() && lst.uid !== 0 && lst.uid !== uid) return false;
-      if (!isCustodialDir(dirname(abs), uid)) return false;
-      if (dirname(realPath) !== dirname(abs) && !isCustodialDir(dirname(realPath), uid)) return false;
+      const whyNot = whyUnsafe(realPath, st, self)
+        // Everybody may have all rights to a link, which count for nothing: only its owner and its folder do.
+        ?? (lst.isSymbolicLink() ? whyUnsafe(abs, { uid: lst.uid, gid: lst.gid, mode: 0 }, self) : undefined)
+        ?? whyUnsafe(dirname(abs), statSync(dirname(abs)), self)
+        ?? whyUnsafe(dirname(realPath), statSync(dirname(realPath)), self);
+      if (whyNot) return { file: null, whyNot };
     }
-    return true;
+    return { file: abs };
   } catch {
-    return false;
+    return { file: null };
   }
 }
 
-export function discoverCloudflaredBinary(
+export function findCloudflared(
   explicitPath?: string,
   baseEnv?: Readonly<Record<string, string | undefined>>,
-): string | null {
+): FoundCloudflared {
   const trimmed = cleanString(explicitPath);
-  if (trimmed) {
-    const abs = resolve(trimmed);
-    return isExecutableFile(abs) ? abs : null;
-  }
-  const pathEnv =
-    baseEnv !== undefined
-      ? (baseEnv['PATH'] ?? '')
-      : (process.env['PATH'] ?? '');
-  if (!pathEnv) return null;
-  const names = ['cloudflared'];
+  if (trimmed) return lookAtProgram(trimmed);
+  const pathEnv = (baseEnv ?? process.env)['PATH'] ?? '';
+  let whyNot: string | undefined;
   for (const rawEntry of pathEnv.split(delimiter)) {
     const dir = rawEntry.trim();
     if (!dir) continue;
-    const absDir = resolve(dir);
-    for (const name of names) {
-      const candidate = join(absDir, name);
-      if (isExecutableFile(candidate)) {
-        return candidate;
-      }
-    }
+    const found = lookAtProgram(join(resolve(dir), 'cloudflared'));
+    if (found.file) return found;
+    whyNot ??= found.whyNot;
   }
-  return null;
+  return { file: null, whyNot };
 }
 
 function collectBinaryRoBinds(binary: string, extraRoBinds?: readonly string[] | undefined): string[] {
@@ -751,16 +764,18 @@ export class CloudflareTunnelConnector {
     this.stopping = false;
     this.failuresSinceConnected = 0;
 
-    const binary = this.options.findBinary
-      ? this.options.findBinary()
-      : discoverCloudflaredBinary(this.options.binary, this.options.baseEnv);
+    const { file: binary, whyNot }: FoundCloudflared = this.options.findBinary
+      ? { file: this.options.findBinary() }
+      : findCloudflared(this.options.binary, this.options.baseEnv);
 
     if (!binary) {
       this.setStatus({
         state: 'not-installed',
         tunnelId,
-        detail: 'Cloudflare\'s program for tunnels, cloudflared, is not installed on this computer.',
-        next: [`Install cloudflared (${INSTALL_URL}) and open the tunnel again.`],
+        detail: whyNot
+          ? `The program cloudflared is there on the computer of GoodVibes, but it is not used, because ${whyNot}, and open the tunnel again.`
+          : 'The program cloudflared is not installed on the computer of GoodVibes.',
+        next: whyNot ? [] : [`Install cloudflared (${INSTALL_URL}) and open the tunnel again.`],
       });
       return this.current;
     }

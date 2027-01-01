@@ -71,7 +71,8 @@ import type { FoundRule, ReadOfRequest } from './remembered-rules.ts';
 import { detectRunByItselfMutation, RUN_BY_ITSELF_WRITER_PROGS } from './autorun-mutation.ts';
 import { mayChangeGitHook } from './git-hook-changes.ts';
 import { codeLanguageOf, extractInlineCodeForTool, inspectInlineCode } from './inline-code-inspection.ts';
-import { hasWordsOf, namesNeverRun, withoutShownTexts } from './never-run-in-code.ts';
+import { hasWordsOf, namesNeverRun } from './never-run-in-code.ts';
+import { isAboutText, withoutTextsOf } from './never-run-in-texts.ts';
 
 export interface SemanticAllowCacheEntry {
   readonly decision: Extract<PolicyDecision, { action: 'allow' }>;
@@ -164,7 +165,7 @@ function checkAsWritten(
     if (own.length === 0) return undefined;
     const { names } = namesFor(command, own.map(({ pattern }) => pattern));
     const isAsWritten = plain === command && !knownFolders && !names;
-    return checkOwnNeverRun(own, isAsWritten ? read : readForNeverRun(command, workspaceRoot, rawInput, undefined, names), workspaceRoot);
+    return checkOwnNeverRun(own, isAsWritten ? read : readForNeverRun(command, workspaceRoot, rawInput, undefined, names), command, workspaceRoot, rawInput);
   };
   return { builtIn, withValues, checkOwn };
 }
@@ -202,8 +203,12 @@ function readForNeverRun(
 ) {
   const { dirs: candidateCwds, hasExplicitWorkingDir } = resolveCandidateWorkingDirs(workspaceRoot, rawInput);
   const readScripts = Boolean(workspaceRoot) || hasExplicitWorkingDir;
-  const codeSnippets: Array<{ readonly code: string; readonly language: string }> = [];
+  const codeSnippets: Array<{ readonly code: string; readonly language: string; readonly path?: string | undefined }> = [];
   const allPrograms: WalkedProgram[] = [];
+  let runsScripts = false;
+  const addCode = (info: (typeof codeSnippets)[number]): void => {
+    if (info.code.trim() && !codeSnippets.some(({ code }) => code === info.code)) codeSnippets.push(info);
+  };
   let astUnread: string | undefined;
   /** Of a very long list only those are there that say what all the others do as well. */
   let leftOut: string | undefined;
@@ -220,14 +225,16 @@ function readForNeverRun(
         scriptsInPlainForm,
       },
       {
-        onCode: (info) => {
-          if (info.code.trim() && !codeSnippets.some(({ code }) => code === info.code)) codeSnippets.push(info);
-        },
+        onCode: addCode,
+        onStdinCode: addCode,
         onUnread: (reason) => {
           astUnread ??= reason;
         },
         onLeftOut: (reason) => {
           leftOut ??= reason;
+        },
+        onScript: () => {
+          runsScripts = true;
         },
         onScriptTooLarge: (scriptPath) => {
           astUnread ??= isTooBig(scriptPath);
@@ -242,7 +249,7 @@ function readForNeverRun(
   }
 
   const cmdCandidates = expandShellCommandCandidates(command, workspaceRoot, rawInput, scriptsInPlainForm);
-  return { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, astUnread, leftOut, readScripts, scriptsInPlainForm };
+  return { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, astUnread, leftOut, readScripts, runsScripts, scriptsInPlainForm };
 }
 
 /** With `onlyAsWritten` nothing is said of words that a value comes into. */
@@ -485,14 +492,27 @@ function checkBuiltInNeverRun(read: NeverRunReading, onlyAsWritten = false): str
 function checkOwnNeverRun(
   own: readonly CompiledNeverRunPattern[],
   read: NeverRunReading,
+  command: string,
   workspaceRoot: string | undefined,
+  rawInput: Readonly<Record<string, unknown>> | undefined,
 ): string | undefined {
-  const { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, leftOut } = read;
+  const { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, leftOut, runsScripts } = read;
   let { astUnread } = read;
   if (cmdCandidates.length === 0 && allPrograms.length === 0) return undefined;
-  const codeTexts = own.length === 0 ? [] : codeSnippets.map(({ code, language }) => withoutShownTexts(code, language));
+  let without: { readonly candidates: readonly string[]; readonly codes: readonly string[] } | undefined;
+  /** What counts without the texts that the command doesn't run, and the code in it. */
+  const withoutTexts = (): NonNullable<typeof without> => {
+    if (without === undefined) {
+      const cwd = resolveCandidateWorkingDirs(workspaceRoot, rawInput).dirs.at(-1);
+      const rest = withoutTextsOf(command, cwd, allPrograms, codeSnippets, runsScripts);
+      without = rest === undefined
+        ? { candidates: cmdCandidates, codes: codeSnippets.map(({ code }) => code) }
+        : { candidates: [...expandShellCommandCandidates(rest.command, workspaceRoot, rawInput, true, true), ...rest.codes], codes: rest.codes };
+    }
+    return without;
+  };
   for (const { re, pattern, label } of own) {
-    if (cmdCandidates.some((c) => re.test(c))) {
+    if (cmdCandidates.some((c) => re.test(c)) && (isAboutText(pattern) || withoutTexts().candidates.some((c) => re.test(c)))) {
       return `Blocked by ${label}.`;
     }
     // AST program + in-order argument subsequence matching (catches `git -C repo push`, `X=push; git "$X"`, `echo push | xargs git`)
@@ -525,7 +545,7 @@ function checkOwnNeverRun(
         }
       }
       // Code for another language: `subprocess.run(["npm", "publish", "--access=public"])`
-      if (codeTexts.some((text) => hasWordsOf(pattern, text))) return `Blocked by ${label}: a script or code in this command names it.`;
+      if (codeSnippets.some(({ code }) => hasWordsOf(pattern, code)) && withoutTexts().codes.some((text) => hasWordsOf(pattern, text))) return `Blocked by ${label}: a script or code in this command names it.`;
     }
   }
   // Detect GNU sed/gsed shell execution (`e` / `s///e` / unreadable or same-command-modified `-f`) so piped/scripted sed cannot evade owner never-run rules.

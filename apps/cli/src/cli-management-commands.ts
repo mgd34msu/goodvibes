@@ -1275,12 +1275,17 @@ export async function handleAcpCommand(input: {
       cancelSession: async (sid) => activeAcpTurns.get(sid)?.cancel(),
       closeSession: async (sid) => activeAcpTurns.get(sid)?.cancel(),
       async runPrompt(sid, prompt, onDelta, onToolUpdate, extra) {
-        const reply = new AcpReply(client, sid, { onDelta, onToolUpdate, extra });
+        const editor = { onDelta, onToolUpdate, extra };
+        // One is left here when it ended with a question in the editor's chat.
+        const asking = activeAcpTurns.get(sid);
+        const isAnswer = asking?.asksInChat === true;
+        if (!isAnswer) await asking?.giveMissed(editor);
+        const reply = isAnswer ? asking : new AcpReply(client, sid, editor);
         activeAcpTurns.set(sid, reply);
         try {
-          return await reply.send(prompt);
+          return await (isAnswer ? reply.takeAnswer(prompt, editor) : reply.send(prompt));
         } finally {
-          if (activeAcpTurns.get(sid) === reply) activeAcpTurns.delete(sid);
+          if (!reply.asksInChat && activeAcpTurns.get(sid) === reply) activeAcpTurns.delete(sid);
         }
       },
     },

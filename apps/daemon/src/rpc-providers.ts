@@ -975,8 +975,8 @@ export function registerProviderRpcs(
               ? `The MCP server "${p.id}" has neither an address nor a command. Add it again.`
               : `There is no MCP server "${p.id}".`);
           }
-          const resolvedHeaders = await resolveMcpRecordSecretRefs(secrets, p.id, parseSaved(secrets.get(`mcp.${p.id}.headers`)) ?? liveHeaders, 'header');
-          const resolvedEnv = await resolveMcpRecordSecretRefs(secrets, p.id, parseSaved(secrets.get(`mcp.${p.id}.env`)) ?? liveEnv, 'env');
+          const resolvedHeaders = await resolveMcpRecordSecretRefs(secrets, parseSaved(secrets.get(`mcp.${p.id}.headers`)) ?? liveHeaders, 'header');
+          const resolvedEnv = await resolveMcpRecordSecretRefs(secrets, parseSaved(secrets.get(`mcp.${p.id}.env`)) ?? liveEnv, 'env');
           const storedSignIn = storedMcpSignIn(secrets, () => mcpOAuthSecretKey(p.id));
           const savedOAuthToken = storedSignIn.load() ?? liveClient?.client.config.oauthToken;
           const requireOsContainment = policy.requiresOsContainment();

@@ -42,7 +42,7 @@ import {
 } from './policy-types.ts';
 import { isKeptAsWhole, sameThing, type KeptAnswer } from './approval-scope.ts';
 import { hasMalformedRawInputCommands } from './product-reach.ts';
-import { matchRulesFromList, validateAllowPathPrefix, workspaceRootsMatch } from './remembered-rules.ts';
+import { matchRulesFromList, validateAllowPathPrefix, workspaceRootsMatch, type FoundRule } from './remembered-rules.ts';
 import { checkNeverRunAside, checkNeverRunWithPatterns, evaluatePolicyRequest } from './policy-gate-eval.ts';
 import { remembering } from './shell-ast/judgment-cache.ts';
 
@@ -632,7 +632,7 @@ export class PolicyGate {
       readonly cmdCandidates?: readonly string[] | undefined;
       readonly candidateCwds?: readonly string[] | undefined;
     },
-  ): RememberedRule | undefined {
+  ): FoundRule<RememberedRule> | undefined {
     return matchRulesFromList(this.rulesWhereItRuns(req), req, filterAction, precomputed);
   }
 
@@ -738,7 +738,7 @@ export class PolicyGate {
       readonly cmdCandidates?: readonly string[] | undefined;
       readonly candidateCwds?: readonly string[] | undefined;
     },
-  ): CompiledPolicyPackRule | undefined {
+  ): FoundRule<CompiledPolicyPackRule> | undefined {
     if (this.policyPackRules.size === 0) return undefined;
     const rules = this.packRulesFor(req, action);
     return rules.length > 0 ? matchRulesFromList(rules, req, action, precomputed) : undefined;

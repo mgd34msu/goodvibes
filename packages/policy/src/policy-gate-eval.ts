@@ -24,7 +24,7 @@ import { LongWalk } from './shell-ast/command-walk.ts';
 import { allFoundOnDisk, foundOnDisk, isStillOnDisk, type OnDisk } from './shell-ast/disk-lookups.ts';
 import { remembering, type Memory } from './shell-ast/judgment-cache.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
-import { detectScriptLanguage, isOfTheSystem, readScriptAsRun } from './shell-ast/walk-paths.ts';
+import { detectScriptLanguage, isOfTheSystem, LONGEST_SCRIPT, readScriptAsRun } from './shell-ast/walk-paths.ts';
 import { forAnyArguments, withoutArguments, writtenOut, type CarriedOut, type ForAny, type Surroundings } from './shell-ast/shell-expansion.ts';
 import { stripLldbShellOptions, WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import {
@@ -66,6 +66,7 @@ import {
   unquoteShellRuleWord,
 } from './command-expansion.ts';
 import { withoutHarmlessCode } from './harmless-code.ts';
+import type { FoundRule } from './remembered-rules.ts';
 import { detectRunByItselfMutation } from './autorun-mutation.ts';
 import {
   checkInlineCodeAgainstCustomNeverRun,
@@ -95,7 +96,7 @@ export interface PolicyGateEvalContext {
       readonly cmdCandidates?: readonly string[] | undefined;
       readonly candidateCwds?: readonly string[] | undefined;
     },
-  ) => RememberedRule | undefined;
+  ) => FoundRule<RememberedRule> | undefined;
   readonly matchTool: (req: PolicyRequest, action: 'allow' | 'deny', scope?: ApprovalScope) => RememberedRule | undefined;
   readonly matchKept: (req: PolicyRequest, deletes: readonly string[], action: 'allow' | 'deny') => RememberedRule | undefined;
   readonly matchPolicyPackRules: (
@@ -105,7 +106,7 @@ export interface PolicyGateEvalContext {
       readonly cmdCandidates?: readonly string[] | undefined;
       readonly candidateCwds?: readonly string[] | undefined;
     },
-  ) => CompiledPolicyPackRule | undefined;
+  ) => FoundRule<CompiledPolicyPackRule> | undefined;
   readonly policyPackWarnings: (req: PolicyRequest) => readonly RuleWarning[];
 }
 
@@ -591,9 +592,6 @@ const WHAT_IT_DOES: Readonly<Record<RiskClass, string>> = {
   admin: 'it changes settings or access',
 };
 
-/** A script is read up to so many bytes for what is never run. Those that programs come with have up to about one million. */
-const LONGEST_SCRIPT = 4 * 1024 * 1024;
-
 /**
  * A command that is checked for what it comes to: `C="rm -rf /"; $C` is refused as `rm -rf /` is, and so is what a shell carries out
  * before it comes to something that can't be read. Where a value isn't known, nothing changes. One that goes on for longer than
@@ -944,6 +942,20 @@ const WHERE_YOU_SAID_SO: Readonly<Record<ApprovalScope, string>> = {
 
 const youSaid = (rule: RememberedRule): string => `You ${rule.action === 'deny' ? 'ruled this out' : 'allowed this'}${WHERE_YOU_SAID_SO[rule.scope]}.`;
 
+/** For a command that a rule can only be meant for, with what is said about the rule. */
+const cantTellIfMeant = (commandPrefix = '', said: string): string =>
+  `Part of this command can't be read, so it can't be told whether it is the "${commandPrefix}" ${said}.`;
+
+const youRuledOut = ({ rule, isUnsure }: FoundRule<RememberedRule>): string =>
+  (isUnsure ? cantTellIfMeant(rule.commandPrefix, `you ruled out${WHERE_YOU_SAID_SO[rule.scope]}`) : youSaid(rule));
+
+function packSays({ rule: { packId, commandPrefix, reason, action }, isUnsure }: FoundRule<CompiledPolicyPackRule>): string {
+  const does = action === 'deny' ? 'does not allow' : 'has you confirm';
+  return isUnsure
+    ? `${cantTellIfMeant(commandPrefix, `that the policy pack "${packId}" ${does}`)}${reason ? ` ${reason}` : ''}`
+    : reason || `The policy pack "${packId}" ${does} this.`;
+}
+
 /** `what` is worded for the decision model. The person sees the command itself, and here which program in it does that. */
 function lostForGood(what: string): string {
   const program = /\b(?:via|to) "([^"]+)"$/.exec(what)?.[1];
@@ -1215,18 +1227,12 @@ async function decideByRules(
     return { action: 'deny', reason: `"${req.toolName}" is turned off for this chat.`, decidedBy: 'memory' };
   }
   if (req.mode !== 'yolo') {
-    const memDeny = ctx.matchKept(req, deletions.paths, 'deny') ?? ctx.matchMemory(req, 'deny', { cmdCandidates, candidateCwds });
-    if (memDeny) {
-      return { action: 'deny', reason: youSaid(memDeny), decidedBy: 'memory' };
-    }
+    const keptDeny = ctx.matchKept(req, deletions.paths, 'deny');
+    if (keptDeny) return { action: 'deny', reason: youSaid(keptDeny), decidedBy: 'memory' };
+    const memDeny = ctx.matchMemory(req, 'deny', { cmdCandidates, candidateCwds });
+    if (memDeny) return { action: 'deny', reason: youRuledOut(memDeny), decidedBy: 'memory' };
     const packDeny = ctx.matchPolicyPackRules(req, 'deny', { cmdCandidates, candidateCwds });
-    if (packDeny) {
-      return {
-        action: 'deny',
-        reason: packDeny.reason || `The policy pack "${packDeny.packId}" does not allow this.`,
-        decidedBy: 'rule',
-      };
-    }
+    if (packDeny) return { action: 'deny', reason: packSays(packDeny), decidedBy: 'rule' };
   }
 
   // Max and YOLO run whatever the lists above let through.
@@ -1433,7 +1439,7 @@ async function decideByRules(
       if (planPackAsk) {
         return {
           action: 'ask',
-          reason: planPackAsk.reason || `The policy pack "${planPackAsk.packId}" has you confirm this.`,
+          reason: packSays(planPackAsk),
           decidedBy: 'rule',
           hardBoundary: true,
         };
@@ -1507,7 +1513,7 @@ async function decideByRules(
   // 3b2. Volatile policy-pack ASK rules enforce explicit confirmation even in Just-Vibes mode.
   const packAsk = ctx.matchPolicyPackRules(req, 'ask', { cmdCandidates, candidateCwds });
   if (packAsk) {
-    const reason = packAsk.reason || `The policy pack "${packAsk.packId}" has you confirm this.`;
+    const reason = packSays(packAsk);
     const answer = held({ action: 'ask', reason, decidedBy: 'rule', hardBoundary: true }, reason);
     if (answer) return answer;
   }
@@ -1524,15 +1530,15 @@ async function decideByRules(
 
   // 5. Remembered user approval rules (never allow-fast-path when polymorphic rawInput carries a differing secondary command)
   const mem = ctx.matchMemory(req, undefined, { cmdCandidates, candidateCwds });
-  if (mem && (mem.action === 'deny' || !hasSecondaryDifferingCommand)) {
-    return { action: mem.action, reason: youSaid(mem), decidedBy: 'memory' };
+  if (mem && (mem.rule.action === 'deny' || !hasSecondaryDifferingCommand)) {
+    return { action: mem.rule.action, reason: youRuledOut(mem), decidedBy: 'memory' };
   }
   if (!hasSecondaryDifferingCommand) {
     const packAllow = ctx.matchPolicyPackRules(req, 'allow', { cmdCandidates, candidateCwds });
     if (packAllow) {
       return {
         action: 'allow',
-        reason: packAllow.reason || `The policy pack "${packAllow.packId}" allows this.`,
+        reason: packAllow.rule.reason || `The policy pack "${packAllow.rule.packId}" allows this.`,
         decidedBy: 'rule',
       };
     }

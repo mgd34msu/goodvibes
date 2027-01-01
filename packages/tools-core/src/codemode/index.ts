@@ -553,7 +553,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
   }> = {
     name: 'codemode',
     riskClass: 'exec',
-    description: 'Execute TypeScript/JavaScript orchestration code inside an isolated QuickJS-WASM sandbox with access to workspace tools, BM25 searchTools, and branch-scoped KV store. Of the tools called at once (Promise.all), those that only read and changes of different files run side by side. Commands and all others run one after the other, in the order of the calls.',
+    description: 'Execute TypeScript/JavaScript orchestration code inside an isolated QuickJS-WASM sandbox with access to workspace tools, BM25 searchTools, and branch-scoped KV store. Of the tools called at once (Promise.all), those that only read and changes of different files run side by side. Commands and all others run one after the other, in the order of the calls. An answer that is JSON comes as an object, every other one as text; tools.NAME.text(args) always gives the text, as in `await tools.exec.text({ command })`.',
     inputSchema: z.object({
       code: z.string().min(1).describe('TypeScript/JavaScript body executed inside async QuickJS sandbox (no imports/exports). Whole numbers above 2^53 from tools are BigInts; pass them the same way (123n)'),
       timeout_ms: z.number().int().positive().optional().describe('Execution timeout in ms, not counting the time while a tool it called works or waits for approval (clamped to [1000, settings.timeoutMs])'),
@@ -643,6 +643,9 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       }
 
       const notes = (result.missingOutput ?? []).map((what) => `[Not all of the output is here: ${what}.]`);
+      const { said: failures, count: failed } = result.unnoticed ?? { said: [], count: 0 };
+      notes.push(...failures.map((what) => `[This failed without the script noticing, as nothing awaited it: ${what}]`));
+      if (failed > failures.length) notes.push(`[${failed - failures.length} more failed in the same way.]`);
       if (result.ok) {
         try {
           for (const key of storedValues.add(ctx.sessionId, result.storeUpdates)) notes.push(`[store("${key}") was not kept: the store is full.]`);
@@ -677,7 +680,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         ok: true,
         output: output || '(no output)',
         ...given,
-        summary: 'codemode ok',
+        summary: failed > 0 ? `codemode ok, but it missed ${failed === 1 ? 'a failure' : `${failed} failures`}` : 'codemode ok',
       };
     },
   };

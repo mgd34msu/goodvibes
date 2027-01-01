@@ -362,8 +362,7 @@ export class CutOffWork {
         on === undefined ? CONTINUE_REPLY : continueHere(on, isBack),
         ...(beside.length === 0 ? [] : [cutOffToo(beside.map(({ label }) => label))]),
         // Those of another machine are only there.
-        ...(on === undefined ? this.sink.takeCutOffCodemodeRuns(sessionId).flatMap(({ id, code }) => (
-          code === null ? [] : [`This script of codemode was cut off. ${goOnWithRun(id)}\n\n${code}`])) : []),
+        ...(on === undefined ? this.sink.takeCutOffCodemodeRuns(sessionId).map(({ id, code }) => `This script of codemode was cut off. ${goOnWithRun(id)}\n\n${code}`) : []),
         ...(asked === undefined ? [] : [stillNeeded(asked)]),
         ...foundOut,
       ].join('\n\n');

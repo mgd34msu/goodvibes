@@ -513,8 +513,7 @@ export interface CreateCodemodeRunInput {
 
 export interface CutOffCodemodeRun {
   readonly id: string;
-  /** Not kept before 4.7.2. */
-  readonly code: string | null;
+  readonly code: string;
 }
 
 export interface AppendCodemodeJournalEntryInput {
@@ -680,18 +679,18 @@ export function deleteCodemodeRunInDb(db: Database, runId: string, sessionId: st
   })();
 }
 
-/** Those that are over, which a version before 4.7.2 kept. */
+/** Those that nothing can go on with: they are over, or from a version before 4.7.2, which kept no script and told nobody their ID. */
 export function deleteEndedCodemodeRunsInDb(db: Database): void {
   db.transaction(() => {
-    db.query("DELETE FROM codemode_journal WHERE run_id IN (SELECT id FROM codemode_runs WHERE status IN ('completed', 'failed'))").run();
-    db.query("DELETE FROM codemode_runs WHERE status IN ('completed', 'failed')").run();
+    db.query("DELETE FROM codemode_journal WHERE run_id IN (SELECT id FROM codemode_runs WHERE status IN ('completed', 'failed') OR code IS NULL)").run();
+    db.query("DELETE FROM codemode_runs WHERE status IN ('completed', 'failed') OR code IS NULL").run();
   })();
 }
 
 /** The scripts of this session that the end of GoodVibes cut off after they had made calls. Each is given once. */
 export function takeCutOffCodemodeRunsInDb(db: Database, sessionId: string): readonly CutOffCodemodeRun[] {
   const runs = db.query<CutOffCodemodeRun, [string]>(
-    "SELECT id, code FROM codemode_runs WHERE session_id = ? AND status = 'running' AND EXISTS (SELECT 1 FROM codemode_journal WHERE run_id = codemode_runs.id) ORDER BY created_at",
+    "SELECT id, code FROM codemode_runs WHERE session_id = ? AND status = 'running' AND code IS NOT NULL AND EXISTS (SELECT 1 FROM codemode_journal WHERE run_id = codemode_runs.id) ORDER BY created_at",
   ).all(sessionId);
   for (const { id } of runs) completeCodemodeRunInDb(db, id, 'cancelled');
   return runs;

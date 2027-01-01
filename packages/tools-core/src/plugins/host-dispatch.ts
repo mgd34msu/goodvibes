@@ -1,5 +1,6 @@
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import {
+  firstChars,
   HOOK_ANSWER_TOO_LONG,
   hookContext,
   HookStoppedError,
@@ -637,6 +638,12 @@ export async function runPluginHooks(
         parsedOut && (parsedOut['allow'] === false || parsedOut['decision'] === 'deny' || parsedOut['blocked'] === true),
       );
       const exitDenied = cmdRes.exitCode === 2 || (cmdRes.exitCode !== 0 && params.action === 'deny');
+      const isRefusal = isPreStage && (jsonDenied || cmdRes.exitCode === 2);
+      if (!isRefusal && (cmdRes.timedOut || cmdRes.exitCode !== 0)) {
+        const how = cmdRes.timedOut ? 'It ran out of its time' : `It ended with ${cmdRes.exitCode}`;
+        const wrote = firstChars(cmdRes.stderr.trim(), 300);
+        ctx.callbacks.log?.(params.sourceId, 'error', `Hook command "${params.hookId}" failed on ${stage}: ${how}${wrote ? `: ${wrote}` : '.'}`);
+      }
       const ownReason = typeof parsedOut?.['reason'] === 'string' ? parsedOut['reason'].trim() : '';
       if (isPreStage && (jsonDenied || exitDenied)) {
         const reason =

@@ -54,7 +54,7 @@ import {
 import { noteStored } from './assistant-chat-calls.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { readMcpResource, resourcesOf } from './mcp-gateway.ts';
-import { callOfPage, folderWithoutChat } from './mcp-pages.ts';
+import { callOfPage, folderWithoutChat, nameForPagesOf } from './mcp-pages.ts';
 
 // ---------------------------------------------------------------------------
 // Daemon Execution RPCs (Multi-Repo Workspaces, Durable Signals, Session Trees,
@@ -678,7 +678,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           turnId: targetSess.activeTurnId ?? 'mcp_apps',
           callId: `mcpapp_res_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`,
           workspaceRoot: wsRoot,
-          toolName: `mcp_${p.serverName}_apps_read`,
+          toolName: nameForPagesOf(p.serverName),
           riskClass: 'read',
           summary: `MCP ${p.serverName}: read ${firstChars(trimmedUri, 120)}`,
           rawInput: { uri: trimmedUri },
@@ -706,7 +706,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         const decision = await policy.evaluate({
           sessionId,
           workspaceRoot: wsRoot,
-          toolName: `mcp_${p.serverName}_apps_read`,
+          toolName: nameForPagesOf(p.serverName),
           riskClass: 'read',
           summary: `MCP ${p.serverName}: read ${firstChars(trimmedUri, 120)}`,
           mode: effectiveMode,

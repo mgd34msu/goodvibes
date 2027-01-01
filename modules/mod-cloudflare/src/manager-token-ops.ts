@@ -77,6 +77,8 @@ export interface CloudflareManagerRuntimeContext {
   readonly getExtraSecrets: (() => readonly string[]) | undefined;
   /** Where GoodVibes is reached on its computer. */
   readonly getLocalUrl: (() => string) | undefined;
+  /** What the computer GoodVibes is on is called. */
+  readonly computer: string;
   readonly nowFn: () => number;
   readonly isDisposed: () => boolean;
   /** Ends the requests under way when Cloudflare is switched off in GoodVibes, or GoodVibes stops. */

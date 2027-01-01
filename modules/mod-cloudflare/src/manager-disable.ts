@@ -1,6 +1,6 @@
 import { redactLocalText } from '@goodvibes/redaction';
 import { type BegunKind, describeBegun, isEarlierKey, removeBegun } from './pending-resources.ts';
-import { withCatchAllRule, type CloudflareApiClient } from './client.ts';
+import type { CloudflareApiClient } from './client.ts';
 import {
   ACCESS_APP_NAME,
   CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY,
@@ -10,7 +10,6 @@ import {
   CLOUDFLARE_VAULT_SECRET_KEYS,
   CLOUDFLARE_WORKER_CLIENT_TOKEN_KEY,
   CLOUDFLARE_WORKER_OPERATOR_TOKEN_KEY,
-  DEFAULT_CLOUDFLARE_CONFIG,
   WORKER_OPERATOR_TOKEN_SECRET,
 } from './constants.ts';
 import { deleteEarlierKey, earlierKeys, isStillThere, valueNameOf } from './stale-tokens.ts';
@@ -21,6 +20,7 @@ import {
   createClientWithSecrets,
   type CloudflareManagerRuntimeContext,
 } from './manager-token-ops.ts';
+import { letInElsewhere, otherNames, ownTunnelName, takeNamesOut } from './own-tunnel.ts';
 import { previewRecordId } from './preview-names.ts';
 import { describeDeployedResources } from './provisioned.ts';
 import { isOwnIngressRule } from './resources.ts';
@@ -149,7 +149,7 @@ export async function disableOperation(
     ctx.state.noteAccounts(accounts);
     if (accounts.some(({ id }) => id === accountId)) return 'works';
     try {
-      await api.listTunnels(accountId, { name: DEFAULT_CLOUDFLARE_CONFIG.tunnelName, isDeleted: false });
+      await api.listTunnels(accountId, { name: ownTunnelName(ctx.computer), isDeleted: false });
       return 'works';
     } catch (err) {
       if (!(err instanceof CloudflareControlPlaneError) || ![400, 401, 403, 404].includes(err.status)) return 'unsure';
@@ -367,6 +367,11 @@ async function disableInAccount(
   // 1. Delete public DNS CNAME records FIRST in reverse creation order (before stripping Zero Trust Access)
   let dnsStillPresent = Boolean(sameAccountProvisioned?.dns && sameAccountProvisioned.dns.length > 0);
   let dnsLeftForUsersRules = 0;
+  /** Names that lead through another tunnel by now. They and their sign-in are needed there. */
+  const namesElsewhere = new Set<string>();
+  const ownTargets = new Set([targetTunnelId, ...(sameAccountProvisioned?.tunnel?.retiredTunnelIds ?? []), ...(sameAccountProvisioned?.dns ?? []).map(({ target }) => target.split('.')[0] ?? '')]
+    .filter(Boolean).map((id) => `${id}.cfargotunnel.com`));
+  const isOtherTunnel = (target: string): boolean => target.endsWith('.cfargotunnel.com') && !ownTargets.has(target);
   if (input.deleteDns && sameAccountProvisioned?.dns && sameAccountProvisioned.dns.length > 0) {
     const remainingDns: NonNullable<typeof sameAccountProvisioned.dns>[number][] = [];
     for (const entry of [...sameAccountProvisioned.dns].reverse()) {
@@ -401,6 +406,20 @@ async function disableInAccount(
       try {
         const api = await ensureClient();
         const id = await previewRecordId(api, entry);
+        // Another computer can have been set up with the same name since, and needs the record now.
+        const now = id ? await api.getDnsRecord(entry.zoneId, id).catch(() => undefined) : undefined;
+        if (now && isOtherTunnel(now.content)) {
+          namesElsewhere.add(normalizeHostname(entry.name));
+          // Without it nobody would know later that the sign-in is needed there, too.
+          if (!input.deleteAccess) remainingDns.unshift(entry);
+          steps.push({
+            name: 'delete-dns-record',
+            status: 'warning',
+            message: `The DNS record ${entry.name} stays, because it leads to another tunnel now.`,
+            resourceId: entry.id,
+          });
+          continue;
+        }
         const dnsRes = id ? await ignoreNotFound(() => api.deleteDnsRecord(entry.zoneId, id)) : 'already-missing';
         steps.push({
           name: 'delete-dns-record',
@@ -473,43 +492,119 @@ async function disableInAccount(
     const normalizedDnsHost = normalizeHostname(dnsEntry.name);
     if (normalizedDnsHost) hostsToStrip.add(normalizedDnsHost);
   }
-  /** Takes GoodVibes' rules out of a tunnel. All others go back as they came, and are returned. */
+  // The record of a name can be deleted already while an earlier tunnel still has the name.
+  for (const { id, accountId: ofAccount, hostname } of ctx.state.listStoredTunnels()) {
+    const host = normalizeHostname(hostname);
+    if (host && ofAccount === accountId && (id === targetTunnelId || retiredTunnelIds.includes(id))) hostsToStrip.add(host);
+  }
   const removeOwnRules = async (
     api: CloudflareApiClient,
     tunnelId: string,
     onRemoved: (hosts: string) => void,
   ): Promise<readonly CloudflareTunnelIngressRule[]> => {
-    const current = await api.readTunnelConfiguration(accountId, tunnelId);
-    const others = current.ingress.filter((r) => !isOwnIngressRule(r, hostsToStrip));
-    if (others.length !== current.ingress.length) {
-      await api.updateTunnelConfiguration(accountId, tunnelId, { ...current, ingress: withCatchAllRule(others) }, others);
-      onRemoved(shownHostsToStrip());
-    }
+    const { others, isChanged } = await takeNamesOut(api, { accountId, tunnelId, names: hostsToStrip });
+    if (isChanged) onRemoved(shownHostsToStrip());
     return others;
   };
+  /**
+   * Takes GoodVibes' names out of a tunnel that it made, and then deletes that. It stays as long as other names lead
+   * through it: those of another computer that shares it, or those the person has added. `live`: a name of GoodVibes may
+   * still lead through it.
+   */
+  const removeOwnTunnel = async (tunnelId: string, isEarlier: boolean): Promise<'gone' | 'stays' | 'live'> => {
+    const ofEarlier = isEarlier ? 'retired-' : '';
+    const the = isEarlier ? 'The earlier tunnel' : 'The tunnel';
+    let others: readonly string[];
+    try {
+      others = otherNames((await (await ensureClient()).readTunnelConfiguration(accountId, tunnelId)).ingress, hostsToStrip);
+    } catch (err) {
+      if (!(err instanceof CloudflareControlPlaneError && err.status === 404)) {
+        steps.push({
+          name: `delete-${ofEarlier}tunnel`,
+          status: 'warning',
+          message: `${the} ${tunnelId} stays, because it could not be read whether other names lead through it: ${await formatDisableErr(err)}`,
+          resourceId: tunnelId,
+        });
+        return 'live';
+      }
+      others = [];
+    }
+    // Where the tunnel can't be deleted, because it is open somewhere, GoodVibes at least isn't reached through it.
+    let isLive = true;
+    try {
+      const left = await removeOwnRules(await ensureClient(), tunnelId, (hosts) => {
+        steps.push({
+          name: `delete-${ofEarlier}tunnel-ingress`,
+          status: 'ok',
+          message: `Removed GoodVibes ingress rule for ${hosts} from Zero Trust Tunnel ${tunnelId}.`,
+          resourceId: tunnelId,
+        });
+      });
+      isLive = left.some((rule) => hostsToStrip.has(normalizeHostname(rule.hostname)));
+    } catch (err) {
+      if (!(err instanceof CloudflareControlPlaneError && err.status === 404)) {
+        steps.push({
+          name: `delete-${ofEarlier}tunnel-ingress`,
+          status: 'warning',
+          message: `${shownHostsToStrip()} could not be taken out of the ${isEarlier ? 'earlier ' : ''}tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
+          resourceId: tunnelId,
+        });
+      }
+    }
+    if (others.length > 0) {
+      steps.push({
+        name: `delete-${ofEarlier}tunnel`,
+        status: 'warning',
+        message: `${the} ${tunnelId} stays, because other names still lead through it: ${others.map(shownHostname).join(', ')}. If you need none of them, delete it under Tunnels.`,
+        resourceId: tunnelId,
+      });
+      return isLive ? 'live' : 'stays';
+    }
+    try {
+      const api = await ensureClient();
+      const isDeleted = await ignoreNotFound(() => api.deleteTunnel(accountId, tunnelId)) === 'deleted';
+      steps.push({
+        name: `delete-${ofEarlier}tunnel`,
+        status: 'ok',
+        message: isDeleted ? `Deleted Zero Trust Tunnel ${tunnelId}.` : `Zero Trust Tunnel ${tunnelId} was already removed (404).`,
+        resourceId: tunnelId,
+      });
+      return 'gone';
+    } catch (err) {
+      steps.push({
+        name: `delete-${ofEarlier}tunnel`,
+        status: 'warning',
+        message: `${the} ${tunnelId} could not be deleted: ${await formatDisableErr(err)}`,
+        resourceId: tunnelId,
+      });
+      return 'live';
+    }
+  };
+
+  // An earlier name can still be in the tunnel, too.
+  if (input.deleteTunnel && accountId && (targetTunnelId || retiredTunnelIds.length > 0)) {
+    for (const retiredId of retiredAccessAppIds) {
+      try {
+        const api = await ensureClient();
+        const retiredApp = await api.getAccessApplication(accountId, retiredId);
+        const retiredHost = normalizeHostname(retiredApp.domain);
+        if (retiredApp.name === ACCESS_APP_NAME && retiredHost) {
+          hostsToStrip.add(retiredHost);
+        } else {
+          retiredAppsBlockedByTunnel.add(retiredId);
+        }
+      } catch (err) {
+        if (!(err instanceof CloudflareControlPlaneError && err.status === 404)) {
+          retiredAppsBlockedByTunnel.add(retiredId);
+        }
+      }
+    }
+  }
 
   if (input.deleteTunnel && accountId && targetTunnelId) {
     const tunnelId = targetTunnelId;
 
     if (tunnelAdopted) {
-      if (input.deleteAccess && retiredAccessAppIds.length > 0) {
-        for (const retiredId of retiredAccessAppIds) {
-          try {
-            const api = await ensureClient();
-            const retiredApp = await api.getAccessApplication(accountId, retiredId);
-            const retiredHost = normalizeHostname(retiredApp.domain);
-            if (retiredApp.name === ACCESS_APP_NAME && retiredHost) {
-              hostsToStrip.add(retiredHost);
-            } else {
-              retiredAppsBlockedByTunnel.add(retiredId);
-            }
-          } catch (err) {
-            if (!(err instanceof CloudflareControlPlaneError && err.status === 404)) {
-              retiredAppsBlockedByTunnel.add(retiredId);
-            }
-          }
-        }
-      }
       if (hostsToStrip.size > 0) {
         try {
           const api = await ensureClient();
@@ -549,111 +644,28 @@ async function disableInAccount(
         resourceId: tunnelId,
       });
     } else {
-      // Best-effort strip of GoodVibes ingress rules on owned tunnel prior to deletion so even if
-      // deleteTunnel fails (e.g. HTTP 400 active edge connection), the hostname is unrouted if possible.
-      if (hostsToStrip.size > 0) {
-        try {
-          const api = await ensureClient();
-          await removeOwnRules(api, tunnelId, (hosts) => {
-            steps.push({
-              name: 'delete-tunnel-ingress',
-              status: 'ok',
-              message: `Removed GoodVibes ingress rule for ${hosts} from Zero Trust Tunnel ${tunnelId} prior to deletion.`,
-              resourceId: tunnelId,
-            });
-          });
-        } catch (err) {
-          if (!(err instanceof CloudflareControlPlaneError && err.status === 404)) {
-            steps.push({
-              name: 'delete-tunnel-ingress',
-              status: 'warning',
-              message: `${shownHostsToStrip()} could not be taken out of the tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
-              resourceId: tunnelId,
-            });
-          }
-        }
-      }
-      try {
-        const api = await ensureClient();
-        const tunRes = await ignoreNotFound(() => api.deleteTunnel(accountId, tunnelId));
+      const outcome = await removeOwnTunnel(tunnelId, false);
+      targetTunnelIngressStillLive = outcome === 'live';
+      if (outcome === 'gone') {
         tunnelDeleted = true;
         deletedTunnelId = tunnelId;
-        targetTunnelIngressStillLive = false;
-        steps.push({
-          name: 'delete-tunnel',
-          status: 'ok',
-          message:
-            tunRes === 'deleted'
-              ? `Deleted Zero Trust Tunnel ${tunnelId}.`
-              : `Zero Trust Tunnel ${tunnelId} was already removed (404).`,
-          resourceId: tunnelId,
-        });
         if (sameAccountProvisioned && nextProvisioned) {
           const { tunnel: _removed, ...rest } = nextProvisioned;
           void _removed;
           nextProvisioned = rest;
         }
-      } catch (err) {
-        targetTunnelIngressStillLive = true;
-        steps.push({
-          name: 'delete-tunnel',
-          status: 'warning',
-          message: `The tunnel ${tunnelId} could not be deleted: ${await formatDisableErr(err)}`,
-          resourceId: tunnelId,
-        });
       }
     }
   }
 
   if (input.deleteTunnel && accountId && retiredTunnelIds.length > 0) {
+    retiredTunnelsIngressStillLive = false;
     for (const retiredTid of retiredTunnelIds) {
-      // Best-effort strip of GoodVibes ingress rules on retired owned tunnel prior to deletion
-      if (hostsToStrip.size > 0) {
-        try {
-          const api = await ensureClient();
-          await removeOwnRules(api, retiredTid, (hosts) => {
-            steps.push({
-              name: 'delete-retired-tunnel-ingress',
-              status: 'ok',
-              message: `Removed GoodVibes ingress rule for ${hosts} from retired Zero Trust Tunnel ${retiredTid} prior to deletion.`,
-              resourceId: retiredTid,
-            });
-          });
-        } catch (err) {
-          if (!(err instanceof CloudflareControlPlaneError && err.status === 404)) {
-            steps.push({
-              name: 'delete-retired-tunnel-ingress',
-              status: 'warning',
-              message: `${shownHostsToStrip()} could not be taken out of the earlier tunnel ${retiredTid}: ${await formatDisableErr(err)}`,
-              resourceId: retiredTid,
-            });
-          }
-        }
-      }
-      try {
-        const api = await ensureClient();
-        const tunRes = await ignoreNotFound(() => api.deleteTunnel(accountId, retiredTid));
-        deletedRetiredTunnelIds.push(retiredTid);
-        steps.push({
-          name: 'delete-retired-tunnel',
-          status: 'ok',
-          message:
-            tunRes === 'deleted'
-              ? `Deleted retired Zero Trust Tunnel ${retiredTid}.`
-              : `Retired Zero Trust Tunnel ${retiredTid} was already removed (404).`,
-          resourceId: retiredTid,
-        });
-      } catch (err) {
-        remainingRetiredTunnelIds.push(retiredTid);
-        steps.push({
-          name: 'delete-retired-tunnel',
-          status: 'warning',
-          message: `The earlier tunnel ${retiredTid} could not be deleted: ${await formatDisableErr(err)}`,
-          resourceId: retiredTid,
-        });
-      }
+      const outcome = await removeOwnTunnel(retiredTid, true);
+      if (outcome === 'gone') deletedRetiredTunnelIds.push(retiredTid);
+      else remainingRetiredTunnelIds.push(retiredTid);
+      if (outcome === 'live') retiredTunnelsIngressStillLive = true;
     }
-    retiredTunnelsIngressStillLive = remainingRetiredTunnelIds.length > 0;
     if (sameAccountProvisioned && nextProvisioned) {
       if (remainingRetiredTunnelIds.length === 0) {
         if (nextProvisioned.tunnel) {
@@ -688,8 +700,11 @@ async function disableInAccount(
     }
   }
 
-  // Fail closed: Access edge protection MUST NOT be stripped while either the active tunnel
-  // or any tracked retired tunnel remains live.
+  // Without a tunnel no name leads here anymore.
+  if (input.deleteTunnel && remainingRetiredTunnelIds.length === 0 && (tunnelDeleted || !targetTunnelId)) retiredAppsBlockedByTunnel.clear();
+
+  // Fail closed: Access edge protection MUST NOT be stripped while GoodVibes' names still lead through the active tunnel
+  // or any tracked retired tunnel.
   const tunnelIngressStillLive = targetTunnelIngressStillLive || retiredTunnelsIngressStillLive;
 
   // 3. Delete Zero Trust Access ONLY AFTER both DNS deletion AND Tunnel ingress removal / Tunnel deletion
@@ -713,10 +728,34 @@ async function disableInAccount(
     }
     return reasons.join(' and ');
   };
+  const isSignInElsewhere = namesElsewhere.has(managedAccessHost);
+  /** Whether another computer, which shares it, still needs this service token. */
+  const isTokenInUse = async (tokenId: string, name: string, the: string): Promise<boolean> => {
+    const names = await ensureClient()
+      .then((api) => letInElsewhere(api, accountId, tokenId, [...(isSignInElsewhere ? [] : [accessAppId]), ...retiredAccessAppIds]))
+      .catch(() => []);
+    if (names.length === 0) return false;
+    steps.push({
+      name,
+      status: 'warning',
+      message: `${the} ${tokenId} stays, because another sign-in of GoodVibes uses it: ${names.join(', ')}.`,
+      resourceId: tokenId,
+    });
+    return true;
+  };
 
   if (input.deleteAccess && accountId) {
     if (accessAppId) {
-      if (accessAppAdopted) {
+      if (isSignInElsewhere && !accessAppAdopted) {
+        // Here it is no longer needed.
+        accessAppDeleted = true;
+        steps.push({
+          name: 'delete-access-app',
+          status: 'warning',
+          message: `The sign-in at Cloudflare (Access application ${accessAppId}) stays, because ${shownHostname(managedAccessHost)} leads to another tunnel now.`,
+          resourceId: accessAppId,
+        });
+      } else if (accessAppAdopted) {
         steps.push({
           name: 'delete-access-app',
           status: 'warning',
@@ -799,7 +838,7 @@ async function disableInAccount(
           message: `The service token ${accessServiceTokenId} stays, as GoodVibes did not make it.`,
           resourceId: accessServiceTokenId,
         });
-      } else {
+      } else if (!await isTokenInUse(accessServiceTokenId, 'delete-access-service-token', 'The service token')) {
         try {
           const api = await ensureClient();
           const stRes = await ignoreNotFound(() => api.deleteAccessServiceToken(accountId, accessServiceTokenId));
@@ -824,6 +863,10 @@ async function disableInAccount(
       }
     }
     for (const retiredStId of retiredServiceTokenIds) {
+      if (await isTokenInUse(retiredStId, 'delete-retired-access-service-token', 'The earlier service token')) {
+        remainingRetiredServiceTokenIds.push(retiredStId);
+        continue;
+      }
       try {
         const api = await ensureClient();
         const stRes = await ignoreNotFound(() => api.deleteAccessServiceToken(accountId, retiredStId));

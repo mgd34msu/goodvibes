@@ -878,6 +878,7 @@ sleep 10
       accountId: 'acc_57a',
       zoneName: 'example.com',
       daemonHostname: 'daemon.example.com',
+      tunnelName: 'goodvibes-daemon',
       tunnelServiceUrl: 'http://127.0.0.1:4242',
       components: { zeroTrustTunnel: true, dns: true, zeroTrustAccess: false },
     });

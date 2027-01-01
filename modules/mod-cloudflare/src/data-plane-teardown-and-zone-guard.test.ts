@@ -415,6 +415,7 @@ describe('mod-cloudflare', () => {
         db: new Database(':memory:'),
         secretStore: createInMemoryVault(),
         env: { CLOUDFLARE_API_TOKEN: apiToken },
+        computer: 'laptop',
         connectorOptions: {
           binary: stubBin,
           tokenDelivery: 'token-file',
@@ -483,7 +484,7 @@ describe('mod-cloudflare', () => {
         status: 409,
       });
       expect(deletedTunnels).toEqual([]);
-      expect(mgr.state.readBegun().map(({ kind, name }) => `${kind} ${name}`)).toEqual(['tunnel goodvibes-daemon']);
+      expect(mgr.state.readBegun().map(({ kind, name }) => `${kind} ${name}`)).toEqual(['tunnel goodvibes-laptop']);
       expect(mgr.connector.status().state).not.toBe('connected');
       expect(mgr.connector.status().state).not.toBe('starting');
 

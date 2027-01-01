@@ -26,6 +26,7 @@ import {
   tunnelTarget,
   type CloudflareManagerRuntimeContext,
 } from './manager-token-ops.ts';
+import { canLeadElsewhere, freeTunnelName, otherNames, sharedWith, takeNamesOut, wantedTunnelName } from './own-tunnel.ts';
 import { keptPreviewNames, removePreviewNames } from './preview-names.ts';
 import {
   configureTunnelIngress,
@@ -280,6 +281,13 @@ export async function provisionOperation(
     | { readonly storeId: string; readonly storeName: string; readonly adopted?: boolean | undefined }
     | undefined;
   let tunnelOutcome: Awaited<ReturnType<typeof ensureTunnel>> | undefined;
+  /** What else leads through the tunnel used until now, when GoodVibes leaves that to another computer. */
+  let sharedTunnel: Awaited<ReturnType<typeof sharedWith>>;
+  const ownNames = new Set(
+    [normalizedDaemonHostname, prevNormalizedHostname, sameAccountProvisioned?.tunnel?.hostname, ...(sameAccountProvisioned?.dns ?? []).map(({ name }) => name)]
+      .map(normalizeHostname)
+      .filter(Boolean),
+  );
   let tunnelTokenRef: string | undefined;
   let tunnelRetiredHostnameConfirmed = false;
   let tunnelKeepsRetiredHostname = false;
@@ -395,11 +403,34 @@ export async function provisionOperation(
       const inheritedTunnelTokenRef = switchingTunnelId
         ? undefined
         : (sameAccountConfig?.tunnelTokenRef || undefined);
+      const typedTunnelName = cleanString(input.tunnelName);
+      // The form on the page sends the name it shows also when nobody changed it.
+      const isOtherTunnelTyped = Boolean(typedTunnelName && config.tunnelName && typedTunnelName !== config.tunnelName);
+      const keptTunnelId = explicitInputTunnelId || isOtherTunnelTyped ? '' : cleanString(sameAccountConfig?.tunnelId);
+      if (keptTunnelId && persist && components.dns && zone && daemonHostname) {
+        sharedTunnel = await sharedWith(client, {
+          accountId,
+          tunnelId: keptTunnelId,
+          name: config.tunnelName,
+          isFound: sameAccountProvisioned?.tunnel?.adopted === true,
+          own: ownNames,
+        });
+        if (sharedTunnel && !await canLeadElsewhere(client, zone.id, daemonHostname)) {
+          sharedTunnel = undefined;
+          steps.push({
+            name: 'zero-trust-tunnel-shared',
+            status: 'warning',
+            message: `GoodVibes may share the tunnel ${config.tunnelName} with another computer, and then Cloudflare can bring your requests to that one. It can't have a tunnel of its own here, because it did not make the DNS record ${daemonHostname}. Delete that record at Cloudflare and set it up again.`,
+          });
+        }
+      }
+      const wanted = wantedTunnelName({ typed: typedTunnelName, kept: config.tunnelName, hasTunnel: Boolean(config.tunnelId), computer: ctx.computer });
       tunnelOutcome = await ensureTunnel(client, {
         accountId,
-        tunnelName: cleanString(input.tunnelName) || sameAccountConfig?.tunnelName || DEFAULT_CLOUDFLARE_CONFIG.tunnelName,
+        tunnelName: wanted.name,
+        ...(wanted.isChosen ? {} : { findFreeName: () => freeTunnelName(client, { accountId, name: wanted.name, own: ownNames, begun: rollbackTracker.begun }) }),
         tunnelId: explicitInputTunnelId || undefined,
-        keptTunnelId: sameAccountConfig?.tunnelId || undefined,
+        keptTunnelId: (sharedTunnel ? '' : keptTunnelId) || undefined,
         daemonHostname: daemonHostname || undefined,
         retireHostname: persist && hostnameChanged ? prevDaemonHostname : undefined,
         tunnelServiceUrl: resolvedTunnelServiceUrl || undefined,
@@ -451,7 +482,9 @@ export async function provisionOperation(
               isOwn: sameAccountProvisioned?.access?.appId === configuredPrevAccessAppId && !sameAccountProvisioned.access.appAdopted,
             }
           : undefined,
-        accessServiceTokenId: explicitInputServiceTokenId || sameAccountConfig?.accessServiceTokenId || undefined,
+        accessServiceTokenId: explicitInputServiceTokenId || sameAccountConfig?.accessServiceTokenId || sameAccountProvisioned?.access?.serviceTokenId || undefined,
+        isServiceTokenFound: !explicitInputServiceTokenId && sameAccountProvisioned?.access?.serviceTokenAdopted === true,
+        computer: ctx.computer,
         accessServiceTokenRef: explicitInputServiceTokenRef || inheritedServiceTokenRef,
         allowedEmails: input.accessAllowedEmails,
         allowedDomains: input.accessAllowedDomains,
@@ -898,7 +931,7 @@ export async function provisionOperation(
       (r) => normalizeHostname(r.name) === prevNormalizedHostname,
     );
     const isPrevTunnelGone = tunnelOutcome?.isKeptGone === true && sameAccountConfig?.tunnelId === prevTunnelId;
-    const prevTunnelIngressRetirementConfirmed = Boolean(
+    let prevTunnelIngressRetirementConfirmed = Boolean(
       !prevTunnelId
         || isPrevTunnelGone
         || (components.zeroTrustTunnel
@@ -988,7 +1021,7 @@ export async function provisionOperation(
         && effectiveTunnelToPersist.id !== prevTunnelId
           ? prevTunnelId
           : '';
-      if (replacedOwnedPrevTunnelId) {
+      if (replacedOwnedPrevTunnelId && !sharedTunnel) {
         steps.push({
           name: 'zero-trust-tunnel-previous-retired',
           status: 'warning',
@@ -1369,6 +1402,45 @@ export async function provisionOperation(
               message: `The earlier DNS records are deleted, but still stand in the list here: ${redactLocalText(mergeErr instanceof Error ? mergeErr.message : String(mergeErr), currentDynamicSecrets())}`,
             });
           }
+        }
+      }
+    }
+
+    // Only now that the name leads to another tunnel does it go out of the earlier one.
+    if (
+      persist && !hostnamePublicationBlocked && newDaemonDnsRecord && tunnelOutcome
+      && prevTunnelId && !isPrevTunnelGone && tunnelOutcome.id !== prevTunnelId
+    ) {
+      try {
+        const names = new Set([normalizedDaemonHostname, ...(prevNormalizedHostname ? [prevNormalizedHostname] : [])]);
+        const { others } = await takeNamesOut(client, { accountId, tunnelId: prevTunnelId, names });
+        prevTunnelIngressRetirementConfirmed = !others.some((rule) => normalizeHostname(rule.hostname) === prevNormalizedHostname);
+        const left = otherNames(others, new Set([...ownNames, ...(sharedTunnel?.ofGoodVibes ?? [])])).map(shownHostname);
+        if (sharedTunnel) {
+          steps.push({
+            name: 'zero-trust-tunnel-own',
+            status: 'ok',
+            message: `GoodVibes has the tunnel ${tunnelOutcome.id} for itself here now, and leaves ${prevTunnelId} to another computer.`,
+            resourceId: tunnelOutcome.id,
+          });
+        }
+        if (left.length > 0) {
+          steps.push({
+            name: 'zero-trust-tunnel-names-left',
+            status: 'warning',
+            message: `GoodVibes opens the tunnel ${tunnelOutcome.id} here now, and no longer ${prevTunnelId}. These names still lead through that one: ${left.join(', ')}. To reach them on this computer, add them to ${tunnelOutcome.id} under Tunnels, and have their DNS records lead to ${tunnelOutcome.cnameTarget}.`,
+            resourceId: prevTunnelId,
+          });
+        }
+      } catch (err) {
+        if (err instanceof CloudflareControlPlaneError && err.status === 404) prevTunnelIngressRetirementConfirmed = true;
+        else {
+          steps.push({
+            name: 'zero-trust-tunnel-names-left',
+            status: 'warning',
+            message: `${daemonHostname} could not be taken out of the earlier tunnel ${prevTunnelId}, and leads through the new one all the same: ${redactLocalText(err instanceof Error ? err.message : String(err), currentDynamicSecrets())}`,
+            resourceId: prevTunnelId,
+          });
         }
       }
     }

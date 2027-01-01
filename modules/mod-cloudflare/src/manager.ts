@@ -20,6 +20,7 @@ import {
   verifyOperation,
 } from './manager-verify.ts';
 import { OperationalTokenStore } from './operational-token-record.ts';
+import { nameOfThisComputer } from './own-tunnel.ts';
 import {
   keptPreviewNames,
   nameInUse,
@@ -69,6 +70,8 @@ export interface CloudflareManagerOptions {
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   /** Where GoodVibes is reached on its computer. */
   readonly getLocalUrl?: (() => string) | undefined;
+  /** What its computer is called. Missing: what the system says. */
+  readonly computer?: string | undefined;
   readonly nowFn?: (() => number) | undefined;
 }
 
@@ -113,6 +116,7 @@ export class CloudflareControlPlaneManager {
       allowEnvFallback: options.allowEnvFallback ?? true,
       getExtraSecrets: options.getExtraSecrets,
       getLocalUrl: options.getLocalUrl,
+      computer: options.computer ?? nameOfThisComputer(),
       nowFn,
       isDisposed: () => this.over.signal.aborted,
       stop: this.over.signal,

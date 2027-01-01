@@ -25,6 +25,7 @@ import {
   type CloudflareVerifyResult,
 } from './types.ts';
 import { buildTokenResolverContext, createClientWithSecrets, tunnelTarget, type CloudflareManagerRuntimeContext } from './manager-token-ops.ts';
+import { wantedTunnelName } from './own-tunnel.ts';
 
 export async function statusOperation(ctx: CloudflareManagerRuntimeContext): Promise<CloudflareControlPlaneStatus> {
   const config = ctx.state.readConfig();
@@ -106,7 +107,8 @@ export async function statusOperation(ctx: CloudflareManagerRuntimeContext): Pro
     credentialTier: apiToken.tier,
     configured,
     ...(opRecord ? { operationalTokenName: opRecord.tokenName } : {}),
-    config,
+    // Without a tunnel yet it is the name that the next one gets.
+    config: config.tunnelId ? config : { ...config, tunnelName: wantedTunnelName({ kept: config.tunnelName, hasTunnel: false, computer: ctx.computer }).name },
     tunnelTarget: tunnelTarget(ctx),
     warnings,
     deployed: ctx.state.deployedThings(config.accountId),

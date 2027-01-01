@@ -63,7 +63,9 @@ export const WORKER_OPERATOR_TOKEN_STORE_BINDING = 'GOODVIBES_OPERATOR_TOKEN_STO
 export const WORKER_ACCESS_CLIENT_SECRET_STORE_BINDING = 'GOODVIBES_ACCESS_CLIENT_SECRET_STORE';
 
 export const ACCESS_APP_NAME = 'GoodVibes Daemon';
-export const ACCESS_SERVICE_TOKEN_NAME = 'GoodVibes Daemon';
+/** What every GoodVibes up to 4.7.1 called its service token and its tunnel, so that two with one account shared them. */
+export const SHARED_SERVICE_TOKEN_NAME = 'GoodVibes Daemon';
+export const SHARED_TUNNEL_NAME = 'goodvibes-daemon';
 
 /** The Access policies GoodVibes makes for its app. */
 export const ACCESS_SERVICE_TOKEN_POLICY_NAME = 'GoodVibes Service Token';
@@ -117,7 +119,7 @@ export const DEFAULT_CLOUDFLARE_CONFIG: CloudflareControlPlaneConfig = {
   workerCron: '*/5 * * * *',
   queueName: 'goodvibes-batch-jobs',
   deadLetterQueueName: 'goodvibes-batch-dlq',
-  tunnelName: 'goodvibes-daemon',
+  tunnelName: '',
   tunnelId: '',
   tunnelTokenRef: '',
   accessAppId: '',

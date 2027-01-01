@@ -92,6 +92,7 @@ export interface CloudflareControlPlaneConfig {
   readonly workerCron: string;
   readonly queueName: string;
   readonly deadLetterQueueName: string;
+  /** Empty until there is a tunnel. */
   readonly tunnelName: string;
   readonly tunnelId: string;
   readonly tunnelTokenRef: string;

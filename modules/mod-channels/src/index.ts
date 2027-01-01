@@ -196,6 +196,8 @@ const TELEGRAM_TOKEN_RE = /^\d+:[A-Za-z0-9_-]+$/;
 const TELEGRAM_POLL_MAX_BACKOFF_MS = 300_000;
 /** So many updates Telegram gives at once. */
 const TELEGRAM_PAGE = 25;
+/** An offset further above the last update than this counts for nothing at Telegram, which then gives all that waits. */
+const TELEGRAM_OFFSET_REACH = 10;
 const UpdateSchema = z.object({ update_id: z.number() });
 /** An answer to something older hardly comes later than what is looked at. */
 const SAID_BEFORE_MS = 60_000;
@@ -2078,7 +2080,9 @@ export class ChannelManager implements MessageTaker {
         const ids = updates.map(updateIdOf).filter((id) => id !== undefined);
         const place = sharing?.placeAmongUnreached(account);
         if (!this.telegramTurn.isMine(place, askedAt, ids.length > 0 ? Math.min(...ids) : undefined)) break;
-        if (!ids.some((id) => id >= offset)) break;
+        // Telegram takes no notice of a number so far above its own: it counts from another one since a quiet week.
+        const from = Math.max(...ids) < offset - TELEGRAM_OFFSET_REACH ? 0 : offset;
+        if (!ids.some((id) => id >= from)) break;
         if (place === undefined) {
           let areTaken = true;
           try {
@@ -2087,11 +2091,11 @@ export class ChannelManager implements MessageTaker {
               if (!areTaken) break;
               // Only now, so that it comes again when GoodVibes ends in the middle.
               const id = updateIdOf(album.at(-1));
-              if (id !== undefined && id >= offset) this.offsets.saveBotOffset(botId, channelId, id + 1);
+              if (id !== undefined && id >= from) this.offsets.saveBotOffset(botId, channelId, id + 1);
             }
           } catch (err) {
             const next = this.offsets.getBotOffset(botId, channelId);
-            if (next > offset) await this.askTelegram(token, next, pollAc.signal, isCurrent).catch(() => {});
+            if (next !== offset) await this.askTelegram(token, next, pollAc.signal, isCurrent).catch(() => {});
             throw err;
           }
           // Telegram only forgets them when it is asked the next time, and gives them to any other machine until then.

@@ -36,6 +36,9 @@ export interface DelegatedReviewRecord extends Said {
   readonly isFromBackup?: true | undefined;
 }
 
+/** Telegram keeps what nobody has fetched for a day. */
+const TELEGRAM_KEEPS_MS = 24 * 60 * 60_000;
+
 export class DurableChannelOffsetStore {
   constructor(private readonly db: Database) {
     this.db.exec(`
@@ -47,20 +50,21 @@ export class DurableChannelOffsetStore {
     `);
   }
 
+  private rowOf(channelId: string): { readonly last_offset: number; readonly updated_at: number } | undefined {
+    return this.db.query<{ last_offset: number; updated_at: number }, [string]>(
+      'SELECT last_offset, updated_at FROM mod_channel_offsets WHERE channel_id = ?',
+    ).get(channelId) ?? undefined;
+  }
+
   getOffset(channelId: string): number {
-    const row = this.db.query<{ last_offset: number }, [string]>(
-      'SELECT last_offset FROM mod_channel_offsets WHERE channel_id = ?',
-    ).get(channelId);
-    return row?.last_offset ?? 0;
+    return this.rowOf(channelId)?.last_offset ?? 0;
   }
 
   saveOffset(channelId: string, nextOffset: number): void {
     this.db.query(
       `INSERT INTO mod_channel_offsets (channel_id, last_offset, updated_at)
        VALUES (?, ?, ?)
-       ON CONFLICT(channel_id) DO UPDATE SET
-         last_offset = MAX(mod_channel_offsets.last_offset, excluded.last_offset),
-         updated_at = excluded.updated_at`,
+       ON CONFLICT(channel_id) DO UPDATE SET last_offset = excluded.last_offset, updated_at = excluded.updated_at`,
     ).run(channelId, nextOffset, Date.now());
   }
 
@@ -68,12 +72,15 @@ export class DurableChannelOffsetStore {
     this.db.query('DELETE FROM mod_channel_offsets WHERE channel_id = ?').run(channelId);
   }
 
-  /** Where the updates of a bot go on. All its chats arrive together, and every bot counts its own updates. */
+  /**
+   * Where the updates of a bot go on, 0 for everything that waits. All its chats arrive together, and every bot counts
+   * its own updates. After a week without any, Telegram begins at another number, which can be a lower one. By then it has
+   * long forgotten all that came before the kept number, so that one is not needed any more.
+   */
   getBotOffset(botId: string, channelId: string): number {
-    const offset = this.getOffset(`bot:${botId}`);
-    if (offset > 0) return offset;
-    const hasOther = this.db.query<{ found: number }, []>("SELECT 1 AS found FROM mod_channel_offsets WHERE channel_id >= 'bot:' AND channel_id < 'bot;' LIMIT 1").get();
-    return hasOther ? 0 : this.getOffset(channelId);
+    const hasBot = (): boolean => this.db.query<{ found: number }, []>("SELECT 1 AS found FROM mod_channel_offsets WHERE channel_id >= 'bot:' AND channel_id < 'bot;' LIMIT 1").get() !== null;
+    const row = this.rowOf(`bot:${botId}`) ?? (hasBot() ? undefined : this.rowOf(channelId));
+    return row && Date.now() - row.updated_at < TELEGRAM_KEEPS_MS ? row.last_offset : 0;
   }
 
   saveBotOffset(botId: string, channelId: string, nextOffset: number): void {

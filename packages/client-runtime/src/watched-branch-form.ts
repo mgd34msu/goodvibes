@@ -5,7 +5,7 @@ import type { ProjectRemotes } from '@goodvibes/contracts';
 export const WATCHED_FORGES = [
   { id: 'github', name: 'GitHub', writtenAs: 'owner/name' },
   { id: 'gitlab', name: 'GitLab', writtenAs: 'group/name' },
-  { id: 'forgejo', name: 'Forgejo', writtenAs: 'owner/name' },
+  { id: 'forgejo', name: 'Forgejo or Gitea', writtenAs: 'owner/name' },
 ] as const;
 type WatchedForge = (typeof WATCHED_FORGES)[number];
 export type WatchedForgeId = WatchedForge['id'];

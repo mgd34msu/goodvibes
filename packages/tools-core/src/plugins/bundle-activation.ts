@@ -1470,7 +1470,7 @@ export class BundleActivationLoader {
       const resolvedTrust = trustStore.tierForSnapshot(id, snapshot, kind);
       if (resolvedTrust.effectiveTier === 'untrusted') {
         // When only the files on the disk are others, the one that runs is still the one that was trusted.
-        await turnAway(notTrusted(resolvedTrust), manifest, { keepsRights: resolvedTrust.unappliedTier !== undefined });
+        await turnAway(notTrusted(resolvedTrust, manifest), manifest, { keepsRights: resolvedTrust.unappliedTier !== undefined });
         continue;
       }
 

@@ -10,6 +10,7 @@ import {
   pluginStateSentence,
   withPluginRow,
 } from '@goodvibes/contracts/plugin-states';
+import { askedCapabilities, asksForTrust, PLUGINS_INTRODUCTION, runsOnce, trustMeans } from '@goodvibes/contracts/plugin-trust';
 import { usePlaceState } from '../lib/page-state.ts';
 import { isRead, isUpToDate, useReadings } from '../lib/use-readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -38,11 +39,6 @@ const VALID_BUNDLE_KINDS: ReadonlySet<string> = new Set<BundleKindValue>([
 
 const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
 
-const TRUST_MEANINGS: Readonly<Record<PluginTrustTierValue, string>> = {
-  untrusted: "It doesn't run.",
-  limited: "It runs, but can't write files, go online or run programs.",
-  trusted: 'It can do everything it asks for.',
-};
 const TRUST_NAMES: Readonly<Record<string, string>> = { untrusted: 'Not trusted', limited: 'Limited', trusted: 'Trusted' };
 const KIND_NAMES: Readonly<Record<string, string>> = { plugin: 'plugin', skill: 'skill', 'hook-pack': 'hooks', 'policy-pack': 'rules' };
 const UNAPPLIED: Readonly<Record<string, string>> = {
@@ -91,7 +87,7 @@ export interface InstalledBundleEntry {
   readonly effectiveTrustTier?: string | undefined;
   readonly unappliedTier?: string | undefined;
   readonly runtimeState?: string | undefined;
-  readonly grantedCapabilities?: readonly string[] | undefined;
+  readonly grantedCapabilities?: { readonly runtime?: readonly string[] | undefined } | undefined;
   readonly revokedCapabilities?: readonly string[] | undefined;
   readonly installDir?: string | undefined;
   readonly installedAt?: string | undefined;
@@ -537,7 +533,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         manifestPubkeyFingerprint: params.manifestPubkeyFingerprint,
         ...(trimmedPem ? { publicKeyPem: trimmedPem } : {}),
       });
-      await invokeAdminRpc('plugins.bundles.install', payload);
+      const { receipt } = await invokeAdminRpc<{ readonly receipt: InstalledBundleEntry }>('plugins.bundles.install', payload);
       if (!isCurrentHost(reqClient, reqHostGen)) return;
       // One of the catalog leaves the form as it is.
       if (params.location === installSource) {
@@ -545,7 +541,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         setInstallSha256(emptied(installSha256));
         setInstallRef(emptied(installRef));
       }
-      onNotify("Installed. It doesn't run until you choose Limited or Trusted for it.", 'success');
+      onNotify(`Installed. ${runsOnce(askedCapabilities(receipt))}`, 'success');
     });
   };
 
@@ -594,7 +590,8 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         onNotify(pluginStateSentence(cleanId, 'active', updated.reason), 'error');
         return;
       }
-      onNotify(`"${cleanId}": ${TRUST_MEANINGS[tier]}`, 'success');
+      const bundle = bundles.find((b) => b.id === cleanId && (!validKind || b.kind === validKind));
+      onNotify(`"${cleanId}": ${trustMeans(tier, bundle && askedCapabilities(bundle))}`, 'success');
     });
   };
 
@@ -733,7 +730,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
             <div className="gv-muted" style={{ fontSize: 12 }}>
               {statusData?.allowThirdPartyPlugins === false
                 ? 'The managed policy of this computer does not allow any plugins.'
-                : 'A plugin adds tools, commands or pages to GoodVibes. It runs shut off from your files and the network until you trust it.'}
+                : PLUGINS_INTRODUCTION}
             </div>
           </div>
           <div className="gv-row" style={{ gap: 6 }}>
@@ -885,7 +882,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         <strong>Installed{isRead(readings['bundles']) ? ` (${bundles.length})` : ''}</strong>
         <div className="gv-muted" style={{ fontSize: 12 }}>
           Plugins, skills, hooks and rules you installed. None of them runs until you choose Limited or Trusted for it.
-          Limited: {TRUST_MEANINGS.limited} Trusted: {TRUST_MEANINGS.trusted}
+          Limited: {trustMeans('limited')} Trusted: {trustMeans('trusted')}
         </div>
         <LoadStatusLine reading={readings['bundles']} what="The plugins and skills you installed" onLoad={() => void readBundles({ isByPerson: true })} />
         {bundles.length > 0 && (
@@ -941,6 +938,9 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                     </button>
                   </div>
                 </div>
+                {asksForTrust(askedCapabilities(b)) && (
+                  <div className="gv-muted" style={{ fontSize: 12 }}>It asks to {asksForTrust(askedCapabilities(b))}, so it doesn't run as Limited.</div>
+                )}
               </div>
             ))}
           </div>

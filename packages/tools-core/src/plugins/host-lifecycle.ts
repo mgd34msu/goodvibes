@@ -657,7 +657,7 @@ export async function performPluginReload(
       // When only the files on the disk are others, the one that runs is still the one that was trusted.
       await stopPlugin(ctx, manifest.id, resolvedTrust.unappliedTier !== undefined);
       if (ctx.isDisposed()) break;
-      setQuarantinedReceipt(receipt, notTrusted(resolvedTrust), { id: manifest.id, displayName: manifest.name, version: manifest.version });
+      setQuarantinedReceipt(receipt, notTrusted(resolvedTrust, manifest), { id: manifest.id, displayName: manifest.name, version: manifest.version });
       continue;
     }
 

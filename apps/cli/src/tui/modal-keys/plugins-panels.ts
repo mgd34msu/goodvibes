@@ -1,5 +1,6 @@
 import { whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
 import {
+  askedCapabilities,
   loadedRowsOf,
   PANEL_TABLE_ROWS,
   panelsNow,
@@ -72,6 +73,8 @@ async function loadBundleSummaries(tui: TuiSessionState): Promise<PluginBundleSu
         readonly effectiveTrustTier: string;
         readonly runtimeState?: string;
         readonly runtimeReason?: string;
+        readonly grantedCapabilities?: { readonly runtime?: readonly string[] };
+        readonly revokedCapabilities?: readonly string[];
       }>;
     }>('plugins.bundles.list', {});
   return (Array.isArray(res?.bundles) ? res.bundles : []).map((b) => ({
@@ -81,6 +84,7 @@ async function loadBundleSummaries(tui: TuiSessionState): Promise<PluginBundleSu
     trustTier: b.effectiveTrustTier,
     quarantined: b.runtimeState !== undefined ? b.runtimeState === 'quarantined' : b.effectiveTrustTier === 'untrusted',
     reason: b.runtimeReason,
+    capabilities: askedCapabilities(b),
   }));
 }
 
@@ -441,9 +445,9 @@ function handleTrustChoiceKey(
   }
   const step = nav === 'move-up' || ev.name === 'up' ? -1 : nav === 'move-down' || ev.name === 'down' ? 1 : 0;
   if (step === 0) return;
-  const at = TRUST_TIERS.findIndex(({ tier }) => tier === choice.selectedTier);
+  const at = TRUST_TIERS.indexOf(choice.selectedTier);
   const next = TRUST_TIERS[(at + step + TRUST_TIERS.length) % TRUST_TIERS.length];
-  if (next) wm.confirmAction = { ...choice, selectedTier: next.tier };
+  if (next) wm.confirmAction = { ...choice, selectedTier: next };
   actions.renderNow();
 }
 
@@ -615,7 +619,7 @@ function handlePluginListKey(
   if (ev.ctrl && ev.name === 't') {
     if (focused) {
       const target = focused.entryKind === 'plugin' ? focused.plugin : focused.bundle;
-      const currentTier = TRUST_TIERS.find(({ tier }) => tier === target.trustTier)?.tier ?? 'untrusted';
+      const currentTier = TRUST_TIERS.find((tier) => tier === target.trustTier) ?? 'untrusted';
       wm.confirmAction = {
         kind: 'trust',
         pluginId: target.id,
@@ -873,8 +877,8 @@ export function handlePluginsPanelsMouseHit(
 ): boolean {
   if (hitId.startsWith('trust:') && tui.activeWorkspaceModal?.kind === 'plugins') {
     const choice = tui.activeWorkspaceModal.confirmAction;
-    const clicked = TRUST_TIERS.find(({ tier }) => hitId === `trust:${tier}`);
-    if (clicked && choice?.kind === 'trust') setTrust(tui, actions, tui.activeWorkspaceModal, { ...choice, selectedTier: clicked.tier });
+    const clicked = TRUST_TIERS.find((tier) => hitId === `trust:${tier}`);
+    if (clicked && choice?.kind === 'trust') setTrust(tui, actions, tui.activeWorkspaceModal, { ...choice, selectedTier: clicked });
     return true;
   }
   if (hitId.startsWith('plugin:') && tui.activeWorkspaceModal?.kind === 'plugins') {

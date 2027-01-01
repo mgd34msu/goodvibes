@@ -8,6 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import { asksForTrust } from '@goodvibes/contracts';
 import { doAtOnce, realPath, type Steps } from '@goodvibes/sandbox';
 import { allOf, assertRoom, bytesInMemory, fileIn, whyNotWritten, writeFileInSteps, type BundleBytes, type BundleFile } from './bundle-archive.ts';
 import {
@@ -259,7 +260,7 @@ export function planBundleActivation(
       : {
           required: true,
           revokedCapabilities: resolved.withheld,
-          reason: `It asks for ${resolved.highRiskWithheld.join(', ')}, which only a trusted one gets.`,
+          reason: `It asks to ${asksForTrust(resolved.highRiskWithheld)}, which only a trusted one may.`,
         },
   };
 }

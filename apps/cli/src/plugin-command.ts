@@ -3,7 +3,18 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, write
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { StoppedCallError, whyNotDone } from '@goodvibes/client-runtime';
-import { newerOnesDownLine, panelWithRows, pluginStateLabel, pluginStateSentence, type PanelRowsAnswer, type PanelTablePart } from '@goodvibes/contracts';
+import {
+  askedCapabilities,
+  asksForTrust,
+  newerOnesDownLine,
+  panelWithRows,
+  pluginStateLabel,
+  pluginStateSentence,
+  runsOnce,
+  trustMeans,
+  type PanelRowsAnswer,
+  type PanelTablePart,
+} from '@goodvibes/contracts';
 import { acquireHomeSingleWriterLock } from '@goodvibes/kernel';
 import { loadManagedPolicy, notInManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
 import { realPath, type DnsLookupFn, type pinnedHttpRequestAnyAddress } from '@goodvibes/sandbox';
@@ -813,12 +824,15 @@ export async function handlePluginSubcommand(input: {
       // The receipt holds the trust at the install, which is always "untrusted".
       const installed = listInstalledBundles(ecosystemDir).map((b) => {
         const { effectiveTier } = trustStore.tierFor(b.id, b.installDir, undefined, b.kind);
-        return { ...b, trustTier: effectiveTier, quarantined: effectiveTier === 'untrusted' };
+        const isHeldBack = effectiveTier === 'untrusted' || (effectiveTier === 'limited' && asksForTrust(askedCapabilities(b)) !== undefined);
+        return { ...b, trustTier: effectiveTier, quarantined: isHeldBack };
       });
+      const whyHeldBack = (b: (typeof installed)[number]): string =>
+        (b.trustTier === 'untrusted' ? runsOnce(askedCapabilities(b)) : trustMeans(b.trustTier, askedCapabilities(b)));
       const lines =
         installed.length === 0
           ? 'No bundle is installed.\n'
-          : `${installed.map((b) => `${sanitizeDisplayText(b.id)}@${sanitizeDisplayText(b.version)} (${sanitizeDisplayText(b.kind)}), ${b.trustTier}${b.quarantined ? ": it doesn't run until it is limited or trusted" : ''}, checksum ${sanitizeDisplayText(b.sha256.slice(0, 12))}…`).join('\n')}\n`;
+          : `${installed.map((b) => `${sanitizeDisplayText(b.id)}@${sanitizeDisplayText(b.version)} (${sanitizeDisplayText(b.kind)}), ${b.trustTier}, checksum ${sanitizeDisplayText(b.sha256.slice(0, 12))}…${b.quarantined ? ` ${whyHeldBack(b)}` : ''}`).join('\n')}\n`;
       emit({ ok: true, bundles: installed }, lines);
       return 0;
     }
@@ -935,8 +949,7 @@ export async function handlePluginSubcommand(input: {
             `${sanitizeDisplayText(plan.manifest.id)}@${sanitizeDisplayText(plan.manifest.version)} (${sanitizeDisplayText(plan.manifest.kind)}) is not installed yet.`,
             `  The checksum is right: ${sanitizeDisplayText(verified.sha256)}`,
             `  Asks for: ${wanted}`,
-            ...(plan.quarantine.required ? [`  ${sanitizeDisplayText(plan.quarantine.reason)}`] : []),
-            "  It doesn't run until you set its trust.",
+            `  ${runsOnce(plan.manifest.capabilities.runtime)}`,
             'To install it, run this again with --yes.',
             '',
           ].join('\n');
@@ -951,7 +964,8 @@ export async function handlePluginSubcommand(input: {
           ecosystemDir,
           trustTier,
         });
-        const text = `"${sanitizeDisplayText(receipt.id)}@${sanitizeDisplayText(receipt.version)}" is installed in ${sanitizeDisplayText(receipt.installDir)}. It doesn't run until you set its trust: goodvibes plugin trust ${sanitizeDisplayText(receipt.id)} limited`;
+        const asked = unpacked.manifest.capabilities.runtime;
+        const text = `"${sanitizeDisplayText(receipt.id)}@${sanitizeDisplayText(receipt.version)}" is installed in ${sanitizeDisplayText(receipt.installDir)}. ${runsOnce(asked)} To set that: goodvibes plugin trust ${sanitizeDisplayText(receipt.id)} ${asksForTrust(asked) ? 'trusted' : 'limited'}`;
         await emitPluginChange(`${receipt.kind}:${receipt.id}`, { ok: true, installed: true, receipt }, text);
         return 0;
       } catch (err) {

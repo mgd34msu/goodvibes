@@ -1444,6 +1444,8 @@ export class ClaudeConversation implements DriverSession {
       this.isBehind = false;
       this.budget = new ClaudeAttachmentBudget();
       this.history.length = 0;
+      // The user has cleared that too, also when it was still to be sent.
+      this.handoffPrefix = '';
       this.sessionAnswers.clear();
       running.knownUuids.clear();
       running.transcript = undefined;

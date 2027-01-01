@@ -103,6 +103,7 @@ import { pruneOrphanManagedWorktrees } from '@goodvibes/vcs-git';
 import {
   bindDualStackLoopbackCallbackServer,
   buildDefaultExportRedactionContext,
+  connectableHost,
   createDaemonAuthManager,
   createSessionScopeLookup,
   createWorkspaceContainmentTools,
@@ -983,6 +984,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 
     let daemonCtxRef: DaemonContext | undefined;
     const getBoundPort = (): number => cleanupRefs.servers[0]?.port ?? requestedPort;
+    let hasLocalAddress = false;
+    const getLocalUrl = (): string => `http://${hasLocalAddress ? '127.0.0.1' : connectableHost(host)}:${getBoundPort()}`;
     const tailscaleOrigins = managedPolicy?.limits?.allowRemoteAccess === false ? undefined : new TailscaleOrigins(() => new Set(
       // The desktop app has its page at `tauri.localhost`, where the service doesn't listen
       [...ownBrowserOrigins(getBoundPort(), host)].filter((one) => !one.endsWith('//tauri.localhost')),
@@ -2171,6 +2174,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       activeClusterPowerIds,
       activeSchedulePowerIds,
       getBoundPort,
+      getLocalUrl,
       isServerBound: () => cleanupRefs.servers.length > 0,
       isDaemonIdle,
       secretValuesProvider,
@@ -2272,7 +2276,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const server = httpRouter.createBunServer(host, requestedPort);
     cleanupRefs.servers.push(server);
     const actualPort = server.port ?? requestedPort;
-    let hasLocalAddress = false;
     if (needsLocalAddress(host)) {
       try {
         // At the same port, which previews and their tunnels leave alone.
@@ -2347,23 +2350,15 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       }
     }
 
-    const connectableHost = host === '0.0.0.0'
-      ? '127.0.0.1'
-      : host === '::' || host === '[::]'
-        ? '[::1]'
-        : host.includes(':') && !host.startsWith('[')
-          ? `[${host}]`
-          : host;
-    const httpUrl = `http://${connectableHost}:${actualPort}`;
-    const localHost = hasLocalAddress ? '127.0.0.1' : connectableHost;
-    const localUrl = `http://${localHost}:${actualPort}`;
-    const wsUrl = `ws://${localHost}:${actualPort}/ws`;
+    const httpUrl = `http://${connectableHost(host)}:${actualPort}`;
+    const localUrl = getLocalUrl();
+    const wsUrl = `${localUrl.replace('http', 'ws')}/ws`;
     if (options.writeDiscoveryFile !== false && !options.checkStartOnly) {
       writeFileAtomic(
         discoveryPath,
         JSON.stringify({
           pid: process.pid,
-          host: hasLocalAddress ? localHost : host,
+          host: hasLocalAddress ? '127.0.0.1' : host,
           port: actualPort,
           url: localUrl,
           wsUrl,

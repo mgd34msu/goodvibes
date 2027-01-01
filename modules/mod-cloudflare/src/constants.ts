@@ -110,6 +110,7 @@ export const DEFAULT_CLOUDFLARE_CONFIG: CloudflareControlPlaneConfig = {
   workerHostname: '',
   workerBaseUrl: '',
   daemonBaseUrl: '',
+  isBaseUrlChosen: false,
   daemonHostname: '',
   workerTokenRef: '',
   workerClientTokenRef: '',

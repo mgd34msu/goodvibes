@@ -407,6 +407,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly sharedCardRedactor?: CardMaterialRedactor | undefined;
   readonly optInRuntimes?: DaemonOptInRuntimes | undefined;
   readonly getHostCeiling?: (() => PermissionMode) | undefined;
+  /** Where the service is reached on its own computer. */
+  readonly getLocalUrl?: (() => string) | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   /** The same for logs, traces and support bundles, where the names of the user's own servers can be read. */
   readonly getSecretsForLogs?: (() => readonly string[]) | undefined;
@@ -1446,6 +1448,7 @@ export function createDefaultOptInCatalog(deps: {
       const cfSvc = new CloudflareService(fetch, process.env, {
         db: deps.db,
         secretStore: asyncVaultSecretStore,
+        getLocalUrl: deps.getLocalUrl,
         getExtraSecrets: deps.getExtraSecrets,
       });
       const inner = createCloudflareModule(cfSvc);

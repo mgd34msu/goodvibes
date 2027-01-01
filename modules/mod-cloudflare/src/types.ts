@@ -82,7 +82,10 @@ export interface CloudflareControlPlaneConfig {
   readonly workerSubdomain: string;
   readonly workerHostname: string;
   readonly workerBaseUrl: string;
+  /** Where the tunnel leads to when that is not where GoodVibes is. */
   readonly daemonBaseUrl: string;
+  /** Only missing for an address that 4.7.1 kept, which also kept the one it had proposed itself. */
+  readonly isBaseUrlChosen: boolean;
   readonly daemonHostname: string;
   readonly workerTokenRef: string;
   readonly workerClientTokenRef: string;
@@ -503,6 +506,8 @@ export interface CloudflareControlPlaneStatus {
   /** What Cloudflare calls the key that GoodVibes has made for itself. */
   readonly operationalTokenName?: string | undefined;
   readonly config: CloudflareControlPlaneConfig;
+  /** Where the tunnel leads to after the next set-up when nothing else is given. */
+  readonly tunnelTarget: string;
   readonly warnings: readonly string[];
   readonly deployed: readonly CloudflareDeployedThing[];
   readonly tunnelConnector?: CloudflareTunnelConnectorStatus | undefined;

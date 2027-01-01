@@ -75,10 +75,22 @@ export interface CloudflareManagerRuntimeContext {
   readonly baseUrl: string | undefined;
   readonly allowEnvFallback: boolean;
   readonly getExtraSecrets: (() => readonly string[]) | undefined;
+  /** Where GoodVibes is reached on its computer. */
+  readonly getLocalUrl: (() => string) | undefined;
   readonly nowFn: () => number;
   readonly isDisposed: () => boolean;
   /** Ends the requests under way when Cloudflare is switched off in GoodVibes, or GoodVibes stops. */
   readonly stop: AbortSignal;
+}
+
+/** What 4.7.1 proposed at every port, and kept. */
+const FORMER_TARGET = 'http://127.0.0.1:4878';
+
+/** Where the tunnel leads to: the address that was chosen for it, or else where GoodVibes is on its computer. */
+export function tunnelTarget({ state, getLocalUrl }: Pick<CloudflareManagerRuntimeContext, 'state' | 'getLocalUrl'>): string {
+  const { daemonBaseUrl, isBaseUrlChosen } = state.readConfig();
+  const chosen = isBaseUrlChosen || daemonBaseUrl !== FORMER_TARGET ? cleanString(daemonBaseUrl) : '';
+  return chosen || (getLocalUrl?.() ?? daemonBaseUrl);
 }
 
 export function buildTokenResolverContext(ctx: CloudflareManagerRuntimeContext): CloudflareTokenResolverContext {

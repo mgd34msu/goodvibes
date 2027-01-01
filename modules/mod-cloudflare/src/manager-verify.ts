@@ -24,7 +24,7 @@ import {
   type CloudflareVerifyInput,
   type CloudflareVerifyResult,
 } from './types.ts';
-import { buildTokenResolverContext, createClientWithSecrets, type CloudflareManagerRuntimeContext } from './manager-token-ops.ts';
+import { buildTokenResolverContext, createClientWithSecrets, tunnelTarget, type CloudflareManagerRuntimeContext } from './manager-token-ops.ts';
 
 export async function statusOperation(ctx: CloudflareManagerRuntimeContext): Promise<CloudflareControlPlaneStatus> {
   const config = ctx.state.readConfig();
@@ -107,6 +107,7 @@ export async function statusOperation(ctx: CloudflareManagerRuntimeContext): Pro
     configured,
     ...(opRecord ? { operationalTokenName: opRecord.tokenName } : {}),
     config,
+    tunnelTarget: tunnelTarget(ctx),
     warnings,
     deployed: ctx.state.deployedThings(config.accountId),
     tunnelConnector: connectorStatus,

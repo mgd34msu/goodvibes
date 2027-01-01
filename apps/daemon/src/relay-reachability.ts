@@ -20,6 +20,7 @@ import type { ManagedPolicy } from '@goodvibes/policy';
 import { roomForGrowing } from '@goodvibes/sandbox';
 import {
   authorizePrincipalSessionScope,
+  connectableHost,
   createSessionScopeLookup,
   isAllowedWsOrigin,
   relayStepUpVerifiedStorage,
@@ -164,13 +165,6 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
         return { status: 499, headers: {}, body: new Uint8Array(0) };
       }
       const boundPort = getBoundPort();
-      const localHost = host === '0.0.0.0'
-        ? '127.0.0.1'
-        : host === '::' || host === '[::]'
-          ? '[::1]'
-          : host.includes(':') && !host.startsWith('[')
-            ? `[${host}]`
-            : host;
       const normalizedPath = req.path.startsWith('/') ? req.path : `/${req.path}`;
       const localHeaders = new Headers();
       for (const [k, v] of Object.entries(req.headers)) {
@@ -181,7 +175,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
       const canHaveBody = upperMethod !== 'GET' && upperMethod !== 'HEAD';
       let localReq: Request;
       try {
-        localReq = new Request(`http://${localHost}:${boundPort}${normalizedPath}`, {
+        localReq = new Request(`http://${connectableHost(host)}:${boundPort}${normalizedPath}`, {
           method: upperMethod,
           headers: localHeaders,
           signal: req.signal,

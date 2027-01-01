@@ -45,6 +45,8 @@ export interface CloudflareServiceOptions {
   readonly allowEnvFallback?: boolean | undefined;
   readonly connectorOptions?: CloudflareTunnelConnectorOptions | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+  /** Where GoodVibes is reached on its computer. */
+  readonly getLocalUrl?: (() => string) | undefined;
   readonly nowFn?: (() => number) | undefined;
 }
 
@@ -71,6 +73,7 @@ export class CloudflareService {
       allowEnvFallback: options?.allowEnvFallback,
       connectorOptions: options?.connectorOptions,
       getExtraSecrets: options?.getExtraSecrets,
+      getLocalUrl: options?.getLocalUrl,
       nowFn: options?.nowFn,
     };
     this.manager = new CloudflareControlPlaneManager(managerOpts);

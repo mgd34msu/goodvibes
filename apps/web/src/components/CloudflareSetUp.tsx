@@ -2,7 +2,7 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { Cloud } from 'lucide-react';
 import {
-  DELETE_EVERYTHING, GOODVIBES_HERE, REMOTE_ACCESS_COMPONENTS, hasStores, isTunnelOpen, made, tunnelLine,
+  DELETE_EVERYTHING, REMOTE_ACCESS_COMPONENTS, hasStores, isTunnelOpen, made, tunnelLine,
   type CloudflarePart, type CloudflarePlaces, type CloudflareStatus, type DeployedThing, type Named, type Step,
 } from '../lib/cloudflare.ts';
 import { usePlaceState } from '../lib/page-state.ts';
@@ -54,7 +54,7 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
   const hasKey = configured.apiToken;
   const form = {
     hostname: typed.hostname ?? config.daemonHostname,
-    address: typed.address ?? (config.daemonBaseUrl || GOODVIBES_HERE),
+    address: typed.address ?? status.tunnelTarget,
     tunnel: typed.tunnel ?? config.tunnelName,
     emails: typed.emails ?? '',
   };
@@ -213,7 +213,7 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
           <Collapsible name="cloudflare.more" title="More">
             <div className="gv-dest-stack" style={{ gap: 10, marginTop: 8 }}>
               <Field label="Address of GoodVibes on its computer" help="The name on the internet leads there.">
-                <input {...AS_TYPED} className="gv-input" placeholder={GOODVIBES_HERE} value={form.address} onChange={(event) => type({ address: event.target.value })} />
+                <input {...AS_TYPED} className="gv-input" placeholder={status.tunnelTarget} value={form.address} onChange={(event) => type({ address: event.target.value })} />
               </Field>
               <Field label="Name of the tunnel">
                 <input {...AS_TYPED} className="gv-input" value={form.tunnel} onChange={(event) => type({ tunnel: event.target.value })} />

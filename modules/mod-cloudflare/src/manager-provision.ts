@@ -23,6 +23,7 @@ import {
   buildTokenResolverContext,
   clearStaleAccountVaultSecrets,
   createClientWithSecrets,
+  tunnelTarget,
   type CloudflareManagerRuntimeContext,
 } from './manager-token-ops.ts';
 import { keptPreviewNames, removePreviewNames } from './preview-names.ts';
@@ -241,7 +242,7 @@ export async function provisionOperation(
     }
   }
 
-  const rawConfigServiceUrl = cleanString(config.daemonBaseUrl);
+  const rawConfigServiceUrl = tunnelTarget(ctx);
   let validatedFallbackServiceUrl = '';
   if (components.zeroTrustTunnel && !validatedInputServiceUrl && rawConfigServiceUrl) {
     try {
@@ -1187,7 +1188,10 @@ export async function provisionOperation(
           ...(daemonHostname && (!hostnamePublicationBlocked || !prevDaemonHostname) ? { daemonHostname } : {}),
           ...(workerHostname ? { workerHostname } : {}),
           ...(validatedInputServiceUrl && (!hostnamePublicationBlocked || !sameAccountConfig?.daemonBaseUrl)
-            ? { daemonBaseUrl: validatedInputServiceUrl }
+            // Where GoodVibes is isn't kept, as it can have another port the next time.
+            ? validatedInputServiceUrl.replace(/\/+$/, '') === ctx.getLocalUrl?.()
+              ? { daemonBaseUrl: '', isBaseUrlChosen: false }
+              : { daemonBaseUrl: validatedInputServiceUrl, isBaseUrlChosen: true }
             : {}),
           ...(queuesOutcome
             ? {

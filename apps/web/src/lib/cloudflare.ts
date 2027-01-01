@@ -11,9 +11,6 @@ export const REMOTE_ACCESS_COMPONENTS = {
   queues: false,
 };
 
-/** Where GoodVibes listens on its computer as long as nobody has set anything else. */
-export const GOODVIBES_HERE = 'http://127.0.0.1:4878';
-
 export interface Named {
   readonly id: string;
   readonly name: string;
@@ -40,7 +37,9 @@ export interface CloudflareStatus {
   readonly configured: { readonly apiToken: boolean; readonly operationalToken: boolean; readonly tunnel: boolean };
   /** What Cloudflare calls that key. */
   readonly operationalTokenName?: string | undefined;
-  readonly config: { readonly daemonHostname: string; readonly daemonBaseUrl: string; readonly tunnelName: string };
+  readonly config: { readonly daemonHostname: string; readonly tunnelName: string };
+  /** The address on the computer of GoodVibes that the tunnel leads to, or will. */
+  readonly tunnelTarget: string;
   readonly warnings: readonly string[];
   readonly deployed: readonly DeployedThing[];
   readonly tunnelConnector?: Connector | undefined;

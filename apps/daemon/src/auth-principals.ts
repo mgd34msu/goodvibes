@@ -420,6 +420,13 @@ export function needsLocalAddress(host: string): boolean {
   return !isLoopbackHostName(host) && !['0.0.0.0', '::', '[::]'].includes(host.trim());
 }
 
+/** How a service that listens at `host` is named in an address that reaches it from its own computer. */
+export function connectableHost(host: string): string {
+  if (host === '0.0.0.0') return '127.0.0.1';
+  if (host === '::' || host === '[::]') return '[::1]';
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+}
+
 export const requestPrincipalStorage = new AsyncLocalStorage<AuthPrincipal>();
 export const requestTransportStorage = new AsyncLocalStorage<RequestTransportKind>();
 export const requestRpcTransportStorage = new AsyncLocalStorage<'http' | 'ws' | 'internal'>();

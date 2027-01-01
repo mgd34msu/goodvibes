@@ -1,7 +1,7 @@
 /** The tunnels of the account at Cloudflare and where the names of each lead. */
 import { useState, type FormEvent } from 'react';
 import { Trash2 } from 'lucide-react';
-import { GOODVIBES_HERE, tunnelState, type CloudflarePart } from '../lib/cloudflare.ts';
+import { tunnelState, type CloudflarePart } from '../lib/cloudflare.ts';
 import { usePlaceState } from '../lib/page-state.ts';
 import { emptiedSince } from '../lib/form-reset.ts';
 import { CloudflareList, useCloudflareRead } from './CloudflareList.tsx';
@@ -124,7 +124,7 @@ function TunnelNames({ client, call, act, isOff, changes, accountId, tunnel }: I
           <input {...AS_TYPED} className="gv-input" placeholder="app.example.com" value={typed.hostname} onChange={(event) => setTyped({ ...typed, hostname: event.target.value })} />
         </Field>
         <Field label="Address on this computer it leads to">
-          <input {...AS_TYPED} className="gv-input" placeholder={GOODVIBES_HERE} value={typed.service} onChange={(event) => setTyped({ ...typed, service: event.target.value })} />
+          <input {...AS_TYPED} className="gv-input" placeholder="http://127.0.0.1:3000" value={typed.service} onChange={(event) => setTyped({ ...typed, service: event.target.value })} />
         </Field>
         <span><button type="submit" className="gv-btn" disabled={isOff || !typed.hostname.trim() || !typed.service.trim()}>Save</button></span>
       </form>

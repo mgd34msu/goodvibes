@@ -66,6 +66,8 @@ export interface ModelCatalogRecord {
   readonly outputPerMTok?: number | undefined;
   readonly cacheReadPerMTok?: number | undefined;
   readonly cacheWritePerMTok?: number | undefined;
+  /** What a request above a certain size costs. */
+  readonly longRequests?: ListedPrice['longRequests'];
   readonly capabilities?: ModelCatalogCapabilities | undefined;
   readonly releaseDate?: string | undefined;
   readonly source: ModelCatalogSource;
@@ -455,6 +457,7 @@ export function buildSyntheticMultiProviderModels(
       ...(rep.maxOutputTokens ? { maxOutputTokens: rep.maxOutputTokens } : {}),
       ...(rep.inputPerMTok !== undefined ? { inputPerMTok: rep.inputPerMTok } : {}),
       ...(rep.outputPerMTok !== undefined ? { outputPerMTok: rep.outputPerMTok } : {}),
+      ...(rep.longRequests ? { longRequests: rep.longRequests } : {}),
       capabilities: {
         ...(hasTools ? { toolCalling: true } : {}),
         ...(hasReasoning ? { reasoning: true } : {}),
@@ -1116,8 +1119,9 @@ export class ModelCatalogService {
           effectiveTier === 'subscription'
           || isLocalProviderId(providerId, localProviderIds)
           || (effectiveTier === 'free' && ((md.inputPerMTok ?? 0) > 0 || (md.outputPerMTok ?? 0) > 0));
-        const { longRequests: _longRates, thinking: _thinking, status: _status, ...shown } = md;
+        const { thinking: _thinking, status: _status, ...shown } = md;
         const {
+          longRequests: _longRates,
           inputPerMTok: _inRate,
           outputPerMTok: _outRate,
           cacheReadPerMTok: _crRate,
@@ -1168,6 +1172,7 @@ export class ModelCatalogService {
         ...(attachRates ? { inputPerMTok: attachRates.inputPerMTok, outputPerMTok: attachRates.outputPerMTok } : {}),
         ...(attachRates?.cacheReadPerMTok !== undefined ? { cacheReadPerMTok: attachRates.cacheReadPerMTok } : {}),
         ...(attachRates?.cacheWritePerMTok !== undefined ? { cacheWritePerMTok: attachRates.cacheWritePerMTok } : {}),
+        ...(attachRates?.longRequests ? { longRequests: attachRates.longRequests } : {}),
         source,
         available,
         ...(listedAt !== undefined ? { listedAt } : {}),
@@ -1231,7 +1236,7 @@ export class ModelCatalogService {
       if (SUBSCRIPTION_PROVIDERS.has(pid) && !(available && this.withoutList.has(pid))) continue;
       const k = entry.id.toLowerCase();
       if (merged.has(k)) continue;
-      const { longRequests: _longRates, thinking: _thinking, status: _status, ...shown } = entry;
+      const { thinking: _thinking, status: _status, ...shown } = entry;
       merged.set(k, {
         ...shown,
         qualityTier: qualityOf(entry.id),

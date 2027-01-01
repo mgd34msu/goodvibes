@@ -46,6 +46,13 @@ export interface ModelCatalogSyntheticMeta {
   }[];
 }
 
+/** What a million tokens cost in a request with more input than `above`. */
+export interface LongRequestPrice {
+  readonly above: number;
+  readonly input: number;
+  readonly output: number;
+}
+
 export interface ModelCatalogEntry {
   readonly id: string;
   readonly bareModelName?: string | undefined;
@@ -59,6 +66,7 @@ export interface ModelCatalogEntry {
   readonly maxOutputTokens?: number | undefined;
   readonly inputPerMTok?: number | undefined;
   readonly outputPerMTok?: number | undefined;
+  readonly longRequests?: readonly LongRequestPrice[] | undefined;
   readonly capabilities?: {
     readonly toolCalling?: boolean | undefined;
     readonly reasoning?: boolean | undefined;
@@ -528,7 +536,11 @@ function formatModelCostLine(m: ModelCatalogEntry, providerNames?: Readonly<Reco
   if (m.pricingTier === 'free') return LOCAL_MODEL_PROVIDERS.has(m.provider.toLowerCase()) ? 'local (free)' : 'free ($0 / $0)';
   if (m.inputPerMTok !== undefined && m.outputPerMTok !== undefined) {
     const first = m.synthetic?.backends[0]?.provider;
-    return `$${m.inputPerMTok} / $${m.outputPerMTok} per 1M${first === undefined ? '' : ` at ${providerNames?.[first] ?? first}`}`;
+    return [
+      `$${m.inputPerMTok} / $${m.outputPerMTok} per 1M${first === undefined ? '' : ` at ${providerNames?.[first] ?? first}`}`,
+      ...(m.longRequests ?? []).toSorted((a, b) => a.above - b.above)
+        .map(({ above, input, output }) => `above ${formatContextCompact(above)} $${input} / $${output}`),
+    ].join(', ');
   }
   return undefined;
 }

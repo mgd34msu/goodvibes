@@ -74,7 +74,7 @@ function splitQualifiedTrustId(rawId: string): { readonly kind?: string | undefi
   return { bareId: rawId };
 }
 
-/** What the service does when it runs: removes a bundle, its trust, its log, its folders, and what a plugin has stored with `api.storage`. */
+/** What the service does when it runs: removes a bundle, its trust, its log, its folders, what a plugin has stored with `api.storage`, and what was chosen for its skills. */
 async function uninstallWithoutService(dataDir: string, id: string, trustStore: PluginTrustStore): Promise<boolean> {
   const ecosystemDir = join(dataDir, 'ecosystem');
   const homeLock = acquireHomeSingleWriterLock(dataDir);
@@ -85,15 +85,16 @@ async function uninstallWithoutService(dataDir: string, id: string, trustStore: 
     const gone = before.find((one) => !left.some((other) => other.id === one.id && other.kind === one.kind));
     if (gone && !left.some((other) => other.id === gone.id)) rmSync(pluginLogFile(dataDir, gone.id), { force: true });
     const dbPath = join(dataDir, 'goodvibes.db');
-    if (gone?.kind === 'plugin' && existsSync(dbPath)) {
+    if (gone && existsSync(dbPath)) {
       const db = new Database(dbPath);
       try {
         const has = (table: string): boolean => db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) !== null;
         // An earlier version has made neither, or only the first one.
-        if (has('plugin_kv_pieces')) {
+        if (gone.kind === 'plugin' && has('plugin_kv_pieces')) {
           db.query('DELETE FROM plugin_kv_pieces WHERE value_id IN (SELECT value_id FROM plugin_kv_storage WHERE plugin_id = ? AND value_id IS NOT NULL)').run(gone.id);
         }
-        if (has('plugin_kv_storage')) db.query('DELETE FROM plugin_kv_storage WHERE plugin_id = ?').run(gone.id);
+        if (gone.kind === 'plugin' && has('plugin_kv_storage')) db.query('DELETE FROM plugin_kv_storage WHERE plugin_id = ?').run(gone.id);
+        if (has('mod_skill_choices')) db.query('DELETE FROM mod_skill_choices WHERE plugin = ?').run(gone.id);
       } finally {
         db.close();
       }

@@ -101,8 +101,10 @@ const rowsOf = (list: unknown): Record<string, unknown>[] => (Array.isArray(list
 const valuesOf = (answer: unknown): Record<string, unknown>[] => rowsOf(isRecord(answer) ? answer['value'] : undefined);
 const nameOf = (type: unknown): string => (isRecord(type) ? String(type['name'] ?? '') : '');
 
-const asHtml = (text: string): string =>
-  text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replace(/\r?\n/g, '<br>');
+/** Tags in the text itself stay as they were written, and so do its lines. */
+const asHtml = (markdown: string): string =>
+  Bun.markdown.html(markdown, { autolinks: true, noHtmlBlocks: true, noHtmlSpans: true })
+    .replace(/<p>.*?<\/p>/gs, (paragraph) => paragraph.replace(/(?:<br ?\/?>)?\n/g, '<br>'));
 
 /** `project` is the address of the project in a browser. */
 function workItemOf(item: Record<string, unknown>, project: string): AzureDevOpsWorkItem {

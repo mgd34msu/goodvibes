@@ -1602,6 +1602,12 @@ export class NativeAgentDriver implements AgentDriver {
           callbacks.onSpoken?.();
           await beside.untilNews();
         };
+        /** The reason stands below what was said, and the reply goes on below that. */
+        const sayUnanswered = (err: unknown): void => {
+          const before = turnAssistantMessageId;
+          turnAssistantMessageId = callbacks.onUnanswered?.(err) ?? before;
+          if (turnAssistantMessageId !== before) endOfShown = '';
+        };
         /**
          * A request failed for good. That ends the reply only when nothing goes on beside it and nothing waits for the model.
          * Else the reason is said where the answer would stand, and with the next result or message the model is asked again.
@@ -1622,9 +1628,7 @@ export class NativeAgentDriver implements AgentDriver {
           failedToolRounds = 0;
           failedModelsThisTurn.clear();
           lastRound = Math.max(lastRound, round + 2);
-          const before = turnAssistantMessageId;
-          turnAssistantMessageId = callbacks.onUnanswered?.(err) ?? before;
-          if (turnAssistantMessageId !== before) endOfShown = '';
+          sayUnanswered(err);
           await beside.untilNews();
           return true;
         };
@@ -2232,6 +2236,13 @@ export class NativeAgentDriver implements AgentDriver {
                 needsSemanticRepairSeparator = true;
                 emittedSemanticSepThisRound = false;
                 callbacks.onSpoken?.();
+              },
+              onBrokenOff: (text, err) => {
+                needsSemanticRepairSeparator = true;
+                appendFullText(text);
+                needsSemanticRepairSeparator = true;
+                emittedSemanticSepThisRound = false;
+                sayUnanswered(err);
               },
             };
             try {

@@ -544,7 +544,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       if (removed && effectiveKind !== undefined) void removePluginFolders(daemon.dataDir, effectiveKind, targetId).catch(() => {});
       const plugins = await pluginHost.reload(removed ? [] : [key]);
       if (removed) {
-        if (!listInstalledBundles(ecosystemDir).some(({ id }) => id === targetId)) pluginHost.clearLog(targetId);
+        pluginHost.clearLog(targetId, effectiveKind);
         emitPluginChangedEvent(daemon, 'uninstall', targetId);
       }
 

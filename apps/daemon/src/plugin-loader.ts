@@ -21,6 +21,7 @@ import {
   hearsOfEvent,
   isPluginEventSubscriptionAllowed,
   isPluginHookStage,
+  listInstalledBundles,
   normalizePluginCommandName,
   normalizePluginWorkspaceRoot,
   panelNamed,
@@ -60,9 +61,9 @@ import {
   type PluginTrustTier,
   type ToolRegistry,
 } from '@goodvibes/tools-core';
-import { MAX_PLUGIN_TEXTS, notAllowed, pluginStateSentence, type PluginScreenEvent } from '@goodvibes/contracts';
+import { MAX_PLUGIN_TEXTS, notAllowed, pluginLogName, pluginStateSentence, type PluginScreenEvent } from '@goodvibes/contracts';
 import { PanelTables } from './panel-tables.ts';
-import { PluginLogs } from './plugin-logs.ts';
+import { keepLogsOfPacks, PluginLogs } from './plugin-logs.ts';
 import { PluginScreenKeeper } from './plugin-screen.ts';
 
 export interface DaemonPluginCommand {
@@ -322,8 +323,8 @@ export interface DaemonPluginHostOptions {
   readonly onPluginEnded?: ((pluginId: string) => void) | undefined;
   /** One is in another state than before, for example when it begins and when it is up. */
   readonly onPluginStatus?: ((status: PluginRuntimeStatus) => void) | undefined;
-  /** A plugin wrote to its log for the first time since the log was read. */
-  readonly onNewLogLine?: ((pluginId: string) => void) | undefined;
+  /** Something is new in this log, for the first time since it was read. */
+  readonly onNewLogLine?: ((logName: string) => void) | undefined;
   readonly onHookRun?: HookRunWatcher | undefined;
   /** What a hook warns of, for the chat it runs in. */
   readonly onHookWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
@@ -488,6 +489,7 @@ export class DaemonPluginHost {
     this.getSkillsRegistry = options.getSkillsRegistry;
     this.getPolicyGate = options.getPolicyGate;
     this.secretResolver = options.secretResolver;
+    keepLogsOfPacks(options.dataDir, listInstalledBundles(join(options.dataDir, 'ecosystem')));
     this.logs = new PluginLogs(options.dataDir, (text) => redactLocalText(text, options.secretValuesProvider?.()), options.onNewLogLine);
     this.screen = new PluginScreenKeeper((event) => {
       if (!this.disposed) options.onScreenChange?.(event);
@@ -931,14 +933,14 @@ export class DaemonPluginHost {
         onDeactivateSkillBundle: (bundleId) => this.handleDeactivateSkillBundle(bundleId),
         onActivateHookPackBundle: (bundle) => {
           this.activatedHookPackBundles.set(bundle.id, bundle);
-          this.recordLog(bundle.id, 'info', `Activated hook-pack bundle "${bundle.id}" (${bundle.hooks.length} rules)`);
+          this.recordLog(pluginLogName(bundle.id, 'hook-pack'), 'info', `Activated hook-pack bundle "${bundle.id}" (${bundle.hooks.length} rules)`);
         },
         onDeactivateHookPackBundle: (bundleId) => {
           this.activatedHookPackBundles.delete(bundleId);
         },
         onActivatePolicyPackBundle: (bundle) => this.handleActivatePolicyPackBundle(bundle),
         onDeactivatePolicyPackBundle: (bundleId) => this.handleDeactivatePolicyPackBundle(bundleId),
-        log: (pluginId, level, message, leftOut) => this.recordLog(pluginId, level, message, leftOut),
+        log: (logName, level, message, leftOut) => this.recordLog(logName, level, message, leftOut),
         attachedFoldersOf: options.attachedFoldersOf,
         onHookRun: options.onHookRun,
         onHookWarning: options.onHookWarning,
@@ -1067,7 +1069,7 @@ export class DaemonPluginHost {
       }
       this.persistSkillBundleState();
     }
-    this.recordLog(bundle.id, 'info', `Activated skill bundle "${bundle.id}" (${bundle.skills.length} skills)`);
+    this.recordLog(pluginLogName(bundle.id, 'skill'), 'info', `Activated skill bundle "${bundle.id}" (${bundle.skills.length} skills)`);
   }
 
   private handleDeactivateSkillBundle(bundleId: string): void {
@@ -1111,6 +1113,7 @@ export class DaemonPluginHost {
   private handleActivatePolicyPackBundle(bundle: ActivatedPolicyPackBundle): void {
     this.handleDeactivatePolicyPackBundle(bundle.id);
     this.activatedPolicyPackBundles.set(bundle.id, bundle);
+    const logName = pluginLogName(bundle.id, 'policy-pack');
     const policyGate = this.getPolicyGate?.();
     if (policyGate) {
       const trustTier: 'trusted' | 'limited' = bundle.trustTier === 'trusted' ? 'trusted' : 'limited';
@@ -1146,7 +1149,7 @@ export class DaemonPluginHost {
 
       // 2. `policy.rules`
       for (const [i, rule] of bundle.rules.entries()) {
-        const leaveOut = (why: string): void => this.recordLog(bundle.id, 'warn', `Rule ${i + 1} has no effect: ${why}`);
+        const leaveOut = (why: string): void => this.recordLog(logName, 'warn', `Rule ${i + 1} has no effect: ${why}`);
         const unclear = PACK_RULE_CONDITIONS.find((key) => typeof (rule[key] ?? '') !== 'string');
         if (unclear) {
           leaveOut(`its "${unclear}" must be a text.`);
@@ -1154,7 +1157,7 @@ export class DaemonPluginHost {
         }
         const unread = Object.keys(rule).filter((key) => !PACK_RULE_CONDITIONS.includes(key) && !PACK_RULE_NOTES.includes(key));
         if (unread.length > 0) {
-          this.recordLog(bundle.id, 'warn', `Rule ${i + 1} counts without ${unread.map((key) => `"${key}"`).join(', ')}, which rules do not have.`);
+          this.recordLog(logName, 'warn', `Rule ${i + 1} counts without ${unread.map((key) => `"${key}"`).join(', ')}, which rules do not have.`);
         }
         const text = (key: string): string | undefined => {
           const value = rule[key];
@@ -1203,7 +1206,7 @@ export class DaemonPluginHost {
         });
         if (meant === 'allow') {
           void remarkOnRule({ scope: 'always', ...about, action: 'allow' }, this.tools.get(toolName)?.riskClass).then((remark) => {
-            if (remark) this.recordLog(bundle.id, 'warn', `Rule ${i + 1}: ${remark}`);
+            if (remark) this.recordLog(logName, 'warn', `Rule ${i + 1}: ${remark}`);
           }, () => {});
         }
       }
@@ -1219,7 +1222,7 @@ export class DaemonPluginHost {
         } catch (probeErr) {
           policyGate.clearPolicyPackRules(`${bundle.id}__probe`);
           this.recordLog(
-            bundle.id,
+            logName,
             'warn',
             `Rejected policy-pack neverRun pattern "${nr.label}": ${probeErr instanceof Error ? probeErr.message : String(probeErr)}`,
           );
@@ -1233,14 +1236,14 @@ export class DaemonPluginHost {
       } catch (err) {
         this.activatedPolicyPackBundles.delete(bundle.id);
         this.recordLog(
-          bundle.id,
+          logName,
           'warn',
           `Failed applying policy-pack "${bundle.id}": ${err instanceof Error ? err.message : String(err)}`,
         );
         throw err;
       }
     }
-    this.recordLog(bundle.id, 'info', `Activated policy-pack bundle "${bundle.id}" (${bundle.rules.length} rules)`);
+    this.recordLog(logName, 'info', `Activated policy-pack bundle "${bundle.id}" (${bundle.rules.length} rules)`);
   }
 
   private handleDeactivatePolicyPackBundle(bundleId: string): void {
@@ -1255,8 +1258,8 @@ export class DaemonPluginHost {
     }
   }
 
-  private recordLog(pluginId: string, level: string, message: string, leftOut?: number): void {
-    this.logs.add(pluginId, level, message, leftOut);
+  private recordLog(logName: string, level: string, message: string, leftOut?: number): void {
+    this.logs.add(logName, level, message, leftOut);
   }
 
   private handleRegisterTool(tool: PluginRuntimeToolRegistration): void {
@@ -1482,9 +1485,10 @@ export class DaemonPluginHost {
   }
 
   private logWhatDoesNotRun(statuses: readonly PluginRuntimeStatus[]): void {
-    for (const { id, state, reason, olderRuns, hookTrouble } of statuses) {
-      if (state === 'quarantined' || state === 'error' || olderRuns) this.recordLog(id, 'warn', `Plugin ${pluginStateSentence(id, state, reason)}`);
-      else if (hookTrouble) this.recordLog(id, 'warn', hookTrouble);
+    for (const { id, kind, state, reason, olderRuns, hookTrouble } of statuses) {
+      const logName = pluginLogName(id, kind);
+      if (state === 'quarantined' || state === 'error' || olderRuns) this.recordLog(logName, 'warn', `Plugin ${pluginStateSentence(id, state, reason)}`);
+      else if (hookTrouble) this.recordLog(logName, 'warn', hookTrouble);
     }
   }
 
@@ -2444,12 +2448,14 @@ export class DaemonPluginHost {
     return this.commands.get(normalizedName.toLowerCase());
   }
 
-  logOf(pluginId: string): PluginLog {
-    return this.logs.of(pluginId);
+  /** Without a kind it is the plugin's log, and that of a pack when no plugin has this ID. */
+  logOf(id: string, kind?: string): PluginLog {
+    const kinds = kind === undefined ? this.getStatus().filter((one) => one.id === id).map((one) => one.kind ?? 'plugin') : [kind];
+    return this.logs.of(pluginLogName(id, kinds.includes('plugin') ? 'plugin' : kinds[0]));
   }
 
-  clearLog(pluginId: string): void {
-    this.logs.clear(pluginId);
+  clearLog(id: string, kind?: string): void {
+    this.logs.clear(pluginLogName(id, kind));
   }
 
   /** Whether a plugin has something to say at this stage, as far as they are loaded. */

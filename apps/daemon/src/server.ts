@@ -1202,8 +1202,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       onPluginStatus: (plugin) => {
         auth.broadcastCustomEvent({ type: PLUGIN_STATUS, plugin, timestamp: clockNow() }, { adminOnly: true });
       },
-      onNewLogLine: (pluginId) => {
-        auth.broadcastCustomEvent({ type: PLUGIN_LOGGED, pluginId, timestamp: clockNow() }, { adminOnly: true });
+      onNewLogLine: (logName) => {
+        auth.broadcastCustomEvent({ type: PLUGIN_LOGGED, pluginId: logName, timestamp: clockNow() }, { adminOnly: true });
       },
       onHookRun: runningHooks.watch,
       onHookWarning: showHookWarning,

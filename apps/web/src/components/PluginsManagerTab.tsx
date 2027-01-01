@@ -851,7 +851,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                   </div>
                   {p.reason && <div className="gv-muted" style={{ fontSize: 12 }}>{p.reason}</div>}
                   {isLogOpen && client && (
-                    <PluginLogView client={client} call={invokeAdminRpc} pluginId={p.id} name={p.displayName || p.name || p.id} />
+                    <PluginLogView client={client} call={invokeAdminRpc} pluginId={p.id} kind={p.kind} name={p.displayName || p.name || p.id} />
                   )}
                   {verification && (
                     <div

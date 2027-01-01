@@ -6,6 +6,7 @@ import {
   HookStoppedError,
   MAX_HOOK_ANSWER_BYTES,
   MAX_HOOK_VARIABLE_BYTES,
+  pluginLogName,
 } from '@goodvibes/contracts';
 import { changeLeftOut, type RuleWarning } from '@goodvibes/policy';
 import { parseJsonExactly } from '@goodvibes/redaction';
@@ -20,7 +21,7 @@ import {
   type PluginHookStage,
 } from './bundle-activation.ts';
 import { runForPlugin } from './host-calls.ts';
-import { pluginFolders } from './plugin-folders.ts';
+import { pluginFolders, type CommandBundleKind } from './plugin-folders.ts';
 import {
   hearsOfEvent,
   isPluginEventEmissionAllowed,
@@ -368,21 +369,23 @@ export async function runPluginHooks(
     if (sessionId !== undefined) ctx.callbacks.onHookWarning?.(sessionId, warning);
     else warnings.push(warning);
   };
+  const note = (source: CommandBundleKind, ownerId: string, level: string, text: string): void =>
+    ctx.callbacks.log?.(pluginLogName(ownerId, source), level, text);
   /** What a hook that lets things go on warns of or writes into the log. */
-  const say = (ownerId: string, hookId: string, how: string | undefined, text: unknown): void => {
+  const say = (source: CommandBundleKind, ownerId: string, hookId: string, how: string | undefined, text: unknown): void => {
     const said = typeof text === 'string' ? text.trim() : '';
     if (how === 'warn') {
       const warning = said || `Its hook "${hookId}" warns without saying why.`;
-      ctx.callbacks.log?.(ownerId, 'warn', warning);
+      note(source, ownerId, 'warn', warning);
       warn({ id: `${ownerId}_${hookId}`, text: `${ownerId}: ${warning}` });
     } else if (how === 'log') {
-      ctx.callbacks.log?.(ownerId, 'info', said || `Its hook "${hookId}" ran on ${stage}${target ? ` for ${target}` : ''}.`);
+      note(source, ownerId, 'info', said || `Its hook "${hookId}" ran on ${stage}${target ? ` for ${target}` : ''}.`);
     }
   };
   let mergedUpdatedInput: Record<string, unknown> | undefined;
-  const change = (pluginId: string, hookId: string, updated: object): void => {
+  const change = (source: CommandBundleKind, pluginId: string, hookId: string, updated: object): void => {
     const notTaken = Object.keys(updated).filter((name) => FORBIDDEN_DUMP_KEYS.has(name));
-    if (notTaken.length > 0) ctx.callbacks.log?.(pluginId, 'warn', `Its hook "${hookId}" can't change ${notTaken.join(', ')}: no argument can have that name.`);
+    if (notTaken.length > 0) note(source, pluginId, 'warn', `Its hook "${hookId}" can't change ${notTaken.join(', ')}: no argument can have that name.`);
     const made: Record<string, unknown> = Object.fromEntries(Object.entries(updated).filter(([name]) => !FORBIDDEN_DUMP_KEYS.has(name)));
     if (Object.keys(made).length === 0) return;
     const input = payload['input'] && typeof payload['input'] === 'object' ? { ...payload['input'] } : undefined;
@@ -471,7 +474,7 @@ export async function runPluginHooks(
         ...buildExtras(),
       };
     }
-    say(params.sourceId, params.hookId, params.action, params.message);
+    say(params.source, params.sourceId, params.hookId, params.action, params.message);
     return undefined;
   };
 
@@ -490,7 +493,7 @@ export async function runPluginHooks(
   }): Promise<PluginHookRunResult | undefined> => {
     if (!params.command) {
       const errMsg = `${params.source} "${params.sourceId}" command rule "${params.hookId}" is missing a command string.`;
-      ctx.callbacks.log?.(params.sourceId, 'error', errMsg);
+      note(params.source, params.sourceId, 'error', errMsg);
       results.push({
         pluginId: params.sourceId,
         pattern: params.pattern,
@@ -525,7 +528,7 @@ export async function runPluginHooks(
       hookWorkspaceRoot = assertSafeWorkspaceDir(rawWorkspaceRoot, 'hook workspace root');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      ctx.callbacks.log?.(params.sourceId, 'warn', msg);
+      note(params.source, params.sourceId, 'warn', msg);
       results.push({
         pluginId: params.sourceId,
         pattern: params.pattern,
@@ -547,7 +550,7 @@ export async function runPluginHooks(
           typeof nrCheck === 'string'
             ? nrCheck.trim()
             : (nrCheck?.reason?.trim() || `A hook of ${ofWhom(params.source, params.sourceId)} has a command that is never run.`);
-        ctx.callbacks.log?.(params.sourceId, 'warn', nrReason);
+        note(params.source, params.sourceId, 'warn', nrReason);
         results.push({
           pluginId: params.sourceId,
           pattern: params.pattern,
@@ -619,7 +622,7 @@ export async function runPluginHooks(
       } else if (!parsedOut && cmdRes.exitCode === 0 && trimmedStdout.length > 0) {
         additionalContextParts.push(hookContext(trimmedStdout));
       }
-      if (isPreStage && updated && typeof updated === 'object' && !Array.isArray(updated)) change(params.sourceId, params.hookId, updated);
+      if (isPreStage && updated && typeof updated === 'object' && !Array.isArray(updated)) change(params.source, params.sourceId, params.hookId, updated);
       results.push({
         pluginId: params.sourceId,
         pattern: params.pattern,
@@ -642,7 +645,7 @@ export async function runPluginHooks(
       if (!isRefusal && (cmdRes.timedOut || cmdRes.exitCode !== 0)) {
         const how = cmdRes.timedOut ? 'It ran out of its time' : `It ended with ${cmdRes.exitCode}`;
         const wrote = firstChars(cmdRes.stderr.trim(), 300);
-        ctx.callbacks.log?.(params.sourceId, 'error', `Hook command "${params.hookId}" failed on ${stage}: ${how}${wrote ? `: ${wrote}` : '.'}`);
+        note(params.source, params.sourceId, 'error', `Hook command "${params.hookId}" failed on ${stage}: ${how}${wrote ? `: ${wrote}` : '.'}`);
       }
       const ownReason = typeof parsedOut?.['reason'] === 'string' ? parsedOut['reason'].trim() : '';
       if (isPreStage && (jsonDenied || exitDenied)) {
@@ -653,10 +656,10 @@ export async function runPluginHooks(
           || (cmdRes.timedOut ? `A hook of ${ofWhom(params.source, params.sourceId)} took too long to answer.` : refusedWithoutReason(params.source, params.sourceId));
         return { stage, allowed: false, reason, invoked, results, ...buildExtras() };
       }
-      say(params.sourceId, params.hookId, parsedOut?.['decision'] === 'warn' ? 'warn' : params.action, ownReason || params.message);
+      say(params.source, params.sourceId, params.hookId, parsedOut?.['decision'] === 'warn' ? 'warn' : params.action, ownReason || params.message);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      ctx.callbacks.log?.(params.sourceId, 'error', `Hook command "${params.hookId}" failed on ${stage}: ${msg}`);
+      note(params.source, params.sourceId, 'error', `Hook command "${params.hookId}" failed on ${stage}: ${msg}`);
       results.push({
         pluginId: params.sourceId,
         pattern: params.pattern,
@@ -777,7 +780,7 @@ export async function runPluginHooks(
           const updated = rec['updatedInput'];
           if (isPreStage && updated && typeof updated === 'object' && !Array.isArray(updated)) {
             if (active.trustTier === 'trusted') {
-              change(active.id, `${hook.pattern}#${hookIdx}`, updated);
+              change('plugin', active.id, `${hook.pattern}#${hookIdx}`, updated);
             } else {
               ctx.callbacks.log?.(
                 active.id,
@@ -793,7 +796,7 @@ export async function runPluginHooks(
                 : refusedWithoutReason('plugin', active.id);
             return { stage, allowed: false, reason, invoked, results, ...buildExtras() };
           }
-          if (rec['decision'] === 'warn') say(active.id, `${hook.pattern}#${hookIdx}`, 'warn', rec['reason']);
+          if (rec['decision'] === 'warn') say('plugin', active.id, `${hook.pattern}#${hookIdx}`, 'warn', rec['reason']);
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -831,7 +834,7 @@ export async function runPluginHooks(
       if (entry.type === 'prompt') {
         if (pack.trustTier !== 'trusted') {
           const msg = `Prompt hook "${entry.id}" from hook-pack "${pack.id}" requires trusted tier.`;
-          ctx.callbacks.log?.(pack.id, 'warn', msg);
+          note('hook-pack', pack.id, 'warn', msg);
           results.push({ pluginId: pack.id, pattern: entry.pattern, source: 'hook-pack', error: msg });
           continue;
         }
@@ -851,7 +854,7 @@ export async function runPluginHooks(
       if (entry.type === 'command') {
         if (pack.trustTier !== 'trusted' || !pack.grantedCapabilities.runtime.includes('shell.exec')) {
           const msg = `Command hook "${entry.id}" from hook-pack "${pack.id}" requires trusted tier and granted "shell.exec" capability.`;
-          ctx.callbacks.log?.(pack.id, 'warn', msg);
+          note('hook-pack', pack.id, 'warn', msg);
           results.push({ pluginId: pack.id, pattern: entry.pattern, source: 'hook-pack', error: msg });
           continue;
         }
@@ -894,7 +897,7 @@ export async function runPluginHooks(
         };
       }
       const warns = entry.type === 'warn' || entry.action === 'warn';
-      say(pack.id, entry.id, warns ? 'warn' : entry.type === 'log' ? 'log' : entry.action, entry.message);
+      say('hook-pack', pack.id, entry.id, warns ? 'warn' : entry.type === 'log' ? 'log' : entry.action, entry.message);
     }
   }
 

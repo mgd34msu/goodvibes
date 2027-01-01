@@ -9,6 +9,7 @@ import {
   newerOnesDownLine,
   panelWithRows,
   PLUGIN_SOURCE_KINDS,
+  pluginLogName,
   pluginSourceKind,
   pluginStateLabel,
   pluginStateSentence,
@@ -96,7 +97,7 @@ async function uninstallWithoutService(dataDir: string, id: string, trustStore: 
     if (!uninstallBundle(ecosystemDir, id, { trustStore })) return false;
     const left = listInstalledBundles(ecosystemDir);
     const gone = before.find((one) => !left.some((other) => other.id === one.id && other.kind === one.kind));
-    if (gone && !left.some((other) => other.id === gone.id)) rmSync(pluginLogFile(dataDir, gone.id), { force: true });
+    if (gone) rmSync(pluginLogFile(dataDir, pluginLogName(gone.id, gone.kind)), { force: true });
     const dbPath = join(dataDir, 'goodvibes.db');
     if (gone && existsSync(dbPath)) {
       const db = new Database(dbPath);

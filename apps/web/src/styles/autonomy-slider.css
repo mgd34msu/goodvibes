@@ -160,3 +160,30 @@
   0%, 100% { box-shadow: 0 0 14px rgba(244, 63, 94, 0.25), inset 0 0 10px rgba(251, 146, 60, 0.12); }
   50% { box-shadow: 0 0 24px rgba(217, 70, 239, 0.42), inset 0 0 14px rgba(244, 63, 94, 0.22); }
 }
+
+.gv-options-menu .gv-autonomy-slider { padding: 10px 12px; }
+
+@media (pointer: coarse), (max-width: 720px) {
+  .gv-autonomy-track-wrap,
+  .gv-autonomy-range {
+    height: 44px;
+  }
+
+  .gv-autonomy-range::-webkit-slider-thumb {
+    width: 24px;
+    height: 24px;
+  }
+
+  .gv-autonomy-range::-moz-range-thumb {
+    width: 24px;
+    height: 24px;
+  }
+
+  .gv-autonomy-stop-btn {
+    min-width: 44px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+}

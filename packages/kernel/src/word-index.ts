@@ -176,7 +176,7 @@ export function queriesForWord({ table, index, text }: IndexedTexts, word: strin
   };
   if (/^[\p{L}\p{N}]+$/u.test(word)) return { rows };
   // The index leaves symbols out, so the text itself has to show that they are there
-  const holding = foldSearchText(word);
+  const holding = [foldSearchText(word)];
   return {
     rows,
     holdingIt: (rowids) => ({
@@ -209,8 +209,11 @@ function anySign(signs: readonly string[]): string {
   return `(?:${[...(short.length > 0 ? [`[${short.join('')}]`] : []), ...byFirst].join('|')})`;
 }
 
-function lookFor(word: string): (text: string) => boolean {
-  const isFolded = (text: string): boolean => foldSearchText(text).includes(word);
+/** Whether a text holds a word. `folded` gives the text as `foldSearchText` makes it, for when that is needed. */
+type Holder = (text: string, folded: () => string) => boolean;
+
+function lookFor(word: string): Holder {
+  const isFolded: Holder = (_text, folded) => folded().includes(word);
   if (!STANDS_ALONE_RE.test(word)) return isFolded;
   const signs = signsThatFold();
   const marks = signs.filter(({ sign, folded }) => folded === '' && sign.length === 1).map(({ sign }) => sign).join('');
@@ -221,17 +224,30 @@ function lookFor(word: string): (text: string) => boolean {
   // A single class is gone through several times as fast as anything with a choice in it
   const canHaveOne = new RegExp(`[${[...new Set(several.map((sign) => sign.charAt(0)))].join('')}]`);
   const hasOne = new RegExp(anySign(several));
-  return (text) => isWritten.test(text) || (canHaveOne.test(text) && hasOne.test(text) && isFolded(text));
+  return (text, folded) => isWritten.test(text) || (canHaveOne.test(text) && hasOne.test(text) && isFolded(text, folded));
 }
 
-/** The last word that was looked for. The texts come a few hundred at a time. */
-let last: { readonly word: string; readonly isIn: (text: string) => boolean } | undefined;
+/** Those of the words that were looked for last. The texts come a few hundred at a time. */
+const holders = new Map<string, Holder>();
 
 /**
- * Tells of texts whether they hold a word that is already folded. Folding a long text takes many times as long as to look
- * for all that becomes the word.
+ * Tells how many of these words, which are already folded, a text holds, also inside of longer ones. Folding a long text
+ * takes many times as long as to look for all that becomes a word, so it is done once and only when a word needs it.
  */
-export function holderOf(word: string): (text: string) => boolean {
-  if (last?.word !== word) last = { word, isIn: lookFor(word) };
-  return last.isIn;
+export function wordCounter(words: readonly string[]): (text: string) => number {
+  const all = words.map((word) => {
+    const isIn = holders.get(word) ?? lookFor(word);
+    holders.delete(word);
+    holders.set(word, isIn);
+    return isIn;
+  });
+  for (const word of holders.keys()) {
+    if (holders.size <= MAX_SEARCH_WORDS) break;
+    holders.delete(word);
+  }
+  return (text) => {
+    let whole: string | undefined;
+    const folded = (): string => whole ??= foldSearchText(text);
+    return all.filter((isIn) => isIn(text, folded)).length;
+  };
 }

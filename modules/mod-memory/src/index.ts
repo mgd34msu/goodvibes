@@ -244,6 +244,7 @@ type TextsRow = Pick<RawMemoryRow, 'title' | 'content' | 'tags_json'>;
 const SWITCHED_OFF = 'The memory was switched off meanwhile, or GoodVibes stopped.';
 const STANDING_COLUMNS = 'm.id, m.confidence, m.review_state, m.valid_from, m.valid_until, m.updated_at';
 const TEXT_COLUMNS = 'm.title, m.content, m.tags_json';
+const MEMORY_TEXTS = { table: 'mod_memories', text: 'title || char(10) || content || char(10) || tags_json' };
 
 function standingOf(r: StandingRow): MemoryStanding {
   return {
@@ -815,34 +816,38 @@ export class MemoryStore {
         // The index can't answer, so the texts themselves are looked through
       }
     }
-    const lowerTerms = terms.map((t) => t.toLowerCase());
-    const most = lowerTerms.length === 0 && limit !== 'all' ? limit : READ_AT_ONCE;
-    const found: Array<{ readonly memory: MemoryStanding; readonly matched: number }> = [];
-    for (let last: { readonly at: number; readonly row: number } | undefined; ;) {
-      const rows = await this.reads.rows<StandingRow & Partial<TextsRow> & { readonly row: number }>(`
-        SELECT ${STANDING_COLUMNS}, m.rowid AS row${lowerTerms.length > 0 ? `, ${TEXT_COLUMNS}` : ''}
-        FROM mod_memories m
-        WHERE ${where}${last ? ' AND (m.updated_at, m.rowid) < (?, ?)' : ''}
-        ORDER BY m.updated_at DESC, m.rowid DESC
-        LIMIT ?`, [...params, ...(last ? [last.at, last.row] : []), most], signal);
-      const read: number = await doInSteps((function* () {
-        let count = 0;
+    const most = limit === 'all' ? -1 : limit;
+    const lastChangedFirst = `FROM mod_memories m WHERE ${where} ORDER BY m.updated_at DESC, m.rowid DESC`;
+    if (terms.length === 0) {
+      const rows = await this.reads.rows<StandingRow>(`SELECT ${STANDING_COLUMNS} ${lastChangedFirst} LIMIT ?`, [...params, most], signal);
+      return doInSteps((function* () {
+        const inOrder: Array<{ readonly memory: MemoryStanding; readonly score: number }> = [];
         for (const row of rows) {
-          count += 1;
-          last = { at: row.updated_at, row: row.row };
-          const text = `${row.title} ${row.content} ${parseStringArrayJson(row.tags_json).join(' ')}`.toLowerCase();
-          const matched = lowerTerms.filter((t) => text.includes(t)).length;
-          if (matched > 0 || lowerTerms.length === 0) found.push({ memory: standingOf(row), matched });
+          inOrder.push({ memory: standingOf(row), score: 1 / (1 + inOrder.length) });
           yield;
         }
-        return count;
+        return inOrder;
       })(), signal, pace);
-      if (limit !== 'all' || read < most) break;
     }
+    const holding = await this.reads.rowsWithParts(MEMORY_TEXTS, { sql: `SELECT m.rowid AS r ${lastChangedFirst}`, params }, terms, signal);
+    const scores = await doInSteps((function* () {
+      const best = (yield* sortedInSteps(holding, (a, b) => b.held - a.held)).slice(0, limit === 'all' ? undefined : limit);
+      return new Map(best.map(({ r, held }) => [r, held / terms.length]));
+    })(), signal, pace);
+    if (scores.size === 0) return [];
+    const rows = await this.reads.rows<StandingRow & { readonly row: number }>(
+      `SELECT ${STANDING_COLUMNS}, m.rowid AS row FROM mod_memories m WHERE m.rowid IN (SELECT value FROM json_each(?))`, [JSON.stringify([...scores.keys()])], signal,
+    );
     return doInSteps((function* () {
-      if (lowerTerms.length === 0) return found.map(({ memory }, idx) => ({ memory, score: 1 / (1 + idx) }));
-      const inOrder = yield* sortedInSteps(found, (a, b) => b.matched - a.matched || b.memory.updatedAt - a.memory.updatedAt);
-      return inOrder.slice(0, limit === 'all' ? undefined : limit).map(({ memory, matched }) => ({ memory, score: matched / lowerTerms.length }));
+      const found = new Map<number, MemoryStanding>();
+      for (const row of rows) {
+        found.set(row.row, standingOf(row));
+        yield;
+      }
+      return [...scores].flatMap(([row, score]) => {
+        const memory = found.get(row);
+        return memory ? [{ memory, score }] : [];
+      });
     })(), signal, pace);
   }
 

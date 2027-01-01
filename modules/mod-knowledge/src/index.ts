@@ -25,7 +25,7 @@ import {
   type IndexedTexts,
   type ReadApart,
 } from '@goodvibes/kernel';
-import { doInSteps, Pace } from '@goodvibes/sandbox';
+import { doInSteps, Pace, sortedInSteps } from '@goodvibes/sandbox';
 import { hasSignInName, isSameWithoutSigns, normalizeAlias } from './alias.ts';
 import { connectionsOf, edgesOf, relationOf, type KnowledgeConnections, type KnowledgeEdgeRow } from './connections.ts';
 import { MOD_KNOWLEDGE_MIGRATIONS } from './migrations.ts';
@@ -312,6 +312,7 @@ const DELETED_AT_ONCE = 25;
 /** A longer entry is written so that nothing else waits for the disk because of it. */
 const LARGE_WRITE_CHARS = 100_000;
 const NODE_TEXTS: IndexedTexts = { table: 'mod_knowledge_nodes', index: 'mod_knowledge_fts', text: 'slug || char(10) || body' };
+const NODE_PARTS = { table: NODE_TEXTS.table, text: `title || char(10) || ${NODE_TEXTS.text}` };
 
 export class KnowledgeGraphStore {
   private readonly vectors: EntryVectors;
@@ -1161,29 +1162,22 @@ export class KnowledgeGraphStore {
         // The index can't answer, so the texts themselves are looked through
       }
     }
-    const lowerTerms = terms.map((t) => t.toLowerCase());
+    const lastChangedFirst = `FROM mod_knowledge_nodes k WHERE ${where} ORDER BY k.updated_at DESC, k.rowid DESC`;
     try {
-      const rows = await this.reads.rows<RawKnowledgeNodeRow>(
-        `SELECT k.* FROM mod_knowledge_nodes k WHERE ${where} ORDER BY k.updated_at DESC, k.rowid DESC LIMIT ?`,
-        [...params, MAX_KNOWLEDGE_LIST_ROWS],
-        signal,
-      );
-      return await doInSteps((function* () {
-        const found: Array<{ readonly node: KnowledgeNode; readonly matched: number }> = [];
-        for (const row of rows) {
-          const node = rowToKnowledgeNode(row);
-          const text = `${node.title} ${node.body} ${node.slug}`.toLowerCase();
-          const matched = lowerTerms.filter((t) => text.includes(t)).length;
-          if ((matched > 0 || lowerTerms.length === 0) && nodeMatchesFilter(node, filter)) found.push({ node, matched });
-          if (lowerTerms.length === 0 && found.length === limit) break;
-          yield;
-        }
-        if (lowerTerms.length === 0) return found.map(({ node }, idx) => ({ node, score: 1 / (1 + idx) }));
-        return found
-          .sort((a, b) => b.matched - a.matched || b.node.updatedAt - a.node.updatedAt)
-          .slice(0, limit)
-          .map(({ node, matched }) => ({ node, score: matched / lowerTerms.length }));
-      })(), signal);
+      if (terms.length === 0) {
+        const rows = await this.reads.rows<RawKnowledgeNodeRow>(`SELECT k.* ${lastChangedFirst} LIMIT ?`, [...params, limit], signal);
+        return [...rows].map((row, idx) => ({ node: rowToKnowledgeNode(row), score: 1 / (1 + idx) }));
+      }
+      const holding = await this.reads.rowsWithParts(NODE_PARTS, { sql: `SELECT k.rowid AS r ${lastChangedFirst}`, params }, terms, signal);
+      const best = await doInSteps(sortedInSteps(holding, (a, b) => b.held - a.held), signal);
+      const scores = new Map(best.slice(0, limit).map(({ r, held }) => [r, held / terms.length]));
+      const found = new Map(this.db.query<RawKnowledgeNodeRow & { readonly r: number }, [string]>(
+        'SELECT rowid AS r, * FROM mod_knowledge_nodes WHERE rowid IN (SELECT value FROM json_each(?))',
+      ).all(JSON.stringify([...scores.keys()])).map((row) => [row.r, rowToKnowledgeNode(row)]));
+      return [...scores].flatMap(([row, score]) => {
+        const node = found.get(row);
+        return node ? [{ node, score }] : [];
+      });
     } catch (err) {
       if (signal?.aborted) return [];
       throw err;

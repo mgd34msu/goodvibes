@@ -24,15 +24,15 @@ export function ownAsyncFunctions(source: string, main: string): string {
       return;
     }
     const isFunction = ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isMethodDeclaration(node);
+    const body = isFunction ? node.body : undefined;
     // An arrow function has no `this` among its parameters. That of a generator gives no promise.
-    const isOwned = asyncWord && isFunction && node.body && !node.asteriskToken && node.parameters[0]?.name.getText(file) !== 'this';
+    const isOwned = asyncWord && isFunction && body && !node.asteriskToken && node.parameters[0]?.name.getText(file) !== 'this';
     if (!isOwned || (ts.isFunctionDeclaration(node) && node.name?.text === main && node.parent === file)) {
       ts.forEachChild(node, visit);
       return;
     }
     put(asyncWord.getStart(file), '', asyncWord.getWidth(file));
     put(node.parameters.pos - 1, `(...${ARGS}) { return __gv_own((async `);
-    const { body } = node;
     for (const part of [node.name, ...node.parameters]) if (part) visit(part);
     put(body.getStart(file), '=> ');
     visit(body);

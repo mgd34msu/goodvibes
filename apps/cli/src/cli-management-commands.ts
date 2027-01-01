@@ -626,10 +626,12 @@ export async function handleDaemonManagementCommand(input: {
       if (!parsed.subArgs[1]) {
         return emitUsageError('Usage: goodvibes providers use <model>', parsed.output, out, errOut);
       }
-      await client.call('settings.set', { key: 'model.default', value: parsed.subArgs[1] });
+      const { defaultDriver } = snapshot;
+      if (defaultDriver === 'acp') throw new Error('New chats begin with an ACP agent, and its model is chosen in the chat.');
+      await client.call('settings.set', { key: modelSettingKey(defaultDriver), value: parsed.subArgs[1] });
       out(parsed.output === 'json'
-        ? `${JSON.stringify({ ok: true, defaultModel: parsed.subArgs[1] })}\n`
-        : `New chats use ${sanitizeDisplayText(parsed.subArgs[1])} from now on.\n`);
+        ? `${JSON.stringify({ ok: true, defaultModel: parsed.subArgs[1], defaultDriver })}\n`
+        : `New chats${defaultDriver === 'native' ? '' : ` with ${nameOfProgram(defaultDriver)}`} use ${sanitizeDisplayText(parsed.subArgs[1])} from now on.\n`);
       return 0;
     }
     if (sub === 'discover') {

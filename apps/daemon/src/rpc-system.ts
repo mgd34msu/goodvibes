@@ -19,6 +19,7 @@ import {
   PermissionModeSchema,
   permissionModeToAutonomyLevel,
   PROGRAM_SWITCHES,
+  programOfKey,
   PURCHASE_WAIT,
   ReasoningEffortSchema,
   SCHEDULES_AND_WATCHERS,
@@ -30,7 +31,7 @@ import {
   USAGE_SWITCHES,
   type WhyNotDone,
 } from '@goodvibes/contracts';
-import { assertProviderDriverCompatible, type DriverSession } from '@goodvibes/driver-core';
+import { assertDriverModelCompatible, assertProviderDriverCompatible, type DriverSession } from '@goodvibes/driver-core';
 import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
 import { validateRelayUrl } from './opt-in-ports.ts';
 import {
@@ -75,6 +76,7 @@ import { requestForDevice } from './device-requests.ts';
 import { findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
 import { isStepUpScope, resolveEffectiveStepUpScope } from './http/shared.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
+import { whyUnknownSetting } from './known-settings.ts';
 import { LentDeviceSchema } from './lent-devices.ts';
 import { lateAnswerLine, OTHER_DEVICE_ASKED } from './phone-command-store.ts';
 import { ProjectFiles } from './project-files.ts';
@@ -1301,6 +1303,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         if (p.value !== null && typeof p.value !== 'string') {
           throw new Error(`${p.key} must be a string or null`);
         }
+        const program = /^drivers\.(.+)\.model$/.exec(p.key)?.[1];
+        const driverId = program === undefined ? undefined : programOfKey(program)?.driverId;
+        if (driverId && p.value && p.value !== 'auto') assertDriverModelCompatible(driverId, p.value);
         const nextDefault = engine.setDefaultModel(p.value, p.key);
         notifySettingChanged(p.key, nextDefault);
         syncClusterSetting(p.key, nextDefault);
@@ -1498,6 +1503,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         throw new Error('power.inhibitMode must be one of block, delay');
       }
       if (p.key.startsWith('events.retention.')) valueToStore = validateEventRetentionSetting(sink, dataDir, p.key, p.value);
+      const whyUnknown = whyUnknownSetting(p.key);
+      if (whyUnknown) throw new Error(whyUnknown);
       sink.setSetting(p.key, valueToStore);
       const ofFormerService = (p.isOtherService ? settingsOfChoice(p.key) : []).filter((key) => sink.deleteSetting(key));
       if (p.key.startsWith('events.retention.')) applyEventRetentionPolicyFromSettings(sink, dataDir, secretValuesProvider);

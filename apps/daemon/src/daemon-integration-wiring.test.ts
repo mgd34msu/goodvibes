@@ -952,14 +952,14 @@ describe('Daemon integration wiring regressions', () => {
       expect(grp.ok).toBe(true);
 
       // Local settings.set for replicated key pushes into cluster CRDT
-      expect((await rpc(daemon.url, daemon.token, 'settings.set', { key: 'daemon.timezone', value: 'America/New_York' })).ok).toBe(true);
+      expect((await rpc(daemon.url, daemon.token, 'settings.set', { key: 'agent.maxToolRounds', value: 40 })).ok).toBe(true);
       const crdtAfterLocal = await rpc<{ readonly entries: Record<string, { value: unknown }> }>(
         daemon.url,
         daemon.token,
         'cluster.config.get',
       );
       expect(crdtAfterLocal.ok).toBe(true);
-      expect(crdtAfterLocal.result?.entries['daemon.timezone']?.value).toBe('America/New_York');
+      expect(crdtAfterLocal.result?.entries['agent.maxToolRounds']?.value).toBe(40);
 
       // Cluster CRDT mutation applies back to local daemon settings
       const setRemote = await rpc(daemon.url, daemon.token, 'cluster.config.set', {

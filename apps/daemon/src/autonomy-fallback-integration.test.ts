@@ -737,7 +737,7 @@ describe('& + model-free autonomy fallback', () => {
             [RELAY_VIA_HEADER]: '1',
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({ method: 'settings.set', params: { key: 'ui.theme', value: 'dark' } }),
+          body: JSON.stringify({ method: 'settings.set', params: { key: 'display.theme', value: 'dark' } }),
         }),
       },
     ];

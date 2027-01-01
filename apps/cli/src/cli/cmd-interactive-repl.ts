@@ -81,7 +81,7 @@ import {
   type WorkspaceModalOptions,
 } from '../commands.ts';
 import { COPIED_HOME_ABOUT, COPIED_HOME_ENTRY, copiedHomeChoices, decideOnCopy, noteCopiedHome } from '../cloned-install.ts';
-import { hasMenuRow, hasScreen, keepChoice } from '../restricted-connection.ts';
+import { hasMenuRow, keepChoice, whyNoScreen } from '../restricted-connection.ts';
 import { mcpServerListText, type ListedMcpServer } from '../mcp-server-lines.ts';
 import { moduleMark, moduleText, noteFailedModules, type ListedModule } from '../module-list.ts';
 import {
@@ -992,7 +992,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       commands,
       slashMap,
       getApprovals: () => activeClient.getState().approvals,
-      getRights: () => activeClient.getState().rights,
+      getReach: () => activeClient.getState(),
     });
 
     const isTyped = !options.stdin && process.stdin.isTTY;
@@ -1448,10 +1448,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       kind: WorkspaceModalKind,
       opts?: WorkspaceModalOptions,
     ): Promise<void> => {
-      const { rights } = activeClient.getState();
+      const reach = activeClient.getState();
       // The settings are changed by their keys here, and there are none of those to change on such a connection.
-      if (rights && (!hasScreen(rights, kind) || kind === 'settings')) {
-        writeInline(`${limitedLine(rights)}\n`);
+      const why = whyNoScreen(reach, kind) ?? (reach.rights && kind === 'settings' ? limitedLine(reach.rights) : undefined);
+      if (why) {
+        writeInline(`${why}\n`);
         return;
       }
       if (kind === 'context') {
@@ -1785,7 +1786,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             category: c.category,
             detail: c.summary,
           })),
-        ].filter(({ id }) => hasMenuRow(activeClient.getState().rights, id, activeSession().driverId === 'native'));
+        ].filter(({ id }) => hasMenuRow(activeClient.getState(), id, activeSession().driverId === 'native'));
         writeInline('\n');
         const picked = await invokePicker({
           title: 'Search and Actions',

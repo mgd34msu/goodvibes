@@ -363,6 +363,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private previewTargets: PreviewTargetRecord[] = [];
   private driverStatuses: DriverStatusRecord[] = [];
   private failedModules: FailedModule[] = [];
+  private modulesOff: string[] | undefined;
   private copiedHome: CopiedHome | undefined;
   private endsAfter: string | undefined;
   readonly serviceId: string | undefined;
@@ -1246,6 +1247,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.failedModules = modules;
   }
 
+  setModulesOff(ids: string[]): void {
+    this.modulesOff = ids;
+  }
+
   setCopiedHome(copiedHome: CopiedHome | undefined): void {
     this.copiedHome = copiedHome;
   }
@@ -2015,6 +2020,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'settings.program_accounts':
       case 'settings.driver_statuses':
       case 'settings.failed_modules':
+      case 'settings.modules_off':
       case 'settings.copied_home':
       case 'service.ending':
         break;
@@ -3366,6 +3372,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       approvals: [...this.listApprovals(true), ...this.askedElsewhere.approvals],
       secretPrompts: [...this.openSecretPrompts.values(), ...this.askedElsewhere.secretPrompts],
       failedModules: this.failedModules,
+      modulesOff: this.modulesOff,
       copiedHome: this.copiedHome,
       endsAfter: this.endsAfter,
       fleet: [...agentRows(this.listFleetNodes())],
@@ -3555,6 +3562,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         approvals: [...data.approvals, ...this.askedElsewhere.approvals],
         secretPrompts: [...this.openSecretPrompts.values(), ...this.askedElsewhere.secretPrompts],
         failedModules: this.failedModules,
+        modulesOff: this.modulesOff,
         copiedHome: this.copiedHome,
         endsAfter: this.endsAfter,
       };

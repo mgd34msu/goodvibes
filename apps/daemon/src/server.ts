@@ -921,6 +921,13 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       sink.setFailedModules(failedModules);
       auth.broadcastCustomEvent({ type: 'settings.failed_modules', failedModules }, { adminOnly: true });
     });
+    /** What is switched off. A module that was to start and could not is among those that failed, and is shown with the reason. */
+    const tellModulesOff = (): void => {
+      const isOn = new Set(getEnabledModules());
+      const modulesOff = [...optInMap.keys()].filter((id) => !isOn.has(id) && !registry.has(id));
+      sink.setModulesOff(modulesOff);
+      auth.broadcastCustomEvent({ type: 'settings.modules_off', modulesOff });
+    };
     const copiedHome = new CopiedHomeState(sink, (state) => {
       if (live.daemonStopped) return;
       sink.setCopiedHome(state);
@@ -1321,7 +1328,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       if (key === 'permissions.mode' || key === 'autonomy.level' || key.startsWith('cloudflare.')) {
         auth.invalidateAuthCache();
       }
-      if (key === 'modules.enabled') bootRollback.noteRunningModules();
+      if (key === 'modules.enabled') {
+        bootRollback.noteRunningModules();
+        tellModulesOff();
+      }
       if (isOfPinnedModels(key)) pinnedModelsNotice.changed();
       const list = isSpeechSetting(key) ? 'speech' : isOfAgentModels(key) ? 'agentModels' : LISTS_OF_SETTINGS.get(key);
       if (list) registry.listChanged(list);
@@ -2172,6 +2182,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       releaseDelegatedChild: provenance.releaseDelegatedChild,
       deleteSessionProvenance: provenance.deleteSessionProvenance,
     });
+    tellModulesOff();
 
     await registerCoreAndBuiltinModules({
       daemonCtx,

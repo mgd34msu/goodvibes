@@ -428,6 +428,7 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('settings.program_accounts'), programAccounts: z.array(ProgramAccountSettingsSchema) }),
   z.object({ type: z.literal('settings.driver_statuses'), drivers: z.array(DriverStatusRecordSchema) }),
   z.object({ type: z.literal('settings.failed_modules'), failedModules: z.array(FailedModuleSchema) }),
+  z.object({ type: z.literal('settings.modules_off'), modulesOff: z.array(z.string()) }),
   /** What came with a copied installation runs, was stopped, or is gone. */
   z.object({ type: z.literal('settings.copied_home'), copiedHome: CopiedHomeSchema.optional() }),
   /** GoodVibes was told to end, and still works until something is over: for what it waits, as a sentence. Not stored. */
@@ -501,6 +502,8 @@ export const ShellSnapshotSchema = z.object({
   secretPrompts: z.array(OneUseSecretPromptRecordSchema).optional(),
   /** The modules that are switched on and did not start. Only who may switch them gets them. */
   failedModules: z.array(FailedModuleSchema).optional(),
+  /** The modules that are switched off. The apps show nothing of them. */
+  modulesOff: z.array(z.string()).optional(),
   /** Of an installation that was copied from one that goes on, and only for who may stop what runs by itself. */
   copiedHome: CopiedHomeSchema.optional(),
   /** GoodVibes was told to end, and still works until something is over: for what it waits, as a sentence. */
@@ -641,6 +644,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'settings.program_accounts':
     case 'settings.driver_statuses':
     case 'settings.failed_modules':
+    case 'settings.modules_off':
     case 'settings.copied_home':
     case 'service.ending':
       return 'settings';

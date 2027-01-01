@@ -23,6 +23,7 @@ import {
   type Verdict,
 } from '@goodvibes/client-runtime';
 import { firstChars, typedSecret, type ProjectRemotes, type RemoteRepository } from '@goodvibes/contracts';
+import { isOn } from '../restricted-connection.ts';
 import { withModule } from './modal-keys/loaders.ts';
 import { failedNotice } from './modals/notice.ts';
 import { copyText, headed, openInBrowser } from './page-components.ts';
@@ -262,7 +263,7 @@ class ForgeScreen extends PagesScreen<Page> {
         ...headed('This project', own.map(({ forge, name }) => ({
           id: `own:${forge.id}:${name}`, label: name, right: forge.name, run: () => this.look(forge, name),
         }))),
-        ...headed(own.length > 0 ? 'Another repository' : 'Repository', FORGES.map((forge) => ({
+        ...headed(own.length > 0 ? 'Another repository' : 'Repository', FORGES.filter(({ moduleId }) => isOn(this.client.getState(), moduleId)).map((forge) => ({
           id: `forge:${forge.id}`, label: `On ${forge.name}…`, run: () => this.lookAtAnother(forge),
         }))),
       ],

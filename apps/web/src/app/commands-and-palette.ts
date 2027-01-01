@@ -12,7 +12,8 @@ import type { PaletteAction } from '../components/Overlays.tsx';
 import type { SettingsSection } from '../components/SettingsModal.tsx';
 import { plainNote } from '../lib/ansi-renderer.tsx';
 import { assistantNow } from '../lib/assistant-state.ts';
-import { hasAppCommand, hasDestination, hasInspectorTab, hasSettings, mayDoEverything, type Rights } from '../lib/rights.ts';
+import { PAGE_TEXTS } from '../lib/plugin-slash-commands.ts';
+import { hasAppCommand, hasDestination, hasInspectorTab, hasSettings, mayDoEverything, type Reach } from '../lib/rights.ts';
 import { ALT_KEY, MOD_KEY } from '../lib/shortcut-registry.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { COLOR_THEMES, type UiTheme } from '../lib/themes.ts';
@@ -21,9 +22,8 @@ import type { Destination } from './routes-and-cluster.ts';
 /** What a command of a plugin wrote gets a window of its own when it is longer. */
 const NOTICE_CHARS = 280;
 
-export interface AppSlashCommandContext {
+export interface AppSlashCommandContext extends Reach {
   readonly client: (Pick<GoodVibesClient, 'call'> & Partial<Pick<GoodVibesClient, 'subscribeState'>>) | null;
-  readonly rights?: Rights;
   readonly callRpc?: (<TResult = unknown>(method: string, params?: Record<string, unknown>) => Promise<TResult>) | undefined;
   readonly activeSessionId?: string | undefined;
   readonly activeCwd?: string | undefined;
@@ -46,8 +46,14 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
   const { client } = ctx;
   const invokeRpc = ctx.callRpc
     ?? (client ? <TResult = unknown>(method: string, params?: Record<string, unknown>) => client.call<TResult>(method, params) : null);
-  if (ctx.rights && cmd && !hasAppCommand(ctx.rights, cmd)) {
-    ctx.notify(limitedLine(ctx.rights), 'error');
+  if (cmd && !hasAppCommand(ctx, cmd)) {
+    if (ctx.rights && !hasAppCommand({ rights: ctx.rights }, cmd)) ctx.notify(limitedLine(ctx.rights), 'error');
+    else {
+      ctx.openSettingsTab('modules');
+      ctx.notify(cmd === '/library'
+        ? 'Nothing of the Library is switched on. Memory, Knowledge, Skills, Prompt Templates and Bookmarks belong to it: switch on here what you want to use.'
+        : 'Nothing under Personal is switched on. Calendar, Email, Dates and Occasions, Check-Ins, Payments, Home Assistant and Your Profile belong there: switch on here what you want to use.');
+    }
     return true;
   }
   if (cmd === '/new') { await ctx.handleNewChat(); return true; }
@@ -153,8 +159,7 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
   return false;
 }
 
-export interface AppPaletteContext {
-  readonly rights?: Rights;
+export interface AppPaletteContext extends Reach {
   readonly activeSessionId?: string | undefined;
   readonly forkCurrentSession: () => void;
   readonly handleNewChat: () => void;
@@ -175,11 +180,11 @@ export function buildAppPaletteActions(ctx: AppPaletteContext): PaletteAction[] 
   const { rights } = ctx;
   const isEverythingHere = mayDoEverything(rights);
   const page = (id: string, label: string, to: Destination): PaletteAction[] =>
-    hasDestination(rights, to) ? [{ id, label, group: 'Go to', run: () => ctx.navigate(to) }] : [];
+    hasDestination(ctx, to) ? [{ id, label, group: 'Go to', run: () => ctx.navigate(to) }] : [];
   const panel = (id: string, label: string, tab: InspectorTab): PaletteAction[] =>
     hasInspectorTab(rights, tab) ? [{ id, label, group: 'Side panel', run: () => ctx.openInspector(tab) }] : [];
   const settings = (id: string, label: string, section: SettingsSection, shortcut?: string): PaletteAction[] =>
-    hasSettings(rights, section)
+    hasSettings(ctx, section)
       ? [{ id, label, group: 'Settings', ...(shortcut ? { shortcut } : {}), run: () => ctx.openSettingsTab(section) }]
       : [];
   return [
@@ -208,10 +213,10 @@ export function buildAppPaletteActions(ctx: AppPaletteContext): PaletteAction[] 
     ...page('go-assistant', 'Assistant (your lasting chat)', 'assistant').map((action) => ({ ...action, run: () => (assistantNow()?.open ?? action.run)() })),
     ...page('go-assistant-list', 'List of the Assistant', 'assistant'),
     ...page('go-chat', 'Chat', 'chat'),
-    ...page('go-work', isEverythingHere ? 'Work (projects, contracts, automation)' : 'Work (approvals and agents)', 'work'),
-    ...page('go-library', 'Library (memory, knowledge, skills)', 'library'),
-    ...page('go-personal', 'Personal (mail, calendar, payments)', 'personal'),
-    ...(isEverythingHere ? page('go-places', 'Places (MCP servers, keys, channels, machines)', 'places') : []),
+    ...page('go-work', PAGE_TEXTS.work(ctx), 'work'),
+    ...page('go-library', PAGE_TEXTS.library(ctx), 'library'),
+    ...page('go-personal', PAGE_TEXTS.personal(ctx), 'personal'),
+    ...(isEverythingHere ? page('go-places', PAGE_TEXTS.places(ctx), 'places') : []),
     ...page('go-profile', 'Profile (your name, picture and token activity)', 'profile'),
     ...page('go-plugins-page', 'Pages of Plugins', 'plugins'),
     { id: 'go-phone', label: 'Phone (notifications, what it may do)', group: 'Go to', run: ctx.openPhoneNode },

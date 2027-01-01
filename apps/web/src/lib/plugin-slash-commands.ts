@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import type { ConnectionState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { programCommandSummary, type ProgramCommands } from '@goodvibes/contracts/programs';
 import { useReadings, type Reading, type WhyRead } from './use-readings.ts';
-import { hasAppCommand, mayDoEverything, type Rights } from './rights.ts';
+import { PLACES_MODULES, WORK_MODULES } from './page-modules.ts';
+import { hasAppCommand, isSwitchedOff, libraryPages, mayDoEverything, personalPages, type Reach, type Rights } from './rights.ts';
 
 export interface SlashCommandSuggestion {
   readonly command: string;
@@ -10,7 +11,22 @@ export interface SlashCommandSuggestion {
   readonly pluginId?: string | undefined;
 }
 
-export const BUILTIN_SLASH_SUGGESTIONS: readonly SlashCommandSuggestion[] = [
+const PERSONAL_WORDS: Readonly<Record<ReturnType<typeof personalPages>[number], string>> = {
+  calendar: 'calendar', mail: 'mail', occasions: 'dates', checkins: 'check-ins', payments: 'payments', home: 'Home Assistant', profile: 'about you',
+};
+
+/** What a page is called where it is looked for, with what is on it now. */
+export const PAGE_TEXTS = {
+  work: (reach: Reach): string => {
+    const isOn = (behind: string | readonly string[]): boolean => mayDoEverything(reach.rights) && [behind].flat().some((id) => !isSwitchedOff(reach, id));
+    return `Work (${[...(isOn(WORK_MODULES.contracts) ? ['contracts'] : []), ...(isOn(WORK_MODULES.automation) ? ['automation'] : []), 'approvals', 'agents', 'usage'].join(', ')})`;
+  },
+  library: (reach: Reach): string => `Library (${libraryPages(reach).join(', ')})`,
+  personal: (reach: Reach): string => `Personal (${personalPages(reach).map((id) => PERSONAL_WORDS[id]).join(', ')})`,
+  places: (reach: Reach): string => `Places (MCP servers, keys, ${isSwitchedOff(reach, PLACES_MODULES.channels) ? '' : 'channels, '}machines)`,
+};
+
+const builtinSuggestions = (reach: Reach): readonly SlashCommandSuggestion[] => [
   { command: '/new', description: 'New chat' },
   { command: '/autonomy ', description: 'How much the agent does without asking (off, low, medium, high, max, yolo)' },
   { command: '/model ', description: 'The model of this chat, such as anthropic/claude-sonnet-4' },
@@ -22,19 +38,18 @@ export const BUILTIN_SLASH_SUGGESTIONS: readonly SlashCommandSuggestion[] = [
   { command: '/fleet', description: 'The agents at work' },
   { command: '/plugins', description: 'Panels of your plugins' },
   { command: '/reload', description: 'Load all plugins again' },
-  { command: '/work', description: 'Work (projects, contracts, automation)' },
-  { command: '/library', description: 'Library (memory, knowledge, skills)' },
-  { command: '/personal', description: 'Personal (mail, calendar, payments)' },
-  { command: '/places', description: 'Places (MCP servers, keys, channels, machines)' },
+  { command: '/work', description: PAGE_TEXTS.work(reach) },
+  { command: '/library', description: PAGE_TEXTS.library(reach) },
+  { command: '/personal', description: PAGE_TEXTS.personal(reach) },
+  { command: '/places', description: PAGE_TEXTS.places(reach) },
   { command: '/fork', description: 'Go on in a copy of this chat' },
   { command: '/export', description: 'Save this chat as Markdown' },
   { command: '/settings', description: 'Settings' },
 ];
 
-/** Without those that lead to something this connection may not use. */
-export function builtinSlashSuggestions(rights: Rights): readonly SlashCommandSuggestion[] {
-  return mayDoEverything(rights) ? BUILTIN_SLASH_SUGGESTIONS : BUILTIN_SLASH_SUGGESTIONS.filter(({ command }) => hasAppCommand(rights, command));
-}
+/** Without those that lead to something that is switched off, or that this connection may not use. */
+export const builtinSlashSuggestions = (reach: Reach): readonly SlashCommandSuggestion[] =>
+  builtinSuggestions(reach).filter(({ command }) => hasAppCommand(reach, command));
 
 export interface RawPluginCommandDescriptor {
   readonly name?: string | undefined;

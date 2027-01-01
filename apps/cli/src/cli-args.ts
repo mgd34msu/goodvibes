@@ -1,9 +1,9 @@
-import { begunMention, mentionOf, typedName, type ApprovalRecord, type LimitedRights } from '@goodvibes/contracts';
+import { begunMention, mentionOf, typedName, type ApprovalRecord } from '@goodvibes/contracts';
 import {
   CORE_SLASH_COMMANDS,
   type SlashCommandDef,
 } from './commands.ts';
-import { hasCommand } from './restricted-connection.ts';
+import { hasCommand, type Reach } from './restricted-connection.ts';
 import type { FilePage } from './file-mentions.ts';
 import { stripAllAnsi } from './tui/ansi-sanitize.ts';
 
@@ -26,10 +26,10 @@ export function createInlineLineCompleter(options: {
   readonly slashMap: ReadonlyMap<string, SlashCommandDef>;
   /** The open approval cards, so `/approve` completes only the answers a card offers. */
   readonly getApprovals?: (() => readonly ApprovalRecord[]) | undefined;
-  /** What this connection may do, so that only commands are completed that it may use. */
-  readonly getRights?: (() => LimitedRights | undefined) | undefined;
+  /** What is switched on and what this connection may do, so that only commands are completed that do something. */
+  readonly getReach?: (() => Reach) | undefined;
 }): (line: string, done: (err: null, completed: Completed) => void) => void {
-  const { findFiles, commands, slashMap, getApprovals, getRights } = options;
+  const { findFiles, commands, slashMap, getApprovals, getReach } = options;
   const completeFile = async (typed: string): Promise<Completed> => {
     if (!findFiles) return [[], typed];
     const { files, total = files.length } = await findFiles(typedName(typed));
@@ -43,9 +43,9 @@ export function createInlineLineCompleter(options: {
     if (!line.startsWith('/')) return [[], line];
     const spaceIdx = line.indexOf(' ');
     if (spaceIdx === -1) {
-      const rights = getRights?.();
-      const coreNames = commands.filter((c) => CORE_SLASH_COMMANDS.has(c.name) && hasCommand(rights, c.name)).map((c) => `/${c.name}`);
-      const allKeys = [...slashMap].filter(([, { name }]) => hasCommand(rights, name)).map(([k]) => `/${k}`);
+      const reach = getReach?.() ?? {};
+      const coreNames = commands.filter((c) => CORE_SLASH_COMMANDS.has(c.name) && hasCommand(reach, c.name)).map((c) => `/${c.name}`);
+      const allKeys = [...slashMap].filter(([, { name }]) => hasCommand(reach, name)).map(([k]) => `/${k}`);
       const coreHits = coreNames.filter((n) => n.startsWith(line));
       if (coreHits.length > 0) return [coreHits, line];
       const allHits = allKeys.filter((n) => n.startsWith(line));

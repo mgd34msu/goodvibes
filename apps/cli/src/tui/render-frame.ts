@@ -120,8 +120,8 @@ export function getActiveSlashCompletions(s: TuiSessionState): SlashCompletionOv
         summary: p.summary.trim() || (p.pluginId ? `Plugin command (${p.pluginId})` : 'Plugin command'),
       });
     }
-    const { rights } = s.client.getState();
-    const commands = s.commands.filter(({ name }) => hasCommand(rights, name));
+    const reach = s.client.getState();
+    const commands = s.commands.filter(({ name }) => hasCommand(reach, name));
     const allCandidates: readonly SlashCandidate[] = [...commands, ...pluginCandidates];
     let pool: SlashCandidate[];
     if (partial.length === 0) {
@@ -645,7 +645,7 @@ function buildWorkspaceModalLayerUncached(
       sessions: shownSessions(wm),
       screens: screenRows(wm),
       assistant: s.assistant.listed(s),
-      canImport: opensHere(s.client.getState().rights, s.deps.sshActive === true, 'import'),
+      canImport: opensHere(s.client.getState(), s.deps.sshActive === true, 'import'),
       archivedCount: archivedToShow(wm),
       isArchive: wm.isArchive,
       count: sessionsCount(wm),

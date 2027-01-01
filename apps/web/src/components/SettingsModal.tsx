@@ -40,7 +40,8 @@ import { useOnChange } from '../lib/use-on-change.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from '../lib/permission-mode-guard.ts';
 import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
 import { isRead, isUpToDate, useReadings } from '../lib/use-readings.ts';
-import { hasSettings, mayDoEverything } from '../lib/rights.ts';
+import { MACHINE_PAGE_MODULES } from '../lib/page-modules.ts';
+import { hasSettings, isSwitchedOff, mayDoEverything } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -93,6 +94,7 @@ const AssistantSettings = lazy(() =>
 const DiagnosticsPanel = lazy(() =>
   import('./DiagnosticsPanel.tsx').then((m) => ({ default: m.DiagnosticsPanel })),
 );
+const RunningHooks = lazy(() => import('./HooksPanel.tsx').then((m) => ({ default: m.RunningHooks })));
 const PluginsManagerTab = lazy(() =>
   import('./PluginsManagerTab.tsx').then((m) => ({ default: m.PluginsManagerTab })),
 );
@@ -169,9 +171,10 @@ export function SettingsModal(props: {
   const [wantedSection, setSection] = useState<SettingsSection>(props.initialSection ?? 'harnesses');
   const { rights } = state;
   const isEverythingHere = mayDoEverything(rights);
-  const section = hasSettings(rights, wantedSection) ? wantedSection : 'appearance';
+  const section = hasSettings(state, wantedSection) ? wantedSection : isEverythingHere ? 'modules' : 'appearance';
   const hasStored = mayCall(rights, 'settings.get');
-  const hasVoice = hasStored && mayCall(rights, 'voice.providers');
+  const isVoiceOff = isSwitchedOff(state, MACHINE_PAGE_MODULES.voice);
+  const hasVoice = hasStored && mayCall(rights, 'voice.providers') && !isVoiceOff;
   const sectionMeta = sectionMetaFor({ hasVoice, hasImport: isEverythingHere });
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const notifyRpcErr = (err: unknown): void => {
@@ -480,7 +483,10 @@ export function SettingsModal(props: {
 
   const isPairingOff = isRead(readings['modules']) && modules.some(({ id, enabled }) => id === 'mod-remote-access' && !enabled);
   const q = search.trim().toLowerCase();
-  const filteredModules = modules.filter((m) => !q || m.name.toLowerCase().includes(q) || m.description.toLowerCase().includes(q) || m.id.includes(q));
+  // Those that are always on come last
+  const filteredModules = modules
+    .filter((m) => !q || m.name.toLowerCase().includes(q) || m.description.toLowerCase().includes(q) || m.id.includes(q))
+    .sort((a, b) => Number(a.builtIn) - Number(b.builtIn));
   const { initialRow } = props;
   const wantedProgram = initialRow === undefined ? undefined : programOfKey(initialRow);
   const isPartWanted = initialRow === 'keys' || initialRow === 'local' || initialRow === 'decision-model';
@@ -493,7 +499,7 @@ export function SettingsModal(props: {
   );
 
   const activeMeta = sectionMeta[section];
-  const searchable = [...SETTINGS_SEARCH_INDEX, ...(state.copiedHome ? [COPIED_HOME_SEARCH] : [])].filter((entry) => hasSettings(rights, entry.section));
+  const searchable = [...SETTINGS_SEARCH_INDEX, ...(state.copiedHome ? [COPIED_HOME_SEARCH] : [])].filter((entry) => hasSettings(state, entry.section));
 
   const settingsBackdrop = (
     <div ref={backdropRef} className="gv-modal-backdrop gv-settings-backdrop" onClick={onClose}>
@@ -521,7 +527,7 @@ export function SettingsModal(props: {
               ['appearance', Palette],
               ['diagnostics', Activity],
               ['migration', Upload],
-            ] as const).filter(([id]) => hasSettings(rights, id)).map(([id, Icon]) => {
+            ] as const).filter(([id]) => hasSettings(state, id)).map(([id, Icon]) => {
               const count = id === 'providers' ? providers.length : modules.length;
               const label = (id === 'providers' || id === 'modules') && isRead(readings[id])
                 ? `${sectionMeta[id].title} (${count})`
@@ -968,7 +974,7 @@ export function SettingsModal(props: {
                 <div className="gv-card">
                   <strong>Rules{isRead(readings['rules']) ? ` (${rules.length})` : ''}</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
-                    What is always allowed or always refused, without asking you. An answer you keep on a card becomes a rule too.
+                    What GoodVibes' own agent is always allowed or always refused, without asking you. An answer you keep on a card becomes a rule too. Programs such as Claude Code and Codex go by rules of their own.
                   </div>
                   <div className="gv-row-wrap" style={{ alignItems: 'end' }}>
                     <select aria-label="Allow or refuse" className="gv-select" value={ruleAction} onChange={(e) => setRuleAction(e.target.value as 'allow' | 'deny')}>
@@ -1211,7 +1217,7 @@ export function SettingsModal(props: {
             )}</Tab>
             {section === 'voice' && !hasVoice && (
               <div className="gv-dest-stack">
-                <WakeWord writer="The speech service GoodVibes uses" onNotify={onNotify} />
+                <WakeWord writer={isVoiceOff ? 'This browser' : 'The speech service GoodVibes uses'} onNotify={onNotify} />
               </div>
             )}
 
@@ -1284,6 +1290,7 @@ export function SettingsModal(props: {
 
             <Tab id="plugins" shown={section}>{section === 'plugins' && (
               <Suspense fallback={<div className="gv-lazy-fallback">Loading…</div>}>
+                <RunningHooks client={client} isConnected={state.connection === 'connected'} onNotify={onNotify} />
                 <PluginsManagerTab
                   client={client}
                   connected={state.connection === 'connected'}

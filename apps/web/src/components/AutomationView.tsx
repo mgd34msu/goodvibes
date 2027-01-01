@@ -35,6 +35,7 @@ import { usePlaceState } from '../lib/page-state.ts';
 import { folderPlaces, projectPlaces, useProjectOfForm } from '../lib/form-project.ts';
 import { useModelFailure } from '../lib/use-model-failure.ts';
 import { countOf, isRead, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
+import { AUTOMATION_MODULES } from '../lib/page-modules.ts';
 import { pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -74,21 +75,6 @@ export type AutomationSubTab =
   | 'azure-devops'
   | 'linear'
   | 'jira';
-
-const AUTO_MOD: Record<AutomationSubTab, string> = {
-  workflows: 'mod-workflows',
-  schedules: 'mod-schedules',
-  triggers: 'mod-triggers',
-  watchers: 'mod-watchers',
-  ci: 'mod-ci-watch',
-  hooks: 'mod-hooks',
-  gitlab: 'forge-gitlab',
-  forgejo: 'forge-forgejo',
-  bitbucket: 'forge-bitbucket',
-  'azure-devops': 'forge-azure-devops',
-  linear: 'tracker-linear',
-  jira: 'tracker-jira',
-};
 
 const TAB_CALLS: PageCalls<AutomationSubTab> = {
   workflows: 'workflows.list',
@@ -194,8 +180,8 @@ export function AutomationView(props: {
   const { client, hostId = 'default', state, activeProjectId, activeCwd, initialTab, wanted, onOpenChat, onNotify } = props;
   const madeHere = activeProjectId ? { from: { projectId: activeProjectId } } : {};
   const [wantedTab, setTab] = usePlaceState<AutomationSubTab>('automation', initialTab ?? 'workflows');
-  const isHere = pagesFor(state.rights, TAB_CALLS);
-  const tab = pageFor(state.rights, TAB_CALLS, wantedTab);
+  const isHere = pagesFor(state, TAB_CALLS, AUTOMATION_MODULES);
+  const tab = pageFor(state, TAB_CALLS, wantedTab, AUTOMATION_MODULES);
   useOnNew([wanted], () => {
     const asked = wanted?.tab;
     if (asked === 'ci' || asked === 'schedules') setTab(asked);
@@ -341,7 +327,7 @@ export function AutomationView(props: {
       }, why);
     } else if (tab !== 'schedules' && tab !== 'hooks') {
       await read<{ modules: ReadonlyArray<{ id: string; enabled: boolean }> }>('modules', 'modules.list', {}, ({ modules }) => {
-        if (!modules.find(({ id }) => id === AUTO_MOD[tab])?.enabled) setOffTab(tab);
+        if (!modules.find(({ id }) => id === AUTOMATION_MODULES[tab])?.enabled) setOffTab(tab);
       });
     }
   };
@@ -395,7 +381,7 @@ export function AutomationView(props: {
           key={tab}
           client={client}
           call={(method, params) => client.call(method, params)}
-          moduleId={AUTO_MOD[tab]}
+          moduleId={AUTOMATION_MODULES[tab]}
           onOn={() => {
             setOffTab(undefined);
             void loadTab();

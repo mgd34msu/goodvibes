@@ -1,5 +1,5 @@
 import {
-  approvalChoices, approvalsIn, approvedText, limitedLine, listedChats, modeOfChat, scopeText, unofferedApprovalText, type ClientRuntimeState, type GoodVibesClient,
+  approvalChoices, approvalsIn, approvedText, listedChats, modeOfChat, scopeText, unofferedApprovalText, type ClientRuntimeState, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
 import {
@@ -39,7 +39,7 @@ import {
   type SlashCommandContext,
 } from '../commands.ts';
 import type { OpenHost } from '../host-connection.ts';
-import { hasCommand } from '../restricted-connection.ts';
+import { whyNoCommand } from '../restricted-connection.ts';
 import { sendMessage, type FileToSend, type MessageHooks } from '../send-message.ts';
 import { shellContext, ShellOutputs } from '../shell-command-context.ts';
 import { withMentionedFiles, writeFilesOf } from '../file-mentions.ts';
@@ -542,9 +542,11 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       const [cmdName, ...rest] = trimmed.slice(1).split(/\s+/);
       const typed = trimmed.slice(1 + (cmdName?.length ?? 0)).trim();
       const cmd = cmdName ? slashMap.get(cmdName.toLowerCase()) : undefined;
-      const { rights } = activeClient.getState();
-      if (cmd && rights && !hasCommand(rights, cmd.name)) {
-        hooks.out(`${limitedLine(rights)}\n`);
+      const reach = activeClient.getState();
+      const { rights } = reach;
+      const why = cmd && whyNoCommand(reach, cmd.name);
+      if (why) {
+        hooks.out(`${why}\n`);
         return;
       }
       if (!cmd) {

@@ -10,6 +10,7 @@ import { VOICE_CHOICE_WORDS } from '@goodvibes/client-runtime/speech-voices';
 import { answeringLine, programsOfChat } from '@goodvibes/client-runtime/voice-pipeline';
 import { firstChars, type AssistantAbout, type AssistantItem, type AssistantLook, type AssistantSettings, type AssistantState } from '@goodvibes/contracts';
 import { ASSISTANT_MANNERS, ASSISTANT_MODULE, ASSISTANT_NAME, BRIEFING_TIME, FIRST_LOOK, isOpenItem, MAX_ASSISTANT_NAME } from '@goodvibes/contracts/assistant-calls';
+import { hasScreen } from '../restricted-connection.ts';
 import { openAnsweringScreen } from './answering-screen.ts';
 import { openAbout } from './assistant-about.ts';
 import type { ChosenAtFirst } from './assistant-state.ts';
@@ -437,6 +438,8 @@ class AssistantScreen extends PagesScreen<Page> {
     const { settings } = state;
     const { look, manner, character, instructions, voice, looksAt, channels, briefingTime, mainMachine } = settings;
     const inCalls = Object.values(settings.answering ?? {});
+    const reach = this.client.getState();
+    const hasVoice = hasScreen(reach, 'speech');
     return {
       title: 'Customize',
       lines: [],
@@ -448,26 +451,26 @@ class AssistantScreen extends PagesScreen<Page> {
         this.field({
           id: 'instructions', label: ASSISTANT_WORDS.instructions, value: instructions, help: `${ASSISTANT_WORDS.aboutInstructions} ${ASSISTANT_WORDS.instructionsExample}`, whenEmpty: 'if you like', isLong: true,
         }, (text) => this.change({ instructions: text })),
-        { id: 'voice', label: `${VOICE_CHOICE_WORDS.title}…`, detail: voice ? `One of ${speechServiceName(voice.service)}` : 'The voice of all other chats', run: () => this.openVoice(voice) },
+        ...(!hasVoice ? [] : [{ id: 'voice', label: `${VOICE_CHOICE_WORDS.title}…`, detail: voice ? `One of ${speechServiceName(voice.service)}` : 'The voice of all other chats', run: () => this.openVoice(voice) },
         {
           id: 'answering',
           label: `${ASSISTANT_WORDS.inCalls}…`,
           detail: inCalls.length > 1 ? `Chosen for ${inCalls.length} programs` : answeringLine(inCalls[0], ASSISTANT_WORDS.asInCalls),
           run: () => this.openAnswering(state),
-        },
+        }]),
         ...headed('What it does by itself', [
           this.worksRow(settings),
           ...this.briefing(briefingTime, (time) => this.change({ briefingTime: time })),
           { id: 'brief', label: ASSISTANT_WORDS.briefNow, run: () => this.briefNow() },
         ]),
         ...headed('What it looks at', this.parts.looksAtRows(looksAt, (chosen) => this.change({ looksAt: chosen }))),
-        ...headed(WRITES_TO, this.parts.hasNoChannel
+        ...headed(WRITES_TO, !hasScreen(reach, 'channels') ? [] : this.parts.hasNoChannel
           ? [{ id: 'channels', label: 'Set Up a Channel…', detail: 'Telegram, Slack and more', run: () => void this.actions.openWorkspaceModal('channels') }]
           : this.parts.channelRows(channels, (channel) => this.open({ at: 'channel', channel }))),
         ...headed('Where it is', (this.group?.machines.length ?? 0) > 1 ? [{
           id: 'machine', label: `${ASSISTANT_WORDS.mainMachine}…`, detail: this.group?.machines.find(({ id }) => id === mainMachine)?.name, run: () => this.open({ at: 'machine' }),
         }] : []),
-        ...headed('What it knows', [
+        ...headed('What it knows', !hasScreen(reach, 'memory') ? [] : [
           { id: 'memory', label: `${ASSISTANT_WORDS.memory}…`, detail: 'What it and all chats know of you', run: () => void this.actions.openWorkspaceModal('memory') },
         ]),
       ],

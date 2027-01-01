@@ -134,7 +134,8 @@ import {
   usePluginSlashSuggestions,
   useProgramSlashSuggestions,
 } from '../lib/plugin-slash-commands.ts';
-import { mayDoEverything } from '../lib/rights.ts';
+import { MACHINE_PAGE_MODULES } from '../lib/page-modules.ts';
+import { isSwitchedOff, mayDoEverything } from '../lib/rights.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
 import { saveFile } from '../lib/save-file.ts';
@@ -341,12 +342,14 @@ export function ChatView(props: {
   const storeElsewhere = useElsewhereLine(effectiveStore, activeSessionId);
   const storeServiceId = useClientStore(effectiveStore, (known) => known.serviceId);
   const storeRights = useClientStore(effectiveStore, (known) => known.rights);
+  const storeModulesOff = useClientStore(effectiveStore, (known) => known.modulesOff);
   const storeIsLoaded = useClientStore(effectiveStore, (known) => known.isLoaded);
   // The app opens none of the assistant's own by itself.
   const storeHasChats = useClientStore(effectiveStore, (known) => listedChats(known).length > 0);
 
   const connection = stateProp ? stateProp.connection : storeConnection;
   const rights = stateProp ? stateProp.rights : storeRights;
+  const modulesOff = stateProp ? stateProp.modulesOff : storeModulesOff;
   const hasEverything = mayDoEverything(rights);
   const isTouch = useTouch();
   const withKey = useWithKey();
@@ -1007,8 +1010,8 @@ export function ChatView(props: {
   );
   const programSlashSuggestions = useProgramSlashSuggestions(client, connection, activeSessionId, composer.trimStart().startsWith('/'));
   const allSlashSuggestions = useMemo(
-    () => mergeSlashSuggestions(mergeSlashSuggestions(builtinSlashSuggestions(rights), pluginSlashSuggestions), programSlashSuggestions),
-    [rights, pluginSlashSuggestions, programSlashSuggestions],
+    () => mergeSlashSuggestions(mergeSlashSuggestions(builtinSlashSuggestions({ rights, modulesOff }), pluginSlashSuggestions), programSlashSuggestions),
+    [rights, modulesOff, pluginSlashSuggestions, programSlashSuggestions],
   );
 
   const slashMatches = useMemo(() => {
@@ -1529,7 +1532,7 @@ export function ChatView(props: {
 
   const shortModelLabel = useMemo(() => {
     const raw = acpSelection(activeSession?.model).model?.trim();
-    if (!raw) return activeDriverId === 'native' ? 'Choose a model' : 'Its own model';
+    if (!raw) return activeDriverId === 'native' ? 'Automatic' : 'Its own model';
     const slashIdx = raw.lastIndexOf('/');
     return slashIdx >= 0 ? raw.slice(slashIdx + 1) : raw;
   }, [activeDriverId, activeSession?.model]);
@@ -2372,16 +2375,18 @@ export function ChatView(props: {
               >
                 {recording ? <MicOff size={15} /> : <Mic size={15} />}
               </button>
-              <button
-                type="button"
-                className={`gv-icon-btn ${isOnCall ? 'active' : ''}`}
-                title={isOnCall ? 'End the call' : 'Call: talk, and hear the answers'}
-                aria-label={isOnCall ? 'End the call' : 'Call'}
-                disabled={!client}
-                onClick={toggleCall}
-              >
-                {isOnCall ? <PhoneOff size={15} /> : <Phone size={15} />}
-              </button>
+              {(isOnCall || !isSwitchedOff({ modulesOff }, MACHINE_PAGE_MODULES.voice)) && (
+                <button
+                  type="button"
+                  className={`gv-icon-btn ${isOnCall ? 'active' : ''}`}
+                  title={isOnCall ? 'End the call' : 'Call: talk, and hear the answers'}
+                  aria-label={isOnCall ? 'End the call' : 'Call'}
+                  disabled={!client}
+                  onClick={toggleCall}
+                >
+                  {isOnCall ? <PhoneOff size={15} /> : <Phone size={15} />}
+                </button>
+              )}
               {speakingActive && (
                 <button
                   type="button"
@@ -2469,7 +2474,7 @@ export function ChatView(props: {
                 type="button"
                 className="gv-composer-model-btn"
                 title={activeDriverId === 'native'
-                  ? `Model: ${activeSession?.model || 'none chosen'} · Reasoning: ${reasoningEffort}`
+                  ? `Model: ${activeSession?.model || 'picked automatically'} · Reasoning: ${reasoningEffort}`
                   : `Model: ${acpSelection(activeSession?.model).model || `${programName}'s own default`}`}
                 onClick={() => setModelPickerOpen(true)}
               >

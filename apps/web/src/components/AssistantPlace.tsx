@@ -6,6 +6,8 @@ import type { AssistantState } from '@goodvibes/contracts';
 import { unseenOf, useAssistant, type AssistantHere } from '../lib/assistant-state.ts';
 import { useActiveClientStore, useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { lazy } from '../lib/lazy-part.ts';
+import { hasDestination } from '../lib/rights.ts';
+import { useActiveState } from '../lib/use-changes.ts';
 import { AssistantFace, type FaceMood } from './AssistantFace.tsx';
 
 const AssistantCall = lazy(() => import('./AssistantCall.tsx').then((m) => ({ default: m.AssistantCall })));
@@ -89,8 +91,10 @@ function Head({ here, store }: { readonly here: AssistantHere; readonly store: C
  */
 export function AssistantInBar({ shows, isListOpen = false }: { readonly shows: 'who' | 'tools' | 'place'; readonly isListOpen?: boolean }) {
   const here = useAssistant();
+  const isHere = useActiveState((state) => hasDestination(state, 'assistant'));
   const store = useActiveClientStore();
   if (!here || !store) return null;
+  if (!isHere && shows === 'place') return null;
   if (shows === 'who') return <Head here={here} store={store} />;
   if (shows === 'tools') return <Tools here={here} isListOpen={isListOpen} />;
   return <Place here={here} store={store} where="top" isActive={false} />;

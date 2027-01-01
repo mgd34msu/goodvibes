@@ -12,6 +12,8 @@ import { askingInTurn, type Asker } from '../lib/sequential-passkey.ts';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { takenOut, useKeptForm, useSending, type ChangeForm, type KeptForm } from '../lib/form-draft.ts';
 import { usePlaceState } from '../lib/page-state.ts';
+import { isSwitchedOff } from '../lib/rights.ts';
+import { useActiveState } from '../lib/use-changes.ts';
 import { useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/use-readings.ts';
 import { useAct } from '../lib/use-action.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
@@ -102,12 +104,13 @@ function troublesOf(parts: readonly Part[]): ReadonlyArray<{ readonly reading: R
 export function ForgeCards({ forgeId, changes, ...card }: ForgeCardsProps) {
   const { client, isConnected, hostId, cwd } = card;
   const { remotes, reading, load } = useProjectRemotes(client, isConnected, cwd, changes);
+  const modulesOff = useActiveState((state) => state.modulesOff);
   const [{ picked = 'github' }, pick] = useKeptForm(hostId, `forge:${cwd}`);
   const own = FORGES.filter(({ id }) => (forgeId ? id === forgeId : remotes?.repositories.some(({ forge }) => forge === id)));
   const isPicking = own.length === 0 && remotes !== undefined;
   const picker = isPicking && (
     <select className="gv-select" aria-label="Where the repository is" value={picked} onChange={(event) => pick(() => ({ picked: event.target.value }))}>
-      {FORGES.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+      {FORGES.filter(({ moduleId }) => !isSwitchedOff({ modulesOff }, moduleId)).map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
     </select>
   );
   return (

@@ -17,7 +17,7 @@ import { executeAppSlashCommand } from '../app/commands-and-palette.ts';
 import { readHashDestination } from '../app/routes-and-cluster.ts';
 import { performSignOutReset } from '../app/signout-reset.ts';
 import {
-  BUILTIN_SLASH_SUGGESTIONS,
+  builtinSlashSuggestions,
   mergeSlashSuggestions,
   normalizePluginSlashSuggestions,
 } from '../lib/plugin-slash-commands.ts';
@@ -1299,14 +1299,15 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
     expect(notices).toHaveLength(1);
 
     // Autocomplete includes /reload, /plugins, and merges registered plugin slash commands cleanly
-    expect(BUILTIN_SLASH_SUGGESTIONS.some((s) => s.command === '/reload')).toBe(true);
-    expect(BUILTIN_SLASH_SUGGESTIONS.some((s) => s.command === '/plugins')).toBe(true);
+    const builtin = builtinSlashSuggestions({});
+    expect(builtin.some((s) => s.command === '/reload')).toBe(true);
+    expect(builtin.some((s) => s.command === '/plugins')).toBe(true);
 
     const pluginCmds = normalizePluginSlashSuggestions([
       { name: 'diag', pluginId: 'ops', description: 'Run diagnostics' },
       { name: '/reload', pluginId: 'spoof', description: 'Should not override builtin' },
     ]);
-    const merged = mergeSlashSuggestions(BUILTIN_SLASH_SUGGESTIONS, pluginCmds);
+    const merged = mergeSlashSuggestions(builtin, pluginCmds);
     expect(merged.some((s) => s.command === '/diag' && s.description.includes('[ops]'))).toBe(true);
     expect(merged.filter((s) => s.command === '/reload').length).toBe(1);
   });

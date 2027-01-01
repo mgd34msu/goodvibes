@@ -1,7 +1,6 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import {
-  BOOKMARKS_MODULE,
   changeBookmark,
   deleteBookmark,
   listTemplates,
@@ -25,7 +24,8 @@ import { lazy } from '../lib/lazy-part.ts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { usePlaceState } from '../lib/page-state.ts';
 import { countOf, isRead, isUpToDate, useListReading, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/use-readings.ts';
-import { mayDoEverything, pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
+import { LIBRARY_MODULES } from '../lib/page-modules.ts';
+import { LIBRARY_CALLS, mayDoEverything, pageFor, pagesFor } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-list-overlay.ts';
@@ -63,7 +63,7 @@ const EcosystemOpsPanel = lazy(() =>
   import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
 );
 
-type LibraryTab = 'memory' | 'knowledge' | 'skills' | 'templates' | 'bookmarks';
+type LibraryTab = keyof typeof LIBRARY_MODULES;
 
 interface SkillItem {
   readonly id: string;
@@ -80,22 +80,6 @@ interface SkillItem {
 }
 /** A project can have a skill with the id of one for all projects. */
 const skillKey = (skill: SkillItem): string => `${skill.project ?? ''}:${skill.id}`;
-
-const TAB_MODULE: Record<LibraryTab, string> = {
-  memory: 'mod-memory',
-  knowledge: 'mod-knowledge',
-  skills: 'mod-skills',
-  templates: 'mod-templates',
-  bookmarks: BOOKMARKS_MODULE,
-};
-
-const TAB_CALLS: PageCalls<LibraryTab> = {
-  memory: 'memory.list',
-  knowledge: 'knowledge.list',
-  skills: 'full',
-  templates: 'templates.list',
-  bookmarks: 'full',
-};
 
 const WHEN_OFF: Record<LibraryTab, string> = {
   memory: 'The memory is switched off.',
@@ -121,8 +105,8 @@ export function LibraryView(props: {
   const { client, state, activeCwd, onNotify, onInsertPrompt } = props;
   const [wantedTab, setTab] = usePlaceState<LibraryTab>('library', 'memory');
   useAskedFor('library', () => setTab('memory'));
-  const isHere = pagesFor(state.rights, TAB_CALLS);
-  const tab = pageFor(state.rights, TAB_CALLS, wantedTab);
+  const isHere = pagesFor(state, LIBRARY_CALLS, LIBRARY_MODULES);
+  const tab = pageFor(state, LIBRARY_CALLS, wantedTab, LIBRARY_MODULES);
 
   /** The search whose similar memories were asked for with a press. What is only typed is looked for by its words, which asks no model. */
   const [similarTo, setSimilarTo] = usePlaceState('typed.memory.similarTo', '');
@@ -504,9 +488,7 @@ export function LibraryView(props: {
         <div>
           <h2><BookOpen size={18} /> Library</h2>
           <div className="gv-muted">
-            {mayDoEverything(state.rights)
-              ? 'What GoodVibes remembers and knows, skills, prompts you use again, and bookmarks.'
-              : 'What GoodVibes remembers and knows, and prompts you use again.'}
+            What GoodVibes can draw on in every chat.
           </div>
         </div>
         <div className="gv-row-wrap">
@@ -529,7 +511,7 @@ export function LibraryView(props: {
           key={tab}
           client={client}
           call={(method, params) => client.call(method, params)}
-          moduleId={TAB_MODULE[tab]}
+          moduleId={LIBRARY_MODULES[tab]}
           onOn={() => void loadActive()}
           onError={notifyRpcErr}
         >

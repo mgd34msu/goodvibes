@@ -1,11 +1,12 @@
 /** The user's machines and what GoodVibes uses on them and around them, each on a page of its own. */
 import { Suspense } from 'react';
 import { Cloud, Globe, KeyRound, Link2, Mic, Network, Server, Terminal } from 'lucide-react';
-import type { ClientRuntimeState } from '@goodvibes/client-runtime';
+import { MACHINE_GROUP_MODULE, type ClientRuntimeState } from '@goodvibes/client-runtime';
 import { lazy } from '../lib/lazy-part.ts';
+import { MACHINE_PAGE_MODULES } from '../lib/page-modules.ts';
 import { usePlaceState } from '../lib/page-state.ts';
 import type { Machine } from '../lib/pooled-machines.ts';
-import { pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
+import { isSwitchedOff, pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import type { ScreenPart } from '../lib/use-client-calls.ts';
 import { useOnNew } from '../lib/use-on-change.ts';
 import type { WayIn } from '../lib/work-deeplink.ts';
@@ -34,7 +35,9 @@ const PAGES = [
   ['onepassword', '1Password', KeyRound],
 ] as const;
 
-const PAGE_CALLS: PageCalls<(typeof PAGES)[number][0]> = {
+type Page = (typeof PAGES)[number][0];
+
+const PAGE_CALLS: PageCalls<Page> = {
   machines: 'full',
   ssh: 'full',
   links: 'full',
@@ -61,24 +64,27 @@ export function InfraView({ state, connections, asked, ...part }: ScreenPart & {
   readonly asked?: { readonly page: WayIn; readonly seq?: number | undefined } | undefined;
 }) {
   const [wantedPage, setPage] = usePlaceState<(typeof PAGES)[number][0]>('infra', 'machines');
-  const page = pageFor(state.rights, PAGE_CALLS, wantedPage);
+  const pages = PAGES.filter(([id]) => pagesFor<Page>(state, PAGE_CALLS, MACHINE_PAGE_MODULES)(id));
+  const page = pageFor<Page>(state, PAGE_CALLS, wantedPage, MACHINE_PAGE_MODULES);
   useOnNew([asked?.seq], () => {
     if (asked) setPage(asked.page);
   });
   const { machines, activeEnvironmentId, others, onSelectEnvironment, onDisconnectEnvironment } = connections;
   return (
     <div className="gv-dest-stack">
-      <div className="gv-row-wrap" role="group" aria-label="Machines and what is on them">
-        {PAGES.filter(([id]) => pagesFor(state.rights, PAGE_CALLS)(id)).map(([id, label, Icon]) => (
-          <button key={id} type="button" className={`gv-btn ${page === id ? 'gv-btn-accent' : ''}`} aria-pressed={page === id} onClick={() => setPage(id)}>
-            <Icon size={13} /> {label}
-          </button>
-        ))}
-      </div>
+      {pages.length > 1 && (
+        <div className="gv-row-wrap" role="group" aria-label="Machines and what is on them">
+          {pages.map(([id, label, Icon]) => (
+            <button key={id} type="button" className={`gv-btn ${page === id ? 'gv-btn-accent' : ''}`} aria-pressed={page === id} onClick={() => setPage(id)}>
+              <Icon size={13} /> {label}
+            </button>
+          ))}
+        </div>
+      )}
       <Tab id="machines" shown={page}>
         <div className="gv-dest-grid">
           <ConnectedHosts hosts={machines} currentId={activeEnvironmentId} onSwitch={onSelectEnvironment} onDisconnect={onDisconnectEnvironment} onNotify={part.onNotify} />
-          <MachineGroup {...part} others={others} changes={state.listChanges?.['machines']} />
+          {!isSwitchedOff(state, MACHINE_GROUP_MODULE) && <MachineGroup {...part} others={others} changes={state.listChanges?.['machines']} />}
         </div>
       </Tab>
       <Tab id="ssh" shown={page}>

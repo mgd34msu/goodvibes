@@ -1,7 +1,7 @@
 /** The list of sessions. Those whose messages hold the typed words come page by page, while the list is scrolled. */
 import { foundText, listedChats, placeChat, searchChats, searchProblem, whyNotDone, type ClientRuntimeState } from '@goodvibes/client-runtime';
 import { unrefTimer, type FoundChat } from '@goodvibes/contracts';
-import { opensHere } from '../restricted-connection.ts';
+import { opensHere, type Reach } from '../restricted-connection.ts';
 import { CHAT_SCREENS, filterSessionModalEntries, type ChatScreen, type SessionModalEntry } from './modals.ts';
 import { failure } from './modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -24,9 +24,9 @@ export interface FoundInMessages {
   readonly ending: AbortController;
 }
 
-type Known = Pick<ClientRuntimeState, 'sessions' | 'assistantProject' | 'loadedSessions' | 'olderMessagesBySession' | 'messagesBySession' | 'rights'>;
+type Known = Pick<ClientRuntimeState, 'sessions' | 'assistantProject' | 'loadedSessions' | 'olderMessagesBySession' | 'messagesBySession' | 'modulesOff' | 'rights'>;
 
-export function sessionEntries(known: Omit<Known, 'rights'>): SessionModalEntry[] {
+export function sessionEntries(known: Omit<Known, 'modulesOff' | 'rights'>): SessionModalEntry[] {
   const { loadedSessions, olderMessagesBySession, messagesBySession } = known;
   const sessions = listedChats(known);
   const ids = new Set(sessions.map(({ id }) => id));
@@ -48,13 +48,13 @@ export function sessionEntries(known: Omit<Known, 'rights'>): SessionModalEntry[
 }
 
 /** The screens about chats that open on this connection. */
-export const chatScreens = ({ rights }: Pick<ClientRuntimeState, 'rights'>, isOverSsh: boolean): readonly ChatScreen[] =>
-  CHAT_SCREENS.filter((kind) => opensHere(rights, isOverSsh, kind));
+export const chatScreens = (reach: Reach, isOverSsh: boolean): readonly ChatScreen[] =>
+  CHAT_SCREENS.filter((kind) => opensHere(reach, isOverSsh, kind));
 
 /** Shows in the open list what was made, renamed, moved up or deleted since. The selection stays on its session. */
 export function followSessions(tui: Pick<TuiSessionState, 'activeWorkspaceModal' | 'deps'>, now: Known, before: Known): void {
   const wm = tui.activeWorkspaceModal;
-  if (wm?.kind === 'sessions' && (now.sessions !== before.sessions || now.rights !== before.rights)) showNow(tui, wm, now);
+  if (wm?.kind === 'sessions' && (now.sessions !== before.sessions || now.rights !== before.rights || now.modulesOff !== before.modulesOff)) showNow(tui, wm, now);
 }
 
 function showNow(tui: Pick<TuiSessionState, 'deps'>, wm: SessionsModal, now: Known): void {

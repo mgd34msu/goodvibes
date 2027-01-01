@@ -15,7 +15,8 @@ import { lazy } from '../lib/lazy-part.ts';
 import { useOtherMachines, useOutsideAgents } from '../lib/machines.ts';
 import { usePlaceState } from '../lib/page-state.ts';
 import { projectPlaces, useProjectOfForm } from '../lib/form-project.ts';
-import { mayDoEverything, pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
+import { WORK_MODULES } from '../lib/page-modules.ts';
+import { isSwitchedOff, mayDoEverything, pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -112,8 +113,8 @@ export function WorkView(props: {
   const [wantedSubTab, setSubTab] = usePlaceState<WorkSubTab>('work', () => requestedTab ?? (focusApprovalId ? 'approvals' : 'contracts'));
   const { pageRef, wanted } = useAskedTab('work', () => setSubTab('automation'));
   const isEverythingHere = mayDoEverything(state.rights);
-  const subTabs = SUB_TABS.filter(pagesFor(state.rights, SUB_TAB_CALLS));
-  const subTab = pageFor(state.rights, SUB_TAB_CALLS, wantedSubTab);
+  const subTabs = SUB_TABS.filter(pagesFor<WorkSubTab>(state, SUB_TAB_CALLS, WORK_MODULES));
+  const subTab = pageFor<WorkSubTab>(state, SUB_TAB_CALLS, wantedSubTab, WORK_MODULES);
   const otherMachines = useOtherMachines(
     client, state.connection === 'connected', state.listChanges?.machines, subTab === 'fleet' && state.fleet.some(({ hostNodeId }) => hostNodeId),
   );
@@ -483,9 +484,7 @@ export function WorkView(props: {
         <div>
           <h2><Briefcase size={18} /> Work</h2>
           <div className="gv-muted">
-            {subTabs.includes('contracts')
-              ? `Contracts that several agents try, automations,${subTabs.includes('approvals') ? ' what waits for your answer,' : ''} running agents and what they used.`
-              : `${subTabs.includes('approvals') ? 'What waits for your answer, the' : 'The'} running agents and what they used.`}
+            {`${subTabs.includes('approvals') ? 'What waits for your answer, the' : 'The'} running agents and what they used.`}
           </div>
         </div>
         <div className="gv-row-wrap">
@@ -898,7 +897,7 @@ export function WorkView(props: {
           <Suspense fallback={<div className="gv-card gv-muted">Loading the usage history…</div>}>
             <UsagePage machines={usageMachines} onOpenConversation={onOpenConversation} onNotify={onNotify} />
           </Suspense>
-          {!mayCall(state.rights, 'support.bundle') ? null : !observeEnabled ? (
+          {!mayCall(state.rights, 'support.bundle') || isSwitchedOff(state, 'mod-observe') ? null : !observeEnabled ? (
             <div className="gv-card">
               <strong>The file for support needs the module “Measurements”, which is switched off.</strong>
               <button type="button" className="gv-btn gv-btn-accent" onClick={() => void enableMod('mod-observe')}>

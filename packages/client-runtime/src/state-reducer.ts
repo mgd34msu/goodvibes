@@ -109,6 +109,8 @@ export interface ClientRuntimeState {
   readonly approvals: readonly ApprovalRecord[];
   readonly pendingSecretPrompts: readonly OneUseSecretPromptRecord[];
   readonly failedModules?: readonly FailedModule[] | undefined;
+  /** The modules that are switched off. Nothing of them is shown but in the list of modules. */
+  readonly modulesOff?: readonly string[] | undefined;
   /** Set when this installation is a copy of one that goes on. */
   readonly copiedHome?: CopiedHome | undefined;
   /** The questions, lines and widgets of plugins. The service sends all of it anew to each connection. */
@@ -465,6 +467,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     approvals: snap.approvals,
     pendingSecretPrompts,
     failedModules: snap.failedModules,
+    modulesOff: snap.modulesOff,
     copiedHome: snap.copiedHome,
     // With limited rights this connection no longer hears of them.
     pluginScreen: snap.rights ? undefined : state.pluginScreen,
@@ -1797,6 +1800,8 @@ export function applySessionEvent(
       return { ...state, drivers: ev.drivers };
     case 'settings.failed_modules':
       return { ...state, failedModules: ev.failedModules };
+    case 'settings.modules_off':
+      return { ...state, modulesOff: ev.modulesOff };
     case 'settings.copied_home':
       return { ...state, copiedHome: ev.copiedHome };
     case 'service.ending':

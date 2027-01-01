@@ -6,6 +6,7 @@ import { useAskedTab } from '../lib/use-navigation-target.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { usePlaceState } from '../lib/page-state.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
+import { PLACES_MODULES } from '../lib/page-modules.ts';
 import { pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useOnNew } from '../lib/use-on-change.ts';
@@ -67,8 +68,8 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
   const wanted = asked === 'tailscale' || asked === 'cloudflare' ? 'infra' : asked;
   const [wantedTab, setTab] = usePlaceState<PlacesTab>('places', wanted ?? 'mcp');
   const { pageRef } = useAskedTab('places', (next) => setTab(TABS.find(([id]) => id === next)?.[0] ?? 'mcp'));
-  const tabs = TABS.filter(([id]) => pagesFor(state.rights, TAB_CALLS)(id));
-  const tab = pageFor(state.rights, TAB_CALLS, wantedTab);
+  const tabs = TABS.filter(([id]) => pagesFor<PlacesTab>(state, TAB_CALLS, PLACES_MODULES)(id));
+  const tab = pageFor<PlacesTab>(state, TAB_CALLS, wantedTab, PLACES_MODULES);
   const [areSchedulesOff, setSchedulesOff] = useState(false);
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const { tellError } = useClientCalls(client, onNotify, () => setSchedulesOff(false));

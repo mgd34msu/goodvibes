@@ -568,8 +568,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('help');
           return;
         }
-        const { rights } = ctx.client.getState();
-        const usable = commands.filter((c) => hasCommand(rights, c.name));
+        const reach = ctx.client.getState();
+        const usable = commands.filter((c) => hasCommand(reach, c.name));
         if (filter === 'all') {
           const lines = usable.map((c) => `  /${c.name.padEnd(14)} ${c.summary} (${c.usage})`);
           ctx.write(`All commands (${usable.length}; /menu searches them too):\n${lines.join('\n')}\n`);
@@ -887,8 +887,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'delete' && args[1]) {
-          await ctx.client.call('queue.delete', { sessionId: ctx.sessionId, itemId: args[1] });
-          ctx.write('This message will not be sent.\n');
+          const { deleted } = await ctx.client.call<{ readonly deleted: boolean }>('queue.delete', { sessionId: ctx.sessionId, itemId: args[1] });
+          ctx.write(deleted ? 'This message will not be sent.\n' : `No message ${sanitizeDisplayText(args[1])} waits to be sent. \`/queue list\` shows the ones that do.\n`);
           return;
         }
         if (args[0] === 'edit' && args[1] && args.length >= 3) {
@@ -1419,7 +1419,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'rules',
       category: 'permissions',
-      summary: 'The rules that allow or deny: see, add or remove one',
+      summary: 'The rules that allow or deny something to GoodVibes\' own agent: see, add or remove one',
       usage: '/rules [list|add <allow|deny> <tool> [workspace|always]|revoke <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'add', 'revoke'] : a[0] === 'add' && a.length === 2 ? ['allow', 'deny'] : []),
       async run(args, ctx) {

@@ -18,12 +18,11 @@ import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { ShortcutHint } from '../components/ShortcutHint.tsx';
 import type { SettingsSection } from '../components/SettingsModal.tsx';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
-import { hasDestination, hasSettings, type Rights } from '../lib/rights.ts';
+import { hasDestination, hasSettings, type Reach } from '../lib/rights.ts';
 import { MOD_KEY } from '../lib/shortcut-registry.ts';
 import type { UiTheme } from '../lib/themes.ts';
 
-export interface AppAccountMenuProps {
-  readonly rights?: Rights;
+export interface AppAccountMenuProps extends Reach {
   readonly activeProjectName: string | undefined;
   readonly connection: ClientRuntimeState['connection'];
   readonly approvalsCount: number;
@@ -111,7 +110,6 @@ function HelpMenu({ onClose, onOpenShortcuts }: { readonly onClose: () => void; 
 
 export function AppAccountMenu(props: AppAccountMenuProps) {
   const {
-    rights,
     activeProjectName,
     connection,
     approvalsCount,
@@ -133,7 +131,7 @@ export function AppAccountMenu(props: AppAccountMenuProps) {
       <div className="gv-account-menu-head">
         GoodVibes{activeProjectName ? ` · ${activeProjectName}` : ''}
       </div>
-      {hasDestination(rights, 'profile') && (
+      {hasDestination(props, 'profile') && (
         <button
           type="button"
           className="gv-nav-item"
@@ -158,7 +156,7 @@ export function AppAccountMenu(props: AppAccountMenuProps) {
         <span className="gv-row"><Settings size={14} /> Settings</span>
         <ShortcutHint>{`${MOD_KEY} ,`}</ShortcutHint>
       </button>
-      {hasSettings(rights, 'remote') && (
+      {hasSettings(props, 'remote') && (
         <button
           type="button"
           className="gv-nav-item"

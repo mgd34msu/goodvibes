@@ -28,7 +28,6 @@ import {
   NO_EXPIRY,
   otherClockText,
   OWNER_DETAILS_TOLD,
-  OWNER_MODULE,
   PurchaseList,
   purchaseActions,
   purchaseAmount,
@@ -82,20 +81,22 @@ import { OwnerNotes } from './OwnerNotes.tsx';
 import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SecretInput } from './SecretInput.tsx';
 import { ShippingAddresses, ShopLimits } from './ShopSettings.tsx';
+import { PERSONAL_MODULES } from '../lib/page-modules.ts';
+import { pageFor, PERSONAL_CALLS, personalPages } from '../lib/rights.ts';
 import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 import { Tab } from './Tab.tsx';
 
-type PersonalTab = 'mail' | 'calendar' | 'occasions' | 'checkins' | 'payments' | 'home' | 'profile';
+type PersonalTab = keyof typeof PERSONAL_MODULES;
 
 /** What each part shows, as a sentence begins with it, and what it says when it is switched off. */
-const PARTS: Readonly<Record<PersonalTab, { readonly moduleId: string; readonly what: string; readonly whenOff: string }>> = {
-  mail: { moduleId: 'mod-email', what: 'The mails', whenOff: 'Mail is switched off.' },
-  calendar: { moduleId: 'mod-calendar', what: 'The calendars', whenOff: 'The calendar is switched off.' },
-  occasions: { moduleId: 'mod-occasions', what: 'The dates', whenOff: 'Dates, plans and gift ideas are switched off.' },
-  checkins: { moduleId: 'mod-checkins', what: 'The check-ins', whenOff: 'Check-ins are switched off.' },
-  payments: { moduleId: 'mod-payments', what: 'The cards and addresses', whenOff: 'Cards and purchases are switched off.' },
-  home: { moduleId: 'mod-homeassistant', what: 'The devices', whenOff: 'Home Assistant is switched off.' },
-  profile: { moduleId: OWNER_MODULE, what: 'Your details', whenOff: 'Your profile is switched off.' },
+const PARTS: Readonly<Record<PersonalTab, { readonly what: string; readonly whenOff: string }>> = {
+  mail: { what: 'The mails', whenOff: 'Mail is switched off.' },
+  calendar: { what: 'The calendars', whenOff: 'The calendar is switched off.' },
+  occasions: { what: 'The dates', whenOff: 'Dates, plans and gift ideas are switched off.' },
+  checkins: { what: 'The check-ins', whenOff: 'Check-ins are switched off.' },
+  payments: { what: 'The cards and addresses', whenOff: 'Cards and purchases are switched off.' },
+  home: { what: 'The devices', whenOff: 'Home Assistant is switched off.' },
+  profile: { what: 'Your details', whenOff: 'Your profile is switched off.' },
 };
 
 /** These read what they show themselves. */
@@ -124,7 +125,8 @@ export function PersonalView(props: {
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
   const { client, state, hostId = 'default', onNotify } = props;
-  const [tab, setTab] = usePlaceState<PersonalTab>('personal', 'calendar');
+  const [wantedTab, setTab] = usePlaceState<PersonalTab>('personal', 'calendar');
+  const tab = pageFor(state, PERSONAL_CALLS, wantedTab, PERSONAL_MODULES);
   const { pageRef, wanted } = useAskedTab('personal', (asked) => { if (asked in PARTS) setTab(asked as PersonalTab); });
   const wantedOn = (id: PersonalTab): AskedFor | undefined => (wanted?.tab === id ? wanted : undefined);
   const isOwnPage = OWN_PAGES.has(tab);
@@ -431,7 +433,7 @@ export function PersonalView(props: {
       <div className="gv-dest-header">
         <div>
           <h2><User size={18} /> Personal</h2>
-          <div className="gv-muted">Your calendar, mail, dates, check-ins, cards and purchases, the devices in your home, and what GoodVibes knows about you.</div>
+          <div className="gv-muted">What is yours and no project's.</div>
         </div>
         <div className="gv-row-wrap">
           {([
@@ -442,7 +444,7 @@ export function PersonalView(props: {
             ['payments', 'Payments', CreditCard],
             ['home', 'Home Assistant', Home],
             ['profile', 'About You', User],
-          ] as const).map(([id, label, Icon]) => (
+          ] as const).filter(([id]) => personalPages(state).includes(id)).map(([id, label, Icon]) => (
             <button key={id} type="button" className={`gv-btn ${tab === id ? 'gv-btn-accent' : ''}`} aria-pressed={tab === id} onClick={() => setTab(id)}>
               <Icon size={13} /> {label}
             </button>
@@ -455,7 +457,7 @@ export function PersonalView(props: {
           key={tab}
           client={client}
           call={(method, params) => client.call(method, params)}
-          moduleId={PARTS[tab].moduleId}
+          moduleId={PERSONAL_MODULES[tab]}
           onOn={() => (isOwnPage ? setPageOff(undefined) : void loadTab())}
           onError={notifyRpcErr}
         >

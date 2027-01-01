@@ -69,7 +69,7 @@ import {
   type WorkspaceModalKind,
   type WorkspaceModalOptions,
 } from '../commands.ts';
-import { hasCommand, hasMenuRow, hasScreen, hasSetting, NOT_OVER_SSH, opensHere } from '../restricted-connection.ts';
+import { hasCommand, hasMenuRow, hasSetting, NOT_OVER_SSH, opensHere, whyNoScreen } from '../restricted-connection.ts';
 import {
   isBesidePluginPrompt,
   parsePluginPromptAnswer,
@@ -1166,12 +1166,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       renderNow();
       return;
     }
-    const { rights } = tui.client.getState();
-    if (rights && !hasScreen(rights, kind)) {
-      setTransientStatus(limitedLine(rights));
+    const reach = tui.client.getState();
+    const why = whyNoScreen(reach, kind);
+    if (why) {
+      setTransientStatus(why);
       renderNow();
       return;
     }
+    const { rights } = reach;
     const hostGen = tui.hostGen;
     const switchGen = tui.sessionSwitchGen;
     const openSessionId = tui.activeSessionId;
@@ -1805,7 +1807,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const settings: Extract<ActiveWorkspaceModal, { kind: 'settings' }> = {
         kind: 'settings',
         sessionId: openSessionId,
-        entries: entries.filter(({ id }) => hasSetting(rights, id)).map((entry) => {
+        entries: entries.filter(({ id }) => hasSetting(reach, id)).map((entry) => {
           const problem = notRead.get(entry.id)
             ?? (entry.settingKey === undefined ? undefined : notRead.get(moduleBehind(entry.settingKey) ? 'open:modules' : entry.settingKey));
           if (problem === undefined) return entry;
@@ -2210,10 +2212,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     if (before.startsWith('/') && !before.includes(' ')) {
       const partial = before.slice(1).toLowerCase();
-      const { rights } = tui.client.getState();
-      const coreNames = tui.commands.filter((c) => CORE_SLASH_COMMANDS.has(c.name) && hasCommand(rights, c.name)).map((c) => c.name);
+      const reach = tui.client.getState();
+      const coreNames = tui.commands.filter((c) => CORE_SLASH_COMMANDS.has(c.name) && hasCommand(reach, c.name)).map((c) => c.name);
       const pluginNames = tui.pluginCommands.map((c) => c.name.trim().replace(/^\/+/, '').toLowerCase()).filter(Boolean);
-      const ownKeys = [...tui.slashMap].filter(([, { name }]) => hasCommand(rights, name)).map(([key]) => key);
+      const ownKeys = [...tui.slashMap].filter(([, { name }]) => hasCommand(reach, name)).map(([key]) => key);
       const allKeys = [...new Set([...ownKeys, ...pluginNames])];
       const pool = partial.length === 0 ? [...new Set([...coreNames, ...pluginNames])] : allKeys;
       const hits = pool.filter((k) => k.startsWith(partial));
@@ -2650,10 +2652,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       'diff', 'changes', 'context', 'bookmarks', 'mcp', 'sessions', 'theme', 'themes',
       'modules', 'setup', 'onboarding', 'usage', 'cluster', 'help', 'menu', 'palette', 'queue', 'fleet',
     ]);
-    const { rights } = tui.client.getState();
+    const reach = tui.client.getState();
+    const { rights } = reach;
     const { assistant } = tui;
     const items: PickerItem[] = [
-      ...(opensHere(rights, tui.deps.sshActive === true, 'assistant') ? [
+      ...(opensHere(reach, tui.deps.sshActive === true, 'assistant') ? [
         { id: '__modal:assistant', label: assistant.name, category: 'Screen', detail: assistant.chatId === undefined ? 'The assistant: one lasting chat with an agent that also works between your messages' : 'The chat of your assistant' },
         ...(assistant.chatId === undefined ? [] : [
           { id: '__modal:assistant-list', label: `List of ${assistant.name}`, category: 'Screen', detail: 'What your assistant has an eye on: add, change, done, let go' },
@@ -2730,7 +2733,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const isOwnAgent = getActiveSession(tui).driverId === 'native';
     const picked = await openModalPicker({
       title: 'Search and Actions',
-      items: items.filter(({ id }) => hasMenuRow(rights, id, isOwnAgent)),
+      items: items.filter(({ id }) => hasMenuRow(reach, id, isOwnAgent)),
       placeholder: 'Search screens and /commands…',
     });
     if (!picked) return;

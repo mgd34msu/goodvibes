@@ -35,7 +35,8 @@ import { chatBefore, forgetPlace, goOnFor, keepChat, pageBefore, placeBefore, us
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from './lib/permission-mode-guard.ts';
 import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui-state.ts';
 import { resolvePushHostScope } from './lib/push-scope.ts';
-import { hasDestination, mayDoEverything } from './lib/rights.ts';
+import { MACHINE_PAGE_MODULES } from './lib/page-modules.ts';
+import { hasDestination, isSwitchedOff, mayDoEverything } from './lib/rights.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
 import { isInputMethodKey, isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
 import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
@@ -474,14 +475,16 @@ export function App() {
   const connection = useConnectionState(clientStore);
   const rights = useClientStore(clientStore, (state) => state.rights);
   const isEverythingHere = mayDoEverything(rights);
-  const destination = hasDestination(rights, wantedDestination) ? wantedDestination : 'chat';
+  const modulesOff = useClientStore(clientStore, (state) => state.modulesOff);
+  const assistantProject = useClientStore(clientStore, (state) => state.assistantProject);
+  const reach = useMemo(() => ({ rights, modulesOff, assistantProject }), [rights, modulesOff, assistantProject]);
+  const destination = hasDestination(reach, wantedDestination) ? wantedDestination : 'chat';
   const lastError = useLastError(clientStore);
   const addressRefusal = useClientStore(clientStore, (state) => state.addressRefusal
     ?? (state.signInProblem && state.connection === 'connected' ? `You may have to sign in again when you load this page again: ${state.signInProblem}` : undefined));
   const sessions = useSessionList(clientStore);
   const chats = useListedChats(clientStore);
   const projects = useProjectList(clientStore);
-  const assistantProject = useClientStore(clientStore, (state) => state.assistantProject);
   /** A chat that isn't in the list can be one of an agent of the assistant on another computer. Loading it tells. */
   const mayBeElsewhere = isEverythingHere && assistantProject !== undefined;
   const approvals = usePendingApprovals(clientStore);
@@ -1164,7 +1167,7 @@ export function App() {
     const { executeAppSlashCommand } = await loadPart(() => import('./app/commands-and-palette.ts'));
     return executeAppSlashCommand(raw, {
       client: clientRef.current,
-      rights,
+      ...reach,
       callRpc: callWithStepUp,
       activeSessionId,
       activeCwd,
@@ -1178,7 +1181,7 @@ export function App() {
       requestPermissionModeChange,
       notify,
     });
-  }, [activeCwd, activeSessionId, callWithStepUp, ensureSession, handleForkSession, handleNewChat, navigate, notify, openInspector, openSettingsTab, requestAutonomyChange, requestPermissionModeChange, rights]);
+  }, [activeCwd, activeSessionId, callWithStepUp, ensureSession, handleForkSession, handleNewChat, navigate, notify, openInspector, openSettingsTab, requestAutonomyChange, requestPermissionModeChange, reach]);
 
   /** The key of the last shortcut, for as long as nothing else was pressed. */
   const shortcutKeyRef = useRef<string | undefined>(undefined);
@@ -1285,7 +1288,7 @@ export function App() {
   }, [accountMenuOpen, activeSession?.activeTurnId, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, inspectorOpen, isNarrowViewport, notify, openSettingsTab, paletteOpen, pluginQuestion, preservedWorktreeConfirm, settingsOpen, shareLink, shortcutsOpen, sidebarOpen, signedOut, toggleInspector, toggleSidebar]);
 
   const paletteContext: AppPaletteContext = useMemo(() => ({
-    rights,
+    ...reach,
     activeSessionId,
     forkCurrentSession: () => { if (activeSessionId) void handleForkSession(activeSessionId); },
     handleNewChat: () => void handleNewChat(),
@@ -1300,7 +1303,7 @@ export function App() {
     openSettingsTab,
     openShortcuts: () => setShortcutsOpen(true),
     notify,
-  }), [activeSessionId, handleForkSession, handleNewChat, handleSelectTheme, navigate, notify, openInspector, openPhoneNode, openSettingsTab, requestAutonomyChange, requestPermissionModeChange, rights, toggleInspector]);
+  }), [activeSessionId, handleForkSession, handleNewChat, handleSelectTheme, navigate, notify, openInspector, openPhoneNode, openSettingsTab, requestAutonomyChange, requestPermissionModeChange, reach, toggleInspector]);
 
   const handleAddProject = useCallback(async (): Promise<string | undefined> => {
     if (!newProjectPath.trim() || !clientRef.current) return undefined;
@@ -1496,7 +1499,7 @@ export function App() {
             isConnected={connection === 'connected'}
             onNavigate={navigate}
             onOpenSession={openChat}
-            onOpenSettings={() => openSettingsTab('assistant')}
+            onOpenSettings={openSettingsTab}
             onNotify={notify}
           />
           <OwnerStateSync key={`owner ${hostMountKey}`} client={activeClientState} isConnected={connection === 'connected'} />
@@ -1518,7 +1521,7 @@ export function App() {
           <AppSidebar
             sidebarOpen={sidebarOpen}
             isNarrowViewport={isNarrowViewport}
-            rights={rights}
+            {...reach}
             destination={destination}
             connection={connection}
             approvalsCount={approvals.length}
@@ -1813,6 +1816,7 @@ export function App() {
                 }}
                 onOpenWayIn={(tab) => {
                   setInspectorOpen(false);
+                  if (isSwitchedOff(reach, MACHINE_PAGE_MODULES[tab])) { openSettingsTab('modules'); return; }
                   navigate('places');
                   setPlacesInitialTab({ tab, seq: ++deepLinkSeqRef.current });
                 }}

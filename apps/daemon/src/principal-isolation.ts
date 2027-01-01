@@ -744,8 +744,9 @@ const isAnswering = (principal: AuthPrincipal | undefined): boolean => limitedKi
 const withOwnScopes = (approval: ApprovalRecord): ApprovalRecord =>
   approval.scopes ? { ...approval, scopes: approval.scopes.filter((scope) => scope === 'once' || scope === 'session') } : approval;
 
-/** The level, the program for new chats and which programs are ready are in the state of every connection, and change with it. */
-const isShownInChats = ({ type }: SessionEvent): boolean => type === 'settings.updated' || type === 'settings.driver_statuses';
+/** The level, the program for new chats, which programs are ready and what is switched off are in the state of every connection, and change with it. */
+const isShownInChats = ({ type }: SessionEvent): boolean =>
+  type === 'settings.updated' || type === 'settings.driver_statuses' || type === 'settings.modules_off';
 
 export function sanitizeEventEnvelopeForPrincipal(
   envelope: EventEnvelope,

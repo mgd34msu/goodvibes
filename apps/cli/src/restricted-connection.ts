@@ -1,9 +1,12 @@
-/** What the terminal app offers on a connection that may not do everything. GoodVibes refuses the rest there, so none of it is offered. */
-import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
+/** What the terminal app offers: nothing of what is switched off, and on a connection that may not do everything nothing GoodVibes refuses there. */
+import { limitedLine, whyNotDone, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { mayCall, type LimitedRights, type PageNeeds } from '@goodvibes/contracts';
 import type { WorkspaceModalKind } from './commands.ts';
 
 type Rights = LimitedRights | undefined;
+
+/** What the connection may do, and what is switched off. */
+export type Reach = Pick<ClientRuntimeState, 'rights' | 'modulesOff'> & { readonly assistantProject?: unknown };
 
 /** Keeps what was chosen for this chat or window for the next ones too. That is a setting, which such a connection leaves alone. */
 export async function keepChoice(client: Pick<GoodVibesClient, 'call' | 'getState'>, key: string, value: unknown): Promise<void> {
@@ -50,7 +53,22 @@ const COMMANDS: ReadonlyMap<string, Needs> = new Map<string, Needs>([
   ['bug', 'support.bundle'],
 ]);
 
-export const hasCommand = (rights: Rights, name: string): boolean => isOffered(rights, COMMANDS.get(name));
+/** The module a command is about, where it is about one alone. */
+const COMMAND_MODULES: ReadonlyMap<string, string> = new Map([
+  ['work', 'mod-contracts'], ['memory', 'mod-memory'], ['knowledge', 'mod-knowledge'], ['skills', 'mod-skills'], ['hooks', 'mod-hooks'],
+  ['workflows', 'mod-workflows'], ['schedules', 'mod-schedules'], ['channels', 'mod-channels'], ['templates', 'mod-templates'],
+  ['browser', 'mod-browser'], ['tailscale', 'mod-tailscale'], ['ssh', 'mod-ssh'], ['cluster', 'mod-cluster'], ['bug', 'mod-observe'],
+]);
+
+export const isOn = ({ modulesOff }: Reach, moduleId: string | undefined): boolean => moduleId === undefined || modulesOff?.includes(moduleId) !== true;
+
+export const hasCommand = (reach: Reach, name: string): boolean => isOn(reach, COMMAND_MODULES.get(name)) && isOffered(reach.rights, COMMANDS.get(name));
+
+const SWITCHED_OFF = 'That is switched off. You switch it on under Modules (/modules).';
+
+/** Why a command does nothing here. Nothing for one that does. */
+export const whyNoCommand = (reach: Reach, name: string): string | undefined =>
+  (isOn(reach, COMMAND_MODULES.get(name)) ? hasCommand(reach, name) ? undefined : limitedLine(reach.rights!) : SWITCHED_OFF);
 
 const SCREENS: { readonly [Kind in WorkspaceModalKind]?: Needs } = {
   context: 'all',
@@ -88,7 +106,56 @@ const SCREENS: { readonly [Kind in WorkspaceModalKind]?: Needs } = {
   speech: 'voice.providers',
 };
 
-export const hasScreen = (rights: Rights, kind: WorkspaceModalKind): boolean => isOffered(rights, SCREENS[kind]);
+/** The module a screen is about. It is there while that is switched on. */
+const SCREEN_MODULES: { readonly [Kind in WorkspaceModalKind]?: string } = {
+  assistant: 'mod-assistant',
+  'assistant-list': 'mod-assistant',
+  'assistant-settings': 'mod-assistant',
+  work: 'mod-contracts',
+  board: 'mod-contracts',
+  triggers: 'mod-triggers',
+  workflows: 'mod-workflows',
+  schedules: 'mod-schedules',
+  hooks: 'mod-hooks',
+  'watched-checks': 'mod-ci-watch',
+  jira: 'tracker-jira',
+  linear: 'tracker-linear',
+  memory: 'mod-memory',
+  knowledge: 'mod-knowledge',
+  skills: 'mod-skills',
+  proposals: 'mod-skills',
+  templates: 'mod-templates',
+  'saved-links': 'mod-bookmarks',
+  mail: 'mod-email',
+  calendar: 'mod-calendar',
+  dates: 'mod-occasions',
+  'check-ins': 'mod-checkins',
+  'about-you': 'mod-owner-profile',
+  home: 'mod-homeassistant',
+  purchases: 'mod-payments',
+  channels: 'mod-channels',
+  browser: 'mod-browser',
+  ssh: 'mod-ssh',
+  cluster: 'mod-cluster',
+  linked: 'mod-peer-links',
+  remote: 'mod-remote-access',
+  tailscale: 'mod-tailscale',
+  measurements: 'mod-observe',
+  speech: 'mod-voice',
+  'speech-language': 'mod-voice',
+};
+
+/** The module that has to be switched on for a screen. Until the assistant is set up for the first time there is nothing of it to be switched on. */
+export function offModuleOf(reach: Reach, kind: WorkspaceModalKind): string | undefined {
+  const moduleId = SCREEN_MODULES[kind];
+  return isOn(reach, moduleId) || (moduleId === SCREEN_MODULES.assistant && !reach.assistantProject) ? undefined : moduleId;
+}
+
+export const hasScreen = (reach: Reach, kind: WorkspaceModalKind): boolean => offModuleOf(reach, kind) === undefined && isOffered(reach.rights, SCREENS[kind]);
+
+/** The same as `whyNoCommand` for a screen. */
+export const whyNoScreen = (reach: Reach, kind: WorkspaceModalKind): string | undefined =>
+  (offModuleOf(reach, kind) ? SWITCHED_OFF : hasScreen(reach, kind) ? undefined : limitedLine(reach.rights!));
 
 /** Screens about the computer here. With --ssh the app works on another one only. */
 export const NOT_OVER_SSH: ReadonlySet<WorkspaceModalKind> = new Set([
@@ -100,20 +167,19 @@ export const NOT_OVER_SSH: ReadonlySet<WorkspaceModalKind> = new Set([
 ]);
 
 /** Whether a screen opens on this connection. */
-export const opensHere = (rights: Rights, isOverSsh: boolean, kind: WorkspaceModalKind): boolean => hasScreen(rights, kind) && !(isOverSsh && NOT_OVER_SSH.has(kind));
+export const opensHere = (reach: Reach, isOverSsh: boolean, kind: WorkspaceModalKind): boolean => hasScreen(reach, kind) && !(isOverSsh && NOT_OVER_SSH.has(kind));
 
 /** Rows of the menu that don't lead to a screen by its name. */
 const MENU_ROWS: ReadonlySet<string> = new Set(['diff', 'driver', 'blocks', 'shortcuts']);
 
 /** @param isOwnAgent GoodVibes' own agent answers in this chat. How much that thinks is a setting for all chats. */
-export function hasMenuRow(rights: Rights, id: string, isOwnAgent: boolean): boolean {
-  if (rights === undefined) return true;
+export function hasMenuRow(reach: Reach, id: string, isOwnAgent: boolean): boolean {
   const name = id.slice(id.indexOf(':') + 1);
-  if (name === 'effort' && isOwnAgent) return false;
-  return id.startsWith('cmd:') ? hasCommand(rights, name) : MENU_ROWS.has(name) || hasScreen(rights, name as WorkspaceModalKind);
+  if (name === 'effort' && isOwnAgent && reach.rights) return false;
+  return id.startsWith('cmd:') ? hasCommand(reach, name) : MENU_ROWS.has(name) || hasScreen(reach, name as WorkspaceModalKind);
 }
 
 /** A row that opens a screen is there where the screen is. The others set something for all of GoodVibes, except these two. */
-export const hasSetting = (rights: Rights, id: string): boolean =>
-  rights === undefined || id === 'cycle:driver' || id === 'cycle:theme'
-  || (id.startsWith('open:') && hasScreen(rights, id.slice('open:'.length) as WorkspaceModalKind));
+export const hasSetting = (reach: Reach, id: string): boolean => (id.startsWith('open:')
+  ? hasScreen(reach, id.slice('open:'.length) as WorkspaceModalKind)
+  : reach.rights === undefined || id === 'cycle:driver' || id === 'cycle:theme');

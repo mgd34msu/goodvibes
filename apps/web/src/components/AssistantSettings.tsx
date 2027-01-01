@@ -10,7 +10,9 @@ import { ASSISTANT_MANNERS, MAX_ASSISTANT_NAME } from '@goodvibes/contracts/assi
 import { callOf } from '../lib/sequential-passkey.ts';
 import { useAssistant, type AssistantHere } from '../lib/assistant-state.ts';
 import { useActiveState } from '../lib/use-changes.ts';
+import { LIBRARY_MODULES, MACHINE_PAGE_MODULES, PLACES_MODULES } from '../lib/page-modules.ts';
 import { usePlaceState } from '../lib/page-state.ts';
+import { isSwitchedOff } from '../lib/rights.ts';
 import { useReadingByItself, useReadings } from '../lib/use-readings.ts';
 import { squarePicture } from '../lib/avatar-image.ts';
 import { useClientCalls } from '../lib/use-client-calls.ts';
@@ -180,6 +182,8 @@ function Customize({ here, state, onClose, ...page }: CustomizeProps & { readonl
   const { look } = settings;
   const { run, tellError } = useClientCalls(client, onNotify);
   const channels = useChannels(client, isConnected);
+  const modulesOff = useActiveState((known) => known.modulesOff);
+  const isOn = (moduleId: string): boolean => !isSwitchedOff({ modulesOff }, moduleId);
   const [isAsking, setAsking] = useState(false);
   /** Leads away from the settings. */
   const go = (where: () => void) => (): void => {
@@ -241,9 +245,12 @@ function Customize({ here, state, onClose, ...page }: CustomizeProps & { readonl
         />
       </Card>
 
-      <Voice client={client} isConnected={isConnected} onNotify={onNotify} voice={settings.voice} onChoose={(voice) => change({ voice })} />
-
-      <InCalls client={client} isConnected={isConnected} chat={state.chat?.sessionId} chosen={settings.answering ?? {}} onChange={(answering) => change({ answering })} />
+      {isOn(MACHINE_PAGE_MODULES.voice) && (
+        <>
+          <Voice client={client} isConnected={isConnected} onNotify={onNotify} voice={settings.voice} onChoose={(voice) => change({ voice })} />
+          <InCalls client={client} isConnected={isConnected} chat={state.chat?.sessionId} chosen={settings.answering ?? {}} onChange={(answering) => change({ answering })} />
+        </>
+      )}
 
       <Card title="What it does by itself">
         <div className="gv-setting-row">
@@ -258,7 +265,7 @@ function Customize({ here, state, onClose, ...page }: CustomizeProps & { readonl
         <LooksAt {...page} chosen={settings.looksAt} onChange={(looksAt) => change({ looksAt })} />
       </Card>
 
-      <Card title="Channels" about={channels && 'What it writes by itself comes to your phone, and here as well:'}>
+      {isOn(PLACES_MODULES.channels) && <Card title="Channels" about={channels && 'What it writes by itself comes to your phone, and here as well:'}>
         {channels
           ? <ChannelChoices channels={channels} chosen={settings.channels} onChange={(next) => change({ channels: next })} />
           : (
@@ -267,16 +274,18 @@ function Customize({ here, state, onClose, ...page }: CustomizeProps & { readonl
               <button type="button" className="gv-btn" onClick={go(here.openChannels)}>Channels</button>
             </div>
           )}
-      </Card>
+      </Card>}
 
       <MainMachine client={client} isConnected={isConnected} chosen={settings.mainMachine} onChange={(mainMachine) => change({ mainMachine })} />
 
-      <div className="gv-card">
-        <div className="gv-setting-row">
-          <span><strong>{ASSISTANT_WORDS.memory}</strong><small>{ASSISTANT_WORDS.aboutMemory}</small></span>
-          <button type="button" className="gv-btn" onClick={go(here.openMemory)}>Open Memory</button>
+      {isOn(LIBRARY_MODULES.memory) && (
+        <div className="gv-card">
+          <div className="gv-setting-row">
+            <span><strong>{ASSISTANT_WORDS.memory}</strong><small>{ASSISTANT_WORDS.aboutMemory}</small></span>
+            <button type="button" className="gv-btn" onClick={go(here.openMemory)}>Open Memory</button>
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

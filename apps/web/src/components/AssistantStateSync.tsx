@@ -4,6 +4,8 @@ import { changeAssistant, chatNotHere, findAgentChat, loadAssistant, loadAssista
 import type { AssistantAbout, AssistantSettings, AssistantState } from '@goodvibes/contracts';
 import { ASSISTANT_MODULE, ASSISTANT_NAME, FIRST_LOOK } from '@goodvibes/contracts/assistant-calls';
 import { askFor } from '../lib/navigation-target.ts';
+import { moduleBehind } from '../lib/page-modules.ts';
+import { isSwitchedOff } from '../lib/rights.ts';
 import { callOf } from '../lib/sequential-passkey.ts';
 import { showAssistant } from '../lib/assistant-state.ts';
 import { useActiveClientStore, useClientStore, type ClientStore } from '../lib/client-store.ts';
@@ -20,7 +22,7 @@ interface KeeperProps {
   readonly isConnected: boolean;
   readonly onNavigate: (page: Destination) => void;
   readonly onOpenSession: (sessionId: string) => void;
-  readonly onOpenSettings: () => void;
+  readonly onOpenSettings: (section: 'assistant' | 'modules') => void;
   readonly onNotify: Notify;
 }
 
@@ -104,8 +106,12 @@ function Keeper({ store, client, isConnected, onNavigate, onOpenSession, onOpenS
     beginCall({ client, sessionId: state.chat.sessionId });
     onOpenSession(state.chat.sessionId);
   });
-  const openSettings = useStableCallback((): void => onOpenSettings());
+  const openSettings = useStableCallback((): void => onOpenSettings('assistant'));
   const openTab = (page: Destination, tab: string, id?: string): void => {
+    if (isSwitchedOff(store.getSnapshot(), moduleBehind(page, tab))) {
+      onOpenSettings('modules');
+      return;
+    }
     onNavigate(page);
     askFor({ page, tab, id });
   };

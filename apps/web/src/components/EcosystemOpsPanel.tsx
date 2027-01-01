@@ -2,7 +2,9 @@
 import { useState } from 'react';
 import { Kanban, Sparkles } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { LIBRARY_MODULES } from '../lib/page-modules.ts';
 import { usePlaceState } from '../lib/page-state.ts';
+import { isSwitchedOff } from '../lib/rights.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { Board } from './Board.tsx';
@@ -12,7 +14,7 @@ import { Tab } from './Tab.tsx';
 
 export interface EcosystemOpsPanelProps {
   readonly client: GoodVibesClient | null;
-  readonly state: Pick<ClientRuntimeState, 'connection' | 'projects' | 'boardChanges' | 'skillProposalChanges'>;
+  readonly state: Pick<ClientRuntimeState, 'connection' | 'projects' | 'boardChanges' | 'modulesOff' | 'skillProposalChanges'>;
   readonly activeProjectId?: string | undefined;
   readonly activeSessionId?: string | undefined;
   /** Without the board and without the tabs. */
@@ -29,7 +31,8 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const where = isOnlySkills ? 'library' : 'work';
   const [chosenTab, setTab] = usePlaceState<(typeof TABS)[number][0]>(`board tabs ${where}`, 'board');
-  const tab = isOnlySkills ? 'skills' : chosenTab;
+  const areSkillsOff = isSwitchedOff(state, LIBRARY_MODULES.skills);
+  const tab = isOnlySkills ? 'skills' : areSkillsOff ? 'board' : chosenTab;
   /** Counts the hosts, so that nothing of the last one stays: no card and nothing typed. */
   const [host, setHost] = useState(0);
   const { tellError } = useClientCalls(client, onNotify, () => setHost((count) => count + 1));

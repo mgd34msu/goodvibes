@@ -33,7 +33,7 @@ import { lazy } from '../lib/lazy-part.ts';
 import { useNewNames, type NewNames, type Renamed } from '../lib/rename-drafts.ts';
 import { useOwner } from '../lib/owner-state.ts';
 import { fitAbove } from '../lib/plugin-ui-state.ts';
-import { hasDestination, mayDoEverything, type Rights } from '../lib/rights.ts';
+import { hasDestination, mayDoEverything, type Reach } from '../lib/rights.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
 import { ALT_KEY, MOD_KEY } from '../lib/shortcut-registry.ts';
 import type { UiTheme } from '../lib/themes.ts';
@@ -50,10 +50,9 @@ const AssistantPlace = lazy(() =>
   import('../components/AssistantPlace.tsx').then((m) => ({ default: m.AssistantPlace })),
 );
 
-export interface AppSidebarProps {
+export interface AppSidebarProps extends Reach {
   readonly sidebarOpen: boolean;
   readonly isNarrowViewport: boolean;
-  readonly rights?: Rights;
   readonly destination: Destination;
   readonly connection: ClientRuntimeState['connection'];
   readonly approvalsCount: number;
@@ -555,7 +554,7 @@ export function AppSidebar(props: AppSidebarProps) {
     ...pluginWidgets.map((widget) => ({ ...widget, kind: 'widget' })),
   ];
 
-  const hasAssistant = hasDestination(rights, 'assistant');
+  const hasAssistant = hasDestination(props, 'assistant');
   const isAssistantOpen = destination === 'assistant' || (destination === 'chat' && props.isAssistantsChat === true);
   const { activeSessionId, isAssistantsChat, sessions, onSelectSession } = props;
   /** The user's own chat that was open last. */
@@ -577,7 +576,7 @@ export function AppSidebar(props: AppSidebarProps) {
     return null;
   }
 
-  const navItems = NAV_ITEMS.filter(([id]) => hasDestination(rights, id));
+  const navItems = NAV_ITEMS.filter(([id]) => hasDestination(props, id));
   const isOpen = (id: Destination): boolean => destination === id && !(id === 'chat' && isAssistantOpen);
 
   return (
@@ -728,6 +727,7 @@ export function AppSidebar(props: AppSidebarProps) {
           <Suspense fallback={null}>
             <AppAccountMenu
               rights={rights}
+              modulesOff={props.modulesOff}
               activeProjectName={activeProjectName}
               connection={connection}
               approvalsCount={approvalsCount}

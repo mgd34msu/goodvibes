@@ -4,7 +4,9 @@ import { mayCall } from '@goodvibes/contracts';
 import { getSharedPhoneNodeExecutor, type PhoneNodeExecutor } from '../lib/phone-node.ts';
 import { getSavedPushDeviceId, savePushDeviceId } from '../lib/push-client.ts';
 import { isRead } from '../lib/use-readings.ts';
-import { mayDoEverything, useRights } from '../lib/rights.ts';
+import { PLACES_MODULES } from '../lib/page-modules.ts';
+import { isSwitchedOff, mayDoEverything, useRights } from '../lib/rights.ts';
+import { useActiveState } from '../lib/use-changes.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
 import { AgentDeviceAccess } from './AgentDeviceAccess.tsx';
 import { DeviceNotifications } from './DeviceNotifications.tsx';
@@ -49,7 +51,8 @@ export function PhoneNodeView({ client, call, isConnected, changes, passkeyChang
     savePushDeviceId(id, client);
     setSavedId(id);
   };
-  const isOff = reading?.isOff === true;
+  const isHidden = useActiveState((state) => isSwitchedOff(state, PLACES_MODULES.remote)) === true;
+  const isOff = reading?.isOff === true || isHidden;
   const mayPair = isEverythingHere && !isOff && reading?.isRefused !== true;
   // Somebody who only signed in here has no paired device, and only a paired one is told anything or lent to the agent.
   if (!isEverythingHere && !deviceId) return <div className="gv-dest-stack"><ThisDevice onNotify={onNotify} /></div>;
@@ -72,9 +75,11 @@ export function PhoneNodeView({ client, call, isConnected, changes, passkeyChang
       <ThisDevice onNotify={onNotify} />
       {isOff ? (
         <>
-          <ModuleOffNotice client={client} call={call} moduleId="mod-remote-access" onOn={() => load({ isByPerson: true })} onError={tellError}>
-            Reaching this computer from other devices is switched off, and phones need it.
-          </ModuleOffNotice>
+          {!isHidden && (
+            <ModuleOffNotice client={client} call={call} moduleId={PLACES_MODULES.remote} onOn={() => load({ isByPerson: true })} onError={tellError}>
+              Reaching this computer from other devices is switched off, and phones need it.
+            </ModuleOffNotice>
+          )}
           {agent}
         </>
       ) : (

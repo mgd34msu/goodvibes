@@ -500,7 +500,7 @@ export function createBrowserModule(
         }),
         activityLabel: (i) => {
           const { pageId, query } = i as { pageId?: string; query?: string };
-          if (pageId === undefined) return 'Looking which pages are open in the browser';
+          if (pageId === undefined) return 'Checking which pages are open in the browser';
           return query ? `Searching a page in the browser for “${query}”` : 'Reading a page in the browser';
         },
         execute: async (input, toolCtx) => {

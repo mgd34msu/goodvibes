@@ -6,7 +6,7 @@ import { signAwsSigV4Request } from './cloud-auth.ts';
 import { computeStablePromptCacheKey, type CacheStrategyConfig } from './prompt-cache.ts';
 import { endOfAnswer } from './answer-end-reason.ts';
 import { ChatCacheMarks } from './chat-cache-marks.ts';
-import { ReasoningReader, SentReasoning } from './chat-reasoning-replay.ts';
+import { answerIn, ReasoningReader, SentReasoning } from './chat-reasoning-replay.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { isContextSizeExceededError, ProviderHttpError, withRetry } from './retry.ts';
 import type { AskedLevel } from './thinking-capabilities.ts';
@@ -159,8 +159,9 @@ function chatMessages(messages: readonly WireMessage[], providerId: string | und
     }
     flushToolVision();
     if (m.role === 'assistant') {
-      const { fields, inText, calls } = reasoning.with(m, at);
+      const { fields, inText, part, calls } = reasoning.with(m, at);
       const text = `${inText}${m.content}`;
+      const inParts = part ? [{ type: 'thinking', thinking: [{ type: 'text', text: part }] }, ...(text ? [{ type: 'text', text }] : [])] : undefined;
       const made = m.toolCalls?.map((tc, i) => ({
         id: idOf(tc.id),
         type: 'function',
@@ -170,7 +171,7 @@ function chatMessages(messages: readonly WireMessage[], providerId: string | und
       wireMessages.push({
         role: 'assistant',
         ...fields,
-        content: made.length > 0 ? text || null : text,
+        content: inParts ?? (made.length > 0 ? text || null : text),
         ...(made.length > 0 ? { tool_calls: made } : {}),
       });
       continue;
@@ -386,7 +387,7 @@ export async function callOpenAiCompatible(
         const thought = new ReasoningReader();
         emitThinkingDelta(thought.take(msgRec));
         // A model can also say no in words of its own, which come in another place.
-        const content = nonEmptyString(msgRec?.['content']) ?? nonEmptyString(msgRec?.['refusal']) ?? '';
+        const content = answerIn(msgRec?.['content']).text || (nonEmptyString(msgRec?.['refusal']) ?? '');
         const inText = new ThinkingInText();
         const first = inText.take(content);
         const rawToolCalls = msgRec?.['tool_calls'];
@@ -537,7 +538,7 @@ export async function callOpenAiCompatible(
           kept.add(deltaReasoning.length);
           emitThinkingDelta(deltaReasoning);
         }
-        const deltaText = nonEmptyString(deltaRec?.['content']) ?? nonEmptyString(deltaRec?.['refusal']);
+        const deltaText = answerIn(deltaRec?.['content']).text || nonEmptyString(deltaRec?.['refusal']);
         if (deltaText) {
           kept.add(deltaText.length);
           give(inText.take(deltaText));

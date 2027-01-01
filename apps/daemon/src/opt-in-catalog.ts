@@ -1007,6 +1007,11 @@ export function createDefaultOptInCatalog(deps: {
         if (forge === 'gitlab') return (await gitlabService()).newestCommit(`${owner}/${repo}`, ref);
         return (forge === 'github' ? githubForge : await forgejoService()).newestCommit(owner, repo, ref, prNumber);
       };
+      const mainBranch = async ({ forge, owner, repo }: Pick<CiRef, 'forge' | 'owner' | 'repo'>): Promise<string | undefined> => {
+        await keysFor(forge);
+        if (forge === 'gitlab') return (await gitlabService()).mainBranch(`${owner}/${repo}`);
+        return (forge === 'github' ? githubForge : await forgejoService()).mainBranch(owner, repo);
+      };
       const askerOf = async (forge: CiForgeKind): Promise<string> => {
         await keysFor(forge);
         return (forge === 'github' ? githubForge : forge === 'gitlab' ? await gitlabService() : await forgejoService()).asker();
@@ -1019,6 +1024,7 @@ export function createDefaultOptInCatalog(deps: {
             forgeCheckFetcher: multiForgeFetcher,
             meaningOfFailure,
             newestCommit,
+            mainBranch,
             marksOfBranches: async (owner, repo, branches) => {
               await keysFor('github');
               return githubForge.marksOfBranches(owner, repo, branches);

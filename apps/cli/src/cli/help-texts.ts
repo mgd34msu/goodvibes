@@ -361,8 +361,9 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
         does: 'Watch the checks of a branch, or wait for them',
         usage: [
           'goodvibes ci [list]',
-          'goodvibes ci add <owner> <repository> <branch> [github|gitlab|forgejo] [--wait [--timeout <time>]]',
+          'goodvibes ci add <owner> <repository> [<branch> [github|gitlab|forgejo]] [--wait [--timeout <time>]]',
           'goodvibes ci check <id> [--wait [--timeout <time>]]',
+          '  <branch>     Without one, the main branch of the repository',
           '  github, …    Where it is. Without this, where the folder you are in has the repository, or else GitHub',
           '  --wait       Stay until the checks are over: 0 when all have passed, 1 when one failed, 130 when they were',
           '               canceled. That all have passed is certain once the next look, about a minute later, finds no more',

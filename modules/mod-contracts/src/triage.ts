@@ -1,8 +1,7 @@
 import { BOARD_SOURCES, type BoardSource } from '@goodvibes/contracts/board';
-import { isTooLongToRead, type JudgmentPort } from '@goodvibes/judgment';
+import type { JudgmentPort } from '@goodvibes/judgment';
 import {
-  exportPrivacyBattery,
-  piecesToScreen,
+  isSurelyPrivate,
   type ExposureTracker,
   type UntrustedContentLedger,
 } from '@goodvibes/policy';
@@ -112,26 +111,6 @@ const PROMPT_INJECTION_PATTERNS: ReadonlyArray<{ readonly reason: string; readon
 const detectPromptInjection = (text: string): string | undefined =>
   PROMPT_INJECTION_PATTERNS.find(({ re }) => re.test(text))?.reason;
 
-/** A decision model that can't read this much at once is not asked in smaller pieces. */
-const LEAST_CHARS = 4_000;
-
-/** Whether the decision model is sure that the text holds something private. What it can't read at once it gets in smaller pieces. */
-async function isSurelyPrivate(port: JudgmentPort, text: string, signal: AbortSignal, pieces = piecesToScreen(text)): Promise<boolean> {
-  for (const excerpt of pieces) {
-    try {
-      const run = await exportPrivacyBattery.run(port, { excerpt }, { site: 'mod-contracts.triage', signal });
-      const { outcome, verdict } = run.readings.contains_private_data;
-      const isPrivate = outcome === 'act' && verdict === 'yes';
-      run.recordAction(isPrivate ? 'triage:held-back' : 'triage:to-sort');
-      if (isPrivate) return true;
-    } catch (err) {
-      if (!isTooLongToRead(err) || excerpt.length < LEAST_CHARS) throw err;
-      if (await isSurelyPrivate(port, excerpt, signal, piecesToScreen(excerpt, Math.ceil(excerpt.length * 0.6)))) return true;
-    }
-  }
-  return false;
-}
-
 /**
  * Puts an item on the board to be sorted. One whose text gives instructions to an agent, or holds something private by
  * what the decision model says, is held back: the user sees all of it, and no agent gets it until the user moves it.
@@ -193,7 +172,10 @@ export async function triageInboundForgeItem(
       const text = redactLocalText(`${title}\n${description}`, options?.declaredSecrets?.() ?? []);
       const signal = options?.signal ?? new AbortController().signal;
       try {
-        if (await isSurelyPrivate(port, text, signal)) quarantineReasons.push('item:protected-input');
+        const isPrivate = await isSurelyPrivate(port, text, {
+          site: 'mod-contracts.triage', signal, actions: { held: 'triage:held-back', free: 'triage:to-sort' },
+        });
+        if (isPrivate) quarantineReasons.push('item:protected-input');
       } catch (err) {
         signal.throwIfAborted();
         notChecked = noAnswerFrom(err).why;

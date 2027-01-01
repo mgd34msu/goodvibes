@@ -10,11 +10,6 @@ export const MOD_CI_WATCH_OWNED_TABLES = [
   'mod_ci_watch_pauses',
 ] as const;
 
-export type CiUntrustedContentScreener = (
-  origin: string,
-  rawText: string,
-) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>;
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -175,7 +170,6 @@ export interface CiWatchAbiHandlerOptions {
   readonly onFailure?: ((target: CiWatchTarget, checks?: readonly CiCheckRun[]) => Promise<void> | void) | undefined;
   readonly directDispatchFailure: (target: CiWatchTarget, checks: readonly CiCheckRun[]) => void;
   readonly resolveSecretAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-  readonly screenUntrustedContent?: CiUntrustedContentScreener | undefined;
 }
 
 export function registerCiWatchAbiHandlers(
@@ -267,42 +261,19 @@ export function registerCiWatchAbiHandlers(
       const rawStatus = (typeof objAttrs?.['status'] === 'string' && objAttrs['status'])
         || (typeof payload['build_status'] === 'string' && payload['build_status'])
         || 'pending';
-      const rawExcerpt = typeof objAttrs?.['failure_reason'] === 'string'
+      const excerpt = typeof objAttrs?.['failure_reason'] === 'string'
         ? objAttrs['failure_reason']
         : typeof payload['build_failure_reason'] === 'string'
           ? payload['build_failure_reason']
           : undefined;
-      let safeExcerpt: string | undefined;
-      let excerptHeld = false;
-      if (rawExcerpt && opts.screenUntrustedContent) {
-        const screened = await opts.screenUntrustedContent(`gitlab-webhook:${pathWithNs || 'unknown'}`, rawExcerpt);
-        if (screened.held) {
-          excerptHeld = true;
-          safeExcerpt = undefined;
-        } else {
-          safeExcerpt = screened.text;
-        }
-      } else {
-        safeExcerpt = rawExcerpt;
-      }
       let matchedCount = 0;
       let newlyFailingCount = 0;
       const svc = opts.getActiveService();
       if (svc && owner && repo && ref) {
         const mapped = mapGitLabStatusToCiCheck(rawStatus, payload['build_allow_failure'] === true);
-        const rawCheckName =
+        const checkName =
           (typeof payload['build_name'] === 'string' && payload['build_name'].trim())
           || (typeof objAttrs?.['id'] === 'number' ? `gitlab-pipeline-${objAttrs['id']}` : 'gitlab-pipeline');
-        let checkName = rawCheckName;
-        if (opts.screenUntrustedContent) {
-          const screenedName = await opts.screenUntrustedContent(`gitlab-webhook-name:${pathWithNs || 'unknown'}`, rawCheckName);
-          if (screenedName.held) {
-            excerptHeld = true;
-            checkName = 'gitlab-pipeline';
-          } else {
-            checkName = screenedName.text;
-          }
-        }
         const isPipelineEvent = payload['object_kind'] === 'pipeline';
         const pipelineIsOver = isPipelineEvent && mapped.status === 'completed';
         const pipeline = gitLabPipelineOf(payload, pathWithNs);
@@ -319,7 +290,7 @@ export function registerCiWatchAbiHandlers(
               status: mapped.status,
               conclusion: mapped.conclusion,
               ...gitLabRunOf(payload, pipeline),
-              ...(safeExcerpt ? { jobLogExcerpt: safeExcerpt } : {}),
+              ...(excerpt ? { jobLogExcerpt: excerpt } : {}),
             }],
           }, { job: gitLabFailedJobOf(payload, pipeline) }));
         } catch (err) {
@@ -337,12 +308,11 @@ export function registerCiWatchAbiHandlers(
           if (opts.isActive()) publishCiWatchFleetEvent(ctx, matchedTarget);
         }
         const from = pipeline ? { ref, pipeline } : undefined;
-        const dispatched = excerptHeld ? [] : ingested.newlyFailing;
-        for (const failingTarget of dispatched) {
+        for (const failingTarget of ingested.newlyFailing) {
           dispatchFailure(failingTarget, ingested.checks, from);
         }
         if (pipelineIsOver) {
-          const others = ingested.matched.filter((target) => !dispatched.includes(target));
+          const others = ingested.matched.filter((target) => !ingested.newlyFailing.includes(target));
           void svc.checkAfterWebhook(others, ingested.checks, (target, checks, newlyFailing) => {
             if (!opts.isActive()) return;
             publishCiWatchFleetEvent(ctx, target);
@@ -352,7 +322,7 @@ export function registerCiWatchAbiHandlers(
       }
       return {
         status: 200,
-        body: { ok: true, forge: 'gitlab', matchedWatches: matchedCount, newlyFailing: newlyFailingCount, quarantined: excerptHeld },
+        body: { ok: true, forge: 'gitlab', matchedWatches: matchedCount, newlyFailing: newlyFailingCount },
       };
     },
   });
@@ -407,38 +377,15 @@ export function registerCiWatchAbiHandlers(
         (typeof payload['state'] === 'string' && payload['state'])
         || (typeof payload['status'] === 'string' && payload['status'])
         || 'pending';
-      const rawExcerpt = typeof payload['description'] === 'string' ? payload['description'] : undefined;
-      let safeExcerpt: string | undefined;
-      let excerptHeld = false;
-      if (rawExcerpt && opts.screenUntrustedContent) {
-        const screened = await opts.screenUntrustedContent(`forgejo-webhook:${owner}/${repo}`, rawExcerpt);
-        if (screened.held) {
-          excerptHeld = true;
-          safeExcerpt = undefined;
-        } else {
-          safeExcerpt = screened.text;
-        }
-      } else {
-        safeExcerpt = rawExcerpt;
-      }
+      const excerpt = typeof payload['description'] === 'string' ? payload['description'] : undefined;
       let matchedCount = 0;
       let newlyFailingCount = 0;
       const svc = opts.getActiveService();
       if (svc && owner && repo && ref) {
         const mapped = mapForgejoStatusToCiCheck(rawState);
-        const rawCheckName =
+        const checkName =
           (typeof payload['context'] === 'string' && payload['context'].trim())
           || 'forgejo-status';
-        let checkName = rawCheckName;
-        if (opts.screenUntrustedContent) {
-          const screenedName = await opts.screenUntrustedContent(`forgejo-webhook-name:${owner}/${repo}`, rawCheckName);
-          if (screenedName.held) {
-            excerptHeld = true;
-            checkName = 'forgejo-status';
-          } else {
-            checkName = screenedName.text;
-          }
-        }
         const commit = typeof payload['sha'] === 'string' && payload['sha'].trim() ? payload['sha'].trim() : undefined;
         let ingested: ReturnType<CiWatchService['ingestWebhookCheckEvent']>;
         try {
@@ -452,10 +399,10 @@ export function registerCiWatchAbiHandlers(
               name: checkName,
               status: mapped.status,
               conclusion: mapped.conclusion,
-              run: runOfForgejoStatus(rawCheckName, payload['created_at']),
+              run: runOfForgejoStatus(checkName, payload['created_at']),
               ...(commit !== undefined ? { commit } : {}),
               ...(typeof payload['target_url'] === 'string' ? { detailsUrl: payload['target_url'] } : {}),
-              ...(safeExcerpt ? { jobLogExcerpt: safeExcerpt } : {}),
+              ...(excerpt ? { jobLogExcerpt: excerpt } : {}),
             }],
           }));
         } catch (err) {
@@ -472,15 +419,13 @@ export function registerCiWatchAbiHandlers(
         for (const matchedTarget of ingested.matched) {
           if (opts.isActive()) publishCiWatchFleetEvent(ctx, matchedTarget);
         }
-        if (!excerptHeld) {
-          for (const failingTarget of ingested.newlyFailing) {
-            dispatchFailure(failingTarget, ingested.checks);
-          }
+        for (const failingTarget of ingested.newlyFailing) {
+          dispatchFailure(failingTarget, ingested.checks);
         }
       }
       return {
         status: 200,
-        body: { ok: true, forge: 'forgejo', matchedWatches: matchedCount, newlyFailing: newlyFailingCount, quarantined: excerptHeld },
+        body: { ok: true, forge: 'forgejo', matchedWatches: matchedCount, newlyFailing: newlyFailingCount },
       };
     },
   });

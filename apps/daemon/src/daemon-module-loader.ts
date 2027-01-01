@@ -596,7 +596,6 @@ export function populateOptInCatalog(deps: {
     whyModelFails: () => policy.whyModelFails(),
     secretResolver: (k) => secrets.resolveRef(k),
     secretResolverAsync: (k) => secrets.resolveRefAsync(k),
-    screenUntrustedContent: channelBridge.screenUntrustedContent,
     secretPort: {
       get: (k) => secrets.get(k),
       set: (k, v) => { secrets.set(k, v, 'daemon-needed'); },

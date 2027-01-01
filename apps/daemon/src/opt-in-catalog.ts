@@ -519,7 +519,6 @@ export function createDefaultOptInCatalog(deps: {
   readonly projectHere?: ((projectId: string) => string | undefined) | undefined;
   /** Settles which of the user's machines answers a chat that several have set up. */
   readonly messageSharing?: import('@goodvibes/mod-channels').MessageSharing | undefined;
-  readonly screenUntrustedContent?: ((origin: string, rawText: string) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>) | undefined;
   /** Says why a command is never run. `stop` ends a check that takes long, and then the command isn't run. */
   readonly isNeverRun?: ((command: string, workspaceRoot?: string, stop?: AbortSignal) => Promise<string | undefined>) | undefined;
   readonly isProgramNeverRun?: ((path: string) => boolean) | undefined;
@@ -1032,7 +1031,6 @@ export function createDefaultOptInCatalog(deps: {
           resolveProject: deps.resolveProject,
           listProjects: deps.listProjects,
           resolveSecretAsync,
-          screenUntrustedContent: deps.screenUntrustedContent,
           onReady: deps.onCiWatchReady,
         },
       );

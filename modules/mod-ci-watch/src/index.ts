@@ -40,7 +40,6 @@ import {
   runOfForgejoStatus,
   runOfGitLabPipeline,
   verifyForgejoWebhookSignature,
-  type CiUntrustedContentScreener,
 } from './abi-routes.ts';
 import { KnownCiFailures, runAddress, type CiBranch, type CiFailure } from './known-failures.ts';
 import { LookRounds } from './poll-scheduler.ts';
@@ -59,7 +58,6 @@ export {
   runOfForgejoStatus,
   runOfGitLabPipeline,
   verifyForgejoWebhookSignature,
-  type CiUntrustedContentScreener,
 };
 
 export type CiForgeKind = 'github' | 'gitlab' | 'forgejo';
@@ -1955,7 +1953,6 @@ export function createCiWatchModule(
     readonly pollIntervalMs?: number | undefined;
     readonly onReady?: ((svc: CiWatchService | null) => void) | undefined;
     readonly resolveSecretAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-    readonly screenUntrustedContent?: CiUntrustedContentScreener | undefined;
     readonly resolveProject?: ProjectResolver | undefined;
     readonly listProjects?: (() => readonly { readonly id: string; readonly path: string }[]) | undefined;
   },
@@ -2033,7 +2030,6 @@ export function createCiWatchModule(
         onFailure: options?.onFailure,
         directDispatchFailure,
         resolveSecretAsync: options?.resolveSecretAsync,
-        screenUntrustedContent: options?.screenUntrustedContent,
       });
       const dispatchModuleFailure = (target: CiWatchTarget, checks: readonly CiCheckRun[]): void => {
         if (!options?.onFailure || svc.hasOnFailureCallback()) return;

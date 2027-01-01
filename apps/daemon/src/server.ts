@@ -2052,7 +2052,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       deleteSessionProvenance: provenance.deleteSessionProvenance,
       resolveTargetProject,
       resolveSessionCwd,
-      screenUntrustedContent: channelBridge.screenUntrustedContent,
       notifySettingChanged,
       reconcileRelayReachability,
       getEnabledModules,

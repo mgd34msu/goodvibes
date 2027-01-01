@@ -1227,14 +1227,15 @@ export class BrowserController {
 
   closePagesForSession(sessionId: string): number {
     for (const [pageId, page] of this.closedForMemory) if (page.sessionId === sessionId) this.closedForMemory.delete(pageId);
-    const closed = closePagesForSessionImpl(this.getHost(), sessionId);
     this.views.forgetChat(sessionId);
+    const closed = closePagesForSessionImpl(this.getHost(), sessionId);
     this.downloads.forget(sessionId);
     return closed;
   }
 
   async clear(): Promise<void> {
     this.closedForMemory.clear();
+    this.views.forgetChats();
     const cleared = clearPagesImpl(this.getHost());
     this.views.clear();
     this.downloads.clear();

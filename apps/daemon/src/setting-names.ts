@@ -20,7 +20,7 @@ import {
 import { JUDGMENT_ADAPTER_KINDS } from '@goodvibes/judgment';
 import { EVENT_RETENTION_SETTING_KEYS } from './daemon-storage.ts';
 import { ALLOWED_ORIGINS_SETTING, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
-import { LANGUAGE, LIST, numberOf, oneOf, shapedAs, SWITCH, TEXT, type SettingKind } from './setting-values.ts';
+import { LANGUAGE, LIST, listOf, numberOf, oneOf, shapedAs, SWITCH, TEXT, type SettingKind } from './setting-values.ts';
 
 /** `settings.set` itself says what these can hold. */
 const SAID_WHERE_IT_IS_SET = [
@@ -83,10 +83,10 @@ const KNOWN: ReadonlyMap<string, SettingKind | undefined> = new Map<string, Sett
   ['promptCache.warming.budgetAlertUsd', numberOf('a number of dollars above 0, such as 5')],
   ['promptCache.warming.intervalMinutes', numberOf(MINUTES)],
   ['promptCache.warming.maxIdleWindowMinutes', numberOf(MINUTES)],
-  ['providers.localEndpoints', shapedAs(
+  ['providers.localEndpoints', listOf(shapedAs(
     z.array(z.union([z.string().trim().min(1), z.object({ baseUrl: z.string().trim().min(1) }).passthrough()])),
     'a list of addresses, such as ["http://192.168.1.5:8000/v1"]',
-  )],
+  ))],
   ['remote.relayEnabled', SWITCH],
   ['remote.relayLabel', TEXT],
   ['remote.relayUrl', TEXT],

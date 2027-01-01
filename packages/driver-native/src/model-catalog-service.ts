@@ -24,7 +24,7 @@ import { NoModelListError } from './provider-discovery.ts';
 import type { KeySources } from './provider-keys.ts';
 import { atomicWriteJson } from './atomic-json-write.ts';
 import { suggestModels } from './suggested-models.ts';
-import { localEndpoints, lookupCredentialAsync } from './wire-shared.ts';
+import { localEndpoints, lookupCredentialAsync, qualifyDiscoveredModelId } from './wire-shared.ts';
 
 export type ModelCatalogFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -147,7 +147,7 @@ interface ModelsDevCacheFile {
 }
 
 interface ProviderModelsCacheFile {
-  readonly version: 1;
+  readonly version: typeof PROVIDER_MODELS_VERSION;
   readonly fetchedAt: number;
   readonly ttlMs: number;
   readonly models: readonly string[];
@@ -163,6 +163,8 @@ export const SYNTHETIC_MULTI_PROVIDER_ID = 'multi';
 export const CLOUD_PROVIDERS: ReadonlySet<string> = new Set(['amazon-bedrock', 'amazon-bedrock-mantle', 'anthropic-vertex']);
 const MODELS_DEV_TTL_MS = 24 * 60 * 60 * 1000;
 const PROVIDER_MODELS_TTL_MS = 60 * 60 * 1000;
+/** In a list of version 1 the provider stands only once before names of its own. It is read anew at the next opportunity. */
+const PROVIDER_MODELS_VERSION = 2;
 /** So long a provider still has to name its models once one after it has: usually one takes less than a second. */
 const YIELDS_AFTER_MS = 2_000;
 
@@ -266,16 +268,17 @@ const VALID_PRICING_TIERS: ReadonlySet<string> = new Set(['free', 'paid', 'subsc
 function sanitizeStoredModelsDevEntry(raw: unknown): StoredModelsDevEntry | null {
   const rec = asRecord(raw);
   if (!rec) return null;
-  const id = typeof rec['id'] === 'string' ? rec['id'].trim() : '';
   const rawId = typeof rec['rawId'] === 'string' ? rec['rawId'].trim() : '';
   const provider = typeof rec['provider'] === 'string' ? rec['provider'].trim() : '';
   const displayName = typeof rec['displayName'] === 'string' && rec['displayName'].trim() ? rec['displayName'].trim() : rawId;
-  if (!id || !rawId || !provider) return null;
+  if (!rawId || !provider) return null;
+  // Up to 4.7.1 a name with the provider in front was saved as the id.
+  const id = qualifyDiscoveredModelId(provider, rawId);
   const rawPricingTier: ModelCatalogPricingTier =
     typeof rec['pricingTier'] === 'string' && VALID_PRICING_TIERS.has(rec['pricingTier'])
       ? (rec['pricingTier'] as ModelCatalogPricingTier)
       : 'unknown';
-  const isFreeTagged = rawId.toLowerCase().endsWith(':free') || id.toLowerCase().endsWith(':free');
+  const isFreeTagged = rawId.toLowerCase().endsWith(':free');
   const pricingTier: ModelCatalogPricingTier = isFreeTagged ? 'free' : rawPricingTier;
   const family = typeof rec['family'] === 'string' && rec['family'].trim() ? rec['family'].trim() : undefined;
   const contextWindow = asFiniteNumber(rec['contextWindow']);
@@ -324,6 +327,7 @@ function normalizeProviderId(raw: string): string {
   return MODELS_DEV_PROVIDER_MAP.get(lower) ?? lower;
 }
 
+/** The id of a model from a saved list, or as somebody typed it: most have their provider before them already. */
 function qualifyModel(providerId: string, rawId: string): string {
   const clean = rawId.trim();
   if (!clean) return '';
@@ -575,8 +579,8 @@ export function parseModelsDevApiJson(
         : undefined;
       if (isNonChatModel(rawId, outputMods)) continue;
 
-      const qualified = qualifyModel(providerId, rawId);
-      if (!qualified || seen.has(qualified.toLowerCase())) continue;
+      const qualified = qualifyDiscoveredModelId(providerId, rawId);
+      if (seen.has(qualified.toLowerCase())) continue;
       seen.add(qualified.toLowerCase());
 
       const cost = asRecord(m['cost']);
@@ -596,7 +600,7 @@ export function parseModelsDevApiJson(
       const releaseDate = typeof m['release_date'] === 'string' && m['release_date'].trim() ? m['release_date'].trim() : undefined;
 
       const entryPricingTier = inferPricingTier(providerId, rawId, inputPerMTok, outputPerMTok);
-      const isFreeTagged = rawId.toLowerCase().endsWith(':free') || qualified.toLowerCase().endsWith(':free');
+      const isFreeTagged = rawId.toLowerCase().endsWith(':free');
       const omitPaidRates = entryPricingTier === 'subscription' || isLocalProviderId(providerId) || isFreeTagged;
       entries.push({
         id: qualified,
@@ -773,16 +777,16 @@ export class ModelCatalogService {
       const rec = asRecord(parsed);
       if (
         rec
-        && rec['version'] === 1
+        && (rec['version'] === PROVIDER_MODELS_VERSION || rec['version'] === 1)
         && typeof rec['fetchedAt'] === 'number'
         && Number.isFinite(rec['fetchedAt'])
         && Array.isArray(rec['models'])
       ) {
         const rawTtl = rec['ttlMs'];
         const entry: ProviderModelsCacheFile = {
-          version: 1,
+          version: PROVIDER_MODELS_VERSION,
           fetchedAt: rec['fetchedAt'],
-          ttlMs: typeof rawTtl === 'number' && Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : PROVIDER_MODELS_TTL_MS,
+          ttlMs: rec['version'] === 1 ? 0 : typeof rawTtl === 'number' && Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : PROVIDER_MODELS_TTL_MS,
           models: rec['models'].filter((m): m is string => typeof m === 'string' && m.trim().length > 0),
           ...(typeof rec['account'] === 'string' ? { account: rec['account'] } : {}),
         };
@@ -989,7 +993,7 @@ export class ModelCatalogService {
   private saveList(pid: string, list: Pick<ProviderModelsCacheFile, 'models' | 'account'>, seq: number): ProviderModelsCacheFile {
     this.providerLastCommittedSeq.set(pid, seq);
     const entry: ProviderModelsCacheFile = {
-      version: 1,
+      version: PROVIDER_MODELS_VERSION,
       fetchedAt: this.now(),
       ttlMs: PROVIDER_MODELS_TTL_MS,
       models: list.models,
@@ -1292,6 +1296,18 @@ export class ModelCatalogService {
     };
   }
 
+  /** The id of a model as the lists have it. `openrouter/auto`, as it was kept up to 4.7.1 and as OpenRouter writes it, is `openrouter/openrouter/auto`. */
+  wholeId(model: string): string {
+    const at = model.indexOf('/');
+    if (at <= 0) return model;
+    this.hydrateFromDisk();
+    const provider = model.slice(0, at).toLowerCase();
+    const whole = `${provider}/${model}`;
+    const listed = [...this.loadProviderCacheFromDisk(provider)?.models ?? [], ...this.modelsOf(provider).map(({ id }) => id)];
+    const has = (id: string): boolean => listed.some((one) => one.toLowerCase() === id.toLowerCase());
+    return !has(model) && has(whole) ? whole : model;
+  }
+
   /** Expand a synthetic multi-provider model (`multi/<slug>-<tier>`) into its ordered list of configured backend model IDs. */
   resolveSyntheticBackends(modelId: string): string[] {
     const clean = modelId.trim().toLowerCase();
@@ -1584,9 +1600,9 @@ export class ModelCatalogService {
                 { address: rt.baseUrl, format: 'openai', key: apiKey },
                 { fetchImpl: this.options.fetchImpl, dnsLookupFn: this.options.dnsLookupFn, signal: ended },
               );
-              this.inputs.list(listed.flatMap(({ id, about }) => (about ? [[qualifyModel(pid, id), about] as const] : [])));
+              this.inputs.list(listed.flatMap(({ id, about }) => (about ? [[qualifyDiscoveredModelId(pid, id), about] as const] : [])));
               if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) return;
-              keep(pid, listed.map(({ id }) => id), savedNow() ?? prev, mySeq, own?.account);
+              keep(pid, listed.map(({ id }) => qualifyDiscoveredModelId(pid, id)), savedNow() ?? prev, mySeq, own?.account);
             } catch (error) {
               ended.throwIfAborted();
               if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) return;

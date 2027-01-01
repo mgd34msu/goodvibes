@@ -411,9 +411,11 @@ const BARE_BEDROCK_MODEL_RE =
 const COLON_PROVIDER_CANDIDATE_RE = /^[a-z0-9][a-z0-9._-]{1,31}$/;
 const MODEL_FAMILY_TOKEN_RE = /(?:claude|gpt-|gemini|llama|muse|codex)|^o[134](?:$|[-.])/;
 
-export function qualifyDiscoveredModelId(providerId: string, modelId: string): string {
-  return modelId.toLowerCase().startsWith(`${providerId.toLowerCase()}/`) ? modelId : `${providerId}/${modelId}`;
-}
+/**
+ * The id of a model that its provider calls `modelId`. Some providers put themselves in front of names of their own, such as
+ * `openrouter/auto`, and want them back whole. So they too get the provider before them: `openrouter/openrouter/auto`.
+ */
+export const qualifyDiscoveredModelId = (providerId: string, modelId: string): string => `${providerId}/${modelId}`;
 
 export function parseProviderModel(
   model: string,

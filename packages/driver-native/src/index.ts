@@ -1347,7 +1347,7 @@ export class NativeAgentDriver implements AgentDriver {
             const backends = await this.modelCatalog.resolveSyntheticBackendsAsync(modelRef);
             if (backends.length > 0) return backends;
           }
-          return [modelRef];
+          return [this.modelCatalog.wholeId(modelRef)];
         };
         let tierPreferredModel: string | undefined;
         const hasConfiguredTierModels = Boolean(

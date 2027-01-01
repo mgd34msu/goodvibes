@@ -1311,9 +1311,10 @@ export class ChannelManager implements MessageTaker {
       return other && other.id !== id ? `What you write there arrives through the channel "${this.named(other.id).label}", which leads to the same chat.` : undefined;
     }
     if (kind !== 'slack' || this.isListenerConnecting(id)) return undefined;
-    return isSlackPerson(target)
-      ? 'GoodVibes only sends there so far. What you write arrives once one of you has sent a first message there.'
-      : 'GoodVibes only sends there so far. What you write arrives once it has sent a first message there, or once the Slack app has the permission channels:read.';
+    const isOfPerson = isSlackPerson(target);
+    // The first message of a person brings the person's ID, and that of the chat.
+    if (isOfPerson && !target.trim().startsWith('@')) return undefined;
+    return `GoodVibes only sends there so far. What you write arrives once it has sent a first message there${isOfPerson ? '' : ', or once the Slack app has the permission channels:read'}.`;
   }
 
   /** Make a new one-time code for the user's own account on this channel. It replaces an earlier one. */

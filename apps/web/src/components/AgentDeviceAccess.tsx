@@ -74,7 +74,7 @@ export function AgentDeviceAccess({ client, call, isConnected, changes, executor
     return executor.subscribe(show);
   }, [executor]);
 
-  const name = typedName ?? lent?.label ?? deviceName ?? 'My phone';
+  const name = typedName ?? lent?.label ?? deviceName ?? (window.matchMedia?.('(pointer: coarse)').matches ? 'My phone' : 'My computer');
   const others = listed.filter((device) => device.deviceId !== lent?.nodeId);
   const lend = (): Promise<boolean> => act(async () => {
     const identity = { nodeId: lent?.nodeId ?? (deviceId || `phone_${Date.now().toString(36)}`), label: name.trim() };

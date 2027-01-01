@@ -32,14 +32,14 @@ export function resolveInitialRelayAuthMode(input: {
 export interface RelayPairFormProps {
   readonly relayPayload: string;
   readonly onChangeRelayPayload: (value: string) => void;
+  /** Reads the relay code from its picture. */
+  readonly scan: ReactNode;
   readonly pairCode: string;
   readonly onChangePairCode: (value: string) => void;
   readonly deviceName: string;
   readonly onChangeDeviceName: (value: string) => void;
   readonly token: string;
   readonly onChangeToken: (value: string) => void;
-  /** Reads the relay code from its picture. */
-  readonly scan: ReactNode;
   readonly busy: boolean;
   readonly onBusyChange: (busy: boolean) => void;
   readonly onStatus: (status: string) => void;
@@ -193,6 +193,7 @@ export function RelayPairForm(props: RelayPairFormProps) {
           if (e.key === 'Enter') void handleSubmit();
         }}
       />
+      {props.scan}
       <div className="gv-segmented" role="group" aria-label="What this device signs in with">
         <button
           type="button"
@@ -221,7 +222,6 @@ export function RelayPairForm(props: RelayPairFormProps) {
             aria-label="Pairing code"
             placeholder="Pairing code"
             value={props.pairCode}
-      {props.scan}
             onChange={(e) => props.onChangePairCode(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter') void handleSubmit();

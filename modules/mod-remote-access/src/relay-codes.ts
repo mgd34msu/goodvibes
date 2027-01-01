@@ -29,7 +29,6 @@ export {
  * tracks `lastSeenAt`, and supports cascade revocation when the parent paired device is revoked.
  */
 
-export interface RelayCodeStoreOptions {
 const WHERE_A_CODE_LEADS_DDL = `
   ALTER TABLE mod_relay_codes ADD COLUMN relay_url TEXT;
   ALTER TABLE mod_relay_codes ADD COLUMN is_by_itself INTEGER NOT NULL DEFAULT 0;
@@ -46,10 +45,10 @@ const RELAY_CODES_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   },
 ];
 
+export interface RelayCodeStoreOptions {
   readonly beforeQuery?: ((now: number) => void) | undefined;
 }
 
-export class RelayCodeStore {
 interface RelayCodeRow {
   readonly id: string;
   readonly device_id: string;
@@ -61,6 +60,7 @@ interface RelayCodeRow {
   readonly is_by_itself: number;
 }
 
+export class RelayCodeStore {
   private readonly beforeQuery?: ((now: number) => void) | undefined;
   /** Tells when a code was made or ended. */
   readonly changes: ToldRows;
@@ -83,8 +83,8 @@ interface RelayCodeRow {
       );
       CREATE INDEX IF NOT EXISTS idx_relay_codes_device ON mod_relay_codes(device_id);
     `);
-    this.changes = new ToldRows(this.db, 'mod_relay_codes');
     runSchemaMigrations(this.db, 'mod-remote-access-relay-codes', RELAY_CODES_MIGRATIONS);
+    this.changes = new ToldRows(this.db, 'mod_relay_codes');
   }
 
   /**
@@ -207,9 +207,9 @@ interface RelayCodeRow {
       createdAt: r.created_at,
       ...(r.last_seen_at !== null ? { lastSeenAt: r.last_seen_at } : {}),
       ...(r.revoked_at !== null ? { revokedAt: r.revoked_at } : {}),
-    }));
       ...(r.relay_url !== null ? { relayUrl: r.relay_url } : {}),
       ...(r.is_by_itself === 1 ? { isByItself: true } : {}),
+    }));
   }
 
   revoke(id: string): boolean {

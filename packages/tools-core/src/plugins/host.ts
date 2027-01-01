@@ -214,7 +214,8 @@ export class PluginRuntimeHost {
         ...(this.devHotReloadDebounceMs !== undefined ? { debounceMs: this.devHotReloadDebounceMs } : {}),
         onTriggerReload: async (changedPluginIds) => {
           if (this.disposed) return;
-          const statuses = await this.reload(changedPluginIds);
+          // What you stopped stays so, whatever changes in its files.
+          const statuses = await this.reload([], undefined, changedPluginIds);
           if (this.disposed) return;
           try {
             this.callbacks.onHotReloaded?.(changedPluginIds, statuses);

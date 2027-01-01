@@ -1,7 +1,7 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { notInManagedPolicy } from '@goodvibes/policy';
-import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
+import { STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
 import {
   hasRelayedHeader,
   isAllowedWsOrigin,
@@ -16,6 +16,7 @@ import {
   type AuthPrincipal,
 } from '../auth-principals.ts';
 import type { DaemonContext } from '../daemon-context.ts';
+import { FailedTries, type Caller } from './failed-tries.ts';
 import {
   canUseLocalSessionBootstrap,
   constantTimeEqualUtf8,
@@ -42,83 +43,23 @@ export interface AuthRouteHandlers {
 export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouterState): AuthRouteHandlers {
   const { token, clockNow, managedPolicy, sink, live, auth } = daemon;
 
-  // Sliding-window failed-attempt rate limiter for POST /api/pair/redeem
-  // (10 failures / 60s per client key, bounded to 10k tracked keys).
-  // Relayed requests are isolated per relay code (`relay:<sha256(code)>`) plus a separate
-  // bounded global relay ceiling so one misbehaving relayed client cannot DoS other relayed
-  // clients or direct loopback clients on `127.0.0.1`.
-  const pairFailTimestamps = new Map<string, number[]>();
-  const MAX_PAIR_TRACKED_IPS = 10_000;
-  const PAIR_FAIL_WINDOW_MS = 60_000;
-  const MAX_PAIR_FAILS_PER_BUCKET = 10;
-  const MAX_GLOBAL_RELAY_PAIR_FAILS = 100;
-  let relayGlobalFailTimestamps: number[] = [];
-
-  const resolvePairRateLimitBucket = (
-    req: Request,
-    helpers: HttpRequestHelpers,
-  ): { readonly key: string; readonly isRelayed: boolean } => {
-    const presentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() ?? '';
-    const isRelayed = helpers.isRelayedContext || hasRelayedHeader(req.headers) || presentedRelayCode.length > 0;
-    if (isRelayed) {
-      if (presentedRelayCode.length > 0) {
-        const digest = createHash('sha256').update(presentedRelayCode, 'utf8').digest('hex');
-        return { key: `relay:${digest}`, isRelayed: true };
-      }
-      return { key: 'relay:anonymous', isRelayed: true };
-    }
-    return { key: helpers.resolveClientIp(), isRelayed: false };
-  };
+  const failedPairings = new FailedTries({ max: 10, withinMs: 60_000, maxCallers: 10_000 });
+  /** Of all who come through the relay together. */
+  const failedRelayPairings = new FailedTries({ max: 100, withinMs: 60_000, maxCallers: 1 });
+  const RELAY = 'relay';
 
   /** In how many seconds the next try is taken after too many that failed; nothing when it is taken now. */
-  const secondsUntilNextPairing = (bucket: { readonly key: string; readonly isRelayed: boolean }, nowMs: number): number | undefined => {
-    const untilFewer = (fails: readonly number[], max: number): number | undefined => {
-      const mustPass = fails.at(-max);
-      return mustPass === undefined ? undefined : Math.ceil((mustPass + PAIR_FAIL_WINDOW_MS - nowMs) / 1_000);
-    };
-    const existing = pairFailTimestamps.get(bucket.key);
-    const activeFails = (existing ?? []).filter((ts) => nowMs - ts < PAIR_FAIL_WINDOW_MS);
-    const ofBucket = untilFewer(activeFails, MAX_PAIR_FAILS_PER_BUCKET);
-    if (ofBucket !== undefined) {
-      // Keep actively rate-limited keys hot in LRU order
-      pairFailTimestamps.delete(bucket.key);
-      pairFailTimestamps.set(bucket.key, activeFails);
-      return ofBucket;
-    }
-    if (!bucket.isRelayed) return undefined;
-    relayGlobalFailTimestamps = relayGlobalFailTimestamps.filter((ts) => nowMs - ts < PAIR_FAIL_WINDOW_MS);
-    return untilFewer(relayGlobalFailTimestamps, MAX_GLOBAL_RELAY_PAIR_FAILS);
-  };
+  const secondsUntilNextPairing = (caller: Caller, nowMs: number): number | undefined =>
+    failedPairings.secondsToWait(caller.key, nowMs) ?? (caller.isRelayed ? failedRelayPairings.secondsToWait(RELAY, nowMs) : undefined);
 
   const tooManyPairings = (seconds: number): Response => Response.json(
     { ok: false, code: 'RATE_LIMITED', message: `Too many tries to pair have failed. ${tryAgainIn(seconds)}` },
     { status: 429, headers: { 'retry-after': String(seconds) } },
   );
 
-  const recordPairFailure = (bucket: { readonly key: string; readonly isRelayed: boolean }, nowMs: number): void => {
-    const existing = pairFailTimestamps.get(bucket.key);
-    if (existing) {
-      // Refresh LRU insertion order on touch
-      pairFailTimestamps.delete(bucket.key);
-    } else if (pairFailTimestamps.size >= MAX_PAIR_TRACKED_IPS) {
-      for (const [k, list] of pairFailTimestamps.entries()) {
-        if (list.every((ts) => nowMs - ts >= PAIR_FAIL_WINDOW_MS)) pairFailTimestamps.delete(k);
-        if (pairFailTimestamps.size < MAX_PAIR_TRACKED_IPS) break;
-      }
-      if (pairFailTimestamps.size >= MAX_PAIR_TRACKED_IPS) {
-        const oldestKey = pairFailTimestamps.keys().next().value;
-        if (oldestKey !== undefined) pairFailTimestamps.delete(oldestKey);
-      }
-    }
-    const latestFails = (existing ?? []).filter((ts) => nowMs - ts < PAIR_FAIL_WINDOW_MS);
-    latestFails.push(nowMs);
-    pairFailTimestamps.set(bucket.key, latestFails);
-    if (bucket.isRelayed) {
-      relayGlobalFailTimestamps = relayGlobalFailTimestamps.filter((ts) => nowMs - ts < PAIR_FAIL_WINDOW_MS);
-      if (relayGlobalFailTimestamps.length <= MAX_GLOBAL_RELAY_PAIR_FAILS) {
-        relayGlobalFailTimestamps.push(nowMs);
-      }
-    }
+  const recordPairFailure = (caller: Caller, nowMs: number): void => {
+    failedPairings.count(caller.key, nowMs);
+    if (caller.isRelayed) failedRelayPairings.count(RELAY, nowMs);
   };
 
   const handleWsTicket: AuthRouteHandlers['handleWsTicket'] = async (req, httpCtx, helpers) => {
@@ -431,13 +372,13 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
     if (!ct.startsWith('application/json')) {
       return withCors(Response.json({ ok: false, code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type must be application/json' }, { status: 415 }));
     }
-    const rateBucket = resolvePairRateLimitBucket(req, helpers);
+    const caller = helpers.resolveCaller();
     const nowMs = clockNow();
-    const waitSeconds = secondsUntilNextPairing(rateBucket, nowMs);
+    const waitSeconds = secondsUntilNextPairing(caller,nowMs);
     if (waitSeconds !== undefined) return withCors(tooManyPairings(waitSeconds));
     const pairContentLength = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
     if (Number.isFinite(pairContentLength) && pairContentLength > 16 * 1024) {
-      recordPairFailure(rateBucket, nowMs);
+      recordPairFailure(caller,nowMs);
       return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413, headers: { connection: 'close' } }));
     }
     if (req.signal.aborted) {
@@ -457,44 +398,44 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
         const postBodyBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
         if (postBodyBadRelay) return withCors(postBodyBadRelay);
         if (Buffer.byteLength(rawText, 'utf8') > 16 * 1024) {
-          recordPairFailure(rateBucket, clockNow());
+          recordPairFailure(caller,clockNow());
           return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413, headers: { connection: 'close' } }));
         }
         let parsedJson: unknown;
         try {
           parsedJson = JSON.parse(rawText);
         } catch {
-          recordPairFailure(rateBucket, clockNow());
+          recordPairFailure(caller,clockNow());
           return withCors(Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 }));
         }
         const validated = PairRedeemSchema.safeParse(parsedJson);
         if (!validated.success) {
-          recordPairFailure(rateBucket, clockNow());
+          recordPairFailure(caller,clockNow());
           return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: validated.error.issues.map((i) => i.message).join('; ') }, { status: 400 }));
         }
-        const waitSecondsNow = secondsUntilNextPairing(rateBucket, clockNow());
+        const waitSecondsNow = secondsUntilNextPairing(caller,clockNow());
         if (waitSecondsNow !== undefined) return withCors(tooManyPairings(waitSecondsNow));
         const preRedeemBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
         if (preRedeemBadRelay) return withCors(preRedeemBadRelay);
         try {
           const redeemed = live.remoteAccessService.redeemPairingCode(validated.data);
-          pairFailTimestamps.delete(rateBucket.key);
+          failedPairings.forget(caller.key);
           try { daemon.syncClusterDevices(); } catch { /* ignore */ }
           return withCors(Response.json({ ok: true, ...redeemed }, { status: 200, headers: { 'cache-control': 'no-store', ...securityHeaders() } }));
         } catch (err) {
-          recordPairFailure(rateBucket, clockNow());
+          recordPairFailure(caller,clockNow());
           return withCors(Response.json({ ok: false, code: 'PAIRING_FAILED', message: err instanceof Error ? err.message : String(err) }, { status: 401 }));
         }
       },
       (err) => {
         if (err instanceof BodyTooLargeError) {
-          recordPairFailure(rateBucket, clockNow());
+          recordPairFailure(caller,clockNow());
           return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413, headers: { connection: 'close' } }));
         }
         if (req.signal.aborted) {
           return withCors(new Response('Client Closed Request', { status: 499 }));
         }
-        recordPairFailure(rateBucket, clockNow());
+        recordPairFailure(caller,clockNow());
         return withCors(Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read request body' }, { status: 400 }));
       },
     );

@@ -1,9 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { firstChars, type RiskClass } from '@goodvibes/contracts';
+import { isLongNumber } from '@goodvibes/redaction';
 import { assertSafeServiceBaseUrl, isCloudMetadataHost } from '@goodvibes/sandbox';
 import type { QuickJSHandle } from 'quickjs-emscripten-core';
 import type { JsonSchemaObject } from '../json-schema.ts';
 import { createIsolatedQuickJsModule } from '../quickjs-module.ts';
+import { NotPassedOnError } from '../quickjs-values.ts';
 import { textOfValue } from '../script-texts.ts';
 import { bundleLimitedPluginSource } from './bundler.ts';
 import { createQuickJsVmSession } from './quickjs-bridge.ts';
@@ -42,6 +44,7 @@ import {
   normalizePluginCommandName,
   pluginIsEnding,
   timeLimit,
+  tooLargeForPlugin,
   validatePluginChannelWebhookPath,
   validatePluginProviderRegistration,
   validatePluginVirtualModelRegistration,
@@ -195,8 +198,16 @@ export async function loadLimitedPluginInSandbox(
   for (const [name, level] of CONSOLE_LEVELS) vm.attachFn(consoleObj, name, (...args) => giveLogLine(level, args));
   ctx.setProp(ctx.global, 'console', consoleObj);
   consoleObj.dispose();
-  vm.attachFn(ctx.global, 'atob', (textH) => vm.toQuickJsValueNoThrow(atob(textH ? String(vm.dumpVm(textH)) : '')));
-  vm.attachFn(ctx.global, 'btoa', (textH) => vm.toQuickJsValueNoThrow(btoa(textH ? String(vm.dumpVm(textH)) : '')));
+  for (const [name, recode] of [['atob', atob], ['btoa', btoa]] as const) {
+    vm.attachFn(ctx.global, name, (valueH) => {
+      const value = !valueH ? '' : ctx.typeof(valueH) === 'string' ? vm.takeText(valueH, `The text for ${name}`) : vm.takeVm(valueH);
+      try {
+        return vm.toQuickJsValue(recode(String(isLongNumber(value) ? value.rawJSON : value)));
+      } catch (err) {
+        throw err instanceof NotPassedOnError ? tooLargeForPlugin(`What ${name} makes of the text`) : err;
+      }
+    });
+  }
 
   // Build bridged PluginAPI object inside the VM
   apiObj = ctx.newObject();

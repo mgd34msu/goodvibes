@@ -13,6 +13,7 @@ const MAX_KNOWN_TASKS = 64;
 /** Claude Code does not keep to the second of a wake-up. */
 const WAKE_UP_SPREAD_MS = 120_000;
 const WAKE_UP_LABEL = 'a time at which it goes on by itself';
+const WAKE_UP = 'wake-up';
 
 const text = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined);
 
@@ -50,6 +51,10 @@ export class ClaudeBackgroundWork {
   private wakeUpReason: string | undefined;
   /** What has ended without Claude having read of it, as far as can be seen from here. */
   private ended: OwnTurnCause[] = [];
+  /** Tasks GoodVibes ends together with the reply that has started them. */
+  private readonly stopped = new Set<string>();
+  /** One of those has ended, and Claude may go on because of it. */
+  private hasStoppedNews = false;
 
   constructor(private readonly onChange: () => void) {}
 
@@ -77,10 +82,15 @@ export class ClaudeBackgroundWork {
     return work.map(({ id, label }) => this.tasks.get(id)?.name ?? label);
   }
 
+  /** The ids of what goes on beside a reply that begins now. A time that has come is over with it. */
+  get ahead(): ReadonlySet<string> {
+    return new Set(this.list.flatMap(({ id }) => (id === WAKE_UP && this.isWakeUpDue ? [] : [id])));
+  }
+
   private get wakeUps(): readonly DriverBackgroundWork[] {
     const isAhead = this.wakeUp !== undefined && Date.now() < this.wakeUp.at + WAKE_UP_SPREAD_MS;
     return isAhead && !this.crons.some(({ kind }) => kind === 'task')
-      ? [...this.crons, { id: 'wake-up', kind: 'task', label: WAKE_UP_LABEL }]
+      ? [...this.crons, { id: WAKE_UP, kind: 'task', label: WAKE_UP_LABEL }]
       : this.crons;
   }
 
@@ -103,7 +113,10 @@ export class ClaudeBackgroundWork {
     } else if (frame['type'] === 'user') {
       this.noteResult(asPlainRecord(frame['tool_use_result']));
       // Together with the result of a call Claude reads of everything that has ended.
-      if (!frame['parent_tool_use_id'] && plainRecords(content).some((block) => block['type'] === 'tool_result')) this.ended = [];
+      if (!frame['parent_tool_use_id'] && plainRecords(content).some((block) => block['type'] === 'tool_result')) {
+        this.ended = [];
+        this.hasStoppedNews = false;
+      }
     }
     return false;
   }
@@ -117,14 +130,47 @@ export class ClaudeBackgroundWork {
     this.ended.unshift(...causes);
   }
 
+  /** A time at which Claude goes on by itself is none: only the end of Claude takes it back. */
+  isTask(id: string): boolean {
+    return this.tasks.has(id);
+  }
+
+  /** These tasks are about to be ended with their reply, which is no news for anybody. */
+  noteStopped(ids: readonly string[]): void {
+    for (const id of ids) {
+      this.stopped.add(id);
+      this.tasks.delete(id);
+    }
+    this.onChange();
+  }
+
+  /** Claude has a message of the user, and with it all that was to tell. */
+  noteAsked(): void {
+    this.hasStoppedNews = false;
+  }
+
+  /** Whether the reply Claude begins now can only be about tasks that were ended with their reply. */
+  isAboutStopped(): boolean {
+    const isOnly = this.hasStoppedNews && this.ended.length === 0 && !this.isWakeUpDue && this.monitors.length === 0;
+    this.hasStoppedNews = false;
+    return isOnly;
+  }
+
+  private get isWakeUpDue(): boolean {
+    return this.wakeUp !== undefined && Date.now() >= this.wakeUp.at - WAKE_UP_SPREAD_MS;
+  }
+
+  private get monitors(): readonly Task[] {
+    return [...this.tasks.values()].filter(({ work }) => work.kind === 'monitor');
+  }
+
   /** Why Claude has begun a reply although nothing has ended. */
   otherCause(): OwnTurnCause {
-    const { wakeUp } = this;
-    if (wakeUp && Date.now() >= wakeUp.at - WAKE_UP_SPREAD_MS) {
+    const { wakeUp, isWakeUpDue, monitors } = this;
+    if (wakeUp && isWakeUpDue) {
       this.wakeUp = undefined;
       return { kind: 'program', result: 'unknown', ...ownTurnName(wakeUp.why) };
     }
-    const monitors = [...this.tasks.values()].filter(({ work }) => work.kind === 'monitor');
     if (monitors.length === 0) return { kind: 'program', result: 'unknown' };
     return { kind: 'monitor', result: 'update', ...(monitors.length === 1 ? ownTurnName(monitors[0]!.name) : {}) };
   }
@@ -146,7 +192,7 @@ export class ClaudeBackgroundWork {
     const id = text(frame['task_id']);
     if (subtype === 'background_tasks_changed') {
       // The whole list: a report that was missed cannot leave a task behind.
-      const listed = plainRecords(frame['tasks']).filter((task) => task['ambient'] !== true);
+      const listed = plainRecords(frame['tasks']).filter((task) => task['ambient'] !== true && !this.stopped.has(String(task['task_id'])));
       const ids = new Set(listed.map((task) => task['task_id']));
       for (const known of this.tasks.keys()) if (!ids.has(known)) this.tasks.delete(known);
       for (const task of listed) this.add(text(task['task_id']), task, false);
@@ -155,6 +201,8 @@ export class ClaudeBackgroundWork {
     }
     if (id === undefined || frame['ambient'] === true) return false;
     if (subtype === 'task_started') {
+      // A helper that was ended can be told to go on.
+      this.stopped.delete(id);
       const callId = text(frame['tool_use_id']);
       const isResumed = [...this.known].some(([knownId, { kind, callId: call, isHelpers, hasEnded }]) =>
         kind === 'subagent' && hasEnded && !isHelpers && (knownId === id || (callId !== undefined && call === callId)));
@@ -174,6 +222,10 @@ export class ClaudeBackgroundWork {
     const task = this.known.get(id);
     if (frame['owned_by_subagent'] === true || task?.isHelpers) return false;
     if (task) this.known.set(id, { ...task, hasEnded: true });
+    if (this.stopped.has(id)) {
+      this.hasStoppedNews = true;
+      return false;
+    }
     const kind = CAUSE_KINDS[task?.kind ?? 'task'];
     const { status } = frame;
     const exitCode = kind === 'command' ? /\bexit code (-?\d+)/iu.exec(text(frame['summary']) ?? '')?.[1] : undefined;

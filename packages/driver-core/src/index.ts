@@ -86,6 +86,7 @@ export {
   LEFT_RUNNING,
   lostWorkNote,
   STOPPED_ON_FAILURE_NOTE,
+  stoppedWorkNote,
   WENT_ON,
   type DriverBackgroundWork,
   type DriverCallOutcome,

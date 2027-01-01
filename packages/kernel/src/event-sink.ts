@@ -726,9 +726,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       const turnId = typeof parsed['turnId'] === 'string' ? parsed['turnId'] : '';
       const assistantMessageId = typeof parsed['assistantMessageId'] === 'string' ? parsed['assistantMessageId'] : '';
       if (!sessionId || !turnId) continue;
-      if (sessionsWithPendingApproval.has(sessionId)) continue;
+      // A question of earlier work in the chat doesn't keep the next reply from beginning.
+      if (pendingApprovals.some((card) => card.session_id === sessionId && card.turn_id === turnId)) continue;
       const sess = sessionById.get(sessionId);
-      if (!sess || sess.status !== 'running' || sess.activeTurnId !== turnId) continue;
+      if (!sess || (sess.status !== 'running' && sess.status !== 'waiting_approval') || sess.activeTurnId !== turnId) continue;
       preservedSessionIds.add(sessionId);
       preservedTurnKeys.add(`${sessionId}:${turnId}`);
       if (assistantMessageId) {

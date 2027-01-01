@@ -149,7 +149,7 @@ export function finderFor(listed: readonly CoreToolDefinition[], live: () => rea
     description: 'Loads more of your tools. You have all of those below, but only see what they take once they are loaded. Load one before you first call it, '
       + `also when your instructions name it; several at once save time. From then on it is called like any other tool.\n${lines.join('\n')}`,
     inputSchema: z.object({
-      tools: z.string().trim().min(1).describe('Names from the list with commas between them, or a few words for what you need'),
+      tools: z.string().trim().min(1).describe('Names from the list, with commas between them'),
     }),
     describeActivity: ({ tools }) => ({ label: `Loading tools: ${firstChars(tools, 160)}`, detail: tools }),
     execute: async ({ tools }) => {

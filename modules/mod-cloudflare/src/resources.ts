@@ -16,7 +16,6 @@ import {
   signInIsForAnother,
   validateAccessPolicyInput,
   type CloudflareAccessPoliciesBefore,
-  type CloudflareEarlierAccessApp,
 } from './access-client.ts';
 import { type BegunThings, cameUpSince, noting } from './pending-resources.ts';
 import { withCatchAllRule, withTunnelIngressRule, type CloudflareApiClient } from './client.ts';
@@ -591,6 +590,8 @@ export interface EnsureTunnelOutcome {
   readonly created: boolean;
   /** Made just now, so no name leads through it yet. */
   readonly isNew: boolean;
+  /** The one that was used until now is deleted at Cloudflare. */
+  readonly isKeptGone: boolean;
   readonly ingressUpdated: boolean;
   readonly ingressBlocked?: boolean | undefined;
   readonly retiredHostnameConfirmed: boolean;
@@ -608,7 +609,10 @@ export async function ensureTunnel(
   input: {
     readonly accountId: string;
     readonly tunnelName: string;
+    /** The one that was asked for. */
     readonly tunnelId?: string | undefined;
+    /** The one that was used until now. When it is gone at Cloudflare there is a new one. */
+    readonly keptTunnelId?: string | undefined;
     readonly daemonHostname?: string | undefined;
     readonly retireHostname?: string | undefined;
     readonly tunnelServiceUrl?: string | undefined;
@@ -646,8 +650,12 @@ export async function ensureTunnel(
   let created = false;
   let isNew = false;
 
-  if (cleanString(input.tunnelId)) {
-    tunnel = await client.getTunnel(input.accountId, cleanString(input.tunnelId));
+  const typedId = cleanString(input.tunnelId);
+  const keptId = typedId ? '' : cleanString(input.keptTunnelId);
+  const kept = keptId ? await nullIfGone(client.getTunnel(input.accountId, keptId)) : null;
+  const known = typedId ? await client.getTunnel(input.accountId, typedId) : kept?.deletedAt ? null : kept;
+  if (known) {
+    tunnel = known;
     if (tunnel.deletedAt) {
       throw new CloudflareControlPlaneError(
         `The chosen tunnel ${tunnel.name || tunnel.id} is deleted at Cloudflare. Leave its ID empty for a new one, or enter one that is still there.`,
@@ -738,6 +746,7 @@ export async function ensureTunnel(
     cnameTarget: `${tunnel.id}.cfargotunnel.com`,
     created,
     isNew,
+    isKeptGone: Boolean(keptId) && !known,
     ingressUpdated: ingressOutcome.updated,
     ...(ingressOutcome.ingressBlocked ? { ingressBlocked: true } : {}),
     retiredHostnameConfirmed: ingressOutcome.retiredHostnameConfirmed,
@@ -930,14 +939,12 @@ export function isAccessServiceTokenExpired(
   return Number.isFinite(expiresMs) && expiresMs <= nowMs;
 }
 
-/** Null if it is gone at Cloudflare. */
-async function readEarlierApp(client: CloudflareApiClient, accountId: string, appId: string): Promise<CloudflareEarlierAccessApp | null> {
-  try {
-    return { app: await client.getAccessApplication(accountId, appId), policies: await client.readAccessPolicies(accountId, appId) };
-  } catch (err) {
+/** What is read of something at Cloudflare, or null if that is gone. */
+async function nullIfGone<T>(reading: Promise<T>): Promise<T | null> {
+  return reading.catch((err: unknown) => {
     if (err instanceof CloudflareControlPlaneError && err.status === 404) return null;
     throw err;
-  }
+  });
 }
 
 export async function ensureAccess(
@@ -953,8 +960,8 @@ export async function ensureAccess(
     readonly policies?: readonly CloudflareAccessPolicyInput[] | undefined;
     /** The policies GoodVibes made for its app earlier. */
     readonly ownPolicyIds?: readonly string[] | undefined;
-    /** The app that stood in front of GoodVibes under the name it had until now. */
-    readonly earlierAppId?: string | undefined;
+    /** The app that stood in front of GoodVibes until now. One that GoodVibes made `isOwn`, whatever it is called by now. */
+    readonly keptApp?: { readonly id: string; readonly isOwn: boolean } | undefined;
     readonly zone?: CloudflareZoneRecord | undefined;
     readonly skipVaultTokenWrite?: boolean | undefined;
     readonly persist: boolean;
@@ -1059,11 +1066,15 @@ export async function ensureAccess(
   }
 
   // Pre-check target Access app BEFORE creating any remote service token
-  const explicitAppId = cleanString(input.accessAppId);
+  const typedAppId = cleanString(input.accessAppId);
+  const { accountId, keptApp } = input;
+  const kept = keptApp && !typedAppId ? await nullIfGone(client.getAccessApplication(accountId, keptApp.id)) : undefined;
+  const isKeptHere = Boolean(kept) && normalizeHostname(kept?.domain) === normalizedDomain;
+  const isOwnHere = isKeptHere && keptApp?.isOwn === true;
   let prefetchedApp: CloudflareAccessAppRecord | null = null;
-  if (explicitAppId) {
-    const existingApp = await client.getAccessApplication(input.accountId, explicitAppId);
-    if (existingApp.name !== ACCESS_APP_NAME) {
+  if (typedAppId || isKeptHere) {
+    const existingApp = kept ?? await client.getAccessApplication(accountId, typedAppId);
+    if (existingApp.name !== ACCESS_APP_NAME && !isOwnHere) {
       input.steps.push({
         name: 'zero-trust-access-app',
         status: 'warning',
@@ -1105,13 +1116,13 @@ export async function ensureAccess(
     }
     prefetchedApp = match ?? null;
   }
-  const { earlierAppId } = input;
-  const earlier = earlierAppId && earlierAppId !== prefetchedApp?.id ? await readEarlierApp(client, input.accountId, earlierAppId) : undefined;
-  if (earlier === null && !prefetchedApp && identityRules.length === 0 && !input.policies?.length) {
+  const earlierPolicies = kept && !isKeptHere ? await nullIfGone(client.readAccessPolicies(accountId, kept.id)) : undefined;
+  const earlier = kept && earlierPolicies ? { app: kept, policies: earlierPolicies } : undefined;
+  if ((kept === null || earlierPolicies === null) && !prefetchedApp && identityRules.length === 0 && !input.policies?.length) {
     input.steps.push({
       name: 'zero-trust-access-app',
       status: 'warning',
-      message: `Nobody gets in at ${daemonHostname} yet, because the sign-in for the earlier name is gone at Cloudflare. Enter who gets in and set it up again.`,
+      message: `Nobody gets in at ${daemonHostname} yet, because the sign-in there was until now is gone at Cloudflare. Enter who gets in and set it up again.`,
     });
   }
 
@@ -1245,8 +1256,8 @@ export async function ensureAccess(
   const isNewNote = !prefetchedApp && begun?.add({ kind: 'access-app', name: normalizedDomain }) === true;
   const ensured = await accessMgr.ensureManagedApp(input.accountId, {
     domain: daemonHostname,
-    appId: explicitAppId || undefined,
-    appName: ACCESS_APP_NAME,
+    appId: typedAppId || (isKeptHere ? kept?.id : undefined),
+    appName: (isOwnHere && kept?.name) || ACCESS_APP_NAME,
     policies: desiredPolicies,
     ownPolicyIds: input.ownPolicyIds,
     // What this call says nothing about stays. An empty list says: nobody anymore.
@@ -1255,7 +1266,7 @@ export async function ensureAccess(
         ? input.allowedEmails !== undefined || input.allowedDomains !== undefined
         : input.policies !== undefined,
     prefetchedApp,
-    earlier: earlier ?? undefined,
+    earlier,
     ...(rollback
       ? {
           onAppCreated: (app: CloudflareAccessAppRecord) => {

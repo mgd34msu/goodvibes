@@ -158,17 +158,8 @@ export async function provisionOperation(
     sameAccountConfig?.daemonHostname || sameAccountProvisioned?.tunnel?.hostname || '',
   );
   const prevDaemonHostname = shownHostname(prevNormalizedHostname);
-  const prevAccessHostname = normalizeHostname(
-    sameAccountProvisioned?.access?.hostname || sameAccountConfig?.daemonHostname || '',
-  );
   const hostnameChanged = Boolean(
     prevNormalizedHostname && normalizedDaemonHostname && prevNormalizedHostname !== normalizedDaemonHostname,
-  );
-  const reuseConfiguredAccessAppId = Boolean(
-    sameAccountConfig?.accessAppId
-      && prevAccessHostname
-      && normalizedDaemonHostname
-      && prevAccessHostname === normalizedDaemonHostname,
   );
   const explicitAccessAppId = cleanString(input.accessAppId);
   const configuredPrevAccessAppId = sameAccountProvisioned?.access?.appId || sameAccountConfig?.accessAppId || '';
@@ -405,7 +396,8 @@ export async function provisionOperation(
       tunnelOutcome = await ensureTunnel(client, {
         accountId,
         tunnelName: cleanString(input.tunnelName) || sameAccountConfig?.tunnelName || DEFAULT_CLOUDFLARE_CONFIG.tunnelName,
-        tunnelId: explicitInputTunnelId || sameAccountConfig?.tunnelId || undefined,
+        tunnelId: explicitInputTunnelId || undefined,
+        keptTunnelId: sameAccountConfig?.tunnelId || undefined,
         daemonHostname: daemonHostname || undefined,
         retireHostname: persist && hostnameChanged ? prevDaemonHostname : undefined,
         tunnelServiceUrl: resolvedTunnelServiceUrl || undefined,
@@ -448,14 +440,19 @@ export async function provisionOperation(
       accessOutcome = await ensureAccess(client, {
         accountId,
         daemonHostname,
-        accessAppId: explicitAccessAppId || (reuseConfiguredAccessAppId ? sameAccountConfig?.accessAppId : undefined),
+        accessAppId: explicitAccessAppId || undefined,
+        keptApp: configuredPrevAccessAppId
+          ? {
+              id: configuredPrevAccessAppId,
+              isOwn: sameAccountProvisioned?.access?.appId === configuredPrevAccessAppId && !sameAccountProvisioned.access.appAdopted,
+            }
+          : undefined,
         accessServiceTokenId: explicitInputServiceTokenId || sameAccountConfig?.accessServiceTokenId || undefined,
         accessServiceTokenRef: explicitInputServiceTokenRef || inheritedServiceTokenRef,
         allowedEmails: input.accessAllowedEmails,
         allowedDomains: input.accessAllowedDomains,
         policies: input.accessPolicies,
         ownPolicyIds: sameAccountProvisioned?.access?.policyIds,
-        earlierAppId: (hostnameChanged && !explicitAccessAppId && configuredPrevAccessAppId) || undefined,
         zone,
         skipVaultTokenWrite: true,
         persist,
@@ -895,8 +892,10 @@ export async function provisionOperation(
     const prevHostnameDnsRecords = (sameAccountProvisioned?.dns ?? []).filter(
       (r) => normalizeHostname(r.name) === prevNormalizedHostname,
     );
+    const isPrevTunnelGone = tunnelOutcome?.isKeptGone === true && sameAccountConfig?.tunnelId === prevTunnelId;
     const prevTunnelIngressRetirementConfirmed = Boolean(
       !prevTunnelId
+        || isPrevTunnelGone
         || (components.zeroTrustTunnel
           && tunnelOutcome
           && tunnelOutcome.id === prevTunnelId
@@ -978,6 +977,7 @@ export async function provisionOperation(
       const replacedOwnedPrevTunnelId =
         !hostnamePublicationBlocked
         && prevTunnelOwned
+        && !isPrevTunnelGone
         && prevTunnelId
         && effectiveTunnelToPersist
         && effectiveTunnelToPersist.id !== prevTunnelId

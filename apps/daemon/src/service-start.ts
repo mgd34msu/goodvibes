@@ -159,10 +159,13 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
       logProblem('That this start has not failed could not be noted', err, dataDir);
     }
   };
-  const end = (): void => {
-    for (const signal of endSignals()) process.off(signal, onSignal);
+  const ignoreErrors = (): void => {
     process.off('uncaughtException', onError);
     process.off('unhandledRejection', onError);
+  };
+  const end = (): void => {
+    for (const signal of endSignals()) process.off(signal, onSignal);
+    ignoreErrors();
     isUp();
   };
   const onSignal = (signal: NodeJS.Signals): void => {
@@ -171,7 +174,7 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
     // As long as the service doesn't listen for it itself, it ends the program at once.
     if (process.listenerCount(signal) === 0) endBy(signal, dataDir);
   };
-  // `cleanLogOutput` logs such an error and ends the program.
+  // `cleanLogOutput` logs such an error, and ends the program as long as the service doesn't run.
   const onError = (err: unknown): void => {
     if (isDiskFull(err) || whyNoRoom(dataDir) !== undefined) drop();
   };
@@ -198,5 +201,13 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
       }
     }
   };
-  return { isNoted, hasTriedToGoBack, handOver: () => lock.release(), mayWait, isUp, end, drop: () => { end(); drop(); } };
+  return {
+    isNoted,
+    hasTriedToGoBack,
+    handOver: () => lock.release(),
+    mayWait,
+    isUp: () => { ignoreErrors(); isUp(); },
+    end,
+    drop: () => { end(); drop(); },
+  };
 }

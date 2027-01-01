@@ -139,6 +139,7 @@ import type { SharedChats } from './chat-replication.ts';
 import type { SharedLists } from './list-replication.ts';
 import type { WaysToMachines } from './machine-addresses.ts';
 import type { TailscaleOrigins } from './tailscale-origins.ts';
+import type { UnexpectedErrors } from './unexpected-errors.ts';
 import type { Updates } from './updates.ts';
 import type { DaemonUsageHistory } from './usage-history.ts';
 import type { SessionWaits } from './session-waits.ts';
@@ -154,6 +155,8 @@ export interface OptInModuleEntry {
 export interface DaemonOptions {
   /** What the program has begun before it loaded the service. */
   readonly start?: ServiceStart | undefined;
+  /** The program does something else and has its own service for that. An error that nobody handles ends the program then. */
+  readonly isInCommand?: boolean | undefined;
   readonly port?: number | undefined;
   readonly host?: string | undefined;
   readonly dataDir?: string | undefined;
@@ -660,6 +663,7 @@ export interface DaemonContext {
   readonly workflowCalls: WorkflowCalls;
   readonly sessionWaits: SessionWaits;
   readonly failedBootModules: Map<string, string>;
+  readonly unexpectedErrors: UnexpectedErrors;
   readonly activePreviewTunnels: Set<PreviewTunnelSession>;
   readonly activeRemotePowerIds: Map<string, string>;
   readonly activeTurnPowerReasons: Map<string, string>;

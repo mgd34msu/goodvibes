@@ -11,6 +11,7 @@ import { lazy } from '../lib/lazy-part.ts';
 import { YOLO_MESSAGE } from '../lib/permission-mode-guard.ts';
 import type { ModelFailure } from '../lib/use-model-failure.ts';
 import { NOTE, WARNING } from './FormField.tsx';
+import '../styles/autonomy-slider.css';
 
 const ConfirmDialog = lazy(() =>
   import('./Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })),

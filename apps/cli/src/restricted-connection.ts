@@ -103,6 +103,7 @@ const SCREENS: { readonly [Kind in WorkspaceModalKind]?: Needs } = {
   panels: 'plugins.listPanels',
   tailscale: 'tailscale.status',
   measurements: 'observe.otlp.status',
+  diagnostics: 'daemon.status',
   speech: 'voice.providers',
 };
 
@@ -161,7 +162,7 @@ export const whyNoScreen = (reach: Reach, kind: WorkspaceModalKind): string | un
 export const NOT_OVER_SSH: ReadonlySet<WorkspaceModalKind> = new Set([
   'changes', 'mcp', 'modules', 'plugins', 'checkpoints', 'worktrees', 'memory', 'knowledge', 'skills', 'hooks', 'workflows', 'schedules',
   'channels', 'templates', 'browser', 'ssh', 'cluster', 'forges', 'jira', 'linear', 'board', 'proposals', 'triggers', 'remote', 'linked',
-  'chat-handover', 'rooms', 'tailscale', 'measurements', 'outbox', 'copied-home', 'speech', 'keys', 'work', 'mail', 'calendar', 'dates',
+  'chat-handover', 'rooms', 'tailscale', 'measurements', 'diagnostics', 'outbox', 'copied-home', 'speech', 'keys', 'work', 'mail', 'calendar', 'dates',
   'check-ins', 'saved-links', 'about-you', 'profile', 'home', 'purchases', 'import', 'assistant', 'assistant-list', 'assistant-settings',
   'watched-checks',
 ]);

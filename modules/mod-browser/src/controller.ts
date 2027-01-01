@@ -71,6 +71,7 @@ import {
   type SecretFillTarget,
 } from './secret-fill.ts';
 import type { SavedTexts } from './saved-credentials.ts';
+import { whyUnreached } from './unreached-page.ts';
 import type { BrowserControlSnapshot, BrowserPageControlSnapshot } from './snapshot.ts';
 import type {
   BrowserFetchLike,
@@ -227,7 +228,10 @@ export class BrowserController {
     const cdp = rawHref.startsWith(UNREACHED_PAGE) ? this.cdpClients.get(pageId) : undefined;
     if (cdp) {
       const unreached = (await this.getAuthoritativeFrameInfo(cdp)).frameTree?.frame?.unreachableUrl;
-      if (typeof unreached === 'string' && unreached) throw new PageUnreachedError(firstChars(this.scrubForPage(unreached, pageId, sessionId), 300));
+      if (typeof unreached === 'string' && unreached) {
+        const why = whyUnreached(unreached, this.documentRequests.get(pageId)?.endOf(), this.chromiumManager.whyUnreached(unreached));
+        throw new PageUnreachedError(firstChars(this.scrubForPage(unreached, pageId, sessionId), 300), why && this.scrubForPage(why, pageId, sessionId));
+      }
     }
     let rawHasUserinfo = false;
     let urlForValidation = rawHref;

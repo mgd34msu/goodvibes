@@ -311,17 +311,15 @@ export const assertSafeBrowserUrl = (rawUrl: string): URL => assertSafePublicHtt
 export const UNREACHED_PAGE = 'chrome-error:';
 
 export class PageUnreachedError extends Error {
-  /** `address` is what the page was to show. */
-  constructor(address: string) {
+  /** `address` is what the page was to show, and `why` a sentence that says why it doesn't. */
+  constructor(address: string, why = 'It could not be reached.') {
     let refusal: string | undefined;
     try {
       assertSafeBrowserUrl(address);
     } catch (err) {
       if (err instanceof BlockedAddressError) refusal = err.message;
     }
-    super(refusal === undefined
-      ? `The page has gone to ${address}, which could not be reached, so there is nothing on it now. Open this address again later with browser_open, or another one.`
-      : `The page has gone to ${address}, so there is nothing on it now. ${refusal}`);
+    super(`The page has gone to ${address}, and there is nothing on it now. ${refusal ?? `${why} Open this address again later with browser_open, or another one.`}`);
     this.name = 'PageUnreachedError';
   }
 }

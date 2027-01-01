@@ -23,6 +23,14 @@ interface Asked {
   follows?: ReturnType<typeof setTimeout> | undefined;
 }
 
+/** What became of a document that a frame was to show. */
+export interface EndOfDocument {
+  /** What the site answered with. */
+  readonly status?: number | undefined;
+  /** Why the browser doesn't show it, in its own name for that, such as `net::ERR_CONNECTION_RESET`. */
+  readonly error?: string | undefined;
+}
+
 export interface WaitFor {
   /** Only for what began then or later, by `performance.now()`. */
   readonly since?: number | undefined;
@@ -43,11 +51,16 @@ export class DocumentRequests {
   private readonly waiting = new Set<() => void>();
   /** The frames whose address leads to a file, with the host of that. They stay empty. */
   private readonly fileFrames = new Map<string, string>();
+  /** The last document that each frame was to show. */
+  private readonly ends = new Map<string, EndOfDocument & { readonly networkId: string }>();
 
   /** `own` is the page itself, without its frames and the tabs it opens: its session, and the ID of its frame. */
   constructor(cdp: CdpSessionClient, private readonly own: { readonly cdpSessionId: string | undefined; readonly frameId: string | undefined }) {
     cdp.onEvent('Fetch.requestPaused', (params, cdpSessionId) => {
       if (params['resourceType'] !== 'Document') return;
+      const networkId = text(params['networkId']);
+      const status = params['responseStatusCode'];
+      if (networkId) this.ends.set(text(params['frameId']), { networkId, ...(typeof status === 'number' ? { status } : {}) });
       const key = keyOf(text(params['requestId']), cdpSessionId);
       // An answer that breaks off can have been the beginning of a file, and then the browser asks again for the rest.
       if (params['responseErrorReason'] !== undefined || params['responseStatusCode'] !== undefined) this.followed(([each]) => each === key);
@@ -71,11 +84,17 @@ export class DocumentRequests {
       if (isWholePage) this.fileFrames.clear();
       this.end(([, { frameId }]) => isWholePage || frameId === id);
     });
+    cdp.onEvent('Network.loadingFailed', (params) => {
+      for (const [frameId, end] of this.ends) {
+        if (end.networkId === params['requestId']) this.ends.set(frameId, { ...end, error: text(params['errorText']) });
+      }
+    });
     // The site could not be reached, or the page has changed its mind.
     cdp.onEvent('Page.frameStoppedLoading', (params) => this.followed(([, { frameId }]) => frameId === params['frameId']));
     cdp.onEvent('Page.frameDetached', (params) => {
       if (params['reason'] === 'swap') return;
       this.fileFrames.delete(text(params['frameId']));
+      this.ends.delete(text(params['frameId']));
       this.end(([, { frameId }]) => frameId === params['frameId']);
     });
     // A tab that was opened for a file closes by itself.
@@ -93,6 +112,11 @@ export class DocumentRequests {
     const page = [...this.asked.values()].find((each) => each.frameId === frameId && each.isPage);
     if (page) this.fileFrames.set(frameId, page.host);
     this.end(([, each]) => each.frameId === frameId);
+  }
+
+  /** What became of the last document that a frame was to show, by default the page itself. */
+  endOf(frameId = this.own.frameId): EndOfDocument | undefined {
+    return frameId === undefined ? undefined : this.ends.get(frameId);
   }
 
   /** Of the empty frames of a page, each named by its host, those for which something can still come. */

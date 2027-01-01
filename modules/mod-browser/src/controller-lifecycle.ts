@@ -23,6 +23,7 @@ import { FileInsteadError } from './page-downloads.ts';
 import { PageTrail } from './page-referrer.ts';
 import { OWN_WINDOW } from './page-windows.ts';
 import { pdfAsDownload } from './pdf-downloads.ts';
+import { isEmptyAnswer, NothingToShowError, whyUnreached } from './unreached-page.ts';
 import {
   evaluateCdpInterceptedRequest,
   MAX_REDIRECTS,
@@ -919,7 +920,11 @@ export async function tryOpenViaCdpImpl(
             }
             await terminateChildTarget(tabSessionId, tabTargetId, 'page', tabUrl);
             const failedUrl = typeof frame.unreachableUrl === 'string' && frame.unreachableUrl ? frame.unreachableUrl : tabUrl;
-            settle({ failedUrl: host.scrubForPage(failedUrl, openerPageId, sessionId).slice(0, 300) });
+            const why = whyUnreached(failedUrl, documentRequests.endOf(tabTargetId), host.chromiumManager.whyUnreached(failedUrl));
+            settle({
+              failedUrl: host.scrubForPage(failedUrl, openerPageId, sessionId).slice(0, 300),
+              ...(why === undefined ? {} : { why: host.scrubForPage(why, openerPageId, sessionId) }),
+            });
           })();
         });
       };
@@ -1201,6 +1206,8 @@ export async function tryOpenViaCdpImpl(
           throw new FileInsteadError();
         }
         if (navError) {
+          const { status } = documentRequests.endOf() ?? {};
+          if (!blockedRequestReason && isEmptyAnswer({ status, error: navError })) throw new NothingToShowError(status);
           throw new Error(`CDP Page.navigate failed: ${navError}`);
         }
         targetFrameId = typeof navRes['frameId'] === 'string' ? navRes['frameId'] : undefined;
@@ -1371,6 +1378,7 @@ export async function tryOpenViaCdpImpl(
         const isSecurityOrBlockError =
           err instanceof BlockedAddressError
           || err instanceof FileInsteadError
+          || err instanceof NothingToShowError
           || msg.includes('Blocked ')
           || msg.includes('Refused ')
           || msg.includes('ERR_BLOCKED_BY_CLIENT')

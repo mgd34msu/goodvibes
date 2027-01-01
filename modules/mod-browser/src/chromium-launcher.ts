@@ -19,6 +19,7 @@ import {
   assertSafeServiceBaseUrl,
   buildSanitizedEnv,
   ensurePrivateSafeTmpCwd,
+  NoAnswerError,
   readBoundedJsonStrict,
   realPath,
   resolveSafePublicDestination,
@@ -27,6 +28,7 @@ import {
   stopChildGracefully,
   type ContainedProcessHandle,
   type DnsLookupFn,
+  type ResolvedDestination,
 } from '@goodvibes/sandbox';
 import { browserLaunchCauseBattery, browserProvisionFailureBattery } from './batteries.ts';
 import { endBrowser, endLeftBrowser, endLeftBrowsers, starterArgument } from './orphan-browser-cleanup.ts';
@@ -380,8 +382,13 @@ function parseBoundPortFromChildArtifacts(
 interface PinningBrowserProxyHandle {
   readonly proxyUrl: string;
   readonly port: number;
+  /** Why the last connection with a site failed, in a sentence. Chromium only hears that there is none. */
+  readonly whyUnreached: (site: URL) => string | undefined;
   readonly close: () => Promise<void>;
 }
+
+/** So many sites that could not be reached are remembered with the reason, the last ones. */
+const MAX_UNREACHED = 256;
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -461,7 +468,7 @@ async function connectPinnedAnyAddress(
           failAttempt(err);
         };
         const onTimeout = (): void => {
-          failAttempt(new Error(`Upstream connect timed out after ${options.connectTimeoutMs}ms (${addr}:${port})`));
+          failAttempt(Object.assign(new Error(`Upstream connect timed out after ${options.connectTimeoutMs}ms (${addr}:${port})`), { code: 'ETIMEDOUT' }));
         };
         const onCloseBeforeConnect = (): void => {
           failAttempt(new Error(`Upstream socket closed before connect (${addr}:${port})`));
@@ -491,6 +498,33 @@ async function handOn(from: IncomingMessage, to: ReturnType<typeof httpRequest>)
 
 async function startPinningBrowserProxy(dnsLookupFn?: DnsLookupFn): Promise<PinningBrowserProxyHandle> {
   const openSockets = new Set<Socket>();
+  const unreached = new Map<string, string>();
+  const noteUnreached = ({ origin }: URL, why: string): void => {
+    unreached.delete(origin);
+    unreached.set(origin, why);
+    for (const oldest of unreached.keys()) {
+      if (unreached.size <= MAX_UNREACHED) break;
+      unreached.delete(oldest);
+    }
+  };
+  /** Connects with a site, and remembers in words why that failed. */
+  const connectWith = async (
+    { url, addresses }: ResolvedDestination,
+    port: number,
+    isAborted: () => boolean,
+  ): ReturnType<typeof connectPinnedAnyAddress> => {
+    try {
+      const connected = await connectPinnedAnyAddress(addresses, port, { connectTimeoutMs: PROXY_CONNECT_TIMEOUT_MS, isAborted, openSockets });
+      unreached.delete(url.origin);
+      return connected;
+    } catch (err) {
+      if (!isAborted()) {
+        const code = err instanceof Error && 'code' in err && typeof err.code === 'string' ? err.code : 'ECONNRESET';
+        noteUnreached(url, new NoAnswerError(url, code, err).message);
+      }
+      throw err;
+    }
+  };
   const server: HttpServer = createHttpServer((req: IncomingMessage, res: ServerResponse) => {
     let upstreamReq: ReturnType<typeof httpRequest> | null = null;
     let upstreamSock: Socket | null = null;
@@ -556,13 +590,9 @@ async function startPinningBrowserProxy(dnsLookupFn?: DnsLookupFn): Promise<Pinn
         const port = dest.url.port ? Number.parseInt(dest.url.port, 10) : 80;
         let connected: { readonly socket: Socket; readonly address: string; readonly family: 4 | 6 };
         try {
-          connected = await connectPinnedAnyAddress(dest.addresses, port, {
-            connectTimeoutMs: PROXY_CONNECT_TIMEOUT_MS,
-            isAborted: () => clientClosed || res.destroyed || req.destroyed,
-            openSockets,
-          });
+          connected = await connectWith(dest, port, () => clientClosed || res.destroyed || req.destroyed);
         } catch {
-          sendPlainError(502, `${dest.url.host} could not be reached.`);
+          sendPlainError(502, unreached.get(dest.url.origin) ?? `${dest.url.host} could not be reached.`);
           return;
         }
         if (clientClosed || res.destroyed || req.destroyed) {
@@ -644,9 +674,13 @@ async function startPinningBrowserProxy(dnsLookupFn?: DnsLookupFn): Promise<Pinn
     httpPort: await portOf(server),
     openSockets,
     open: async (host, port, isAborted) => {
-      const dest = await resolveSafePublicDestination(`https://${host}:${port}/`, dnsLookupFn).catch(() => undefined);
+      const address = `https://${host}:${port}/`;
+      const dest = await resolveSafePublicDestination(address, dnsLookupFn).catch((err: unknown) => {
+        if (URL.canParse(address)) noteUnreached(new URL(address), err instanceof Error ? err.message : String(err));
+        return undefined;
+      });
       if (!dest || dest.addresses.length === 0) return '403 Forbidden';
-      return (await connectPinnedAnyAddress(dest.addresses, port, { connectTimeoutMs: PROXY_CONNECT_TIMEOUT_MS, isAborted, openSockets })).socket;
+      return (await connectWith(dest, port, isAborted)).socket;
     },
   });
   const boundPort = await portOf(tunnels);
@@ -654,6 +688,7 @@ async function startPinningBrowserProxy(dnsLookupFn?: DnsLookupFn): Promise<Pinn
   return {
     proxyUrl: `http://127.0.0.1:${boundPort}`,
     port: boundPort,
+    whyUnreached: ({ origin }) => unreached.get(origin),
     close: async () => {
       tunnels.close();
       for (const sock of [...openSockets]) {
@@ -796,6 +831,11 @@ export class ManagedChromiumManager {
 
   getStatus(): ManagedChromiumStatus {
     return this.statusState;
+  }
+
+  /** Why the browser got no connection with a site the last time, in a sentence. */
+  whyUnreached(address: string): string | undefined {
+    return URL.canParse(address) ? this.pinningProxy?.whyUnreached(new URL(address)) : undefined;
   }
 
   /** Nobody can see its windows, so that they can be opened and put away as it suits. */

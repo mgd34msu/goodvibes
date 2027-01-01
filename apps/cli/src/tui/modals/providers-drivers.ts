@@ -1249,9 +1249,10 @@ export function buildPermissionsModal(input: {
           ...(r.remark ? [{ text: '' }, { text: r.remark, style: { fg: tokens.warning } }] : []),
           { text: '' },
           { text: 'Press d to remove this rule. Without it, the autonomy level decides.', style: { fg: tokens.textFaint } },
+          { text: 'Rules are for GoodVibes\' own agent. Programs such as Claude Code and Codex go by rules of their own.', style: { fg: tokens.textFaint } },
         );
       } else {
-        lines.push({ text: 'A rule comes from your answer to a question of the agent, when it is to count from then on.', style: { fg: tokens.textFaint } });
+        lines.push({ text: 'A rule comes from your answer to a question of GoodVibes\' own agent, when it is to count from then on. Programs such as Claude Code and Codex go by rules of their own.', style: { fg: tokens.textFaint } });
       }
     } else if (input.tab === 'never-run') {
       const n = input.neverRun[clamped];

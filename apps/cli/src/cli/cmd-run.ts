@@ -373,6 +373,10 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
 
   // Apply transient session-scoped --allowed-tools / --disallowed-tools rules
   if ((parsed.allowedTools?.length ?? 0) > 0 || (parsed.disallowedTools?.length ?? 0) > 0) {
+    const ranWith = effectiveDriverForCreate ?? session.driverId;
+    if (ranWith !== 'native') {
+      errOut(`--allowed-tools and --disallowed-tools count for GoodVibes' own agent. ${nameOfProgram(ranWith)}, which this chat runs with, goes by rules of its own.\n`);
+    }
     const beforeRules = await activeClient.call<{ rules: Array<{ id: string; scope?: string; sessionId?: string }> }>('permissions.rules.list', {});
     const knownSessionRuleIds = new Set(
       beforeRules.rules

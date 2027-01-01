@@ -12,6 +12,10 @@ export interface LiveNodeInspectInfo {
 export interface LiveElementInspectInfo extends LiveNodeInspectInfo {
   /** What the control is called now, where that stays the same while it is used. */
   readonly name?: string | undefined;
+  /** The browser does nothing with it. */
+  readonly isOff?: boolean | undefined;
+  /** The page only says so of a control that it has made itself. */
+  readonly isMarkedOff?: boolean | undefined;
   readonly targets?: readonly LiveNodeInspectInfo[] | undefined;
   readonly originError?: string | undefined;
 }

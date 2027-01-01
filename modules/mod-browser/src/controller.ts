@@ -61,7 +61,7 @@ import {
   type HistoryAnswer,
   type HistoryRequest,
 } from './controller-secrets.ts';
-import { buttonKind, checkoutAsks, hasField, markPaymentCheckoutAction, type CheckoutAsk } from './order-submission.ts';
+import { buttonKind, checkoutAsks, hasField, isNamedButton, markPaymentCheckoutAction, type CheckoutAsk } from './order-submission.ts';
 import {
   DefaultCardFieldGuard,
   type CardDataHider,
@@ -957,7 +957,7 @@ export class BrowserController {
     const kind = control && buttonKind(control);
     // A shop can keep a hidden button for each way to pay, or a second one for phones. The order goes out with the one that shows.
     if (!frame && control?.place === 'hidden') {
-      const seen = controls.filter((each) => each.place !== 'hidden' && each.frame === undefined && buttonKind(each) === 'order');
+      const seen = controls.filter((each) => each.place !== 'hidden' && each.frame === undefined && isNamedButton(each) && buttonKind(each) === 'order');
       if (seen.length > 0) {
         throw new Error(`Refused checkout submit: ${ref} can't be seen on the page, so it was not pressed. The page shows ${seen.map((each) => `${each.ref} "${each.name}"`).join(', ')} for the order. Name that one.`);
       }

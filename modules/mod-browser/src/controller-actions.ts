@@ -30,6 +30,7 @@ import {
   NAME_NOW_HELPER,
   SEEN_HELPER,
   snapshotInSteps,
+  SWITCHED_OFF_HELPER,
   type BrowserControlSnapshot,
   type BrowserPageControlSnapshot,
   type RawDomControl,
@@ -90,12 +91,26 @@ function* giveRefs(
 /** What the controls say of themselves, a line for each piece. */
 function* wordsOf(controls: readonly BrowserControlSnapshot[], withValues: boolean): Steps<string> {
   const words: string[] = [];
-  for (const [i, { name, selector, sensitive, value = '' }] of controls.entries()) {
-    words.push(...[name, selector, withValues && !sensitive ? value : ''].filter(Boolean));
+  for (const [i, { name, selector, sensitive, value = '', choices = [] }] of controls.entries()) {
+    words.push(...[name, selector, withValues && !sensitive ? value : '', ...choices].filter(Boolean));
     if (i % CONTROLS_A_STEP === 0) yield;
   }
   return words.join('\n');
 }
+
+const sayOff = (control: string): string =>
+  `Nothing was done: ${control} is disabled. The page may want something else first, such as a field that is still empty.`;
+const MARKED_OFF = 'The page marks this control as disabled, so it may not have done anything.';
+
+/** What a field that takes only one form of writing is for, and that form. */
+const WRITTEN_AS: Readonly<Record<string, readonly [what: string, form: string]>> = {
+  date: ['a date', '2026-01-31'],
+  time: ['a time', '14:30'],
+  'datetime-local': ['a date and a time', '2026-01-31T14:30'],
+  month: ['a month', '2026-01'],
+  week: ['a week', '2026-W05'],
+  number: ['a number', '12.50'],
+};
 
 /** The press on the button that sends an order. */
 export interface OrderPress {
@@ -442,7 +457,7 @@ export async function actRefInternalImpl(
     paymentActionToken: object | undefined,
     expectedOrigin?: string | undefined,
     press?: OrderPress | undefined,
-  ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined }> {
+  ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined; readonly notes?: readonly string[] | undefined }> {
     let pinnedOrigin: string | undefined;
     if (expectedOrigin !== undefined) {
       pinnedOrigin = parsePinnedHttpsOrigin(expectedOrigin);
@@ -450,6 +465,8 @@ export async function actRefInternalImpl(
         throw new Error('Refused checkout submit: expectedOrigin must be a valid https: origin without URL userinfo.');
       }
     }
+    /** What the agent is told besides that it was done. */
+    const notes: string[] = [];
     /** Of an order it has to be known that it was not sent. */
     const nothingDone = (why: string): Error => new Error(pinnedOrigin !== undefined ? `Refused checkout submit: ${why}` : why);
     const { page, cdp } = host.requireCdp(pageId);
@@ -515,6 +532,7 @@ export async function actRefInternalImpl(
       const verifyExpr = `(() => {
         ${FIND_ELEMENT_DEEP_HELPER}
         ${NAME_NOW_HELPER}
+        ${SWITCHED_OFF_HELPER}
         ${DESCRIBE_DOM_ACTIVATION_HELPER}${originCheckPrefix}
         const el = findEl(${JSON.stringify(rawTargetSelector)});
         if (!el) return null;${ownerDocOriginCheck}
@@ -528,6 +546,8 @@ export async function actRefInternalImpl(
         return JSON.stringify({
           tag,
           name: nameNow(el),
+          isOff: isSwitchedOff(el),
+          isMarkedOff: el.getAttribute('aria-disabled') === 'true',
           inForm,
           submits,
           label: selfInfo.label,
@@ -579,6 +599,8 @@ export async function actRefInternalImpl(
       }
       const newName = input.action === 'scroll' ? undefined : noteNewName(host, page, ctrl.ref, liveInfo?.name);
       if (newName !== undefined) throw nothingDone(newName);
+      if (input.action !== 'scroll' && liveInfo?.isOff) throw nothingDone(sayOff(ctrl.ref));
+      if (input.action === 'click' && liveInfo?.isMarkedOff) notes.push(MARKED_OFF);
 
       if (isSubmitOrClickAction) {
         const liveTargets = Array.isArray(liveInfo?.targets) ? liveInfo.targets : [];
@@ -645,7 +667,7 @@ export async function actRefInternalImpl(
           displaySelector: ctrl!.selector,
           frame,
         });
-        return { ok: true, ref: input.ref, action: 'click', control: ctrl };
+        return { ok: true, ref: input.ref, action: 'click', control: ctrl, notes };
       case 'type':
       case 'paste':
         await typeImpl(host, pageId, rawTargetSelector, input.text ?? '', frame, input.action === 'paste');
@@ -878,7 +900,8 @@ export async function clickInternalImpl(
         readonly targetSignature?: string | undefined;
       } | undefined;
     },
-  ): Promise<{ readonly ok: boolean; readonly selector: string }> {
+  ): Promise<{ readonly ok: boolean; readonly selector: string; readonly notes?: readonly string[] | undefined }> {
+    const notes: string[] = [];
     let pinnedOrigin: string | undefined;
     if (options?.expectedOrigin !== undefined) {
       pinnedOrigin = parsePinnedHttpsOrigin(options.expectedOrigin);
@@ -894,6 +917,7 @@ export async function clickInternalImpl(
       const inspectExpr = `(() => {
         ${FIND_ELEMENT_DEEP_HELPER}
         ${shown ? NAME_NOW_HELPER : ''}
+        ${SWITCHED_OFF_HELPER}
         ${DESCRIBE_DOM_ACTIVATION_HELPER}
         const el = findEl(${JSON.stringify(selector)});
         if (!el) return null;
@@ -906,6 +930,8 @@ export async function clickInternalImpl(
         return JSON.stringify({
           tag: selfInfo.tag,
           ${shown ? 'name: nameNow(el),' : ''}
+          isOff: isSwitchedOff(el),
+          isMarkedOff: el.getAttribute('aria-disabled') === 'true',
           submits,
           inForm,
           role: selfInfo.role,
@@ -933,6 +959,8 @@ export async function clickInternalImpl(
       }
       const newName = shown && noteNewName(host, page, shown.ref, info.name);
       if (newName !== undefined) throw new Error(newName);
+      if (info.isOff) throw new Error(sayOff(`"${publicSelector}"`));
+      if (info.isMarkedOff) notes.push(MARKED_OFF);
       const targets = Array.isArray(info.targets) ? info.targets : [];
       const effectiveSubmits = Boolean(info.submits) || targets.some((t) => Boolean(t.submits));
       const effectiveInForm = Boolean(info.inForm) || targets.some((t) => Boolean(t.inForm));
@@ -1053,7 +1081,7 @@ export async function clickInternalImpl(
       const ok = rawVal === 'ok' || rawVal === true;
       if (!ok) throw new Error(`Element not found for selector "${publicSelector}"`);
     }
-    return { ok: true, selector: publicSelector };
+    return { ok: true, selector: publicSelector, notes };
   }
 
 /**
@@ -1086,13 +1114,21 @@ export async function typeImpl(
         && (idlType === '' || EDITABLE_INPUT_TYPES.has(idlType));
       const isRich = tag !== 'textarea' && !isEditableTextInput && el.isContentEditable === true;
       if (tag !== 'textarea' && !isEditableTextInput && !isRich) return 'non_editable';
+      ${SWITCHED_OFF_HELPER}
+      if (isSwitchedOff(el)) return 'off';
       ${isPasted ? '' : 'if (isRich) return \'rich\';'}
       const text = ${JSON.stringify(text)};
       el.focus();
       ${isPasted ? `if (!isRich) el.select();
       if (${pasteAt('el', 'text')}) return 'ok';
       if (isRich) return 'rejected';` : ''}
+      const before = el.value;
       el.value = text;
+      // A field for a date, a time or a number empties itself when it is written in another way.
+      if (text.trim() && el.value === '') {
+        el.value = before;
+        return 'other_form ' + el.type;
+      }
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
       return 'ok';
@@ -1103,6 +1139,9 @@ export async function typeImpl(
     const safeSelector = host.scrubForPage(selector, pageId, page.sessionId);
     if (status === 'hidden') throw new Error(`Refused typing into hidden input "${safeSelector}"`);
     if (status === 'non_editable') throw new Error(`Refused typing into non-editable control "${safeSelector}"`);
+    if (status === 'off') throw new Error(sayOff(`"${safeSelector}"`));
+    const written = status.startsWith('other_form ') ? WRITTEN_AS[status.slice('other_form '.length)] : undefined;
+    if (written) throw new Error(`Nothing was ${isPasted ? 'pasted' : 'typed'}: "${safeSelector}" takes ${written[0]} only as ${written[1]}. What was in it is still there.`);
     if (status === 'rejected') throw new Error(`Nothing was ${isPasted ? 'pasted' : 'typed'}: "${safeSelector}" takes no text now.`);
     if (status === 'unshown') throw new Error(`"${safeSelector}" got the text and shows nothing new. Look at the page with browser_snapshot before you type it again.`);
     if (status !== 'ok') throw new Error(`Input not found for selector "${safeSelector}"`);

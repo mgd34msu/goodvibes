@@ -11,9 +11,12 @@ export interface BrowserControlSnapshot {
   readonly selector: string;
   readonly inputType?: string | undefined;
   readonly autocomplete?: string | undefined;
+  /** What it holds: of a list the chosen entries, of a field for files their names. */
   readonly value?: string | undefined;
+  /** What can be chosen in a list of the browser's own. */
+  readonly choices?: readonly string[] | undefined;
+  readonly states?: readonly ControlState[] | undefined;
   readonly disabled: boolean;
-  readonly checked?: boolean | undefined;
   readonly submits: boolean;
   readonly sensitive: boolean;
   readonly cardField: boolean;
@@ -27,6 +30,9 @@ export interface BrowserControlSnapshot {
 
 /** Shown in the window now, or not to be brought there by scrolling, like the entries of a closed menu. Without it: further on the page. */
 export type ControlPlace = 'screen' | 'hidden';
+
+/** As it is shown to the agent. */
+export type ControlState = 'checked' | 'not checked' | 'partly checked' | 'chosen' | 'open' | 'closed';
 
 export interface BrowserPageControlSnapshot {
   readonly pageId: string;
@@ -63,8 +69,9 @@ export interface RawDomControl {
   readonly inputType?: string;
   readonly autocomplete?: string;
   readonly value?: string;
+  readonly choices?: readonly string[];
+  readonly states?: readonly ControlState[];
   readonly disabled?: boolean;
-  readonly checked?: boolean;
   readonly submits?: boolean;
   readonly inForm?: boolean;
   readonly form?: number;
@@ -141,12 +148,16 @@ function nearestParts(selector: string): string {
   return selector.slice(from + 3);
 }
 
+/** Of a list also the first choices, such as “Expiry month”. */
+const saysOfItself = ({ name, choices }: RawDomControl): string =>
+  normalizeControlMeta(choices ? `${name} ${firstChars(choices.join(' '), 120)}` : name);
+
 export function isCardFieldControl(ctrl: RawDomControl): boolean {
   const tag = ctrl.tag.toLowerCase();
   if (tag !== 'input' && tag !== 'select') return false;
   if (ctrl.role.trim().toLowerCase() === 'searchbox') return false;
   const selector = nearestParts(ctrl.selector);
-  const normalizedName = normalizeControlMeta(ctrl.name);
+  const normalizedName = saysOfItself(ctrl);
   const normalizedSelector = normalizeControlMeta(selector);
   const strippedSelector = stripAncestorBodyTag(selector);
   const hasExplicitCcAutocomplete = Boolean(ctrl.autocomplete && EXPLICIT_CC_AUTOCOMPLETE.test(ctrl.autocomplete));
@@ -172,9 +183,27 @@ export function isSensitiveControl(ctrl: RawDomControl): boolean {
   const type = (ctrl.inputType ?? '').trim().toLowerCase();
   if (type === 'password') return true;
   if (ctrl.autocomplete && SENSITIVE_AUTOCOMPLETE.test(ctrl.autocomplete)) return true;
-  if (SENSITIVE_NAME.test(normalizeControlMeta(ctrl.name))) return true;
+  if (SENSITIVE_NAME.test(saysOfItself(ctrl))) return true;
   if (SENSITIVE_NAME.test(normalizeControlMeta(nearestParts(ctrl.selector)))) return true;
   return false;
+}
+
+/** The types of a field that are buttons. */
+const BUTTON_TYPES: readonly string[] = ['submit', 'button', 'reset', 'image'];
+const WITH_CONTENT: readonly string[] = ['textbox', 'searchbox', 'combobox', 'spinbutton', 'slider'];
+
+/** What sort of control it is, in a word for the agent, such as `checkbox`, `date` or `choice`. */
+export function kindOf({ tag, role, inputType = 'text' }: Pick<BrowserControlSnapshot, 'tag' | 'role' | 'inputType'>): string {
+  if (tag === 'input' && role === 'input') return BUTTON_TYPES.includes(inputType) ? 'button' : inputType === 'range' ? 'slider' : inputType;
+  if (tag === 'select' && role === 'combobox') return 'choice';
+  if (role !== tag || tag === 'button' || tag === 'textarea') return role;
+  return tag === 'summary' ? 'fold-out' : 'clickable';
+}
+
+/** Whether it holds something that is typed or chosen, which its name doesn't say. */
+export function hasContent({ tag, role, inputType = 'text' }: Pick<BrowserControlSnapshot, 'tag' | 'role' | 'inputType'>): boolean {
+  if (tag === 'input') return !BUTTON_TYPES.includes(inputType) && inputType !== 'checkbox' && inputType !== 'radio';
+  return tag === 'select' || tag === 'textarea' || WITH_CONTENT.includes(role);
 }
 
 /**
@@ -365,6 +394,18 @@ const NAME_HELPER = `${RICH_FIELD_HELPER}
     return null;
   }
 
+  /** The text of a label without what the fields in it hold. */
+  function labelText(label) {
+    if (!label.childNodes) return label.textContent;
+    let text = '';
+    const add = (node) => {
+      if (node.nodeType === 3) text += node.data;
+      else if (!/^(?:select|textarea)$/i.test(node.nodeName) && !(node.nodeType === 1 && isRichField(node))) node.childNodes.forEach(add);
+    };
+    label.childNodes.forEach(add);
+    return text;
+  }
+
   function nameOf(el, root, labelFor) {
     const parts = [];
     const pushPart = (raw) => {
@@ -402,19 +443,19 @@ const NAME_HELPER = `${RICH_FIELD_HELPER}
     if (el.id && scope && typeof scope.querySelector === 'function') {
       try {
         const lbl = labelFor(el.id, scope);
-        if (lbl && lbl.textContent) pushPart(lbl.textContent);
+        if (lbl) pushPart(labelText(lbl));
       } catch {}
     }
     const parentLabel = el.closest && el.closest('label');
-    if (parentLabel && parentLabel.textContent) pushPart(parentLabel.textContent);
+    if (parentLabel) pushPart(labelText(parentLabel));
 
-    // What is written in a field is not its name.
+    // What is written in a field is not its name, and neither are the choices of a list.
+    const tag = (el.tagName || '').toLowerCase();
     const isRich = isRichField(el);
-    const isEmpty = isRich || el.firstChild === null;
+    const isEmpty = isRich || tag === 'select' || tag === 'textarea' || el.firstChild === null;
     const txt = isEmpty ? '' : (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
     if (txt) pushPart(txt.slice(0, 120));
 
-    const tag = (el.tagName || '').toLowerCase();
     const inputType = ((el.getAttribute && el.getAttribute('type')) || '').trim().toLowerCase();
     if (tag === 'input' && (inputType === 'submit' || inputType === 'button' || inputType === 'reset' || inputType === 'image')) {
       const val = el.getAttribute('value');
@@ -437,6 +478,9 @@ const NAME_HELPER = `${RICH_FIELD_HELPER}
     if (parts.length === 0) {
       const ph = el.getAttribute('placeholder') || (isRich && (el.getAttribute('aria-placeholder') || el.getAttribute('data-placeholder')));
       if (ph) pushPart(ph);
+      // A list without a label often says it in a first entry that stands for no choice, such as “Choose a country”.
+      const first = tag === 'select' && el.options ? el.options[0] : undefined;
+      if (first && !first.value) pushPart(first.text);
       const title = el.getAttribute('title');
       if (title) pushPart(title);
       const nameAttr = el.getAttribute('name');
@@ -448,12 +492,21 @@ const NAME_HELPER = `${RICH_FIELD_HELPER}
 
 /**
  * `nameNow(el)`: what the control is called now, to compare with the snapshot. Undefined for a field whose own text is what is
- * typed into it, and for a list, whose text are its choices: both change while it stays the same control.
+ * typed into it: that changes while it stays the same control.
  */
 export const NAME_NOW_HELPER = `${NAME_HELPER}
   function nameNow(el) {
-    if (el.isContentEditable || (el.tagName || '').toLowerCase() === 'select') return undefined;
+    if (el.isContentEditable) return undefined;
     return nameOf(el, el.ownerDocument, (id, scope) => scope.querySelector('label[for="' + cssEscapeIdent(id) + '"]'));
+  }`;
+
+/** `isSwitchedOff(el)`: whether the browser does nothing with a click or a text here, also when only a group of fields around it is disabled. */
+export const SWITCHED_OFF_HELPER = `function isSwitchedOff(el) {
+    for (let each = el; each; each = each.parentElement) {
+      if (!/^(?:button|input|select|textarea)$/i.test(each.tagName || '')) continue;
+      return Boolean(each.disabled) || (typeof each.matches === 'function' && each.matches(':disabled'));
+    }
+    return false;
   }`;
 
 /**
@@ -524,6 +577,8 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
   ${NAME_HELPER}
 
   ${SEEN_HELPER}
+
+  ${SWITCHED_OFF_HELPER}
 
   const answering = new Map();
   /** Whether questions with a selector get a real answer here. */
@@ -625,6 +680,11 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
     return known.get(id);
   }
 
+  const ROLES = new Set([
+    'button', 'link', 'textbox', 'searchbox', 'checkbox', 'radio', 'combobox', 'tab', 'switch', 'slider', 'spinbutton',
+    'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'treeitem',
+  ]);
+  const NO_CONTROLS = new Set(['html', 'body', 'iframe', 'frame']);
   function isInteractive(el) {
     const tag = el.tagName.toLowerCase();
     if (tag === 'a' && el.hasAttribute('href')) return true;
@@ -633,7 +693,40 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
       return tag !== 'input' || rawInputType !== 'hidden';
     }
     const role = (el.getAttribute('role') || '').toLowerCase();
-    return ['button', 'link', 'textbox', 'checkbox', 'radio', 'combobox', 'menuitem', 'tab', 'switch'].includes(role) || isRichField(el);
+    if (ROLES.has(role) || tag === 'summary' || isRichField(el)) return true;
+    // What the page itself has made clickable, or has put where the Tab key goes.
+    return !NO_CONTROLS.has(tag) && (el.getAttribute('onclick') != null || Number.parseInt(el.getAttribute('tabindex'), 10) >= 0);
+  }
+
+  function statesOf(el, inputType, role) {
+    const said = (name) => el.getAttribute('aria-' + name);
+    const states = [];
+    const isTicked = inputType === 'checkbox' || inputType === 'radio' ? (el.indeterminate ? 'mixed' : String(el.checked))
+      : /^(?:checkbox|radio|switch|menuitemcheckbox|menuitemradio)$/.test(role) ? said('checked') || 'false' : undefined;
+    if (isTicked !== undefined) states.push(isTicked === 'true' ? 'checked' : isTicked === 'mixed' ? 'partly checked' : 'not checked');
+    if (said('selected') === 'true') states.push('chosen');
+    const isOpen = el.tagName === 'SUMMARY' && el.parentElement && el.parentElement.tagName === 'DETAILS' ? String(el.parentElement.open) : said('expanded');
+    if (isOpen === 'true' || isOpen === 'false') states.push(isOpen === 'true' ? 'open' : 'closed');
+    return states.length > 0 ? states : undefined;
+  }
+
+  const oneLine = (text) => String(text || '').replace(/\\s+/g, ' ').trim();
+
+  function contentOf(el, inputType, isRich) {
+    if (el.selectedOptions) return Array.from(el.selectedOptions, (each) => oneLine(each.label)).join(', ');
+    if (inputType === 'file' && el.files) return Array.from(el.files, (each) => each.name).join(', ');
+    if (typeof el.value === 'string') return el.value;
+    return isRich ? el.innerText.trim() : el.getAttribute('aria-valuetext') || el.getAttribute('aria-valuenow') || undefined;
+  }
+
+  /** The beginning of it, and never half a character at the end. */
+  const beginning = (text) => (text !== undefined && text.length > 160 ? text.slice(0, 160).replace(/[\\uD800-\\uDBFF]$/, '') + '…' : text);
+
+  function choicesOf(el) {
+    return Array.from(el.options || [])
+      .filter((each) => !each.disabled && !each.hidden && !(each.parentElement && each.parentElement !== el && each.parentElement.disabled))
+      .map((each) => oneLine(each.label || each.text).slice(0, 160))
+      .filter(Boolean);
   }
 
   const folded = new Map();
@@ -698,6 +791,9 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
       .join('\\n');
   }
 
+  const sizeOf = ({ name, selector, value = '', choices = [] }) =>
+    choices.reduce((sum, each) => sum + each.length + 3, name.length + selector.length + value.length + 200);
+
   function walk(root, hostSelectors, view, shadowTexts) {
     if (!root) return;
     const nodes = root.querySelectorAll('*');
@@ -751,16 +847,17 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
         selector: uniqueSelector(el, hostSelectors),
         inputType,
         autocomplete: (el.__gv_autocomplete ?? el.getAttribute('autocomplete')) || undefined,
-        value: typeof el.value === 'string' ? el.value.slice(0, 160) : isRich ? el.innerText.trim().slice(0, 160) : undefined,
-        disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
-        checked: typeof el.checked === 'boolean' ? el.checked : undefined,
+        value: beginning(contentOf(el, inputType, isRich)),
+        choices: tag === 'select' ? choicesOf(el) : undefined,
+        states: statesOf(el, inputType, role),
+        disabled: isSwitchedOff(el) || el.getAttribute('aria-disabled') === 'true',
         submits,
         inForm,
         form: form && forms.get(form),
         place: placeOf(el, view),
         unseen: IS_FRAME && (tag === 'input' || tag === 'select') && !isSeen(el) ? true : undefined,
       };
-      controlChars += control.name.length + control.selector.length + (control.value || '').length + 200;
+      controlChars += sizeOf(control);
       results.push(control);
     }
   }
@@ -795,7 +892,7 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
       batchChars = 0;
     }
     batches[batches.length - 1].push(control);
-    batchChars += control.name.length + control.selector.length + (control.value || '').length + 200;
+    batchChars += sizeOf(control);
   }
   for (const controls of batches.slice(1)) rest.push({ controls });
   let id;
@@ -851,6 +948,9 @@ export interface PageAsRead {
   readonly missing?: MissingOfPage | undefined;
 }
 
+/** Stands for what a field holds while there is a secret on the page. */
+export const HIDDEN_VALUE = '[REDACTED_SENSITIVE_INPUT]';
+
 /** So many controls are worked through between two looks at the time. */
 export const CONTROLS_A_STEP = 64;
 
@@ -874,7 +974,7 @@ export function* snapshotInSteps(params: PageAsRead): Steps<BrowserPageControlSn
     const safeInputType = raw.inputType ? scrub(raw.inputType) : undefined;
     const safeAutocomplete = raw.autocomplete ? scrub(raw.autocomplete) : undefined;
     const safeVal = redactValue
-      ? (raw.value ? '[REDACTED_SENSITIVE_INPUT]' : (filledSecret || raw.value !== undefined ? '' : undefined))
+      ? (raw.value ? HIDDEN_VALUE : (filledSecret || raw.value !== undefined ? '' : undefined))
       : (raw.value !== undefined ? scrub(raw.value) : undefined);
     return {
       ref: params.refs?.[idx] ?? `e${idx + 1}`,
@@ -886,7 +986,9 @@ export function* snapshotInSteps(params: PageAsRead): Steps<BrowserPageControlSn
       ...(safeAutocomplete ? { autocomplete: safeAutocomplete } : {}),
       ...(safeVal !== undefined ? { value: safeVal } : {}),
       disabled: Boolean(raw.disabled),
-      ...(raw.checked !== undefined ? { checked: raw.checked } : {}),
+      // No choice has a line break in it.
+      ...(raw.choices ? { choices: raw.choices.length > 0 ? scrub(raw.choices.join('\n')).split('\n') : [] } : {}),
+      ...(raw.states ? { states: raw.states } : {}),
       submits: Boolean(raw.submits),
       sensitive,
       cardField,

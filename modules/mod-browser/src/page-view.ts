@@ -1,6 +1,6 @@
 import { cutAt } from '@goodvibes/contracts';
 import type { Steps } from '@goodvibes/sandbox';
-import type { BrowserControlSnapshot, BrowserPageControlSnapshot, MissingOfPage } from './snapshot.ts';
+import { hasContent, HIDDEN_VALUE, kindOf, type BrowserControlSnapshot, type BrowserPageControlSnapshot, type MissingOfPage } from './snapshot.ts';
 
 /** Which part of a page to show. */
 export interface PageView {
@@ -36,6 +36,9 @@ const AROUND = 200;
 /** So many controls or places of the text are looked at between two looks at the time. */
 const LOOKED_AT_A_STEP = 1_000;
 
+/** So much of the choices of a list stands in its line. A query finds the others. */
+const CHOICES_CHARS = 300;
+
 const PLACES = ['screen', undefined, 'hidden'] as const;
 
 /** Finds the words in any case, with any spaces and line ends between them. */
@@ -44,14 +47,41 @@ function finderOf(query: string): RegExp {
   return new RegExp(words.join('\\s+'), 'giu');
 }
 
+const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim();
+
+/** What is in a field or chosen in a list. Of a password or a card only whether there is something. */
+function contentOf(each: BrowserControlSnapshot): string {
+  const { value, sensitive } = each;
+  if (value === undefined || !hasContent(each)) return '';
+  if (!value) return ' (empty)';
+  return sensitive || value === HIDDEN_VALUE ? ' (filled in)' : `: “${oneLine(value)}”`;
+}
+
+/** The choices of a list as far as they fit in, those that were looked for first. */
+function choicesOf({ choices = [] }: BrowserControlSnapshot, finder: RegExp | undefined): string {
+  if (choices.length === 0) return '';
+  const found = finder ? choices.filter((each) => each.search(finder) >= 0) : [];
+  const shown: string[] = [];
+  let chars = 0;
+  for (const each of found.length > 0 ? found : choices) {
+    chars += each.length + 2;
+    if (shown.length > 0 && chars > CHOICES_CHARS) break;
+    shown.push(each);
+  }
+  const more = choices.length - shown.length;
+  return `; choices: ${shown.join(', ')}${more > 0 ? ` and ${count(more)} more, which a query finds` : ''}`;
+}
+
 /** The controls that the window shows come first, then the rest of the page, then what is hidden until something opens it. */
 function* showControls(controls: readonly BrowserControlSnapshot[], view: PageView): Steps<ControlsShown> {
   const finder = view.query === undefined ? undefined : finderOf(view.query);
   const wanted: BrowserControlSnapshot[] = [];
+  const isWanted = (each: BrowserControlSnapshot): boolean => !finder
+    || [each.name || each.selector, each.role, kindOf(each), contentOf(each), each.frame ?? '', ...each.choices ?? []].some((text) => text.search(finder) >= 0);
   for (const place of PLACES) {
     for (const [i, each] of controls.entries()) {
       if (i % LOOKED_AT_A_STEP === 0) yield;
-      if (each.place === place && (!finder || [each.name || each.selector, each.role, each.frame ?? ''].some((text) => text.search(finder) >= 0))) wanted.push(each);
+      if (each.place === place && isWanted(each)) wanted.push(each);
     }
   }
   const from = view.offset ?? 0;
@@ -111,11 +141,18 @@ function describeControls({ controls, from, of }: ControlsShown, total: number, 
   const lines: string[] = [];
   let heading = '';
   const hasPlaces = controls.some(({ place }) => place !== undefined);
+  const finder = query === undefined ? undefined : finderOf(query);
   for (const each of controls) {
     const its = HEADINGS[each.place ?? 'page'];
     if (hasPlaces && its !== heading) lines.push(heading = its);
-    const kind = [each.role, ...(each.submits ? ['submit'] : []), ...(each.sensitive ? ['sensitive'] : [])].join(',');
-    lines.push(`${each.ref} [${kind}] ${each.name || each.selector}${each.frame ? ` (in the frame from ${each.frame})` : ''}`);
+    const kind = [
+      kindOf(each),
+      ...(each.submits ? ['submit'] : []),
+      ...(each.sensitive ? ['sensitive'] : []),
+      ...each.states ?? [],
+      ...(each.disabled ? ['disabled'] : []),
+    ].join(', ');
+    lines.push(`${each.ref} [${kind}] ${each.name || each.selector}${contentOf(each)}${choicesOf(each, finder)}${each.frame ? ` (in the frame from ${each.frame})` : ''}`);
   }
   const end = from + controls.length;
   const which = [

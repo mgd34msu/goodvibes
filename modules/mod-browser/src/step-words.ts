@@ -2,7 +2,7 @@
 import { firstChars, shortTitle, type CallTarget } from '@goodvibes/contracts';
 import { stripInvisibleFormatChars } from './order-submission.ts';
 import type { PageBox } from './page-dialog.ts';
-import { isFormSubmittingAction, type BrowserControlSnapshot } from './snapshot.ts';
+import { hasContent, isFormSubmittingAction, kindOf, type BrowserControlSnapshot } from './snapshot.ts';
 import type { BrowserRefAction } from './url-guard.ts';
 
 const MOST_NAME_CHARS = 80;
@@ -47,10 +47,6 @@ function typed(text: string): string {
   return line.length <= MOST_TEXT_CHARS ? `"${line}"` : `"${firstChars(line, MOST_TEXT_CHARS)}…" (${line.length.toLocaleString('en-US')} characters in all)`;
 }
 
-const isField = ({ role, tag, inputType = 'text' }: BrowserControlSnapshot): boolean => tag === 'textarea'
-  || (tag === 'input' && !['submit', 'button', 'reset', 'image', 'checkbox', 'radio'].includes(inputType))
-  || ['textbox', 'searchbox', 'combobox', 'spinbutton'].includes(role);
-
 /** What it does, without the text that goes into a field. */
 function doing({ action, saved, text, value, key, deltaY, accept }: StepOnPage, it: string, { control, box }: Partial<PageOfStep>): string {
   switch (action) {
@@ -61,7 +57,7 @@ function doing({ action, saved, text, value, key, deltaY, accept }: StepOnPage, 
       return action === 'type' && !text ? `Empty ${it}` : `${action === 'type' ? 'Type' : 'Paste'} into ${it}`;
     }
     case 'select': return `Choose ${named(value ?? text ?? '')} in ${it}`;
-    case 'press': return `Press ${key ?? 'Enter'} ${control && isField(control) ? 'in' : 'on'} ${it}`;
+    case 'press': return `Press ${key ?? 'Enter'} ${control && hasContent(control) ? 'in' : 'on'} ${it}`;
     case 'scroll': return control ? `Scroll to ${it}` : `Scroll ${(deltaY ?? 0) < 0 ? 'up' : 'down'}`;
     case 'answer': {
       if (box?.type === 'alert') return `Close the message ${named(box.message)}`;
@@ -90,7 +86,7 @@ export function describeStep(step: StepOnPage, page: PageOfStep | undefined): St
       words,
       about: {
         step: action,
-        ...(control ? { control: `${control.role} ${name || 'without a name'}` } : {}),
+        ...(control ? { control: `${kindOf(control)} ${name || 'without a name'}` } : {}),
         ...(sends ? { sends: control.submits || !page?.sendsWith ? 'a form' : `a form, as with its button ${named(page.sendsWith)}` } : {}),
         page: url.toString(),
       },

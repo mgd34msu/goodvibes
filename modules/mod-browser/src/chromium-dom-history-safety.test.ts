@@ -244,7 +244,7 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
         { index: 1, value: 'CA', text: 'Canada' },
       ],
       selectedIndex: 0,
-      getAttribute: (k: string) => (k === 'id' ? 'country' : null),
+      getAttribute: (k: string) => (k === 'id' ? 'country' : k === 'aria-label' ? 'Country' : null),
       hasAttribute: (k: string) => k === 'id',
       closest: () => null,
       focus: () => {},

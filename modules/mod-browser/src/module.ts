@@ -489,7 +489,7 @@ export function createBrowserModule(
       });
       ctx.registerTool?.({
         name: 'browser_snapshot',
-        description: 'Read an open browser page as it is now: its controls with their refs (`e1`, `e2`, ...), those on the screen first, and its text. Of a long page the first part comes, with how much there is; `offset` and `textOffset` go on, and `query` finds controls and text anywhere on the page. A control keeps its ref while it is on the page. Take a new one after the page changed.',
+        description: 'Read an open browser page as it is now: its controls with their refs (`e1`, `e2`, ...), what they hold and whether they are checked or disabled, those on the screen first, and its text. Of a long page the first part comes, with how much there is; `offset` and `textOffset` go on, and `query` finds controls and text anywhere on the page. A control keeps its ref while it is on the page. Take a new one after the page changed.',
         riskClass: 'read',
         inputSchema: z.object({
           pageId: z.string().min(1),

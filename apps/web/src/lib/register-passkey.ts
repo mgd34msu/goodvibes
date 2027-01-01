@@ -49,8 +49,12 @@ export async function registerPasskey(input: {
       attestation: 'none',
       timeout: Math.max(15_000, Math.min(300_000, begun.expiresAt - begun.issuedAt)),
     },
+  }).catch((err: unknown) => {
+    // The question of the browser was closed, or nobody answered it
+    if (err instanceof DOMException && err.name === 'NotAllowedError') return null;
+    throw err instanceof DOMException && err.name === 'InvalidStateError' ? new Error('This device already has one.') : err;
   });
-  if (!made || made.type !== 'public-key') throw new Error('No passkey was made.');
+  if (made?.type !== 'public-key') throw new Error('No passkey was made.');
 
   const answer = (made as PublicKeyCredential).response as AuthenticatorAttestationResponse;
   const proof = answer.attestationObject

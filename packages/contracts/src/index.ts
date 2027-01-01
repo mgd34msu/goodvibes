@@ -844,6 +844,16 @@ export interface CallHost {
   readonly name: string;
 }
 
+/** What a call acts on, where its input has only an ID for it, such as a button on a page. */
+export interface CallTarget {
+  /** The same for two calls that do the same for the user. What they allow or refuse for longer than once counts for this. */
+  readonly id: string;
+  /** In the words of the card, such as `Click "Sign in" on shop.example`. */
+  readonly words: string;
+  /** What the decision model reads of it. */
+  readonly about: Readonly<Record<string, string>>;
+}
+
 export interface ModuleToolRegistration {
   readonly name: string;
   readonly description: string;
@@ -870,6 +880,8 @@ export interface ModuleToolRegistration {
    * for exactly this call, with every text in it.
    */
   readonly needsUser?: ((input: Readonly<Record<string, unknown>>) => boolean) | undefined;
+  /** For a tool whose input names what it acts on by an ID. */
+  readonly actsOn?: ((input: Readonly<Record<string, unknown>>) => CallTarget | undefined) | undefined;
   readonly execute: (
     input: unknown,
     ctx: {

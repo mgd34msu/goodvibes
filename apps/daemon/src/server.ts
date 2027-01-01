@@ -699,6 +699,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       hostOf: (toolName, input) => tools.get(toolName)?.hostOf?.(input),
       needsUser: (toolName, input) => tools.get(toolName)?.needsUser?.(input) === true,
+      actsOn: (toolName, input) => tools.get(toolName)?.actsOn?.(input),
       onModelFailure: () => {
         if (!live.daemonStopped) cleanupRefs.auth?.broadcastCustomEvent({ type: 'list.updated', list: 'decisionModel' });
       },

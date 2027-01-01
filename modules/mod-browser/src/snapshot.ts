@@ -18,6 +18,8 @@ export interface BrowserControlSnapshot {
   readonly sensitive: boolean;
   readonly cardField: boolean;
   readonly inForm: boolean;
+  /** Which form of its page or frame it belongs to. */
+  readonly form?: number | undefined;
   /** The site of the frame this control is in, when that frame comes from another origin than the page. */
   readonly frame?: string | undefined;
   readonly place?: ControlPlace | undefined;
@@ -65,6 +67,7 @@ export interface RawDomControl {
   readonly checked?: boolean;
   readonly submits?: boolean;
   readonly inForm?: boolean;
+  readonly form?: number;
   readonly frame?: string;
   readonly place?: ControlPlace;
   /** A field that nobody can see, however it is hidden. */
@@ -512,6 +515,7 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
   const frameTexts = [];
   const waitingFrames = [];
   const visited = new Set();
+  const forms = new Map();
   let controlCount = 0;
   let controlChars = 0;
 
@@ -725,7 +729,9 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
       const inputType = tag === 'input' ? (trimmedType || 'text') : undefined;
       const isRich = isRichField(el);
       const role = (el.getAttribute('role') || (isRich ? 'textbox' : tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag === 'select' ? 'combobox' : tag)).toLowerCase();
-      const inForm = Boolean(el.form || (el.closest && el.closest('form')) || (el.getAttribute && el.getAttribute('form')));
+      const form = el.form || (el.closest && el.closest('form')) || undefined;
+      if (form && !forms.has(form)) forms.set(form, forms.size + 1);
+      const inForm = Boolean(form || (el.getAttribute && el.getAttribute('form')));
       // HTML Living Standard: missing, whitespace-padded, or invalid <button type> defaults to 'submit';
       // only exact 'button' and 'reset' do not submit.
       const submits = (tag === 'button' && rawType !== 'button' && rawType !== 'reset' && inForm)
@@ -742,6 +748,7 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
         checked: typeof el.checked === 'boolean' ? el.checked : undefined,
         submits,
         inForm,
+        form: form && forms.get(form),
         place: placeOf(el, view),
         unseen: IS_FRAME && (tag === 'input' || tag === 'select') && !isSeen(el) ? true : undefined,
       };
@@ -876,6 +883,7 @@ export function* snapshotInSteps(params: PageAsRead): Steps<BrowserPageControlSn
       sensitive,
       cardField,
       inForm: Boolean(raw.inForm),
+      ...(raw.form !== undefined ? { form: raw.form } : {}),
       ...(raw.frame !== undefined ? { frame: scrub(raw.frame) } : {}),
       ...(raw.unseen && cardField ? { place: 'hidden' } : raw.place !== undefined ? { place: raw.place } : {}),
     };

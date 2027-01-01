@@ -413,6 +413,7 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly hostOf?: ModuleToolRegistration['hostOf'];
   /** Whether this call only runs with `confirmedByUser`. */
   readonly needsUser?: ModuleToolRegistration['needsUser'];
+  readonly actsOn?: ModuleToolRegistration['actsOn'];
   /** Whether it only looks at a call of the same reply that goes on beside, or ends it. That counts as reading. */
   isAboutOwnCall?(input: TInput, calls: CallsBeside): boolean;
   /** Finds out what only another computer knows, so that the call is described and judged by it. The call does without when it fails. */
@@ -1899,6 +1900,7 @@ export class ToolRegistry {
       ...(reg.whyWithheld ? { whyWithheld: reg.whyWithheld } : {}),
       hostOf: reg.hostOf,
       needsUser: reg.needsUser,
+      actsOn: reg.actsOn,
       describeActivity: (input, { sessionId, workspaceRoot, ...actCtx } = {}) => {
         const path = reg.writesPath ? (input as { readonly path?: unknown }).path : undefined;
         const findFile = (name: string): FoundFile | undefined => (sessionId === undefined || workspaceRoot === undefined ? undefined

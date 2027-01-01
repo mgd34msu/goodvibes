@@ -523,7 +523,6 @@ export function createDefaultOptInCatalog(deps: {
   /** Says why a command is never run. `stop` ends a check that takes long, and then the command isn't run. */
   readonly isNeverRun?: ((command: string, workspaceRoot?: string, stop?: AbortSignal) => Promise<string | undefined>) | undefined;
   readonly isProgramNeverRun?: ((path: string) => boolean) | undefined;
-  readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   readonly requireOsContainment?: (() => boolean) | undefined;
   /** What the user's own hooks and triggers have as `/tmp`, see `sessionFolder`. Undefined where nothing may be written. */
   readonly commandFolder?: ((sessionId?: string) => string | undefined) | undefined;
@@ -1081,7 +1080,6 @@ export function createDefaultOptInCatalog(deps: {
         savedTexts,
         taintLedger: deps.taintLedger,
         judgmentPort: deps.judgmentPort,
-        runsWithoutAsking: deps.runsWithoutAsking,
         cardFieldGuard,
         startBrowserWhenNeeded: true,
         isNeverRun: deps.isProgramNeverRun,

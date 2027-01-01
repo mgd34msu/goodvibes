@@ -103,7 +103,6 @@ export interface BrowserControllerHost {
   readonly chromiumManager: ManagedChromiumManager;
   readonly fetchImpl: BrowserFetchLike;
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
-  readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   /** The Stop of the call that this does something on a page for. No step of it begins after the Stop, and none is waited for. */
   readonly stop?: AbortSignal | undefined;

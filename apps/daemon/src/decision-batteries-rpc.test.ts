@@ -114,7 +114,7 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
       'engine.contracts.deliverable-judge',
       'engine.contracts.group-judge',
       'engine.browser.page-content',
-      'engine.browser.action-safety',
+      'engine.browser.control-identity',
     ]) {
       expect(names.has(required)).toBe(true);
     }

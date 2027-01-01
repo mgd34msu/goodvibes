@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { notReadText } from '@goodvibes/browser-history';
-import { chatsOf, defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { chatsOf, defineModule, type GoodVibesModule, type ModuleToolRegistration } from '@goodvibes/contracts';
 import { ASK_USER_TOOL } from '@goodvibes/contracts/browser-view';
 import { UserHasBrowserError, WAS_BUSY, WAS_THERE, type AgentStep } from './browser-views.ts';
 import type { HistoryAnswer } from './controller-secrets.ts';
@@ -9,6 +9,7 @@ import { describeActionReport } from './opened-tabs.ts';
 import { PageBoxOpenError } from './page-dialog.ts';
 import { showText, STILL_ARRIVING, type PageView } from './page-view.ts';
 import { describeSaved } from './saved-credentials.ts';
+import { describeStep, type StepOnPage } from './step-words.ts';
 import { BROWSER_REF_ACTIONS, type BrowserRefActionInput, type BrowserTaintLedgerPort } from './url-guard.ts';
 import { registerViewCalls, VIEW_METHODS } from './view-rpcs.ts';
 
@@ -158,6 +159,15 @@ export function createBrowserModule(
         } else if (event.type === 'queue.enqueued' && !event.item.ownTurn) views.written(event.item.sessionId, event.item.createdAt);
       }, { domains: ['turn', 'session', 'queue'] });
 
+      /** How a step on a page is named in the chat, on its card and to what judges it. */
+      const wordsOf = (read: (input: unknown) => StepOnPage): Pick<ModuleToolRegistration, 'activityLabel' | 'actsOn'> => {
+        const describe = (input: unknown): ReturnType<typeof describeStep> => {
+          const now = read(input);
+          return describeStep(now, isActive() ? activeCtrl.pageOfStep(now) : undefined);
+        };
+        return { activityLabel: (input) => describe(input).label, actsOn: (input) => describe(input).target };
+      };
+
       /**
        * A step of the agent. While the user has the browser it waits, also in its middle, and afterwards it is told of it. When
        * the user did something meanwhile, a step that changes something isn't done any more: what it was meant for may be done
@@ -297,7 +307,6 @@ export function createBrowserModule(
           value: z.string().optional(),
           key: z.string().optional(),
           deltaY: z.number().int().optional(),
-          confirmed: z.boolean().optional(),
           sessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
@@ -314,14 +323,13 @@ export function createBrowserModule(
         inputSchema: z.object({
           pageId: z.string().min(1),
           selector: z.string().min(1),
-          confirmed: z.boolean().optional(),
           sessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
           const ctrl = assertActive();
           const sid = chats.ofCall(p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
-          return ctrl.click(p.pageId, p.selector, { confirmed: p.confirmed });
+          return ctrl.click(p.pageId, p.selector);
         },
       });
       ctx.registerRpc({
@@ -535,10 +543,7 @@ export function createBrowserModule(
           key: z.string().optional(),
           deltaY: z.number().int().optional(),
         }),
-        activityLabel: (i) => {
-          const { action = 'act', ref = '', saved } = i as { action?: string; ref?: string; saved?: string };
-          return `Browser ${action} on ${ref}${saved === undefined ? '' : `: the saved ${saved}`}`;
-        },
+        ...wordsOf((i) => i as { pageId: string; saved?: string | undefined } & BrowserRefActionInput),
         execute: async (input, toolCtx) => {
           const p = input as { pageId: string; saved?: string | undefined } & BrowserRefActionInput;
           return step(toolCtx, { pageId: p.pageId, isRead: false }, async (ctrl) => {
@@ -556,7 +561,7 @@ export function createBrowserModule(
           accept: z.boolean(),
           text: z.string().max(2_000).optional(),
         }),
-        activityLabel: (i) => ((i as { accept?: boolean }).accept ? 'Answering a box on a page with OK' : 'Cancelling a box on a page'),
+        ...wordsOf((i) => ({ ...i as { pageId: string; accept: boolean; text?: string }, action: 'answer' })),
         execute: async (input, toolCtx) => {
           const p = input as { pageId: string; accept: boolean; text?: string | undefined };
           return step(toolCtx, { pageId: p.pageId, isRead: false }, async (ctrl) => {
@@ -570,11 +575,11 @@ export function createBrowserModule(
         description: 'Click an element on an open CDP browser page by CSS selector.',
         riskClass: 'write',
         inputSchema: z.object({ pageId: z.string().min(1), selector: z.string().min(1) }),
-        activityLabel: (input) => `Clicking ${(input as { selector?: string }).selector ?? ''}`,
+        ...wordsOf((i) => ({ ...i as { pageId: string; selector: string }, action: 'click' })),
         execute: async (input, toolCtx) => {
           const p = input as { pageId: string; selector: string };
           return step(toolCtx, { pageId: p.pageId, isRead: false }, async (ctrl) => {
-            const res = await ctrl.click(p.pageId, p.selector, { stop: toolCtx.signal });
+            const res = await ctrl.click(p.pageId, p.selector, toolCtx.signal);
             return { output: `Clicked ${p.selector} on ${p.pageId}${describeActionReport(res)}` };
           });
         },
@@ -584,10 +589,7 @@ export function createBrowserModule(
         description: 'Type text, or a saved password by its name, into an input or a field for rich text on an open CDP browser page. It replaces what is in the field.',
         riskClass: 'write',
         inputSchema: z.object({ pageId: z.string().min(1), selector: z.string().min(1), text: z.string().optional(), saved: savedName.optional() }),
-        activityLabel: (input) => {
-          const { selector = '', saved } = input as { selector?: string; saved?: string };
-          return saved === undefined ? `Typing into ${selector}` : `Typing the saved ${saved} into ${selector}`;
-        },
+        ...wordsOf((i) => ({ ...i as { pageId: string; selector: string; text?: string; saved?: string }, action: 'type' })),
         execute: async (input, toolCtx) => {
           const p = input as { pageId: string; selector: string; text?: string; saved?: string };
           return step(toolCtx, { pageId: p.pageId, isRead: false }, async (ctrl) => {

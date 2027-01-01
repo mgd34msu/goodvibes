@@ -4,7 +4,7 @@
  */
 
 import { homedir } from 'node:os';
-import type { ApprovalScope, AutonomyLevel, CallHost, PermissionMode } from '@goodvibes/contracts';
+import type { ApprovalScope, AutonomyLevel, CallHost, CallTarget, PermissionMode } from '@goodvibes/contracts';
 import { isServerFailure, type JudgmentPort } from '@goodvibes/judgment';
 import {
   applyCalibratedRecordsToStakesPorts,
@@ -77,6 +77,7 @@ export class PolicyGate {
   private readonly ruleStore?: PolicyRuleStore | undefined;
   private readonly findHost: ((toolName: string, input: Readonly<Record<string, unknown>>) => CallHost | undefined) | undefined;
   private readonly isForUser: ((toolName: string, input: Readonly<Record<string, unknown>>) => boolean) | undefined;
+  private readonly findTarget: ((toolName: string, input: Readonly<Record<string, unknown>>) => CallTarget | undefined) | undefined;
   private readonly semanticAllowCache = new Map<string, { readonly decision: Extract<PolicyDecision, { action: 'allow' }>; readonly expiresAt: number }>();
   readonly exposure: ExposureTracker;
   readonly taintLedger: UntrustedContentLedger;
@@ -97,6 +98,8 @@ export class PolicyGate {
     readonly hostOf?: ((toolName: string, input: Readonly<Record<string, unknown>>) => CallHost | undefined) | undefined;
     /** Whether a call only runs once the user has confirmed exactly this one. */
     readonly needsUser?: ((toolName: string, input: Readonly<Record<string, unknown>>) => boolean) | undefined;
+    /** What a call acts on, when its input names that by an ID. */
+    readonly actsOn?: ((toolName: string, input: Readonly<Record<string, unknown>>) => CallTarget | undefined) | undefined;
     /** Told when the decision model begins to fail, fails for another reason, or answers again. */
     readonly onModelFailure?: (() => void) | undefined;
   }) {
@@ -105,6 +108,7 @@ export class PolicyGate {
     this.onModelFailure = options?.onModelFailure;
     this.findHost = options?.hostOf;
     this.isForUser = options?.needsUser;
+    this.findTarget = options?.actsOn;
     this.dataDir = options?.dataDir;
     this.calibrationEndpoint = options?.calibrationEndpoint;
     if (options?.calibrationRecords !== undefined) {
@@ -513,15 +517,9 @@ export class PolicyGate {
   }
 
   /**
-   * Whether a level runs without waiting for anyone: Max and YOLO, and High while no decision model answers.
-   * Where the managed policy allows no level as high as Max, High asks then as well.
+   * The level High acts like while no decision model answers. Medium always asks then, as Low does. Where the managed policy
+   * allows no level as high as Max, High asks then as well.
    */
-  runsLikeMax(mode: PermissionMode, level: AutonomyLevel | undefined): boolean {
-    if (mode === 'jev-decides') return level === 'high' && (!this.jev || this.isModelFailing()) && this.highWithoutModel() === 'max';
-    return mode === 'yolo' || mode === 'just-vibes';
-  }
-
-  /** The level High acts like while no decision model answers. Medium always asks then, as Low does. */
   highWithoutModel(): 'max' | 'low' {
     return this.clampPermissionMode('just-vibes') === 'just-vibes' ? 'max' : 'low';
   }
@@ -644,6 +642,11 @@ export class PolicyGate {
   /** Whether this call only runs once the user has confirmed exactly this one. */
   needsUser({ toolName, rawInput }: PolicyRequest): boolean {
     return rawInput !== undefined && this.isForUser?.(toolName, rawInput) === true;
+  }
+
+  /** What this call acts on, as it is known now, when its input names that by an ID. */
+  targetOf({ toolName, rawInput }: Pick<PolicyRequest, 'toolName' | 'rawInput'>): CallTarget | undefined {
+    return rawInput && this.findTarget?.(toolName, rawInput);
   }
 
   /** The rules without those that are for another SSH host than the one this call goes to. */
@@ -783,7 +786,7 @@ export class PolicyGate {
         matchPolicyPackRules: (req, action, precomputed) => this.matchPolicyPackRules(req, action, precomputed),
         policyPackWarnings: (req) => this.policyPackWarnings(req),
       },
-      rawReq,
+      { ...rawReq, actsOn: rawReq.actsOn ?? this.targetOf(rawReq) },
     );
   }
 }

@@ -44,6 +44,7 @@ import { PageBoxOpenError, type PageBox } from './page-dialog.ts';
 import type { PageOrigin, PageTrail } from './page-referrer.ts';
 import { describePage, HIDDEN_TEXT, type PageInWords, type PageView } from './page-view.ts';
 import { PageWindows } from './page-windows.ts';
+import type { PageOfStep, StepOnPage } from './step-words.ts';
 import {
   clearPagesImpl,
   closePageImpl,
@@ -127,7 +128,6 @@ export class BrowserController {
   private readonly savedTexts?: SavedTexts | undefined;
   private readonly taintLedger?: BrowserTaintLedgerPort | undefined;
   private readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
-  private readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   private readonly dnsLookupFn?: DnsLookupFn | undefined;
   private readonly startBrowserWhenNeeded: boolean;
   private readonly historyFolder?: string | undefined;
@@ -143,8 +143,6 @@ export class BrowserController {
       readonly savedTexts?: SavedTexts | undefined;
       readonly taintLedger?: BrowserTaintLedgerPort | undefined;
       readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
-      /** Whether a session's level runs an action without asking the user or the decision model. */
-      readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
       readonly cardFieldGuard?: CardFieldGuard | undefined;
       readonly chromiumManager?: ManagedChromiumManager | undefined;
       readonly dnsLookupFn?: DnsLookupFn | undefined;
@@ -166,7 +164,6 @@ export class BrowserController {
     this.savedTexts = options?.savedTexts;
     this.taintLedger = options?.taintLedger;
     this.judgmentPort = options?.judgmentPort;
-    this.runsWithoutAsking = options?.runsWithoutAsking;
     this.dnsLookupFn = options?.dnsLookupFn;
     this.guard = options?.cardFieldGuard ?? new DefaultCardFieldGuard();
     this.chromiumManager = options?.chromiumManager ?? new ManagedChromiumManager({
@@ -186,6 +183,21 @@ export class BrowserController {
     const page = this.pages.get(pageId);
     if (!page) return undefined;
     return this.scrubForPage(page.url, pageId, page.sessionId);
+  }
+
+  /** What is known of a page and of a control on it, for the words of a step. Nothing is asked of the page. */
+  pageOfStep({ pageId, ref, selector, action }: Pick<StepOnPage, 'pageId' | 'ref' | 'selector' | 'action'>): PageOfStep | undefined {
+    const address = this.getPageUrl(pageId);
+    if (address === undefined) return undefined;
+    const controls = this.controlSnapshots.get(pageId)?.controls ?? [];
+    const control = controls.find((each) => (ref === undefined ? each.selector === selector && each.frame === undefined : each.ref === ref));
+    return {
+      address: address.replace(/[?#].*$/s, ''),
+      control,
+      sendsWith: control?.form === undefined ? undefined
+        : controls.find((each) => each.submits && each.name && each.form === control.form && each.frame === control.frame)?.name,
+      box: action === 'answer' ? this.openBox(pageId) : undefined,
+    };
   }
 
   private async resolveLiveUrlWithUserinfoMarker(
@@ -721,7 +733,6 @@ export class BrowserController {
       chromiumManager: this.chromiumManager,
       fetchImpl: this.fetchImpl,
       judgmentPort: this.judgmentPort,
-      runsWithoutAsking: this.runsWithoutAsking,
       dnsLookupFn: this.dnsLookupFn,
       getClearGen: () => this.clearGen,
       incrementClearGen: () => {
@@ -952,7 +963,7 @@ export class BrowserController {
       }
     }
     try {
-      return { ...await actRefInternalImpl(this.getHost(), pageId, { ref, action: 'click', confirmed: true }, paymentActionToken, pinnedOrigin, press), ...(kind ? { kind } : {}) };
+      return { ...await actRefInternalImpl(this.getHost(), pageId, { ref, action: 'click' }, paymentActionToken, pinnedOrigin, press), ...(kind ? { kind } : {}) };
     } catch (err) {
       if (err instanceof PageHeldError || err instanceof UserHasBrowserError) press.mayBePressed = false;
       // The press itself can take the frame or the window away, and with it the answer to the press.
@@ -976,7 +987,7 @@ export class BrowserController {
     this.assertPageOwnedBySession(pageId, sessionId);
     const paymentActionToken = {};
     markPaymentCheckoutAction(paymentActionToken);
-    await answerPageBoxImpl(this.getHost(), pageId, { accept, confirmed: true }, paymentActionToken);
+    await answerPageBoxImpl(this.getHost(), pageId, { accept }, paymentActionToken);
   }
 
   /**
@@ -1028,7 +1039,7 @@ export class BrowserController {
 
   async answerBox(
     pageId: string,
-    answer: { readonly accept: boolean; readonly text?: string | undefined; readonly confirmed?: boolean | undefined },
+    answer: { readonly accept: boolean; readonly text?: string | undefined },
     stop?: AbortSignal,
   ): Promise<ActionReport> {
     this.assertNotAtBank(pageId);
@@ -1073,11 +1084,11 @@ export class BrowserController {
   async click(
     pageId: string,
     selector: string,
-    options?: { readonly confirmed?: boolean | undefined; readonly stop?: AbortSignal | undefined },
+    stop?: AbortSignal,
   ): Promise<{ readonly ok: boolean; readonly selector: string } & ActionReport> {
     this.assertNotAtBank(pageId);
-    const result = await clickInternalImpl(this.getHost(options?.stop), pageId, selector, { confirmed: options?.confirmed });
-    return { ...result, ...(await this.reportAction(pageId, options?.stop)) };
+    const result = await clickInternalImpl(this.getHost(stop), pageId, selector);
+    return { ...result, ...(await this.reportAction(pageId, stop)) };
   }
 
   async type(pageId: string, selector: string, text: string, stop?: AbortSignal): Promise<{ readonly ok: boolean; readonly selector: string } & ActionReport> {

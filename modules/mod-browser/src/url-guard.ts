@@ -1,5 +1,4 @@
 import { assertSafePublicHttpUrl, BlockedAddressError } from '@goodvibes/sandbox';
-import { stripInvisibleFormatChars } from './order-submission.ts';
 
 export interface LiveNodeInspectInfo {
   readonly tag?: string | undefined;
@@ -382,12 +381,6 @@ export async function evaluateCdpInterceptedRequest(
   }
 }
 
-const DESTRUCTIVE_SUBMIT_RE = /\b(delete|remove\s+account|close\s+account|destroy|transfer|wire\s+funds|send\s+money|publish\s+publicly|revoke\s+all|reset\s+password|terminate\s+account|wipe)\b/i;
-
-export function isDestructiveSubmitLabel(label: string): boolean {
-  return DESTRUCTIVE_SUBMIT_RE.test(stripInvisibleFormatChars(label.normalize('NFKC')));
-}
-
 export const BROWSER_REF_ACTIONS = ['click', 'type', 'paste', 'select', 'press', 'scroll'] as const;
 export type BrowserRefAction = (typeof BROWSER_REF_ACTIONS)[number];
 
@@ -398,7 +391,6 @@ export interface BrowserRefActionInput {
   readonly value?: string | undefined;
   readonly key?: string | undefined;
   readonly deltaY?: number | undefined;
-  readonly confirmed?: boolean | undefined;
 }
 
 export interface BrowserFailureRemediationResult {

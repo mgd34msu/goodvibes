@@ -2556,6 +2556,7 @@ export class SessionEngine {
       temporaryFolders,
       rawInput: effectiveRawInput,
       ownsItsInput: input.ownsItsInput,
+      actsOn: this.policy.targetOf({ toolName: input.toolName, rawInput: effectiveRawInput }),
       rawCommandUnverifiable: input.rawCommandUnverifiable,
       turnInputParty: effectiveParty,
       goodvibesHomes: input.goodvibesHomes,

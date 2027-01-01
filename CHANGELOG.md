@@ -33,7 +33,7 @@ A release of fixes. Long chats with GoodVibes' own agent cost less, the agent fo
 - **Undo** takes back only what the chat shows. Other branches of it stay, and so do its other beginnings when you undo the first message. Before, they were deleted too.
 - **Two messages sent while Claude Code, Codex or another program is being stopped** are answered in the order you sent them. Before, the second one came first.
 - **The first message when no model is chosen yet** says so, and where to choose one. Before, it named a model you had never picked.
-- **Steps** say when they wait for you, when they were denied and when they are over. Before, a step could go on saying "Running" in all three cases.
+- **Steps** say when they wait for you, when they were denied and when they are over, and a reply that waits for you says so too. Before, both could go on saying that they run.
 - **The list of chats in the web app** marks a chat that waits for your answer.
 - **An approval card** shows the command once. With `--accessible`, it no longer has a frame that screen readers read aloud.
 - **The menu of the autonomy level** says whether a choice counts for this chat or for all that have no level of their own.
@@ -56,7 +56,7 @@ A release of fixes. Long chats with GoodVibes' own agent cost less, the agent fo
 #### Settings
 
 - **The web app on a light computer** is light from the first start. It follows the computer until you choose a theme.
-- **The name of a group of machines** can be changed in both apps, under **Machines**, and a computer can get a new identity at the relay, under **Remote Access**. Before, neither app had a button for it.
+- **The name of a group of machines** can be changed in both apps, under **Machines**, and a computer can get a new identity at the relay, under **Remote Access**. Before, neither app had a button for it. When you leave the name of a group empty in the terminal app, it says that one is needed.
 
 ## [4.6.0] - 2026-12-31
 

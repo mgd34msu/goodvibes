@@ -119,52 +119,6 @@ export function sanitizePluginFetchHeaders(headers?: Readonly<Record<string, str
   return out;
 }
 
-/**
- * Reserved lifecycle, routing, and security envelope keys that plugin-returned
- * `updatedInput` MUST NEVER inject or overwrite on hook payloads.
- */
-const RESERVED_HOOK_UPDATED_INPUT_KEYS = new Set([
-  '__proto__',
-  'constructor',
-  'prototype',
-  'stage',
-  'toolName',
-  'sessionId',
-  'turnId',
-  'callId',
-  'runId',
-  'requestId',
-  'workspaceRoot',
-  'projectPath',
-  'projectId',
-  'principal',
-  'principalId',
-  'caller',
-  'actor',
-  'scopes',
-  'role',
-  'isAdmin',
-  'isPeer',
-  'isNonOwner',
-  'effectClass',
-  'riskClass',
-  'eventPath',
-  'source',
-  'pluginId',
-  'bundleId',
-  'hookId',
-  'rawInput',
-]);
-
-export function sanitizeHookUpdatedInput(raw: Readonly<Record<string, unknown>>): Record<string, unknown> {
-  const sanitized: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(raw)) {
-    if (RESERVED_HOOK_UPDATED_INPUT_KEYS.has(key)) continue;
-    sanitized[key] = value;
-  }
-  return sanitized;
-}
-
 export function isSensitivePluginDotSegment(segment: string): boolean {
   const lower = segment.toLowerCase();
   if (PLUGIN_DENIED_DOTFILE_SEGMENTS.has(lower)) return true;

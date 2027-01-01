@@ -35,7 +35,7 @@ export class LevelOfRequest {
 
   /** Whether a refusal is, or may be, about the level. The one to try next is in `current` then. */
   isRefused(said: string): boolean {
-    if (!this.isUnsure && !/reasoning|thinking/i.test(said)) return false;
+    if (!this.isUnsure && !/reasoning|think/i.test(said)) return false;
     this.#refused.add(this.current);
     // Some models take tools only from who turns their thinking off, and say so.
     const next = /reasoning_?effort\W+(?:\w+\W+){0,3}['"`]none\b/i.test(said) && !this.#refused.has('none') ? 'none' : undefined;

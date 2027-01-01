@@ -82,6 +82,8 @@ export interface NativeProviderEndpoint {
   readonly isConnection?: boolean | undefined;
   /** It takes requests without a key. */
   readonly isKeyless?: boolean | undefined;
+  /** How much of a chat its model is to take in at once, where each request says so. */
+  readonly contextTokens?: number | undefined;
   /** Finds out whether its answers all end without the event that says so. Asked when one has. */
   readonly leavesOutEnd?: (() => Promise<boolean>) | undefined;
 }

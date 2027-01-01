@@ -21,6 +21,7 @@ test('a password in a file reaches the model and the conversation as it is, and 
     hostname: '127.0.0.1',
     port: 0,
     async fetch(req) {
+      if (req.method === 'GET') return new Response(null, { status: 404 });
       requests.push(await req.text());
       const asksForFile = requests.length === 1;
       const delta = asksForFile

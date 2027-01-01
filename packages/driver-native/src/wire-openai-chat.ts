@@ -10,6 +10,7 @@ import { ProviderHttpError, withRetry } from './retry.ts';
 import type { AskedLevel } from './thinking-capabilities.ts';
 import { LevelOfRequest } from './thinking-levels.ts';
 import { isAboutField, isWishRefused, SentSampling, shorter, wishFor, type WishedFields } from './sampling-options.ts';
+import { asOpenAiAnswer, ollamaBody, ollamaUrl } from './ollama-api.ts';
 import {
   asRecord,
   classifyOpenAiErrorStatus,
@@ -201,9 +202,6 @@ export async function callOpenAiCompatible(
   ) {
     bodyObj['prompt_cache_key'] = computeStablePromptCacheKey(cacheOpts?.providerId ?? endpoint.kind, strippedModel, systemText);
   }
-  if (endpoint.kind === 'ollama') {
-    bodyObj['keep_alive'] = -1;
-  }
 
   if (endpoint.kind === 'openrouter' && messages.some((m) => m.parts?.some((part) => part.type === 'pdf'))) {
     // The model reads the file itself. Otherwise it goes through a reader that costs money for each page.
@@ -266,16 +264,15 @@ export async function callOpenAiCompatible(
     () => countedWhenBrokenOff(async (usesNow): Promise<ParsedLlmResponse> => {
       const request = async (): Promise<Response> => {
         try {
-          return await fetchProviderOnce(
-            fetchImpl,
-            targetUrl,
-            requestInit(endpoint, targetUrl, headers, JSON.stringify(bodyObj), signal),
-            {
-              label: providerName(endpoint),
-              secretValues: allSecrets,
-              ...(endpoint.resolvedAddresses ? { resolvedAddresses: endpoint.resolvedAddresses } : {}),
-            },
-          );
+          const { contextTokens } = endpoint;
+          const url = contextTokens === undefined ? targetUrl : ollamaUrl(endpoint.baseUrl, 'chat');
+          const body = contextTokens === undefined ? bodyObj : ollamaBody(bodyObj, contextTokens);
+          const response = await fetchProviderOnce(fetchImpl, url, requestInit(endpoint, url, headers, JSON.stringify(body), signal), {
+            label: providerName(endpoint),
+            secretValues: allSecrets,
+            ...(endpoint.resolvedAddresses ? { resolvedAddresses: endpoint.resolvedAddresses } : {}),
+          });
+          return contextTokens === undefined ? response : asOpenAiAnswer(response);
         } catch (err) {
           const { statusCode, body } = err instanceof ProviderHttpError ? err : { statusCode: 0, body: '' };
           if ((statusCode !== 400 && statusCode !== 422) || cacheOpts?.isAskedElsewhere?.(err)) throw err;

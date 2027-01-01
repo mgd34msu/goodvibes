@@ -402,6 +402,8 @@ export class ContextWindowRegistry {
   private readonly observed = new Map<string, number>();
   private readonly accepted = new Map<string, number>();
   private readonly providerApiReported = new Map<string, number>();
+  /** How models run on local servers right now. That can be another size with the next start, so it is not kept. */
+  private readonly running = new Map<string, number>();
   private readonly persistPath?: string | undefined;
   private readonly listed?: ((model: string) => ModelLimits | undefined) | undefined;
 
@@ -480,6 +482,11 @@ export class ContextWindowRegistry {
       this.overrides.set(modelKey, clamped);
     }
     this.persist();
+  }
+
+  setRunning(model: string, tokens: number): void {
+    const clamped = clampContextWindow(tokens);
+    if (clamped !== null) for (const key of providerSeparatorKeys(model)) this.running.set(key, clamped);
   }
 
   recordProviderReportedWindow(modelKey: string, tokens: number): void {
@@ -588,6 +595,9 @@ export class ContextWindowRegistry {
       const ov = this.overrides.get(k);
       if (ov !== undefined) return { tokens: ov, provenance: 'configured_cap', origin: 'user_override' };
     }
+
+    const running = this.running.get(rawModel);
+    if (running !== undefined) return { tokens: running, provenance: 'provider_api', origin: 'running' };
 
     const baseline = this.resolveBaseline(rawModel);
 

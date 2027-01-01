@@ -187,6 +187,7 @@ import { copyEnded, copyToClipboard, followCopy, formatCopyReceipt } from './sel
 import { followModuleSwitches, isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './settings-toggles.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
+import { loadContextSize } from './context-size.ts';
 import { LEVEL_ROW, LEVEL_SETTING, showThinkingLevel, thinkingLevel } from './thinking-level.ts';
 import {
   appendTextToTranscript,
@@ -1346,6 +1347,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         decisionModel,
         agentModels,
         newModelRes,
+        contextSize,
       ] = await Promise.all([
         stored('context.autoCompactThreshold'),
         stored('agent.maxToolRounds'),
@@ -1373,6 +1375,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         isEverythingHere ? ask(DECISION_MODEL_ENTRY, loadDecisionModel((method, params) => tui.client.call(method, params))) : undefined,
         isEverythingHere ? ask(AGENT_MODELS_ENTRY, readAgentModels((method, params) => tui.client.call(method, params))) : undefined,
         newChatsDriver === undefined ? undefined : ask(NEW_MODEL_ENTRY, tui.client.call<{ value?: unknown }>('settings.get', { key: modelSettingKey(newChatsDriver) })),
+        isEverythingHere && cur.driverId === 'native' && cur.model ? loadContextSize((method, params) => tui.client.call(method, params), cur.model).catch(() => undefined) : undefined,
       ]);
       if (isStaleOpen()) return;
       const signInProvider = signInProviderIn(signInRes);
@@ -1564,6 +1567,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           value: compactVal,
           choices: ['65', '75', '80', '85', '90'],
         },
+        ...(contextSize ? [contextSize] : []),
         {
           id: 'cycle:maxToolRounds',
           category: 'Context',
@@ -2444,7 +2448,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       pluginQuestions(tui).length === 0 ? tui.compositor.getLastFrame()?.visibleApprovalId : undefined,
     refreshTools: async (): Promise<void> => {
       const hostGen = tui.hostGen;
-      const res = await tui.client.call<{ tools?: unknown[] }>('tools.list', {}).catch(() => null);
+      const res = await tui.client.call<{ tools?: unknown[] }>('tools.list', { sessionId: tui.activeSessionId }).catch(() => null);
       if (tui.closed || tui.hostGen !== hostGen) return;
       if (Array.isArray(res?.tools)) {
         tui.toolCount = res.tools.length;

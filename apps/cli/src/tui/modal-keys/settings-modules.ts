@@ -31,6 +31,7 @@ import { PRESS_AGAIN_MS } from '../keypress-guard.ts';
 import { openChat } from '../open-chat.ts';
 import { MODULE_SWITCH_OVER_SSH, moduleBehind, PROGRAM_OVER_SSH, setModuleSwitch, SIGN_IN_PROVIDERS, SIGN_IN_SETTING } from '../settings-toggles.ts';
 import { getAllTuiThemes } from '../themes.ts';
+import { keepContextSize } from '../context-size.ts';
 import { LEVEL_SETTING, showThinkingLevel } from '../thinking-level.ts';
 import { pressedInLine } from '../text-input-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
@@ -51,7 +52,7 @@ import {
 const keepSetting = ({ client }: Pick<TuiSessionState, 'client'>, key: string, value: unknown): Promise<unknown> =>
   key === LEVEL_SETTING
     ? chooseReasoningEffort((method, params) => client.call(method, params), String(value))
-    : client.call('settings.set', { key, value });
+    : keepContextSize((method, params) => client.call(method, params), key, value) ?? client.call('settings.set', { key, value });
 
 export function activateSettingsEntry(
   tui: TuiSessionState,

@@ -2767,6 +2767,8 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       },
       fetchImpl: async (url, init) => {
         const urlStr = String(url);
+        // An Ollama that doesn't say how much its model takes in.
+        if (urlStr.endsWith('/api/show')) return Response.json({});
         const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
         wireSeen.push({ url: urlStr, body });
         if (urlStr.includes('/chat/completions')) {
@@ -3258,7 +3260,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         new AbortController().signal,
       );
       expect(localRes.content).toBe('local-ok');
-      expect(customFetchUrls).toEqual(['http://127.0.0.1:18080/v1/chat/completions']);
+      expect(customFetchUrls).toEqual(['http://127.0.0.1:18080/props', 'http://127.0.0.1:18080/v1/chat/completions']);
       await acmeCloudSess.stop();
       await unknownPrefSess.stop();
       await acmeLocalSess.stop();

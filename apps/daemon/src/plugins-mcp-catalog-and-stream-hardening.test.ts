@@ -197,7 +197,8 @@ describe('Plugin namespace, tool squatting, command/panel precedence, and qualif
     } finally {
       await session.stop();
     }
-    expect(seenUrls[0]).toStartWith('http://127.0.0.1:8000/v1/');
+    expect(seenUrls).toContain('http://127.0.0.1:8000/v1/chat/completions');
+    expect(seenUrls.filter((url) => !url.startsWith('http://127.0.0.1:8000/'))).toEqual([]);
 
     // 2. Plugin cannot register provider shadowing operator custom provider `my-vllm`
     installTestPluginBundle({

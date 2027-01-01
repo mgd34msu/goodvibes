@@ -33,7 +33,6 @@ export interface ProviderCacheCapability {
   readonly defaultStableTtl: CacheTtlLabel;
   readonly ttlOptions: readonly CacheTtlOption[];
   readonly sessionAffinityHeader?: string | undefined;
-  readonly keepAlive?: number | undefined;
 }
 
 export const PROVIDER_CACHE_CAPABILITIES: Readonly<Record<string, ProviderCacheCapability>> = {
@@ -166,7 +165,6 @@ export const PROVIDER_CACHE_CAPABILITIES: Readonly<Record<string, ProviderCacheC
     readCostMultiplier: 1.0,
     defaultStableTtl: '5m',
     ttlOptions: [],
-    keepAlive: -1,
   },
   'lm-studio': {
     provider: 'lm-studio',
@@ -907,7 +905,8 @@ export function computeToolLoadoutDelta(
 export function formatToolLoadoutDeltaNotice(
   delta: Pick<ToolLoadoutDelta, 'toolsAdded' | 'toolsRemoved'>,
   addedToolSummaries?: ReadonlyArray<{ readonly name: string; readonly description: string }>,
-  isOnDemand = false,
+  /** What the model has to do with an added tool before it can call it. */
+  first?: 'load' | 'look up' | undefined,
 ): string {
   const lines: string[] = ['[Tool Loadout Update]'];
   if (delta.toolsAdded.length > 0) {
@@ -925,8 +924,8 @@ export function formatToolLoadoutDeltaNotice(
   if (delta.toolsRemoved.length > 0) {
     lines.push(`Tools removed: ${delta.toolsRemoved.map(nameForModels).join(', ')}`);
   }
-  lines.push(isOnDemand && delta.toolsAdded.length > 0
-    ? 'Load an added tool with find_tools before you first call it.'
-    : 'Active callable tool availability has been updated accordingly.');
+  lines.push(!first || delta.toolsAdded.length === 0 ? 'Active callable tool availability has been updated accordingly.'
+    : first === 'load' ? 'Load an added tool with find_tools before you first call it.'
+      : 'Look an added tool up with describe_tools before you first use it with call_tool.');
   return lines.join('\n');
 }

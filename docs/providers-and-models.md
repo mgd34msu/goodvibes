@@ -1,6 +1,6 @@
 # Providers, Models & Subscriptions
 
-GoodVibes v4.6.1 supports **54 built-in native providers**, custom user-defined providers (`~/.goodvibes/v4/providers.json`), live model catalog discovery, local loopback runtimes, **same-tier multi-provider synthetic failover pools**, native subscription OAuth, and **6 additional drivers** behind one unified `AgentDriver` interface (7 drivers total).
+GoodVibes v4.7.0 supports **54 built-in native providers**, custom user-defined providers (`~/.goodvibes/v4/providers.json`), live model catalog discovery, local loopback runtimes, **same-tier multi-provider synthetic failover pools**, native subscription OAuth, and **6 additional drivers** behind one unified `AgentDriver` interface (7 drivers total).
 
 ---
 
@@ -156,6 +156,48 @@ A model reads the whole chat anew with every request: its tools, its instruction
 GoodVibes stops as soon as going on would cost more than your next message saves. A chat you don't return to costs no more than reading it once more at the full price. Providers that keep a chat for hours by themselves, such as DeepSeek, those that don't say how long they keep it, and models on your own computer get no such requests.
 
 To switch this off, use **Keep chats ready at the provider while you pause** under **Settings → Programs → Pauses in a Chat** in the web app, or under **Models** in `/settings` of the terminal app. `goodvibes config set` changes the rest: `promptCache.warming.intervalMinutes` has it done more often, `promptCache.warming.maxIdleWindowMinutes` ends it that many minutes after the agent last asked the model, and `promptCache.warming.budgetAlertUsd` ends it once the chat has cost that many dollars.
+
+---
+
+## The Tools of the Agent
+
+GoodVibes' own agent has these 33 after the installation:
+
+| For | Tools |
+| --- | --- |
+| Files | `read`, `write`, `edit`, `multi_edit`, `undo_edit`, `glob`, `grep`, `repo_map`, `artifacts` |
+| Commands and code | `exec`, `bg_exec`, `repl`, `codemode`, `python_ptc` |
+| The web | `fetch`, `web_search` |
+| The plan of a task | `todo` |
+| Agents | `delegate`, `delegate_wait`, `delegate_manage`, `agent_models`, `agent_models_change` |
+| Searching the code by meaning | `codebase_build`, `codebase_search`, `codebase_status`, `codebase_keep_current` |
+| Pull requests and issues | `pull_request_open`, `issue_open` |
+| Pictures and sorting | `codemode_generate_images`, `codemode_classify` |
+| Connections and keys | `connections_list`, `connections_change`, `request_user_secret` |
+
+Each module you switch on adds its own, for mail, the calendar, a browser or the board for example, and so does each MCP server. With every module there are about 100.
+
+How many of them stand in a request depends on the model:
+
+- **Claude from 4.5 and GPT from 5.4 on** [load most of them when they need them](#tools-on-demand).
+- <a id="tools-that-fit"></a>**A model that takes in little at once** gets most of them in a short form. All 33 take 6,000 to 9,000 tokens, depending on the model. That is nothing for a model with room for 200,000, but half of what many models on your own computer have, and reading them can take such a computer a minute or more. So the tools get a fifth to a quarter of what the model takes in. Those that read, write and edit files and run commands always come in full. The others come as one sentence with what they take, and when the model calls one wrongly, it gets the explanations with the error. A model with room for 16,000 tokens has all 33 that way, and one with 32,000 has them in full. With less room, or with many modules switched on, search and the web come first, then what you have used most. Of the rest the model knows the names, looks one up with `describe_tools` and uses it with `call_tool`. The chat shows the tool that ran, and the same questions and rules hold for it. This stays as it is until the chat is shortened, so that the model doesn't have to read everything anew.
+- **Every other model** gets all of them.
+
+---
+
+## Models on Your Own Computer
+
+A model server sets memory aside for what a model takes in at once when it loads the model. That is often much less than the model could take. GoodVibes asks the server for it with each message, shortens a chat in time, and [chooses the tools](#tools-that-fit) to fit.
+
+| Server | What holds |
+| --- | --- |
+| Ollama | It gives a model about 4,000 tokens on a computer with less than 24 GB of graphics memory, and then leaves out the beginning of a longer chat without a word. So GoodVibes has it use 32,768, or as many as the model takes when that is less, and tells you in the chat. A size that stands in the model itself (`num_ctx`) or a higher one of your Ollama holds instead. |
+| LM Studio, llama.cpp | The size the model was loaded with. When that is less than 16,000 tokens, GoodVibes says in the chat that it is little for an agent, and how to load the model with more. |
+| vLLM, SGLang | The size the server names in its list of models. |
+
+More context takes more memory. Set another size under **Context window of a model** in the settings of the web app, or with **Context Size of This Model** under **Context** in `/settings` of the terminal app. Ollama then loads the model with it; for the other servers it says how much GoodVibes may send.
+
+Ollama frees the memory of a model by itself when it has not been used for five minutes, or for the time you have set there (`OLLAMA_KEEP_ALIVE`). GoodVibes leaves that as it is. The next message then takes longer, as the model is loaded and reads the chat again.
 
 ---
 

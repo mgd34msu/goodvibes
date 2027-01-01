@@ -18,7 +18,7 @@ import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy'
 import { redactKnownValues } from '@goodvibes/redaction';
 import { NoAnswerError, wasConnectionLost, type DnsLookupFn } from '@goodvibes/sandbox';
 import {
-  getToolJsonSchema,
+  nameForModels,
   type CoreToolDefinition,
   type ImageWish,
   type ToolRegistry,
@@ -50,7 +50,6 @@ import {
   CompactionManager,
   CompactionQualityError,
   estimateConversationTokens,
-  estimateTextTokens,
   extractCumulativeTrackedFiles,
   MessageTooLargeError,
   neededMessages,
@@ -106,6 +105,8 @@ import { ModelFiles, type FileTarget } from './model-files.ts';
 import { askLocalServer, type ModelInputs } from './model-inputs.ts';
 import { askedLevel } from './thinking-capabilities.ts';
 import { callWithModelNames } from './model-tool-names.ts';
+import { callWithFittedTools, fittedInContext, tokensOfTools, ToolFits } from './fitted-tools.ts';
+import { LocalContexts, localContextOf } from './local-context.ts';
 import { FIND_TOOLS, finderFor, refusesToolsOnDemand, takesToolsOnDemand, toolsInContext, withFinder, withoutFinder } from './tools-on-demand.ts';
 import { stepWithTalk, type TalkDuringStep } from './concurrent-answer.ts';
 import { executeToolCallRound } from './tool-round-executor.ts';
@@ -283,6 +284,7 @@ interface FromSession {
   readonly answerOfProvider: ReadonlyMap<string, number>;
   readonly turnOneCompleted: boolean;
   readonly pinnedWireTools: readonly CoreToolDefinition[] | undefined;
+  readonly fits: ToolFits;
   readonly lastToolNames: readonly string[];
   readonly contextEdits: readonly ContextEditEntry[];
   readonly lastAnswering: string | undefined;
@@ -420,9 +422,6 @@ const SAYS_THAT_IT_WAITS_AFTER_MS = 2_000;
 /** Whether what comes next would go on in the last line of this text. */
 const isInLine = (text: string): boolean => /[^\n\t ][\t ]*$/.test(text);
 
-const tokensOfTools = (tools: readonly CoreToolDefinition[]): number =>
-  estimateTextTokens(JSON.stringify(tools.map((t) => [t.name, t.description, getToolJsonSchema(t)])));
-
 /** What a request used, apart by what it is charged as. */
 function billedParts({ inputTokens, outputTokens, cacheReadTokens = 0, cacheWriteTokens = 0, cacheWriteLongTokens }: NonNullable<ParsedLlmResponse['usage']>) {
   return { inputTokens: Math.max(0, inputTokens - cacheReadTokens - cacheWriteTokens), outputTokens, cacheReadTokens, cacheWriteTokens, cacheWriteLongTokens };
@@ -454,6 +453,9 @@ export class NativeAgentDriver implements AgentDriver {
   private readonly modelFiles = new ModelFiles();
   /** Whether a server leaves out the event that ends an answer, by its address and the model. */
   private readonly leftOutEnds = new Map<string, boolean>();
+  private readonly localContexts = new LocalContexts();
+  /** How often each tool was called since the service started, by the name models get. */
+  private readonly toolUse = new Map<string, number>();
   readonly cacheHits = new CacheHitTracker();
   readonly geminiCache: GeminiExplicitCacheManager;
   readonly rateLimitTracker = new HeaderRateLimitTracker();
@@ -529,10 +531,39 @@ export class NativeAgentDriver implements AgentDriver {
       && !(endpoint && (endpoint.isConnection || refusesToolsOnDemand(endpoint.baseUrl, model)));
   }
 
+  /** The tools whose descriptions a model reads in a request with this conversation. `tools` are all there are. */
+  private toolsRead(
+    tools: readonly CoreToolDefinition[], conversation: readonly ConversationMessage[], fits: ToolFits, model: string, endpoint?: NativeProviderEndpoint,
+  ): readonly CoreToolDefinition[] {
+    if (this.isOnDemand(model, endpoint)) return toolsInContext(tools, conversation, true);
+    const own = withoutFinder(tools);
+    const fitted = fits.of(model, this.contextWindows.resolve(model).tokens, own);
+    return fitted ? fittedInContext(fitted, own, conversation) : own;
+  }
+
   /** What the descriptions of a session's tools take in a request with this conversation. */
-  private toolTokens(sessionId: string, model: string, conversation: readonly ConversationMessage[]): number {
+  private toolTokens(sessionId: string, model: string, conversation: readonly ConversationMessage[], fits = new ToolFits(() => this.toolUse)): number {
     const tools = this.directTools(sessionId);
-    return tokensOfTools(toolsInContext(withFinder(tools, () => tools), conversation, this.isOnDemand(model)));
+    return tokensOfTools(this.toolsRead(withFinder(tools, () => tools), conversation, fits, model));
+  }
+
+  /** For a model on this computer, its address with what it takes in of a chat there at once. */
+  private async withLocalContext(
+    model: string, looked: ReturnType<typeof resolveLiveProviderEndpoint>, fetchImpl: FetchLike, signal: AbortSignal | undefined,
+  ): ReturnType<typeof resolveLiveProviderEndpoint> {
+    const resolved = await looked;
+    if (!resolved?.ep.localOnly) return resolved;
+    const customIds = this.getCustomProviderIds();
+    const { tokens, provenance } = this.contextWindows.resolve(model);
+    const context = await localContextOf(
+      resolved.ep, parseProviderModel(model, customIds).provider ?? resolved.ep.kind, stripProviderPrefix(model, customIds),
+      provenance === 'configured_cap' ? tokens : undefined,
+      { fetchImpl, dnsLookupFn: this.options.dnsLookupFn, signal },
+    );
+    if (!context) return resolved;
+    this.contextWindows.setRunning(model, context.tokens);
+    this.localContexts.found(model, context);
+    return context.isSent ? { ...resolved, ep: { ...resolved.ep, contextTokens: context.tokens } } : resolved;
   }
 
   /** A model of a provider the user is signed in to, for a session without one; `current` while it still will do. */
@@ -923,7 +954,7 @@ export class NativeAgentDriver implements AgentDriver {
     signal?: AbortSignal,
     onWaiting?: DriverTurnCallbacks['onWaiting'],
   ): Promise<{ readonly ep: NativeProviderEndpoint; readonly fromCustomResolver: boolean } | undefined> {
-    const resolved = resolveLiveProviderEndpoint(this.discoveryContext(), model, env, fetchImpl, signal);
+    const resolved = this.withLocalContext(model, resolveLiveProviderEndpoint(this.discoveryContext(), model, env, fetchImpl, signal), fetchImpl, signal);
     if (!signal) return resolved;
     let isWaiting = false;
     const late = onWaiting && setTimeout(() => {
@@ -1028,9 +1059,15 @@ export class NativeAgentDriver implements AgentDriver {
     const onThinkingRefused = (): void => { isThinkingRefused = true; };
     const systemTokens = (): number =>
       estimateConversationTokens(history.filter((m) => m.role === 'system') as readonly CompactableMessage[]);
+    const fits = from?.fits ?? new ToolFits(() => {
+      const used = new Map(this.toolUse);
+      // What this chat has used counts most, also after a restart.
+      for (const { name } of history.flatMap((m) => m.toolCalls ?? [])) used.set(nameForModels(name), (used.get(nameForModels(name)) ?? 0) + 1_000);
+      return used;
+    });
     /** What the instructions and the conversation can take beside the tools and an answer. */
     const besideTools = (tokens: number, mdl: string): number =>
-      tokens - this.toolTokens(sessionOpts.sessionId, mdl, history) - shortestAnswerRoom(tokens);
+      tokens - this.toolTokens(sessionOpts.sessionId, mdl, history, fits) - shortestAnswerRoom(tokens);
     /** For each model, how many tokens its provider counted in the last request for one that was estimated here. */
     const countedPerEstimated = new Map<string, number>(from?.countedPerEstimated);
     /** For each model whose provider makes room for a longest answer when a request names none: how long that is. */
@@ -1083,46 +1120,51 @@ export class NativeAgentDriver implements AgentDriver {
       const provId = parseProviderModel(mdl, customProviderIds).provider ?? ep.kind;
       const secrets = this.getEffectiveSecretValues();
       const thinking = this.modelCatalog.thinkingOf(mdl);
-      const tools = this.isOnDemand(mdl, ep) ? allTools : withoutFinder(allTools);
-      if (ep.kind === 'anthropic') {
-        return callAnthropic(ep, mdl, messages, tools, cbs, signal, fetchImpl, reasoningEffort, retries, {
-          config: this.options.cacheConfig,
+      const send = (sent: readonly WireMessage[], tools: readonly CoreToolDefinition[]): Promise<ParsedLlmResponse> => {
+        if (ep.kind === 'anthropic') {
+          return callAnthropic(ep, mdl, sent, tools, cbs, signal, fetchImpl, reasoningEffort, retries, {
+            config: this.options.cacheConfig,
+            noCacheWrite,
+            isOnlyRead,
+            providerId: provId,
+            customProviderIds,
+            maxOutputTokens: this.modelCatalog.listedLimits(mdl)?.maxOutputTokens,
+            thinking,
+            maxTokensOverride: longestAnswer,
+            wished,
+            isWithoutThinking: isThinkingRefused,
+            onThinkingRefused,
+          }, secrets);
+        }
+        if (ep.kind === 'google') {
+          return callGemini(
+            ep, mdl, sent, tools, cbs, signal, fetchImpl, reasoningEffort, retries, noCacheWrite ? undefined : this.geminiCache,
+            secrets, customProviderIds, thinking, isOnlyRead ? { longest: 1 } : wished,
+          );
+        }
+        return callOpenAi(ep, mdl, sent, tools, cbs, signal, fetchImpl, reasoningEffort, retries, {
           noCacheWrite,
           isOnlyRead,
-          providerId: provId,
+          sessionId: sessionOpts.sessionId,
+          providerId: normalizeHealthProviderKey(provId),
           customProviderIds,
-          maxOutputTokens: this.modelCatalog.listedLimits(mdl)?.maxOutputTokens,
-          thinking,
-          maxTokensOverride: longestAnswer,
+          longestAnswer,
           wished,
+          thinking,
+          endpoints: this.modelCatalog.inputs.of(mdl).endpoints,
+          onNote: (note) => {
+            if (!onNote || saidOfLevels.has(note)) return;
+            saidOfLevels.add(note);
+            onNote(note);
+          },
           isWithoutThinking: isThinkingRefused,
           onThinkingRefused,
         }, secrets);
-      }
-      if (ep.kind === 'google') {
-        return callGemini(
-          ep, mdl, messages, tools, cbs, signal, fetchImpl, reasoningEffort, retries, noCacheWrite ? undefined : this.geminiCache,
-          secrets, customProviderIds, thinking, isOnlyRead ? { longest: 1 } : wished,
-        );
-      }
-      return callOpenAi(ep, mdl, messages, tools, cbs, signal, fetchImpl, reasoningEffort, retries, {
-        noCacheWrite,
-        isOnlyRead,
-        sessionId: sessionOpts.sessionId,
-        providerId: normalizeHealthProviderKey(provId),
-        customProviderIds,
-        longestAnswer,
-        wished,
-        thinking,
-        endpoints: this.modelCatalog.inputs.of(mdl).endpoints,
-        onNote: (note) => {
-          if (!onNote || saidOfLevels.has(note)) return;
-          saidOfLevels.add(note);
-          onNote(note);
-        },
-        isWithoutThinking: isThinkingRefused,
-        onThinkingRefused,
-      }, secrets);
+      };
+      if (this.isOnDemand(mdl, ep)) return send(messages, allTools);
+      const own = withoutFinder(allTools);
+      const fitted = fits.of(mdl, this.contextWindows.resolve(mdl).tokens, own);
+      return fitted ? callWithFittedTools(fitted, messages, own, send) : send(messages, own);
     };
 
     const keepalive = from ? undefined : new CacheKeepalive(() => this.keepaliveSettings());
@@ -1260,6 +1302,7 @@ export class NativeAgentDriver implements AgentDriver {
         };
         const afterCompaction = (summary?: CompactionSnapshot): void => {
           shortened = { summary };
+          fits.forget();
           if (preservePrefixCache && turnOneCompleted) {
             const postCompactTools = listDirectWireTools();
             pinnedWireTools = withFinder(postCompactTools, listDirectWireTools);
@@ -1683,7 +1726,8 @@ export class NativeAgentDriver implements AgentDriver {
               id: nextMessageId(),
               role: 'user',
               written: '',
-              content: formatToolLoadoutDeltaNotice(delta, liveTools, pinnedNames.has(FIND_TOOLS) && this.isOnDemand(resolvedModel)),
+              content: formatToolLoadoutDeltaNotice(delta, liveTools, fits.hasToLookUp(resolvedModel) ? 'look up'
+                : pinnedNames.has(FIND_TOOLS) && this.isOnDemand(resolvedModel) ? 'load' : undefined),
             });
             lastToolNames = liveNames;
             try {
@@ -1773,7 +1817,7 @@ export class NativeAgentDriver implements AgentDriver {
            */
           const usualAnswer = ep.kind === 'anthropic' ? Infinity : answerOfProvider.get(mdl) ?? wished?.longest;
           const estimate = (): number => estimateConversationTokens(messages as readonly CompactableMessage[])
-            + tokensOfTools(toolsInContext(toolList, messages, this.isOnDemand(mdl, ep)));
+            + tokensOfTools(this.toolsRead(toolList, messages, fits, mdl, ep));
           const estimatedTokens = usualAnswer === undefined ? 0 : estimate();
           // A provider counts a little differently from one message to the next.
           const roomLeft = Math.floor(window.tokens - estimatedTokens * (countedPerEstimated.get(mdl) ?? 1) * 1.02);
@@ -1813,7 +1857,7 @@ export class NativeAgentDriver implements AgentDriver {
               lastAnswering = mdl;
               answeredFor.models.add(mdl);
               // What another form of the files would have left out is not said.
-              for (const note of notesOnFiles) sayNote(note);
+              for (const note of [...notesOnFiles, ...this.localContexts.newsOf(mdl)]) sayNote(note);
             },
             onPiece: callbacks.onSignOfLife,
             onCallBegun: cbs.onCallBegun,
@@ -2529,7 +2573,7 @@ export class NativeAgentDriver implements AgentDriver {
                       : Object.assign(new Error('Request aborted'), { name: 'AbortError' }));
                   }
                   const messageTokens = isContextLimitFailure ? newestMessageTokens(needed) : 0;
-                  if (messageTokens > (refusedTokens + this.toolTokens(sessionOpts.sessionId, currentResolvedModel, history)) / 2) {
+                  if (messageTokens > (refusedTokens + this.toolTokens(sessionOpts.sessionId, currentResolvedModel, history, fits)) / 2) {
                     const tooLarge = new MessageTooLargeError(currentResolvedModel, messageTokens, roomFor(currentResolvedModel));
                     if (fallbackErrors.length > 0) tooLarge.message += ` (fallbacks failed: ${fallbackErrors.join('; ')})`;
                     throw tooLarge;
@@ -2597,6 +2641,8 @@ export class NativeAgentDriver implements AgentDriver {
             const roundToolCalls = res.toolCalls.length > 0
               ? deduplicateToolCallIds(res.toolCalls, existingToolCallIds)
               : res.toolCalls;
+
+            if (!from) for (const { name } of roundToolCalls) this.toolUse.set(nameForModels(name), (this.toolUse.get(nameForModels(name)) ?? 0) + 1);
 
             // Response-completion repair loop: handle truncated output (max_tokens/length), malformed tool JSON, or semantic completion defects
             const truncated = isTruncatedStopReason(res.finishReason);
@@ -2996,7 +3042,7 @@ export class NativeAgentDriver implements AgentDriver {
           const answer = new AnswerAhead(({ costUsd = 0 }) => { sessionSpendUsd += costUsd; }, aboutNow());
           const twin = this.openSession({ ...sessionOpts, model: activeModel, reasoningEffort, history }, {
             ahead: answer, isModelChosen, automaticModel, isThinkingRefused, countedPerEstimated, answerOfProvider, turnOneCompleted,
-            pinnedWireTools, lastToolNames, contextEdits: compactionManager.getContextEdits(), lastAnswering, answeredFor,
+            pinnedWireTools, fits, lastToolNames, contextEdits: compactionManager.getContextEdits(), lastAnswering, answeredFor,
           });
           answer.run((signal, onUsage) => twin.sendTurn(prompt, {
             ...about,
@@ -3066,7 +3112,7 @@ export class NativeAgentDriver implements AgentDriver {
       },
       contextUse: () => {
         const { tokens, source } = compactionManager.getEffectiveTokens(history as readonly CompactableMessage[]);
-        const toolTokens = this.toolTokens(sessionOpts.sessionId, currentResolvedModel, history);
+        const toolTokens = this.toolTokens(sessionOpts.sessionId, currentResolvedModel, history, fits);
         return {
           ...(isModelChosen || currentResolvedModel !== DEFAULT_MODEL ? { model: currentResolvedModel } : {}),
           usedTokens: source === 'reported' ? tokens : tokens + toolTokens,

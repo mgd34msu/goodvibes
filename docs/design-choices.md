@@ -47,12 +47,19 @@ The agent reads a password, key or card number in a file, a page or the output o
 - **Why**: A password that is replaced by `[REDACTED]` can't be used for what you asked, and a file the agent writes back would hold the replacement instead of the password.
 - **What to know**: The chat and its exports hold the same text, so treat an export as you treat the chat itself. The keys you store in GoodVibes are never handed to the agent. See [Passwords & Keys](security.md#passwords--keys-readable-in-your-work-hidden-in-logs-goodvibesredaction).
 
-### Some models get all tools with every request
+### The agent has 33 tools, and not every model gets all of them at once
 
-GoodVibes' own agent has about 30 tools after the installation and about 100 with every optional module switched on. Claude from 4.5 and GPT from 5.4 on [load most of them when they need them](providers-and-models.md#tools-on-demand). Every other model gets the descriptions of all that are on with each request.
+GoodVibes' own agent has 33 tools after the installation and about 100 with every optional module switched on. [Here is the list](providers-and-models.md#the-tools-of-the-agent). How much of it stands in a request depends on the model:
 
-- **Why**: A model can only use a tool it has been told about, and only these providers can add one in the middle of a chat without reading all of it anew at the full price.
-- **Why it costs little**: The list stands at the very beginning of each request and stays the same for the whole chat. Providers with a cache recognize it and charge a small part of the normal price for it. A tool that comes later is added at the end of the list, so that what stands before it is still recognized.
+| Model | What it reads with each request |
+| --- | --- |
+| Claude from 4.5 and GPT from 5.4 on, at Anthropic, OpenAI, Google Vertex AI and Amazon Bedrock | The tools nearly every task needs, and one line about each of the others. It loads those when it needs them. |
+| Models that take in little at once, such as most on your own computer | All of them, most in a short form: a sentence and what the tool takes, without explanations. When not even that fits, it gets the names of the rest and looks one up before it uses it. |
+| Every other model | All tools that are on. |
+
+- **Why all tools are there**: An agent can only do what it has a tool for. Nobody has to choose tools before a chat, and no task fails because one was left out.
+- **Why some models get all of them at once**: Only the providers of the first row can add a tool in the middle of a chat without reading all of it anew at the full price.
+- **Why that costs little**: The list stands at the very beginning of each request and stays the same for the whole chat. Providers with a cache recognize it and charge a small part of the normal price for it. A tool that comes later is added at the end of the list, so that what stands before it is still recognized.
 - **What you can set**: Switch off the modules you don't use, and their tools are no longer in the request. `/context` shows how many tokens each part takes.
 
 ### GoodVibes sends requests while you pause

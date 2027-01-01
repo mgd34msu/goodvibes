@@ -76,6 +76,13 @@ export function splitTools(tools: readonly CoreToolDefinition[]): { readonly atO
 
 const LOADED = 'You can call these tools from now on: ';
 
+/** The tools an answer of `find_tools` names; `undefined` when it has found none. */
+export function loadedNames(content: string): string[] | undefined {
+  if (!content.startsWith(LOADED)) return undefined;
+  const [names = ''] = content.slice(LOADED.length).split('\n', 1);
+  return names.replace(/\.$/, '').split(', ');
+}
+
 type Answer = Pick<WireMessage, 'role' | 'toolName' | 'content' | 'isError'>;
 
 /** Which of these tools each answer of `find_tools` is the first to load. */
@@ -83,9 +90,8 @@ export function loadedIn<M extends Answer>(messages: readonly M[], onDemand: rea
   const loaded = new Map<M, CoreToolDefinition[]>();
   const waiting = new Map(onDemand.map((tool) => [tool.name, tool]));
   for (const message of waiting.size === 0 ? [] : messages) {
-    if (message.role !== 'tool' || message.toolName !== FIND_TOOLS || message.isError || !message.content.startsWith(LOADED)) continue;
-    const [names = ''] = message.content.slice(LOADED.length).split('\n', 1);
-    const tools = names.replace(/\.$/, '').split(', ').flatMap((name) => {
+    if (message.role !== 'tool' || message.toolName !== FIND_TOOLS || message.isError) continue;
+    const tools = (loadedNames(message.content) ?? []).flatMap((name) => {
       const tool = waiting.get(name);
       waiting.delete(name);
       return tool ?? [];
@@ -135,10 +141,14 @@ function findTools(asked: string, tools: readonly CoreToolDefinition[]): CoreToo
   return [...found];
 }
 
-const lineAbout = ({ name, description }: CoreToolDefinition): string => {
+/** What a tool is for, in the first sentence of its description. */
+export function sentenceAbout({ description }: CoreToolDefinition): string {
   const [sentence = ''] = description.replace(/\s+/g, ' ').trim().split(/(?<=[.!?]) /, 1);
-  return `- ${nameForModels(name)}: ${sentence.length > LONGEST_LINE ? `${firstChars(sentence, LONGEST_LINE - 1)}…` : sentence}`;
-};
+  return sentence.length > LONGEST_LINE ? `${firstChars(sentence, LONGEST_LINE - 1)}…` : sentence;
+}
+
+/** A line about it, with the name models get. */
+const lineAbout = (tool: CoreToolDefinition): string => `- ${nameForModels(tool.name)}: ${sentenceAbout(tool)}`;
 
 /** `listed` are the tools its description names, and `live` those there are when it is called. */
 export function finderFor(listed: readonly CoreToolDefinition[], live: () => readonly CoreToolDefinition[]): CoreToolDefinition {

@@ -73,7 +73,7 @@ export function ContextWindows({ client, call, isConnected, onNotify }: {
     <div className="gv-card gv-dest-stack" style={{ gap: 8 }}>
       <strong>Context window of a model</strong>
       <span className="gv-muted" style={{ fontSize: 12 }}>
-        How much of a chat the model takes in at once. GoodVibes shortens a chat before it gets longer than that. Set it only when it is wrong.
+        How much of a chat the model takes in at once. GoodVibes shortens a chat before it gets longer than that, and has Ollama load a model with this size. Set it only when it is wrong, or when a model in Ollama should take more or less.
       </span>
       <div className="gv-row-wrap" style={{ alignItems: 'end' }}>
         <Field label="Model">

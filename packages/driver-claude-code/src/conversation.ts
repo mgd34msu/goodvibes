@@ -110,7 +110,7 @@ import {
   type KeptFrame,
   type OwnReply,
 } from './unprompted-replies.ts';
-import { ClaudeAttachmentBudget, claudePromptContent, type ClaudePrompt } from './prompt-content.ts';
+import { ClaudeAttachmentBudget, claudePromptContent, pdfPagesOf, type ClaudePrompt, type CountPdfPages, type PdfPageCounts } from './prompt-content.ts';
 import { ReopenedTotal, replyCost, type ReplyCost } from './resumed-cost.ts';
 import { claudeRequestHandlers, type ClaudeAsker } from './requests.ts';
 import { requestsOfResult, SeenRequests, type TokenCounts } from './request-usage.ts';
@@ -157,6 +157,7 @@ export interface ClaudeConversationSetup {
   readonly stoppedWork: Map<string, readonly DriverBackgroundWork[]>;
   /** How to end the programs that only stay to say what a reply has cost. */
   readonly staying: Set<() => Promise<void>>;
+  readonly countPdfPages?: CountPdfPages | undefined;
   /** Keeps a limit Claude reports; the answer is all that is known of them now. */
   readonly noteLimit: (info: Frame) => DriverUsageLimits | undefined;
 }
@@ -1128,6 +1129,8 @@ export class ClaudeConversation implements DriverSession {
       while (this.ending) await this.ending;
       if (!this.goesOn(turn)) return;
       await this.prepareIdle(turn.callbacks.promptSuggestions);
+      const { attachments } = turn.callbacks;
+      const pdfPages = await this.pdfPagesOf(turn, attachments);
       const running = await this.runningFor(turn);
       if (!running || !this.goesOn(turn)) return;
       this.applyTitle(running);
@@ -1135,7 +1138,7 @@ export class ClaudeConversation implements DriverSession {
       this.unsaidEnd = undefined;
       this.noteReplyBegins(running);
       running.work.noteAsked();
-      this.write(running, { text: turn.prompt, attachments: turn.callbacks.attachments }, turn.promptUuid, false);
+      this.write(running, { text: turn.prompt, attachments, pdfPages }, turn.promptUuid, false);
       turn.promptWritten = true;
       // Going back to a command sent ahead of the earlier conversation would lose that conversation.
       if (!this.handoffPrefix || running.hasHandoff) this.turnPoints = [...this.turnPoints, turn.point];
@@ -1145,6 +1148,10 @@ export class ClaudeConversation implements DriverSession {
       this.resendSteers(turn, [...turn.pendingSteers.keys()]);
     };
     send().catch((err: unknown) => this.settle(turn, err instanceof Error ? err : new Error(String(err))));
+  }
+
+  private pdfPagesOf({ signal, stopped }: Turn, attachments: readonly AttachmentRecord[] | undefined): Promise<PdfPageCounts> {
+    return pdfPagesOf(attachments, this.setup.countPdfPages, AbortSignal.any([signal, stopped.signal]));
   }
 
   /** What runs from now on was started by this reply, and ends when it is stopped. */
@@ -2158,6 +2165,21 @@ export class ClaudeConversation implements DriverSession {
     return isDone && this.running === running;
   }
 
+  /** The reply that can take a message in, and its program. `of`: only that one. */
+  private replyToSteer(of?: Turn): { readonly turn: Turn; readonly running: Running } {
+    if (this.closed) throw new Error(programClosed('Claude Code'));
+    const { turn, running } = this;
+    if ((of ?? turn)?.stopping) throw new SteerNotSentError();
+    if (!turn || (of && of !== turn) || !turn.promptWritten || !running || turn.running !== running) {
+      throw new SteerNotPossibleError(`Cannot steer Claude Code session "${this.sessionId}": no active turn in flight`);
+    }
+    // Without repeated ids an answer could be lost, so the caller stops the turn and sends this next.
+    if (!running.repeatsIds) {
+      throw new SteerNotPossibleError(`Cannot steer Claude Code session "${this.sessionId}": Claude Code has not said which message it is answering`);
+    }
+    return { turn, running };
+  }
+
   async steer(
     prompt: string,
     attachments?: readonly AttachmentRecord[],
@@ -2165,21 +2187,13 @@ export class ClaudeConversation implements DriverSession {
     _options?: readonly OptionValue[],
     message?: SteeredMessage,
   ): Promise<void> {
-    if (this.closed) throw new Error(programClosed('Claude Code'));
-    const { turn, running } = this;
-    if (turn?.stopping) throw new SteerNotSentError();
-    if (!turn || !turn.promptWritten || !running || turn.running !== running) {
-      throw new SteerNotPossibleError(`Cannot steer Claude Code session "${this.sessionId}": no active turn in flight`);
-    }
-    // Without repeated ids an answer could be lost, so the caller stops the turn and sends this next.
-    if (!running.repeatsIds) {
-      throw new SteerNotPossibleError(`Cannot steer Claude Code session "${this.sessionId}": Claude Code has not said which message it is answering`);
-    }
+    const asked = this.replyToSteer();
+    const pdfPages = attachments?.length ? await this.pdfPagesOf(asked.turn, attachments) : undefined;
+    const { turn, running } = pdfPages ? this.replyToSteer(asked.turn) : asked;
+    const sent: ClaudePrompt = { text: prompt, attachments, pdfPages };
     const uuid = randomUUID();
     turn.steerUuids.add(uuid);
-    turn.pendingSteers.set(uuid, {
-      messageId: message?.messageId ?? '', text: prompt, attachments, isTyped, size: this.write(running, { text: prompt, attachments }, uuid, true),
-    });
+    turn.pendingSteers.set(uuid, { messageId: message?.messageId ?? '', ...sent, isTyped, size: this.write(running, sent, uuid, true) });
     // Should GoodVibes end now, the message is still known as its own.
     isolated(() => { this.setup.session.onConversationNamed?.(); });
     turn.moves.move();

@@ -11,6 +11,7 @@ import {
   type PermissionMode,
 } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
+import { countPdfPages } from '@goodvibes/documents/pdf';
 import {
   AcpAccounts,
   AcpAgentDriver,
@@ -827,6 +828,7 @@ export function createDaemonDrivers(deps: {
       stateDir: dataDir,
       requireOsContainment: requireOsContainmentFn,
       onAuthChanged: () => harnessProviderService.accountChanged('claude-code', {}),
+      countPdfPages,
     });
     // Built per session, so the permission mode is clamped live and a session started from a channel gets a read-only ceiling.
     const baseAcpDriver = new AcpAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn });

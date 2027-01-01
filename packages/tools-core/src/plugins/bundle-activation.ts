@@ -584,6 +584,20 @@ export function unusableConditions(
   });
 }
 
+/** At these the agent reads nothing: its reply is over, its chat is gone, or what it has read is being summed up. */
+const STAGES_WITHOUT_READER: ReadonlySet<string> = new Set<PluginHookStage>(['post-turn', 'post-session', 'pre-compact', 'post-compact']);
+
+/** The hooks that only have a text for the agent, at a moment when it reads none, a sentence for each. */
+export function textsNobodyReads(
+  hooks: readonly { readonly id?: string; readonly pattern: string; readonly stage?: string; readonly type: string; readonly action?: string | undefined }[],
+): readonly string[] {
+  return hooks.flatMap(({ id, pattern, stage = pattern.split(':', 1)[0]!, type, action = 'allow' }) => (
+    type === 'prompt' && action === 'allow' && STAGES_WITHOUT_READER.has(stage)
+      ? [`Its hook${id === undefined ? '' : ` "${id}"`} for ${stage} has a text for the agent, which reads nothing then.`]
+      : []
+  ));
+}
+
 export interface ActivatedSkillEntry {
   readonly name: string;
   readonly description: string;

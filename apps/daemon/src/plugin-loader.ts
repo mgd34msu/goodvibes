@@ -1459,8 +1459,9 @@ export class DaemonPluginHost {
   }
 
   private logWhatDoesNotRun(statuses: readonly PluginRuntimeStatus[]): void {
-    for (const { id, state, reason, olderRuns } of statuses) {
+    for (const { id, state, reason, olderRuns, hookTrouble } of statuses) {
       if (state === 'quarantined' || state === 'error' || olderRuns) this.recordLog(id, 'warn', `Plugin ${pluginStateSentence(id, state, reason)}`);
+      else if (hookTrouble) this.recordLog(id, 'warn', hookTrouble);
     }
   }
 

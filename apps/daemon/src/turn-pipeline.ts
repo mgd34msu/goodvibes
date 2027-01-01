@@ -357,6 +357,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     getTurnInjectionHistory,
     pausedFleetSessions,
     pendingContextEdits,
+    textsForNextMessage,
     delegatedChildSessions,
     delegationDepth,
     codeIndexes,
@@ -380,6 +381,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   sink.subscribe(({ event }) => {
     if (event.type === 'session.deleted') {
       daemon.pageContexts.forget(event.sessionId);
+      textsForNextMessage.clear(event.sessionId);
       void removeAttachmentFiles(dataDir, event.sessionId).then(() => removeUnheldFiles(dataDir)).catch(() => {});
       void removeSessionFolder(event.sessionId, dataDir).catch(() => {});
       void removeWorkingCopies(dataDir, event.sessionId).catch(() => {});
@@ -805,9 +807,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       const ofPlugins = await pluginHost.runHooks(stage, { ...about, target: toolName, toolName, status }, signal).catch(() => undefined);
       return [...own?.additionalContext ?? [], ofPlugins?.additionalContext].filter(Boolean).join('\n');
     };
-    const told = await run('post-tool', summary);
-    if (status === 'error') await run('on-error', firstChars(error ?? summary ?? 'Tool execution error', 300));
-    return told || undefined;
+    const told = [await run('post-tool', summary)];
+    if (status === 'error') told.push(await run('on-error', firstChars(error ?? summary ?? 'Tool execution error', 300)));
+    return told.filter(Boolean).join('\n') || undefined;
   };
 
   /** By session: the servers it has already gone on without, because they had not answered yet since the start. */
@@ -883,6 +885,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         // The agent of a contract's attempt reads in its own chat why its last result was refused.
         const refused = live.contractsEngine?.refusedResultOf(hctx.sessionId);
         if (refused) preTurnContextParts.push(refused.prompt);
+        preTurnContextParts.push(...textsForNextMessage.of(hctx.sessionId));
         if (res?.additionalContext && res.additionalContext.length > 0) {
           preTurnContextParts.push(res.additionalContext.join('\n'));
         }
@@ -912,7 +915,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       },
       onPostTurn: async (hctx) => {
         daemon.deviceRequests.endOf(hctx.sessionId);
-        if (hctx.status === 'completed') daemon.workflowCalls.replied(hctx.sessionId);
+        if (hctx.status === 'completed') {
+          daemon.workflowCalls.replied(hctx.sessionId);
+          textsForNextMessage.clear(hctx.sessionId);
+        }
         const postCwd = resolveSessionCwd(hctx.sessionId);
         const { signal } = daemonShutdownAbort;
         await live.hooksEngine?.dispatchAsync('post-turn', hctx.status, {
@@ -932,21 +938,22 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           content: hctx.content,
         }, signal).catch(() => {});
         if (hctx.status === 'failed') {
-          await live.hooksEngine?.dispatchAsync('on-error', 'turn', {
+          const own = await live.hooksEngine?.dispatchAsync('on-error', 'turn', {
             cwd: postCwd,
             sessionId: hctx.sessionId,
             summary: firstChars(hctx.content, 300),
             error: hctx.content,
             eventPath: 'error:turn:failed',
             signal,
-          }).catch(() => {});
-          await pluginHost.runHooks('on-error', {
+          }).catch(() => undefined);
+          const ofPlugins = await pluginHost.runHooks('on-error', {
             target: 'turn',
             cwd: postCwd,
             sessionId: hctx.sessionId,
             summary: firstChars(hctx.content, 300),
             error: hctx.content,
-          }, signal).catch(() => {});
+          }, signal).catch(() => undefined);
+          if (!sink.isClosed() && sink.getSession(hctx.sessionId)) textsForNextMessage.add(hctx.sessionId, [...own?.additionalContext ?? [], ofPlugins?.additionalContext]);
         }
         if (live.memoryHandle) {
           if (hctx.status === 'completed') {
@@ -1205,6 +1212,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         },
       });
     };
+    const moreFromHooks = (told: string | undefined): string => {
+      const added = [gate.additionalContext, told].filter(Boolean);
+      return added.length > 0 ? `\n\n[Hook context]\n${added.join('\n')}` : '';
+    };
     let out: ToolRunOutput;
     try {
       out = await tool.execute(effectiveArgs, {
@@ -1222,9 +1233,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     } catch (execErr) {
       const endedAt = Date.now();
       const thrownMsg = execErr instanceof Error ? execErr.message : String(execErr);
-      await runHooksAfterTool({ ...called, status: 'error', summary: firstChars(thrownMsg, 300), error: thrownMsg });
+      const told = await runHooksAfterTool({ ...called, status: 'error', summary: firstChars(thrownMsg, 300), error: thrownMsg });
       recordSpan('error', endedAt);
-      throw new Error(thrownMsg);
+      throw new Error(`${thrownMsg}${moreFromHooks(told)}`);
     }
     const endedAt = Date.now();
     if (out.ok && (tool.name === 'write' || tool.name === 'edit' || tool.name === 'multi_edit' || tool.name === 'undo_edit' || tool.writesPath)) {
@@ -1244,8 +1255,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       error: out.ok ? undefined : out.error || out.output || `Tool "${tool.name}" failed`,
     });
     recordSpan(out.ok ? 'ok' : 'error', endedAt);
-    const added = [gate.additionalContext, told].filter(Boolean);
-    return { out, more: added.length > 0 ? `\n\n[Hook context]\n${added.join('\n')}` : '' };
+    return { out, more: moreFromHooks(told) };
   };
 
   const useOwnTool: UseOwnTool = async ({ sessionId, toolName, input, callId, signal, onProgress }) => {
@@ -1334,7 +1344,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         invokeTool: async (toolName, args, ctx, call) => {
           const callId = `cm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
           const { out, more } = await useToolFor(toolName, args, ctx, call, { callId, what: 'Codemode sub-tool' });
-          if (!out.ok) throw new Error(toolFailureText(toolName, out));
+          if (!out.ok) throw new Error(`${toolFailureText(toolName, out)}${more}`);
           return `${out.output}${more}`;
         },
         generateImages: (wish, ctx) => makePictures(daemon, wish, ctx, (model, usage) => { bookUsage(ctx.sessionId, 'native', model, usage); }),

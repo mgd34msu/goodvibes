@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 import {
   BundleActivationLoader,
+  textsNobodyReads,
   unusableConditions,
   type ActivatedHookPackBundle,
   type ActivatedPolicyPackBundle,
@@ -531,7 +532,7 @@ export class PluginRuntimeHost {
     const why = this.callbacks.runHookCommand || !withHooks.some(({ hasCommand }) => hasCommand) ? undefined : whyHookCommandsDoNotRun();
     const troubles = new Map<string, string>();
     for (const { key, hooks, hasCommand } of withHooks) {
-      const said = [...(why !== undefined && hasCommand ? [why] : []), ...unusableConditions(hooks)];
+      const said = [...(why !== undefined && hasCommand ? [why] : []), ...unusableConditions(hooks), ...textsNobodyReads(hooks)];
       if (said.length > 0) troubles.set(key, said.join(' '));
     }
     return troubles;

@@ -247,7 +247,11 @@ export interface PluginCommandHookDefinition {
   readonly message?: string | undefined;
 }
 
-/** Prompt hooks require `trusted` tier and inject bounded context (or deny on `action: 'deny'`). */
+/**
+ * Prompt hooks require `trusted` tier. Their text goes to the agent: before a chat and after a reply that failed with the
+ * next message, before a reply with that message, before and after a tool, also one that failed, with its result. At the
+ * other stages the agent reads nothing. With `action: 'deny'` they refuse what they are called for, in a `pre-` stage.
+ */
 export interface PluginPromptHookDefinition {
   readonly type: 'prompt';
   readonly prompt: string;

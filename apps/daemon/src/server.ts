@@ -243,7 +243,7 @@ import { PreviewPipes } from './preview-pipes.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { mayKnowComputer } from './principal-isolation.ts';
 import { ProjectPlaces } from './moved-project-folders.ts';
-import { messageAfterHooks } from './hook-answers.ts';
+import { messageAfterHooks, TextsForNextMessage } from './hook-answers.ts';
 import { refusedByHook, refusedByPlugin } from './hook-refusal.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { LISTS_OF_SETTINGS } from './remote-origins.ts';
@@ -897,6 +897,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const activeSchedulePowerIds = new Map<string, string>();
     const activeClusterPowerIds = new Map<string, string>();
     const pendingContextEdits = storedContextEdits(sink);
+    const textsForNextMessage = new TextsForNextMessage(sink);
     const activeMcpToolCallStorage = new AsyncLocalStorage<ActiveMcpToolCallContext>();
     const turnVirtualModelOverridesStorage = new AsyncLocalStorage<{
       readonly fallbackModels?: readonly string[] | undefined;
@@ -1225,9 +1226,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       readonly driverId?: string | undefined;
       readonly model?: string | undefined;
       readonly source?: string | undefined;
-    }, stop?: AbortSignal): Promise<(sessionId: string) => void> => {
+    }, stop?: AbortSignal): Promise<(sessionId: string, onlyWarnings?: boolean) => void> => {
       const signal = stop ? AbortSignal.any([daemonShutdownAbort.signal, stop]) : daemonShutdownAbort.signal;
       let warnings: readonly string[] = [];
+      let forAgent: readonly string[] = [];
       const effectiveCwd = input.cwd ?? sink.getProject(input.projectId)?.path;
       const target = input.driverId ?? input.source ?? 'session';
       if (live.hooksEngine) {
@@ -1246,7 +1248,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         });
         stop?.throwIfAborted();
         if (!preSessionRes.allowed) throw refusedByHook(preSessionRes);
-        ({ warnings } = preSessionRes);
+        ({ warnings, additionalContext: forAgent = [] } = preSessionRes);
       }
       const pluginPreSession = await pluginHost.runHooks('pre-session', {
         target,
@@ -1259,9 +1261,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       }, signal);
       stop?.throwIfAborted();
       if (!pluginPreSession.allowed) throw refusedByPlugin(pluginPreSession);
-      return (sessionId) => {
+      return (sessionId, onlyWarnings = false) => {
         for (const [i, text] of warnings.entries()) engine.addRuleNote(sessionId, { id: `pre-session_${i}`, text });
         for (const warning of pluginPreSession.warnings ?? []) engine.addRuleNote(sessionId, warning);
+        if (!onlyWarnings) textsForNextMessage.add(sessionId, [...forAgent, pluginPreSession.additionalContext]);
       };
     };
 
@@ -2011,6 +2014,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       sessionCwdCache,
       pausedFleetSessions,
       pendingContextEdits,
+      textsForNextMessage,
       delegatedChildSessions: provenance.delegatedChildSessions,
       delegationDepth: provenance.delegationDepth,
       triggerOriginSessions: provenance.triggerOriginSessions,

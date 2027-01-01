@@ -286,7 +286,7 @@ def _gv_boot():
         if val is None or isinstance(val, (bool, int, str)):
             return val
         if isinstance(val, float):
-            # Those that aren't finite go as `nan` and `inf`, as they are written everywhere.
+            # Those that aren't finite go as the texts nan and inf, as they are written everywhere.
             return float(val) if math.isfinite(val) else repr(float(val))
         if isinstance(val, os.PathLike):
             return os.fsdecode(val)

@@ -583,7 +583,7 @@ export class AcpAgentDriver implements AgentDriver {
   }
 
   async openConversations({ cwd, signal }: ProgramQuestion & { readonly cwd?: string | undefined } = {}): Promise<StoredConversations> {
-    if (!this.options.spawnImpl && !resolveHarnessBinary(this.command()[0]!)) {
+    if (!this.options.spawnImpl && !resolveHarnessBinary(this.command()[0]!, { env: this.options.env })) {
       throw new ProgramNotInstalledError(`${this.displayName} is not installed.`);
     }
     signal?.throwIfAborted();

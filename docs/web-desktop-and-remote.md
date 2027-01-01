@@ -1,6 +1,6 @@
 # WebUI, Desktop App, Remote Access & Cluster Mesh
 
-GoodVibes v4.6.0 shares **one React WebUI** (`apps/web`) and **one WebSocket client runtime** (`@goodvibes/client-runtime`) across the browser, installable mobile PWA (which updates itself, notifies the phone, and lets the agent ask it for a photo or its location when you allow that), and the thin Tauri v2 Desktop shell (`apps/desktop`).
+GoodVibes v4.6.1 shares **one React WebUI** (`apps/web`) and **one WebSocket client runtime** (`@goodvibes/client-runtime`) across the browser, installable mobile PWA (which updates itself, notifies the phone, and lets the agent ask it for a photo or its location when you allow that), and the thin Tauri v2 Desktop shell (`apps/desktop`).
 
 ---
 
@@ -191,7 +191,7 @@ Enable only the remote transport modules you need via `/modules` or **Settings �
   - A device that you remove says so at once, in the web app, the desktop app and the terminal app. That computer's chats go off its screen. What was typed in them there and not sent is kept, for when it is paired again. A device that isn't connected at that moment learns it when it connects the next time.
   - A browser that signed in to another computer by its address stays signed in the same way. It keeps the token encrypted once that computer has let it in. A page opened over plain HTTP can't keep one, because browsers offer no encryption there, and says so.
   - Signing out also ends the pairing of a browser that was paired without a relay, and of every computer in its list of connections. Devices paired with a code from that browser stay paired. If a computer can't be reached at that moment, the browser tells it later: while the page is open, or when it is opened again.
-  - Switch it on under **Places → Remote Access → Through a relay**: enter the address of the relay, then **Show the code for it** pairs a new device or lets a paired one connect that way. The same card says whether the relay answers, and ends a code. In the terminal app it stands under **Remote Access** in the menu.
+  - Switch it on under **Places → Remote Access → Through a relay**: enter the address of the relay, then **Show the code for it** pairs a new device or lets a paired one connect that way. The same card says whether the relay answers, and ends a code. **New identity…** there gives this computer a new key and a new name at the relay. All earlier codes end then, and each device needs a new one. In the terminal app it stands under **Remote Access** in the menu.
   - A page that was opened over HTTPS, such as with Tailscale Serve, keeps all its parts in the browser. Away from that network it still opens whole and reaches the computer over the relay.
   - Self-host your own relay anywhere with:
     ```sh
@@ -222,7 +222,7 @@ Enable only the remote transport modules you need via `/modules` or **Settings �
 
 - **Cluster Mesh (`mod-cluster`)**: Connects multiple GoodVibes daemons into an authenticated multi-machine mesh featuring:
   - **Places → Machines** in the app, or **Your Machines** in the menu of the terminal app, makes a group, brings other machines into it and shows how each of them is linked. Making it shows the join key once; you need it for every machine that comes in. When the app is connected with both machines, one press brings the new one in. Otherwise the new machine shows a request that you paste on a machine of the group, and that one shows an answer that you paste on the new one.
-  - A machine is called after its computer. When several computers have the same name, the later ones get a number, such as `laptop 2`, and keep it. **Rename…** at a machine, also at the one you use, gives it a name of your own, which every machine of the group then shows. Leave the name empty to call it after its computer again.
+  - A machine is called after its computer. When several computers have the same name, the later ones get a number, such as `laptop 2`, and keep it. **Rename…** at a machine, also at the one you use, gives it a name of your own, which every machine of the group then shows. Leave the name empty to call it after its computer again. **Rename the group…** changes the name of the group on all of them.
   - Cryptographic group membership, sealed envelopes, key-epoch rotation, and revocation handling.
   - Leader election with fencing monotonicity and CRDT-based authority and configuration replication. A machine that joins brings its own `never-run` rules along; from then on the rules of all of them hold on every machine.
   - <a id="what-the-machines-of-a-group-share"></a>What you set up on one machine of the group is there on all of them, and what you change or remove goes to all of them too: the keys and passwords you saved, the connections to model servers, your speech servers, the mailboxes and calendars, the channels, the cards with their limits, shipping addresses and orders, and your profile with the notes about you. A machine that was off gets it when it is back.

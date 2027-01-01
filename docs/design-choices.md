@@ -33,7 +33,7 @@ In the terminal app, `y` approves once and `n` denies, without `Enter`.
 The question "Do you trust the folder …?" has Yes as its answer when you press `Enter`.
 
 - **Why**: You opened the folder yourself, and nearly always it is your own project. Before you answer, GoodVibes runs nothing that lies in the folder and takes no settings from its `bunfig.toml`, `.env`, `tsconfig.json` or `package.json`.
-- **What it does**: In a folder you trust, its skills are on and its Git hooks run when you commit.
+- **What it does**: In a folder you trust, GoodVibes' own agent follows its `AGENTS.md` or `CLAUDE.md`, its skills are on, and its Git hooks run when you commit.
 - **What you can set**: Answer `n` in a folder you don't know. `goodvibes untrust <folder>` takes the trust back at any time.
 
 ---
@@ -47,13 +47,21 @@ The agent reads a password, key or card number in a file, a page or the output o
 - **Why**: A password that is replaced by `[REDACTED]` can't be used for what you asked, and a file the agent writes back would hold the replacement instead of the password.
 - **What to know**: The chat and its exports hold the same text, so treat an export as you treat the chat itself. The keys you store in GoodVibes are never handed to the agent. See [Passwords & Keys](security.md#passwords--keys-readable-in-your-work-hidden-in-logs-goodvibesredaction).
 
-### Every request names all tools
+### Some models get all tools with every request
 
-GoodVibes' own agent has about 30 tools after the installation and about 100 with every optional module switched on. Each request to the model carries the descriptions of all that are on.
+GoodVibes' own agent has about 30 tools after the installation and about 100 with every optional module switched on. Claude from 4.5 and GPT from 5.4 on [load most of them when they need them](providers-and-models.md#tools-on-demand). Every other model gets the descriptions of all that are on with each request.
 
-- **Why**: The providers want the list with each request, and a model can only use a tool it has been told about. Looking up tools first would cost another step each time one is needed.
+- **Why**: A model can only use a tool it has been told about, and only these providers can add one in the middle of a chat without reading all of it anew at the full price.
 - **Why it costs little**: The list stands at the very beginning of each request and stays the same for the whole chat. Providers with a cache recognize it and charge a small part of the normal price for it. A tool that comes later is added at the end of the list, so that what stands before it is still recognized.
 - **What you can set**: Switch off the modules you don't use, and their tools are no longer in the request. `/context` shows how many tokens each part takes.
+
+### GoodVibes sends requests while you pause
+
+While you read or do something else, GoodVibes' own agent has Anthropic, OpenAI or Google read the chat once more every few minutes. These requests count as usage, and no answer is written.
+
+- **Why**: The providers forget a chat after some minutes, and then your next message pays the full price for all of it. Reading it once more costs a tenth of that or less.
+- **When it ends**: As soon as going on would cost more than your next message saves. See [A chat stays ready while you pause](providers-and-models.md#keeping-a-chat-ready).
+- **What you can set**: Switch it off under **Settings → Programs → Pauses in a Chat** in the web app, or under **Models** in `/settings` of the terminal app.
 
 ---
 

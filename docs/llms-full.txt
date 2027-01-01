@@ -10,7 +10,7 @@ Generated from repository docs and live registries (`bun run llms:generate`).
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Website](https://img.shields.io/badge/goodvibes.sh-website-0a7ea4)](https://goodvibes.sh)
 
-GoodVibes v4.6.0 is an autonomous coding agent and personal assistant that runs on your own machine.
+GoodVibes v4.6.1 is an autonomous coding agent and personal assistant that runs on your own machine.
 
 Most AI coding tools live inside a single terminal tab: close the tab and work stops; try to let them run and you either drown in `Allow? [y/N]` prompts or turn safety off completely. GoodVibes is built around a persistent local daemon (`127.0.0.1:4878`), a single event-sourced WAL SQLite log, and a two-model architecture — your frontier model does the real work, while an optional fast decision model (**Jev** / System One) handles routine approvals and guardrails inside real OS sandboxing (`bubblewrap` / Landlock on Linux, Seatbelt on macOS).
 
@@ -18,7 +18,7 @@ Start a task in the terminal, spin up parallel agents in isolated git worktrees,
 
 Bring your own models — **54 built-in providers** (Anthropic, OpenAI API or ChatGPT/Codex subscription, Gemini, OpenRouter, GitHub Copilot, AWS Bedrock, Vertex AI, and local servers like Ollama, LM Studio, llama.cpp, vLLM, and SGLang), your own proxies and model servers, automatic same-tier multi-provider failover (`multi/<slug>`), or the programs you already use (Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents), with your own settings and sign-in.
 
-See [CHANGELOG.md](CHANGELOG.md) for the complete v4.6.0 release notes.
+See [CHANGELOG.md](CHANGELOG.md) for the complete v4.6.1 release notes.
 
 ---
 
@@ -170,7 +170,7 @@ At every stop the `never-run` list, OS sandboxing (unless you switch it off in t
 
 | Guide | What It Covers |
 | --- | --- |
-| [CHANGELOG.md](CHANGELOG.md) | GoodVibes v4.6.0 release notes and highlights |
+| [CHANGELOG.md](CHANGELOG.md) | GoodVibes v4.6.1 release notes and highlights |
 | [SECURITY.md](SECURITY.md) | Supported versions, vulnerability reporting SLA, and v4 security summary |
 | [docs/README.md](docs/README.md) | Complete documentation index |
 | [docs/installation.md](docs/installation.md) | Installing, upgrading, background service setup, Desktop builds, and uninstalling |
@@ -198,7 +198,7 @@ What else is built into GoodVibes, under which licenses and where its source is:
 <!-- source: docs/README.md -->
 # GoodVibes v4 Documentation
 
-Welcome to the GoodVibes v4.6.0 documentation. Every guide below reflects the live v4 architecture on `main`. See [CHANGELOG.md](../CHANGELOG.md) for the v4.6.0 release summary and [SECURITY.md](../SECURITY.md) for vulnerability reporting and supported versions.
+Welcome to the GoodVibes v4.6.1 documentation. Every guide below reflects the live v4 architecture on `main`. See [CHANGELOG.md](../CHANGELOG.md) for the v4.6.1 release summary and [SECURITY.md](../SECURITY.md) for vulnerability reporting and supported versions.
 
 ## Getting Started
 
@@ -225,7 +225,7 @@ Welcome to the GoodVibes v4.6.0 documentation. Every guide below reflects the li
 <!-- source: docs/installation.md -->
 # Installation & Setup
 
-GoodVibes v4.6.0 runs on **Linux** and **macOS** (`x64` and `arm64`, plus Windows via **WSL2**) and stores all runtime state under `~/.goodvibes/v4/` (or `$GOODVIBES_HOME`).
+GoodVibes v4.6.1 runs on **Linux** and **macOS** (`x64` and `arm64`, plus Windows via **WSL2**) and stores all runtime state under `~/.goodvibes/v4/` (or `$GOODVIBES_HOME`).
 
 ```text
 ~/.goodvibes/
@@ -624,7 +624,7 @@ What you type goes into the search, so every other action has a key with `Ctrl` 
 <!-- source: docs/providers-and-models.md -->
 # Providers, Models & Subscriptions
 
-GoodVibes v4.6.0 supports **54 built-in native providers**, custom user-defined providers (`~/.goodvibes/v4/providers.json`), live model catalog discovery, local loopback runtimes, **same-tier multi-provider synthetic failover pools**, native subscription OAuth, and **6 additional drivers** behind one unified `AgentDriver` interface (7 drivers total).
+GoodVibes v4.6.1 supports **54 built-in native providers**, custom user-defined providers (`~/.goodvibes/v4/providers.json`), live model catalog discovery, local loopback runtimes, **same-tier multi-provider synthetic failover pools**, native subscription OAuth, and **6 additional drivers** behind one unified `AgentDriver` interface (7 drivers total).
 
 ---
 
@@ -745,6 +745,7 @@ Selecting a model or driver in **any** surface — TUI `/model`, `/driver`, `Mod
 - GoodVibes' own agent asks an OpenAI model for the thinking level you chose. A model that does not have it gets the nearest one it has, by what `models.dev` says; one that has none, or whose provider refuses the level, answers without. The chat says so once.
 - <a id="the-model-of-new-chats-and-agents"></a>To set what new chats and agents begin with, without opening a chat, choose the program and its model under **Settings → Programs → New chats and agents** in the web app, or the model under **Model for New Chats and Agents** in `/settings` of the terminal app. A chat or an agent that has begun keeps its model, whatever you change there. An agent that works on another of your computers begins with the default model of that one. For agents you can also choose [models of their own](#models-for-agents). The chat of an agent shows the model it has.
 - Explicit `--model <id>` or `--driver <id>` CLI flags override a single invocation without overwriting your saved defaults.
+- `goodvibes providers use <model>` sets the model for the program that new chats begin with. When that program can't use the model, new chats begin with GoodVibes' own agent from then on, and the command says so.
 - `/model default` goes back to automatic selection, or to the default of the program that answers the session.
 
 ### Models for Agents
@@ -759,6 +760,26 @@ Agents can have other models than the chat that starts them, of other providers 
 - **Which one an agent has** stands at its row under **Fleet**, at the step that started it, and in its chat.
 - **Chats with Claude Code, Codex and other programs** start agents of GoodVibes in the same way, with every model you have, and not only their own.
 - **On all your computers**: In a group the list is the same everywhere. A model that a computer has no key or no program for says so there.
+
+---
+
+## What Keeps Long Chats Cheap
+
+A model reads the whole chat anew with every request: its tools, its instructions and everything said and done so far. Three things keep that cheap with GoodVibes' own agent. They need no setup.
+
+- **What the provider has read already costs a fraction.** GoodVibes sends everything up to the newest message as it was before, until the chat is shortened. So the provider recognizes it, and only what is new costs the full price. `/context` shows what takes how much of the chat, and [Usage History](#usage-history) how much came from the provider's cache.
+- <a id="tools-on-demand"></a>**Tools are loaded when they are needed.** Claude from 4.5 and GPT from 5.4 on begin with the tools that nearly every task needs: files, commands, search, the web, the plan and agents. Of each other tool they get one line, and load it with `find_tools` before they first call it. That makes the text about tools about 40 percent shorter after the installation, and two thirds shorter with every optional module switched on. It works with a key from Anthropic or OpenAI and with a ChatGPT subscription, and for Claude also at Google Vertex AI and Amazon Bedrock. Other providers, older models and the connections to your own proxies get all tools with each request, and so does a provider that refuses this.
+- <a id="keeping-a-chat-ready"></a>**A chat stays ready while you pause.** Providers forget a chat some minutes after the last request, and your next message would then cost the full price for all of it. So GoodVibes has them read it once more in time, without an answer. That costs a fraction of the price and counts as usage.
+
+| Provider | Models | How often |
+| --- | --- | --- |
+| Anthropic | Claude | Every 4 minutes |
+| OpenAI, with a key or a ChatGPT subscription | GPT-5.6 and later | Every 25 minutes |
+| Google | Gemini 4 and later, from January 12, 2027 on, when Google begins to keep a chat longer each time it is read | Every 4 minutes |
+
+GoodVibes stops as soon as going on would cost more than your next message saves. A chat you don't return to costs no more than reading it once more at the full price. Providers that keep a chat for hours by themselves, such as DeepSeek, those that don't say how long they keep it, and models on your own computer get no such requests.
+
+To switch this off, use **Keep chats ready at the provider while you pause** under **Settings → Programs → Pauses in a Chat** in the web app, or under **Models** in `/settings` of the terminal app. `goodvibes config set` changes the rest: `promptCache.warming.intervalMinutes` has it done more often, `promptCache.warming.maxIdleWindowMinutes` ends it that many minutes after the agent last asked the model, and `promptCache.warming.budgetAlertUsd` ends it once the chat has cost that many dollars.
 
 ---
 
@@ -894,7 +915,7 @@ Each program is used with one account, and you can set how it is started. In the
 <!-- source: docs/autonomy-and-permissions.md -->
 # Autonomy Slider, Permissions & System One / Jev
 
-GoodVibes v4.6.0 governs every tool call, shell command, file edit, network request, browser action, MCP tool/elicitation call, payment action, and memory promotion of its own agent through a unified policy evaluator backed by a 6-stop **Autonomy Slider**, a bounded **Shell AST Walker & `ProductReachProbe`**, and a model-agnostic **System One / Jev** decision engine. Other agent programs (Claude Code, Codex, OpenCode, Muse, ACP agents, Antigravity) decide themselves what to ask, and their requests are shown to you.
+GoodVibes v4.6.1 governs every tool call, shell command, file edit, network request, browser action, MCP tool/elicitation call, payment action, and memory promotion of its own agent through a unified policy evaluator backed by a 6-stop **Autonomy Slider**, a bounded **Shell AST Walker & `ProductReachProbe`**, and a model-agnostic **System One / Jev** decision engine. Other agent programs (Claude Code, Codex, OpenCode, Muse, ACP agents, Antigravity) decide themselves what to ask, and their requests are shown to you.
 
 ---
 
@@ -1058,7 +1079,7 @@ Clear it with `/exposure clear` or `/permissions` → **Exposure** (`exposure.cl
 <!-- source: docs/web-desktop-and-remote.md -->
 # WebUI, Desktop App, Remote Access & Cluster Mesh
 
-GoodVibes v4.6.0 shares **one React WebUI** (`apps/web`) and **one WebSocket client runtime** (`@goodvibes/client-runtime`) across the browser, installable mobile PWA (which updates itself, notifies the phone, and lets the agent ask it for a photo or its location when you allow that), and the thin Tauri v2 Desktop shell (`apps/desktop`).
+GoodVibes v4.6.1 shares **one React WebUI** (`apps/web`) and **one WebSocket client runtime** (`@goodvibes/client-runtime`) across the browser, installable mobile PWA (which updates itself, notifies the phone, and lets the agent ask it for a photo or its location when you allow that), and the thin Tauri v2 Desktop shell (`apps/desktop`).
 
 ---
 
@@ -1249,7 +1270,7 @@ Enable only the remote transport modules you need via `/modules` or **Settings �
   - A device that you remove says so at once, in the web app, the desktop app and the terminal app. That computer's chats go off its screen. What was typed in them there and not sent is kept, for when it is paired again. A device that isn't connected at that moment learns it when it connects the next time.
   - A browser that signed in to another computer by its address stays signed in the same way. It keeps the token encrypted once that computer has let it in. A page opened over plain HTTP can't keep one, because browsers offer no encryption there, and says so.
   - Signing out also ends the pairing of a browser that was paired without a relay, and of every computer in its list of connections. Devices paired with a code from that browser stay paired. If a computer can't be reached at that moment, the browser tells it later: while the page is open, or when it is opened again.
-  - Switch it on under **Places → Remote Access → Through a relay**: enter the address of the relay, then **Show the code for it** pairs a new device or lets a paired one connect that way. The same card says whether the relay answers, and ends a code. In the terminal app it stands under **Remote Access** in the menu.
+  - Switch it on under **Places → Remote Access → Through a relay**: enter the address of the relay, then **Show the code for it** pairs a new device or lets a paired one connect that way. The same card says whether the relay answers, and ends a code. **New identity…** there gives this computer a new key and a new name at the relay. All earlier codes end then, and each device needs a new one. In the terminal app it stands under **Remote Access** in the menu.
   - A page that was opened over HTTPS, such as with Tailscale Serve, keeps all its parts in the browser. Away from that network it still opens whole and reaches the computer over the relay.
   - Self-host your own relay anywhere with:
     ```sh
@@ -1280,7 +1301,7 @@ Enable only the remote transport modules you need via `/modules` or **Settings �
 
 - **Cluster Mesh (`mod-cluster`)**: Connects multiple GoodVibes daemons into an authenticated multi-machine mesh featuring:
   - **Places → Machines** in the app, or **Your Machines** in the menu of the terminal app, makes a group, brings other machines into it and shows how each of them is linked. Making it shows the join key once; you need it for every machine that comes in. When the app is connected with both machines, one press brings the new one in. Otherwise the new machine shows a request that you paste on a machine of the group, and that one shows an answer that you paste on the new one.
-  - A machine is called after its computer. When several computers have the same name, the later ones get a number, such as `laptop 2`, and keep it. **Rename…** at a machine, also at the one you use, gives it a name of your own, which every machine of the group then shows. Leave the name empty to call it after its computer again.
+  - A machine is called after its computer. When several computers have the same name, the later ones get a number, such as `laptop 2`, and keep it. **Rename…** at a machine, also at the one you use, gives it a name of your own, which every machine of the group then shows. Leave the name empty to call it after its computer again. **Rename the group…** changes the name of the group on all of them.
   - Cryptographic group membership, sealed envelopes, key-epoch rotation, and revocation handling.
   - Leader election with fencing monotonicity and CRDT-based authority and configuration replication. A machine that joins brings its own `never-run` rules along; from then on the rules of all of them hold on every machine.
   - <a id="what-the-machines-of-a-group-share"></a>What you set up on one machine of the group is there on all of them, and what you change or remove goes to all of them too: the keys and passwords you saved, the connections to model servers, your speech servers, the mailboxes and calendars, the channels, the cards with their limits, shipping addresses and orders, and your profile with the notes about you. A machine that was off gets it when it is back.
@@ -1321,7 +1342,7 @@ Enable only the remote transport modules you need via `/modules` or **Settings �
 <!-- source: docs/modules-and-mcp.md -->
 # Opt-In Modules, MCP & Sandboxed Plugins
 
-GoodVibes v4.6.0 keeps its core spine small and fast by packaging **38 opt-in modules** under `modules/`, registered lazily via `defineModule(...)` on the canonical `ModuleContext` ABI and toggleable live (`modules.setEnabled`, `/modules`, or `goodvibes modules`), alongside full MCP client/server/gateway support and a capability-controlled plugin system.
+GoodVibes v4.6.1 keeps its core spine small and fast by packaging **38 opt-in modules** under `modules/`, registered lazily via `defineModule(...)` on the canonical `ModuleContext` ABI and toggleable live (`modules.setEnabled`, `/modules`, or `goodvibes modules`), alongside full MCP client/server/gateway support and a capability-controlled plugin system.
 
 When a module that is switched on does not start, GoodVibes runs without it, and the web and terminal apps show which module it is and why. The list of modules has the reason too. Switch the module off there, or off and on again to try once more.
 
@@ -1505,6 +1526,7 @@ Another program that starts this gets the tools of GoodVibes for that folder, at
 
 ## Skills, Hooks & Sandboxed Plugins
 
+- <a id="instructions-of-a-project"></a>**Instructions of a Project (`AGENTS.md`, `CLAUDE.md`)**: GoodVibes' own agent follows what these files say, as Claude Code, Codex and the other programs do with theirs. It reads those in the folder of the chat, in the folders attached to it, and in the folders above them up to the top of the repository, in folders you [trust](cli-flags.md). Two files that say the same are read once. A file that would take a good part of what the model can read at once is only named, and the agent opens it itself. What you say in the chat counts more than what they say.
 - **Skills (`SKILL.md`)**: Place reusable instructions in a project's `.goodvibes/skills` or `.agents/skills`, for that project only, or in `~/.goodvibes/v4/skills` for all projects, and discover/read them via `/skills` or `goodvibes skills`. A project's own skill takes the place of one with the same name for all projects. A skill whose file is gone is not offered and leaves the list. In `~/.goodvibes/v4/skills`, links are followed, so skills that you keep elsewhere can be linked there: a folder with a `SKILL.md`, or one text file. In a project they are not followed. The text of a skill can be up to 16 MB long. Below the skills, the list names what lies in these folders and is not used, such as a folder without a `SKILL.md` or a link that leads nowhere, with the reason. What lies in a skill's folder beside its `SKILL.md`, such as scripts, guides and pictures, belongs to the skill, also when it comes with a plugin: the agent gets the names with the text, reads each text to its end, however long, and runs the scripts. Its commands work with a copy that belongs to the chat, so the skill itself stays as it is. A branch of the chat gets a copy of its own, with what was changed in it. The `triggers` in a skill's header bring it up when your message contains one, however long the message is. `/pattern/i` is a regular expression, without lookarounds. The list of skills names one that can't be used. A reply that is written as instructions, with numbered steps below a heading or as a list of directions, is kept as a proposal for a skill: read it, take it or turn it down in the library under Skills, or in the terminal under Proposed Skills.
 - **Hooks**: Set up what runs before or after a tool or a reply in **Work** → **Automation** → **Hooks**, or in `/hooks` in the terminal app; `goodvibes hooks` lists and removes them. The text of a hook that warns stands in the chat. A command or HTTP hook warns with `{"decision":"warn","reason":"…"}`. With `{"updatedInput":{"command":"…"}}` before a tool it changes what the tool is called with; the approval card and the chat then describe the changed call. Hooks before a tool run for GoodVibes' own agent, and for another program only in a chat that comes in over a channel; in your own chats that program asks you itself. There Claude Code runs the changed call too. Codex, OpenCode, Muse, Antigravity and other programs over ACP ask only whether they may make the call they have, so that one is judged, shown and run, and the chat says once for each hook that it can't change their calls.
   - **Input**: A command gets what it was called for as JSON on its standard input, always all of it: `stage`, `toolName`, `sessionId`, `summary`, `input` (what the tool is called with, or your message), and after an error `error`. An HTTP hook gets the same as the body of the request. The variable `GV_HOOK_INPUT` holds `input` too, but only up to 32 KB. For a longer one it is not set, so read the standard input.
@@ -1567,7 +1589,7 @@ goodvibes plugin build ./my-plugin --out ./my-plugin-dist --bundle-npm
 <!-- source: docs/architecture.md -->
 # GoodVibes v4 Architecture
 
-GoodVibes v4.6.0 is a strict layered workspace built on **Bun 1.3.14**, **strict TypeScript** (`exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`, zero `any` and zero production double-casts enforced via AST), **React**, and **Tauri v2 (Rust)**.
+GoodVibes v4.6.1 is a strict layered workspace built on **Bun 1.3.14**, **strict TypeScript** (`exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`, zero `any` and zero production double-casts enforced via AST), **React**, and **Tauri v2 (Rust)**.
 
 ---
 
@@ -1705,7 +1727,7 @@ Never run plain `bun test`; always use `bun run test` or `bun run validate` (`sc
 <!-- source: docs/cli-flags.md -->
 # GoodVibes v4 CLI Subcommands & Flags
 
-GoodVibes v4.6.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-daemon` and the `goodvibes-agent` compatibility shim for `goodvibes --agent`). Unknown flags, conflicting flags, or invalid arguments fail immediately with exit code `2` (and emit structured JSON errors when `--json` / `--output json|stream-json` is set). A command waits for its answer as long as GoodVibes works on it. After some seconds it says so on stderr. `Ctrl+C` ends the command at any moment and stops the work too, where it can be stopped; otherwise the command says that the work goes on. A second `Ctrl+C` waits for nothing.
+GoodVibes v4.6.1 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-daemon` and the `goodvibes-agent` compatibility shim for `goodvibes --agent`). Unknown flags, conflicting flags, or invalid arguments fail immediately with exit code `2` (and emit structured JSON errors when `--json` / `--output json|stream-json` is set). A command waits for its answer as long as GoodVibes works on it. After some seconds it says so on stderr. `Ctrl+C` ends the command at any moment and stops the work too, where it can be stopped; otherwise the command says that the work goes on. A second `Ctrl+C` waits for nothing.
 
 ---
 
@@ -1717,7 +1739,7 @@ GoodVibes v4.6.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | --- | --- |
 | `goodvibes [tui] ["<prompt>"]` | Launch the unified interactive 2D cell-grid TUI (connects to local daemon over WebSocket, or starts an embedded daemon if none is running). When one of your [hosts](web-desktop-and-remote.md#other-computers-hosts) is the default, it opens there instead, and on this computer while that one can't be reached |
 | `goodvibes --agent` | Opens with the pane that shows your agents and what they do (`goodvibes-agent` does the same) |
-| `goodvibes run\|exec "<prompt>"` | Scriptable headless turn runner (also triggered by `-p` / `--prompt` / `--print`) |
+| `goodvibes run\|exec "<prompt>"` | Scriptable headless turn runner (also triggered by `-p` / `--prompt` / `--print`). When the agent was refused something, the output lists each of these actions and the [exit code](exit-codes.md) is `1` |
 | `goodvibes daemon\|serve [--hostname <host>] [--port 4878]` | Start the local GoodVibes v4 daemon |
 | `goodvibes web [--hostname <host>] [--port 4878] [--open]` | Start the daemon serving the built React WebUI (optionally open browser). When GoodVibes already runs, this uses the running one at its own address |
 | `goodvibes acp` | Run GoodVibes as an ACP JSON-RPC 2.0 stdio host for Zed and compatible IDEs |
@@ -1729,7 +1751,7 @@ GoodVibes v4.6.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | --- | --- |
 | `goodvibes setup` | Open the setup: which program and model answer, what is asked before, theme and modules |
 | `goodvibes auth [status\|set <KEY> [--stdin]\|delete <KEY> [--yes]\|login github-copilot\|poll github-copilot <codeId>]` | Manage encrypted credentials and OAuth device-code sign-in (reads secrets via `--stdin` or hidden TTY prompt rather than argv) |
-| `goodvibes trust [<folder>]` / `goodvibes untrust [<folder>]` | Trust a folder, or trust it no more; without a folder, the one you are in. In a folder you trust, its skills are on and its Git hooks run when you commit |
+| `goodvibes trust [<folder>]` / `goodvibes untrust [<folder>]` | Trust a folder, or trust it no more; without a folder, the one you are in. In a folder you trust, GoodVibes' own agent follows its [`AGENTS.md` or `CLAUDE.md`](modules-and-mcp.md#instructions-of-a-project), its skills are on, and its Git hooks run when you commit |
 | `goodvibes status` | Show live daemon connectivity, cursor, mode, default driver, sessions, and active Fleet count, and the version of GoodVibes with the reason why a newer one could not be installed |
 | `goodvibes doctor [explain <tool\|cmd>\|routing\|hooks] [--strict] [--json]` | Run workspace, daemon, routing, hook, and live policy diagnostics |
 | `goodvibes service <print\|status\|check\|install\|start\|stop\|restart\|uninstall> [systemd\|launchd]` | Manage the OS user background daemon service (`systemd --user` / `launchd`) |
@@ -1740,7 +1762,7 @@ GoodVibes v4.6.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 
 | Command | Description |
 | --- | --- |
-| `goodvibes providers\|models [list\|current\|use <model>\|discover <provider>]` | List built-in & custom providers, show/set `model.default`, or run live `/models` discovery |
+| `goodvibes providers\|models [list\|current\|use <model>\|discover <provider>]` | List built-in & custom providers, show or set the model for new chats, or run live `/models` discovery |
 | `goodvibes drivers [status\|models <program>\|install <program>\|update <program>]` | Probe status and versions of all 7 unified `AgentDriver` harnesses, list the models a program (`claude-code`, `acp:<agent>`, …) has for your account, or install and update `claude-code` and `antigravity` |
 | `goodvibes sessions [list\|show <id>\|export <id> [markdown\|json]\|resume <id>] [--json]` | Inspect, export (without your home folder, user name and profile), or resume persisted WAL SQLite sessions |
 | `goodvibes sessions import [<program> [<id>...]] [--all] [--json]` | List the conversations Claude Code, Codex, OpenCode, Muse and ACP agents have in this folder, or with `--all` in all folders, newest first; with a program and ids from the list, import those |
@@ -1750,7 +1772,7 @@ GoodVibes v4.6.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `goodvibes plugin\|plugins <status\|reload\|panel\|run\|unload\|bundles\|init\|build\|validate\|sign\|verify\|trust>` | Manage live plugins, panels, SHA-256 pinned capability bundles, Ed25519 signing/verification, and trust tiers (`untrusted\|limited\|trusted`) |
 | `goodvibes modules` | List or toggle the 38 opt-in modules |
 | `goodvibes secrets [list\|set <KEY> [--stdin]\|delete <KEY> [--yes]\|reset [--yes]]` | Manage AES-256-GCM encrypted secrets in `~/.goodvibes/v4/secrets.enc`. `reset`: when they can't be opened any more, start without them; the files with the old ones are kept |
-| `goodvibes config` | Read or update daemon settings |
+| `goodvibes config <get\|set> <name> [<value>]` | Read or update daemon settings. A name that doesn't exist is refused, with the one you probably meant |
 | `goodvibes work\|tasks [list\|show\|create]` | Manage workspaces and autonomous work contracts |
 | `goodvibes remote [discover\|pair]` / `goodvibes pair [--origin <url>]` | Discover remote daemons and generate single-use QR pairing codes, with an address the other device can open if there is one |
 | `goodvibes open goodvibes://...` | Handle validated `goodvibes://` deep links |
@@ -1869,8 +1891,8 @@ Every GoodVibes binary (`goodvibes`, `goodvibes-daemon`) uses one consistent exi
 
 | Exit Code | Meaning |
 | --- | --- |
-| `0` | Success (command or turn completed cleanly) |
-| `1` | Runtime, daemon, provider, policy denial, or turn failure, and a command of `goodvibes ssh exec` that failed (its own exit code is said at the end) |
+| `0` | Success (command or turn completed cleanly, with everything allowed that the agent asked for) |
+| `1` | Runtime, daemon, provider, or turn failure, a `goodvibes run` whose agent asked for something and was refused (also when the reply was written to its end; `refused` lists what, or the error output without `--json`), and a command of `goodvibes ssh exec` that failed (its own exit code is said at the end) |
 | `2` | Invalid CLI usage, unknown flag, conflicting flags, bad duration/number, missing prompt, or unknown session |
 | `3` | Unsettled turn (daemon disconnected before final settlement), a connection lost while waiting for the end of something, a device removed while watching (`ps --watch` only says that a connection is lost, and goes on when it is back), `--max-budget-usd` spend budget exceeded, or `goodvibes service status` when GoodVibes is not running |
 | `124` | Turn or wait operation exceeded `--timeout <duration>` deadline |
@@ -1881,7 +1903,7 @@ When `--json` or `--output json` / `--output stream-json` is passed, usage and r
 <!-- source: docs/security.md -->
 # GoodVibes v4 Security Model
 
-GoodVibes v4.6.0 enforces defense in depth across its spine, drivers, tools, daemon, remote protocols, and all 38 opt-in modules.
+GoodVibes v4.6.1 enforces defense in depth across its spine, drivers, tools, daemon, remote protocols, and all 38 opt-in modules.
 
 ---
 
@@ -2005,7 +2027,7 @@ In the terminal app, `y` approves once and `n` denies, without `Enter`.
 The question "Do you trust the folder …?" has Yes as its answer when you press `Enter`.
 
 - **Why**: You opened the folder yourself, and nearly always it is your own project. Before you answer, GoodVibes runs nothing that lies in the folder and takes no settings from its `bunfig.toml`, `.env`, `tsconfig.json` or `package.json`.
-- **What it does**: In a folder you trust, its skills are on and its Git hooks run when you commit.
+- **What it does**: In a folder you trust, GoodVibes' own agent follows its `AGENTS.md` or `CLAUDE.md`, its skills are on, and its Git hooks run when you commit.
 - **What you can set**: Answer `n` in a folder you don't know. `goodvibes untrust <folder>` takes the trust back at any time.
 
 ---
@@ -2019,13 +2041,21 @@ The agent reads a password, key or card number in a file, a page or the output o
 - **Why**: A password that is replaced by `[REDACTED]` can't be used for what you asked, and a file the agent writes back would hold the replacement instead of the password.
 - **What to know**: The chat and its exports hold the same text, so treat an export as you treat the chat itself. The keys you store in GoodVibes are never handed to the agent. See [Passwords & Keys](security.md#passwords--keys-readable-in-your-work-hidden-in-logs-goodvibesredaction).
 
-### Every request names all tools
+### Some models get all tools with every request
 
-GoodVibes' own agent has about 30 tools after the installation and about 100 with every optional module switched on. Each request to the model carries the descriptions of all that are on.
+GoodVibes' own agent has about 30 tools after the installation and about 100 with every optional module switched on. Claude from 4.5 and GPT from 5.4 on [load most of them when they need them](providers-and-models.md#tools-on-demand). Every other model gets the descriptions of all that are on with each request.
 
-- **Why**: The providers want the list with each request, and a model can only use a tool it has been told about. Looking up tools first would cost another step each time one is needed.
+- **Why**: A model can only use a tool it has been told about, and only these providers can add one in the middle of a chat without reading all of it anew at the full price.
 - **Why it costs little**: The list stands at the very beginning of each request and stays the same for the whole chat. Providers with a cache recognize it and charge a small part of the normal price for it. A tool that comes later is added at the end of the list, so that what stands before it is still recognized.
 - **What you can set**: Switch off the modules you don't use, and their tools are no longer in the request. `/context` shows how many tokens each part takes.
+
+### GoodVibes sends requests while you pause
+
+While you read or do something else, GoodVibes' own agent has Anthropic, OpenAI or Google read the chat once more every few minutes. These requests count as usage, and no answer is written.
+
+- **Why**: The providers forget a chat after some minutes, and then your next message pays the full price for all of it. Reading it once more costs a tenth of that or less.
+- **When it ends**: As soon as going on would cost more than your next message saves. See [A chat stays ready while you pause](providers-and-models.md#keeping-a-chat-ready).
+- **What you can set**: Switch it off under **Settings → Programs → Pauses in a Chat** in the web app, or under **Models** in `/settings` of the terminal app.
 
 ---
 
@@ -2069,7 +2099,7 @@ Work, Library, Personal and Places also show what is switched off, each with a b
 <!-- source: docs/migration-v3.md -->
 # Migrating from GoodVibes v3 to v4
 
-GoodVibes v4.6.0 stores all runtime state in a versioned directory (`~/.goodvibes/v4/` or `$GOODVIBES_HOME`), keeping major releases cleanly separated from v3 and reserving `~/.goodvibes/next/` exclusively for unreleased development branches:
+GoodVibes v4.6.1 stores all runtime state in a versioned directory (`~/.goodvibes/v4/` or `$GOODVIBES_HOME`), keeping major releases cleanly separated from v3 and reserving `~/.goodvibes/next/` exclusively for unreleased development branches:
 
 ```text
 ~/.goodvibes/

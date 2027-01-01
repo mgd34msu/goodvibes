@@ -8,6 +8,56 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 
 ---
 
+## [4.6.1] - 2026-12-31
+
+A release of fixes. Long chats with GoodVibes' own agent cost less, the agent follows the instructions a project keeps for agents, and undo, `goodvibes run` and several screens now do what they say.
+
+### When you update
+
+- `goodvibes run` now ends with exit code `1` when the agent was refused something. Before, it ended with `0`. Scripts that go by the exit code notice this.
+- `goodvibes config set` and the agent can no longer store a setting whose name doesn't exist.
+- While you pause in a chat, GoodVibes sends short requests to Anthropic and OpenAI that count as usage, see **What a chat costs**. You can switch that off.
+
+### Fixed
+
+#### What a chat costs
+
+- **Tools are loaded when they are needed**: Claude from 4.5 and GPT from 5.4 on begin with the tools for files, commands, search, the web and agents, and load any other one before they first use it. The text about tools that they read is about 40 percent shorter after the installation, and two thirds shorter with every optional module switched on. Before, every request carried the descriptions of all tools. Other models still get all of them. ([More](docs/providers-and-models.md#tools-on-demand))
+- **A pause no longer makes the next message expensive**: Anthropic and OpenAI forget a chat some minutes after the last request, and your next message then paid the full price for all of it. GoodVibes now has them read it once more in time, at a fraction of the price, and stops as soon as that would cost more than it saves. This also works with a ChatGPT subscription, and with Gemini 4 from January 12, 2027 on. It is on from the start. To switch it off, use **Keep chats ready at the provider while you pause** in the settings of both apps. ([More](docs/providers-and-models.md#keeping-a-chat-ready))
+- **Long work with Claude**: What a step gives back is stored at Anthropic with the first request that carries it. Before, it was paid for at the full price first and stored only with the request after that.
+- **Gemini 4**: Google keeps the beginning of a chat with it by itself. GoodVibes no longer asks Google to store it, which Google refused.
+
+#### Chats and agents
+
+- **Instructions of a project**: GoodVibes' own agent follows the `AGENTS.md` and `CLAUDE.md` of the folders you trust. Before, only Claude Code, Codex and the other programs read theirs. ([More](docs/modules-and-mcp.md#instructions-of-a-project))
+- **Undo** takes back only what the chat shows. Other branches of it stay, and so do its other beginnings when you undo the first message. Before, they were deleted too.
+- **Two messages sent while Claude Code, Codex or another program is being stopped** are answered in the order you sent them. Before, the second one came first.
+- **The first message when no model is chosen yet** says so, and where to choose one. Before, it named a model you had never picked.
+- **Steps** say when they wait for you, when they were denied and when they are over. Before, a step could go on saying "Running" in all three cases.
+- **The list of chats in the web app** marks a chat that waits for your answer.
+- **An approval card** shows the command once. With `--accessible`, it no longer has a frame that screen readers read aloud.
+- **The menu of the autonomy level** says whether a choice counts for this chat or for all that have no level of their own.
+- **A skill of a plugin** that you switched off, turned down or deleted stays that way after the next start.
+
+#### Git
+
+- **Committing in the web app** takes only what is staged when you have staged some of the changes. Before, **Commit everything, also what is not staged** was always ticked at first.
+- **Deleting a chat whose worktree stays** says why it stays, also when the agent had switched to another branch there. Before, nothing was said.
+- **Deleting the chat of an agent that was moved to another repository** removes its worktree when nothing would be lost. Before, the worktree stayed, with a warning about work that wasn't there.
+
+#### Command line, editors and installation
+
+- **`goodvibes run`** lists each action that was refused, in the output and with `--json`, and ends with exit code `1`. The agent is told that nobody could be asked. Before, it was told that you had said no.
+- **`goodvibes providers use <model>`** counts for the program that new chats begin with. When that program can't use the model, new chats begin with GoodVibes' own agent. Before, the command had no effect when another program was the default.
+- **A setting whose name doesn't exist** is refused, with the one you probably meant. Before, it was stored and did nothing.
+- **Opening a stored chat in an editor** over ACP shows its messages. Before, it was empty.
+- **`install.sh`** works when programs and commands go into the same folder.
+
+#### Settings
+
+- **The web app on a light computer** is light from the first start. It follows the computer until you choose a theme.
+- **The name of a group of machines** can be changed in both apps, under **Machines**, and a computer can get a new identity at the relay, under **Remote Access**. Before, neither app had a button for it.
+
 ## [4.6.0] - 2026-12-31
 
 GoodVibes has an assistant of its own now: one lasting chat with an agent that also works between your messages, on whichever of your machines is on. You can call it, and the agent of any other chat too. While an agent works you go on talking with it, and you see its browser and can take it over.

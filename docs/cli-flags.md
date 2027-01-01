@@ -1,6 +1,6 @@
 # GoodVibes v4 CLI Subcommands & Flags
 
-GoodVibes v4.6.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-daemon` and the `goodvibes-agent` compatibility shim for `goodvibes --agent`). Unknown flags, conflicting flags, or invalid arguments fail immediately with exit code `2` (and emit structured JSON errors when `--json` / `--output json|stream-json` is set). A command waits for its answer as long as GoodVibes works on it. After some seconds it says so on stderr. `Ctrl+C` ends the command at any moment and stops the work too, where it can be stopped; otherwise the command says that the work goes on. A second `Ctrl+C` waits for nothing.
+GoodVibes v4.6.1 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-daemon` and the `goodvibes-agent` compatibility shim for `goodvibes --agent`). Unknown flags, conflicting flags, or invalid arguments fail immediately with exit code `2` (and emit structured JSON errors when `--json` / `--output json|stream-json` is set). A command waits for its answer as long as GoodVibes works on it. After some seconds it says so on stderr. `Ctrl+C` ends the command at any moment and stops the work too, where it can be stopped; otherwise the command says that the work goes on. A second `Ctrl+C` waits for nothing.
 
 ---
 
@@ -12,7 +12,7 @@ GoodVibes v4.6.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | --- | --- |
 | `goodvibes [tui] ["<prompt>"]` | Launch the unified interactive 2D cell-grid TUI (connects to local daemon over WebSocket, or starts an embedded daemon if none is running). When one of your [hosts](web-desktop-and-remote.md#other-computers-hosts) is the default, it opens there instead, and on this computer while that one can't be reached |
 | `goodvibes --agent` | Opens with the pane that shows your agents and what they do (`goodvibes-agent` does the same) |
-| `goodvibes run\|exec "<prompt>"` | Scriptable headless turn runner (also triggered by `-p` / `--prompt` / `--print`) |
+| `goodvibes run\|exec "<prompt>"` | Scriptable headless turn runner (also triggered by `-p` / `--prompt` / `--print`). When the agent was refused something, the output lists each of these actions and the [exit code](exit-codes.md) is `1` |
 | `goodvibes daemon\|serve [--hostname <host>] [--port 4878]` | Start the local GoodVibes v4 daemon |
 | `goodvibes web [--hostname <host>] [--port 4878] [--open]` | Start the daemon serving the built React WebUI (optionally open browser). When GoodVibes already runs, this uses the running one at its own address |
 | `goodvibes acp` | Run GoodVibes as an ACP JSON-RPC 2.0 stdio host for Zed and compatible IDEs |
@@ -24,7 +24,7 @@ GoodVibes v4.6.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | --- | --- |
 | `goodvibes setup` | Open the setup: which program and model answer, what is asked before, theme and modules |
 | `goodvibes auth [status\|set <KEY> [--stdin]\|delete <KEY> [--yes]\|login github-copilot\|poll github-copilot <codeId>]` | Manage encrypted credentials and OAuth device-code sign-in (reads secrets via `--stdin` or hidden TTY prompt rather than argv) |
-| `goodvibes trust [<folder>]` / `goodvibes untrust [<folder>]` | Trust a folder, or trust it no more; without a folder, the one you are in. In a folder you trust, its skills are on and its Git hooks run when you commit |
+| `goodvibes trust [<folder>]` / `goodvibes untrust [<folder>]` | Trust a folder, or trust it no more; without a folder, the one you are in. In a folder you trust, GoodVibes' own agent follows its [`AGENTS.md` or `CLAUDE.md`](modules-and-mcp.md#instructions-of-a-project), its skills are on, and its Git hooks run when you commit |
 | `goodvibes status` | Show live daemon connectivity, cursor, mode, default driver, sessions, and active Fleet count, and the version of GoodVibes with the reason why a newer one could not be installed |
 | `goodvibes doctor [explain <tool\|cmd>\|routing\|hooks] [--strict] [--json]` | Run workspace, daemon, routing, hook, and live policy diagnostics |
 | `goodvibes service <print\|status\|check\|install\|start\|stop\|restart\|uninstall> [systemd\|launchd]` | Manage the OS user background daemon service (`systemd --user` / `launchd`) |
@@ -35,7 +35,7 @@ GoodVibes v4.6.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 
 | Command | Description |
 | --- | --- |
-| `goodvibes providers\|models [list\|current\|use <model>\|discover <provider>]` | List built-in & custom providers, show/set `model.default`, or run live `/models` discovery |
+| `goodvibes providers\|models [list\|current\|use <model>\|discover <provider>]` | List built-in & custom providers, show or set the model for new chats, or run live `/models` discovery |
 | `goodvibes drivers [status\|models <program>\|install <program>\|update <program>]` | Probe status and versions of all 7 unified `AgentDriver` harnesses, list the models a program (`claude-code`, `acp:<agent>`, …) has for your account, or install and update `claude-code` and `antigravity` |
 | `goodvibes sessions [list\|show <id>\|export <id> [markdown\|json]\|resume <id>] [--json]` | Inspect, export (without your home folder, user name and profile), or resume persisted WAL SQLite sessions |
 | `goodvibes sessions import [<program> [<id>...]] [--all] [--json]` | List the conversations Claude Code, Codex, OpenCode, Muse and ACP agents have in this folder, or with `--all` in all folders, newest first; with a program and ids from the list, import those |
@@ -45,7 +45,7 @@ GoodVibes v4.6.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `goodvibes plugin\|plugins <status\|reload\|panel\|run\|unload\|bundles\|init\|build\|validate\|sign\|verify\|trust>` | Manage live plugins, panels, SHA-256 pinned capability bundles, Ed25519 signing/verification, and trust tiers (`untrusted\|limited\|trusted`) |
 | `goodvibes modules` | List or toggle the 38 opt-in modules |
 | `goodvibes secrets [list\|set <KEY> [--stdin]\|delete <KEY> [--yes]\|reset [--yes]]` | Manage AES-256-GCM encrypted secrets in `~/.goodvibes/v4/secrets.enc`. `reset`: when they can't be opened any more, start without them; the files with the old ones are kept |
-| `goodvibes config` | Read or update daemon settings |
+| `goodvibes config <get\|set> <name> [<value>]` | Read or update daemon settings. A name that doesn't exist is refused, with the one you probably meant |
 | `goodvibes work\|tasks [list\|show\|create]` | Manage workspaces and autonomous work contracts |
 | `goodvibes remote [discover\|pair]` / `goodvibes pair [--origin <url>]` | Discover remote daemons and generate single-use QR pairing codes, with an address the other device can open if there is one |
 | `goodvibes open goodvibes://...` | Handle validated `goodvibes://` deep links |

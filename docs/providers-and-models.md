@@ -1,6 +1,6 @@
 # Providers, Models & Subscriptions
 
-GoodVibes v4.6.0 supports **54 built-in native providers**, custom user-defined providers (`~/.goodvibes/v4/providers.json`), live model catalog discovery, local loopback runtimes, **same-tier multi-provider synthetic failover pools**, native subscription OAuth, and **6 additional drivers** behind one unified `AgentDriver` interface (7 drivers total).
+GoodVibes v4.6.1 supports **54 built-in native providers**, custom user-defined providers (`~/.goodvibes/v4/providers.json`), live model catalog discovery, local loopback runtimes, **same-tier multi-provider synthetic failover pools**, native subscription OAuth, and **6 additional drivers** behind one unified `AgentDriver` interface (7 drivers total).
 
 ---
 
@@ -121,6 +121,7 @@ Selecting a model or driver in **any** surface — TUI `/model`, `/driver`, `Mod
 - GoodVibes' own agent asks an OpenAI model for the thinking level you chose. A model that does not have it gets the nearest one it has, by what `models.dev` says; one that has none, or whose provider refuses the level, answers without. The chat says so once.
 - <a id="the-model-of-new-chats-and-agents"></a>To set what new chats and agents begin with, without opening a chat, choose the program and its model under **Settings → Programs → New chats and agents** in the web app, or the model under **Model for New Chats and Agents** in `/settings` of the terminal app. A chat or an agent that has begun keeps its model, whatever you change there. An agent that works on another of your computers begins with the default model of that one. For agents you can also choose [models of their own](#models-for-agents). The chat of an agent shows the model it has.
 - Explicit `--model <id>` or `--driver <id>` CLI flags override a single invocation without overwriting your saved defaults.
+- `goodvibes providers use <model>` sets the model for the program that new chats begin with. When that program can't use the model, new chats begin with GoodVibes' own agent from then on, and the command says so.
 - `/model default` goes back to automatic selection, or to the default of the program that answers the session.
 
 ### Models for Agents
@@ -135,6 +136,26 @@ Agents can have other models than the chat that starts them, of other providers 
 - **Which one an agent has** stands at its row under **Fleet**, at the step that started it, and in its chat.
 - **Chats with Claude Code, Codex and other programs** start agents of GoodVibes in the same way, with every model you have, and not only their own.
 - **On all your computers**: In a group the list is the same everywhere. A model that a computer has no key or no program for says so there.
+
+---
+
+## What Keeps Long Chats Cheap
+
+A model reads the whole chat anew with every request: its tools, its instructions and everything said and done so far. Three things keep that cheap with GoodVibes' own agent. They need no setup.
+
+- **What the provider has read already costs a fraction.** GoodVibes sends everything up to the newest message as it was before, until the chat is shortened. So the provider recognizes it, and only what is new costs the full price. `/context` shows what takes how much of the chat, and [Usage History](#usage-history) how much came from the provider's cache.
+- <a id="tools-on-demand"></a>**Tools are loaded when they are needed.** Claude from 4.5 and GPT from 5.4 on begin with the tools that nearly every task needs: files, commands, search, the web, the plan and agents. Of each other tool they get one line, and load it with `find_tools` before they first call it. That makes the text about tools about 40 percent shorter after the installation, and two thirds shorter with every optional module switched on. It works with a key from Anthropic or OpenAI and with a ChatGPT subscription, and for Claude also at Google Vertex AI and Amazon Bedrock. Other providers, older models and the connections to your own proxies get all tools with each request, and so does a provider that refuses this.
+- <a id="keeping-a-chat-ready"></a>**A chat stays ready while you pause.** Providers forget a chat some minutes after the last request, and your next message would then cost the full price for all of it. So GoodVibes has them read it once more in time, without an answer. That costs a fraction of the price and counts as usage.
+
+| Provider | Models | How often |
+| --- | --- | --- |
+| Anthropic | Claude | Every 4 minutes |
+| OpenAI, with a key or a ChatGPT subscription | GPT-5.6 and later | Every 25 minutes |
+| Google | Gemini 4 and later, from January 12, 2027 on, when Google begins to keep a chat longer each time it is read | Every 4 minutes |
+
+GoodVibes stops as soon as going on would cost more than your next message saves. A chat you don't return to costs no more than reading it once more at the full price. Providers that keep a chat for hours by themselves, such as DeepSeek, those that don't say how long they keep it, and models on your own computer get no such requests.
+
+To switch this off, use **Keep chats ready at the provider while you pause** under **Settings → Programs → Pauses in a Chat** in the web app, or under **Models** in `/settings` of the terminal app. `goodvibes config set` changes the rest: `promptCache.warming.intervalMinutes` has it done more often, `promptCache.warming.maxIdleWindowMinutes` ends it that many minutes after the agent last asked the model, and `promptCache.warming.budgetAlertUsd` ends it once the chat has cost that many dollars.
 
 ---
 

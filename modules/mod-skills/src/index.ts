@@ -16,6 +16,7 @@ import { LONGEST_SKILL_BYTES, textsInHead } from '@goodvibes/contracts/front-mat
 import { SKILLS_CHANGE_TAG, SKILLS_HEADING } from '@goodvibes/contracts/message-notes';
 import { runSchemaMigrations, runStatements } from '@goodvibes/kernel';
 import { FORGET_SKILL_TEXTS_SQL, MOD_SKILLS_MIGRATIONS } from './migrations.ts';
+import { formerSkillIdOf, skillIdOf } from './skill-id.ts';
 import { MOD_SKILLS_OWNED_TABLES, publishSkillsCatalogEvent } from './events.ts';
 import { readSkillFile, readSkillText, type CopiedFolder } from './skill-files.ts';
 import { projectOfSkillsFolder } from './skill-project.ts';
@@ -926,6 +927,14 @@ export class SkillLedger {
     return entries.map((e) => JSON.stringify(e)).join('\n');
   }
 
+  /** Gives the entries of a skill another ID. */
+  rename({ id, path }: Pick<DiscoveredSkill, 'id' | 'path'>, newId: string, newPath: string): void {
+    this.db?.query('UPDATE mod_skill_ledger SET skill_id = ?, source_path = ? WHERE skill_id = ? AND source_path = ?').run(newId, newPath, id, path);
+    this.memEntries.forEach((entry, at) => {
+      if (entry.skillId === id && entry.sourcePath === path) this.memEntries[at] = { ...entry, skillId: newId, sourcePath: newPath };
+    });
+  }
+
   /** Deletes these entries for good, and their texts. */
   forget(entries: readonly SkillLedgerEntry[]): void {
     const gone = new Set(entries.map(({ entryId }) => entryId));
@@ -1083,11 +1092,6 @@ function checkBundleSourceUrl(rawUrl: string): string {
     throw new Error('The address the skills came from has a name or a password in it. Leave it out.');
   }
   return parsed.href;
-}
-
-function sanitizeSkillId(raw: string, fallback: string): string {
-  const clean = raw.trim().replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^-+|-+$/g, '');
-  return clean.length > 0 ? clean : fallback.trim().replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^-+|-+$/g, '');
 }
 
 function normalizeSkillDirPath(p: string): string {
@@ -1684,6 +1688,13 @@ export class SkillRegistry {
     if (canonicalRoot === undefined) return [];
     const followsLinks = sourceTier === 'user' && this.isTrustedUserSkillsRoot(folder, canonicalRoot);
     const found: DiscoveredSkill[] = [];
+    const skillsAt = new Map<string, DiscoveredSkill[]>();
+    for (const skill of this.skills.values()) {
+      if (skill.rootDir !== canonicalRoot || skill.project !== project) continue;
+      const others = skillsAt.get(skill.path);
+      if (others) others.push(skill);
+      else skillsAt.set(skill.path, [skill]);
+    }
     for (const entry of readdirSync(canonicalRoot).sort()) {
       const leaveOut = (why: string, path = join(folder, entry)): void => { leftOut.push({ path, why }); };
       let safePath: string;
@@ -1709,11 +1720,12 @@ export class SkillRegistry {
         leaveOut(whyLeftOut(err));
         continue;
       }
-      const id = sanitizeSkillId(fm.name ?? fallbackName, fallbackName);
+      const id = skillIdOf(fm.name ?? '') || skillIdOf(fallbackName);
       if (!id) {
-        leaveOut('Its name has neither a letter from A to Z nor a digit.');
+        leaveOut('Its name has neither a letter nor a digit.');
         continue;
       }
+      for (const former of skillsAt.get(safePath) ?? []) if (former.id !== id) this.takeNewId(former, id);
       // Higher-precedence roots win within a multi-root discovery pass while allowing subsequent refreshes and re-discovery after delete
       const key = skillKey(id, project);
       const existing = this.skills.get(key);
@@ -1833,6 +1845,32 @@ export class SkillRegistry {
       if (!existing || bodyChanged || existing.reviewState !== skill.reviewState) this.onListChanged?.();
     }
     return found;
+  }
+
+  /** The skill has another name now. It stays as the user has set it, with its history, unless there is one with that ID already. */
+  private takeNewId(former: DiscoveredSkill, id: string): void {
+    const project = former.project ?? '';
+    const formerKey = skillKey(former.id, former.project);
+    const key = skillKey(id, former.project);
+    const other = this.skills.get(key);
+    const isTaken = other !== undefined && hasItsFile(other);
+    const path = former.sourceTier === 'db' ? `db://mod_skills/${id}` : former.path;
+    if (!isTaken || other.path === former.path) this.ledger.rename(former, id, path);
+    if (isTaken) {
+      this.db?.query('DELETE FROM mod_skills WHERE project = ? AND id = ?').run(project, former.id);
+    } else {
+      this.db?.query('DELETE FROM mod_skills WHERE project = ? AND id = ?').run(project, id);
+      this.db?.query('UPDATE mod_skills SET id = ?, source_path = ? WHERE project = ? AND id = ?').run(id, path, project, former.id);
+      this.skills.set(key, { ...former, id, path });
+      const body = this.diskBodies.get(formerKey);
+      if (body === undefined) this.diskBodies.delete(key);
+      else this.diskBodies.set(key, body);
+      if (this.preCheckerWorkspaceSkills.has(formerKey)) this.preCheckerWorkspaceSkills.add(key);
+    }
+    this.skills.delete(formerKey);
+    this.diskBodies.delete(formerKey);
+    this.preCheckerWorkspaceSkills.delete(formerKey);
+    this.onListChanged?.();
   }
 
   /** Puts into the history that the file of a skill is there, or that its text is another one than before. */
@@ -2020,12 +2058,22 @@ export class SkillRegistry {
     const registeredSet = new Set<string>();
     const skippedIds: string[] = [];
     const deletedByUser = new Set<string>();
+    const ownedIds = new Set(previouslyOwnedIds);
 
     for (const input of desiredSkills) {
-      let fallbackId = sanitizeSkillId(input.name, input.name);
+      let fallbackId = skillIdOf(input.name);
       try {
         const fm = parseSkillFrontmatter(input.head ?? input.body);
-        fallbackId = sanitizeSkillId(fm.name ?? input.name, input.name);
+        fallbackId = skillIdOf(fm.name ?? '') || skillIdOf(input.name);
+        const formerId = formerSkillIdOf(fm.name ?? '') || formerSkillIdOf(input.name);
+        if (formerId !== fallbackId && !registeredSet.has(formerId)) {
+          this.db?.query('UPDATE OR IGNORE mod_skill_choices SET id = ? WHERE id = ? AND plugin = ?').run(fallbackId, formerId, plugin);
+          if (ownedIds.delete(formerId)) {
+            ownedIds.add(fallbackId);
+            const former = this.skills.get(formerId);
+            if (former?.sourceTier === 'db') this.takeNewId(former, fallbackId);
+          }
+        }
         const { enabled = true, reviewState = 'draft' } = input;
         const choice = this.choiceAbout(fallbackId);
         if (choice?.isDeleted) {
@@ -2043,7 +2091,7 @@ export class SkillRegistry {
           enabled: choice?.enabled ?? enabled,
           reviewState: chosenState ?? reviewState,
         }, {
-          ownedIds: previouslyOwnedIds,
+          ownedIds,
           skipUnchanged: true,
         });
         this.broughtAlong.set(upserted.id, { plugin, enabled, reviewState, sha256 });
@@ -2062,7 +2110,7 @@ export class SkillRegistry {
     }
 
     const deletedIds: string[] = [];
-    for (const oldId of previouslyOwnedIds) {
+    for (const oldId of ownedIds) {
       // One with that name that is there again is the user's own.
       if (registeredSet.has(oldId) || deletedByUser.has(oldId)) continue;
       try {
@@ -2147,13 +2195,14 @@ export class SkillRegistry {
     const wantedName = (fm.name ?? trimmedInputName).trim();
     if (!wantedName) throw new Error('Skill name cannot be empty or whitespace-only.');
     let rawName = wantedName;
+    const idOf = (name: string): string => skillIdOf(name) || skillIdOf(trimmedInputName);
     const thereAs = (name: string): DiscoveredSkill | undefined => {
-      const skill = this.skills.get(sanitizeSkillId(name, trimmedInputName));
+      const skill = this.skills.get(idOf(name));
       return skill && hasItsFile(skill) ? skill : undefined;
     };
     for (let n = 2; input.isNew && thereAs(rawName); n += 1) rawName = `${wantedName} ${n}`;
-    const id = sanitizeSkillId(rawName, trimmedInputName);
-    if (!id) throw new Error('Skill name must produce a non-empty identifier.');
+    const id = idOf(rawName);
+    if (!id) throw new Error('The name of a skill needs at least one letter or digit.');
     const existing = thereAs(rawName);
     if (existing) {
       if (existing.sourceTier !== 'db') {
@@ -2443,7 +2492,7 @@ export class SkillRegistry {
   recordBundle(input: { readonly id?: string | undefined; readonly name: string; readonly sha256: string; readonly sourceUrl?: string | undefined }): SkillBundleRecord {
     const name = input.name.trim();
     const sourceUrl = input.sourceUrl !== undefined ? checkBundleSourceUrl(input.sourceUrl) : undefined;
-    const id = input.id?.trim() || `sbun_${sanitizeSkillId(name, 'bundle')}`;
+    const id = input.id?.trim() || `sbun_${skillIdOf(name) || 'bundle'}`;
     const installedAt = Date.now();
     this.db?.query(
       'INSERT OR REPLACE INTO mod_skill_bundles (id, name, sha256, source_url, installed_at) VALUES (?, ?, ?, ?, ?)',

@@ -4,8 +4,10 @@ import type { ModuleContext } from '@goodvibes/contracts';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import { runSchemaMigrations } from '@goodvibes/kernel';
 import { runContained } from '@goodvibes/sandbox';
 import { SkillNotRewritableError, SkillRegistry, createSkillsModule, isAllowedSkillEnvKey, parseSkillFrontmatter } from './index.ts';
+import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 import { readSkillFile } from './skill-files.ts';
 
 describe('mod-skills', () => {
@@ -648,9 +650,7 @@ describe('mod-skills', () => {
     const db = new Database(':memory:');
     try {
       // Simulate a pre-v4.2.5 DB migrated only up to v2 with legacy disk-backed draft rows
-      const regInit = new SkillRegistry(db);
-      regInit.clear();
-      db.query('DELETE FROM schema_migrations WHERE namespace = ? AND version >= 3').run('mod-skills');
+      runSchemaMigrations(db, 'mod-skills', MOD_SKILLS_MIGRATIONS.slice(0, 2));
       db.exec(`
         DROP TABLE mod_skills;
         CREATE TABLE mod_skills (

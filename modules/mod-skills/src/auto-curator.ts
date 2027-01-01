@@ -1,9 +1,9 @@
 import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { shortTitle, type EventEnvelope, type ModuleContext } from '@goodvibes/contracts';
+import { firstChars, shortTitle, type EventEnvelope, type ModuleContext } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
-import { isInstructions } from './instructions.ts';
+import { isInstructions, linesOutsideCode } from './instructions.ts';
 import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 
 export type SkillProposalStatus = 'proposed' | 'promoted' | 'rejected';
@@ -141,15 +141,15 @@ function deriveProposalMetadata(
   suggestedName?: string,
   suggestedDescription?: string,
 ): { readonly name: string; readonly description: string; readonly body: string } {
-  const lines = content.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const lines = linesOutsideCode(content);
   const headingLine = lines.find((l) => /^#{1,3}\s+\S/.test(l))?.replace(/^#{1,3}\s+/, '').trim();
-  const rawName = (suggestedName?.trim() || headingLine || `curated-skill-${(turnId ?? randomUUID().slice(0, 8))}`)
+  const words = (suggestedName?.trim() || headingLine || `curated-skill-${(turnId ?? randomUUID().slice(0, 8))}`)
+    .normalize('NFC')
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, MAX_PROPOSAL_NAME_CHARS) || `curated-skill-${randomUUID().slice(0, 6)}`;
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, '-');
+  const rawName = firstChars(words.replace(/^-/, ''), MAX_PROPOSAL_NAME_CHARS).replace(/-$/, '') || `curated-skill-${randomUUID().slice(0, 6)}`;
 
-  const firstSummaryLine = lines.find((l) => !l.startsWith('#') && !l.startsWith('```')) ?? headingLine ?? 'From a conversation';
+  const firstSummaryLine = lines.find((l) => !l.startsWith('#')) ?? headingLine ?? 'From a conversation';
   const description = shortTitle(suggestedDescription?.trim() || firstSummaryLine, MAX_PROPOSAL_DESC_CHARS);
   const text = content.trim();
   return { name: rawName, description, body: /^#{1,3}\s+\S/.test(text) ? text : `# ${rawName}\n\n${text}` };

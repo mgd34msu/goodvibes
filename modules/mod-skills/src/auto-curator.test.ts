@@ -313,14 +313,14 @@ describe('mod-skills quarantined background auto-curator', () => {
         h2.call('skills.promoteProposal', { proposalId: wsProp!.id, name: '   ' }),
       ).rejects.toThrow();
       expect(() => wsCurator.promoteProposal(reg2, { proposalId: wsProp!.id, name: '   ' })).toThrow(/empty|whitespace/i);
-      expect(() => wsCurator.promoteProposal(reg2, { proposalId: wsProp!.id, name: '!!!' })).toThrow(/non-empty identifier/i);
+      expect(() => wsCurator.promoteProposal(reg2, { proposalId: wsProp!.id, name: '!!!' })).toThrow(/letter or digit/i);
       expect(wsCurator.getProposal(wsProp!.id)?.status).toBe('proposed');
 
       await expect(
         h2.call('skills.upsert', { name: '   ', body: 'Valid body' }),
       ).rejects.toThrow();
       expect(() => reg2.upsertSkill({ name: '   ', body: 'Valid body' })).toThrow(/empty|whitespace/i);
-      expect(() => reg2.upsertSkill({ name: '///', body: 'Valid body' })).toThrow(/non-empty identifier/i);
+      expect(() => reg2.upsertSkill({ name: '///', body: 'Valid body' })).toThrow(/letter or digit/i);
       expect(reg2.list().some((s) => s.id === '')).toBe(false);
 
       await mod2.dispose?.();

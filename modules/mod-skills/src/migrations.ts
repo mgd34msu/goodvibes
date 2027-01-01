@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { MOD_SKILLS_DDL } from '@goodvibes/contracts';
 import { rebuildTableSafely, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { formerSkillIdOf, skillIdOf } from './skill-id.ts';
 import { projectOfSkillsFolder } from './skill-project.ts';
 
 const MOD_SKILLS_V1_DDL = `
@@ -209,6 +210,24 @@ export const MOD_SKILLS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_SKILLS_V7_EARLIER_SQL,
     up(db: Database): void {
       runStatements(db, MOD_SKILLS_V7_EARLIER_SQL);
+    },
+  },
+  {
+    version: 8,
+    name: 'mod_skills_v8_ids_in_every_script',
+    checksumSource: '-- ids of kept skills with the letters and digits of every script, from their names',
+    // A skill file gets its ID at the next look into its folder
+    up(db: Database): void {
+      const rows = db.query<{ id: string; name: string }, []>("SELECT id, name FROM mod_skills WHERE project = '' AND source_tier = 'db'").all();
+      const ids = new Set(db.query<{ id: string }, []>("SELECT id FROM mod_skills WHERE project = ''").all().map(({ id }) => id));
+      for (const { id, name } of rows) {
+        const newId = skillIdOf(name);
+        if (id !== formerSkillIdOf(name) || ids.has(newId)) continue;
+        ids.add(newId);
+        const [path, newPath] = [`db://mod_skills/${id}`, `db://mod_skills/${newId}`];
+        db.query('UPDATE mod_skills SET id = ?, source_path = ? WHERE project = ? AND id = ?').run(newId, newPath, '', id);
+        if (hasHistory(db)) db.query('UPDATE mod_skill_ledger SET skill_id = ?, source_path = ? WHERE skill_id = ? AND source_path = ?').run(newId, newPath, id, path);
+      }
     },
   },
 ];

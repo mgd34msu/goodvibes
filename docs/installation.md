@@ -81,6 +81,14 @@ An older version can't read data that a newer one has used. GoodVibes leaves the
 
   Where that can't be done, for example because the folder belongs to the system or nothing can ask for the password, GoodVibes downloads and checks the new version and shows the command that installs it. When there is another installation beside the desktop app and that one runs, both stand there with their versions, and each is updated by itself. Up to version 4.4.0 the desktop app can't do this: [download the new one](web-desktop-and-remote.md#packaged-desktop-install-images) once.
 
+GoodVibes installs an update when you ask for it. It can also do so by itself once you have told it where to look:
+
+```sh
+goodvibes config set update.releasesUrl https://api.github.com/repos/mgd34msu/goodvibes/releases/latest
+```
+
+It then looks every hour and installs a new version as soon as nothing runs. That works for a release and for the desktop app, but not for a Git checkout, and not where your system asks for your password, as for the `.deb`. An address of your own can stand there too, if it answers as GitHub does; **Update** then also looks there. `goodvibes config set update.releasesUrl null` switches it off again.
+
 ---
 
 ## First-Time Launch & Onboarding

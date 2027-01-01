@@ -2158,9 +2158,9 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
 
       // [Auditor B R4 P2-3 & R5 P2-4] Validate all 9 power.* settings in settings.set (rejecting invalid values without writing to SQLite!)
       const invalidPowerSettings: Array<[string, unknown]> = [
-        ['power.keepAwake', 'yes'],
+        ['power.keepAwake', 'sometimes'],
         ['power.mode', 'turbo'],
-        ['power.allowOnBattery', 'true'],
+        ['power.allowOnBattery', null],
         ['power.inhibitWhileWorking', 1],
         ['power.workInhibitMaxMinutes', 0],
         ['power.workInhibitMaxMinutes', -100],
@@ -2169,7 +2169,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         ['power.defaultLeaseTtlMs', 500],
         ['power.maxLeaseTtlMs', 86_400_001],
         ['power.inhibitMode', 'force'],
-        ['power.remoteEnabled', 'on'],
+        ['power.remoteEnabled', 'sometimes'],
       ];
       for (const [key, badVal] of invalidPowerSettings) {
         const badRes = await callRpc(daemon.url, daemon.token, 'settings.set', { key, value: badVal });

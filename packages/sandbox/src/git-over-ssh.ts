@@ -7,6 +7,7 @@ import type { Socket } from 'node:net';
 import { unrefTimer } from '@goodvibes/contracts';
 import { ONLY_NAMED, type CommandAccess } from './git-access.ts';
 import { standInFor } from './git-over-http.ts';
+import { PushReport } from './git-push-report.ts';
 import { addressOf, type ServerRepository } from './git-remotes.ts';
 import { NEEDS_BASH, onlyFolder, partsOf, placeOverSsh, portFlags, sshArgv, sshOfPerson, targetName, whatHelpsSsh } from './git-ssh.ts';
 import type { Arriving } from './pinned-http-request.ts';
@@ -149,9 +150,9 @@ function commandFor({ path }: ServerRepository, asked: string): { readonly comma
 }
 
 /** Hands on what comes, as fast as it is taken. */
-async function pass(from: Arriving, to: Socket): Promise<void> {
+async function pass(from: Arriving, to: Socket, report?: PushReport): Promise<void> {
   try {
-    for await (const part of from.toTheEnd()) await write(to, part);
+    for await (const part of report ? report.of(from.toTheEnd()) : from.toTheEnd()) await write(to, part);
   } catch {
     // Whoever has spoken is gone.
   } finally {
@@ -220,7 +221,8 @@ async function run(access: CommandAccess, control: Opened, listener: number, rep
         to.socket.end();
         return;
       }
-      if (!what.tellsPlace) return pass(from.arriving, to.socket);
+      const isPush = what.command.startsWith('git-receive-pack ');
+      if (!what.tellsPlace) return pass(from.arriving, to.socket, isPush ? new PushReport({ afterList: true }, () => access.hasPushedTo(repository)) : undefined);
       const text: Uint8Array[] = [];
       for await (const part of from.arriving.toTheEnd()) text.push(part);
       await write(to.socket, withoutSignIn(access, Buffer.concat(text).toString(), repository, access.whyNotWritten(repository) === undefined && what.isWrite));
@@ -244,7 +246,6 @@ async function run(access: CommandAccess, control: Opened, listener: number, rep
     reading.catch(() => {});
     const code = await proc.exited;
     hasEnded = true;
-    if (code === 0 && what.command.startsWith('git-receive-pack ')) access.hasPushedTo(repository);
     await Promise.all([answering, reading]);
     const helps = code === 0 ? undefined : whatHelpsSsh(said, repository);
     if (helps !== undefined) await write((await errors).socket, `${access.tell(helps)}\n`);

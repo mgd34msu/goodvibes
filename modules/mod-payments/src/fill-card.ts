@@ -149,7 +149,6 @@ export interface CheckoutBrowserEngine {
     readonly text?: string | undefined;
     readonly value?: string | undefined;
     readonly key?: string | undefined;
-    readonly confirmed?: boolean | undefined;
   }): Promise<{
     readonly ok: boolean;
     readonly url?: string | undefined;

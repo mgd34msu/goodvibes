@@ -14,6 +14,7 @@ import { answerForServer, FILES_HOST } from './git-over-http.ts';
 import { answerForSsh, ASKS_BY, joinSsh, sshScript } from './git-over-ssh.ts';
 import { readServerAddress, repositoriesFor, serverOf, withOtherName, withUsualName, type CommandRepositories } from './git-remotes.ts';
 import { OWN_SSH } from './git-ssh.ts';
+import { listWithout } from './no-proxy-list.ts';
 import { Arriving, MAX_HEAD_BYTES } from './pinned-http-request.ts';
 import { certificateFor, ownAuthority } from './local-certificate.ts';
 import { BadRequest, CLIENT, headerOf, headText, pausable, readHeaders, write, type HeaderLines } from './http-passthrough.ts';
@@ -197,12 +198,6 @@ function start(): Promise<number> {
   return listening;
 }
 
-/** The entries of a list like `NO_PROXY` that don't name any of these servers. */
-const withoutServers = (list: string, hosts: readonly string[]): string => list.split(/[\s,]+/).filter((entry) => {
-  const name = entry.toLowerCase().replace(/^\*?\./, '').replace(/:\d+$/, '');
-  return name !== '*' && !hosts.some((host) => host === name || host.endsWith(`.${name}`));
-}).join(',');
-
 const NO_PROXY = ['NO_PROXY', 'no_proxy'];
 const PROXIES = ['https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY', 'all_proxy', 'ALL_PROXY'];
 
@@ -252,8 +247,8 @@ function tellGit(env: Record<string, string>, { known, submodules, names, ownWay
   env['GIT_TERMINAL_PROMPT'] ??= '0';
   if (!namesGit && PROXIES.some((name) => env[name])) return;
   // What stands there goes before a proxy for one server.
-  const hosts = [...servers.map((server) => new URL(server).hostname.replace(/^\[|\]$/g, '')), FILES_HOST];
-  for (const name of NO_PROXY) if (env[name] !== undefined) env[name] = withoutServers(env[name], hosts);
+  const hosts = [...servers.map((server) => new URL(server).hostname), FILES_HOST];
+  for (const name of NO_PROXY) if (env[name] !== undefined) env[name] = listWithout(env[name], hosts);
 }
 
 /** Git has asked for a sign-in, and nobody was there. It speaks many languages, but only there it names a server without what follows. */

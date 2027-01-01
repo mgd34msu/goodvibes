@@ -23,7 +23,6 @@ import {
   yesNo,
   type JudgmentPort,
 } from '@goodvibes/judgment';
-import { discoverLocalOpenAiRuntimes } from '@goodvibes/sandbox';
 import {
   askEach,
   autonomousDispositionBattery,
@@ -965,35 +964,6 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
       await expect(testBat.run(port, { v: 1 })).rejects.toThrow();
     } finally {
       server.stop(true);
-    }
-  });
-
-  test('open local runtime discovery finds custom loopback endpoints without a closed provider allowlist', async () => {
-    const customServer = Bun.serve({
-      port: 0,
-      hostname: '127.0.0.1',
-      fetch(req) {
-        if (new URL(req.url).pathname === '/v1/models') {
-          return Response.json({ data: [{ id: 'my-custom-local-model-8b' }] });
-        }
-        return new Response('not found', { status: 404 });
-      },
-    });
-    try {
-      const found = await discoverLocalOpenAiRuntimes({
-        includeDefaults: false,
-        extraEndpoints: [
-          { id: 'my-rig', displayName: 'My Local Rig', baseUrl: `http://127.0.0.1:${customServer.port}/v1` },
-          // Duplicate normalized URL must be deduplicated cleanly
-          { baseUrl: `http://127.0.0.1:${customServer.port}/v1/` },
-        ],
-      });
-      expect(found.length).toBe(1);
-      expect(found[0]?.id).toBe('my-rig');
-      expect(found[0]?.reachable).toBe(true);
-      expect(found[0]?.models).toEqual(['my-custom-local-model-8b']);
-    } finally {
-      customServer.stop(true);
     }
   });
 

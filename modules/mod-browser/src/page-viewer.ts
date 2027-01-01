@@ -55,6 +55,7 @@ export class WatchedPage {
     private readonly pageId: string,
     private readonly onChanged: () => void,
     wake: (density: number) => Promise<boolean>,
+    private readonly goOn: (isUsed: boolean) => void,
   ) {
     this.cdp = host().requireCdp(pageId).cdp;
     const { cdp } = this;
@@ -128,7 +129,7 @@ export class WatchedPage {
     if (isUsed !== wasUsed) {
       void this.catchFiles();
       // So that the page shows its cursor, also when another page has the keyboard.
-      void this.cdp.send('Emulation.setFocusEmulationEnabled', { enabled: isUsed }).catch(() => {});
+      this.goOn(isUsed);
     }
     if (isUsed) this.readSoon();
   }

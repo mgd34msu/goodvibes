@@ -274,7 +274,7 @@ describe('Daemon storage, migrations, async reads, SSE replay, and online backup
         expect(res.ok).toBe(false);
       }
       expect(
-        (await rpc(daemon.url, daemon.token, 'settings.set', { key: 'events.retention.archiveEnabled', value: 'true' })).ok,
+        (await rpc(daemon.url, daemon.token, 'settings.set', { key: 'events.retention.archiveEnabled', value: 'weekly' })).ok,
       ).toBe(false);
       expect(
         (await rpc(daemon.url, daemon.token, 'settings.set', { key: 'events.retention.unknownKey', value: 123 })).ok,

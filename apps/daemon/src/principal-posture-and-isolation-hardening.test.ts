@@ -437,7 +437,6 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
     expect((await callRpc(daemon.url, wsAdminHeaders, 'phone.dispatch', { deviceId: 'dev1', command: 'ping' })).status).toBe(403);
     expect((await callRpc(daemon.url, wsAdminHeaders, 'mcp.apps.readResource', { serverName: 'srv', uri: 'ui://a' })).status).toBe(403);
     expect((await callRpc(daemon.url, wsAdminHeaders, 'plugins.invokeGatewayMethod', { method: 'op' })).status).toBe(403);
-    expect((await callRpc(daemon.url, wsAdminHeaders, 'providers.discoverLocal', { extraEndpoints: [{ baseUrl: 'http://127.0.0.1:9999' }] })).body['ok']).toBe(false);
 
     // Cross-workspace room & share link rejected
     expect((await callRpc(daemon.url, wsAdminHeaders, 'rooms.get', { roomId: roomB.room.id })).body['ok']).toBe(false);

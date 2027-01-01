@@ -21,8 +21,8 @@ import {
   checkConnection,
   connectionKeyName,
   listedProblem,
+  localEndpoints,
   nameStoredKey,
-  parseLocalEnvEndpoints,
   putConnection,
   readConnectionFile,
   removeConnection,
@@ -34,6 +34,7 @@ import {
   type NativeAgentDriver,
   type UncheckedAddress,
 } from '@goodvibes/driver-native';
+import type { EventSink } from '@goodvibes/kernel';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import { RESERVED_BUILTIN_PROVIDER_IDS } from '@goodvibes/tools-core';
 import { z } from 'zod';
@@ -75,10 +76,22 @@ type SharedConnection = z.infer<typeof SharedConnectionSchema>;
 
 const GONE = 'This connection is no longer there.';
 
-/** Whether GoodVibes itself, or the environment, has models or programs of this name. */
-export const isOwnName = (id: string): boolean => RESERVED_BUILTIN_PROVIDER_IDS.has(id)
+/** Whether GoodVibes itself, the environment or one of the `saved` model servers has models or programs of this name. */
+export const isOwnName = (id: string, saved?: readonly string[]): boolean => RESERVED_BUILTIN_PROVIDER_IDS.has(id)
   || DriverIdSchema.safeParse(id).success
-  || parseLocalEnvEndpoints(process.env).some((endpoint) => endpoint.id === id);
+  || localEndpoints(process.env, saved).some((endpoint) => endpoint.id === id);
+
+/** Addresses, also in one text with commas between them, or entries that hold one. */
+const SavedEndpointsSchema = z.union([
+  z.string().transform((text) => text.split(',')),
+  z.array(z.union([z.string(), z.object({ baseUrl: z.string() }).transform(({ baseUrl }) => baseUrl)]).catch('')),
+]);
+
+/** The model servers of one's own that are set in `providers.localEndpoints`. */
+export function savedEndpoints(sink: Pick<EventSink, 'getSetting'>): readonly string[] {
+  const saved = SavedEndpointsSchema.safeParse(sink.getSetting<unknown>('providers.localEndpoints', []));
+  return saved.success ? saved.data : [];
+}
 
 function entryIn(path: string, id: string): ConnectionEntry {
   const entry = readConnectionFile(path).entries.find((one) => one.id === id);

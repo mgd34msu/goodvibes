@@ -406,11 +406,9 @@ describe('mod-browser', () => {
       expect(cdpCalls.some((c) => c.method === 'Fetch.failRequest' && c.params['requestId'] === 'req-imds')).toBe(true);
       expect(cdpCalls.some((c) => c.method === 'Fetch.continueRequest' && c.params['requestId'] === 'req-ok')).toBe(true);
 
-      // P1-1 #6: actRef & raw click fail closed on destructive submit without judgmentPort; type refuses hidden
+      // P1-1 #6: type refuses hidden
       const snap = await ctrl.snapshotControls(page.pageId);
       expect(snap.controls.length).toBe(2);
-      await expect(ctrl.actRef(page.pageId, { ref: 'e1', action: 'click' })).rejects.toThrow(/irreversible/i);
-      await expect(ctrl.click(page.pageId, '#del')).rejects.toThrow(/irreversible/i);
       await expect(ctrl.type(page.pageId, '#hid', 'val')).rejects.toThrow(/hidden input/i);
 
       // P2-1: close() sends Target.closeTarget to avoid leaking Chromium tabs
@@ -418,118 +416,6 @@ describe('mod-browser', () => {
       await closeTargetReceived;
       expect(cdpCalls.some((c) => c.method === 'Target.closeTarget' || c.method === 'HTTP_CLOSE_TARGET')).toBe(true);
       void activeWs;
-    } finally {
-      server.stop(true);
-    }
-  });
-
-  test('non-form destructive actRef gate, and RPC confirmed passthrough', async () => {
-    // P1-5: Live CDP server that has non-form <button type="button">Delete account</button>
-    const currentHref = 'https://shop.example.test/settings';
-    const server = Bun.serve({
-      port: 0,
-      hostname: '127.0.0.1',
-      fetch(req, srv) {
-        const u = new URL(req.url);
-        if (u.pathname.startsWith('/json/new')) {
-          return Response.json({
-            id: 'T2',
-            webSocketDebuggerUrl: `ws://127.0.0.1:${srv.port}/devtools/page/T2`,
-          });
-        }
-        if (u.pathname === '/devtools/page/T2') {
-          if (srv.upgrade(req)) return undefined;
-          return new Response('upgrade failed', { status: 400 });
-        }
-        return Response.json({ ok: true });
-      },
-      websocket: {
-        message(ws, message) {
-          const frame = JSON.parse(String(message)) as { id: number; method: string; params?: Record<string, unknown> };
-          const replyEval = (val: unknown): void => {
-            ws.send(JSON.stringify({ id: frame.id, result: { result: { value: val } } }));
-          };
-          if (frame.method === 'Runtime.evaluate') {
-            const expr = String(frame.params?.['expression'] ?? '');
-            if (expr.includes('querySelectorAll') && expr.includes('controls')) {
-              replyEval(JSON.stringify({
-                title: 'Account Settings',
-                href: currentHref,
-                text: 'Settings',
-                controls: [
-                  // Non-form <button type="button"> (submits === false!) with destructive label
-                  { tag: 'button', role: 'button', inputType: 'button', name: 'Delete account', selector: '#non-form-del', inForm: false },
-                ],
-              }));
-              return;
-            }
-            if (expr.includes('document.body.innerText')) {
-              replyEval(JSON.stringify({ title: 'Login', text: 'Sign in', href: currentHref }));
-              return;
-            }
-            if (expr.includes('String(location.href')) {
-              replyEval(currentHref);
-              return;
-            }
-            if (expr.includes('JSON.stringify({ submits, label })')) {
-              replyEval(JSON.stringify({ submits: false, label: 'Delete account' }));
-              return;
-            }
-            if (expr.includes('el.tagName.toLowerCase()') && expr.includes('#non-form-del')) {
-              replyEval('button');
-              return;
-            }
-            replyEval(true);
-            return;
-          }
-          ws.send(JSON.stringify({ id: frame.id, result: {} }));
-        },
-      },
-    });
-
-    try {
-      const ctrl = new BrowserController(undefined, fetch, {
-        cdpBaseUrl: `http://127.0.0.1:${server.port}`,
-        dnsLookupFn: async () => [{ address: '93.184.216.34' }],
-      });
-
-      const page = await ctrl.open('https://shop.example.test/settings', 'sess-r2');
-
-      // Non-form <button type="button">Delete account</button> MUST be gated by actRef unless confirmed: true
-      const snap = await ctrl.snapshotControls(page.pageId);
-      expect(Boolean(snap.controls[0]?.submits)).toBe(false);
-      await expect(ctrl.actRef(page.pageId, { ref: 'e1', action: 'click' })).rejects.toThrow(/irreversible/i);
-
-      // Verify browser.actRef & browser.click RPC schemas accept and pass through `confirmed: true`
-      const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();
-      const mod = createBrowserModule(ctrl);
-      const mockCtx: ModuleContext = {
-        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
-        registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
-      };
-      await mod.setup(mockCtx);
-      const actConfirmed = (await rpcs.get('browser.actRef')!({
-        pageId: page.pageId,
-        ref: 'e1',
-        action: 'click',
-        confirmed: true,
-      })) as { ok: boolean };
-      expect(actConfirmed.ok).toBe(true);
-
-      await expect(rpcs.get('browser.click')!({
-        pageId: page.pageId,
-        selector: '#non-form-del',
-      })).rejects.toThrow(/irreversible/i);
-
-      const clickConfirmed = (await rpcs.get('browser.click')!({
-        pageId: page.pageId,
-        selector: '#non-form-del',
-        confirmed: true,
-      })) as { ok: boolean };
-      expect(clickConfirmed.ok).toBe(true);
-
-      ctrl.close(page.pageId);
     } finally {
       server.stop(true);
     }
@@ -1355,9 +1241,8 @@ describe('mod-browser', () => {
     }
   });
 
-  test('actRef press safety gate blocks omitted key on in-form input and Space on submit button before dispatching key events', async () => {
+  test('actRef press on a page that holds a card refuses an omitted key on in-form input and Space on submit button before dispatching key events', async () => {
     let keyEventsDispatched = 0;
-    let safetyCalls = 0;
 
     const server = Bun.serve({
       port: 0,
@@ -1442,28 +1327,14 @@ describe('mod-browser', () => {
       },
     });
 
-    const denyingPort = {
-      ask: async (req: { readonly questions?: Readonly<Record<string, unknown>> }, opts?: { readonly site?: string }) => {
-        if (opts?.site === 'mod-browser.action-safety' || (req.questions && 'safe_to_execute' in req.questions)) {
-          safetyCalls += 1;
-        }
-        return {
-          answers: {
-            safe_to_execute: { type: 'noul', noul: 0.02 },
-            field_kind: { type: 'choice', choice: 'normal', confidence: 0.99, probabilities: { normal: 0.99 } },
-          },
-          recordAction: () => {},
-        };
-      },
-    };
-
     try {
+      const guard = new DefaultCardFieldGuard();
       const ctrl = new BrowserController(undefined, fetch, {
         cdpBaseUrl: `http://127.0.0.1:${server.port}`,
         dnsLookupFn: async () => [{ address: '93.184.216.34' }],
-        judgmentPort: () => denyingPort as never,
+        cardFieldGuard: guard,
       });
-      const page = await ctrl.open('https://app.example.test/settings');
+      const page = await ctrl.open('https://app.example.test/settings', 'sess-press');
       const snap = await ctrl.snapshotControls(page.pageId);
       const emailRef = snap.controls.find((c) => c.selector === '#email-input')!;
       const submitRef = snap.controls.find((c) => c.selector === '#save-btn')!;
@@ -1475,23 +1346,21 @@ describe('mod-browser', () => {
       expect(isFormSubmittingAction(emailRef, 'press', ' ')).toBe(false);
       expect(isFormSubmittingAction(emailRef, 'press', 'Enter')).toBe(true);
 
-      // Omitting `key` defaults to 'Enter' and MUST be blocked by denying judgmentPort on an in-form <input>
+      // Omitting `key` defaults to 'Enter', which sends the form of an in-form <input>: not while the page holds a card
+      guard.arm('sess-press', page.pageId, ['0000111122223333']);
       await expect(
         ctrl.actRef(page.pageId, { ref: emailRef.ref, action: 'press' }),
       ).rejects.toThrow(/irreversible form submission/i);
 
-      // Pressing Space (' ') on a <button type="submit"> MUST also be blocked by denying judgmentPort
+      // Pressing Space (' ') on a <button type="submit"> sends it as well
       await expect(
         ctrl.actRef(page.pageId, { ref: submitRef.ref, action: 'press', key: ' ' }),
       ).rejects.toThrow(/irreversible form submission/i);
-
-      expect(safetyCalls).toBe(2);
       expect(keyEventsDispatched).toBe(0);
 
-      // Non-submitting key ('Tab') still dispatches cleanly without triggering the submit gate
+      // Non-submitting key ('Tab') still dispatches cleanly
       const tabRes = await ctrl.actRef(page.pageId, { ref: emailRef.ref, action: 'press', key: 'Tab' });
       expect(tabRes.ok).toBe(true);
-      expect(safetyCalls).toBe(2);
       expect(keyEventsDispatched).toBe(1);
 
       ctrl.close(page.pageId);
@@ -1527,24 +1396,9 @@ describe('mod-browser', () => {
           if (msg.method === 'Runtime.evaluate') {
             const expr = String(msg.params?.['expression'] ?? '');
             if (expr.includes('JSON.stringify({ submits, label })')) {
-              const isPayBtn = expr.includes('#pay-btn');
               ws.send(JSON.stringify({
                 id: msg.id,
-                result: {
-                  result: {
-                    value: JSON.stringify(
-                      isPayBtn
-                        ? {
-                            submits: true,
-                            label: `Pay order with card ${testPan} code ${testCvv}`,
-                          }
-                        : {
-                            submits: false,
-                            label: `Delete saved item with card ${testPan} code ${testCvv}`,
-                          },
-                    ),
-                  },
-                },
+                result: { result: { value: JSON.stringify({ submits: true, label: `Pay order with card ${testPan} code ${testCvv}` }) } },
               }));
               return;
             }
@@ -1574,12 +1428,6 @@ describe('mod-browser', () => {
     const inspectingPort = {
       ask: async (req: { readonly site?: string; readonly questions?: Readonly<Record<string, unknown>> }) => {
         capturedPrompts.push(JSON.stringify(req));
-        if (req.site === 'mod-browser.action-safety' || (req.questions && 'safe_to_execute' in req.questions)) {
-          return {
-            answers: { safe_to_execute: { type: 'noul', noul: 0.99 } },
-            recordAction: () => {},
-          };
-        }
         if (req.site === 'mod-browser.remediate' || (req.questions && 'remediation' in req.questions)) {
           return {
             answers: {
@@ -1621,7 +1469,7 @@ describe('mod-browser', () => {
     });
 
     try {
-      // P1 #2: browser.click & remediateFailure scrub live card PAN/CVV via scrubForPage before judgmentPort
+      // P1 #2: remediateFailure scrubs live card PAN/CVV via scrubForPage before judgmentPort
       const guard = new DefaultCardFieldGuard();
       const ctrl = new BrowserController(undefined, fetch, {
         cdpBaseUrl: `http://127.0.0.1:${server.port}`,
@@ -1633,15 +1481,13 @@ describe('mod-browser', () => {
       guard.arm('sess-r2-scrub', page.pageId, [testPan, testCvv]);
 
       // Regression and security verification tests
-      await expect(ctrl.click(page.pageId, '#pay-btn', { confirmed: true })).rejects.toThrow(/secret-contained page/i);
-      // Non-form destructive click & remediateFailure scrub live card PAN/CVV via scrubForPage before judgmentPort
-      await ctrl.click(page.pageId, '#delete-btn');
+      await expect(ctrl.click(page.pageId, '#pay-btn')).rejects.toThrow(/secret-contained page/i);
       const rem = await ctrl.remediateFailure(
         page.pageId,
         `Click failed on Pay ${testPan} with code ${testCvv}`,
       );
       expect(rem.evaluatedBy).toBe('system-one');
-      expect(capturedPrompts.length).toBe(2);
+      expect(capturedPrompts.length).toBe(1);
       const joined = capturedPrompts.join('\n');
       expect(joined).not.toContain(testPan);
       expect(joined).not.toContain(testCvv);
@@ -3015,8 +2861,8 @@ exec tail -f /dev/null
     expect(bySel.get('#img-submit')?.inputType).toBe('image');
     expect(bySel.get('#img-submit')?.name).toBe('Continue');
 
-    // Also verify BrowserController.click() blocks unconfirmed clicks on <button form="..."> and <input type="image">
-    // when session is exposed, while allowing non-submit <button type="button" form="..."> and confirmed clicks
+    // While the page holds a card, BrowserController.click() refuses <button form="..."> and <input type="image">, which send
+    // the form, and not <button type="button" form="...">. Without a card each of them is pressed.
     const clickElements: Record<string, ReturnType<typeof makeDomEl>> = {
       '#btn-form-attr': btnFormAttr,
       '#btn-form-non-submit': btnFormTypeButton,
@@ -3067,45 +2913,30 @@ exec tail -f /dev/null
       },
     });
     const exposure = new ExposureTracker();
-    let safetyBatteryCalls = 0;
-    const blockingJudgmentPort = {
-      ask: async () => {
-        safetyBatteryCalls += 1;
-        return {
-          answers: {
-            safe_to_execute: { type: 'noul', noul: 0.01 },
-          },
-          recordAction: () => {},
-        };
-      },
-    };
     try {
+      const guard = new DefaultCardFieldGuard();
       const ctrl = new BrowserController(exposure, fetch, {
         cdpBaseUrl: `http://127.0.0.1:${cdpServer.port}`,
-        cardFieldGuard: new DefaultCardFieldGuard(),
-        judgmentPort: () => blockingJudgmentPort as never,
+        cardFieldGuard: guard,
         dnsLookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
       });
       const page = await ctrl.open('https://shop.example.test/checkout', 'sess-r13-click');
+      guard.arm('sess-r13-click', page.pageId, ['0000111122223333']);
 
-      await expect(ctrl.click(page.pageId, '#btn-form-attr')).rejects.toThrow(/could not make sure that it can be undone/);
+      await expect(ctrl.click(page.pageId, '#btn-form-attr')).rejects.toThrow(/secret-contained page/);
       expect(btnFormAttr.wasClicked()).toBe(false);
-      expect(safetyBatteryCalls).toBe(1);
 
-      await expect(ctrl.click(page.pageId, '#img-submit')).rejects.toThrow(/could not make sure that it can be undone/);
+      await expect(ctrl.click(page.pageId, '#img-submit')).rejects.toThrow(/secret-contained page/);
       expect(inputImage.wasClicked()).toBe(false);
-      expect(safetyBatteryCalls).toBe(2);
 
-      // Non-submit button with form attribute is allowed without invoking submission safety check
       const nonSubmitRes = await ctrl.click(page.pageId, '#btn-form-non-submit');
       expect(nonSubmitRes.ok).toBe(true);
       expect(btnFormTypeButton.wasClicked()).toBe(true);
-      expect(safetyBatteryCalls).toBe(2);
 
-      // Explicit confirmation allows clicking <button form="..."> and <input type="image">
-      expect((await ctrl.click(page.pageId, '#btn-form-attr', { confirmed: true })).ok).toBe(true);
+      guard.disarm('sess-r13-click', page.pageId);
+      expect((await ctrl.click(page.pageId, '#btn-form-attr')).ok).toBe(true);
       expect(btnFormAttr.wasClicked()).toBe(true);
-      expect((await ctrl.click(page.pageId, '#img-submit', { confirmed: true })).ok).toBe(true);
+      expect((await ctrl.click(page.pageId, '#img-submit')).ok).toBe(true);
       expect(inputImage.wasClicked()).toBe(true);
 
       ctrl.close(page.pageId);
@@ -3467,11 +3298,11 @@ exec tail -f /dev/null
               const isBtn = expr.includes('#swap-btn');
               const payload = domMutated
                 ? (isBtn
-                  ? { tag: 'button', inForm: true, submits: true, label: 'Delete account permanently' }
-                  : { tag: 'input', inForm: true, submits: false, label: 'Confirm wire transfer' })
+                  ? { tag: 'button', inForm: true, submits: true, name: 'Delete account permanently', label: 'Delete account permanently' }
+                  : { tag: 'input', inForm: true, submits: false, name: 'Confirm wire transfer', label: 'Confirm wire transfer' })
                 : (isBtn
-                  ? { tag: 'button', inForm: false, submits: false, label: 'Cancel' }
-                  : { tag: 'input', inForm: false, submits: false, label: 'Notes' });
+                  ? { tag: 'button', inForm: false, submits: false, name: 'Cancel', label: 'Cancel' }
+                  : { tag: 'input', inForm: false, submits: false, name: 'Notes', label: 'Notes' });
               ws.send(JSON.stringify({ id: msg.id, result: { result: { value: JSON.stringify(payload) } } }));
               return;
             }
@@ -3570,16 +3401,15 @@ exec tail -f /dev/null
 
       // Finding 4: DOM-swap clickjacking on actRef click and press after benign snapshotControls!
       domMutated = true;
-      await expect(cdpCtrl.actRef(cdpPage.pageId, { ref: 'e1', action: 'click' })).rejects.toThrow(/irreversible/i);
+      await expect(cdpCtrl.actRef(cdpPage.pageId, { ref: 'e1', action: 'click' })).rejects.toThrow(/e1 was “Cancel” and is “Delete account permanently” now/);
       expect(clickDispatched).toBe(0);
 
-      await expect(cdpCtrl.actRef(cdpPage.pageId, { ref: 'e1', action: 'press', key: ' ' })).rejects.toThrow(/irreversible/i);
-      await expect(cdpCtrl.actRef(cdpPage.pageId, { ref: 'e2', action: 'press', key: 'Enter' })).rejects.toThrow(/irreversible/i);
+      await expect(cdpCtrl.actRef(cdpPage.pageId, { ref: 'e2', action: 'press', key: 'Enter' })).rejects.toThrow(/e2 was “Notes” and is “Confirm wire transfer” now/);
       expect(keyDispatched).toBe(0);
 
-      // Explicit confirmation allows both mutated actions
-      await cdpCtrl.actRef(cdpPage.pageId, { ref: 'e1', action: 'click', confirmed: true });
-      await cdpCtrl.actRef(cdpPage.pageId, { ref: 'e2', action: 'press', key: 'Enter', confirmed: true });
+      // Once the agent has been told, they are what it means
+      await cdpCtrl.actRef(cdpPage.pageId, { ref: 'e1', action: 'click' });
+      await cdpCtrl.actRef(cdpPage.pageId, { ref: 'e2', action: 'press', key: 'Enter' });
       expect(clickDispatched).toBe(1);
       expect(keyDispatched).toBe(1);
 
@@ -3620,7 +3450,7 @@ exec tail -f /dev/null
     }
   });
 
-  test('(Finding 2): actRef re-gates on live-DOM label drift and live submits escalation for both click and press', async () => {
+  test('(Finding 2): a control with another name or another effect than the one that was let through is not used', async () => {
     let searchLabel = 'Search';
     let closeSubmits = false;
     let clickDispatched = 0;
@@ -3663,11 +3493,15 @@ exec tail -f /dev/null
               return;
             }
             if (expr.includes('const tag = el.tagName.toLowerCase()') && expr.includes('"#search-btn"')) {
-              reply(JSON.stringify({ tag: 'button', inForm: true, submits: true, label: searchLabel }));
+              reply(JSON.stringify({ tag: 'button', inForm: true, submits: true, name: searchLabel, label: searchLabel }));
+              return;
+            }
+            if (expr.includes('JSON.stringify({ submits, label })')) {
+              reply(JSON.stringify({ tag: 'button', inForm: true, submits: true, name: searchLabel, label: searchLabel }));
               return;
             }
             if (expr.includes('const tag = el.tagName.toLowerCase()') && expr.includes('"#close-btn"')) {
-              reply(JSON.stringify({ tag: 'button', inForm: closeSubmits, submits: closeSubmits, label: 'Close' }));
+              reply(JSON.stringify({ tag: 'button', inForm: closeSubmits, submits: closeSubmits, name: 'Close', label: 'Close' }));
               return;
             }
             if (expr.includes('el.click()')) {
@@ -3689,69 +3523,39 @@ exec tail -f /dev/null
     });
 
     try {
-      // Case 1: Without judgmentPort, snapshot had submitting benign "Search" (gatedBySnapshot=true passed),
-      // then DOM drifts label to "Delete Account" before click/press -> MUST block!
-      const ctrlNoPort = new BrowserController(undefined, fetch, {
+      const guard = new DefaultCardFieldGuard();
+      const ctrl = new BrowserController(undefined, fetch, {
         cdpBaseUrl: `http://127.0.0.1:${server.port}`,
         dnsLookupFn: async () => [{ address: '93.184.216.34' }],
+        cardFieldGuard: guard,
       });
-      const page1 = await ctrlNoPort.open('https://shop.example.test/form', 'sess-r16-1');
-      await ctrlNoPort.snapshotControls(page1.pageId);
+      const page = await ctrl.open('https://shop.example.test/form', 'sess-r16');
+      await ctrl.snapshotControls(page.pageId);
 
+      // "Search" was let through and is "Delete Account" by now: neither the click nor the selector of it presses that
       searchLabel = 'Delete Account';
-      await expect(ctrlNoPort.actRef(page1.pageId, { ref: 'e1', action: 'click' })).rejects.toThrow(/irreversible/i);
-      await expect(ctrlNoPort.actRef(page1.pageId, { ref: 'e1', action: 'press', key: 'Enter' })).rejects.toThrow(/irreversible/i);
-      await expect(ctrlNoPort.actRef(page1.pageId, { ref: 'e1', action: 'press', key: ' ' })).rejects.toThrow(/irreversible/i);
-      expect(clickDispatched).toBe(0);
-      expect(keyDispatched).toBe(0);
-      ctrlNoPort.close(page1.pageId);
-
-      // Case 2: With judgmentPort that approves "Search" but rejects "Delete Account" and live-submitting "Close"
-      const judgedLabels: string[] = [];
-      const mockPort = {
-        async ask(req: { readonly prompt?: string; readonly input?: Record<string, unknown>; readonly context?: Record<string, unknown> }) {
-          const serialized = JSON.stringify(req);
-          judgedLabels.push(serialized);
-          const allow = serialized.includes('Search') && !serialized.includes('Delete Account') && !serialized.includes('Close');
-          return {
-            answers: {
-              safe_to_execute: { type: 'noul', noul: allow ? 0.99 : 0.01 },
-            },
-            recordAction: () => {},
-          };
-        },
-      };
-      const ctrlPort = new BrowserController(undefined, fetch, {
-        cdpBaseUrl: `http://127.0.0.1:${server.port}`,
-        dnsLookupFn: async () => [{ address: '93.184.216.34' }],
-        judgmentPort: () => mockPort as never,
-      });
-      const page2 = await ctrlPort.open('https://shop.example.test/form', 'sess-r16-2');
-      await ctrlPort.snapshotControls(page2.pageId);
-
-      // Snapshot approved "Search", live DOM drifted to "Delete Account" -> must re-evaluate against live label and block!
-      searchLabel = 'Delete Account';
-      await expect(ctrlPort.actRef(page2.pageId, { ref: 'e1', action: 'click' })).rejects.toThrow(/irreversible/i);
-      await expect(ctrlPort.actRef(page2.pageId, { ref: 'e1', action: 'press', key: 'Enter' })).rejects.toThrow(/irreversible/i);
-      expect(judgedLabels.some((s) => s.includes('Delete Account'))).toBe(true);
-      expect(clickDispatched).toBe(0);
-      expect(keyDispatched).toBe(0);
-
-      // Snapshot had non-submitting "Close", live DOM flips submits=true -> must gate and block!
-      closeSubmits = true;
-      await expect(ctrlPort.actRef(page2.pageId, { ref: 'e2', action: 'click' })).rejects.toThrow(/irreversible/i);
+      await expect(ctrl.actRef(page.pageId, { ref: 'e1', action: 'click' })).rejects.toThrow(/e1 was “Search” and is “Delete Account” now/);
+      searchLabel = 'Delete all';
+      await expect(ctrl.click(page.pageId, '#search-btn')).rejects.toThrow(/e1 was “Delete Account” and is “Delete all” now/);
       expect(clickDispatched).toBe(0);
 
-      // Explicit confirmation allows non-order destructive action ("Delete Account")
-      await ctrlPort.actRef(page2.pageId, { ref: 'e1', action: 'click', confirmed: true });
+      // With the new name told, it is pressed
+      await ctrl.actRef(page.pageId, { ref: 'e1', action: 'click' });
       expect(clickDispatched).toBe(1);
 
-      // Regression and security verification tests
+      // An order stays with the payment tools, whatever the button was called before
       searchLabel = 'Place Order';
-      await expect(ctrlPort.actRef(page2.pageId, { ref: 'e1', action: 'click', confirmed: true })).rejects.toThrow(/order placement/i);
-      await expect(ctrlPort.actRef(page2.pageId, { ref: 'e1', action: 'press', key: 'Enter', confirmed: true })).rejects.toThrow(/order placement/i);
+      await expect(ctrl.actRef(page.pageId, { ref: 'e1', action: 'click' })).rejects.toThrow(/is “Place Order” now/);
+      await expect(ctrl.actRef(page.pageId, { ref: 'e1', action: 'click' })).rejects.toThrow(/order placement/i);
+      await expect(ctrl.actRef(page.pageId, { ref: 'e1', action: 'press', key: 'Enter' })).rejects.toThrow(/order placement/i);
+
+      // "Close" sends the form by now, and the page holds a card
+      closeSubmits = true;
+      guard.arm('sess-r16', page.pageId, ['0000111122223333']);
+      await expect(ctrl.actRef(page.pageId, { ref: 'e2', action: 'click' })).rejects.toThrow(/secret-contained page/i);
       expect(clickDispatched).toBe(1);
-      ctrlPort.close(page2.pageId);
+      expect(keyDispatched).toBe(0);
+      ctrl.close(page.pageId);
     } finally {
       server.stop(true);
     }
@@ -3833,7 +3637,7 @@ exec tail -f /dev/null
     }
   });
 
-  test('order-submission detector (multilingual + saved-card 1-click + post-fillCard containment) blocks click/actRef/press even with confirmed:true while submitApprovedCheckoutRef succeeds', async () => {
+  test('order-submission detector (multilingual + saved-card 1-click + post-fillCard containment) blocks click/actRef/press while submitApprovedCheckoutRef succeeds', async () => {
     // 1. Direct placesOrder parity tests (English + DE/FR/ES/IT/NL/PT + link Checkout now exemption)
     for (const phrase of [
       'Place Order',
@@ -3992,26 +3796,26 @@ exec tail -f /dev/null
       const page = await ctrl.open('https://shop.example.test/checkout', 'sess-r19');
       await ctrl.snapshotControls(page.pageId);
 
-      // Saved-card 1-click buy buttons MUST be unconditionally blocked across ALL public surfaces, even with confirmed: true!
+      // Saved-card 1-click buy buttons MUST be unconditionally blocked across ALL public surfaces!
       for (const [ref, sel] of [
         ['e1', '#place-order'],
         ['e2', '#buy-now'],
         ['e3', '#pay-999'],
         ['e4', '#jetzt-kaufen'],
       ] as const) {
-        await expect(rpcs.get('browser.actRef')!({ pageId: page.pageId, ref, action: 'click', confirmed: true })).rejects.toThrow(/order placement/i);
-        await expect(rpcs.get('browser.click')!({ pageId: page.pageId, selector: sel, confirmed: true })).rejects.toThrow(/order placement/i);
+        await expect(rpcs.get('browser.actRef')!({ pageId: page.pageId, ref, action: 'click' })).rejects.toThrow(/order placement/i);
+        await expect(rpcs.get('browser.click')!({ pageId: page.pageId, selector: sel })).rejects.toThrow(/order placement/i);
         await expect(tools.get('browser_act')!({ pageId: page.pageId, ref, action: 'click' })).rejects.toThrow(/order placement/i);
         await expect(tools.get('browser_click')!({ pageId: page.pageId, selector: sel })).rejects.toThrow(/order placement/i);
       }
 
-      // Pressing Enter inside a form whose default submit button is "Place Order" MUST be blocked even with confirmed: true!
-      await expect(rpcs.get('browser.actRef')!({ pageId: page.pageId, ref: 'e6', action: 'press', key: 'Enter', confirmed: true })).rejects.toThrow(/order placement/i);
+      // Pressing Enter inside a form whose default submit button is "Place Order" MUST be blocked!
+      await expect(rpcs.get('browser.actRef')!({ pageId: page.pageId, ref: 'e6', action: 'press', key: 'Enter' })).rejects.toThrow(/order placement/i);
 
       // Post-fillCard secret containment MUST unconditionally block ANY submitting click/actRef/press (even generic "Continue")!
       guard.arm('sess-r19', page.pageId, [['4111', '1111', '1111', '1111'].join(''), '947']);
-      await expect(rpcs.get('browser.actRef')!({ pageId: page.pageId, ref: 'e5', action: 'click', confirmed: true })).rejects.toThrow(/secret-contained page/i);
-      await expect(rpcs.get('browser.click')!({ pageId: page.pageId, selector: '#generic-submit', confirmed: true })).rejects.toThrow(/secret-contained page/i);
+      await expect(rpcs.get('browser.actRef')!({ pageId: page.pageId, ref: 'e5', action: 'click' })).rejects.toThrow(/secret-contained page/i);
+      await expect(rpcs.get('browser.click')!({ pageId: page.pageId, selector: '#generic-submit' })).rejects.toThrow(/secret-contained page/i);
       await expect(tools.get('browser_act')!({ pageId: page.pageId, ref: 'e5', action: 'press', key: 'Enter' })).rejects.toThrow(/secret-contained page/i);
       expect(clickedSelectors).toEqual([]);
       expect(pressedKeys).toEqual([]);
@@ -4261,21 +4065,6 @@ exec tail -f /dev/null
       selectors: ['#saved-buy > span.sub'],
     });
 
-    const delBtn = makeEl({
-      tagName: 'BUTTON',
-      id: 'del-btn',
-      attrs: { type: 'button' },
-      innerText: 'Delete Account',
-    });
-    makeEl({
-      tagName: 'SPAN',
-      id: 'del-inner',
-      attrs: { class: 'del-inner' },
-      innerText: 'Go',
-      parent: delBtn,
-      selectors: ['#del-btn > span.del-inner'],
-    });
-
     const server = Bun.serve({
       port: 0,
       hostname: '127.0.0.1',
@@ -4405,39 +4194,34 @@ exec tail -f /dev/null
         'label[for="checkout-go"]',
         '#saved-buy > span.sub',
       ]) {
-        await expect(rpcs.get('browser.click')!({ pageId: page.pageId, selector: sel, confirmed: true })).rejects.toThrow(/order placement/i);
+        await expect(rpcs.get('browser.click')!({ pageId: page.pageId, selector: sel })).rejects.toThrow(/order placement/i);
         await expect(tools.get('browser_click')!({ pageId: page.pageId, selector: sel })).rejects.toThrow(/order placement/i);
       }
 
       // Nested interactive [role="button"] inside <button type="submit">Place Order</button> blocked via actRef!
       await expect(
-        rpcs.get('browser.actRef')!({ pageId: page.pageId, ref: 'e1', action: 'click', confirmed: true }),
+        rpcs.get('browser.actRef')!({ pageId: page.pageId, ref: 'e1', action: 'click' }),
       ).rejects.toThrow(/order placement/i);
-
-      // Descendant click inside destructive non-order button requires confirmation
-      await expect(
-        rpcs.get('browser.click')!({ pageId: page.pageId, selector: '#del-btn > span.del-inner' }),
-      ).rejects.toThrow(/irreversible/i);
 
       // --- P2-1: keyCanSubmit blocks NumpadEnter / Control+Enter / enter on order-form input AND Space on saved-card order button ---
       for (const key of ['NumpadEnter', 'Control+Enter', 'enter', 'Return']) {
         await expect(
-          rpcs.get('browser.actRef')!({ pageId: page.pageId, ref: 'e2', action: 'press', key, confirmed: true }),
+          rpcs.get('browser.actRef')!({ pageId: page.pageId, ref: 'e2', action: 'press', key }),
         ).rejects.toThrow(/order placement/i);
       }
       await expect(
-        rpcs.get('browser.actRef')!({ pageId: page.pageId, ref: 'e4', action: 'press', key: 'Space', confirmed: true }),
+        rpcs.get('browser.actRef')!({ pageId: page.pageId, ref: 'e4', action: 'press', key: 'Space' }),
       ).rejects.toThrow(/order placement/i);
 
       // --- P1-1 + P2-1 on secret-contained page (non-order "Continue" submit via child span, <label for>, and Space/NumpadEnter/Control+Enter/enter) ---
       guard.arm('sess-r20-opener', page.pageId, ['0000111122223333', '742']);
       for (const sel of ['#generic-submit > span.inner', 'label[for="generic-submit"]']) {
-        await expect(rpcs.get('browser.click')!({ pageId: page.pageId, selector: sel, confirmed: true })).rejects.toThrow(/secret-contained page/i);
+        await expect(rpcs.get('browser.click')!({ pageId: page.pageId, selector: sel })).rejects.toThrow(/secret-contained page/i);
         await expect(tools.get('browser_click')!({ pageId: page.pageId, selector: sel })).rejects.toThrow(/secret-contained page/i);
       }
       for (const key of ['NumpadEnter', 'Space', 'Control+Enter', 'enter']) {
         await expect(
-          rpcs.get('browser.actRef')!({ pageId: page.pageId, ref: 'e3', action: 'press', key, confirmed: true }),
+          rpcs.get('browser.actRef')!({ pageId: page.pageId, ref: 'e3', action: 'press', key }),
         ).rejects.toThrow(/secret-contained page/i);
       }
 
@@ -6146,7 +5930,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       const promoRef = snap.controls.find((c) => c.selector.includes('#promo'))!.ref;
 
       await expect(
-        ctrl.actRef(page.pageId, { ref: promoRef, action: 'press', key: 'Enter', confirmed: true }),
+        ctrl.actRef(page.pageId, { ref: promoRef, action: 'press', key: 'Enter' }),
       ).rejects.toThrow(/order placement/i);
       expect(dispatchedKey).toBe(false);
     } finally {
@@ -6634,7 +6418,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       const buyRef = snap.controls.find((c) => c.selector.includes('#buy'))!.ref;
       let errMsg = '';
       try {
-        await ctrl.actRef(page.pageId, { ref: buyRef, action: 'click', confirmed: true });
+        await ctrl.actRef(page.pageId, { ref: buyRef, action: 'click' });
       } catch (err) {
         errMsg = err instanceof Error ? err.message : String(err);
       }

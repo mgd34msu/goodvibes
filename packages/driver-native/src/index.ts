@@ -119,11 +119,11 @@ import {
   isAbortLikeError,
   isTruncatedStopReason,
   isUnresolvedSecretRef,
+  localEndpoints,
   lookupCredential,
   lookupCredentialAsync,
   makerOf,
   MAX_COMPLETION_REPAIR_ROUNDS,
-  parseLocalEnvEndpoints,
   parseProviderModel,
   raceHookWithAbort,
   stripProviderPrefix,
@@ -221,15 +221,15 @@ export {
   failToolCallsFromTruncatedMessage,
   isTruncatedStopReason,
   isUnresolvedSecretRef,
+  localEndpoints,
   lookupCredential,
   lookupCredentialAsync,
-  parseLocalEnvEndpoints,
   parseProviderModel,
   qualifyDiscoveredModelId,
   type AboutTurn,
   type ConversationMessage,
   type FetchLike,
-  type LocalEnvEndpointSpec,
+  type LocalEndpoint,
   type NativeDriverSession,
   type NativeProviderEndpoint,
   type NativeProviderKind,
@@ -347,6 +347,8 @@ export interface NativeDriverOptions extends KeySources {
   /** Optional proactive auto-compaction threshold percentage (`10..95`, or fraction `0.10..0.95`), or live getter. */
   readonly autoCompactThresholdPercent?: number | (() => number | undefined) | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  /** The addresses of model servers of one's own that are set beside those in `GOODVIBES_LOCAL_ENDPOINTS`. */
+  readonly savedEndpoints?: (() => readonly string[]) | undefined;
   readonly onPreCompact?: ((ctx: {
     readonly sessionId: string;
     readonly strategy: CompactionStrategy;
@@ -483,6 +485,7 @@ export class NativeAgentDriver implements AgentDriver {
       listProvidersAsync: () => listProvidersWithStatusAsync(this.discoveryContext()),
       discoverProviderModels: (pid, signal) => this.discoverProviderModels(pid, signal),
       env: options.env,
+      savedEndpoints: options.savedEndpoints,
       ...(options.secretResolver ? { secretResolver: options.secretResolver } : {}),
       ...(options.secretResolverAsync ? { secretResolverAsync: options.secretResolverAsync } : {}),
       fetchImpl: options.fetchImpl,
@@ -685,6 +688,7 @@ export class NativeAgentDriver implements AgentDriver {
   private discoveryContext(): ProviderDiscoveryContext {
     return {
       env: this.options.env,
+      savedEndpoints: this.options.savedEndpoints,
       customProvidersPath: this.options.customProvidersPath,
       resolveEndpoint: this.options.resolveEndpoint,
       secretResolver: this.options.secretResolver,
@@ -787,22 +791,19 @@ export class NativeAgentDriver implements AgentDriver {
     this.modelCatalog.inputs.list(listed.flatMap(({ id: model, about }) => (about ? [[`${id}/${model}`, about] as const] : [])));
   }
 
-  /** Return lowercased IDs of configured custom providers (including GOODVIBES_LOCAL_ENDPOINTS) for prefix parsing. */
-  private getCustomProviderIds(): ReadonlySet<string> {
-    const env = this.options.env ?? process.env;
-    return new Set([
-      ...this.loadCustomProviders().map((p) => p.id.toLowerCase()),
-      ...parseLocalEnvEndpoints(env).map((e) => e.id),
-    ]);
+  /** The ids of the model servers of one's own that are only known by their address. */
+  private ownServerIds(): readonly string[] {
+    return localEndpoints(this.options.env ?? process.env, this.options.savedEndpoints?.()).map((e) => e.id);
   }
 
-  /** Return lowercased IDs of local-only custom providers and GOODVIBES_LOCAL_ENDPOINTS for unpriced billing. */
+  /** What can stand before the name of a model beside the providers that GoodVibes knows. */
+  private getCustomProviderIds(): ReadonlySet<string> {
+    return new Set([...this.loadCustomProviders().map((p) => p.id.toLowerCase()), ...this.ownServerIds()]);
+  }
+
+  /** Those of them that cost nothing, because they run on a computer of one's own. */
   private getLocalProviderIds(): ReadonlySet<string> {
-    const env = this.options.env ?? process.env;
-    return new Set([
-      ...this.loadCustomProviders().filter((p) => p.localOnly).map((p) => p.id.toLowerCase()),
-      ...parseLocalEnvEndpoints(env).map((e) => e.id),
-    ]);
+    return new Set([...this.loadCustomProviders().filter((p) => p.localOnly).map((p) => p.id.toLowerCase()), ...this.ownServerIds()]);
   }
 
   /** What models cost: as the user says, as their provider says, as the downloaded list says. */

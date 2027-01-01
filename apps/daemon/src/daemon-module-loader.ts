@@ -98,6 +98,7 @@ import type {
 import { registerDeviceAddressRpc } from './device-addresses.ts';
 import { createRepositoryFinder, forgeAddresses } from './forge-addresses.ts';
 import { resolveEffectiveStepUpScope } from './http/shared.ts';
+import { whyNoWebApp } from './http/web-page.ts';
 import { afterKeys, fetchKeys, READ_AT_ONCE } from './key-prefetch.ts';
 import { namesInEnvironment } from './environment-keys.ts';
 import { MailNotices } from './mail-notices.ts';
@@ -1016,6 +1017,7 @@ export function populateOptInCatalog(deps: {
     onDevicePaired: () => {
       authoritySync.syncClusterDevices();
     },
+    whyNoWebApp: () => whyNoWebApp(options.webDistDir),
     // What they may do can be different now.
     onDevicesOfGroup: () => { auth.invalidateAuthCache(); },
     onDeviceRevoked: (deviceId, authKind) => {
@@ -1256,8 +1258,6 @@ export function populateOptInCatalog(deps: {
     projectHere: daemonCtx.projectHere,
     isNeverRun: (command, workspaceRoot, stop) => policy.checkNeverRunAside(command, workspaceRoot, stop),
     isProgramNeverRun: (path) => policy.checkNeverRun(path) !== undefined,
-    runsWithoutAsking: (sessionId) => policy.runsLikeMax(engine.permissionModeOf(sessionId), engine.effectiveAutonomyLevel(sessionId))
-      && !(sessionId && engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other'),
   })) {
     builtinOptInIds.add(entry.manifest.id);
     optInMap.set(entry.manifest.id, entry);

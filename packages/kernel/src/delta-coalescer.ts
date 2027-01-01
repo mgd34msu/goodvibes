@@ -149,6 +149,13 @@ export class StreamingDeltaCoalescer {
       event.assistantMessageId,
       event.type,
     );
+    const flush = (): void => {
+      try {
+        callbacks.onDurableFlushDue();
+      } catch {
+        // While nothing can be written, as on a full disk, the text stays here and goes with what is stored next.
+      }
+    };
     // Text and thinking keep the order they came in: what is waiting of the one goes out before the other.
     const otherKey = makeSinkStreamKey(
       resolvedSessionId,
@@ -160,7 +167,7 @@ export class StreamingDeltaCoalescer {
     // Stored rows are in the order each kind first came, so only going back to the first of the two needs a flush.
     if (this.pendingDurable.has(otherKey) && this.pendingDurable.has(key)) {
       const first = [...this.pendingDurable.keys()].find((k) => k === key || k === otherKey);
-      if (first === key) callbacks.onDurableFlushDue();
+      if (first === key) flush();
     }
 
     const offset = event.offset ?? this.deltaOffsets.get(key) ?? 0;
@@ -236,13 +243,6 @@ export class StreamingDeltaCoalescer {
       }
     }
 
-    const flush = (): void => {
-      try {
-        callbacks.onDurableFlushDue();
-      } catch {
-        // Retain pendingDurable on transient SQLite errors; next boundary/timer will retry
-      }
-    };
     // Text and thinking stand in one row.
     const written = nextEnd + (this.deltaOffsets.get(otherKey) ?? 0);
     const pauseMs = written / DURABLE_CHARS_PER_PAUSE_MS;
@@ -261,7 +261,7 @@ export class StreamingDeltaCoalescer {
       currentDurable
       && currentDurable.delta.length >= Math.max(DURABLE_DELTA_FLUSH_MAX_CHARS, written / DURABLE_DELTA_FLUSH_SHARE)
     ) {
-      callbacks.onDurableFlushDue();
+      flush();
       return;
     }
 

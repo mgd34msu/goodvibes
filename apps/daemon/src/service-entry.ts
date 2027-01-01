@@ -212,11 +212,22 @@ export async function findServiceFile(kind: ServiceManager): Promise<ServiceFile
   return { path, ...(isPlainFile(usual) ? { unread: usual } : {}) };
 }
 
-/** Deletes an entry that systemd doesn't read, with the link that says when it is started. */
+/** The data folder that an entry of systemd names, when systemd itself can't be asked. */
+export function dataDirIn(unit: string): string {
+  const variables = readFileSync(unit, 'utf8').split('\n')
+    .flatMap((line) => wordsOf(/^\s*Environment=(.*)$/.exec(line)?.[1]?.replaceAll('%%', '%') ?? ''));
+  return valueOf(variables, 'GOODVIBES_HOME') ?? usualDataDir();
+}
+
+/** Deletes an entry, with the link that says when systemd starts it. */
+export function dropEntry(path: string): void {
+  rmSync(join(dirname(path), 'default.target.wants', SYSTEMD_UNIT), { force: true });
+  rmSync(path, { force: true });
+}
+
+/** Deletes an entry that systemd doesn't read. */
 export function dropUnreadEntry({ unread }: ServiceFile): void {
-  if (unread === undefined) return;
-  rmSync(join(dirname(unread), 'default.target.wants', SYSTEMD_UNIT), { force: true });
-  rmSync(unread, { force: true });
+  if (unread !== undefined) dropEntry(unread);
 }
 
 /** Brings an entry that systemd doesn't read to where it does. Says whether there was something to do. */

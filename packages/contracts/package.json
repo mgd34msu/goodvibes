@@ -236,6 +236,10 @@
       "types": "./src/triggers.ts",
       "default": "./src/triggers.ts"
     },
+    "./unexpected-errors": {
+      "types": "./src/unexpected-errors.ts",
+      "default": "./src/unexpected-errors.ts"
+    },
     "./usage": {
       "types": "./src/usage.ts",
       "default": "./src/usage.ts"

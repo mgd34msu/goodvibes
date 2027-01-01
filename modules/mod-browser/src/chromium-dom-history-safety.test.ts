@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { readHistory } from '@goodvibes/browser-history';
-import type { JudgmentPort } from '@goodvibes/judgment';
 import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import {
   BrowserController,
@@ -245,7 +244,7 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
         { index: 1, value: 'CA', text: 'Canada' },
       ],
       selectedIndex: 0,
-      getAttribute: (k: string) => (k === 'id' ? 'country' : null),
+      getAttribute: (k: string) => (k === 'id' ? 'country' : k === 'aria-label' ? 'Country' : null),
       hasAttribute: (k: string) => k === 'id',
       closest: () => null,
       focus: () => {},
@@ -356,7 +355,7 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
       click: () => { iconClicks += 1; },
     };
 
-    // 2. Shadow DOM assignedSlot: light-DOM <span id="slot-child">Continue</span> -> <slot> -> shadow <button type="submit" aria-label="Delete account permanently"> -> shadow <form>
+    // 2. Shadow DOM assignedSlot: light-DOM <span id="slot-child">Continue</span> -> <slot> -> shadow <button type="submit" aria-label="Buy now"> -> shadow <form>
     const shadowForm: Record<string, unknown> = {
       tagName: 'FORM',
       nodeType: 1,
@@ -371,7 +370,7 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
       form: shadowForm,
       parentElement: shadowForm,
       textContent: '',
-      getAttribute: (k: string) => (k === 'type' ? 'submit' : k === 'aria-label' ? 'Delete account permanently' : null),
+      getAttribute: (k: string) => (k === 'type' ? 'submit' : k === 'aria-label' ? 'Buy now' : null),
       hasAttribute: (k: string) => k === 'type' || k === 'aria-label',
       closest: (sel: string) => (sel === 'form' ? shadowForm : null),
     };
@@ -432,9 +431,9 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
       await expect(ctrl.actRef(page.pageId, { ref: 'e1', action: 'click' })).rejects.toThrow(/order placement/i);
       expect(iconClicks).toBe(0);
 
-      // Slotted light-DOM child inside shadow <button type="submit" aria-label="Delete account permanently"> MUST be blocked
-      await expect(ctrl.click(page.pageId, '#slot-child')).rejects.toThrow(/irreversible/i);
-      await expect(ctrl.actRef(page.pageId, { ref: 'e2', action: 'click' })).rejects.toThrow(/irreversible/i);
+      // Slotted light-DOM child inside shadow <button type="submit" aria-label="Buy now"> MUST be blocked
+      await expect(ctrl.click(page.pageId, '#slot-child')).rejects.toThrow(/order placement/i);
+      await expect(ctrl.actRef(page.pageId, { ref: 'e2', action: 'click' })).rejects.toThrow(/order placement/i);
       expect(slottedClicks).toBe(0);
 
       ctrl.close(page.pageId);
@@ -443,32 +442,32 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
     }
   });
 
-  test('M-1: actRef(press Enter) inspects formSubmitLabel for destructive refusal and passes it to browserActionSafetyBattery', async () => {
+  test('M-1: actRef(press Enter) reads the button that the key presses, and refuses when that places an order', async () => {
     let keyEvents = 0;
-    const deleteSubmitBtn: Record<string, unknown> = {
+    const orderBtn: Record<string, unknown> = {
       tagName: 'BUTTON',
       nodeType: 1,
-      textContent: 'Delete account',
+      textContent: 'Place order',
       getAttribute: (k: string) => (k === 'type' ? 'submit' : null),
       hasAttribute: (k: string) => k === 'type',
     };
-    const deleteForm: Record<string, unknown> = {
+    const orderForm: Record<string, unknown> = {
       tagName: 'FORM',
       nodeType: 1,
-      elements: [deleteSubmitBtn],
-      querySelectorAll: () => [deleteSubmitBtn],
-      querySelector: () => deleteSubmitBtn,
+      elements: [orderBtn],
+      querySelectorAll: () => [orderBtn],
+      querySelector: () => orderBtn,
     };
-    deleteSubmitBtn['form'] = deleteForm;
+    orderBtn['form'] = orderForm;
     const confirmInput: Record<string, unknown> = {
       tagName: 'INPUT',
       nodeType: 1,
       id: 'confirm',
       type: 'text',
-      form: deleteForm,
+      form: orderForm,
       getAttribute: (k: string) => (k === 'id' || k === 'name' ? 'confirm' : k === 'type' ? 'text' : null),
       hasAttribute: (k: string) => k === 'id' || k === 'name' || k === 'type',
-      closest: (sel: string) => (sel === 'form' ? deleteForm : null),
+      closest: (sel: string) => (sel === 'form' ? orderForm : null),
       focus: () => {},
       dispatchEvent: () => { keyEvents += 1; return true; },
     };
@@ -487,55 +486,17 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
     }));
 
     try {
-      // 1. Without judgmentPort: fail-closed destructive submit block catches formSubmitLabel "Delete account"
-      const ctrlNoPort = new BrowserController(undefined, fetch, {
+      const ctrl = new BrowserController(undefined, fetch, {
         cdpBaseUrl: `http://127.0.0.1:${server.port}`,
         dnsLookupFn: async () => [{ address: '93.184.216.34' }],
       });
-      const page1 = await ctrlNoPort.open('https://shop.example.test/settings', 'sess-m1-noport');
-      await ctrlNoPort.snapshotControls(page1.pageId);
+      const page = await ctrl.open('https://shop.example.test/checkout', 'sess-m1');
+      await ctrl.snapshotControls(page.pageId);
       await expect(
-        ctrlNoPort.actRef(page1.pageId, { ref: 'e1', action: 'press', key: 'Enter' }),
-      ).rejects.toThrow(/Delete account/i);
+        ctrl.actRef(page.pageId, { ref: 'e1', action: 'press', key: 'Enter' }),
+      ).rejects.toThrow(/order placement/i);
       expect(keyEvents).toBe(0);
-      ctrlNoPort.close(page1.pageId);
-
-      // 2. With judgmentPort: even if the LLM approves the benign input label "confirm" during
-      // snapshot gating, the live-DOM phase MUST invoke browserActionSafetyBattery with
-      // formSubmitLabel "Delete account" and block submission!
-      const seenSubjects: string[] = [];
-      const mockPort = {
-        model: 'test-model',
-        async ask(req: { readonly subject?: unknown; readonly context?: unknown; readonly questions?: unknown }) {
-          const serialized = JSON.stringify(req);
-          seenSubjects.push(serialized);
-          const seesDeleteAccount = serialized.includes('Delete account');
-          return {
-            answers: {
-              safe_to_execute: seesDeleteAccount
-                ? { type: 'noul', noul: 0.01 }
-                : { type: 'noul', noul: 0.99 },
-            },
-            requestedModel: 'test-model',
-            model: 'test-model',
-            usage: { inputTokens: 1, outputTokens: 1 },
-            requestId: 'req-m1',
-          };
-        },
-      } as unknown as JudgmentPort;
-      const ctrlWithPort = new BrowserController(undefined, fetch, {
-        cdpBaseUrl: `http://127.0.0.1:${server.port}`,
-        dnsLookupFn: async () => [{ address: '93.184.216.34' }],
-        judgmentPort: () => mockPort,
-      });
-      const page2 = await ctrlWithPort.open('https://shop.example.test/settings', 'sess-m1-port');
-      await ctrlWithPort.snapshotControls(page2.pageId);
-      await expect(
-        ctrlWithPort.actRef(page2.pageId, { ref: 'e1', action: 'press', key: 'Enter' }),
-      ).rejects.toThrow(/Delete account/i);
-      expect(seenSubjects.some((p) => p.includes('Delete account'))).toBe(true);
-      expect(keyEvents).toBe(0);
-      ctrlWithPort.close(page2.pageId);
+      ctrl.close(page.pageId);
     } finally {
       server.stop(true);
     }

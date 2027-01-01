@@ -93,6 +93,13 @@ const isTypedInto = ({ tag, inputType }: { readonly tag: string; readonly inputT
 export const hasField = (controls: readonly { readonly tag: string; readonly inputType?: string | undefined; readonly place?: string | undefined }[]): boolean =>
   controls.some((each) => each.place !== 'hidden' && (isTypedInto(each) || each.inputType === 'date'));
 
+const BUTTON_TAGS: readonly string[] = ['a', 'button', 'input', 'select', 'textarea'];
+const BUTTON_ROLES: readonly string[] = ['button', 'link', 'menuitem', 'tab', 'switch', 'radio', 'checkbox', 'combobox', 'textbox'];
+
+/** Whether the name is that of the control alone. A whole row that can be clicked also has the words of the buttons in it. */
+export const isNamedButton = ({ tag, role = '' }: { readonly tag: string; readonly role?: string | undefined }): boolean =>
+  BUTTON_TAGS.includes(tag) || BUTTON_ROLES.includes(role);
+
 /** Reads that from the controls that can be seen. */
 export function checkoutAsks(controls: readonly {
   readonly tag: string;
@@ -104,7 +111,7 @@ export function checkoutAsks(controls: readonly {
 }[]): readonly CheckoutAsk[] {
   const asks = new Set<CheckoutAsk>();
   for (const control of controls) {
-    if (control.place === 'hidden') continue;
+    if (control.place === 'hidden' || !isNamedButton(control)) continue;
     const kind = buttonKind(control);
     if (control.cardField) asks.add('card');
     else if (isTypedInto(control) || kind === 'on') asks.add('more');

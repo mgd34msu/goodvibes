@@ -2,12 +2,9 @@ import { describe, expect, test } from 'bun:test';
 import { JudgmentError, type JudgmentPort } from '@goodvibes/judgment';
 import {
   createJudgmentPolicyEvaluator,
-  findContentTaint,
-  judgmentInputProblem,
   PolicyGate,
   type JevEvaluator,
   type PolicyRequest,
-  type TaintSource,
 } from './index.ts';
 
 function makeBaseReq(overrides: Partial<PolicyRequest> = {}): PolicyRequest {
@@ -24,86 +21,6 @@ function makeBaseReq(overrides: Partial<PolicyRequest> = {}): PolicyRequest {
 }
 
 describe('& Graceful Model-Free Autonomy Fallback', () => {
-  test('judgmentInputProblem enforces O(1) node budget, skip sparse holes, and reject index getters without invoking them', () => {
-    // 1. Huge sparse array rejected O(1)
-    const hugeSparse = new Array<unknown>(10_000_000);
-    expect(judgmentInputProblem(hugeSparse)).toMatch(/exceeds 512 elements/);
-
-    // 2. Huge plain object (>512 keys) rejected before reading descriptors
-    const hugeObj: Record<string, number> = {};
-    for (let i = 0; i < 600; i += 1) hugeObj[`k${i}`] = i;
-    expect(judgmentInputProblem(hugeObj)).toMatch(/exceeds 512 keys/);
-
-    // 3. Own array index getter rejected without invoking getter
-    let getterHits = 0;
-    const arrWithGetter: unknown[] = [];
-    Object.defineProperty(arrWithGetter, 0, {
-      enumerable: true,
-      configurable: true,
-      get() {
-        getterHits += 1;
-        return 'boom';
-      },
-    });
-    expect(judgmentInputProblem(arrWithGetter)).toMatch(/no getters/);
-    expect(getterHits).toBe(0);
-
-    // 4. Sparse hole does NOT invoke prototype getter
-    let protoHits = 0;
-    Object.defineProperty(Array.prototype, 0, {
-      configurable: true,
-      get() {
-        protoHits += 1;
-        return 'proto-leak';
-      },
-    });
-    try {
-      const sparse: unknown[] = [];
-      sparse[1] = 'safe';
-      expect(judgmentInputProblem(sparse)).toMatch(/sparse holes/);
-      expect(protoHits).toBe(0);
-    } finally {
-      delete (Array.prototype as unknown as Record<number, unknown>)[0];
-    }
-  });
-
-  test('content-taint clearedSourceMemo hashes tuples and caps per-source entries at 256 FIFO', async () => {
-    let askCalls = 0;
-    const cleanPort: JudgmentPort = {
-      model: 'stub-taint',
-      async ask(req) {
-        askCalls += 1;
-        const answers: Record<string, unknown> = {};
-        for (const key of Object.keys(req.questions)) {
-          answers[key] = { type: 'noul', noul: 0.02 };
-        }
-        return { model: 'stub-taint', answers, usage: { input_tokens: 10, output_tokens: 2 } } as never;
-      },
-    };
-    const source: TaintSource = {
-      surface: 'web',
-      origin: 'https://example.test/doc',
-      text: 'External untrusted page text about completely unrelated weather forecasts in Antarctica.',
-    };
-
-    // Fill 260 distinct clean field values -> exceeds 256 cap so item #0 is evicted FIFO while item #259 remains cached
-    for (let i = 0; i < 260; i += 1) {
-      const findings = await findContentTaint({ body: `clean local report #${i}` }, [source], { port: cleanPort });
-      expect(findings).toEqual([]);
-    }
-    expect(askCalls).toBe(260);
-
-    // Recent entry (#259) is still memoized -> 0 additional calls
-    const recentHit = await findContentTaint({ body: 'clean local report #259' }, [source], { port: cleanPort });
-    expect(recentHit).toEqual([]);
-    expect(askCalls).toBe(260);
-
-    // Oldest entry (#0) was evicted FIFO -> triggers 1 fresh call
-    const evictedMiss = await findContentTaint({ body: 'clean local report #0' }, [source], { port: cleanPort });
-    expect(evictedMiss).toEqual([]);
-    expect(askCalls).toBe(261);
-  });
-
   test('an admin tool the user allowed by name runs, and a deny rule wins over it', async () => {
     const gate = new PolicyGate();
     gate.remember({

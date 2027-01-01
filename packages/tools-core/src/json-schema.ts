@@ -55,11 +55,14 @@ function isOptionalSchema(schema: z.ZodTypeAny): boolean {
 function unwrapSchemaWithDescription(schema: z.ZodTypeAny): {
   readonly inner: z.ZodTypeAny;
   readonly description: string | undefined;
+  readonly isNullable: boolean;
 } {
   let cur = schema;
   let description = getDef(cur).description;
+  let isNullable = false;
   for (let i = 0; i < 16; i += 1) {
     const def = getDef(cur);
+    isNullable ||= def.typeName === 'ZodNullable';
     if (description === undefined && def.description !== undefined) {
       description = def.description;
     }
@@ -83,7 +86,28 @@ function unwrapSchemaWithDescription(schema: z.ZodTypeAny): {
     }
   }
   const finalDesc = description ?? getDef(cur).description;
-  return { inner: cur, description: finalDesc };
+  return { inner: cur, description: finalDesc, isNullable };
+}
+
+const isObject = (value: unknown): value is JsonSchemaObject => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+function orNull(schema: JsonSchemaObject): JsonSchemaObject {
+  if (Object.keys(schema).length === 0 || schema['type'] === 'null') return schema;
+  return { anyOf: [...(Array.isArray(schema['anyOf']) ? schema['anyOf'] : [schema]), { type: 'null' }] };
+}
+
+/** What a field takes that isn't null, for one that takes that and null. Of any other field, the schema as it is. */
+export function withoutNull(schema: JsonSchemaObject): JsonSchemaObject {
+  const { anyOf, type } = schema;
+  if (Array.isArray(type)) {
+    const [only, ...more] = type.filter((one) => one !== 'null');
+    return only === undefined || more.length > 0 ? schema : { ...schema, type: only };
+  }
+  if (!Array.isArray(anyOf)) return schema;
+  const [only, ...more] = anyOf.filter((form) => !isObject(form) || form['type'] !== 'null');
+  if (!isObject(only) || more.length > 0) return schema;
+  const { anyOf: _, ...own } = schema;
+  return { ...only, ...own };
 }
 
 /**
@@ -94,10 +118,12 @@ export function zodToJsonSchema(schema: z.ZodTypeAny, depth = 0): JsonSchemaObje
   if (depth > MAX_ZOD_SCHEMA_DEPTH) {
     return { type: 'object', additionalProperties: true };
   }
-  const { inner: unwrapped, description } = unwrapSchemaWithDescription(schema);
+  const { inner: unwrapped, description, isNullable } = unwrapSchemaWithDescription(schema);
   const def = getDef(unwrapped);
-  const withDesc = (obj: JsonSchemaObject): JsonSchemaObject =>
-    description ? { ...obj, description } : obj;
+  const withDesc = (obj: JsonSchemaObject): JsonSchemaObject => {
+    const whole = isNullable && depth > 0 ? orNull(obj) : obj;
+    return description ? { ...whole, description } : whole;
+  };
 
   switch (def.typeName) {
     case 'ZodObject': {
@@ -157,119 +183,23 @@ export function zodToJsonSchema(schema: z.ZodTypeAny, depth = 0): JsonSchemaObje
         type: typeof def.value === 'number' ? 'number' : typeof def.value === 'boolean' ? 'boolean' : 'string',
         enum: [def.value],
       });
-    case 'ZodRecord':
+    case 'ZodRecord': {
+      const values = def.valueType ? zodToJsonSchema(def.valueType, depth + 1) : {};
       return withDesc({
         type: 'object',
-        additionalProperties: def.valueType ? zodToJsonSchema(def.valueType, depth + 1) : true,
+        additionalProperties: Object.keys(values).length > 0 ? values : true,
       });
+    }
     case 'ZodUnion':
     case 'ZodDiscriminatedUnion':
       if (def.options && def.options.length > 0) {
         return withDesc({ anyOf: def.options.map((o) => zodToJsonSchema(o, depth + 1)) });
       }
       return withDesc({ type: 'string' });
-    default:
-      return withDesc({ type: 'object', additionalProperties: true });
+    case 'ZodUnknown':
+    case 'ZodAny':
+      // Any value, a text or a number as well as an object. All that a tool takes together is always an object.
+      if (depth > 0) return withDesc({});
   }
-}
-
-const GEMINI_TYPE_MAP = new Map<string, string>([
-  ['object', 'OBJECT'],
-  ['string', 'STRING'],
-  ['integer', 'INTEGER'],
-  ['number', 'NUMBER'],
-  ['boolean', 'BOOLEAN'],
-  ['array', 'ARRAY'],
-]);
-
-/**
- * Convert a standard JSON Schema into Gemini's uppercase `Schema` format
- * (`OBJECT`, `STRING`, `INTEGER`, `NUMBER`, `BOOLEAN`, `ARRAY`) without
- * unsupported `additionalProperties`, `anyOf`, or `oneOf` keywords.
- */
-export function jsonSchemaToGeminiSchema(schema: JsonSchemaObject, depth = 0): JsonSchemaObject {
-  if (!schema || typeof schema !== 'object' || Array.isArray(schema) || depth > 32) {
-    return { type: 'STRING' };
-  }
-  // Map JSON Schema `anyOf` / `oneOf` unions to their first non-null concrete branch for Gemini compatibility,
-  // preserving outer `description` when present.
-  const unionBranches = Array.isArray(schema['anyOf']) && schema['anyOf'].length > 0
-    ? schema['anyOf']
-    : Array.isArray(schema['oneOf']) && schema['oneOf'].length > 0
-      ? schema['oneOf']
-      : undefined;
-  if (unionBranches) {
-    const firstBranch = unionBranches.find(
-      (b): b is JsonSchemaObject =>
-        Boolean(b && typeof b === 'object' && !Array.isArray(b) && (b as JsonSchemaObject)['type'] !== 'null'),
-    );
-    const converted = firstBranch ? jsonSchemaToGeminiSchema(firstBranch, depth + 1) : { type: 'STRING' };
-    if (typeof schema['description'] === 'string') {
-      return { ...converted, description: schema['description'] };
-    }
-    return converted;
-  }
-  let rawType = 'object';
-  if (typeof schema['type'] === 'string') {
-    rawType = schema['type'].toLowerCase();
-  } else if (Array.isArray(schema['type'])) {
-    const firstNonNull = schema['type'].find(
-      (t): t is string => typeof t === 'string' && t.toLowerCase() !== 'null',
-    );
-    rawType = firstNonNull ? firstNonNull.toLowerCase() : 'string';
-  }
-  const geminiType = GEMINI_TYPE_MAP.get(rawType) ?? 'STRING';
-  const out: JsonSchemaObject = { type: geminiType };
-  if (typeof schema['description'] === 'string') out['description'] = schema['description'];
-  // Gemini only supports string `enum` values on `STRING` schemas
-  if (geminiType === 'STRING' && Array.isArray(schema['enum'])) {
-    const stringValues = schema['enum'].filter((v): v is string => typeof v === 'string');
-    if (stringValues.length > 0) {
-      out['enum'] = stringValues;
-    }
-  }
-  if (rawType === 'object') {
-    const rawProps = schema['properties'];
-    const props =
-      rawProps && typeof rawProps === 'object' && !Array.isArray(rawProps)
-        ? (rawProps as Record<string, unknown>)
-        : {};
-    const geminiProps: Record<string, JsonSchemaObject> = {};
-    for (const [k, v] of Object.entries(props)) {
-      if (FORBIDDEN_SCHEMA_KEYS.has(k)) continue;
-      const converted =
-        v && typeof v === 'object' && !Array.isArray(v)
-          ? jsonSchemaToGeminiSchema(v as JsonSchemaObject, depth + 1)
-          : { type: 'STRING' };
-      Object.defineProperty(geminiProps, k, {
-        value: converted,
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    }
-    // Gemini rejects OBJECT schemas with empty `properties: {}`; omit when empty
-    if (Object.keys(geminiProps).length > 0) {
-      out['properties'] = geminiProps;
-      if (Array.isArray(schema['required']) && schema['required'].length > 0) {
-        const safeRequired = schema['required'].filter(
-          (r): r is string => typeof r === 'string' && !FORBIDDEN_SCHEMA_KEYS.has(r) && Object.hasOwn(geminiProps, r),
-        );
-        if (safeRequired.length > 0) {
-          out['required'] = safeRequired;
-        }
-      }
-    }
-  } else if (rawType === 'array') {
-    // Gemini rejects ARRAY schemas without `items`
-    const rawItems = schema['items'];
-    if (rawItems && typeof rawItems === 'object' && !Array.isArray(rawItems)) {
-      out['items'] = jsonSchemaToGeminiSchema(rawItems as JsonSchemaObject, depth + 1);
-    } else if (Array.isArray(rawItems) && rawItems[0] && typeof rawItems[0] === 'object' && !Array.isArray(rawItems[0])) {
-      out['items'] = jsonSchemaToGeminiSchema(rawItems[0] as JsonSchemaObject, depth + 1);
-    } else {
-      out['items'] = { type: 'STRING' };
-    }
-  }
-  return out;
+  return withDesc({ type: 'object', additionalProperties: true });
 }

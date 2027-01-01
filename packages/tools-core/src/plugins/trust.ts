@@ -148,7 +148,7 @@ export function checkMinRuntimeVersion(
   return { ok: true };
 }
 
-const fileTooLarge = (file: string, maxBytes: number): Error =>
+export const fileTooLarge = (file: string, maxBytes: number): Error =>
   new Error(`The file "${file}" is too large: at most ${fileSizeText(maxBytes)} are allowed.`);
 
 export function readRegularFileNoFollow(filePath: string, maxBytes?: number): Buffer {
@@ -655,13 +655,15 @@ export function computePublicKeyFingerprint(publicKeyPem: string): string {
 
 /**
  * Compute code digests for `pluginDir`, attach them to `manifest.json`, and sign with Ed25519 private key PEM.
+ * With `made` the file is written from that.
  */
 export function signPluginManifest(
   pluginDir: string,
   privateKeyPem: string,
+  made?: PluginManifest,
 ): { readonly manifest: PluginManifest; readonly aggregateDigest: string } {
   const manifestPath = join(pluginDir, 'manifest.json');
-  const raw = JSON.parse(readRegularFileNoFollow(manifestPath, MAX_MANIFEST_BYTES).toString('utf8')) as unknown;
+  const raw: unknown = made ?? JSON.parse(readRegularFileNoFollow(manifestPath, MAX_MANIFEST_BYTES).toString('utf8'));
   const parsed = validatePluginManifest(raw);
   if (!parsed.ok) {
     throw new Error(`Invalid plugin manifest: ${parsed.errors.join('; ')}`);
@@ -695,6 +697,9 @@ interface SignatureOptions {
   readonly requireCodeDigests?: boolean | undefined;
 }
 
+const NOT_SIGNED = 'there is no signature in it';
+export const WRONG_SIGNATURE = 'it is signed with another key, or its manifest.json has changed since';
+
 export const validatePluginSignature = (pluginDir: string, publicKeyPem: string, opts?: SignatureOptions): PluginSignatureVerificationResult =>
   doAtOnce(signatureInSteps(pluginDir, publicKeyPem, opts));
 
@@ -710,7 +715,7 @@ export function* signatureInSteps(pluginDir: string, publicKeyPem: string, opts?
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ENOENT' || code === 'ENOTDIR') {
-      return { valid: false, reason: 'Missing manifest.json', codeVerified: false };
+      return { valid: false, reason: NOT_SIGNED, codeVerified: false };
     }
     return {
       valid: false,
@@ -743,7 +748,7 @@ export function* archivedSignatureInSteps(
   opts?: SignatureOptions,
 ): Steps<PluginSignatureVerificationResult> {
   const manifestFile = files.get('manifest.json');
-  if (!manifestFile) return { valid: false, reason: 'Missing manifest.json', codeVerified: false };
+  if (!manifestFile) return { valid: false, reason: NOT_SIGNED, codeVerified: false };
   if (manifestFile.size > MAX_MANIFEST_BYTES) {
     return { valid: false, reason: `manifest.json exceeded ${MAX_MANIFEST_BYTES} byte limit`, codeVerified: false };
   }
@@ -782,7 +787,7 @@ function* checkSignature(
   }
   const manifest = parsed.manifest;
   if (!manifest.signature) {
-    return { valid: false, reason: 'Manifest is unsigned (missing signature)', codeVerified: false };
+    return { valid: false, reason: NOT_SIGNED, codeVerified: false };
   }
 
   let verifiedSig = false;
@@ -798,7 +803,7 @@ function* checkSignature(
     };
   }
   if (!verifiedSig) {
-    return { valid: false, reason: 'Invalid Ed25519 signature', codeVerified: false };
+    return { valid: false, reason: WRONG_SIGNATURE, codeVerified: false };
   }
 
   let snapshot: PluginDirectorySnapshot;

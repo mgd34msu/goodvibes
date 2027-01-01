@@ -503,6 +503,16 @@ describe('DaemonPluginHost multi-project workspace scoping & skill bundle auto-a
       );
       expect(panelRpc.ok).toBe(true);
       expect(panelRpc.result?.result).toEqual({ actionId: 'read', marker: 'PROJECT_A_SECRET_MARKER' });
+
+      // 7. A panel that is open beside a chat of Project A, in Project A or on the command line there works in Project A, whatever was worked in last
+      mkdirSync(join(projectA, 'src'));
+      for (const place of [{ sessionId: sessionAId }, { projectId: projectAId }, { workspaceRoot: join(projectA, 'src') }]) {
+        const panel = { panelId: 'multi-ws-panel', ...place };
+        const shown = await callDaemonRpc<{ readonly content: string; readonly worksIn: string }>(daemon.url, daemon.token, 'plugins.renderPanel', panel);
+        expect(shown.result).toMatchObject({ content: 'panel:PROJECT_A_SECRET_MARKER', worksIn: 'Project A' });
+        const pressed = await callDaemonRpc<{ readonly result: unknown }>(daemon.url, daemon.token, 'plugins.invokePanelAction', { ...panel, actionId: 'read' });
+        expect(pressed.result?.result).toEqual({ actionId: 'read', marker: 'PROJECT_A_SECRET_MARKER' });
+      }
     } finally {
       await daemon.stop();
     }

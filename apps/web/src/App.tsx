@@ -1791,6 +1791,7 @@ export function App() {
             <PluginPageView
               client={clientRef.current}
               state={state}
+              activeSessionId={activeSessionId}
               activePluginPageKey={activePluginPageKey}
               onSelectPluginPageKey={openPluginPage}
               onOpenPluginSettings={() => openSettingsTab('plugins')}

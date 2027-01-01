@@ -1,11 +1,25 @@
 import { Database } from 'bun:sqlite';
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { StoppedCallError, whyNotDone } from '@goodvibes/client-runtime';
-import { newerOnesDownLine, panelWithRows, pluginStateLabel, pluginStateSentence, type PanelRowsAnswer, type PanelTablePart } from '@goodvibes/contracts';
+import {
+  askedCapabilities,
+  asksForTrust,
+  newerOnesDownLine,
+  panelWithRows,
+  PLUGIN_SOURCE_KINDS,
+  pluginLogName,
+  pluginSourceKind,
+  pluginStateLabel,
+  pluginStateSentence,
+  runsOnce,
+  trustMeans,
+  type PanelRowsAnswer,
+  type PanelTablePart,
+} from '@goodvibes/contracts';
 import { acquireHomeSingleWriterLock } from '@goodvibes/kernel';
-import { loadManagedPolicy, notInManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
+import { loadManagedPolicy, notInManagedPolicy, pluginsAllowedByManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
 import { realPath, type DnsLookupFn, type pinnedHttpRequestAnyAddress } from '@goodvibes/sandbox';
 import {
   type BundleKind,
@@ -17,13 +31,13 @@ import {
   fetchAndVerifyBundle,
   fetchCatalog,
   installVerifiedBundle,
-  isAddressForSsh,
   leftOutLines,
   listInstalledBundles,
   MAX_MANIFEST_BYTES,
   type PinnedBundleSource,
   planBundleActivation,
   pluginLogFile,
+  type PluginManifest,
   PLUGIN_NAME_RE,
   PluginTrustStore,
   type PluginTrustTier,
@@ -83,7 +97,7 @@ async function uninstallWithoutService(dataDir: string, id: string, trustStore: 
     if (!uninstallBundle(ecosystemDir, id, { trustStore })) return false;
     const left = listInstalledBundles(ecosystemDir);
     const gone = before.find((one) => !left.some((other) => other.id === one.id && other.kind === one.kind));
-    if (gone && !left.some((other) => other.id === gone.id)) rmSync(pluginLogFile(dataDir, gone.id), { force: true });
+    if (gone) rmSync(pluginLogFile(dataDir, pluginLogName(gone.id, gone.kind)), { force: true });
     const dbPath = join(dataDir, 'goodvibes.db');
     if (gone && existsSync(dbPath)) {
       const db = new Database(dbPath);
@@ -111,6 +125,12 @@ async function uninstallWithoutService(dataDir: string, id: string, trustStore: 
 function shownArgument(value: string): string {
   const shown = sanitizeDisplayText(value);
   return /^[\w./:@%+=,-]+$/.test(shown) ? shown : posixSingleQuote(shown);
+}
+
+/** What the command for installing a plugin of a catalog says beside its address. */
+function sourceOptions({ kind, location, ref }: PinnedBundleSource): string {
+  const branch = kind === 'git' ? ref?.trim() : undefined;
+  return `${kind === pluginSourceKind(location, branch) ? '' : ` --source ${kind}`}${branch ? ` --ref ${shownArgument(branch)}` : ''}`;
 }
 
 const readCatalogAt = (path: string): unknown => readCatalogFile(existsSync(path) ? realPath(path) : path);
@@ -198,6 +218,7 @@ function positionalArgs(args: readonly string[], valueFlags: ReadonlySet<string>
 
 const VALUE_FLAGS = new Set([
   '--sha256',
+  '--source',
   '--ref',
   '--id',
   '--kind',
@@ -213,6 +234,57 @@ const VALUE_FLAGS = new Set([
   '--width',
   '--height',
 ]);
+
+/** With which options each command goes, besides those for all of them. */
+const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
+  status: [],
+  reload: [],
+  unload: ['--all'],
+  panel: ['--width', '--height'],
+  'bundles list': [],
+  'bundles browse': ['--require-signed', '--trusted-publisher', '--min-sequence'],
+  'bundles install': ['--sha256', '--source', '--ref'],
+  'bundles uninstall': [],
+  init: ['--id', '--kind', '--out'],
+  build: ['--dir', '--out', '--bundle-npm'],
+  validate: ['--dir', '--manifest', '--index', '--require-signed', '--trusted-publisher', '--min-sequence'],
+  sign: ['--dir', '--key'],
+  verify: ['--dir', '--pubkey', '--require-code-digests'],
+  trust: ['--dir', '--pubkey', '--confirm-unsigned'],
+};
+const OPTIONS_FOR_ALL = ['--json', '--yes', '-y'];
+/** They are refused with a sentence of their own. */
+const REFUSED_OPTIONS: Readonly<Record<string, readonly string[]>> = {
+  'bundles browse': ['--allow-localhost'],
+  'bundles install': ['--allow-localhost', '--trust-tier'],
+};
+const OTHER_NAMES: Readonly<Record<string, string>> = { panels: 'panel', pack: 'build', 'bundles remove': 'bundles uninstall' };
+
+/** What is wrong with the options of a command. A misspelled one that was passed over would leave out what it asks for. */
+function optionProblem(subArgs: readonly string[]): string | undefined {
+  const words = subArgs[0]?.toLowerCase() === 'bundles' ? 2 : 1;
+  const typed = subArgs.slice(0, words).join(' ').toLowerCase();
+  const command = OTHER_NAMES[typed] ?? typed;
+  const own = COMMAND_OPTIONS[command];
+  // The words behind `plugin run` are for the plugin.
+  if (!own) return undefined;
+  const known = new Set([...own, ...OPTIONS_FOR_ALL, ...(REFUSED_OPTIONS[command] ?? [])]);
+  for (let i = words; i < subArgs.length; i += 1) {
+    const arg = subArgs[i]!;
+    if (arg === '--') return undefined;
+    if (!arg.startsWith('-')) continue;
+    const eq = arg.indexOf('=');
+    const name = eq < 0 ? arg : arg.slice(0, eq);
+    if (!known.has(name)) {
+      return `Unknown option "${name}" for \`goodvibes plugin ${command}\`. ${own.length === 0 ? 'It has no options of its own.' : `It has ${own.join(', ')}.`}`;
+    }
+    if (eq >= 0 || !VALUE_FLAGS.has(name)) continue;
+    const value = subArgs[i + 1];
+    if (value === undefined || value.startsWith('-')) return `The option ${name} needs a value behind it.`;
+    i += 1;
+  }
+  return undefined;
+}
 
 export interface PluginPanelListEntry {
   readonly pluginId: string;
@@ -253,6 +325,8 @@ export interface RenderedPluginPanelData {
   readonly hasActions?: boolean | undefined;
   readonly width?: number | undefined;
   readonly height?: number | undefined;
+  /** The project it was made for. */
+  readonly worksIn?: string | undefined;
 }
 
 export function extractPluginPanelsFromList(res: Record<string, unknown> | null | undefined): PluginPanelListEntry[] {
@@ -294,7 +368,7 @@ export function formatPluginPanelList(
 /** The panel with every row of its table. */
 async function renderWholePanel(
   rpc: <R>(method: string, params: Record<string, unknown>) => Promise<R>,
-  params: { readonly panelId: string; readonly width: number; readonly height: number },
+  params: { readonly panelId: string; readonly width: number; readonly height: number; readonly workspaceRoot: string },
 ): Promise<RenderedPluginPanelData> {
   for (;;) {
     const panel = await rpc<RenderedPluginPanelData>('plugins.renderPanel', params);
@@ -314,6 +388,7 @@ export function formatRenderedPluginPanel(
   const headerTitle = sanitizeDisplayText(panel.structured?.title || panel.title || panelKey || 'Plugin Panel');
   const lines: string[] = [];
   lines.push(panelKey ? `=== ${headerTitle} (${sanitizeDisplayText(panelKey)}) ===` : `=== ${headerTitle} ===`);
+  if (panel.worksIn) lines.push(`Works in ${sanitizeDisplayText(panel.worksIn)}`, '');
 
   const structured = panel.structured;
   const bodyParts: string[] = [];
@@ -564,14 +639,14 @@ export async function handlePluginSubcommand(input: {
     if (managedPolicy?.limits?.allowThirdPartyPlugins === false) {
       return emitError(notInManagedPolicy(managedPolicy, 'any plugins'), 1, 'managed_policy_refusal');
     }
-    if (pluginId && managedPolicy?.lockedSettings && (Object.hasOwn(managedPolicy.lockedSettings, 'plugins.allowed') || Object.hasOwn(managedPolicy.lockedSettings, 'plugins.allowlist'))) {
-      const rawAllowlist = managedPolicy.lockedSettings['plugins.allowed'] ?? managedPolicy.lockedSettings['plugins.allowlist'];
-      const denyAllowlist = () => emitError(notInManagedPolicy(managedPolicy, `the plugin "${pluginId}"`), 1, 'managed_policy_refusal');
-      if (!Array.isArray(rawAllowlist) || !rawAllowlist.every((entry): entry is string => typeof entry === 'string')) return denyAllowlist();
-      const allowSet = new Set(rawAllowlist.map((entry) => entry.trim().toLowerCase()).filter((s) => s.length > 0));
+    const allowed = pluginsAllowedByManagedPolicy(managedPolicy);
+    if (pluginId && allowed) {
+      const allowSet = new Set(allowed.map((entry) => entry.toLowerCase()));
       const { kind, bareId } = splitQualifiedTrustId(pluginId);
       const lowerBare = bareId.toLowerCase();
-      if (!allowSet.has(lowerBare) && !allowSet.has(`${(kind ?? 'plugin').toLowerCase()}:${lowerBare}`)) return denyAllowlist();
+      if (!allowSet.has(lowerBare) && !allowSet.has(`${(kind ?? 'plugin').toLowerCase()}:${lowerBare}`)) {
+        return emitError(notInManagedPolicy(managedPolicy, `the plugin "${pluginId}"`), 1, 'managed_policy_refusal');
+      }
     }
     return null;
   };
@@ -583,7 +658,7 @@ export async function handlePluginSubcommand(input: {
   ) => verifyCliMarketplaceCatalog({
     flagArgs,
     rawParsed,
-    ecosystemDir,
+    dataDir,
     managedPolicy,
     valueFlags: VALUE_FLAGS,
     readFlag,
@@ -629,6 +704,9 @@ export async function handlePluginSubcommand(input: {
     out((await import('./cli/help-texts.ts')).helpForCommand('plugin') ?? '');
     return 0;
   }
+
+  const problem = optionProblem(subArgs);
+  if (problem) return emitError(problem, 2, 'usage_error');
 
   if (action === 'status') {
     if (!hasDaemonRpc) {
@@ -736,7 +814,7 @@ export async function handlePluginSubcommand(input: {
 
     if (!actionId) {
       try {
-        const rendered = await runDaemonSession((rpc) => renderWholePanel(rpc, { panelId, width, height }));
+        const rendered = await runDaemonSession((rpc) => renderWholePanel(rpc, { panelId, width, height, workspaceRoot: cwd }));
         emit({ ok: true, ...rendered }, formatRenderedPluginPanel(rendered, 'goodvibes plugin panel'));
         return 0;
       } catch (err) {
@@ -752,10 +830,11 @@ export async function handlePluginSubcommand(input: {
         const actionRes = await rpc<Record<string, unknown>>('plugins.invokePanelAction', {
           panelId,
           actionId,
+          workspaceRoot: cwd,
         });
         let panelRes: RenderedPluginPanelData | undefined;
         try {
-          panelRes = await renderWholePanel(rpc, { panelId, width, height });
+          panelRes = await renderWholePanel(rpc, { panelId, width, height, workspaceRoot: cwd });
         } catch {
           // Panel may have been unregistered or closed by the action itself
         }
@@ -809,12 +888,15 @@ export async function handlePluginSubcommand(input: {
       // The receipt holds the trust at the install, which is always "untrusted".
       const installed = listInstalledBundles(ecosystemDir).map((b) => {
         const { effectiveTier } = trustStore.tierFor(b.id, b.installDir, undefined, b.kind);
-        return { ...b, trustTier: effectiveTier, quarantined: effectiveTier === 'untrusted' };
+        const isHeldBack = effectiveTier === 'untrusted' || (effectiveTier === 'limited' && asksForTrust(askedCapabilities(b)) !== undefined);
+        return { ...b, trustTier: effectiveTier, quarantined: isHeldBack };
       });
+      const whyHeldBack = (b: (typeof installed)[number]): string =>
+        (b.trustTier === 'untrusted' ? runsOnce(askedCapabilities(b)) : trustMeans(b.trustTier, askedCapabilities(b)));
       const lines =
         installed.length === 0
           ? 'No bundle is installed.\n'
-          : `${installed.map((b) => `${sanitizeDisplayText(b.id)}@${sanitizeDisplayText(b.version)} (${sanitizeDisplayText(b.kind)}), ${b.trustTier}${b.quarantined ? ": it doesn't run until it is limited or trusted" : ''}, checksum ${sanitizeDisplayText(b.sha256.slice(0, 12))}…`).join('\n')}\n`;
+          : `${installed.map((b) => `${sanitizeDisplayText(b.id)}@${sanitizeDisplayText(b.version)} (${sanitizeDisplayText(b.kind)}), ${b.trustTier}, checksum ${sanitizeDisplayText(b.sha256.slice(0, 12))}…${b.quarantined ? ` ${whyHeldBack(b)}` : ''}`).join('\n')}\n`;
       emit({ ok: true, bundles: installed }, lines);
       return 0;
     }
@@ -868,7 +950,7 @@ export async function handlePluginSubcommand(input: {
             : `${index.bundles
                 .map(({ id, version, kind, capabilities, description, source }) => [
                   `${sanitizeDisplayText(id)}@${sanitizeDisplayText(version)} (${kind})${capabilities.highRisk ? ' [high risk]' : ''}: ${sanitizeDisplayText(description)}`,
-                  `    goodvibes plugin bundles install ${shownArgument(source.location)}${source.ref ? ` --ref ${shownArgument(source.ref)}` : ''} --sha256 ${source.sha256}`,
+                  `    goodvibes plugin bundles install ${shownArgument(source.location)}${sourceOptions(source)} --sha256 ${source.sha256}`,
                 ].join('\n'))
                 .join('\n')}\n`;
         emit({ ok: true, index }, lines);
@@ -905,15 +987,21 @@ export async function handlePluginSubcommand(input: {
       const gitRef = readFlag(subRest, '--ref')?.trim();
       const confirmYes = yesFlag.value || Boolean(input.yes);
       if (!refLoc) {
-        return emitError('Usage: goodvibes plugin bundles install <from> --sha256 <checksum> [--ref <branch or tag>] [--yes]', 2, 'usage_error');
+        return emitError('Usage: goodvibes plugin bundles install <from> --sha256 <checksum> [--source <git|url|file>] [--ref <branch or tag>] [--yes]', 2, 'usage_error');
       }
       // Fail-closed security invariant: newly installed bundles ALWAYS start at `untrusted`.
       const trustTier: PluginTrustTier = 'untrusted';
-      const source: PinnedBundleSource = gitRef || isAddressForSsh(refLoc)
-        ? { kind: 'git', location: refLoc, sha256, ref: gitRef }
-        : /^https?:\/\//i.test(refLoc)
-          ? { kind: 'url', location: refLoc, sha256 }
-          : { kind: 'file', location: resolve(cwd, refLoc), sha256 };
+      const named = readFlag(subRest, '--source')?.trim().toLowerCase();
+      const kind = named === undefined ? pluginSourceKind(refLoc, gitRef) : PLUGIN_SOURCE_KINDS.find((one) => one === named);
+      if (!kind) {
+        return emitError('--source takes git for a repository, url for an archive on the web, or file for a file of this computer.', 2, 'usage_error');
+      }
+      if (gitRef && kind !== 'git') {
+        return emitError('--ref names a branch or tag of a Git repository. It does not go with --source url or --source file.', 2, 'usage_error');
+      }
+      const source: PinnedBundleSource = kind === 'git'
+        ? { kind, location: refLoc, sha256, ref: gitRef }
+        : { kind, location: kind === 'file' ? resolve(cwd, refLoc) : refLoc, sha256 };
 
       let arrived: VerifiedBundle | undefined;
       try {
@@ -924,6 +1012,8 @@ export async function handlePluginSubcommand(input: {
         const allowlistRefusal = enforceThirdPartyPluginsAllowed(qualifiedBundleId);
         if (allowlistRefusal !== null) return allowlistRefusal;
         const plan = planBundleActivation(unpacked.manifest, { trustTier });
+        const runtime = checkMinRuntimeVersion(DEFAULT_PLUGIN_RUNTIME_VERSION, unpacked.manifest.minRuntimeVersion);
+        const itRuns = `${runtime.ok ? '' : `${sanitizeDisplayText(runtime.reason)} `}${runsOnce(unpacked.manifest.capabilities.runtime)}`;
 
         if (!confirmYes) {
           const wanted = plan.manifest.capabilities.runtime.map((c) => sanitizeDisplayText(c)).join(', ') || 'nothing';
@@ -931,8 +1021,7 @@ export async function handlePluginSubcommand(input: {
             `${sanitizeDisplayText(plan.manifest.id)}@${sanitizeDisplayText(plan.manifest.version)} (${sanitizeDisplayText(plan.manifest.kind)}) is not installed yet.`,
             `  The checksum is right: ${sanitizeDisplayText(verified.sha256)}`,
             `  Asks for: ${wanted}`,
-            ...(plan.quarantine.required ? [`  ${sanitizeDisplayText(plan.quarantine.reason)}`] : []),
-            "  It doesn't run until you set its trust.",
+            `  ${itRuns}`,
             'To install it, run this again with --yes.',
             '',
           ].join('\n');
@@ -947,7 +1036,8 @@ export async function handlePluginSubcommand(input: {
           ecosystemDir,
           trustTier,
         });
-        const text = `"${sanitizeDisplayText(receipt.id)}@${sanitizeDisplayText(receipt.version)}" is installed in ${sanitizeDisplayText(receipt.installDir)}. It doesn't run until you set its trust: goodvibes plugin trust ${sanitizeDisplayText(receipt.id)} limited`;
+        const asked = unpacked.manifest.capabilities.runtime;
+        const text = `"${sanitizeDisplayText(receipt.id)}@${sanitizeDisplayText(receipt.version)}" is installed in ${sanitizeDisplayText(receipt.installDir)}. ${itRuns} To set that: goodvibes plugin trust ${sanitizeDisplayText(receipt.id)} ${asksForTrust(asked) ? 'trusted' : 'limited'}`;
         await emitPluginChange(`${receipt.kind}:${receipt.id}`, { ok: true, installed: true, receipt }, text);
         return 0;
       } catch (err) {
@@ -1304,6 +1394,7 @@ export async function handlePluginSubcommand(input: {
           const checks: Record<string, unknown> = {};
           const errors: string[] = [];
           let foundAny = false;
+          let isPack = false;
 
           if (existsSync(bundleFile)) {
             foundAny = true;
@@ -1313,6 +1404,7 @@ export async function handlePluginSubcommand(input: {
               errors.push(...bRes.errors.map((e) => `goodvibes-bundle.json: ${e}`));
             } else {
               checks['bundleManifest'] = bRes.manifest;
+              isPack = bRes.manifest.kind !== 'plugin';
             }
           }
           if (existsSync(pluginFile)) {
@@ -1325,9 +1417,10 @@ export async function handlePluginSubcommand(input: {
               checks['pluginManifest'] = pRes.manifest;
               const mainEntry = pRes.manifest.main ?? 'index.js';
               const entryAbs = resolve(absTarget, mainEntry);
-              if (!existsSync(entryAbs)) {
+              // The manifest.json of a pack only holds its signature.
+              if (!isPack && !existsSync(entryAbs)) {
                 errors.push(`manifest.json: entrypoint "${mainEntry}" does not exist`);
-              } else {
+              } else if (!isPack) {
                 const dryRun = await validatePluginDirectoryBundleAndLimits(absTarget, mainEntry);
                 checks['snapshot'] = {
                   fileCount: Object.keys(dryRun.snapshot.files).length,
@@ -1402,19 +1495,35 @@ export async function handlePluginSubcommand(input: {
     try {
       const absDir = resolve(cwd, dir);
       const manifestPath = join(absDir, 'manifest.json');
+      const bundlePath = join(absDir, 'goodvibes-bundle.json');
+      let own: PluginManifest | undefined;
       if (existsSync(manifestPath)) {
         const rawPlugin = JSON.parse(readRegularFileBounded(manifestPath, MAX_MANIFEST_BYTES)) as Record<string, unknown>;
         const pRes = validatePluginManifest(rawPlugin);
         if (!pRes.ok) {
           return emitError(`Signing refused: invalid manifest.json (${pRes.errors.join('; ')})`, 1, 'sign_failed');
         }
-        await validatePluginDirectoryBundleAndLimits(absDir, pRes.manifest.main ?? 'index.js');
+        own = pRes.manifest;
       }
+      let bundle: BundleManifestV1 | undefined;
+      if (existsSync(bundlePath)) {
+        const bRes = validateBundleManifest(JSON.parse(readRegularFileBounded(bundlePath, MAX_MANIFEST_BYTES)));
+        if (bRes.ok) bundle = bRes.manifest;
+        else if (!own) return emitError(`Signing refused: invalid goodvibes-bundle.json (${bRes.errors.join('; ')})`, 1, 'sign_failed');
+      }
+      const isPack = bundle !== undefined && bundle.kind !== 'plugin';
+      if (!own && !isPack) {
+        return emitError(`Nothing was signed. There is no manifest.json in ${absDir}.`, 1, 'not_found');
+      }
+      if (own && !isPack) await validatePluginDirectoryBundleAndLimits(absDir, own.main ?? 'index.js');
       const privateKeyPem = readRegularFileBounded(resolve(cwd, keyPath), MAX_KEY_FILE_BYTES);
-      const res = signPluginManifest(absDir, privateKeyPem);
+      // The signature stands in manifest.json. Packs have none of their own, so theirs follows goodvibes-bundle.json.
+      const res = bundle && isPack
+        ? signPluginManifest(absDir, privateKeyPem, { description: bundle.description, ...own, name: bundle.id, version: bundle.version })
+        : signPluginManifest(absDir, privateKeyPem);
       emit(
         { ok: true, name: res.manifest.name, aggregateDigest: res.aggregateDigest, codeDigestCount: Object.keys(res.manifest.codeDigests ?? {}).length },
-        `Signed plugin "${sanitizeDisplayText(res.manifest.name)}" (${Object.keys(res.manifest.codeDigests ?? {}).length} files hashed, digest=${sanitizeDisplayText(res.aggregateDigest.slice(0, 19))}).\n`,
+        `Signed ${bundle?.kind ?? 'plugin'} "${sanitizeDisplayText(res.manifest.name)}" (${Object.keys(res.manifest.codeDigests ?? {}).length} files hashed, digest=${sanitizeDisplayText(res.aggregateDigest.slice(0, 19))}).\n`,
       );
       return 0;
     } catch (err) {
@@ -1492,12 +1601,21 @@ export async function handlePluginSubcommand(input: {
     if (pluginDir && !existsSync(pluginDir)) {
       return emitError(`There is no folder ${pluginDir}`, 1, 'not_found');
     }
+    const installedMatches = listInstalledBundles(ecosystemDir).filter(
+      (b) => b.id === bareId && (qualifiedKind === undefined || b.kind === qualifiedKind),
+    );
+    const dirAsGiven = pluginDir;
+    if (dirAsGiven && tier !== 'untrusted' && installedMatches.length > 0
+      && !installedMatches.some(({ installDir }) => existsSync(installDir) && realpathSync(installDir) === realpathSync(dirAsGiven))) {
+      return emitError(
+        `${notSet} It is installed in ${installedMatches.map(({ installDir }) => installDir).join(' and in ')}, and would not run with a trust for ${dirAsGiven}. Leave out --dir to trust the installed one.`,
+        2,
+        'not_the_installed_one',
+      );
+    }
     // Auto-resolve installed bundle directory when `--dir` is omitted so CLI `plugin trust <id> <tier>`
     // produces a content-bound grant (matching daemon `plugins.trust.set`) that activates cleanly on load.
     if (!pluginDir) {
-      const installedMatches = listInstalledBundles(ecosystemDir).filter(
-        (b) => b.id === bareId && (qualifiedKind === undefined || b.kind === qualifiedKind),
-      );
       // What was stored for a plugin that is gone can still be taken back.
       if (installedMatches.length === 0 && (tier !== 'untrusted' || trustStore.getTrust(id) === undefined)) {
         return emitError(
@@ -1631,13 +1749,6 @@ export async function handlePluginSubcommand(input: {
         if (!pluginDir) {
           return emitError('With --pubkey, give the folder of the plugin too: --dir <folder>', 2, 'usage_error');
         }
-        if (manifestName !== bareId) {
-          return emitError(
-            `${notSet} For its signature to count, ${pluginDir} has to hold a manifest.json with the name "${bareId}".`,
-            1,
-            'manifest_name_mismatch',
-          );
-        }
         try {
           const pubPem = readRegularFileBounded(resolve(cwd, pubKeyFlag), MAX_KEY_FILE_BYTES);
           const sigRes = validatePluginSignature(pluginDir, pubPem, { requireCodeDigests: true });
@@ -1664,7 +1775,7 @@ export async function handlePluginSubcommand(input: {
       }
       if (!signatureVerified && !confirmYes) {
         return emitError(
-          `${notSet} A trusted plugin can do everything it asks for. Give its signature with --dir <folder> --pubkey <file.pem>, or confirm it with --yes.`,
+          `${notSet} A trusted plugin can do everything it asks for. Name the public key it is signed with, with --pubkey <file.pem>, or confirm it with --yes.`,
           2,
           'trust_confirmation_required',
         );

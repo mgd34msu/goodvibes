@@ -343,7 +343,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
       { seq: 1, eventId: 'e1', ts: 1, event: { type: 'pty.output', ptyId: 'p1', chunk: 'secret' } },
       { seq: 2, eventId: 'e2', ts: 1, event: { type: 'pty.exited', ptyId: 'p1', exitCode: 0 } },
       { seq: 3, eventId: 'e3', ts: 1, event: { type: 'preview.updated', targets: [] } },
-      { seq: 5, eventId: 'e5', ts: 1, event: { type: 'project.deleted', projectId: 'proj_b' } },
+      { seq: 5, eventId: 'e5', ts: 1, event: { type: 'project.upserted', project: { id: 'proj_b', name: 'B', path: '/b', createdAt: 1, updatedAt: 1 } } },
       { seq: 6, eventId: 'e6', ts: 1, sessionId: 'sess_deleted', event: { type: 'session.deleted', sessionId: 'sess_deleted' } },
     ] satisfies EventEnvelope[]) {
       expect(
@@ -608,11 +608,11 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
 
     // 5. session.contextEdit
     const sCtx = (await callRpc(daemon.url, ownerAuth, 'session.create', { projectId: proj.id, title: 'CtxEditSess', driverId: 'native' })).body['result'] as { id: string };
-    const msg = daemon.sink.appendMessage({ id: 'm_owner_1', sessionId: sCtx.id, role: 'user', content: 'original', deliveryState: 'sent' });
+    daemon.sink.commit(daemon.sink.asNewestMessage({ id: 'm_owner_1', sessionId: sCtx.id, role: 'user', content: 'original', deliveryState: 'sent', createdAt: 1, updatedAt: 1 }));
     expect((await callRpc(daemon.url, editorAuth, 'session.contextEdit', {
       sessionId: sCtx.id,
       operation: 'rewrite',
-      targetMessageId: msg.id,
+      targetMessageId: 'm_owner_1',
       replacementContent: 'editor-rewritten-history',
     })).status).toBe(200);
     await assertUserLevelKept(sCtx.id);
@@ -1086,12 +1086,12 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
     expect((await callRpc(daemon.url, ownerAuth, 'modules.setEnabled', { moduleId: 'mod-peer-links', enabled: true })).status).toBe(200);
     const proj = (await callRpc(daemon.url, ownerAuth, 'project.upsert', { name: 'Main', path: ws })).body['result'] as { id: string };
     const sess = (await callRpc(daemon.url, ownerAuth, 'session.create', { projectId: proj.id, title: 'BranchTest' })).body['result'] as { id: string };
-    const m1 = daemon.sink.appendMessage({ id: 'm_b1', sessionId: sess.id, role: 'user', content: 'first', deliveryState: 'sent' });
-    const m2 = daemon.sink.appendMessage({ id: 'm_b2', sessionId: sess.id, role: 'assistant', content: 'second', parentId: m1.id, deliveryState: 'sent' });
+    daemon.sink.commit(daemon.sink.asNewestMessage({ id: 'm_b1', sessionId: sess.id, role: 'user', content: 'first', deliveryState: 'sent', createdAt: 1, updatedAt: 1 }));
+    daemon.sink.commit(daemon.sink.asNewestMessage({ id: 'm_b2', sessionId: sess.id, role: 'assistant', content: 'second', deliveryState: 'sent', createdAt: 2, updatedAt: 2 }));
 
     // Suspended session rejects session.branch.switch
     daemon.sink.suspendTurn({ sessionId: sess.id, reason: 'waiting' });
-    const switchSuspended = await callRpc(daemon.url, ownerAuth, 'session.branch.switch', { sessionId: sess.id, targetLeafId: m2.id });
+    const switchSuspended = await callRpc(daemon.url, ownerAuth, 'session.branch.switch', { sessionId: sess.id, targetLeafId: 'm_b2' });
     expect(switchSuspended.body['ok']).toBe(false);
     expect(String(switchSuspended.body['message'] ?? '')).toMatch(/waits for something/);
     daemon.sink.cancelActiveSuspensions(sess.id);
@@ -1099,7 +1099,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
     // Closed session rejects session.branch.switch
     const curSess = daemon.sink.getSession(sess.id)!;
     daemon.sink.commit([{ sessionId: sess.id, event: { type: 'session.updated', session: { ...curSess, status: 'closed' } } }]);
-    const switchClosed = await callRpc(daemon.url, ownerAuth, 'session.branch.switch', { sessionId: sess.id, targetLeafId: m2.id });
+    const switchClosed = await callRpc(daemon.url, ownerAuth, 'session.branch.switch', { sessionId: sess.id, targetLeafId: 'm_b2' });
     expect(switchClosed.body['ok']).toBe(false);
     expect(String(switchClosed.body['message'] ?? '')).toMatch(/closed/i);
 

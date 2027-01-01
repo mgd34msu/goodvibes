@@ -14,6 +14,7 @@ import {
 } from '../auth-principals.ts';
 import type { DaemonContext } from '../daemon-context.ts';
 import type { PanelPage } from '../plugin-loader.ts';
+import { placeOfPanel } from '../plugin-panel-place.ts';
 import { styleSheetVersion } from '../rpc-plugin-admin.ts';
 import {
   hasPreviewTunnelScope,
@@ -434,7 +435,11 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
 
     let page: PanelPage | null | undefined;
     try {
-      page = await daemon.pluginHost.panelPage(pluginId, panelId);
+      const { workspaceRoot } = placeOfPanel(daemon, {
+        sessionId: url.searchParams.get('session') ?? undefined,
+        projectId: url.searchParams.get('project') ?? undefined,
+      }, authRes.principal);
+      page = await daemon.pluginHost.panelPage(pluginId, panelId, workspaceRoot);
     } catch (err) {
       return withPanelHtmlSandbox(
         Response.json(

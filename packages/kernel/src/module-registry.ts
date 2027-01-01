@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { dirname } from 'node:path';
 import type { ZodIssue } from 'zod';
 import type {
   CallFate,
@@ -43,7 +44,7 @@ import {
   WsClientFrameSchema,
 } from '@goodvibes/contracts';
 import { jsonOf } from '@goodvibes/contracts/large-json';
-import { doInSteps, isLongJson, parseLongJson, rest, STEP_MS } from '@goodvibes/sandbox';
+import { doInSteps, isLongJson, parseLongJson, rest, STEP_MS, withReason } from '@goodvibes/sandbox';
 import { CallBook, DONE_ALREADY } from './rpc-call-dedup.ts';
 import { ChangeNotice, LIST_TOLD_EVERY_MS } from './change-notice.ts';
 import { EventFeed } from './event-feed.ts';
@@ -166,8 +167,6 @@ export interface RegisteredHttpRoute {
   readonly description?: string | undefined;
   readonly handler: ModuleHttpRouteRegistration['handler'];
 }
-
-export type RegisteredModuleHttpRoute = RegisteredHttpRoute;
 
 export interface MatchedHttpRoute extends RegisteredHttpRoute {
   readonly params: Readonly<Record<string, string>>;
@@ -841,21 +840,6 @@ export class ModuleRegistry {
     }));
   }
 
-  getOutboxHandler(kind: string): RegisteredOutboxHandler | undefined {
-    return this.outboxHandlers.get(kind);
-  }
-
-  listOutboxKinds(): string[] {
-    return [...this.outboxHandlers.keys()];
-  }
-
-  async dispatchOutbox(kind: string, payload: unknown): Promise<boolean> {
-    const entry = this.outboxHandlers.get(kind);
-    if (!entry) return false;
-    await entry.handler(payload);
-    return true;
-  }
-
   matchHttpRoute(method: string, path: string): MatchedHttpRoute | undefined {
     const rawMethod = typeof method === 'string' ? method.trim().toUpperCase() : '';
     if (!(MODULE_HTTP_METHODS as readonly string[]).includes(rawMethod)) {
@@ -899,24 +883,6 @@ export class ModuleRegistry {
       }
     }
     return undefined;
-  }
-
-  listHttpRoutes(): Array<{
-    readonly moduleId: string;
-    readonly method: ModuleHttpMethod;
-    readonly path: string;
-    readonly auth: ModuleHttpAuthMode;
-    readonly requiredScopes: readonly string[];
-    readonly description?: string | undefined;
-  }> {
-    return [...this.moduleHttpRoutes.values()].map(({ route }) => ({
-      moduleId: route.moduleId,
-      method: route.method,
-      path: route.path,
-      auth: route.auth,
-      requiredScopes: route.requiredScopes,
-      ...(route.description !== undefined ? { description: route.description } : {}),
-    }));
   }
 
   getRpcLatencyMetrics(): RpcLatencySnapshot {
@@ -994,6 +960,14 @@ export class ModuleRegistry {
     return this.calls.run(principalScope, callId, reg, (call) => this.handle(reg, parsed.data, call, nameOfKey));
   }
 
+  /** What a call that failed answers. Of a full disk SQLite says neither where it is nor how much is free. */
+  private whyItFailed(error: unknown): string {
+    if ((error as { readonly code?: unknown } | null | undefined)?.code === 'SQLITE_FULL') {
+      return withReason('That could not be saved', error, dirname(this.sink.db.filename));
+    }
+    return error instanceof Error ? error.message : String(error);
+  }
+
   private async handle(
     reg: RpcMethodRegistration,
     params: unknown,
@@ -1016,7 +990,7 @@ export class ModuleRegistry {
         return {
           ok: false,
           code: 'INTERNAL_ERROR',
-          message: error instanceof Error ? error.message : String(error),
+          message: this.whyItFailed(error),
           status: 500,
         };
       }
@@ -1036,7 +1010,7 @@ export class ModuleRegistry {
         return {
           ok: false,
           code: error instanceof StoppedError ? STOPPED_CODE : error instanceof RefusedError ? error.code : 'INTERNAL_ERROR',
-          message: error instanceof Error ? error.message : String(error),
+          message: this.whyItFailed(error),
           status: 500,
         };
       }

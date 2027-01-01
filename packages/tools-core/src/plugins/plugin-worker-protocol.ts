@@ -197,7 +197,7 @@ export type VmCallPayload =
   | { readonly op: 'commandExecute'; readonly handleId: number; readonly args: string; readonly cmdCtx?: Readonly<Record<string, unknown>> | undefined; readonly workspaceRoot?: string | undefined }
   | { readonly op: 'virtualModelRoute'; readonly handleId: number; readonly ctx: unknown; readonly workspaceRoot?: string | undefined }
   | { readonly op: 'gatewayInvoke'; readonly handleId: number; readonly args: unknown; readonly workspaceRoot?: string | undefined }
-  | { readonly op: 'channelWebhook'; readonly handleId: number; readonly body: string; readonly headers: Record<string, string>; readonly workspaceRoot?: string | undefined }
+  | { readonly op: 'channelWebhook'; readonly handleId: number; readonly body: string; readonly headers: Record<string, string>; readonly query?: Record<string, string> | undefined; readonly workspaceRoot?: string | undefined }
   | { readonly op: 'channelSend'; readonly handleId: number; readonly message: unknown; readonly workspaceRoot?: string | undefined }
   | { readonly op: 'hookInvoke'; readonly handleId: number; readonly payload: unknown; readonly workspaceRoot?: string | undefined }
   | { readonly op: 'panelRender'; readonly handleId: number; readonly width: number; readonly height: number; readonly workspaceRoot?: string | undefined }

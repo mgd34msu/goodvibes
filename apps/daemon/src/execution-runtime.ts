@@ -18,7 +18,6 @@ import {
   resolveEffectiveHarnessRiskClass,
 } from '@goodvibes/driver-core';
 import type { ReplyPart } from '@goodvibes/kernel';
-import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { hasNetworkIsolationBackend, realPath, sessionFolder } from '@goodvibes/sandbox';
 import {
   createPythonPtcTool,
@@ -307,8 +306,6 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         rawInput: rawInputObj,
         ownsItsInput: req.ownsItsInput,
       });
-      const taintSpec = rawInputObj ? extractOutgoingTaintSpecForTool(req.toolName, rawInputObj) : undefined;
-      const ownerEmail = daemon.live.ownerProfileStore?.get()?.email?.trim();
       const ptcParty = daemon.engine.getSessionOverrides(req.sessionId)?.turnInputParty;
       const gate = await daemon.engine.gateToolAction({
         sessionId: req.sessionId,
@@ -330,10 +327,6 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         ownsItsInput: req.ownsItsInput,
         ...(ptcUnverifiable !== undefined ? { rawCommandUnverifiable: ptcUnverifiable } : {}),
         ...(ptcParty ? { turnInputParty: ptcParty } : {}),
-        ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
-        ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
-        ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
-        ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
         goodvibesHomes: [daemon.dataDir],
         sandboxed: await daemon.hasOsContainment() && !daemon.isSandboxOff(),
         canIsolateNetwork: await daemon.hasOsContainment() && hasNetworkIsolationBackend(),
@@ -720,6 +713,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         for (const r of cleanupRes.removed) {
           removedWorktreePaths.push(r.removedWorktreePath);
         }
+        if (cleanupRes.removed.length > 0) void daemon.codeIndexes.removeGone().catch(() => {});
         if (forceDelete && cleanupRes.skipped.length > 0) {
           const detail = cleanupRes.skipped.map((s) => `${s.worktreePath}: ${s.reason}`).join('; ');
           throw new Error(`Failed to remove managed worktree(s): ${detail}`);

@@ -131,10 +131,6 @@ export class SlackSocketModeClient {
     },
   ) {}
 
-  isConnected(): boolean {
-    return this.connected;
-  }
-
   /** When something came from Slack last. After this computer slept, that is before its sleep. */
   get aliveAt(): number | undefined {
     return this.lastSignAt;

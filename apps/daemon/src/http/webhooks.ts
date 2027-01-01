@@ -110,7 +110,6 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
     live,
     auth,
     githubWebhookDeduplicator,
-    screenUntrustedContent,
     handleCiFailure,
   } = daemon;
 
@@ -190,7 +189,6 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       }
       let matchedCount = 0;
       let newlyFailingCount = 0;
-      let quarantinedExcerpt = false;
       const repo = event.repository;
       if (
         live.ciWatchService
@@ -199,6 +197,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       ) {
         const payload = event.payload;
         let ref: string | undefined;
+        let otherRefs: readonly string[] | undefined;
         let prNumber: number | undefined = event.number;
         let suiteId: number | undefined;
         let endedAt: string | undefined;
@@ -226,52 +225,33 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
           const outObj = cr['output'] && typeof cr['output'] === 'object'
             ? (cr['output'] as Record<string, unknown>)
             : undefined;
-          const rawExcerpt = typeof outObj?.['summary'] === 'string'
+          const excerpt = typeof outObj?.['summary'] === 'string'
             ? outObj['summary']
             : typeof outObj?.['text'] === 'string'
               ? outObj['text']
               : undefined;
-          let screenedExcerpt: string | undefined;
-          if (rawExcerpt) {
-            const screened = await screenUntrustedContent(`github-webhook:${repo.fullName}`, rawExcerpt);
-            if (screened.held) {
-              quarantinedExcerpt = true;
-              screenedExcerpt = undefined;
-            } else {
-              screenedExcerpt = screened.text;
-            }
-          }
-          const rawCheckName = typeof cr['name'] === 'string' && cr['name'].trim() ? cr['name'].trim() : 'check_run';
-          const screenedName = await screenUntrustedContent(`github-webhook-name:${repo.fullName}`, rawCheckName);
-          if (screenedName.held) {
-            quarantinedExcerpt = true;
-          }
+          const checkName = typeof cr['name'] === 'string' && cr['name'].trim() ? cr['name'].trim() : 'check_run';
           checks.push({
-            name: screenedName.held ? 'check_run' : screenedName.text,
+            name: checkName,
             status: typeof cr['status'] === 'string' ? cr['status'] : 'completed',
             conclusion: typeof cr['conclusion'] === 'string' ? cr['conclusion'] : null,
             run: runOfCheckRun({
-              name: rawCheckName,
+              name: checkName,
               id: typeof cr['id'] === 'number' ? cr['id'] : undefined,
               details_url: typeof cr['details_url'] === 'string' ? cr['details_url'] : undefined,
               app: { slug: typeof app?.['slug'] === 'string' ? app['slug'] : undefined },
             }),
             commit: commitOf(cr),
             ...(typeof cr['details_url'] === 'string' ? { detailsUrl: cr['details_url'] } : {}),
-            ...(screenedExcerpt ? { jobLogExcerpt: screenedExcerpt } : {}),
+            ...(excerpt ? { jobLogExcerpt: excerpt } : {}),
           });
         } else if (event.event === 'workflow_run' && payload['workflow_run'] && typeof payload['workflow_run'] === 'object') {
           const wr = payload['workflow_run'] as Record<string, unknown>;
           ref = (typeof wr['head_branch'] === 'string' && wr['head_branch'])
             || (typeof wr['head_sha'] === 'string' && wr['head_sha'])
             || undefined;
-          const rawWorkflowName = typeof wr['name'] === 'string' && wr['name'].trim() ? wr['name'].trim() : 'workflow_run';
-          const screenedWfName = await screenUntrustedContent(`github-webhook-name:${repo.fullName}`, rawWorkflowName);
-          if (screenedWfName.held) {
-            quarantinedExcerpt = true;
-          }
           checks.push({
-            name: screenedWfName.held ? 'workflow_run' : screenedWfName.text,
+            name: typeof wr['name'] === 'string' && wr['name'].trim() ? wr['name'].trim() : 'workflow_run',
             status: typeof wr['status'] === 'string' ? wr['status'] : 'completed',
             conclusion: typeof wr['conclusion'] === 'string' ? wr['conclusion'] : null,
             ...(typeof wr['id'] === 'number' ? { run: runOfWorkflow(wr['id'], typeof wr['run_attempt'] === 'number' ? wr['run_attempt'] : undefined) } : {}),
@@ -284,13 +264,8 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
             || (typeof cs['head_sha'] === 'string' && cs['head_sha'])
             || undefined;
           const app = cs['app'] && typeof cs['app'] === 'object' ? (cs['app'] as Record<string, unknown>) : undefined;
-          const appName = typeof app?.['name'] === 'string' && app['name'].trim() ? app['name'].trim() : 'check_suite';
-          const screenedApp = await screenUntrustedContent(`github-webhook-name:${repo.fullName}`, appName);
-          if (screenedApp.held) {
-            quarantinedExcerpt = true;
-          }
           checks.push({
-            name: screenedApp.held ? 'check_suite' : screenedApp.text,
+            name: typeof app?.['name'] === 'string' && app['name'].trim() ? app['name'].trim() : 'check_suite',
             status: typeof cs['status'] === 'string' ? cs['status'] : 'completed',
             conclusion: typeof cs['conclusion'] === 'string' ? cs['conclusion'] : null,
             commit: commitOf(cs),
@@ -298,23 +273,19 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
           // Which run a suite is of only GitHub Actions knows; another app also tells of its checks one by one.
           if (app?.['slug'] === GITHUB_ACTIONS_APP && typeof cs['id'] === 'number') suiteId = cs['id'];
         } else if (event.event === 'status') {
-          const branches = Array.isArray(payload['branches']) ? payload['branches'] : [];
-          const firstBranch = branches[0] && typeof branches[0] === 'object' ? (branches[0] as Record<string, unknown>) : undefined;
-          ref = (typeof firstBranch?.['name'] === 'string' && firstBranch['name'])
-            || (typeof payload['sha'] === 'string' && payload['sha'])
-            || undefined;
+          const branches: readonly unknown[] = Array.isArray(payload['branches']) ? payload['branches'] : [];
+          const [first, ...others] = branches.flatMap((branch) =>
+            (typeof branch === 'object' && branch !== null && 'name' in branch && typeof branch.name === 'string' && branch.name ? [branch.name] : []));
+          ref = first ?? ((typeof payload['sha'] === 'string' && payload['sha']) || undefined);
+          otherRefs = others;
           const state = typeof payload['state'] === 'string' ? payload['state'] : 'pending';
-          const rawStatusCtx = typeof payload['context'] === 'string' && payload['context'].trim() ? payload['context'].trim() : 'status';
-          const screenedStatusCtx = await screenUntrustedContent(`github-webhook-name:${repo.fullName}`, rawStatusCtx);
-          if (screenedStatusCtx.held) {
-            quarantinedExcerpt = true;
-          }
+          const context = typeof payload['context'] === 'string' && payload['context'].trim() ? payload['context'].trim() : 'status';
           checks.push({
-            name: screenedStatusCtx.held ? 'status' : screenedStatusCtx.text,
+            name: context,
             status: state === 'pending' ? 'in_progress' : 'completed',
             conclusion: state === 'pending' ? null : state === 'success' ? 'success' : 'failure',
             run: runOfCommitStatus({
-              context: rawStatusCtx,
+              context,
               id: typeof payload['id'] === 'number' ? payload['id'] : undefined,
               target_url: typeof payload['target_url'] === 'string' ? payload['target_url'] : undefined,
             }),
@@ -329,6 +300,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
             owner: repo.owner,
             repo: repo.name,
             ref,
+            otherRefs,
             commit: checks[0]?.commit,
             ...(prNumber !== undefined ? { prNumber } : {}),
             checks,
@@ -336,11 +308,8 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
           const ingested = live.ciWatchService.ingestWebhookCheckEvent(ciEvent);
           matchedCount = ingested.matched.length;
           newlyFailingCount = ingested.newlyFailing.length;
-          // Fail closed: never launch an autonomous model repair turn with a held/quarantined webhook excerpt
-          if (!quarantinedExcerpt) {
-            for (const failingTarget of ingested.newlyFailing) {
-              handleCiFailure(failingTarget, ingested.checks);
-            }
+          for (const failingTarget of ingested.newlyFailing) {
+            handleCiFailure(failingTarget, ingested.checks);
           }
           if (suiteIsOver) {
             void live.ciWatchService.checkAfterWebhook(ingested.matched, ingested.checks, (target, all, newlyFailing) => {
@@ -357,7 +326,6 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
             deliveryId: event.deliveryId,
             matchedWatches: matchedCount,
             newlyFailing: newlyFailingCount,
-            ...(quarantinedExcerpt ? { quarantined: true } : {}),
           },
           { status: 200 },
         ),
@@ -583,6 +551,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       const rawHeaders: Record<string, string> = {};
       req.headers.forEach((v, k) => { rawHeaders[k] = v; });
       const headersObj = sanitizePluginChannelWebhookHeaders(rawHeaders);
+      const query = Object.fromEntries([...new Set(url.searchParams.keys())].map((name) => [name, url.searchParams.getAll(name).join(', ')]));
       let rawBody = '';
       if (req.method !== 'GET') {
         const cl = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
@@ -602,7 +571,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       }
       try {
         // A plugin that finds the sender unproven fails here.
-        const invoked = await pluginHost.invokeChannelWebhook(matchedPluginChannel.webhookPath, rawBody, headersObj).catch((err: unknown) => {
+        const invoked = await pluginHost.invokeChannelWebhook(matchedPluginChannel.webhookPath, rawBody, headersObj, query).catch((err: unknown) => {
           tries.count();
           throw err;
         });

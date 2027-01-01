@@ -7,6 +7,7 @@ import {
   CONTEXT_OPTION,
   firstChars,
   LARGE_CONTEXT,
+  nameProgramWork,
   ownTurnText,
   programBusy,
   programClosed,
@@ -27,6 +28,7 @@ import {
   isListedModel,
   isRateLimitOrQuotaError,
   lastWordsRead,
+  limitReachedText,
   limitResetText,
   lostWorkNote,
   MAX_KEPT_TURNS,
@@ -43,7 +45,10 @@ import {
   SteerNotPossibleError,
   SteerNotSentError,
   STOPPED_ON_FAILURE_NOTE,
+  stoppedWorkNote,
+  usedUpLimit,
   withAdded,
+  withoutServers,
   type AddedMessages,
   type AddedTurn,
   type DriverAttachedSize,
@@ -105,7 +110,7 @@ import {
   type KeptFrame,
   type OwnReply,
 } from './unprompted-replies.ts';
-import { ClaudeAttachmentBudget, claudePromptContent, type ClaudePrompt } from './prompt-content.ts';
+import { ClaudeAttachmentBudget, claudePromptContent, pdfPagesOf, type ClaudePrompt, type CountPdfPages, type PdfPageCounts } from './prompt-content.ts';
 import { ReopenedTotal, replyCost, type ReplyCost } from './resumed-cost.ts';
 import { claudeRequestHandlers, type ClaudeAsker } from './requests.ts';
 import { requestsOfResult, SeenRequests, type TokenCounts } from './request-usage.ts';
@@ -152,6 +157,7 @@ export interface ClaudeConversationSetup {
   readonly stoppedWork: Map<string, readonly DriverBackgroundWork[]>;
   /** How to end the programs that only stay to say what a reply has cost. */
   readonly staying: Set<() => Promise<void>>;
+  readonly countPdfPages?: CountPdfPages | undefined;
   /** Keeps a limit Claude reports; the answer is all that is known of them now. */
   readonly noteLimit: (info: Frame) => DriverUsageLimits | undefined;
 }
@@ -204,6 +210,8 @@ interface Running {
   repeatsIdsBeforeResult: boolean;
   /** Work of its own: what it left running, and a reply it began by itself. */
   readonly work: ClaudeBackgroundWork;
+  /** What earlier replies had left running when the newest one began, by id. */
+  workBefore: ReadonlySet<string>;
   readonly commands: ClaudeShellCommands;
   isInOwnReply: boolean;
   /** The user wants to see nothing of that reply, or of one that begins before this time. */
@@ -225,6 +233,8 @@ interface Stopping {
   /** Ends the wait for the end of the reply. */
   timer: ReturnType<typeof setTimeout> | undefined;
   usage: DriverTurnUsage | undefined;
+  /** The chat says what ended with the program. */
+  hasSaidEnd: boolean;
 }
 
 interface Turn extends TokenCounts {
@@ -244,6 +254,8 @@ interface Turn extends TokenCounts {
   running: Running | null;
   promptWritten: boolean;
   output: string;
+  /** Claude is in the middle of a message of its own. */
+  isWriting: boolean;
   sawStreamDelta: boolean;
   costUsd?: number | undefined;
   /** The requests Claude Code has not said the cost of, or not yet. */
@@ -472,6 +484,10 @@ export class ClaudeConversation implements DriverSession {
   private lostWork: readonly DriverBackgroundWork[];
   /** What the message that is being read says of it. */
   private toldLostWork: readonly DriverBackgroundWork[] = [];
+  /** What was ended with a stopped reply in a program that goes on, until Claude has a message that says so. */
+  private stoppedStarts: readonly DriverBackgroundWork[] = [];
+  /** What ended with a program between two replies, until the next one tells the user. */
+  private unsaidEnd: string | undefined;
   /** GoodVibes ended the last reply because it could not go on, which Claude takes for the user's Stop. */
   private stoppedOnFailure: boolean;
   /** Limits Claude has said are reached, with the time they reset. */
@@ -515,10 +531,17 @@ export class ClaudeConversation implements DriverSession {
 
   backgroundWork(): readonly DriverBackgroundWork[] {
     const { running, ownReply } = this;
-    const shown = running?.work.shown ?? [];
+    const shown = running?.work.shown((taskId, callId) => running.commands.textOf(taskId, callId)) ?? [];
     // A wake-up or the end of a task makes Claude write without a prompt.
     const isReplying = ownReply !== undefined || running?.isInOwnReply === true;
-    return isReplying && shown.length === 0 ? [{ id: 'own-reply', kind: 'task', label: 'a reply it began by itself' }] : shown;
+    return isReplying ? [...shown, { id: 'own-reply', kind: 'task', label: 'a reply it began by itself' }] : shown;
+  }
+
+  /** What ends in time of what it does by itself. A server it has started is never done, so nothing waits for that. */
+  private async hasUnfinishedWork(running: Running): Promise<boolean> {
+    if (!this.hasWork(running)) return false;
+    const work = this.backgroundWork();
+    return (await withoutServers(this.sessionId, work).catch(() => work)).length > 0;
   }
 
   private tellWork(): void {
@@ -551,7 +574,8 @@ export class ClaudeConversation implements DriverSession {
   /** What the user added in a terminal. Behind a place the conversation has gone back to, it is no longer part of it. */
   async readAdded(): Promise<AddedMessages | undefined> {
     const { known, claudeSessionId: sessionId, running, setup: { env, session: { cwd } } } = this;
-    if (this.closed || this.turn || !known || sessionId === undefined || this.resumeAt !== undefined || this.hasBackgroundWork()) return undefined;
+    const isReplying = this.ownReply !== undefined || running?.isInOwnReply === true;
+    if (this.closed || this.turn || !known || sessionId === undefined || this.resumeAt !== undefined || isReplying) return undefined;
     const transcript = running?.transcript ?? await findClaudeTranscript(claudeProjectsDir(env, cwd), sessionId);
     if (running) running.transcript = transcript;
     const hasMore = transcript !== undefined && (this.isBehind || await hasGoneOn(transcript, known, running?.knownUuids));
@@ -560,13 +584,16 @@ export class ClaudeConversation implements DriverSession {
     const ours = [...idsOfTurns(this.turnPoints), ...(running?.sentUuids ?? [])];
     const added = await readClaudeAdditions({ sessionId, cwd, known, ours }, env);
     if (added.messages.length === 0) this.isBehind = false;
-    return added;
+    // With nothing left to do, Claude Code starts again before the next message and has read them then.
+    return running && this.hasWork(running) ? { ...added, isUnread: true } : added;
   }
 
-  noteAdded(turns: readonly AddedTurn[], position: KnownPosition): void {
+  noteAdded(turns: readonly AddedTurn[], position: KnownPosition, isUnread = false): void {
     this.turnPoints = withAdded(this.turnPoints, turns, (turn) => ({ ...turn, isAdded: true }));
     this.known = position;
     this.isBehind = false;
+    // The next message brings them, so Claude Code need not start again for them.
+    if (isUnread && position.lastId !== undefined) this.running?.knownUuids.add(position.lastId);
   }
 
   /** What stands before it is known too, unless there is something that could not be read. */
@@ -625,6 +652,7 @@ export class ClaudeConversation implements DriverSession {
       work: new ClaudeBackgroundWork(() => {
         if (this.running === running) this.tellWork();
       }),
+      workBefore: new Set(),
       commands: new ClaudeShellCommands(this.setup.session.onShellCommand, this.setup.session.cwd),
       isInOwnReply: false,
       skipsOwnReplyUntil: 0,
@@ -692,6 +720,7 @@ export class ClaudeConversation implements DriverSession {
           cwd,
           env: { ...extraEnv, ...childEnv },
           spawn: this.setup.spawn,
+          moreArguments: this.setup.launch?.again,
           options: { ...options, ...id, ...(resume !== undefined && point.at !== undefined ? { resumeSessionAt: point.at } : {}) },
         });
         running.claude = claude;
@@ -770,6 +799,8 @@ export class ClaudeConversation implements DriverSession {
         showPlan: (id, plan, asker) => this.showPlan(id, plan, asker),
       }),
       supportedDialogKinds: ['resume_return'],
+      // Stop ends the tasks of its own reply one by one. Otherwise Claude Code would end those of earlier replies too.
+      perTaskStopAffordance: true,
       hooks: { Stop: [{ hooks: [onStop] }] },
       // Claude Code would ask before it reads what the user attached.
       additionalDirectories: [session.cwd, ...extraRoots, ...[session.attachmentsDir, session.workingCopiesDir].filter((dir) => dir !== undefined)],
@@ -802,6 +833,10 @@ export class ClaudeConversation implements DriverSession {
     if (!running.abort.signal.aborted && running.work.list.length > 0) {
       if (running.isStoppedByUser) this.setup.stoppedWork.set(this.sessionId, [...this.stoppedWork, ...running.work.list]);
       else this.lostWork = [...this.lostWork, ...running.work.list];
+    }
+    if (this.stoppedStarts.length > 0) {
+      this.setup.stoppedWork.set(this.sessionId, [...this.stoppedWork, ...this.stoppedStarts]);
+      this.stoppedStarts = [];
     }
     const all: Promise<void> = Promise.all([this.ending, this.close(running)]).then(() => {
       if (this.ending === all) this.ending = null;
@@ -1018,6 +1053,7 @@ export class ClaudeConversation implements DriverSession {
       const isUntold = (work: DriverBackgroundWork): boolean => !this.toldLostWork.includes(work);
       this.lostWork = this.lostWork.filter(isUntold);
       this.setup.stoppedWork.set(this.sessionId, this.stoppedWork.filter(isUntold));
+      this.stoppedStarts = this.stoppedStarts.filter(isUntold);
       this.toldLostWork = [];
     }
     if (callbacks) isolated(() => { callbacks.onPromptSent?.(); });
@@ -1038,10 +1074,12 @@ export class ClaudeConversation implements DriverSession {
     this.noteKnown(uuid);
     const takesNotes = !isSteer && !programCommand(prompt.text);
     const lost = takesNotes ? [...this.lostWork, ...this.stoppedWork] : [];
-    if (lost.length > 0) this.toldLostWork = lost;
+    const stopped = takesNotes ? this.stoppedStarts : [];
+    if (lost.length > 0 || stopped.length > 0) this.toldLostWork = [...lost, ...stopped];
     const notes = [
       ...(takesNotes && this.stoppedOnFailure ? [STOPPED_ON_FAILURE_NOTE] : []),
       ...(lost.length > 0 ? [lostWorkNote(lost)] : []),
+      ...(stopped.length > 0 ? [stoppedWorkNote(stopped)] : []),
     ];
     const before = this.budget.used;
     const content = claudePromptContent({
@@ -1095,10 +1133,16 @@ export class ClaudeConversation implements DriverSession {
       while (this.ending) await this.ending;
       if (!this.goesOn(turn)) return;
       await this.prepareIdle(turn.callbacks.promptSuggestions);
+      const { attachments } = turn.callbacks;
+      const pdfPages = await this.pdfPagesOf(turn, attachments);
       const running = await this.runningFor(turn);
       if (!running || !this.goesOn(turn)) return;
       this.applyTitle(running);
-      this.write(running, { text: turn.prompt, attachments: turn.callbacks.attachments }, turn.promptUuid, false);
+      if (this.unsaidEnd) this.sayNotice(turn.callbacks, this.unsaidEnd);
+      this.unsaidEnd = undefined;
+      this.noteReplyBegins(running);
+      running.work.noteAsked();
+      this.write(running, { text: turn.prompt, attachments, pdfPages }, turn.promptUuid, false);
       turn.promptWritten = true;
       // Going back to a command sent ahead of the earlier conversation would lose that conversation.
       if (!this.handoffPrefix || running.hasHandoff) this.turnPoints = [...this.turnPoints, turn.point];
@@ -1108,6 +1152,15 @@ export class ClaudeConversation implements DriverSession {
       this.resendSteers(turn, [...turn.pendingSteers.keys()]);
     };
     send().catch((err: unknown) => this.settle(turn, err instanceof Error ? err : new Error(String(err))));
+  }
+
+  private pdfPagesOf({ signal, stopped }: Turn, attachments: readonly AttachmentRecord[] | undefined): Promise<PdfPageCounts> {
+    return pdfPagesOf(attachments, this.setup.countPdfPages, AbortSignal.any([signal, stopped.signal]));
+  }
+
+  /** What runs from now on was started by this reply, and ends when it is stopped. */
+  private noteReplyBegins(running: Running): void {
+    running.workBefore = running.work.ahead;
   }
 
   /** Whether the program that has waited since the last turn can still take the next one. */
@@ -1244,7 +1297,9 @@ export class ClaudeConversation implements DriverSession {
     const begins = isPart && !running.isInOwnReply;
     // Another helper has reported since the one the user did not want to hear of.
     if (goesOn && !running.isInOwnReply) running.skipsOwnReplyUntil = 0;
-    const isSkipped = Date.now() < running.skipsOwnReplyUntil;
+    // At its end the message that waited behind it is next.
+    if (begins || isEnd) this.noteReplyBegins(running);
+    const isSkipped = Date.now() < running.skipsOwnReplyUntil || (begins && !this.ownReply && running.work.isAboutStopped());
     if (isPart) {
       running.isInOwnReply = !isEnd;
       running.skipsOwnReplyUntil = isSkipped && !isEnd ? Infinity : 0;
@@ -1307,6 +1362,7 @@ export class ClaudeConversation implements DriverSession {
 
   /** Claude has begun to answer a message of the user, so what it wrote by itself is complete. */
   private endOwnReply(running: Running): void {
+    if (running.isInOwnReply) this.noteReplyBegins(running);
     running.isInOwnReply = false;
     running.skipsOwnReplyUntil = 0;
     const own = this.ownReply;
@@ -1402,6 +1458,8 @@ export class ClaudeConversation implements DriverSession {
       this.isBehind = false;
       this.budget = new ClaudeAttachmentBudget();
       this.history.length = 0;
+      // The user has cleared that too, also when it was still to be sent.
+      this.handoffPrefix = '';
       this.sessionAnswers.clear();
       running.knownUuids.clear();
       running.transcript = undefined;
@@ -1643,6 +1701,7 @@ export class ClaudeConversation implements DriverSession {
     if ((kind === 'message_start' || kind === 'message_stop') && !frame['parent_tool_use_id']) {
       const messageId = asPlainRecord(event?.['message'])?.['id'];
       turn.moves.isWriting(kind === 'message_start' && typeof messageId === 'string' ? messageId : undefined);
+      turn.isWriting = kind === 'message_start';
       if (kind === 'message_start') turn.isAnswered = false;
       return;
     }
@@ -1683,7 +1742,8 @@ export class ClaudeConversation implements DriverSession {
   }
 
   private applyToolResults(turn: Turn, frame: Frame): void {
-    turn.sawStreamDelta = false;
+    // A result can come while Claude still writes the message whose text is shown already.
+    if (!turn.isWriting) turn.sawStreamDelta = false;
     const content = asPlainRecord(frame['message'])?.['content'];
     const blocks: readonly unknown[] = Array.isArray(content) ? content : [];
     for (const entry of blocks) {
@@ -1869,7 +1929,7 @@ export class ClaudeConversation implements DriverSession {
     if (stopping) {
       stopping.usage = turnUsage;
       if (!isFailed && !isCutOff && frame['subtype'] === 'success') turn.isAnswered = true;
-      void this.closeStopped(turn);
+      void this.closeStopped(turn, true);
       return;
     }
     if (!isFailed) {
@@ -1879,11 +1939,11 @@ export class ClaudeConversation implements DriverSession {
     const reported = errors.length > 0 ? errors.map(String).join('; ') : text(said) ?? (isTypedLimit ? 'rate_limit' : 'Claude turn error');
     const reason = sanitizeDriverErrorText(reported);
     const isLimit = isTypedLimit || isRateLimitOrQuotaError(reported);
-    // Claude's own words can name the time already.
-    const reset = isLimit && !/\breset/iu.test(reason)
-      ? limitResetText([...this.reachedLimits.values()].filter((at) => at !== undefined).sort().at(-1))
-      : '';
-    this.settle(turn, new Error(`${isLimit ? 'Claude rate/quota limit reached: ' : ''}${reset ? `${reason.replace(/\.$/u, '')}.${reset}` : reason}`));
+    // Claude's own words can name the limit and the time already.
+    const limit = /\breset/iu.test(reason)
+      ? undefined
+      : usedUpLimit([...this.reachedLimits].map(([label, resetsAt]) => ({ label, usedPct: 100, resetsAt })));
+    this.settle(turn, new Error(isLimit ? `Claude rate/quota limit reached: ${limitReachedText(reason, limit)}` : reason));
   }
 
   private settle(turn: Turn, result: DriverTurnResult | Error): void {
@@ -1977,6 +2037,7 @@ export class ClaudeConversation implements DriverSession {
         running: alreadyIn ?? null,
         promptWritten: isOwn,
         output: '',
+        isWriting: false,
         sawStreamDelta: false,
         withoutCost: [],
         seen: new SeenRequests(),
@@ -2030,7 +2091,7 @@ export class ClaudeConversation implements DriverSession {
    */
   private stopTurn(turn: Turn, failure?: Error): void {
     if (this.turn !== turn || turn.stopping) return;
-    const stopping: Stopping = { failure, timer: undefined, usage: undefined };
+    const stopping: Stopping = { failure, timer: undefined, usage: undefined, hasSaidEnd: false };
     turn.stopping = stopping;
     clearTimeout(turn.silence);
     turn.stopped.abort();
@@ -2062,11 +2123,27 @@ export class ClaudeConversation implements DriverSession {
     return failure ?? { content: turn.output, cancelled: true, ...(isComplete ? { isComplete } : {}), ...(usage ? { usage } : {}) };
   }
 
-  /** Closes the program of a stopped turn, and ends the turn once it is gone. */
-  private async closeStopped(turn: Turn): Promise<void> {
+  /**
+   * Ends a stopped turn once its program is gone. The program stays when Claude has ended the reply and earlier ones have left
+   * something running in it.
+   */
+  private async closeStopped(turn: Turn, hasReplyEnded = false): Promise<void> {
     const { stopping, running } = turn;
     if (!stopping) return;
     clearTimeout(stopping.timer);
+    const earlier = running?.work.list.filter(({ id }) => running.workBefore.has(id)) ?? [];
+    if (running && hasReplyEnded && earlier.length > 0 && await this.endStarted(turn, running)) {
+      running.isStoppedByUser = false;
+      this.settle(turn, this.stoppedResult(turn, stopping));
+      return;
+    }
+    if (running && earlier.length > 0 && !stopping.hasSaidEnd) {
+      stopping.hasSaidEnd = true;
+      this.sayNotice(
+        turn.callbacks,
+        `Claude Code had to be ended, and with it what earlier replies had left running: ${nameProgramWork(running.work.names(earlier))}.`,
+      );
+    }
     if (running && this.running === running) {
       // A message it has not read yet would be answered after all.
       if (turn.pendingSteers.size > 0) this.recycle(running);
@@ -2076,6 +2153,41 @@ export class ClaudeConversation implements DriverSession {
     this.settle(turn, this.stoppedResult(turn, stopping));
   }
 
+  /** Ends what the stopped reply has started in the background. False when that ends only with the program. */
+  private async endStarted(turn: Turn, running: Running): Promise<boolean> {
+    const { claude, work, workBefore } = running;
+    // A message it has not read yet would be answered after all.
+    if (!claude || this.running !== running || turn.pendingSteers.size > 0) return false;
+    const started = work.list.filter(({ id }) => !workBefore.has(id));
+    if (started.length === 0) return true;
+    if (!started.every(({ id }) => work.isTask(id))) return false;
+    work.noteStopped(started.map(({ id }) => id));
+    this.stoppedStarts = [...this.stoppedStarts, ...started];
+    let isDone = false;
+    // Claude Code refuses to stop one that has just come to its end.
+    const end = ({ id }: DriverBackgroundWork): Promise<void> => claude.query.stopTask(id).catch((err: unknown) => {
+      if (!work.hasEnded(id)) throw err;
+    });
+    const ends = Promise.all(started.map(end)).then(() => { isDone = true; });
+    await answeredWithin(STOP_WAIT_MS, ends);
+    return isDone && this.running === running;
+  }
+
+  /** The reply that can take a message in, and its program. `of`: only that one. */
+  private replyToSteer(of?: Turn): { readonly turn: Turn; readonly running: Running } {
+    if (this.closed) throw new Error(programClosed('Claude Code'));
+    const { turn, running } = this;
+    if ((of ?? turn)?.stopping) throw new SteerNotSentError();
+    if (!turn || (of && of !== turn) || !turn.promptWritten || !running || turn.running !== running) {
+      throw new SteerNotPossibleError(`Cannot steer Claude Code session "${this.sessionId}": no active turn in flight`);
+    }
+    // Without repeated ids an answer could be lost, so the caller stops the turn and sends this next.
+    if (!running.repeatsIds) {
+      throw new SteerNotPossibleError(`Cannot steer Claude Code session "${this.sessionId}": Claude Code has not said which message it is answering`);
+    }
+    return { turn, running };
+  }
+
   async steer(
     prompt: string,
     attachments?: readonly AttachmentRecord[],
@@ -2083,21 +2195,13 @@ export class ClaudeConversation implements DriverSession {
     _options?: readonly OptionValue[],
     message?: SteeredMessage,
   ): Promise<void> {
-    if (this.closed) throw new Error(programClosed('Claude Code'));
-    const { turn, running } = this;
-    if (turn?.stopping) throw new SteerNotSentError();
-    if (!turn || !turn.promptWritten || !running || turn.running !== running) {
-      throw new SteerNotPossibleError(`Cannot steer Claude Code session "${this.sessionId}": no active turn in flight`);
-    }
-    // Without repeated ids an answer could be lost, so the caller stops the turn and sends this next.
-    if (!running.repeatsIds) {
-      throw new SteerNotPossibleError(`Cannot steer Claude Code session "${this.sessionId}": Claude Code has not said which message it is answering`);
-    }
+    const asked = this.replyToSteer();
+    const pdfPages = attachments?.length ? await this.pdfPagesOf(asked.turn, attachments) : undefined;
+    const { turn, running } = pdfPages ? this.replyToSteer(asked.turn) : asked;
+    const sent: ClaudePrompt = { text: prompt, attachments, pdfPages };
     const uuid = randomUUID();
     turn.steerUuids.add(uuid);
-    turn.pendingSteers.set(uuid, {
-      messageId: message?.messageId ?? '', text: prompt, attachments, isTyped, size: this.write(running, { text: prompt, attachments }, uuid, true),
-    });
+    turn.pendingSteers.set(uuid, { messageId: message?.messageId ?? '', ...sent, isTyped, size: this.write(running, sent, uuid, true) });
     // Should GoodVibes end now, the message is still known as its own.
     isolated(() => { this.setup.session.onConversationNamed?.(); });
     turn.moves.move();
@@ -2161,9 +2265,13 @@ export class ClaudeConversation implements DriverSession {
       answers = await answeredWithin(SWITCH_TIMEOUT_MS, change(running.claude).then(() => { isDone = true; }));
     }
     if (isDone || this.running !== running) return;
-    if (this.hasWork(running)) {
+    const isBusy = await this.hasUnfinishedWork(running);
+    if (this.running !== running) return;
+    if (isBusy) {
       throw new Error('Claude Code has to start again for this change of the model or its options, and that would end what it still does or has planned in the background. Wait until that is done or press Stop, and then send the message again. You can also go back to the model and options you had.');
     }
+    const ended = nameProgramWork(running.work.names(running.work.list));
+    if (ended) this.unsaidEnd = `Claude Code had to start again, and that ended what it had left running: ${ended}.`;
     if (answers) this.letGo(running);
     else this.recycle(running);
   }

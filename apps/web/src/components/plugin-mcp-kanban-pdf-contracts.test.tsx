@@ -611,7 +611,7 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
         trust: { effectiveTier: 'untrusted' },
       }),
       'plugins.catalog.browse': () => catalog,
-      'plugins.bundles.install': () => ({ ok: true, installed: true }),
+      'plugins.bundles.install': () => ({ ok: true, installed: true, receipt: { id: 'cat-bundle', kind: 'skill', version: '1.0.0', sha256: 'e'.repeat(64), grantedCapabilities: { runtime: [] }, revokedCapabilities: [] } }),
       'plugins.trust.set': () => ({ ok: true }),
       'plugins.trust.revoke': () => ({ ok: true }),
     });

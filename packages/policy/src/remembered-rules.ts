@@ -14,7 +14,8 @@ import {
   matchesForbiddenSystemPath,
   withSlashes,
 } from '@goodvibes/sandbox';
-import { isTooBig } from './command-reasons.ts';
+import { commandsStartedBy } from './commands-in-code.ts';
+import { placesInCode } from './places-in-code.ts';
 import { extractTokenPathCandidates } from './short-flag-paths.ts';
 import {
   extractCommandCandidatesFromRawInput,
@@ -24,8 +25,10 @@ import {
 } from './product-reach.ts';
 import { namesFor } from './shell-ast/brace-values.ts';
 import { walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
-import { realPathOf } from './shell-ast/walk-paths.ts';
+import { LONGEST_SCRIPT, readScriptAsRun, realPathOf } from './shell-ast/walk-paths.ts';
 import type { PolicyRequest } from './policy-types.ts';
+import { extractInlineCodeForTool } from './inline-code-inspection.ts';
+import { codeLanguageOf, hasWordsOf, namesNeverRun, withoutShownTexts } from './never-run-in-code.ts';
 import { inputWithPaths } from './tool-input.ts';
 import {
   expandCommandPathsForSensitiveCheck,
@@ -39,6 +42,7 @@ import {
   SHELL_METACHAR_RE,
   unquoteShellRuleWord,
 } from './command-expansion.ts';
+import { isLeftOut, movedByInput, wholeFoldersIn, type WholeFolder } from './whole-folders.ts';
 
 /** Only in a path of Windows a backslash stands between two names. Elsewhere it is part of one. */
 const inSlashes = (path: string): string => (isWindowsStylePath(path) ? path.replaceAll('\\', '/') : withSlashes(path));
@@ -215,37 +219,57 @@ export function programMatchesDenyCommandPrefix(prog: WalkedProgram, prefix: str
       }
     }
   }
-  // Fail closed when the matching program receives any dynamically-built argument (`X=push; git "$X"`, `xargs git`).
-  if (prog.words.slice(1).some((w) => w.built)) {
-    return true;
-  }
   return false;
 }
 
-export function snippetMatchesCommandPrefix(snippet: string, prefix: string): boolean {
-  const ruleTokens = prefix
+/** Whether an argument that is only known when the program runs can be the one that the rule is about: `X=push; git "$X"`, `xargs git`. */
+function canBeWhatTheRuleNames({ program, args, words }: WalkedProgram, prefix: string): boolean {
+  const [name = '', first] = prefix.split(/\s+/).map((word) => unquoteShellRuleWord(word).toLowerCase()).filter(Boolean);
+  if (program.toLowerCase() !== basename(name) || !words.slice(1).some(({ built }) => built)) return false;
+  if (first === undefined || first.startsWith('-')) return true;
+  // What comes right after an option may be its value. The next one says what the program is to do.
+  const at = args.findIndex((arg, i) => !arg.startsWith('-') && !/^-[^=]*$/.test(args[i - 1] ?? ''));
+  return at < 0 || words[at + 1]?.built === true || args[at]!.toLowerCase() === first;
+}
+
+const COMMENT_LINES_RE = /^[^\S\n]*#.*$/gm;
+
+/** The names and options in a text, without the signs around them. */
+const namesIn = (text: string): string[] =>
+  text.toLowerCase().replace(/["'\\]/g, '').split(/[^\p{L}\p{N}_.@+-]+/u).filter((name) => /[\p{L}\p{N}]/u.test(name));
+
+/** Finds a pattern of a never-run entry or a policy pack: plain text in any place, upper or lower case. */
+export function patternAnywhere(pattern: string): RegExp {
+  return new RegExp(pattern.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+}
+
+/**
+ * Where such a pattern is in the commands of a call: as written, also with something between its words as in
+ * `git -C repo push`, in code they run, or maybe, where what `program` gets is only known when it runs.
+ */
+export function findPattern(
+  { pattern, re }: { readonly pattern: string; readonly re: RegExp },
+  { commands, programs, codeTexts }: { readonly commands: readonly string[]; readonly programs: readonly WalkedProgram[]; readonly codeTexts: readonly string[] },
+): 'written' | 'code' | { readonly program: string } | undefined {
+  if (commands.some((command) => re.test(command))) return 'written';
+  const [first, ...args] = pattern
     .trim()
     .split(/\s+/)
-    .map((tok) => unquoteShellRuleWord(tok).toLowerCase())
+    .map((word) => unquoteShellRuleWord(word).toLowerCase())
     .filter(Boolean);
-  if (ruleTokens.length === 0) return false;
-  const ruleProg = basename(ruleTokens[0]!);
-  const ruleArgs = ruleTokens.slice(1);
-  const words = snippet
-    .split(/[^A-Za-z0-9_./+:=@-]+/)
-    .filter((word) => word.length > 0)
-    .map((word) => word.toLowerCase());
-  for (let wi = 0; wi < words.length; wi += 1) {
-    if (basename(words[wi]!) !== ruleProg) continue;
-    let need = 0;
-    for (let look = wi + 1; look < Math.min(words.length, wi + 1 + 12) && need < ruleArgs.length; look += 1) {
-      if (words[look] === ruleArgs[need]) need += 1;
-    }
-    if (need === ruleArgs.length) {
-      return true;
-    }
+  if (first === undefined) return undefined;
+  const name = basename(first);
+  let open: string | undefined;
+  for (const prog of programs) {
+    if (prog.program.toLowerCase() !== name) continue;
+    let found = 0;
+    for (const arg of prog.args) if (arg.toLowerCase() === args[found]) found += 1;
+    if (found === args.length) return 'written';
+    // As in `X=push; git "$X"` and `xargs git`
+    if (prog.words.slice(1).some(({ built }) => built)) open ??= prog.program;
   }
-  return false;
+  if (codeTexts.some((text) => hasWordsOf(pattern, text))) return 'code';
+  return open === undefined ? undefined : { program: open };
 }
 
 export function canonicalizeWorkspaceRoot(ws: string): { readonly lex: string; readonly real: string } {
@@ -502,6 +526,51 @@ function fitsToolName(pattern: string, toolName: string): boolean {
   return from <= toolName.length - last.length;
 }
 
+/** A rule for one chat counts for the agents that this chat starts as well. Every other rule counts in all chats. */
+export const countsInChat = (
+  { scope, sessionId }: { readonly scope: ApprovalScope; readonly sessionId?: string | undefined },
+  req: PolicyRequest,
+): boolean => scope !== 'session' || (sessionId !== undefined && (sessionId === req.sessionId || sessionId === req.userSessionId));
+
+/** What is known of a request by the time a rule is looked for. */
+export interface ReadOfRequest {
+  readonly cmdCandidates?: readonly string[] | undefined;
+  readonly candidateCwds?: readonly string[] | undefined;
+  /** The full paths it deletes. */
+  readonly deletes?: readonly string[] | undefined;
+}
+
+export interface FoundRule<T> {
+  readonly rule: T;
+  /**
+   * `unsure`: a part of the command can't be read, and the words of the rule are in it. It may be what the rule is about, or not.
+   * `around`: it deletes, moves or copies a folder with the one of the rule in it.
+   */
+  readonly as: 'named' | 'unsure' | 'around';
+}
+
+interface CodeSnippet {
+  readonly code: string;
+  readonly language: string;
+}
+
+/** What the commands of a call come to. */
+interface CommandViews {
+  readonly rawCmdsCount: number;
+  readonly candidates: readonly string[];
+  readonly programs: readonly WalkedProgram[];
+  /** Code for another language in them. */
+  readonly codeSnippets: readonly CodeSnippet[];
+  /** The same without comments and what it only shows. */
+  readonly codeTexts: () => readonly string[];
+  readonly isUnread: boolean;
+  readonly names: () => ReadonlySet<string>;
+}
+
+/** Whether what a rule is about may be in the part that can't be read. */
+const canBeMeant = ({ isUnread, programs, names }: CommandViews, text: string): boolean =>
+  (isUnread || programs.some((prog) => canBeWhatTheRuleNames(prog, text))) && namesIn(text).every((name) => names().has(name));
+
 export function matchRulesFromList<
   T extends {
     /** Set for a rule of a policy pack. */
@@ -511,6 +580,7 @@ export function matchRulesFromList<
     readonly workspaceRoot?: string | undefined;
     readonly toolName: string;
     readonly commandPrefix?: string | undefined;
+    readonly commandPattern?: string | undefined;
     readonly pathPrefix?: string | undefined;
     readonly matchKey?: string | undefined;
     /** Set for an answer the user kept. */
@@ -521,21 +591,14 @@ export function matchRulesFromList<
   rules: readonly T[],
   req: PolicyRequest,
   filterAction?: 'allow' | 'deny' | 'ask' | 'warn',
-  precomputed?: {
-    readonly cmdCandidates?: readonly string[] | undefined;
-    readonly candidateCwds?: readonly string[] | undefined;
-  },
-): T | undefined {
+  precomputed?: ReadOfRequest,
+): FoundRule<T> | undefined {
   const homeDir = process.env['HOME']?.trim() || homedir();
   const normReqTool = req.toolName.trim().toLowerCase();
   let denyTargetPaths: readonly string[] | undefined;
-  let denyCmdViews: {
-    readonly rawCmdsCount: number;
-    readonly candidates: readonly string[];
-    readonly programs: readonly WalkedProgram[];
-    readonly codeSnippets: readonly string[];
-    readonly astUnread: string | undefined;
-  } | undefined;
+  let wholeFolders: readonly WholeFolder[] | undefined;
+  let takenByCode: { readonly named: readonly string[]; readonly whole: readonly WholeFolder[] } | undefined;
+  let denyCmdViews: CommandViews | undefined;
 
   const pathsOfRule = ({ action, pathPrefix, workspaceRoot }: T): readonly string[] => {
     if (action === 'allow' || !pathPrefix) return [];
@@ -564,7 +627,52 @@ export function matchRulesFromList<
     return denyTargetPaths;
   };
 
-  const getDenyCommandViews = (): NonNullable<typeof denyCmdViews> => {
+  const getCommandsAndCwds = (): { readonly commands: readonly string[]; readonly cwds: readonly string[] } => ({
+    commands: [...(req.command ? [req.command] : []), ...extractCommandCandidatesFromRawInput(req.rawInput, req.command)].filter((c) => c.trim()),
+    cwds: precomputed?.candidateCwds ?? resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput).dirs,
+  });
+
+  /** What code takes: in a command, in a script that it runs or in the input of a tool, and with the commands that the code starts. */
+  const getTakenByCode = (): { readonly named: readonly string[]; readonly whole: readonly WholeFolder[] } => {
+    if (takenByCode === undefined) {
+      const { commands, cwds } = getCommandsAndCwds();
+      const pieces: Array<{ readonly language: string; readonly code: string; readonly path?: string | undefined; readonly cwd: string }> =
+        extractInlineCodeForTool(req.toolName, req.rawInput).map((code) => ({ language: codeLanguageOf(req), code, cwd: cwds[0] ?? req.workspaceRoot }));
+      for (const command of commands) {
+        for (const startsIn of cwds) {
+          let cwd = startsIn;
+          const add = (given: { readonly language: string; readonly code: string; readonly path?: string | undefined }): void => { pieces.push({ ...given, cwd }); };
+          walkShellCommand(command, { cwd: startsIn, readScripts: true }, { onProgram: (prog) => { cwd = prog.cwd || startsIn; }, onCode: add, onStdinCode: add });
+        }
+      }
+      const refused = rules.filter(({ action }) => action === 'deny').flatMap(pathsOfRule);
+      const named: string[] = [];
+      const whole: WholeFolder[] = [];
+      for (const piece of pieces) {
+        const places = placesInCode(piece, piece.cwd, homeDir);
+        const started = commandsStartedBy(piece.code, piece.language, homeDir);
+        named.push(...places.named, ...expandCommandPathsForSensitiveCheck(started, piece.cwd, undefined, undefined, refused));
+        whole.push(...places.taken.map((path) => ({ path, leftOut: [] })), ...wholeFoldersIn(started, [piece.cwd], refused));
+      }
+      takenByCode = { named, whole };
+    }
+    return takenByCode;
+  };
+
+  const getWholeFolders = (): readonly WholeFolder[] => {
+    if (wholeFolders === undefined) {
+      const { commands, cwds } = getCommandsAndCwds();
+      wholeFolders = [
+        ...(precomputed?.deletes ?? []).filter((path) => isAbsolute(path)).map((path) => ({ path, leftOut: [] })),
+        ...movedByInput(req.rawInput, cwds[0] ?? req.workspaceRoot),
+        ...wholeFoldersIn(commands, cwds, rules.filter(({ action }) => action === 'deny').flatMap(pathsOfRule)),
+        ...getTakenByCode().whole,
+      ];
+    }
+    return wholeFolders;
+  };
+
+  const getDenyCommandViews = (): CommandViews => {
     if (denyCmdViews === undefined) {
       const rawCmds = [
         ...(req.command ? [req.command] : []),
@@ -573,12 +681,17 @@ export function matchRulesFromList<
         .map((c) => c.trim())
         .filter(Boolean);
       const cwds = precomputed?.candidateCwds ?? resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput).dirs;
-      const prefixes = rules.flatMap(({ action, commandPrefix }) => (action !== 'allow' && commandPrefix ? [commandPrefix] : []));
+      const prefixes = rules.flatMap(({ action, commandPrefix, commandPattern }) => (
+        action === 'allow' ? [] : [commandPrefix, commandPattern].filter((text): text is string => Boolean(text))
+      ));
       const candidatesSet = new Set<string>(precomputed?.cmdCandidates ?? []);
       const programs: WalkedProgram[] = [];
-      const codeSnippets: string[] = [];
+      const codeSnippets: CodeSnippet[] = [];
       const walkedByCwd: Array<{ readonly cwd: string; readonly programs: readonly WalkedProgram[] }> = [];
-      let astUnread: string | undefined;
+      const scripts = new Set<string>();
+      const givenCode: string[] = [];
+      let isUnread = false;
+      const noteUnread = (): void => { isUnread = true; };
       for (const rawCmd of rawCmds) {
         candidatesSet.add(rawCmd);
         if (!precomputed?.cmdCandidates) {
@@ -592,32 +705,35 @@ export function matchRulesFromList<
             { cwd, readScripts: true, ...namesFor(rawCmd, prefixes) },
             {
               onCode: (info) => {
-                if (info.code.trim()) codeSnippets.push(info.code);
+                if (info.code.trim()) codeSnippets.push(info);
               },
-              onUnread: (reason) => {
-                astUnread ??= reason;
-              },
-              onScriptTooLarge: (scriptPath) => {
-                astUnread ??= isTooBig(scriptPath);
-              },
-              onTooDeep: (reason) => {
-                astUnread ??= reason;
-              },
+              onStdinCode: ({ code }) => givenCode.push(code),
+              onScript: (path) => scripts.add(path),
+              onUnread: noteUnread,
+              onScriptTooLarge: noteUnread,
+              onTooDeep: noteUnread,
             },
           );
           walkedByCwd.push({ cwd, programs: walked.programs });
           for (const p of walked.programs) programs.push(p);
         }
       }
-      if (!astUnread) {
-        astUnread = inspectSedProgramsForShellExec(walkedByCwd, homeDir, req.workspaceRoot);
-      }
+      const candidates = [...candidatesSet];
+      let names: ReadonlySet<string> | undefined;
+      let codeTexts: readonly string[] | undefined;
       denyCmdViews = {
         rawCmdsCount: rawCmds.length,
-        candidates: [...candidatesSet],
+        candidates,
         programs,
         codeSnippets,
-        astUnread,
+        codeTexts: () => (codeTexts ??= codeSnippets.map(({ code, language }) => withoutShownTexts(code, language))),
+        isUnread: isUnread
+          || inspectSedProgramsForShellExec(walkedByCwd, homeDir, req.workspaceRoot) !== undefined
+          || candidates.some((c) => OPAQUE_DYNAMIC_EXEC_RE.test(c)),
+        names: () => (names ??= new Set([
+          ...candidates, ...codeSnippets.map(({ code }) => code), ...givenCode, ...programs.map(({ commandText }) => commandText),
+          ...[...scripts].map((path) => readScriptAsRun(path, LONGEST_SCRIPT)?.toString() ?? ''),
+        ].flatMap((text) => namesIn(text.replace(COMMENT_LINES_RE, ''))))),
       };
     }
     return denyCmdViews;
@@ -642,7 +758,7 @@ export function matchRulesFromList<
   for (let i = rules.length - 1; i >= 0; i -= 1) {
     const rule = rules[i]!;
     // Stands for exactly one thing and is compared as a whole, see approval-scope.ts.
-    if (rule.matchKey) continue;
+    if (rule.matchKey || rule.scope === 'once') continue;
     if (filterAction && rule.action !== filterAction) continue;
     const normRuleTool = rule.toolName.trim().toLowerCase();
     if (
@@ -650,7 +766,7 @@ export function matchRulesFromList<
       && !(rule.packId !== undefined && rule.action !== 'allow' && fitsToolName(normRuleTool, normReqTool))
     ) continue;
     if (rule.scope === 'workspace' && !ruleMatchesRequestWorkspace(rule.workspaceRoot, rule.action)) continue;
-    if (rule.scope === 'session' && rule.sessionId !== req.sessionId) continue;
+    if (!countsInChat(rule, req)) continue;
     if (rule.action === 'allow') {
       if (req.rawCommandUnverifiable || hasMalformedRawInputCommands(req)) continue;
       if (rule.scope === 'workspace' && rule.workspaceRoot) {
@@ -723,6 +839,7 @@ export function matchRulesFromList<
         continue;
       }
     }
+    let as: FoundRule<T>['as'] = 'named';
     if (rule.commandPrefix) {
       const prefix = rule.commandPrefix.trim();
       if (rule.action === 'allow') {
@@ -743,9 +860,10 @@ export function matchRulesFromList<
           continue;
         }
       } else {
-        // For DENY/ASK rules, match across ALL extracted/expanded command candidates, walked AST programs,
-        // embedded interpreter code snippets (`onCode`), and fail closed on opaque/unread dynamic evaluation.
-        const { rawCmdsCount, candidates, programs, codeSnippets, astUnread } = getDenyCommandViews();
+        // For the other rules, match across ALL extracted/expanded command candidates, walked AST programs and
+        // embedded interpreter code snippets (`onCode`). Where a part can't be read, it is enough that the words of the rule are there.
+        const views = getDenyCommandViews();
+        const { rawCmdsCount, candidates, programs, codeSnippets } = views;
         if (rawCmdsCount === 0) continue;
         const matchedCandidate = candidates.some((c) => {
           const t = c.trim();
@@ -755,14 +873,29 @@ export function matchRulesFromList<
         const matchedEmbeddedCode =
           !matchedCandidate
           && !matchedProgram
-          && codeSnippets.some((snippet) => snippetMatchesCommandPrefix(snippet, prefix));
-        const matchedOpaque =
-          rule.action !== 'warn'
-          && !matchedCandidate
-          && !matchedProgram
-          && !matchedEmbeddedCode
-          && (Boolean(astUnread) || candidates.some((c) => OPAQUE_DYNAMIC_EXEC_RE.test(c)));
-        if (!matchedCandidate && !matchedProgram && !matchedEmbeddedCode && !matchedOpaque) continue;
+          && codeSnippets.some(({ code }) => hasWordsOf(prefix, code));
+        if (!matchedCandidate && !matchedProgram && !matchedEmbeddedCode) {
+          if (!canBeMeant(views, prefix)) continue;
+          as = 'unsure';
+        }
+      }
+    }
+    if (rule.commandPattern) {
+      const entry = { pattern: rule.commandPattern, re: patternAnywhere(rule.commandPattern) };
+      if (rule.action === 'allow') {
+        // What the whole command begins with is looked at above.
+        const commands = [...(req.command ? [req.command] : []), ...extractCommandCandidatesFromRawInput(req.rawInput, req.command)];
+        if (!rule.commandPrefix || !commands.every((command) => entry.re.test(command))) continue;
+      } else {
+        const views = getDenyCommandViews();
+        const code = extractInlineCodeForTool(req.toolName, req.rawInput);
+        if (views.rawCmdsCount === 0 && code.length === 0) continue;
+        const isFound = typeof findPattern(entry, { commands: views.candidates, programs: views.programs, codeTexts: views.codeTexts() }) === 'string'
+          || code.some((text) => namesNeverRun(text, codeLanguageOf(req), [{ ...entry, id: '', label: '' }]) !== undefined);
+        if (!isFound) {
+          if (!canBeMeant(views, rule.commandPattern)) continue;
+          as = 'unsure';
+        }
       }
     }
     if (rule.pathPrefix) {
@@ -815,9 +948,7 @@ export function matchRulesFromList<
           }
         }
         // For DENY rules, ANY touching path (from targetPaths OR rawInput, lexical OR realpath) triggers the deny
-        const expandedPaths = getDenyTargetPaths();
-        if (expandedPaths.length === 0) continue;
-        const anyTouching = expandedPaths.some((p) => {
+        const isTouching = (p: string): boolean => {
           const trimmedP = p.trim();
           const isWinCand = isWindowsStylePath(trimmedP);
           const abs = isAbsolute(trimmedP) || isWinCand ? trimmedP : resolve(req.workspaceRoot, trimmedP);
@@ -835,13 +966,18 @@ export function matchRulesFromList<
             || pathMatchesPrefix(real, lexPrefix)
             || pathMatchesPrefix(real, normPrefix)
           );
-        });
-        if (!anyTouching) continue;
+        };
+        // What deletes, moves or copies a folder around it does that to everything in there.
+        if (!getDenyTargetPaths().some(isTouching) && !(rule.action === 'deny' && getTakenByCode().named.some(isTouching))) {
+          if (
+            rule.action !== 'deny'
+            || !getWholeFolders().some((folder) => pathMatchesPrefix(normPrefix, folder.path) && !isLeftOut(normPrefix, folder))
+          ) continue;
+          as = 'around';
+        }
       }
     }
-    if (rule.scope === 'always') return rule;
-    if (rule.scope === 'workspace' && ruleMatchesRequestWorkspace(rule.workspaceRoot, rule.action)) return rule;
-    if (rule.scope === 'session' && rule.sessionId === req.sessionId) return rule;
+    return { rule, as };
   }
   return undefined;
 }

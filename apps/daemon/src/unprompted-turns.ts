@@ -12,8 +12,10 @@ import {
   type MessageRecord,
   type ToolActivitySummary,
 } from '@goodvibes/contracts';
+import { WRITTEN_UNASKED } from '@goodvibes/contracts/message-notes';
 import type { DriverOwnTurn, DriverOwnTurnContent, DriverTypedMessage } from '@goodvibes/driver-core';
 import type { EventSink, OwnTurnOwner, OwnTurnRequest, SessionEngine, TurnExecutionContext } from '@goodvibes/kernel';
+import { canBeStoredLater, NEXT_TRY_MS } from '@goodvibes/sandbox';
 import type { ActiveDriverSessionEntry } from './daemon-context.ts';
 import { keepLargeFiles } from './tool-output-files.ts';
 import { programAsking } from './turn-driver.ts';
@@ -51,9 +53,6 @@ export function asHistory(message: MessageRecord, turnId: string): MessageRecord
   if (message.unasked) return { ...message, content: `${WRITTEN_UNASKED}\n\n${message.content}` };
   return message.isSummary ? { ...message, role: 'user' } : message;
 }
-
-/** What the assistant's model is told of a message that the assistant wrote by itself. */
-export const WRITTEN_UNASKED = '[Nobody asked for this. You had looked at something by yourself and then wrote it to the user.]';
 
 /** Two machines that couldn't reach each other have both gone on with the chat, and the other one is still at this reply. */
 export const isWrittenElsewhere = ({ role, deliveryState, turnId }: MessageRecord, activeTurnId: string | undefined): boolean => (
@@ -188,9 +187,10 @@ export class OwnTurns implements OwnTurnOwner {
       if (!started) this.dropped(messageId);
       // Its place among the running turns may have to be waited for, but the program changes files already.
       else if (started.turnId && content.reason.isHeld) void this.checkpoint(sessionId, started.turnId);
-    } catch {
-      if (isFirstTry) {
-        unrefTimer(setTimeout(() => this.start(messageId, false), AGAIN_MS));
+    } catch (err) {
+      const waitsForRoom = canBeStoredLater(err);
+      if (isFirstTry || waitsForRoom) {
+        unrefTimer(setTimeout(() => this.start(messageId, false), waitsForRoom ? NEXT_TRY_MS : AGAIN_MS));
         return;
       }
       this.sayMissing(sessionId, messageId, driverId, content.reason.isHeld);

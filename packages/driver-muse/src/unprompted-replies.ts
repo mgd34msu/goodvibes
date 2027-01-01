@@ -98,8 +98,13 @@ export class MuseOwnReplies {
   }
 
   /** A command or a monitor goes on after the reply. */
-  leave(id: string, kind: 'shell' | 'monitor', label: string): void {
-    this.running.set(id, { id, kind, label: backgroundWorkLabel(label, kind === 'shell' ? 'command' : 'monitor', '') });
+  leave(id: string, kind: 'shell' | 'monitor', label: string, command: string | undefined): void {
+    this.running.set(id, {
+      id,
+      kind,
+      label: backgroundWorkLabel(label, kind === 'shell' ? 'command' : 'monitor', ''),
+      ...(kind === 'shell' ? { command } : {}),
+    });
     this.workChanged();
   }
 

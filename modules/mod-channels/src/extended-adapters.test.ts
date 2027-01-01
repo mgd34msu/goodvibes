@@ -10,8 +10,6 @@ import {
   createChannelsModule,
   type ExtendedChannelSecretStorePort,
   parseIrcTarget,
-  verifyMattermostWebhookSignature,
-  verifyTeamsWebhookSignature,
   verifyWhatsAppChallenge,
 } from './index.ts';
 import { ircLines, sayOnIrc, type IrcSending, type IrcSent } from './irc.ts';
@@ -156,13 +154,11 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
       const cfg = await harness.call('channels.extended.configure', {
         matrixAccessToken: 'mx-synthetic-token-001',
         teamsBotToken: 'teams-synthetic-bot-001',
-        teamsWebhookSecret: Buffer.from('teams-synthetic-webhook-secret-001').toString('base64'),
         mattermostToken: 'mm-synthetic-token-001',
-        mattermostWebhookSecret: 'mm-synthetic-webhook-secret-001',
         ircPassword: 'irc-synthetic-pass-001',
         ircServerUrl: 'ircs://irc.libera.chat:6697',
       });
-      expect(isRecord(cfg) && Array.isArray(cfg.updatedKeys) && cfg.updatedKeys.length === 7).toBe(true);
+      expect(isRecord(cfg) && Array.isArray(cfg.updatedKeys) && cfg.updatedKeys.length === 5).toBe(true);
       expect(vault.get('MATRIX_ACCESS_TOKEN')).toBe('mx-synthetic-token-001');
       expect(vault.get('channels.target.origin:irc')).toBe('ircs://irc.libera.chat:6697');
 
@@ -227,44 +223,6 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
       expect(ircRequests[0]?.password).toBe('irc-synthetic-pass-001');
       expect(ircRequests[0]?.lines).toEqual(['IRC hello']);
 
-      // Teams webhook signature check
-      const teamsBody = JSON.stringify({ text: 'ping' });
-      const teamsHmac = createHmac('sha256', Buffer.from('teams-synthetic-webhook-secret-001'))
-        .update(teamsBody, 'utf8')
-        .digest('base64');
-      expect(
-        await harness.call('channels.teams.verifyWebhook', {
-          rawBody: teamsBody,
-          authorizationHeader: `HMAC ${teamsHmac}`,
-        }),
-      ).toEqual({ valid: true });
-      expect(
-        await harness.call('channels.teams.verifyWebhook', {
-          rawBody: `${teamsBody}x`,
-          authorizationHeader: `HMAC ${teamsHmac}`,
-        }),
-      ).toEqual({ valid: false });
-
-      // Mattermost webhook signature check (HMAC & token)
-      const mmBody = JSON.stringify({ text: 'deploy' });
-      const mmHmac = createHmac('sha256', 'mm-synthetic-webhook-secret-001').update(mmBody, 'utf8').digest('hex');
-      expect(
-        await harness.call('channels.mattermost.verifyWebhook', {
-          rawBody: mmBody,
-          signatureHeader: `sha256=${mmHmac}`,
-        }),
-      ).toEqual({ valid: true });
-      expect(
-        await harness.call('channels.mattermost.verifyWebhook', {
-          token: 'mm-synthetic-webhook-secret-001',
-        }),
-      ).toEqual({ valid: true });
-      expect(
-        await harness.call('channels.mattermost.verifyWebhook', {
-          token: 'wrong-token',
-        }),
-      ).toEqual({ valid: false });
-
       await mod.dispose?.();
     } finally {
       db.close();
@@ -286,10 +244,6 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
     // As the form shows it, and with the names channels have
     expect(parseIrcTarget('ircs://irc.libera.chat:6697/#ops').channel).toBe('#ops');
     expect(parseIrcTarget('ircs://irc.libera.chat/##c++').channel).toBe('##c++');
-
-    // Direct webhook verifier edge cases
-    expect(verifyTeamsWebhookSignature('sec', 'body', 'Bearer abc')).toBe(false);
-    expect(verifyMattermostWebhookSignature({ secret: 'sec', rawBody: 'body', signatureHeader: 'nothex' })).toBe(false);
   });
 
   test('failed extended adapter deliveries enqueue to ChannelDeadLetterStore (DLQ) and record health failure', async () => {
@@ -421,10 +375,7 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
       expect(rawDbRow?.target).not.toContain('secretpath');
       expect(rawDbRow?.target).not.toContain('!secretroom');
 
-      // 4. D4-13: Mattermost, Slack, and WhatsApp HMAC verifiers reject undefined rawBody
-      const emptyMmSig = `sha256=${createHmac('sha256', 'sec').update('', 'utf8').digest('hex')}`;
-      expect(verifyMattermostWebhookSignature({ secret: 'sec', rawBody: undefined, signatureHeader: emptyMmSig })).toBe(false);
-
+      // 4. D4-13: Slack and WhatsApp HMAC verifiers reject undefined rawBody
       const nowTs = String(Math.floor(Date.now() / 1000));
       const slackEmptySig = `v0=${createHmac('sha256', 'slack-signing-sec-007').update(`v0:${nowTs}:`).digest('hex')}`;
       const slackResp = await harness.httpRoutes.get('POST /api/webhooks/slack')!({

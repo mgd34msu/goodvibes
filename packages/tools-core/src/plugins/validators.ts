@@ -109,6 +109,7 @@ export const ALLOWED_PLUGIN_FETCH_METHODS = new Set([
   'DELETE',
 ]);
 
+/** Named in the SDK, at `PluginFetchInit`. */
 export const FORBIDDEN_PLUGIN_FETCH_HEADERS = new Set([
   'host',
   'connection',
@@ -124,7 +125,6 @@ export const FORBIDDEN_PLUGIN_FETCH_HEADERS = new Set([
   'cookie',
   'cookie2',
   'set-cookie',
-  'authorization',
 ]);
 
 export const RESERVED_BUILTIN_PROVIDER_IDS: ReadonlySet<string> = new Set([
@@ -376,6 +376,10 @@ export function normalizePluginCommandName(rawName: string): string | null {
   return withoutSlash;
 }
 
+/** Whether one that listens to `wanted` hears of an event: to this one, to all that begin alike as with `plugin:*`, or to all. */
+export const hearsOfEvent = (wanted: string, eventName: string): boolean =>
+  wanted === eventName || wanted === '*' || (wanted.endsWith(':*') && eventName.startsWith(wanted.slice(0, -1)));
+
 export function isPluginEventSubscriptionAllowed(
   eventName: string,
   trustTier: PluginTrustTier,
@@ -396,7 +400,8 @@ export function isPluginEventSubscriptionAllowed(
       reason: `Limited/untrusted plugins cannot subscribe to wildcard "*" events; requires trusted tier or "events:read" capability.`,
     };
   }
-  if (!PLUGIN_SCOPED_EVENT_RE.test(eventName)) {
+  // `plugin:*` stands for names it may listen to one by one.
+  if (!PLUGIN_SCOPED_EVENT_RE.test(eventName.endsWith(':*') ? `${eventName.slice(0, -1)}name` : eventName)) {
     return {
       allowed: false,
       reason: `Limited/untrusted plugins may only subscribe to plugin-scoped "plugin:*" events (blocked "${eventName.slice(0, 64)}"); requires trusted tier or "events:read" capability.`,
@@ -601,7 +606,7 @@ export interface BridgedPluginChannel {
   readonly id: string;
   readonly surface: string;
   readonly webhookPath: string;
-  handleWebhook(body: string, headers: Record<string, string>): Promise<unknown>;
+  handleWebhook(body: string, headers: Record<string, string>, query?: Record<string, string>): Promise<unknown>;
   send?(message: unknown): Promise<unknown>;
   unregister(): void;
 }

@@ -4,7 +4,7 @@ import type { QuickJSContext, QuickJSHandle } from 'quickjs-emscripten-core';
 
 /**
  * Copies values between a QuickJS script and GoodVibes: what a script stores, passes to a tool, prints or returns, and
- * what it gets back. A copy is complete, or `onMissing` is told what isn't in it.
+ * what it gets back. A copy is complete, or `onMissing` and `onLeftOut` are told what isn't in it.
  */
 
 /** Never taken over from a script. */
@@ -204,6 +204,8 @@ export interface QuickJsReadOptions {
   readonly valuesPerObject?: number | undefined;
   /** Told what is not in the copy: it is too large, nested too deep, or nothing that can be copied. */
   readonly onMissing?: ((what: string, why?: 'size' | 'depth') => void) | undefined;
+  /** Told the name of an entry that is not in the copy because of this name, see `FORBIDDEN_DUMP_KEYS`. */
+  readonly onLeftOut?: ((name: string) => void) | undefined;
   /** For the log: a text that is too long comes with its beginning and a `…`, and this is told how many characters shorter that is. */
   readonly onShortened?: ((shorterBy: number) => void) | undefined;
   /** Told about how much memory the copy takes, in characters. */
@@ -334,7 +336,10 @@ export function readQuickJsValue(ctx: QuickJSContext, handle: QuickJSHandle, opt
           try {
             const key = readText(name);
             if (key.startsWith('[StringTooLarge:') || key === '[MaxBytes]' || key === '[UnserializableString]') continue;
-            if (FORBIDDEN_DUMP_KEYS.has(key)) continue;
+            if (FORBIDDEN_DUMP_KEYS.has(key)) {
+              options.onLeftOut?.(key);
+              continue;
+            }
             found += 1;
             const item = ctx.getProp(current, name);
             try {

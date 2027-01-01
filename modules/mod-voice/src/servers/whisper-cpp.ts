@@ -6,10 +6,13 @@
 import { readTranscript } from '../providers/speech-response.ts';
 import { audioFilenameForMimeType } from '../providers/cloud-providers.ts';
 import { listIn } from '../providers/voice-lists.ts';
+import { asWav, isWav, UnreadSoundError } from './as-wav.ts';
 import { askNowhere, askShort, isThere, silentWav } from './server-probe.ts';
 import type { ServerKind } from './server-kinds.ts';
 
 const PATH = '/inference';
+/** A request it can't do anything with. Its versions up to now say so with a success. */
+const REFUSES_SOUND: ReadonlySet<number> = new Set([400, 415, 422]);
 
 function formOf(sound: Buffer<ArrayBuffer>, mimeType: string, language?: string): FormData {
   const form = new FormData();
@@ -27,7 +30,16 @@ export const WHISPER_CPP: ServerKind = {
     return { kind: 'whisper-cpp', writesDown: true, hearsLive: false, readsAloud: false, writingModels: [], speakingModels: [] };
   },
 
+  readsOnlyWav: true,
+
   async writeDown(at, { sound, mimeType, language }) {
-    return readTranscript(at.who, await at.ask('POST', PATH, { formData: formOf(sound, mimeType, language) }), (answer) => listIn(answer, 'text'));
+    const wav = isWav(sound) ? sound : await asWav(sound, at.signal);
+    // Without that it gets the recording as it is, for it may have been started with `--convert`
+    const resp = await at.ask('POST', PATH, { formData: wav ? formOf(wav, 'audio/wav', language) : formOf(sound, mimeType, language) });
+    try {
+      return await readTranscript(at.who, resp, (answer) => listIn(answer, 'text'));
+    } catch (err) {
+      throw wav || at.signal.aborted || !(resp.ok || REFUSES_SOUND.has(resp.status)) ? err : new UnreadSoundError(at.who);
+    }
   },
 };

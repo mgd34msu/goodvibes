@@ -4,13 +4,15 @@
  */
 import { readFileSync } from 'node:fs';
 import type { Options, SdkPluginConfig, Settings } from '@anthropic-ai/claude-agent-sdk';
-import type { AutonomyLevel } from '@goodvibes/contracts';
+import { claudeOptions, type AutonomyLevel } from '@goodvibes/contracts';
 import { expandHome } from '@goodvibes/driver-core';
 import { asPlainRecord } from './approval-guard.ts';
 import { readClaudeSettings } from './claude-settings.ts';
 
 export interface ClaudeLaunch {
   readonly arguments: Readonly<Record<string, string | null>>;
+  /** Options that have more than one value, with each value after the first. The SDK takes an option only once. */
+  readonly again: readonly string[];
   readonly folders: readonly string[];
   readonly plugins: readonly SdkPluginConfig[];
   /** Goes before the level of the conversation. */
@@ -31,28 +33,10 @@ const LEVEL_OF_MODE: Readonly<Record<string, AutonomyLevel>> = {
   bypassPermissions: 'max',
 };
 
-/** They take several values, or one with commas. */
-const LISTS = new Set(['allowedTools', 'allowed-tools', 'disallowedTools', 'disallowed-tools', 'tools', 'betas', 'setting-sources', 'add-dir']);
-/** What follows is always their value, also when it begins with a dash. */
-const WITH_VALUE = new Set(['append-system-prompt', 'append-system-prompt-file', 'settings', 'plugin-dir', 'permission-mode', 'thinking-display']);
-
-/** Every flag with its values, in the order in which they were written. */
-function flagsOf(words: readonly string[]): readonly { readonly flag: string; readonly values: readonly string[] }[] {
-  const flags: { flag: string; values: string[] }[] = [];
-  let takesMore = false;
-  for (const word of words) {
-    const last = flags.at(-1);
-    const waits = last !== undefined && last.values.length === 0;
-    if (word.startsWith('--') && word.length > 2 && !(waits && WITH_VALUE.has(last.flag))) {
-      const at = word.indexOf('=');
-      flags.push(at < 0 ? { flag: word.slice(2), values: [] } : { flag: word.slice(2, at), values: [word.slice(at + 1)] });
-      takesMore = at < 0;
-    } else if (last && takesMore && (waits || LISTS.has(last.flag))) {
-      last.values.push(word);
-    }
-  }
-  return flags;
-}
+/** They take their values with commas between them too. */
+const WITH_COMMAS = new Set(['allowedTools', 'allowed-tools', 'disallowedTools', 'disallowed-tools', 'tools', 'betas', 'setting-sources']);
+/** They take a path, which no shell opens up here. */
+const PATHS = new Set(['mcp-config', 'debug-file', 'system-prompt-file']);
 
 function readPromptFile(path: string): string {
   try {
@@ -74,6 +58,7 @@ function settingsFrom(value: string): Readonly<Record<string, unknown>> | string
 /** `compactAt`: at how many tokens Claude Code shall shorten a conversation, as the account has it. */
 export function claudeLaunch(words: readonly string[], compactAt: number | undefined): ClaudeLaunch {
   const rest: Record<string, string | null> = {};
+  const again: string[] = [];
   const folders: string[] = [];
   const plugins: SdkPluginConfig[] = [];
   const fromFiles: string[] = [];
@@ -81,9 +66,9 @@ export function claudeLaunch(words: readonly string[], compactAt: number | undef
   let level: AutonomyLevel | undefined;
   let settings: ClaudeLaunch['settings'];
   let thinkingDisplay: ClaudeLaunch['thinkingDisplay'];
-  for (const { flag, values } of flagsOf(words)) {
+  for (const { name, values } of claudeOptions(words).options) {
     const value = values.at(-1);
-    switch (flag) {
+    switch (name) {
       case 'add-dir':
         folders.push(...values.map((folder) => expandHome(folder)));
         break;
@@ -109,9 +94,16 @@ export function claudeLaunch(words: readonly string[], compactAt: number | undef
         thinkingDisplay = value === 'omitted' ? 'omitted' : 'summarized';
         break;
       default: {
-        const known = rest[flag];
-        const all = LISTS.has(flag) && known ? [known, ...values] : values;
-        rest[flag] = all.length === 0 ? null : LISTS.has(flag) ? all.join(',') : value ?? null;
+        if (WITH_COMMAS.has(name)) {
+          const known = rest[name];
+          const all = known ? [known, ...values] : values;
+          rest[name] = all.length === 0 ? null : all.join(',');
+          break;
+        }
+        const [first = null, ...others] = PATHS.has(name) ? values.map((path) => expandHome(path)) : values;
+        if (!Object.hasOwn(rest, name)) rest[name] = first;
+        else again.push(first === null ? `--${name}` : `--${name}=${first}`);
+        again.push(...others.map((other) => `--${name}=${other}`));
       }
     }
   }
@@ -126,6 +118,7 @@ export function claudeLaunch(words: readonly string[], compactAt: number | undef
   const appendPrompt = [...fromFiles, ...typed].join('\n\n');
   return {
     arguments: rest,
+    again,
     folders,
     plugins,
     ...(level === undefined ? {} : { level }),

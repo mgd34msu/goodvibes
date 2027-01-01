@@ -220,7 +220,7 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
           trustTier: 'limited',
           state: 'quarantined',
         });
-        expect(byId.get('unverified-trusted-plugin')?.reason).toContain('filesystem.write');
+        expect(byId.get('unverified-trusted-plugin')?.reason).toContain('write files');
 
         // Limited plugin requesting shell.exec is quarantined
         expect(byId.get('limited-high-risk')).toMatchObject({
@@ -228,7 +228,7 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
           trustTier: 'limited',
           state: 'quarantined',
         });
-        expect(byId.get('limited-high-risk')?.reason).toContain('shell.exec');
+        expect(byId.get('limited-high-risk')?.reason).toContain('run programs');
 
         // Tampering with signed-trusted-plugin's index.js fails closed to 'untrusted' and quarantines it!
         writeFileSync(
@@ -610,19 +610,10 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
         expect(panel.title).toBe('Omni Telemetry');
         expect(await panel.render(80, 24)).toBe('Omni[80x24]');
 
-        // 9. Event bus (cross-plugin emit + host listener + host emit)
-        const hostListenerSeen: unknown[] = [];
-        const unsubHost = host.onEvent('plugin:peer.ping', (payload, meta) => {
-          hostListenerSeen.push({ payload, meta });
-        });
+        // 9. Event bus (cross-plugin emit + host emit)
         await tools.get('send_ping')!.execute({ seq: 7 });
         await host.emitEvent('plugin:peer.ping', { from: 'host', seq: 8 });
-        unsubHost();
 
-        expect(hostListenerSeen).toEqual([
-          { payload: { from: 'peer-emitter', seq: 7 }, meta: { eventName: 'plugin:peer.ping', sourcePluginId: 'peer-emitter' } },
-          { payload: { from: 'host', seq: 8 }, meta: { eventName: 'plugin:peer.ping', sourcePluginId: 'host' } },
-        ]);
         const metricsAfter = (await readTool.execute({ metric: 'events' })) as { events: unknown[] };
         expect(metricsAfter.events).toEqual([
           { from: 'peer-emitter', seq: 7 },

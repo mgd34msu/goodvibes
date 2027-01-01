@@ -3,7 +3,6 @@ import { MCP_APPS_OPAQUE_CSP } from '@goodvibes/client-runtime/sandbox-html';
 import { firstChars, noSuchChat, whyNotIdle, type PermissionMode, type RiskClass, type ToolActivitySummary } from '@goodvibes/contracts';
 import { pageMadeSafe } from '@goodvibes/documents/safe-pages';
 import { orAborted, type DriverMcpServerSpec } from '@goodvibes/driver-core';
-import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import { readJsonBytes } from '@goodvibes/sandbox';
 import {
@@ -35,7 +34,7 @@ import type { DaemonContext, McpClientEntry } from './daemon-context.ts';
 import { GatewayCalls, type GatewayCallContext } from './mcp-gateway-calls.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readRequestPieces, UnreadPieces, type HttpRequestHelpers } from './http/shared.ts';
-import { folderWithoutChat, toolNamed } from './mcp-pages.ts';
+import { folderWithoutChat, nameForPagesOf, toolNamed } from './mcp-pages.ts';
 import { ownServerName, ownToolShownAs, ownToolsFor } from './native-tool-server.ts';
 import { projectFolderOf } from './folder-project-lookup.ts';
 
@@ -674,8 +673,6 @@ export class McpUpstreamGateway {
       let effectiveArgs = argsObj;
       let isolateNetwork = false;
       if (channelParty) {
-        const taintSpec = extractOutgoingTaintSpecForTool(tool.name, argsObj);
-        const ownerEmail = this.daemon.live.ownerProfileStore?.get()?.email?.trim();
         const gate = await this.daemon.engine.gateToolAction({
           sessionId: record.sessionId,
           turnId: sess.activeTurnId ?? 'mcp_gateway',
@@ -685,10 +682,6 @@ export class McpUpstreamGateway {
           riskClass,
           summary: `MCP ${record.serverName}:${requestedName}`,
           rawInput: argsObj,
-          ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
-          ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
-          ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
-          ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
           turnInputParty: channelParty,
           goodvibesHomes: [this.daemon.dataDir],
           sandboxed: await this.daemon.hasOsContainment(),
@@ -751,7 +744,8 @@ export class McpUpstreamGateway {
           turnId: sess.activeTurnId ?? 'mcp_gateway',
           callId: `mcpgw_res_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`,
           workspaceRoot,
-          toolName: `mcp_${record.serverName}_read_resource`,
+          // As GoodVibes' own agent reads it.
+          toolName: this.daemon.mcpClients.get(record.serverName)?.resourceReader ?? toolOfServer(record.serverName, 'read_resource'),
           riskClass: 'read',
           summary: `MCP ${record.serverName}: read ${firstChars(uri, 120)}`,
           rawInput: { uri },
@@ -1113,7 +1107,7 @@ export class McpUpstreamGateway {
         turnId: targetSess.activeTurnId ?? 'mcp_apps',
         callId: `mcpapp_html_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`,
         workspaceRoot: wsRoot,
-        toolName: `mcp_${serverName}_apps_read`,
+        toolName: nameForPagesOf(serverName),
         riskClass: 'read',
         summary: `MCP ${serverName}: show ${firstChars(uri, 120)}`,
         rawInput: { uri },
@@ -1145,7 +1139,7 @@ export class McpUpstreamGateway {
       const decision = await this.daemon.policy.evaluate({
         sessionId,
         workspaceRoot: wsRoot,
-        toolName: `mcp_${serverName}_apps_read`,
+        toolName: nameForPagesOf(serverName),
         riskClass: 'read',
         summary: `MCP ${serverName}: show ${firstChars(uri, 120)}`,
         mode: effectiveMode,

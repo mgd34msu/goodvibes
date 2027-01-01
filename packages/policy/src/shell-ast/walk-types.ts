@@ -1,5 +1,6 @@
 import type { ShellNode, ShellRedirect } from './parser.ts';
 import { SharedMap, SharedSet } from './copy-on-write.ts';
+import type { PrintedText } from './stdin-text.ts';
 import type { KnownFolders } from './temporary-folder.ts';
 import { stripRedirectFdPrefix, type ShellWord } from './tokenizer.ts';
 
@@ -77,9 +78,12 @@ export interface CommandWalkVisitor {
   onCode?(info: { readonly language: string; readonly code: string; readonly path?: string | undefined }): void;
   /** Code an interpreter or a shell gets from a here-document or a pipe, where the command shows it. */
   onStdinCode?(info: { readonly language: string; readonly code: string }): void;
-  onUnread?(reason: string): void;
+  /** `isGiven`: it is about code that `onStdinCode` was told of, all of it and as it is written. */
+  onUnread?(reason: string, isGiven: boolean): void;
   /** Words that are like others for everything but a rule that names one of them. */
   onLeftOut?(reason: string): void;
+  /** A script that a shell carries out, also when it isn't read. */
+  onScript?(path: string): void;
   onScriptTooLarge?(path: string, bytes: number): void;
   onTooDeep?(reason: string): void;
 }
@@ -235,7 +239,7 @@ export interface WalkState {
   /** True if bare `exec < ...` / `exec <<< ...` redirected stdin for the rest of the current shell. */
   stdinRedirected: boolean;
   /** What the program before the pipe prints, when the command shows it. */
-  stdinText: string | undefined;
+  stdinText: PrintedText | undefined;
   /** Something takes what is printed here and could carry it out: a shell behind a pipe, a `$( )`, a file. */
   outputTaken: boolean;
   /** True if `shopt -s lastpipe` (or dynamic `shopt`) ran in this shell so final pipeline stage may mutate parent state. */
@@ -319,7 +323,7 @@ export interface WalkContext {
   scriptTooLarge: boolean;
   /** Whether it came to a script, so that it counts whether scripts are read, and with which folders for temporary files. */
   isAboutScripts: boolean;
-  noteUnread(reason: string): void;
+  noteUnread(reason: string, isGiven?: boolean): void;
   noteTooDeep(reason: string): void;
   consumeWalkStep(): boolean;
   /** So much work is done or comes now, counted in steps. Where nothing may take long, too much of it ends the walk. */

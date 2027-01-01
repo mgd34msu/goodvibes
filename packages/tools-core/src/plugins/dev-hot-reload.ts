@@ -22,6 +22,12 @@ export function isIgnoredDevWatchPath(relPath: string): boolean {
   return false;
 }
 
+interface WatchedFolder {
+  readonly path: string;
+  /** Another one after the plugin was installed again at the same path. What watched the folder before hears nothing of it. */
+  readonly folder: string;
+}
+
 export interface DevPluginHotReloadWatcherOptions {
   readonly ecosystemDir: string;
   readonly trustStorePath: string;
@@ -49,7 +55,7 @@ export class DevPluginHotReloadWatcher {
   private readonly onLog?: ((pluginId: string, level: string, message: string) => void) | undefined;
 
   private readonly watchersByPlugin = new Map<string, FSWatcher[]>();
-  private readonly installDirByPlugin = new Map<string, string>();
+  private readonly installDirByPlugin = new Map<string, WatchedFolder>();
   private readonly pendingChangedPlugins = new Set<string>();
   private debounceTimer: ReturnType<typeof setTimeout> | undefined;
   private reloadInFlight = false;
@@ -72,22 +78,23 @@ export class DevPluginHotReloadWatcher {
     const installed = listInstalledBundles(this.ecosystemDir).filter(
       (r): r is InstalledBundleReceipt => r.kind === 'plugin',
     );
-    const desiredDirs = new Map<string, string>();
+    const desiredDirs = new Map<string, WatchedFolder>();
     for (const receipt of installed) {
       const confined = resolveConfinedInstallDir(this.ecosystemDir, receipt.installDir);
       if (!confined) continue;
       try {
         const st = lstatSync(confined);
         if (st.isSymbolicLink() || !st.isDirectory()) continue;
+        desiredDirs.set(receipt.id, { path: confined, folder: `${st.dev}:${st.ino}` });
       } catch {
         continue;
       }
-      desiredDirs.set(receipt.id, confined);
     }
 
-    // Tear down watches for removed or moved plugins
-    for (const [pluginId, prevDir] of [...this.installDirByPlugin.entries()]) {
-      if (desiredDirs.get(pluginId) !== prevDir) {
+    // Tear down watches for removed, moved or replaced plugins
+    for (const [pluginId, prev] of [...this.installDirByPlugin.entries()]) {
+      const desired = desiredDirs.get(pluginId);
+      if (desired?.path !== prev.path || desired.folder !== prev.folder) {
         this.closePluginWatchers(pluginId);
       }
     }
@@ -110,7 +117,8 @@ export class DevPluginHotReloadWatcher {
     this.installDirByPlugin.delete(pluginId);
   }
 
-  private watchPluginDirectory(pluginId: string, installDir: string): void {
+  private watchPluginDirectory(pluginId: string, watched: WatchedFolder): void {
+    const installDir = watched.path;
     const watchers: FSWatcher[] = [];
     const handleFsEvent = (baseDir: string, filename: string | Buffer | null): void => {
       if (this.closed) return;
@@ -183,7 +191,7 @@ export class DevPluginHotReloadWatcher {
 
     if (watchers.length > 0) {
       this.watchersByPlugin.set(pluginId, watchers);
-      this.installDirByPlugin.set(pluginId, installDir);
+      this.installDirByPlugin.set(pluginId, watched);
     }
   }
 
@@ -203,7 +211,7 @@ export class DevPluginHotReloadWatcher {
   private async refreshLimitedDevTrust(changedIds: readonly string[]): Promise<void> {
     const trustStore = new PluginTrustStore(this.trustStorePath);
     for (const pluginId of changedIds) {
-      const installDir = this.installDirByPlugin.get(pluginId);
+      const installDir = this.installDirByPlugin.get(pluginId)?.path;
       if (!installDir) continue;
       const existing = trustStore.getTrust(pluginId, 'plugin');
       // Only re-bind already-approved 'limited' local dev plugins.

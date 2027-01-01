@@ -331,7 +331,6 @@ describe('Daemon integration wiring regressions', () => {
       expect(routed?.targetModel).toBe('acme-llm/acme-fast');
 
       // 4. Policy-pack top-level neverRunPatterns enforced via volatile policy-pack overlay (never leaking into owner permissions.neverRun.list)
-      expect(daemon.engine.policy.listPolicyPackNeverRunPatterns().some((p) => p.pattern === 'forbidden-pack-cmd')).toBe(true);
       expect(daemon.engine.policy.checkNeverRun('forbidden-pack-cmd --run')).toMatch(/Blocked by policy pack/i);
       const writing = (path: string) => daemon.engine.policy.evaluate({
         sessionId: 'sess-1', workspaceRoot: workspaceDir, toolName: 'write', riskClass: 'write', summary: `Writing ${path}`,
@@ -982,7 +981,7 @@ describe('Daemon integration wiring regressions', () => {
         persist: false,
       });
       expect(mcpUnresolved.ok).toBe(false);
-      expect(mcpUnresolved.message ?? '').toMatch(/from a stored key that isn't there/);
+      expect(mcpUnresolved.message ?? '').toMatch(/"authorization" comes from 1Password/);
 
       // 5. WhatsApp webhook with op:// stored under `whatsapp.appSecret` works via ingestWhatsAppWebhookAsync
       daemon.secrets.registerExternalRefResolver('op', async (ref) =>

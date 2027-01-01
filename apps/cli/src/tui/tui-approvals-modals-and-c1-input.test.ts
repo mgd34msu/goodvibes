@@ -365,7 +365,6 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
         summary: 'Run curl https://api.github.com',
         detail: 'curl https://api.github.com',
         networkIsolationUnavailable: true,
-        detectedDestinations: ['api.github.com'],
         status: 'pending',
         createdAt: 1,
       };
@@ -379,7 +378,6 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
         summary: 'Run curl https://registry.npmjs.org',
         detail: 'curl https://registry.npmjs.org',
         networkIsolated: true,
-        detectedDestinations: ['registry.npmjs.org'],
         status: 'pending',
         createdAt: 2,
       };

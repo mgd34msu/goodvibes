@@ -124,6 +124,12 @@ export interface PluginFsAPI {
 
 export interface PluginFetchInit {
   readonly method?: string | undefined;
+  /**
+   * Headers such as `Authorization` go out as they are, but not to another server that the answer leads to. A plugin can't
+   * set `Cookie`, `Cookie2`, `Set-Cookie`, nor those of the connection: `Host`, `Connection`, `Keep-Alive`,
+   * `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade` and
+   * `Content-Length`. The request goes out without these, and the plugin's log names each of them once.
+   */
   readonly headers?: Readonly<Record<string, string>> | undefined;
   readonly body?: string | undefined;
   /** When the request is ended, its answer included. Without it, that happens when nothing at all has come or gone for a minute. */
@@ -196,6 +202,10 @@ export const PLUGIN_HOOK_STAGES = [
 ] as const;
 
 export type PluginHookStage = (typeof PLUGIN_HOOK_STAGES)[number];
+/**
+ * What a hook does besides its own work: `deny` refuses what it was called for, in a `pre-` stage. `warn` puts its
+ * `message` into the chat and the log, and `log` writes it into the log only.
+ */
 export type PluginHookAction = 'allow' | 'deny' | 'warn' | 'log';
 
 export interface PluginHookMatchPredicate {
@@ -204,7 +214,8 @@ export interface PluginHookMatchPredicate {
 
 export interface PluginHookResult {
   readonly allow?: boolean | undefined;
-  readonly decision?: 'allow' | 'deny' | undefined;
+  /** With `warn`, the `reason` stands in the chat and the log, and things go on. */
+  readonly decision?: 'allow' | 'deny' | 'warn' | undefined;
   readonly blocked?: boolean | undefined;
   readonly reason?: string | undefined;
   readonly additionalContext?: string | undefined;
@@ -220,7 +231,7 @@ export interface PluginCallbackHookDefinition {
 /**
  * Command hooks require `trusted` tier and run through contained execution + never-run checks, without network access. The
  * payload is on the command's standard input as JSON. In a `pre-` stage, a command refuses by ending with 2 or by answering
- * `{"decision":"deny","reason":"…"}`.
+ * `{"decision":"deny","reason":"…"}`. With `{"decision":"warn","reason":"…"}` it warns in the chat.
  */
 export interface PluginCommandHookDefinition {
   readonly type: 'command';
@@ -236,7 +247,11 @@ export interface PluginCommandHookDefinition {
   readonly message?: string | undefined;
 }
 
-/** Prompt hooks require `trusted` tier and inject bounded context (or deny on `action: 'deny'`). */
+/**
+ * Prompt hooks require `trusted` tier. Their text goes to the agent: before a chat and after a reply that failed with the
+ * next message, before a reply with that message, before and after a tool, also one that failed, with its result. At the
+ * other stages the agent reads nothing. With `action: 'deny'` they refuse what they are called for, in a `pre-` stage.
+ */
 export interface PluginPromptHookDefinition {
   readonly type: 'prompt';
   readonly prompt: string;
@@ -262,8 +277,14 @@ export interface PluginProviderModelSpec {
   readonly [key: string]: unknown;
 }
 
+/** `openai` is also used for `openai-compatible`, and `google` for `gemini`. `custom` is for a server of your own that answers as OpenAI's does. */
+export type PluginProviderKind =
+  | 'openai' | 'openai-compatible' | 'openai-responses' | 'anthropic' | 'google' | 'gemini' | 'openrouter' | 'ollama' | 'custom';
+
 export interface PluginProviderConfig {
   readonly baseURL: string;
+  /** In which form the server takes requests, `openai` when it is left out. One of any other kind is used like `openai`, and the plugin's log says so. */
+  readonly kind?: PluginProviderKind | undefined;
   readonly models: readonly (string | PluginProviderModelSpec)[];
   readonly apiKey?: string | undefined;
   readonly apiKeyEnv?: string | undefined;
@@ -304,7 +325,9 @@ export interface PluginGatewayMethodDescriptor {
   readonly id?: string | undefined;
   readonly method?: string | undefined;
   readonly description?: string | undefined;
+  /** Who may call it. Without it `authenticated`: everybody who is signed in. */
   readonly access?: PluginGatewayAccess | undefined;
+  /** Which connections may call it. Without it all that `access` lets in. Calls come in over `http` and `ws`. */
   readonly transport?: readonly PluginGatewayTransport[] | undefined;
   readonly [key: string]: unknown;
 }
@@ -320,7 +343,14 @@ export interface PluginChannelPluginSpec {
   readonly surface: string;
   /** Must start with `/api/plugins/channels/`. */
   readonly webhookPath: string;
-  handleWebhook(body: string, headers: Readonly<Record<string, string>>): unknown | Promise<unknown>;
+  /**
+   * Called for a `POST`, `PUT` or `GET` at `webhookPath`; what it returns goes back in `result` of a JSON answer.
+   * - `headers`: with small letters, and without those that may hold a key of GoodVibes: `authorization`, `proxy-authorization`,
+   *   `x-forwarded-authorization`, `x-api-key`, `x-auth-token`, `cookie`, `set-cookie`, `sec-websocket-protocol`, and all that
+   *   begin with `x-goodvibes-` or `cf-access-`. Have the sender put its key in another header.
+   * - `query`: what stands behind the `?` in the address. A name that is there more than once has all its values, with `, ` between them.
+   */
+  handleWebhook(body: string, headers: Readonly<Record<string, string>>, query: Readonly<Record<string, string>>): unknown | Promise<unknown>;
   send?(message: unknown): unknown | Promise<unknown>;
 }
 
@@ -526,7 +556,10 @@ export interface PluginAPI {
   /** Host UI notifications, status/widget updates, and interactive prompts. */
   readonly ui: PluginUiAPI;
 
-  /** Subscribe to `plugin:*` events (or any event with `trusted` tier / `events:read`). */
+  /**
+   * Subscribe to events that plugins send, such as `plugin:tick` (or any event with `trusted` tier / `events:read`). A name that ends
+   * in `:*`, such as `plugin:*`, stands for all that begin with it, and `*` for every event.
+   */
   onEvent(eventName: string, handler: PluginEventHandler): UnregisterFn;
 
   /** Emit an event on the plugin runtime event bus. All who listen hear it at the same time; it is over when all are done with it. */

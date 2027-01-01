@@ -1,20 +1,19 @@
 import { existsSync, lstatSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import { StoppedError, type ModuleContext } from '@goodvibes/contracts';
-import { notInManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
+import { pluginSourceKind, StoppedError, type ModuleContext } from '@goodvibes/contracts';
+import { notInManagedPolicy, pluginsAllowedByManagedPolicy } from '@goodvibes/policy';
 import { doInSteps } from '@goodvibes/sandbox';
 import {
   archivedSignatureInSteps,
+  catalogByRules,
   computeEd25519SpkiFingerprint,
   fetchAndVerifyBundle,
   fetchCatalog,
   installInSteps,
-  isAddressForSsh,
   KNOWN_BUNDLE_TRUST_KINDS,
   listInstalledBundles,
   MAX_MANIFEST_BYTES,
-  parseMarketplaceIndex,
   PLUGIN_NAME_RE,
   planBundleActivation,
   PluginTrustStore,
@@ -25,11 +24,13 @@ import {
   SHA256_HEX_RE,
   signatureInSteps,
   snapshotInSteps,
+  TRUSTED_PUBLISHERS_SETTING,
   uninstallBundle,
   unpackInSteps,
   validateBundleManifest,
   validatePluginManifest,
   type BundleKind,
+  type CatalogRules,
   type GovernedMarketplaceIndex,
   type InstalledBundleReceipt,
   type PinnedBundleSource,
@@ -37,6 +38,7 @@ import {
   type PluginSignatureVerificationResult,
   type PluginStructuredPanelContent,
   type PluginTrustTier,
+  WRONG_SIGNATURE,
 } from '@goodvibes/tools-core';
 import type { DaemonContext } from './daemon-context.ts';
 import type { PanelTables } from './panel-tables.ts';
@@ -56,35 +58,6 @@ function splitQualifiedPluginId(rawId: string): { readonly kind?: BundleKind | u
     }
   }
   return { bareId: trimmed };
-}
-
-/**
- * Extract enterprise managed-policy plugin allowlist from
- * `managedPolicy.lockedSettings['plugins.allowed']` (or alias `'plugins.allowlist'`).
- * Returns `undefined` when no allowlist is configured, or a normalized string array
- * (failing closed to `[]` if locked to a non-array value).
- */
-export function extractManagedAllowedPlugins(
-  managedPolicy: ManagedPolicy | null | undefined,
-): readonly string[] | undefined {
-  const locked = managedPolicy?.lockedSettings;
-  if (!locked) return undefined;
-  const raw = Object.hasOwn(locked, 'plugins.allowed')
-    ? locked['plugins.allowed']
-    : Object.hasOwn(locked, 'plugins.allowlist')
-      ? locked['plugins.allowlist']
-      : undefined;
-  if (raw === undefined) return undefined;
-  if (!Array.isArray(raw)) {
-    return [];
-  }
-  const normalized: string[] = [];
-  for (const item of raw) {
-    if (typeof item !== 'string') continue;
-    const trimmed = item.trim();
-    if (trimmed.length > 0) normalized.push(trimmed);
-  }
-  return normalized;
 }
 
 /**
@@ -170,30 +143,6 @@ export function sanitizeRenderedPanelForRpc(rendered: PluginPanelRenderResult, t
   };
 }
 
-function readLockedStringArraySetting(
-  managedPolicy: ManagedPolicy | null,
-  key: string,
-): readonly string[] | undefined {
-  const locked = managedPolicy?.lockedSettings;
-  if (!locked || !Object.hasOwn(locked, key)) return undefined;
-  const raw = locked[key];
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .filter((v): v is string => typeof v === 'string')
-    .map((v) => v.trim())
-    .filter((v) => v.length > 0);
-}
-
-function readLockedBooleanSetting(
-  managedPolicy: ManagedPolicy | null,
-  key: string,
-): boolean | undefined {
-  const locked = managedPolicy?.lockedSettings;
-  if (!locked || !Object.hasOwn(locked, key)) return undefined;
-  const raw = locked[key];
-  return typeof raw === 'boolean' ? raw : undefined;
-}
-
 function resolveInstalledBundleMatch(
   ecosystemDir: string,
   rawId: string,
@@ -235,7 +184,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
     }
     return new PluginTrustStore(join(daemon.dataDir, 'plugin-trust.json'));
   };
-  const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
+  const allowedPlugins = pluginsAllowedByManagedPolicy(managedPolicy);
 
   const assertThirdPartyPolicyAllows = (pluginId?: string, kind?: string): void => {
     if (!allowThirdPartyPlugins || managedPolicy?.limits?.allowThirdPartyPlugins === false) {
@@ -246,90 +195,16 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
     }
   };
 
-  const resolveCatalogVerifyPolicy = (opts?: {
-    readonly requireSigned?: boolean | undefined;
-    readonly trustedPublisherFingerprints?: readonly string[] | undefined;
-  }): {
-    readonly requireSigned: boolean;
-    readonly trustedPublisherFingerprints?: readonly string[] | undefined;
-  } => {
-    const lockedRequireSigned = readLockedBooleanSetting(managedPolicy, 'plugins.catalog.requireSigned');
-    const requireSigned = lockedRequireSigned === true ? true : Boolean(opts?.requireSigned);
-
-    const lockedFingerprints = readLockedStringArraySetting(
-      managedPolicy,
-      'plugins.catalog.trustedPublisherFingerprints',
-    );
-    if (lockedFingerprints !== undefined) {
-      return { requireSigned, trustedPublisherFingerprints: lockedFingerprints };
-    }
-    if (opts?.trustedPublisherFingerprints !== undefined) {
-      return { requireSigned, trustedPublisherFingerprints: opts.trustedPublisherFingerprints };
-    }
-    const savedFingerprints = sink.getSetting<unknown>('plugins.catalog.trustedPublisherFingerprints', undefined);
-    if (Array.isArray(savedFingerprints)) {
-      const clean = savedFingerprints
-        .filter((v): v is string => typeof v === 'string')
-        .map((v) => v.trim())
-        .filter((v) => v.length > 0);
-      if (clean.length > 0) {
-        return { requireSigned, trustedPublisherFingerprints: clean };
-      }
-    }
-    return { requireSigned };
-  };
-
-  const readStoredCatalogSequences = (): Record<string, number> => {
-    const raw = sink.getSetting<unknown>(CATALOG_SEQUENCES_SETTING_KEY, {});
-    const out: Record<string, number> = {};
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-        if (typeof v === 'number' && Number.isInteger(v) && v >= 1) {
-          out[k] = v;
-        }
-      }
-    }
-    return out;
-  };
-
-  const parseAndRecordCatalog = (
-    rawParsed: unknown,
-    opts?: {
-      readonly requireSigned?: boolean | undefined;
-      readonly trustedPublisherFingerprints?: readonly string[] | undefined;
-      readonly minSequence?: number | undefined;
-    },
-  ): GovernedMarketplaceIndex => {
-    const verifyPolicy = resolveCatalogVerifyPolicy(opts);
-    const storedSeqs = readStoredCatalogSequences();
-    const peekCatalogId =
-      rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed)
-      && typeof (rawParsed as Record<string, unknown>)['catalogId'] === 'string'
-        ? ((rawParsed as Record<string, unknown>)['catalogId'] as string).trim()
-        : undefined;
-    const storedFloor = peekCatalogId ? (storedSeqs[peekCatalogId] ?? 0) : 0;
-    const callerFloor = opts?.minSequence ?? 0;
-    const effectiveMinSequence = Math.max(storedFloor, callerFloor);
-
-    const parsed = parseMarketplaceIndex(rawParsed, {
-      requireSigned: verifyPolicy.requireSigned,
-      ...(verifyPolicy.trustedPublisherFingerprints !== undefined
-        ? { trustedPublisherFingerprints: verifyPolicy.trustedPublisherFingerprints }
-        : {}),
-      ...(effectiveMinSequence > 0 ? { minSequence: effectiveMinSequence } : {}),
+  const parseAndRecordCatalog = (rawParsed: unknown, named: Pick<CatalogRules, 'requireSigned' | 'trustedPublishers' | 'minSequence'>): GovernedMarketplaceIndex => {
+    const { index, seen } = catalogByRules(rawParsed, {
+      ...named,
+      locked: managedPolicy?.lockedSettings,
+      savedPublishers: sink.getSetting<unknown>(TRUSTED_PUBLISHERS_SETTING, undefined),
+      seen: sink.getSetting<unknown>(CATALOG_SEQUENCES_SETTING_KEY, {}),
       nowMs: daemon.clockNow(),
     });
-
-    if (parsed.version === 2) {
-      const prev = storedSeqs[parsed.catalogId] ?? 0;
-      if (parsed.sequence > prev) {
-        sink.setSetting(CATALOG_SEQUENCES_SETTING_KEY, {
-          ...storedSeqs,
-          [parsed.catalogId]: parsed.sequence,
-        });
-      }
-    }
-    return parsed;
+    if (seen) sink.setSetting(CATALOG_SEQUENCES_SETTING_KEY, seen);
+    return index;
   };
 
   // 1. plugins.bundles.list
@@ -406,7 +281,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
 
       const index = parseAndRecordCatalog(rawParsed, {
         requireSigned: p.requireSigned,
-        trustedPublisherFingerprints: p.trustedPublisherFingerprints,
+        trustedPublishers: p.trustedPublisherFingerprints,
         minSequence: p.minSequence,
       });
 
@@ -475,7 +350,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       if (p.catalogIndex !== undefined) {
         const verifiedCatalog = parseAndRecordCatalog(p.catalogIndex, {
           requireSigned: true,
-          trustedPublisherFingerprints: p.trustedPublisherFingerprints,
+          trustedPublishers: p.trustedPublisherFingerprints,
         });
         const targetSha = (p.source?.sha256 ?? p.sha256)?.trim().toLowerCase();
         const entry = verifiedCatalog.bundles.find((b) => {
@@ -504,9 +379,8 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
         if (!loc || !sha || !SHA256_HEX_RE.test(sha)) {
           throw new Error('plugins.bundles.install requires a pinned source with location and 64-hex sha256 (or a verified catalogIndex + bundleId).');
         }
-        const inferredKind: 'file' | 'url' | 'git' = p.kind ?? (p.ref || isAddressForSsh(loc) ? 'git' : /^https?:\/\//i.test(loc) ? 'url' : 'file');
         resolvedSource = {
-          kind: inferredKind,
+          kind: p.kind ?? pluginSourceKind(loc, p.ref),
           location: loc,
           sha256: sha,
           ...(p.ref !== undefined ? { ref: p.ref } : {}),
@@ -563,7 +437,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
           const sigCheck = await doInSteps(archivedSignatureInSteps(unpacked.files, p.publicKeyPem, { requireCodeDigests: true }));
           if (!sigCheck.valid) {
             throw new Error(
-              `Bundle "${unpacked.manifest.id}" failed Ed25519 manifest signature verification: ${sigCheck.reason ?? 'invalid signature'}.`,
+              `"${unpacked.manifest.id}" was not installed. It did not pass the check with the public key under "Trust": ${sigCheck.reason ?? WRONG_SIGNATURE}. Without a key there, it is installed unchecked.`,
             );
           }
           manifestSignatureVerified = true;
@@ -641,7 +515,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       if (removed && effectiveKind !== undefined) void removePluginFolders(daemon.dataDir, effectiveKind, targetId).catch(() => {});
       const plugins = await pluginHost.reload(removed ? [] : [key]);
       if (removed) {
-        if (!listInstalledBundles(ecosystemDir).some(({ id }) => id === targetId)) pluginHost.clearLog(targetId);
+        pluginHost.clearLog(targetId, effectiveKind);
         emitPluginChangedEvent(daemon, 'uninstall', targetId);
       }
 
@@ -736,7 +610,6 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       }
 
       let mainFile: string | undefined;
-      let manifestName: string | undefined;
       if (installed) {
         const manifestPath = join(installed.installDir, 'manifest.json');
         if (existsSync(manifestPath)) {
@@ -752,10 +625,9 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
           if (!validated.ok) {
             throw new Error(`Invalid manifest.json for "${installed.id}": ${validated.errors.join('; ')}`);
           }
-          manifestName = validated.manifest.name;
-          if (manifestName !== installed.id) {
+          if (validated.manifest.name !== installed.id) {
             throw new Error(
-              `Refused setting trust for "${installed.id}": manifest.json name "${manifestName}" does not match bundle id.`,
+              `Refused setting trust for "${installed.id}": manifest.json name "${validated.manifest.name}" does not match bundle id.`,
             );
           }
           mainFile = validated.manifest.main;
@@ -775,15 +647,10 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
           if (!installed) {
             throw new Error(`Cannot verify signature: bundle "${p.id}" is not installed.`);
           }
-          if (manifestName !== installed.id) {
-            throw new Error(
-              `Refused granting "trusted" to "${installed.id}": valid manifest.json with name "${installed.id}" is required for signed-manifest trust.`,
-            );
-          }
           const sigRes = await doInSteps(signatureInSteps(installed.installDir, p.publicKeyPem, { requireCodeDigests: true }));
           if (!sigRes.valid || !sigRes.aggregateDigest) {
             throw new Error(
-              `Refused granting "trusted" to "${installed.id}": Ed25519 signature verification failed (${sigRes.reason ?? 'invalid signature'}).`,
+              `The trust of "${installed.id}" was not changed. It did not pass the check with the public key under "Trust": ${sigRes.reason ?? WRONG_SIGNATURE}.`,
             );
           }
           signatureVerified = true;

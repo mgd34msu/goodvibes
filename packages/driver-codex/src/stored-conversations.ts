@@ -4,6 +4,7 @@ import {
   CannotListConversationsError,
   idsOfTurns,
   StoredMessages,
+  titleByRequest,
   writtenAt,
   type AddedMessages,
   type AddedMessagesQuestion,
@@ -98,7 +99,7 @@ function listedThread(thread: Fields): ProgramConversation | undefined {
   const lastUsedAt = time(thread['recencyAt']) ?? time(thread['updatedAt']);
   return {
     id,
-    title: titleFrom(words(thread['name']) ?? asTyped(words(thread['preview']) ?? '')),
+    title: titleFrom(words(thread['name']) ?? '') || titleByRequest(asTyped(words(thread['preview']) ?? '')),
     cwd,
     ...(lastUsedAt === undefined ? {} : { lastUsedAt }),
   };

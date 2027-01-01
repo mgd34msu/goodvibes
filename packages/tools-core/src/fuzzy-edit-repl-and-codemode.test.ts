@@ -419,7 +419,7 @@ describe('Semantic Code Index', () => {
       expect((await store.search('rounding bank')).hits[0]).toMatchObject({ path: 'src/worker.py', symbol: 'process_invoice' });
 
       // Scheduler pause/resume tracks missedEdits cleanly
-      store.setKeepCurrent(true);
+      await store.setKeepCurrent(true);
       const sched = new CodeIndexReindexScheduler(store, 50);
       sched.pause();
       sched.notifyToolWrite({ path: 'src/auth.ts' });

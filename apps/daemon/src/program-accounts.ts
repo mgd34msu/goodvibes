@@ -289,7 +289,7 @@ export class ProgramAccounts {
         if (value) values[field.id] = value;
         if (text ? this.unread.has(text) : !value) problem ??= this.unreadable(field.label, text);
       } else if (text?.trim()) {
-        const wrong = fieldProblem(driverId, field, text);
+        const wrong = fieldProblem(driverId, field, text, true);
         if (wrong) problem ??= `${field.label}: ${wrong}`;
         else values[field.id] = text;
       }

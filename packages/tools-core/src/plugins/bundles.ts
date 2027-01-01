@@ -8,6 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import { asksForTrust } from '@goodvibes/contracts';
 import { doAtOnce, realPath, type Steps } from '@goodvibes/sandbox';
 import { allOf, assertRoom, bytesInMemory, fileIn, whyNotWritten, writeFileInSteps, type BundleBytes, type BundleFile } from './bundle-archive.ts';
 import {
@@ -44,7 +45,7 @@ export {
  */
 
 export { deletionsEnded } from './bundle-swap.ts';
-export { BundlePinRefusal, fetchAndVerifyBundle, isAddressForSsh, SHA256_HEX_RE, type VerifiedBundle } from './bundle-download.ts';
+export { BundlePinRefusal, fetchAndVerifyBundle, SHA256_HEX_RE, type VerifiedBundle } from './bundle-download.ts';
 export { fetchCatalog, readCatalogFile } from './catalog-source.ts';
 
 export const RESERVED_GRANT_FILENAME = '.bundle-grant.json';
@@ -221,14 +222,6 @@ export function createBundleCapabilityGuard(bundleId: string, granted: BundleCap
   };
 }
 
-export function enforceBundleCapability(
-  guard: BundleCapabilityGuard,
-  surface: 'runtime' | 'tools' | 'hooks' | 'configDomains' | 'channels',
-  target: string,
-): void {
-  guard.enforce(surface, target);
-}
-
 export interface BundleActivationPlan {
   readonly manifest: BundleManifestV1;
   readonly trustTier: PluginTrustTier;
@@ -259,7 +252,7 @@ export function planBundleActivation(
       : {
           required: true,
           revokedCapabilities: resolved.withheld,
-          reason: `It asks for ${resolved.highRiskWithheld.join(', ')}, which only a trusted one gets.`,
+          reason: `It asks to ${asksForTrust(resolved.highRiskWithheld)}, which only a trusted one may.`,
         },
   };
 }
@@ -778,9 +771,9 @@ export function listInstalledBundles(ecosystemDir: string): InstalledBundleRecei
   return listInstalledBundleRecords(ecosystemDir).map((entry) => entry.receipt);
 }
 
-/** The file with the last lines of a plugin's log. It goes when no bundle of that name is installed any more. */
-export function pluginLogFile(dataDir: string, pluginId: string): string {
-  return join(dataDir, 'plugin-logs', `${encodeURIComponent(pluginId)}.jsonl`);
+/** The file with the last lines of a log, by what `pluginLogName` gives. It goes when its plugin or pack is uninstalled. */
+export function pluginLogFile(dataDir: string, logName: string): string {
+  return join(dataDir, 'plugin-logs', `${encodeURIComponent(logName)}.jsonl`);
 }
 
 export interface UninstallBundleOptions {

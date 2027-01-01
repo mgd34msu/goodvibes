@@ -825,7 +825,7 @@ process.stdout.write(Buffer.alloc(640));
       registerRpc: (spec) => {
         rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
       },
-      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
     });
     const startRes = (await rpcs.get('voice.spoken.start')!({})) as { sessionId: string };
     // Oversized delta (>8192 chars) MUST be rejected by voice.spoken.push Zod schema
@@ -883,7 +883,7 @@ process.stdout.write(Buffer.alloc(640));
     const mod = createVoiceModule(svc);
     await mod.setup({
       registerRpc: (spec) => { risks.set(spec.method, spec.riskClass); },
-      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
     });
 
     const expectedRisks: Readonly<Record<string, 'read' | 'write' | 'admin'>> = {
@@ -897,12 +897,8 @@ process.stdout.write(Buffer.alloc(640));
       'voice.call.say': 'write',
       'voice.call.next': 'write',
       'voice.call.end': 'write',
-      'voice.capture.backends': 'read',
-      'voice.capture.noiseSuppressionSupport': 'read',
       'voice.capture.diagnoseFailure': 'read',
       'voice.capture.status': 'read',
-      'voice.spoken.status': 'read',
-      'voice.spoken.stripMarkdown': 'read',
       'voice.synthesize': 'write',
       'voice.transcribe': 'write',
       'voice.recordings.list': 'read',
@@ -956,7 +952,7 @@ process.stdout.write(Buffer.alloc(640));
       registerRpc: (spec: { method: string; handler: (p: never) => Promise<unknown> }) => {
         rpcs.set(spec.method, (p) => spec.handler(p as never));
       },
-      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted' as const, projectId: 'p' } }),
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed' as const, nodeId: 'n' } }),
     };
 
     await mod.setup(setupCtx as never);

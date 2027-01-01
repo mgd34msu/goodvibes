@@ -473,14 +473,19 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       sseClient.disconnect();
 
       // Verify Last-Event-ID replay matches `/ws` (all domains by default) AND explicit `domains=` filters cleanly
-      daemon.engine.upsertFleetNode({
-        id: 'fleet_only_node',
-        kind: 'background-service',
-        label: 'Background heartbeat',
-        status: 'idle',
-        isBackgroundService: true,
-        updatedAt: Date.now(),
-      });
+      daemon.sink.commit([{
+        event: {
+          type: 'fleet.upserted',
+          node: {
+            id: 'fleet_only_node',
+            kind: 'background-service',
+            label: 'Background heartbeat',
+            status: 'idle',
+            isBackgroundService: true,
+            updatedAt: Date.now(),
+          },
+        },
+      }]);
       daemon.engine.emitToolCall(sess.id, 't_sse', { callId: 'c_sse_last', toolName: 'exec', label: 'Run check', status: 'done', startedAt: Date.now() });
       const replayAllAbort = new AbortController();
       const replayAllRes = await fetch(`${daemon.url}/api/events?sessionId=${encodeURIComponent(sess.id)}`, {

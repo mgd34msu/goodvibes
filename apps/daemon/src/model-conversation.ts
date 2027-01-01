@@ -4,6 +4,7 @@
  */
 import { z } from 'zod';
 import { isWaitRow, partsOf, partTexts, writtenOf, type AttachmentRecord, type MessagePart, type MessageRecord, type ToolActivitySummary } from '@goodvibes/contracts';
+import { WRITTEN_UNASKED } from '@goodvibes/contracts/message-notes';
 import { aboutElsewhere } from '@goodvibes/contracts/remote-agent-status';
 import { boundToolImages, fillerBefore, type ContextEditEntry, type ConversationMessage } from '@goodvibes/driver-native';
 import {
@@ -19,9 +20,9 @@ import {
   type ModelMessagesPart,
 } from '@goodvibes/kernel';
 import { doInSteps } from '@goodvibes/sandbox';
-import { imagesOfCall, type ReadImage } from '@goodvibes/tools-core';
+import { goOnWithRun, imagesOfCall, type ReadImage } from '@goodvibes/tools-core';
 import { withAttachedTexts } from './attachment-files.ts';
-import { isCallAtWork, isWrittenElsewhere, WRITTEN_ELSEWHERE, WRITTEN_UNASKED } from './unprompted-turns.ts';
+import { isCallAtWork, isWrittenElsewhere, WRITTEN_ELSEWHERE } from './unprompted-turns.ts';
 import { keepSeenFile, readSeenFile, withContentsNow } from './tool-output-files.ts';
 
 /** A message for the model as it is kept: without what the store has in another place. */
@@ -407,6 +408,14 @@ function fromReply(sink: EventSink, reply: MessageRecord, keptCalls: ReadonlySet
   return said;
 }
 
+/** How the agent goes on with a script that a restart cut off, unless the reply went on by itself or `result` says it. */
+function howScriptGoesOn(sink: EventSink, { sessionId, isCutOff, updatedAt }: MessageRecord, call: ToolActivitySummary, result: string): string[] {
+  if (call.toolName !== 'codemode' || !(call.isCutOff ?? isCutOff)) return [];
+  return sink.cutOffCodemodeRuns(sessionId, call.startedAt, call.finishedAt ?? updatedAt)
+    .filter(({ id }) => !result.includes(id))
+    .map(({ id, code }) => `${goOnWithRun(id)}\n\n${code}`);
+}
+
 function resultOf(sink: EventSink, reply: MessageRecord, call: ToolActivitySummary): ConversationMessage {
   const output = reply.turnId === undefined ? undefined : outputOf(sink, { sessionId: reply.sessionId, turnId: reply.turnId }, call.callId);
   const isAtWork = isCallAtWork(reply, call);
@@ -423,6 +432,7 @@ function resultOf(sink: EventSink, reply: MessageRecord, call: ToolActivitySumma
     content: [
       call.label ? `[${call.label}]` : '',
       result === call.label ? '' : result,
+      ...(failed ? howScriptGoesOn(sink, reply, call, result) : []),
       droppedCount > 0 ? '[Not every picture or PDF of this result is here: they are too many or too large.]' : '',
     ].filter(Boolean).join('\n'),
     ...(images.length > 0 ? { images } : {}),

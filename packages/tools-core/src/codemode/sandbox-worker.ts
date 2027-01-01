@@ -1,5 +1,5 @@
 import type { QuickJSContext, QuickJSDeferredPromise, QuickJSHandle } from 'quickjs-emscripten-core';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { fromScriptValue, parseJsonExactly, toScriptValue } from '@goodvibes/redaction';
 import { createIsolatedQuickJsModule } from '../quickjs-module.ts';
 import {
@@ -13,6 +13,7 @@ import {
 import { textOfThrown } from '../script-texts.ts';
 import { nameForModels, ownToolName } from '../tool-names.ts';
 import { PrintedOutput } from './printed-output.ts';
+import { WATCH_PROMISES } from './unnoticed-failures.ts';
 
 /**
  * Isolated QuickJS-WASM Worker for `codemode` execution.
@@ -79,6 +80,10 @@ export interface CodemodeExecutionResult {
   readonly hasStoreLost?: boolean | undefined;
   /** What of the printed or returned output isn't in it. */
   readonly missingOutput?: readonly string[] | undefined;
+  /** Sentences that tell which entries were left out because of their names, of what is printed, returned, passed to a tool or stored. */
+  readonly leftOut?: readonly string[] | undefined;
+  /** What failed without the script noticing, such as a call that it didn't await: the first ones, and how many there are. */
+  readonly unnoticed?: { readonly said: readonly string[]; readonly count: number } | undefined;
   readonly error?: string | undefined;
   readonly timedOut?: boolean | undefined;
   readonly aborted?: boolean | undefined;
@@ -121,6 +126,11 @@ const WHOLE_VALUE_LIMITS = { maxStringChars: 10 * 1024 * 1024, maxTotalChars: 20
 /** A text by itself is never longer than the memory the script may use. */
 const ANY_LENGTH = { maxStringChars: Infinity, maxTotalChars: Infinity };
 const MAX_MISSING_NOTES = 10;
+const PRINTED = 'What was printed';
+const RETURNED = 'The returned value';
+const MAX_UNNOTICED_NOTES = 10;
+const MAX_UNNOTICED_CHARS = 500;
+const MAX_CALL_NAME_CHARS = 100;
 
 interface SafeDumpQuickJSOptions extends Omit<QuickJsReadOptions, 'checkRunning'> {
   readonly checkStopped?: (() => boolean) | undefined;
@@ -311,15 +321,22 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
   let answersTaken = 0;
   let onAnswer: (() => void) | undefined;
   let intrinsics: QuickJsIntrinsics | undefined;
-  let intrinsicPromiseThenHandle: QuickJSHandle | undefined;
+  let unnoticedFailures: QuickJSHandle | undefined;
 
   const dumpQjs = (handle: QuickJSHandle): unknown => safeDumpQuickJS(ctx, handle, { intrinsics, checkStopped });
   const textOfError = (handle: QuickJSHandle): string => textOfThrown(ctx, handle, (part) => (
     ctx.typeof(part) === 'string' ? safeDumpQuickJS(ctx, part, { ...ANY_LENGTH, intrinsics, checkStopped }) : dumpQjs(part)
   ));
 
+  /** The names of the entries that were left out because of them, by where they were. */
+  const leftOut = new Map<string, Set<string>>();
+  const noteLeftOut = (where: string) => (name: string): void => {
+    const at = leftOut.has(where) || leftOut.size < MAX_MISSING_NOTES ? where : 'More that was passed on';
+    leftOut.set(at, (leftOut.get(at) ?? new Set()).add(name));
+  };
+
   /** A value to save or pass on, or what makes it impossible to take all of it. */
-  const takeWhole = (handle: QuickJSHandle): { readonly value: unknown; readonly size: number; readonly missing?: string | undefined } => {
+  const takeWhole = (handle: QuickJSHandle, where: string): { readonly value: unknown; readonly size: number; readonly missing?: string | undefined } => {
     let missing: string | undefined;
     let size = 0;
     const value = safeDumpQuickJS(ctx, handle, {
@@ -327,6 +344,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
       intrinsics,
       checkStopped,
       onMissing: (what) => { missing ??= what; },
+      onLeftOut: noteLeftOut(where),
       onRead: (chars) => { size = chars; },
     });
     return { value, size, missing };
@@ -355,9 +373,42 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
 
   const missingOutput = new Set<string>();
   let missingWithoutNote = 0;
-  const output = (): Pick<CodemodeExecutionResult, 'images' | 'missingOutput'> => {
+  let unnoticed: CodemodeExecutionResult['unnoticed'];
+  const output = (): Pick<CodemodeExecutionResult, 'images' | 'missingOutput' | 'leftOut' | 'unnoticed'> => {
     const notes = [...missingOutput, ...(missingWithoutNote > 0 ? [`${missingWithoutNote} more values were not complete`] : [])];
-    return { images, ...(notes.length > 0 ? { missingOutput: notes } : {}) };
+    const names = [...leftOut].map(([where, all]) => (
+      `${where} had entries that are left out because of their names: ${[...all].map((name) => `"${name}"`).join(', ')}.${where === PRINTED || where === RETURNED ? ' JSON.stringify shows them.' : ''}`
+    ));
+    return { images, ...(notes.length > 0 ? { missingOutput: notes } : {}), ...(names.length > 0 ? { leftOut: names } : {}), ...(unnoticed ? { unnoticed } : {}) };
+  };
+
+  const lookForUnnoticed = (): void => {
+    const all = unnoticedFailures && ctx.callFunction(unnoticedFailures, ctx.undefined);
+    if (!all) return;
+    if (all.error) {
+      all.error.dispose();
+      return;
+    }
+    const part = <T>(of: QuickJSHandle, name: string | number, read: (handle: QuickJSHandle) => T): T => {
+      const handle = ctx.getProp(of, name);
+      try {
+        return read(handle);
+      } finally {
+        handle.dispose();
+      }
+    };
+    try {
+      const count = part(all.value, 'length', (length) => ctx.getNumber(length));
+      if (count === 0) return;
+      const said = Array.from({ length: Math.min(count, MAX_UNNOTICED_NOTES) }, (_, i) => part(all.value, i, (one) => {
+        const call = part(one, 'call', dumpQjs);
+        const why = firstChars(part(one, 'error', textOfError), MAX_UNNOTICED_CHARS);
+        return typeof call === 'string' ? `${firstChars(call, MAX_CALL_NAME_CHARS)}: ${why}` : why;
+      }));
+      unnoticed = { said, count };
+    } finally {
+      all.value.dispose();
+    }
   };
 
   /** Something that is printed or returned. */
@@ -372,8 +423,9 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
         if (missingOutput.size < MAX_MISSING_NOTES) missingOutput.add(note);
         else missingWithoutNote += 1;
       },
+      onLeftOut: noteLeftOut(where),
     });
-  const readReturned = (handle: QuickJSHandle): unknown => readOutput(handle, 'The returned value');
+  const readReturned = (handle: QuickJSHandle): unknown => readOutput(handle, RETURNED);
 
   const withoutStore = (): Pick<CodemodeExecutionResult, 'storeUpdates' | 'hasStoreLost'> => ({
     storeUpdates: Object.create(null) as Record<string, unknown>,
@@ -523,11 +575,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
     }
 
     // 1. Tamper-resistant bootstrap: lock Promise intrinsics & capture genuine Array.isArray before guest runs
-    const lockRes = ctx.evalCode(`
-      Object.defineProperty(Promise.prototype, 'constructor', { value: Promise, writable: false, configurable: false });
-      Object.defineProperty(Promise, Symbol.species, { value: Promise, writable: false, configurable: false });
-      Object.defineProperty(Promise.prototype, 'then', { value: Promise.prototype.then, writable: false, configurable: false });
-    `, '<bootstrap>');
+    const lockRes = ctx.evalCode(WATCH_PROMISES, '<bootstrap>');
     if (lockRes.error) {
       const stoppedBeforeDump = checkStopped() || timedOut || aborted;
       let msg = '';
@@ -543,7 +591,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       }
       throw new Error(`Bootstrap lock failed: ${msg}`);
     }
-    lockRes.value.dispose();
+    unnoticedFailures = lockRes.value;
     if (checkStopped() || timedOut || aborted) {
       return makeStoppedResult();
     }
@@ -553,19 +601,6 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
     } catch (err) {
       if (!checkStopped()) throw err;
     }
-    if (checkStopped() || timedOut || aborted) {
-      return makeStoppedResult();
-    }
-
-    const thenRes = ctx.evalCode('Promise.prototype.then', '<bootstrap-promise-then>');
-    if (thenRes.error) {
-      thenRes.error.dispose();
-      if (checkStopped() || timedOut || aborted) {
-        return makeStoppedResult();
-      }
-      throw new Error('Bootstrap failed to capture intrinsic Promise.prototype.then');
-    }
-    intrinsicPromiseThenHandle = thenRes.value;
     if (checkStopped() || timedOut || aborted) {
       return makeStoppedResult();
     }
@@ -693,7 +728,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         if (hostCallbacksLocked || checkStopped()) return;
         if (level !== 'log') printed.print(`[${level}] `);
         for (const [i, arg] of args.entries()) {
-          const value = readOutput(arg, 'What was printed');
+          const value = readOutput(arg, PRINTED);
           if (checkStopped()) break;
           if (i > 0) printed.print(' ');
           printed.print(typeof value === 'string' ? value : (JSON.stringify(value) ?? 'undefined'));
@@ -717,7 +752,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
 
     const textFn = ctx.newFunction('text', (valHandle = ctx.undefined) => {
       if (hostCallbacksLocked || checkStopped()) return;
-      const value = readOutput(valHandle, 'What was printed');
+      const value = readOutput(valHandle, PRINTED);
       if (checkStopped()) return;
       printed.print(typeof value === 'string' ? value : (JSON.stringify(value, null, 2) ?? 'undefined'));
       printed.print('\n');
@@ -799,7 +834,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       if (storeWrites >= CODEMODE_MAX_STORE_WRITES) {
         return returnSafeError(`store write cap exceeded (${CODEMODE_MAX_STORE_WRITES})`);
       }
-      const { value: val, missing } = valHandle ? takeWhole(valHandle) : { value: undefined };
+      const { value: val, missing } = valHandle ? takeWhole(valHandle, 'What was stored') : { value: undefined };
       if (hostCallbacksLocked || checkStopped() || timedOut || aborted || hostOom) {
         return returnSafeError('codemode execution interrupted');
       }
@@ -942,7 +977,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       }
       return deferred.handle;
     };
-    const callToolHostFn = ctx.newFunction('__gv_call_tool', (nameHandle, argsHandle) => {
+    const callToolHostFn = ctx.newFunction('__gv_call_tool', (nameHandle, argsHandle, isTextHandle) => {
       if (hostCallbacksLocked || disposed || checkStopped() || timedOut || aborted || hostOom) {
         return rejectDeferredImmediate('codemode execution stopped');
       }
@@ -953,13 +988,14 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       if (name === 'codemode') {
         return rejectDeferredImmediate('Recursive codemode invocation is forbidden.');
       }
-      const { value: rawArgs, size: argsChars, missing } = argsHandle ? takeWhole(argsHandle) : { value: {}, size: 0 };
+      const { value: rawArgs, size: argsChars, missing } = argsHandle ? takeWhole(argsHandle, `What was passed to ${firstChars(name, MAX_CALL_NAME_CHARS)}`) : { value: {}, size: 0 };
       if (hostCallbacksLocked || disposed || checkStopped() || timedOut || aborted || hostOom) {
         return rejectDeferredImmediate('codemode execution stopped');
       }
       if (missing !== undefined) {
         return rejectDeferredImmediate(`${name.slice(0, 80)} was not called: its arguments contain ${missing}`);
       }
+      const staysText = isTextHandle !== undefined && dumpQjs(isTextHandle) === true;
       const argsObj: Record<string, unknown> =
         typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs)
           ? (rawArgs as Record<string, unknown>)
@@ -992,7 +1028,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       };
       const settleResolve = (res: unknown): void => {
         let unwrapped = res;
-        if (typeof res === 'string') {
+        if (typeof res === 'string' && !staysText) {
           const trimmed = res.trim();
           if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
             try { unwrapped = parseJsonExactly(trimmed); } catch { /* keep string */ }
@@ -1041,31 +1077,46 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
     const proxyBootstrap = ctx.evalCode(`
       (() => {
         const knownNames = new Set(${toolNamesJson});
+        const call = (name, args, isText) => {
+          const answer = __gv_call_tool(name, args, isText);
+          try {
+            const first = Object.values(args).find((value) => typeof value === 'string' && value !== '');
+            return __gv_own(answer, first === undefined ? name : name + ' ' + first.slice(0, 200));
+          } catch {
+            // No memory is left for it. The call is made all the same.
+            return answer;
+          }
+        };
+        const callerOf = (name) => Object.assign((args) => call(name, args || {}, false), { text: (args) => call(name, args || {}, true) });
+        // A script that takes what a tool answered for text gets it as it is, when it is an object already.
+        const { parse, stringify } = JSON;
+        const isParsed = (given) => Array.isArray(given) || (typeof given === 'object' && given !== null && Object.getPrototypeOf(given) === Object.prototype);
+        JSON.parse = (text, reviver) => (isParsed(text) ? (reviver ? parse(stringify(text), reviver) : text) : parse(text, reviver));
         const makeNsProxy = (prefix) => new Proxy(function() {}, {
           get(_t, prop) {
             if (typeof prop !== 'string') return undefined;
             const dotName = prefix ? prefix + '.' + prop : prop;
             const colonName = prefix ? prefix + ':' + prop : prop;
             if (knownNames.has(dotName)) {
-              return (args) => __gv_call_tool(dotName, args || {});
+              return callerOf(dotName);
             }
             if (knownNames.has(colonName)) {
-              return (args) => __gv_call_tool(colonName, args || {});
+              return callerOf(colonName);
             }
             const hasDotPrefix = [...knownNames].some((n) => n.startsWith(dotName + '.') || n.startsWith(dotName + ':'));
             if (hasDotPrefix) return makeNsProxy(dotName);
             const hasColonPrefix = [...knownNames].some((n) => n.startsWith(colonName + '.') || n.startsWith(colonName + ':'));
             if (hasColonPrefix) return makeNsProxy(colonName);
-            return (args) => __gv_call_tool(dotName, args || {});
+            return callerOf(dotName);
           },
           apply(_t, _thisArg, argList) {
-            return __gv_call_tool(prefix, argList[0] || {});
+            return call(prefix, argList[0] || {}, false);
           },
         });
         globalThis.tools = makeNsProxy('');
         globalThis.models = Object.freeze({
-          classify: (prompt, labels) => __gv_call_tool('codemode_classify', { prompt, labels }),
-          generateImages: (prompt, opts) => __gv_call_tool('codemode_generate_images', Object.assign({ prompt }, opts || {})),
+          classify: (prompt, labels) => call('codemode_classify', { prompt, labels }, false),
+          generateImages: (prompt, opts) => call('codemode_generate_images', Object.assign({ prompt }, opts || {}), false),
         });
       })();
     `, '<tools-proxy>');
@@ -1188,6 +1239,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       if (hostOom || timedOut || aborted) {
         return makeStoppedResult();
       }
+      lookForUnnoticed();
 
       const promiseState = ctx.getPromiseState(resultHandle);
       if (promiseState.type === 'pending') {
@@ -1250,7 +1302,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       }
       pendingDeferreds.clear();
       try { intrinsics?.dispose(); } catch { /* ignore */ }
-      try { if (intrinsicPromiseThenHandle?.alive) intrinsicPromiseThenHandle.dispose(); } catch { /* ignore */ }
+      try { unnoticedFailures?.dispose(); } catch { /* ignore */ }
       try { ctx.dispose(); } catch { /* ignore */ }
       try { runtime.dispose(); } catch { /* ignore */ }
     } else {

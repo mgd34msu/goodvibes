@@ -26,7 +26,7 @@ const OidcAdminPanel = lazy(() =>
 
 interface ServiceStatus {
   readonly version: string;
-  readonly managedPolicy: { readonly organization: string } | null;
+  readonly managedPolicy: { readonly organization: string; readonly withoutEffect?: string | undefined } | null;
   readonly vaultKeyStorage: { readonly storage: 'keychain' | 'file'; readonly backend?: string | undefined };
   readonly dbDiagnostics: { readonly integrityWarning: string | null };
   readonly failedBootModules?: Readonly<Record<string, string>> | undefined;
@@ -164,6 +164,7 @@ function Overview({ client, connected, changes, readAgain }: {
                 : 'in a file that only your account can read'}
             </Fact>
             {status.managedPolicy && <Fact label="Rules are set by">{status.managedPolicy.organization}</Fact>}
+            {status.managedPolicy?.withoutEffect && <div className="gv-banner-warn" role="alert">{status.managedPolicy.withoutEffect}</div>}
             {status.dbDiagnostics.integrityWarning && (
               <div className="gv-banner-warn" role="alert">The database is damaged: {status.dbDiagnostics.integrityWarning}</div>
             )}

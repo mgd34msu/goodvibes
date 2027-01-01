@@ -8,6 +8,7 @@ import {
   readTaskList,
   storedAttachment,
   StoredMessages,
+  titleByRequest,
   type AddedMessages,
   type KnownPosition,
   type SentFile,
@@ -54,7 +55,8 @@ export async function listClaudeConversations(
 
 /** The first request can begin with what a program put in front of it, which is no title. */
 function titleOf(customTitle: string | undefined, summary: string | undefined): string {
-  return titleFrom(customTitle ?? (summary?.trimStart().startsWith('<') ? '' : summary ?? ''));
+  if (customTitle !== undefined) return titleFrom(customTitle);
+  return summary === undefined || summary.trimStart().startsWith('<') ? '' : titleByRequest(summary);
 }
 
 // --- One conversation ----------------------------------------------------------------------------------

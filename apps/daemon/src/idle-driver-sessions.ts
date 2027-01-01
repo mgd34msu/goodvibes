@@ -2,6 +2,7 @@ import { programKey, unrefTimer, type DriverId } from '@goodvibes/contracts';
 import {
   bringsResult,
   hasServerRunning,
+  withoutServers,
   type DriverBackgroundWork,
   type DriverCommand,
   type DriverSession,
@@ -37,6 +38,9 @@ function sessionKey(sessionId: string, driverId: DriverId, acpAgentId: string | 
 function folderKey(cwd: string, driverId: DriverId, acpAgentId: string | undefined): string {
   return JSON.stringify([cwd, programKey(driverId, acpAgentId)]);
 }
+
+/** The name of a server the program doesn't list itself. */
+const UNLISTED_SERVER = 'a server it started';
 
 /** The name of some work as the user reads it: without the part that tells the program how to find it. */
 function workName({ id, label }: DriverBackgroundWork): string {
@@ -99,7 +103,8 @@ export class IdleDriverSessions {
       resume,
       ...(entry.isWorkStopped ? { isWorkStopped: true } : {}),
       ...(entry.untold?.length ? { untold: entry.untold } : {}),
-      lastMessageId: entry.seenThrough,
+      // What was added in a terminal the program reads when it opens the conversation again.
+      lastMessageId: entry.unread?.after === entry.seenThrough ? entry.unread.through : entry.seenThrough,
     }, turnEnds ?? (entry.turnMessageId === undefined ? undefined : { [entry.turnMessageId]: entry.seenThrough }));
   }
 
@@ -187,24 +192,37 @@ export class IdleDriverSessions {
 
   /**
    * What the program goes on with by itself until it is done, by name as far as it gives names;
-   * `undefined` when it has nothing to do.
+   * `undefined` when it has nothing to do. A server is never done, so it is not among it.
    */
-  async unfinishedWork(entry: ActiveDriverSessionEntry): Promise<readonly string[] | undefined> {
-    const hasWork = await Promise.resolve(entry.session.hasBackgroundWork?.()).catch(() => false);
-    return hasWork ? entry.session.backgroundWork?.().map(workName) ?? [] : undefined;
+  async unfinishedWork(sessionId: string, entry: ActiveDriverSessionEntry): Promise<readonly string[] | undefined> {
+    const listed = await this.listedWork(entry);
+    if (!listed) return undefined;
+    const unfinished = await withoutServers(sessionId, listed).catch(() => listed);
+    return listed.length === 0 || unfinished.length > 0 ? unfinished.map(workName) : undefined;
   }
 
-  /** `unfinishedWork` and a server, which is never done. */
+  /** All the program does by itself, servers too. */
   async workOf(entry: ActiveDriverSessionEntry): Promise<ProgramWork | undefined> {
-    const unfinished = await this.unfinishedWork(entry);
-    if (!unfinished && !entry.hasServer) return undefined;
-    const listed = unfinished ? entry.session.backgroundWork?.() ?? [] : [];
+    const listed = await this.listedWork(entry);
+    if (!listed && !entry.hasServer) return undefined;
     return {
-      names: [...unfinished ?? [], ...(entry.hasServer ? ['a server it started'] : [])],
-      // Not every program says what it is at work on.
-      bringsReply: unfinished !== undefined && (listed.length === 0 || listed.some(bringsResult)),
-      hasMonitor: listed.some(({ kind }) => kind === 'monitor'),
+      names: [...listed?.map(workName) ?? [], ...(entry.hasServer ? [UNLISTED_SERVER] : [])],
+      bringsReply: listed !== undefined && (listed.length === 0 || listed.some(bringsResult)),
+      hasMonitor: listed?.some(({ kind }) => kind === 'monitor') === true,
     };
+  }
+
+  /** What ends with the program when it is closed now, by name. */
+  async endsWith(sessionId: string, entry: ActiveDriverSessionEntry): Promise<readonly string[]> {
+    const listed = await this.listedWork(entry);
+    if (listed) return listed.map(workName);
+    return await this.lookForServer(sessionId, entry) ? [UNLISTED_SERVER] : [];
+  }
+
+  /** What the program says it does by itself. Empty when it does something and doesn't say what. */
+  private async listedWork(entry: ActiveDriverSessionEntry): Promise<readonly DriverBackgroundWork[] | undefined> {
+    const hasWork = await Promise.resolve(entry.session.hasBackgroundWork?.()).catch(() => false);
+    return hasWork ? entry.session.backgroundWork?.() ?? [] : undefined;
   }
 
   /**

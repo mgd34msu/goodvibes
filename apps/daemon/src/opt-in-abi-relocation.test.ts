@@ -215,9 +215,13 @@ describe('Opt-in module ABI: storage namespaces, relocated ABI wrappers, domain 
   test('mod-ci-watch and mod-channels own their outbox handlers and HTTP webhook routes natively inside ModuleRegistry', async () => {
     const sink = new EventSink(':memory:');
     const exposure = new ExposureTracker();
-    const registry = new ModuleRegistry(sink);
+    const handlers = new Map<string, (payload: unknown) => Promise<void>>();
+    const registry = new ModuleRegistry(sink, undefined, {
+      hasHandler: (kind) => handlers.has(kind),
+      registerHandler: (kind, handler) => { handlers.set(kind, handler); },
+      unregisterHandler: (kind) => { handlers.delete(kind); },
+    });
     const ciFailures: string[] = [];
-    const sentMessages: Array<{ readonly target: string; readonly text: string }> = [];
 
     try {
       const ciMod = createCiWatchModule(() => new CiWatchService(undefined, sink.db), {
@@ -235,10 +239,7 @@ describe('Opt-in module ABI: storage namespaces, relocated ABI wrappers, domain 
       const channelsMod = createChannelsModule(
         sink.db,
         exposure,
-        async (profile, text) => {
-          sentMessages.push({ target: profile.target, text });
-          return { delivered: true };
-        },
+        undefined,
         {
           secretResolverAsync: async (key) => {
             if (key === 'SLACK_SIGNING_SECRET') return 'slack-secret-test';
@@ -250,17 +251,17 @@ describe('Opt-in module ABI: storage namespaces, relocated ABI wrappers, domain 
       );
       await registry.register(channelsMod);
 
-      // Outbox kinds owned directly by mod-ci-watch and mod-channels
-      expect(registry.listOutboxKinds()).toContain('ci_watch.notify');
-      expect(registry.listOutboxKinds()).toContain('channels.outbound');
+      // Outbox kind owned directly by mod-ci-watch
+      expect([...handlers.keys()]).toContain('ci_watch.notify');
 
       // HTTP webhook routes owned directly by mod-ci-watch and mod-channels
-      const routes = registry.listHttpRoutes();
-      expect(routes.some((r) => r.moduleId === 'mod-ci-watch' && r.method === 'POST' && r.path === '/api/webhooks/gitlab')).toBe(true);
-      expect(routes.some((r) => r.moduleId === 'mod-ci-watch' && r.method === 'POST' && r.path === '/api/webhooks/forgejo')).toBe(true);
-      expect(routes.some((r) => r.moduleId === 'mod-channels' && r.method === 'POST' && r.path === '/api/webhooks/slack')).toBe(true);
-      expect(routes.some((r) => r.moduleId === 'mod-channels' && r.method === 'GET' && r.path === '/api/webhooks/whatsapp')).toBe(true);
-      expect(routes.some((r) => r.moduleId === 'mod-channels' && r.method === 'POST' && r.path === '/api/webhooks/whatsapp')).toBe(true);
+      for (const [moduleId, method, path] of [
+        ['mod-ci-watch', 'POST', '/api/webhooks/gitlab'],
+        ['mod-ci-watch', 'POST', '/api/webhooks/forgejo'],
+        ['mod-channels', 'POST', '/api/webhooks/slack'],
+        ['mod-channels', 'GET', '/api/webhooks/whatsapp'],
+        ['mod-channels', 'POST', '/api/webhooks/whatsapp'],
+      ] as const) expect(registry.matchHttpRoute(method, path)?.moduleId).toBe(moduleId);
 
       // Verify GitLab route verifies X-Gitlab-Token and triggers ci_watch.notify outbox
       const addRes = await registry.invoke('ci.watch.add', {
@@ -286,12 +287,9 @@ describe('Opt-in module ABI: storage namespaces, relocated ABI wrappers, domain 
       });
       expect(glRes.status).toBe(200);
 
-      // Drain outbox item via ModuleRegistry.dispatchOutbox
       const outboxItems = sink.claimPendingOutbox(50);
       expect(outboxItems.some((item) => item.kind === 'ci_watch.notify')).toBe(true);
-      for (const item of outboxItems) {
-        await registry.dispatchOutbox(item.kind, item.payload);
-      }
+      for (const item of outboxItems) await handlers.get(item.kind)?.(item.payload);
       expect(ciFailures).toContain(added.id);
 
       // Verify WhatsApp GET challenge + Slack url_verification via mod-channels routes
@@ -321,18 +319,6 @@ describe('Opt-in module ABI: storage namespaces, relocated ABI wrappers, domain 
       });
       expect(slackRes.status).toBe(200);
       expect(slackRes.body).toEqual({ challenge: 'slack-chal-456' });
-
-      // Verify channels.outbound outbox handler delivers via ChannelManager
-      const profileRes = await registry.invoke('channels.upsertProfile', {
-        id: 'ch_outbox_test',
-        kind: 'webhook',
-        label: 'Outbox Test',
-        target: 'https://hooks.example.test/outbox',
-      });
-      expect(profileRes.ok).toBe(true);
-      const profile = (profileRes.ok ? profileRes.result : null) as { readonly id: string };
-      await registry.dispatchOutbox('channels.outbound', { channelId: profile.id, text: 'hello outbox' });
-      expect(sentMessages).toEqual([{ target: 'https://hooks.example.test/outbox', text: 'hello outbox' }]);
 
       await registry.unregister('mod-channels');
       await registry.unregister('mod-ci-watch');

@@ -3,7 +3,8 @@ import type { McpNotKept, McpServerKey, McpServerVariable } from '@goodvibes/con
 import { buildSanitizedEnv } from '@goodvibes/sandbox';
 
 export interface McpKeyChange {
-  readonly value: string;
+  /** Without one the saved key goes into another header. */
+  readonly value?: string | undefined;
   /** The header it is sent in; without one it is sent as `Authorization: Bearer …`. */
   readonly header?: string | undefined;
 }
@@ -46,7 +47,10 @@ export function withKey(headers: Values | undefined, saved: string | undefined, 
   const old = keyHeaderOf(headers, saved);
   const all = Object.entries(headers ?? {});
   if (!key) return { headers: Object.fromEntries(all.filter(([name]) => name !== old)) };
-  const value = key.value.trim();
+  const isMoved = key.value === undefined;
+  if (isMoved && old === undefined) throw new Error('The server has no key yet that could be sent in this header. Enter the key too.');
+  const kept = headers?.[old ?? ''] ?? '';
+  const value = (key.value ?? (isAuthorization(old) ? kept.replace(/^Bearer +/i, '') : kept)).trim();
   if (!value) throw new Error('The key is empty.');
   if (/[\r\n\0]/.test(value)) throw new Error('The key has more than one line.');
   const header = key.header?.trim() || 'Authorization';
@@ -57,7 +61,7 @@ export function withKey(headers: Values | undefined, saved: string | undefined, 
   // It takes the place of what is in its header; in a header that is new it takes the place of the key there was.
   const isNew = !all.some(([name]) => isIt(name));
   return {
-    headers: { ...Object.fromEntries(all.filter(([name]) => !isIt(name) && !(isNew && name === old))), [header]: sent },
+    headers: { ...Object.fromEntries(all.filter(([name]) => !isIt(name) && !((isNew || isMoved) && name === old))), [header]: sent },
     header,
   };
 }

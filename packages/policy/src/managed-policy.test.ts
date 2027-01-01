@@ -84,8 +84,8 @@ describe('OS-native ManagedPolicy loader & fail-closed validation', () => {
             requireOsContainment: true,
           },
           lockedSettings: {
-            telemetry: false,
-            theme: 'corporate',
+            'plugins.allowed': ['acme'],
+            'plugins.catalog.requireSigned': true,
           },
         }),
         'utf8',
@@ -195,12 +195,8 @@ describe('OS-native ManagedPolicy loader & fail-closed validation', () => {
     </dict>
     <key>lockedSettings</key>
     <dict>
-      <key>emptyNote</key>
-      <string/>
-      <key>emptyList</key>
+      <key>plugins.allowed</key>
       <array/>
-      <key>ratio</key>
-      <real>0.75</real>
     </dict>
   </dict>
 </plist>`;
@@ -223,10 +219,12 @@ describe('OS-native ManagedPolicy loader & fail-closed validation', () => {
           requireOsContainment: true,
         },
         lockedSettings: {
-          emptyNote: '',
-          emptyList: [],
-          ratio: 0.75,
+          'plugins.allowed': [],
         },
+      });
+      expect(parseXmlPlist('<plist version="1.0"><dict><key>note</key><string/><key>ratio</key><real>0.75</real></dict></plist>')).toEqual({
+        note: '',
+        ratio: 0.75,
       });
 
       // Candidate ordering: first existing path (plist before json) wins
@@ -589,21 +587,8 @@ describe('macOS MDM Binary Plist (bplist00) pure-TS parser', () => {
           requireOsContainment: true,
         },
         lockedSettings: {
-          smallInt: 42,
-          u16Int: 1024,
-          u32Int: 100_000,
-          negInt64: -9_876_543_210,
-          float32Val: { __tag: 'float32', value: 0.5 },
-          float64Val: 0.125,
-          utf8Val: { __tag: 'utf8', value: 'Zürich — UTF-8' },
-          nullVal: null,
-          longArray: Array.from({ length: 18 }, (_, i) => i),
-          nestedDict: {
-            k0: true,
-            k1: false,
-            k2: 'short',
-            k3: 'longer-than-fifteen-characters-string',
-          },
+          'plugins.allowed': Array.from({ length: 18 }, (_, i) => `plugin-${i}`),
+          'plugins.catalog.requireSigned': true,
         },
       });
       writeFileSync(plistPath, bplistBytes);
@@ -626,23 +611,32 @@ describe('macOS MDM Binary Plist (bplist00) pure-TS parser', () => {
           requireOsContainment: true,
         },
         lockedSettings: {
-          smallInt: 42,
-          u16Int: 1024,
-          u32Int: 100_000,
-          negInt64: -9_876_543_210,
-          float32Val: 0.5,
-          float64Val: 0.125,
-          utf8Val: 'Zürich — UTF-8',
-          nullVal: null,
-          longArray: Array.from({ length: 18 }, (_, i) => i),
-          nestedDict: {
-            k0: true,
-            k1: false,
-            k2: 'short',
-            k3: 'longer-than-fifteen-characters-string',
-          },
+          'plugins.allowed': Array.from({ length: 18 }, (_, i) => `plugin-${i}`),
+          'plugins.catalog.requireSigned': true,
         },
       });
+
+      // Every kind of value that a binary plist can hold
+      const values = {
+        smallInt: 42,
+        u16Int: 1024,
+        u32Int: 100_000,
+        negInt64: -9_876_543_210,
+        float64Val: 0.125,
+        nullVal: null,
+        longArray: Array.from({ length: 18 }, (_, i) => i),
+        nestedDict: {
+          k0: true,
+          k1: false,
+          k2: 'short',
+          k3: 'longer-than-fifteen-characters-string',
+        },
+      };
+      expect(parseBinaryPlist(encodeBplist00({
+        ...values,
+        float32Val: { __tag: 'float32', value: 0.5 },
+        utf8Val: { __tag: 'utf8', value: 'Zürich — UTF-8' },
+      }))).toEqual({ ...values, float32Val: 0.5, utf8Val: 'Zürich — UTF-8' });
 
       // Also verify 2-byte offsetSize/objectRefSize and non-zero Uint8Array byteOffset view
       const wideBytes = encodeBplist00(
@@ -831,19 +825,6 @@ describe('macOS MDM Binary Plist (bplist00) pure-TS parser', () => {
         payloadBlob: '3q2+7w==',
       },
     });
-
-    // Also verifies full loadManagedPolicyWithSource succeeds on MDM bplist00 containing date & data inside lockedSettings
-    const dir = makeTempDir('gv-mp-datedata-');
-    try {
-      const p = join(dir, 'mdm.plist');
-      writeFileSync(p, bplist);
-      const loaded = loadManagedPolicyWithSource({ policyPath: p });
-      expect(loaded?.format).toBe('plist');
-      expect(loaded?.policy.lockedSettings?.['payloadTimestamp']).toBe('2026-06-15T12:30:45Z');
-      expect(loaded?.policy.lockedSettings?.['payloadBlob']).toBe('3q2+7w==');
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 
   test('loadManagedPolicyWithSource refuses symlinks and world-writable policy files fail-closed', () => {

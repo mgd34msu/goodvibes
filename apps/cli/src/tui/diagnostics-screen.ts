@@ -9,6 +9,7 @@ import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 interface ServiceStatus {
   readonly version: string;
+  readonly managedPolicy: { readonly withoutEffect?: string | undefined } | null;
   readonly vaultKeyStorage: { readonly storage: 'keychain' | 'file'; readonly backend?: string | undefined };
   readonly dbDiagnostics: { readonly integrityWarning: string | null };
   readonly unexpectedErrors: readonly UnexpectedError[];
@@ -87,8 +88,9 @@ class DiagnosticsScreen extends PagesScreen<Page> {
     };
   }
 
-  private stateLines({ version, vaultKeyStorage: { storage, backend }, dbDiagnostics: { integrityWarning } }: ServiceStatus): View['lines'] {
+  private stateLines({ version, managedPolicy, vaultKeyStorage: { storage, backend }, dbDiagnostics: { integrityWarning } }: ServiceStatus): View['lines'] {
     return [
+      ...(managedPolicy?.withoutEffect ? [{ text: managedPolicy.withoutEffect, isWarning: true }] : []),
       ...(integrityWarning ? [{ text: `The database is damaged: ${integrityWarning}`, isWarning: true }] : []),
       ...(this.client.getState().failedModules ?? []).map((failed) => ({ text: failedModuleText(failed), isWarning: true })),
       { text: `GoodVibes ${version}. What unlocks your stored keys is kept ${storage === 'keychain' ? `in the keychain of the system${backend ? ` (${backend})` : ''}` : 'in a file that only your account can read'}.` },

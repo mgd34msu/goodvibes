@@ -9,13 +9,12 @@ import { letCommandsFinish, type WrittenFolders } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
   stopAllBackgroundProcesses,
-  type CodeIndexReindexScheduler,
-  type CodeIndexStore,
   type createUniversalHttpMcpHandler,
 } from '@goodvibes/tools-core';
 import type { DaemonAuthManager, WsData } from './auth-principals.ts';
 import type { DaemonAutoUpdater } from './auto-updater.ts';
 import type { ChannelReplies } from './channel-replies.ts';
+import type { CodeIndexes } from './code-indexes.ts';
 import type { SubscriptionFlowTracker } from './daemon-boot.ts';
 import type {
   ActiveDriverSessionEntry,
@@ -83,8 +82,7 @@ export interface DaemonCleanupRefs {
   previewGates: PreviewGates | null;
   previewPipes: PreviewPipes | null;
   deviceRequests: DeviceRequests | null;
-  codeIndexSchedulers: Map<string, CodeIndexReindexScheduler> | null;
-  codeIndexStores: Map<string, CodeIndexStore> | null;
+  codeIndexes: CodeIndexes | null;
   nativeDriver: NativeAgentDriver | undefined;
   claudeDriver: ClaudeCodeAgentDriver | undefined;
   pluginHost: DaemonPluginHost | undefined;
@@ -122,8 +120,7 @@ export function createEmptyCleanupRefs(): DaemonCleanupRefs {
     previewGates: null,
     previewPipes: null,
     deviceRequests: null,
-    codeIndexSchedulers: null,
-    codeIndexStores: null,
+    codeIndexes: null,
     nativeDriver: undefined,
     claudeDriver: undefined,
     pluginHost: undefined,
@@ -205,8 +202,7 @@ export function createDaemonStopper(deps: {
   readonly drivers: DriverRegistry;
   readonly mcpClients: Map<string, McpClientEntry>;
   readonly disposeMcpReconnectTimers: () => Promise<void>;
-  readonly codeIndexSchedulers: Map<string, CodeIndexReindexScheduler>;
-  readonly codeIndexStores: Map<string, CodeIndexStore>;
+  readonly codeIndexes: CodeIndexes;
   readonly universalHttpMcp: ReturnType<typeof createUniversalHttpMcpHandler>;
   readonly turnPipeline: DaemonTurnPipeline;
   readonly registry: ModuleRegistry;
@@ -243,8 +239,7 @@ export function createDaemonStopper(deps: {
     drivers,
     mcpClients,
     disposeMcpReconnectTimers,
-    codeIndexSchedulers,
-    codeIndexStores,
+    codeIndexes,
     universalHttpMcp,
     turnPipeline,
     registry,
@@ -378,14 +373,7 @@ export function createDaemonStopper(deps: {
             .catch(() => {}),
         ),
       ]);
-      for (const sched of [...codeIndexSchedulers.values()]) {
-        try { sched.dispose(); } catch { /* ignore */ }
-      }
-      codeIndexSchedulers.clear();
-      for (const codeIdx of [...codeIndexStores.values()]) {
-        try { codeIdx.close(); } catch { /* ignore */ }
-      }
-      codeIndexStores.clear();
+      try { codeIndexes.close(); } catch { /* ignore */ }
       try { universalHttpMcp.close(); } catch { /* ignore */ }
       await runBoundedPhase([Promise.resolve(cleanupRefs.execution?.dispose())]);
       try { turnPipeline.clearAllCoreToolState(); } catch { /* ignore */ }
@@ -549,18 +537,7 @@ export async function cleanupFailedStartup(deps: {
     }
     cleanupRefs.mcpClients.clear();
   }
-  if (cleanupRefs.codeIndexSchedulers) {
-    for (const sched of [...cleanupRefs.codeIndexSchedulers.values()]) {
-      try { sched.dispose(); } catch { /* ignore */ }
-    }
-    cleanupRefs.codeIndexSchedulers.clear();
-  }
-  if (cleanupRefs.codeIndexStores) {
-    for (const codeIdx of [...cleanupRefs.codeIndexStores.values()]) {
-      try { codeIdx.close(); } catch { /* ignore */ }
-    }
-    cleanupRefs.codeIndexStores.clear();
-  }
+  try { cleanupRefs.codeIndexes?.close(); } catch { /* ignore */ }
   try { cleanupRefs.universalHttpMcp?.close(); } catch { /* ignore */ }
   const commandsFinished = letCommandsFinish(say);
   try { await cleanupRefs.execution?.dispose(); } catch { /* ignore */ }

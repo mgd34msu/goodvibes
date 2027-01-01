@@ -82,19 +82,26 @@ export interface CloudflareControlPlaneConfig {
   readonly workerSubdomain: string;
   readonly workerHostname: string;
   readonly workerBaseUrl: string;
+  /** Where the tunnel leads to when that is not where GoodVibes is. */
   readonly daemonBaseUrl: string;
+  /** Only missing for an address that 4.7.1 kept, which also kept the one it had proposed itself. */
+  readonly isBaseUrlChosen: boolean;
   readonly daemonHostname: string;
   readonly workerTokenRef: string;
   readonly workerClientTokenRef: string;
   readonly workerCron: string;
   readonly queueName: string;
   readonly deadLetterQueueName: string;
+  /** Empty until there is a tunnel. */
   readonly tunnelName: string;
   readonly tunnelId: string;
   readonly tunnelTokenRef: string;
   readonly accessAppId: string;
   readonly accessAppAud: string;
+  /** The team as it was given by hand. */
   readonly accessTeamDomain: string;
+  /** The team as Cloudflare says it itself. */
+  readonly accessTeamFound: string;
   readonly accessServiceTokenId: string;
   readonly accessServiceTokenRef: string;
   readonly kvNamespaceName: string;
@@ -310,6 +317,8 @@ export interface CloudflareTokenPermissionRequirement {
   readonly permission: string;
   readonly alternatives?: readonly string[] | undefined;
   readonly reason: string;
+  /** Only something is missing without it, so a key is made without it where it can't be had. */
+  readonly isOptional?: boolean | undefined;
 }
 
 export interface CloudflareTokenRequirementsInput {
@@ -453,6 +462,8 @@ export interface CloudflareTunnelConnectorStatus {
   readonly tunnelId?: string | undefined;
   readonly pid?: number | undefined;
   readonly detail: string;
+  /** While it starts: cloudflared got no connection to Cloudflare, or lost all it had, and goes on trying. */
+  readonly isRetrying?: boolean | undefined;
   readonly restarts: number;
   readonly since: number;
   readonly next?: readonly string[] | undefined;
@@ -496,6 +507,8 @@ export interface CloudflareControlPlaneStatus {
   /** What Cloudflare calls the key that GoodVibes has made for itself. */
   readonly operationalTokenName?: string | undefined;
   readonly config: CloudflareControlPlaneConfig;
+  /** Where the tunnel leads to after the next set-up when nothing else is given. */
+  readonly tunnelTarget: string;
   readonly warnings: readonly string[];
   readonly deployed: readonly CloudflareDeployedThing[];
   readonly tunnelConnector?: CloudflareTunnelConnectorStatus | undefined;

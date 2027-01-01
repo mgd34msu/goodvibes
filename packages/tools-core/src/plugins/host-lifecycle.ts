@@ -630,34 +630,18 @@ export async function performPluginReload(
       ctx.runtimeVersion ?? DEFAULT_PLUGIN_RUNTIME_VERSION,
       manifest.minRuntimeVersion,
     );
-    if (!runtimeCheck.ok) {
-      await stopPlugin(ctx, receipt.id);
-      if (ctx.isDisposed()) break;
-      setQuarantinedReceipt(receipt, runtimeCheck.reason, {
-        id: manifest.id,
-        displayName: manifest.name,
-        version: manifest.version,
-      });
-      continue;
-    }
-
     const entryRes = resolvePluginEntryFileFromSnapshot(snapshot, manifestRead.raw);
-    if (!entryRes.ok) {
-      await stopPlugin(ctx, receipt.id);
-      if (ctx.isDisposed()) break;
-      setQuarantinedReceipt(receipt, entryRes.reason, { id: manifest.id, displayName: manifest.name, version: manifest.version });
-      continue;
-    }
-    const entryFile = entryRes.entry;
+    const whyNeverHere = !runtimeCheck.ok ? runtimeCheck.reason : !entryRes.ok ? entryRes.reason : undefined;
 
     // Check content-bound effective trust tier directly against the captured snapshot
     // (fails closed to 'untrusted' on any post-install tampering without re-reading disk)
     const resolvedTrust = trustStore.tierForSnapshot(manifest.id, snapshot, 'plugin');
-    if (resolvedTrust.effectiveTier === 'untrusted') {
-      // When only the files on the disk are others, the one that runs is still the one that was trusted.
-      await stopPlugin(ctx, manifest.id, resolvedTrust.unappliedTier !== undefined);
+    // When only the files on the disk are others, the one that runs is still the one that was trusted.
+    const isOlderTrusted = resolvedTrust.unappliedTier !== undefined;
+    if (resolvedTrust.effectiveTier === 'untrusted' && !(isOlderTrusted && whyNeverHere !== undefined)) {
+      await stopPlugin(ctx, manifest.id, isOlderTrusted);
       if (ctx.isDisposed()) break;
-      setQuarantinedReceipt(receipt, notTrusted(resolvedTrust), { id: manifest.id, displayName: manifest.name, version: manifest.version });
+      setQuarantinedReceipt(receipt, whyNeverHere ?? notTrusted(resolvedTrust, manifest), { id: manifest.id, displayName: manifest.name, version: manifest.version });
       continue;
     }
 
@@ -677,24 +661,12 @@ export async function performPluginReload(
       if (kept) ctx.ranLast.set(manifest.id, kept);
     }
     const isAsTrusted = (ctx.activePlugins.get(manifest.id) ?? ctx.ranLast.get(manifest.id))?.start.tier === effectiveTier;
-    if (plan.quarantine.required) {
-      await stopPlugin(ctx, manifest.id, isAsTrusted);
-      if (ctx.isDisposed()) break;
-      ctx.statuses.set(
-        manifest.id,
-        buildInactivePluginStatus({
-          id: manifest.id,
-          displayName: manifest.name,
-          version: manifest.version,
-          trustTier: effectiveTier,
-          state: 'quarantined',
-          reason: plan.quarantine.reason,
-        }),
-      );
-      continue;
-    }
+    /** Why this version can't even be tried. The one before it then goes on with the trust it has. */
+    const cannotStart = whyNeverHere ?? (plan.quarantine.required ? plan.quarantine.reason : undefined);
 
-    const start = startOf(snapshot, manifestRead, { root: snapshot.rootRealpath, entryFile, tier: effectiveTier, granted: plan.activeCapabilities });
+    const start = startOf(snapshot, manifestRead, {
+      root: snapshot.rootRealpath, entryFile: entryRes.ok ? entryRes.entry : '', tier: effectiveTier, granted: plan.activeCapabilities,
+    });
     const { fingerprint } = start;
     const noteThisRuns = (): void => noteRuns(ctx, 'plugin', manifest.id, effectiveTier, snapshot.aggregateDigest);
 
@@ -726,11 +698,12 @@ export async function performPluginReload(
     // an old trusted VM or registrations live. For the same reason one that ran last doesn't come back then.
     const last = prior ?? ctx.ranLast.get(manifest.id);
     const downgraded = last !== undefined
+      && !(cannotStart !== undefined && isOlderTrusted)
       && isBundlePrivilegeDowngraded(
         last.start.tier,
         last.start.granted,
         effectiveTier,
-        plan.activeCapabilities,
+        cannotStart === undefined ? plan.activeCapabilities : last.start.granted,
       );
     if (downgraded) {
       await stopPlugin(ctx, manifest.id, isAsTrusted);
@@ -788,7 +761,8 @@ export async function performPluginReload(
         await doneOrAborted(Promise.all(stillSaving), endThis);
         if (ctx.isDisposed()) return;
       }
-      const why = (endThis.aborted ? undefined : await startPlugin(start, { snapshot }, { end: endThis, onQuestion, makeWay }))
+      const why = cannotStart
+        ?? (endThis.aborted ? undefined : await startPlugin(start, { snapshot }, { end: endThis, onQuestion, makeWay }))
         ?? (stop?.aborted && ctx.activePlugins.get(manifest.id)?.start !== start ? STOPPED_STARTING : undefined);
       if (ctx.activePlugins.get(manifest.id)?.start === start) noteThisRuns();
       if (why === undefined || ctx.isDisposed() || end.signal.aborted) return;
@@ -814,7 +788,7 @@ export async function performPluginReload(
           displayName: manifest.name,
           version: manifest.version,
           trustTier: effectiveTier,
-          state: 'error',
+          state: cannotStart === undefined ? 'error' : 'quarantined',
           reason,
         }),
       );
@@ -1477,7 +1451,7 @@ export async function performPluginReload(
             const access = (descriptor['access'] as 'public' | 'authenticated' | 'operator' | 'internal') ?? 'authenticated';
             const transport = Array.isArray(descriptor['transport'])
               ? (descriptor['transport'] as ('internal' | 'http' | 'ws' | 'ipc')[])
-              : (['internal'] as const);
+              : (['internal', 'http', 'ws'] as const);
             const reg: PluginRuntimeGatewayMethodRegistration = {
               pluginId: manifest.id,
               id,
@@ -1560,14 +1534,14 @@ export async function performPluginReload(
               id: channel.id,
               surface: channel.surface,
               webhookPath: channel.webhookPath,
-              handleWebhook: async (body, headers) => {
+              handleWebhook: async (body, headers, query) => {
                 if (unloadState.unloaded) {
                   throw new Error(`Plugin "${manifest.id}" is unloaded.`);
                 }
                 guard.enforce('runtime', 'register.channel');
                 guard.enforce('channels', channel.id);
                 guard.enforce('channels', channel.surface);
-                return channel.handleWebhook(body, headers);
+                return channel.handleWebhook(body, headers, query);
               },
               ...(channel.send
                 ? {

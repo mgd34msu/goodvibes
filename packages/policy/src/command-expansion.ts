@@ -58,6 +58,7 @@ import { inPlainForm, resolvePathFollowSymlinks, realPathOf } from './shell-ast/
 import { takenNames } from './shell-ast/output-destination.ts';
 import { WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import { collectCombinedShellAssignments } from './destructive-ops.ts';
+import { leftOutBy, meantByPattern } from './whole-folders.ts';
 
 
 const UNSAFE_REMEMBER_PREFIX_HEADS: ReadonlySet<string> = new Set([
@@ -339,11 +340,12 @@ export function expandShellCommandCandidates(
   workspaceRoot?: string,
   rawInput?: Readonly<Record<string, unknown>>,
   scriptsInPlainForm = false,
+  leavesCodeOut = false,
 ): string[] {
   const { dirs, hasExplicitWorkingDir } = resolveCandidateWorkingDirs(workspaceRoot, rawInput);
   const readScripts = Boolean(workspaceRoot) || hasExplicitWorkingDir;
-  return [...remembered(`candidates ${JSON.stringify([dirs, readScripts, scriptsInPlainForm, isInHaste()])}`, command, () =>
-    candidatesIn(command, dirs, readScripts, scriptsInPlainForm))];
+  return [...remembered(`candidates ${JSON.stringify([dirs, readScripts, scriptsInPlainForm, leavesCodeOut, isInHaste()])}`, command, () =>
+    candidatesIn(command, dirs, readScripts, scriptsInPlainForm, leavesCodeOut))];
 }
 
 /** A script by the folder and its path there: where that leads, and what stands in it when it is a short one. Nothing where that is outside of the folder. */
@@ -358,7 +360,7 @@ const scriptInFolder = lookAtDisk('script in folder', (at): { readonly path: str
   }
 });
 
-function candidatesIn(command: string, candidateCwds: readonly string[], readScripts: boolean, scriptsInPlainForm: boolean): readonly string[] {
+function candidatesIn(command: string, candidateCwds: readonly string[], readScripts: boolean, scriptsInPlainForm: boolean, leavesCodeOut: boolean): readonly string[] {
   const candidates = new Set<string>();
   const inspectedScripts = new Set<string>();
   const queue: string[] = [command.trim()];
@@ -385,7 +387,7 @@ function candidatesIn(command: string, candidateCwds: readonly string[], readScr
         },
         onCode: (info) => {
           const trimmed = info.code.trim();
-          if (trimmed && !candidates.has(trimmed)) queue.push(trimmed);
+          if (trimmed && !leavesCodeOut && !candidates.has(trimmed)) queue.push(trimmed);
         },
       },
     );
@@ -508,10 +510,12 @@ const SENSITIVE_FILES: readonly string[] = [
 ];
 const NAME_ENDS = '(?:$|[\\s"\';|&><)`*?[\\]{}])';
 const SENSITIVE_PATH_RE = new RegExp(
-  `(?:^|[\\s/"'=<>(\`;|&:])(?:(?:${SENSITIVE_FOLDERS.join('|')})(?:/|${NAME_ENDS})|(?:${SENSITIVE_FILES.join('|')})${NAME_ENDS}|\\.git/hooks/)`
+  `(?:^|[\\s/"'=<>(\`;|&:])(?:(?:${SENSITIVE_FOLDERS.join('|')})(?:/|${NAME_ENDS})|(?:${SENSITIVE_FILES.join('|')})${NAME_ENDS})`
   + `|\\.(?:pem|key|p12|pfx|gvbackup)${NAME_ENDS}`,
   'i',
 );
+/** What is in there holds no passwords, but Git runs it by itself. */
+const IN_GIT_HOOKS_RE = /(?:^|[\s/"'=<>(`;|&:])\.git[\\/]hooks[\\/]/i;
 
 const SAFE_READ_ONLY_CMD_RE = /^(?:git\s+(?:status|diff|log|show|rev-parse)(?=$|\s)|git\s+branch(?:\s+(?:--list|--show-current|-a|--all|-r|--remotes|-v|-vv))?$|(?:ls|pwd|cat|head|tail|wc|rg|grep|find|which|uname|echo)(?=$|\s))/;
 // Block shell chaining, redirection, subshells, command substitution, escaping, NUL, AND globbing (*, ?, [, ], {, })
@@ -609,7 +613,6 @@ const SENSITIVE_GLOB_SINGLE_SEGMENTS: readonly string[] = [
 ];
 const SENSITIVE_WITHOUT_DOT = SENSITIVE_GLOB_SINGLE_SEGMENTS.filter((name) => !name.startsWith('.'));
 const SENSITIVE_GLOB_SEGMENT_PAIRS: readonly (readonly string[])[] = [
-  ['.git', 'hooks'],
   ['.git', 'config'],
   ['.config', 'git', 'config'],
   ['.config', 'gh'],
@@ -719,6 +722,22 @@ function namesSensitive(asWritten: string): boolean {
   return false;
 }
 
+/** Whether a path or a command names something in `.git/hooks`, also as a pattern. */
+export function namesGitHook(asWritten: string): boolean {
+  const text = inPlainLetters(asWritten);
+  if (IN_GIT_HOOKS_RE.test(text)) return true;
+  if (!/[*?[{]|[@+!]\(/.test(text)) return false;
+  return withBracesWrittenOut(text).some((variant) => {
+    if (IN_GIT_HOOKS_RE.test(variant)) return true;
+    const names = variant.split(/[\\/]+/).filter((name) => name.length > 0 && name !== '.');
+    const isMeant = (pattern: string, name: string): boolean => extglobSegmentToConservativeGlobs(pattern).some((glob) => posixGlobMatchesSensitiveSegment(glob, name));
+    return names.some((name, at) => {
+      const next = names[at + 1];
+      return next !== undefined && !(isOnlyWildcards(name) && isOnlyWildcards(next)) && isMeant(name, '.git') && isMeant(next, 'hooks');
+    });
+  });
+}
+
 export function expandTargetPathsWithRealpath(
   workspaceRoot: string,
   paths?: readonly string[],
@@ -819,8 +838,13 @@ export function expandCommandPathsForSensitiveCheck(
         ) {
           addPath(prog.rawProgram, cwd, assignedMap);
         }
-        for (const arg of prog.args) {
-          if (!arg || !isNew('argument', arg, cwd)) continue;
+        const leftOut = ofRules.length > 0 ? leftOutBy(prog) : undefined;
+        for (const [at, arg] of prog.args.entries()) {
+          if (!arg || leftOut?.has(at) || !isNew('argument', arg, cwd)) continue;
+          if (ofRules.length > 0 && prog.words[at + 1]?.hasUnquotedGlob) {
+            const pattern = normalizeCandidatePath(arg, cwd, homeDir);
+            for (const rule of ofRules) if (pattern && meantByPattern(pattern, rule) === rule) out.add(rule);
+          }
           const argCands = arg.includes('$')
             ? [...new Set([arg, ...expandShellAssignedVars(arg, assignedMap, homeDir, cwd).values])]
             : [arg];

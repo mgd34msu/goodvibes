@@ -1,10 +1,12 @@
 import {
   buildMuseHarnessEnv,
+  limitReachedText,
   orAborted,
   resolveHarnessBinary,
   resolveSafeProbeCwd,
   spawnExternalProgram,
   thinkingOption,
+  usedUpLimit,
   type DriverModelInfo,
   type DriverUsageLimits,
   type DriverUsageWindow,
@@ -21,12 +23,8 @@ import {
 import { firstChars } from '@goodvibes/contracts';
 import { openMuse } from './stored-conversations.ts';
 
-/**
- * Meta Muse Code CLI version check, read-only MSP model discovery, usage normalization,
- * and 429 quota reset tracking.
- */
+/** Meta Muse Code CLI version check, read-only MSP model discovery and usage normalization. */
 
-export const MUSE_LATEST_DATE_MS = 8.64e15;
 const MUSE_VERSION_RE = /\b(\d+\.\d+\.\d+(?:-R\d+(?:\.\d+)?)?)\b/;
 const MUSE_EFFORT_LEVELS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 const MUSE_QUOTA_FAILURE_RE = /\b(?:429|usage\s+limit|rate\s+limit|quota\s+exceeded|too\s+many\s+requests)\b/i;
@@ -224,12 +222,9 @@ export async function probeMuseModels(options?: {
 
 function formatResetTimestamp(val: unknown): string | undefined {
   if (typeof val === 'string' && val.trim()) return val.trim();
-  if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
-    const ms = val < 1e12 ? val * 1000 : val;
-    const clamped = Math.min(ms, MUSE_LATEST_DATE_MS);
-    try { return new Date(clamped).toISOString(); } catch { return undefined; }
-  }
-  return undefined;
+  if (typeof val !== 'number' || !(val > 0)) return undefined;
+  const at = new Date(val < 1e12 ? val * 1000 : val);
+  return Number.isNaN(at.getTime()) ? undefined : at.toISOString();
 }
 
 /** Normalize MSP `usage/changed` payloads (`tier`, `window`, `session`, `weekly`) into `DriverUsageLimits`. */
@@ -270,15 +265,11 @@ export function isMuseUsageLimitFailure(errorOrMessage: unknown): boolean {
   return MUSE_QUOTA_FAILURE_RE.test(text);
 }
 
-/** Return the latest future quota reset instant (epoch ms, clamped to `MUSE_LATEST_DATE_MS`), or `null`. */
-export function museUsageLimitResetAt(limits: DriverUsageLimits, nowMs = Date.now()): number | null {
-  let latest: number | null = null;
-  for (const w of limits.windows) {
-    if (!w.resetsAt) continue;
-    const parsed = Date.parse(w.resetsAt);
-    if (!Number.isFinite(parsed) || parsed <= nowMs) continue;
-    const clamped = Math.min(parsed, MUSE_LATEST_DATE_MS);
-    if (latest === null || clamped > latest) latest = clamped;
-  }
-  return latest;
+/** The error of a reply that a limit has ended. When Muse says with it when that resets, this counts before what was last known. */
+export function museLimitError(reason: string, quota: Readonly<Record<string, unknown>> | null, { windows }: DriverUsageLimits): Error {
+  const stated = formatResetTimestamp(quota?.['resetsAtMs']);
+  const limit = stated === undefined
+    ? usedUpLimit(windows)
+    : { label: windows.find(({ resetsAt }) => resetsAt === stated)?.label ?? 'usage', resetsAt: stated };
+  return new Error(`Muse quota limit reached: ${limitReachedText(reason, limit)}`);
 }

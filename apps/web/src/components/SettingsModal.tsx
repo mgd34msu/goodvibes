@@ -25,6 +25,7 @@ import {
   type PermissionMode,
   type ReasoningChoice,
 } from '@goodvibes/contracts';
+import { SANDBOX_FOR_COMMANDS } from '@goodvibes/contracts/command-sandbox';
 import { clockFormat } from '@goodvibes/contracts/date-language';
 import { isSwitchedOn, START_AGAIN } from '@goodvibes/contracts/module-start-failures';
 import { OWN_AGENT_SWITCHES, PROGRAM_SWITCHES, programOfKey } from '@goodvibes/contracts/programs';
@@ -121,6 +122,7 @@ const exposuresOf = (sessionId: string): string => `exposures:${sessionId}`;
 // Kept, because a long list is drawn anew for every key typed in the settings
 const READ_AT = clockFormat({ dateStyle: 'medium', timeStyle: 'short' });
 /** A command or an address without a blank wraps, so that what stands beside it stays in the row. */
+const SANDBOX_SWITCHES = [SANDBOX_FOR_COMMANDS];
 const LONG_TEXT = { minWidth: 0, overflowWrap: 'anywhere' } as const;
 const PROVIDERS_WITH_A_PROGRAM = [['openai', 'OpenAI'], ['anthropic', 'Anthropic'], ['meta', 'Meta'], ['google', 'Google']] as const;
 
@@ -970,6 +972,7 @@ export function SettingsModal(props: {
                   )}
                 </div>
                 <div data-row="decision-model"><DecisionModel {...decisionModel} /></div>
+                <ProgramSwitches title="Sandbox" switches={SANDBOX_SWITCHES} {...storedSettings} />
 
                 <div className="gv-card">
                   <strong>Rules{isRead(readings['rules']) ? ` (${rules.length})` : ''}</strong>
@@ -1217,7 +1220,7 @@ export function SettingsModal(props: {
             )}</Tab>
             {section === 'voice' && !hasVoice && (
               <div className="gv-dest-stack">
-                <WakeWord writer={isVoiceOff ? 'This browser' : 'The speech service GoodVibes uses'} onNotify={onNotify} />
+                <WakeWord service={isVoiceOff ? undefined : 'GoodVibes\' speech service, where one is set up,'} onNotify={onNotify} />
               </div>
             )}
 

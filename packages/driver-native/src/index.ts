@@ -1468,7 +1468,7 @@ export class NativeAgentDriver implements AgentDriver {
         }
         if (!endpoint) {
           if (firstEndpointError instanceof Error) throw firstEndpointError;
-          throw new Error(noProviderFor(activeModel));
+          throw new Error(this.modelCatalog.whyNoPool(activeModel) ?? noProviderFor(activeModel));
         }
         currentResolvedModel = resolvedModel;
         /** Takes the key and the address that count now. False when they are the same as before, or cannot be read. */

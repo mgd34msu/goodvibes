@@ -479,6 +479,27 @@ export function buildSyntheticMultiProviderModels(
   return out;
 }
 
+const isPoolName = (model: string): boolean => model.trim().toLowerCase().startsWith(`${SYNTHETIC_MULTI_PROVIDER_ID}/`);
+
+/** The pools that a name can mean: the one of that name, or those of the model, of which the ones with a ready provider count. */
+function poolsNamed(models: readonly ModelCatalogRecord[], name: string): readonly ModelCatalogRecord[] {
+  const wanted = name.trim().toLowerCase();
+  const whole = models.find(({ id, synthetic }) => synthetic && id.toLowerCase() === wanted);
+  // What stands behind a colon, as in `:free`, no pool has in its name.
+  if (whole || wanted.includes(':')) return whole ? [whole] : [];
+  const slug = canonicalModelSlug(wanted.slice(SYNTHETIC_MULTI_PROVIDER_ID.length + 1));
+  const ofModel = models.filter(({ synthetic }) => synthetic?.canonicalId === slug);
+  const ready = ofModel.filter(({ synthetic }) => synthetic?.configuredBackendCount);
+  return ready.length > 0 ? ready : ofModel;
+}
+
+/** The models of a pool in the order in which they are asked. None when it is open which pool is meant: one can cost something, and another not. */
+function backendsOf(pools: readonly ModelCatalogRecord[]): string[] {
+  const backends = pools.length === 1 ? pools[0]?.synthetic?.backends ?? [] : [];
+  const ready = backends.filter(({ available }) => available);
+  return (ready.length > 0 ? ready : backends).map(({ id }) => id);
+}
+
 /** How strong a model is, by what its maker takes for a million tokens of input: the list has nothing else to tell it by. */
 function qualityByPrice(input: number | undefined): ModelCatalogQualityTier {
   if (!input) return 'unknown';
@@ -1309,26 +1330,21 @@ export class ModelCatalogService {
     return !has(model) && has(whole) ? whole : model;
   }
 
-  /** Expand a synthetic multi-provider model (`multi/<slug>-<tier>`) into its ordered list of configured backend model IDs. */
+  /** Expand a synthetic multi-provider model (`multi/<slug>-<tier>`, or `multi/<slug>` where only one can be meant) into its ordered list of configured backend model IDs. */
   resolveSyntheticBackends(modelId: string): string[] {
-    const clean = modelId.trim().toLowerCase();
-    if (!clean.startsWith(`${SYNTHETIC_MULTI_PROVIDER_ID}/`)) return [];
-    const snap = this.getSnapshot({ includeUnconfigured: true });
-    const found = snap.models.find((m) => m.id.toLowerCase() === clean && m.synthetic);
-    if (!found?.synthetic) return [];
-    const configured = found.synthetic.backends.filter((b) => b.available).map((b) => b.id);
-    return configured.length > 0 ? configured : found.synthetic.backends.map((b) => b.id);
+    return isPoolName(modelId) ? backendsOf(poolsNamed(this.getSnapshot({ includeUnconfigured: true }).models, modelId)) : [];
   }
 
   /** Expand a synthetic multi-provider model asynchronously so `op://` async-secret providers participate in failover. */
   async resolveSyntheticBackendsAsync(modelId: string): Promise<string[]> {
-    const clean = modelId.trim().toLowerCase();
-    if (!clean.startsWith(`${SYNTHETIC_MULTI_PROVIDER_ID}/`)) return [];
-    const snap = await this.getSnapshotAsync({ includeUnconfigured: true });
-    const found = snap.models.find((m) => m.id.toLowerCase() === clean && m.synthetic);
-    if (!found?.synthetic) return [];
-    const configured = found.synthetic.backends.filter((b) => b.available).map((b) => b.id);
-    return configured.length > 0 ? configured : found.synthetic.backends.map((b) => b.id);
+    return isPoolName(modelId) ? backendsOf(poolsNamed((await this.getSnapshotAsync({ includeUnconfigured: true })).models, modelId)) : [];
+  }
+
+  /** Why a name without the way it is billed leaves open which model is meant, in a sentence. */
+  whyNoPool(modelId: string): string | undefined {
+    const pools = isPoolName(modelId) ? poolsNamed(this.getSnapshot({ includeUnconfigured: true }).models, modelId) : [];
+    return pools.length < 2 ? undefined
+      : `${modelId} can be ${pools.map(({ id }) => id).join(' or ')}, which are billed differently. Choose one of them.`;
   }
 
   /** Fetch/refresh `models.dev/api.json` with strict public HTTPS SSRF protection, IP-pinned egress, ETag 304, single-flight coalescing, and monotonic stale-overwrite prevention. */

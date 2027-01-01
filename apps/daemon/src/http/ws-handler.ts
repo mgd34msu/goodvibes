@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { charsRead, compactWireIds } from '@goodvibes/client-runtime';
 import {
   DEVICE_REMOVED,
@@ -52,6 +51,7 @@ import { eventWithContents } from '../tool-output-files.ts';
 import { TextsOnce } from '../text-delta-dedup.ts';
 import { createWsRevalidationCache } from '../ws-auth-cache.ts';
 import { HeldNotes, type Note } from './change-notifications.ts';
+import { countConnection } from './connected-devices.ts';
 import {
   isWsDataRemoteNonLoopback,
   resolveEffectiveStepUpScope,
@@ -63,7 +63,7 @@ export function createBunWebsocketHandler(
   daemon: DaemonContext,
   sessionScopeLookup: SessionScopeLookup,
 ): NonNullable<Parameters<typeof Bun.serve<WsData>>[0]['websocket']> {
-  const { sink, registry, live, auth, activePreviewTunnels, activeRemotePowerIds } = daemon;
+  const { sink, registry, live, auth, activePreviewTunnels } = daemon;
   const pendingSubscribeBySocket = new WeakMap<WsData, Promise<void>>();
 
   return {
@@ -98,18 +98,7 @@ export function createBunWebsocketHandler(
         handlers?.onClose();
         if (ws.data.deviceWsEntry) {
           auth.activeDeviceWsEntries.delete(ws.data.deviceWsEntry);
-          const remoteSignalId = ws.data.remotePowerSignalId ?? `ws_${ws.data.deviceWsEntry.deviceId}`;
-          ws.data.remotePowerSignalId = undefined;
-          if (activeRemotePowerIds.has(remoteSignalId)) {
-            activeRemotePowerIds.delete(remoteSignalId);
-            if (live.powerManager) {
-              void live.powerManager.setWorkSignal({
-                signal: 'activeRemoteSessions',
-                action: 'decrement',
-                id: remoteSignalId,
-              }).catch(() => {});
-            }
-          }
+          ws.data.endCount?.();
           ws.data.deviceWsEntry = undefined;
         }
         if (ws.data.relayCodeEntry) {
@@ -340,20 +329,7 @@ export function createBunWebsocketHandler(
         };
         ws.data.deviceWsEntry = deviceWsEntry;
         auth.activeDeviceWsEntries.add(deviceWsEntry);
-        const remoteSignalId = `ws_${principal.deviceId}_${randomUUID().slice(0, 8)}`;
-        ws.data.remotePowerSignalId = remoteSignalId;
-        if (!peerWs) live.remoteAccessService?.noteSeen(principal.deviceId);
-        const deviceName = live.remoteAccessService?.getDevice(principal.deviceId)?.name;
-        const remoteReason = `Connected: ${deviceName ?? (peerWs ? 'a linked computer' : 'one of your devices')}`;
-        activeRemotePowerIds.set(remoteSignalId, remoteReason);
-        if (live.powerManager) {
-          void live.powerManager.setWorkSignal({
-            signal: 'activeRemoteSessions',
-            action: 'increment',
-            id: remoteSignalId,
-            reason: remoteReason,
-          }).catch(() => {});
-        }
+        ws.data.endCount = countConnection(daemon, principal);
       } else if (principal.kind === 'guest' || principal.kind === 'user') {
         const key = toPrincipalKey(principal);
         const principalWsEntry = {
@@ -873,18 +849,7 @@ export function createBunWebsocketHandler(
       ws.data.handlers = undefined;
       if (ws.data.deviceWsEntry) {
         auth.activeDeviceWsEntries.delete(ws.data.deviceWsEntry);
-        const remoteSignalId = ws.data.remotePowerSignalId ?? `ws_${ws.data.deviceWsEntry.deviceId}`;
-        ws.data.remotePowerSignalId = undefined;
-        if (activeRemotePowerIds.has(remoteSignalId)) {
-          activeRemotePowerIds.delete(remoteSignalId);
-          if (live.powerManager) {
-            void live.powerManager.setWorkSignal({
-              signal: 'activeRemoteSessions',
-              action: 'decrement',
-              id: remoteSignalId,
-            }).catch(() => {});
-          }
-        }
+        ws.data.endCount?.();
         ws.data.deviceWsEntry = undefined;
       }
       if (ws.data.relayCodeEntry) {

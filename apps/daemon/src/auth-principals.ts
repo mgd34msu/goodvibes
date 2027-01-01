@@ -491,7 +491,8 @@ export interface WsData {
   cookieId?: string | undefined;
   cookieCloser?: (() => void) | undefined;
   deviceWsEntry?: { readonly deviceId: string; readonly authKind: DeviceAuthKind; readonly principalKey?: string | undefined; readonly close: () => void } | undefined;
-  remotePowerSignalId?: string | undefined;
+  /** It no longer counts as a device that is connected from elsewhere. */
+  endCount?: (() => void) | undefined;
   liveWsClient?: ActiveLiveWsClient | undefined;
   /** It has asked for events, and has got what the plugins show. */
   hasSubscribed?: boolean | undefined;

@@ -69,6 +69,7 @@ import { tellingQuestions } from '../remote-work-questions.ts';
 import { eventWithContents } from '../tool-output-files.ts';
 import { TextsOnce } from '../text-delta-dedup.ts';
 import { HeldNotes, type Note } from './change-notifications.ts';
+import { countConnection } from './connected-devices.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 import { callOfRequest, readCall, rpcParts, type ReadCall } from './chunked-rpc-body.ts';
 import {
@@ -971,6 +972,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           let unsubDurable = (): void => {};
           let unsubLive = (): void => {};
           let forgetStream = (): void => {};
+          let endCount = (): void => {};
           let keepAlive: ReturnType<typeof setInterval> | null = null;
           const onAbort = (): void => { clientHandle.close(); };
 
@@ -981,6 +983,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             unsubDurable();
             unsubLive();
             forgetStream();
+            endCount();
             feed.end();
             portions.end();
             longEvents.length = 0;
@@ -1018,6 +1021,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             }
           }
 
+          endCount = countConnection(daemon, principal);
           const shown = daemon.pluginHost.screen.noteFor(principal, clockNow());
           if (shown) clientHandle.sendCustomEvent?.(shown);
           unsubDurable = sink.subscribe((env) => feed.stored(env));

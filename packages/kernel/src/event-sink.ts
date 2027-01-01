@@ -3277,6 +3277,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   completeCodemodeRun(runId: string, status?: Exclude<CodemodeRunStatus, 'running'>, completedAt?: number, sessionId?: string): CodemodeRunRecord | undefined { return treeDurable.completeCodemodeRunInDb(this.db, runId, status, completedAt, sessionId); }
   deleteCodemodeRun(runId: string, sessionId: string): void { treeDurable.deleteCodemodeRunInDb(this.db, runId, sessionId); }
   resumeCodemodeRun(runId: string, sessionId: string): void { treeDurable.resumeCodemodeRunInDb(this.db, runId, sessionId); }
+  cutOffCodemodeRuns(sessionId: string, from: number, to: number): readonly treeDurable.CutOffCodemodeRun[] { return treeDurable.cutOffCodemodeRunsInDb(this.db, sessionId, from, to); }
   takeCutOffCodemodeRuns(sessionId: string, since: number): readonly treeDurable.CutOffCodemodeRun[] { return treeDurable.takeCutOffCodemodeRunsInDb(this.db, sessionId, since); }
   getSessionTree(sessionId: string, previewChars?: number): treeDurable.SessionMessageTree { this.flushStreamingDeltas([sessionId]); return treeDurable.getSessionTreeInDb(this.db, sessionId, previewChars); }
   switchSessionBranch(sessionId: string, targetLeafId: string): treeDurable.SwitchSessionBranchResult { return treeDurable.switchSessionBranchWithBridge(this.treeDurableBridge, sessionId, targetLeafId); }

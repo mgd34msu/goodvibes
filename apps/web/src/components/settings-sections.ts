@@ -83,7 +83,7 @@ export const SETTINGS_SEARCH_INDEX: ReadonlyArray<{
   { section: 'providers', title: 'Keys and subscriptions', keywords: 'provider api key openai anthropic gemini ollama groq deepseek reasoning effort sign in' },
   { section: 'providers', title: 'Connections', keywords: 'connection proxy model server local address base url custom provider openai compatible' },
   { section: 'assistant', title: 'Customize the assistant', keywords: 'assistant customize name look figure picture avatar manner personality character instructions voice briefing morning mail calendar dates checks channels urgent pause main machine' },
-  { section: 'permissions', title: 'Autonomy, rules and the decision model', keywords: 'permission mode autonomy jev system one decision model fallback endpoint keyless local never-run never run rules allow deny untrusted exposure' },
+  { section: 'permissions', title: 'Autonomy, rules and the decision model', keywords: 'permission mode autonomy jev system one decision model fallback endpoint keyless local never-run never run rules allow deny untrusted exposure sandbox' },
   { section: 'voice', title: 'Voice, speech services and wake word', keywords: 'voice speech audio tts stt microphone whisper elevenlabs synthesize transcribe dictation read aloud wake word language calls listening answering speaking model speed own server early answer' },
   { section: 'remote', title: 'Connect a phone or another computer', keywords: 'remote pair pairing qr code mobile phone device token handoff' },
   { section: 'modules', title: 'Modules', keywords: 'module enable disable switch email calendar browser schedules triggers watchers contracts' },

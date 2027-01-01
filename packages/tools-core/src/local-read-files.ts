@@ -1,7 +1,7 @@
 /** Files that tools read: where a path leads, and the file there, held open so that it stays the one that was found. */
 import { closeSync, fstatSync, type Stats } from 'node:fs';
 import { basename, join } from 'node:path';
-import type { FoundFile, OpenedFile } from '@goodvibes/contracts';
+import type { FoundFile, OpenedFile, ToolFile } from '@goodvibes/contracts';
 import { detectBubblewrapPath, fileAsItWas, isPathAtOrInside, openInPlace, realPath, temporaryPath, whenWhole } from '@goodvibes/sandbox';
 import { inspectWorkspacePath } from './symlink-paths.ts';
 import { isNoAccessError } from './file-search.ts';
@@ -16,8 +16,10 @@ export interface FileOfConversation extends FoundFile {
   readonly path: () => Promise<string>;
 }
 
-/** What the tools of modules need to know of a session to read its files. */
+/** What the tools of modules need to know of a session to read its files and to add to them. */
 export interface SessionFiles {
+  /** Keeps a copy of the file at this path with its conversation. */
+  readonly keep: (sessionId: string, name: string, path: string) => Promise<ToolFile & { readonly path: string }>;
   /** What decides where a path of the session leads, for a call that is only described yet. */
   readonly contextOf: (sessionId: string) => Pick<ToolExecutionContext, 'additionalWorkspaceRoots' | 'readOnlyWorkspaceRoots' | 'isSandboxOff'>;
   /** A file attached to its conversation, as it was given. */

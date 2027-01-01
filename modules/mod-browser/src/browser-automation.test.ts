@@ -1573,6 +1573,8 @@ exec tail -f /dev/null
       dispatchEvent: () => boolean;
     }
     interface FakeDoc {
+      /** Nothing is drawn here. */
+      hidden?: true;
       title: string;
       body: { innerText: string };
       querySelector: (sel: string) => FakeEl | null;
@@ -1623,6 +1625,7 @@ exec tail -f /dev/null
 
     let iframeMounted = true;
     const topDoc: FakeDoc = {
+      hidden: true,
       title: 'Account & Checkout',
       body: { innerText: 'Review account' },
       querySelector: (sel: string) => {
@@ -4169,7 +4172,7 @@ exec tail -f /dev/null
       // --- P1-2: browser.list filters strictly by sessionId, omits textExcerpt, and records exposure + taintLedger for the owning session ---
       expect(exposure.isExposed('clean-session')).toBe(false);
       const otherListRes = (await rpcs.get('browser.list')!({ sessionId: 'clean-session' })) as {
-        pages: Array<{ pageId: string; title: string; url: string; textExcerpt: string }>;
+        pages: Array<{ pageId: string; title: string; url: string }>;
       };
       expect(otherListRes.pages).toEqual([]);
       expect(exposure.isExposed('clean-session')).toBe(false);
@@ -4178,11 +4181,10 @@ exec tail -f /dev/null
       exposure.clear('sess-r20-opener');
       taintLedger.clear('sess-r20-opener');
       const listRes = (await rpcs.get('browser.list')!({ sessionId: 'sess-r20-opener' })) as {
-        pages: Array<{ pageId: string; title: string; url: string; textExcerpt: string }>;
+        pages: Array<{ pageId: string; title: string; url: string }>;
       };
       expect(listRes.pages.length).toBe(1);
-      expect(listRes.pages[0]!.textExcerpt).toBe('[OMITTED_USE_SNAPSHOT]');
-      expect(listRes.pages[0]!.textExcerpt).not.toContain('TOP_SECRET_UNTRUSTED_PAGE_EXCERPT');
+      expect(JSON.stringify(listRes)).not.toContain('TOP_SECRET_UNTRUSTED_PAGE_EXCERPT');
       expect(exposure.isExposed('sess-r20-opener')).toBe(true);
       expect(taintLedger.getSources('sess-r20-opener').length).toBeGreaterThanOrEqual(1);
       expect(taintLedger.getSources('sess-r20-opener')[0]!.text).toContain('Untrusted Checkout Store');
@@ -4224,10 +4226,6 @@ exec tail -f /dev/null
           rpcs.get('browser.actRef')!({ pageId: page.pageId, ref: 'e3', action: 'press', key }),
         ).rejects.toThrow(/secret-contained page/i);
       }
-
-      // Secret-contained page in browser.list returns redacted sentinel
-      const containedList = ctrl.list();
-      expect(containedList[0]!.textExcerpt).toBe('[REDACTED_LIVE_SECRET_PAGE]');
 
       expect(clickedIds).toEqual([]);
       expect(pressedEvents).toEqual([]);

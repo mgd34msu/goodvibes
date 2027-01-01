@@ -13,6 +13,7 @@ export function approvalKeysText(approval: ApprovalRecord, isOfOther = false): s
   const choices = approvalChoices(approval);
   const keys = [
     ...(choices.includes('once') ? ['y approves it once'] : []),
+    ...(approval.networkIsolated ? ['o once with the network'] : []),
     ...(choices.includes('session') ? [`a ${scopeText('session', isOfOther)}`] : []),
     ...(choices.includes('workspace') ? [`w ${scopeText('workspace', isOfOther)}`] : []),
     ...(choices.includes('always') ? ['A always'] : []),

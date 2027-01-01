@@ -4,14 +4,14 @@
  */
 import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { appendFile, mkdir, open, readdir, rm, stat, statfs } from 'node:fs/promises';
+import { appendFile, link, mkdir, open, readdir, rm, stat, statfs } from 'node:fs/promises';
 import { join } from 'node:path';
 import { MAX_ATTACHMENT_BYTES, noRoomFor, standsInMessage, type AttachmentRecord } from '@goodvibes/contracts';
 import { STREAM_FILES_CHARS } from '@goodvibes/contracts/chunked-rpc';
 import { mediaTypeOf } from '@goodvibes/documents/picture-types';
 import { unfinishedPath } from '@goodvibes/documents/atomic-files';
 import { freeSpaceIn, realPath } from '@goodvibes/sandbox';
-import { beginningOfFile, bytesOfFile, type KeptFile } from '@goodvibes/tools-core';
+import { beginningOfFile, bytesOfFile, type KeptFile, type ToolFile } from '@goodvibes/tools-core';
 import { z } from 'zod';
 import { attachmentFilesDir, isPictureOrPdf, placeForCommands } from './attachment-files.ts';
 import { withKeyedLock } from './auth-principals.ts';
@@ -184,6 +184,45 @@ export async function keepToolFile(dataDir: string, sessionId: string, name: str
   const { path: loose, storedAs } = await writeLoose(dataDir, name, piecesOf(bytes), bytes.length);
   keepWholeFile(dataDir, sessionId, loose, storedAs);
   return { path: await placeForCommands(dataDir, sessionId, name, { storedAs }), storedAs };
+}
+
+/** A file on this computer under another name, without a copy of what is in it. Nothing where the drive has no links. */
+async function linkedLoose(dataDir: string, from: string): Promise<Omit<LooseFile, 'mediaType'> | undefined> {
+  const dir = join(dataDir, 'attachments');
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const path = unfinishedPath(join(dir, randomUUID()));
+  if (!await link(from, path).then(() => true, () => false)) return undefined;
+  const hash = createHash('sha256');
+  let sizeBytes = 0;
+  for await (const piece of piecesOfFile(path)) {
+    hash.update(piece);
+    sizeBytes += piece.length;
+  }
+  return { path, storedAs: hash.digest('hex'), sizeBytes };
+}
+
+/**
+ * The same for a file on this computer that nobody writes to any more, such as one that a page in the browser has
+ * downloaded. A large one is never in memory as a whole, and is not there twice.
+ */
+export async function keepFileAt(dataDir: string, sessionId: string, name: string, path: string): Promise<ToolFile & { readonly path: string }> {
+  const place = realPath(path);
+  const { head, sizeBytes } = beginningOfFile(place);
+  const file = { name, mimeType: mediaTypeOf(head) ?? typeByName(name) };
+  if (sizeBytes <= MAX_ATTACHMENT_BYTES) {
+    const bytes = await bytesOfFile(place, 0, sizeBytes);
+    return { ...file, path: await placeForCommands(dataDir, sessionId, name, bytes), dataBase64: bytes.toString('base64') };
+  }
+  const { path: loose, storedAs, sizeBytes: written } = await linkedLoose(dataDir, place)
+    ?? await writeLoose(dataDir, name, piecesOfFile(place), sizeBytes);
+  keepWholeFile(dataDir, sessionId, loose, storedAs);
+  return { ...file, path: await placeForCommands(dataDir, sessionId, name, { storedAs }), storedAs, sizeBytes: written };
+}
+
+/** What a name says of its file. Of a PDF or a picture the file says it itself, so what is only called that is something else. */
+function typeByName(name: string): string {
+  const [type = ''] = Bun.file(name.toLowerCase()).type.split(';', 1);
+  return type === '' || /^(?:application\/pdf|image\/(?!svg\+xml).*)$/.test(type) ? 'application/octet-stream' : type;
 }
 
 /**

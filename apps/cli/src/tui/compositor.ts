@@ -1525,6 +1525,7 @@ export function buildScreenFrame(
       ? [{ key: 'y', label: 'once', color: tokens.success }]
       : [];
     const lastingActions = [
+      ...(a.networkIsolated && choices.includes('once') ? [{ key: 'o', label: 'once (online)', color: tokens.success }] : []),
       ...(choices.includes('session') ? [{ key: 'a', label: state.askedIn ? 'that chat' : 'this chat', color: tokens.primary }] : []),
       ...(choices.includes('workspace') ? [{ key: 'w', label: state.askedIn ? 'that project' : 'this project', color: tokens.primary }] : []),
       ...(choices.includes('always') ? [{ key: 'A', label: 'always', color: tokens.primary }] : []),
@@ -2268,7 +2269,7 @@ export function buildScreenFrame(
         - trimmedBottomCount
         - trimmedTopCount;
       const plainApprovalRow = stripAnsi(footerPreRows[rowOffset] ?? '');
-      for (const [key, label] of [['y', 'once'], ['a', 'this chat'], ['a', 'that chat'], ['w', 'this project'], ['w', 'that project'], ['A', 'always'], ['N', 'deny with a reason'], ['n', 'deny'], [`${ALT_KEY}+D`, 'details'], ['d', 'details']] as const) {
+      for (const [key, label] of [['y', 'once'], ['o', 'once (online)'], ['a', 'this chat'], ['a', 'that chat'], ['w', 'this project'], ['w', 'that project'], ['A', 'always'], ['N', 'deny with a reason'], ['n', 'deny'], [`${ALT_KEY}+D`, 'details'], ['d', 'details']] as const) {
         const needle = `${key}  ${label}`;
         const altNeedle = `[${key}] ${label}`;
         const matchNeedle = plainApprovalRow.indexOf(needle) >= 0 ? needle : altNeedle;

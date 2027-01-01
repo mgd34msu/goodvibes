@@ -10,6 +10,8 @@
  * - `browser.view.handBack`: `{ chat? }` → BrowserHandedBack. The agent goes on, whichever window took over.
  * - `browser.view.act`: BrowserActs → BrowserActed
  * - `browser.view.addFile`: BrowserFilePiece → `{ received, isWhole }`. A piece of a file the page asked for.
+ * - `browser.view.download`: DownloadAsked → DownloadPiece. A piece of a file that a page has downloaded.
+ * - `browser.view.dropDownload`: `{ viewId, chat?, id }` → `{ dropped }`. Deletes a downloaded file, or ends the download.
  */
 
 /** The longest `browser.view.next` waits. */
@@ -120,6 +122,34 @@ export interface BoxShown {
   readonly defaultText?: string | undefined;
 }
 
+/** A file that a page of the chat has downloaded. GoodVibes keeps it with the chat. */
+export interface BrowserDownload {
+  readonly id: string;
+  readonly name: string;
+  /** How much of it is here. */
+  readonly sizeBytes: number;
+  /** The rest of it is still to come. */
+  readonly isArriving?: boolean | undefined;
+  /** How large it will be, when the site has said so. */
+  readonly ofBytes?: number | undefined;
+  /** Why it isn't here. */
+  readonly problem?: string | undefined;
+}
+
+/** What `browser.view.download` takes. */
+export interface DownloadAsked {
+  readonly viewId: string;
+  readonly chat?: string | undefined;
+  readonly id: string;
+  readonly offset: number;
+}
+
+export interface DownloadPiece {
+  readonly dataBase64: string;
+  /** Where the next piece begins; missing after the last one. */
+  readonly nextOffset?: number | undefined;
+}
+
 /** Who uses the browser. */
 export interface BrowserControl {
   /** `here`: this window. `elsewhere`: the user, but in another window or on another device. */
@@ -145,6 +175,8 @@ export interface BrowserState {
   readonly asks?: string | undefined;
   /** What there is to say of the page, such as why a part of it stays empty. */
   readonly notes?: readonly string[] | undefined;
+  /** The newest first. */
+  readonly downloads?: readonly BrowserDownload[] | undefined;
   readonly box?: BoxShown | undefined;
   readonly choice?: PageChoice | undefined;
   readonly files?: FilesAsked | undefined;

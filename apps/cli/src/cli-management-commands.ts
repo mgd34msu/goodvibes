@@ -899,7 +899,7 @@ export async function handleDaemonManagementCommand(input: {
     if (parsed.subArgs[0] === 'set' && parsed.subArgs[1] && parsed.subArgs[2] !== undefined) {
       let val: unknown = parsed.subArgs[2];
       try { val = JSON.parse(parsed.subArgs[2]); } catch { /* plain string */ }
-      const problem = whyNoSuchName(parsed.subArgs[1], val || null, dataDir);
+      const problem = await whyNoSuchName(client, parsed.subArgs[1], val || null, dataDir);
       if (problem) throw new Error(problem);
       await client.call('settings.set', { key: parsed.subArgs[1], value: val });
       out(parsed.output === 'json'

@@ -1720,13 +1720,13 @@ export async function handleExtendedSubcommand(input: {
     if (act === 'add') {
       const [owner, repo, ref, at] = given;
       const forge = WATCHED_FORGES.find(({ id }) => id === at?.toLowerCase())?.id;
-      if (!owner || !repo || !ref || (at !== undefined && forge === undefined)) {
+      if (!owner || !repo || (at !== undefined && forge === undefined)) {
         return emitUsageError(
-          `Usage: goodvibes ci add <owner> <repository> <branch> [${WATCHED_FORGES.map(({ id }) => id).join('|')}] [--wait [--timeout <time>]]`, output, out, errOut,
+          `Usage: goodvibes ci add <owner> <repository> [<branch> [${WATCHED_FORGES.map(({ id }) => id).join('|')}]] [--wait [--timeout <time>]]`, output, out, errOut,
         );
       }
       const added = await ensureModuleRpc<WatchedChecks & { readonly projectId?: string }>(
-        client, 'mod-ci-watch', 'ci.watch.add', { ...(forge ? { forge } : {}), owner, repo, ref, from: { cwd } },
+        client, 'mod-ci-watch', 'ci.watch.add', { ...(forge ? { forge } : {}), owner, repo, ...(ref ? { ref } : {}), from: { cwd } },
       );
       const rows = await withProjectNames(client, [added]);
       if (isInWords || !isWaiting) {
@@ -1750,7 +1750,7 @@ export async function handleExtendedSubcommand(input: {
     }
     if (isWaiting || (act !== undefined && act !== 'list')) {
       const problem = isWaiting ? '--wait stands behind `goodvibes ci add` and `goodvibes ci check`.' : `Unknown ci subcommand "${act}".`;
-      return emitUsageError(`${problem} Usage: goodvibes ci [list|add <owner> <repository> <branch>|check <id>]`, output, out, errOut);
+      return emitUsageError(`${problem} Usage: goodvibes ci [list|add <owner> <repository> [<branch>]|check <id>]`, output, out, errOut);
     }
     const listed = await ensureModuleRpc<{ readonly targets: ReadonlyArray<WatchedChecks & { readonly projectId?: string }>; readonly pauses?: readonly AskingPause[] }>(
       client, 'mod-ci-watch', 'ci.watch.list', { isOpened: true }, { autoEnable: false },

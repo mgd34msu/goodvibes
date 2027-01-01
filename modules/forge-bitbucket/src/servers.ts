@@ -42,8 +42,11 @@ export interface BitbucketKind {
   readonly newestCommit: (ref: string | undefined) => Query;
   readonly idOfCommit: string;
   readonly hasIssues: boolean;
-  /** Only for what has to be asked by its name. */
-  readonly mainBranch?: ((repository: Row) => string | undefined) | undefined;
+  /** Where it says which branch changes go into unless another one is named. */
+  readonly mainBranchAt: (repository: string) => string;
+  readonly readMainBranch: (answer: Row) => string | undefined;
+  /** Without the name of a branch, the commits of all branches come and not those of the main one. */
+  readonly hasToNameBranch: boolean;
   readonly checks: (repository: string, commit: string) => { readonly path: string; readonly query: Query };
 }
 
@@ -86,8 +89,9 @@ const CLOUD: BitbucketKind = {
   newestCommit: (ref) => ({ include: ref ?? [], pagelen: '1' }),
   idOfCommit: 'hash',
   hasIssues: true,
-  // Without a name, the commits of all branches come.
-  mainBranch: (repository) => textOf(within(repository, 'mainbranch', 'name')) || undefined,
+  mainBranchAt: (repository) => repository,
+  readMainBranch: (answer) => textOf(within(answer, 'mainbranch', 'name')) || undefined,
+  hasToNameBranch: true,
   checks: (repository, commit) => ({ path: `${repository}/commit/${commit}/statuses`, query: { pagelen: '100' } }),
 };
 
@@ -119,6 +123,9 @@ const DATA_CENTER: BitbucketKind = {
   newestCommit: (ref) => ({ until: ref ?? [], limit: '1' }),
   idOfCommit: 'id',
   hasIssues: false,
+  mainBranchAt: (repository) => `${repository}/default-branch`,
+  readMainBranch: (answer) => textOf(answer['displayId']) || undefined,
+  hasToNameBranch: false,
   // It keeps to the newest 100 of a commit.
   checks: (_, commit) => ({ path: `/rest/build-status/1.0/commits/${commit}`, query: { limit: '100' } }),
 };

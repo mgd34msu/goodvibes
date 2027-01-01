@@ -39,7 +39,7 @@ GoodVibes v4.7.1 enforces defense in depth across its spine, drivers, tools, dae
   - Git's own, such as `GIT_DIR`, `GIT_SSH_COMMAND` and `GIT_CONFIG_GLOBAL`: what a command gets of your Git settings is described above.
 
   External programs (Claude Code, Codex, OpenCode, Muse, ACP agents) get your own environment.
-- **Canonical Containment Enforcement**: Core shell tools and out-of-process stdio MCP servers of GoodVibes' own agent route through `wrapContainedCommand` / `runContained`, enforced via AST checks in `scripts/architecture-check.ts`. With **Sandbox for Commands** switched off, which you do in `/settings` of the terminal app, the agent's own commands and Python code run without the sandbox; plan sessions, read-only folders, calls that ask for the sandbox or for no network, and a managed policy that requires it keep it. External programs run without the sandbox unless a managed policy requires OS containment, in which case they are contained or do not start.
+- **Canonical Containment Enforcement**: Core shell tools and out-of-process stdio MCP servers of GoodVibes' own agent route through `wrapContainedCommand` / `runContained`, enforced via AST checks in `scripts/architecture-check.ts`. With **Sandbox for Commands** switched off, which you do under **Settings → Permissions** or in `/settings` of the terminal app, the agent's own commands and Python code run without the sandbox; plan sessions, read-only folders, calls that ask for the sandbox or for no network, and a managed policy that requires it keep it. External programs run without the sandbox unless a managed policy requires OS containment, in which case they are contained or do not start.
 
 ### Passwords & Keys: Readable in Your Work, Hidden in Logs (`@goodvibes/redaction`)
 

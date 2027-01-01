@@ -5,7 +5,9 @@ import type { JsonSchemaObject } from './json-schema.ts';
  * What Gemini has no field for is said in the description, so that the model knows of it.
  */
 export function jsonSchemaToGeminiSchema(schema: JsonSchemaObject): JsonSchemaObject {
-  return new GeminiSchemas(schema).convert(schema, 0, []);
+  const { nullable, ...converted } = new GeminiSchemas(schema).convert(schema, 0, []);
+  // Tools always take fields, also those of servers that describe nothing. With one that doesn't, Gemini refuses the whole request.
+  return converted['type'] === 'OBJECT' ? converted : described({ type: 'OBJECT' }, schema['description']);
 }
 
 const TYPES: ReadonlyMap<string, string> = new Map([

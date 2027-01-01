@@ -1789,7 +1789,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx.write(`${MODULE_SWITCH_OVER_SSH}\n`);
             return;
           }
-          const problem = whyNoSuchName(args[1], val || null, ctx.dataDir);
+          const problem = await whyNoSuchName(ctx.client, args[1], val || null, ctx.dataDir);
           if (!problem) await ctx.client.call('settings.set', { key: args[1], value: val });
           ctx.write(`${sanitizeDisplayText(problem ?? `${args[1]} is changed.`)}\n`);
           return;

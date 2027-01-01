@@ -1,14 +1,25 @@
-/** Issues on Linear, of all teams or of one, and a new one. */
-import { useState } from 'react';
-import { createLinearIssue, LINEAR_SIGN_IN, linearTeamOf, readLinearIssues, type GoodVibesClient, type LinearIssue, type LinearTeam } from '@goodvibes/client-runtime';
-import { openExternalUrl } from '../lib/desktop-actions.ts';
+/** Issues on Linear, of all teams or of one, those with the words that are looked for, and a new one. */
+import { useRef, useState } from 'react';
+import {
+  changeLinearStatus,
+  createLinearIssue,
+  LINEAR_SIGN_IN,
+  linearTeamOf,
+  readLinearIssues,
+  readLinearStatuses,
+  type GoodVibesClient,
+  type LinearIssue,
+  type LinearTeam,
+} from '@goodvibes/client-runtime';
 import { takenOut, useKeptForm, useSending } from '../lib/form-draft.ts';
 import { usePlaceState } from '../lib/page-state.ts';
 import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useForgeList } from '../lib/use-forge-list.ts';
 import { useReturns } from '../lib/use-project-remotes.ts';
+import { AS_TYPED } from './FormField.tsx';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
+import { IssueRow } from './IssueRow.tsx';
 import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SignInDetails } from './SignInDetails.tsx';
 import { ModuleOffNotice } from './ModuleOffNotice.tsx';
@@ -27,8 +38,13 @@ export function LinearIssues({ client, isConnected, hostId, onNotify }: {
   const [teams, setTeams] = useState<readonly LinearTeam[]>([]);
   /** The key of the team whose issues are shown, empty for all. */
   const [teamKey, setTeamKey] = usePlaceState('linear.team', '');
+  const [search, setSearch] = useState('');
+  /** What is shown; `presses` counts how often the person asked. */
+  const [asked, setAsked] = useState({ words: '', presses: 0 });
+  const answered = useRef(0);
+  const { words, presses } = asked;
   const { readings: { teams: teamsReading }, read } = useReadings(client);
-  const issues = useForgeList<LinearIssue>(issueId, client, `linear ${teamKey}`);
+  const issues = useForgeList<LinearIssue>(issueId, client, `linear ${teamKey} ${words}`);
   const { tellError } = useClientCalls(client, onNotify, () => {
     setTeams([]);
     setTeamKey('');
@@ -36,14 +52,18 @@ export function LinearIssues({ client, isConnected, hostId, onNotify }: {
   const [isSending, send] = useSending(`${hostId}:linear`, onNotify);
   const loadTeams = (why: WhyRead): Promise<void> => read<{ readonly teams?: readonly LinearTeam[] }>('teams', 'linear.teams.list', {}, (answer) => setTeams(answer.teams ?? []), why);
   const loadIssues = (why: WhyRead): Promise<void> => (
-    issues.load((from, cursor) => readLinearIssues((method, params) => from.call(method, params), teamKey, cursor), why)
+    issues.load((from, cursor) => readLinearIssues((method, params) => from.call(method, params), { teamKey, words }, cursor), why)
   );
   const loadAll = (why: WhyRead): void => {
     void loadTeams(why);
     void loadIssues(why);
   };
   useReadingByItself(client, isConnected, undefined, (why) => void loadTeams(why));
-  useReadingByItself(client, isConnected, undefined, (why) => void loadIssues(why), `${teamKey} ${useReturns()}`);
+  useReadingByItself(client, isConnected, undefined, (why) => {
+    const isByPerson = answered.current !== presses;
+    answered.current = presses;
+    void loadIssues(isByPerson ? CHANGED : why);
+  }, `${teamKey} ${presses} ${useReturns()}`);
 
   if (issues.reading?.isOff) {
     return (
@@ -75,7 +95,26 @@ export function LinearIssues({ client, isConnected, hostId, onNotify }: {
   return (
     <div className="gv-dest-grid">
       <div className="gv-card gv-dest-stack">
-        <strong>Issues on Linear{forgeListCount(issues)}</strong>
+        <form
+          className="gv-row"
+          onSubmit={(event) => {
+            event.preventDefault();
+            setAsked({ words: search.trim(), presses: presses + 1 });
+          }}
+        >
+          <input
+            {...AS_TYPED}
+            type="search"
+            className="gv-input"
+            style={{ flex: 1, minWidth: 0 }}
+            aria-label="Search for issues on Linear"
+            placeholder="Words or ENG-12"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+          />
+          <button type="submit" className="gv-btn">Search</button>
+        </form>
+        <strong>{words === '' ? 'Issues on Linear' : 'Issues Found'}{forgeListCount(issues)}</strong>
         {teams.length > 1 && (
           <select className="gv-select" aria-label="Whose issues" value={teamKey} onChange={(event) => setTeamKey(event.target.value)}>
             <option value="">Of all teams</option>
@@ -84,12 +123,20 @@ export function LinearIssues({ client, isConnected, hostId, onNotify }: {
         )}
         {/* What helps without a sign-in is the form for it, which is open then. */}
         {issues.reading && <LoadStatusLine reading={issues.reading} what="The issues" onLoad={isSignInNeeded ? undefined : issues.goOn} />}
-        <ForgeListRows list={{ ...issues, reading: undefined }} noun="issues" none="There are no issues.">
-          {({ identifier, title: name, state, url }) => (
-            <button type="button" className="gv-nav-item" onClick={() => void openExternalUrl(url)}>
-              <span style={{ overflowWrap: 'anywhere' }}><strong>{identifier}</strong> {name}</span>
-              <span className="gv-pill">{state}</span>
-            </button>
+        <ForgeListRows list={{ ...issues, reading: undefined }} noun="issues" none={words === '' ? 'There are no issues.' : 'No issue fits.'}>
+          {(issue) => (
+            <IssueRow
+              client={client}
+              hostId={hostId}
+              name={issue.identifier}
+              title={issue.title}
+              status={issue.state}
+              url={issue.url}
+              readStatuses={(call) => readLinearStatuses(call, issue)}
+              changeStatus={(call, choice) => changeLinearStatus(call, issue, choice)}
+              onChanged={(state) => issues.replace({ ...issue, state })}
+              onNotify={onNotify}
+            />
           )}
         </ForgeListRows>
       </div>

@@ -10,6 +10,7 @@ import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } fro
 import { ONLY_NAMED, type CommandAccess, type FilesPlace } from './git-access.ts';
 import { addressOf, withOtherName, withUsualName, type ServerRepository } from './git-remotes.ts';
 import { wayTo, type WayTo } from './git-remote-config.ts';
+import { isNamedIn } from './no-proxy-list.ts';
 import { Arriving, LOOK_FOR_CONNECTION_MS, MAX_HEAD_BYTES } from './pinned-http-request.ts';
 import { lookUpForSocket } from './dns-lookup.ts';
 import {
@@ -117,10 +118,7 @@ export function proxyFor(url: URL, way?: WayTo): URL | undefined {
   const { env } = process;
   const said = way?.proxy ?? ((url.protocol === 'https:' ? env['https_proxy'] || env['HTTPS_PROXY'] : env['http_proxy']) || env['all_proxy'] || env['ALL_PROXY'] || '');
   if (said === '') return undefined;
-  const host = hostOf(url).toLowerCase();
-  const isDirect = (env['no_proxy'] || env['NO_PROXY'] || '').split(/[\s,]+/).map((entry) => entry.toLowerCase().replace(/^\*?\./, '').replace(/^\[|\]$/g, ''))
-    .some((entry) => entry === '*' || (entry !== '' && (host === entry || host.endsWith(`.${entry}`) || `${host}:${portOf(url)}` === entry)));
-  return isDirect ? undefined : new URL(said.includes('://') ? said : `http://${said}`);
+  return isNamedIn(env['no_proxy'] || env['NO_PROXY'] || '', url.hostname, portOf(url)) ? undefined : new URL(said.includes('://') ? said : `http://${said}`);
 }
 
 const decoded = (text: string): string => {

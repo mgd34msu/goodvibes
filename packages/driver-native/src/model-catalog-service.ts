@@ -381,9 +381,9 @@ export function canonicalModelSlug(bareModelName: string): string {
   return cleaned;
 }
 
-/** A model whose price nobody knows comes last. */
-const cheapestFirst = (a: number | undefined, b: number | undefined): number =>
-  (a === b ? 0 : a === undefined ? 1 : b === undefined ? -1 : a - b);
+/** An agent reads far more than it writes. A model whose price nobody knows comes last. */
+const agentsPrice = ({ inputPerMTok: input, outputPerMTok: output }: ModelCatalogRecord): number =>
+  (input === undefined || output === undefined ? Number.MAX_VALUE : 10 * input + output);
 
 /**
  * Group models across >= 2 distinct providers sharing the same canonical model identity
@@ -425,8 +425,7 @@ export function buildSyntheticMultiProviderModels(
       (a, b) =>
         Number(b.available) - Number(a.available)
         || (b.contextWindow ?? 0) - (a.contextWindow ?? 0)
-        || cheapestFirst(a.inputPerMTok, b.inputPerMTok)
-        || cheapestFirst(a.outputPerMTok, b.outputPerMTok)
+        || agentsPrice(a) - agentsPrice(b)
         || a.provider.localeCompare(b.provider),
     );
     validGroups.push({ slug, tier, members });

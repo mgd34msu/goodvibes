@@ -14,6 +14,7 @@ import { LevelOfRequest } from './thinking-levels.ts';
 import { isAboutField, isWishRefused, SentSampling, shorter, wishFor, type WishedFields } from './sampling-options.ts';
 import { asOpenAiAnswer, ollamaBody, ollamaUrl } from './ollama-api.ts';
 import { ThinkingInText, type SplitText } from './thinking-in-text.ts';
+import { callIdFor, MISTRAL_IDS, OPENAI_CHAT_IDS } from './tool-call-ids.ts';
 import {
   asRecord,
   classifyOpenAiErrorStatus,
@@ -137,6 +138,9 @@ function chatPart(part: WirePart, providerId: string | undefined): Record<string
 /** The conversation as `/chat/completions` takes it. */
 function chatMessages(messages: readonly WireMessage[], providerId: string | undefined, reasoning: SentReasoning): Array<Record<string, unknown>> {
   const partsOf = (m: WireMessage): Array<Record<string, unknown>> => (m.parts ?? []).map((part) => chatPart(part, providerId));
+  // The others take any id, and some find what belongs to a call by it.
+  const taken = providerId === 'mistral' ? MISTRAL_IDS : providerId === 'openai' ? OPENAI_CHAT_IDS : undefined;
+  const idOf = (id: string): string => (taken ? callIdFor(taken, id) : id);
   const wireMessages: Array<Record<string, unknown>> = [];
   let pendingToolVisionParts: Array<Record<string, unknown>> = [];
   const flushToolVision = (): void => {
@@ -147,7 +151,7 @@ function chatMessages(messages: readonly WireMessage[], providerId: string | und
   };
   for (const [at, m] of messages.entries()) {
     if (m.role === 'tool') {
-      wireMessages.push({ role: 'tool', tool_call_id: m.toolCallId ?? 'call', content: m.content });
+      wireMessages.push({ role: 'tool', tool_call_id: idOf(m.toolCallId ?? 'call'), content: m.content });
       if (m.parts?.length) {
         pendingToolVisionParts.push({ type: 'text', text: `[Visual content from ${m.toolName ?? 'tool'}]` }, ...partsOf(m));
       }
@@ -158,7 +162,7 @@ function chatMessages(messages: readonly WireMessage[], providerId: string | und
       const { fields, inText, calls } = reasoning.with(m, at);
       const text = `${inText}${m.content}`;
       const made = m.toolCalls?.map((tc, i) => ({
-        id: tc.id,
+        id: idOf(tc.id),
         type: 'function',
         function: { name: tc.name, arguments: tc.arguments },
         ...calls[i],

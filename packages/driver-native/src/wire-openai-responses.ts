@@ -45,10 +45,6 @@ function responsesPart(part: WirePart): Record<string, unknown> {
 }
 
 export interface ResponsesOptions extends OpenAiOptions {
-  /** Leaves out what was kept of the thinking in all the messages. */
-  readonly isWithoutThinking?: boolean | undefined;
-  /** The provider refused it. Without it the same request is taken. */
-  readonly onThinkingRefused?: (() => void) | undefined;
   /** The model is only to read the request, so that its provider goes on keeping it, and writes no answer. */
   readonly isOnlyRead?: boolean | undefined;
 }

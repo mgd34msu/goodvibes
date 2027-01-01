@@ -21,6 +21,7 @@ import { BUILTIN_PROVIDER_MAP, type BuiltinProviderSpec } from './provider-catal
 import { BARE_MODEL_TAG_SUFFIX_RE, KNOWN_COLON_PROVIDER_PREFIXES } from './catalog.ts';
 import type { AwsCredentials } from './cloud-auth.ts';
 import type { ContextEditEntry, ContextEditInput } from './compaction.ts';
+import type { KeptReasoning } from './chat-reasoning-replay.ts';
 import type { KeptOutput } from './openai-reasoning-replay.ts';
 import { providerName, refusedRequest, sentElsewhere, unreadableAnswer } from './provider-error.ts';
 import { addressOf } from './provider-keys.ts';
@@ -116,6 +117,8 @@ export interface ThinkingBlockRecord {
   readonly previous?: string | undefined;
   /** Stands alone, for the whole answer: what an OpenAI model gave beside it. */
   readonly output?: KeptOutput | undefined;
+  /** The same in OpenAI's chat format, which many services have. */
+  readonly chat?: KeptReasoning | undefined;
 }
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;

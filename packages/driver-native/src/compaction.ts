@@ -10,6 +10,7 @@ import {
 import { firstChars, lastChars, sentParts } from '@goodvibes/contracts';
 import { registerDecisionBatteries } from '@goodvibes/policy';
 import { PICTURE_TOKENS } from '@goodvibes/tools-core';
+import { tokensOfReasoning } from './chat-reasoning-replay.ts';
 import { tokensOfOutput } from './openai-reasoning-replay.ts';
 import { teller, type Told } from './summary-source.ts';
 import type { ThinkingBlockRecord } from './wire-shared.ts';
@@ -588,8 +589,9 @@ export function estimateMessageTokens(msg: CompactableMessage): number {
       } else if (typeof tbRec['data'] === 'string' && tbRec['data'].length > 0) {
         total += estimateTextTokens(tbRec['data']);
       }
-      const { output } = tb as ThinkingBlockRecord;
+      const { output, chat } = tb as ThinkingBlockRecord;
       if (output) total += tokensOfOutput(output);
+      if (chat) total += tokensOfReasoning(chat);
     }
   }
   if (msg.toolCalls && msg.toolCalls.length > 0) {

@@ -531,7 +531,7 @@ export function createBrowserModule(
       });
       ctx.registerTool?.({
         name: 'browser_act',
-        description: 'Interact with a ref-indexed control (`e1`, `e2`, ...) via click, type, paste, select, press, or scroll. Typing and pasting fill a field anew. In rich text, such as the text of a mail, typing replaces all that is in the field, and `paste` puts something in where the cursor is. `paste` tells the page of a paste, which some pages wait for, such as those with a field for each digit of a code. A saved password is typed or pasted by its name, with `saved` in place of `text`.',
+        description: 'Interact with a ref-indexed control (`e1`, `e2`, ...) via click, type, paste, select, press, or scroll. `select` chooses one entry of a list. In a multiple choice it adds that entry to those chosen, or takes it back when it is chosen already. Typing and pasting fill a field anew. In rich text, such as the text of a mail, typing replaces all that is in the field, and `paste` puts something in where the cursor is. `paste` tells the page of a paste, which some pages wait for, such as those with a field for each digit of a code. A saved password is typed or pasted by its name, with `saved` in place of `text`.',
         riskClass: 'write',
         inputSchema: z.object({
           pageId: z.string().min(1),

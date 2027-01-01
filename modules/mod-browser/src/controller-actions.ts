@@ -96,6 +96,9 @@ const sayOff = (control: string): string =>
   `Nothing was done: ${control} is disabled. The page may want something else first, such as a field that is still empty.`;
 const MARKED_OFF = 'The page marks this control as disabled, so it may not have done anything.';
 
+/** So many choices of a list are named in the answer to a step on it. */
+const MOST_CHOICES_TOLD = 40;
+
 /** What a field that takes only one form of writing is for, and that form. */
 const WRITTEN_AS: Readonly<Record<string, readonly [what: string, form: string]>> = {
   date: ['a date', '2026-01-31'],
@@ -685,14 +688,21 @@ export async function actRefInternalImpl(
           const same = (o) => plain(o.text).toLowerCase() === plain(wanted).toLowerCase() || plain(o.label).toLowerCase() === plain(wanted).toLowerCase();
           const free = Array.from(el.options).filter((o) => !o.disabled && !(o.parentElement && o.parentElement !== el && o.parentElement.disabled));
           const pick = free.find((o) => o.value === wanted) || free.find((o) => plain(o.text) === plain(wanted)) || free.find(same);
-          if (!pick) return 'no_option' + JSON.stringify(free.slice(0, 40).map((o) => plain(o.text || o.label || o.value).slice(0, 60)));
-          el.selectedIndex = pick.index;
+          if (!pick) return 'no_option' + JSON.stringify(free.slice(0, ${MOST_CHOICES_TOLD}).map((o) => plain(o.text || o.label || o.value).slice(0, 60)));
+          if (el.multiple) pick.selected = !pick.selected; else el.selectedIndex = pick.index;
           el.dispatchEvent(new Event('input', { bubbles: true }));
           el.dispatchEvent(new Event('change', { bubbles: true }));
-          return 'ok';
+          return el.multiple ? 'chosen' + JSON.stringify(Array.from(el.selectedOptions, (o) => plain(o.label || o.text || o.value))) : 'ok';
         })()`;
         const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr, { ...frame, action: true });
         const status = (res['result'] as { value?: unknown } | undefined)?.value;
+        if (typeof status === 'string' && status.startsWith('chosen')) {
+          const chosen = JSON.parse(status.slice('chosen'.length)) as string[];
+          const more = chosen.length - MOST_CHOICES_TOLD;
+          const now = chosen.slice(0, MOST_CHOICES_TOLD).map((each) => `"${each}"`).join(', ') + (more > 0 ? ` and ${more} more` : '');
+          const note = now ? `Chosen in this list now: ${now}.` : 'Nothing is chosen in this list now.';
+          return { ok: true, ref: input.ref, action: 'select', control: ctrl, notes: [host.scrubForPage(note, pageId, page.sessionId)] };
+        }
         if (typeof status === 'string' && status.startsWith('no_option')) {
           const choices = (JSON.parse(status.slice('no_option'.length)) as string[]).map((c) => `"${c}"`).join(', ');
           throw new Error(host.scrubForPage(

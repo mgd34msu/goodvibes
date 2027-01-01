@@ -1060,7 +1060,7 @@ export class BrowserController {
    * Does something on a page, and adds what it brought up: new tabs and a box that waits for an answer. When it leads to
    * another page or to a file, it waits for a few seconds until that is there.
    */
-  private async withReport<T>(pageId: string, stop: AbortSignal | undefined, act: () => Promise<T>): Promise<T & ActionReport> {
+  private async withReport<T extends object>(pageId: string, stop: AbortSignal | undefined, act: () => Promise<T>): Promise<T & ActionReport> {
     const chat = this.pages.get(pageId)?.sessionId ?? '';
     const requests = this.documentRequests.get(pageId);
     const since = performance.now();
@@ -1073,7 +1073,10 @@ export class BrowserController {
       isAnswered = await requests?.settled({ since, until, stop }) ?? true;
       await this.downloads.settled(chat, { since, until, stop });
     } catch { /* It was stopped. What comes still is told with the next step. */ }
-    const notes = isAnswered ? [] : ['The site has not answered yet. The next browser_snapshot waits for it, and shows what came.'];
+    const notes: readonly string[] = [
+      ...('notes' in result && Array.isArray(result.notes) ? result.notes : []),
+      ...(isAnswered ? [] : ['The site has not answered yet. The next browser_snapshot waits for it, and shows what came.']),
+    ];
     const box = this.openBox(pageId);
     return { ...result, ...tabs, ...(box ? { box } : {}), ...(notes.length > 0 ? { notes } : {}) };
   }

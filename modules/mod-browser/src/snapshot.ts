@@ -15,6 +15,8 @@ export interface BrowserControlSnapshot {
   readonly value?: string | undefined;
   /** What can be chosen in a list of the browser's own. */
   readonly choices?: readonly string[] | undefined;
+  /** More than one of them can be chosen. */
+  readonly takesSeveral?: boolean | undefined;
   readonly states?: readonly ControlState[] | undefined;
   readonly disabled: boolean;
   readonly submits: boolean;
@@ -72,6 +74,7 @@ export interface RawDomControl {
   readonly autocomplete?: string;
   readonly value?: string;
   readonly choices?: readonly string[];
+  readonly takesSeveral?: boolean;
   readonly states?: readonly ControlState[];
   readonly disabled?: boolean;
   readonly submits?: boolean;
@@ -196,8 +199,9 @@ const BUTTON_TYPES: readonly string[] = ['submit', 'button', 'reset', 'image'];
 const WITH_CONTENT: readonly string[] = ['textbox', 'searchbox', 'combobox', 'spinbutton', 'slider'];
 
 /** What sort of control it is, in a word for the agent, such as `checkbox`, `date` or `choice`. */
-export function kindOf({ tag, role, inputType = 'text' }: Pick<BrowserControlSnapshot, 'tag' | 'role' | 'inputType'>): string {
+export function kindOf({ tag, role, inputType = 'text', takesSeveral }: Pick<BrowserControlSnapshot, 'tag' | 'role' | 'inputType' | 'takesSeveral'>): string {
   if (tag === 'input' && role === 'input') return BUTTON_TYPES.includes(inputType) ? 'button' : inputType === 'range' ? 'slider' : inputType;
+  if (takesSeveral) return 'multiple choice';
   if (tag === 'select' && role === 'combobox') return 'choice';
   if (role !== tag || tag === 'button' || tag === 'textarea') return role;
   return tag === 'summary' ? 'fold-out' : 'clickable';
@@ -853,6 +857,7 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
         autocomplete: (el.__gv_autocomplete ?? el.getAttribute('autocomplete')) || undefined,
         value: beginning(contentOf(el, inputType, isRich)),
         choices: tag === 'select' ? choicesOf(el) : undefined,
+        takesSeveral: (tag === 'select' && el.multiple) || undefined,
         states: statesOf(el, inputType, role),
         disabled: isSwitchedOff(el) || el.getAttribute('aria-disabled') === 'true',
         submits,
@@ -993,6 +998,7 @@ export function* snapshotInSteps(params: PageAsRead): Steps<BrowserPageControlSn
       disabled: Boolean(raw.disabled),
       // No choice has a line break in it.
       ...(raw.choices ? { choices: raw.choices.length > 0 ? scrub(raw.choices.join('\n')).split('\n') : [] } : {}),
+      ...(raw.takesSeveral ? { takesSeveral: true } : {}),
       ...(raw.states ? { states: raw.states } : {}),
       submits: Boolean(raw.submits),
       sensitive,

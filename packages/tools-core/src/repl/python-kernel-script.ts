@@ -277,7 +277,37 @@ def _gv_boot():
             return {str(k): _to_jsonable(v, depth + 1) for k, v in val.items()}
         return repr(val)
 
-    def _make_tool_bridge(t_prefix, to_json, host):
+    class _NoJson(TypeError):
+        pass
+
+    def _to_argument(val, outer=()):
+        # A value for a tool. The printed form of one that JSON has no form for would be another value, which the tool takes for the
+        # right one.
+        if val is None or isinstance(val, (bool, int, str)):
+            return val
+        if isinstance(val, float):
+            # Those that aren't finite go as the texts nan and inf, as they are written everywhere.
+            return float(val) if math.isfinite(val) else repr(float(val))
+        if isinstance(val, os.PathLike):
+            return os.fsdecode(val)
+        kind = type(val)
+        if isinstance(val, (list, tuple, set, frozenset, dict)):
+            if any(val is one for one in outer):
+                raise _NoJson(f"a {kind.__name__} that contains itself")
+            inner = (*outer, val)
+            if not isinstance(val, dict):
+                return [_to_argument(one, inner) for one in val]
+            if any(isinstance(key, bytes) for key in val):
+                raise _NoJson("a dict with a key of the type bytes")
+            return {key if isinstance(key, str) else str(key): _to_argument(one, inner) for key, one in val.items()}
+        if hasattr(kind, "isoformat"):
+            return val.isoformat()
+        if hasattr(kind, "tolist") and kind is not memoryview:
+            # Numbers and arrays of NumPy, columns of pandas
+            return _to_argument(val.tolist(), outer)
+        raise _NoJson(f"a value of the type {kind.__name__}")
+
+    def _make_tool_bridge(t_prefix, to_argument, host):
         def _call_tool(name, args=None):
             if not isinstance(name, str) or not name.strip():
                 raise ValueError("call_tool requires a non-empty string tool name")
@@ -285,14 +315,19 @@ def _gv_boot():
                 args = {}
             if not isinstance(args, dict):
                 raise ValueError("call_tool args must be a dict")
-            args = to_json(args)
+            given = {}
+            for key, val in args.items():
+                try:
+                    given[str(key)] = to_argument(val)
+                except _NoJson as exc:
+                    raise TypeError(f'{name} was not called: its argument "{key}" contains {exc}, which JSON has no form for. Make a text, a number, a list or a dict of it.') from None
             call_id, clock = host.start_call()
             try:
                 answer = host.ask(call_id, t_prefix + json.dumps({
                     "jsonrpc": "2.0",
                     "id": call_id,
                     "method": "tool.call",
-                    "params": {"name": name, "args": args, "ranMs": round(clock["ran"] * 1000)},
+                    "params": {"name": name, "args": given, "ranMs": round(clock["ran"] * 1000)},
                 }, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
             finally:
                 host.end_call(clock)
@@ -319,8 +354,9 @@ def _gv_boot():
 
         return _call_tool, _ToolsProxy()
 
-    call_tool_fn, tools_proxy = _make_tool_bridge(tool_prefix, _to_jsonable, host)
+    call_tool_fn, tools_proxy = _make_tool_bridge(tool_prefix, _to_argument, host)
     user_ns = {"__builtins__": __builtins__, "__name__": "__main__", "call_tool": call_tool_fn, "tools": tools_proxy}
+    always_there = user_ns.copy()
     start = (dict(os.environ), sys.path[:])
     passing = None
 
@@ -381,11 +417,16 @@ def _gv_boot():
         if passing is not None:
             passing.begin(code, bindings or (), params.get("number"))
         host.start_clock()
-        if isinstance(bindings, dict):
-            for k, v in bindings.items():
-                if isinstance(k, str) and not (k.startswith("__") and k.endswith("__")) and k not in ("call_tool", "tools"):
+        given = bindings if isinstance(bindings, dict) else {}
+        if "__builtins__" in given:
+            answer, too_long = {"ok": False, "error": "Nothing was run: Python keeps its own functions in __builtins__. Give that value another name."}, None
+        else:
+            user_ns.update(given)
+            answer, too_long = _answer(code)
+            # A value with the name of one of these is there for its own script. The next ones call tools with it again.
+            for k, v in always_there.items():
+                if k in given and user_ns.get(k) is given[k]:
                     user_ns[k] = v
-        answer, too_long = _answer(code)
         _flush()
         _take_over()
         if too_long is not None:

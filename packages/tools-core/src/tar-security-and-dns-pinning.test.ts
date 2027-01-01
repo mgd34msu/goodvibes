@@ -770,7 +770,7 @@ describe('tar security and dns pinning', () => {
 
         const store = new CodeIndexStore({ workspaceRoot: ws, dbPath: join(parent, 'index.sqlite') });
         try {
-          store.setKeepCurrent(true);
+          await store.setKeepCurrent(true);
           expect(await store.hasCompletedBuild()).toBe(false);
 
           // Unbuilt-index guard: notifyToolWrite must NOT fabricate a 1-file index
@@ -891,7 +891,7 @@ describe('tar security and dns pinning', () => {
   });
 
   describe('MCP elicitation validator fail-closed hardening', () => {
-    test('rejects invalid required arrays, bad bounds, mismatched type constraints, disallowed oneOf keys, and duplicate oneOf matches', () => {
+    test('rejects invalid required arrays, bad bounds and duplicate oneOf matches, and reads fields however a server describes them', () => {
       // 1. Invalid `required`
       expect(
         parseElicitationParams(1, 'srv', {
@@ -929,34 +929,26 @@ describe('tar security and dns pinning', () => {
         ).toBe(false);
       }
 
-      // 3. Type-specific constraints when type is absent or mismatched
-      for (const mismatchedField of [
-        { enum: ['a', 'b'], minLength: 1 },
-        { type: 'number', minLength: 1 },
-        { type: 'string', minimum: 1 },
-        { type: 'string', uniqueItems: true },
-        { const: 1, multipleOf: 1 },
-      ]) {
-        expect(
-          parseElicitationParams(4, 'srv', {
-            message: 'mismatched',
-            requestedSchema: { type: 'object', properties: { f: mismatchedField } },
-          }).ok,
-        ).toBe(false);
+      // 3. A form is asked whatever else it says about its fields; only a field that is none of the known kinds can't be.
+      for (const [field, fitting, other] of [
+        [{ type: 'string', minimum: 1, examples: ['Ada'], format: 'nickname' }, 'Ada', 1],
+        [{ type: 'string', pattern: '^[A-Z]+$' }, 'ADA', 'Ada'],
+        [{ anyOf: [{ type: 'string', maxLength: 3 }, { type: 'null' }], default: null }, 'Ada', 'Grace'],
+        [{ oneOf: [{ const: 'a', title: 'A', pattern: '.*' }] }, 'a', 'b'],
+        [{ $ref: '#/$defs/Color' }, 'red', 'green'],
+      ] as const) {
+        const asked = parseElicitationParams(4, 'srv', {
+          message: 'described in more words',
+          requestedSchema: { type: 'object', properties: { f: field }, $defs: { Color: { enum: ['red', 'blue'] } } },
+        });
+        if (!asked.ok) throw new Error(asked.error);
+        expect(validateElicitationContent(asked.request.requestedSchema, { f: fitting }).ok).toBe(true);
+        expect(validateElicitationContent(asked.request.requestedSchema, { f: other }).ok).toBe(false);
       }
-
-      // 4. Disallowed keys inside oneOf entries
-      expect(
-        parseElicitationParams(5, 'srv', {
-          message: 'bad oneOf key',
-          requestedSchema: {
-            type: 'object',
-            properties: {
-              choice: { oneOf: [{ const: 'a', title: 'A', pattern: '.*' }] },
-            },
-          },
-        }).ok,
-      ).toBe(false);
+      expect(parseElicitationParams(5, 'srv', {
+        message: 'an object',
+        requestedSchema: { type: 'object', properties: { f: { type: 'object', properties: {} } } },
+      }).ok).toBe(false);
 
       // 5. oneOf exact match count === 1 (duplicate matching consts must fail)
       const dupOneOfSchema = {

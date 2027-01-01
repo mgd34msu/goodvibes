@@ -82,6 +82,12 @@ export interface IndexState {
   readonly piecesAtMost: number;
   /** Which files are missing, and why, in a sentence. */
   readonly lacks?: string | undefined;
+  /** The folder of its project. Missing until it is opened once by this version. */
+  readonly folder?: string | undefined;
+  /** Where the disk begins that the folder is on. */
+  readonly disk?: string | undefined;
+  /** When the folder was last there as the index was opened, 0 when that isn't known. */
+  readonly seenAt: number;
 }
 
 export function stateOf(db: Database): IndexState {
@@ -94,6 +100,9 @@ export function stateOf(db: Database): IndexState {
     isComplete: marks.has('complete'),
     piecesAtMost: db.query<{ n: number | null }, []>('SELECT max(rowid) AS n FROM code_chunks').get()?.n ?? 0,
     lacks: marks.get('lacks'),
+    folder: marks.get('folder'),
+    disk: marks.get('disk'),
+    seenAt: Number(marks.get('seen_at') ?? 0),
   };
 }
 
@@ -122,6 +131,8 @@ export interface PieceRow {
   readonly start_byte: number | null;
   readonly end_byte: number | null;
   readonly mtime: number;
+  /** What the file system said of its file when that was read last. Empty or missing when it has to be read again. */
+  readonly identity: string | null;
 }
 
 export interface IndexQuestion {
@@ -158,7 +169,11 @@ export function askIndex(db: Database, { words, vector, most }: IndexQuestion): 
     const isComparable = vector !== undefined && vector.space === space && vector.bytes.byteLength === dims * Float32Array.BYTES_PER_ELEMENT;
     const pieces = (found: readonly FoundRow[]): readonly FoundPiece[] => found.flatMap(({ rowid, score }) => {
       const piece = db
-        .query<PieceRow, [number]>('SELECT rowid, chunk_id, path, lang, symbol, kind, start_line, end_line, start_byte, end_byte, mtime FROM code_chunks WHERE rowid = ?')
+        .query<PieceRow, [number]>(`
+          SELECT rowid, chunk_id, path, lang, symbol, kind, start_line, end_line, start_byte, end_byte, mtime,
+            (SELECT identity FROM code_files WHERE code_files.path = code_chunks.path) AS identity
+          FROM code_chunks WHERE rowid = ?
+        `)
         .get(rowid);
       return piece ? [{ piece, score }] : [];
     });

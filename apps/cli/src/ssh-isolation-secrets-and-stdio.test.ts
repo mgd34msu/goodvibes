@@ -408,8 +408,8 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
         errOut: (s) => { errText += s; },
       });
       expect(code).not.toBe(0);
-      // Should refuse missing --yes confirmation (NOT try to read a key file named "--yes"!)
-      expect(errText).toContain('confirm it with --yes');
+      // It says what is missing and doesn't try to read a key file named "--yes"
+      expect(errText).toContain('--pubkey needs a value');
       expect(outText).not.toContain('Trusted plugin');
     } finally {
       rmSync(dir, { recursive: true, force: true });

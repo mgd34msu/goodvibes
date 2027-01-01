@@ -2,7 +2,6 @@ import { errMsg } from '../rpc-helpers.ts';
 import { ONE_CHANNEL, microphoneProblem } from './microphone-problem.ts';
 import { onAndroid } from './recognition.ts';
 import {
-  DEFAULT_WAKE_PHRASES,
   WAKE_PHRASE_STORAGE_KEY,
   WAKE_STORAGE_KEY,
   getStoredWakePhrase,
@@ -13,7 +12,6 @@ import {
 } from './wake-settings.ts';
 
 export {
-  DEFAULT_WAKE_PHRASES,
   WAKE_PHRASE_STORAGE_KEY,
   WAKE_STORAGE_KEY,
   getStoredWakePhrase,
@@ -22,6 +20,9 @@ export {
   setWakeSettingsInStorage,
   type WakeRuntimeState,
 };
+
+/** What begins a message until another wake word is saved. */
+export const DEFAULT_WAKE_PHRASES: readonly string[] = ['hey goodvibes', 'okay goodvibes', 'ok goodvibes'];
 
 /** Written without spaces between the words, so a word can begin and end next to any other letter. */
 const UNSPACED_RE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Thai}\p{scx=Lao}\p{scx=Khmer}\p{scx=Myanmar}]/u;
@@ -154,6 +155,12 @@ export function matchWakePhrase(
     }
   }
   return { matched: false, remainder: '' };
+}
+
+/** What begins a message: only the wake word that was saved, and each of the usual ones while it is one of them. */
+export function wakePhrases(saved: string): readonly string[] {
+  const { isAtStart, remainder } = matchWakePhrase(saved);
+  return !normalizeWakeText(saved) || (isAtStart && !remainder) ? DEFAULT_WAKE_PHRASES : [saved];
 }
 
 export interface SpeechRecognitionAlternativeLike {

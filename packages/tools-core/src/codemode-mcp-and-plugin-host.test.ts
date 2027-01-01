@@ -603,7 +603,7 @@ describe('Section 10: deterministic QuickJS codemode, MCP schema declarability, 
         expect(tools.has('undeclared_tool')).toBe(false);
 
         expect(byName.get('shell-plugin')?.state).toBe('quarantined');
-        expect(byName.get('shell-plugin')?.reason).toContain('shell.exec');
+        expect(byName.get('shell-plugin')?.reason).toContain('run programs');
 
         // Exercise bridged tool, command, and hook
         const capturedTool = tools.get('calc_double')!;

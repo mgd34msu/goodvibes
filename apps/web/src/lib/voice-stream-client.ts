@@ -61,15 +61,6 @@ export interface VoiceCaptureStopResult {
   readonly diagnosis?: VoiceCaptureDiagnosis | undefined;
 }
 
-export interface VoiceCaptureStatus {
-  readonly state: 'idle' | 'capturing' | 'transcribing';
-  readonly captureId: string | null;
-  readonly backend: string | null;
-  readonly sampleRate: number | null;
-  readonly availableBackends?: readonly { readonly backend: string; readonly path: string }[] | undefined;
-  readonly noiseSuppressionSupported?: boolean | undefined;
-}
-
 export interface VoiceSpokenChunk {
   readonly index: number;
   readonly text: string;
@@ -96,13 +87,6 @@ export interface VoiceUnspokenPiece {
   readonly text: string;
   /** By its name: "Persian". */
   readonly language: string;
-}
-
-export interface VoiceSpokenStatus {
-  readonly state: 'idle' | 'speaking' | 'interrupted';
-  readonly sessionId: string | null;
-  readonly chunkCount: number;
-  readonly generation: number;
 }
 
 export interface VoiceSpeakOptions {
@@ -142,14 +126,11 @@ const SPOKEN_CALL = { isShown: true };
  * unavailable or disabled.
  */
 export class VoiceStreamClient {
-  private captureState: 'idle' | 'capturing' | 'transcribing' = 'idle';
   private activeCaptureId: string | null = null;
-  private activeCaptureSpec: VoiceCaptureSpec | null = null;
   private captureGeneration = 0;
 
-  private spokenState: 'idle' | 'speaking' | 'interrupted' = 'idle';
+  private isSpeaking = false;
   private activeSpokenSessionId: string | null = null;
-  private spokenChunkCount = 0;
   /** How fast what is read aloud is to be played, as it was chosen. */
   private spokenSpeed: number | undefined;
   private spokenGeneration = 0;
@@ -163,63 +144,6 @@ export class VoiceStreamClient {
       readonly onStopLocalPlayback?: (() => void) | undefined;
     },
   ) {}
-
-  getCaptureStatus(): VoiceCaptureStatus {
-    return {
-      state: this.captureState,
-      captureId: this.activeCaptureId,
-      backend: this.activeCaptureSpec?.backend ?? null,
-      sampleRate: this.activeCaptureSpec?.sampleRate ?? null,
-    };
-  }
-
-  /**
-   * Query daemon capture status (`voice.capture.status`, falling back to `voice.capture.backends`
-   * + `voice.capture.noiseSuppressionSupport` on older daemons) and merge with local capture state.
-   */
-  async fetchCaptureStatus(): Promise<VoiceCaptureStatus> {
-    const base = this.getCaptureStatus();
-    try {
-      const remote = await this.client.call<{
-        active?: boolean;
-        captureId?: string | null;
-        activeSessionId?: string | null;
-        backend?: string | null;
-        sampleRate?: number | null;
-        backends?: readonly { readonly backend: string; readonly path: string }[];
-        noiseSuppressionSupported?: boolean;
-      }>('voice.capture.status', this.activeCaptureId ? { captureId: this.activeCaptureId } : {});
-      const remoteId = remote.activeSessionId !== undefined ? remote.activeSessionId : remote.captureId;
-      return {
-        ...base,
-        ...(remote.active === true && base.state === 'idle' ? { state: 'capturing' as const } : {}),
-        ...(remoteId !== undefined ? { captureId: remoteId } : {}),
-        ...(remote.backend !== undefined ? { backend: remote.backend } : {}),
-        ...(remote.sampleRate !== undefined ? { sampleRate: remote.sampleRate } : {}),
-        ...(remote.backends ? { availableBackends: remote.backends } : {}),
-        ...(typeof remote.noiseSuppressionSupported === 'boolean'
-          ? { noiseSuppressionSupported: remote.noiseSuppressionSupported }
-          : {}),
-      };
-    } catch (err) {
-      if (!isRpcNotFound(err)) return base;
-    }
-
-    const [backendsRes, nsRes] = await Promise.all([
-      this.client
-        .call<{ backends?: readonly { readonly backend: string; readonly path: string }[] }>('voice.capture.backends', {})
-        .catch(() => null),
-      this.client
-        .call<{ supported?: boolean }>('voice.capture.noiseSuppressionSupport', {})
-        .catch(() => null),
-    ]);
-
-    return {
-      ...base,
-      ...(backendsRes?.backends ? { availableBackends: backendsRes.backends } : {}),
-      ...(typeof nsRes?.supported === 'boolean' ? { noiseSuppressionSupported: nsRes.supported } : {}),
-    };
-  }
 
   /** Answers once the first sound has come, or `signal` ends the wait for it. */
   async startCapture(options?: VoiceCaptureStartOptions, signal?: AbortSignal): Promise<VoiceCaptureStartResult> {
@@ -253,19 +177,13 @@ export class VoiceStreamClient {
       }
 
       this.activeCaptureId = res.captureId;
-      this.activeCaptureSpec = res.spec;
-      this.captureState = 'capturing';
       return {
         mode: 'daemon',
         captureId: res.captureId,
         spec: res.spec,
       };
     } catch (err) {
-      if (this.captureGeneration === gen) {
-        this.activeCaptureId = null;
-        this.activeCaptureSpec = null;
-        this.captureState = 'idle';
-      }
+      if (this.captureGeneration === gen) this.activeCaptureId = null;
       // Not one without the method, one that doesn't allow it, or a lost connection
       const isTried = err instanceof GoodVibesRpcError && err.code === 'INTERNAL_ERROR';
       return { mode: 'fallback', reason: errMsg(err), isTried };
@@ -273,27 +191,16 @@ export class VoiceStreamClient {
   }
 
   async stopCapture(): Promise<VoiceCaptureStopResult | null> {
-    const stopGen = ++this.captureGeneration;
+    this.captureGeneration += 1;
     const captureId = this.activeCaptureId;
     if (!captureId) return null;
     this.activeCaptureId = null;
-    this.activeCaptureSpec = null;
-    try {
-      const res = await this.client.call<VoiceCaptureStopResult>('voice.capture.stop', { captureId, keep: true }, { isRepeatable: true });
-      if (!res.diagnosis && res.stderr) {
-        const diag = await this.client
-          .call<VoiceCaptureDiagnosis>('voice.capture.diagnoseFailure', { stderr: res.stderr })
-          .catch(() => undefined);
-        if (diag) {
-          return { ...res, diagnosis: diag };
-        }
-      }
-      return res;
-    } finally {
-      if (this.captureGeneration === stopGen && !this.activeCaptureId) {
-        this.captureState = 'idle';
-      }
-    }
+    const res = await this.client.call<VoiceCaptureStopResult>('voice.capture.stop', { captureId, keep: true }, { isRepeatable: true });
+    if (res.diagnosis || !res.stderr) return res;
+    const diagnosis = await this.client
+      .call<VoiceCaptureDiagnosis>('voice.capture.diagnoseFailure', { stderr: res.stderr })
+      .catch(() => undefined);
+    return diagnosis ? { ...res, diagnosis } : res;
   }
 
   async stopCaptureAndTranscribe(options?: {
@@ -305,7 +212,6 @@ export class VoiceStreamClient {
     if (this.disposed) {
       return { text: '', capture: null };
     }
-    const expectedGen = this.captureGeneration + 1;
     const capture = await this.stopCapture();
     if (capture) options?.onStopped?.(capture);
     const sound = capture?.recordingId
@@ -314,76 +220,24 @@ export class VoiceStreamClient {
     if (!sound || (capture?.isSilent && !capture.recordingId) || this.disposed) {
       return { text: '', capture };
     }
-    const ownsCaptureState = (): boolean =>
-      !this.disposed && this.captureGeneration === expectedGen && this.activeCaptureId === null;
-    if (ownsCaptureState()) {
-      this.captureState = 'transcribing';
-    }
-    try {
-      const res = await this.client.call<{ text?: string }>('voice.transcribe', {
-        ...sound,
-        ...(options?.provider ? { provider: options.provider } : {}),
-        ...(options?.language ? { language: options.language } : {}),
-      }, { isRepeatable: true, isShown: true });
-      return { text: (res.text ?? '').trim(), capture };
-    } finally {
-      if (ownsCaptureState()) {
-        this.captureState = 'idle';
-      }
-    }
+    const res = await this.client.call<{ text?: string }>('voice.transcribe', {
+      ...sound,
+      ...(options?.provider ? { provider: options.provider } : {}),
+      ...(options?.language ? { language: options.language } : {}),
+    }, { isRepeatable: true, isShown: true });
+    return { text: (res.text ?? '').trim(), capture };
   }
 
   async cancelCapture(): Promise<boolean> {
     this.captureGeneration += 1;
     const captureId = this.activeCaptureId;
     this.activeCaptureId = null;
-    this.activeCaptureSpec = null;
-    this.captureState = 'idle';
     if (!captureId) return false;
     try {
       const res = await this.client.call<{ cancelled?: boolean }>('voice.capture.cancel', { captureId });
       return Boolean(res.cancelled);
     } catch {
       return false;
-    }
-  }
-
-  getSpokenStatus(): VoiceSpokenStatus {
-    return {
-      state: this.spokenState,
-      sessionId: this.activeSpokenSessionId,
-      chunkCount: this.spokenChunkCount,
-      generation: this.spokenGeneration,
-    };
-  }
-
-  async fetchSpokenStatus(): Promise<VoiceSpokenStatus> {
-    const base = this.getSpokenStatus();
-    try {
-      const remote = await this.client.call<{
-        active?: boolean;
-        speaking?: boolean;
-        sessionId?: string | null;
-        activeSessionId?: string | null;
-        chunkCount?: number;
-        queuedChunks?: number;
-        interrupted?: boolean;
-      }>('voice.spoken.status', this.activeSpokenSessionId ? { sessionId: this.activeSpokenSessionId } : {});
-      const remoteSessionId = remote.activeSessionId !== undefined ? remote.activeSessionId : remote.sessionId;
-      const remoteChunkCount = typeof remote.chunkCount === 'number'
-        ? remote.chunkCount
-        : typeof remote.queuedChunks === 'number'
-          ? remote.queuedChunks
-          : undefined;
-      const isSpeaking = remote.speaking === true || remote.active === true;
-      return {
-        ...base,
-        ...(remoteSessionId !== undefined ? { sessionId: remoteSessionId } : {}),
-        ...(remoteChunkCount !== undefined ? { chunkCount: remoteChunkCount } : {}),
-        ...(remote.interrupted === true ? { state: 'interrupted' as const } : isSpeaking ? { state: 'speaking' as const } : {}),
-      };
-    } catch {
-      return base;
     }
   }
 
@@ -414,8 +268,7 @@ export class VoiceStreamClient {
     }
     this.activeSpokenSessionId = res.sessionId;
     this.spokenSpeed = res.speed;
-    this.spokenState = 'speaking';
-    this.spokenChunkCount = 0;
+    this.isSpeaking = true;
     return res.sessionId;
   }
 
@@ -438,7 +291,6 @@ export class VoiceStreamClient {
       const res = await this.client.call<{ queuedChunks?: number }>('voice.spoken.push', { sessionId, delta: slice }, SPOKEN_CALL);
       totalQueued += res.queuedChunks ?? 0;
     }
-    this.spokenChunkCount += totalQueued;
     return totalQueued;
   }
 
@@ -446,19 +298,12 @@ export class VoiceStreamClient {
     const sessionId = this.activeSpokenSessionId;
     if (!sessionId) return null;
     try {
-      const res = await this.client.call<VoiceSpokenFinishResult>('voice.spoken.finish', { sessionId }, SPOKEN_CALL);
-      this.spokenChunkCount = res.chunks.length;
+      return await this.client.call<VoiceSpokenFinishResult>('voice.spoken.finish', { sessionId }, SPOKEN_CALL);
+    } finally {
       if (this.activeSpokenSessionId === sessionId) {
         this.activeSpokenSessionId = null;
-        this.spokenState = res.interrupted ? 'interrupted' : 'idle';
+        this.isSpeaking = false;
       }
-      return res;
-    } catch (err) {
-      if (this.activeSpokenSessionId === sessionId) {
-        this.activeSpokenSessionId = null;
-        this.spokenState = 'idle';
-      }
-      throw err;
     }
   }
 
@@ -472,18 +317,8 @@ export class VoiceStreamClient {
     this.hooks?.onStopLocalPlayback?.();
     const sessionId = this.activeSpokenSessionId;
     this.activeSpokenSessionId = null;
-    this.spokenState = 'interrupted';
-    if (!sessionId) {
-      this.spokenState = 'idle';
-      return false;
-    }
-    try {
-      return await this.interruptSpokenSession(sessionId);
-    } finally {
-      if (this.activeSpokenSessionId === null && this.spokenState === 'interrupted') {
-        this.spokenState = 'idle';
-      }
-    }
+    this.isSpeaking = false;
+    return sessionId ? await this.interruptSpokenSession(sessionId) : false;
   }
 
   /**
@@ -498,14 +333,14 @@ export class VoiceStreamClient {
       return { mode: 'browser', chunks: [], interrupted: this.disposed };
     }
     const follows = options?.follows;
-    if (follows === undefined && (this.activeSpokenSessionId || this.spokenState === 'speaking')) {
+    if (follows === undefined && (this.activeSpokenSessionId || this.isSpeaking)) {
       await this.bargeInSpoken();
     }
     if (this.disposed || (follows !== undefined && follows !== this.spokenGeneration)) {
       return { mode: 'browser', chunks: [], interrupted: true };
     }
     const gen = follows ?? ++this.spokenGeneration;
-    this.spokenState = 'speaking';
+    this.isSpeaking = true;
 
     let shouldFallbackToBatch = false;
     let startedSessionId: string | null = null;
@@ -555,7 +390,7 @@ export class VoiceStreamClient {
         return { mode: 'streaming', chunks: [], interrupted: true };
       }
       this.activeSpokenSessionId = null;
-      this.spokenState = 'idle';
+      this.isSpeaking = false;
       if (isRpcNotFound(err) || err instanceof Error) {
         shouldFallbackToBatch = true;
       }
@@ -575,7 +410,7 @@ export class VoiceStreamClient {
         if (this.disposed || this.spokenGeneration !== gen) {
           return { mode: 'batch', chunks: [], interrupted: true };
         }
-        this.spokenState = 'idle';
+        this.isSpeaking = false;
         return {
           mode: 'batch',
           interrupted: false,
@@ -591,9 +426,7 @@ export class VoiceStreamClient {
           ],
         };
       } catch {
-        if (this.spokenGeneration === gen) {
-          this.spokenState = 'idle';
-        }
+        if (this.spokenGeneration === gen) this.isSpeaking = false;
       }
     }
 

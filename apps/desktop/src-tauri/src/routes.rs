@@ -57,29 +57,36 @@ fn validate_plugin_route_key(key: &str) -> bool {
     })
 }
 
+/// The pages that the web app has an address for, as `#/work`. A chat and the page of a plugin name theirs behind it.
+const PAGES: [&str; 10] = [
+    "chat",
+    "work",
+    "library",
+    "personal",
+    "places",
+    "phone",
+    "settings",
+    "plugins",
+    "assistant",
+    "profile",
+];
+
+/// Whether this stands for a page of the web app, when it comes behind `#/`.
+fn is_page(path: &str) -> bool {
+    PAGES.contains(&path)
+        || path.strip_prefix("session/").is_some_and(validate_session_segment)
+        || path.strip_prefix("plugins/").is_some_and(validate_plugin_route_key)
+}
+
 fn validate_host_subroute(sub: &str) -> Result<String, String> {
     let trimmed = sub.trim_matches('/');
     if trimmed.is_empty() {
         return Ok(String::new());
     }
-    match trimmed {
-        "chat" | "work" | "library" | "personal" | "places" | "phone" | "settings" | "plugins" => {
-            Ok(format!("/{trimmed}"))
-        }
-        _ => {
-            if let Some(sid) = trimmed.strip_prefix("session/") {
-                if validate_session_segment(sid) {
-                    return Ok(format!("/session/{sid}"));
-                }
-            }
-            if let Some(pkey) = trimmed.strip_prefix("plugins/") {
-                if validate_plugin_route_key(pkey) {
-                    return Ok(format!("/plugins/{pkey}"));
-                }
-            }
-            Err(leads_nowhere(trimmed))
-        }
+    if is_page(trimmed) {
+        return Ok(format!("/{trimmed}"));
     }
+    Err(leads_nowhere(trimmed))
 }
 
 fn validate_host_route_tail(tail: &str) -> Result<String, String> {
@@ -109,41 +116,20 @@ pub fn validate_window_route(route: Option<&str>) -> Result<String, String> {
     if raw.chars().any(|c| c.is_control()) {
         return Err(leads_nowhere(raw));
     }
-    match raw {
-        "" | "#/chat" | "/chat" | "index.html" => Ok("index.html#/chat".to_string()),
-        "#/work" | "/work" => Ok("index.html#/work".to_string()),
-        "#/library" | "/library" => Ok("index.html#/library".to_string()),
-        "#/personal" | "/personal" => Ok("index.html#/personal".to_string()),
-        "#/places" | "/places" => Ok("index.html#/places".to_string()),
-        "#/phone" | "/phone" => Ok("index.html#/phone".to_string()),
-        "#/settings" | "/settings" => Ok("index.html#/settings".to_string()),
-        "#/plugins" | "/plugins" => Ok("index.html#/plugins".to_string()),
-        _ => {
-            if let Some(id) = raw
-                .strip_prefix("#/session/")
-                .or_else(|| raw.strip_prefix("/session/"))
-            {
-                if validate_session_segment(id) {
-                    return Ok(format!("index.html#/session/{id}"));
-                }
-            }
-            if let Some(pkey) = raw
-                .strip_prefix("#/plugins/")
-                .or_else(|| raw.strip_prefix("/plugins/"))
-            {
-                if validate_plugin_route_key(pkey) {
-                    return Ok(format!("index.html#/plugins/{pkey}"));
-                }
-            }
-            if let Some(host_tail) = raw
-                .strip_prefix("#/host/")
-                .or_else(|| raw.strip_prefix("/host/"))
-            {
-                return validate_host_route_tail(host_tail);
-            }
-            Err(leads_nowhere(raw))
-        }
+    if raw.is_empty() || raw == "index.html" {
+        return Ok("index.html#/chat".to_string());
     }
+    let path = raw
+        .strip_prefix("#/")
+        .or_else(|| raw.strip_prefix('/'))
+        .ok_or_else(|| leads_nowhere(raw))?;
+    if let Some(host_tail) = path.strip_prefix("host/") {
+        return validate_host_route_tail(host_tail);
+    }
+    if is_page(path) {
+        return Ok(format!("index.html#/{path}"));
+    }
+    Err(leads_nowhere(raw))
 }
 
 /// Strictly map a `goodvibes://` deep-link URL to an allowlisted internal hash route.
@@ -156,32 +142,16 @@ pub fn parse_deep_link_route(raw: &str) -> Result<String, String> {
         .strip_prefix("goodvibes://")
         .ok_or_else(|| leads_nowhere(trimmed))?;
     let host_or_path = rest.trim_matches('/');
-    match host_or_path {
-        "" | "chat" => Ok("index.html#/chat".to_string()),
-        "work" => Ok("index.html#/work".to_string()),
-        "library" => Ok("index.html#/library".to_string()),
-        "personal" => Ok("index.html#/personal".to_string()),
-        "places" => Ok("index.html#/places".to_string()),
-        "phone" => Ok("index.html#/phone".to_string()),
-        "settings" => Ok("index.html#/settings".to_string()),
-        "plugins" => Ok("index.html#/plugins".to_string()),
-        _ => {
-            if let Some(id) = host_or_path.strip_prefix("session/") {
-                if validate_session_segment(id) {
-                    return Ok(format!("index.html#/session/{id}"));
-                }
-            }
-            if let Some(pkey) = host_or_path.strip_prefix("plugins/") {
-                if validate_plugin_route_key(pkey) {
-                    return Ok(format!("index.html#/plugins/{pkey}"));
-                }
-            }
-            if let Some(host_tail) = host_or_path.strip_prefix("host/") {
-                return validate_host_route_tail(host_tail);
-            }
-            Err(leads_nowhere(trimmed))
-        }
+    if host_or_path.is_empty() {
+        return Ok("index.html#/chat".to_string());
     }
+    if let Some(host_tail) = host_or_path.strip_prefix("host/") {
+        return validate_host_route_tail(host_tail);
+    }
+    if is_page(host_or_path) {
+        return Ok(format!("index.html#/{host_or_path}"));
+    }
+    Err(leads_nowhere(trimmed))
 }
 
 /// Pick the preferred existing window label: `"main"` if present, otherwise the first live window

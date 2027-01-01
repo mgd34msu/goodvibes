@@ -88,7 +88,7 @@ async function refusalWithoutSignIn(
   try {
     const running = mcpClients.get(id)?.client.config;
     const headers = (running?.url === url ? running.headers : undefined)
-      ?? await resolveMcpRecordSecretRefs(secrets, id, parseSaved(secrets.get(`mcp.${id}.headers`)), 'header');
+      ?? await resolveMcpRecordSecretRefs(secrets, parseSaved(secrets.get(`mcp.${id}.headers`)), 'header');
     client = new McpHttpClient({
       id,
       transport,

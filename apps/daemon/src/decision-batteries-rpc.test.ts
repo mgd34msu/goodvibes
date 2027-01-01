@@ -76,7 +76,7 @@ function startMockSystemOneServer() {
 }
 
 describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI & Daemon RPCs', () => {
-  test('all 62 spine + domain System One batteries register across spine and lazy opt-in domain modules', async () => {
+  test('spine + domain System One batteries register across spine and lazy opt-in domain modules', async () => {
     // Opt-in modules are lazily loaded on demand; load domain battery modules to verify full registry coverage.
     await Promise.all([
       import('@goodvibes/mod-memory'),
@@ -90,7 +90,6 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
       import('@goodvibes/mod-owner-profile'),
     ]);
     const names = new Set(platformDecisionRegistry.list().map((d) => d.name));
-    expect(names.size).toBeGreaterThanOrEqual(62);
     for (const required of [
       'engine.gate.side-effect',
       'engine.gate.boundary',
@@ -99,7 +98,6 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
       'engine.redaction.export-privacy',
       'engine.daemon.approval-reply',
       'engine.tools.edit-target',
-      'engine.tools.dangerous-call',
       'engine.llm.decision-router',
       'engine.llm.model-readiness',
       'engine.compaction.retention',
@@ -114,26 +112,16 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
       'engine.contracts.deliverable-judge',
       'engine.contracts.group-judge',
       'engine.browser.page-content',
-      'engine.browser.action-safety',
+      'engine.browser.control-identity',
     ]) {
       expect(names.has(required)).toBe(true);
     }
     expect(composedDeliverableReviewBattery.name).toBe('engine.contracts.fused-deliverable-review');
   });
 
-  test('daemon exposes autonomy, calibration, drift, local discovery, and live System One domain battery RPCs', async () => {
+  test('daemon exposes autonomy, calibration, drift, and live System One domain battery RPCs', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'gv-md-daemon-'));
     const sys1 = startMockSystemOneServer();
-    const customModelServer = Bun.serve({
-      port: 0,
-      hostname: '127.0.0.1',
-      fetch(req) {
-        if (new URL(req.url).pathname === '/v1/models') {
-          return Response.json({ data: [{ id: 'local-qwen-7b' }] });
-        }
-        return new Response('not found', { status: 404 });
-      },
-    });
     const daemon = await startDaemon({ port: 0, dataDir, writeDiscoveryFile: false });
     const client = new GoodVibesClient({ wsUrl: daemon.wsUrl, token: daemon.token });
     try {
@@ -211,26 +199,14 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
       expect(setYolo.level).toBe('yolo');
       expect(setYolo.permissionMode).toBe('yolo');
 
-      // Open local runtime discovery RPC (includes caller extraEndpoints + configured local decision target)
-      const discovered = await client.call<{
-        runtimes: Array<{ id: string; reachable: boolean; models: string[] }>;
-      }>('providers.discoverLocal', {
-        includeDefaults: false,
-        extraEndpoints: [{ id: 'custom-rig', baseUrl: `http://127.0.0.1:${customModelServer.port}/v1` }],
-      });
-      const customRig = discovered.runtimes.find((r) => r.id === 'custom-rig');
-      expect(customRig?.reachable).toBe(true);
-      expect(customRig?.models).toEqual(['local-qwen-7b']);
-
       // Decision calibration RPC
       const cal = await client.call<{ gateBatteryCount: number; platformBatteryCount: number }>('decision.calibration', {});
       expect(cal.gateBatteryCount).toBeGreaterThanOrEqual(10);
-      expect(cal.platformBatteryCount).toBeGreaterThanOrEqual(62);
+      expect(cal.platformBatteryCount).toBeGreaterThan(cal.gateBatteryCount);
     } finally {
       client.disconnect();
       await daemon.stop();
       sys1.server.stop(true);
-      customModelServer.stop(true);
       rmSync(dataDir, { recursive: true, force: true });
     }
   });

@@ -15,7 +15,7 @@ import {
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
 import { BrowserViews, UserHasBrowserError } from './browser-views.ts';
-import { ANSWER_LIMIT_MS, type CdpSessionClient } from './cdp-client.ts';
+import { ANSWER_LIMIT_MS, isMethodMissing, type CdpSessionClient } from './cdp-client.ts';
 import {
   ManagedChromiumManager,
   type ManagedChromiumOptions,
@@ -37,12 +37,14 @@ import { readCheckoutFrames, type CheckoutFrames } from './checkout-frames.ts';
 import type { BrowserControllerHost, CdpTargetEntry, FrameAddress, PageReading, PlacedFrame } from './controller-host.ts';
 import { FilesForPages } from './page-uploads.ts';
 import { findFrameNode, framesWithCardFields, type FrameTreeNode } from './frames.ts';
+import { describeBlockedConnections } from './live-connections.ts';
 import { HELD_CHECK_MS, isHeld, PageHeldError, unlessHeld } from './page-hold-guard.ts';
 import type { ActionReport, OpenedTabs, OpenedTabsReport } from './opened-tabs.ts';
 import { PageBoxOpenError, type PageBox } from './page-dialog.ts';
 import type { PageOrigin, PageTrail } from './page-referrer.ts';
 import { describePage, HIDDEN_TEXT, type PageInWords, type PageView } from './page-view.ts';
 import { PageWindows } from './page-windows.ts';
+import type { PageOfStep, StepOnPage } from './step-words.ts';
 import {
   clearPagesImpl,
   closePageImpl,
@@ -59,7 +61,7 @@ import {
   type HistoryAnswer,
   type HistoryRequest,
 } from './controller-secrets.ts';
-import { buttonKind, checkoutAsks, hasField, markPaymentCheckoutAction, type CheckoutAsk } from './order-submission.ts';
+import { buttonKind, checkoutAsks, hasField, isNamedButton, markPaymentCheckoutAction, type CheckoutAsk } from './order-submission.ts';
 import {
   DefaultCardFieldGuard,
   type CardDataHider,
@@ -107,6 +109,7 @@ export class BrowserController {
   private readonly pageTrails = new Map<string, PageTrail>();
   private readonly pageTexts = new Map<string, string>();
   private readonly openedTabs = new Map<string, OpenedTabs>();
+  private readonly blockedConnections: BrowserControllerHost['blockedConnections'] = new Map();
   /** By the purchases that the buyer's bank checks. */
   private readonly bankChecks = new Map<string, BankCheckPages>();
   private readonly inFlightCdpOpens = new Set<CdpSessionClient>();
@@ -125,9 +128,7 @@ export class BrowserController {
   private readonly savedTexts?: SavedTexts | undefined;
   private readonly taintLedger?: BrowserTaintLedgerPort | undefined;
   private readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
-  private readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   private readonly dnsLookupFn?: DnsLookupFn | undefined;
-  private readonly allowPageWebSockets: boolean;
   private readonly startBrowserWhenNeeded: boolean;
   private readonly historyFolder?: string | undefined;
   private browserStartFailure: { readonly reason: string; readonly at: number } | null = null;
@@ -142,12 +143,9 @@ export class BrowserController {
       readonly savedTexts?: SavedTexts | undefined;
       readonly taintLedger?: BrowserTaintLedgerPort | undefined;
       readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
-      /** Whether a session's level runs an action without asking the user or the decision model. */
-      readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
       readonly cardFieldGuard?: CardFieldGuard | undefined;
       readonly chromiumManager?: ManagedChromiumManager | undefined;
       readonly dnsLookupFn?: DnsLookupFn | undefined;
-      readonly allowPageWebSockets?: boolean | undefined;
       readonly isNeverRun?: ((command: string) => boolean) | undefined;
       /** Start the managed Chromium, with a profile of its own, when a page is opened and no browser is there yet. */
       readonly startBrowserWhenNeeded?: boolean | undefined;
@@ -166,9 +164,7 @@ export class BrowserController {
     this.savedTexts = options?.savedTexts;
     this.taintLedger = options?.taintLedger;
     this.judgmentPort = options?.judgmentPort;
-    this.runsWithoutAsking = options?.runsWithoutAsking;
     this.dnsLookupFn = options?.dnsLookupFn;
-    this.allowPageWebSockets = Boolean(options?.allowPageWebSockets);
     this.guard = options?.cardFieldGuard ?? new DefaultCardFieldGuard();
     this.chromiumManager = options?.chromiumManager ?? new ManagedChromiumManager({
       fetchImpl: this.fetchImpl as typeof fetch,
@@ -187,6 +183,21 @@ export class BrowserController {
     const page = this.pages.get(pageId);
     if (!page) return undefined;
     return this.scrubForPage(page.url, pageId, page.sessionId);
+  }
+
+  /** What is known of a page and of a control on it, for the words of a step. Nothing is asked of the page. */
+  pageOfStep({ pageId, ref, selector, action }: Pick<StepOnPage, 'pageId' | 'ref' | 'selector' | 'action'>): PageOfStep | undefined {
+    const address = this.getPageUrl(pageId);
+    if (address === undefined) return undefined;
+    const controls = this.controlSnapshots.get(pageId)?.controls ?? [];
+    const control = controls.find((each) => (ref === undefined ? each.selector === selector && each.frame === undefined : each.ref === ref));
+    return {
+      address: address.replace(/[?#].*$/s, ''),
+      control,
+      sendsWith: control?.form === undefined ? undefined
+        : controls.find((each) => each.submits && each.name && each.form === control.form && each.frame === control.frame)?.name,
+      box: action === 'answer' ? this.openBox(pageId) : undefined,
+    };
   }
 
   private async resolveLiveUrlWithUserinfoMarker(
@@ -256,14 +267,6 @@ export class BrowserController {
     return rawMap.get(match.ref) ?? selector;
   }
 
-  private static isCdpMethodNotFoundError(err: unknown): boolean {
-    if (!err || typeof err !== 'object') return false;
-    const cdpCode = (err as { cdpCode?: unknown }).cdpCode;
-    if (cdpCode === -32601) return true;
-    const msg = err instanceof Error ? err.message : String(err);
-    return /wasn't found|method not found|not implemented|unknown method/i.test(msg);
-  }
-
   /**
    * Query Chromium's authoritative browser/frame tree URL (`Page.getFrameTree`, with `Target.getTargetInfo` fallback
    * ONLY for endpoints that do not implement `Page.getFrameTree`).
@@ -307,7 +310,7 @@ export class BrowserController {
       }
     } catch (err) {
       if (err instanceof PageBoxOpenError) throw err;
-      if (frameTreeSupported || !BrowserController.isCdpMethodNotFoundError(err)) {
+      if (frameTreeSupported || !isMethodMissing(err)) {
         throw new Error(
           `Failed to query authoritative frame tree (Page.getFrameTree): ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -345,6 +348,10 @@ export class BrowserController {
     readonly frameId?: string | undefined;
     readonly isolated: boolean;
   }> {
+    if (options?.action || options?.isStep || options?.reading) {
+      const [pageId] = [...this.cdpClients].find(([, each]) => each === cdp) ?? [];
+      if (pageId !== undefined) await this.views.isAtWork(pageId);
+    }
     const frameInfo = await this.getAuthoritativeFrameInfo(cdp, options?.cdpSessionId, options?.frameId);
     const frameId = frameInfo.frameId ?? options?.knownFrameId;
     const requireIsolation = frameInfo.hasFrameTree || this.cdpSupportsFrameTree.has(cdp);
@@ -362,7 +369,7 @@ export class BrowserController {
         );
       } catch (err) {
         if (err instanceof PageBoxOpenError) throw err;
-        if (requireIsolation || !BrowserController.isCdpMethodNotFoundError(err)) {
+        if (requireIsolation || !isMethodMissing(err)) {
           throw new Error(
             `Failed to create isolated V8 world for trusted DOM evaluation: ${err instanceof Error ? err.message : String(err)}`,
           );
@@ -718,6 +725,7 @@ export class BrowserController {
       pageTrails: this.pageTrails,
       pageTexts: this.pageTexts,
       openedTabs: this.openedTabs,
+      blockedConnections: this.blockedConnections,
       inFlightCdpOpens: this.inFlightCdpOpens,
       rebindingBlockedHosts: this.rebindingBlockedHosts,
       controlSnapshots: this.controlSnapshots,
@@ -729,9 +737,7 @@ export class BrowserController {
       chromiumManager: this.chromiumManager,
       fetchImpl: this.fetchImpl,
       judgmentPort: this.judgmentPort,
-      runsWithoutAsking: this.runsWithoutAsking,
       dnsLookupFn: this.dnsLookupFn,
-      allowPageWebSockets: this.allowPageWebSockets,
       getClearGen: () => this.clearGen,
       incrementClearGen: () => {
         this.clearGen += 1;
@@ -771,6 +777,7 @@ export class BrowserController {
       releaseAllChildTargetOwners: (ownerToken, childTargetIds, excludePrimaryTargetId) =>
         this.releaseAllChildTargetOwners(ownerToken, childTargetIds, excludePrimaryTargetId),
       storePage: (page) => this.storePage(page),
+      pageNoted: (pageId) => this.views.noted(pageId),
       pageClosed: (page, openedBy) => this.views.closed(page, openedBy),
       hasOwnWindows: () => this.hasOwnWindows(),
       densityOf: (pageId) => this.views.densityOf(pageId),
@@ -954,13 +961,13 @@ export class BrowserController {
     const kind = control && buttonKind(control);
     // A shop can keep a hidden button for each way to pay, or a second one for phones. The order goes out with the one that shows.
     if (!frame && control?.place === 'hidden') {
-      const seen = controls.filter((each) => each.place !== 'hidden' && each.frame === undefined && buttonKind(each) === 'order');
+      const seen = controls.filter((each) => each.place !== 'hidden' && each.frame === undefined && isNamedButton(each) && buttonKind(each) === 'order');
       if (seen.length > 0) {
         throw new Error(`Refused checkout submit: ${ref} can't be seen on the page, so it was not pressed. The page shows ${seen.map((each) => `${each.ref} "${each.name}"`).join(', ')} for the order. Name that one.`);
       }
     }
     try {
-      return { ...await actRefInternalImpl(this.getHost(), pageId, { ref, action: 'click', confirmed: true }, paymentActionToken, pinnedOrigin, press), ...(kind ? { kind } : {}) };
+      return { ...await actRefInternalImpl(this.getHost(), pageId, { ref, action: 'click' }, paymentActionToken, pinnedOrigin, press), ...(kind ? { kind } : {}) };
     } catch (err) {
       if (err instanceof PageHeldError || err instanceof UserHasBrowserError) press.mayBePressed = false;
       // The press itself can take the frame or the window away, and with it the answer to the press.
@@ -984,7 +991,7 @@ export class BrowserController {
     this.assertPageOwnedBySession(pageId, sessionId);
     const paymentActionToken = {};
     markPaymentCheckoutAction(paymentActionToken);
-    await answerPageBoxImpl(this.getHost(), pageId, { accept, confirmed: true }, paymentActionToken);
+    await answerPageBoxImpl(this.getHost(), pageId, { accept }, paymentActionToken);
   }
 
   /**
@@ -995,6 +1002,7 @@ export class BrowserController {
   noteBankCheck(purchaseId: string, check?: BankCheckPages): void {
     if (check) this.bankChecks.set(purchaseId, check);
     else this.bankChecks.delete(purchaseId);
+    this.views.banksAt(new Set([...this.bankChecks.values()].flatMap(({ pages }) => pages)));
   }
 
   private checksAt(pageId: string): readonly BankCheckPages[] {
@@ -1036,7 +1044,7 @@ export class BrowserController {
 
   async answerBox(
     pageId: string,
-    answer: { readonly accept: boolean; readonly text?: string | undefined; readonly confirmed?: boolean | undefined },
+    answer: { readonly accept: boolean; readonly text?: string | undefined },
     stop?: AbortSignal,
   ): Promise<ActionReport> {
     this.assertNotAtBank(pageId);
@@ -1047,6 +1055,11 @@ export class BrowserController {
   /** The tabs this page opened since the last call. Each is a page of the same session, with the same checks. */
   async takeOpenedTabs(pageId: string, stop?: AbortSignal): Promise<OpenedTabsReport> {
     return this.openedTabs.get(pageId)?.take((id) => this.pages.has(id), stop) ?? {};
+  }
+
+  /** What the agent is told of the page besides its content, as sentences. */
+  notesOf(pageId: string, readerSessionId?: string): readonly string[] {
+    return describeBlockedConnections(this.getHost(), pageId, readerSessionId);
   }
 
   async remediateFailure(
@@ -1076,11 +1089,11 @@ export class BrowserController {
   async click(
     pageId: string,
     selector: string,
-    options?: { readonly confirmed?: boolean | undefined; readonly stop?: AbortSignal | undefined },
+    stop?: AbortSignal,
   ): Promise<{ readonly ok: boolean; readonly selector: string } & ActionReport> {
     this.assertNotAtBank(pageId);
-    const result = await clickInternalImpl(this.getHost(options?.stop), pageId, selector, { confirmed: options?.confirmed });
-    return { ...result, ...(await this.reportAction(pageId, options?.stop)) };
+    const result = await clickInternalImpl(this.getHost(stop), pageId, selector);
+    return { ...result, ...(await this.reportAction(pageId, stop)) };
   }
 
   async type(pageId: string, selector: string, text: string, stop?: AbortSignal): Promise<{ readonly ok: boolean; readonly selector: string } & ActionReport> {

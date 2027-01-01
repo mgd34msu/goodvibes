@@ -3,6 +3,8 @@
  * path a proxy has in front of that.
  */
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { securityHeaders } from '../auth-principals.ts';
 
 /**
@@ -54,6 +56,25 @@ export function pageHeaders(headers: Headers): Record<string, string> {
     : /^[a-z0-9._-]+$/.test(hostname) ? [`http://${hostname}:*`, ...(headers.has('cf-ray') ? namesBeside(hostname) : [])] : [];
   const { 'content-security-policy': policy = '', ...others } = securityHeaders(previews);
   return { ...others, 'content-security-policy': policy.replace("script-src 'self'", `script-src 'self' '${SCRIPT_HASH}'`) };
+}
+
+const NO_WEB_APP = 'The files of the web app are missing on the computer GoodVibes runs on, so no browser can open it. Update GoodVibes there, or install it again.';
+
+/** Undefined when a browser can open the web app here. */
+export const whyNoWebApp = (webDistDir: string | undefined): string | undefined =>
+  (webDistDir && existsSync(join(webDistDir, 'index.html')) ? undefined : NO_WEB_APP);
+
+/** In place of the web app while its files are missing. */
+export function answerWithoutWebApp({ headers }: Pick<Request, 'headers'>): Response {
+  const isForPerson = headers.get('accept')?.includes('text/html');
+  const page = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>GoodVibes</title>
+<style>:root{color-scheme:light dark}body{font:16px/1.5 system-ui,sans-serif;max-width:36em;margin:20vh auto;padding:0 1em}</style></head>
+<body><p>${NO_WEB_APP}</p></body></html>`;
+  return new Response(isForPerson ? page : NO_WEB_APP, {
+    status: 404,
+    headers: { ...securityHeaders(), 'cache-control': 'no-store', 'content-type': `text/${isForPerson ? 'html' : 'plain'}; charset=utf-8` },
+  });
 }
 
 /** From an address of the service to its root, as the browser resolves it, so that a path of a proxy in front stays. */

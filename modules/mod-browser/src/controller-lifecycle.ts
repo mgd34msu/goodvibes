@@ -11,15 +11,16 @@ import {
   withinLimit,
 } from '@goodvibes/sandbox';
 import { readWebPage } from '@goodvibes/tools-core';
-import { CdpSessionClient } from './cdp-client.ts';
+import { CdpSessionClient, isMethodMissing } from './cdp-client.ts';
 import { KEPT_TEXT_CHARS } from './controller-actions.ts';
 import type { AttachedChildTarget, BrowserControllerHost } from './controller-host.ts';
+import { watchLiveConnections } from './live-connections.ts';
+import { newDocumentScript } from './new-document-script.ts';
 import { OpenedTabs } from './opened-tabs.ts';
 import { PageBoxOpenError } from './page-dialog.ts';
 import { PageTrail } from './page-referrer.ts';
 import { OWN_WINDOW } from './page-windows.ts';
 import {
-  buildPageNetworkGuardScript,
   evaluateCdpInterceptedRequest,
   MAX_REDIRECTS,
   type BrowserPageSession,
@@ -65,11 +66,7 @@ export async function tryOpenViaCdpImpl(
     const preExistingTargetIds = new Set<string>();
     const childTargetIds = new Set<string>();
     const childTargetsBySessionId = new Map<string, AttachedChildTarget>();
-    const guardTag = host.controllerGuardTag;
-    const networkGuardScript = buildPageNetworkGuardScript({
-      blockWebSockets: !host.allowPageWebSockets,
-      guardTag,
-    });
+    const networkGuardScript = newDocumentScript(host.controllerGuardTag);
     const closeRemoteTargetsBestEffort = (): void => {
       unregisterPrimaryClaimCb?.();
       unregisterPrimaryClaimCb = null;
@@ -394,11 +391,11 @@ export async function tryOpenViaCdpImpl(
         } catch { /* ignore */ }
         return true;
       };
-      const validateCdpUrl = async (rawUrl: string): Promise<{ readonly allowed: boolean; readonly reason?: string | undefined }> => {
+      const validateCdpUrl = async (rawUrl: string): ReturnType<typeof evaluateCdpInterceptedRequest> => {
         try {
           const hostname = new URL(rawUrl).hostname.toLowerCase();
           if (hostname && host.rebindingBlockedHosts.has(hostname)) {
-            return { allowed: false, reason: `Blocked DNS-rebinding host: ${hostname}` };
+            return { allowed: false, isRefused: true, reason: `Blocked DNS-rebinding host: ${hostname}` };
           }
         } catch { /* handled by evaluateCdpInterceptedRequest */ }
         return evaluateCdpInterceptedRequest(rawUrl, (u) => host.resolveSafeUrl(u));
@@ -625,28 +622,11 @@ export async function tryOpenViaCdpImpl(
         void activeCdp.send('Page.navigate', { url: 'about:blank' }).catch(() => {});
       };
 
-      const enforceWebSocketEvent = (rawWsUrl: string, cdpSessionId?: string): void => {
-        if (!rawWsUrl || activeCdp.isClosed()) return;
-        if (!host.allowPageWebSockets) {
-          abortOffendingWebSocket(cdpSessionId);
-          return;
-        }
-        void validateCdpUrl(rawWsUrl).then((verdict) => {
-          if (verdict.allowed || activeCdp.isClosed()) return;
-          // Defense-in-depth: if an unblocked WebSocket targets a restricted/private host, abort the page/target immediately.
-          abortOffendingWebSocket(cdpSessionId);
-        }).catch(() => {
-          abortOffendingWebSocket(cdpSessionId);
-        });
-      };
-      activeCdp.onEvent('Network.webSocketCreated', (params, cdpSessionId) => {
-        const wsUrl = typeof params['url'] === 'string' ? params['url'] : '';
-        enforceWebSocketEvent(wsUrl, cdpSessionId);
-      });
-      activeCdp.onEvent('Network.webSocketWillSendHandshakeRequest', (params, cdpSessionId) => {
-        const reqObj = params['request'] as { url?: unknown } | undefined;
-        const wsUrl = typeof reqObj?.url === 'string' ? reqObj.url : '';
-        enforceWebSocketEvent(wsUrl, cdpSessionId);
+      const blockedConnections = watchLiveConnections(activeCdp, {
+        ownSessionId: primarySessionId,
+        check: validateCdpUrl,
+        stop: activePinningProxyPort === undefined ? abortOffendingWebSocket : undefined,
+        onBlocked: () => { if (assignedPageId) host.pageNoted(assignedPageId); },
       });
 
       activeCdp.onEvent('Fetch.requestPaused', (params, cdpSessionId) => {
@@ -759,8 +739,7 @@ export async function tryOpenViaCdpImpl(
               await activeCdp.send('Page.setDownloadBehavior', { behavior: 'deny' }, targetSessionId);
             }));
           }
-          // Install network guard (WebSocket/WebSocketStream when disallowed, WebTransport, RTCPeerConnection,
-          // ServiceWorker registration block, window.open popup sealing, iframe/object/window[0] sealing) — fail closed!
+          // What goes past the check on each address is switched off before anything of the site runs — fail closed!
           await guard(activeCdp.send(
             'Page.addScriptToEvaluateOnNewDocument',
             { source: networkGuardScript, runImmediately: true },
@@ -807,7 +786,11 @@ export async function tryOpenViaCdpImpl(
             ],
           },
           targetSessionId,
-        );
+        ).catch((err: unknown) => {
+          // A worker that belongs to a page has no check of its own: what it asks for goes through the one of the page.
+          if (targetType === 'worker' && isMethodMissing(err)) return;
+          throw err;
+        });
         await guard(addressCheck);
         // Do not swallow Target.setAutoAttach errors — fail closed so child frames/popups/workers cannot escape guards.
         await guard(activeCdp.send(
@@ -1328,6 +1311,7 @@ export async function tryOpenViaCdpImpl(
       });
       cdp = null;
       host.pageTrails.set(pageId, trail);
+      host.blockedConnections.set(pageId, blockedConnections);
       host.storePage(page);
       return page;
     } catch (err) {
@@ -1511,6 +1495,7 @@ export function closePageImpl(
     host.pageTrails.delete(pageId);
     host.pageTexts.delete(pageId);
     host.openedTabs.delete(pageId);
+    host.blockedConnections.delete(pageId);
     const cleanupCb = host.pageCleanupCallbacks.get(pageId);
     host.pageCleanupCallbacks.delete(pageId);
     const cdp = host.cdpClients.get(pageId);
@@ -1644,6 +1629,7 @@ export async function clearPagesImpl(
     host.pageTrails.clear();
     host.pageTexts.clear();
     host.openedTabs.clear();
+    host.blockedConnections.clear();
     host.secretFilledPages.clear();
     host.secretFilledSelectorsByPage.clear();
     host.incrementSecretContainmentEpochSeq();

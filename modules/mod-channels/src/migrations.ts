@@ -180,4 +180,26 @@ export const MOD_CHANNELS_PROFILES_MIGRATIONS: readonly SchemaMigrationSpec[] = 
       db.exec(MOD_CHANNEL_TELEGRAM_SENDS_DDL);
     },
   },
+  {
+    version: 11,
+    name: 'mod_channels_profiles_v11_failing_since',
+    checksumSource: 'ALTER TABLE mod_channel_health ADD COLUMN failing_since INTEGER',
+    up(db: Database): void {
+      // A new home gets the table with this column.
+      const columns = db.query<{ name: string }, []>('PRAGMA table_info(mod_channel_health)').all();
+      if (columns.length === 0 || columns.some(({ name }) => name === 'failing_since')) return;
+      db.exec('ALTER TABLE mod_channel_health ADD COLUMN failing_since INTEGER');
+    },
+  },
+  {
+    version: 12,
+    name: 'mod_channels_profiles_v12_chat_id',
+    checksumSource: 'ALTER TABLE mod_channel_profiles ADD COLUMN chat_id TEXT',
+    up(db: Database): void {
+      // A new home gets the table with this column.
+      const columns = db.query<{ name: string }, []>('PRAGMA table_info(mod_channel_profiles)').all();
+      if (columns.some(({ name }) => name === 'chat_id')) return;
+      db.exec('ALTER TABLE mod_channel_profiles ADD COLUMN chat_id TEXT');
+    },
+  },
 ];

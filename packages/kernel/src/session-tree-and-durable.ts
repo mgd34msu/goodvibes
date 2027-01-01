@@ -506,7 +506,14 @@ export interface CreateCodemodeRunInput {
   readonly sessionId: string;
   readonly turnId?: string | undefined;
   readonly scriptHash: string;
+  /** The script, which the agent has lost after a restart. */
+  readonly code?: string | undefined;
   readonly createdAt?: number | undefined;
+}
+
+export interface CutOffCodemodeRun {
+  readonly id: string;
+  readonly code: string;
 }
 
 export interface AppendCodemodeJournalEntryInput {
@@ -532,6 +539,9 @@ export interface CodemodeJournalStore {
     completedAt?: number,
     sessionId?: string,
   ): CodemodeRunRecord | undefined;
+  resumeCodemodeRun(runId: string, sessionId: string): void;
+  /** With what its calls answered. */
+  deleteCodemodeRun(runId: string, sessionId: string): void;
 }
 
 interface RawCodemodeRunRow {
@@ -565,9 +575,9 @@ export function createCodemodeRunInDb(db: Database, input: CreateCodemodeRunInpu
   const id = input.id?.trim() || `cm_${randomUUID().slice(0, 12)}`;
   const createdAt = input.createdAt ?? Date.now();
   db.query(`
-    INSERT INTO codemode_runs (id, session_id, turn_id, script_hash, status, created_at, completed_at)
-    VALUES (?, ?, ?, ?, 'running', ?, NULL)
-  `).run(id, input.sessionId, input.turnId ?? null, input.scriptHash, createdAt);
+    INSERT INTO codemode_runs (id, session_id, turn_id, script_hash, status, created_at, completed_at, code)
+    VALUES (?, ?, ?, ?, 'running', ?, NULL, ?)
+  `).run(id, input.sessionId, input.turnId ?? null, input.scriptHash, createdAt, input.code ?? null);
   return {
     id,
     sessionId: input.sessionId,
@@ -660,6 +670,46 @@ export function completeCodemodeRunInDb(
     status,
     completedAt,
   };
+}
+
+/** What its calls answered can be many megabytes. It is only of use to go on with a script that was cut off. */
+export function deleteCodemodeRunInDb(db: Database, runId: string, sessionId: string): void {
+  db.transaction(() => {
+    const { changes } = db.query('DELETE FROM codemode_runs WHERE id = ? AND session_id = ?').run(runId, sessionId);
+    if (changes > 0) db.query('DELETE FROM codemode_journal WHERE run_id = ?').run(runId);
+  })();
+}
+
+/** The script of a run that was cut off goes on. */
+export function resumeCodemodeRunInDb(db: Database, runId: string, sessionId: string): void {
+  db.query("UPDATE codemode_runs SET status = 'running', completed_at = NULL WHERE id = ? AND session_id = ?").run(runId, sessionId);
+}
+
+/** Calls that were over, without which a run has nothing to go on with. */
+const HAS_CALLS = 'EXISTS (SELECT 1 FROM codemode_journal WHERE run_id = codemode_runs.id)';
+
+/**
+ * At the start: what was running is cut off. Runs that nobody can go on with are deleted: they are over or have made no call, or
+ * they are from a version before 4.7.2, which kept no script and told nobody their ID.
+ */
+export function cancelCodemodeRunsInDb(db: Database, now: number): void {
+  db.transaction(() => {
+    db.query(`DELETE FROM codemode_runs WHERE status IN ('completed', 'failed') OR code IS NULL OR NOT ${HAS_CALLS}`).run();
+    db.query('DELETE FROM codemode_journal WHERE run_id NOT IN (SELECT id FROM codemode_runs)').run();
+    db.query("UPDATE codemode_runs SET status = 'cancelled', completed_at = ? WHERE status = 'running'").run(now);
+  })();
+}
+
+/**
+ * The scripts of this session that were cut off since then after they had made calls, each once: from now on they are
+ * `suspended`, as all are that the agent was told how to go on with.
+ */
+export function takeCutOffCodemodeRunsInDb(db: Database, sessionId: string, since: number): readonly CutOffCodemodeRun[] {
+  const runs = db.query<CutOffCodemodeRun, [string, number]>(
+    `SELECT id, code FROM codemode_runs WHERE session_id = ? AND status = 'cancelled' AND completed_at >= ? AND code IS NOT NULL AND ${HAS_CALLS} ORDER BY created_at`,
+  ).all(sessionId, since);
+  for (const { id } of runs) completeCodemodeRunInDb(db, id, 'suspended');
+  return runs;
 }
 
 // ---------------------------------------------------------------------------

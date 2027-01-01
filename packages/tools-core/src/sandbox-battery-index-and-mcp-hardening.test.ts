@@ -949,39 +949,34 @@ describe('edit-match CRLF/whitespace, CodeIndexStore, embeddings, json-schema, c
     }
   });
 
-  test('M-11: jsonSchemaToGeminiSchema handles nullable type arrays, oneOf, anyOf descriptions, string-only enum, and array items default', () => {
-    expect(jsonSchemaToGeminiSchema({ type: ['string', 'null'], description: 'Nullable cursor' })).toEqual({
-      type: 'STRING',
-      description: 'Nullable cursor',
-    });
-    expect(
-      jsonSchemaToGeminiSchema({
-        description: 'Pick one',
-        oneOf: [{ type: 'null' }, { type: 'integer' }],
-      }),
-    ).toEqual({
-      type: 'INTEGER',
-      description: 'Pick one',
-    });
-    expect(
-      jsonSchemaToGeminiSchema({
-        description: 'Occurrence selector',
-        anyOf: [{ type: 'string', enum: ['first', 'last'] }, { type: 'number' }],
-      }),
-    ).toEqual({
-      type: 'STRING',
-      enum: ['first', 'last'],
-      description: 'Occurrence selector',
-    });
-    // Non-string enum (z.literal(42) / z.literal(true)) must NOT emit `enum`
-    const litNum = jsonSchemaToGeminiSchema(zodToJsonSchema(z.literal(42)));
-    expect(litNum).toEqual({ type: 'NUMBER' });
-    const litBool = jsonSchemaToGeminiSchema(zodToJsonSchema(z.literal(true)));
-    expect(litBool).toEqual({ type: 'BOOLEAN' });
-    // ARRAY without items defaults items to STRING
-    expect(jsonSchemaToGeminiSchema({ type: 'array' })).toEqual({
-      type: 'ARRAY',
-      items: { type: 'STRING' },
+  test('Gemini is told every kind of value a parameter takes, also of those that are described by reference', () => {
+    const { properties } = jsonSchemaToGeminiSchema({
+      type: 'object',
+      $defs: {
+        Priority: { type: 'string', enum: ['low', 'high'] },
+        Person: { type: 'object', properties: { name: { type: 'string' }, boss: { $ref: '#/$defs/Person' } }, required: ['name'] },
+      },
+      properties: {
+        cursor: { type: ['string', 'null'], description: 'Where to go on' },
+        priority: { $ref: '#/$defs/Priority' },
+        assignee: { anyOf: [{ $ref: '#/$defs/Person' }, { type: 'null' }], description: 'Who does it' },
+        occurrence: { anyOf: [{ type: 'string', enum: ['first', 'last'] }, { type: 'number' }], description: 'Which one' },
+        size: zodToJsonSchema(z.union([z.literal(1), z.literal(2)]), 1),
+      },
+    }) as { readonly properties: unknown };
+    expect(properties).toEqual({
+      cursor: { type: 'STRING', nullable: true, description: 'Where to go on' },
+      priority: { type: 'STRING', enum: ['low', 'high'] },
+      assignee: {
+        type: 'OBJECT',
+        nullable: true,
+        description: 'Who does it',
+        properties: { name: { type: 'STRING' }, boss: { type: 'OBJECT', description: '[the same form as the Person that this is in]' } },
+        required: ['name'],
+      },
+      // Nothing may stand beside `anyOf`, and only texts have an `enum`.
+      occurrence: { anyOf: [{ type: 'STRING', enum: ['first', 'last'], description: 'Which one' }, { type: 'NUMBER' }] },
+      size: { anyOf: [{ type: 'NUMBER', description: '[always 1]' }, { type: 'NUMBER', description: '[always 2]' }] },
     });
   });
 

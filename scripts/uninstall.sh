@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Ends GoodVibes and removes its commands, its programs and its background service. The data in ~/.goodvibes/v4 stays
-# unless --purge-state is passed. ~/.goodvibes and ~/.goodvibes/v3 are never deleted.
+# Ends GoodVibes and removes its commands, its programs and its background service. The data stays unless --purge-state
+# is passed. ~/.goodvibes and ~/.goodvibes/v3 are never deleted.
 # Runs with the bash 3.2 of macOS, too.
 
 NAMES="goodvibes goodvibes-agent goodvibes-daemon"
@@ -31,7 +31,8 @@ Usage: uninstall.sh [--bin-dir <path>] [--install-dir <path>] [--purge-state]
 
 Ends GoodVibes and removes its commands, its programs and its background service, also when they were installed
 into other folders than the usual ones (~/.local/bin and ~/.goodvibes/v4/runtime).
-Your data (~/.goodvibes/v4, or \$GOODVIBES_HOME) stays unless --purge-state is passed.
+Your data stays unless --purge-state is passed. It is in the folder that GOODVIBES_HOME names, otherwise in the one
+that the background service uses, otherwise in ~/.goodvibes/v4.
 ~/.goodvibes and ~/.goodvibes/v3 are never deleted.
 EOF
         exit 0
@@ -40,12 +41,12 @@ EOF
     esac
   done
 
-  DATA_DIR="${GOODVIBES_HOME:-${HOME:+${HOME}/.goodvibes/v4}}"
+  USUAL_DIR="${HOME:+${HOME}/.goodvibes/v4}"
   STATE_DIR=""
-  if [ "${PURGE}" -eq 1 ]; then find_state; fi
 
   # What belongs to this installation has to be known before anything is gone.
   find_installation
+  if [ "${PURGE}" -eq 1 ]; then find_state; fi
   expect_that_it_works
 
   for entry in ${ENTRIES[@]+"${ENTRIES[@]}"}; do end_service "${entry}"; done
@@ -58,15 +59,13 @@ EOF
 
   if [ "${FOUND}" -eq 0 ]; then echo "GoodVibes is not installed here: no commands in ${BIN_DIR}, no programs and no background service."; fi
   local other
-  other="$(other_running)"
   if [ "${PURGE}" -eq 1 ]; then
+    other="$(other_running "${STATE_DIR}")"
     if [ -n "${other}" ]; then
       echo "Your data in ${STATE_DIR} stays, because another GoodVibes has started and uses it: $(name_of "${other}"). $(how_to_end "${other}")" >&2
       exit 1
     fi
-    local names
-    # What can't be listed isn't empty. The deletion says why it can't be done then.
-    if [ -d "${STATE_DIR}" ] && { ! names="$(ls -A "${STATE_DIR}" 2>/dev/null)" || [ -n "${names}" ]; }; then
+    if has_data "${STATE_DIR}"; then
       rm -rf -- "${STATE_DIR}"
       echo "Removed your data in ${STATE_DIR}."
     else
@@ -75,10 +74,42 @@ EOF
       echo "No data was removed: there is none in ${STATE_DIR}."
     fi
     remove_copies
+  else
+    other="$(other_running ${DATA_DIRS[@]+"${DATA_DIRS[@]}"})"
+    if [ -n "${other}" ]; then echo "Another GoodVibes still runs with your data: $(name_of "${other}") (process ${other})."; fi
+  fi
+  name_what_stays
+}
+
+# What can't be listed isn't empty. A deletion says why it can't be done then.
+has_data() {
+  local names
+  [ -d "$1" ] && { ! names="$(ls -A "$1" 2>/dev/null)" || [ -n "${names}" ]; }
+}
+
+# Each folder with data that is left. Without the background service no later run knows one that isn't the usual one, so
+# the command that deletes it is said too.
+name_what_stays() {
+  local folder other named=()
+  for folder in ${DATA_DIRS[@]+"${DATA_DIRS[@]}"} "${USUAL_DIR}"; do
+    if [ -z "${folder}" ] || ! has_data "${folder}"; then continue; fi
+    for other in ${named[@]+"${named[@]}"}; do if [ "${folder}" -ef "${other}" ]; then continue 2; fi; done
+    named+=("${folder}")
+  done
+  if [ "${#named[@]}" -eq 1 ] && [ "${named[0]}" = "${USUAL_DIR}" ] && [ "${DATA_DIR}" = "${USUAL_DIR}" ]; then
+    echo "Your data is still in ${USUAL_DIR}."
     return
   fi
-  if [ -n "${other}" ]; then echo "Another GoodVibes still runs with your data: $(name_of "${other}") (process ${other})."; fi
-  if [ -n "${DATA_DIR}" ] && [ -d "${DATA_DIR}" ]; then echo "Your data is still in ${DATA_DIR}."; fi
+  for folder in ${named[@]+"${named[@]}"}; do
+    if [ -n "$(why_kept "${folder}")" ]; then
+      echo "Your data is still in ${folder}. The uninstaller never deletes that folder."
+    elif [ -f "${BASH_SOURCE[0]:-}" ]; then
+      printf 'Your data is still in %s. To delete it: GOODVIBES_HOME=%q bash %q --purge-state\n' "${folder}" "${folder}" "${BASH_SOURCE[0]}"
+    else
+      printf 'Your data is still in %s. To delete it: curl -fsSL %s | GOODVIBES_HOME=%q bash -s -- --purge-state\n' \
+        "${folder}" https://raw.githubusercontent.com/mgd34msu/goodvibes/main/scripts/uninstall.sh "${folder}"
+    fi
+  done
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -282,7 +313,8 @@ find_installation() {
     if [ -f "${self}/apps/daemon/src/index.ts" ] && ! has "${self}" ${CHECKOUTS[@]+"${CHECKOUTS[@]}"}; then CHECKOUTS+=("${self}"); fi
   fi
 
-  if [ -n "${DATA_DIR}" ]; then DATA_DIRS+=("${DATA_DIR}"); fi
+  # The first is where this installation has its data.
+  if [ -n "${GOODVIBES_HOME:-}" ]; then DATA_DIRS+=("${GOODVIBES_HOME}"); fi
   for file in ${found[@]+"${found[@]}"}; do
     if [ ! -f "${file}" ] || [ ! -w "${file%/*}" ] || ! is_own_entry "${file}"; then continue; fi
     for folder in ${ENTRIES[@]+"${ENTRIES[@]}"}; do
@@ -296,6 +328,9 @@ find_installation() {
     folder="$(data_of "${file}")"
     if [ -n "${folder}" ] && ! has "${folder}" ${DATA_DIRS[@]+"${DATA_DIRS[@]}"}; then DATA_DIRS+=("${folder}"); fi
   done
+  if [ -z "${GOODVIBES_HOME:-}" ] && [ -n "${USUAL_DIR}" ] && ! has "${USUAL_DIR}" ${DATA_DIRS[@]+"${DATA_DIRS[@]}"}; then DATA_DIRS+=("${USUAL_DIR}"); fi
+  # The usual one is named here once more, so that GoodVibes can follow it when it checks this script for its agent.
+  DATA_DIR="${DATA_DIRS[0]:-${HOME:+${HOME}/.goodvibes/v4}}"
 }
 
 # The program of the first of these entries that there is.
@@ -355,7 +390,7 @@ kind_of() {
 # The services with these data folders. One that is only starting, or is ending, is in the second file.
 services() {
   local folder
-  for folder in ${DATA_DIRS[@]+"${DATA_DIRS[@]}"}; do
+  for folder in "$@"; do
     if [ -f "${folder}/daemon.json" ]; then number_in "${folder}/daemon.json"; fi
     if [ -f "${folder}/owner.json" ] && grep -q '"service"' "${folder}/owner.json"; then number_in "${folder}/owner.json"; fi
   done | sort -u
@@ -365,10 +400,10 @@ number_in() {
   sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p' "$1" 2>/dev/null | head -n 1
 }
 
-# Another GoodVibes that has the data folder, such as the one the desktop app brings along. It runs on when the app is closed.
+# Another GoodVibes that has one of these data folders, such as the one the desktop app brings along. It runs on when the app is closed.
 other_running() {
   local pid
-  for pid in $(services); do
+  for pid in $(services "$@"); do
     if [ "$(kind_of "${pid}")" = other ]; then echo "${pid}"; return; fi
   done
 }
@@ -390,14 +425,14 @@ runs_in() {
 # Ends here, with nothing changed, when it could not be done as a whole.
 expect_that_it_works() {
   local pid folder other
-  for pid in $(services); do
+  for pid in $(services ${DATA_DIRS[@]+"${DATA_DIRS[@]}"}); do
     if [ "$(kind_of "${pid}")" = own ] && runs_in "${pid}"; then
       echo "This terminal runs in GoodVibes and would end with it. Run this in a terminal of its own. Nothing was changed." >&2
       exit 1
     fi
   done
   if [ "${PURGE}" -eq 1 ]; then
-    other="$(other_running)"
+    other="$(other_running "${STATE_DIR}")"
     if [ -n "${other}" ]; then
       echo "Nothing was changed, because another GoodVibes runs with your data in ${STATE_DIR}: $(name_of "${other}"). $(how_to_end "${other}")" >&2
       exit 1
@@ -485,7 +520,7 @@ end_service() {
 # GoodVibes also runs without a background service, once the terminal app has started it.
 end_running() {
   local pid
-  for pid in $(services); do
+  for pid in $(services ${DATA_DIRS[@]+"${DATA_DIRS[@]}"}); do
     if [ "$(kind_of "${pid}")" != own ]; then continue; fi
     echo "Stopping GoodVibes..."
     kill -TERM "${pid}" 2>/dev/null || true
@@ -560,65 +595,66 @@ remove_copies() {
 
 # Finds the data folder that --purge-state deletes, and ends here when that isn't safe.
 find_state() {
+  local why
   if [ -z "${DATA_DIR}" ]; then
     echo "Refusing to purge: both GOODVIBES_HOME and HOME are unset." >&2
     exit 2
   fi
-  case "${DATA_DIR}" in
+  why="$(why_kept "${DATA_DIR}")"
+  if [ -n "${why}" ] || ! STATE_DIR="$(canonical_folder "${DATA_DIR}")"; then
+    echo "${why:-Refusing to purge: unable to canonicalize path safely.}" >&2
+    if [ -z "${GOODVIBES_HOME:-}" ] && [ "${DATA_DIR}" != "${USUAL_DIR}" ]; then
+      echo "The background service has your data there. Nothing was changed. Run this without --purge-state to remove GoodVibes and keep that folder." >&2
+    fi
+    exit 2
+  fi
+}
+
+# Why --purge-state doesn't delete this folder, and nothing when it does.
+why_kept() {
+  local named="$1" folder parent home
+  case "${named}" in
     /*) ;;
-    *)
-      echo "Refusing non-absolute purge target: ${DATA_DIR}" >&2
-      exit 2
-      ;;
+    *) echo "Refusing non-absolute purge target: ${named}"; return ;;
   esac
-  if [ -L "${DATA_DIR}" ]; then
-    echo "Refusing to purge symbolic link: ${DATA_DIR}" >&2
-    exit 2
-  fi
-  local parent
-  parent="$(dirname -- "${DATA_DIR}")"
+  if [ -L "${named}" ]; then echo "Refusing to purge symbolic link: ${named}"; return; fi
+  parent="$(dirname -- "${named}")"
   if [ -L "${parent}" ] && [ ! -e "${parent}" ]; then
-    echo "Nothing was changed: ${parent} leads to a folder that isn't there now, so your data can't be removed. Connect its disk, or run this without --purge-state." >&2
-    exit 2
+    echo "Nothing was changed: ${parent} leads to a folder that isn't there now, so your data can't be removed. Connect its disk, or run this without --purge-state."
+    return
   fi
-  if ! STATE_DIR="$(canonical_folder "${DATA_DIR}")"; then
-    echo "Refusing to purge: unable to canonicalize path safely." >&2
-    exit 2
-  fi
-  case "${STATE_DIR}/" in
-    /|*/../*|*/./*)
-      echo "Refusing unsafe purge target: ${DATA_DIR}" >&2
-      exit 2
-      ;;
+  if ! folder="$(canonical_folder "${named}")"; then echo "Refusing to purge: unable to canonicalize path safely."; return; fi
+  case "${folder}/" in
+    /|*/../*|*/./*) echo "Refusing unsafe purge target: ${named}"; return ;;
   esac
 
-  local home
   home="$(canonicalize "${HOME:-/nonexistent}" 2>/dev/null || echo "/nonexistent")"
 
   # Hard safety invariant: NEVER delete ~/.goodvibes/v3, ~/.goodvibes, $HOME, or any system subtree.
-  case "${STATE_DIR}" in
+  case "${folder}" in
     "${home}/.goodvibes/v3"|"${home}/.goodvibes/v3/"*|"${home}/.goodvibes"|"${home}")
-      echo "Refusing protected purge target (legacy v3 or home root): ${STATE_DIR}" >&2
-      exit 2
+      echo "Refusing protected purge target (legacy v3 or home root): ${folder}"
+      return
       ;;
     "/"|"/bin"|"/bin/"*|"/boot"|"/boot/"*|"/dev"|"/dev/"*|"/etc"|"/etc/"*|"/home"|"/lib"|"/lib/"*|"/lib64"|"/lib64/"*|"/opt"|"/opt/"*|"/proc"|"/proc/"*|"/root"|"/root/"*|"/run"|"/run/"*|"/sbin"|"/sbin/"*|"/sys"|"/sys/"*|"/tmp"|"/usr"|"/usr/"*|"/var"|"/var/"*|"/Users"|"/System"|"/System/"*|"/Applications"|"/Applications/"*|"/Library"|"/Library/"*|"/private"|"/private/etc"|"/private/etc/"*|"/private/tmp"|"/private/var"|"/private/var/"*)
-      echo "Refusing protected system purge target: ${STATE_DIR}" >&2
-      exit 2
+      echo "Refusing protected system purge target: ${folder}"
+      return
       ;;
   esac
 
   # Strict allowlist: only permit ~/.goodvibes/v4, ~/.goodvibes/next, or an explicit custom
   # directory containing an unambiguous GoodVibes v4 state marker.
-  if [ "${STATE_DIR}" = "${home}/.goodvibes/v4" ] || [ "${STATE_DIR}" = "${home}/.goodvibes/next" ]; then return 0; fi
+  if [ "${folder}" = "${home}/.goodvibes/v4" ] || [ "${folder}" = "${home}/.goodvibes/next" ]; then return 0; fi
   # ~/.goodvibes can be a link to another disk.
-  if [ -L "${home}/.goodvibes" ] && [ "${STATE_DIR}" = "$(canonicalize "${home}/.goodvibes")/v4" ]; then return 0; fi
-  if [ -n "${GOODVIBES_HOME:-}" ] && [ -d "${STATE_DIR}" ]; then
-    if [ -f "${STATE_DIR}/goodvibes.db" ] || [ -f "${STATE_DIR}/secrets.enc" ] || [ -f "${STATE_DIR}/decisions.db" ] || [ -x "${STATE_DIR}/runtime/goodvibes" ]; then
+  if [ -L "${home}/.goodvibes" ] && [ "${folder}" = "$(canonicalize "${home}/.goodvibes")/v4" ]; then return 0; fi
+  if [ "${named}" != "${USUAL_DIR}" ] && [ -d "${folder}" ]; then
+    if [ -f "${folder}/goodvibes.db" ] || [ -f "${folder}/secrets.enc" ] || [ -f "${folder}/decisions.db" ] || [ -x "${folder}/runtime/goodvibes" ]; then
       return 0
     fi
   fi
-  echo "Refusing purge target outside GoodVibes v4 allowlist: ${STATE_DIR}" >&2
-  exit 2
+  # The background service has never stored anything there, or the disk is away. Nothing is deleted then.
+  if [ -z "${GOODVIBES_HOME:-}" ] && ! has_data "${folder}"; then return 0; fi
+  echo "Refusing purge target outside GoodVibes v4 allowlist: ${folder}"
 }
 
 main "$@"

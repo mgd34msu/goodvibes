@@ -95,7 +95,7 @@ export const SETTINGS_SEARCH_INDEX: ReadonlyArray<{
 
 /** Only where there is something to choose. */
 export const COPIED_HOME_SEARCH: (typeof SETTINGS_SEARCH_INDEX)[number] = {
-  section: 'diagnostics', title: 'Copied installation', keywords: 'copy copied clone installation both computers schedules watches chat listeners stop start here',
+  section: 'diagnostics', title: 'Copied installation', keywords: 'copy copied clone installation both computers assistant schedules watches chat listeners stop start here',
 };
 
 export interface ModuleEntry {

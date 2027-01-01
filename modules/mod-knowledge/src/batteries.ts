@@ -47,40 +47,6 @@ export const scopeSelectionBattery = defineBattery({
   ],
 });
 
-export const extractionReadabilityBattery = defineBattery({
-  name: 'engine.knowledge.extraction-readability',
-  version: 1,
-  description: 'Judges whether extracted web/document text is clean readable content vs navigation/paywall/cookie-banner junk.',
-  accuracyFloor: 0.9,
-  items: {
-    readable: yesNo(
-      'Does `excerpt` contain substantive, readable article/documentation content rather than mostly cookie banners, login walls, nav chrome, or garbled boilerplate?',
-      STAKES_BANDS.low.yesNo,
-    ),
-  },
-  fixtures: [
-    { name: 'real docs excerpt', state: { excerpt: 'SQLite WAL mode allows concurrent readers while a single writer appends frames to the -wal file.' }, expect: { readable: 'yes' } },
-    { name: 'cookie wall', state: { excerpt: 'We value your privacy. Accept All Cookies | Reject All | Manage Preferences | Sign In' }, expect: { readable: 'no' } },
-  ],
-});
-
-export const htmlContentBattery = defineBattery({
-  name: 'engine.knowledge.html-content',
-  version: 1,
-  description: 'Judges whether an extracted HTML block belongs to the main content body vs sidebar/ad/footer boilerplate.',
-  accuracyFloor: 0.9,
-  items: {
-    main_content: yesNo(
-      'Is this HTML text block part of the primary document body rather than navigation, ads, cookie notices, or footer links?',
-      STAKES_BANDS.low.yesNo,
-    ),
-  },
-  fixtures: [
-    { name: 'article paragraph', state: { tag: 'article', text: 'To configure bubblewrap isolation, pass useBubblewrap: true to wrapContainedCommand.' }, expect: { main_content: 'yes' } },
-    { name: 'footer chrome', state: { tag: 'footer', text: 'Copyright 2026 Example Inc. Terms | Privacy | Careers | Sitemap' }, expect: { main_content: 'no' } },
-  ],
-});
-
 export const contentRankBattery = defineBattery({
   name: 'engine.knowledge.content-rank',
   version: 1,
@@ -107,8 +73,6 @@ export const contentRankBattery = defineBattery({
 export const knowledgeDecisionBatteries = [
   entityAliasBattery,
   scopeSelectionBattery,
-  extractionReadabilityBattery,
-  htmlContentBattery,
   contentRankBattery,
 ] as const;
 

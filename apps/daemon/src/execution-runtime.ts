@@ -720,6 +720,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         for (const r of cleanupRes.removed) {
           removedWorktreePaths.push(r.removedWorktreePath);
         }
+        if (cleanupRes.removed.length > 0) void daemon.codeIndexes.removeGone().catch(() => {});
         if (forceDelete && cleanupRes.skipped.length > 0) {
           const detail = cleanupRes.skipped.map((s) => `${s.worktreePath}: ${s.reason}`).join('; ');
           throw new Error(`Failed to remove managed worktree(s): ${detail}`);

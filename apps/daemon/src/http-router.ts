@@ -34,7 +34,7 @@ import {
   type HttpRouterState,
 } from './http/shared.ts';
 import { heldForSlowClient, keptWhileRead } from './http/response-backpressure.ts';
-import { pageAddress, pageHeaders, withFirstScript } from './http/web-page.ts';
+import { answerWithoutWebApp, pageAddress, pageHeaders, withFirstScript } from './http/web-page.ts';
 import { createWebhookRouteHandlers } from './http/webhooks.ts';
 import { endExpiredMcpSignIns, refusalText } from './mcp-sign-ins.ts';
 import { PREVIEW_PAGE_PATH } from './preview-tunnel.ts';
@@ -632,7 +632,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       return withCors(Response.json({ ok: false, code: 'NOT_FOUND', message: `Unknown API route: ${url.pathname}` }, { status: 404 }));
     }
     return serveWebDistStatic(req, httpCtx, url, isRelayedContext)
-      .then((page) => page ?? new Response('Not Found', { status: 404 }));
+      .then((page) => page ?? answerWithoutWebApp(req));
   };
 
   /** Whether a request can only be for a file of the web app: nothing that does something is there. */

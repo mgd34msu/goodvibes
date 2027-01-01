@@ -708,63 +708,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     return models;
   };
 
-  const discoverModelsViaLegacyRpcs = async (curModel: string | undefined): Promise<{ models: ModelCatalogEntry[]; discoveredCount: number }> => {
-    const provRes = await tui.client.call<{
-      providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; localOnly?: boolean; defaultModels?: string[] }>;
-    }>('providers.list', {}).catch(() => ({ providers: [] }));
-    const configuredProviders = provRes.providers.filter((p) => p.configured);
-    const discoveredByProv = new Map<string, string[]>();
-    let discoveredCount = 0;
-    await Promise.all([
-      ...configuredProviders.map(async (p) => {
-        const res = await tui.client.call<{ models?: string[] }>('providers.discoverModels', { providerId: p.id }).catch(() => null);
-        if (res && Array.isArray(res.models) && res.models.length > 0) {
-          discoveredByProv.set(p.id, res.models);
-          discoveredCount += 1;
-        }
-      }),
-      tui.client.call<{ runtimes?: Array<{ id: string; reachable: boolean; models: string[] }> }>('providers.discoverLocal', { timeoutMs: 1200 })
-        .then((loc) => {
-          for (const rt of loc?.runtimes ?? []) {
-            if (rt.reachable && Array.isArray(rt.models) && rt.models.length > 0) {
-              discoveredByProv.set(rt.id, rt.models);
-              discoveredCount += 1;
-            }
-          }
-        })
-        .catch(() => {}),
-    ]);
-    const models: ModelCatalogEntry[] = [];
-    const seen = new Set<string>();
-    for (const p of provRes.providers) {
-      const liveIds = discoveredByProv.get(p.id) ?? [];
-      // Its own list says exactly which models there are.
-      const combined = [...new Set(liveIds.length > 0 ? liveIds : p.defaultModels ?? [])];
-      for (const raw of combined) {
-        const qualified = raw.toLowerCase().startsWith(`${p.id.toLowerCase()}/`) ? raw : `${p.id}/${raw}`;
-        const key = qualified.toLowerCase();
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const isLive = liveIds.includes(raw) || liveIds.includes(qualified);
-        models.push({
-          id: qualified,
-          provider: p.id,
-          family: qualified.split(/[-/]/)[1] ?? p.id,
-          pricingTier:
-            p.id === 'openai-codex' || p.id === 'github-copilot' || p.id === 'qwen-token-plan' || p.id === 'xiaomi-token-plan' || p.id === 'zai-coding' || p.id === 'kimi-code' || p.id === 'opencode-go'
-              ? 'subscription'
-              : p.localOnly || p.id === 'ollama' || p.id === 'lm-studio' || p.id === 'lmstudio' || p.id === 'llama-cpp' || p.id === 'sglang' || p.id === 'vllm'
-                ? 'free'
-                : 'paid',
-          source: isLive ? 'live' : 'builtin',
-          available: p.configured || isLive,
-          ...(qualified === curModel ? { isCurrent: true } : {}),
-        });
-      }
-    }
-    return { models, discoveredCount };
-  };
-
   const triggerModelWorkspaceRefresh = (
     wm: Extract<ActiveWorkspaceModal, { kind: 'model' }>,
     force: boolean,
@@ -782,7 +725,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     wm.statusNotice = force ? '⟳ Asking the providers for their models…' : undefined;
     renderNow();
     void tui.client.call<RpcModelCatalogResponse>('models.refresh', { force })
-      .then(async (res) => {
+      .then((res) => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
         const curModel = chosenIn(wm);
         if (res && Array.isArray(res.models) && res.models.length > 0) {
@@ -800,33 +743,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           }
           return;
         }
-        // Running daemon may predate `models.refresh` — fall back to `providers.discoverModels` directly
-        const fallback = await discoverModelsViaLegacyRpcs(curModel);
-        if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
-        if (fallback.models.length > 0) {
-          showModels(wm, { models: fallback.models });
-          wm.lists = { fetchedAt: Date.now() };
-        }
-        if (force) {
-          wm.statusNotice = fallback.discoveredCount > 0
-            ? doneNotice(`${fallback.models.length} models`)
-            : failedNotice('No provider gave its models.');
-        }
+        if (force) wm.statusNotice = failedNotice('No provider gave its models.');
       })
-      .catch(async (err) => {
+      .catch((err: unknown) => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
-        if (isUnknownMethod(err)) {
-          const fallback = await discoverModelsViaLegacyRpcs(chosenIn(wm));
-          if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
-          if (fallback.models.length > 0) {
-            showModels(wm, { models: fallback.models });
-            wm.lists = { fetchedAt: Date.now() };
-          }
-          wm.statusNotice = fallback.discoveredCount > 0
-            ? doneNotice(`${fallback.models.length} models. ${OLDER_SERVICE}`)
-            : failedNotice(OLDER_SERVICE);
-          return;
-        }
         const isEmpty = wm.models.every((m) => m.isUnlisted);
         if (force || isEmpty) wm.statusNotice = failure(whyNotLoaded(err), `The models could not be ${isEmpty ? 'loaded' : 'refreshed'}`);
       })

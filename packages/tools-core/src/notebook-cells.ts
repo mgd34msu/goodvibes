@@ -2,7 +2,7 @@
  * The cells of a Jupyter notebook, and where the source of each stands in the file. An edit writes only that anew: every program saves
  * numbers, letters and lines in its own way, and what the edit isn't about stays as it was saved.
  */
-import type { NewText } from './edit-line-breaks.ts';
+import { withPlainBreaks, type NewText } from './edit-line-breaks.ts';
 
 /** A value in an object or array, from its first sign to behind its last one. */
 interface Part {
@@ -123,6 +123,17 @@ export class Notebook {
     this.cells = this.inFile;
     this.colon = text.slice(endOfString(text, cells.from), cells.start);
     this.space = this.colon.endsWith(' ') ? ' ' : '';
+  }
+
+  /** The line of the file, from 1, for a place in the source of a cell. That counts every line break as one sign. */
+  lineInFile(index: number, at: number): number {
+    const { lines = [], place, start = 0 } = this.inFile[index] ?? {};
+    let behind = 0;
+    const line = lines.find((one) => (behind += withPlainBreaks(String(valueOf(this.text, one))).length) > at) ?? lines.at(-1);
+    const end = (line ?? place)?.start ?? start;
+    let number = 1;
+    for (let found = this.text.indexOf('\n'); found >= 0 && found < end; found = this.text.indexOf('\n', found + 1)) number += 1;
+    return number;
   }
 
   /** The file with other sources in these cells. */

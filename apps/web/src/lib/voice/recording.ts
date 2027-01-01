@@ -42,8 +42,10 @@ export const canRecord = (): boolean => selectSupportedAudioMimeType() !== undef
 /** What hands the sound of the microphone to the page. */
 export const soundReaderUrl = async (): Promise<string> => (await import('./sound-reader.worklet.ts?worker&url')).default;
 
-// What is said after a wake phrase follows it at once, so what records it is here before
-if (selectSupportedAudioMimeType() === undefined && readsSound()) void soundReaderUrl().then((url) => fetch(url)).catch(() => {});
+/** What is said after a wake phrase follows it at once, so what records it is here before. */
+export const fetchSoundReader = (): void => { if (readsSound()) void soundReaderUrl().then((url) => fetch(url)).catch(() => {}); };
+
+if (selectSupportedAudioMimeType() === undefined) fetchSoundReader();
 
 /** Waits for the connection, however long it is gone, or until `stop`. */
 export const untilConnected = (client: GoodVibesClient, stop?: AbortSignal): Promise<void> => new Promise((resolve) => {
@@ -320,17 +322,19 @@ interface Task {
   readonly onBegun: () => void;
   /** It also ends when nothing more is said. */
   readonly untilQuiet: boolean;
+  /** What writes it down reads no files of a browser. */
+  readonly isPlain: boolean;
 }
 
 /** Records until `stop`. Gives back why it ended before that, if it did. Throws when it can't begin. */
 export function recordInto(sent: SentRecording, task: Task): Promise<string | undefined> {
-  const wanted = selectSupportedAudioMimeType();
+  const wanted = task.isPlain && readsSound() ? undefined : selectSupportedAudioMimeType();
   return wanted === undefined ? recordSound(sent, task) : recordFiles(sent, task, wanted);
 }
 
 /**
- * For a browser that records neither WebM nor Ogg. What it makes instead some speech services can't read, but plain
- * sound they all do.
+ * For a speech service that reads only that, and for a browser that records neither WebM nor Ogg: what it makes instead
+ * some services can't read, but plain sound they all do.
  */
 async function recordSound(sent: SentRecording, { stream, stop, onBegun, untilQuiet }: Task): Promise<string | undefined> {
   let context: AudioContext | undefined;
@@ -341,9 +345,9 @@ async function recordSound(sent: SentRecording, { stream, stop, onBegun, untilQu
   };
   let reader: AudioWorkletNode;
   try {
-    const opened = new AudioContext({ sampleRate: PCM_RATE });
+    // At the rate of the sound card, as Firefox takes no microphone for another one. The reader makes `PCM_RATE` of it
+    const opened = new AudioContext();
     context = opened;
-    if (opened.sampleRate !== PCM_RATE) throw new Error('This browser can\'t record what you say');
     await opened.audioWorklet.addModule(await soundReaderUrl());
     reader = new AudioWorkletNode(opened, 'sound-reader', { channelCount: 1, channelCountMode: 'explicit' });
     // Some browsers only run what leads to the speakers. It gives them silence

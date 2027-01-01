@@ -69,7 +69,10 @@ const LEVEL_NAMES: Readonly<Record<string, string>> = {
   ultra: 'Ultra',
 };
 
-export const thinkingLevelName = (level: string): string => LEVEL_NAMES[level] ?? level;
+/** The levels the programs themselves have. ACP agents, and models set up in OpenCode, can have others. */
+export const NAMED_THINKING_LEVELS: readonly string[] = Object.keys(LEVEL_NAMES);
+
+export const thinkingLevelName =(level: string): string => LEVEL_NAMES[level] ?? level;
 
 /** The thinking levels of a model as an option; without any level there is none. */
 export function thinkingOption(

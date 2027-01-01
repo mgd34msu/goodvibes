@@ -112,7 +112,7 @@ export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-fil
 export * from './pdf-pages.ts';
 export { beginningOfFile, bytesOfFile, countLines, readTextPart, type TextPart } from './large-file-reader.ts';
 export { asAttachment, attachedAs, findNamedFile, sameFileAs, whyUnreadable, type NamedFile } from './mentioned-file.ts';
-export { inspectWorkspacePath, realPathOf, shownPlace, whyNotBehindLinks, type BehindLinks } from './symlink-paths.ts';
+export { inspectWorkspacePath, placeBehindLinks, realPathOf, shownPlace, whyNotBehindLinks, type BehindLinks } from './symlink-paths.ts';
 export { ChangedMeanwhile, changeFile, lookAtChange, NotChanged, whyTooLarge, type FileToChange, type HowToChange } from './atomic-file-edit.ts';
 export type { EditInput, FileChange, MultiEditInput, WriteInput } from './file-edit-bytes.ts';
 export type { FileOfConversation, SessionFiles } from './local-read-files.ts';
@@ -126,7 +126,8 @@ export { readWebPage } from './web-page.ts';
 export { SEARCH_KEYS } from './web-search.ts';
 export { fromColumn, MAX_READ_OUTPUT_CHARS, rangeOf, showFolder, type ReadInput, type SomeLines } from './text-lines.ts';
 
-export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
+export { jsonSchemaToGeminiSchema } from './gemini-schema.ts';
+export { withoutNull, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 export * from './batteries.ts';
 export * from './edit-match.ts';
 export * from './auto-repair.ts';
@@ -140,6 +141,8 @@ export * from './code-index/sqlite-vec-loader.ts';
 export * from './code-index/embeddings.ts';
 export * from './code-index/chunking.ts';
 export * from './code-index/store.ts';
+export { diskOf, isFolderGone } from './code-index/disk-of-folder.ts';
+export { deleteCodeIndex, folderOfCodeIndex } from './code-index/index-thread.ts';
 export * from './code-index/multi-root.ts';
 export * from './code-index/entry-embeddings.ts';
 export { wordsInText } from './code-index/match-excerpt.ts';
@@ -154,6 +157,7 @@ export { readMcpToolResult, type McpToolResult } from './mcp/tool-result.ts';
 export * from './quickjs-module.ts';
 export * from './plugins/trust.ts';
 export * from './plugins/bundles.ts';
+export * from './plugins/catalog-rules.ts';
 export { removePluginFolders } from './plugins/plugin-folders.ts';
 export * from './plugins/sandbox-worker.ts';
 export * from './plugins/runtime-host.ts';
@@ -374,6 +378,8 @@ export interface ToolRunOutput {
   readonly shown?: ToolOutput | undefined;
   /** The call was stopped, and that has ended no work: this says what goes on. */
   readonly hasOnlyWaited?: boolean | undefined;
+  /** How the agent can go on with a call that was cut off. It hears of it also when it gets nothing else of a stopped call. */
+  readonly howToGoOn?: string | undefined;
 }
 
 export type ToolExposure = 'direct' | 'codemode';
@@ -413,6 +419,7 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly hostOf?: ModuleToolRegistration['hostOf'];
   /** Whether this call only runs with `confirmedByUser`. */
   readonly needsUser?: ModuleToolRegistration['needsUser'];
+  readonly actsOn?: ModuleToolRegistration['actsOn'];
   /** Whether it only looks at a call of the same reply that goes on beside, or ends it. That counts as reading. */
   isAboutOwnCall?(input: TInput, calls: CallsBeside): boolean;
   /** Finds out what only another computer knows, so that the call is described and judged by it. The call does without when it fails. */
@@ -495,6 +502,8 @@ interface BackgroundProcessRecord {
   readonly output: JoinedOutput;
   readonly exitCode: null;
   stopping: boolean;
+  /** Its session is gone, and nobody can ask for its output any more. */
+  isForgotten: boolean;
   readonly sandboxedWithBwrap: boolean;
   readonly processesAbove: number;
   readonly mark: ProgramMark;
@@ -503,9 +512,14 @@ interface BackgroundProcessRecord {
 /** What is left of a command in the background that has ended. */
 interface EndedProcessRecord extends Pick<BackgroundProcessRecord, 'id' | 'sessionId' | 'command'> {
   readonly exitCode: number;
+  readonly isStopped: boolean;
   /** What it has put out, or the file that holds it. */
   readonly output: string | { readonly file: string };
+  /** The agent has read all of its output. */
+  isRead: boolean;
 }
+
+const stateOfEnded = ({ isStopped, exitCode }: EndedProcessRecord): string => (isStopped ? 'stopped' : `exit ${exitCode}`);
 
 function outputOfEnded({ output }: EndedProcessRecord): string {
   if (typeof output === 'string') return output;
@@ -551,8 +565,8 @@ export class CoreToolSessionState {
   }
 
   /** It stays in the list until the agent takes it out or the session is gone. */
-  keepEnded({ id, sessionId, command }: BackgroundProcessRecord, exitCode: number, output: string): void {
-    this.bgProcesses.set(id, { id, sessionId, command, exitCode, output });
+  keepEnded({ id, sessionId, command, stopping: isStopped }: BackgroundProcessRecord, exitCode: number, output: string): void {
+    this.bgProcesses.set(id, { id, sessionId, command, exitCode, isStopped, output, isRead: false });
     let chars = 0;
     for (const ended of [...this.bgProcesses.values()].reverse()) {
       if (ended.exitCode === null || typeof ended.output !== 'string') continue;
@@ -594,8 +608,12 @@ export class CoreToolSessionState {
 
   private endBackground(isMeant: (rec: BackgroundProcessRecord | EndedProcessRecord) => boolean): void {
     for (const rec of [...this.bgProcesses.values()].filter(isMeant)) {
-      if (rec.exitCode === null) terminateBgProcess(rec);
-      else this.forgetEnded(rec);
+      if (rec.exitCode !== null) {
+        this.forgetEnded(rec);
+        continue;
+      }
+      rec.isForgotten = true;
+      terminateBgProcess(rec);
     }
   }
 }
@@ -910,7 +928,7 @@ export function createBuiltinCoreTools(options?: {
       path: z.string().min(1).describe('File path inside workspace'),
       target: z.string().min(1).optional().describe('Existing text/pattern to find (optional when find_base64 or cellIndex is provided)'),
       find_base64: z.string().optional().describe('Base64-encoded find text (wins over target; refused if both are given and disagree)'),
-      replacement: z.string().optional().describe('Replacement text (defaults to empty string to delete match)'),
+      replacement: z.string().optional().describe('Replacement text (defaults to empty string to delete match). In regex mode `$1` is what the first group matched, `$0` the whole match, and `$$` a dollar sign'),
       replace_base64: z.string().optional().describe('Base64-encoded replacement text'),
       replaceAll: z.boolean().optional().describe('Set true to replace all occurrences when target appears multiple times'),
       occurrence: z.union([z.enum(['first', 'last', 'all']), z.number().int().positive()]).optional().describe('Target occurrence selector'),
@@ -1225,9 +1243,10 @@ export function createBuiltinCoreTools(options?: {
         };
       }
       if (res.exitCode !== 0 || res.timedOut) {
-        const netHint = containment.isolateNetwork
+        // Who asked for it only has to leave it out, unless the session has no network anyway.
+        const netHint = !containment.isolateNetwork ? '' : resolveToolContainment(ctx, {}).isolateNetwork
           ? ` [Network isolated: this command ran offline because network isolation is active. Ask the owner to approve once with network, or widen the session security posture to allow network persistently.]`
-          : '';
+          : ' [It ran without network, as you asked with isolateNetwork.]';
         return {
           ok: false,
           output: rendered,
@@ -1356,14 +1375,17 @@ export function createBuiltinCoreTools(options?: {
         id: z.string().optional(),
         text: z.string().min(1),
         status: z.enum(['pending', 'in_progress', 'done']),
-      })).optional(),
+      })).optional().describe('The whole checklist, needed for action="set". An empty list empties it'),
     }),
     describeActivity(input) {
       return input.action === 'set' ? { label: 'Updating the plan', amongOthers: 'alone' } : { label: 'Reading the plan' };
     },
     async execute(input, ctx) {
       if (input.action === 'set') {
-        const items: TodoItem[] = (input.items ?? []).map((it, idx) => ({
+        if (input.items === undefined) {
+          return { ok: false, output: '', error: 'Nothing was changed: `items` is missing, which "set" needs. Pass the whole checklist, or an empty list to empty it.' };
+        }
+        const items: TodoItem[] = input.items.map((it, idx) => ({
           id: it.id?.trim() || `t_${idx + 1}`,
           text: it.text.trim(),
           status: it.status,
@@ -1383,7 +1405,7 @@ export function createBuiltinCoreTools(options?: {
     inputSchema: z.object({
       action: z.enum(['write', 'read', 'list']),
       name: z.string().optional().describe('Artifact filename (letters, numbers, ., _, -)'),
-      content: z.string().optional(),
+      content: z.string().optional().describe('The whole text, needed for action="write". An empty text makes the file empty'),
     }),
     describeActivity(input) {
       return { label: `Artifact ${input.action}${input.name ? ` ${input.name}` : ''}`, detail: input.name };
@@ -1439,6 +1461,9 @@ export function createBuiltinCoreTools(options?: {
         }
         return { ok: true, output: (await whole()).toString('utf8'), summary: safeName };
       }
+      if (input.content === undefined) {
+        return { ok: false, output: '', error: `Nothing was written to "${safeName}": \`content\` is missing, which "write" needs. Pass the whole text, or an empty one to make the file empty.` };
+      }
       try {
         resolveMultiWorkspaceTarget(ctx, artifactRel, { requireWritable: true, actionLabel: 'write' });
       } catch (err) {
@@ -1446,7 +1471,7 @@ export function createBuiltinCoreTools(options?: {
       }
       try {
         await putFile(ctx, artifactRel, {
-          bytes: Buffer.from(input.content ?? ''), label: safeName, action: 'overwrite', signal: ctx.signal, found: undefined, isAnyway: true,
+          bytes: Buffer.from(input.content), label: safeName, action: 'overwrite', signal: ctx.signal, found: undefined, isAnyway: true,
         });
       } catch (err) {
         if (!(err instanceof NotChanged)) throw err;
@@ -1487,7 +1512,7 @@ export function createBuiltinCoreTools(options?: {
       if (input.action === 'list') {
         const owned = [...bgProcesses.values()].filter((p) => p.sessionId === ctx.sessionId);
         const lines = owned.map((p) => {
-          const state = p.exitCode === null ? (p.stopping ? 'stopping' : 'running') : `exit ${p.exitCode}`;
+          const state = p.exitCode === null ? (p.stopping ? 'stopping' : 'running') : stateOfEnded(p);
           return `${p.id} [${state}] ${p.command}`;
         });
         for (const { callId, toolName, label, startedAt } of ctx.callsBeside?.list() ?? []) {
@@ -1503,7 +1528,10 @@ export function createBuiltinCoreTools(options?: {
         if (!rec || rec.sessionId !== ctx.sessionId) return { ok: false, output: '', error: `Unknown background process: ${input.id ?? ''}` };
         // What the process says it has written has to be there for the next tool.
         carryOverNewFiles();
-        if (rec.exitCode !== null) return { ok: true, output: outputOfEnded(rec) || '(no output)', summary: `exit ${rec.exitCode}` };
+        if (rec.exitCode !== null) {
+          rec.isRead = true;
+          return { ok: true, output: outputOfEnded(rec) || '(no output)', summary: stateOfEnded(rec) };
+        }
         await rec.output.settled();
         return { ok: true, output: rec.output.text() || '(no output yet)', summary: rec.stopping ? 'stopping' : 'running' };
       }
@@ -1513,10 +1541,12 @@ export function createBuiltinCoreTools(options?: {
         const rec = input.id ? bgProcesses.get(input.id) : undefined;
         if (!rec || rec.sessionId !== ctx.sessionId) return { ok: false, output: '', error: `Unknown background process: ${input.id ?? ''}` };
         if (rec.exitCode !== null) {
+          const unread = rec.isRead ? '' : outputOfEnded(rec);
           sessionState.forgetEnded(rec);
-          return { ok: true, output: `Stopped background process ${rec.id}`, summary: rec.id };
+          const isOver = `${rec.id} is over already (${stateOfEnded(rec)}), and no longer in the list.`;
+          return { ok: true, output: unread ? `${isOver} This is what it had put out:\n${unread}` : isOver, summary: rec.id };
         }
-        // Kill the entire process group with SIGKILL escalation; it stays in the list until the child actually exits
+        // Its whole group, and with SIGKILL when that isn't enough.
         terminateBgProcess(rec);
         return { ok: true, output: `Stopping background process ${rec.id}`, summary: rec.id };
       }
@@ -1620,6 +1650,7 @@ export function createBuiltinCoreTools(options?: {
         output,
         exitCode: null,
         stopping: false,
+        isForgotten: false,
         sandboxedWithBwrap: wrapped.sandboxedWithBwrap,
         processesAbove: wrapped.processesAbove,
         mark,
@@ -1655,7 +1686,7 @@ export function createBuiltinCoreTools(options?: {
         }
         await output.finish();
         activeBgProcessesGlobal.delete(rec);
-        if (rec.stopping) bgProcesses.delete(rec.id);
+        if (rec.isForgotten) bgProcesses.delete(rec.id);
         else sessionState.keepEnded(rec, code, output.text());
       });
       const bgWarning =
@@ -1899,6 +1930,7 @@ export class ToolRegistry {
       ...(reg.whyWithheld ? { whyWithheld: reg.whyWithheld } : {}),
       hostOf: reg.hostOf,
       needsUser: reg.needsUser,
+      actsOn: reg.actsOn,
       describeActivity: (input, { sessionId, workspaceRoot, ...actCtx } = {}) => {
         const path = reg.writesPath ? (input as { readonly path?: unknown }).path : undefined;
         const findFile = (name: string): FoundFile | undefined => (sessionId === undefined || workspaceRoot === undefined ? undefined

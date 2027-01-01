@@ -292,7 +292,7 @@ export class PreviewGates {
       rawHost: url.hostname,
       servedPort: this.deps.getBoundPort(),
       managedPolicy: this.deps.managedPolicy,
-      isRelayed: login.isRelayed,
+      isRemoteAccess: login.isRemoteAccess,
     });
     if (!allowed.ok) throw new RefusedError('FORBIDDEN', allowed.message);
     const isSecure = url.protocol === 'https:';

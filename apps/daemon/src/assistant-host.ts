@@ -28,6 +28,7 @@ import { AssistantPlace } from './assistant-chat-placement.ts';
 import { readFromIn } from './assistant-sources.ts';
 import { AssistantWork, noteTextsRead } from './assistant-work.ts';
 import type { ChannelReplies } from './channel-replies.ts';
+import { assistantOf } from './cloned-install.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
@@ -53,7 +54,7 @@ export interface AssistantParts {
     'sink' | 'engine' | 'tools' | 'policy' | 'exposure' | 'live' | 'dataDir' | 'assistantMachines' | 'clusterBridges' | 'nativeDriver' | 'activeDriverSessions' | 'idleDriverSessions' | 'execution'
     | 'cutOffWork' | 'sessionWaits' | 'isUnattended' | 'worksByItself' | 'whenToolsReady' | 'onAssistantPart' | 'projectStands' | 'assistantCards'
     | 'modelChoices' | 'pluginHost' | 'programAccounts' | 'intoReplies' | 'daemonShutdownAbort' | 'fleet' | 'narrowSessionCeiling' | 'pausedFleetSessions'
-    | 'sessionMutationLocks' | 'programActivities' | 'agentChats'
+    | 'sessionMutationLocks' | 'programActivities' | 'agentChats' | 'copiedHome'
   >;
   readonly begin: DaemonTurnPipeline['spawnDelegatedSession'];
   readonly tellDevices: DaemonChannelBridge['dispatchScopedPush'];
@@ -257,8 +258,11 @@ export function assistantOptions(parts: AssistantParts): AssistantModuleOptions 
     clock: assistantClock(daemon),
     clockOfFiles: clockOfFiles(daemon.sink),
     host: (changed) => {
-      tellApps = changed;
-      return createHost(parts, changed);
+      tellApps = () => {
+        changed();
+        daemon.copiedHome.changed();
+      };
+      return createHost(parts, tellApps);
     },
     onReady: (made) => {
       daemon.live.assistantPlace?.dispose();
@@ -281,6 +285,7 @@ export function assistantOptions(parts: AssistantParts): AssistantModuleOptions 
       daemon.live.assistantAgents?.dispose();
       daemon.live.assistantAgents = assistant && new AssistantAgents(daemon, assistant, () => timeZoneOf(daemon), tellApps);
       daemon.onAssistantPart(place ?? undefined);
+      daemon.copiedHome.has('assistant', assistant && assistantOf(assistant, () => daemon.assistantMachines.where()?.isThisOne ?? true));
       place?.begin();
     },
     whenStarted: () => daemon.whenToolsReady([]),

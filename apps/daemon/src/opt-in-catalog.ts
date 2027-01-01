@@ -474,6 +474,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly onRemoteAccessReady?: ((svc: RemoteAccessService | null) => void) | undefined;
   readonly onCloudflareReady?: ((svc: CloudflareService | null) => void) | undefined;
   readonly onChannelsReady?: ((mgr: ChannelManager | null) => void) | undefined;
+  /** The channels the assistant may write to by itself, the ones that get everything first. */
+  readonly writesByItselfTo?: (() => readonly string[]) | undefined;
   readonly defaultRelayUrl?: (() => string | undefined) | undefined;
   readonly isRelayedCaller?: (() => boolean) | undefined;
   readonly getRelayReachabilitySnapshot?: (() => import('@goodvibes/mod-remote-access').RelayReachabilitySnapshot | null | undefined) | undefined;
@@ -485,6 +487,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly getClusterRoutes?: (() => unknown) | undefined;
   readonly onPeerLinksReady?: ((store: PeerLinkStore | null) => void) | undefined;
   readonly onDevicePaired?: (() => void) | undefined;
+  /** Why the link of a pairing code opens nothing in a browser. */
+  readonly whyNoWebApp?: (() => string | undefined) | undefined;
   /** Hears when devices came from another machine of the group, or were removed there. */
   readonly onDevicesOfGroup?: (() => void) | undefined;
   readonly onDeviceRevoked?: ((deviceId: string, authKind?: 'device' | 'peer') => void) | undefined;
@@ -523,7 +527,6 @@ export function createDefaultOptInCatalog(deps: {
   /** Says why a command is never run. `stop` ends a check that takes long, and then the command isn't run. */
   readonly isNeverRun?: ((command: string, workspaceRoot?: string, stop?: AbortSignal) => Promise<string | undefined>) | undefined;
   readonly isProgramNeverRun?: ((path: string) => boolean) | undefined;
-  readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   readonly requireOsContainment?: (() => boolean) | undefined;
   /** What the user's own hooks and triggers have as `/tmp`, see `sessionFolder`. Undefined where nothing may be written. */
   readonly commandFolder?: ((sessionId?: string) => string | undefined) | undefined;
@@ -1081,7 +1084,6 @@ export function createDefaultOptInCatalog(deps: {
         savedTexts,
         taintLedger: deps.taintLedger,
         judgmentPort: deps.judgmentPort,
-        runsWithoutAsking: deps.runsWithoutAsking,
         cardFieldGuard,
         startBrowserWhenNeeded: true,
         isNeverRun: deps.isProgramNeverRun,
@@ -1392,7 +1394,7 @@ export function createDefaultOptInCatalog(deps: {
         vaultSecretResolverAsync,
         outsideKey,
         secretStore: resolvedSecretPort,
-        warmSecrets: () => fetchKeys(deps.secretsStore, READ_AT_ONCE.channels),
+        writesByItselfTo: deps.writesByItselfTo,
         resolveHomeAssistantBaseUrl: () => savedAddress(deps.db, vaultSecretResolver(SAVED_ADDRESS)),
         onInboundMessage: deps.onChannelInbound,
         onMessagesLeftOut: deps.onChannelMessagesLeftOut,
@@ -1785,6 +1787,13 @@ export function createDefaultOptInCatalog(deps: {
                     try { deps.onDevicePaired?.(); } catch { /* ignore */ }
                     return res;
                   },
+                });
+                return;
+              }
+              if (reg.method === 'remote.pairingQr') {
+                ctx.registerRpc({
+                  ...reg,
+                  handler: async (input, call) => ({ ...(await reg.handler(input, call) as object), warning: deps.whyNoWebApp?.() }),
                 });
                 return;
               }

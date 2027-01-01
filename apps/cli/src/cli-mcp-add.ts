@@ -29,7 +29,7 @@ interface Wanted {
   readonly secrets: readonly Secret[];
 }
 
-function readWanted(args: readonly string[]): Wanted | { readonly problem: string } {
+function readWanted(args: readonly string[], isChange: boolean): Wanted | { readonly problem: string } {
   const variables = new Map<string, Secret | { value: string; isShown: true } | null>();
   const secrets: Secret[] = [];
   let id: string | undefined;
@@ -87,7 +87,7 @@ function readWanted(args: readonly string[]): Wanted | { readonly problem: strin
     }
   }
   if (id === undefined) return { problem: 'Which server?' };
-  if (header !== undefined && !key) return { problem: '--header says where the key is sent; give the key with --key.' };
+  if (header !== undefined && (key === null || (!key && !isChange))) return { problem: '--header says where the key is sent; give the key with --key.' };
   return { id, address, command, isSse, project, key, header, variables, secrets };
 }
 
@@ -126,11 +126,11 @@ export async function handleMcpAddCommand(input: {
   const { parsed, cwd, client, out, errOut } = input;
   const isChange = parsed.subArgs[0] === 'change';
   const refuse = (problem: string): number => emitUsageError(`${problem} Usage: ${USAGE} (options: goodvibes mcp --help)`, parsed.output, out, errOut);
-  const wanted = readWanted(parsed.subArgs.slice(1));
+  const wanted = readWanted(parsed.subArgs.slice(1), isChange);
   if ('problem' in wanted) return refuse(wanted.problem);
   const { id, address, command, isSse, project, key, header, variables, secrets } = wanted;
   if (!isChange && !address && !command) return refuse('Give the address of the server, or the command that starts it.');
-  if (isChange && !address && !command && !isSse && !project && key === undefined && variables.size === 0) {
+  if (isChange && !address && !command && !isSse && !project && key === undefined && header === undefined && variables.size === 0) {
     return refuse('Say what is to change.');
   }
   if (secrets.some(({ value }) => value && !REFERENCE_RE.test(value))) {
@@ -154,7 +154,7 @@ export async function handleMcpAddCommand(input: {
     ...(command ? { command, ...(isChange ? {} : { cwd }) } : {}),
     ...(isSse ? { transport: 'sse' } : {}),
     ...(project === 'all' ? { project: '' } : project === 'this' || !isChange ? { project: cwd } : {}),
-    ...(key === undefined ? {} : { key: key && { value: key.value, ...(header ? { header } : {}) } }),
+    ...(key === undefined && !header ? {} : { key: key === null ? null : { ...(key ? { value: key.value } : {}), ...(header ? { header } : {}) } }),
     ...(variables.size > 0
       ? { variables: Object.fromEntries([...variables].map(([name, one]) => [name, one && { value: one.value, ...('isShown' in one ? { isShown: true } : {}) }])) }
       : {}),

@@ -1,4 +1,3 @@
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import {
   assertAddresses, hasToLookLike, KEEPS_NO_KEYS, SignInNeededError, type ModuleContext, type SecretChanges,
@@ -60,7 +59,6 @@ const MATTERMOST_CHANNEL_ID_RE = /^[a-z0-9]{16,64}$/i;
 const IRC_CHANNEL_RE = /^[#&][^\s,]{1,199}$/u;
 const IRC_NICK_RE = /^[A-Za-z_][A-Za-z0-9_[\]\\`^{}|-]{0,31}$/;
 const IRC_CONTROL_RE = /[\r\n\0\x01-\x1f\x7f]/;
-const HEX_64_RE = /^[0-9a-f]{64}$/i;
 /** The most that a post holds there, and what a longer one of a webhook is split into. */
 const MATTERMOST_CHARS = 16_383;
 /** An event may have 65,536 bytes with everything the server adds. */
@@ -242,70 +240,6 @@ export function validateExtendedChannelTarget(
   const parsed = parseIrcTarget(trimmed);
   const nickQs = parsed.nick !== 'goodvibes' ? `?nick=${encodeURIComponent(parsed.nick)}` : '';
   return `ircs://${parsed.host}:${parsed.port}/${encodeURIComponent(parsed.channel)}${nickQs}`;
-}
-
-/**
- * Verify Microsoft Teams outgoing webhook HMAC-SHA256 `Authorization: HMAC <base64>` header.
- */
-export function verifyTeamsWebhookSignature(
-  secret: string,
-  rawBody: string,
-  authorizationHeader: string,
-): boolean {
-  const cleanSecret = secret.trim();
-  const cleanHeader = authorizationHeader.trim();
-  if (!cleanSecret || !cleanHeader) return false;
-  if (!/^HMAC\s+/i.test(cleanHeader)) return false;
-  const providedB64 = cleanHeader.replace(/^HMAC\s+/i, '').trim();
-  if (!providedB64 || !/^[A-Za-z0-9+/]+=*$/.test(providedB64)) return false;
-  let secretKey: Buffer;
-  try {
-    const decoded = Buffer.from(cleanSecret, 'base64');
-    // Teams secrets are typically base64; fall back to UTF-8 bytes if not canonical base64
-    secretKey = decoded.length > 0 && decoded.toString('base64') === cleanSecret
-      ? decoded
-      : Buffer.from(cleanSecret, 'utf8');
-  } catch {
-    secretKey = Buffer.from(cleanSecret, 'utf8');
-  }
-  const expectedBuf = createHmac('sha256', secretKey).update(rawBody, 'utf8').digest();
-  const providedBuf = Buffer.from(providedB64, 'base64');
-  if (expectedBuf.length !== providedBuf.length) return false;
-  return timingSafeEqual(expectedBuf, providedBuf);
-}
-
-/**
- * Verify Mattermost webhook signature (either HMAC-SHA256 `sha256=<hex>` or constant-time token comparison).
- */
-export function verifyMattermostWebhookSignature(input: {
-  readonly secret: string;
-  readonly rawBody?: string | undefined;
-  readonly signatureHeader?: string | undefined;
-  readonly token?: string | undefined;
-}): boolean {
-  const cleanSecret = input.secret.trim();
-  if (!cleanSecret) return false;
-  if (input.signatureHeader !== undefined && input.signatureHeader.trim() !== '') {
-    if (typeof input.rawBody !== 'string') return false;
-    const cleanHeader = input.signatureHeader.trim();
-    const providedHex = cleanHeader.toLowerCase().startsWith('sha256=')
-      ? cleanHeader.slice('sha256='.length).trim()
-      : cleanHeader;
-    if (!HEX_64_RE.test(providedHex)) return false;
-    const expectedHex = createHmac('sha256', cleanSecret)
-      .update(input.rawBody, 'utf8')
-      .digest('hex');
-    const expectedBuf = Buffer.from(expectedHex, 'hex');
-    const providedBuf = Buffer.from(providedHex, 'hex');
-    if (expectedBuf.length !== providedBuf.length) return false;
-    return timingSafeEqual(expectedBuf, providedBuf);
-  }
-  if (input.token !== undefined && input.token.trim() !== '') {
-    const expectedDigest = createHash('sha256').update(cleanSecret, 'utf8').digest();
-    const providedDigest = createHash('sha256').update(input.token.trim(), 'utf8').digest();
-    return timingSafeEqual(expectedDigest, providedDigest);
-  }
-  return false;
 }
 
 function isAllowedTeamsBotFrameworkHost(hostname: string): boolean {
@@ -518,9 +452,7 @@ export interface ConfigureExtendedChannelsInput {
   readonly matrixAccessToken?: string | undefined;
   readonly teamsBotToken?: string | undefined;
   readonly teamsServiceUrl?: string | undefined;
-  readonly teamsWebhookSecret?: string | undefined;
   readonly mattermostToken?: string | undefined;
-  readonly mattermostWebhookSecret?: string | undefined;
   readonly ircPassword?: string | undefined;
   readonly ircServerUrl?: string | undefined;
   readonly ntfyAccessToken?: string | undefined;
@@ -560,9 +492,7 @@ export function configureExtendedChannelCredentials(
     assertWebAddress(url, TEAMS_SERVER[0]);
     return ownAddress(url, 'the Teams server', true).origin;
   });
-  take('TEAMS_WEBHOOK_SECRET', 'secret for Teams', input.teamsWebhookSecret);
   take('MATTERMOST_TOKEN', 'token for Mattermost', input.mattermostToken);
-  take('MATTERMOST_WEBHOOK_SECRET', 'secret for Mattermost', input.mattermostWebhookSecret);
   take('IRC_PASSWORD', 'password for IRC', input.ircPassword, (password) => assertNoIrcControlChars(password, 'password'));
   take(IRC_SERVER[1], 'IRC server', input.ircServerUrl, (url) => parsePinnedIrcServerOrigin(url).canonicalOrigin);
   take('NTFY_ACCESS_TOKEN', 'token for ntfy', input.ntfyAccessToken);
@@ -594,9 +524,7 @@ export function registerExtendedChannelRpcs(
       matrixAccessToken: z.string().min(1).max(4_096).optional(),
       teamsBotToken: z.string().min(1).max(4_096).optional(),
       teamsServiceUrl: z.string().min(1).max(2_048).optional(),
-      teamsWebhookSecret: z.string().min(1).max(4_096).optional(),
       mattermostToken: z.string().min(1).max(4_096).optional(),
-      mattermostWebhookSecret: z.string().min(1).max(4_096).optional(),
       ircPassword: z.string().min(1).max(4_096).optional(),
       ircServerUrl: z.string().min(1).max(2_048).optional(),
       ntfyAccessToken: z.string().min(1).max(4_096).optional(),
@@ -612,46 +540,6 @@ export function registerExtendedChannelRpcs(
         throw new Error(KEEPS_NO_KEYS);
       }
       return configureExtendedChannelCredentials(deps.secretStore, p);
-    },
-  });
-
-  ctx.registerRpc({
-    method: 'channels.teams.verifyWebhook',
-    riskClass: 'admin',
-    description: 'Verify Microsoft Teams Authorization: HMAC webhook signature using TEAMS_WEBHOOK_SECRET',
-    inputSchema: z.object({
-      rawBody: z.string(),
-      authorizationHeader: z.string().min(1),
-    }),
-    handler: async (p) => {
-      deps.assertOwnerSession();
-      const secret = await deps.lookupSecretAsync('TEAMS_WEBHOOK_SECRET');
-      if (!secret) return { valid: false };
-      return { valid: verifyTeamsWebhookSignature(secret, p.rawBody, p.authorizationHeader) };
-    },
-  });
-
-  ctx.registerRpc({
-    method: 'channels.mattermost.verifyWebhook',
-    riskClass: 'admin',
-    description: 'Verify Mattermost webhook HMAC-SHA256 signature or shared-secret token using MATTERMOST_WEBHOOK_SECRET',
-    inputSchema: z.object({
-      rawBody: z.string().optional(),
-      signatureHeader: z.string().optional(),
-      token: z.string().optional(),
-    }),
-    handler: async (p) => {
-      deps.assertOwnerSession();
-      const secret = await deps.lookupSecretAsync('MATTERMOST_WEBHOOK_SECRET');
-      if (!secret) return { valid: false };
-      return {
-        valid: verifyMattermostWebhookSignature({
-          secret,
-          rawBody: p.rawBody,
-          signatureHeader: p.signatureHeader,
-          token: p.token,
-        }),
-      };
     },
   });
 }

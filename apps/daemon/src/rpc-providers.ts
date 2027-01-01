@@ -38,9 +38,8 @@ import {
   SUBSCRIPTION_PROVIDERS,
   type ModelCatalogRecord,
 } from '@goodvibes/driver-native';
-import { endpointKind } from '@goodvibes/judgment';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
-import { assertWithinWorkspace, discoverLocalOpenAiRuntimes, ensurePrivateSafeTmpCwd, sessionFolder } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, ensurePrivateSafeTmpCwd, sessionFolder } from '@goodvibes/sandbox';
 import { canBeStoredAs } from '@goodvibes/secrets';
 import {
   canonicalizeMcpPinEndpoint,
@@ -82,6 +81,7 @@ import {
 import { pagesOf } from './mcp-pages.ts';
 import { mcpSignInKey, registerMcpSignInRpcs } from './mcp-sign-ins.ts';
 import { pinModels, pinnedModels, takeChosenModels, unpinModels } from './pinned-models.ts';
+import { PANEL_PLACE_FIELDS, placeOfPanel } from './plugin-panel-place.ts';
 import { askingDevice } from './rpc-program-sign-ins.ts';
 import {
   emitPluginChangedEvent,
@@ -691,7 +691,7 @@ export function registerProviderRpcs(
       headers: z.record(z.string(), z.string()).optional(),
       env: z.record(z.string(), z.string()).optional(),
       key: z.object({
-        value: z.string().describe('The key, or a reference to one, such as op://…'),
+        value: z.string().optional().describe('The key, or a reference to one, such as op://…; without it the saved key is sent in the header named here'),
         header: z.string().optional().describe('The header it is sent in; without one it is sent as "Authorization: Bearer …"'),
       }).nullable().optional().describe('Key for an address; null removes it. The other headers stay'),
       variables: z.record(z.string(), z.object({
@@ -974,8 +974,8 @@ export function registerProviderRpcs(
               ? `The MCP server "${p.id}" has neither an address nor a command. Add it again.`
               : `There is no MCP server "${p.id}".`);
           }
-          const resolvedHeaders = await resolveMcpRecordSecretRefs(secrets, p.id, parseSaved(secrets.get(`mcp.${p.id}.headers`)) ?? liveHeaders, 'header');
-          const resolvedEnv = await resolveMcpRecordSecretRefs(secrets, p.id, parseSaved(secrets.get(`mcp.${p.id}.env`)) ?? liveEnv, 'env');
+          const resolvedHeaders = await resolveMcpRecordSecretRefs(secrets, parseSaved(secrets.get(`mcp.${p.id}.headers`)) ?? liveHeaders, 'header');
+          const resolvedEnv = await resolveMcpRecordSecretRefs(secrets, parseSaved(secrets.get(`mcp.${p.id}.env`)) ?? liveEnv, 'env');
           const storedSignIn = storedMcpSignIn(secrets, () => mcpOAuthSecretKey(p.id));
           const savedOAuthToken = storedSignIn.load() ?? liveClient?.client.config.oauthToken;
           const requireOsContainment = policy.requiresOsContainment();
@@ -1247,11 +1247,14 @@ export function registerProviderRpcs(
     method: 'plugins.renderPanel',
     riskClass: 'read',
     description: 'Render a sandboxed plugin-registered UI panel',
-    inputSchema: z.object({ panelId: z.string().trim().min(1), width: z.number().int().min(10).max(400).optional(), height: z.number().int().min(4).max(200).optional() }),
+    inputSchema: z.object({
+      panelId: z.string().trim().min(1), width: z.number().int().min(10).max(400).optional(), height: z.number().int().min(4).max(200).optional(), ...PANEL_PLACE_FIELDS,
+    }),
     handler: async (p, call) => {
       const caller = assertPluginSurfaceCaller();
-      const rendered = await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24, undefined, call?.signal);
-      return cleanRpcOutputForPrincipal(sanitizeRenderedPanelForRpc(rendered, pluginHost.panelTables), caller);
+      const { workspaceRoot, worksIn } = placeOfPanel(daemon, p, caller);
+      const rendered = await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24, { workspaceRoot }, call?.signal);
+      return cleanRpcOutputForPrincipal({ ...sanitizeRenderedPanelForRpc(rendered, pluginHost.panelTables), worksIn }, caller);
     },
   });
 
@@ -1274,10 +1277,12 @@ export function registerProviderRpcs(
     method: 'plugins.invokePanelAction',
     riskClass: 'write',
     description: 'Invoke an interactive action on a sandboxed plugin-registered UI panel',
-    inputSchema: z.object({ panelId: z.string().trim().min(1), actionId: z.string().trim().min(1), payload: z.unknown().optional() }),
+    inputSchema: z.object({ panelId: z.string().trim().min(1), actionId: z.string().trim().min(1), payload: z.unknown().optional(), ...PANEL_PLACE_FIELDS }),
     handler: async (p, call) => {
-      assertPluginSurfaceCaller();
-      const invoked = await pluginHost.invokePanelAction(p.panelId, p.actionId, p.payload, undefined, call?.signal);
+      const caller = assertPluginSurfaceCaller();
+      const isPlaceNamed = (p.sessionId ?? p.projectId ?? p.workspaceRoot) !== undefined;
+      const place = isPlaceNamed ? { workspaceRoot: placeOfPanel(daemon, p, caller).workspaceRoot } : undefined;
+      const invoked = await pluginHost.invokePanelAction(p.panelId, p.actionId, p.payload, place, call?.signal);
       const raw = invoked.result;
       const msg = typeof raw === 'string'
         ? raw
@@ -1438,94 +1443,6 @@ export function registerProviderRpcs(
       else unpinModels(daemon, models);
       if (chosen) takeChosenModels(daemon, chosen);
       return pinnedModels(sink);
-    },
-  });
-
-  ctx.registerRpc({
-    method: 'providers.discoverLocal',
-    riskClass: 'read',
-    description: 'Look for model servers on this computer, for the chat and for the decision model',
-    inputSchema: z.object({
-      timeoutMs: z.number().int().min(250).max(10_000).optional(),
-      includeDefaults: z.boolean().optional(),
-      extraEndpoints: z.array(z.object({
-        id: z.string().optional(),
-        displayName: z.string().optional(),
-        baseUrl: z.string().url(),
-      })).max(24).optional(),
-    }).optional(),
-    handler: async (p) => {
-      const caller = requestPrincipalStorage.getStore();
-      const isRestrictedDevice =
-        caller?.kind === 'guest'
-        || (caller?.kind === 'user' && !isAdminPrincipal(caller))
-        || (caller?.kind === 'device' && !caller.scopes.includes('admin') && !caller.scopes.includes('network'));
-      if (Array.isArray(p?.extraEndpoints) && p.extraEndpoints.length > 0 && isRestrictedDevice) {
-        throw notAllowed(whyNot(caller));
-      }
-      // Only include host-saved custom endpoints (`providers.localEndpoints` / `decision.baseUrl`)
-      // and host environment overrides for owner/admin/network callers.
-      const extraEndpoints: Array<{ readonly id?: string | undefined; readonly displayName?: string | undefined; readonly baseUrl: string }> = [
-        ...(p?.extraEndpoints ?? []),
-      ];
-      if (!isRestrictedDevice) {
-        const savedExtras = sink.getSetting<unknown>('providers.localEndpoints', []);
-        if (Array.isArray(savedExtras)) {
-          for (const entry of savedExtras) {
-            if (typeof entry === 'string' && entry.trim()) {
-              extraEndpoints.push({ baseUrl: entry.trim() });
-            } else if (entry && typeof entry === 'object' && typeof (entry as Record<string, unknown>)['baseUrl'] === 'string') {
-              const rec = entry as Record<string, unknown>;
-              extraEndpoints.push({
-                ...(typeof rec['id'] === 'string' ? { id: rec['id'] } : {}),
-                ...(typeof rec['displayName'] === 'string' ? { displayName: rec['displayName'] } : {}),
-                baseUrl: (rec['baseUrl'] as string).trim(),
-              });
-            }
-          }
-        }
-        if (live.currentDecisionTarget?.endpoint && endpointKind(live.currentDecisionTarget.endpoint) === 'local') {
-          extraEndpoints.push({
-            id: 'decision-target',
-            displayName: 'Configured Local Decision Target',
-            baseUrl: live.currentDecisionTarget.endpoint,
-          });
-        }
-      }
-      const discovered = await discoverLocalOpenAiRuntimes({
-        timeoutMs: p?.timeoutMs,
-        includeDefaults: p?.includeDefaults,
-        extraEndpoints,
-        ...(isRestrictedDevice ? { env: {} } : {}),
-      });
-      const secretValues = secrets.withoutServers(daemon.secretValuesProvider());
-      const sanitizeDiscoveredUrl = (rawUrl: string): string => {
-        try {
-          const parsed = new URL(rawUrl);
-          return redactLocalText(`${parsed.origin}${parsed.pathname}`, secretValues);
-        } catch {
-          return redactLocalText(rawUrl, secretValues);
-        }
-      };
-      const sanitizedRuntimes = discovered.map((rt) => {
-        const base = {
-          id: rt.id,
-          displayName: rt.displayName,
-          reachable: rt.reachable,
-          models: rt.models,
-          ...(rt.custom !== undefined ? { custom: rt.custom } : {}),
-        };
-        if (isRestrictedDevice) {
-          return base;
-        }
-        return {
-          ...base,
-          baseUrl: sanitizeDiscoveredUrl(rt.baseUrl),
-        };
-      });
-      return {
-        runtimes: redactValue(sanitizedRuntimes, 'local', { secretValues }),
-      };
     },
   });
 

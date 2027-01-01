@@ -10,6 +10,8 @@ import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } fro
 import { ONLY_NAMED, type CommandAccess, type FilesPlace } from './git-access.ts';
 import { addressOf, withOtherName, withUsualName, type ServerRepository } from './git-remotes.ts';
 import { wayTo, type WayTo } from './git-remote-config.ts';
+import { PushReport } from './git-push-report.ts';
+import { isNamedIn } from './no-proxy-list.ts';
 import { Arriving, LOOK_FOR_CONNECTION_MS, MAX_HEAD_BYTES } from './pinned-http-request.ts';
 import { lookUpForSocket } from './dns-lookup.ts';
 import {
@@ -24,6 +26,7 @@ export const FILES_HOST = 'lfs.goodvibes.invalid';
 const MOST_KEPT = 4 * 1024 * 1024;
 
 const READS = /^\/(?:HEAD|git-upload-(?:pack|archive)|objects\/(?:info\/(?:packs|alternates|http-alternates)|[0-9a-f]{2}\/[0-9a-f]{38,62}|pack\/pack-[0-9a-f]{40,64}\.(?:pack|idx)))$/;
+const PUSH = '/git-receive-pack';
 /** Behind the address of a repository, and behind that of a service for the files of Git LFS. Some servers take a "%2F" for a slash. */
 const FOR_FILES = /^(?:\.git)?\/info\/lfs\/(?:objects\/batch|locks(?:\/verify|\/[^/%]+\/unlock)?)$/;
 const OF_SERVICE = /^\/(?:objects\/batch|locks(?:\/verify|\/[^/%]+\/unlock)?)$/;
@@ -77,7 +80,7 @@ function restOf({ path, isForFiles }: ServerRepository, { pathname, search }: UR
     return { rest, isWrite: search === '?service=git-receive-pack', isAboutFiles: false };
   }
   if (FOR_FILES.test(rest)) return { rest, isWrite: false, isAboutFiles: true };
-  return search === '' && (rest === '/git-receive-pack' || READS.test(rest)) ? { rest, isWrite: rest === '/git-receive-pack', isAboutFiles: false } : undefined;
+  return search === '' && (rest === PUSH || READS.test(rest)) ? { rest, isWrite: rest === PUSH, isAboutFiles: false } : undefined;
 }
 
 /** To look at the locks is to read, and so is to ask before a push whether somebody else has locked something. */
@@ -117,10 +120,7 @@ export function proxyFor(url: URL, way?: WayTo): URL | undefined {
   const { env } = process;
   const said = way?.proxy ?? ((url.protocol === 'https:' ? env['https_proxy'] || env['HTTPS_PROXY'] : env['http_proxy']) || env['all_proxy'] || env['ALL_PROXY'] || '');
   if (said === '') return undefined;
-  const host = hostOf(url).toLowerCase();
-  const isDirect = (env['no_proxy'] || env['NO_PROXY'] || '').split(/[\s,]+/).map((entry) => entry.toLowerCase().replace(/^\*?\./, '').replace(/^\[|\]$/g, ''))
-    .some((entry) => entry === '*' || (entry !== '' && (host === entry || host.endsWith(`.${entry}`) || `${host}:${portOf(url)}` === entry)));
-  return isDirect ? undefined : new URL(said.includes('://') ? said : `http://${said}`);
+  return isNamedIn(env['no_proxy'] || env['NO_PROXY'] || '', url.hostname, portOf(url)) ? undefined : new URL(said.includes('://') ? said : `http://${said}`);
 }
 
 const decoded = (text: string): string => {
@@ -491,7 +491,6 @@ class Asking {
       const answer = await this.ask(asked, plan, kept, way, signIn);
       if (answer.status !== 401 || !signer) {
         if (signer && signIn.length > 0 && answer.status < 400) await access.wasTaken(signer, true);
-        if (repository && plan.rest === '/git-receive-pack' && answer.status < 300) access.hasPushedTo(repository);
         if (!repository && [401, 403, 404].includes(answer.status)) {
           access.tell(`${ONLY_NAMED} That leaves out ${url.origin}${url.pathname.replace(/(?:\.git)?\/(?:info\/(?:refs|lfs\/[^]*)|git-(?:upload|receive)-(?:pack|archive))$/, '')}.`);
         }
@@ -519,9 +518,12 @@ class Asking {
     const { url, repository, signsIn } = plan;
     const own = without(plan.headers ?? [], ANEW);
     const { length } = asked;
+    // `PushReport` reads the answer to a push as it is.
+    const isPush = repository !== undefined && plan.rest === PUSH;
     const headers: HeaderLines = [
       ['host', url.host],
-      ...without(repository ? asked.headers.filter(([name]) => HANDED_ON.has(name.toLowerCase())) : asked.headers, [...ANEW, ...own.map(([name]) => name.toLowerCase())]),
+      ...without(repository ? asked.headers.filter(([name]) => HANDED_ON.has(name.toLowerCase())) : asked.headers, [...ANEW, ...(isPush ? ['accept-encoding'] : []), ...own.map(([name]) => name.toLowerCase())]),
+      ...(isPush ? [['accept-encoding', 'identity'] as const] : []),
       ...own,
       ...(signsIn ? [...way.signedIn.headers, ...signIn] : []),
       ...(length === 'chunked' && !kept ? [['transfer-encoding', 'chunked'] as const] : length === undefined ? [] : [['content-length', String(kept?.length ?? length)] as const]),
@@ -565,7 +567,8 @@ class Asking {
     const { socket, answers } = opened;
     const isEmpty = method === 'HEAD' || status === 204 || status === 304;
     const size = lengthOfAnswer(headers);
-    const parts = isEmpty ? answers.bytes(0) : size === 'chunked' ? chunksOf(answers) : size === undefined ? answers.toTheEnd() : answers.bytes(size);
+    const coming = isEmpty ? answers.bytes(0) : size === 'chunked' ? chunksOf(answers) : size === undefined ? answers.toTheEnd() : answers.bytes(size);
+    const parts = repository && rest === PUSH && status < 300 ? new PushReport({ afterList: false }, () => access.hasPushedTo(repository)).of(coming) : coming;
     const encoding = headerOf(headers, 'content-encoding')?.toLowerCase();
     // Whatever repeats what it was asked with is read before it is handed on.
     const isRead = repository !== undefined && !isEmpty && (plan.isAboutFiles || status >= 400) && (encoding === undefined || encoding in UNPACK);

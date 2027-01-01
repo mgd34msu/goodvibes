@@ -195,6 +195,11 @@ export function handleWorkspaceModalKey(
       actions.renderNow();
       return;
     }
+    if (wm.kind === 'panels' && wm.pressedDanger && !(ev.ctrl && ev.name === 'c')) {
+      wm.pressedDanger = undefined;
+      actions.renderNow();
+      return;
+    }
     if (wm.kind === 'panels' && wm.formEditing && !(ev.ctrl && ev.name === 'c')) {
       wm.formEditing = false;
       actions.renderNow();

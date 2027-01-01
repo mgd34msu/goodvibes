@@ -1,18 +1,13 @@
-import { Suspense, useEffect, useRef, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { useEffect, useRef } from 'react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
-import { lazy } from '../lib/lazy-part.ts';
-import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
-import { ConfirmDialog } from './Overlays.tsx';
-import type { PluginPanelDangerRequest } from './PluginPanelRenderer.tsx';
-
-const OpenedPluginPanels = lazy(() =>
-  import('./PluginPanelRenderer.tsx').then((m) => ({ default: m.OpenedPluginPanels })),
-);
+import { panelPlaceOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
+import { OpenPluginPanel, PluginPanelChoice } from './PluginPanelsOnPage.tsx';
 
 export interface PluginPageViewProps {
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
+  /** The chat that is open. The pages work in its folder. */
+  readonly activeSessionId?: string | undefined;
   readonly activePluginPageKey: string;
   readonly onSelectPluginPageKey: (panelKey: string) => void;
   readonly onOpenPluginSettings?: (() => void) | undefined;
@@ -23,6 +18,7 @@ export function PluginPageView(props: PluginPageViewProps) {
   const {
     client,
     state,
+    activeSessionId,
     activePluginPageKey,
     onSelectPluginPageKey,
     onOpenPluginSettings,
@@ -33,15 +29,14 @@ export function PluginPageView(props: PluginPageViewProps) {
   const plugins = usePluginPanels({
     client,
     isShown: isConnected,
+    place: panelPlaceOf(state, { sessionId: activeSessionId }),
     wantedKey: activePluginPageKey,
     isPageFirst: true,
     width: 120,
     height: 40,
     onNotify,
   });
-  const { panels, openKey, panel, isLoading, error, refresh, invoke } = plugins;
-  const [confirmDanger, setConfirmDanger] = useState<PluginPanelDangerRequest | null>(null);
-  useEffect(() => () => setConfirmDanger(null), [client, openKey]);
+  const { panels, openKey, panel, isLoading } = plugins;
 
   const select = useRef(onSelectPluginPageKey);
   select.current = onSelectPluginPageKey;
@@ -60,33 +55,7 @@ export function PluginPageView(props: PluginPageViewProps) {
             </div>
           </div>
           <div className="gv-row" style={{ gap: 8, flexWrap: 'wrap' }}>
-            {panels !== undefined && panels.length > 0 && (
-              <select
-                data-opens-panel
-                aria-label="Page"
-                className="gv-select"
-                value={openKey}
-                onChange={(e) => onSelectPluginPageKey(e.target.value)}
-              >
-                {panels.map((p) => {
-                  const key = panelKeyOf(p);
-                  const slotTag = p.slot === 'page' || p.pageSlot === 'page' ? ' [page]' : '';
-                  return (
-                    <option key={key} value={key}>
-                      {p.title} ({p.pluginId}){slotTag}
-                    </option>
-                  );
-                })}
-              </select>
-            )}
-            <button
-              type="button"
-              className="gv-btn"
-              onClick={refresh}
-              disabled={!isConnected || isLoading}
-            >
-              <RefreshCw size={13} /> {isLoading && panel ? 'Refreshing…' : 'Refresh'}
-            </button>
+            <PluginPanelChoice plugins={plugins} isConnected={isConnected} onSelect={onSelectPluginPageKey} />
             {onOpenPluginSettings && (
               <button
                 type="button"
@@ -105,36 +74,8 @@ export function PluginPageView(props: PluginPageViewProps) {
           </div>
         )}
 
-        {isLoading && !panel && (
-          <div className="gv-card gv-muted">Loading the page…</div>
-        )}
-
-        {error && (
-          <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
-            {error}
-          </div>
-        )}
-
-        {(panel || Boolean(panels?.length)) && (
-          <Suspense fallback={panel && <div className="gv-card gv-muted">Loading the page…</div>}>
-            <OpenedPluginPanels plugins={plugins} client={client} onRequestDangerAction={setConfirmDanger} />
-          </Suspense>
-        )}
+        <OpenPluginPanel plugins={plugins} client={client} />
       </div>
-
-      <ConfirmDialog
-        open={confirmDanger !== null}
-        title={`${confirmDanger?.label ?? 'Run it'}?`}
-        message="The plugin says that this may delete or change something for good."
-        confirmLabel={confirmDanger?.label ?? 'Run it'}
-        danger
-        onCancel={() => setConfirmDanger(null)}
-        onConfirm={() => {
-          const target = confirmDanger;
-          setConfirmDanger(null);
-          if (target) void invoke(target.panelId, target.actionId);
-        }}
-      />
     </section>
   );
 }

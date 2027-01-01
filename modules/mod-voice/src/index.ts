@@ -23,6 +23,7 @@ import {
   type ShareList,
   type SpeechServerStands,
   type SpeechVoices,
+  type WritingNow,
 } from '@goodvibes/contracts';
 import { diagnoseRecorderFailure } from '@goodvibes/contracts/recorder-failure';
 import { spokenLanguage } from '@goodvibes/contracts/text-language';
@@ -39,7 +40,6 @@ import {
 import { noiseSuppressionSupport } from './capture/noise-suppression.ts';
 import {
   PushToTalkSession,
-  discoverRecorderBackends,
   validateAudioCaptureDevice,
   type PushToTalkResult,
   type RecorderBackendKind,
@@ -73,7 +73,8 @@ import type { TakesPiece } from './providers/audio-stream.ts';
 import { piperVoiceFor, type PiperVoices } from './providers/piper-voices.ts';
 import { voicesByName } from './providers/voice-lists.ts';
 import { MODELS_TO_CHOOSE, NoSpeechServiceError, NoVoiceError, serviceVoice, type ServiceVoice, type SpeechService } from './providers/voices.ts';
-import type { ServerAt } from './servers/server-kinds.ts';
+import { SERVER_KINDS, type ServerAt } from './servers/server-kinds.ts';
+import { UnreadSoundError } from './servers/as-wav.ts';
 import { OPENAI_LIKE } from './servers/openai-like.ts';
 import type { ServerEar } from './realtime-transcription.ts';
 import { KEEPS_NO_SERVERS, OwnServers, type KeepsServers } from './servers/custom-servers.ts';
@@ -84,9 +85,7 @@ import {
   MAX_SPOKEN_DELTA_CHARS,
   MAX_SPOKEN_SESSION_CHARS,
   StreamingVoiceSessionManager,
-  stripMarkdownForSpeech,
   VOICE_SWITCHED_OFF,
-  type SpokenTurnStatus,
 } from './reply-speech.ts';
 
 export * from './calls.ts';
@@ -144,7 +143,9 @@ const STT_PROVIDERS = ['local-whisper', 'deepgram', 'google', 'azure', 'openai']
 const REQUEST_CHARS = 1_600;
 const MAX_CONCURRENT_CAPTURES = 4;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
-const SAFE_VOICE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:@ -]{0,127}$/;
+/** A server may call its voices as it likes: "Jürgen", "Mike (US)", "clones/anna". */
+const VOICE_NAME_RE = /^\P{Cc}+$/u;
+const NO_VOICE_NAME = 'This is not the name of a voice';
 /**
  * External secret references: any non-http(s) URI scheme (`op://`, `vault://`, `aws-sm://`,
  * `secret://`, `goodvibes://`, etc.) or `env:` / `file:` secret refs.
@@ -735,12 +736,7 @@ export class VoiceService {
     const opSignal = input.signal
       ? AbortSignal.any([this.disposeController.signal, input.signal])
       : this.disposeController.signal;
-    if (input.voice !== undefined) {
-      const trimmedVoice = input.voice.trim();
-      if (!trimmedVoice || trimmedVoice.length > 128 || !SAFE_VOICE_NAME_RE.test(trimmedVoice)) {
-        throw new Error('This is not the name of a voice');
-      }
-    }
+    if (input.voice !== undefined && !VOICE_NAME_RE.test(input.voice.trim())) throw new Error(NO_VOICE_NAME);
 
     // Whoever names a service wants to hear that one, or why it can't be heard
     const isExact = input.chosen === undefined && input.provider !== undefined && input.provider !== 'auto';
@@ -1148,12 +1144,22 @@ export class VoiceService {
       } catch (err) {
         if (signal.aborted || isExact || (wanted && STAYS_HERE.has(wanted))) throw err;
         const why = err instanceof Error ? err : new Error(String(err));
-        if (isOwnServer(service)) this.servers.failed(service, why.message);
+        if (isOwnServer(service) && !(err instanceof UnreadSoundError)) this.servers.failed(service, why.message);
         fault ??= { of: service, why };
       }
     }
     this.assertNotDisposed();
     throw fault?.why ?? new NoSpeechServiceError('dictation');
+  }
+
+  /** What writes down a dictation now: the service that was chosen when it is ready, or else the first one that is. */
+  writingNow(services: readonly VoiceProviderStatus[]): WritingNow {
+    const isReady = (id: SttProvider): boolean =>
+      services.some((one) => one.id === id && one.supportsStt && one.available && one.server?.problem === undefined);
+    const chosen = this.chosenWriter();
+    const by = (chosen && (STAYS_HERE.has(chosen) || isReady(chosen)) ? [chosen] : this.writers(false)).find(isReady);
+    const can = by && this.servers.find(by)?.can;
+    return { chosen, by, readsOnlyWav: can !== undefined && SERVER_KINDS[can.kind].readsOnlyWav === true };
   }
 
   private chosenWriter(): SttProvider | undefined {
@@ -1199,6 +1205,7 @@ export class VoiceService {
       try {
         return await kind.writeDown(at, { sound: sound(), mimeType, language: toWhisper, model: input.model ?? server.can?.writingModels[0] });
       } catch (err) {
+        if (err instanceof UnreadSoundError) throw err;
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err), at.key));
       }
     }
@@ -1405,11 +1412,6 @@ export class VoiceService {
     return { active: true, backend, noiseSuppressionSupported, activeSessionId: activeId, startedAt };
   }
 
-  getSpokenStatus(sessionId?: string): SpokenTurnStatus {
-    this.assertNotDisposed();
-    return this.spokenSessions.getStatus(sessionId);
-  }
-
   /** With `keep` the sound stays here as a recording, which can be of any length. Without, it is in the answer. */
   async stopCapture(captureId: string, keep = false): Promise<StoppedCapture> {
     if (keep && !this.captures.has(captureId) && this.recordings.has(captureId)) {
@@ -1494,9 +1496,9 @@ export function createVoiceModule(
       capabilities: [
         'voice.providers', 'voice.voices', 'voice.synthesize', 'voice.transcribe',
         'voice.recordings.list', 'voice.recordings.add', 'voice.recordings.stop', 'voice.recordings.discard',
-        'voice.capture.backends', 'voice.capture.noiseSuppressionSupport', 'voice.capture.diagnoseFailure', 'voice.capture.status',
+        'voice.capture.diagnoseFailure', 'voice.capture.status',
         'voice.capture.start', 'voice.capture.stop', 'voice.capture.cancel',
-        'voice.spoken.stripMarkdown', 'voice.spoken.status', 'voice.spoken.start', 'voice.spoken.push', 'voice.spoken.interrupt', 'voice.spoken.finish',
+        'voice.spoken.start', 'voice.spoken.push', 'voice.spoken.interrupt', 'voice.spoken.finish',
         'voice.call.start', 'voice.call.sound', 'voice.call.say', 'voice.call.next', 'voice.call.end',
         'voice.servers', 'voice.server.save', 'voice.server.remove',
       ],
@@ -1518,9 +1520,12 @@ export function createVoiceModule(
       ctx.registerRpc({
         method: 'voice.providers',
         riskClass: 'read',
-        description: 'List available STT/TTS voice runtimes',
+        description: 'List the speech services, and which of them writes down a dictation now',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ providers: await getService().listProvidersAsync() }),
+        handler: async () => {
+          const providers = await getService().listProvidersAsync();
+          return { providers, writing: getService().writingNow(providers) };
+        },
       });
       ctx.registerRpc({
         method: 'voice.voices',
@@ -1529,7 +1534,7 @@ export function createVoiceModule(
         inputSchema: z.object({ provider: reader }),
         handler: async (p, call): Promise<SpeechVoices> => {
           const { voices, areAll } = await getService().listVoices(p.provider, call?.signal);
-          return { voices: voices.filter(({ voice }) => SAFE_VOICE_NAME_RE.test(voice)), areAll };
+          return { voices: voices.filter(({ voice }) => VOICE_NAME_RE.test(voice)), areAll };
         },
       });
       ctx.registerRpc({
@@ -1538,7 +1543,7 @@ export function createVoiceModule(
         description: 'Read a text aloud. Without a provider the service, model and voice of the chat (sessionId) or of the voice settings do it, and another one when that one can\'t.',
         inputSchema: z.object({
           text: z.string().trim().min(1).max(4096),
-          voice: z.string().trim().min(1).max(128).regex(SAFE_VOICE_NAME_RE, 'Invalid voice identifier').optional(),
+          voice: z.string().trim().regex(VOICE_NAME_RE, NO_VOICE_NAME).optional(),
           provider: readerOrAny.optional(),
           model: z.string().trim().min(1).max(256).optional(),
           sessionId: z.string().min(1).optional(),
@@ -1642,26 +1647,6 @@ export function createVoiceModule(
         handler: async (p) => getService().getCaptureStatus(p?.captureId),
       });
       ctx.registerRpc({
-        method: 'voice.capture.backends',
-        riskClass: 'read',
-        description: 'Discover available host audio capture backends (pw-record, parecord, arecord, ffmpeg, sox)',
-        inputSchema: z.object({}).optional(),
-        handler: async () => {
-          getService();
-          return { backends: discoverRecorderBackends() };
-        },
-      });
-      ctx.registerRpc({
-        method: 'voice.capture.noiseSuppressionSupport',
-        riskClass: 'read',
-        description: 'Check embedded SpeexDSP 1.2.1 WASM noise-suppression support',
-        inputSchema: z.object({}).optional(),
-        handler: async () => {
-          getService();
-          return noiseSuppressionSupport();
-        },
-      });
-      ctx.registerRpc({
         method: 'voice.capture.diagnoseFailure',
         riskClass: 'read',
         description: 'Diagnose a local audio recorder stderr message',
@@ -1672,31 +1657,13 @@ export function createVoiceModule(
         },
       });
       ctx.registerRpc({
-        method: 'voice.spoken.stripMarkdown',
-        riskClass: 'read',
-        description: 'Convert markdown text into clean spoken-turn prose',
-        inputSchema: z.object({ text: z.string().max(MAX_SPOKEN_SESSION_CHARS) }),
-        handler: async (p) => {
-          getService();
-          return { spoken: stripMarkdownForSpeech(p.text) };
-        },
-      });
-      ctx.registerRpc({
-        method: 'voice.spoken.status',
-        riskClass: 'read',
-        description: 'Inspect active streaming spoken-turn synthesis state',
-        inputSchema: z.object({ sessionId: z.string().min(1).optional() }).optional(),
-        handler: async (p) => getService().getSpokenStatus(p?.sessionId),
-      });
-      ctx.registerRpc({
         method: 'voice.spoken.start',
         riskClass: 'write',
         description: 'Start a streaming spoken-turn TTS session. Without a provider the service, model and voice of the chat (chatId) or of the voice settings read, and the answer says how fast that is to be played.',
         inputSchema: z.object({
           chatId: z.string().min(1).optional(),
-          voice: z.string().trim().min(1).max(128).regex(SAFE_VOICE_NAME_RE, 'Invalid voice identifier').optional(),
+          voice: z.string().trim().regex(VOICE_NAME_RE, NO_VOICE_NAME).optional(),
           provider: readerOrAny.optional(),
-          turnId: z.string().trim().min(1).max(128).optional(),
           language: z.string().trim().max(64).optional(),
         }).optional(),
         handler: async (p) => ({
@@ -1705,7 +1672,6 @@ export function createVoiceModule(
             chatId: p?.chatId,
             ...(p?.voice ? { voice: p.voice } : {}),
             ...(p?.provider ? { provider: p.provider } : {}),
-            ...(p?.turnId ? { turnId: p.turnId } : {}),
           }),
           ...(p?.provider === undefined ? getService().speedOf(p?.chatId) : {}),
         }),

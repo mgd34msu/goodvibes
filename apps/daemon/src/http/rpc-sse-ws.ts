@@ -37,6 +37,7 @@ import {
   getPrincipalRedactionContext,
   isPeerPrincipal,
   isRelayedHttpRequest,
+  isRemoteAccess,
   isRestrictedDevicePrincipal,
   PEER_DENIED_EVENT_DOMAINS,
   relayStepUpVerifiedStorage,
@@ -68,6 +69,7 @@ import { tellingQuestions } from '../remote-work-questions.ts';
 import { eventWithContents } from '../tool-output-files.ts';
 import { TextsOnce } from '../text-delta-dedup.ts';
 import { HeldNotes, type Note } from './change-notifications.ts';
+import { countConnection } from './connected-devices.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 import { callOfRequest, readCall, rpcParts, type ReadCall } from './chunked-rpc-body.ts';
 import {
@@ -187,7 +189,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     exposure,
     live,
     auth,
-    codeIndexSchedulers,
+    codeIndexes,
     hasOsContainment,
   } = daemon;
   const { sessionScopeLookup, stepUpVerifiedWsTickets } = state;
@@ -563,11 +565,11 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         isReadOnlySession: mode === 'plan',
       };
     },
-    onToolResult: ({ toolName, args, result, workspaceRoot: wsRoot }) => {
+    onToolResult: ({ toolName, args, result, workspaceRoot: wsRoot, additionalWorkspaceRoots }) => {
       if (!result.ok) return;
       if (toolName === 'write' || toolName === 'edit' || toolName === 'multi_edit' || toolName === 'undo_edit' || tools.get(toolName)?.writesPath) {
         const reindexInput = toolName === 'undo_edit' && result.summary ? { path: result.summary } : args;
-        codeIndexSchedulers.get(resolve(wsRoot))?.notifyToolWrite(reindexInput);
+        codeIndexes.noteWrite({ workspaceRoot: wsRoot, additionalWorkspaceRoots }, reindexInput);
         const argPath = args && typeof args === 'object' && !Array.isArray(args)
           && typeof (args as Record<string, unknown>)['path'] === 'string'
           ? (args as Record<string, unknown>)['path'] as string
@@ -621,7 +623,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       const compactWireParam = url.searchParams.get('compact')?.trim().toLowerCase();
       const compactWire = compactWireParam === '1' || compactWireParam === 'true';
       const wsTransport = classifyRequestTransport(authRes);
-      const wsIsRelayed = isRelayedHttpRequest(req.headers, wsTransport);
+      const wsIsRelayed = isRelayedHttpRequest(req.headers);
       if (!httpCtx.upgradeWs) {
         return new Response('WebSocket upgrade not supported on this transport', { status: 400 });
       }
@@ -970,6 +972,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           let unsubDurable = (): void => {};
           let unsubLive = (): void => {};
           let forgetStream = (): void => {};
+          let endCount = (): void => {};
           let keepAlive: ReturnType<typeof setInterval> | null = null;
           const onAbort = (): void => { clientHandle.close(); };
 
@@ -980,6 +983,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             unsubDurable();
             unsubLive();
             forgetStream();
+            endCount();
             feed.end();
             portions.end();
             longEvents.length = 0;
@@ -1017,6 +1021,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             }
           }
 
+          endCount = countConnection(daemon, principal);
           const shown = daemon.pluginHost.screen.noteFor(principal, clockNow());
           if (shown) clientHandle.sendCustomEvent?.(shown);
           unsubDurable = sink.subscribe((env) => feed.stored(env));
@@ -1085,7 +1090,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
   };
 
   const handleMcpRequest: RpcSseWsHandlers['handleMcpRequest'] = async (req, httpCtx, helpers) => {
-    const { url, allowedCorsOrigin, withCors, isAllowedForRequest, classifyRequestTransport, evaluateHttpRouteStepUp } = helpers;
+    const { url, allowedCorsOrigin, withCors, isAllowedForRequest, evaluateHttpRouteStepUp } = helpers;
     const syncAuthRes = auth.resolveRequestAuth(req);
     const needsAsyncCfAuth = !syncAuthRes && !auth.hasExplicitBearerAuth(req.headers) && req.headers.has('cf-access-jwt-assertion');
     const authRes = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : syncAuthRes;
@@ -1100,8 +1105,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelayCode) return withCors(badRelayCode);
     const presentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined;
-    const reqTransport = classifyRequestTransport(authRes);
-    const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
+    const reqIsRelayed = isRelayedHttpRequest(req.headers);
     if (req.signal.aborted) {
       return withCors(new Response('Client Closed Request', { status: 499 }));
     }
@@ -1299,7 +1303,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         );
       }
       let reqTransport = classifyRequestTransport(liveAuth);
-      let reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
+      let reqIsRelayed = isRelayedHttpRequest(req.headers);
       if (helpers.shouldRequireStepUp(reqIsRelayed) && relayStepUpVerifiedStorage.getStore() !== true) {
         const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
           ?? req.headers.get('x-goodvibes-step-up-assertion')
@@ -1332,7 +1336,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         if (postStepUpBadRelay) return withCors(postStepUpBadRelay);
         liveAuth = postStepUpAuth;
         reqTransport = classifyRequestTransport(liveAuth);
-        reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
+        reqIsRelayed = isRelayedHttpRequest(req.headers);
       }
       const livePrincipal = liveAuth.principal;
       const sessionScopeDenied = authorizePrincipalSessionScope(
@@ -1349,7 +1353,12 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           ),
         );
       }
-      const login = { ...liveAuth, relayCode: req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined, isRelayed: reqIsRelayed };
+      const login = {
+        ...liveAuth,
+        relayCode: req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined,
+        isRelayed: reqIsRelayed,
+        isRemoteAccess: isRemoteAccess(reqIsRelayed, reqTransport),
+      };
       const callId = typeof rec['callId'] === 'string' && rec['callId'].length <= 256 ? rec['callId'] : undefined;
       const principalScope = toPrincipalIdempotencyScope(livePrincipal);
       const work = requestPrincipalStorage.run(livePrincipal, () =>

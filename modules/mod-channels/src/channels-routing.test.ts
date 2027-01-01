@@ -18,7 +18,6 @@ import {
   sendWhatsAppMessage,
   verifySlackWebhookSignature,
   verifyWhatsAppWebhookSignature,
-  type ChannelHealthAnnouncement,
   type ChannelInboundMessage,
   type DiscordGatewayPayload,
   type DiscordInboundMessage,
@@ -126,11 +125,10 @@ describe('mod-channels', () => {
     ).rejects.toThrow(/began on another device/);
   });
 
-  test('Durable Telegram offsets, delegated quarantine, payment-reply interception, DLQ destination-changed guard, and cross-channel health watcher', async () => {
+  test('Durable Telegram offsets, delegated quarantine, payment-reply interception, and DLQ destination-changed guard', async () => {
     const db = new Database(':memory:');
     const exposure = new ExposureTracker();
     const taintLedger = new UntrustedContentLedger();
-    const alerts: ChannelHealthAnnouncement[] = [];
     const offeredReplies: string[] = [];
 
     let shouldFailPrimary = true;
@@ -152,7 +150,6 @@ describe('mod-channels', () => {
       secretResolver: (k) => (k === 'TELEGRAM_BOT_TOKEN' ? '123456:ABCDEF_test_token_1234567890' : undefined),
       fetchImpl: fakeFetch,
       taintLedger,
-      onHealthAlert: (a) => { alerts.push(a); },
       onPaymentReplyOffer: async (text) => {
         offeredReplies.push(text);
         return { handled: text.includes('approve purchase') };
@@ -160,7 +157,6 @@ describe('mod-channels', () => {
     });
 
     const tg = mgr.upsertProfile({ id: 'ch_tg', kind: 'telegram', label: 'Owner Telegram', target: '999' });
-    mgr.upsertProfile({ id: 'ch_backup', kind: 'webhook', label: 'Backup Hook', target: 'https://hooks.example.test/backup' });
 
     // Poll Telegram: owner payment reply intercepted, third-party message quarantined, offset persisted to 52!
     const ingested = await mgr.pollTelegramUpdates(tg.id, 'sess-1', { quarantineNonOwner: true });
@@ -173,25 +169,23 @@ describe('mod-channels', () => {
     const denied = mgr.delegatedReviews.resolve(pendingReviews[0]!.id, 'denied');
     expect(denied.state).toBe('denied');
 
-    // Outbound send failure -> DLQ + cross-channel health alert directed ONLY to DIFFERENT healthy channel (`ch_backup`)
+    // Outbound send failure -> DLQ
     const failRes = await mgr.send(tg.id, 'Build failed');
     expect(failRes.delivered).toBe(false);
     expect(mgr.dlq.list('queued').length).toBe(1);
-    expect(alerts.length).toBe(1);
-    expect(alerts[0]?.kind).toBe('degraded');
-    expect(alerts[0]?.notifyChannelId).toBe('ch_backup');
+    expect(mgr.health.get(tg.id)?.healthy).toBe(false);
 
     // Change destination target -> DLQ replay refuses without `toCurrent: true`
     const dlqId = mgr.dlq.list('queued')[0]!.id;
     mgr.upsertProfile({ id: 'ch_tg', kind: 'telegram', label: 'Owner Telegram', target: '1000' });
     await expect(mgr.replayDeadLetter(dlqId)).rejects.toMatchObject({ code: 'CHANNEL_MOVED' });
 
-    // Succeed replay with `toCurrent: true` -> triggers recovery alert
+    // Succeed replay with `toCurrent: true`
     shouldFailPrimary = false;
     const replayOk = await mgr.replayDeadLetter(dlqId, { toCurrent: true });
     expect(replayOk.delivered).toBe(true);
     expect(mgr.dlq.list('replayed').length).toBe(1);
-    expect(alerts.some((a) => a.kind === 'recovered')).toBe(true);
+    expect(mgr.health.get(tg.id)?.healthy).toBe(true);
 
     mgr.dispose();
     db.close();
@@ -341,11 +335,11 @@ describe('mod-channels', () => {
     await expect(mgr.startNtfySubscriber(ntfyFail.id)).rejects.toThrow(/HTTP 401/i);
     await expect(publishNtfy({ topicUrl: 'http://169.254.169.254/latest/meta-data', message: 'x', fetchImpl: fakeFetch })).rejects.toThrow(/never connects/);
 
-    // P2-3 & P3: ingestWhatsAppWebhook handles malformed JSON cleanly & ingests valid signed webhook end-to-end
+    // P2-3 & P3: ingestWhatsAppWebhookAsync handles malformed JSON cleanly & ingests valid signed webhook end-to-end
     const waProf = mgr.upsertProfile({ id: 'ch_wa', kind: 'whatsapp', label: 'WA', target: '100:15551234567' });
     const badJson = '{broken';
     const badSig = `sha256=${createHmac('sha256', 'wa-secret').update(badJson).digest('hex')}`;
-    expect(() => mgr.ingestWhatsAppWebhook(waProf.id, badJson, badSig)).toThrow(/Invalid WhatsApp webhook JSON/i);
+    await expect(mgr.ingestWhatsAppWebhookAsync(waProf.id, badJson, badSig)).rejects.toThrow(/Invalid WhatsApp webhook JSON/i);
     const goodWa = JSON.stringify({
       entry: [{
         changes: [{
@@ -358,10 +352,10 @@ describe('mod-channels', () => {
       }],
     });
     const goodSig = `sha256=${createHmac('sha256', 'wa-secret').update(goodWa).digest('hex')}`;
-    const waIngested = mgr.ingestWhatsAppWebhook(waProf.id, goodWa, goodSig, 'sess-wa');
+    const waIngested = await mgr.ingestWhatsAppWebhookAsync(waProf.id, goodWa, goodSig, 'sess-wa');
     expect(waIngested.length).toBe(1);
     expect(waIngested[0]?.content).toBe('WA hello');
-    expect(mgr.ingestWhatsAppWebhook(waProf.id, goodWa, goodSig, 'sess-wa')).toEqual([]);
+    expect(await mgr.ingestWhatsAppWebhookAsync(waProf.id, goodWa, goodSig, 'sess-wa')).toEqual([]);
 
     mgr.dispose();
     db.close();
@@ -453,14 +447,14 @@ describe('mod-channels', () => {
       expect(haRequests[0]?.url).toBe('https://ha.example.test/api/services/notify/mobile_app');
       expect(haRequests[0]?.auth).toBe('Bearer ha-alias-tok');
 
-      // 3. ingestWhatsAppWebhook MUST fail on unknown or disabled channels instead of silently swallowing errors
+      // 3. ingestWhatsAppWebhookAsync MUST fail on unknown or disabled channels instead of silently swallowing errors
       const waPayload = JSON.stringify({
         entry: [{ changes: [{ value: { messages: [{ id: 'm1', from: '15551234', text: { body: 'hi' } }] } }] }],
       });
       const waSig = `sha256=${createHmac('sha256', secrets['WHATSAPP_APP_SECRET']!).update(waPayload).digest('hex')}`;
-      expect(() => mgr.ingestWhatsAppWebhook('ch_nonexistent', waPayload, waSig)).toThrow(/no longer exists/);
+      await expect(mgr.ingestWhatsAppWebhookAsync('ch_nonexistent', waPayload, waSig)).rejects.toThrow(/no longer exists/);
       const waDisabled = mgr.upsertProfile({ kind: 'whatsapp', label: 'Disabled WA', target: '12345:15559999', enabled: false });
-      expect(() => mgr.ingestWhatsAppWebhook(waDisabled.id, waPayload, waSig)).toThrow(/is switched off/);
+      await expect(mgr.ingestWhatsAppWebhookAsync(waDisabled.id, waPayload, waSig)).rejects.toThrow(/is switched off/);
 
       // 4. pollTelegramUpdates catches duplicate-message errors so durable offset still advances past duplicates
       const mgrTg = new ChannelManager(db, undefined, undefined, { secretResolver: (k) => secrets[k], fetchImpl: fakeFetch });
@@ -938,7 +932,7 @@ describe('mod-channels', () => {
   });
 
   test('(Findings 3, 9, 10): WhatsApp target scoping, HA onTurn dedup rollback, and Discord reconnectTimer cleanup', async () => {
-    // --- Finding 3 [P1]: ingestWhatsAppWebhook scopes strictly by profile.target (<phoneNumberId>:<recipientPhone>) ---
+    // --- Finding 3 [P1]: ingestWhatsAppWebhookAsync scopes strictly by profile.target (<phoneNumberId>:<recipientPhone>) ---
     const db = new Database(':memory:');
     try {
       const secret = 'wa-r16-secret';
@@ -959,24 +953,24 @@ describe('mod-channels', () => {
 
       const scopedProf = mgr.upsertProfile({ id: 'ch_wa_scoped', kind: 'whatsapp', label: 'Scoped WA', target: '100:+15551234567' });
       const wrongPhoneId = mkWaBody('999', 'wm-wrong-pid', '15551234567', 'wrong business number');
-      expect(mgr.ingestWhatsAppWebhook(scopedProf.id, wrongPhoneId, sign(wrongPhoneId))).toEqual([]);
+      expect(await mgr.ingestWhatsAppWebhookAsync(scopedProf.id, wrongPhoneId, sign(wrongPhoneId))).toEqual([]);
 
       const wrongSender = mkWaBody('100', 'wm-wrong-sender', '15559999999', 'stranger message');
-      expect(mgr.ingestWhatsAppWebhook(scopedProf.id, wrongSender, sign(wrongSender))).toEqual([]);
+      expect(await mgr.ingestWhatsAppWebhookAsync(scopedProf.id, wrongSender, sign(wrongSender))).toEqual([]);
 
       const matching = mkWaBody('100', 'wm-match', '15551234567', 'owner message');
-      const ingested = mgr.ingestWhatsAppWebhook(scopedProf.id, matching, sign(matching));
+      const ingested = await mgr.ingestWhatsAppWebhookAsync(scopedProf.id, matching, sign(matching));
       expect(ingested.length).toBe(1);
       expect(ingested[0]?.content).toBe('owner message');
 
       // `100:*` receives from any number on phoneNumberId 100, but passes on only the numbers added to it
       const wildProf = mgr.upsertProfile({ id: 'ch_wa_wild', kind: 'whatsapp', label: 'Wild WA', target: '100:*', allowedSenderIds: ['+1 555 888 8888'] });
       const wildNotAdded = mkWaBody('100', 'wm-wild-not-added', '15557777777', 'a number that is not added');
-      expect(mgr.ingestWhatsAppWebhook(wildProf.id, wildNotAdded, sign(wildNotAdded))).toEqual([]);
+      expect(await mgr.ingestWhatsAppWebhookAsync(wildProf.id, wildNotAdded, sign(wildNotAdded))).toEqual([]);
       const wildOk = mkWaBody('100', 'wm-wild-ok', '15558888888', 'my own number');
-      expect(mgr.ingestWhatsAppWebhook(wildProf.id, wildOk, sign(wildOk)).length).toBe(1);
+      expect(await mgr.ingestWhatsAppWebhookAsync(wildProf.id, wildOk, sign(wildOk))).toHaveLength(1);
       const wildBad = mkWaBody('200', 'wm-wild-bad', '15558888888', 'wrong phone id');
-      expect(mgr.ingestWhatsAppWebhook(wildProf.id, wildBad, sign(wildBad))).toEqual([]);
+      expect(await mgr.ingestWhatsAppWebhookAsync(wildProf.id, wildBad, sign(wildBad))).toEqual([]);
 
       mgr.dispose();
     } finally {
@@ -1218,7 +1212,7 @@ describe('mod-channels', () => {
     }
   });
 
-  test('(Finding 5): ingestWhatsAppWebhook fails closed on missing metadata.phone_number_id when target uses wildcard sender', () => {
+  test('(Finding 5): ingestWhatsAppWebhookAsync fails closed on missing metadata.phone_number_id when target uses wildcard sender', async () => {
     const db = new Database(':memory:');
     try {
       const appSecret = 'wa-r18-secret';
@@ -1242,11 +1236,11 @@ describe('mod-channels', () => {
         }],
       });
       // Wildcard target (100:*) MUST reject messages lacking metadata.phone_number_id (fail closed)
-      const wildcardMissing = mgr.ingestWhatsAppWebhook(wildcardChan.id, missingMetaBody, sign(missingMetaBody));
+      const wildcardMissing = await mgr.ingestWhatsAppWebhookAsync(wildcardChan.id, missingMetaBody, sign(missingMetaBody));
       expect(wildcardMissing).toEqual([]);
 
       // Exact pinned sender target (100:+15551234567) ALSO fails closed when metadata.phone_number_id is omitted
-      const pinnedMissing = mgr.ingestWhatsAppWebhook(pinnedChan.id, missingMetaBody, sign(missingMetaBody));
+      const pinnedMissing = await mgr.ingestWhatsAppWebhookAsync(pinnedChan.id, missingMetaBody, sign(missingMetaBody));
       expect(pinnedMissing).toEqual([]);
 
       // Wildcard target (100:*) accepts messages with matching metadata.phone_number_id and rejects mismatched ones
@@ -1268,7 +1262,7 @@ describe('mod-channels', () => {
           ],
         }],
       });
-      const wildcardMatched = mgr.ingestWhatsAppWebhook(wildcardChan.id, withMetaBody, sign(withMetaBody));
+      const wildcardMatched = await mgr.ingestWhatsAppWebhookAsync(wildcardChan.id, withMetaBody, sign(withMetaBody));
       expect(wildcardMatched.map((m) => m.content)).toEqual(['matching phone id']);
       mgr.dispose();
     } finally {
@@ -2171,9 +2165,6 @@ describe('mod-channels', () => {
       await expect(rpcs.get('channels.ntfy.startSubscriber')!({
         channelId: wh.id, sessionId: 'sess-peer-r33',
       })).rejects.toThrow(/led by messages from a channel/);
-      await expect(rpcs.get('channels.whatsapp.ingestWebhook')!({
-        channelId: wh.id, rawBody: '{}', signatureHeader: 'sha256=deadbeef', sessionId: 'sess-peer-r33',
-      })).rejects.toThrow(/led by messages from a channel/);
 
       // 3. P2-2: send() error scrubbing strips embedded URL path/query AND target token segments in thrown error, DLQ, and health
       let thrownMsg = '';
@@ -2473,9 +2464,7 @@ describe('mod-channels', () => {
 
     const opMap = new Map<string, string>([
       ['op://Vault/WhatsApp/app-secret', 'wa-op-app-secret-01'],
-      ['op://Vault/WhatsApp/verify-token', 'wa-op-verify-token-01'],
       ['op://Vault/WhatsApp/access-token', 'wa-op-access-token-01'],
-      ['op://Vault/Slack/signing-secret', 'slack-op-signing-secret-01'],
       ['op://Vault/Slack/bot-token', 'xoxb-op-slack-bot-token-01'],
       ['op://Vault/Telegram/bot-token', '123456789:op-telegram-bot-token-01'],
       ['op://Vault/Discord/bot-token', 'discord-op-bot-token-01'],
@@ -2484,9 +2473,7 @@ describe('mod-channels', () => {
     ]);
     const rawVault = new Map<string, string>([
       ['whatsapp.appSecret', 'op://Vault/WhatsApp/app-secret'],
-      ['whatsapp.verifyToken', 'op://Vault/WhatsApp/verify-token'],
       ['WHATSAPP_ACCESS_TOKEN', 'op://Vault/WhatsApp/access-token'],
-      ['slack.signingSecret', 'op://Vault/Slack/signing-secret'],
       ['SLACK_BOT_TOKEN', 'op://Vault/Slack/bot-token'],
       ['TELEGRAM_BOT_TOKEN', 'op://Vault/Telegram/bot-token'],
       ['DISCORD_BOT_TOKEN', 'op://Vault/Discord/bot-token'],
@@ -2503,7 +2490,6 @@ describe('mod-channels', () => {
       return opMap.get(stored) ?? stored;
     };
 
-    const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
     let activeMgr: ChannelManager | null = null;
     const mod = createChannelsModule(db, new ExposureTracker(), undefined, {
       secretResolver: (k) => rawVault.get(k),
@@ -2512,9 +2498,7 @@ describe('mod-channels', () => {
       onReady: (m) => { activeMgr = m; },
     });
     const ctx: ModuleContext = {
-      registerRpc: (spec) => {
-        rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
-      },
+      registerRpc: () => {},
       publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
     };
     await mod.setup(ctx);
@@ -2547,11 +2531,8 @@ describe('mod-channels', () => {
       });
       const waSig = `sha256=${createHmac('sha256', 'wa-op-app-secret-01').update(rawWaPayload).digest('hex')}`;
 
-      // 1. Sync ingestWhatsAppWebhook fails closed on unresolved op:// ref (never computes HMAC against literal "op://...")
-      expect(() => mgr.ingestWhatsAppWebhook(waProf.id, rawWaPayload, waSig)).toThrow(/could not be read there/);
-
-      // 2. Sync ingestWhatsAppWebhook succeeds when caller passes pre-resolved resolvedAppSecret
-      const viaPreResolved = mgr.ingestWhatsAppWebhook(waProf.id, rawWaPayload, waSig, undefined, {
+      // 1. and 2. A caller may pass the app secret it has read already
+      const viaPreResolved = await mgr.ingestWhatsAppWebhookAsync(waProf.id, rawWaPayload, waSig, undefined, {
         resolvedAppSecret: 'wa-op-app-secret-01',
       });
       expect(viaPreResolved).toHaveLength(1);
@@ -2559,42 +2540,7 @@ describe('mod-channels', () => {
       // H-13: untrusted contacts[].profile.name MUST NEVER overwrite verified canonical m.from
       expect(viaPreResolved[0]!.sender).toBe('15551234567');
 
-      // 3. Async RPC channels.whatsapp.ingestWebhook resolves whatsapp.appSecret op:// ref cleanly and surfaces bad HMAC errors
-      const rawWaPayload2 = rawWaPayload.replace('wamid_op_1', 'wamid_op_2');
-      const waSig2 = `sha256=${createHmac('sha256', 'wa-op-app-secret-01').update(rawWaPayload2).digest('hex')}`;
-      const rpcIngested = (await rpcs.get('channels.whatsapp.ingestWebhook')!({
-        channelId: waProf.id,
-        rawBody: rawWaPayload2,
-        signatureHeader: waSig2,
-      })) as { messages: ChannelInboundMessage[] };
-      expect(rpcIngested.messages).toHaveLength(1);
-      await expect(
-        rpcs.get('channels.whatsapp.ingestWebhook')!({
-          channelId: waProf.id,
-          rawBody: rawWaPayload2,
-          signatureHeader: 'sha256=0000000000000000000000000000000000000000000000000000000000000000',
-        }),
-      ).rejects.toThrow(/Invalid WhatsApp X-Hub-Signature-256/i);
-
-      // 4. Async WhatsApp GET challenge + Slack HMAC verification resolve op:// refs via RPC
-      const challengeRes = (await rpcs.get('channels.whatsapp.verifyChallenge')!({
-        mode: 'subscribe',
-        token: 'wa-op-verify-token-01',
-        challenge: 'ch_42',
-      })) as { valid: boolean; challenge?: string };
-      expect(challengeRes).toEqual({ valid: true, challenge: 'ch_42' });
-
-      const tsSec = String(Math.floor(Date.now() / 1000));
-      const slackBody = JSON.stringify({ type: 'event_callback' });
-      const slackSig = `v0=${createHmac('sha256', 'slack-op-signing-secret-01').update(`v0:${tsSec}:${slackBody}`).digest('hex')}`;
-      const slackVerifyRes = (await rpcs.get('channels.slack.verifyWebhook')!({
-        timestampSec: tsSec,
-        rawBody: slackBody,
-        signatureHeader: slackSig,
-      })) as { valid: boolean };
-      expect(slackVerifyRes.valid).toBe(true);
-
-      // 5. Outbound send() + pollTelegramUpdates() resolve op:// tokens cleanly across all channel kinds
+      // 3. Outbound send() + pollTelegramUpdates() resolve op:// tokens cleanly across all channel kinds
       await mgr.send(slackProf.id, 'hi slack');
       await mgr.send(tgProf.id, 'hi tg');
       await mgr.pollTelegramUpdates(tgProf.id);
@@ -2703,10 +2649,10 @@ describe('mod-channels', () => {
     }
   });
 
-  test('send() with throwOnUndelivered records failure/DLQ exactly once without double-wrapping and masks errors when disposed mid-flight', async () => {
+  test('send() records a failure and keeps the message exactly once, and masks errors when disposed mid-flight', async () => {
     const db = new Database(':memory:');
     try {
-      // 1. HTTP 500 with throwOnUndelivered: single failure count, single DLQ row, single-wrapped message
+      // 1. HTTP 500: single failure count, single DLQ row
       const mgrHttp = new ChannelManager(db, undefined, undefined, {
         fetchImpl: (async () => new Response('upstream err', { status: 500 })) as unknown as typeof fetch,
       });
@@ -2715,20 +2661,13 @@ describe('mod-channels', () => {
         label: 'Alert Hook',
         target: 'https://hooks.example.test/single-fail',
       });
-      let httpErr = '';
-      try {
-        await mgrHttp.send(wh.id, 'ping', { throwOnUndelivered: true });
-        throw new Error('expected throwOnUndelivered to reject');
-      } catch (err) {
-        httpErr = err instanceof Error ? err.message : String(err);
-      }
-      expect(httpErr).toBe('The message was not sent: The webhook has a fault (HTTP 500): upstream err');
+      expect(await mgrHttp.send(wh.id, 'ping')).toMatchObject({ delivered: false, error: 'The webhook has a fault (HTTP 500): upstream err' });
       expect(mgrHttp.dlq.list()).toHaveLength(1);
       const httpHealth = mgrHttp.health.listAll().find((h) => h.channelId === wh.id);
       expect(httpHealth?.consecutiveFailures).toBe(1);
       mgrHttp.dispose();
 
-      // 2. Custom outbound returning delivered:false with throwOnUndelivered: single failure + single DLQ + single wrap
+      // 2. Custom outbound returning delivered:false: single failure + single DLQ
       const dbOut = new Database(':memory:');
       try {
         const mgrOut = new ChannelManager(dbOut, undefined, async () => ({ delivered: false }));
@@ -2737,14 +2676,7 @@ describe('mod-channels', () => {
           label: 'Outbound Hook',
           target: 'https://hooks.example.test/outbound-fail',
         });
-        let outErr = '';
-        try {
-          await mgrOut.send(ch.id, 'ping', { throwOnUndelivered: true });
-          throw new Error('expected outbound throwOnUndelivered to reject');
-        } catch (err) {
-          outErr = err instanceof Error ? err.message : String(err);
-        }
-        expect(outErr).toBe('The message was not sent: it was refused, and no reason was given');
+        expect(await mgrOut.send(ch.id, 'ping')).toMatchObject({ delivered: false, error: 'it was refused, and no reason was given' });
         expect(mgrOut.dlq.list()).toHaveLength(1);
         expect(mgrOut.health.listAll().find((h) => h.channelId === ch.id)?.consecutiveFailures).toBe(1);
         mgrOut.dispose();
@@ -2752,16 +2684,16 @@ describe('mod-channels', () => {
         dbOut.close();
       }
 
-      // 3. Mid-flight dispose() masks error detail AND respects throwOnUndelivered, and what the service did not take is kept
+      // 3. Mid-flight dispose() masks error detail, and what the service did not take is kept
       const dbDisp = new Database(':memory:');
       try {
         const slackTok = ['xoxb', 'disposed', 'secret', '9911'].join('-');
         let releaseFetch!: () => void;
-        let fetchGate = new Promise<void>((r) => { releaseFetch = r; });
+        const fetchGate = new Promise<void>((r) => { releaseFetch = r; });
         let enteredFetch!: () => void;
-        let enteredFetchP = new Promise<void>((r) => { enteredFetch = r; });
+        const enteredFetchP = new Promise<void>((r) => { enteredFetch = r; });
 
-        const makeDisposingMgr = () => new ChannelManager(dbDisp, undefined, undefined, {
+        const mgrDisp = new ChannelManager(dbDisp, undefined, undefined, {
           secretResolver: (k) => (k === 'SLACK_BOT_TOKEN' ? slackTok : undefined),
           fetchImpl: (async () => {
             enteredFetch();
@@ -2770,37 +2702,17 @@ describe('mod-channels', () => {
           }) as unknown as typeof fetch,
         });
 
-        // 3a. throwOnUndelivered: true after mid-flight dispose
-        const mgrDisp1 = makeDisposingMgr();
-        const slack1 = mgrDisp1.upsertProfile({ kind: 'slack', label: 'Slack 1', target: 'C11111' });
-        const send1P = mgrDisp1.send(slack1.id, 'hello', { throwOnUndelivered: true });
+        const slack1 = mgrDisp.upsertProfile({ kind: 'slack', label: 'Slack 1', target: 'C11111' });
+        const sending = mgrDisp.send(slack1.id, 'hello');
         await enteredFetchP;
-        const disposed1 = mgrDisp1.dispose();
+        const disposed = mgrDisp.dispose();
         releaseFetch();
-        let dispThrowMsg = '';
-        try {
-          await send1P;
-          throw new Error('expected disposed throwOnUndelivered to reject');
-        } catch (err) {
-          dispThrowMsg = err instanceof Error ? err.message : String(err);
-        }
-        expect(dispThrowMsg.match(/The message was not sent: /g)?.length).toBe(1);
-        expect(dispThrowMsg).not.toContain(slackTok);
-        await disposed1;
-        expect(mgrDisp1.dlq.list().map(({ text }) => text)).toEqual(['hello']);
-
-        // 3b. throwOnUndelivered: false after mid-flight dispose still masks returned error
-        fetchGate = new Promise<void>((r) => { releaseFetch = r; });
-        enteredFetchP = new Promise<void>((r) => { enteredFetch = r; });
-        const mgrDisp2 = makeDisposingMgr();
-        const send2P = mgrDisp2.send(slack1.id, 'hello', { throwOnUndelivered: false });
-        await enteredFetchP;
-        mgrDisp2.dispose();
-        releaseFetch();
-        const res2 = await send2P;
-        expect(res2.delivered).toBe(false);
-        expect(res2.error).toBeDefined();
-        expect(res2.error).not.toContain(slackTok);
+        const result = await sending;
+        expect(result.delivered).toBe(false);
+        expect(result.error).toBeDefined();
+        expect(result.error).not.toContain(slackTok);
+        await disposed;
+        expect(mgrDisp.dlq.list().map(({ text }) => text)).toEqual(['hello']);
       } finally {
         dbDisp.close();
       }

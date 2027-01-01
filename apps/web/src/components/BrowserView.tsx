@@ -266,6 +266,11 @@ export function BrowserView({ client, chat, name, away, first, isAlone = false, 
           </span>
         </div>
       )}
+      {isShown && state?.notes && (
+        <div className="gv-browser-who">
+          <div role="status">{state.notes.map((note) => <div key={note}>{note}</div>)}</div>
+        </div>
+      )}
       <BrowserStage look={look} state={onStage} typing={typing}>
         {(placed) => (away ? <div className="gv-browser-over" data-over /> : (
           <>

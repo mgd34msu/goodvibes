@@ -152,7 +152,7 @@ export interface ParsedCliArgs {
   readonly standalone: boolean;
   readonly agentPane: boolean;
   /** The screen of the terminal app a link leads to. */
-  readonly screen?: 'settings' | 'memory' | 'calendar' | 'mcp' | undefined;
+  readonly screen?: 'settings' | 'memory' | 'calendar' | 'mcp' | 'plugins' | 'assistant-list' | 'profile' | undefined;
   readonly driver?: DriverId | undefined;
   readonly model?: string | undefined;
   readonly effort?: ReasoningEffort | undefined;

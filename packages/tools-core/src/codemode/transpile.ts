@@ -1,4 +1,5 @@
 import { assertNoPluginImportMacros, transpilerFor } from '../plugins/bundler.ts';
+import { ownAsyncFunctions } from './async-functions.ts';
 
 /**
  * Transpile TypeScript codemode source into an async IIFE while rejecting any `import`, `export`,
@@ -12,9 +13,10 @@ export function transpileCodemodeTypeScript(source: string): string {
   // `with { type: "macro" }` / `assert { type: "macro" }` imports directly in the host process.
   assertNoPluginImportMacros(wrapped, '.ts', 'codemode.ts', { forbidAllImportsAndExports: true });
   const transpiler = transpilerFor('ts');
-  const scanned = transpiler.scan(wrapped);
+  const owned = ownAsyncFunctions(wrapped, '__codemode_main__');
+  const scanned = transpiler.scan(owned);
   if (scanned.imports.length > 0 || scanned.exports.length > 0) {
     throw new Error('Codemode scripts cannot contain import or export declarations.');
   }
-  return transpiler.transformSync(wrapped);
+  return transpiler.transformSync(owned);
 }

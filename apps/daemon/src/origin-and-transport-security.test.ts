@@ -1629,14 +1629,13 @@ describe('origin and transport security', () => {
       writeDiscoveryFile: false,
     });
     try {
-      // Non-boolean values rejected by settings.set
-      const strRes = await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'remote.trustProxy', value: 'false' });
+      const strRes = await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'remote.trustProxy', value: 'maybe' });
       expect(strRes.ok).toBe(false);
-      expect(strRes.message ?? '').toMatch(/boolean/i);
+      expect(strRes.message ?? '').toMatch(/true or false/i);
 
       const numRes = await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'remote.trustProxy', value: 1 });
       expect(numRes.ok).toBe(false);
-      expect(numRes.message ?? '').toMatch(/boolean/i);
+      expect(numRes.message ?? '').toMatch(/true or false/i);
 
       const plainRes = await fetch(`${daemon.url}/api/browser-session`, { method: 'POST', headers: { Authorization: `Bearer ${daemon.token}` } });
       expect(plainRes.status).toBe(200);
@@ -4090,72 +4089,6 @@ describe('origin and transport security', () => {
     }
   });
 
-  test('providers.discoverLocal extraEndpoints requires owner, admin, or network scope while default local discovery remains allowed for read-only devices', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gv-r5-p2-6-'));
-    const daemon = await startDaemon({
-      port: 0,
-      host: '127.0.0.1',
-      dataDir: dir,
-      dbPath: join(dir, 'goodvibes.db'),
-      writeDiscoveryFile: false,
-      customDrivers: [],
-    });
-
-    const pairDevice = async (scopes: string[], name: string): Promise<string> => {
-      const codeRes = await callRpc<{ code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', { scopes });
-      expect(codeRes.ok).toBe(true);
-      const redeemed = await callRpc<{ bearerToken: string }>(daemon.url, daemon.token, 'remote.redeemPairingCode', {
-        code: codeRes.result!.code,
-        deviceName: name,
-        principalId: `p26-${name}`,
-      });
-      expect(redeemed.ok).toBe(true);
-      return redeemed.result!.bearerToken;
-    };
-
-    try {
-      expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', {
-        moduleId: 'mod-remote-access',
-        enabled: true,
-      })).ok).toBe(true);
-
-      const readOnlyToken = await pairDevice(['session:read'], 'readonly-ui');
-      const networkToken = await pairDevice(['session:read', 'network'], 'network-dev');
-      const adminToken = await pairDevice(['admin'], 'admin-dev');
-
-      // 1. Read-only device denied extraEndpoints
-      const deniedExtra = await callRpc(daemon.url, readOnlyToken, 'providers.discoverLocal', {
-        includeDefaults: false,
-        timeoutMs: 250,
-        extraEndpoints: [{ baseUrl: 'http://127.0.0.1:1/v1' }],
-      });
-      expect(deniedExtra.ok).toBe(false);
-      expect(deniedExtra.message ?? '').toMatch(/may only/);
-
-      // 2. Read-only device still allowed default local discovery (no extraEndpoints)
-      const okDefault = await callRpc<{ runtimes: unknown[] }>(daemon.url, readOnlyToken, 'providers.discoverLocal', {
-        includeDefaults: true,
-        timeoutMs: 250,
-      });
-      expect(okDefault.ok).toBe(true);
-      expect(Array.isArray(okDefault.result?.runtimes)).toBe(true);
-
-      // 3. Devices with 'network' or 'admin' scope and owner are allowed extraEndpoints
-      for (const allowedTok of [networkToken, adminToken, daemon.token]) {
-        const okExtra = await callRpc<{ runtimes: unknown[] }>(daemon.url, allowedTok, 'providers.discoverLocal', {
-          includeDefaults: false,
-          timeoutMs: 250,
-          extraEndpoints: [{ baseUrl: 'http://127.0.0.1:1/v1' }],
-        });
-        expect(okExtra.ok).toBe(true);
-        expect(Array.isArray(okExtra.result?.runtimes)).toBe(true);
-      }
-    } finally {
-      await daemon.stop();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   test('non-admin paired devices (including wildcard "*") are denied git.checkpoint.restore & git.worktree.* (403) and contained to registered projects for git.* and github.commit over both /api/rpc and /ws', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r6-p1-1-'));
     const registeredRepo = join(dir, 'registered-repo');
@@ -5798,12 +5731,10 @@ describe('origin and transport security', () => {
         ['hooks.list', {}],
         ['hooks.traces', { limit: 10 }],
         ['hooks.dispatch', { stage: 'pre-tool', toolName: 'exec' }],
-        // host-mic capture voice.capture.{start,stop,cancel,backends,noiseSuppressionSupport,diagnoseFailure} stay strictly admin-only
+        // host-mic capture voice.capture.{start,stop,cancel,diagnoseFailure} stay strictly admin-only
         ['voice.capture.start', {}],
         ['voice.capture.stop', { captureId: 'vcap_none' }],
         ['voice.capture.cancel', { captureId: 'vcap_none' }],
-        ['voice.capture.backends', {}],
-        ['voice.capture.noiseSuppressionSupport', {}],
         ['voice.capture.diagnoseFailure', { stderr: 'no device' }],
         // P2-4: owner.notes.classify
         ['owner.notes.classify', { text: 'Prefers espresso' }],
@@ -5816,14 +5747,9 @@ describe('origin and transport security', () => {
         expect(res.body.message ?? '').toMatch(/may only/);
       }
 
-      // scoped voice status & spoken-TTS read RPCs are allowed for paired devices with session:read
-      for (const [method, params] of [
-        ['voice.providers', {}],
-        ['voice.capture.status', {}],
-        ['voice.spoken.status', {}],
-        ['voice.spoken.stripMarkdown', { text: '**hi**' }],
-      ] as Array<[string, Record<string, unknown>]>) {
-        const res = await rawRpc(deviceToken, method, params);
+      // what reads is allowed for paired devices with session:read
+      for (const method of ['voice.providers', 'voice.capture.status']) {
+        const res = await rawRpc(deviceToken, method, {});
         expect(res.status, `${method} must be permitted for scoped paired device`).toBe(200);
         expect(res.body.ok).toBe(true);
       }

@@ -1,6 +1,7 @@
 /** What stands behind some of the switches in Settings and Setup. */
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { isSwitchedOn } from '@goodvibes/contracts/module-start-failures';
+import { getAllTuiThemes } from './themes.ts';
 import type { TuiSessionState } from './tui-state.ts';
 
 /** The question before YOLO. */
@@ -67,12 +68,21 @@ export const WORKTREES_OVER_SSH = 'The worktrees of this computer cannot be used
 export const HOST_OVER_SSH = 'Another host cannot be chosen while GoodVibes works over --ssh.';
 export const FILES_OVER_SSH = 'You started with --ssh, so @ does not add files of this computer. Ask the agent to read them on the other one.';
 
+const THEME_SETTING = 'display.theme';
 export const SIGN_IN_SETTING = 'auth.defaultProvider';
 export const NO_SIGN_IN_PROVIDER = 'none';
 /** What /login opens when it is given no name. */
 export const SIGN_IN_PROVIDERS = [
   NO_SIGN_IN_PROVIDER, 'openai-codex', 'github-copilot', 'claude-code', 'codex', 'antigravity', 'openai', 'anthropic', 'google', 'openrouter', 'ollama',
 ] as const;
+
+/** Why a theme or a provider can't be chosen by this name; undefined when there is one, and for every other setting. */
+export function whyNoSuchName(key: string, value: unknown, dataDir: string | undefined): string | undefined {
+  if ((key !== THEME_SETTING && key !== SIGN_IN_SETTING) || value === null) return undefined;
+  const names: readonly string[] = key === THEME_SETTING ? ['auto', 'system', ...getAllTuiThemes(dataDir).map(({ id }) => id)] : SIGN_IN_PROVIDERS;
+  const name = String(value).trim();
+  return names.includes(name) ? undefined : `There is no ${key === THEME_SETTING ? 'theme' : 'provider'} "${name}". There are: ${names.join(', ')}`;
+}
 
 /** The provider picked in Settings, or undefined when there is none. */
 export function signInProviderIn(stored: { readonly value?: unknown } | undefined): string | undefined {

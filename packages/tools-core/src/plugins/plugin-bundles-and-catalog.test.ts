@@ -480,12 +480,12 @@ describe('Ed25519 Signed Plugin Catalog v2', () => {
       bundles: [{ ...signed.bundles[0]!, version: '9.9.9' }],
     };
     expect(verifyMarketplaceIndexV2(tamperedBundle, { nowMs: validNowMs }).valid).toBe(false);
-    expect(() => parseMarketplaceIndex(tamperedBundle, { nowMs: validNowMs })).toThrow(/verification failed/i);
+    expect(() => parseMarketplaceIndex(tamperedBundle, { nowMs: validNowMs })).toThrow(/signature is not right/i);
 
     // 3. Injected extra top-level field MUST fail
     const injectedExtra = { ...signed, extraInjected: true };
     expect(verifyMarketplaceIndexV2(injectedExtra, { nowMs: validNowMs }).valid).toBe(false);
-    expect(() => parseMarketplaceIndex(injectedExtra, { nowMs: validNowMs })).toThrow(/verification failed/i);
+    expect(() => parseMarketplaceIndex(injectedExtra, { nowMs: validNowMs })).toThrow(/signature is not right/i);
 
     // 4. Expired catalog MUST fail
     const expiredRes = verifyMarketplaceIndexV2(signed, { nowMs: expiredNowMs });
@@ -507,10 +507,10 @@ describe('Ed25519 Signed Plugin Catalog v2', () => {
       nowMs: validNowMs,
     });
     expect(untrustedRes.valid).toBe(false);
-    expect(untrustedRes.reason).toMatch(/untrusted/i);
+    expect(untrustedRes.reason).toMatch(/none of those you trust/i);
     expect(() =>
       parseMarketplaceIndex(signedByB, { trustedPublisherFingerprints: [fpA], nowMs: validNowMs }),
-    ).toThrow(/untrusted/i);
+    ).toThrow(/none of those you trust/i);
 
     // 6. Mismatched publisherKeyFingerprint MUST fail
     const mismatchedFp = { ...signed, publisherKeyFingerprint: fpB };
@@ -525,15 +525,15 @@ describe('Ed25519 Signed Plugin Catalog v2', () => {
       nowMs: validNowMs,
     });
     expect(rollbackRes.valid).toBe(false);
-    expect(rollbackRes.reason).toMatch(/rollback/i);
+    expect(rollbackRes.reason).toMatch(/older one/i);
     expect(() =>
       parseMarketplaceIndex(signed, { trustedPublisherFingerprints: [fpA], minSequence: 43, nowMs: validNowMs }),
-    ).toThrow(/rollback/i);
+    ).toThrow(/older one/i);
 
     // 8. v1 unsigned index works by default, and is refused when requireSigned: true
     const v1Raw = { version: 1, bundles: [sampleBundle()] };
     expect(parseMarketplaceIndex(v1Raw).version).toBe(1);
-    expect(() => parseMarketplaceIndex(v1Raw, { requireSigned: true })).toThrow(/signed v2 catalog is required/i);
+    expect(() => parseMarketplaceIndex(v1Raw, { requireSigned: true })).toThrow(/isn't signed/i);
 
     // 9. Invalid manifestPubkeyFingerprint is rejected
     expect(() =>

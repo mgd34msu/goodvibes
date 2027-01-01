@@ -824,6 +824,12 @@ export function safeRegexOrWhy(pattern: string, options?: SafeRegexOptions): Saf
   }
 }
 
+/** Whether a text fits the pattern that a program gives for it. One that can't be used rules nothing out. */
+export function fitsPattern(pattern: string, text: string): boolean {
+  const regex = safeRegexOrWhy(pattern);
+  return typeof regex === 'string' || regex.test(text);
+}
+
 export function compileSafeRegex(
   pattern: string,
   options?: SafeRegexOptions & { readonly label?: string | undefined },

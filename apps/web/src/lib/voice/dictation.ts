@@ -2,9 +2,10 @@
  * Dictations. One lasts until it is stopped, and what was said gets into its message even when something else has ended
  * it. Loaded with the first one.
  */
-import { NOT_REACHED, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { NOT_REACHED, speechServiceName, type GoodVibesClient, type SpeechService } from '@goodvibes/client-runtime';
 import { diagnoseRecorderFailure, NO_MICROPHONE, NO_RECORDER } from '@goodvibes/contracts/recorder-failure';
 import { RECORDINGS_CHANGED, WRITING_STOPPED, type KeptRecording } from '@goodvibes/contracts/recordings';
+import type { WritingNow } from '@goodvibes/contracts/voice-settings';
 import { discardDesktopDictation, endDesktopSpeech, transcribeDesktopSpeech } from '../desktop-actions.ts';
 import { isDesktopShell } from '../desktop-bridge.ts';
 import { errMsg } from '../rpc-helpers.ts';
@@ -12,7 +13,7 @@ import { isStepUpCancelledError } from '../step-up-rpc.ts';
 import { VoiceStreamClient } from '../voice-stream-client.ts';
 import { ONE_CHANNEL, microphoneProblem } from './microphone-problem.ts';
 import { hasRecognition, onAndroid, recognize } from './recognition.ts';
-import { SentRecording, callUntilAnswered, canRecord, recordInto, untilConnected } from './recording.ts';
+import { SentRecording, callUntilAnswered, canRecord, fetchSoundReader, recordInto, untilConnected } from './recording.ts';
 import type { SpokenCommand } from './wake-runtime.ts';
 
 export interface DictationTask {
@@ -44,6 +45,10 @@ interface BegunDictation extends DictationTask {
   refused: string | undefined;
   /** The service on this computer isn't reached, so nobody has tried its microphone. */
   isServiceAway: boolean;
+  /** The service was asked who writes down. */
+  hasAsked: boolean;
+  /** In the desktop app: a service writes it down, and the program of this computer only when nothing can be recorded for it. */
+  isForService: boolean;
 }
 
 function refuse(task: BegunDictation, why: string | undefined): void {
@@ -55,6 +60,8 @@ const NOTHING_HEARD = 'No speech was heard';
 
 const isStopped = ({ stop }: DictationTask): boolean => stop.aborted;
 
+const canPageRecord = (): boolean => canRecord() && window.isSecureContext !== false && typeof navigator.mediaDevices?.getUserMedia === 'function';
+
 function sayWhy({ onNotice }: DictationTask, why: string | undefined): void {
   if (why !== undefined) onNotice(`The dictation has ended: ${why.replace(/\.$/, '')}. What was said until then is not lost.`, 'error');
 }
@@ -65,15 +72,17 @@ function sayError({ onNotice }: DictationTask, err: unknown): void {
   if (!isStepUpCancelledError(err) && text !== WRITING_STOPPED) onNotice(text, 'error');
 }
 
+const sayInstead = ({ onNotice }: DictationTask, chosen: string, by: string): void =>
+  onNotice(`${chosen} can't write this down right now, so ${by} does. The settings say why, under Voice.`, 'info');
+
 /** Some microphones need a while until the first sound comes. The function it gives back is called with that sound. */
 function sayWhatItWaitsFor(task: DictationTask): () => void {
   const waiting = setTimeout(() => { if (!isStopped(task)) task.onNotice('Waiting for the microphone of this computer', 'info'); }, 1_000);
   return () => clearTimeout(waiting);
 }
 
-/** The desktop app records, and writes down itself. */
-const withDesktop: Way = async (task) => {
-  if (!isDesktopShell()) return false;
+/** The desktop app records, and writes down with a program of its computer. */
+const byProgram: Way = async (task) => {
   const waitNoLonger = sayWhatItWaitsFor(task);
   let hasSound = false;
   const onSound = (): void => {
@@ -82,6 +91,10 @@ const withDesktop: Way = async (task) => {
     hasSound = true;
     task.onStart();
     task.onRecording();
+    const nameOfChosen = writerOf(task.client)?.nameOfChosen;
+    if (nameOfChosen === undefined) return;
+    if (task.isForService) task.onNotice(`The microphone could not be recorded for ${nameOfChosen}, so this computer writes this down.`, 'info');
+    else sayInstead(task, nameOfChosen, 'this computer');
   };
   const end = (): void => { void endDesktopSpeech().catch((err: unknown) => task.onNotice(errMsg(err), 'error')); };
   window.addEventListener('goodvibes:dictation-has-sound', onSound, { once: true });
@@ -111,6 +124,16 @@ const withDesktop: Way = async (task) => {
     sayError(task, new Error(result?.reason ?? 'The microphone could not be recorded'));
   }
   return true;
+};
+
+/** In the desktop app. A service that was chosen for writing down goes first there too, as long as one can do it. */
+const withDesktop: Way = async (task) => {
+  if (!isDesktopShell()) return false;
+  await withAnswerOfService(task);
+  if (isStopped(task)) return true;
+  const writer = writerOf(task.client);
+  task.isForService = writer?.chosen !== undefined && writer.by !== undefined && task.client?.getState().connection === 'connected' && canPageRecord();
+  return !task.isForService && byProgram(task);
 };
 
 /** Waits until the person stops it, or it has ended without that: the service tells that, and is asked now and then. Being asked, it knows that this page is still there. */
@@ -207,11 +230,38 @@ const withService: Way = async (task) => {
   return true;
 };
 
-/** The browser recognises speech itself. Each phrase comes as soon as it is complete. */
+/** What the service has said last of who writes down. It also counts for a dictation that begins while it isn't reached. */
+const writers = new WeakMap<GoodVibesClient, WritingNow & { readonly nameOfChosen: string | undefined }>();
+
+const writerOf = (client: GoodVibesClient | null) => (client ? writers.get(client) : undefined);
+
+async function askWhoWrites(client: GoodVibesClient | null): Promise<void> {
+  if (client?.getState().connection !== 'connected') return;
+  try {
+    const { providers, writing } = await client.call<{ readonly providers: readonly SpeechService[]; readonly writing: WritingNow }>('voice.providers', {});
+    writers.set(client, { ...writing, nameOfChosen: writing.chosen && speechServiceName(writing.chosen, providers) });
+    if (writing.readsOnlyWav) fetchSoundReader();
+    // It may answer again by the next dictation. This one doesn't wait for it
+    if (writing.chosen !== writing.by && writing.chosen !== undefined) void client.call('voice.servers', { look: true }, { isShown: true }).catch(() => {});
+  } catch {
+    if (client.getState().connection === 'connected') writers.delete(client);
+  }
+}
+
+/** Nothing is recorded yet. The ways after this one need to know it. */
+const withAnswerOfService: Way = async (task) => {
+  if (!task.hasAsked) await askWhoWrites(task.client);
+  task.hasAsked = true;
+  return false;
+};
+
+/**
+ * The browser recognises speech itself. Each phrase comes as soon as it is complete. A service that was chosen for it
+ * goes first, and so does any on Android, where the recognition misses some of what is said.
+ */
 const withRecognition: Way = async (task) => {
-  if (!hasRecognition()) return false;
-  if (await isBetterRecorded(task.client)) return isStopped(task);
-  if (isStopped(task)) return true;
+  const writer = writerOf(task.client);
+  if (!hasRecognition() || (writer?.by !== undefined && (writer.chosen !== undefined || onAndroid()) && canRecord())) return false;
   task.stop.addEventListener('abort', task.onEnd, { once: true });
   const end = await recognize({
     language: task.language,
@@ -219,6 +269,7 @@ const withRecognition: Way = async (task) => {
     onSound: () => {
       task.onStart();
       task.onRecording();
+      if (writer?.nameOfChosen !== undefined && writer.by === undefined) sayInstead(task, writer.nameOfChosen, 'this browser');
     },
     onPhrase: task.onText,
   });
@@ -230,15 +281,11 @@ const withRecognition: Way = async (task) => {
   return true;
 };
 
-/** Whether the recognition of this browser would miss some of what is said, and a speech service can write it down. */
-export async function isBetterRecorded(client: GoodVibesClient | null): Promise<boolean> {
+/** For a command after the wake phrase: whether the recognition of this browser would miss how it begins, and a service can write it down. */
+export async function isBetterRecorded(client: GoodVibesClient): Promise<boolean> {
   if (!onAndroid()) return false;
-  try {
-    const answer = await client?.call<{ readonly providers: readonly { readonly supportsStt: boolean; readonly available: boolean }[] }>('voice.providers', {});
-    return answer?.providers.some(({ supportsStt, available }) => supportsStt && available) ?? false;
-  } catch {
-    return false;
-  }
+  await askWhoWrites(client);
+  return writerOf(client)?.by !== undefined;
 }
 
 /** A command after the wake phrase that the recognition of the browser hears itself. */
@@ -268,7 +315,8 @@ export async function dictateFrom(stream: MediaStream, client: GoodVibesClient, 
   try {
     if (isStopped(task)) stop();
     else task.stop.addEventListener('abort', stop, { once: true });
-    const why = await recordInto(sent, { stream, stop: stopper.signal, onBegun: task.onStart, untilQuiet });
+    const isPlain = writerOf(client)?.readsOnlyWav === true;
+    const why = await recordInto(sent, { stream, stop: stopper.signal, onBegun: task.onStart, untilQuiet, isPlain });
     task.onEnd();
     const reason = problem ?? why;
     if (!isStopped(task)) sayWhy(task, reason);
@@ -289,7 +337,7 @@ export async function dictateFrom(stream: MediaStream, client: GoodVibesClient, 
 
 const withRecorder: Way = async (task) => {
   const { client } = task;
-  if (!canRecord() || !navigator.mediaDevices?.getUserMedia || !client) {
+  if (!canPageRecord() || !client) {
     task.onEnd();
     task.onNotice(task.refused ?? 'This browser can\'t record what you say', 'error');
     return true;
@@ -308,6 +356,7 @@ const withRecorder: Way = async (task) => {
       }
       if (await withService(task)) return true;
     }
+    if (task.isForService && await byProgram(task)) return true;
     task.onEnd();
     task.onNotice(microphoneProblem(err, task.refused), 'error');
     return true;
@@ -345,8 +394,10 @@ export async function dictate(asked: DictationTask): Promise<void> {
     },
     refused: undefined,
     isServiceAway: false,
+    hasAsked: false,
+    isForService: false,
   };
-  for (const way of [withDesktop, withService, withoutMicrophone, withRecognition, withRecorder]) {
+  for (const way of [withDesktop, withService, withoutMicrophone, withAnswerOfService, withRecognition, withRecorder]) {
     if (await way(task)) break;
     if (isStopped(task)) break;
   }

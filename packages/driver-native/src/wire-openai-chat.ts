@@ -3,11 +3,12 @@ import { parseJsonExactly } from '@goodvibes/redaction';
 import { KeptInMemory } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { signAwsSigV4Request } from './cloud-auth.ts';
-import { computeStablePromptCacheKey } from './prompt-cache.ts';
+import { computeStablePromptCacheKey, type CacheStrategyConfig } from './prompt-cache.ts';
 import { endOfAnswer } from './answer-end-reason.ts';
+import { ChatCacheMarks } from './chat-cache-marks.ts';
 import { ReasoningReader, SentReasoning } from './chat-reasoning-replay.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
-import { ProviderHttpError, withRetry } from './retry.ts';
+import { isContextSizeExceededError, ProviderHttpError, withRetry } from './retry.ts';
 import type { AskedLevel } from './thinking-capabilities.ts';
 import { LevelOfRequest } from './thinking-levels.ts';
 import { isAboutField, isWishRefused, SentSampling, shorter, wishFor, type WishedFields } from './sampling-options.ts';
@@ -93,6 +94,7 @@ export function requestInit(
 /** How OpenAI's format is asked, at either of its two addresses. */
 export interface OpenAiOptions {
   readonly noCacheWrite?: boolean | undefined;
+  readonly cacheConfig?: CacheStrategyConfig | undefined;
   readonly sessionId?: string | undefined;
   readonly providerId?: string | undefined;
   readonly customProviderIds?: ReadonlySet<string> | undefined;
@@ -179,6 +181,13 @@ function chatMessages(messages: readonly WireMessage[], providerId: string | und
   return wireMessages;
 }
 
+/** How much of a request was kept anew. OpenRouter, LiteLLM and Vercel each have a name of their own for it. */
+const cacheWritesIn = (usage: Record<string, unknown> | null): number | undefined => {
+  const details = asRecord(usage?.['prompt_tokens_details']);
+  return [details?.['cache_write_tokens'], details?.['cache_creation_tokens'], usage?.['cache_creation_input_tokens']]
+    .map(nonNegativeFiniteNumber).find((tokens) => tokens !== undefined);
+};
+
 /** What a service gives with a call beside its name and what it takes, such as the signature of Google's models. */
 const besideCall = (call: Record<string, unknown>): Record<string, unknown> | undefined => {
   const extra = asRecord(call['extra_content']);
@@ -218,7 +227,7 @@ export async function callOpenAiCompatible(
   const systemText = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
   const bodyObj: Record<string, unknown> = {
     model: strippedModel,
-    messages: chatMessages(messages, cacheOpts?.providerId, reasoning),
+    messages: [],
     stream: true,
     stream_options: { include_usage: true },
     ...(tools.length > 0 ? { tools: openAiToolSchemas(tools) } : {}),
@@ -272,7 +281,16 @@ export async function callOpenAiCompatible(
     else bodyObj['reasoning_effort'] = level.current;
   };
   putLevel();
-  const putMessages = (): void => { bodyObj['messages'] = chatMessages(messages, cacheOpts?.providerId, reasoning); };
+  const marks = new ChatCacheMarks(asked, strippedModel, bodyObj['tools'], { noCacheWrite: cacheOpts?.noCacheWrite, config: cacheOpts?.cacheConfig });
+  const putMessages = (): void => { bodyObj['messages'] = marks.on(chatMessages(messages, cacheOpts?.providerId, reasoning)); };
+  putMessages();
+  /** Whether a request that was refused without a reason can go out without one of the things that not every service takes. */
+  const isWithoutAddition = (): boolean => {
+    if (marks.leaveOut()) return true;
+    if (!reasoning.leaveOut()) return false;
+    marks.putBack();
+    return true;
+  };
   const allSecrets = collectEndpointSecrets(endpoint, secretValues);
   let deliveredAnyDelta = false;
   const emitDelta = (delta: string): void => {
@@ -310,12 +328,13 @@ export async function callOpenAiCompatible(
           if (bodyObj['stream_options'] !== undefined && body.toLowerCase().includes('stream_options')) {
             if (endpoint.isConnection) WITHOUT_STREAM_OPTIONS.add(asked);
             delete bodyObj['stream_options'];
-          } else if (reasoning.changeAfter(err)) {
+          } else if (marks.isRefused(err) || reasoning.changeAfter(err)) {
             putMessages();
           } else if (!isWithoutWish(err)) {
+            const isReasonSaid = err.errorCode === 'content_filter' || isContextSizeExceededError(err);
             if (level.isRefused(body)) {
               putLevel();
-            } else if (reasoning.leaveOutAfter(err)) {
+            } else if (!isReasonSaid && isWithoutAddition()) {
               putMessages();
               return request().catch((second: unknown) => { throw second instanceof ProviderHttpError && second.statusCode < 500 ? err : second; });
             } else {
@@ -326,6 +345,7 @@ export async function callOpenAiCompatible(
         }
       };
       const resp = await request();
+      marks.taken();
       reasoning.taken();
       cacheOpts?.onTaken?.(level.taken());
       wished?.onTaken?.(wishedLongest && shorter(cacheOpts?.longestAnswer, wishedLongest));
@@ -412,7 +432,7 @@ export async function callOpenAiCompatible(
         const outputTokens = nonNegativeFiniteNumber(usageRec?.['completion_tokens']) ?? 0;
         const promptDetailsRec = asRecord(usageRec?.['prompt_tokens_details']);
         const cacheReadTokens = nonNegativeFiniteNumber(promptDetailsRec?.['cached_tokens']) ?? 0;
-        const cacheWriteTokens = nonNegativeFiniteNumber(promptDetailsRec?.['cache_write_tokens']);
+        const cacheWriteTokens = cacheWritesIn(usageRec);
         const thinkingTokens = nonNegativeFiniteNumber(asRecord(usageRec?.['completion_tokens_details'])?.['reasoning_tokens']);
         const usage = usageRec
           ? {
@@ -493,7 +513,7 @@ export async function callOpenAiCompatible(
           if (promptTokens !== undefined) lastPromptTokens = promptTokens;
           if (outputTokens !== undefined) lastOutputTokens = outputTokens;
           if (cacheReadTokens !== undefined) lastCacheReadTokens = cacheReadTokens;
-          lastCacheWriteTokens = nonNegativeFiniteNumber(promptDetailsRec?.['cache_write_tokens']) ?? lastCacheWriteTokens;
+          lastCacheWriteTokens = cacheWritesIn(chunkUsageRec) ?? lastCacheWriteTokens;
           lastThinkingTokens = nonNegativeFiniteNumber(asRecord(chunkUsageRec['completion_tokens_details'])?.['reasoning_tokens']) ?? lastThinkingTokens;
           usage = {
             inputTokens: lastPromptTokens,

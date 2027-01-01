@@ -4,7 +4,7 @@
  * the field it came in, and only to the service it came from.
  */
 import { serviceMark, tokensOfHidden } from './openai-reasoning-replay.ts';
-import { isContextSizeExceededError, ProviderHttpError } from './retry.ts';
+import type { ProviderHttpError } from './retry.ts';
 import { asRecord, nonEmptyString, type ThinkingBlockRecord, type WireMessage } from './wire-shared.ts';
 
 type Item = Record<string, unknown>;
@@ -178,8 +178,8 @@ export class SentReasoning {
   }
 
   /** Leaves it out to see whether that is why a request was refused, where the refusal doesn't say. */
-  leaveOutAfter(refusal: ProviderHttpError): boolean {
-    if (refusal.errorCode === 'content_filter' || isContextSizeExceededError(refusal) || !this.#goesAlong()) return false;
+  leaveOut(): boolean {
+    if (!this.#goesAlong()) return false;
     this.#way = 'left out';
     this.#isOnlyHere = true;
     return true;

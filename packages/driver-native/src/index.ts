@@ -1145,6 +1145,7 @@ export class NativeAgentDriver implements AgentDriver {
         }
         return callOpenAi(ep, mdl, sent, tools, cbs, signal, fetchImpl, reasoningEffort, retries, {
           noCacheWrite,
+          cacheConfig: this.options.cacheConfig,
           isOnlyRead,
           sessionId: sessionOpts.sessionId,
           providerId: normalizeHealthProviderKey(provId),

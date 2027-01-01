@@ -1,4 +1,5 @@
 /** Asks a model in OpenAI's format, at the one of its two addresses where the model answers. */
+import { forgetRefusedMarks } from './chat-cache-marks.ts';
 import { forgetRefusedReasoning } from './chat-reasoning-replay.ts';
 import { isNoSuchAddress, otherWay, sendsTo, type Way } from './openai-endpoints.ts';
 import type { AskedLevel, ListedThinking } from './thinking-capabilities.ts';
@@ -33,6 +34,7 @@ export function forgetRefusals(): void {
   ONE_WAY.clear();
   forgetTakenLevels();
   forgetStreamOptions();
+  forgetRefusedMarks();
   forgetRefusedParts();
   forgetRefusedReasoning();
   forgetRefusedWishes();

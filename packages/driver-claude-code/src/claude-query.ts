@@ -186,6 +186,8 @@ export function openClaudeQuery(loaded: ClaudeSdk, input: {
   readonly cwd: string;
   readonly env: Record<string, string>;
   readonly spawn: ClaudeSpawnFn;
+  /** Goes behind what the SDK writes. */
+  readonly moreArguments?: readonly string[] | undefined;
   readonly options: Omit<Options, 'cwd' | 'env' | 'pathToClaudeCodeExecutable' | 'spawnClaudeCodeProcess'>;
 }): ClaudeQuery {
   const prompts = new Prompts();
@@ -203,7 +205,7 @@ export function openClaudeQuery(loaded: ClaudeSdk, input: {
       }
       // For a script the SDK names a JavaScript runtime first; `claude` starts the way it does in a terminal.
       const own = command === input.bin ? args : args.slice(args.indexOf(input.bin) + 1);
-      child = input.spawn([input.bin, ...own], { cwd: input.cwd, env: childEnv });
+      child = input.spawn([input.bin, ...own, ...input.moreArguments ?? []], { cwd: input.cwd, env: childEnv });
       return new SdkProcess(child).once('exit', () => { hasExited = true; });
     },
   };

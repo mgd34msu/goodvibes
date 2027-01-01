@@ -715,6 +715,7 @@ export class ClaudeConversation implements DriverSession {
           cwd,
           env: { ...extraEnv, ...childEnv },
           spawn: this.setup.spawn,
+          moreArguments: this.setup.launch?.again,
           options: { ...options, ...id, ...(resume !== undefined && point.at !== undefined ? { resumeSessionAt: point.at } : {}) },
         });
         running.claude = claude;

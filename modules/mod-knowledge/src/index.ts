@@ -1691,6 +1691,28 @@ export function createKnowledgeModule(
           return res;
         },
       });
+      const ingestHistory = async (
+        { profileIds = [], limitPerProfile, sinceMs, space }: {
+          readonly profileIds?: readonly string[] | undefined;
+          readonly limitPerProfile?: number | undefined;
+          readonly sinceMs?: number | undefined;
+          readonly space?: string | undefined;
+        },
+        stopped?: AbortSignal,
+      ): Promise<IngestedHistory & { readonly profilesScanned: number; readonly notRead: readonly NotRead[] }> => {
+        const { signal } = activeDisposeController;
+        const stop = stopped ? AbortSignal.any([signal, stopped]) : signal;
+        const profiles = findBrowserProfiles().filter(({ id }) => profileIds.length === 0 || profileIds.includes(id));
+        const { parts, notRead } = await readHistoryByDomain(profiles, {
+          ownFolder: options?.historyFolder, signal: stop, sinceMs, newest: limitPerProfile, most: NAMED_PAGES,
+        });
+        const isRead = (path: string | undefined): boolean => notRead.every((one) => one.path !== path);
+        return {
+          profilesScanned: profiles.filter(({ historyDbPath, bookmarksPath }) => isRead(historyDbPath ?? bookmarksPath)).length,
+          ...await assertActive().ingestDomains(parts, space, stop),
+          notRead,
+        };
+      };
       ctx.registerRpc({
         method: 'knowledge.browserHistory.discover',
         riskClass: 'admin',
@@ -1714,24 +1736,12 @@ export function createKnowledgeModule(
           sinceMs: z.number().int().nonnegative().optional(),
           space: z.string().trim().min(1).max(MAX_KNOWLEDGE_SPACE_CHARS).optional(),
         }).optional(),
-        handler: async (p, call): Promise<IngestedHistory & { readonly profilesScanned: number; readonly notRead: readonly NotRead[] }> => {
-          const activeStore = assertActive();
+        handler: async (p, call) => {
+          assertActive();
           if (isDeviceCaller()) {
             throw new Error('Refused knowledge.browserHistory.ingest: paired device cannot ingest owner-private browser history.');
           }
-          const { signal } = activeDisposeController;
-          const stop = call ? AbortSignal.any([signal, call.signal]) : signal;
-          const asked = p?.profileIds ?? [];
-          const profiles = findBrowserProfiles().filter(({ id }) => asked.length === 0 || asked.includes(id));
-          const { parts, notRead } = await readHistoryByDomain(profiles, {
-            ownFolder: options?.historyFolder, signal: stop, sinceMs: p?.sinceMs, newest: p?.limitPerProfile, most: NAMED_PAGES,
-          });
-          const isRead = (path: string | undefined): boolean => notRead.every((one) => one.path !== path);
-          return {
-            profilesScanned: profiles.filter(({ historyDbPath, bookmarksPath }) => isRead(historyDbPath ?? bookmarksPath)).length,
-            ...await activeStore.ingestDomains(parts, p?.space, stop),
-            notRead,
-          };
+          return ingestHistory(p ?? {}, call?.signal);
         },
       });
       ctx.registerRpc({
@@ -1972,6 +1982,23 @@ export function createKnowledgeModule(
             ].join('\n\n'),
             detail: shown === total ? `${shown} nodes` : `${offset + 1}-${next} of ${total} nodes`,
           };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'knowledge_add_history',
+        description: 'Make an entry for each site in the history and the bookmarks of the browsers on this computer, so that knowledge_search finds them. Without profileIds it takes all browsers.',
+        riskClass: 'admin',
+        inputSchema: z.object({
+          profileIds: z.array(z.string().min(1).max(256)).max(32).optional().describe('Such as "chrome:Default"'),
+          sinceMs: z.number().int().nonnegative().optional().describe('Only the pages opened since then, in milliseconds since 1970'),
+        }),
+        whyWithheld: (sessionId) => (options?.isNonOwnerSession?.(sessionId.trim()) ? ledSoOnly('search the knowledge of its project') : undefined),
+        activityLabel: () => 'Reading the browser history into the knowledge',
+        execute: async (input, toolCtx) => {
+          const { profilesScanned, ingestedDomains, ingestedEntries, notRead } = await ingestHistory(input as { profileIds?: string[]; sinceMs?: number }, toolCtx?.signal);
+          const problems = notRead.map(({ path, reason }) => `\nNot read: ${path}: ${reason}`).join('');
+          if (profilesScanned === 0) return { output: `No browser was read. There are: ${findBrowserProfiles().map(({ id }) => id).join(', ') || 'none'}.${problems}`, isError: true };
+          return { output: `${ingestedEntries} pages of ${ingestedDomains} sites are in the knowledge now.${problems}`, detail: `${ingestedDomains} sites` };
         },
       });
       ctx.registerTool?.({

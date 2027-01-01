@@ -42,7 +42,29 @@ const inPlainWords = (err: unknown): never => {
   throw err instanceof StoppedWaitingError ? err : new Error(describeChangesError(err));
 };
 
-export const NEW_ENTRIES: Partial<Record<ResourceInspectorModalKind, NewEntry>> = {
+const BROWSER_HISTORY: NewEntry = {
+  row: 'Read in the browser history',
+  title: 'Browser history',
+  about: 'Makes an entry for each site in the history and the bookmarks of the browsers on the computer GoodVibes runs on. The agent finds them when it needs them.',
+  parts: [],
+  make: 'Read it in',
+  making: 'Reading the browser history…',
+  async run(tui) {
+    const { profilesScanned, ingestedDomains, ingestedEntries, nodeIds, notRead } = await callAutoEnableRpc<{
+      profilesScanned: number; ingestedDomains: number; ingestedEntries: number; nodeIds: string[]; notRead: ReadonlyArray<{ reason: string }>;
+    }>(tui, 'mod-knowledge', 'knowledge.browserHistory.ingest', {});
+    if (profilesScanned === 0) throw new Error(notRead[0]?.reason ?? 'There is no browser with a history on that computer.');
+    return { id: nodeIds[0] ?? '', said: `Read ${ingestedEntries} pages of ${ingestedDomains} sites${notRead.length > 0 ? `. ${notRead.length} could not be read: ${notRead[0]!.reason}` : ''}` };
+  },
+};
+
+/** What the last rows of a list make, by their ids. */
+export function newEntriesOf(kind: ResourceInspectorModalKind): Readonly<Record<string, NewEntry>> {
+  const entry = NEW_ENTRIES[kind];
+  return { ...(entry ? { new: entry } : {}), ...(kind === 'knowledge' ? { history: BROWSER_HISTORY } : {}) };
+}
+
+const NEW_ENTRIES: Partial<Record<ResourceInspectorModalKind, NewEntry>> = {
   memory: {
     row: 'New memory…',
     title: 'New memory',

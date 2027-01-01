@@ -8,7 +8,7 @@ import {
   callAutoEnableRpc, inspectorRefreshTicketMap, loadResourceInspector, memoryItem,
   type MemoryEntry, type ModalKeyEvent, type ModalNav, type ResourceInspectorList,
 } from './loaders.ts';
-import { NEW_ENTRIES } from './list-add-rows.ts';
+import { newEntriesOf } from './list-add-rows.ts';
 
 export type InspectorModal = Extract<ActiveWorkspaceModal, { kind: 'inspector' }>;
 
@@ -40,10 +40,9 @@ const NEW_TEMPLATE: ResourceInspectorItem = {
   detailLines: ['A message to use again. You are asked for whatever stands in double braces, such as {{name}}.'],
 };
 
-/** The last row of the other lists. Skills and workflows are not made here. */
+/** The last rows of the other lists. Skills and workflows are not made here. */
 function newEntryRow(wm: InspectorModal): ResourceInspectorItem[] {
-  const entry = wm.isOnlyShown ? undefined : NEW_ENTRIES[wm.resourceKind];
-  return entry ? [{ id: 'new', isNew: true, label: entry.row, detailLines: [entry.about] }] : [];
+  return wm.isOnlyShown ? [] : Object.entries(newEntriesOf(wm.resourceKind)).map(([id, { row, about }]) => ({ id, isNew: true, label: row, detailLines: [about] }));
 }
 
 const runningHookItem = ({ id, name, stage, target, startedAt, isBackground }: RunningHook): ResourceInspectorItem => ({

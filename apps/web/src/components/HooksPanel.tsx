@@ -12,11 +12,13 @@ import {
   hookText,
   hookTimeoutOf,
   newHookOf,
+  pastHookRunText,
   runningHookText,
   takesTime,
   type HookDraft,
   type HooksThatCannotRun,
   type ListedHook,
+  type PastHookRun,
   type RunningHook,
   type RunningHooksAnswer,
 } from '@goodvibes/contracts/hook-runs';
@@ -193,6 +195,34 @@ function NewHook({ onMake }: {
   );
 }
 
+/** What the hooks did lately, the newest first. */
+function PastRuns({ client, isConnected }: { readonly client: GoodVibesClient | null; readonly isConnected: boolean }) {
+  const [runs, setRuns] = useState<readonly PastHookRun[]>([]);
+  const { readings, read } = useReadings(client);
+  const load = (why: WhyRead): Promise<void> => read<{ traces: readonly PastHookRun[] }>('runs', 'hooks.traces', { limit: 50 }, ({ traces }) => setRuns(traces), why);
+  // Each time one begins or ends
+  useEffect(() => {
+    if (!client || !isConnected) return;
+    return followRunningHooks(client, quietly(client), { onHooks: () => void load({ isChanged: true }), onProblem: () => void load({ isChanged: true }) });
+  }, [client, isConnected]);
+  return (
+    <div className="gv-card">
+      <strong>Last Runs{countOf(runs.length)}</strong>
+      <LoadStatusLine reading={readings['runs']} what="The last runs" onLoad={() => void load({ isByPerson: true })} />
+      {isUpToDate(readings['runs']) && runs.length === 0 && <div className="gv-muted">No hook has run yet.</div>}
+      <div className="gv-long-list">
+        {runs.map((run) => (
+          <div key={run.id} style={{ overflowWrap: 'anywhere' }}>
+            <strong>{run.ruleName}</strong> <span className="gv-muted" style={{ fontSize: 12 }}>{new Date(run.createdAt).toLocaleString()}</span>
+            <div>{pastHookRunText(run)}</div>
+            {run.detail && <div className="gv-muted" style={{ fontSize: 12 }}>{run.detail}</div>}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export function HooksPanel({ client, isConnected, changes, onNotify, onModuleOff }: {
   readonly client: GoodVibesClient | null;
   readonly isConnected: boolean;
@@ -242,6 +272,7 @@ export function HooksPanel({ client, isConnected, changes, onNotify, onModuleOff
           </div>
         ))}
       </div>
+      <PastRuns client={client} isConnected={isConnected} />
       <ConfirmDialog
         open={removing !== undefined}
         title="Remove Hook?"

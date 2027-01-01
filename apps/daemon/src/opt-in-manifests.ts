@@ -16,7 +16,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     capabilities: [
       'memory.save', 'memory.get', 'memory.search', 'memory.list', 'memory.delete',
       'memory.consolidate', 'memory.consolidation.receipts', 'memory.consolidation.decide',
-      'memory.vectorStats', 'memory.reindex', 'memory.usageStats', 'memory.reviewQueue', 'memory.curate',
+      'memory.vectorStats', 'memory.reindex', 'memory.usageStats', 'memory.reviewQueue', 'memory.keep', 'memory.curate',
     ],
   },
   'mod-knowledge': {

@@ -34,7 +34,9 @@ import { useStableCallback, type PagedList } from '../lib/use-paged-list.ts';
 import { ConsolidationReceipts } from './ConsolidationReceipts.tsx';
 import { KnowledgeEntry } from './KnowledgeEntry.tsx';
 import { KnowledgeMap } from './KnowledgeMap.tsx';
+import { BrowserHistoryPanel } from './BrowserHistoryPanel.tsx';
 import { KnowledgePacketPanel } from './KnowledgePacketPanel.tsx';
+import { MemoryReview } from './MemoryReview.tsx';
 import {
   bookmarkEditsAfter, BookmarkFields, BookmarkRows, editOfBookmark, isBookmarkTouched,
   type BookmarkEdit, type BookmarkEdits,
@@ -599,6 +601,9 @@ export function LibraryView(props: {
                 </div>
               </div>
               {memories.reading?.isShown && (
+                <MemoryReview client={client} isConnected={isConnected} changes={news.memory} onDelete={confirmDeleteMemory} onNotify={onNotify} />
+              )}
+              {memories.reading?.isShown && (
                 <ConsolidationReceipts
                   client={client}
                   isConnected={isConnected}
@@ -724,6 +729,7 @@ export function LibraryView(props: {
                     onInsertPrompt={onInsertPrompt}
                     onNotify={onNotify}
                   />
+                  {mayDoEverything(state.rights) && <BrowserHistoryPanel client={client} isConnected={isConnected} onNotify={onNotify} />}
                 </>
               )}
             </div>

@@ -133,6 +133,27 @@ export function hookText({ stage, toolPattern, action, runner = 'pattern' }: Lis
   ].join(' · ');
 }
 
+/** One run of a hook, as `hooks.traces` lists it. */
+export interface PastHookRun {
+  readonly id: string;
+  readonly ruleId: string;
+  readonly ruleName: string;
+  readonly stage: string;
+  readonly target: string;
+  readonly decision: string;
+  readonly durationMs: number;
+  readonly detail?: string | undefined;
+  readonly createdAt: number;
+}
+
+const DID: Readonly<Record<string, string>> = {
+  allow: 'allowed it', deny: 'refused it', ask: 'asked you', warn: 'warned', skip: 'did not run', background: 'went on in the background',
+};
+
+/** What a hook did in a run, such as `Before a tool: exec · refused it · 12 ms`. */
+export const pastHookRunText = ({ stage, target, decision, durationMs }: PastHookRun): string =>
+  `${hookStageText(stage)}${stage.endsWith('-tool') ? `: ${target}` : ''} · ${DID[decision] ?? decision}${durationMs > 0 ? ` · ${durationMs < 1_000 ? `${durationMs} ms` : `${(durationMs / 1_000).toFixed(1)} s`}` : ''}`;
+
 export const EMPTY_HOOK: HookDraft = {
   name: '', stage: 'pre-tool', toolPattern: '*', action: 'warn', runner: 'pattern', command: '', url: '', message: '', timeout: '',
 };

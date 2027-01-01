@@ -59,7 +59,7 @@ import {
   clearModalConfirm,
   tellFailure,
 } from './loaders.ts';
-import { foundItems, isForItemBefore, searchMemories, showItems, shownItems } from './inspector-items.ts';
+import { foundItems, isForItemBefore, reloadList, searchMemories, showItems, shownItems } from './inspector-items.ts';
 import { forgetShownLoss, removeWorktree } from './worktree-removal.ts';
 
 type ChangesModal = Extract<ActiveWorkspaceModal, { kind: 'changes' }>;
@@ -762,7 +762,7 @@ export function handleInspectorModalKey(
     else if (wm.resourceKind === 'schedules') openSchedule(tui, actions, wm);
     else if (wm.resourceKind === 'channels') addChannel(tui, actions, wm);
     else if (wm.resourceKind === 'templates') addTemplate(tui, actions, wm);
-    else openNewEntry(tui, actions, wm);
+    else openNewEntry(tui, actions, wm, selected.id);
     return;
   }
   const focused = selected?.isSearch || selected?.isNew || selected?.isRunning ? undefined : selected;
@@ -819,6 +819,19 @@ export function handleInspectorModalKey(
           actions.renderNow();
         }
       });
+    return;
+  }
+  if (wm.resourceKind === 'memory' && focused?.right && ev.ctrl && ev.name === 'a') {
+    clearModalConfirm(wm);
+    const { id, label } = focused;
+    const isOpen = (): boolean => !tui.closed && tui.activeWorkspaceModal === wm;
+    void callAutoEnableRpc(tui, 'mod-memory', 'memory.keep', { id })
+      .then(async () => {
+        await reloadList(tui, wm, isOpen);
+        if (isOpen()) wm.statusNotice = doneNotice(`Kept "${label}"`);
+      })
+      .catch((err) => { if (isOpen()) wm.statusNotice = failure(err, `"${label}" could not be kept`); })
+      .finally(() => actions.renderNow());
     return;
   }
   if (wm.resourceKind === 'skills' && focused && !focused.isNote && ev.ctrl && (ev.name === 't' || ev.name === 'a' || ev.name === 'x')) {

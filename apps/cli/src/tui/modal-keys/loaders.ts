@@ -9,6 +9,7 @@ import {
   isMcpServerLeaving,
   MCP_LOOK_EVERY_MS,
   parseDiffLines,
+  pastHookRunText,
   SCHEDULES_AND_WATCHERS,
   scheduleTimeText,
   takesTime,
@@ -17,6 +18,7 @@ import {
   type ListedHook,
   type McpServerStanding,
   type McpServerVariable,
+  type PastHookRun,
   type ProjectRecord,
   type ScheduleList,
 } from '@goodvibes/contracts';
@@ -316,6 +318,8 @@ export interface MemoryEntry {
   readonly id: string;
   readonly title: string;
   readonly content: string;
+  /** Why the user may want to look at it. */
+  readonly toReview?: string | undefined;
 }
 
 /** How a text begins, for the row of a list. */
@@ -326,8 +330,11 @@ export function memoryItem(m: MemoryEntry): ResourceInspectorItem {
     id: m.id,
     label: m.title,
     beginning: beginningOf(m.content),
-    status: 'ok',
-    detailLines: [m.content, '', `ID: ${m.id}`, 'Press Ctrl+D to delete this memory.'],
+    ...(m.toReview ? { right: 'to review', status: 'warn' as const } : { status: 'ok' as const }),
+    detailLines: [
+      ...(m.toReview ? [`${m.toReview} Press Ctrl+A when it is right.`, ''] : []),
+      m.content, '', `ID: ${m.id}`, 'Press Ctrl+D to delete this memory.',
+    ],
   };
 }
 
@@ -411,7 +418,8 @@ async function readResourceInspector(
         title: 'Memories',
         emptyMessage: 'There are no memories yet.',
         deleteHint: 'delete',
-        items: list.map(memoryItem),
+        // Those to look at come first
+        items: [...list.filter(({ toReview }) => toReview), ...list.filter(({ toReview }) => !toReview)].map(memoryItem),
       };
     }
     case 'knowledge': {
@@ -508,7 +516,12 @@ async function readResourceInspector(
       };
     }
     case 'hooks': {
-      const { rules } = await callAutoEnableRpc<{ rules: ListedHook[] }>(tui, 'mod-hooks', 'hooks.list', {}).catch(otherwise({ rules: [] }));
+      const [{ rules }, { traces }] = await Promise.all([
+        callAutoEnableRpc<{ rules: ListedHook[] }>(tui, 'mod-hooks', 'hooks.list', {}).catch(otherwise({ rules: [] })),
+        callAutoEnableRpc<{ traces: PastHookRun[] }>(tui, 'mod-hooks', 'hooks.traces', { limit: 500 }).catch(() => ({ traces: [] })),
+      ]);
+      const runsOf = (id: string): string[] => traces.filter(({ ruleId }) => ruleId === id).slice(0, 20).map((run) =>
+        `${new Date(run.createdAt).toLocaleString(DATE_LANGUAGE)} · ${pastHookRunText(run)}${run.detail ? ` · ${oneLine(run.detail)}` : ''}`);
       return {
         title: 'Hooks',
         emptyMessage: 'There are no hooks yet.',
@@ -528,6 +541,8 @@ async function readResourceInspector(
             `ID: ${h.id}`,
             '',
             'Press Ctrl+D to remove this hook.',
+            '',
+            ...(runsOf(h.id).length > 0 ? ['Last runs:', ...runsOf(h.id)] : ['It has not run yet.']),
           ],
         })),
       };

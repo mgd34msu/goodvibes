@@ -7,8 +7,10 @@ import {
   HOOK_ANSWER_TOO_LONG,
   hookContext,
   HookStoppedError,
+  hookText,
   MAX_HOOK_ANSWER_BYTES,
   MAX_HOOK_VARIABLE_BYTES,
+  pastHookRunText,
   type GoodVibesModule,
   type HookRunWatcher,
   unrefTimer,
@@ -1532,6 +1534,27 @@ export function createHooksModule(
         description: 'Inspect recent hook execution traces',
         inputSchema: z.object({ limit: z.number().int().min(1).max(500).optional() }).optional(),
         handler: async (p) => ({ traces: eng.listTraces(p?.limit ?? 50) }),
+      });
+      ctx.registerTool?.({
+        name: 'hooks_list',
+        description: 'List the hooks of the user, which run by themselves before or after a tool or a reply, and what they did lately.',
+        riskClass: 'admin',
+        inputSchema: z.object({ runs: z.number().int().min(0).max(100).optional().describe('How many of the last runs, 20 without it') }),
+        activityLabel: () => 'Listing the hooks',
+        execute: async (input) => {
+          const rules = eng.list();
+          const runs = eng.listTraces((input as { runs?: number }).runs ?? 20);
+          const said = (text: string | undefined): string => (text ? `: ${text}` : '');
+          return {
+            output: [
+              rules.length === 0 ? 'There are no hooks.' : `Hooks (${rules.length}):`,
+              ...rules.map((rule) => `- ${rule.name} [${rule.id}] ${hookText(rule)}${said(rule.command ?? rule.url ?? rule.message)}`),
+              ...(runs.length === 0 ? [] : ['', 'Last runs, the newest first:']),
+              ...runs.map((run) => `- ${new Date(run.createdAt).toISOString()} ${run.ruleName}: ${pastHookRunText(run)}${said(run.detail)}`),
+            ].join('\n'),
+            detail: `${rules.length} hooks`,
+          };
+        },
       });
     },
     dispose() {

@@ -14,7 +14,7 @@ export interface MemoryChat {
 }
 
 export interface MemoryChangePort {
-  readonly store: () => Pick<MemoryStore, 'get' | 'save' | 'delete'>;
+  readonly store: () => Pick<MemoryStore, 'get' | 'save' | 'delete' | 'keep'>;
   readonly chatOf: (sessionId: string | undefined) => MemoryChat;
   readonly isVisible: (record: MemoryRecord, sessionId: string) => boolean;
   /** Who else than the user and their agent wrote it. */
@@ -53,17 +53,22 @@ export function memoryChangeTools(port: MemoryChangePort): readonly ModuleToolRe
         scope: z.enum(['global', 'project']).optional().describe('Let it count everywhere, or in the project of this chat only'),
         tags: parts.tags.optional(),
         cls: parts.cls.optional(),
-      }).refine(({ id: _, ...changes }) => Object.values(changes).some((change) => change !== undefined), 'Say what is to change: title, content, scope, tags or cls'),
+        isRight: z.literal(true).optional().describe('The user says that it is right, so it needs no review any more'),
+      }).refine(({ id: _, ...changes }) => Object.values(changes).some((change) => change !== undefined), 'Say what is to change: title, content, scope, tags, cls or isRight'),
       activityLabel: () => 'Changing a memory',
       execute: async (input, toolCtx) => {
-        const { id, title, content, scope, tags, cls } = input as {
-          id: string; title?: string; content?: string; scope?: 'global' | 'project'; tags?: string[]; cls?: MemoryClass;
+        const { id, title, content, scope, tags, cls, isRight } = input as {
+          id: string; title?: string; content?: string; scope?: 'global' | 'project'; tags?: string[]; cls?: MemoryClass; isRight?: true;
         };
         const chat = port.chatOf(toolCtx?.sessionId);
         const { record, problem } = find(port, chat, id);
         if (problem !== undefined) return { output: problem, isError: true };
         if (chat.isLedFromChannel && scope === 'global') return { output: ledSoOnly('change the memories of its project'), isError: true };
         if (scope === 'project' && !chat.projectId) return { output: 'This chat has no project that the memory could belong to.', isError: true };
+        if (isRight && [title, content, scope, tags, cls].every((change) => change === undefined)) {
+          port.store().keep(record.id);
+          return { output: `The memory ${record.id} needs no review any more.`, detail: record.title };
+        }
 
         const place = scope === 'project' ? { scope, scopeId: chat.projectId } : scope === 'global' ? { scope } : { scope: record.scope, scopeId: record.scopeId };
         const hasOtherText = (title !== undefined && title !== record.title) || (content !== undefined && content !== record.content);
@@ -89,6 +94,7 @@ export function memoryChangeTools(port: MemoryChangePort): readonly ModuleToolRe
           validFrom: record.validFrom,
           validUntil: record.validUntil,
         });
+        if (isRight) port.store().keep(changed.id);
         if (hasOtherText) await port.makeVectors(changed);
         return { output: `Changed the memory ${changed.id}: ${changed.title}`, detail: changed.title };
       },

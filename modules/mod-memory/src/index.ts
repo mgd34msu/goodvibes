@@ -77,6 +77,8 @@ export interface MemoryRecord {
   readonly originNodeId?: string | undefined;
   readonly lamportRev?: number | undefined;
   readonly updatedAt: number;
+  /** Why the user may want to look at it. Missing once they did, and for what nobody needs to look at. */
+  readonly toReview?: string | undefined;
 }
 
 export interface MemorySearchHit {
@@ -250,10 +252,24 @@ function withRecords(hits: readonly RankedHit[], records: ReadonlyMap<string, Me
   });
 }
 
+/** Written in a chat that isn't the user's alone. What comes from another machine of the group has been looked at there. */
+const isOfOtherWriter = (writer: string | null): boolean => writer !== null && writer !== '' && writer !== 'owner' && !writer.startsWith('peer:');
+
+/** The same as `TO_REVIEW`, in words. */
+function whyToReview({ review_state: state, written_by: writer, confidence }: RawMemoryRow): string | undefined {
+  if (state === 'reviewed') return undefined;
+  if (state === 'contradicted') return 'Another memory says otherwise.';
+  if (state === 'stale') return 'It may be out of date.';
+  if (isOfOtherWriter(writer)) return writer?.startsWith('exposed-session:') ? 'Saved in a chat that had read text from outside.' : 'Saved in a chat that is led from a channel.';
+  return confidence < 70 ? 'It is not certain.' : undefined;
+}
+
 function rowToMemoryRecord(r: RawMemoryRow): MemoryRecord {
   const tags = parseStringArrayJson(r.tags_json);
   const provenance = parseStringArrayJson(r.provenance_json);
+  const toReview = whyToReview(r);
   return {
+    ...(toReview ? { toReview } : {}),
     ...standingOf(r),
     scope: r.scope as MemoryRecord['scope'],
     ...(r.scope_id ? { scopeId: r.scope_id } : {}),
@@ -314,6 +330,14 @@ const CONSOLIDATION_PAGE = 1_000;
 const READ_AT_ONCE = 1_000;
 /** A longer memory is written so that nothing else waits for the disk because of it. */
 const LARGE_WRITE_CHARS = 100_000;
+/** The memories the user may want to look at, until they did. */
+const TO_REVIEW = `review_state != 'reviewed' AND (
+  review_state IN ('contradicted', 'stale')
+  OR confidence < 70
+  OR (written_by IS NOT NULL AND written_by NOT IN ('', 'owner') AND written_by NOT LIKE 'peer:%')
+)`;
+const REVIEW_ORDER = `CASE review_state WHEN 'contradicted' THEN 2 WHEN 'stale' THEN 1 ELSE 0 END DESC, confidence ASC, updated_at ASC, rowid ASC`;
+const KEEP = "UPDATE mod_memories SET review_state = 'reviewed', stale_reason = NULL, updated_at = ?, assessed_count = CASE WHEN referenced_count = 0 THEN 0 ELSE assessed_count END WHERE id = ?";
 /** How many merged and deleted memories stay in the list of decisions. */
 const KEPT_DECISIONS = 2_000;
 
@@ -1129,6 +1153,24 @@ export class MemoryStore {
     `).get({ $now: Date.now() })!;
   }
 
+  /** How many memories wait to be looked through. */
+  toReview(): number {
+    return this.db.query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM mod_memories WHERE ${TO_REVIEW}`).get()?.n ?? 0;
+  }
+
+  listToReview(limit = 100, offset = 0): MemoryRecord[] {
+    return this.db.query<RawMemoryRow, [number, number]>(`SELECT * FROM mod_memories WHERE ${TO_REVIEW} ORDER BY ${REVIEW_ORDER} LIMIT ? OFFSET ?`)
+      .all(limit, offset).map(rowToMemoryRecord);
+  }
+
+  /** The user looked at it, and it is right. */
+  keep(id: string): MemoryRecord | undefined {
+    const now = Date.now();
+    this.db.query(KEEP).run(now, id);
+    this.onListChanged?.();
+    return this.get(id);
+  }
+
   async reviewQueue(opts?: {
     readonly limit?: number | undefined;
     readonly judgmentPort?: JudgmentPort | undefined;
@@ -1141,19 +1183,8 @@ export class MemoryStore {
     const rows = this.db.query<RawMemoryRow, [number]>(`
       SELECT *
       FROM mod_memories
-      WHERE review_state IN ('contradicted', 'stale')
-        OR confidence < 70
-        OR (written_by IS NOT NULL AND written_by != 'owner')
-      ORDER BY
-        CASE review_state
-          WHEN 'contradicted' THEN 3
-          WHEN 'stale' THEN 2
-          WHEN 'fresh' THEN 1
-          ELSE 0
-        END DESC,
-        confidence ASC,
-        updated_at ASC,
-        rowid ASC
+      WHERE ${TO_REVIEW}
+      ORDER BY ${REVIEW_ORDER}
       LIMIT ?
     `).all(candidateCap);
     const candidates = rows.map(rowToMemoryRecord);
@@ -1727,9 +1758,7 @@ export class MemoryStore {
         "UPDATE mod_memory_consolidation_proposals SET status = 'kept', decided_at = ?, kept_fingerprint = ? WHERE id = ?",
       ).run(now, keptFingerprint, proposalId);
       if (prop.kind === 'stale') {
-        this.db.query(
-          "UPDATE mod_memories SET review_state = 'reviewed', stale_reason = NULL, updated_at = ?, assessed_count = CASE WHEN referenced_count = 0 THEN 0 ELSE assessed_count END WHERE id = ?",
-        ).run(now, prop.primary_id);
+        this.db.query(KEEP).run(now, prop.primary_id);
       }
       this.pruneConsolidationProposals();
       return { ok: true, status: 'kept' };
@@ -1802,6 +1831,7 @@ export function createMemoryModule(
         'memory.reindex',
         'memory.usageStats',
         'memory.reviewQueue',
+        'memory.keep',
         'memory.curate',
       ],
     },
@@ -1909,17 +1939,27 @@ export function createMemoryModule(
       ctx.registerRpc({
         method: 'memory.list',
         riskClass: 'read',
-        description: 'List memories page by page, with the total count',
+        description: 'List memories page by page, with the total count; with toReview only those that the user may want to look at',
         inputSchema: z.object({
           scope: z.enum(['global', 'project', 'session']).optional(),
           scopeId: z.string().optional(),
           limit: z.number().int().positive().max(1_000).optional(),
           offset: z.number().int().nonnegative().optional(),
+          toReview: z.literal(true).optional(),
         }).optional(),
-        handler: async (p) => ({
-          memories: assertActive().list(p?.scope, p?.scopeId, p?.limit, p?.offset),
-          total: assertActive().count(p?.scope, p?.scopeId),
-        }),
+        handler: async (p) => (p?.toReview
+          ? { memories: assertActive().listToReview(p.limit, p.offset), total: assertActive().toReview() }
+          : {
+              memories: assertActive().list(p?.scope, p?.scopeId, p?.limit, p?.offset),
+              total: assertActive().count(p?.scope, p?.scopeId),
+            }),
+      });
+      ctx.registerRpc({
+        method: 'memory.keep',
+        riskClass: 'write',
+        description: 'Say that a memory is right, so that it is not among those to look at any more',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => ({ record: assertActive().keep(p.id) }),
       });
       ctx.registerRpc({
         method: 'memory.get',
@@ -2161,20 +2201,23 @@ export function createMemoryModule(
       ctx.registerTool?.({
         name: 'memory_search',
         description: 'Search saved cross-session memories using hybrid FTS5 + semantic vectors, best match first. '
-          + 'The answer says how many there are; offset goes on after those already seen. Of a long memory comes the part that fits the query: id reads one whole.',
+          + 'The answer says how many there are; offset goes on after those already seen. Of a long memory comes the part that fits the query: id reads one whole. '
+          + 'toReview lists those the user may want to look at instead, and why; memory_change with isRight takes one off that list.',
         riskClass: 'read',
         inputSchema: z.object({
           query: z.string().max(16_384).optional(),
           limit: z.number().int().positive().max(25).optional(),
           offset: z.number().int().nonnegative().optional(),
           id: z.string().optional().describe('Read this memory instead of searching; offset then counts its characters'),
-        }).refine((i) => i.query !== undefined || i.id, 'Give a query, or the id of a memory'),
+          toReview: z.literal(true).optional(),
+        }).refine((i) => i.query !== undefined || i.id || i.toReview, 'Give a query, the id of a memory, or toReview'),
         activityLabel: (i) => ((i as { id?: unknown })?.id
           ? 'Reading a memory'
+          : (i as { toReview?: unknown })?.toReview ? 'Looking for memories to review'
           : `Searching memories for "${firstChars(String((i as { query?: unknown })?.query ?? ''), 120)}"`),
         execute: async (input, toolCtx) => {
           const activeStore = assertActive();
-          const parsed = input as { query?: string; limit?: number; offset?: number; id?: string };
+          const parsed = input as { query?: string; limit?: number; offset?: number; id?: string; toReview?: true };
           const rawSessionId = toolCtx?.sessionId ?? '';
           const trimmedSessionId = rawSessionId.trim();
           const nonOwner = Boolean(
@@ -2210,7 +2253,13 @@ export function createMemoryModule(
             const safeContent = textPiece(sanitizeUntrustedToolText(record.content), offset, room);
             return { output: untrustedMemoryBlock(`${untrustedMemoryTag(record, writer)} ${safeTitle}: ${safeContent}`), detail: safeTitle };
           }
-          const { hits: rawHits, total } = await activeStore.searchPage(parsed.query ?? '', {
+          const reviewed = parsed.toReview
+            ? (await activeStore.reviewQueue({ limit: 100, judgmentPort: options?.judgmentPort?.(), signal: activeDisposeController.signal })).filter(isVisible)
+            : undefined;
+          const { hits: rawHits, total }: { readonly hits: ReadonlyArray<Pick<MemorySearchHit, 'record' | 'closestPiece'> & { readonly retrievalMode: string }>; readonly total: number } = reviewed ? {
+            hits: reviewed.slice(offset, offset + (parsed.limit ?? 10)).map((record) => ({ record, retrievalMode: record.toReview ?? 'reviewed' })),
+            total: reviewed.length,
+          } : await activeStore.searchPage(parsed.query ?? '', {
             limit: parsed.limit ?? 10,
             offset,
             ...(scopeFilter ?? { visibleSessionId: trimmedSessionId || null }),
@@ -2257,7 +2306,7 @@ export function createMemoryModule(
             }
           }
           const next = offset + shown;
-          const place = `Memories ${offset + 1}-${next} of ${total}, best match first.`;
+          const place = `Memories ${offset + 1}-${next} of ${total}, ${reviewed ? 'most urgent' : 'best match'} first.`;
           const parts = [next < total ? `${place} The next ones: offset ${next}.` : place];
           if (trustedLines.length > 0) parts.push(trustedLines.join('\n'));
           if (untrustedLines.length > 0) parts.push(untrustedMemoryBlock(untrustedLines.join('\n')));

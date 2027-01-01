@@ -510,6 +510,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'memory.curate': SCOPED_READ_FORBIDDEN,
   'memory.delete': SCOPED_WRITE_FORBIDDEN,
   'memory.get': SCOPED_READ_FORBIDDEN,
+  'memory.keep': SCOPED_WRITE_FORBIDDEN,
   'memory.list': SCOPED_READ_FORBIDDEN,
   'memory.reindex': SCOPED_WRITE_FORBIDDEN,
   'memory.reviewQueue': SCOPED_READ_FORBIDDEN,

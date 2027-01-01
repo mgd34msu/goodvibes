@@ -3,7 +3,7 @@ import { firstChars } from '@goodvibes/contracts';
 import { showContracts } from './contract-change.ts';
 import { reloadList, type InspectorModal } from './modal-keys/inspector-items.ts';
 import { isModalInFlight, setModalInFlight } from './modal-keys/loaders.ts';
-import { NEW_ENTRIES, type EntryPart, type FilledIn, type NewEntry } from './modal-keys/list-add-rows.ts';
+import { newEntriesOf, type EntryPart, type FilledIn, type NewEntry } from './modal-keys/list-add-rows.ts';
 import { doneNotice, failedNotice, failure } from './modals/notice.ts';
 import { PagesScreen, type Row, type View } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -132,9 +132,9 @@ function makeAtOnce(tui: TuiSessionState, renderNow: () => void, list: Inspector
     });
 }
 
-/** What Enter does on the last row of a list. */
-export function openNewEntry(tui: TuiSessionState, { renderNow }: Pick<TuiSessionActions, 'renderNow'>, list: InspectorModal): void {
-  const entry = NEW_ENTRIES[list.resourceKind];
+/** What Enter does on one of the last rows of a list. */
+export function openNewEntry(tui: TuiSessionState, { renderNow }: Pick<TuiSessionActions, 'renderNow'>, list: InspectorModal, id: string): void {
+  const entry = newEntriesOf(list.resourceKind)[id];
   if (!entry) return;
   if (tui.deps.sshActive) {
     list.statusNotice = failedNotice(entry.overSsh ?? 'This can’t be made while GoodVibes works over --ssh.');

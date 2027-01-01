@@ -374,11 +374,11 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
     }
     const caller = helpers.resolveCaller();
     const nowMs = clockNow();
-    const waitSeconds = secondsUntilNextPairing(caller,nowMs);
+    const waitSeconds = secondsUntilNextPairing(caller, nowMs);
     if (waitSeconds !== undefined) return withCors(tooManyPairings(waitSeconds));
     const pairContentLength = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
     if (Number.isFinite(pairContentLength) && pairContentLength > 16 * 1024) {
-      recordPairFailure(caller,nowMs);
+      recordPairFailure(caller, nowMs);
       return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413, headers: { connection: 'close' } }));
     }
     if (req.signal.aborted) {
@@ -398,22 +398,22 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
         const postBodyBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
         if (postBodyBadRelay) return withCors(postBodyBadRelay);
         if (Buffer.byteLength(rawText, 'utf8') > 16 * 1024) {
-          recordPairFailure(caller,clockNow());
+          recordPairFailure(caller, clockNow());
           return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413, headers: { connection: 'close' } }));
         }
         let parsedJson: unknown;
         try {
           parsedJson = JSON.parse(rawText);
         } catch {
-          recordPairFailure(caller,clockNow());
+          recordPairFailure(caller, clockNow());
           return withCors(Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 }));
         }
         const validated = PairRedeemSchema.safeParse(parsedJson);
         if (!validated.success) {
-          recordPairFailure(caller,clockNow());
+          recordPairFailure(caller, clockNow());
           return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: validated.error.issues.map((i) => i.message).join('; ') }, { status: 400 }));
         }
-        const waitSecondsNow = secondsUntilNextPairing(caller,clockNow());
+        const waitSecondsNow = secondsUntilNextPairing(caller, clockNow());
         if (waitSecondsNow !== undefined) return withCors(tooManyPairings(waitSecondsNow));
         const preRedeemBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
         if (preRedeemBadRelay) return withCors(preRedeemBadRelay);
@@ -423,19 +423,19 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
           try { daemon.syncClusterDevices(); } catch { /* ignore */ }
           return withCors(Response.json({ ok: true, ...redeemed }, { status: 200, headers: { 'cache-control': 'no-store', ...securityHeaders() } }));
         } catch (err) {
-          recordPairFailure(caller,clockNow());
+          recordPairFailure(caller, clockNow());
           return withCors(Response.json({ ok: false, code: 'PAIRING_FAILED', message: err instanceof Error ? err.message : String(err) }, { status: 401 }));
         }
       },
       (err) => {
         if (err instanceof BodyTooLargeError) {
-          recordPairFailure(caller,clockNow());
+          recordPairFailure(caller, clockNow());
           return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413, headers: { connection: 'close' } }));
         }
         if (req.signal.aborted) {
           return withCors(new Response('Client Closed Request', { status: 499 }));
         }
-        recordPairFailure(caller,clockNow());
+        recordPairFailure(caller, clockNow());
         return withCors(Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read request body' }, { status: 400 }));
       },
     );

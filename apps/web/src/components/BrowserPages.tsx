@@ -1,7 +1,7 @@
 /** The pages that are open in the browser GoodVibes uses, seeing and using them, and opening another one. */
 import { Suspense, useState } from 'react';
 import { Trash2 } from 'lucide-react';
-import { firstChars } from '@goodvibes/contracts';
+import type { BrowserDownload } from '@goodvibes/contracts/browser-view';
 import { renderInModalPortal, useModalPortalTarget } from '../lib/body-portal.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { countOf, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
@@ -14,8 +14,7 @@ import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 
 const BrowserView = lazy(() => import('./BrowserView.tsx').then((m) => ({ default: m.BrowserView })));
-
-const EXCERPT_CHARS = 220;
+const BrowserDownloads = lazy(() => import('./BrowserDownloads.tsx').then((m) => ({ default: m.BrowserDownloads })));
 
 interface OpenPage {
   readonly pageId: string;
@@ -23,11 +22,18 @@ interface OpenPage {
   readonly sessionId?: string | undefined;
   readonly url: string;
   readonly title: string;
-  readonly textExcerpt: string;
 }
 
+interface BrowserList {
+  readonly pages: readonly OpenPage[];
+  /** Those of the pages that no chat has opened. */
+  readonly downloads: readonly BrowserDownload[];
+}
+
+const NOTHING: BrowserList = { pages: [], downloads: [] };
+
 export function BrowserPages({ client, call, isConnected, changes, onNotify }: ScreenPart & { readonly changes: number | undefined }) {
-  const [pages, setPages] = useState<readonly OpenPage[]>([]);
+  const [{ pages, downloads }, setList] = useState<BrowserList>(NOTHING);
   const [address, setAddress] = useState('');
   const [closing, setClosing] = useState<OpenPage>();
   const [shown, setShown] = useState<OpenPage>();
@@ -35,13 +41,13 @@ export function BrowserPages({ client, call, isConnected, changes, onNotify }: S
   const { readings, read } = useReadings(client);
   const { tellError } = useClientCalls(client, onNotify);
   const { act, isBusy } = useAct(client, onNotify, () => {
-    setPages([]);
+    setList(NOTHING);
     setClosing(undefined);
     setShown(undefined);
   });
   const reading = readings['pages'];
   const isOff = isBusy || !isConnected;
-  const load = (why: WhyRead): void => void read<{ readonly pages: readonly OpenPage[] }>('pages', 'browser.list', {}, (answer) => setPages(answer.pages), why);
+  const load = (why: WhyRead): void => void read<Partial<BrowserList>>('pages', 'browser.list', {}, (answer) => setList({ ...NOTHING, ...answer }), why);
   useReadingByItself(client, isConnected, changes, load);
 
   const open = (): Promise<boolean> => act(async () => {
@@ -97,10 +103,15 @@ export function BrowserPages({ client, call, isConnected, changes, onNotify }: S
               </span>
             </div>
             <div className="gv-muted" style={{ fontSize: 11, overflowWrap: 'anywhere' }}>{page.url}</div>
-            <div style={{ fontSize: 12 }}>{firstChars(page.textExcerpt, EXCERPT_CHARS)}</div>
           </div>
         ))}
       </div>
+      {client && downloads.length > 0 && (
+        <div className="gv-card">
+          <strong>Downloads{countOf(downloads.length)}</strong>
+          <Suspense fallback={null}><BrowserDownloads client={client} chat={undefined} downloads={downloads} onNotify={onNotify} /></Suspense>
+        </div>
+      )}
       {shown && client && renderInModalPortal(
         <Suspense fallback={null}>
           <BrowserView key={shown.pageId} client={client} chat={shown.sessionId} first={shown.pageId} isAlone onClose={() => setShown(undefined)} onNotify={onNotify} />

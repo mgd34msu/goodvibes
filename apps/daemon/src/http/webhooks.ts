@@ -555,6 +555,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       const rawHeaders: Record<string, string> = {};
       req.headers.forEach((v, k) => { rawHeaders[k] = v; });
       const headersObj = sanitizePluginChannelWebhookHeaders(rawHeaders);
+      const query = Object.fromEntries([...new Set(url.searchParams.keys())].map((name) => [name, url.searchParams.getAll(name).join(', ')]));
       let rawBody = '';
       if (req.method !== 'GET') {
         const cl = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
@@ -574,7 +575,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       }
       try {
         // A plugin that finds the sender unproven fails here.
-        const invoked = await pluginHost.invokeChannelWebhook(matchedPluginChannel.webhookPath, rawBody, headersObj).catch((err: unknown) => {
+        const invoked = await pluginHost.invokeChannelWebhook(matchedPluginChannel.webhookPath, rawBody, headersObj, query).catch((err: unknown) => {
           tries.count();
           throw err;
         });

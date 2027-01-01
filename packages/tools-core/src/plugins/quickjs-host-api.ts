@@ -1,7 +1,7 @@
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import type { QuickJSDeferredPromise, QuickJSHandle } from 'quickjs-emscripten-core';
 import { MAX_PLUGIN_QUESTION_CHARS, shownPluginText } from '@goodvibes/contracts';
-import { parseJsonExactly, toScriptValue } from '@goodvibes/redaction';
+import { isLongNumber, parseJsonExactly, toScriptValue } from '@goodvibes/redaction';
 import { assertSafePublicHttpUrl } from '@goodvibes/sandbox';
 import {
   assertPluginAllowedDomain,
@@ -9,7 +9,7 @@ import {
 } from './path-domain-guard.ts';
 import { Pace, readIntoRoom, stopOfPluginCall, stopsOfPlugin, Turns, weightOf, type PluginHostCall } from './host-calls.ts';
 import { getActivePluginWorkspaceRoot } from './workspace-context.ts';
-import { FORBIDDEN_DUMP_KEYS, NotPassedOnError } from '../quickjs-values.ts';
+import { NotPassedOnError } from '../quickjs-values.ts';
 import { textOfValue } from '../script-texts.ts';
 import type { QuickJsVmSession } from './quickjs-bridge.ts';
 import {
@@ -610,6 +610,14 @@ export function attachPluginHostApis(
     fsObj.dispose();
   }
 
+  const headersLeftOut = new Set<string>();
+  /** In the log of the plugin, once for each header. */
+  const sayHeaderLeftOut = (name: string, why: string): void => {
+    if (headersLeftOut.has(name)) return;
+    headersLeftOut.add(name);
+    options.host?.log?.('warn', `A request goes out without its header ${JSON.stringify(name)}. ${why}. The same is done each time, and only said once.`);
+  };
+
   bridgeAsyncHost(apiObj, 'fetch', 'request', (urlH, initH) => {
     assertHostCap('network.outbound', 'trusted');
     const rawUrl = urlH ? vm.dumpVm(urlH) : undefined;
@@ -637,15 +645,14 @@ export function attachPluginHostApis(
       if (headers && typeof headers === 'object' && !Array.isArray(headers)) {
         safeHeaders = {};
         for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
-          if (FORBIDDEN_DUMP_KEYS.has(k)) continue;
-          const trimmedKey = k.trim();
-          const lowerKey = trimmedKey.toLowerCase();
-          if (!trimmedKey || FORBIDDEN_PLUGIN_FETCH_HEADERS.has(lowerKey) || /[\r\n\0]/.test(trimmedKey)) {
-            continue;
-          }
-          if (typeof v === 'string' && !/[\r\n\0]/.test(v)) {
-            safeHeaders[trimmedKey] = v;
-          }
+          // One that is there without a value isn't meant to be sent
+          if (v === undefined || v === null) continue;
+          const name = k.trim();
+          const value = typeof v === 'object' && !isLongNumber(v) ? undefined : textOfValue(v).trim();
+          if (FORBIDDEN_PLUGIN_FETCH_HEADERS.has(name.toLowerCase())) sayHeaderLeftOut(name, 'A plugin can\'t set this one');
+          else if (!name || /[\r\n\0]/.test(name)) sayHeaderLeftOut(name, 'That is no name for a header');
+          else if (value === undefined || /[\r\n\0]/.test(value)) sayHeaderLeftOut(name, 'Its value isn\'t one line of text');
+          else safeHeaders[name] = value;
         }
         takeRoom(weightOf(safeHeaders), `What is asked of ${new URL(safeUrl).host}`);
       }

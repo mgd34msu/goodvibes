@@ -35,6 +35,24 @@ interface ScreenInfo {
   readonly isPrimary: boolean;
 }
 
+/** Until a page has drawn what has changed on it. One that isn't drawn at all is not waited for. */
+export async function untilDrawn(host: BrowserControllerHost, pageId: string): Promise<void> {
+  const cdp = host.cdpClients.get(pageId);
+  const frameId = host.cdpTargetIds.get(pageId)?.targetId;
+  if (!cdp || !frameId) return;
+  try {
+    const { executionContextId: contextId } = await cdp.send('Page.createIsolatedWorld', { frameId, worldName: '__gv_trusted_dom' });
+    await cdp.send('Runtime.evaluate', {
+      expression: `document.hidden ? 0 : new Promise((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(resolve));
+        setTimeout(resolve, ${DRAWN_WITHIN_MS});
+      })`,
+      contextId,
+      awaitPromise: true,
+    });
+  } catch { /* A box is open, or the page is another one by now. */ }
+}
+
 /** An agent at work on it, the user who has it, or the bank that checks a payment on it. */
 export type GoesOnFor = 'agent' | 'user' | 'bank';
 
@@ -48,6 +66,10 @@ export class PageWindows {
   private readonly moved = new Map<number, Readonly<Record<string, unknown>>>();
   /** The pages that go on wherever their window is, and for whom. */
   private readonly going = new Map<string, ReadonlySet<GoesOnFor>>();
+  /** For each tab that a page opened, the page that its window was made for. */
+  private readonly firstIn = new Map<string, string>();
+  /** The pages with another tab in front of them. */
+  private readonly behind = new Set<string>();
 
   constructor(private readonly host: () => BrowserControllerHost) {}
 
@@ -70,38 +92,50 @@ export class PageWindows {
     return [...this.going].flatMap(([pageId, whom]) => (whom.has(forWhom) ? [pageId] : []));
   }
 
-  /** Until a page that stood still has drawn what it was waiting to show. One that isn't drawn at all is not waited for. */
-  async untilDrawn(pageId: string): Promise<void> {
-    if (pageId === this.newest || this.lookedAt.has(pageId)) return;
+  /**
+   * To be awaited before something is done on a page that goes on. One that stood still draws first what it was waiting to
+   * show. One behind another tab, which is drawn only once a second or so, comes in front, unless somebody looks at the other.
+   */
+  async untilAwake(pageId: string, stoodStill: boolean): Promise<void> {
     const host = this.host();
-    const cdp = host.cdpClients.get(pageId);
-    const frameId = host.cdpTargetIds.get(pageId)?.targetId;
-    if (!cdp || !frameId) return;
-    try {
-      const { executionContextId: contextId } = await cdp.send('Page.createIsolatedWorld', { frameId, worldName: '__gv_trusted_dom' });
-      await cdp.send('Runtime.evaluate', {
-        expression: `document.hidden ? 0 : new Promise((resolve) => {
-          requestAnimationFrame(() => requestAnimationFrame(resolve));
-          setTimeout(resolve, ${DRAWN_WITHIN_MS});
-        })`,
-        contextId,
-        awaitPromise: true,
-      });
-    } catch { /* A box is open, or the page is another one by now. */ }
+    const isBehind = this.behind.has(pageId) && host.hasOwnWindows() && !this.besides(pageId).some((each) => this.lookedAt.has(each));
+    if (isBehind) await this.bringToFront(pageId).catch(() => {});
+    if (isBehind || (stoodStill && pageId !== this.newest && !this.lookedAt.has(pageId))) await untilDrawn(host, pageId);
   }
 
   private get newest(): string | undefined {
     return this.pages.at(-1);
   }
 
-  opened(pageId: string): void {
+  /** The other pages in the same window. */
+  private besides(pageId: string): readonly string[] {
+    const firstOf = (each: string): string => this.firstIn.get(each) ?? each;
+    return this.pages.filter((each) => each !== pageId && firstOf(each) === firstOf(pageId));
+  }
+
+  private isInFront(pageId: string): void {
+    for (const each of this.besides(pageId)) this.behind.add(each);
+    this.behind.delete(pageId);
+  }
+
+  private async bringToFront(pageId: string): Promise<void> {
+    this.isInFront(pageId);
+    await this.host().cdpClients.get(pageId)?.send('Page.bringToFront');
+  }
+
+  /** `openedBy` is the page that opened it, in the same window. */
+  opened(pageId: string, openedBy?: string): void {
     const before = this.newest;
     this.pages.push(pageId);
+    if (openedBy !== undefined) this.firstIn.set(pageId, this.firstIn.get(openedBy) ?? openedBy);
+    this.isInFront(pageId);
     if (before !== undefined) this.rest(before);
   }
 
   closed(pageId: string): void {
     this.going.delete(pageId);
+    this.firstIn.delete(pageId);
+    this.behind.delete(pageId);
     const at = this.pages.indexOf(pageId);
     if (at < 0) return;
     const wasNewest = this.newest === pageId;
@@ -118,6 +152,8 @@ export class PageWindows {
     this.away.clear();
     this.moved.clear();
     this.going.clear();
+    this.firstIn.clear();
+    this.behind.clear();
   }
 
   /** Has the page drawn. False when the browser has no screen with this density, which is then to be set for the page. */
@@ -197,7 +233,7 @@ export class PageWindows {
     if (this.newest === pageId || this.lookedAt.has(pageId)) return;
     const next = awake[inIt.indexOf(true)];
     if (next !== undefined) {
-      await this.host().cdpClients.get(next)?.send('Page.bringToFront');
+      await this.bringToFront(next);
       return;
     }
     this.away.add(pageId);
@@ -205,11 +241,10 @@ export class PageWindows {
   }
 
   private async wake(pageId: string): Promise<WindowPlace | undefined> {
-    const cdp = this.host().cdpClients.get(pageId);
     const own = this.host().hasOwnWindows() ? await this.windowOf(pageId) : undefined;
     if (own?.isPutAway) await this.place(pageId, own.windowId, { windowState: 'normal' });
     this.away.delete(pageId);
-    await cdp?.send('Page.bringToFront');
+    await this.bringToFront(pageId);
     // Where it lies while it is put away isn't where it was.
     return own?.isPutAway ? this.windowOf(pageId) : own;
   }

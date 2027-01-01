@@ -18,7 +18,7 @@ import { assertSafeBrowserUrl } from './url-guard.ts';
 
 /** One node of Chromium's `Page.getFrameTree` answer. */
 export interface FrameTreeNode {
-  readonly frame?: { readonly id?: unknown; readonly parentId?: unknown; readonly url?: unknown; readonly securityOrigin?: unknown } | undefined;
+  readonly frame?: { readonly id?: unknown; readonly parentId?: unknown; readonly url?: unknown; readonly unreachableUrl?: unknown; readonly securityOrigin?: unknown } | undefined;
   readonly childFrames?: readonly FrameTreeNode[] | undefined;
 }
 

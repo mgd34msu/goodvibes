@@ -77,7 +77,7 @@ import { canBeStoredAs } from '@goodvibes/secrets';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
 import type { ForgeAddresses } from '@goodvibes/vcs-git';
-import { fromMailFile, mailPictureToShow, removeMailFiles } from './attachment-files.ts';
+import { browserDownloadsDir, fromMailFile, mailPictureToShow, removeMailFiles } from './attachment-files.ts';
 import { isAdminPrincipal, isHostAdminPrincipal, isPeerPrincipal, isRestrictedDevicePrincipal, requestPrincipalStorage } from './auth-principals.ts';
 import type { OptInModuleEntry } from './daemon-context.ts';
 import { afterKeys, fetchKeys, READ_AT_ONCE } from './key-prefetch.ts';
@@ -1073,7 +1073,7 @@ export function createDefaultOptInCatalog(deps: {
     entry('mod-browser', async () => {
       const { BrowserController, createBrowserModule } = await import('@goodvibes/mod-browser');
       const cardFieldGuard = await getSharedCardRedactor();
-      const { secretPort } = deps;
+      const { secretPort, dataDir } = deps;
       const savedTexts = secretPort && createSavedTexts({
         get: (key) => secretPort.get(key),
         names: listVaultKeys,
@@ -1088,7 +1088,11 @@ export function createDefaultOptInCatalog(deps: {
         startBrowserWhenNeeded: true,
         isNeverRun: deps.isProgramNeverRun,
         historyFolder,
-        filesFolder: deps.dataDir === undefined ? undefined : join(deps.dataDir, 'cache', 'browser-files'),
+        filesFolder: dataDir === undefined ? undefined : join(dataDir, 'cache', 'browser-files'),
+        downloadFolders: dataDir === undefined ? undefined : {
+          arriving: join(dataDir, 'cache', 'browser-downloads'),
+          of: (chat) => browserDownloadsDir(dataDir, chat),
+        },
       }), {
         device: () => passkeyHolder(requestPrincipalStorage.getStore()),
         onHandedBack: deps.onBrowserHandedBack,

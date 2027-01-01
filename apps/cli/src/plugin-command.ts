@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { StoppedCallError, whyNotDone } from '@goodvibes/client-runtime';
@@ -9,6 +9,7 @@ import {
   newerOnesDownLine,
   panelWithRows,
   PLUGIN_SOURCE_KINDS,
+  pluginLogName,
   pluginSourceKind,
   pluginStateLabel,
   pluginStateSentence,
@@ -36,6 +37,7 @@ import {
   type PinnedBundleSource,
   planBundleActivation,
   pluginLogFile,
+  type PluginManifest,
   PLUGIN_NAME_RE,
   PluginTrustStore,
   type PluginTrustTier,
@@ -95,7 +97,7 @@ async function uninstallWithoutService(dataDir: string, id: string, trustStore: 
     if (!uninstallBundle(ecosystemDir, id, { trustStore })) return false;
     const left = listInstalledBundles(ecosystemDir);
     const gone = before.find((one) => !left.some((other) => other.id === one.id && other.kind === one.kind));
-    if (gone && !left.some((other) => other.id === gone.id)) rmSync(pluginLogFile(dataDir, gone.id), { force: true });
+    if (gone) rmSync(pluginLogFile(dataDir, pluginLogName(gone.id, gone.kind)), { force: true });
     const dbPath = join(dataDir, 'goodvibes.db');
     if (gone && existsSync(dbPath)) {
       const db = new Database(dbPath);
@@ -1010,6 +1012,8 @@ export async function handlePluginSubcommand(input: {
         const allowlistRefusal = enforceThirdPartyPluginsAllowed(qualifiedBundleId);
         if (allowlistRefusal !== null) return allowlistRefusal;
         const plan = planBundleActivation(unpacked.manifest, { trustTier });
+        const runtime = checkMinRuntimeVersion(DEFAULT_PLUGIN_RUNTIME_VERSION, unpacked.manifest.minRuntimeVersion);
+        const itRuns = `${runtime.ok ? '' : `${sanitizeDisplayText(runtime.reason)} `}${runsOnce(unpacked.manifest.capabilities.runtime)}`;
 
         if (!confirmYes) {
           const wanted = plan.manifest.capabilities.runtime.map((c) => sanitizeDisplayText(c)).join(', ') || 'nothing';
@@ -1017,7 +1021,7 @@ export async function handlePluginSubcommand(input: {
             `${sanitizeDisplayText(plan.manifest.id)}@${sanitizeDisplayText(plan.manifest.version)} (${sanitizeDisplayText(plan.manifest.kind)}) is not installed yet.`,
             `  The checksum is right: ${sanitizeDisplayText(verified.sha256)}`,
             `  Asks for: ${wanted}`,
-            `  ${runsOnce(plan.manifest.capabilities.runtime)}`,
+            `  ${itRuns}`,
             'To install it, run this again with --yes.',
             '',
           ].join('\n');
@@ -1033,7 +1037,7 @@ export async function handlePluginSubcommand(input: {
           trustTier,
         });
         const asked = unpacked.manifest.capabilities.runtime;
-        const text = `"${sanitizeDisplayText(receipt.id)}@${sanitizeDisplayText(receipt.version)}" is installed in ${sanitizeDisplayText(receipt.installDir)}. ${runsOnce(asked)} To set that: goodvibes plugin trust ${sanitizeDisplayText(receipt.id)} ${asksForTrust(asked) ? 'trusted' : 'limited'}`;
+        const text = `"${sanitizeDisplayText(receipt.id)}@${sanitizeDisplayText(receipt.version)}" is installed in ${sanitizeDisplayText(receipt.installDir)}. ${itRuns} To set that: goodvibes plugin trust ${sanitizeDisplayText(receipt.id)} ${asksForTrust(asked) ? 'trusted' : 'limited'}`;
         await emitPluginChange(`${receipt.kind}:${receipt.id}`, { ok: true, installed: true, receipt }, text);
         return 0;
       } catch (err) {
@@ -1390,6 +1394,7 @@ export async function handlePluginSubcommand(input: {
           const checks: Record<string, unknown> = {};
           const errors: string[] = [];
           let foundAny = false;
+          let isPack = false;
 
           if (existsSync(bundleFile)) {
             foundAny = true;
@@ -1399,6 +1404,7 @@ export async function handlePluginSubcommand(input: {
               errors.push(...bRes.errors.map((e) => `goodvibes-bundle.json: ${e}`));
             } else {
               checks['bundleManifest'] = bRes.manifest;
+              isPack = bRes.manifest.kind !== 'plugin';
             }
           }
           if (existsSync(pluginFile)) {
@@ -1411,9 +1417,10 @@ export async function handlePluginSubcommand(input: {
               checks['pluginManifest'] = pRes.manifest;
               const mainEntry = pRes.manifest.main ?? 'index.js';
               const entryAbs = resolve(absTarget, mainEntry);
-              if (!existsSync(entryAbs)) {
+              // The manifest.json of a pack only holds its signature.
+              if (!isPack && !existsSync(entryAbs)) {
                 errors.push(`manifest.json: entrypoint "${mainEntry}" does not exist`);
-              } else {
+              } else if (!isPack) {
                 const dryRun = await validatePluginDirectoryBundleAndLimits(absTarget, mainEntry);
                 checks['snapshot'] = {
                   fileCount: Object.keys(dryRun.snapshot.files).length,
@@ -1488,19 +1495,35 @@ export async function handlePluginSubcommand(input: {
     try {
       const absDir = resolve(cwd, dir);
       const manifestPath = join(absDir, 'manifest.json');
+      const bundlePath = join(absDir, 'goodvibes-bundle.json');
+      let own: PluginManifest | undefined;
       if (existsSync(manifestPath)) {
         const rawPlugin = JSON.parse(readRegularFileBounded(manifestPath, MAX_MANIFEST_BYTES)) as Record<string, unknown>;
         const pRes = validatePluginManifest(rawPlugin);
         if (!pRes.ok) {
           return emitError(`Signing refused: invalid manifest.json (${pRes.errors.join('; ')})`, 1, 'sign_failed');
         }
-        await validatePluginDirectoryBundleAndLimits(absDir, pRes.manifest.main ?? 'index.js');
+        own = pRes.manifest;
       }
+      let bundle: BundleManifestV1 | undefined;
+      if (existsSync(bundlePath)) {
+        const bRes = validateBundleManifest(JSON.parse(readRegularFileBounded(bundlePath, MAX_MANIFEST_BYTES)));
+        if (bRes.ok) bundle = bRes.manifest;
+        else if (!own) return emitError(`Signing refused: invalid goodvibes-bundle.json (${bRes.errors.join('; ')})`, 1, 'sign_failed');
+      }
+      const isPack = bundle !== undefined && bundle.kind !== 'plugin';
+      if (!own && !isPack) {
+        return emitError(`Nothing was signed. There is no manifest.json in ${absDir}.`, 1, 'not_found');
+      }
+      if (own && !isPack) await validatePluginDirectoryBundleAndLimits(absDir, own.main ?? 'index.js');
       const privateKeyPem = readRegularFileBounded(resolve(cwd, keyPath), MAX_KEY_FILE_BYTES);
-      const res = signPluginManifest(absDir, privateKeyPem);
+      // The signature stands in manifest.json. Packs have none of their own, so theirs follows goodvibes-bundle.json.
+      const res = bundle && isPack
+        ? signPluginManifest(absDir, privateKeyPem, { description: bundle.description, ...own, name: bundle.id, version: bundle.version })
+        : signPluginManifest(absDir, privateKeyPem);
       emit(
         { ok: true, name: res.manifest.name, aggregateDigest: res.aggregateDigest, codeDigestCount: Object.keys(res.manifest.codeDigests ?? {}).length },
-        `Signed plugin "${sanitizeDisplayText(res.manifest.name)}" (${Object.keys(res.manifest.codeDigests ?? {}).length} files hashed, digest=${sanitizeDisplayText(res.aggregateDigest.slice(0, 19))}).\n`,
+        `Signed ${bundle?.kind ?? 'plugin'} "${sanitizeDisplayText(res.manifest.name)}" (${Object.keys(res.manifest.codeDigests ?? {}).length} files hashed, digest=${sanitizeDisplayText(res.aggregateDigest.slice(0, 19))}).\n`,
       );
       return 0;
     } catch (err) {
@@ -1578,12 +1601,21 @@ export async function handlePluginSubcommand(input: {
     if (pluginDir && !existsSync(pluginDir)) {
       return emitError(`There is no folder ${pluginDir}`, 1, 'not_found');
     }
+    const installedMatches = listInstalledBundles(ecosystemDir).filter(
+      (b) => b.id === bareId && (qualifiedKind === undefined || b.kind === qualifiedKind),
+    );
+    const dirAsGiven = pluginDir;
+    if (dirAsGiven && tier !== 'untrusted' && installedMatches.length > 0
+      && !installedMatches.some(({ installDir }) => existsSync(installDir) && realpathSync(installDir) === realpathSync(dirAsGiven))) {
+      return emitError(
+        `${notSet} It is installed in ${installedMatches.map(({ installDir }) => installDir).join(' and in ')}, and would not run with a trust for ${dirAsGiven}. Leave out --dir to trust the installed one.`,
+        2,
+        'not_the_installed_one',
+      );
+    }
     // Auto-resolve installed bundle directory when `--dir` is omitted so CLI `plugin trust <id> <tier>`
     // produces a content-bound grant (matching daemon `plugins.trust.set`) that activates cleanly on load.
     if (!pluginDir) {
-      const installedMatches = listInstalledBundles(ecosystemDir).filter(
-        (b) => b.id === bareId && (qualifiedKind === undefined || b.kind === qualifiedKind),
-      );
       // What was stored for a plugin that is gone can still be taken back.
       if (installedMatches.length === 0 && (tier !== 'untrusted' || trustStore.getTrust(id) === undefined)) {
         return emitError(
@@ -1717,13 +1749,6 @@ export async function handlePluginSubcommand(input: {
         if (!pluginDir) {
           return emitError('With --pubkey, give the folder of the plugin too: --dir <folder>', 2, 'usage_error');
         }
-        if (manifestName !== bareId) {
-          return emitError(
-            `${notSet} For its signature to count, ${pluginDir} has to hold a manifest.json with the name "${bareId}".`,
-            1,
-            'manifest_name_mismatch',
-          );
-        }
         try {
           const pubPem = readRegularFileBounded(resolve(cwd, pubKeyFlag), MAX_KEY_FILE_BYTES);
           const sigRes = validatePluginSignature(pluginDir, pubPem, { requireCodeDigests: true });
@@ -1750,7 +1775,7 @@ export async function handlePluginSubcommand(input: {
       }
       if (!signatureVerified && !confirmYes) {
         return emitError(
-          `${notSet} A trusted plugin can do everything it asks for. Give its signature with --dir <folder> --pubkey <file.pem>, or confirm it with --yes.`,
+          `${notSet} A trusted plugin can do everything it asks for. Name the public key it is signed with, with --pubkey <file.pem>, or confirm it with --yes.`,
           2,
           'trust_confirmation_required',
         );

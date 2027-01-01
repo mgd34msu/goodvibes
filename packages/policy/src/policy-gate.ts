@@ -27,7 +27,15 @@ import type {
 } from './policy-types.ts';
 import { isKeptAsWhole, sameThing, type KeptAnswer } from './approval-scope.ts';
 import { hasMalformedRawInputCommands } from './product-reach.ts';
-import { countsInChat, matchRulesFromList,validateAllowPathPrefix, workspaceRootsMatch, type FoundRule, type ReadOfRequest } from './remembered-rules.ts';
+import {
+  countsInChat,
+  matchRulesFromList,
+  patternAnywhere,
+  validateAllowPathPrefix,
+  workspaceRootsMatch,
+  type FoundRule,
+  type ReadOfRequest,
+} from './remembered-rules.ts';
 import { checkNeverRunAside, checkNeverRunWithPatterns, evaluatePolicyRequest } from './policy-gate-eval.ts';
 import { remembering } from './shell-ast/judgment-cache.ts';
 
@@ -127,9 +135,7 @@ export class PolicyGate {
   ): CompiledNeverRunPattern {
     const trimmed = input.pattern.trim();
     if (!trimmed) throw new Error('never-run pattern cannot be empty');
-    // Match as literal substring or prefix case-insensitively without ReDoS risk
-    const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp(escaped, 'i');
+    const re = patternAnywhere(trimmed);
     const id = input.id?.trim() || `nr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
     const label = givenNote({ pattern: trimmed, label: input.label }) ?? `${defaultLabelPrefix} "${trimmed}"`;
     return { id, pattern: trimmed, re, label };
@@ -195,6 +201,7 @@ export class PolicyGate {
         ...(rule.workspaceRoot !== undefined ? { workspaceRoot: rule.workspaceRoot } : {}),
         toolName,
         ...(rule.commandPrefix !== undefined ? { commandPrefix: rule.commandPrefix } : {}),
+        ...(rule.commandPattern !== undefined ? { commandPattern: rule.commandPattern } : {}),
         ...(rule.pathPrefix !== undefined ? { pathPrefix: rule.pathPrefix } : {}),
         action: rule.action,
         ...(rule.reason !== undefined ? { reason: rule.reason } : {}),

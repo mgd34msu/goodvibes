@@ -289,6 +289,7 @@ function approvalKeys(approval: ApprovalRecord, theme: TuiThemePalette, isOfOthe
   const onceLabel = approval.networkIsolated ? 'once (offline)' : 'once';
   return [
     ...(choices.includes('once') ? [`[${ansiWrap(theme.success, 'y')}] ${onceLabel}`] : []),
+    ...(approval.networkIsolated ? [`[${ansiWrap(theme.success, 'o')}] once (online)`] : []),
     ...(choices.includes('session') ? [`[${ansiWrap(theme.accent, 'a')}] ${which} chat`] : []),
     ...(choices.includes('workspace') ? [`[${ansiWrap(theme.accent, 'w')}] ${which} project`] : []),
     ...(choices.includes('always') ? [`[${ansiWrap(theme.accent, 'A')}] always`] : []),

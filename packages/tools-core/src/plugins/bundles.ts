@@ -222,14 +222,6 @@ export function createBundleCapabilityGuard(bundleId: string, granted: BundleCap
   };
 }
 
-export function enforceBundleCapability(
-  guard: BundleCapabilityGuard,
-  surface: 'runtime' | 'tools' | 'hooks' | 'configDomains' | 'channels',
-  target: string,
-): void {
-  guard.enforce(surface, target);
-}
-
 export interface BundleActivationPlan {
   readonly manifest: BundleManifestV1;
   readonly trustTier: PluginTrustTier;
@@ -779,9 +771,9 @@ export function listInstalledBundles(ecosystemDir: string): InstalledBundleRecei
   return listInstalledBundleRecords(ecosystemDir).map((entry) => entry.receipt);
 }
 
-/** The file with the last lines of a plugin's log. It goes when no bundle of that name is installed any more. */
-export function pluginLogFile(dataDir: string, pluginId: string): string {
-  return join(dataDir, 'plugin-logs', `${encodeURIComponent(pluginId)}.jsonl`);
+/** The file with the last lines of a log, by what `pluginLogName` gives. It goes when its plugin or pack is uninstalled. */
+export function pluginLogFile(dataDir: string, logName: string): string {
+  return join(dataDir, 'plugin-logs', `${encodeURIComponent(logName)}.jsonl`);
 }
 
 export interface UninstallBundleOptions {

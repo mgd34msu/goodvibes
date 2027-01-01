@@ -12,7 +12,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { defineModule, fileSizeText, firstChars, type GoodVibesModule, ledFromChannel, shortTitle, skillLabel } from '@goodvibes/contracts';
-import { textsInHead } from '@goodvibes/contracts/front-matter';
+import { LONGEST_SKILL_BYTES, textsInHead } from '@goodvibes/contracts/front-matter';
 import { SKILLS_CHANGE_TAG, SKILLS_HEADING } from '@goodvibes/contracts/message-notes';
 import { runSchemaMigrations, runStatements } from '@goodvibes/kernel';
 import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
@@ -86,7 +86,6 @@ export interface SkillBundleRecord {
   readonly installedAt: number;
 }
 
-const MAX_SKILL_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_SKILL_READ_MAX_BYTES = 32 * 1024;
 export const MAX_SKILL_READ_CAP_BYTES = 128 * 1024;
 
@@ -1668,7 +1667,7 @@ export class SkillRegistry {
         // Its folder belongs to the skill with all that lies in it
         if (followsLinks) followedPath(canonicalRoot, entry);
         const real = followsLinks ? followedPath(canonicalRoot, place.file) : normalizeSkillDirPath(assertWithinWorkspace(canonicalRoot, place.file));
-        raw = readRegularFileNoFollowBounded(real, MAX_SKILL_BYTES);
+        raw = readRegularFileNoFollowBounded(real, LONGEST_SKILL_BYTES);
         fm = parseSkillFrontmatter(raw);
       } catch (err) {
         leaveOut(whyLeftOut(err));
@@ -1948,6 +1947,8 @@ export class SkillRegistry {
       readonly body: string;
       readonly reviewState?: SkillReviewState | undefined;
       readonly enabled?: boolean | undefined;
+      /** The head of its file, where it isn't in `body`. */
+      readonly head?: string | undefined;
       /** Where its files are, if it has any. */
       readonly folder?: string | undefined;
     }>,
@@ -1966,7 +1967,7 @@ export class SkillRegistry {
     for (const input of desiredSkills) {
       let fallbackId = sanitizeSkillId(input.name, input.name);
       try {
-        const fm = parseSkillFrontmatter(input.body);
+        const fm = parseSkillFrontmatter(input.head ?? input.body);
         fallbackId = sanitizeSkillId(fm.name ?? input.name, input.name);
         const { enabled = true, reviewState = 'draft' } = input;
         const choice = this.choiceAbout(fallbackId);
@@ -2049,6 +2050,7 @@ export class SkillRegistry {
       readonly reviewState?: SkillReviewState | undefined;
       readonly enabled?: boolean | undefined;
       readonly isNew?: boolean | undefined;
+      readonly head?: string | undefined;
     },
     reconcileOpts:
       | {
@@ -2058,7 +2060,7 @@ export class SkillRegistry {
       | undefined,
   ): DiscoveredSkill {
     this.loadFromDb();
-    const fm = parseSkillFrontmatter(input.body);
+    const fm = parseSkillFrontmatter(input.head ?? input.body);
     const trimmedInputName = input.name.trim();
     const wantedName = (fm.name ?? trimmedInputName).trim();
     if (!wantedName) throw new Error('Skill name cannot be empty or whitespace-only.');
@@ -2468,7 +2470,7 @@ export class SkillRegistry {
     }
     let content: string;
     try {
-      content = readRegularFileNoFollowBounded(this.resolveConfinedSkillPath(skill.rootDir, skill.path, skill.sourceTier), MAX_SKILL_BYTES);
+      content = readRegularFileNoFollowBounded(this.resolveConfinedSkillPath(skill.rootDir, skill.path, skill.sourceTier), LONGEST_SKILL_BYTES);
     } catch (err) {
       throw new Error(`Skill "${id}" can't be used now. Its file is ${skill.path}. ${whyLeftOut(err)}`);
     }

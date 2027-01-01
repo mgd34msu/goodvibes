@@ -7,7 +7,7 @@ import { basename } from 'node:path';
 import { isFilledIn, LANGUAGES, openingBefore, readSource, receiverBefore, TooMuch } from './code-deletions.ts';
 import { unquoteShellRuleWord } from './command-expansion.ts';
 import { decodeInlineCodeEscapes } from './inline-code-inspection.ts';
-import type { CompiledNeverRunPattern } from './policy-types.ts';
+import type { CompiledNeverRunPattern, PolicyRequest } from './policy-types.ts';
 
 /** Calls that show a text and do nothing else with it. */
 const SHOWS_RE = /^(?:print|logging\.\w+|console\.\w+)$/;
@@ -58,6 +58,12 @@ export function hasWordsOf(pattern: string, text: string): boolean {
     for (const next of words.slice(at + 1, at + 13)) if (found < args.length && next === args[found]) found += 1;
     return found === args.length;
   });
+}
+
+/** What the agent's code tools are given is written in. */
+export function codeLanguageOf({ toolName, rawInput }: PolicyRequest): string {
+  const runtime = rawInput?.['runtime'];
+  return /python/i.test(toolName) ? 'python' : typeof runtime === 'string' ? runtime : 'javascript';
 }
 
 /** Why code of the agent's code tools isn't run when it names an entry. */

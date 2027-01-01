@@ -117,6 +117,8 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'browser.view.act': 'ui',
   'browser.view.addFile': 'ui',
   'browser.view.chats': 'ui',
+  'browser.view.download': 'ui',
+  'browser.view.dropDownload': 'ui',
   'browser.view.handBack': 'ui',
   'browser.view.leave': 'ui',
   'browser.view.next': 'ui',

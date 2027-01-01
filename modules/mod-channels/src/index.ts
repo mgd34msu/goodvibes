@@ -117,7 +117,7 @@ interface ProfileRow {
 }
 
 const SWITCHED_OFF = 'The channels were switched off meanwhile, or GoodVibes stopped.';
-const PROFILE_COLUMNS = 'id, kind, label, target, chat_id, enabled,project_id, allowed_sender_ids_json, quarantine_non_owner, account_code, created_at';
+const PROFILE_COLUMNS = 'id, kind, label, target, chat_id, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, account_code, created_at';
 
 export interface ChannelInboundMessage extends Said {
   readonly id: string;
@@ -230,7 +230,7 @@ const telegramId = (updateId: number): string => `tg_${updateId}`;
 /** Those that never came here get a number of their own, below the ones Telegram gives. */
 const BEFORE_ALL_UPDATES = 1_000_000_000_000;
 const NamedChatSchema = z.object({ message: z.object({ chat: z.object({ id: z.number(), username: z.string() }) }) });
-const TelegramSentSchema =z.object({ result: z.object({ message_id: z.number(), chat: z.object({ id: z.number() }).optional() }) });
+const TelegramSentSchema = z.object({ result: z.object({ message_id: z.number(), chat: z.object({ id: z.number() }).optional() }) });
 const LISTENER_RETRY_MS = 3_000;
 const LISTENER_RETRY_MAX_MS = 60_000;
 const LISTENER_TOKENS = { telegram: 'TELEGRAM_BOT_TOKEN', slack: 'SLACK_APP_TOKEN', discord: 'DISCORD_BOT_TOKEN' } as const;
@@ -340,7 +340,7 @@ const isSlackPerson = (target: string): boolean => /^(?:@|[A-Z][A-Z\d]+$)/.test(
 /** A chat as the user has given it. */
 const givenTarget = ({ target, givenAs }: Pick<ChannelProfile, 'target' | 'givenAs'>): string => givenAs ?? target;
 
-const EXTERNAL_URL_SECRET_REF_RE =/(?:^|[\s=,;:'"])(?:(?!(?:https?|ircs):\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+const EXTERNAL_URL_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:(?!(?:https?|ircs):\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const URL_SECRET_KEYS = new Set(['NTFY_SERVER_URL', 'HOME_ASSISTANT_URL', 'HOMEASSISTANT_URL', 'HA_URL', 'TEAMS_SERVICE_URL', 'IRC_SERVER_URL', 'channels.target.origin:teams', 'channels.target.origin:irc']);
 
@@ -3611,7 +3611,7 @@ export class ChannelManager implements MessageTaker {
         const telegramChatId = parseTelegramTarget(profile.target).chatId;
         // A group goes on being written to by its name. A person can only be written to by ID.
         const to = telegramChatId.startsWith('-') ? parseTelegramTarget(givenTarget(profile)).chatId : telegramChatId;
-        const chat ={ botId: telegramBotOf(token), chatId: telegramChatId };
+        const chat = { botId: telegramBotOf(token), chatId: telegramChatId };
         const place = `telegram:${chat.botId}:${telegramChatId}`;
         const { sharing } = this.options ?? {};
         const sends = this.telegramSends;
@@ -3676,7 +3676,7 @@ export class ChannelManager implements MessageTaker {
           const resp = await post(
             'https://slack.com/api/chat.postMessage',
             { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-            JSON.stringify({ channel: to, text: toSlack(message),...(isMarked ? { metadata: { event_type: SLACK_MESSAGE, event_payload: { id } } } : {}) }),
+            JSON.stringify({ channel: to, text: toSlack(message), ...(isMarked ? { metadata: { event_type: SLACK_MESSAGE, event_payload: { id } } } : {}) }),
             stop,
           );
           if (!resp.ok) return sentOf(resp);

@@ -130,7 +130,7 @@ export interface PluginFetchInit {
    * `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade` and
    * `Content-Length`. The request goes out without these, and the plugin's log names each of them once.
    */
-  readonly headers?: Readonly<Record<string, string>> | undefined;
+  readonly headers?: Readonly<Record<string, string>> | ReadonlyArray<readonly [name: string, value: string]> | undefined;
   readonly body?: string | undefined;
   /** When the request is ended, its answer included. Without it, that happens when nothing at all has come or gone for a minute. */
   readonly timeoutMs?: number | undefined;

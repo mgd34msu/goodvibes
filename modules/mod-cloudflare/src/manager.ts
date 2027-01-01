@@ -13,6 +13,7 @@ import {
   type CloudflareManagerRuntimeContext,
 } from './manager-token-ops.ts';
 import {
+  leadToOwnPort,
   startConnectorOperation,
   statusOperation,
   switchOnAgain,
@@ -82,6 +83,8 @@ export class CloudflareControlPlaneManager {
   readonly connector: CloudflareTunnelConnector;
 
   private readonly ctx: CloudflareManagerRuntimeContext;
+  /** Why the name still leads to a port that GoodVibes had before. */
+  private whyElsewhere: string | undefined;
   private writeChain: Promise<void> = Promise.resolve();
   private readonly over = new AbortController();
 
@@ -101,6 +104,9 @@ export class CloudflareControlPlaneManager {
     this.connector = new CloudflareTunnelConnector({
       baseEnv: env,
       ...options.connectorOptions,
+      onConnected: () => {
+        void this.enqueueWrite(async () => { this.whyElsewhere = await leadToOwnPort(this.ctx); }).catch(() => {});
+      },
     });
     this.ctx = {
       state: this.state,
@@ -167,7 +173,8 @@ export class CloudflareControlPlaneManager {
   }
 
   async status(): Promise<CloudflareControlPlaneStatus> {
-    return statusOperation(this.ctx);
+    const status = await statusOperation(this.ctx);
+    return this.whyElsewhere ? { ...status, warnings: [...status.warnings, this.whyElsewhere] } : status;
   }
 
   async validate(input?: CloudflareValidateInput): Promise<CloudflareValidateResult> {
@@ -231,6 +238,7 @@ export class CloudflareControlPlaneManager {
     return this.change(async () => {
       const done = await provisionOperation(this.ctx, input);
       if (input.persistConfig !== false) this.noteOpened(done.connector);
+      if (done.ok) this.whyElsewhere = undefined;
       return done;
     });
   }

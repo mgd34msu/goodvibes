@@ -175,10 +175,8 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   // Expanded forges & messaging channel adapters
   { key: 'BITBUCKET_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-bitbucket authenticates Bitbucket API requests.' },
   { key: 'BITBUCKET_API_BASE', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-bitbucket configured custom Bitbucket API base URL.' },
-  { key: 'BITBUCKET_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon forge-bitbucket verifies inbound webhook HMAC signatures.' },
   { key: 'AZURE_DEVOPS_PAT', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-azure-devops authenticates Azure DevOps API requests.' },
   { key: 'AZURE_DEVOPS_API_BASE', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-azure-devops configured custom Azure DevOps API base URL.' },
-  { key: 'AZURE_DEVOPS_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon forge-azure-devops verifies inbound webhook signatures.' },
   { key: 'MATRIX_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels authenticates Matrix homeserver requests.' },
   { key: 'TEAMS_BOT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels authenticates Microsoft Teams Bot Framework requests.' },
   { key: 'MATTERMOST_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels authenticates Mattermost API requests.' },
@@ -217,6 +215,8 @@ export const INTERNAL_RESERVED_CREDENTIAL_PREFIXES: readonly CredentialScopeDecl
   { key: 'peers.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Outbound peer daemon bearer tokens (alternate peers.* prefix) resolved server-side by the daemon.' },
   { key: 'peer_link.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Outbound peer daemon bearer tokens (alternate peer_link.* prefix) resolved server-side by the daemon.' },
   { key: 'provider.pool.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Keys that 4.4 kept for a provider beside its own; those of a provider that is not there now are still stored.' },
+  { key: 'BITBUCKET_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Could be saved up to 4.7.1, for messages from Bitbucket, and is still stored then.' },
+  { key: 'AZURE_DEVOPS_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Could be saved up to 4.7.1, for messages from Azure DevOps, and is still stored then.' },
   { key: 'TEAMS_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Could be saved up to 4.7.1, for messages from Microsoft Teams, and is still stored then.' },
   { key: 'MATTERMOST_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Could be saved up to 4.7.1, for messages from Mattermost, and is still stored then.' },
 ];

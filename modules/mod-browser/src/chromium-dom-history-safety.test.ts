@@ -26,6 +26,8 @@ function buildInteractiveMockDomServer(setupDoc: () => {
   readonly onAction?: (kind: string, detail: string) => void;
 }) {
   const { rootDoc, controls, onAction } = setupDoc();
+  // Nothing is drawn here.
+  rootDoc['hidden'] = true;
   const evaluateJs = (expression: string): unknown => {
     const fn = new Function('document', 'location', 'window', 'Event', 'KeyboardEvent', `return (${expression});`);
     const fakeEvent = class {

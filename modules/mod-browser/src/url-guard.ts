@@ -307,6 +307,25 @@ export type BrowserFetchLike = (input: string | URL | Request, init?: RequestIni
 /** Blocks non-HTTP(S) schemes, embedded credentials, and loopback/private/metadata SSRF targets. */
 export const assertSafeBrowserUrl = (rawUrl: string): URL => assertSafePublicHttpUrl(rawUrl);
 
+/** The browser begins the address of its own notice so, which it shows in place of a page that it couldn't load. */
+export const UNREACHED_PAGE = 'chrome-error:';
+
+export class PageUnreachedError extends Error {
+  /** `address` is what the page was to show. */
+  constructor(address: string) {
+    let refusal: string | undefined;
+    try {
+      assertSafeBrowserUrl(address);
+    } catch (err) {
+      if (err instanceof BlockedAddressError) refusal = err.message;
+    }
+    super(refusal === undefined
+      ? `The page has gone to ${address}, which could not be reached, so there is nothing on it now. Open this address again later with browser_open, or another one.`
+      : `The page has gone to ${address}, so there is nothing on it now. ${refusal}`);
+    this.name = 'PageUnreachedError';
+  }
+}
+
 export interface BrowserPageSession {
   readonly pageId: string;
   readonly sessionId?: string | undefined;

@@ -19,9 +19,7 @@ import {
   assertValidAccessTeamDomain,
   assertValidHostname,
   createCloudflareModule,
-  extractAccessJwtFromHeaders,
   validateAccessPolicyInput,
-  withCloudflareAccess,
   type CloudflareCredentialScope,
   type CloudflareSecretStorePort,
 } from './index.ts';
@@ -139,13 +137,6 @@ describe('mod-cloudflare', () => {
       expect(esRes.identity.sub).toBe('svc-token-sub');
       // Cached JWKS should be reused without a second fetch
       expect(jwksFetchCount).toBe(1);
-
-      // Header extraction (assertion header + optional cookie fallback)
-      const h1 = new Headers({ 'Cf-Access-Jwt-Assertion': rsJwt });
-      expect(extractAccessJwtFromHeaders(h1)).toBe(rsJwt);
-      const h2 = new Headers({ Cookie: `foo=bar; CF_Authorization=${esJwt}; baz=1` });
-      expect(extractAccessJwtFromHeaders(h2)).toBeNull();
-      expect(extractAccessJwtFromHeaders(h2, { allowCookieFallback: true })).toBe(esJwt);
     });
 
     test('fails closed on wrong aud, wrong iss, expired exp, future nbf, invalid signature, alg=none, HS256, non-cloudflareaccess domain, redirects, and DNS rebinding', async () => {
@@ -224,44 +215,6 @@ describe('mod-cloudflare', () => {
         fetchImpl: async () => new Response(JSON.stringify({ keys: [rsaJwk] }), { status: 200 }),
       });
       await expect(rebindVerifier.verifyJwt(valid, { teamDomain, expectedAud })).rejects.toThrow(/leads to 127\.0\.0\.1, which is this computer/);
-    });
-
-    test('withCloudflareAccess attaches service token ONLY to protected HTTPS origin and strips on cross-origin/HTTP redirects', async () => {
-      const seenRequests: Array<{ url: string; clientId: string | null; clientSecret: string | null }> = [];
-      const wrapped = withCloudflareAccess(
-        async (input, init) => {
-          const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-          const headers = new Headers(init?.headers);
-          seenRequests.push({
-            url,
-            clientId: headers.get('CF-Access-Client-Id'),
-            clientSecret: headers.get('CF-Access-Client-Secret'),
-          });
-          if (url === 'https://daemon.goodvibes.dev/redirect-cross') {
-            return new Response(null, { status: 302, headers: { location: 'https://other.goodvibes.dev/target' } });
-          }
-          if (url === 'https://daemon.goodvibes.dev/redirect-http') {
-            return new Response(null, { status: 302, headers: { location: 'http://daemon.goodvibes.dev/downgraded' } });
-          }
-          return new Response('ok', { status: 200 });
-        },
-        'daemon.goodvibes.dev',
-        { clientId: 'cid-123', clientSecret: 'csec-999' },
-      );
-
-      await wrapped('https://daemon.goodvibes.dev/health');
-      await wrapped('https://other.goodvibes.dev/health');
-      await wrapped('https://daemon.goodvibes.dev/redirect-cross');
-      await wrapped('https://daemon.goodvibes.dev/redirect-http');
-
-      expect(seenRequests[0]).toEqual({ url: 'https://daemon.goodvibes.dev/health', clientId: 'cid-123', clientSecret: 'csec-999' });
-      expect(seenRequests[1]).toEqual({ url: 'https://other.goodvibes.dev/health', clientId: null, clientSecret: null });
-      // Initial hit had headers, redirected cross-origin request stripped them
-      expect(seenRequests[2]?.clientId).toBe('cid-123');
-      expect(seenRequests[3]).toEqual({ url: 'https://other.goodvibes.dev/target', clientId: null, clientSecret: null });
-      // HTTP downgrade redirect stripped them
-      expect(seenRequests[4]?.clientId).toBe('cid-123');
-      expect(seenRequests[5]).toEqual({ url: 'http://daemon.goodvibes.dev/downgraded', clientId: null, clientSecret: null });
     });
   });
 

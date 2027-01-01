@@ -1,4 +1,3 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import {
   BranchNotThereError,
@@ -16,7 +15,6 @@ import {
   type ListPage,
   nameRepository,
   notEncrypted,
-  readEntered,
   readListPage,
   RefusedError,
   type RepositoryFinder,
@@ -86,7 +84,6 @@ const BITBUCKET_ISSUE_STATES: ReadonlySet<string> = new Set([
 const NO_ISSUES_ANY_MORE = 'Bitbucket has no issues any more. Atlassian took them out in August 2026.';
 /** What "open" stands for. At Bitbucket every issue starts as "new". */
 const OPEN_ISSUE_STATES = ['new', 'open', 'on hold'] as const;
-const HEX_64_RE = /^[0-9a-f]{64}$/i;
 const MAX_BB_RESPONSE_BYTES = 2 * 1024 * 1024;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 
@@ -132,28 +129,6 @@ function validateBitbucketBaseUrl(raw: string): string {
   return safe;
 }
 
-/**
- * Verify Bitbucket `X-Hub-Signature` (`sha256=<hex>`) using constant-time HMAC-SHA256 comparison.
- */
-export function verifyBitbucketWebhookSignature(
-  secret: string,
-  rawBody: string,
-  signatureHeader: string,
-): boolean {
-  const cleanSecret = secret.trim();
-  const cleanHeader = signatureHeader.trim();
-  if (!cleanSecret || !cleanHeader) return false;
-  const lower = cleanHeader.toLowerCase();
-  if (!lower.startsWith('sha256=')) return false;
-  const providedHex = cleanHeader.slice('sha256='.length).trim();
-  if (!HEX_64_RE.test(providedHex)) return false;
-  const expectedHex = createHmac('sha256', cleanSecret).update(rawBody, 'utf8').digest('hex');
-  const expectedBuf = Buffer.from(expectedHex, 'hex');
-  const providedBuf = Buffer.from(providedHex, 'hex');
-  if (expectedBuf.length !== providedBuf.length) return false;
-  return timingSafeEqual(expectedBuf, providedBuf);
-}
-
 export interface BitbucketForgeServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
@@ -182,20 +157,14 @@ export class BitbucketForgeService {
 
   configure(input: {
     readonly token?: string | undefined;
-    readonly webhookSecret?: string | undefined;
     readonly apiBase?: string | undefined;
-  }): { readonly configuredToken: boolean; readonly configuredWebhookSecret: boolean; readonly apiBase?: string | undefined } {
+  }): { readonly configuredToken: boolean; readonly apiBase?: string | undefined } {
     const secrets = this.options?.secretStore;
     if (!secrets) throw new Error(KEEPS_NO_KEYS);
     const token = input.token === undefined ? undefined : usableKey(input.token, 'BITBUCKET_TOKEN');
-    const webhookSecret = input.webhookSecret === undefined ? undefined : usableKey(input.webhookSecret, 'BITBUCKET_WEBHOOK_SECRET');
     const apiBase = input.apiBase === undefined ? undefined : validateBitbucketBaseUrl(input.apiBase);
-    secrets.setAll({ BITBUCKET_TOKEN: token, BITBUCKET_WEBHOOK_SECRET: webhookSecret, BITBUCKET_API_BASE: apiBase });
-    return {
-      configuredToken: token !== undefined,
-      configuredWebhookSecret: webhookSecret !== undefined,
-      ...(apiBase !== undefined ? { apiBase } : {}),
-    };
+    secrets.setAll({ BITBUCKET_TOKEN: token, BITBUCKET_API_BASE: apiBase });
+    return { configuredToken: token !== undefined, ...(apiBase !== undefined ? { apiBase } : {}) };
   }
 
   private get entered(): EnteredKeys {
@@ -257,11 +226,6 @@ export class BitbucketForgeService {
       if (err instanceof RefusedError) throw err;
       throw new Error(redactKnownValues(whyServiceFailed(err, init?.method === 'POST'), [token]));
     }
-  }
-
-  verifyWebhook(rawBody: string, signatureHeader: string): boolean {
-    const { value } = readEntered('BITBUCKET_WEBHOOK_SECRET', this.entered);
-    return verifyBitbucketWebhookSignature(usableKey(value, 'BITBUCKET_WEBHOOK_SECRET', this.options?.outsideKey), rawBody, signatureHeader);
   }
 
   async listPullRequests(
@@ -360,11 +324,26 @@ export class BitbucketForgeService {
     return (await this.pageOfList(access, path, query, undefined, readCheck, (check) => JSON.stringify(check))).items;
   }
 
+  /** The branch that changes go into unless another one is named. Undefined when nothing was pushed yet. */
+  async mainBranch(workspace: string, repoSlug: string): Promise<string | undefined> {
+    const { access, repository } = this.at(workspace, repoSlug);
+    return this.mainBranchOf(access, repository);
+  }
+
+  private async mainBranchOf(access: Access, repository: string): Promise<string | undefined> {
+    try {
+      return access.kind.readMainBranch(rowOf(await this.request(access, access.kind.mainBranchAt(repository))));
+    } catch (err) {
+      if (await this.isMissingIn(access, repository, err, [404])) return undefined;
+      throw err;
+    }
+  }
+
   /** Undefined when nothing was pushed yet. */
   private async newestCommit(access: Access, repository: string, ref: string | undefined): Promise<string | undefined> {
-    const { mainBranch, newestCommit, idOfCommit } = access.kind;
-    const branch = ref ?? mainBranch?.(rowOf(await this.request(access, repository)));
-    if (mainBranch && branch === undefined) return undefined;
+    const { hasToNameBranch, newestCommit, idOfCommit } = access.kind;
+    const branch = ref ?? (hasToNameBranch ? await this.mainBranchOf(access, repository) : undefined);
+    if (hasToNameBranch && branch === undefined) return undefined;
     try {
       const page = await this.request(access, `${repository}/commits?${pageQuery(newestCommit(branch), '')}`);
       const commit = rowsOf(rowOf(page))[0]?.[idOfCommit];
@@ -407,13 +386,13 @@ export function createBitbucketForgeModule(
       name: 'Bitbucket Forge',
       version: '4.7.1',
       kind: 'forge',
-      description: 'Pull requests, checks and issues at bitbucket.org or on a Bitbucket Data Center, and verification of its webhooks',
+      description: 'Pull requests, checks and issues at bitbucket.org or on a Bitbucket Data Center',
       capabilities: [
         'bitbucket.prs.list',
         'bitbucket.prs.create',
+        'bitbucket.mainBranch.get',
         'bitbucket.checks.get',
         'bitbucket.issues.list',
-        'bitbucket.webhooks.verify',
         'bitbucket.configure',
       ],
     },
@@ -471,6 +450,17 @@ export function createBitbucketForgeModule(
       });
 
       ctx.registerRpc({
+        method: 'bitbucket.mainBranch.get',
+        riskClass: 'network',
+        description: 'Read which branch of a Bitbucket repository changes go into unless another one is named',
+        inputSchema: z.object({ workspace: z.string().min(1).max(MAX_NAME_CHARS), repoSlug: z.string().min(1).max(MAX_NAME_CHARS) }),
+        handler: async (p, call) => {
+          chats.ofCall();
+          return { mainBranch: await service.until(call?.signal).mainBranch(p.workspace, p.repoSlug) };
+        },
+      });
+
+      ctx.registerRpc({
         method: 'bitbucket.checks.get',
         riskClass: 'network',
         description: 'What has checked the newest commit of a branch at Bitbucket, or without ref of the main branch',
@@ -513,26 +503,11 @@ export function createBitbucketForgeModule(
       });
 
       ctx.registerRpc({
-        method: 'bitbucket.webhooks.verify',
-        riskClass: 'admin',
-        description: 'Verify Bitbucket X-Hub-Signature HMAC-SHA256 webhook signature',
-        inputSchema: z.object({
-          rawBody: z.string(),
-          signatureHeader: z.string().min(1),
-        }),
-        handler: async (p) => {
-          chats.ofCall();
-          return { valid: service.verifyWebhook(p.rawBody, p.signatureHeader) };
-        },
-      });
-
-      ctx.registerRpc({
         method: 'bitbucket.configure',
         riskClass: 'admin',
         description: 'Persist Bitbucket credentials to encrypted vault and optional custom API base',
         inputSchema: z.object({
           token: z.string().min(1).max(4_096).optional(),
-          webhookSecret: z.string().min(1).max(4_096).optional(),
           apiBase: z.string().min(1).max(2_048).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),

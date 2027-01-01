@@ -59,6 +59,8 @@ export interface MissingOfPage extends LeftOut {
   readonly frames: readonly string[];
   /** Only the beginning of the page has arrived. */
   readonly isArriving: boolean;
+  /** It is a PDF, which the browser shows with a program of its own. */
+  readonly isPdf?: boolean | undefined;
 }
 
 export interface RawDomControl {
@@ -98,6 +100,7 @@ export interface CollectedPage {
   readonly loading?: boolean;
   /** Text and controls are still to come. */
   readonly arriving?: boolean;
+  readonly isPdf?: boolean;
   /** What of a long page is not here: so many parts wait in the page until they are fetched one by one (`readPage`). */
   readonly rest?: { readonly id: number; readonly parts: number };
 }
@@ -913,6 +916,7 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
     waitingFrames,
     loading: document.readyState !== 'complete',
     arriving: document.readyState === 'loading',
+    isPdf: document.contentType === 'application/pdf',
     rest: id === undefined ? undefined : { id, parts: rest.length },
   });
 })()`;

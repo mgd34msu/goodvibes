@@ -104,19 +104,26 @@ export const signInRows = (
   );
 });
 
+/** The row that is selected when the page of an issue opens: the one after its status, which opens the browser. */
+export const AFTER_STATUS = 1;
+
 /** The page of one issue of a service that keeps them. */
 export function issuePage(
   tui: TuiSessionState,
   { key, title, state, url }: { readonly key: string; readonly title: string; readonly state: string; readonly url?: string | undefined },
   say: (notice: string) => void,
+  changeStatus: () => void,
 ): View<unknown> {
   return {
     title: key,
-    lines: [title, state, url ?? ''].filter(Boolean).map((text) => ({ text })),
-    rows: url ? [
-      { id: 'browse', label: 'Open it in the browser', run: () => openInBrowser(tui, url, say) },
-      { id: 'copy', label: 'Copy its address', run: () => copyText(tui, url, 'the address', say) },
-    ] : [{ id: 'copy', label: 'Copy its key', run: () => copyText(tui, key, 'the key', say) }],
+    lines: [title, url ?? ''].filter(Boolean).map((text) => ({ text })),
+    rows: [
+      { id: 'status', label: 'Status', detail: state, run: changeStatus },
+      ...(url ? [
+        { id: 'browse', label: 'Open it in the browser', run: () => openInBrowser(tui, url, say) },
+        { id: 'copy', label: 'Copy its address', run: () => copyText(tui, url, 'the address', say) },
+      ] : [{ id: 'copy', label: 'Copy its key', run: () => copyText(tui, key, 'the key', say) }]),
+    ],
   };
 }
 

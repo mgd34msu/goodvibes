@@ -35,7 +35,6 @@ import {
   type CloudflareAccessAppChanges,
   type CloudflareAccessAppInput,
   type CloudflareAccessAppRecord,
-  type CloudflareAccessCredentials,
   type CloudflareAccessIdentity,
   type CloudflareAccessJwtVerifyOptions,
   type CloudflareAccessJwtVerifyResult,
@@ -48,162 +47,11 @@ import {
 
 export { parseAccessCredentials } from './token-resolvers.ts';
 
-const ACCESS_REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
-const MAX_ACCESS_REDIRECT_HOPS = 10;
-const CROSS_ORIGIN_SAFE_HEADERS: ReadonlySet<string> = new Set([
-  'accept',
-  'accept-encoding',
-  'accept-language',
-  'cache-control',
-  'content-length',
-  'content-type',
-  'if-modified-since',
-  'if-none-match',
-  'pragma',
-  'range',
-  'user-agent',
-]);
-
 /** Letters of any language stand before the `@`; what is after it comes as it goes over the internet. */
 const EMAIL_RE = /^[\p{L}\p{M}\p{N}.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/iu;
 const MAX_JWT_CHARS = 16 * 1024;
 const MAX_JWKS_CACHE_ENTRIES = 64;
 const ALLOWED_JWT_ALGS: ReadonlySet<string> = new Set(['RS256', 'ES256']);
-
-function parseProtectedHttpsUrl(input: string | URL | Request, host: string): URL | null {
-  try {
-    const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-    const parsed = new URL(raw);
-    if (parsed.protocol !== 'https:') return null;
-    if (parsed.port !== '') return null;
-    if (parsed.username !== '' || parsed.password !== '') return null;
-    if (normalizeHostname(parsed.hostname) !== host) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Wrap a `fetch` implementation so requests targeting `protectedHostname` over HTTPS
- * present `CF-Access-Client-Id` / `CF-Access-Client-Secret`. Redirects are handled
- * manually so a cross-origin or HTTP-downgrade redirect can NEVER leak Access headers.
- */
-export function withCloudflareAccess(
-  base: CloudflareFetchLike,
-  protectedHostname: string,
-  credentials: CloudflareAccessCredentials,
-): CloudflareFetchLike {
-  const host = assertValidHostname(protectedHostname);
-  const clientId = cleanString(credentials.clientId);
-  const clientSecret = cleanString(credentials.clientSecret);
-  if (!clientId || !clientSecret) {
-    throw new CloudflareControlPlaneError('Access service token credentials are empty', 'CLOUDFLARE_ACCESS_CREDENTIALS_INVALID', 400);
-  }
-
-  return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const initialUrl = parseProtectedHttpsUrl(input, host);
-    if (!initialUrl) return base(input, init);
-
-    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-    headers.set('CF-Access-Client-Id', clientId);
-    headers.set('CF-Access-Client-Secret', clientSecret);
-
-    const callerRedirect = init?.redirect ?? (input instanceof Request ? input.redirect : undefined);
-    if (callerRedirect === 'manual' || callerRedirect === 'error') {
-      return base(input, { ...init, headers });
-    }
-
-    const {
-      body: initBody,
-      headers: _ignoredHeaders,
-      method: initMethod,
-      redirect: _ignoredRedirect,
-      signal: initSignal,
-      ...restInit
-    } = init ?? {};
-    void _ignoredHeaders;
-    void _ignoredRedirect;
-
-    const signal = initSignal ?? (input instanceof Request ? input.signal : undefined);
-    let currentUrl = initialUrl;
-    let currentMethod = (initMethod ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
-    let currentBody = initBody ?? (input instanceof Request ? input.body : undefined);
-    let currentHeaders = headers;
-
-    let response = await base(input, { ...init, headers: currentHeaders, redirect: 'manual' });
-    for (let hop = 0; hop < MAX_ACCESS_REDIRECT_HOPS; hop += 1) {
-      if (!ACCESS_REDIRECT_STATUSES.has(response.status)) return response;
-      const location = response.headers.get('location');
-      if (!location) return response;
-
-      let nextUrl: URL;
-      try {
-        nextUrl = new URL(location, currentUrl);
-      } catch {
-        return response;
-      }
-      if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
-        await response.body?.cancel().catch(() => {});
-        throw new TypeError(`Cloudflare Access refused redirect to unsupported protocol: ${nextUrl.protocol}`);
-      }
-      await response.body?.cancel().catch(() => {});
-
-      const nextHeaders = new Headers(currentHeaders);
-      const downgradeToGet =
-        (response.status === 303 && currentMethod !== 'GET' && currentMethod !== 'HEAD')
-        || ((response.status === 301 || response.status === 302) && currentMethod === 'POST');
-      if (downgradeToGet) {
-        currentMethod = 'GET';
-        currentBody = undefined;
-        nextHeaders.delete('content-type');
-        nextHeaders.delete('content-length');
-      }
-
-      const sameProtectedHttpsOrigin =
-        nextUrl.protocol === 'https:'
-        && nextUrl.port === ''
-        && nextUrl.username === ''
-        && nextUrl.password === ''
-        && normalizeHostname(nextUrl.hostname) === host
-        && nextUrl.origin === initialUrl.origin;
-
-      if (!sameProtectedHttpsOrigin) {
-        const safeHeaders = new Headers();
-        nextHeaders.forEach((value, name) => {
-          if (CROSS_ORIGIN_SAFE_HEADERS.has(name.toLowerCase())) {
-            safeHeaders.set(name, value);
-          }
-        });
-        return base(nextUrl.href, {
-          ...restInit,
-          method: currentMethod,
-          headers: safeHeaders,
-          redirect: callerRedirect ?? 'follow',
-          ...(signal ? { signal } : {}),
-          ...(currentBody !== undefined && currentBody !== null ? { body: currentBody } : {}),
-        });
-      }
-
-      currentUrl = nextUrl;
-      currentHeaders = nextHeaders;
-      response = await base(nextUrl.href, {
-        ...restInit,
-        method: currentMethod,
-        headers: currentHeaders,
-        redirect: 'manual',
-        ...(signal ? { signal } : {}),
-        ...(currentBody !== undefined && currentBody !== null ? { body: currentBody } : {}),
-      });
-    }
-
-    if (ACCESS_REDIRECT_STATUSES.has(response.status) && response.headers.get('location')) {
-      await response.body?.cancel().catch(() => {});
-      throw new TypeError('Cloudflare Access redirect limit exceeded');
-    }
-    return response;
-  };
-}
 
 // ---------------------------------------------------------------------------
 // Strict Access Policy Validation & CRUD Manager
@@ -1219,41 +1067,4 @@ export class CloudflareAccessJwtVerifier {
 
     return { valid: true, identity };
   }
-}
-
-/** Extract `Cf-Access-Jwt-Assertion` from HTTP headers (optionally falling back to `CF_Authorization` cookie). */
-export function extractAccessJwtFromHeaders(
-  headers: Headers | Readonly<Record<string, string | undefined>>,
-  options?: { readonly allowCookieFallback?: boolean | undefined },
-): string | null {
-  const readHeader = (name: string): string | null => {
-    if (headers instanceof Headers) {
-      const val = headers.get(name)?.trim() ?? '';
-      return val || null;
-    }
-    const lower = name.toLowerCase();
-    for (const [k, v] of Object.entries(headers)) {
-      if (k.toLowerCase() === lower && typeof v === 'string' && v.trim()) return v.trim();
-    }
-    return null;
-  };
-
-  const assertion = readHeader('cf-access-jwt-assertion');
-  if (assertion) return assertion;
-
-  if (options?.allowCookieFallback) {
-    const cookie = readHeader('cookie');
-    if (cookie) {
-      for (const part of cookie.split(';')) {
-        const eq = part.indexOf('=');
-        if (eq <= 0) continue;
-        const name = part.slice(0, eq).trim();
-        if (name === 'CF_Authorization') {
-          const val = part.slice(eq + 1).trim();
-          if (val) return val;
-        }
-      }
-    }
-  }
-  return null;
 }

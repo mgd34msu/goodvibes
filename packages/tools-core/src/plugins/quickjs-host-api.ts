@@ -42,6 +42,15 @@ import { ValuesInMemory } from './memory-storage.ts';
 /** From here on, a value that a plugin stores goes as bytes, and is written in pieces. */
 const LARGE_VALUE_CHARS = 64 * 1024;
 
+/** The headers of a plugin's request, in either form that `fetch` takes: an object or pairs. Undefined for anything else. */
+function byName(headers: unknown): ReadonlyArray<readonly [string, unknown]> | undefined {
+  if (headers === undefined || headers === null) return [];
+  if (Array.isArray(headers)) {
+    return headers.every((pair: unknown): pair is [string, unknown] => Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string') ? headers : undefined;
+  }
+  return typeof headers === 'object' ? Object.entries(headers) : undefined;
+}
+
 export function attachPluginHostApis(
   vm: QuickJsVmSession,
   apiObj: QuickJSHandle,
@@ -612,11 +621,12 @@ export function attachPluginHostApis(
 
   const headersLeftOut = new Set<string>();
   /** In the log of the plugin, once for each header. */
-  const sayHeaderLeftOut = (name: string, why: string): void => {
-    if (headersLeftOut.has(name)) return;
-    headersLeftOut.add(name);
-    options.host?.log?.('warn', `A request goes out without its header ${JSON.stringify(name)}. ${why}. The same is done each time, and only said once.`);
+  const sayLeftOut = (what: string, why: string): void => {
+    if (headersLeftOut.has(what)) return;
+    headersLeftOut.add(what);
+    options.host?.log?.('warn', `A request goes out without ${what}. ${why}. The same is done each time, and only said once.`);
   };
+  const sayHeaderLeftOut = (name: string, why: string): void => sayLeftOut(`its header ${JSON.stringify(name)}`, why);
 
   bridgeAsyncHost(apiObj, 'fetch', 'request', (urlH, initH) => {
     assertHostCap('network.outbound', 'trusted');
@@ -639,12 +649,14 @@ export function attachPluginHostApis(
           valueH.dispose();
         }
       };
-      const headers = inInit('headers', vm.takeVm);
+      const givenHeaders = inInit('headers', vm.takeVm);
       const rawMethod = inInit('method', vm.takeVm);
       let safeHeaders: Record<string, string> | undefined;
-      if (headers && typeof headers === 'object' && !Array.isArray(headers)) {
+      const headers = byName(givenHeaders);
+      if (!headers) sayLeftOut('its headers', 'They must be an object with the names and the values, or a list of pairs of them');
+      if (headers && givenHeaders) {
         safeHeaders = {};
-        for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+        for (const [k, v] of headers) {
           // One that is there without a value isn't meant to be sent
           if (v === undefined || v === null) continue;
           const name = k.trim();

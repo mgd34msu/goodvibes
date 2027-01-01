@@ -29,7 +29,7 @@ import { chooseVersionEntry, isVersionEntry } from '../goodvibes-update.ts';
 import { doneNotice, failedNotice } from '../modals/notice.ts';
 import { PRESS_AGAIN_MS } from '../keypress-guard.ts';
 import { openChat } from '../open-chat.ts';
-import { MODULE_SWITCH_OVER_SSH, moduleBehind, PROGRAM_OVER_SSH, setModuleSwitch, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, whyNoSuchName } from '../settings-toggles.ts';
+import { MODULE_SWITCH_OVER_SSH, moduleBehind, PROGRAM_OVER_SSH, setModuleSwitch, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, whyNoSuchName, whyNoTheme } from '../settings-toggles.ts';
 import { getAllTuiThemes } from '../themes.ts';
 import { keepContextSize } from '../context-size.ts';
 import { LEVEL_SETTING, showThinkingLevel } from '../thinking-level.ts';
@@ -789,8 +789,8 @@ export function handleOnboardingModalKey(
           if (!/^\d+$/.test(val) || !Number.isSafeInteger(num)) {
             validationError = 'It needs a whole number, or 0 for as many as a reply needs.';
           }
-        } else if (f.id === 'theme' || f.id === SIGN_IN_SETTING) {
-          validationError = whyNoSuchName(f.id === 'theme' ? 'display.theme' : f.id, f.value, tui.dataDir);
+        } else if (f.id === 'theme') {
+          validationError = whyNoTheme(String(f.value).trim(), tui.dataDir);
         }
         topicFields[fIdx] = { ...f, validationError };
         if (validationError && !firstInvalid) {
@@ -941,7 +941,11 @@ export function handleOnboardingModalKey(
             fieldIdx: fIdx,
             label: f.label,
             submittedValue: f.value,
-            run: () => keepSetting(tui, f.id, settingVal),
+            run: async () => {
+              const problem = await whyNoSuchName(tui.client, f.id, settingVal, tui.dataDir);
+              if (problem) throw new Error(problem);
+              await keepSetting(tui, f.id, settingVal);
+            },
           });
         }
       }

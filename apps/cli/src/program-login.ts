@@ -11,6 +11,7 @@ import {
 } from '@goodvibes/client-runtime';
 import {
   isSignInOver,
+  type ProgramAccountSettings,
   type ProgramRef,
   type ProgramSignIn,
   type SignInAnswer,
@@ -69,13 +70,25 @@ export function isReachedOverSsh(): boolean {
   return Boolean(process.env['SSH_CONNECTION'] || process.env['SSH_TTY']);
 }
 
-/** The program somebody typed, by the name it has here or the one they gave it. */
-export async function namedProgram(client: Client, name: string): Promise<ProgramRef | undefined> {
+async function accountNamed(client: Client, name: string): Promise<ProgramAccountSettings | undefined> {
   const call: ProgramRpcCall = (method, params, options) => client.call(method, params, options);
   const { accounts } = await loadProgramAccounts(call);
-  const named = accounts.find(({ driverId, acpAgentId }) => (acpAgentId ?? driverId) === name)
+  return accounts.find(({ driverId, acpAgentId }) => (acpAgentId ?? driverId) === name)
     ?? accounts.find((account) => account.name.toLowerCase() === name);
+}
+
+/** The program somebody typed, by the name it has here or the one they gave it. */
+export async function namedProgram(client: Client, name: string): Promise<ProgramRef | undefined> {
+  const named = await accountNamed(client, name);
   return named?.isOn ? { driverId: named.driverId, acpAgentId: named.acpAgentId } : undefined;
+}
+
+/** Whether `/login` finds something by this name: a subscription, a program, also one that is off, or a provider. */
+export async function canSignInTo(client: Client, typed: string): Promise<boolean> {
+  const name = typed.toLowerCase();
+  if (Object.hasOwn(SUBSCRIPTION_LOGINS, name) || await accountNamed(client, programLoginName(name))) return true;
+  const { providers } = await client.call<{ readonly providers: ReadonlyArray<{ readonly id: string }> }>('providers.list', {});
+  return providers.some(({ id }) => id.toLowerCase() === name);
 }
 
 function oneLine(text: string): string {

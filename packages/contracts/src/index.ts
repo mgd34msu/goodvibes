@@ -856,6 +856,17 @@ export interface CallTarget {
   readonly about: Readonly<Record<string, string>>;
 }
 
+/** A picture or another file a tool gave, for the conversation: with its content, or with what a large one is stored as. */
+export type ToolFile = {
+  readonly name: string;
+  readonly mimeType: string;
+  /** Where commands and outside programs find it. */
+  readonly path?: string | undefined;
+} & (
+  | { readonly dataBase64: string }
+  | { readonly dataBase64?: undefined; readonly storedAs: string; readonly sizeBytes: number }
+);
+
 export interface ModuleToolRegistration {
   readonly name: string;
   readonly description: string;
@@ -902,11 +913,18 @@ export interface ModuleToolRegistration {
       readonly openFile?: ((path: string) => Promise<OpenedFile | { readonly error: string }>) | undefined;
       /** Puts a new file into the project, wherever the session may write. */
       readonly saveFile?: ((path: string, bytes: Uint8Array) => { readonly ok: true } | { readonly ok: false; readonly error: string }) | undefined;
+      /**
+       * Keeps a file on this computer with the conversation, under this name, whatever its size. Nobody may write to it from
+       * then on. The answer is for `files`.
+       */
+      readonly keepFile?: ((name: string, path: string) => Promise<ToolFile & { readonly path: string }>) | undefined;
     },
   ) => Promise<{
     readonly output: string;
     readonly isError?: boolean;
     readonly detail?: string;
+    /** What the tool brought, for the user to open and save in the conversation. */
+    readonly files?: readonly ToolFile[] | undefined;
     /** Pictures and PDFs for the model to look at. */
     readonly images?: ReadonlyArray<{ readonly mimeType: string; readonly dataBase64: string; readonly path?: string | undefined }> | undefined;
   }>;

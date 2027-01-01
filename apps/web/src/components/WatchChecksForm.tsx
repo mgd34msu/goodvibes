@@ -59,7 +59,7 @@ export function WatchChecksForm({ client, isConnected, hostId, cwd, from, isPart
         {WATCHED_FORGES.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
       </select>
       {field('repository', `Repository at ${forge.name}, as ${forge.writtenAs}`, forge.writtenAs, repository)}
-      {field('branch', 'Branch or commit', 'Branch or commit', branch)}
+      {field('branch', 'Branch or commit', 'Branch or commit, or else the main branch', branch)}
       <div className="gv-muted">{whatWatchDoes(isOfOpenProject ? 'the open project' : undefined)}</div>
       <button type="submit" className="gv-btn gv-btn-accent" disabled={!client || isSending || !complete}>Watch</button>
     </form>

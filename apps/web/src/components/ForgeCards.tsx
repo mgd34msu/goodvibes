@@ -7,7 +7,7 @@ import {
   branchFor, FORGE_VERDICTS, FORGES, isRefused, type Forge, type ForgeCheck, type ForgeIssues, type ForgeIssueTypes, type ForgeItem,
   type GoodVibesClient, type NewPullRequest, type ProgramRpcCall, type Review,
 } from '@goodvibes/client-runtime';
-import type { ForgeId, ProjectRemotes } from '@goodvibes/contracts';
+import type { ForgeId, ProjectRemotes, RemoteRepository } from '@goodvibes/contracts';
 import { askingInTurn, type Asker } from '../lib/sequential-passkey.ts';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { takenOut, useKeptForm, useSending, type ChangeForm, type KeptForm } from '../lib/form-draft.ts';
@@ -305,9 +305,12 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
               name={`${hostId}:${formName}:new`}
               typed={typed}
               type={type}
-              from={branchFor(at, first, remotes?.branch)}
-              into={at?.mainBranch ?? 'main'}
+              at={at}
+              branchInto={(mainBranch) => branchFor(at, first, remotes?.branch, mainBranch)}
               forge={forge}
+              repository={repository}
+              client={client}
+              isConnected={isConnected}
               onSend={client ? async (pullRequest) => {
                 const created = await sending(forge.createPullRequest(callOf(client), repository, pullRequest));
                 void loadList({ isChanged: true });
@@ -473,14 +476,32 @@ function ReviewForm({ name, forge, number, isBegun, typed, type, onSend, onNotif
   );
 }
 
-function PullRequestForm({ name, forge, typed, type, from, into, onSend, onNotify }: FormProps & {
-  /** The branches it is about until others are typed. */
-  readonly from: string;
-  readonly into: string;
+function PullRequestForm({ name, forge, typed, type, at, branchInto, repository, client, isConnected, onSend, onNotify }: FormProps & {
+  /** The remote of the project that leads to the repository, if there is one. */
+  readonly at: RemoteRepository | undefined;
+  /** The branch with the changes until another is typed, when they go into this one. */
+  readonly branchInto: (mainBranch: string) => string;
+  readonly repository: string;
+  readonly client: GoodVibesClient | null;
+  readonly isConnected: boolean;
   readonly onSend: ((pullRequest: NewPullRequest) => Promise<ForgeItem>) | undefined;
 }) {
   const [isSending, send] = useSending(name, onNotify);
   const title = typed['title'] ?? '';
+  const [found, setFound] = useState<{ readonly repository: string; readonly mainBranch: string }>();
+  const { load } = useReadings(client);
+  const isAsked = title !== '' && at?.mainBranch === undefined;
+  useReadingByItself(client, isConnected, undefined, () => {
+    if (!isAsked) return;
+    void load('main branch', async (asker, isNewest) => {
+      const mainBranch = await forge.readMainBranch(callOf(asker), repository);
+      if (!isNewest()) return false;
+      setFound({ repository, mainBranch });
+      return true;
+    });
+  }, `${isAsked} ${repository}`);
+  const into = at?.mainBranch ?? (found?.repository === repository ? found.mainBranch : '');
+  const from = into && branchInto(into);
   const sourceBranch = (typed['from'] || from).trim();
   const targetBranch = (typed['into'] || into).trim();
   const isReady = title.trim() !== '' && sourceBranch !== '' && targetBranch !== '';

@@ -1,6 +1,7 @@
 /** Issues on Jira: first the open ones of the user, then what they look for, and a new one. */
 import { useEffect, useId, useRef, useState } from 'react';
 import {
+  changeJiraStatus,
   createJiraIssue,
   JIRA_SIGN_IN,
   jiraFieldsMissing,
@@ -12,13 +13,13 @@ import {
   jiraTypeOf,
   MY_OPEN_JIRA_ISSUES,
   readJiraIssues,
+  readJiraStatuses,
   type GoodVibesClient,
   type JiraFieldValues,
   type JiraIssue,
   type JiraIssueFields,
   type JiraIssueTypes,
 } from '@goodvibes/client-runtime';
-import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { takenOut, useKeptForm, useSending } from '../lib/form-draft.ts';
 import { useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
@@ -26,6 +27,7 @@ import { useForgeList } from '../lib/use-forge-list.ts';
 import { useReturns } from '../lib/use-project-remotes.ts';
 import { AS_TYPED, WARNING } from './FormField.tsx';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
+import { IssueRow } from './IssueRow.tsx';
 import { JiraFields } from './JiraFields.tsx';
 import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SignInDetails } from './SignInDetails.tsx';
@@ -175,11 +177,19 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
         {/* What helps without a sign-in is the form for it, which is open then. */}
         {issues.reading && <LoadStatusLine reading={issues.reading} what="The issues" onLoad={isSignInNeeded ? undefined : issues.goOn} />}
         <ForgeListRows list={{ ...issues, reading: undefined }} noun="issues" none={jql === MY_OPEN_JIRA_ISSUES ? 'No open issue is assigned to you.' : 'No issue fits.'}>
-          {({ key, summary, status, url }) => (
-            <button type="button" className="gv-nav-item" style={{ whiteSpace: 'normal' }} disabled={!url} onClick={() => { if (url) void openExternalUrl(url); }}>
-              <span style={{ overflowWrap: 'anywhere' }}><strong>{key}</strong> {summary}</span>
-              <span className="gv-pill">{status}</span>
-            </button>
+          {(issue) => (
+            <IssueRow
+              client={client}
+              hostId={hostId}
+              name={issue.key}
+              title={issue.summary}
+              status={issue.status}
+              url={issue.url}
+              readStatuses={(call) => readJiraStatuses(call, issue)}
+              changeStatus={(call, choice, given) => changeJiraStatus(call, issue, choice, given)}
+              onChanged={(status) => issues.replace({ ...issue, status })}
+              onNotify={onNotify}
+            />
           )}
         </ForgeListRows>
       </div>

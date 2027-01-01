@@ -88,6 +88,8 @@ export interface Forge {
   readonly lists: readonly ForgeList[];
   /** What has checked a branch, or the newest state of the repository when none is named. */
   readonly readChecks?: ((call: ProgramRpcCall, repository: string, branch: string | undefined) => Promise<readonly ForgeCheck[]>) | undefined;
+  /** The branch that changes go into unless another one is named. `main` when the service can't say. */
+  readonly readMainBranch: (call: ProgramRpcCall, repository: string) => Promise<string>;
   readonly createPullRequest: (call: ProgramRpcCall, repository: string, pullRequest: NewPullRequest) => Promise<ForgeItem>;
   /** Missing where there are none. They are the second of the lists. */
   readonly issues?: ForgeIssues | undefined;
@@ -117,9 +119,9 @@ interface Described extends Pick<Forge, 'id' | 'name' | 'moduleId' | 'example' |
     readonly rows: string;
     readonly ask: (branch: string | undefined) => Readonly<Record<string, string>>;
     readonly check: (row: unknown) => ForgeCheck;
-    /** The rows are one after the other of the same, and the first is the one that counts. */
-    readonly isNewestOnly?: boolean | undefined;
   } | undefined;
+  /** The call that reads the main branch. */
+  readonly mainBranch: string;
   readonly newPullRequest: {
     readonly method: string;
     readonly ask: (pullRequest: NewPullRequest) => Readonly<Record<string, unknown>>;
@@ -141,10 +143,12 @@ interface Described extends Pick<Forge, 'id' | 'name' | 'moduleId' | 'example' |
 
 /**
  * Where the changes of a new pull request to `at` come from, as that repository names it. The branch of the project is
- * at `first`, the remote that it follows. Empty when it is the main branch, or can't be named there.
+ * at `first`, the remote that it follows. Empty when it is `mainBranch`, the one they go into, or can't be named there.
  */
-export function branchFor(at: RemoteRepository | undefined, first: RemoteRepository | undefined, branch: string | undefined): string {
-  if (!at || !first || branch === undefined || branch === (at.mainBranch ?? 'main')) return '';
+export function branchFor(
+  at: RemoteRepository | undefined, first: RemoteRepository | undefined, branch: string | undefined, mainBranch: string | undefined,
+): string {
+  if (!at || !first || branch === undefined || branch === mainBranch) return '';
   if (at === first) return branch;
   return 'owner' in first ? `${first.owner}:${branch}` : '';
 }
@@ -159,7 +163,7 @@ function readParts(parts: readonly string[], typed: string): Record<string, stri
 
 type Answer = Readonly<Record<string, unknown>>;
 
-function forge({ parts, lists, checks, newPullRequest, newIssue, review, configure, ...known }: Described): Forge {
+function forge({ parts, lists, checks, mainBranch: mainBranchMethod, newPullRequest, newIssue, review, configure, ...known }: Described): Forge {
   const placeOf = (repository: string, wanted = parts): Record<string, string> => {
     const place = readParts(parts, repository);
     if (!place) throw new Error(`A repository on ${known.name} is written as ${known.example}.`);
@@ -179,9 +183,12 @@ function forge({ parts, lists, checks, newPullRequest, newIssue, review, configu
     })),
     readChecks: checks && (async (call, repository, branch) => {
       const answer = await call(checks.method, { ...placeOf(repository), ...checks.ask(branch) }) as Answer;
-      const rows = answer[checks.rows] as readonly unknown[];
-      return (checks.isNewestOnly ? rows.slice(0, 1) : rows).map(checks.check);
+      return (answer[checks.rows] as readonly unknown[]).map(checks.check);
     }),
+    readMainBranch: async (call, repository) => {
+      const { mainBranch } = await call(mainBranchMethod, placeOf(repository)).catch(() => ({})) as { readonly mainBranch?: string };
+      return mainBranch ?? 'main';
+    },
     createPullRequest: async (call, repository, pullRequest) => (
       newPullRequest.item(await call(newPullRequest.method, { ...placeOf(repository), ...newPullRequest.ask(pullRequest) }))
     ),
@@ -277,7 +284,12 @@ const checked = (name: string, state: string, url: string | undefined): ForgeChe
 const OWNER_AND_NAME = ['owner', 'repo'] as const;
 const AZURE_PROJECT = ['organization', 'project'] as const;
 
-const WEBHOOK_SECRET: AccessField = { key: 'webhookSecret', label: 'Webhook secret', isSecret: true, help: 'Only when the service sends webhooks to GoodVibes.' };
+const webhookSecret = (key: string, service: string, path: string): AccessField => ({
+  key,
+  label: 'Webhook secret',
+  isSecret: true,
+  help: `Only for a webhook, which tells GoodVibes at once how the checks you watch have ended. Make one up, and enter it in the webhook at ${service} too. The webhook goes to the address of GoodVibes with ${path} at its end.`,
+});
 
 const headAndBase = ({ title, sourceBranch: head, targetBranch: base, description: body }: NewPullRequest) => ({ title, head, base, ...(body ? { body } : {}) });
 const sourceAndTarget = ({ description, ...pullRequest }: NewPullRequest) => ({ ...pullRequest, ...(description ? { description } : {}) });
@@ -305,6 +317,7 @@ export const FORGES: readonly Forge[] = [
         return checked(name, conclusion ?? status, detailsUrl);
       },
     },
+    mainBranch: 'github.mainBranch.get',
     newPullRequest: { method: 'github.pr.create', ask: headAndBase, item: numbered },
     newIssue: { noun: 'issue', method: 'github.issues.create', ask: titleAndBody, item: numbered },
     review: { method: 'github.pr.review', ask: ({ number, verdict: event, text: body }) => ({ number, event, body }) },
@@ -313,6 +326,7 @@ export const FORGES: readonly Forge[] = [
         key: 'GITHUB_TOKEN', label: 'Access token', isSecret: true, help: 'For private repositories, and to send reviews, new pull requests and new issues. What is public shows without it.',
       },
       { key: 'GITHUB_API_BASE', label: 'Address of your own server', help: 'Only for a GitHub of your own, as https://github.example.com.' },
+      webhookSecret('GITHUB_WEBHOOK_SECRET', 'GitHub', '/api/webhooks/github'),
     ],
     serverField: 'GITHUB_API_BASE',
   }),
@@ -328,20 +342,21 @@ export const FORGES: readonly Forge[] = [
       { label: 'Issues', method: 'gitlab.issues.list', rows: 'issues', item: atGitLab('#') },
     ],
     checks: {
-      method: 'gitlab.pipelines.list',
-      rows: 'pipelines',
+      method: 'gitlab.checks.get',
+      rows: 'checks',
       ask: (branch) => (branch ? { ref: branch } : {}),
       check: (row) => {
-        const { id, status, webUrl } = row as { readonly id: number; readonly status: string; readonly webUrl: string };
-        return checked(`Pipeline ${id}`, status, webUrl);
+        const { id, status, webUrl, of } = row as { readonly id: number; readonly status: string; readonly webUrl: string; readonly of?: string };
+        return checked(`Pipeline ${id}${of ? ` of ${of}` : ''}`, status, webUrl);
       },
-      isNewestOnly: true,
     },
+    mainBranch: 'gitlab.mainBranch.get',
     newPullRequest: { method: 'gitlab.mrs.create', ask: sourceAndTarget, item: atGitLab('!') },
     newIssue: { noun: 'issue', method: 'gitlab.issues.create', ask: titleAndDescription, item: atGitLab('#') },
     signIn: [
       { key: 'GITLAB_TOKEN', label: 'Access token', isSecret: true },
       { key: 'GITLAB_API_BASE', label: 'Address of your own server', help: 'Only for a GitLab of your own, as https://gitlab.example.com.' },
+      webhookSecret('GITLAB_WEBHOOK_SECRET', 'GitLab', '/api/webhooks/gitlab'),
     ],
     serverField: 'GITLAB_API_BASE',
   }),
@@ -359,17 +374,19 @@ export const FORGES: readonly Forge[] = [
     checks: {
       method: 'forgejo.checks.get',
       rows: 'checks',
-      ask: (branch) => ({ ref: branch ?? 'HEAD' }),
+      ask: (branch) => (branch ? { ref: branch } : {}),
       check: (row) => {
         const { context, status, targetUrl } = row as { readonly context: string; readonly status: string; readonly targetUrl?: string };
         return checked(context, status, targetUrl);
       },
     },
+    mainBranch: 'forgejo.mainBranch.get',
     newPullRequest: { method: 'forgejo.prs.create', ask: headAndBase, item: numbered },
     newIssue: { noun: 'issue', method: 'forgejo.issues.create', ask: titleAndBody, item: numbered },
     signIn: [
       { key: 'FORGEJO_API_BASE', label: 'Address of the server', help: 'As https://codeberg.org.' },
       { key: 'FORGEJO_TOKEN', label: 'Access token', isSecret: true },
+      webhookSecret('FORGEJO_WEBHOOK_SECRET', 'Forgejo or Gitea', '/api/webhooks/forgejo'),
     ],
     serverField: 'FORGEJO_API_BASE',
   }),
@@ -393,11 +410,11 @@ export const FORGES: readonly Forge[] = [
         return checked(name, state, url);
       },
     },
+    mainBranch: 'bitbucket.mainBranch.get',
     newPullRequest: { method: 'bitbucket.prs.create', ask: sourceAndTarget, item: atBitbucket },
     signIn: [
       { key: 'token', label: 'Access token', isSecret: true },
       { key: 'apiBase', label: 'Address of your own server', help: 'Only for a Bitbucket of your own, as https://bitbucket.example.com.' },
-      WEBHOOK_SECRET,
     ],
     serverField: 'apiBase',
     configure: 'bitbucket.configure',
@@ -413,6 +430,7 @@ export const FORGES: readonly Forge[] = [
       { label: 'Pull requests', method: 'azdo.prs.list', rows: 'pullRequests', item: azurePullRequest },
       { label: 'Work items', method: 'azdo.workItems.list', rows: 'workItems', item: azureWorkItem, parts: AZURE_PROJECT },
     ],
+    mainBranch: 'azdo.mainBranch.get',
     newPullRequest: { method: 'azdo.prs.create', ask: sourceAndTarget, item: azurePullRequest },
     newIssue: {
       noun: 'work item', method: 'azdo.workItems.create', ask: titleAndDescription, item: azureWorkItem, parts: AZURE_PROJECT, types: 'azdo.workItemTypes.list',
@@ -420,7 +438,6 @@ export const FORGES: readonly Forge[] = [
     signIn: [
       { key: 'pat', label: 'Personal access token', isSecret: true },
       { key: 'apiBase', label: 'Address of your own server', help: 'Only for an Azure DevOps Server of your own, as https://devops.example.com.' },
-      WEBHOOK_SECRET,
     ],
     serverField: 'apiBase',
     configure: 'azdo.configure',

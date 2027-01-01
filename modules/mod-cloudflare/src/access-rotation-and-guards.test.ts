@@ -26,7 +26,6 @@ import {
   resolveWorkerOperatorToken,
   selectDiscoveredZone,
   validateTunnelIngressService,
-  withCloudflareAccess,
   type CloudflareAccessAppRecord,
   type CloudflareAccessPolicyRecord,
   type CloudflareDnsRecord,
@@ -807,42 +806,6 @@ sleep 10
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
-
-  test('withCloudflareAccess refuses injecting service token headers on non-443 HTTPS ports and embedded-credential URLs', async () => {
-    const seenHeaders: Array<{ url: string; hasId: boolean; hasSecret: boolean }> = [];
-    const baseFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-      seenHeaders.push({
-        url,
-        hasId: headers.has('CF-Access-Client-Id'),
-        hasSecret: headers.has('CF-Access-Client-Secret'),
-      });
-      if (url === 'https://daemon.example.com/redir-creds') {
-        return new Response(null, { status: 302, headers: { location: 'https://user:pass@daemon.example.com/target' } });
-      }
-      return new Response('ok', { status: 200 });
-    };
-
-    const authed = withCloudflareAccess(baseFetch, 'daemon.example.com', {
-      clientId: 'cid_56',
-      clientSecret: ['csec', '56', 'val'].join('_'),
-    });
-
-    await authed('https://daemon.example.com/api');
-    await authed('https://daemon.example.com:443/api');
-    await authed('https://daemon.example.com:8443/api');
-    await authed('https://user:pass@daemon.example.com/api');
-    await authed('https://daemon.example.com/redir-creds');
-
-    expect(seenHeaders[0]).toEqual({ url: 'https://daemon.example.com/api', hasId: true, hasSecret: true });
-    expect(seenHeaders[1]).toEqual({ url: 'https://daemon.example.com:443/api', hasId: true, hasSecret: true });
-    expect(seenHeaders[2]).toEqual({ url: 'https://daemon.example.com:8443/api', hasId: false, hasSecret: false });
-    expect(seenHeaders[3]).toEqual({ url: 'https://user:pass@daemon.example.com/api', hasId: false, hasSecret: false });
-    // Redirect to embedded-credential URL strips Access headers
-    expect(seenHeaders[5]?.hasId).toBe(false);
-    expect(seenHeaders[5]?.hasSecret).toBe(false);
   });
 
   test('unreadable reused-tunnel ingress and initial conflicting DNS CNAME return ok=false/enabled=false; rotation DB rollback never deletes live previous DNS record', async () => {

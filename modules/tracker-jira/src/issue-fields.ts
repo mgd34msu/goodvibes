@@ -1,5 +1,6 @@
 /** What else an issue in Jira can hold besides its project, its type and its title, and what Jira needs there. */
 import { firstChars } from '@goodvibes/contracts';
+import { documentOfMarkdown, markupOfMarkdown } from './markdown.ts';
 
 type Entry = Readonly<Record<string, unknown>>;
 
@@ -19,7 +20,7 @@ export interface JiraIssueField {
   readonly options?: ReadonlyArray<{ readonly id: string; readonly name: string }> | undefined;
 }
 
-interface KnownField extends JiraIssueField {
+export interface KnownField extends JiraIssueField {
   /** What Jira is given for an option, by its ID. */
   readonly given: ReadonlyMap<string, Entry>;
   /** What the field holds, or each of several, in the words of Jira. */
@@ -106,20 +107,45 @@ export function fieldsOf(rows: readonly Entry[], isOwnServer: boolean): readonly
   });
 }
 
-/** A text as the Jira at Atlassian takes one with several lines. */
-export const documentOf = (text: string): Entry => ({
-  type: 'doc',
-  version: 1,
-  content: text.split(/\r?\n/).map((line) => (line === '' ? { type: 'paragraph' } : { type: 'paragraph', content: [{ type: 'text', text: line }] })),
-});
+/** How a text with several lines is written, and how Jira takes it. */
+export interface TextKind {
+  /** Version 2 of Jira's calls takes its own markup, and version 3, which only Atlassian has, a document. */
+  readonly takesMarkup: boolean;
+  /** Otherwise each sign in it stands for itself, or for what it means in the markup of Jira. */
+  readonly isMarkdown: boolean;
+}
+
+/** A text with several lines as Jira takes it. */
+export function longText(text: string, { takesMarkup, isMarkdown }: TextKind): string | Entry {
+  if (isMarkdown) return takesMarkup ? markupOfMarkdown(text) : documentOfMarkdown(text);
+  return takesMarkup ? text : {
+    type: 'doc',
+    version: 1,
+    content: text.split(/\r?\n/).map((line) => (line === '' ? { type: 'paragraph' } : { type: 'paragraph', content: [{ type: 'text', text: line }] })),
+  };
+}
 
 const quoted = (text: string): string => `"${firstChars(text, 120)}"`;
+
+/** The options in a text with commas between them. An option whose name has a comma is found whole. */
+function optionsNamed(text: string, options: NonNullable<JiraIssueField['options']>): readonly string[] {
+  const known = options.flatMap(({ id, name }) => [id, name]).filter(Boolean).sort((a, b) => b.length - a.length);
+  const named: string[] = [];
+  let rest = text;
+  while (rest !== '') {
+    const whole = known.find((one) => rest.slice(0, one.length).toLowerCase() === one.toLowerCase() && /^\s*(?:,|$)/.test(rest.slice(one.length)));
+    const length = whole?.length ?? (rest.includes(',') ? rest.indexOf(',') : rest.length);
+    named.push(rest.slice(0, length).trim());
+    rest = rest.slice(length).replace(/^[\s,]+/, '');
+  }
+  return named.filter(Boolean);
+}
 
 /** What Jira is given for the text that was entered. */
 export async function valueOf(
   { name, kind, options = [], given, holds, system, isSprint }: KnownField,
   entered: string,
-  isOwnServer: boolean,
+  textKind: TextKind,
   { personCalled, sprintCalled }: Lookups,
 ): Promise<unknown> {
   const text = entered.trim();
@@ -132,7 +158,7 @@ export async function valueOf(
   const named = (asked: string): unknown => (HAS_NAME.has(holds) ? { name: asked } : holds === 'option' ? { value: asked } : asked);
   switch (kind) {
     case 'choice': return chosen(text);
-    case 'choices': return listed.map(chosen);
+    case 'choices': return optionsNamed(text, options).map(chosen);
     case 'words': return text.split(/[\s,]+/).filter(Boolean);
     case 'names': return listed.map(named);
     case 'person': return personCalled(text);
@@ -152,7 +178,7 @@ export async function valueOf(
       if (Number.isNaN(at)) throw new Error(`"${name}" in Jira is a day with its time. Write it like 2026-12-31 14:30.`);
       return new Date(at).toISOString().replace('Z', '+0000');
     }
-    case 'long': return isOwnServer ? entered : documentOf(entered);
+    case 'long': return longText(entered, textKind);
     case 'text': {
       if (isSprint) return sprintCalled(text);
       if (system === 'parent') return { key: text.toUpperCase() };

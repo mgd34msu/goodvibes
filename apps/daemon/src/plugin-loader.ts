@@ -20,7 +20,6 @@ import {
   getActivePluginWorkspaceRoot,
   hearsOfEvent,
   isPluginEventSubscriptionAllowed,
-  isPluginHookStage,
   listInstalledBundles,
   normalizePluginCommandName,
   normalizePluginWorkspaceRoot,
@@ -2494,25 +2493,6 @@ export class DaemonPluginHost {
         ? payload
         : { ...payload, workspaceRoot: effectiveWorkspaceRoot };
     return runWithPluginWorkspaceRoot(effectiveWorkspaceRoot, () => this.host.runHooks(stage, effectivePayload, signal, takesNoChange));
-  }
-
-  /**
-   * Backwards-compatible wrapper over `runHooks(stage, { target, ...payload })`.
-   */
-  async dispatchHooks(
-    stage: string,
-    target: string,
-    payload: Readonly<Record<string, unknown>>,
-  ): Promise<{ readonly allowed: boolean; readonly reason?: string | undefined; readonly invoked: number }> {
-    if (this.disposed || !isPluginHookStage(stage)) {
-      return { allowed: true, invoked: 0 };
-    }
-    const res = await this.runHooks(stage, { target, ...payload });
-    return {
-      allowed: res.allowed,
-      ...(res.reason !== undefined ? { reason: res.reason } : {}),
-      invoked: res.invoked,
-    };
   }
 
   /** The names of the plugins that end and still save what they want to keep. */

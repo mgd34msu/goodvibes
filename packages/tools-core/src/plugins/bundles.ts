@@ -222,14 +222,6 @@ export function createBundleCapabilityGuard(bundleId: string, granted: BundleCap
   };
 }
 
-export function enforceBundleCapability(
-  guard: BundleCapabilityGuard,
-  surface: 'runtime' | 'tools' | 'hooks' | 'configDomains' | 'channels',
-  target: string,
-): void {
-  guard.enforce(surface, target);
-}
-
 export interface BundleActivationPlan {
   readonly manifest: BundleManifestV1;
   readonly trustTier: PluginTrustTier;

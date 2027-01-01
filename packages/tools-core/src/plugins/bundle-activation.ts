@@ -1280,14 +1280,6 @@ export class BundleActivationLoader {
     return out;
   }
 
-  listPolicyPackBundles(): readonly ActivatedPolicyPackBundle[] {
-    const out: ActivatedPolicyPackBundle[] = [];
-    for (const rec of this.activeBundles.values()) {
-      if (rec.kind === 'policy-pack') out.push(rec.bundle);
-    }
-    return out;
-  }
-
   async unloadBundle(bundleId: string): Promise<boolean> {
     return this.serialize(() => this.performUnloadBundle(bundleId));
   }

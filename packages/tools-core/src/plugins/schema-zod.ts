@@ -323,11 +323,6 @@ export interface PluginEventEmitResult {
   readonly errors: readonly string[];
 }
 
-export type PluginHostEventListener = (
-  payload: unknown,
-  meta: { readonly eventName: string; readonly sourcePluginId: string },
-) => Promise<void> | void;
-
 export interface PluginRuntimeUiNotification {
   readonly pluginId: string;
   readonly kind: 'notify' | 'status' | 'widget';

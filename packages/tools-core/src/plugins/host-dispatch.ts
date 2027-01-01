@@ -39,7 +39,6 @@ import {
   type PluginHookCommandResult,
   type PluginHookRunEntry,
   type PluginHookRunResult,
-  type PluginHostEventListener,
   type PluginPanelActionResult,
   type PluginPanelInvokeContext,
   type PluginPanelRenderResult,
@@ -77,7 +76,6 @@ export interface PluginHostDispatchContext {
   readonly activePlugins: Map<string, ActivePluginRecord>;
   readonly bundleLoader: BundleActivationLoader;
   readonly callbacks: PluginRuntimeHostCallbacks;
-  readonly hostEventListeners: Map<string, Set<PluginHostEventListener>>;
   /** The hooks that run, each with the plugin or the hook pack it belongs to. */
   readonly hookRuns: Map<AbortController, HookOwner>;
   readonly eventDepthStore: AsyncLocalStorage<number>;
@@ -1057,22 +1055,6 @@ export async function emitPluginEvent(
       if (ctx.callbacks.emitEvent) {
         try {
           await ctx.callbacks.emitEvent(trimmed, payload, sourcePluginId);
-          delivered += 1;
-        } catch (err) {
-          errors.push(err instanceof Error ? err.message : String(err));
-        }
-      }
-
-      const hostTargets: PluginHostEventListener[] = [];
-      const exactHost = ctx.hostEventListeners.get(trimmed);
-      if (exactHost) hostTargets.push(...exactHost);
-      if (trimmed !== '*') {
-        const wildHost = ctx.hostEventListeners.get('*');
-        if (wildHost) hostTargets.push(...wildHost);
-      }
-      for (const listener of hostTargets) {
-        try {
-          await listener(payload, { eventName: trimmed, sourcePluginId });
           delivered += 1;
         } catch (err) {
           errors.push(err instanceof Error ? err.message : String(err));

@@ -76,6 +76,14 @@ export function resolveGeminiThinkingConfig(
 
 /** The models that take no thinking level, by address and name, as they said in a refusal. */
 const WITHOUT_LEVEL = new Set<string>();
+/** Those that don't show what they think. */
+const WITHOUT_THOUGHTS = new Set<string>();
+
+const isAboutThoughts = (refusal: unknown, hasLevel: boolean): boolean =>
+  refusal instanceof ProviderHttpError && refusal.statusCode === 400
+  && (hasLevel ? /include_?thoughts/i : /include_?thoughts|thinking/i).test(`${refusal.message} ${refusal.body}`);
+
+const IS_GEMINI_3_OR_LATER_RE = /^gemini-(?:[3-9]|\d\d|[a-z-]+-latest$)/i;
 
 const geminiPart = (part: WirePart): Record<string, unknown> => (part.type === 'text'
   ? { text: part.text }
@@ -101,6 +109,7 @@ export async function callGemini(
   const modelId = stripProviderPrefix(model, customProviderIds).replace(/^models\//i, '').trim();
   const url = `${endpoint.baseUrl.replace(/\/$/, '')}/models/${encodeSafePathSegment(modelId, 'Gemini model ID')}:streamGenerateContent?alt=sse`;
   const systemText = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
+  const isGemini3OrLater = IS_GEMINI_3_OR_LATER_RE.test(modelId);
 
   // Proper Gemini multi-turn encoding: functionCall + thoughtSignature on model turns, functionResponse on tool turns, inlineData for images
   const contents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }> = [];
@@ -166,7 +175,11 @@ export async function callGemini(
   };
   if (endpoint.apiKey) setHeaderCaseInsensitive(headers, 'x-goog-api-key', endpoint.apiKey);
   const levelKey = `${endpoint.baseUrl} ${modelId}`;
-  let thinkingConfig = WITHOUT_LEVEL.has(levelKey) ? undefined : resolveGeminiThinkingConfig(thinking, reasoningEffort);
+  let level = WITHOUT_LEVEL.has(levelKey) ? undefined : resolveGeminiThinkingConfig(thinking, reasoningEffort);
+  const isOff = level !== undefined && 'thinkingBudget' in level && level.thinkingBudget === 0;
+  // Google sends what the model thinks only to who asks for it.
+  let showsThoughts = callbacks.onThinkingDelta !== undefined && !isOff && !WITHOUT_THOUGHTS.has(levelKey)
+    && (thinking ? thinking.canThink : isGemini3OrLater);
   let maxOutputTokens = wishFor(levelKey, 'maxOutputTokens', wished?.longest);
   const sampling = new SentSampling(levelKey, wished, {
     temperature: 'temperature', topP: 'topP', seed: 'seed', presencePenalty: 'presencePenalty', frequencyPenalty: 'frequencyPenalty',
@@ -195,6 +208,7 @@ export async function callGemini(
     : undefined;
 
   const generationConfig = (): Record<string, unknown> | undefined => {
+    const thinkingConfig = level || showsThoughts ? { ...level, ...(showsThoughts ? { includeThoughts: true } : {}) } : undefined;
     const config = { thinkingConfig, maxOutputTokens, ...sampling.fields() };
     return Object.values(config).some((value) => value !== undefined) ? config : undefined;
   };
@@ -257,9 +271,12 @@ export async function callGemini(
           maxOutputTokens = undefined;
         } else if (sampling.isRefused(err)) {
           // The next one goes without.
-        } else if (thinkingConfig && isLevelRefused(err)) {
+        } else if (showsThoughts && isAboutThoughts(err, level !== undefined)) {
+          WITHOUT_THOUGHTS.add(levelKey);
+          showsThoughts = false;
+        } else if (level && isLevelRefused(err)) {
           WITHOUT_LEVEL.add(levelKey);
-          thinkingConfig = undefined;
+          level = undefined;
         } else {
           throw err;
         }

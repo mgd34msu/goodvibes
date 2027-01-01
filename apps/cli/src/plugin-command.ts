@@ -225,6 +225,57 @@ const VALUE_FLAGS = new Set([
   '--height',
 ]);
 
+/** With which options each command goes, besides those for all of them. */
+const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
+  status: [],
+  reload: [],
+  unload: ['--all'],
+  panel: ['--width', '--height'],
+  'bundles list': [],
+  'bundles browse': ['--require-signed', '--trusted-publisher', '--min-sequence'],
+  'bundles install': ['--sha256', '--ref'],
+  'bundles uninstall': [],
+  init: ['--id', '--kind', '--out'],
+  build: ['--dir', '--out', '--bundle-npm'],
+  validate: ['--dir', '--manifest', '--index', '--require-signed', '--trusted-publisher', '--min-sequence'],
+  sign: ['--dir', '--key'],
+  verify: ['--dir', '--pubkey', '--require-code-digests'],
+  trust: ['--dir', '--pubkey', '--confirm-unsigned'],
+};
+const OPTIONS_FOR_ALL = ['--json', '--yes', '-y'];
+/** They are refused with a sentence of their own. */
+const REFUSED_OPTIONS: Readonly<Record<string, readonly string[]>> = {
+  'bundles browse': ['--allow-localhost'],
+  'bundles install': ['--allow-localhost', '--trust-tier'],
+};
+const OTHER_NAMES: Readonly<Record<string, string>> = { panels: 'panel', pack: 'build', 'bundles remove': 'bundles uninstall' };
+
+/** What is wrong with the options of a command. A misspelled one that was passed over would leave out what it asks for. */
+function optionProblem(subArgs: readonly string[]): string | undefined {
+  const words = subArgs[0]?.toLowerCase() === 'bundles' ? 2 : 1;
+  const typed = subArgs.slice(0, words).join(' ').toLowerCase();
+  const command = OTHER_NAMES[typed] ?? typed;
+  const own = COMMAND_OPTIONS[command];
+  // The words behind `plugin run` are for the plugin.
+  if (!own) return undefined;
+  const known = new Set([...own, ...OPTIONS_FOR_ALL, ...(REFUSED_OPTIONS[command] ?? [])]);
+  for (let i = words; i < subArgs.length; i += 1) {
+    const arg = subArgs[i]!;
+    if (arg === '--') return undefined;
+    if (!arg.startsWith('-')) continue;
+    const eq = arg.indexOf('=');
+    const name = eq < 0 ? arg : arg.slice(0, eq);
+    if (!known.has(name)) {
+      return `Unknown option "${name}" for \`goodvibes plugin ${command}\`. ${own.length === 0 ? 'It has no options of its own.' : `It has ${own.join(', ')}.`}`;
+    }
+    if (eq >= 0 || !VALUE_FLAGS.has(name)) continue;
+    const value = subArgs[i + 1];
+    if (value === undefined || value.startsWith('-')) return `The option ${name} needs a value behind it.`;
+    i += 1;
+  }
+  return undefined;
+}
+
 export interface PluginPanelListEntry {
   readonly pluginId: string;
   readonly id: string;
@@ -643,6 +694,9 @@ export async function handlePluginSubcommand(input: {
     out((await import('./cli/help-texts.ts')).helpForCommand('plugin') ?? '');
     return 0;
   }
+
+  const problem = optionProblem(subArgs);
+  if (problem) return emitError(problem, 2, 'usage_error');
 
   if (action === 'status') {
     if (!hasDaemonRpc) {

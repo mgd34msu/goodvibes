@@ -1,6 +1,6 @@
 {
   "name": "@goodvibes/tools-core",
-  "version": "4.6.1",
+  "version": "4.7.0",
   "type": "module",
   "exports": {
     ".": {

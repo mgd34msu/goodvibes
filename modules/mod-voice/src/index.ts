@@ -1488,7 +1488,7 @@ export function createVoiceModule(
     manifest: {
       id: 'mod-voice',
       name: 'Voice (STT / TTS / Capture)',
-      version: '4.6.1',
+      version: '4.7.0',
       kind: 'tool-pack',
       description: 'Local microphone push-to-talk with SpeexDSP WASM noise suppression, streaming spoken turns, and OpenAI / ElevenLabs / Deepgram / Google / Azure / Whisper / Piper providers',
       capabilities: [

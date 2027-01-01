@@ -1,6 +1,6 @@
 {
   "name": "@goodvibes/desktop",
-  "version": "4.6.1",
+  "version": "4.7.0",
   "private": true,
   "scripts": {
     "check": "cd src-tauri && cargo check --locked",

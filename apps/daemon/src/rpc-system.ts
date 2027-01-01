@@ -1498,13 +1498,13 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         p.key === 'power.workInhibitMaxMinutes'
         && (typeof p.value !== 'number' || !Number.isInteger(p.value) || p.value < 1 || p.value > 1440)
       ) {
-        throw new Error('power.workInhibitMaxMinutes must be a finite integer between 1 and 1440');
+        throw new Error('power.workInhibitMaxMinutes must be a whole number of minutes from 1 to 1440');
       }
       if (
         (p.key === 'power.defaultLeaseTtlMs' || p.key === 'power.maxLeaseTtlMs')
         && (typeof p.value !== 'number' || !Number.isInteger(p.value) || p.value < 1_000 || p.value > 86_400_000)
       ) {
-        throw new Error(`${p.key} must be a finite integer between 1000 and 86400000`);
+        throw new Error(`${p.key} must be a whole number of milliseconds from 1000 to 86400000`);
       }
       if (p.key === 'power.inhibitMode' && p.value !== 'block' && p.value !== 'delay') {
         throw new Error('power.inhibitMode must be one of block, delay');

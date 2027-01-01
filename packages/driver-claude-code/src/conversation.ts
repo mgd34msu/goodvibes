@@ -7,6 +7,7 @@ import {
   CONTEXT_OPTION,
   firstChars,
   LARGE_CONTEXT,
+  nameProgramWork,
   ownTurnText,
   programBusy,
   programClosed,
@@ -46,6 +47,7 @@ import {
   STOPPED_ON_FAILURE_NOTE,
   usedUpLimit,
   withAdded,
+  withoutServers,
   type AddedMessages,
   type AddedTurn,
   type DriverAttachedSize,
@@ -474,6 +476,8 @@ export class ClaudeConversation implements DriverSession {
   private lostWork: readonly DriverBackgroundWork[];
   /** What the message that is being read says of it. */
   private toldLostWork: readonly DriverBackgroundWork[] = [];
+  /** What ended with a program between two replies, until the next one tells the user. */
+  private unsaidEnd: string | undefined;
   /** GoodVibes ended the last reply because it could not go on, which Claude takes for the user's Stop. */
   private stoppedOnFailure: boolean;
   /** Limits Claude has said are reached, with the time they reset. */
@@ -517,10 +521,17 @@ export class ClaudeConversation implements DriverSession {
 
   backgroundWork(): readonly DriverBackgroundWork[] {
     const { running, ownReply } = this;
-    const shown = running?.work.shown ?? [];
+    const shown = running?.work.shown((taskId, callId) => running.commands.textOf(taskId, callId)) ?? [];
     // A wake-up or the end of a task makes Claude write without a prompt.
     const isReplying = ownReply !== undefined || running?.isInOwnReply === true;
-    return isReplying && shown.length === 0 ? [{ id: 'own-reply', kind: 'task', label: 'a reply it began by itself' }] : shown;
+    return isReplying ? [...shown, { id: 'own-reply', kind: 'task', label: 'a reply it began by itself' }] : shown;
+  }
+
+  /** What ends in time of what it does by itself. A server it has started is never done, so nothing waits for that. */
+  private async hasUnfinishedWork(running: Running): Promise<boolean> {
+    if (!this.hasWork(running)) return false;
+    const work = this.backgroundWork();
+    return (await withoutServers(this.sessionId, work).catch(() => work)).length > 0;
   }
 
   private tellWork(): void {
@@ -1100,6 +1111,8 @@ export class ClaudeConversation implements DriverSession {
       const running = await this.runningFor(turn);
       if (!running || !this.goesOn(turn)) return;
       this.applyTitle(running);
+      if (this.unsaidEnd) this.sayNotice(turn.callbacks, this.unsaidEnd);
+      this.unsaidEnd = undefined;
       this.write(running, { text: turn.prompt, attachments: turn.callbacks.attachments }, turn.promptUuid, false);
       turn.promptWritten = true;
       // Going back to a command sent ahead of the earlier conversation would lose that conversation.
@@ -2163,9 +2176,13 @@ export class ClaudeConversation implements DriverSession {
       answers = await answeredWithin(SWITCH_TIMEOUT_MS, change(running.claude).then(() => { isDone = true; }));
     }
     if (isDone || this.running !== running) return;
-    if (this.hasWork(running)) {
+    const isBusy = await this.hasUnfinishedWork(running);
+    if (this.running !== running) return;
+    if (isBusy) {
       throw new Error('Claude Code has to start again for this change of the model or its options, and that would end what it still does or has planned in the background. Wait until that is done or press Stop, and then send the message again. You can also go back to the model and options you had.');
     }
+    const ended = nameProgramWork(running.work.names(running.work.list));
+    if (ended) this.unsaidEnd = `Claude Code had to start again, and that ended what it had left running: ${ended}.`;
     if (answers) this.letGo(running);
     else this.recycle(running);
   }

@@ -57,9 +57,24 @@ export class ClaudeBackgroundWork {
     return [...[...this.tasks.values()].map(({ work }) => work), ...this.wakeUps];
   }
 
-  /** The same for the user, who has no use for Claude's ids. */
-  get shown(): readonly DriverBackgroundWork[] {
-    return [...[...this.tasks.values()].map(({ work, name }) => ({ ...work, label: name })), ...this.wakeUps];
+  /**
+   * The same for the user, who has no use for Claude's ids. `textOf` says what a command was started with; without an answer
+   * it is what Claude calls it, which is the command itself as long as it has given it no name.
+   */
+  shown(textOf: (taskId: string, callId: string | undefined) => string | undefined): readonly DriverBackgroundWork[] {
+    return [
+      ...[...this.tasks.values()].map(({ work, name }) => ({
+        ...work,
+        label: name,
+        ...(work.kind === 'shell' ? { command: textOf(work.id, this.known.get(work.id)?.callId) ?? name } : {}),
+      })),
+      ...this.wakeUps,
+    ];
+  }
+
+  /** What the user knows these by. */
+  names(work: readonly DriverBackgroundWork[]): readonly string[] {
+    return work.map(({ id, label }) => this.tasks.get(id)?.name ?? label);
   }
 
   private get wakeUps(): readonly DriverBackgroundWork[] {

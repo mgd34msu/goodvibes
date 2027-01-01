@@ -1514,6 +1514,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       recall?: string;
       checkpointOf?: string;
       notesOnFiles: number;
+      /** Says what has ended with the program that ran before, until the reply says it. */
+      endedWork?: string | undefined;
       /** Something of the answer is there. */
       hasAnswered?: boolean;
       /** The answer to this message that was begun in a pause. */
@@ -1774,7 +1776,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const hasOldStart = entry.systemPrompt !== sec.systemPrompt || entry.hasOldFolders === true;
           if (!picked && !changed && !hasOldStart) return true;
           // Another program or a new start would end what this one still works on. A server is never done, so nothing waits for it.
-          const work = entry.session.driverId === 'native' ? undefined : await idleDriverSessions.unfinishedWork(entry);
+          const work = entry.session.driverId === 'native' ? undefined : await idleDriverSessions.unfinishedWork(ctx.session.id, entry);
           if (work && (picked || changed)) {
             const program = programAsking(entry.session.driverId);
             const reason = picked
@@ -1911,17 +1913,21 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               reusedCached = true;
             }
           }
-          if (!reusedCached) {
-            if (activeDriverSessions.get(ctx.session.id) === candidate) {
-              // Waited for below, with every other program of the session that is still ending.
-              void idleDriverSessions.close(ctx.session.id, candidate);
-            }
-            cached = activeDriverSessions.get(ctx.session.id);
-          }
+          if (!reusedCached) cached = activeDriverSessions.get(ctx.session.id);
         }
         if (!reusedCached) {
-          // A replaced program's conversation is kept like that of one closed for being idle.
-          if (cached) void idleDriverSessions.close(ctx.session.id, cached);
+          if (cached) {
+            const { driverId } = cached.session;
+            const ended = driverId === 'native' ? [] : await idleDriverSessions.endsWith(ctx.session.id, cached);
+            if (ended.length > 0) {
+              const program = programAsking(driverId);
+              const why = driverId === driver.id ? `${program} had to start again` : `${program} was closed`;
+              prepared.endedWork = `${why}, and that ended what it had left running: ${nameProgramWork(ended)}.`;
+            }
+            // A replaced program's conversation is kept like that of one closed for being idle. Its end is waited for below,
+            // with every other program of the session that is still ending.
+            void idleDriverSessions.close(ctx.session.id, cached);
+          }
           // A program left running through an MCP change starts again with the servers as they are now.
           if (entryAtStart && driver.id !== 'native' && entryAtStart.mcpGeneration !== live.mcpConfigGeneration) {
             daemon.execution?.mcpGateway.revokeBySession(ctx.session.id);
@@ -2852,6 +2858,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             onApprovalDetailed: evaluateTurnApproval,
           };
           if (lost.length > 0) leaveOut(lost, 'does not have');
+          if (prepared.endedWork) sayNote(`ended-${ctx.turnId}`, prepared.endedWork);
+          prepared.endedWork = undefined;
           for (const note of [...notesOnChanges(), ...tools.notes.splice(0)]) sayNote(`files-${ctx.turnId}-${++prepared.notesOnFiles}`, note);
           const wanted = driver.id === 'native' ? undefined : daemon.askedReplies.get(ctx.userMessageId);
           // What one of its own commands says has a form of its own.

@@ -23,6 +23,8 @@ export interface DriverBackgroundWork {
   readonly label: string;
   /** The program waits for its end, as it does not for every command. */
   readonly isAwaited?: boolean | undefined;
+  /** The whole text of a command, by which its processes are found. */
+  readonly command?: string | undefined;
 }
 
 /** About as much as stands in one row of the wider screens. */

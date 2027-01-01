@@ -616,7 +616,7 @@ export class MuseAgentDriver implements AgentDriver {
       for (const [id, { kind, label }] of openSteps) {
         left.add(id);
         shell.leave(id);
-        if (kind !== 'subagent') ownReplies.leave(id, kind, label);
+        if (kind !== 'subagent') ownReplies.leave(id, kind, label, shell.textOf(id));
         if (!isStopped) safeInvokeCallback(() => { turn.callbacks.onToolResult(id, LEFT_RUNNING.status, LEFT_RUNNING.detail); });
       }
       openSteps.clear();

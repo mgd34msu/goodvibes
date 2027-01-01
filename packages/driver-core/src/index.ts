@@ -144,7 +144,7 @@ export { containedTmpFolder, remainsEnded, spawnExternalProgram, type ExternalPr
 export { stopLeftoverPrograms } from './program-ledger.ts';
 export { endWholeProgram, markForProgram, PROGRAM_STOP_GRACE_MS, type NotEnded } from './orphan-process-cleanup.ts';
 export { AFTER_A_CRASH, endRestOfUnit, freeEndedUnit, programsInEndingUnit } from './systemd-unit-cleanup.ts';
-export { hasServerRunning, noteMessage, workForSession } from './session-programs.ts';
+export { hasServerRunning, noteMessage, withoutServers, workForSession } from './session-programs.ts';
 export {
   discoverAcpPresets,
   discoverHostedHarnesses,

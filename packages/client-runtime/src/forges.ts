@@ -284,7 +284,12 @@ const checked = (name: string, state: string, url: string | undefined): ForgeChe
 const OWNER_AND_NAME = ['owner', 'repo'] as const;
 const AZURE_PROJECT = ['organization', 'project'] as const;
 
-const WEBHOOK_SECRET: AccessField = { key: 'webhookSecret', label: 'Webhook secret', isSecret: true, help: 'Only when the service sends webhooks to GoodVibes.' };
+const webhookSecret = (key: string, service: string, path: string): AccessField => ({
+  key,
+  label: 'Webhook secret',
+  isSecret: true,
+  help: `Only for a webhook, which tells GoodVibes at once how the checks you watch have ended. Make one up, and enter it in the webhook at ${service} too. The webhook goes to the address of GoodVibes with ${path} at its end.`,
+});
 
 const headAndBase = ({ title, sourceBranch: head, targetBranch: base, description: body }: NewPullRequest) => ({ title, head, base, ...(body ? { body } : {}) });
 const sourceAndTarget = ({ description, ...pullRequest }: NewPullRequest) => ({ ...pullRequest, ...(description ? { description } : {}) });
@@ -321,6 +326,7 @@ export const FORGES: readonly Forge[] = [
         key: 'GITHUB_TOKEN', label: 'Access token', isSecret: true, help: 'For private repositories, and to send reviews, new pull requests and new issues. What is public shows without it.',
       },
       { key: 'GITHUB_API_BASE', label: 'Address of your own server', help: 'Only for a GitHub of your own, as https://github.example.com.' },
+      webhookSecret('GITHUB_WEBHOOK_SECRET', 'GitHub', '/api/webhooks/github'),
     ],
     serverField: 'GITHUB_API_BASE',
   }),
@@ -350,6 +356,7 @@ export const FORGES: readonly Forge[] = [
     signIn: [
       { key: 'GITLAB_TOKEN', label: 'Access token', isSecret: true },
       { key: 'GITLAB_API_BASE', label: 'Address of your own server', help: 'Only for a GitLab of your own, as https://gitlab.example.com.' },
+      webhookSecret('GITLAB_WEBHOOK_SECRET', 'GitLab', '/api/webhooks/gitlab'),
     ],
     serverField: 'GITLAB_API_BASE',
   }),
@@ -379,6 +386,7 @@ export const FORGES: readonly Forge[] = [
     signIn: [
       { key: 'FORGEJO_API_BASE', label: 'Address of the server', help: 'As https://codeberg.org.' },
       { key: 'FORGEJO_TOKEN', label: 'Access token', isSecret: true },
+      webhookSecret('FORGEJO_WEBHOOK_SECRET', 'Forgejo or Gitea', '/api/webhooks/forgejo'),
     ],
     serverField: 'FORGEJO_API_BASE',
   }),
@@ -407,7 +415,6 @@ export const FORGES: readonly Forge[] = [
     signIn: [
       { key: 'token', label: 'Access token', isSecret: true },
       { key: 'apiBase', label: 'Address of your own server', help: 'Only for a Bitbucket of your own, as https://bitbucket.example.com.' },
-      WEBHOOK_SECRET,
     ],
     serverField: 'apiBase',
     configure: 'bitbucket.configure',
@@ -431,7 +438,6 @@ export const FORGES: readonly Forge[] = [
     signIn: [
       { key: 'pat', label: 'Personal access token', isSecret: true },
       { key: 'apiBase', label: 'Address of your own server', help: 'Only for an Azure DevOps Server of your own, as https://devops.example.com.' },
-      WEBHOOK_SECRET,
     ],
     serverField: 'apiBase',
     configure: 'azdo.configure',

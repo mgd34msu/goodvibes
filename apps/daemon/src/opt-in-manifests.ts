@@ -365,7 +365,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.7.1',
     kind: 'forge',
     description: 'Pull requests and their checks at Bitbucket, in the cloud or on a server of your own',
-    capabilities: ['bitbucket.prs.list', 'bitbucket.prs.create', 'bitbucket.mainBranch.get', 'bitbucket.checks.get', 'bitbucket.issues.list', 'bitbucket.webhooks.verify', 'bitbucket.configure'],
+    capabilities: ['bitbucket.prs.list', 'bitbucket.prs.create', 'bitbucket.mainBranch.get', 'bitbucket.checks.get', 'bitbucket.issues.list', 'bitbucket.configure'],
   },
   'forge-azure-devops': {
     id: 'forge-azure-devops',
@@ -373,7 +373,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.7.1',
     kind: 'forge',
     description: 'Pull requests and work items at Azure DevOps',
-    capabilities: ['azdo.prs.list', 'azdo.prs.create', 'azdo.mainBranch.get', 'azdo.workItems.list', 'azdo.workItems.create', 'azdo.workItemTypes.list', 'azdo.webhooks.verify', 'azdo.configure'],
+    capabilities: ['azdo.prs.list', 'azdo.prs.create', 'azdo.mainBranch.get', 'azdo.workItems.list', 'azdo.workItems.create', 'azdo.workItemTypes.list', 'azdo.configure'],
   },
   'tracker-linear': {
     id: 'tracker-linear',

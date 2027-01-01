@@ -378,7 +378,9 @@ export function parseGitHubWebhookEvent(
   const deliveryId = readHeaderCaseInsensitive(headers, 'x-github-delivery')?.trim() ?? '';
   if (!event) throw new Error('Missing X-GitHub-Event header');
   if (!deliveryId) throw new Error('Missing X-GitHub-Delivery header');
-  const parsed = JSON.parse(rawBody) as unknown;
+  // A new webhook at GitHub sends its JSON as the field of a form, unless the other content type is picked there.
+  const isForm = readHeaderCaseInsensitive(headers, 'content-type')?.trim().toLowerCase().startsWith('application/x-www-form-urlencoded') === true;
+  const parsed = JSON.parse(isForm ? new URLSearchParams(rawBody).get('payload') ?? '' : rawBody) as unknown;
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('GitHub webhook payload must be a JSON object');
   }

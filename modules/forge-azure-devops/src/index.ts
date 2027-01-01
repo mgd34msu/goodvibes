@@ -1,4 +1,3 @@
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import {
   cantBe,
@@ -14,7 +13,6 @@ import {
   type ListPage,
   nameRepository,
   notEncrypted,
-  readEntered,
   readListPage,
   RefusedError,
   type RepositoryFinder,
@@ -81,7 +79,6 @@ const IS_IN_NO_NAME = /[/\\\p{Cc}\p{Surrogate}]/u;
 /** As long as a text field of a work item can be. */
 const MAX_STATE_CHARS = 255;
 const AZDO_PR_STATUSES: ReadonlySet<string> = new Set(['active', 'abandoned', 'completed', 'all']);
-const HEX_64_RE = /^[0-9a-f]{64}$/i;
 const MAX_AZDO_RESPONSE_BYTES = 2 * 1024 * 1024;
 const AZDO_PRS_PER_PAGE = 100;
 /** So many work items are listed by their latest change, the others by their number. */
@@ -170,44 +167,6 @@ function validateAzureDevOpsBaseUrl(raw: string): string {
   return safe;
 }
 
-/**
- * Constant-time Azure DevOps webhook verification supporting BOTH:
- * - HMAC-SHA256 (`sha256=<64-hex>` header over `rawBody`)
- * - Shared-secret header (`timingSafeEqual` on SHA-256 digests so secret length never leaks).
- */
-export function verifyAzureDevOpsWebhook(input: {
-  readonly secret: string;
-  readonly rawBody?: string | undefined;
-  readonly signatureHeader?: string | undefined;
-  readonly sharedSecretHeader?: string | undefined;
-}): boolean {
-  const cleanSecret = input.secret.trim();
-  if (!cleanSecret) return false;
-
-  if (input.signatureHeader !== undefined && input.signatureHeader.trim() !== '') {
-    if (typeof input.rawBody !== 'string') return false;
-    const cleanHeader = input.signatureHeader.trim();
-    if (!cleanHeader.toLowerCase().startsWith('sha256=')) return false;
-    const providedHex = cleanHeader.slice('sha256='.length).trim();
-    if (!HEX_64_RE.test(providedHex)) return false;
-    const expectedHex = createHmac('sha256', cleanSecret)
-      .update(input.rawBody, 'utf8')
-      .digest('hex');
-    const expectedBuf = Buffer.from(expectedHex, 'hex');
-    const providedBuf = Buffer.from(providedHex, 'hex');
-    if (expectedBuf.length !== providedBuf.length) return false;
-    return timingSafeEqual(expectedBuf, providedBuf);
-  }
-
-  if (input.sharedSecretHeader !== undefined && input.sharedSecretHeader.trim() !== '') {
-    const expectedDigest = createHash('sha256').update(cleanSecret, 'utf8').digest();
-    const providedDigest = createHash('sha256').update(input.sharedSecretHeader.trim(), 'utf8').digest();
-    return timingSafeEqual(expectedDigest, providedDigest);
-  }
-
-  return false;
-}
-
 export interface AzureDevOpsForgeServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
@@ -231,20 +190,14 @@ export class AzureDevOpsForgeService {
 
   configure(input: {
     readonly pat?: string | undefined;
-    readonly webhookSecret?: string | undefined;
     readonly apiBase?: string | undefined;
-  }): { readonly configuredPat: boolean; readonly configuredWebhookSecret: boolean; readonly apiBase?: string | undefined } {
+  }): { readonly configuredPat: boolean; readonly apiBase?: string | undefined } {
     const secrets = this.options?.secretStore;
     if (!secrets) throw new Error(KEEPS_NO_KEYS);
     const pat = input.pat === undefined ? undefined : usableKey(input.pat, 'AZURE_DEVOPS_PAT');
-    const webhookSecret = input.webhookSecret === undefined ? undefined : usableKey(input.webhookSecret, 'AZURE_DEVOPS_WEBHOOK_SECRET');
     const apiBase = input.apiBase === undefined ? undefined : validateAzureDevOpsBaseUrl(input.apiBase);
-    secrets.setAll({ AZURE_DEVOPS_PAT: pat, AZURE_DEVOPS_WEBHOOK_SECRET: webhookSecret, AZURE_DEVOPS_API_BASE: apiBase });
-    return {
-      configuredPat: pat !== undefined,
-      configuredWebhookSecret: webhookSecret !== undefined,
-      ...(apiBase !== undefined ? { apiBase } : {}),
-    };
+    secrets.setAll({ AZURE_DEVOPS_PAT: pat, AZURE_DEVOPS_API_BASE: apiBase });
+    return { configuredPat: pat !== undefined, ...(apiBase !== undefined ? { apiBase } : {}) };
   }
 
   private get entered(): EnteredKeys {
@@ -311,15 +264,6 @@ export class AzureDevOpsForgeService {
       if (err instanceof RefusedError) throw err;
       throw new Error(redactKnownValues(whyServiceFailed(err, init?.method === 'POST' && !init.onlyReads), [pat, basicAuth]));
     }
-  }
-
-  verifyWebhook(input: {
-    readonly rawBody?: string | undefined;
-    readonly signatureHeader?: string | undefined;
-    readonly sharedSecretHeader?: string | undefined;
-  }): boolean {
-    const { value } = readEntered('AZURE_DEVOPS_WEBHOOK_SECRET', this.entered);
-    return verifyAzureDevOpsWebhook({ ...input, secret: usableKey(value, 'AZURE_DEVOPS_WEBHOOK_SECRET', this.options?.outsideKey) });
   }
 
   async listPullRequests(
@@ -538,7 +482,7 @@ export function createAzureDevOpsForgeModule(
       name: 'Azure DevOps Forge',
       version: '4.7.1',
       kind: 'forge',
-      description: 'Azure DevOps pull requests, work items, and webhook signature verification via REST API 7.1',
+      description: 'Azure DevOps pull requests and work items via REST API 7.1',
       capabilities: [
         'azdo.prs.list',
         'azdo.prs.create',
@@ -546,7 +490,6 @@ export function createAzureDevOpsForgeModule(
         'azdo.workItems.list',
         'azdo.workItems.create',
         'azdo.workItemTypes.list',
-        'azdo.webhooks.verify',
         'azdo.configure',
       ],
     },
@@ -677,27 +620,11 @@ export function createAzureDevOpsForgeModule(
       });
 
       ctx.registerRpc({
-        method: 'azdo.webhooks.verify',
-        riskClass: 'admin',
-        description: 'Verify Azure DevOps webhook HMAC-SHA256 signature or shared-secret header',
-        inputSchema: z.object({
-          rawBody: z.string().optional(),
-          signatureHeader: z.string().optional(),
-          sharedSecretHeader: z.string().optional(),
-        }),
-        handler: async (p) => {
-          chats.ofCall();
-          return { valid: service.verifyWebhook(p) };
-        },
-      });
-
-      ctx.registerRpc({
         method: 'azdo.configure',
         riskClass: 'admin',
-        description: 'Persist Azure DevOps PAT and webhook secret to encrypted vault and optional custom API base',
+        description: 'Persist Azure DevOps PAT to encrypted vault and optional custom API base',
         inputSchema: z.object({
           pat: z.string().min(1).max(4_096).optional(),
-          webhookSecret: z.string().min(1).max(4_096).optional(),
           apiBase: z.string().min(1).max(2_048).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),

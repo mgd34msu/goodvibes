@@ -30,6 +30,12 @@ GitHub needs no module. It can also be a GitHub Enterprise Server or a company's
 
 The agent can open pull requests and issues too: in the repository of its project, or in another one that you name, at GitHub, GitLab, Forgejo, Gitea and Azure DevOps, pull requests also at Bitbucket, and issues also at Jira and Linear. It uses the sign-in you entered for the service. Whether you are asked first depends on the [autonomy level](autonomy-and-permissions.md), as with everything it sends.
 
+A webhook tells GoodVibes at once how a check has ended, instead of at its next look at the branch. It needs CI Watch, and an address of GoodVibes that the service can reach, such as that of [your own web server](web-desktop-and-remote.md#your-own-web-server). Make up a secret, enter it under **Webhook secret** where you sign in to the service in GoodVibes, and add the webhook to the repository at the service with the same secret:
+
+- **GitHub**: the address ends with `/api/webhooks/github`; pick the events for workflow runs, check runs, check suites and statuses.
+- **GitLab**: `/api/webhooks/gitlab`, with the secret token, and the pipeline and job events.
+- **Forgejo and Gitea**: `/api/webhooks/forgejo`, with JSON as its content type, and the events for workflow or action runs and for statuses.
+
 ### Memory, Knowledge & Reuse (6)
 
 | Module | Package | Capabilities |

@@ -116,6 +116,7 @@ export interface GateReadingSummary {
   readonly modelUnavailableReason?: string | undefined;
   /** The model was not asked, because the input holds keys or is too long. */
   readonly notAsked?: boolean | undefined;
+  /** False only when the model is sure of it. */
   readonly needsNetwork?: boolean | undefined;
   readonly needsPrivilege?: boolean | undefined;
   readonly catastrophic?: YesNoReading | undefined;
@@ -855,7 +856,7 @@ export async function readGateAction(
       };
     }
 
-    const needsNetwork = needsNetReading ? isConfidentYes(needsNetReading) : undefined;
+    const needsNetwork = needsNetReading ? !isConfidentNo(needsNetReading) : undefined;
     const needsPrivilege = needsPrivReading ? !isConfidentNo(needsPrivReading) : undefined;
     const shared = {
       decisionId,

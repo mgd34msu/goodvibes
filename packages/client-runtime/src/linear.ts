@@ -33,9 +33,17 @@ export async function readLinearTeams(call: ProgramRpcCall): Promise<readonly Li
   return (await call('linear.teams.list', {}) as { readonly teams?: readonly LinearTeam[] }).teams ?? [];
 }
 
-/** @param teamKey Empty for the issues of all teams. */
-export async function readLinearIssues(call: ProgramRpcCall, teamKey: string, cursor: string): Promise<ListPage<LinearIssue>> {
-  const { issues: items, nextCursor } = await call('linear.issues.list', { ...(teamKey ? { teamKey } : {}), cursor }) as { readonly issues: readonly LinearIssue[]; readonly nextCursor?: string };
+export interface LinearSearch {
+  /** Empty for the issues of all teams. */
+  readonly teamKey: string;
+  /** What each of them has in its title or description, or the number of one. Empty for all. */
+  readonly words: string;
+}
+
+export async function readLinearIssues(call: ProgramRpcCall, { teamKey, words }: LinearSearch, cursor: string): Promise<ListPage<LinearIssue>> {
+  const { issues: items, nextCursor } = await call('linear.issues.list', {
+    ...(teamKey ? { teamKey } : {}), ...(words.trim() ? { words: words.trim() } : {}), cursor,
+  }) as { readonly issues: readonly LinearIssue[]; readonly nextCursor?: string };
   return { items, nextCursor };
 }
 

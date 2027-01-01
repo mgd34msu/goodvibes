@@ -49,10 +49,23 @@ export type LinearFetchLike = (input: string | URL | Request, init?: RequestInit
 const MAX_LINEAR_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_LINEAR_ERROR_CHARS = 512;
 const MAX_NAME_CHARS = 255;
+const MAX_WORDS_CHARS = 4_096;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+/** What Linear is asked for the issues with this word, which can also be the number of one, such as ENG-12. */
+function withWord(word: string): Record<string, unknown> {
+  const [, team, number] = /^([a-z][a-z0-9]*)-(\d{1,9})$/i.exec(word) ?? [];
+  return {
+    or: [
+      { title: { containsIgnoreCase: word } },
+      { description: { containsIgnoreCase: word } },
+      ...(team && number ? [{ team: { key: { eq: team.toUpperCase() } }, number: { eq: Number(number) } }] : []),
+    ],
+  };
 }
 
 function validateLinearUrl(raw: string): string {
@@ -212,7 +225,7 @@ export class LinearTrackerService {
     throw new Error(`The team of this issue has no step "${firstChars(asked.trim(), 120)}" at Linear. There are: ${nodes.map((n) => String(n['name'] ?? '')).join(', ')}.`);
   }
 
-  async listIssues(input: { readonly teamKey?: string | undefined; readonly limit?: number | undefined } = {}): Promise<LinearIssueRecord[]> {
+  async listIssues(input: { readonly teamKey?: string | undefined; readonly words?: string | undefined; readonly limit?: number | undefined } = {}): Promise<LinearIssueRecord[]> {
     return [...(await this.pageOfIssues(input)).items];
   }
 
@@ -220,13 +233,19 @@ export class LinearTrackerService {
   async pageOfIssues(input: {
     /** The key or the name of a team. */
     readonly teamKey?: string | undefined;
+    /** Only those that have each of these words in their title or their description, or as their number. */
+    readonly words?: string | undefined;
     readonly limit?: number | undefined;
     readonly cursor?: string | undefined;
   }): Promise<ListPage<LinearIssueRecord>> {
     const first = Math.max(1, Math.min(100, Math.floor(Number.isFinite(input.limit) ? input.limit! : 100)));
     const team = input.teamKey?.trim();
     if (team === '') throw new Error(cantBe(input.teamKey!, 'key of a team', 'Linear'));
-    const filter = team && { team: { or: [{ key: { eq: team.toUpperCase() } }, { name: { eqIgnoreCase: team } }] } };
+    const words = (input.words ?? '').split(/\s+/).filter(Boolean);
+    const filter = {
+      ...(team ? { team: { or: [{ key: { eq: team.toUpperCase() } }, { name: { eqIgnoreCase: team } }] } } : {}),
+      ...(words.length > 0 ? { and: words.map(withWord) } : {}),
+    };
     const query = `query ListIssues($first: Int!, $after: String, $filter: IssueFilter) {
       issues(first: $first, after: $after, filter: $filter) {
         nodes { id identifier title url state { name } }
@@ -234,7 +253,7 @@ export class LinearTrackerService {
       }
     }`;
     const page = await readListPage(input.cursor ?? (input.limit === undefined ? undefined : ''), async (cursor) => {
-      const { items, nextCursor } = await this.nodesOf(query, 'issues', { first, filter: filter || undefined }, cursor);
+      const { items, nextCursor } = await this.nodesOf(query, 'issues', { first, ...(Object.keys(filter).length > 0 ? { filter } : {}) }, cursor);
       return {
         items: items.map((n) => {
           const stateObj = isRecord(n['state']) ? n['state'] : {};
@@ -378,9 +397,10 @@ export function createLinearTrackerModule(
       ctx.registerRpc({
         method: 'linear.issues.list',
         riskClass: 'network',
-        description: 'List Linear issues, optionally only of the team with a key or name: all of them, or limit at a time with cursor (empty for the first page, then nextCursor)',
+        description: 'List Linear issues, optionally only of the team with a key or name, and only those with all of these words in their title or description: all of them, or limit at a time with cursor (empty for the first page, then nextCursor)',
         inputSchema: z.object({
           teamKey: z.string().max(MAX_NAME_CHARS).optional(),
+          words: z.string().max(MAX_WORDS_CHARS).optional(),
           limit: z.number().int().min(1).max(100).optional(),
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
@@ -453,10 +473,11 @@ export function createLinearTrackerModule(
       ctx.registerTool?.({
         name: 'linear_issues',
         isRepeatable: true,
-        description: 'List or search Linear issues, limit (default 25) at a time. teamKey is the key or the name of a team.',
+        description: 'List or search Linear issues, limit (default 25) at a time. teamKey is the key or the name of a team. With words, only the issues that have all of them in their title or description.',
         riskClass: 'network',
         inputSchema: z.object({
           teamKey: z.string().max(MAX_NAME_CHARS).optional(),
+          words: z.string().max(MAX_WORDS_CHARS).optional(),
           limit: z.number().int().min(1).max(50).optional(),
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
         }),
@@ -464,7 +485,7 @@ export function createLinearTrackerModule(
         execute: async (i, toolCtx) => {
           const chat = chats.ofTool(toolCtx.sessionId);
           if (chat.refusal !== undefined) return { output: chat.refusal, isError: true };
-          const p = i as { teamKey?: string; limit?: number; cursor?: string };
+          const p = i as { teamKey?: string; words?: string; limit?: number; cursor?: string };
           const page = await service.until(toolCtx.signal).pageOfIssues({ ...p, limit: p.limit ?? 25 });
           const issues = page.items;
           const output = (issues.map((x) => `- ${x.identifier} [${x.state}]: ${x.title}`).join('\n') || '(no issues)') + sayMorePages(page);

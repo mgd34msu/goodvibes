@@ -1,4 +1,4 @@
-/** Issues on Linear as pages of the terminal app: those of all teams or of one, and a new one. */
+/** Issues on Linear as pages of the terminal app: those of all teams or of one, those the user looks for, and a new one. */
 import {
   createLinearIssue,
   filledIn,
@@ -42,6 +42,7 @@ class LinearScreen extends PagesScreen<Page> {
   readonly name = 'Issues on Linear';
   /** The team whose issues are shown; missing for those of all teams. */
   private shownTeam: LinearTeam | undefined;
+  private lookedFor = '';
   private list: ServiceList<LinearIssue>;
   private teams: Teams = {};
   private typed: NewLinearIssue = { title: '' };
@@ -70,12 +71,19 @@ class LinearScreen extends PagesScreen<Page> {
   );
 
   private readList(): ServiceList<LinearIssue> {
-    const { shownTeam } = this;
+    const { shownTeam, lookedFor: words } = this;
+    const what = words ? 'Issues found' : 'Issues';
     return new ServiceList(
-      shownTeam ? `Issues of ${shownTeam.name}` : 'Issues',
-      (cursor) => readLinearIssues(this.ask, shownTeam?.key ?? '', cursor),
+      shownTeam ? `${what} ${words ? 'in' : 'of'} ${shownTeam.name}` : what,
+      (cursor) => readLinearIssues(this.ask, { teamKey: shownTeam?.key ?? '', words }, cursor),
       (change) => this.keepingRows(change),
     );
+  }
+
+  private look(searched: string): void {
+    this.lookedFor = searched.trim();
+    this.list = this.readList();
+    this.renderNow();
   }
 
   private readTeams(): void {
@@ -123,15 +131,17 @@ class LinearScreen extends PagesScreen<Page> {
   }
 
   private startView(): View<unknown> {
-    const { list, shownTeam, teams: { known = [] } } = this;
+    const { list, shownTeam, lookedFor: searched, teams: { known = [] } } = this;
     const needsSignIn = list.failure?.code === 'SIGN_IN_NEEDED';
     const signIn: Row<unknown> = { id: 'signIn', label: 'Sign-in…', run: () => this.open({ at: 'signIn' }) };
     return {
       title: '',
-      lines: list.lines('There are no issues.'),
+      lines: list.lines(searched ? 'No issue fits.' : 'There are no issues.'),
       rows: [
         ...(needsSignIn ? [signIn] : []),
         { id: 'new', label: 'New issue…', run: () => this.openNew() },
+        { id: 'search', label: 'Search…', detail: searched || undefined, run: () => this.askWhatFor() },
+        ...(searched ? [{ id: 'every', label: 'Show all issues', run: () => this.look('') }] : []),
         ...(known.length > 1 ? [{
           id: 'whose',
           label: 'Whose issues',
@@ -147,6 +157,19 @@ class LinearScreen extends PagesScreen<Page> {
         }))),
       ],
     };
+  }
+
+  private askWhatFor(): void {
+    this.edit({
+      label: 'Search for issues on Linear',
+      help: 'Words from the title or the text, or the number of an issue as ENG-12.',
+      before: this.lookedFor,
+      enter: 'search',
+      save: (_, text) => {
+        this.screen.editor = undefined;
+        this.look(text);
+      },
+    });
   }
 
   private whoseView(): View<unknown> {

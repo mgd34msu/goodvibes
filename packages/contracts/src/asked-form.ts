@@ -29,6 +29,12 @@ const isNull = (value: unknown): boolean => {
 
 const isChoice = (value: unknown): boolean => asSchema(value)?.['const'] !== undefined;
 
+const choicesIn = ({ enum: list, const: only }: Schema): readonly unknown[] | undefined =>
+  (Array.isArray(list) ? list : only === undefined ? undefined : [only]);
+
+/** What can be of several kinds is asked as the first of these: whatever it is, it can be typed as a text, and a whole number as a number. */
+const ASKED_AS: readonly string[] = ['string', 'number', 'integer', 'boolean'];
+
 function definition(form: Schema, ref: unknown): Schema | undefined {
   const [, list = '', name = ''] = (typeof ref === 'string' && /^#\/(\$defs|definitions)\/([^/]+)$/.exec(ref)) || [];
   return asSchema(asSchema(form[list])?.[name.replaceAll('~1', '/').replaceAll('~0', '~')]);
@@ -53,16 +59,24 @@ function plainField(given: Schema, form: Schema, step = 0): PlainField {
     const others = without(entries, isNull);
     field[list] = others;
     if (others.every(isChoice)) continue;
-    // What can be a text or something else is typed as a text.
-    const meant = asSchema(others.length === 1 ? others[0] : others.find((entry) => asSchema(entry)?.['type'] === 'string'));
-    if (!meant) continue;
+    const kinds = others.flatMap((entry) => {
+      const kind = asSchema(entry);
+      return kind ? [{ ...definition(form, kind['$ref']), ...kind }] : [];
+    });
+    const choices = kinds.map(choicesIn);
+    const meant = kinds.length === 1
+      ? kinds[0]
+      : choices.every((list) => list !== undefined)
+        ? { enum: choices.flat() }
+        : ASKED_AS.map((type) => kinds.find((kind, i) => kind['type'] === type && choices[i] === undefined)).find(Boolean);
+    if (!meant && field['type'] === undefined) continue;
     delete field[list];
     const inner = plainField({ ...meant, ...field }, form, step + 1);
     return { field: inner.field, mayBeNull: mayBeNull || inner.mayBeNull };
   }
   if (Array.isArray(field['type'])) {
     const types = without(field['type'], (type) => type === 'null');
-    field['type'] = types.includes('string') ? 'string' : types[0];
+    field['type'] = ASKED_AS.find((type) => types.includes(type)) ?? types[0];
   }
   if (Array.isArray(field['enum'])) field['enum'] = without(field['enum'], (value) => value === null);
   const items = asSchema(field['items']);

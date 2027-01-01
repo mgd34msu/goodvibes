@@ -2021,24 +2021,34 @@ export async function distillConversation(
   const units = groupAtomicUnits(nonSystem);
   const unread = new Set(units.slice(firstUnread(units)).flat());
   const told = teller(nonSystem, older);
-  const formattedLines = older.flatMap((m) => told(m).map((one) => {
-    const text = stripReinjectedInstructions(one.role === 'earlier summary' ? withoutUserMessages(m) : one.content);
-    // One that was too long to be read is not read by the way of its summary either.
-    return toldLine({ ...one, content: unread.has(m) ? clipHeadTail(text, MAX_UNREAD_CHARS) : text }, 300);
-  }));
+  const earlierSummaries: string[] = [];
+  const formattedLines: string[] = [];
+  for (const m of older) {
+    for (const one of told(m)) {
+      const isEarlierSummary = one.role === 'earlier summary';
+      const text = stripReinjectedInstructions(isEarlierSummary ? withoutUserMessages(m) : one.content);
+      // One that was too long to be read is not read by the way of its summary either.
+      const line = toldLine({ ...one, content: unread.has(m) ? clipHeadTail(text, MAX_UNREAD_CHARS) : text }, 300);
+      (isEarlierSummary ? earlierSummaries : formattedLines).push(line);
+    }
+  }
+  // All that is left of what came before it is in there, so it stays when lines have to go.
+  const earlier = clipHeadTail(earlierSummaries.join('\n'), Math.floor(maxTranscriptChars / 2));
+  const roomForLines = maxTranscriptChars - earlier.length - 1;
 
-  // Drop oldest lines first to fit maxTranscriptChars; clip oversized final line so transcript is never empty
-  let transcript = '';
+  // Drop oldest lines first to fit the room; clip oversized final line so transcript is never empty
+  let lines = '';
   for (let i = formattedLines.length - 1; i >= 0; i -= 1) {
     const candidate = formattedLines[i]!;
-    if (transcript.length + candidate.length + (transcript ? 1 : 0) > maxTranscriptChars) {
-      if (!transcript) {
-        transcript = clipHeadTail(candidate, maxTranscriptChars);
+    if (lines.length + candidate.length + (lines ? 1 : 0) > roomForLines) {
+      if (!lines) {
+        lines = clipHeadTail(candidate, roomForLines);
       }
       break;
     }
-    transcript = transcript ? `${candidate}\n${transcript}` : candidate;
+    lines = lines ? `${candidate}\n${lines}` : candidate;
   }
+  const transcript = [earlier, lines].filter(Boolean).join('\n');
 
   try {
     const distilledRaw = (await options.callDistiller({

@@ -232,6 +232,8 @@ import { mainDatabase, otherDatabases } from './database-registry.ts';
 import { KnownProjects } from './project-registry.ts';
 import { createDaemonMcpManager } from './mcp-manager.ts';
 import { PageContexts } from './mcp-pages.ts';
+import { nameChats } from './chat-names.ts';
+import { PendingModelMessages } from './pending-model-messages.ts';
 import { PhoneCommandStore } from './phone-command-store.ts';
 import { isOfPinnedModels } from './pinned-models.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
@@ -415,6 +417,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     assistantHandoff: null,
     assistantAgents: null,
     assistantBrowsers: null,
+    pendingModelMessages: null,
     areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
     secretListeners: new Set(),
@@ -1428,7 +1431,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     cleanupRefs.claudeDriver = claudeDriver;
     if (nativeDriver) {
       nativeDriver.modelCatalog.onChanged = () => {
-        if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'list.updated', list: 'models' });
+        if (live.daemonStopped) return;
+        auth.broadcastCustomEvent({ type: 'list.updated', list: 'models' });
+        live.pendingModelMessages?.look();
       };
       nativeDriver.untilConnectionIsKnown = async (id) => {
         if (!live.daemonStopped) await connections?.answered(id);
@@ -1819,6 +1824,13 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       tellNotSent: (message, why) => engine.addNote({ sessionId: ASSISTANT_CHAT_ID, id: `not_sent_${message.id}`, text: notSent(message, why), tone: 'error' }),
     });
     const assistantCards = new AssistantCards({ sink, live, assistantMachines }, (method, params) => registry.invoke(method, params));
+    const pendingModelMessages = new PendingModelMessages({ sink, nativeDriver, isUnattended: provenance.isUnattended }, async (sessionId, messageId) => {
+      const sent = await registry.invoke('turn.resend', { sessionId, messageId });
+      if (!sent.ok) throw new Error(sent.message);
+    });
+    live.pendingModelMessages = pendingModelMessages;
+    nameChats({ sink, engine });
+    sink.subscribe(({ event }) => { if (!live.daemonStopped) pendingModelMessages.hear(event); });
     const pageContexts = new PageContexts();
     /** For another machine, which can stop it. */
     const invokeUntil = async (method: string, params: unknown, signal: AbortSignal, key?: string): Promise<RpcOutcome> => {

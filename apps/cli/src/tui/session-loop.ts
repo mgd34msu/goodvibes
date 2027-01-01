@@ -107,7 +107,8 @@ import { usagePeriodOf } from '../usage-text.ts';
 import type { CommandView } from '../shell-command-runner.ts';
 import { answerSoon, failureText } from '../command-failure-text.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import { approvalDetailLines } from './approval-details.ts';
+import { sendCardAnswer } from './approval-answer.ts';
+import { approvalDetailLines, approvalKeysText } from './approval-details.ts';
 import {
   draftOfSent, FILES_NOT_KEPT, foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft,
 } from './composer.ts';
@@ -121,6 +122,7 @@ import { refreshContracts, showContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
 import { DATES_ENTRY } from './date-reminders.ts';
 import { DECISION_MODEL_ENTRY, decisionModelEntry, refreshDecisionModel } from './decision-model-screen.ts';
+import { refreshCanAnswer } from './model-guide.ts';
 import type { EnteredLine, LineKind } from './input-line-queue.ts';
 import { chatScreens, endLeftSearch, firstRow, followSessions, searchMessages, sessionEntries, type SessionsModal } from './session-list.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
@@ -217,6 +219,7 @@ import {
   hasOwnLevel,
   hydrateSessionFolds,
   hydrateSessionTranscript,
+  cardBeingDenied,
   isAnswering,
   isSessionScopedWorkspaceModal,
   isTurnRunning,
@@ -634,7 +637,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       query: '',
       items: [],
       selectedIndex: 0,
-      bodyLines: [...approvalDetailLines(approval), '', 'Esc or Enter goes back to the question.'],
+      approvalId: approval.id,
+      bodyLines: [
+        ...approvalDetailLines(approval),
+        '',
+        approval.questions?.length ? 'Esc or Enter goes back to the question.' : `${approvalKeysText(approval)}. Esc or Enter goes back.`,
+      ],
     };
     renderNow();
   };
@@ -2334,6 +2342,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         leaveSecretField(tui);
       }
       tui.activeSessionId = id;
+      refreshCanAnswer(tui, { renderNow });
       tui.openedFrom.length = 0;
       if (isSessionScopedWorkspaceModal(tui.activeWorkspaceModal)) {
         tui.activeWorkspaceModal = null;
@@ -2485,6 +2494,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.openedFrom.length = 0;
       syncSpinner();
       refreshAutonomyFallback();
+      refreshCanAnswer(tui, { renderNow });
       refreshGitDirty();
       followCommits();
       renderNow();
@@ -3096,6 +3106,20 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       renderNow();
       return;
     }
+    const denied = cardBeingDenied(tui);
+    if (denied) {
+      const reason = rawText.trim();
+      if (!reason) return;
+      tui.onePress.spend();
+      void sendCardAnswer(tui, { renderNow, setTransientStatus }, denied, { approved: false, reason }).then((hasArrived) => {
+        // The card is still there, and so is what was typed.
+        if (hasArrived || tui.closed || !tui.composer.isEmpty()) return;
+        tui.denialFor = denied.id;
+        if (cardBeingDenied(tui)) tui.composer.setEarlier(rawText);
+        renderNow();
+      });
+      return;
+    }
     if (!answerOpenQuestion(rawText)) submitToChat(rawText, images, draft);
   };
 
@@ -3353,6 +3377,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (st.reasoningEffort !== prevState.reasoningEffort) showThinkingLevel(tui);
     if (!reconnectedNow && st.programAccounts !== prevState.programAccounts) noteProgramAccounts(tui, actions);
     if (reconnectedNow) {
+      refreshCanAnswer(tui, actions);
       refreshDecisionModel(tui, actions);
       refreshUsage(tui, actions);
       refreshProgramAccounts(tui, actions);
@@ -3612,6 +3637,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     process.on('exit', onProcessExit);
 
     // Hydrate daemon's authoritative 6-level autonomy state (`off..yolo`, distinguishing `medium` vs `high`) + fallback posture
+    refreshCanAnswer(tui, { renderNow });
     const startupHostGen = tui.hostGen;
     void tui.client.call<DecisionModelState & { level?: string }>('autonomy.get', { sessionId: tui.activeSessionId })
       .then((res) => {

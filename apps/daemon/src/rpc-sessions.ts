@@ -139,6 +139,7 @@ import { linkSeenFiles, withContent, withContents } from './tool-output-files.ts
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-session-ceiling.ts';
 import { storedPeerToken } from './opt-in-catalog.ts';
 import type { PlaceOfComputer } from './remote-computer-client.ts';
+import { canAnswer } from './pending-model-messages.ts';
 import { noteChosenModel } from './pinned-models.ts';
 import { ProjectMoves } from './project-moves.ts';
 import { refusedByHook, refusedByPlugin } from './hook-refusal.ts';
@@ -1316,46 +1317,49 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     await untilIdle(sink, sessionId);
   };
 
+  const TurnSendSchema = z.object({
+    sessionId: z.string().min(1),
+    content: z.string().min(1),
+    attachments: z.array(AttachmentRecordSchema).optional(),
+    /** Its id. When the chat has a message with it already, that one was sent before, and nothing is sent again. */
+    messageId: z.string().min(1).max(128).optional(),
+    intoReply: z.boolean().optional(),
+  });
+  // Serialize admission + active-turn registration only; `engine.sendMessage` returns synchronously
+  // without awaiting LLM turn completion, so `turn.cancel` and `turn.steer` can never deadlock.
+  const sendTyped = (p: z.output<typeof TurnSendSchema>) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+    assertSessionScope(p.sessionId);
+    const targetSession = sink.getSession(p.sessionId);
+    if (!targetSession) throw noSuchChat();
+    const { messageId } = p;
+    const known = sentBefore(p.sessionId, messageId);
+    if (known) return known;
+    if (targetSession.status === 'closed') throw new Error(CHAT_IS_CLOSED);
+    const { content, attachments, send } = await readyToSend(targetSession, p);
+    if (p.intoReply && !isOwnCommand(p.sessionId, p.content)) {
+      const into = await intoReplies.put({
+        sessionId: p.sessionId, content, attachments, messageId: messageId ?? randomUUID(), assertNotStopped: () => {},
+      }).catch((err: unknown) => {
+        // Stopped meanwhile, the reply takes nothing in, and the message goes out by itself.
+        if (err instanceof SteerNotSentError) return 'not-possible' as const;
+        throw err;
+      });
+      if (typeof into === 'object') {
+        offerToPurchase(p.sessionId, p.content);
+        const turnId = sink.getMessage(into.messageId)?.turnId;
+        return { queued: false, ...into, ...(turnId ? { turnId } : {}), steeredInPlace: true };
+      }
+    }
+    return send(p.sessionId);
+  });
+
   ctx.registerRpc({
     method: 'turn.send',
     riskClass: 'write',
     description: 'Send a message with optional attachments. It starts a reply, or waits until the running one is over. With intoReply the running one takes it in '
       + 'and goes on with its work, if it can',
-    inputSchema: z.object({
-      sessionId: z.string().min(1),
-      content: z.string().min(1),
-      attachments: z.array(AttachmentRecordSchema).optional(),
-      /** Its id. When the chat has a message with it already, that one was sent before, and nothing is sent again. */
-      messageId: z.string().min(1).max(128).optional(),
-      intoReply: z.boolean().optional(),
-    }),
-    // Serialize admission + active-turn registration only; `engine.sendMessage` returns synchronously
-    // without awaiting LLM turn completion, so `turn.cancel` and `turn.steer` can never deadlock.
-    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
-      assertSessionScope(p.sessionId);
-      const targetSession = sink.getSession(p.sessionId);
-      if (!targetSession) throw noSuchChat();
-      const { messageId } = p;
-      const known = sentBefore(p.sessionId, messageId);
-      if (known) return known;
-      if (targetSession.status === 'closed') throw new Error(CHAT_IS_CLOSED);
-      const { content, attachments, send } = await readyToSend(targetSession, p);
-      if (p.intoReply && !isOwnCommand(p.sessionId, p.content)) {
-        const into = await intoReplies.put({
-          sessionId: p.sessionId, content, attachments, messageId: messageId ?? randomUUID(), assertNotStopped: () => {},
-        }).catch((err: unknown) => {
-          // Stopped meanwhile, the reply takes nothing in, and the message goes out by itself.
-          if (err instanceof SteerNotSentError) return 'not-possible' as const;
-          throw err;
-        });
-        if (typeof into === 'object') {
-          offerToPurchase(p.sessionId, p.content);
-          const turnId = sink.getMessage(into.messageId)?.turnId;
-          return { queued: false, ...into, ...(turnId ? { turnId } : {}), steeredInPlace: true };
-        }
-      }
-      return send(p.sessionId);
-    }),
+    inputSchema: TurnSendSchema,
+    handler: sendTyped,
   });
 
   ctx.registerRpc({
@@ -1451,6 +1455,22 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         return { ...sent, ...(restored ? { restored } : {}) };
       });
     }, p.inCopy ? call?.signal : undefined)),
+  });
+
+  ctx.registerRpc({
+    method: 'models.canAnswer',
+    riskClass: 'read',
+    description: 'Say whether anything is set up that answers in a chat, or in a new one with that program. A message the chat ends with because nothing was is sent once something is',
+    inputSchema: z.object({ sessionId: z.string().min(1).optional(), driverId: DriverIdSchema.optional() }).optional(),
+    handler: async (p) => {
+      if (p?.sessionId !== undefined) assertSessionScope(p.sessionId);
+      const session = p?.sessionId === undefined ? undefined : sink.getSession(p.sessionId);
+      if (session) live.pendingModelMessages?.note(session.id);
+      const driverId = p?.driverId ?? session?.driverId ?? sink.getSetting<DriverId>('drivers.default', 'native');
+      if (await canAnswer(daemon, { driverId, model: driverId === session?.driverId ? session.model : undefined })) return { canAnswer: true };
+      const why = await nativeDriver?.modelCatalog.whyNoModel();
+      return { canAnswer: false, ...(why === undefined ? {} : { why }) };
+    },
   });
 
   ctx.registerRpc({
@@ -1646,6 +1666,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         inAdvance: p.inAdvance,
       });
       if (!resolved) throw notAskedNow();
+      const why = p.reason?.trim();
+      if (why && resolved.status === 'denied' && !p.inAdvance && approval.takesWhy === 'as-message') {
+        await sendTyped({ sessionId: approval.sessionId, content: `I denied "${approval.summary}". ${why}`, intoReply: true }).catch((err: unknown) => {
+          throw new Error(`It was denied, but the reason didn't arrive: ${err instanceof Error ? err.message : String(err)}`);
+        });
+      }
       return { ok: true, scope: resolved.scope };
     },
   });

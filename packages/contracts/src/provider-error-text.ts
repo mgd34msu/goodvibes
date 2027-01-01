@@ -86,7 +86,7 @@ export const keyNotGiven = (who: string, model: string, by: string, problem: str
 export const saysKeyNotGiven = (text: string): boolean => /^.{1,60} did not give the key for .{1,300}, so .{1,300} can't answer\. /.test(text);
 
 /** Nobody has chosen a model, and there is no provider to take one from. */
-export const NO_MODEL_YET = 'No model is chosen yet, and no provider is set up that has one. Set one up under Providers, then choose a model.';
+export const NO_MODEL_YET = 'Nothing is set up yet that can answer. In GoodVibes, choose a program such as Claude Code, sign in with ChatGPT, enter an API key or use a local model.';
 
 /** Nothing is set up for what stands before the slash in the name of a model. */
 export const noProviderFor = (model: string): string =>

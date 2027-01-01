@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { nameOfProgram, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { askCanAnswer, nameOfProgram, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
   firstChars,
@@ -18,7 +18,7 @@ import {
   type prepareHeadlessIntakeAndPrompt,
 } from '../cli-headless.ts';
 import { handleAcpCommand } from '../cli-management-commands.ts';
-import type { IntakeBinding } from '../intake-journal.ts';
+import { exitCodeForStopReason, HEADLESS_SCHEMA_VERSION, type IntakeBinding } from '../intake-journal.ts';
 import { setForRun } from '../run-overrides.ts';
 import { folderOfSession, inStartFolder, lastChat, projectToStartIn, type StartedIn } from '../session-folder.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
@@ -30,6 +30,18 @@ import { askWorkspaceTrust, isFolderRefused, withoutYoloText } from './workspace
 
 const onlyOwnAgent = ({ id, driverId }: SessionRecord): string =>
   `--ssh works only with GoodVibes' own agent. This chat (${id}) is with ${nameOfProgram(driverId)}, which would work on this computer.`;
+
+/** What to do first where nothing is set up that could answer. An older service doesn't say whether that is so. */
+async function whyNoAnswer(client: GoodVibesClient, driverId: DriverId | undefined): Promise<string | undefined> {
+  const said = await askCanAnswer((method, params) => client.call(method, params), { driverId }).catch(() => undefined);
+  if (said?.canAnswer !== false) return undefined;
+  return said.why ?? [
+    'Nothing is set up yet that can answer. Choose one of these, and run this again:',
+    '  goodvibes setup                       Use a program of this computer, such as Claude Code',
+    '  goodvibes auth set OPENAI_API_KEY     Store the key of a provider. It asks for the key without showing it',
+    '  goodvibes                             Sign in with ChatGPT, use a local model, and everything else there is',
+  ].join('\n');
+}
 
 export const SHARED_DAEMON_RESTRICTED_CONFIG_PREFIXES = [
   'permissions.',
@@ -246,7 +258,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
 
   // Resolve or create session (explicit error on --continue when no prior session exists)
   const effectiveDriverForCreate: DriverId | undefined = parsed.sshTarget ? 'native' : parsed.driver;
-  const title = firstChars(resolvedRunPrompt || parsed.prompt || '', 48) || 'Terminal session';
+  const title = firstChars(resolvedRunPrompt || parsed.prompt || '', 48);
   let session: SessionRecord;
   const existingSessions = snapshot.sessions;
   if (parsed.resumeSessionId) {
@@ -255,7 +267,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
       if ((parsed.intakeRetry || parsed.intakeResume) && !explicitResumeSessionId && resumedIntakeRecord?.sessionId === parsed.resumeSessionId) {
         session = await activeClient.call<SessionRecord>('session.create', {
           ...inStartFolder(project),
-          title,
+          ...(title ? { title } : {}),
           ...(effectiveDriverForCreate ? { driverId: effectiveDriverForCreate } : {}),
           ...(parsed.model ? { model: parsed.model } : {}),
         });
@@ -304,9 +316,18 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
       ? await activeClient.call<SessionRecord>('session.fork', { sessionId: last.id })
       : last;
   } else {
+    const nothingAnswers = parsed.command === 'run' && !parsed.model ? await whyNoAnswer(activeClient, effectiveDriverForCreate) : undefined;
+    if (nothingAnswers) {
+      if (parsed.output === 'json' || parsed.output === 'stream-json') {
+        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'preflight_failed', error: nothingAnswers })}\n`);
+      } else {
+        errOut(`${sanitizeDisplayText(nothingAnswers)}\n`);
+      }
+      return { kind: 'exit', exitCode: exitCodeForStopReason('preflight_failed') };
+    }
     session = await activeClient.call<SessionRecord>('session.create', {
       ...inStartFolder(project),
-      title,
+      ...(title ? { title } : {}),
       ...(effectiveDriverForCreate ? { driverId: effectiveDriverForCreate } : {}),
       ...(parsed.model ? { model: parsed.model } : {}),
     });

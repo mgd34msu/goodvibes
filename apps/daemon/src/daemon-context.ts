@@ -125,6 +125,7 @@ import type { ProgramAccounts } from './program-accounts.ts';
 import type { ProgramAdditions } from './program-conversation-sync.ts';
 import type { ProgramConversations } from './program-conversations.ts';
 import type { ProgramServers } from './program-servers.ts';
+import type { PendingModelMessages } from './pending-model-messages.ts';
 import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewPipes } from './preview-pipes.ts';
@@ -499,6 +500,8 @@ export interface DaemonLiveServices {
   assistantAgents: AssistantAgents | null;
   /** Shows the pages it has open on other machines here, and its pages here there. */
   assistantBrowsers: AssistantBrowsers | null;
+  /** Sends what nothing could answer once something can. */
+  pendingModelMessages: PendingModelMessages | null;
   /** On registered SSH hosts. */
   areSshCommandsRunning: boolean;
   readonly optInRuntimes: DaemonOptInRuntimes;

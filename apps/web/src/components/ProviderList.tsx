@@ -60,7 +60,7 @@ export function ProviderList({ providers, isRead, openId, onOpen, onSave }: {
     return [byName.filter(isSetUp), byName.filter((p) => !isSetUp(p))].filter(({ length }) => length > 0);
   }, [providers]);
   return (
-    <div className="gv-card">
+    <div className="gv-card" data-row="keys">
       <strong>All providers{isRead ? ` (${providers.length})` : ''}</strong>
       <div className="gv-muted" style={{ fontSize: 12 }}>With your key, their models are in the model picker.</div>
       {groups.map((group, n) => (

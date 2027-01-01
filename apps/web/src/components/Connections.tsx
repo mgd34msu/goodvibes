@@ -343,7 +343,7 @@ export function Connections(props: {
   const connections = list?.connections ?? [];
 
   return (
-    <div className="gv-card">
+    <div className="gv-card" data-row="local">
       <div className="gv-row-between">
         <strong>Connections</strong>
         <button type="button" className="gv-btn" disabled={!list || list.problem !== undefined} onClick={() => setEdited('new')}>

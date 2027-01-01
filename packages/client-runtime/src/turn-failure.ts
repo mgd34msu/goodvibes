@@ -82,7 +82,7 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
   if (text === NO_MODEL_YET) {
     return {
       category: 'model',
-      title: 'No model chosen',
+      title: 'Nothing can answer yet',
       guidance: text,
       rawDetail: text,
       canRetry: true,

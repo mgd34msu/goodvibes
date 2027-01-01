@@ -359,6 +359,17 @@ const PACK_RULE_CONDITIONS: readonly string[] = [
 ];
 const PACK_RULE_NOTES: readonly string[] = ['reason', 'message', 'label', 'id', 'name', 'description'];
 
+const PLUGIN_PROVIDER_KINDS: readonly NativeProviderKind[] = ['openai', 'openai-responses', 'anthropic', 'google', 'openrouter', 'ollama', 'custom'];
+
+/** How a plugin's provider is spoken to: as its `kind` says, or else its `protocol`, and as OpenAI's when neither is a known one. */
+export function pluginProviderKind({ kind, protocol }: Readonly<Record<string, unknown>>): { readonly kind: NativeProviderKind; readonly unknown?: string } {
+  const given = typeof kind === 'string' ? kind : typeof protocol === 'string' ? protocol : 'openai';
+  const meant = given.trim().toLowerCase();
+  if (meant === 'gemini') return { kind: 'google' };
+  const known = PLUGIN_PROVIDER_KINDS.find((one) => one === meant);
+  return known ? { kind: known } : { kind: 'openai', ...(meant === 'openai-compatible' ? {} : { unknown: given }) };
+}
+
 const RESERVED_PROVIDER_IDS: ReadonlySet<string> = new Set([
   ...RESERVED_BUILTIN_PROVIDER_IDS,
   ...BUILTIN_PROVIDERS.map((p) => p.id.toLowerCase()),
@@ -794,6 +805,14 @@ export class DaemonPluginHost {
             }
           }
           this.providers.set(`${provider.pluginId}:${provider.name}`, provider);
+          const { kind, unknown } = pluginProviderKind(provider.config);
+          if (unknown !== undefined) {
+            this.recordLog(
+              provider.pluginId,
+              'warn',
+              `Its provider "${provider.name}" is of the unknown kind "${unknown}", and is used like one of the kind "${kind}". The kinds are ${PLUGIN_PROVIDER_KINDS.join(', ')}.`,
+            );
+          }
         },
         unregisterProvider: (name, pluginId) => {
           this.providers.delete(`${pluginId}:${name}`);
@@ -1703,24 +1722,7 @@ export class DaemonPluginHost {
     if (!matched) return undefined;
 
     const cfg = matched.config;
-    const rawProtocol = typeof cfg['kind'] === 'string'
-      ? cfg['kind'].trim().toLowerCase()
-      : typeof cfg['protocol'] === 'string'
-        ? cfg['protocol'].trim().toLowerCase()
-        : 'openai';
-    const normalizedKind = rawProtocol === 'gemini' ? 'google' : rawProtocol;
-    const validKinds: readonly NativeProviderKind[] = [
-      'openai',
-      'openai-responses',
-      'anthropic',
-      'google',
-      'openrouter',
-      'ollama',
-      'custom',
-    ];
-    const kind: NativeProviderKind = validKinds.includes(normalizedKind as NativeProviderKind)
-      ? (normalizedKind as NativeProviderKind)
-      : 'openai';
+    const { kind } = pluginProviderKind(cfg);
 
     const safeResolveSync = (ref: string): string | undefined => {
       try {

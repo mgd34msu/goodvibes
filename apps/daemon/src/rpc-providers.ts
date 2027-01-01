@@ -81,6 +81,7 @@ import {
 import { pagesOf } from './mcp-pages.ts';
 import { mcpSignInKey, registerMcpSignInRpcs } from './mcp-sign-ins.ts';
 import { pinModels, pinnedModels, takeChosenModels, unpinModels } from './pinned-models.ts';
+import { pluginProviderKind } from './plugin-loader.ts';
 import { PANEL_PLACE_FIELDS, placeOfPanel } from './plugin-panel-place.ts';
 import { askingDevice } from './rpc-program-sign-ins.ts';
 import {
@@ -229,10 +230,11 @@ export function registerProviderRpcs(
             })
             .filter((s) => s.length > 0);
           const apiKeyEnv = typeof p.config['apiKeyEnv'] === 'string' ? p.config['apiKeyEnv'].trim() : '';
+          const { kind } = pluginProviderKind(p.config);
           return {
             id: p.name,
             name: `${p.name} (plugin:${p.pluginId})`,
-            protocol: (typeof p.config['protocol'] === 'string' ? p.config['protocol'] : 'openai-compatible') as 'openai-compatible',
+            protocol: kind === 'anthropic' ? 'anthropic' as const : kind === 'google' ? 'gemini' as const : 'openai-compatible' as const,
             baseUrl: p.baseURL,
             apiKeyEnv,
             keyPlace: p.trustTier === 'trusted' ? keyPlaceOf(apiKeyEnv) : undefined,

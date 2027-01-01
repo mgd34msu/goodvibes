@@ -277,8 +277,14 @@ export interface PluginProviderModelSpec {
   readonly [key: string]: unknown;
 }
 
+/** `openai` is also used for `openai-compatible`, and `google` for `gemini`. `custom` is for a server of your own that answers as OpenAI's does. */
+export type PluginProviderKind =
+  | 'openai' | 'openai-compatible' | 'openai-responses' | 'anthropic' | 'google' | 'gemini' | 'openrouter' | 'ollama' | 'custom';
+
 export interface PluginProviderConfig {
   readonly baseURL: string;
+  /** In which form the server takes requests, `openai` when it is left out. One of any other kind is used like `openai`, and the plugin's log says so. */
+  readonly kind?: PluginProviderKind | undefined;
   readonly models: readonly (string | PluginProviderModelSpec)[];
   readonly apiKey?: string | undefined;
   readonly apiKeyEnv?: string | undefined;

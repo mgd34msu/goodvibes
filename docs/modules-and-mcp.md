@@ -2,6 +2,8 @@
 
 GoodVibes v4.7.0 keeps its core spine small and fast by packaging **38 opt-in modules** under `modules/`, registered lazily via `defineModule(...)` on the canonical `ModuleContext` ABI and toggleable live (`modules.setEnabled`, `/modules`, or `goodvibes modules`), alongside full MCP client/server/gateway support and a capability-controlled plugin system.
 
+After the installation all of them are off. What is off is not shown: it has no page, no row in a menu and no command. In the web app all modules stand under **Settings** → **Modules**, in the terminal app in `/modules`. The pages of a module come as soon as it is switched on, in every open app.
+
 When a module that is switched on does not start, GoodVibes runs without it, and the web and terminal apps show which module it is and why. The list of modules has the reason too. Switch the module off there, or off and on again to try once more.
 
 ---
@@ -20,7 +22,7 @@ When a module that is switched on does not start, GoodVibes runs without it, and
 | `tracker-jira` | `@goodvibes/tracker-jira` | Jira issues: a search with JQL, new ones of any type a project has with the fields it demands, issue transitions |
 | `mod-ci-watch` | `@goodvibes/mod-ci-watch` | Continuous CI workflow & check monitoring. A watch ends once everything has passed, when its branch is deleted, or when no check has shown up within a day; until then a branch that has failed or has no checks is looked at less and less often while nothing changes there, at least every six hours. Opening the list or a push from GoodVibes starts that anew. When GitHub, GitLab or Forgejo says that it was asked too often, it isn't asked again before the time that it names, and the list says until when. Webhooks count at once all the same |
 | `mod-contracts` | `@goodvibes/mod-contracts` | Verifiable task contracts & acceptance checks, and the board, where you and the agent keep what is to be done |
-| `mod-hooks` | `@goodvibes/mod-hooks` | Lifecycle hooks (`pre-session`, pre/post tool, custom actions) |
+| `mod-hooks` | `@goodvibes/mod-hooks` | Lifecycle hooks (`pre-session`, pre/post tool, custom actions). The list of hooks shows what each did the last times it ran: what it was about, whether it allowed or stopped that, and why. The agent can look that up too |
 | `mod-observe` | `@goodvibes/mod-observe` | Telemetry, spans and metrics (tier-3 redacted). The [usage history](providers-and-models.md#usage-history) works without it |
 | `mod-ssh` | `@goodvibes/mod-ssh` | Remote SSH hosts, remote tool execution, and `--ssh` workspaces |
 
@@ -32,8 +34,8 @@ The agent can open pull requests and issues too: in the repository of its projec
 
 | Module | Package | Capabilities |
 | --- | --- | --- |
-| `mod-memory` | `@goodvibes/mod-memory` | Persistent cross-session memories with provenance & a label on what came from outside. The agent can save, find, change and delete them, so you can say in a chat what is no longer true |
-| `mod-knowledge` | `@goodvibes/mod-knowledge` | Structured knowledge graphs, wiki notes, and semantic retrieval. A program or a script can have it keep a note about each site in the history of your browsers, with its most visited pages |
+| `mod-memory` | `@goodvibes/mod-memory` | Persistent cross-session memories with provenance & a label on what came from outside. The agent can save, find, change and delete them, so you can say in a chat what is no longer true. Those that are uncertain, or not confirmed for a long time, stand under **To Review**, where you keep or delete each |
+| `mod-knowledge` | `@goodvibes/mod-knowledge` | Structured knowledge graphs, wiki notes, and semantic retrieval. **Browser History** reads in the history of the browsers you choose and keeps a note about each site, with its most visited pages. You start it in the web app, in the terminal app, or by asking the agent |
 | `mod-skills` | `@goodvibes/mod-skills` | Workspace & user `SKILL.md` discovery and invocation |
 | `mod-templates` | `@goodvibes/mod-templates` | Reusable parameterized prompt templates (global and per-project) |
 | `mod-bookmarks` | `@goodvibes/mod-bookmarks` | Saved web links with notes and tags. The agent can save links too, and finds each of them by any words of its title, link, tags or note |

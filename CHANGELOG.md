@@ -8,6 +8,40 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 
 ---
 
+## [4.7.1] - 2027-01-01
+
+What is switched off is no longer shown, and comes as soon as you switch it on. An approval card shows the lines that change, and the terminal app answers the cards of other chats. Three things GoodVibes could do already have a place in the apps now: the memories it is unsure of, the last runs of your hooks, and the history of your browsers.
+
+### When you update
+
+- **Pages of parts that are switched off are gone** from the web app and the terminal app, with their rows in the menus and their commands. Nothing is deleted: switch a part on under **Settings** → **Modules** or in `/modules`, and its page is back with all that was there. ([Why](docs/design-choices.md#what-is-switched-off-is-not-shown))
+
+### Changed
+
+- **The card shows the change**: When the agent wants to change a file, its approval card has the lines that go and those that come, in the web app, in the terminal app and with `--accessible`. The cards of Claude Code, Codex, OpenCode and ACP agents have them as far as the program tells what it is about to change. Before, you saw only which file it was. ([More](docs/autonomy-and-permissions.md#what-a-card-says-and-your-answer))
+- **Cards of other chats in the terminal app**: `Alt+D` or a click opens the card of another chat, with its name, and you answer it without leaving yours. Until then it is a row above the message box, so that what you type answers nothing by mistake. The web app could do this already.
+- **An edit that can't work is not asked about**: When the text it is to replace isn't in the file, the agent is told at once. Before, you allowed it first and then it failed.
+- **Memories to review**: Memories that are uncertain, or not confirmed for a long time, stand under **To Review** in the web app, where you keep or delete each. In the terminal app they are the first ones in the list, and `Ctrl+A` keeps one. The agent can go through them with you.
+- **The last runs of your hooks** stand with them: what each was about, whether it allowed or stopped that, and why. The agent can look them up.
+- **Browser History** under **Knowledge** reads in the history of the browsers you choose and keeps a note about each site. Before, only a program or a script could start that.
+- **`goodvibes run --output json`** lists `steps`, what the agent did and how each step ended, and `changedFiles`. ([More](docs/cli-flags.md))
+
+### Fixed
+
+- **Replies that a restart cut off**, or that were not delivered, leave the list of those once their chat has gone on. Before, they stayed until you put each away.
+- **An agent that gets another message while it works** is waited for until it has answered that one too. Before, the chat that started it went on with the first answer.
+- **A model of another ACP agent** that you choose in a chat switches the chat to that agent. Before, the chat stayed with the one it had.
+- **How long a step took** counts only the work, and no longer the time the card waited for your answer.
+- **The terminal app for screen readers** (`--accessible`) says **You** and **GoodVibes** before what each wrote, and no longer repeats its first lines or shows an internal name for the Medium level.
+- **Finished steps in an editor** (ACP) keep their title.
+- **The list of modules in the web app** begins with those you can switch on and off.
+- **The model button of a new chat** in the web app says **Automatic** when GoodVibes picks the model. Before, it said "Choose a model", as if nothing worked without that.
+- **`/queue delete`** says so when no such message waits. Before, it always reported success.
+- **What you chose for the skills of a plugin** is forgotten when you uninstall it, also while GoodVibes is stopped.
+- **The texts about channels** say with which messengers you can chat, and to which ones GoodVibes only sends: Matrix, Microsoft Teams, Mattermost, IRC and webhooks. The fields for a webhook secret of Teams and Mattermost, which did nothing, are gone.
+- **The texts about rules for tools**, `--allowed-tools` and `--disallowed-tools` say that they count for GoodVibes' own agent. `goodvibes run` tells you when the chat runs with another program.
+- **The settings `decision.secretKey`, `embeddings.secretKey` and `voice.wake.enabled`** changed nothing and are gone.
+
 ## [4.7.0] - 2027-01-01
 
 GoodVibes' own agent works with models on your own computer now: it gives them the tools they have room for, and knows how much they take in. The Medium level asks you when no decision model answers, a card says why you are asked, and you can say why you deny it. Where nothing is set up yet, GoodVibes shows what can answer and sends your message once something can.

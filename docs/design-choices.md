@@ -102,9 +102,10 @@ On a computer without bubblewrap, Landlock or Seatbelt, the agent's commands run
 
 ## The Screens
 
-### Parts that are switched off still have their page
+### What is switched off is not shown
 
-Work, Library, Personal and Places also show what is switched off, each with a button that switches it on.
+Mail, the calendar, memory, skills, schedules and 33 other parts of GoodVibes are off after the installation. What is off has no page, no row in a menu, no search result and no command. The page comes as soon as you switch the part on. You see all 38 parts, and switch them on and off, in the web app under **Settings** → **Modules** and in the terminal app with `/modules`.
 
 - **Why they are off**: What you don't use runs nothing and adds no tools to the requests.
-- **Why they are shown**: You find out what GoodVibes can do where you would use it, and switch it on there, without reading a manual first.
+- **Why they are not shown**: A page for something that is off only leads to a dead end. What you see is what works.
+- **What is left**: Your assistant is offered until you set it up for the first time, because setting it up is what switches it on. A command that you type although its part is off tells you where you switch it on.

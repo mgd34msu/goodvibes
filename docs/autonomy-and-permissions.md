@@ -33,6 +33,10 @@ The stop counts for every chat that has none of its own. A chat has its own when
 
 A card says why you are asked. You can deny it with a reason, in the web app with **Deny Because…**, in the terminal app with `N`. The agent reads what you write and goes by it, so "Use the staging server" spares you the next message. GoodVibes' own agent, Claude Code and OpenCode get it together with the refusal. Codex, Muse, Antigravity and ACP agents only know allowed and denied, so it is sent to them as your next message.
 
+When the agent wants to change a file, the card shows the lines that go and those that come, in the web app and in the terminal app. Claude Code, Codex and the other programs show theirs as far as the program tells what it is about to change. An edit that can't work, because the text it is to replace isn't in the file for example, gets no card: the agent is told at once.
+
+You can answer the card of another chat from the chat you are in. In the terminal app `Alt+D` opens it, or a click on its row. The longer answers are for the chat that asks, and for its project.
+
 ### Without a decision model
 
 With no decision model set, `medium` asks you about everything but reading, as `low` does, and `high` acts like `max`. The apps show which of the two holds. The card of such a question says that it is asked because no decision model is set up, and in the web app it has a button that leads to where you set one up.

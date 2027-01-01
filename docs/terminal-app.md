@@ -144,6 +144,7 @@ On a Mac, `Alt` is the `Option` key, and the app names it so there. Terminal typ
 | `?` (empty message box) | Show the keys |
 | `y` / `a` / `w` / `A` / `n` (when you are asked for approval, empty message box) | Approve once / for this chat / for this project, which is this folder / always / deny |
 | `N` (when you are asked for approval, empty message box) | Deny with a reason, which the agent reads |
+| `Alt+D`, or a click on its row (when another chat asks for approval, empty message box) | Open the card of the other chat, with its name. The keys above answer it, and `Esc` puts it away again. It stays a row above the message box until then, so that what you type answers nothing by mistake. With `--accessible`, `Enter` on an empty line opens it |
 | `d` (when you are asked for approval, empty message box) | Show all that is asked: the whole command, and every path it deletes. The keys above answer there too |
 | A number or an answer, then `Enter` (while a question is open) | Answer it. An answer goes out as you typed it, also when it begins with `/`; `n` alone declines. `Esc` stops the reply, or `Ctrl+C` with `--inline` and `--accessible` |
 | `Ctrl+S` or click (while the agent asks for a secret) | Go to the hidden field for the secret, and back to your message. With `--inline` and `--accessible`, `Enter` on an empty line does this. With `--accessible` it does so too when another program asks a question whose answer is a secret; `--inline` shows dots for that answer |

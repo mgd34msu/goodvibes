@@ -1027,7 +1027,7 @@ function sendMcpHttpRequest(
     readonly headers: Record<string, string>;
     readonly body?: string | undefined;
     readonly signal?: AbortSignal | undefined;
-    /** A call hangs on it, for as long as that takes. */
+    /** A call hangs on it, or what the server has to say, for as long as that takes. */
     readonly isOpenEnded?: boolean | undefined;
   },
 ): Promise<Response> {
@@ -2430,6 +2430,8 @@ export class McpHttpClient extends McpClientBase {
     let consecutive = 0;
     let delayMs = 100;
     let lastEventId: string | undefined;
+    /** What the server said on the connection meanwhile went nowhere, for example while the computer slept. */
+    let wasLost = false;
     const reconnectTimestamps: number[] = [];
     const requests = new ServerRequests(this.config);
 
@@ -2450,6 +2452,7 @@ export class McpHttpClient extends McpClientBase {
               },
             ),
             signal: abort.signal,
+            isOpenEnded: true,
           }));
         } catch {
           break;
@@ -2465,6 +2468,10 @@ export class McpHttpClient extends McpClientBase {
           return;
         }
         this.standaloneSseStatus = 'open';
+        if (wasLost) {
+          wasLost = false;
+          this.reportChangedTools();
+        }
         const openedAt = Date.now();
         let receivedAnyEvent = false;
         let serverRetryMs: number | undefined;
@@ -2517,6 +2524,7 @@ export class McpHttpClient extends McpClientBase {
             this.checkIsAlive(0);
             return;
           }
+          wasLost = true;
         } finally {
           await reader.cancel().catch(() => {});
           reader.releaseLock();

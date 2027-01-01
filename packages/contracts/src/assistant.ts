@@ -12,7 +12,7 @@ import {
   ASSISTANT_SHAPES,
   MAX_ASSISTANT_NAME,
 } from './assistant-calls.ts';
-import { PartTimesSchema } from './changes-by-part.ts';
+import { PartTimesSchema } from './field-level-merge.ts';
 import { AnsweringModelsSchema, type AnsweringModels } from './voice-settings.ts';
 
 export * from './assistant-calls.ts';

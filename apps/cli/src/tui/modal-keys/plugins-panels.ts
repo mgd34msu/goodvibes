@@ -42,9 +42,9 @@ import {
   type TuiSessionActions,
   type TuiSessionState,
 } from '../tui-state.ts';
-import { pressedInLine, typedInLine } from '../typed-line.ts';
+import { pressedInLine, typedInLine } from '../text-input-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
-import { SAID_ELSEWHERE_MS, sayBelowChat } from '../below-chat.ts';
+import { SAID_ELSEWHERE_MS, sayBelowChat } from '../status-notice.ts';
 import { listStep, type ModalKeyEvent, type ModalNav } from './loaders.ts';
 
 type PanelsModal = Extract<ActiveWorkspaceModal, { kind: 'panels' }>;

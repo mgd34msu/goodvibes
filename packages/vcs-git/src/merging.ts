@@ -9,17 +9,17 @@ import { join } from 'node:path';
 import { assertSafeWorkspaceDir, makeWorkFolder, Pace, removeTreeSync } from '@goodvibes/sandbox';
 import { foldersOfAll } from './checkpoint-notes.ts';
 import { isAtOrIn } from './checkpoints.ts';
-import { comparable, hashSizeOf, readAsStored, tryDisk } from './exact-files.ts';
+import { comparable, hashSizeOf, readAsStored, tryDisk } from './raw-file-blobs.ts';
 import { holdIndex, listAllGit, look, nameText, placeOf, readGit, textName, type HeldIndex } from './file-names.ts';
-import { closedNamesIn, type GitExecResult } from './git-runs.ts';
+import { closedNamesIn, type GitExecResult } from './git-runner.ts';
 import { discoverRepoLayout } from './hardening.ts';
-import { HeldFiles } from './held-files.ts';
+import { HeldFiles } from './file-handles.ts';
 import {
   assertSafeGitRef, execHardenedGit as git, pickContainment, readBranch, type GitExecOptions, type MergeWorktreeBranchOptions, type MergeWorktreeBranchResult,
   type VcsContainmentOptions,
 } from './index.ts';
-import { inTurn } from './index-turns.ts';
-import { whoHasLocked } from './not-committed.ts';
+import { inTurn } from './index-lock-queue.ts';
+import { whoHasLocked } from './commit-failure-reason.ts';
 import { listDifferences, SUBMODULE, type Differences } from './tree-files.ts';
 
 type Refused = Extract<MergeWorktreeBranchResult, { readonly ok: false }>;

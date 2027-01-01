@@ -1,7 +1,7 @@
 import { memo } from 'react';
 import { deletedPaths } from '@goodvibes/client-runtime';
 import type { ApprovalRecord } from '@goodvibes/contracts';
-import { usePlaceState } from '../lib/page-place.ts';
+import { usePlaceState } from '../lib/page-state.ts';
 
 /** All paths of a deletion that takes more than its summary names. */
 export const DeletedPaths = memo(function DeletedPaths({ id, deletes }: Pick<ApprovalRecord, 'id' | 'deletes'>) {

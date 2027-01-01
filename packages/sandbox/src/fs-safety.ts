@@ -18,10 +18,10 @@ import {
 } from 'node:fs';
 import { open, rm } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { FolderByPath, removeDeep, writeWholeIn } from './held-folder.ts';
-import { doAtOnce, doInSteps } from './pace.ts';
+import { FolderByPath, removeDeep, writeWholeIn } from './folder-handle.ts';
+import { doAtOnce, doInSteps } from './cooperative-scheduling.ts';
 import { realPath } from './paths.ts';
-import { folderListeners, unfinishedName } from './unfinished-files.ts';
+import { folderListeners, unfinishedName } from './partial-files.ts';
 
 /** Best-effort directory fsync so atomic renames survive power loss. */
 export function syncDirectoryBestEffort(dirPath: string): void {

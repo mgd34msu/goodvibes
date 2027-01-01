@@ -23,7 +23,7 @@ import {
 import { endSignals, hasOsContainmentBackend, letCommandsFinish, markWhatIsStarted, writeFileAtomic } from '@goodvibes/sandbox';
 import { createBuiltinCoreTools, McpStdioServer, stopAllBackgroundProcesses, tooLargeAnswer, ToolRegistry } from '@goodvibes/tools-core';
 import { agentModelTools } from '../../daemon/src/rpc-agent-models.ts';
-import { agentsInService } from './agents-in-service.ts';
+import { agentsInService } from './mcp-service-agents.ts';
 import { emitUsageError, type ParsedCliArgs } from './cli-args.ts';
 import {
   extractCommandFromParams,

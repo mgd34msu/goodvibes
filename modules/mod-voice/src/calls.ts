@@ -21,15 +21,15 @@ import {
   type TakenSound,
 } from '@goodvibes/contracts';
 import { CALL_NOTE, cutShortNote } from '@goodvibes/contracts/call-notes';
-import { GivenText } from '@goodvibes/contracts/given-text';
-import { Aloud } from './aloud.ts';
-import { endingOf, phraseIn, type CallPhrase } from './call-words.ts';
+import { GivenText } from '@goodvibes/contracts/partial-answer-text';
+import { Aloud } from './speech-queue.ts';
+import { endingOf, phraseIn, type CallPhrase } from './call-phrases.ts';
 import type { SpeechPart } from './capture/recordings.ts';
-import { Hearing, type Ear, type Listener } from './hearing.ts';
-import { LiveHearing, type ServerEar } from './live-hearing.ts';
-import type { SpokenSound } from './providers/answers.ts';
+import { Hearing, type Ear, type Listener } from './speech-capture.ts';
+import { LiveHearing, type ServerEar } from './realtime-transcription.ts';
+import type { SpokenSound } from './providers/speech-response.ts';
 import { NoSpeechServiceError } from './providers/voices.ts';
-import { TtsTextChunker } from './spoken-turn.ts';
+import { TtsTextChunker } from './reply-speech.ts';
 
 /** So long nobody has spoken when a thought is over, by how it ends. Without a full stop it may only be a service that never writes one. */
 const PAUSES = { question: 320, sentence: 500, untold: 700, open: 1_000 } as const;

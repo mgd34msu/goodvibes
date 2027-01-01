@@ -24,7 +24,7 @@ import {
   type CaldavResource,
   type CalendarSecretStorePort,
 } from './index.ts';
-import { findCaldavCalendars } from './caldav-finding.ts';
+import { findCaldavCalendars } from './caldav-discovery.ts';
 
 function memorySecrets(): CalendarSecretStorePort & { readonly map: Map<string, string> } {
   const map = new Map<string, string>();

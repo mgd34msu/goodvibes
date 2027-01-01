@@ -1,9 +1,9 @@
 /** Commands on SSH hosts, which run in the service until they are done or stopped, whoever looks at them. */
 import { fileSizeText } from '@goodvibes/contracts';
 import { SSH_RUNS_CHANGED, sshHostKeyText, type SshHostKey, type SshRun, type SshRunOutput } from '@goodvibes/contracts/ssh-runs';
-import { formatRunning } from './call-times.ts';
+import { formatRunning } from './duration-format.ts';
 import type { GoodVibesClient } from './client.ts';
-import { linesAsDrawn } from './drawn-lines.ts';
+import { linesAsDrawn } from './terminal-line-collapse.ts';
 import { isUnknownMethod } from './rpc-error.ts';
 
 type Caller = Pick<GoodVibesClient, 'call'>;

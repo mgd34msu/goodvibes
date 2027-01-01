@@ -17,8 +17,8 @@ import { endThread, endWithout, startThread, unrefTimer } from '@goodvibes/sandb
 import type { ChatSearch, FoundTexts } from './chat-search.ts';
 import type { ReadEventsSinceResult } from './events-since.ts';
 import type { SessionPart } from './session-tree-and-durable.ts';
-import { rowsInText, type TableQuery } from './table-reads.ts';
-import type { TornText } from './torn-texts.ts';
+import { rowsInText, type TableQuery } from './background-table-reads.ts';
+import type { TornText } from './split-surrogate-repair.ts';
 import { matchOfWord, type NextWord } from './word-index.ts';
 
 export interface SearchSessionsAndMessagesResult {

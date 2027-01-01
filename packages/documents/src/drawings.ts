@@ -1,8 +1,8 @@
 /** What the charts and SmartArt graphics of an Office file say. Each is a part of its own. */
 import { DamagedDocument, type Archive } from './archive.ts';
-import { BlockReader, type DocxBlock } from './blocks.ts';
-import { numberStyle, shownNumber } from './numbers.ts';
-import { linksOf, relationsOf, targetsOf, type Relation } from './parts.ts';
+import { BlockReader, type DocxBlock } from './docx-blocks.ts';
+import { numberStyle, shownNumber } from './excel-number-format.ts';
+import { linksOf, relationsOf, targetsOf, type Relation } from './office-parts.ts';
 import { attribute, isOn, readXml, type XmlHandler } from './xml.ts';
 
 // --- Charts ----------------------------------------------------------------------------------------
@@ -227,7 +227,7 @@ async function blocksOfPart(archive: Archive, { type, target }: Relation, hasDat
     }
     case 'diagramData': return diagramBlocks(await archive.text(target), linksOf(await relationsOf(archive, target)));
     // Few files have one, and it takes much to read a page of the web.
-    case 'aFChunk': return (await import('./embedded.ts')).embeddedBlocks(archive, target);
+    case 'aFChunk': return (await import('./docx-embedded.ts')).embeddedBlocks(archive, target);
     default: return [];
   }
 }

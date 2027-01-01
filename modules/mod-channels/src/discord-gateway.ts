@@ -8,8 +8,8 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
-import { discordSaid, type Said } from './arrived-files.ts';
-import { asSentence, errorText, listenRefused, LISTEN_SENTENCES, movedText, notOpenedText, refusalOf, TokenRefusedError } from './refusals.ts';
+import { discordSaid, type Said } from './incoming-files.ts';
+import { asSentence, errorText, listenRefused, LISTEN_SENTENCES, movedText, notOpenedText, refusalOf, TokenRefusedError } from './channel-errors.ts';
 import { socketAddress } from './socket-address.ts';
 
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;

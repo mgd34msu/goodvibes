@@ -3,7 +3,7 @@
  * such a part waits and loads by itself once the service answers again.
  */
 import { lazy as reactLazy, useSyncExternalStore } from 'react';
-import { PartFileError } from './part-files.ts';
+import { PartFileError } from './chunk-loader.ts';
 import { checkForPwaUpdate } from './pwa.ts';
 
 const LOOK_AGAIN_MS = 1_000;

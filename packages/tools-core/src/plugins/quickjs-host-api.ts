@@ -37,7 +37,7 @@ import {
   type PluginHostExecOptions,
   type PluginHostFetchInit,
 } from './validators.ts';
-import { ValuesInMemory } from './values-in-memory.ts';
+import { ValuesInMemory } from './memory-storage.ts';
 
 /** From here on, a value that a plugin stores goes as bytes, and is written in pieces. */
 const LARGE_VALUE_CHARS = 64 * 1024;

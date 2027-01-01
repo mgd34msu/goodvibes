@@ -5,7 +5,7 @@ import { readPrivateJson, replacePrivateJson, whyNotReadable, writePrivateTextAt
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import { wrapJoinOf, type CopySource, type Line, type TerminalBuffer } from './cell-grid.ts';
 import { TranscriptRows } from './transcript-rows.ts';
-import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './typed-ahead.ts';
+import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './key-input-buffer.ts';
 import { getDisplayWidth } from './width.ts';
 import { cutAt, firstChars, unrefTimer } from '@goodvibes/contracts';
 

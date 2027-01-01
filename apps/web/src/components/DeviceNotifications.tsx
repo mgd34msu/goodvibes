@@ -5,7 +5,7 @@ import type { GoodVibesClient, PairedDevice } from '@goodvibes/client-runtime';
 import { inspectBrowserPushState, sendTestPush, subscribeDevicePush, unsubscribeDevicePush, type BrowserPushState } from '../lib/push-client.ts';
 import { usePwaState } from '../lib/pwa.ts';
 import { mayDoEverything, useRights } from '../lib/rights.ts';
-import { useAct } from '../lib/use-act.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { Field, WARNING } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';

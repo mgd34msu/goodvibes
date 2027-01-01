@@ -1,9 +1,9 @@
 import type { ModuleContext } from '@goodvibes/contracts';
-import { slackSaid } from './arrived-files.ts';
+import { slackSaid } from './incoming-files.ts';
 import type { ChannelManager } from './index.ts';
 import { slackMessageId } from './missed-messages.ts';
-import { isDroppedInbound } from './own-accounts.ts';
-import { noneSaved } from './refusals.ts';
+import { isDroppedInbound } from './allowed-accounts.ts';
+import { noneSaved } from './channel-errors.ts';
 import { verifySlackWebhookSignature } from './slack-socket.ts';
 import {
   parseWhatsAppWebhookMessages,

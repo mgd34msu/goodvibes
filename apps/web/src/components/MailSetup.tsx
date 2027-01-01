@@ -5,13 +5,13 @@ import {
   mailAccountAgain, mailAccountProblem, mailUserHelp, NEW_AWAITED_MAIL, passwordHelp, REMOVING_MAILBOX, SMTP_SERVER_HELP, waitForMail,
   type AwaitedMail, type AwaitedMailDraft, type MailAccount, type MailAccountDraft, type MailAccounts,
 } from '@goodvibes/client-runtime';
-import { countOf, type Reading } from '../lib/readings.ts';
-import { useTypedPlace } from '../lib/typed-place.ts';
+import { countOf, type Reading } from '../lib/use-readings.ts';
+import { useTypedPlace } from '../lib/use-form-state.ts';
 import type { Notify, RunCall } from '../lib/use-client-calls.ts';
-import { ChangeButton, ConnectedRow, toFormOf } from './ConnectedRow.tsx';
+import { ChangeButton, ConnectedAccountRow, toFormOf } from './ConnectedAccountRow.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { TokenFields } from './TokenFields.tsx';
 
 const PROVIDERS = Object.entries(MAIL_PROVIDERS) as ReadonlyArray<[MailAccount['provider'], string]>;
@@ -79,7 +79,7 @@ export function EmailAccounts({ accounts: { accounts, configuredSender }, run, o
       <button type="button" className="gv-btn" disabled={problem !== undefined} onClick={() => void connect()}>{isChange ? 'Save' : 'Connect Email Account'}</button>
       {isChange && <button type="button" className="gv-btn" onClick={() => setDraft(EMPTY_MAIL_ACCOUNT)}>Cancel</button>}
       {configuredSender && (
-        <ConnectedRow
+        <ConnectedAccountRow
           name={configuredSender.address ?? 'Mailbox'}
           detail="set up in the settings"
           state={configuredSender.problem}
@@ -87,7 +87,7 @@ export function EmailAccounts({ accounts: { accounts, configuredSender }, run, o
         />
       )}
       {accounts.map((acc) => (
-        <ConnectedRow key={acc.id} name={acc.label} detail={`${acc.provider === 'imap-smtp' ? 'IMAP' : MAIL_PROVIDERS[acc.provider]} · ${acc.emailAddress}`} state={acc.problem} isProblem>
+        <ConnectedAccountRow key={acc.id} name={acc.label} detail={`${acc.provider === 'imap-smtp' ? 'IMAP' : MAIL_PROVIDERS[acc.provider]} · ${acc.emailAddress}`} state={acc.problem} isProblem>
           <ChangeButton
             name={acc.label}
             hasServer={acc.provider === 'imap-smtp'}
@@ -105,7 +105,7 @@ export function EmailAccounts({ accounts: { accounts, configuredSender }, run, o
           >
             <Trash2 size={12} />
           </button>
-        </ConnectedRow>
+        </ConnectedAccountRow>
       ))}
       <ConfirmDialog
         open={toRemove !== undefined}
@@ -191,7 +191,7 @@ function MailsYouWaitFor({ awaited, run, onChanged, onNotify }: SetupProps & { r
       {awaited.map((mail) => {
         const { hasArrived, text } = howAwaitedMailStands(mail);
         return (
-          <ConnectedRow key={mail.id} name={mail.label} detail={awaitedMailText(mail)}>
+          <ConnectedAccountRow key={mail.id} name={mail.label} detail={awaitedMailText(mail)}>
             <span className={`gv-pill${hasArrived ? ' gv-pill-ok' : ''}`}>{text}</span>
             <button
               type="button"
@@ -202,7 +202,7 @@ function MailsYouWaitFor({ awaited, run, onChanged, onNotify }: SetupProps & { r
             >
               <Trash2 size={12} />
             </button>
-          </ConnectedRow>
+          </ConnectedAccountRow>
         );
       })}
     </>
@@ -217,7 +217,7 @@ export function MailSetup({ accounts, awaited, reading, ...setup }: SetupProps &
 }) {
   return (
     <div className="gv-card">
-      <ReadingLine reading={reading} what="The email accounts" onLoad={() => void setup.onChanged()} />
+      <LoadStatusLine reading={reading} what="The email accounts" onLoad={() => void setup.onChanged()} />
       <EmailAccounts {...setup} accounts={accounts} />
       <MailsYouWaitFor {...setup} awaited={awaited} />
     </div>

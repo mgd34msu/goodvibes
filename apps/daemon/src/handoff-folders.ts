@@ -23,8 +23,8 @@ import {
 import { isAdminPrincipal, isPrincipalAllowedProject, validateWorkspacePath, type AuthPrincipal } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { logProblem } from './log-problem.ts';
-import { folderInWorktree } from './project-places.ts';
-import { projectOfFolder } from './work-project.ts';
+import { folderInWorktree } from './moved-project-folders.ts';
+import { projectOfFolder } from './folder-project-lookup.ts';
 
 const MAX_FIRST_COMMITS = 8;
 

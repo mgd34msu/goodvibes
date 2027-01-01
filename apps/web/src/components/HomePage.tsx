@@ -6,12 +6,12 @@ import {
   nextHomeReading, NO_HOME_ACCESS, NO_HOME_ACTION, runHomeAction, switchHomeDevice, whyNotDone, withNewStates,
   type GoodVibesClient, type HomeAccess, type HomeDevice, type HomeRooms, type HomeStates,
 } from '@goodvibes/client-runtime';
-import { usePlaceState } from '../lib/page-place.ts';
-import { isUpToDate, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { isUpToDate, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
-import { ListEnd } from './ListEnd.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadMore } from './LoadMore.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SecretInput } from './SecretInput.tsx';
 
 const UNREAD: HomeStates = { states: [], isConfigured: true };
@@ -151,7 +151,7 @@ export function HomePage({ client, isConnected, onNotify, onModuleOff }: {
     <div className="gv-dest-grid">
       <div className="gv-card">
         <strong>Devices</strong>
-        <ReadingLine reading={readings['devices']} what="The devices" onLoad={() => void readDevices({ isByPerson: true })} />
+        <LoadStatusLine reading={readings['devices']} what="The devices" onLoad={() => void readDevices({ isByPerson: true })} />
         {!isConfigured && <div className="gv-muted" style={SMALL}>GoodVibes doesn't know yet where Home Assistant is.</div>}
         {isConfigured && isUpToDate(readings['devices']) && states.length === 0 && <div className="gv-muted" style={SMALL}>Home Assistant knows no devices.</div>}
         {isConfigured && states.length > 0 && roomsProblem && <Problem text={whyNotDone('Shown without their rooms', roomsProblem).replace(/\.$/, '')} />}
@@ -179,7 +179,7 @@ export function HomePage({ client, isConnected, onNotify, onModuleOff }: {
               </div>
             );
           })}
-          <ListEnd shown={drawn} hasMore={drawn < found.length} onMore={() => setDrawn((n) => n + LIST_PAGE_ROWS)} />
+          <LoadMore shown={drawn} hasMore={drawn < found.length} onMore={() => setDrawn((n) => n + LIST_PAGE_ROWS)} />
         </div>
       </div>
 

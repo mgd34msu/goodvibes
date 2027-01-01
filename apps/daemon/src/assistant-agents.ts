@@ -14,14 +14,14 @@ import { waitForAgent } from './agent-wait.ts';
 import {
   agentInHand, agentsInHand, hasBeenTold, isAgentOf, listOfAgents, manageAgents, noSuchAgent, standOf, standText, wordsFor,
   type AgentInHand, type AgentsInHand, type AgentStand,
-} from './agents-in-hand.ts';
+} from './agent-control.ts';
 import { assistantClock, type AssistantClock } from './assistant-clock.ts';
 import type { AgentToCome } from './assistant-handoff.ts';
 import { noteTextsRead } from './assistant-work.ts';
-import { isRemoved } from './chats-elsewhere.ts';
-import { readPlaces, StartedFromSchema } from './cluster-started-from.ts';
+import { isRemoved } from './remote-agent-chats.ts';
+import { readPlaces, StartedFromSchema } from './cluster-job-origin.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { askWhileThere, lookNow, machineName } from './mesh-asker.ts';
+import { askWhileThere, lookNow, machineName } from './mesh-request-client.ts';
 
 /** How an agent stands, by its session. */
 const AGENT = 'agent';

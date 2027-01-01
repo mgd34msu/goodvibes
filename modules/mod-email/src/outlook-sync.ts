@@ -14,8 +14,8 @@ import { addressHeader, replyAddresses } from './headers-and-attachments.ts';
 import type { WrittenText } from './mail-content.ts';
 import { notGiven } from './mail-handover.ts';
 import { KEEP_AFTER_MS, MailTextError, readLongTextJson, type MissingText } from './mail-text.ts';
-import { fetchInTurn, STEP_MAILS, type FetchedMail, type WalkStep, type WalkWish } from './mail-walks.ts';
-import type { FoundMail } from './old-mails.ts';
+import { fetchInTurn, STEP_MAILS, type FetchedMail, type WalkStep, type WalkWish } from './mailbox-backfill.ts';
+import type { FoundMail } from './mail-repair.ts';
 import { buildContainedUrl, isSafeRemotePathSegment } from './pinned-transport.ts';
 
 interface OutlookPerson {

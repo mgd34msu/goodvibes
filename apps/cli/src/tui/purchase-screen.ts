@@ -65,8 +65,8 @@ import {
 import { callAutoEnableRpc, withModule } from './modal-keys/loaders.ts';
 import { dayOrTime } from './modals/mail.ts';
 import { failedNotice } from './modals/notice.ts';
-import { askFirst, headed } from './page-parts.ts';
-import { PagedRows } from './paged-rows.ts';
+import { askFirst, headed } from './page-components.ts';
+import { PagedRows } from './paged-list.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 

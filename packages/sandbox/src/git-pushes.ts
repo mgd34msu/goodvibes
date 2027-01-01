@@ -3,8 +3,8 @@ import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { readReport, REPORTS, type GitPush } from './git-reports.ts';
 import { readOpened } from './git-settings.ts';
-import { openFolder, openOrMakeFolder, TO_READ, type HeldFolder } from './held-folder.ts';
-import { Pace } from './pace.ts';
+import { openFolder, openOrMakeFolder, TO_READ, type HeldFolder } from './folder-handle.ts';
+import { Pace } from './cooperative-scheduling.ts';
 import { removeWithContents } from './session-folder.ts';
 import type { WrappedCommand } from './wrap.ts';
 

@@ -5,12 +5,12 @@ import { getAutonomyLevelSpec, type AutonomyLevel } from '@goodvibes/contracts';
 import type { ParsedCliArgs } from '../cli-args.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import { foldPaste, PASTE_FLOOD_WINDOW_MS } from '../tui/composer.ts';
-import { PASTE_END, PASTE_START, type TypedAhead, type TypingStdin } from '../tui/typed-ahead.ts';
-import { hasLinesTogether, UnmarkedPastes } from '../tui/unmarked-pastes.ts';
+import { PASTE_END, PASTE_START, type TypedAhead, type TypingStdin } from '../tui/key-input-buffer.ts';
+import { hasLinesTogether, UnmarkedPastes } from '../tui/paste-detection.ts';
 import { getDisplayWidth } from '../tui/width.ts';
 import { GOES_TO_CHAT, isYes, isYesNo } from '../yes-no.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
-import { TypedLines } from './pasted-lines.ts';
+import { TypedLines } from './readline-paste.ts';
 
 /** What the chat says when it opens without the YOLO that was typed. */
 export function withoutYoloText(opensAt: AutonomyLevel): string {

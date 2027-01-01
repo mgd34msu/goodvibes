@@ -2,11 +2,11 @@
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { isFailedFiring, triggerFiringNote, triggerFiringText, type ListedTrigger, type TriggerFiring } from '@goodvibes/contracts/triggers';
-import { isRead, isUpToDate, useListReading } from '../lib/readings.ts';
+import { isRead, isUpToDate, useListReading } from '../lib/use-readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
-import { ListEnd } from './ListEnd.tsx';
-import { LongText } from './LongText.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadMore } from './LoadMore.tsx';
+import { ExpandableText } from './ExpandableText.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 const NOTE_CHARS = 400;
 
@@ -28,7 +28,7 @@ function TriggerHistory({ client, isConnected, trigger: { id }, changes }: Shown
 
   return (
     <>
-      <ReadingLine reading={reading} what="What it did" onLoad={() => void load()} />
+      <LoadStatusLine reading={reading} what="What it did" onLoad={() => void load()} />
       {(firings.total === 0 ? isUpToDate(reading) : isRead(reading)) && (
         <div className="gv-muted" style={{ fontSize: 12 }}>{firings.total === 0 ? 'It has not run yet.' : firings.total === 1 ? '1 run' : `${firings.total} runs`}</div>
       )}
@@ -39,10 +39,10 @@ function TriggerHistory({ client, isConnected, trigger: { id }, changes }: Shown
               <span>{new Date(firing.firedAt).toLocaleString()}</span>
               <span className={`gv-pill ${isFailedFiring(firing) ? 'gv-pill-warn' : ''}`}>{triggerFiringText(firing.status)}</span>
             </div>
-            <div className="gv-muted" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}><LongText id={`firing ${firing.id}`} text={triggerFiringNote(firing)} chars={NOTE_CHARS} /></div>
+            <div className="gv-muted" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}><ExpandableText id={`firing ${firing.id}`} text={triggerFiringNote(firing)} chars={NOTE_CHARS} /></div>
           </div>
         ))}
-        <ListEnd shown={firings.items.length} hasMore={firings.hasMore} onMore={firings.loadMore} />
+        <LoadMore shown={firings.items.length} hasMore={firings.hasMore} onMore={firings.loadMore} />
       </div>
     </>
   );

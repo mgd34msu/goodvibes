@@ -31,8 +31,8 @@ import {
 import { firstChars } from '@goodvibes/contracts';
 import { withModule } from './modal-keys/loaders.ts';
 import { failedNotice } from './modals/notice.ts';
-import { headed, issuePage, ROW_CHARS, signInRows } from './page-parts.ts';
-import { READ_AHEAD } from './paged-rows.ts';
+import { headed, issuePage, ROW_CHARS, signInRows } from './page-components.ts';
+import { READ_AHEAD } from './paged-list.ts';
 import { PagesScreen, type ChangeKind, type Row, type View } from './pages.ts';
 import { failureOf, ServiceList, warned, type Failure } from './service-list.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';

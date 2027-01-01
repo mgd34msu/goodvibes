@@ -7,23 +7,23 @@ import {
   type MessagingChannel,
 } from '@goodvibes/client-runtime';
 import { VOICE_CHOICE_WORDS } from '@goodvibes/client-runtime/speech-voices';
-import { answeringLine, programsOfChat } from '@goodvibes/client-runtime/voice-parts';
+import { answeringLine, programsOfChat } from '@goodvibes/client-runtime/voice-pipeline';
 import { firstChars, type AssistantAbout, type AssistantItem, type AssistantLook, type AssistantSettings, type AssistantState } from '@goodvibes/contracts';
 import { ASSISTANT_MANNERS, ASSISTANT_MODULE, ASSISTANT_NAME, BRIEFING_TIME, FIRST_LOOK, isOpenItem, MAX_ASSISTANT_NAME } from '@goodvibes/contracts/assistant-calls';
 import { openAnsweringScreen } from './answering-screen.ts';
 import { openAbout } from './assistant-about.ts';
-import type { ChosenAtFirst } from './assistant-here.ts';
+import type { ChosenAtFirst } from './assistant-state.ts';
 import { AssistantParts, briefingRows, channelView, lookText, rowText } from './assistant-parts.ts';
 import { FilePicker } from './file-picker.ts';
 import { withModule } from './modal-keys/loaders.ts';
 import { oneLine } from './modals/mail.ts';
 import { failedNotice } from './modals/notice.ts';
 import { openChat } from './open-chat.ts';
-import { headed, KeptRows, ROW_CHARS, switchedOff } from './page-parts.ts';
-import { PagedRows } from './paged-rows.ts';
+import { headed, KeptRows, ROW_CHARS, switchedOff } from './page-components.ts';
+import { PagedRows } from './paged-list.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
-import { downloadsFolder } from './received-files.ts';
-import { smallPicture } from './small-picture.ts';
+import { downloadsFolder } from './file-downloads.ts';
+import { smallPicture } from './avatar-image.ts';
 import { sessionFolderHere, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';
 import { openVoiceScreen } from './voice-screen.ts';
 

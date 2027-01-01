@@ -6,11 +6,11 @@ import {
 } from '@goodvibes/contracts/usage';
 import { isUnknownMethod } from './rpc-error.ts';
 import type { UsageClient, UsageMachine } from './usage-machines.ts';
-import { usageAmount, type UsageMeasure } from './usage-words.ts';
+import { usageAmount, type UsageMeasure } from './usage-text.ts';
 
 export type { UsageClient, UsageMachine } from './usage-machines.ts';
 export * from './usage-prices.ts';
-export * from './usage-words.ts';
+export * from './usage-text.ts';
 
 /** While a machine reads, it is asked again after this long, and each time after twice as long. */
 const FIRST_LOOK_MS = 250;

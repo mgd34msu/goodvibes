@@ -1,5 +1,5 @@
 import { toJson, type DecisionContext, type EntryType, type JudgmentPort, type JudgmentRequest, type JudgmentResult, type Questions } from '../port/types.ts';
-import { askWithinLimits, type ShorterState } from '../port/long-state.ts';
+import { askWithinLimits, type ShorterState } from '../port/state-shortening.ts';
 import type { PatternHeader } from './decision.ts';
 
 export type { PatternHeader } from './decision.ts';

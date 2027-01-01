@@ -4,7 +4,7 @@
  */
 import { getSessionMessages } from '@anthropic-ai/claude-agent-sdk';
 import type { AddedMessages, StoredConversation, StoredConversationPage } from '@goodvibes/driver-core';
-import { inBackground } from '@goodvibes/sandbox/in-thread';
+import { inBackground } from '@goodvibes/sandbox/worker-thread-state';
 import type { ClaudeAdditionsQuestion } from './stored-conversation.ts';
 
 /** What can be asked for, each with the form of its answer. */

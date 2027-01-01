@@ -1,6 +1,6 @@
 /** Writes a chat out as Markdown or JSON, in steps: one can be many megabytes, and the service goes on with everything else. */
 import { callIn, callWord, holdsOnlyStarted, type SessionDetailSnapshot } from '@goodvibes/contracts';
-import { jsonOf } from '@goodvibes/contracts/long-json';
+import { jsonOf } from '@goodvibes/contracts/large-json';
 
 export function* chatAsMarkdown(
   { session, messages }: Pick<SessionDetailSnapshot, 'session' | 'messages'>,

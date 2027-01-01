@@ -44,7 +44,7 @@ import { callAutoEnableRpc } from './modal-keys/loaders.ts';
 import { doneNotice, failedNotice } from './modals/notice.ts';
 import { longestPageScroll } from './modals/pages.ts';
 import { PagesScreen, stillDoing, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
-import { saveToDownloads } from './received-files.ts';
+import { saveToDownloads } from './file-downloads.ts';
 import { collapseHome } from './splash.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 

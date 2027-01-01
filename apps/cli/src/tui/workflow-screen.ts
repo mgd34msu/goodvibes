@@ -5,8 +5,8 @@ import { reloadList, type InspectorModal } from './modal-keys/inspector-items.ts
 import { doneNotice, failedNotice, failure } from './modals/notice.ts';
 import type { ListedWorkflow } from './modals/inspectors.ts';
 import { openChatOfAgent, type OpenChatActions } from './open-chat.ts';
-import { headed } from './page-parts.ts';
-import { PagedRows } from './paged-rows.ts';
+import { headed } from './page-components.ts';
+import { PagedRows } from './paged-list.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 

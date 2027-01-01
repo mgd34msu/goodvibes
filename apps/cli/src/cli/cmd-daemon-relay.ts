@@ -13,7 +13,7 @@ import {
 } from '../cli-daemon-bootstrap.ts';
 import { createSwitchableGoodVibesClient } from '../cli-hosts.ts';
 import { beginTheEnd, CommandClient } from '../command-client.ts';
-import { removePassingFolder } from '../passing-services.ts';
+import { removePassingFolder } from '../ephemeral-services.ts';
 import { takeBackFromRun, type RunOverrides } from '../run-overrides.ts';
 import { stripAllAnsi } from '../tui/ansi-sanitize.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';

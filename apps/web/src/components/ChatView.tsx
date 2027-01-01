@@ -49,7 +49,7 @@ import {
   type ClientRuntimeState,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
-import { waitsWhilePaused } from '@goodvibes/client-runtime/agents-at-work';
+import { waitsWhilePaused } from '@goodvibes/client-runtime/agent-list';
 import { failedAtTheEnd } from '@goodvibes/client-runtime/turn-failure';
 import {
   acpSelection,
@@ -70,7 +70,7 @@ import {
 } from '@goodvibes/contracts';
 import { isAskedFor, newestAsked, shownMessage, withOtherText } from '@goodvibes/contracts/message-files';
 import { holdsOnlyStarted } from '@goodvibes/contracts/message-parts';
-import { standsInMessage } from '@goodvibes/contracts/rpc-parts';
+import { standsInMessage } from '@goodvibes/contracts/chunked-rpc';
 import { costText, type Cost } from '@goodvibes/contracts/usage';
 import {
   createRafVisibilityScheduler,
@@ -81,7 +81,7 @@ import {
   nextApprovalVisibilityState,
 } from '../lib/approval-hotkey-guard.ts';
 import { useAgentsElsewhere } from '../lib/agents-elsewhere.ts';
-import { isPasskeyMissing } from '../lib/asking-in-turn.ts';
+import { isPasskeyMissing } from '../lib/sequential-passkey.ts';
 import { useOpeningPlace } from '../lib/assistant-chat.ts';
 import { useChatHistory, useKeptMatch } from '../lib/chat-history.ts';
 import { evaluateChatSearchKeydown } from '../lib/chat-keys.ts';
@@ -99,8 +99,8 @@ import {
   useSuggestedNextMessage,
   useThinkingByMessage,
 } from '../lib/chat-state.ts';
-import { useAssistant } from '../lib/assistant-here.ts';
-import { aboutToChange } from '../lib/click-place.ts';
+import { useAssistant } from '../lib/assistant-state.ts';
+import { aboutToChange } from '../lib/click-guard.ts';
 import {
   ClientStore,
   useClientStore,
@@ -119,15 +119,15 @@ import { captureDesktopScreenshot } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { dropArrived, endSending, forgetUnanswered, isUnderWay, keyOfSending, leaveGone, noteAnswered, settleSending, useDraft, type DraftFile, type Edited, type Sending } from '../lib/drafts.ts';
 import { blobAsBase64 } from '../lib/file-bytes.ts';
-import { droppedFiles, pastedFiles } from '../lib/given-files.ts';
-import { hasSignedOutSince } from '../lib/kept-drafts.ts';
+import { droppedFiles, pastedFiles } from '../lib/dropped-files.ts';
+import { hasSignedOutSince } from '../lib/draft-storage.ts';
 import { lazy, loadPart, useIsPartMissing } from '../lib/lazy-part.ts';
-import { linesIn } from '../lib/lines-in.ts';
-import { intoView, keepFocus, rowId } from '../lib/list-over-box.ts';
+import { linesIn } from '../lib/line-count.ts';
+import { intoView, keepFocus, rowId } from '../lib/mention-list.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
-import { keepNoticesAbove, messageField } from '../lib/notice-place.ts';
-import { missingTurns, ownTurnPlaces, searchFor } from '../lib/own-turns.ts';
-import { placeBefore, useHoldPage, useKeptPlace, usePlaceState } from '../lib/page-place.ts';
+import { keepNoticesAbove, messageField } from '../lib/toast-placement.ts';
+import { missingTurns, ownTurnPlaces, searchFor } from '../lib/unprompted-turns.ts';
+import { placeBefore, useHoldPage, useKeptPlace, usePlaceState } from '../lib/page-state.ts';
 import {
   builtinSlashSuggestions,
   mergeSlashSuggestions,
@@ -147,13 +147,13 @@ import {
   reconcileTurnFailures,
   savePersistedTurnFailures,
 } from '../lib/turn-failure.ts';
-import { useBegunMention } from '../lib/use-begun-mention.ts';
+import { useBegunMention } from '../lib/use-mention-input.ts';
 import { useModelFailure } from '../lib/use-model-failure.ts';
 import { useModelOptions } from '../lib/use-model-options.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
-import { beginCall, callSound } from '../lib/voice/begin-call.ts';
-import { callNow, useCallNow } from '../lib/voice/call-now.ts';
+import { beginCall, callSound } from '../lib/voice/call-launcher.ts';
+import { callNow, useCallNow } from '../lib/voice/call-state.ts';
 import { setWakeSettingsInStorage } from '../lib/voice/wake-settings.ts';
 import { ApprovalAnswers } from './ApprovalAnswers.tsx';
 import { ApprovalNetwork } from './ApprovalNetwork.tsx';
@@ -173,21 +173,21 @@ import {
   type TurnInjectionProvenanceRecord,
 } from './MemoryProvenanceChip.tsx';
 import { MessageRow } from './MessageRow.tsx';
-import { MessagesOnTheWay } from './MessagesOnTheWay.tsx';
+import { SendingMessages } from './SendingMessages.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
-import { FromHere, MissingTurnRow, OwnTurnRow } from './OwnTurnRow.tsx';
+import { FromHere, MissingTurnRow, UnpromptedTurnRow } from './UnpromptedTurnRow.tsx';
 import type { SettingsSection } from './SettingsModal.tsx';
 import { ProgramChoice } from './ProgramChoice.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
-import type { OpenedChat, SentAgain } from './ReadOut.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
+import type { OpenedChat, SentAgain } from './ScreenReaderAnnouncer.tsx';
 import { ReplyNotes } from './ReplyNotes.tsx';
 import { Spark } from './Spark.tsx';
 import { TurnFailureRow } from './TurnFailureRow.tsx';
 import { WakeBanner, WakeChip } from './WakeIndicator.tsx';
 import { useChatVoice } from './useChatVoice.ts';
 
-const ReadOut = lazy(() =>
-  import('./ReadOut.tsx').then((m) => ({ default: m.ReadOut })),
+const ScreenReaderAnnouncer = lazy(() =>
+  import('./ScreenReaderAnnouncer.tsx').then((m) => ({ default: m.ScreenReaderAnnouncer })),
 );
 const BranchCompareDrawer = lazy(() =>
   import('./BranchCompareDrawer.tsx').then((m) => ({ default: m.BranchCompareDrawer })),
@@ -213,8 +213,8 @@ const SecretPromptCard = lazy(() =>
 const CallPanel = lazy(() =>
   import('./CallPanel.tsx').then((m) => ({ default: m.CallPanel })),
 );
-const KeptDictations = lazy(() =>
-  import('./KeptDictations.tsx').then((m) => ({ default: m.KeptDictations })),
+const SavedDictations = lazy(() =>
+  import('./SavedDictations.tsx').then((m) => ({ default: m.SavedDictations })),
 );
 const ScreenshotAnnotatorModal = lazy(() =>
   import('./ScreenshotAnnotatorModal.tsx').then((m) => ({ default: m.ScreenshotAnnotatorModal })),
@@ -1051,7 +1051,7 @@ export function ChatView(props: {
       };
       if (!standsInMessage(file.size, [...attachments, ...next])) {
         // So that it is here when the message goes out.
-        void loadPart(() => import('../lib/large-files.ts')).catch(() => {});
+        void loadPart(() => import('../lib/large-attachments.ts')).catch(() => {});
         next.push({ ...about, content: file });
         continue;
       }
@@ -1067,7 +1067,7 @@ export function ChatView(props: {
     setAttachments((prev) => prev.filter((a) => a.id !== file.id));
     if (file.content === undefined || !client || !activeSessionId) return;
     // What was sent of it before a stop goes too.
-    void loadPart(() => import('../lib/large-files.ts')).then(({ dropLargeFile }) => dropLargeFile(client, activeSessionId, file)).catch(() => {});
+    void loadPart(() => import('../lib/large-attachments.ts')).then(({ dropLargeFile }) => dropLargeFile(client, activeSessionId, file)).catch(() => {});
   };
 
   const handleSend = async (isAfterReply = false): Promise<void> => {
@@ -1142,7 +1142,7 @@ export function ChatView(props: {
       }
       if (!isUnderWay(sending)) return sid;
       const files = sending.files.some((file) => file.content)
-        ? await (await loadPart(() => import('../lib/large-files.ts'))).sendFilesOf(reqClient, sid, sending)
+        ? await (await loadPart(() => import('../lib/large-attachments.ts'))).sendFilesOf(reqClient, sid, sending)
         : sending.files;
       if (!files) return sid;
       const content = raw || `Attached ${files.map((file) => file.name).join(', ')}`;
@@ -1795,7 +1795,7 @@ export function ChatView(props: {
                 }
                 if (m.ownTurn) {
                   return (
-                    <OwnTurnRow
+                    <UnpromptedTurnRow
                       key={m.id}
                       message={m}
                       ownTurn={m.ownTurn}
@@ -1881,7 +1881,7 @@ export function ChatView(props: {
       </div>
       </section>
       <Suspense fallback={null}>
-        <ReadOut store={effectiveStore} chatId={activeSessionId} isCurrent={isFresh || isCurrent} openedRef={openedRef} sentAgainRef={sentAgainRef} />
+        <ScreenReaderAnnouncer store={effectiveStore} chatId={activeSessionId} isCurrent={isFresh || isCurrent} openedRef={openedRef} sentAgainRef={sentAgainRef} />
       </Suspense>
 
       {programTrouble && (
@@ -2092,7 +2092,7 @@ export function ChatView(props: {
         />
         {keptDictations.length > 0 && (
           <Suspense fallback={null}>
-            <KeptDictations
+            <SavedDictations
               dictations={keptDictations}
               client={client}
               language={spokenLanguage}
@@ -2114,7 +2114,7 @@ export function ChatView(props: {
             <StopButton isStopping={isBeingStopped} title="Stop this work" onStop={stopSession} />
           </div>
         )}
-        {isSending && <MessagesOnTheWay sending={draft.sending} files={draft.onTheWay} />}
+        {isSending && <SendingMessages sending={draft.sending} files={draft.onTheWay} />}
         <div ref={keepFrameWhole} className="gv-composer">
           {(slashMatches.length > 0 || arePluginCommandsMissing) && (
             <div id={listId} className="gv-slash-popup" role="listbox" aria-label="Slash commands" onMouseDown={keepFocus}>
@@ -2146,7 +2146,7 @@ export function ChatView(props: {
                   <span className="gv-muted">{item.description}</span>
                 </button>
               ))}
-              {arePluginCommandsMissing && <ReadingLine reading={pluginCommands} what="The commands of your plugins" onLoad={loadPluginCommands} />}
+              {arePluginCommandsMissing && <LoadStatusLine reading={pluginCommands} what="The commands of your plugins" onLoad={loadPluginCommands} />}
             </div>
           )}
 

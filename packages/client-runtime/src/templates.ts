@@ -1,7 +1,7 @@
 /** The messages to use again, for both apps: all of them, and saving one. The person is asked first where another text would go. */
 import type { ProgramRpcCall } from './program-models.ts';
 import { isRefused } from './rpc-error.ts';
-import { readWholeList } from './whole-list.ts';
+import { readWholeList } from './fetch-all-pages.ts';
 
 export interface SavedTemplate {
   readonly id: string;

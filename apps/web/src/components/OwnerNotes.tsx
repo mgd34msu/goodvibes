@@ -4,16 +4,16 @@ import {
   addOwnerNote, NOTE_ABOUT, NOTE_TOLD, takeBackOwnerNote, type GoodVibesClient, type OwnerNote, type OwnerNoteDraft, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import { firstChars } from '@goodvibes/contracts';
-import type { OwnChanges } from '../lib/own-changes.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { countOf, isUpToDate, type ListReading } from '../lib/readings.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
+import type { OwnChanges } from '../lib/optimistic-changes.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { countOf, isUpToDate, type ListReading } from '../lib/use-readings.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
 import { Field } from './FormField.tsx';
-import { ListEnd } from './ListEnd.tsx';
-import { ListParts } from './ListParts.tsx';
-import { LongText } from './LongText.tsx';
+import { LoadMore } from './LoadMore.tsx';
+import { VirtualList } from './VirtualList.tsx';
+import { ExpandableText } from './ExpandableText.tsx';
 
 /** A note that is longer is folded, so that the older ones stay within reach. */
 const NOTE_CHARS = 1_500;
@@ -29,7 +29,7 @@ const NoteRow = memo(function NoteRow({ note, onDelete }: { readonly note: Owner
       <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
         <span className="gv-pill">{NOTE_ABOUT[note.section]}</span>{' '}
         <span className="gv-pill">{note.disclosure === 'open' ? 'the agent is told' : 'the agent is not told'}</span>{' '}
-        <span><LongText id={`note ${note.id}`} text={note.text} chars={NOTE_CHARS} /></span>
+        <span><ExpandableText id={`note ${note.id}`} text={note.text} chars={NOTE_CHARS} /></span>
       </div>
       <button
         type="button" className="gv-btn" style={{ flex: 'none' }}
@@ -114,8 +114,8 @@ export function OwnerNotes({ client, notes: { list, reading }, own, onNotify }: 
       {isUpToDate(reading) && list.total === 0 && (
         <div className="gv-muted" style={{ fontSize: 12 }}>There are no notes yet.</div>
       )}
-      <ListParts rows={list.items}>{(note) => <NoteRow note={note} onDelete={remove} />}</ListParts>
-      <ListEnd shown={list.items.length} hasMore={list.hasMore} onMore={list.loadMore} />
+      <VirtualList rows={list.items}>{(note) => <NoteRow note={note} onDelete={remove} />}</VirtualList>
+      <LoadMore shown={list.items.length} hasMore={list.hasMore} onMore={list.loadMore} />
     </div>
   );
 }

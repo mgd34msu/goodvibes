@@ -14,7 +14,7 @@ import {
   Volume2,
 } from 'lucide-react';
 import { agentAtWork, beganAt, formatElapsed, progressText, workWord, type GoodVibesClient, type KnownAgent } from '@goodvibes/client-runtime';
-import { callLine } from '@goodvibes/client-runtime/tool-words';
+import { callLine } from '@goodvibes/client-runtime/tool-call-text';
 import { openStep, PROGRAM_NAMES, type AttachmentRecord, type FileInMessage, type MessageRecord, type OutputInMessage, type SessionNote, type ToolActivitySummary } from '@goodvibes/contracts';
 import { usesBrowser } from '@goodvibes/contracts/browser-view';
 import { sentParts } from '@goodvibes/contracts/message-files';
@@ -23,17 +23,17 @@ import { useActiveClientStore, useClientStore, type ClientStore } from '../lib/c
 import { safeCopyText } from '../lib/copy-text.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-kind.ts';
 import { lazy } from '../lib/lazy-part.ts';
-import { linesIn } from '../lib/lines-in.ts';
-import type { OwnTurnPlace } from '../lib/own-turns.ts';
-import { usePlaceState } from '../lib/page-place.ts';
+import { linesIn } from '../lib/line-count.ts';
+import type { OwnTurnPlace } from '../lib/unprompted-turns.ts';
+import { usePlaceState } from '../lib/page-state.ts';
 import { inOrder, thinkingLine, withoutRepeats, wordsOf } from '../lib/reply-order.ts';
 import { WithFullRights } from '../lib/rights.ts';
-import { useServiceNow } from '../lib/service-now.ts';
-import { BrowserHere, showBrowser } from '../lib/shown-browsers.ts';
-import { pdfOfMessage, storedFileOf } from '../lib/shown-pdf.ts';
+import { useServiceNow } from '../lib/service-clock.ts';
+import { BrowserHere, showBrowser } from '../lib/browser-panel-state.ts';
+import { pdfOfMessage, storedFileOf } from '../lib/pdf-viewer-state.ts';
 import { AboutLine, ChatFace, DayLine } from './AssistantRows.tsx';
 import { AttachedPicture, attachedPictureType } from './AttachedPicture.tsx';
-import { CallWords } from './CallWords.tsx';
+import { ToolCallText } from './ToolCallText.tsx';
 import { MarkdownMessage } from './MarkdownMessage.tsx';
 import {
   MemoryProvenanceChip,
@@ -122,7 +122,7 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
   const hasPage = tool.page !== undefined || page !== 'closed' || (expanded && /\bui:\/\/\w/.test(tool.detail ?? ''));
   const store = useActiveClientStore();
   const isOutputKept = tool.output !== undefined && tool.output.lines > 0;
-  const words = <CallWords detail={tool.detail} error={tool.error} />;
+  const words = <ToolCallText detail={tool.detail} error={tool.error} />;
   if (tool.server) {
     return (
       <div className="gv-tool-card">

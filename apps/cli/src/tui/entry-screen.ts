@@ -3,7 +3,7 @@ import { firstChars } from '@goodvibes/contracts';
 import { showContracts } from './contract-change.ts';
 import { reloadList, type InspectorModal } from './modal-keys/inspector-items.ts';
 import { isModalInFlight, setModalInFlight } from './modal-keys/loaders.ts';
-import { NEW_ENTRIES, type EntryPart, type FilledIn, type NewEntry } from './modal-keys/new-entries.ts';
+import { NEW_ENTRIES, type EntryPart, type FilledIn, type NewEntry } from './modal-keys/list-add-rows.ts';
 import { doneNotice, failedNotice, failure } from './modals/notice.ts';
 import { PagesScreen, type Row, type View } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';

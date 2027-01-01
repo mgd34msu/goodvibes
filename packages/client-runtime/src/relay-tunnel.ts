@@ -3,7 +3,7 @@ import {
   WS_READY_STATE_CLOSING,
   resolveWebSocketCtor,
 } from './mobile-adapter.ts';
-import { NotReachedError, RELAY_BROKE } from './not-reached.ts';
+import { NotReachedError, RELAY_BROKE } from './connection-errors.ts';
 import {
   validateClientRelayUrl,
   type ClientRelayDialOptions,

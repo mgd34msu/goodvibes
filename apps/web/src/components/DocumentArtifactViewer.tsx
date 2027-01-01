@@ -6,10 +6,10 @@ import type { DocumentArtifactKind } from '../lib/document-kind.ts';
 import { readDocument, type ParsedDocumentArtifact } from '../lib/document-parsers.ts';
 import { decodeBase64Bytes } from '../lib/file-bytes.ts';
 import { lazy } from '../lib/lazy-part.ts';
-import { placeBefore, usePlaceState } from '../lib/page-place.ts';
-import type { ShownPdf, StoredFile } from '../lib/shown-pdf.ts';
+import { placeBefore, usePlaceState } from '../lib/page-state.ts';
+import type { ShownPdf, StoredFile } from '../lib/pdf-viewer-state.ts';
 import { isStepUpRequiredError } from '../lib/step-up-rpc.ts';
-import { ListEnd } from './ListEnd.tsx';
+import { LoadMore } from './LoadMore.tsx';
 import { SheetTable } from './SheetTable.tsx';
 
 const PdfViewer = lazy(() => import('./PdfViewer.tsx').then((m) => ({ default: m.PdfViewer })));
@@ -70,7 +70,7 @@ function useDrawnPart<T>(all: readonly T[]) {
   const [shown, setShown] = useState(DRAWN_AT_ONCE);
   return {
     part: all.slice(0, shown),
-    end: <ListEnd shown={shown} hasMore={shown < all.length} onMore={() => setShown((now) => now + DRAWN_AT_ONCE)} />,
+    end: <LoadMore shown={shown} hasMore={shown < all.length} onMore={() => setShown((now) => now + DRAWN_AT_ONCE)} />,
   };
 }
 

@@ -25,9 +25,9 @@ import { MAX_ANSWER_BYTES } from './ics-files.ts';
 import { ArrivingIcs, inSlices, NO_TITLE } from './ics-parts.ts';
 import type { FileEvent } from './ics-writing.ts';
 import { hasTable } from './migrations.ts';
-import { completeWithSeries, EVER, KEPT_AHEAD_MS, KEPT_BACK_MS, withoutDayAtEnds, type Stretch } from './stretches.ts';
+import { completeWithSeries, EVER, KEPT_AHEAD_MS, KEPT_BACK_MS, withoutDayAtEnds, type Stretch } from './sync-ranges.ts';
 import { asSyncError, CALENDAR_IS_GONE, CalendarSyncError, movedAway, notReadThere, partlySynced, refusedChange, refusedSync, SWITCHED_OFF, whyRequestFailed } from './sync-errors.ts';
-import { FIRST_CALENDAR } from './sync-marks.ts';
+import { FIRST_CALENDAR } from './sync-tokens.ts';
 
 /** The stored events of a feed, by its id twice. All of them are in its calendar, which leads to them without reading all others. */
 export const EVENTS_OF_FEED = 'account_id IS NULL AND calendar_id = (SELECT calendar_id FROM mod_calendar_subscriptions WHERE id = ?) AND subscription_id = ?';

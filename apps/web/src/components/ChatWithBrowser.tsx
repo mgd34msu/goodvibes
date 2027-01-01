@@ -4,10 +4,10 @@ import { aboutBrowser, askedWithoutBrowser, browsersOf, isAskedInBrowser, pageWa
 import { usesBrowser, type BrowsedChat } from '@goodvibes/contracts/browser-view';
 import { useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { lazy } from '../lib/lazy-part.ts';
-import { useReadingByItself, useReadings } from '../lib/readings.ts';
+import { useReadingByItself, useReadings } from '../lib/use-readings.ts';
 import { mayDoEverything } from '../lib/rights.ts';
-import { BrowserHere, hideBrowsers, showBrowser, useShownBrowsers } from '../lib/shown-browsers.ts';
-import { usePress } from '../lib/use-press.ts';
+import { BrowserHere, hideBrowsers, showBrowser, useShownBrowsers } from '../lib/browser-panel-state.ts';
+import { usePress } from '../lib/use-press-action.ts';
 import { ChatView } from './ChatView.tsx';
 import '../styles/chat-browser.css';
 

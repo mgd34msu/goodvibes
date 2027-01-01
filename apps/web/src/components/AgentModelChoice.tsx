@@ -1,7 +1,7 @@
 /** The model of a new agent: one the user has chosen for agents, the default one of its program, or any other. */
 import { lazy, Suspense, useState } from 'react';
 import { nameOfProgram, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { AGENT_MODEL_WORDS as WORDS, agentModelName } from '@goodvibes/client-runtime/agents-at-work';
+import { AGENT_MODEL_WORDS as WORDS, agentModelName } from '@goodvibes/client-runtime/agent-list';
 import type { DriverId, ReasoningChoice } from '@goodvibes/contracts';
 import type { ListedAgentModel } from '@goodvibes/contracts/agent-models';
 

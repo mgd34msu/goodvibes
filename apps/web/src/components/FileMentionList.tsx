@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { firstMarked, listedAs, mentionOf, typedName } from '@goodvibes/contracts/mentions';
-import { intoView, keepFocus, rowId } from '../lib/list-over-box.ts';
-import { ListEnd } from './ListEnd.tsx';
+import { intoView, keepFocus, rowId } from '../lib/mention-list.ts';
+import { LoadMore } from './LoadMore.tsx';
 
 const PAGE = 50;
 /** As many files as the service gives in one answer. */
@@ -182,7 +182,7 @@ export function FileMentionList({ id, client, folder, begun, keys, early, onEarl
           <code>@{listedAs(path)}</code>
         </button>
       ))}
-      <ListEnd shown={files.length} hasMore={isCurrent && next !== undefined} onMore={more} />
+      <LoadMore shown={files.length} hasMore={isCurrent && next !== undefined} onMore={more} />
       <div className="gv-muted" role="status" style={{ fontSize: 12, padding: '7px 10px' }}>
         {trouble?.text ?? (isListing || (early && files.length === 0) ? 'Looking through the project…'
           : total > files.length ? `${files.length.toLocaleString()} of ${total.toLocaleString()}`

@@ -35,12 +35,12 @@ import {
 import { bankStepImpl, type BankCheckPages, type BankStep, type BankStepResult } from './bank-step.ts';
 import { readCheckoutFrames, type CheckoutFrames } from './checkout-frames.ts';
 import type { BrowserControllerHost, CdpTargetEntry, FrameAddress, PageReading, PlacedFrame } from './controller-host.ts';
-import { FilesForPages } from './files-for-pages.ts';
+import { FilesForPages } from './page-uploads.ts';
 import { findFrameNode, framesWithCardFields, type FrameTreeNode } from './frames.ts';
-import { HELD_CHECK_MS, isHeld, PageHeldError, unlessHeld } from './held-page.ts';
+import { HELD_CHECK_MS, isHeld, PageHeldError, unlessHeld } from './page-hold-guard.ts';
 import type { ActionReport, OpenedTabs, OpenedTabsReport } from './opened-tabs.ts';
-import { PageBoxOpenError, type PageBox } from './page-box.ts';
-import type { PageOrigin, PageTrail } from './page-trail.ts';
+import { PageBoxOpenError, type PageBox } from './page-dialog.ts';
+import type { PageOrigin, PageTrail } from './page-referrer.ts';
 import { describePage, HIDDEN_TEXT, type PageInWords, type PageView } from './page-view.ts';
 import { PageWindows } from './page-windows.ts';
 import {
@@ -67,7 +67,7 @@ import {
   type SecretFillBatchResult,
   type SecretFillTarget,
 } from './secret-fill.ts';
-import type { SavedTexts } from './saved-texts.ts';
+import type { SavedTexts } from './saved-credentials.ts';
 import type { BrowserControlSnapshot, BrowserPageControlSnapshot } from './snapshot.ts';
 import type {
   BrowserFailureRemediationResult,

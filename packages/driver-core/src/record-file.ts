@@ -3,7 +3,7 @@ import { readSync } from 'node:fs';
 import { open, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { hasRoom, Pace } from '@goodvibes/sandbox';
-import type { KnownPosition } from './added-messages.ts';
+import type { KnownPosition } from './external-messages.ts';
 
 const BLOCK_BYTES = 1024 * 1024;
 const LINE_BREAK = 10;

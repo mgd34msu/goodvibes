@@ -95,7 +95,7 @@ import {
   type McpToolExposure,
   type McpToolInfo,
 } from './mcp/app-resources.ts';
-import { readToolList, type RawMcpTool, type ToolList } from './mcp/listed-tools.ts';
+import { readToolList, type RawMcpTool, type ToolList } from './mcp/tool-list-parser.ts';
 import { readMcpResource, readMcpToolResult, type McpToolResult } from './mcp/tool-result.ts';
 import { describeMcpProgress, paceProgress, type CallProgress } from './mcp/progress.ts';
 

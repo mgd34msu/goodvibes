@@ -18,7 +18,7 @@ import {
 } from '@goodvibes/contracts';
 import { assertDriverModelCompatible, orAborted } from '@goodvibes/driver-core';
 import type { ModelCatalogRecord } from '@goodvibes/driver-native';
-import { AssistantAbility } from './assistant-ability.ts';
+import { AssistantAbility } from './assistant-availability.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { pinnedModels } from './pinned-models.ts';
 

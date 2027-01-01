@@ -2,10 +2,10 @@
 import { isIP } from 'node:net';
 import * as tls from 'node:tls';
 import { firstPart, unrefTimer } from '@goodvibes/contracts';
-import { isNeverSentCode, whyNoAnswer } from '@goodvibes/contracts/no-answer';
+import { isNeverSentCode, whyNoAnswer } from '@goodvibes/contracts/connection-failure-text';
 import { SILENCE_MS } from '@goodvibes/sandbox';
-import { LAST_ANSWER_MS, type Sent } from './outgoing.ts';
-import { refusalSaid, serviceName, type Refusal } from './refusals.ts';
+import { LAST_ANSWER_MS, type Sent } from './message-delivery.ts';
+import { refusalSaid, serviceName, type Refusal } from './channel-errors.ts';
 
 export interface IrcSending {
   readonly host: string;

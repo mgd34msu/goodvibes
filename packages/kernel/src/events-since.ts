@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import type { EventEnvelope } from '@goodvibes/contracts';
 import { readArchivedThroughSeqFromDb, readCurrentSeqFromDb } from './event-retention.ts';
-import { storedEvent, textLengthOf } from './stored-events.ts';
+import { storedEvent, textLengthOf } from './event-storage.ts';
 
 /** Who comes back and has missed more than this gets the state as a whole instead. */
 const MOST_MISSED = 1000;

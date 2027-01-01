@@ -4,11 +4,11 @@
  * that takes nothing at all any more.
  */
 import { unrefTimer, WEBSOCKET_CHUNK_CHARS, WEBSOCKET_MAX_CHUNKS, WEBSOCKET_MAX_MESSAGE_CHARS } from '@goodvibes/contracts';
-import type { LongJson } from '@goodvibes/contracts/long-json';
+import type { LongJson } from '@goodvibes/contracts/large-json';
 import { Pace } from '@goodvibes/sandbox';
-import { ClientPace, GONE_AFTER_MS, TOLD_SOON } from './client-pace.ts';
-import { LongAnswer } from './long-answer.ts';
-import { WaitingOnDisk } from './waiting-on-disk.ts';
+import { ClientPace, GONE_AFTER_MS, TOLD_SOON } from './client-backpressure.ts';
+import { LongAnswer } from './large-response.ts';
+import { WaitingOnDisk } from './disk-spill-queue.ts';
 import { framesOf, lengthOf, type WebSocketFrame } from './ws-transport.ts';
 
 type Message = string | LongJson;

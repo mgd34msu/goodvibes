@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { deviceRemovedAnswer, MAY_ONLY, RPC_ANSWER_PART_HEADER, RPC_PARTS_PATH, type RiskClass } from '@goodvibes/contracts';
-import { PIPES_PATH } from '@goodvibes/contracts/pipes';
+import { PIPES_PATH } from '@goodvibes/contracts/preview-pipes';
 import type { EventSink, ModuleRegistry } from '@goodvibes/kernel';
 import type {
   DaemonLocalResponse,
@@ -30,7 +30,7 @@ import {
   type SessionScopeLookup,
 } from './auth-principals.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
-import { callOfRequest, rpcParts } from './http/rpc-parts.ts';
+import { callOfRequest, rpcParts } from './http/chunked-rpc-body.ts';
 import { refusalOfModuleRoute, resolveEffectiveStepUpScope } from './http/shared.ts';
 import { needsPasskey, passkeyHolder } from './passkey-gate.ts';
 import { isPreviewOrigin } from './preview-addresses.ts';

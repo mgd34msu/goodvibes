@@ -2,10 +2,10 @@
  * The way GoodVibes asks the server behind `GOODVIBES_WHISPER_URL`: a `POST` to its address with
  * `{ "audioBase64", "mimeType", "language" }`, answered with `{ "text": … }`.
  */
-import { readTranscript } from '../providers/answers.ts';
+import { readTranscript } from '../providers/speech-response.ts';
 import { listIn } from '../providers/voice-lists.ts';
-import { askShort, silentWav } from './asking.ts';
-import type { ServerKind, ServerRequest, SoundToWrite } from './kinds.ts';
+import { askShort, silentWav } from './server-probe.ts';
+import type { ServerKind, ServerRequest, SoundToWrite } from './server-kinds.ts';
 
 const requestFor = ({ sound, mimeType, language }: SoundToWrite): ServerRequest => ({
   headers: { 'content-type': 'application/json' },

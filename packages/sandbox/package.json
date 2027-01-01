@@ -11,21 +11,21 @@
       "types": "./src/free-memory.ts",
       "default": "./src/free-memory.ts"
     },
-    "./in-thread": {
-      "types": "./src/in-thread.ts",
-      "default": "./src/in-thread.ts"
+    "./worker-thread-state": {
+      "types": "./src/worker-thread-state.ts",
+      "default": "./src/worker-thread-state.ts"
     },
-    "./pace": {
-      "types": "./src/pace.ts",
-      "default": "./src/pace.ts"
+    "./cooperative-scheduling": {
+      "types": "./src/cooperative-scheduling.ts",
+      "default": "./src/cooperative-scheduling.ts"
     },
     "./program-end": {
       "types": "./src/program-end.ts",
       "default": "./src/program-end.ts"
     },
-    "./progress": {
-      "types": "./src/progress.ts",
-      "default": "./src/progress.ts"
+    "./stall-detection": {
+      "types": "./src/stall-detection.ts",
+      "default": "./src/stall-detection.ts"
     }
   },
   "dependencies": {

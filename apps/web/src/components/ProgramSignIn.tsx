@@ -26,13 +26,13 @@ import {
 } from '@goodvibes/contracts/programs';
 import { safeCopyText } from '../lib/copy-text.ts';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, quietly } from '../lib/step-up-rpc.ts';
-import { AccountHead } from './AccountHead.tsx';
+import { AccountCardHeader } from './AccountCardHeader.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { SecretInput } from './SecretInput.tsx';
 
@@ -461,7 +461,7 @@ export function ProgramAccountCard(props: {
 
   return (
     <div className="gv-card" data-row={programKey(program.driverId, program.acpAgentId)}>
-      <AccountHead
+      <AccountCardHeader
         name={name}
         corner={props.corner}
         line={(
@@ -498,7 +498,7 @@ export function ProgramAccountCard(props: {
           </button>
         )}
         {props.controls}
-      </AccountHead>
+      </AccountCardHeader>
       {showsMethods && !isRunning && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
           <div className="gv-row-wrap">

@@ -2,7 +2,7 @@
 import { useState } from 'react';
 import { Pencil, Trash2 } from 'lucide-react';
 import { aboutDeletingTask, possibleBefore, TASK_STATES, titlesBefore, type ContractTask } from '@goodvibes/client-runtime';
-import { usePlaceState } from '../lib/page-place.ts';
+import { usePlaceState } from '../lib/page-state.ts';
 import { ConfirmDialog } from './Overlays.tsx';
 
 export type TaskChange = Partial<Pick<ContractTask, 'title' | 'dependsOn' | 'status'>>;

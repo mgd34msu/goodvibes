@@ -15,7 +15,7 @@ import {
   matchLongOpt,
   type FetchArgWordLike,
 } from './shell-ast/fetch-write-flags.ts';
-import { remembered } from './shell-ast/remembered.ts';
+import { remembered } from './shell-ast/judgment-cache.ts';
 import { SSH_VALUE_FLAG_CHARS } from './shell-ast/ssh-recipients.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
 import { collectProgramSameCommandWrites, isFolder, resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';

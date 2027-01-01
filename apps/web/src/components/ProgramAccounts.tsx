@@ -15,7 +15,7 @@ import {
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useProgramAccounts } from '../lib/use-program-accounts.ts';
-import { AccountHead } from './AccountHead.tsx';
+import { AccountCardHeader } from './AccountCardHeader.tsx';
 import { AccountProblem } from './AccountProblem.tsx';
 import { AddAgent } from './AddAgent.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -84,13 +84,13 @@ export function ProgramAccounts(props: {
     if (!account.isOn || account.problem !== undefined) {
       return (
         <div key={key} className="gv-card" data-row={key}>
-          <AccountHead
+          <AccountCardHeader
             name={<span className={account.isOn ? undefined : 'gv-muted'}>{account.name}</span>}
             line={account.isOn ? <span style={{ color: 'var(--warn)' }}>Cannot be used</span> : 'Off'}
             corner={corner}
           >
             {controls}
-          </AccountHead>
+          </AccountCardHeader>
           {account.isOn && <AccountProblem account={account} onReadAgain={() => void read(true)} />}
         </div>
       );

@@ -48,7 +48,7 @@ import { fieldToFill, filterProviderModalEntries, type ProviderModalEntry } from
 import { copyNotice, doneNotice, failedNotice, failure } from './modals/notice.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
-import { pressedInLine } from './typed-line.ts';
+import { pressedInLine } from './text-input-line.ts';
 
 type LoginScreen = Extract<ActiveWorkspaceModal, { kind: 'providers' }>;
 type ServerScreen = Extract<ActiveWorkspaceModal, { kind: 'program-server' }>;

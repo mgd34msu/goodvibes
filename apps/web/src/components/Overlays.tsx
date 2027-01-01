@@ -2,12 +2,12 @@ import { Suspense, useCallback, useEffect, useId, useRef, useState, type ReactNo
 import { AlertTriangle, Camera, KeyRound, Keyboard, Play, Search, ShieldCheck, X } from 'lucide-react';
 import { lazy } from '../lib/lazy-part.ts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
-import { noteNewPlace } from '../lib/one-press.ts';
+import { noteNewPlace } from '../lib/keypress-guard.ts';
 import { MOD_KEY, SHORTCUT_REGISTRY } from '../lib/shortcut-registry.ts';
 import { useTouch } from '../lib/touch-keyboard.ts';
 import { ErrorBoundary, ToastStack, type ToastItem } from './AppChromeOverlays.tsx';
-import { KeyName } from './KeyName.tsx';
-import { LongText } from './LongText.tsx';
+import { ShortcutHint } from './ShortcutHint.tsx';
+import { ExpandableText } from './ExpandableText.tsx';
 import { OidcSsoLoginButton } from './OidcSsoControls.tsx';
 import { RelayPairForm } from './RelayPairForm.tsx';
 import { SecretInput } from './SecretInput.tsx';
@@ -42,12 +42,12 @@ import {
   subscribeDesktopDaemonEvents,
   validateDaemonWsUrl,
 } from '../lib/desktop-bridge.ts';
-import { rowId } from '../lib/list-over-box.ts';
+import { rowId } from '../lib/mention-list.ts';
 import { savePushDeviceId } from '../lib/push-client.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
 import { useServiceStart } from '../lib/service-start.ts';
-import { isSharePage } from '../lib/share-page.ts';
+import { isSharePage } from '../lib/share-link-state.ts';
 import { isUpdating } from '../lib/update-watch.ts';
 import { useChatSearch } from '../lib/use-chat-search.ts';
 import { encodeWebAuthnStepUpAssertion, mintStepUpChallenge, whyPasskey } from '../lib/step-up-answer.ts';
@@ -285,7 +285,7 @@ export function CommandPalette(props: {
           {filteredActions.map((a, idx) => (
             <button key={a.id} {...rowAt(actionsAt + idx)}>
               <span>{a.label} <span className="gv-muted">· {a.group}</span></span>
-              {a.shortcut && <KeyName>{a.shortcut}</KeyName>}
+              {a.shortcut && <ShortcutHint>{a.shortcut}</ShortcutHint>}
             </button>
           ))}
         </div>
@@ -1472,7 +1472,7 @@ export function PluginPromptModal(props: {
         </div>
         <div className="gv-dest-stack" style={{ gap: 6, marginBottom: 12, minHeight: 0, overflow: 'auto' }}>
           <p className="gv-muted" style={{ margin: 0, fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-            <LongText key={active.promptId} id={`prompt ${active.promptId}`} text={active.prompt} chars={20_000} />
+            <ExpandableText key={active.promptId} id={`prompt ${active.promptId}`} text={active.prompt} chars={20_000} />
           </p>
           {active.kind === 'select' && (active.choices ?? []).map((choice) => (
             <button

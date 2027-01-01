@@ -12,9 +12,9 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
-import { becomePerson, secretsOf, type AsPerson } from './git-as-person.ts';
-import { asHandedOn, inShort } from './git-many-settings.ts';
-import { makePipe } from './held-folder.ts';
+import { becomePerson, secretsOf, type AsPerson } from './git-host-run.ts';
+import { asHandedOn, inShort } from './git-config-overflow.ts';
+import { makePipe } from './folder-handle.ts';
 import { HELPER } from './mount-helper.ts';
 import { quote } from './shell.ts';
 

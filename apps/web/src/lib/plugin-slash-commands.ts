@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { ConnectionState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { programCommandSummary, type ProgramCommands } from '@goodvibes/contracts/programs';
-import { useReadings, type Reading, type WhyRead } from './readings.ts';
+import { useReadings, type Reading, type WhyRead } from './use-readings.ts';
 import { hasAppCommand, mayDoEverything, type Rights } from './rights.ts';
 
 export interface SlashCommandSuggestion {

@@ -2,13 +2,13 @@
 import { useRef, useState, type ReactNode } from 'react';
 import { QrCode } from 'lucide-react';
 import { makePairingCode, PAIRING_WORDS, type GoodVibesClient, type PairingCode, type ProgramRpcCall } from '@goodvibes/client-runtime';
-import { usePlaceState } from '../lib/page-place.ts';
+import { usePlaceState } from '../lib/page-state.ts';
 import { assessPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
-import { useAct } from '../lib/use-act.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useLinkAddress } from '../lib/use-link-address.ts';
 import { AS_TYPED, Field, WARNING } from './FormField.tsx';
-import { ShownOnce } from './ShownOnce.tsx';
+import { OneTimeSecret } from './OneTimeSecret.tsx';
 
 const SMALL = { fontSize: 12 } as const;
 
@@ -83,7 +83,7 @@ export function PairDevice({ client, call, onNotify, children }: {
           <div style={SMALL}>
             Scan it with that device, or open the link there. Where GoodVibes already asks for a pairing code, enter <strong className="gv-mono">{made.code}</strong>
           </div>
-          <ShownOnce text={made.url} picture={made.svg} onHide={drop} onNotify={onNotify} />
+          <OneTimeSecret text={made.url} picture={made.svg} onHide={drop} onNotify={onNotify} />
         </>
       )}
     </div>

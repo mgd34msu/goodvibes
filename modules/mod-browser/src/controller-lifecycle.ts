@@ -15,8 +15,8 @@ import { CdpSessionClient } from './cdp-client.ts';
 import { KEPT_TEXT_CHARS } from './controller-actions.ts';
 import type { AttachedChildTarget, BrowserControllerHost } from './controller-host.ts';
 import { OpenedTabs } from './opened-tabs.ts';
-import { PageBoxOpenError } from './page-box.ts';
-import { PageTrail } from './page-trail.ts';
+import { PageBoxOpenError } from './page-dialog.ts';
+import { PageTrail } from './page-referrer.ts';
 import { OWN_WINDOW } from './page-windows.ts';
 import {
   buildPageNetworkGuardScript,

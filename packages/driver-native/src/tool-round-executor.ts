@@ -5,7 +5,7 @@ import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy'
 import { describeCall, parseToolInput, toolAttachments, toolFailureText, withFileIds, type CoreToolDefinition, type ReadImage, type ToolRegistry } from '@goodvibes/tools-core';
 import { withCompletionRepairContext } from './retry.ts';
 import { AdmittedLanes, planToolBatch, runBounded, toolCallLane } from './tool-batch.ts';
-import { WorkBeside } from './work-beside.ts';
+import { WorkBeside } from './concurrent-work.ts';
 import type { ConversationMessage, ParsedLlmResponse } from './wire-shared.ts';
 
 export const MAX_TOOL_OUTPUT_CHARS = 256 * 1024;

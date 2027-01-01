@@ -1,5 +1,5 @@
 import { firstChars, type RefusalCode } from '@goodvibes/contracts';
-import { NOT_REACHED, STOPPING_CODE } from './not-reached.ts';
+import { NOT_REACHED, STOPPING_CODE } from './connection-errors.ts';
 import { relayBase64UrlEncode } from './relay-client.ts';
 
 export interface GoodVibesRpcErrorFields {

@@ -5,7 +5,7 @@
  */
 import type { AttachmentRecord, MessageRecord } from './core-records.ts';
 import { mentionsIn } from './mentions.ts';
-import { ownTurnText, type OwnTurnReason } from './own-turn.ts';
+import { ownTurnText, type OwnTurnReason } from './unprompted-turn.ts';
 import { foldSearchText, holdsEveryTerm } from './search-text.ts';
 
 export interface FileInMessage {

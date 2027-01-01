@@ -17,7 +17,7 @@ import {
   type DecisionVolume,
 } from '@goodvibes/client-runtime/decision-checks';
 import { MEASUREMENT_WORDS, MEASURING_MODULE } from '@goodvibes/client-runtime/measurements';
-import { headed } from './page-parts.ts';
+import { headed } from './page-components.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import type { TuiSessionState } from './tui-state.ts';
 

@@ -14,28 +14,28 @@ import {
   type SandboxBackend,
 } from './backends.ts';
 import { browserHome } from './browser-home.ts';
-import { libraryForCalledGit, withFirst } from './called-git.ts';
+import { libraryForCalledGit, withFirst } from './git-preload.ts';
 import { databaseMounts } from './database-sockets.ts';
-import { isInSystemFolder, missingLinks, type ForGit } from './git-box.ts';
+import { isInSystemFolder, missingLinks, type ForGit } from './git-sandbox.ts';
 import { globalSettings, SECOND_SETTINGS } from './global-settings.ts';
 import { closedAmongFiles, gitForClosedFiles } from './git-closed-files.ts';
-import { explainClosedSettings, GIT_FOLDER_VARIABLE, gitThatFindsSettings } from './git-finds-settings.ts';
+import { explainClosedSettings, GIT_FOLDER_VARIABLE, gitThatFindsSettings } from './git-config-discovery.ts';
 import { closedGitSettings, findSystemFile, gitIdentityFolder, gitSettingsCover, gitSettingsFiles, openGitSettings } from './git-identity.ts';
 import { buildLandlockWrappedCommand, submoduleLines } from './landlock.ts';
 import { detectLandlockHelper, processesOfHelper } from './landlock-helper.ts';
 import { setUpLfsHooks } from './lfs-hooks.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
-import { CommandFile, type RunFromFile } from './long-command.ts';
+import { CommandFile, type RunFromFile } from './large-command-file.ts';
 import { withCheckedMounts } from './mount-check.ts';
 import {
   behindShell, detectMountHelper, type EarlyStart, helperList, helperStart, mountArgs, mountsOf, type Mount, submoduleText,
   variableArgs,
 } from './mounts.ts';
-import { namedLinks } from './named-links.ts';
-import { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
-import { placesOnOtherDisks } from './other-disks.ts';
-import { IS_COMPILED, throughOwnBun } from './own-bun.ts';
-import { linksInOwnHome } from './own-home.ts';
+import { namedLinks } from './symlink-mounts.ts';
+import { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-file-staging.ts';
+import { placesOnOtherDisks } from './landlock-file-store.ts';
+import { IS_COMPILED, throughOwnBun } from './bun-runtime.ts';
+import { linksInOwnHome } from './home-symlinks.ts';
 import {
   assertIsFolder,
   assertNotForbiddenSystemCwd,
@@ -64,16 +64,16 @@ import {
   realPlaceOf,
   rememberedRealPaths,
 } from './paths.ts';
-import { doAtOnce, doInSteps, type Steps } from './pace.ts';
+import { doAtOnce, doInSteps, type Steps } from './cooperative-scheduling.ts';
 import { withNamedGits } from './git-command.ts';
 import type { GitPush } from './git-reports.ts';
 import { type GitSettingsCopy, SHOWN_AT } from './git-settings.ts';
-import { withKeptFolders } from './kept-folders.ts';
-import { closedInWorktree } from './kept-worktree.ts';
+import { withKeptFolders } from './sandbox-support-folders.ts';
+import { closedInWorktree } from './worktree-guard.ts';
 import { tmpOnMac } from './mac-tmp.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
-import { assertLeadsWhereAdded } from './project-places.ts';
-import { explainRefusedChanges, explainRefusedSettings, type FoldersNotToChange } from './refused-changes.ts';
+import { assertLeadsWhereAdded } from './project-path-guard.ts';
+import { explainRefusedChanges, explainRefusedSettings, type FoldersNotToChange } from './refused-change-hints.ts';
 import { buildSeatbeltRules, seatbeltStart } from './seatbelt.ts';
 import { startSeatbelt } from './seatbelt-start.ts';
 import {
@@ -82,7 +82,7 @@ import {
 } from './resource-limits.ts';
 import { foldersOfPerson, linksToFolders, noteOnTaken, sessionMounts, sharedTmp } from './session-folder.ts';
 import { sshSettingsMounts } from './ssh-settings.ts';
-import { SHELLS_AROUND_SANDBOX, thatStaysBehind, thatWaits } from './stays-behind.ts';
+import { SHELLS_AROUND_SANDBOX, thatStaysBehind, thatWaits } from './background-process-rules.ts';
 import { closedByMounts, closedIn, closedInOther, closedNamesIn, freeGitFolder, gitAccessFor, gitFolderView, type GitFolder, ownWorktreeIn, settingsFileOf, type Submodule, worktreesOf } from './worktree-git.ts';
 import { openWorktrees, rightsOfWorktrees, WorktreeCheck, type Worktrees } from './worktree-check.ts';
 
@@ -122,7 +122,7 @@ function othersByFolder(worktrees: Worktrees | null): ReadonlyMap<string, readon
 
 export interface WrappedCommand {
   readonly cmd: string[];
-  /** To start it in a sandbox that is there already (see "early-sandbox.ts"), where that can be. */
+  /** To start it in a sandbox that is there already (see "prewarmed-sandbox.ts"), where that can be. */
   readonly early?: EarlyStart | undefined;
   readonly sandboxedWithBwrap: boolean;
   /**
@@ -150,7 +150,7 @@ export interface WrappedCommand {
   readonly keepFor?: ((pid: number) => void) | undefined;
   /** What every Git of the command has pushed, once it is released. Only where they report to the sandbox anyway, see `listenForPushes`. */
   readonly pushes?: readonly GitPush[] | undefined;
-  /** The id that the sandbox is known by (see "mac-families.ts"). It is the command's own as well. */
+  /** The id that the sandbox is known by (see "mac-process-tree.ts"). It is the command's own as well. */
   readonly id?: string | undefined;
 }
 
@@ -1825,7 +1825,7 @@ function wrapCommand(
               rawHome, rights, gitPaths, namedGit === undefined ? [] : [...new Set([namedGit, ...(otherGit ? [otherGit.folder] : [])])],
             ) ?? null
           : undefined,
-        // What a Git can't change in its own folder is told by `git-steps.ts`.
+        // What a Git can't change in its own folder is told by `git-landlock-steps.ts`.
         tellFolders: ({ held, ...more }) => {
           notToChange.push({ ...more, held: new Map([...held].filter(([folder]) => !gitFolders.some((git) => isPathAtOrInside(folder, git.path)))) });
         },

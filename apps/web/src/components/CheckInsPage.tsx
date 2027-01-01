@@ -4,17 +4,17 @@ import { Trash2 } from 'lucide-react';
 import {
   checkInTime, deleteCheckIn, loadCheckIns, saveCheckIn, type CheckIn, type CheckInDraft, type GoodVibesClient, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
-import type { OwnChanges } from '../lib/own-changes.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { countOf, isUpToDate, useListReading, useModuleOff } from '../lib/readings.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
+import type { OwnChanges } from '../lib/optimistic-changes.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { countOf, isUpToDate, useListReading, useModuleOff } from '../lib/use-readings.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
-import { ListEnd } from './ListEnd.tsx';
-import { ListParts } from './ListParts.tsx';
-import { LongText } from './LongText.tsx';
+import { LoadMore } from './LoadMore.tsx';
+import { VirtualList } from './VirtualList.tsx';
+import { ExpandableText } from './ExpandableText.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 /** A note that is longer is folded, so that the older ones stay within reach. */
 const NOTE_CHARS = 1_500;
@@ -32,7 +32,7 @@ const CheckInRow = memo(function CheckInRow({ checkIn, onDelete }: {
     <div className="gv-card" data-row={checkIn.id}>
       <div className="gv-row-between">
         <span className="gv-pill" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', borderRadius: 'var(--radius-md)' }}>
-          <span><LongText id={`mood ${checkIn.id}`} text={checkIn.mood ?? 'note'} chars={MOOD_CHARS} /></span>
+          <span><ExpandableText id={`mood ${checkIn.id}`} text={checkIn.mood ?? 'note'} chars={MOOD_CHARS} /></span>
         </span>
         <div className="gv-row" style={{ flex: 'none' }}>
           <span className="gv-muted" style={{ fontSize: 11 }}>{time}</span>
@@ -41,7 +41,7 @@ const CheckInRow = memo(function CheckInRow({ checkIn, onDelete }: {
           </button>
         </div>
       </div>
-      <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}><LongText id={`check-in ${checkIn.id}`} text={checkIn.note} chars={NOTE_CHARS} /></div>
+      <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}><ExpandableText id={`check-in ${checkIn.id}`} text={checkIn.note} chars={NOTE_CHARS} /></div>
     </div>
   );
 });
@@ -78,7 +78,7 @@ export function CheckInsPage({ client, isConnected, changes, own, onNotify, onMo
 
   return (
     <>
-      <ReadingLine reading={reading} what="The check-ins" onLoad={load} />
+      <LoadStatusLine reading={reading} what="The check-ins" onLoad={load} />
       <div className="gv-dest-grid">
         <div className="gv-card">
           <strong>How Are You Today?</strong>
@@ -95,8 +95,8 @@ export function CheckInsPage({ client, isConnected, changes, own, onNotify, onMo
         <div className="gv-card">
           <strong>Your Check-Ins{countOf(reading?.isShown ? list.total : 0)}</strong>
           {isUpToDate(reading) && list.total === 0 && <div className="gv-muted" role="status">No check-ins saved yet.</div>}
-          <ListParts rows={list.items}>{(checkIn) => <CheckInRow checkIn={checkIn} onDelete={askToDelete} />}</ListParts>
-          <ListEnd shown={list.items.length} hasMore={list.hasMore} onMore={list.loadMore} />
+          <VirtualList rows={list.items}>{(checkIn) => <CheckInRow checkIn={checkIn} onDelete={askToDelete} />}</VirtualList>
+          <LoadMore shown={list.items.length} hasMore={list.hasMore} onMore={list.loadMore} />
         </div>
       </div>
       {leaving && (

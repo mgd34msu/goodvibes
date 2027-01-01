@@ -1,7 +1,7 @@
 import { approvalChoices, isNotReached, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { ApprovalRecord, EventEnvelope, SessionEvent } from '@goodvibes/contracts';
-import { ANSWER_BEGINS_ANEW, GivenText, type GivenPiece } from '@goodvibes/contracts/given-text';
-import type { TurnOutcome } from '@goodvibes/contracts/rpc-parts';
+import { ANSWER_BEGINS_ANEW, GivenText, type GivenPiece } from '@goodvibes/contracts/partial-answer-text';
+import type { TurnOutcome } from '@goodvibes/contracts/chunked-rpc';
 import type { AcpHostTurnHandler, AcpPromptOutcome } from '@goodvibes/driver-acp';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
 

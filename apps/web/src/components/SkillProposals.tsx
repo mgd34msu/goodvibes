@@ -6,15 +6,15 @@ import {
   type ClientRuntimeState, type GoodVibesClient, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import { proposalSourceLine, type SkillProposal } from '@goodvibes/contracts/board';
-import { usePlaceState } from '../lib/page-place.ts';
-import { isUpToDate, useListReading } from '../lib/readings.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { isUpToDate, useListReading } from '../lib/use-readings.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { Field } from './FormField.tsx';
-import { ListEnd } from './ListEnd.tsx';
+import { LoadMore } from './LoadMore.tsx';
 import { MarkdownMessage } from './MarkdownMessage.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 
 export function SkillProposals({ where, client, call, state, onNotify, onError }: {
   /** The page they stand on. */
@@ -59,9 +59,9 @@ export function SkillProposals({ where, client, call, state, onNotify, onError }
 
   if (reading?.isOff) {
     return (
-      <SwitchedOff client={client} call={call} moduleId="mod-skills" onOn={() => load({})} onError={onError}>
+      <ModuleOffNotice client={client} call={call} moduleId="mod-skills" onOn={() => load({})} onError={onError}>
         Skills are switched off.
-      </SwitchedOff>
+      </ModuleOffNotice>
     );
   }
 
@@ -71,7 +71,7 @@ export function SkillProposals({ where, client, call, state, onNotify, onError }
       <span className="gv-muted" style={{ fontSize: 12 }}>
         GoodVibes writes them down from your conversations. An agent uses one only after you take it.
       </span>
-      <ReadingLine reading={reading} what="The proposals" onLoad={load} />
+      <LoadStatusLine reading={reading} what="The proposals" onLoad={load} />
       {isUpToDate(reading) && total === 0 && <div className="gv-muted">No proposals at the moment.</div>}
       {proposals.length > 0 && (
         <Field label="Why you turn one down (if you like)">
@@ -118,7 +118,7 @@ export function SkillProposals({ where, client, call, state, onNotify, onError }
             </div>
           );
         })}
-        <ListEnd shown={list.items.length} hasMore={list.hasMore} onMore={list.loadMore} />
+        <LoadMore shown={list.items.length} hasMore={list.hasMore} onMore={list.loadMore} />
       </div>
     </div>
   );

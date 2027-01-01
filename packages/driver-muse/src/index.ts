@@ -67,7 +67,7 @@ import {
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import { readJsonLine, stopChildGracefully, TooLargeError, type spawnContainedProcess, type TooLargeMessage } from '@goodvibes/sandbox';
-import { addedIn, hasGoneOn, newTurnId, recordOf } from './added-turns.ts';
+import { addedIn, hasGoneOn, newTurnId, recordOf } from './external-turns.ts';
 import {
   checkMuseStatus,
   isMuseUsageLimitFailure,
@@ -79,7 +79,7 @@ import {
 } from './capabilities.ts';
 import { thoughtOf, words } from './fields.ts';
 import { HelperCommands } from './helper-commands.ts';
-import { MuseOwnReplies, type MuseNotice, type MuseOwnReply } from './own-replies.ts';
+import { MuseOwnReplies, type MuseNotice, type MuseOwnReply } from './unprompted-replies.ts';
 import {
   addMuseRequestUsage,
   buildMuseMcpServersConfig,

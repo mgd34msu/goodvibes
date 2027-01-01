@@ -1,6 +1,6 @@
 /** Has a thread read what a long script says before it runs, so that nobody else waits for it. */
 import { endThread, freeMemory } from '@goodvibes/sandbox';
-import { giveBackThread, takeThread } from './waiting-threads.ts';
+import { giveBackThread, takeThread } from './thread-pool.ts';
 
 /** What the thread answers, or why the script can't run. */
 export type FromScriptThread<Answer> = { readonly answer: Answer } | { readonly problem: string };

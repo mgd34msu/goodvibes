@@ -17,8 +17,8 @@ import {
   setBackendSyncProbeRunner,
   type Tried,
 } from './backends.ts';
-import { afterAwake } from './computing-time.ts';
-import { countCommand, type EarlyProcess, prepareEarlySandbox, useEarlySandbox } from './early-sandbox.ts';
+import { afterAwake } from './thread-cpu-time.ts';
+import { countCommand, type EarlyProcess, prepareEarlySandbox, useEarlySandbox } from './prewarmed-sandbox.ts';
 import {
   buildSanitizedEnv,
   isDangerousEnvKey,
@@ -27,28 +27,28 @@ import {
   sshAgentFor,
   stripDynamicLinkerEnv,
 } from './env.ts';
-import { endCommand, endLeftGroup } from './ending-commands.ts';
-import { noteLook } from './fork-thread.ts';
+import { endCommand, endLeftGroup } from './command-termination.ts';
+import { noteLook } from './mac-fork-thread.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
-import type { ForGit } from './git-box.ts';
+import type { ForGit } from './git-sandbox.ts';
 import { listenForPushes } from './git-pushes.ts';
 import type { GitPush } from './git-reports.ts';
 import { openGitServers, type GitServers, type GitServersFor } from './git-servers.ts';
-import { ReadsAfterEnd, readOn, type RestOfStream } from './left-running.ts';
-import { isEnding as isGoodVibesEnding } from './let-finish.ts';
+import { ReadsAfterEnd, readOn, type RestOfStream } from './background-output-reader.ts';
+import { isEnding as isGoodVibesEnding } from './graceful-shutdown.ts';
 import { detectLinuxCgroupAvailability, scopeTry } from './linux-cgroup.ts';
-import type { RunFromFile } from './long-command.ts';
-import { LongOutput, type OutputPlace, type WholeOutput } from './long-output.ts';
+import type { RunFromFile } from './large-command-file.ts';
+import { LongOutput, type OutputPlace, type WholeOutput } from './large-output.ts';
 import { startExpendable, watchMemory } from './memory-shortage.ts';
 import { markerFor, startWithOutputs, type OutputEnd } from './output-pipes.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn, type OwnProfile } from './paths.ts';
 import type { PrivateFolder } from './private-folder.ts';
-import { Progress, STUCK_AFTER_MS } from './progress.ts';
-import { assertLeadsWhereAdded } from './project-places.ts';
-import { removeIfPossible } from './rights.ts';
+import { Progress, STUCK_AFTER_MS } from './stall-detection.ts';
+import { assertLeadsWhereAdded } from './project-path-guard.ts';
+import { removeIfPossible } from './file-permission-repair.ts';
 import { removeWithContents, temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
-import { hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
+import { hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './process-ownership.ts';
 import { QuestionToGit, withAnswers } from './worktree-git.ts';
 import { wrapContainedCommand } from './wrap.ts';
 

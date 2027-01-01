@@ -730,7 +730,7 @@ export function checkContainerBuildAllowValue(
  * Extract host write targets across container build (`build`/`buildx`/`builder`/`dap build`),
  * `cp` (`container cp`), `save` (`image save`), and `export` (`container export`) for
  * same-command write tracking (`walk-paths.ts`) and run-by-itself mutation detection
- * (`run-by-itself-mutation.ts`).
+ * (`autorun-mutation.ts`).
  */
 export function extractContainerBuildWriteTargets(
   argWords: readonly FetchArgWordLike[],

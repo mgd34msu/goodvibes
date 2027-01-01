@@ -2,7 +2,7 @@
 import { findAgentChat, whyNotDone } from '@goodvibes/client-runtime';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import { failure } from './modals/notice.ts';
-import { PROGRAM_OVER_SSH } from './setting-switches.ts';
+import { PROGRAM_OVER_SSH } from './settings-toggles.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 /** After ten seconds the line for everything that takes long says it. */

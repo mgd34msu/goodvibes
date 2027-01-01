@@ -3,7 +3,7 @@ import { readdir, readFile, rm, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { isLost, type LostPage } from './pages.ts';
 import { picturesWithin, type Picture, type PictureLimits, type PicturePage } from './pictures.ts';
-import { writeWhole } from './whole-files.ts';
+import { writeWhole } from './atomic-files.ts';
 
 export interface PictureFile extends Picture {
   readonly path: string;

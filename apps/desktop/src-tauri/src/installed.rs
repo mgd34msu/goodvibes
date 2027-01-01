@@ -11,7 +11,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::outside;
+use crate::appimage_env;
 
 /// How often whatever has not answered yet is looked at.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
@@ -301,7 +301,7 @@ pub fn version_in(said: &str) -> Option<Version> {
 
 /// Has a program say its version. None when it can't be started, or fails. `is_ended` when it is not to go on after that.
 fn ask_version(program: &Path, is_ended: bool, job: &Job, tell: &dyn Fn(Option<String>)) {
-    let mut command = outside::command(program);
+    let mut command = appimage_env::command(program);
     // The programs up to 4.4.0 run what a `bunfig.toml` names in the folder they are started in.
     command
         .arg("--version")

@@ -1,4 +1,4 @@
-import { firstChars } from './text-piece.ts';
+import { firstChars } from './text-truncation.ts';
 
 /** A command, a request or a question of a hook, for as long as it takes. */
 export interface HookRun {

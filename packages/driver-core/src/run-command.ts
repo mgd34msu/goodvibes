@@ -2,7 +2,7 @@ import { homedir } from 'node:os';
 import { lastChars, unrefTimer } from '@goodvibes/contracts';
 import { bytesMoved, processorTime, Progress, spawnContainedProcess, stopChildGracefully, Unanswered, waitsForDisk } from '@goodvibes/sandbox';
 import { resolveSafeProbeCwd } from './env.ts';
-import { watchReceived } from './received-bytes.ts';
+import { watchReceived } from './network-receive-watch.ts';
 
 /** How long output may still arrive after the command has ended: something it started can hold it open. */
 const LATE_OUTPUT_MS = 1_000;

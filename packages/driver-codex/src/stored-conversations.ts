@@ -13,11 +13,11 @@ import {
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import { Pace } from '@goodvibes/sandbox';
-import { positionOf, readAddedTurns, resultsOfCalls } from './added-turns.ts';
+import { positionOf, readAddedTurns, resultsOfCalls } from './external-turns.ts';
 import { CodexRefusalError, type CodexAppServer } from './app-server.ts';
 import { record, words, type Fields } from './fields.ts';
 import { asTyped, putTurn } from './stored-turns.ts';
-import { lastModelIn } from './thread-record.ts';
+import { lastModelIn } from './thread-log.ts';
 import { isUnknownRequest, records, time, turnsOf } from './thread-turns.ts';
 
 /** Everything but helpers. Without these Codex names only the threads of its own terminal app and editors. */

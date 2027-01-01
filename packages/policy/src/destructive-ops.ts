@@ -32,8 +32,8 @@ import {
   type ShellWord,
   type WalkedProgram,
 } from './shell-ast/index.ts';
-import { UNKNOWN_WORD } from './shell-ast/possible-texts.ts';
-import { remembered } from './shell-ast/remembered.ts';
+import { UNKNOWN_WORD } from './shell-ast/possible-values.ts';
+import { remembered } from './shell-ast/judgment-cache.ts';
 import { resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
 
 /**

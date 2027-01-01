@@ -1,10 +1,10 @@
 import { useState, type ReactNode } from 'react';
 import { whyNotDone } from '@goodvibes/client-runtime';
-import type { Reading } from '../lib/readings.ts';
+import type { Reading } from '../lib/use-readings.ts';
 import type { ForgeList } from '../lib/use-forge-list.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
-import { ListEnd } from './ListEnd.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadMore } from './LoadMore.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 const MORE: Reading = { isShown: true, waits: 'more' };
 
@@ -25,7 +25,7 @@ export function ForgeListRows<T>(props: {
   const { list, noun, none = `No ${noun}.`, children } = props;
   const [drawn, setDrawn] = useState(LIST_PAGE_ROWS);
   const { items, isLoaded, isLoading, rest, problem, reading } = list;
-  const why = (reading || isLoading) && <ReadingLine reading={reading} what={`The ${noun}`} onLoad={list.goOn} />;
+  const why = (reading || isLoading) && <LoadStatusLine reading={reading} what={`The ${noun}`} onLoad={list.goOn} />;
   if (!isLoaded) return why || null;
   return (
     <>
@@ -33,7 +33,7 @@ export function ForgeListRows<T>(props: {
       {(items.length > 0 || rest === 'more') && (
         <div className="gv-long-list">
           {items.slice(0, drawn).map((item) => <div key={list.idOf(item)} className="gv-list-part" data-row={list.idOf(item)}>{children(item)}</div>)}
-          <ListEnd
+          <LoadMore
             shown={Math.min(drawn, items.length)}
             hasMore={drawn < items.length || (rest === 'more' && !reading)}
             onMore={() => {
@@ -51,7 +51,7 @@ export function ForgeListRows<T>(props: {
           <button type="button" className="gv-btn" onClick={list.goOn}>Try again</button>
         </div>
       )}
-      {rest === 'waits' && !reading && <ReadingLine reading={MORE} what={`The ${noun}`} onLoad={list.goOn} />}
+      {rest === 'waits' && !reading && <LoadStatusLine reading={MORE} what={`The ${noun}`} onLoad={list.goOn} />}
     </>
   );
 }

@@ -9,8 +9,8 @@ import {
   type RelayTunnelConnection,
   type RelayTunnelDialer,
 } from './relay-client.ts';
-import { NotConnectedError, NotReachedError, RELAY_BROKE } from './not-reached.ts';
-import { PairingRefusedError, refusedCode, refusedRelayText } from './pairing-refused.ts';
+import { NotConnectedError, NotReachedError, RELAY_BROKE } from './connection-errors.ts';
+import { PairingRefusedError, refusedCode, refusedRelayText } from './pairing-errors.ts';
 import { RELAY_CODE_HEADER } from '@goodvibes/relay-protocol';
 
 export interface RedeemPairingCodeOverRelayOptions {

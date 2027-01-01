@@ -16,7 +16,7 @@ import {
 } from '@goodvibes/client-runtime/outbox';
 import { oneLine } from './modals/mail.ts';
 import { doneNotice } from './modals/notice.ts';
-import { PagedRows } from './paged-rows.ts';
+import { PagedRows } from './paged-list.ts';
 import { PagesScreen, type ChangeKind, type View as PagesView } from './pages.ts';
 import { clipText } from './surface-kit.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';

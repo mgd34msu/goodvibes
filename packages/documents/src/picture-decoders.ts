@@ -10,7 +10,7 @@ import { ANY_SIZE, checkSize, KeptPixels, keptOf, ofUnknownKind, TooLargePicture
 import { byteMaker, CMYK, toRgb } from './tiff-colours.ts';
 import { partWithTables, readJpeg } from './tiff-jpegs.ts';
 import { tiffPages, type TiffPage } from './tiff-pages.ts';
-import { turned } from './turned-pictures.ts';
+import { turned } from './image-orientation.ts';
 import { bmpPixels, iconPicture } from './windows-pictures.ts';
 
 const JPEG_QUALITY = 90;

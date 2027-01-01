@@ -27,17 +27,17 @@ import {
   type WantedMove,
 } from '@goodvibes/client-runtime/chat-handover';
 import { firstChars, typedSecret, unrefTimer, whyNotIdle, type SessionRecord } from '@goodvibes/contracts';
-import { SAID_ELSEWHERE_MS } from './below-chat.ts';
+import { SAID_ELSEWHERE_MS } from './status-notice.ts';
 import { FilePicker } from './file-picker.ts';
-import { sessionEntries } from './found-chats.ts';
+import { sessionEntries } from './session-list.ts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
 import { filterSessionModalEntries } from './modals.ts';
 import { doneNotice, failedNotice, markFor } from './modals/notice.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
-import { beginDownload, downloadsFolder, type ComingFile } from './received-files.ts';
+import { beginDownload, downloadsFolder, type ComingFile } from './file-downloads.ts';
 import { collapseHome } from './splash.ts';
 import { getActiveSession, sessionFolderHere, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';
-import { closeFiles, openFiles } from './typed-file.ts';
+import { closeFiles, openFiles } from './file-path-input.ts';
 
 type Page = { readonly at: 'start' | 'chat' | 'move' | 'to' | 'save' | 'take-in' };
 type Row = PagesRow<unknown>;

@@ -104,15 +104,15 @@ import {
   SIGN_WAIT_MS,
   type KeptFrame,
   type OwnReply,
-} from './own-replies.ts';
+} from './unprompted-replies.ts';
 import { ClaudeAttachmentBudget, claudePromptContent, type ClaudePrompt } from './prompt-content.ts';
-import { ReopenedTotal, replyCost, type ReplyCost } from './reopened-total.ts';
+import { ReopenedTotal, replyCost, type ReplyCost } from './resumed-cost.ts';
 import { claudeRequestHandlers, type ClaudeAsker } from './requests.ts';
-import { requestsOfResult, SeenRequests, type TokenCounts } from './seen-requests.ts';
+import { requestsOfResult, SeenRequests, type TokenCounts } from './request-usage.ts';
 import { claudeServerSignIn } from './server-sign-in.ts';
 import { claudeSettingsVariables } from './claude-settings.ts';
 import { ClaudeShellCommands } from './shell-commands.ts';
-import { SteerMoves } from './steer-moves.ts';
+import { SteerMoves } from './steer-backgrounding.ts';
 import { isClaudeTaskTool, noteTaskCall, storedClaudeTasks, type ClaudeTasks } from './task-list.ts';
 import { claudeMcpResult, claudeToolLabel, claudeToolOutput } from './tool-display.ts';
 

@@ -32,39 +32,39 @@ import {
 import { compareReadable, countLines, readDiffWithin, type LineCount } from './comparisons.ts';
 import { foldersOf } from './checkpoint-notes.ts';
 import { createHiddenCheckpoint, isAtOrIn } from './checkpoints.ts';
-import { closedNamesIn, isGitContained, missingClosedNamesIn, runGit, type GitExecResult } from './git-runs.ts';
+import { closedNamesIn, isGitContained, missingClosedNamesIn, runGit, type GitExecResult } from './git-runner.ts';
 import {
   copyIndex, findNameBytes, folderOf, isDamagedName, isDotGitSegmentAlias, joinNames, listAllGit, listChangedFiles, listGit, listNameBytes, look,
   nameText, onNames, placeOf, readGit, textName,
 } from './file-names.ts';
 import { readProjectRemotes, type ForgeAddresses } from './forge-repositories.ts';
-import { HeldFiles } from './held-files.ts';
+import { HeldFiles } from './file-handles.ts';
 import {
   findLines, HunkFinder, linesNeeded, placeAlone, readPickedHunk, WholeFile, writePatchName, writePlace, type FoundHunk, type PatchName, type PickedHunk,
 } from './hunk-patch.ts';
-import { inTurn } from './index-turns.ts';
+import { inTurn } from './index-lock-queue.ts';
 import { createFolderLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
-import { failedCommit, failedGit } from './not-committed.ts';
+import { failedCommit, failedGit } from './commit-failure-reason.ts';
 import { restoreHiddenCheckpoint } from './restore.ts';
 import { UserCommits, type UserCommitOptions } from './commits.ts';
 import { addToIndex, keepLeftOutFiles } from './sparse-checkout.ts';
 import { findUnmoved, markSubmodules } from './submodule-commits.ts';
 import { describeSubmoduleWork, findWorkNotInStatus, type SubmoduleWork } from './submodules.ts';
-import { whenAllEnded } from './when-all-ended.ts';
-import { describePassedOver, describeWithoutCommit, findPassedOver, findWithoutCommit, namesFrom } from './without-commit.ts';
-import { readHead } from './without-git.ts';
+import { whenAllEnded } from './all-settled.ts';
+import { describePassedOver, describeWithoutCommit, findPassedOver, findWithoutCommit, namesFrom } from './uncommittable-entries.ts';
+import { readHead } from './native-git-objects.ts';
 import { inspectWorktreeLoss, type LinkedWorktree } from './worktree-loss.ts';
 export { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, GitHardeningError, leavesSubmodules };
 export type { BuildHardenedGitArgsOptions } from './hardening.ts';
 export { listAllGit, listChangedFiles, nameText } from './file-names.ts';
-export { isGitContained } from './git-runs.ts';
+export { isGitContained } from './git-runner.ts';
 export { countCommitsOnlyHere, filesHiddenFromStatus, inspectSubmodules, listMarkedFiles, type SubmoduleWork } from './submodules.ts';
 export * from './checkpoints.ts';
 export * from './handoff-bundle.ts';
 export * from './multi-repo-checkpoints.ts';
 export * from './checkpoint-folders.ts';
-export { findCommits } from './commits-here.ts';
-export { workOnlyHere, type WorkOnlyHere } from './work-only-here.ts';
+export { findCommits } from './commit-lookup.ts';
+export { workOnlyHere, type WorkOnlyHere } from './unpushed-work.ts';
 export { mergeWorktreeBranch } from './merging.ts';
 export { listFilesWithGit } from './project-files.ts';
 export { restoreHiddenCheckpoint } from './restore.ts';

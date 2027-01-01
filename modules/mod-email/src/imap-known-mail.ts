@@ -13,10 +13,10 @@ import {
 } from './imap-protocol.ts';
 import { signIn, type ImapSession } from './imap-session.ts';
 import { mailDate, parseHeaderBlock, readSectionPiece, shownHeaders, type ImapMailbox } from './imap.ts';
-import { joinPieces } from './large-answers.ts';
+import { joinPieces } from './large-response.ts';
 import { isOnlyText, readMailContent } from './mail-content.ts';
 import { decodeMimeBody, decodeTransferEncoding, parseBodyStructure, type ImapPart } from './mime.ts';
-import type { FoundMail, MailAnswer } from './old-mails.ts';
+import type { FoundMail, MailAnswer } from './mail-repair.ts';
 import type { ImapResponseChunk } from './pinned-transport.ts';
 import { attachmentsInImapMail, type AttachmentPlace } from './received-attachments.ts';
 

@@ -1,10 +1,10 @@
 /** Reaching GoodVibes through Cloudflare, and what there is in the account at Cloudflare. */
 import { useEffect, useState } from 'react';
-import { useSwitchings } from '../lib/changes.ts';
+import { useSwitchings } from '../lib/use-changes.ts';
 import type { CloudflarePlaces, CloudflareStatus, Named } from '../lib/cloudflare.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { isUpToDate, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
-import { useAct } from '../lib/use-act.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { isUpToDate, useReadings, type Reading, type WhyRead } from '../lib/use-readings.ts';
+import { useAct } from '../lib/use-action.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
 import { CloudflareAccess } from './CloudflareAccess.tsx';
 import { CloudflareNames } from './CloudflareNames.tsx';
@@ -12,8 +12,8 @@ import { CloudflareSetUp } from './CloudflareSetUp.tsx';
 import { CloudflareTunnels } from './CloudflareTunnels.tsx';
 import { CloudflareWorkers } from './CloudflareWorkers.tsx';
 import { Field } from './FormField.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 import { Tab } from './Tab.tsx';
 
 const TABS = [['tunnels', 'Tunnels'], ['names', 'Names (DNS)'], ['access', 'Who gets in'], ['workers', 'Workers']] as const;
@@ -88,11 +88,11 @@ export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }:
   // The list of tunnels says whether each is open.
   const part = { client, call, act, isOff: isBusy || !isConnected, changes: `${changes} ${tunnel === 'connected'}` };
   if (readings['status']?.isOff) {
-    return <SwitchedOff client={client} call={call} moduleId="mod-cloudflare" onOn={() => void readStatus({ isByPerson: true })} onError={tellError}>Cloudflare is switched off.</SwitchedOff>;
+    return <ModuleOffNotice client={client} call={call} moduleId="mod-cloudflare" onOn={() => void readStatus({ isByPerson: true })} onError={tellError}>Cloudflare is switched off.</ModuleOffNotice>;
   }
   return (
     <div className="gv-dest-stack" data-testid="cloudflare-operator-panel">
-      <ReadingLine reading={readings['status']} what="The settings for Cloudflare" onLoad={() => void readStatus({ isByPerson: true })} />
+      <LoadStatusLine reading={readings['status']} what="The settings for Cloudflare" onLoad={() => void readStatus({ isByPerson: true })} />
       {status && (
         <CloudflareSetUp
           {...part}
@@ -128,7 +128,7 @@ export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }:
               {places.warnings.map((warning) => <div key={warning} className="gv-banner-warn" style={{ fontSize: 12 }}>{warning}</div>)}
             </>
           )}
-          {hasKey && <ReadingLine reading={readings['places']} what="Your accounts and domains" onLoad={() => void readPlaces({ isByPerson: true })} />}
+          {hasKey && <LoadStatusLine reading={readings['places']} what="Your accounts and domains" onLoad={() => void readPlaces({ isByPerson: true })} />}
         </CloudflareSetUp>
       )}
       {hasKey && account && !unsaved.includes(account.id) && (
@@ -152,7 +152,7 @@ export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }:
                   </div>
                 )
                 // What is there is still of the account before.
-                : <ReadingLine reading={readingOfOther()} what="The domains of this account" onLoad={() => void readPlaces({ isByPerson: true })} />}
+                : <LoadStatusLine reading={readingOfOther()} what="The domains of this account" onLoad={() => void readPlaces({ isByPerson: true })} />}
           </Tab>
           <Tab id="access" shown={tab}><CloudflareAccess {...part} key={account.id} accountId={account.id} /></Tab>
           <Tab id="workers" shown={tab}><CloudflareWorkers {...part} key={account.id} accountId={account.id} /></Tab>

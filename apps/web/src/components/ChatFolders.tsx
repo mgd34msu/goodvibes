@@ -3,9 +3,9 @@ import { useState } from 'react';
 import { FolderGit2, Plus } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import { PROGRAM_NAMES, type SessionRecord } from '@goodvibes/contracts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
-import { useAct } from '../lib/use-act.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED } from './FormField.tsx';
 

@@ -1,10 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 import type { SpeechServer } from '@goodvibes/contracts';
 import { VoiceService } from '../index.ts';
-import { OwnServers, type KeepsServers } from './own-servers.ts';
+import { OwnServers, type KeepsServers } from './custom-servers.ts';
 import { hearLive } from './realtime.ts';
 import { sharedServers } from './shared-servers.ts';
-import type { ServerAt } from './kinds.ts';
+import type { ServerAt } from './server-kinds.ts';
 
 /** Servers and keys in memory. */
 function kept(keys: Record<string, string> = {}): KeepsServers {

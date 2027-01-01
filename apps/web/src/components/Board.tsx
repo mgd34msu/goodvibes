@@ -9,18 +9,18 @@ import {
   BOARD_COLUMN_NAMES, BOARD_COLUMNS, BOARD_SOURCES, BOARD_WITHOUT_PROJECT, cardTakenLine, heldBackLine, INCOMING_IS_CHECKED, REWORDED_MEANWHILE,
   TEXT_NOT_CHECKED, type BoardCard, type BoardColumn, type BoardSource, type IncomingItem,
 } from '@goodvibes/contracts/board';
-import { useSwitchings } from '../lib/changes.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { useProjectOfForm } from '../lib/project-of-form.ts';
+import { useSwitchings } from '../lib/use-changes.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { useProjectOfForm } from '../lib/form-project.ts';
 import { isRpcNotFound } from '../lib/rpc-helpers.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
-import { useAct, type Act } from '../lib/use-act.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
+import { useAct, type Act } from '../lib/use-action.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { Field } from './FormField.tsx';
-import { ListEnd } from './ListEnd.tsx';
-import { LongText } from './LongText.tsx';
+import { LoadMore } from './LoadMore.tsx';
+import { ExpandableText } from './ExpandableText.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 
 export interface BoardProps {
   readonly client: GoodVibesClient | null;
@@ -112,9 +112,9 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
 
   if (isOff) {
     return (
-      <SwitchedOff client={client} call={call} moduleId="mod-contracts" onOn={read} onError={onError}>
+      <ModuleOffNotice client={client} call={call} moduleId="mod-contracts" onOn={read} onError={onError}>
         The board comes with the work contracts, which are switched off.
-      </SwitchedOff>
+      </ModuleOffNotice>
     );
   }
 
@@ -209,7 +209,7 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
 }
 
 function CardText({ card: { id, description } }: { readonly card: BoardCard }) {
-  return description ? <div style={{ whiteSpace: 'pre-wrap', fontSize: 12, marginTop: 4 }}><LongText id={`card ${id}`} text={description} chars={280} /></div> : null;
+  return description ? <div style={{ whiteSpace: 'pre-wrap', fontSize: 12, marginTop: 4 }}><ExpandableText id={`card ${id}`} text={description} chars={280} /></div> : null;
 }
 
 function RewordCard({ card, typed, isBusy, onType, onSave, onCancel }: {
@@ -288,7 +288,7 @@ function Column(props: {
             </div>
           );
         })}
-        <ListEnd shown={drawn} hasMore={drawn < cards.length} onMore={() => setDrawn((rows) => rows + LIST_PAGE_ROWS)} />
+        <LoadMore shown={drawn} hasMore={drawn < cards.length} onMore={() => setDrawn((rows) => rows + LIST_PAGE_ROWS)} />
       </div>
     </section>
   );

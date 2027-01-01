@@ -3,12 +3,12 @@ import type { MessageRecord, ToolOutput } from '@goodvibes/contracts';
 import { stripDangerousAnsi } from './ansi-sanitize.ts';
 import type { Line } from './cell-grid.ts';
 import { forgetPaintedBody, toolBodyText, type ToolBody } from './code-rows.ts';
-import type { FarReply } from './far-replies.ts';
-import { LongMarkdown } from './long-markdown.ts';
+import type { FarReply } from './offscreen-replies.ts';
+import { LongMarkdown } from './large-markdown.ts';
 import { renderMarkdownRows } from './renderer.ts';
 import { EventCache, replyEvents, toolBody, type AgentWork, type Bead, type ReplyLook } from './reply-events.ts';
 import type { SyntaxHighlighter } from './syntax-highlighter.ts';
-import { isLongText } from './text-pieces.ts';
+import { isLongText } from './text-chunks.ts';
 import { getThemeTokens, isLightTuiTheme, type TuiThemePalette } from './themes.ts';
 import {
   forgetKeptRows,

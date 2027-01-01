@@ -2,7 +2,7 @@
 import { useState } from 'react';
 import { Kanban, Sparkles } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
-import { usePlaceState } from '../lib/page-place.ts';
+import { usePlaceState } from '../lib/page-state.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { Board } from './Board.tsx';

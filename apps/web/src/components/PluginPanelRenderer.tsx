@@ -4,7 +4,7 @@ import type { PanelTablePart } from '@goodvibes/contracts/panel-table';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { makePageSafe } from '../lib/safe-page.ts';
-import { useTypedPlace } from '../lib/typed-place.ts';
+import { useTypedPlace } from '../lib/use-form-state.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { panelKeyOf, type PluginPanels } from '../lib/use-plugin-panels.ts';

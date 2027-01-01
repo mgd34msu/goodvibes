@@ -23,8 +23,8 @@ import {
 import { DATE_LANGUAGE, firstChars, type RoomMessage, type RoomRecord } from '@goodvibes/contracts';
 import { dayOrTime, oneLine } from './modals/mail.ts';
 import { openChatOfAgent, type OpenChatActions } from './open-chat.ts';
-import { copyText, headed, KeptRows } from './page-parts.ts';
-import { PagedRows, READ_AHEAD } from './paged-rows.ts';
+import { copyText, headed, KeptRows } from './page-components.ts';
+import { PagedRows, READ_AHEAD } from './paged-list.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { getActiveSession, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';
 

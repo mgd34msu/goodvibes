@@ -1,7 +1,7 @@
 import { redactLocalText } from '@goodvibes/redaction';
 import type { DnsLookupFn } from '@goodvibes/sandbox';
 import type { CloudflareAccessJwtVerifier } from './access-client.ts';
-import { cameUpSince, noting } from './begun.ts';
+import { cameUpSince, noting } from './pending-resources.ts';
 import { CloudflareApiClient } from './client.ts';
 import {
   CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY,
@@ -11,9 +11,9 @@ import {
   CLOUDFLARE_WORKER_OPERATOR_TOKEN_KEY,
 } from './constants.ts';
 import { discoverAccounts, resolveZone } from './discovery.ts';
-import { deleteEarlierKey, earlierKeys } from './earlier-keys.ts';
+import { deleteEarlierKey, earlierKeys } from './stale-tokens.ts';
 import { assertCloudflareSlug, cleanString } from './hostnames.ts';
-import { freeKeyName, makeKey, onlyNew } from './make.ts';
+import { freeKeyName, makeKey, onlyNew } from './idempotent-create.ts';
 import { type OperationalTokenStore, operationalTokenSignature } from './operational-token-record.ts';
 import type { CloudflareStateStore } from './provisioned.ts';
 import type { ProvisionRollbackTracker } from './resources.ts';

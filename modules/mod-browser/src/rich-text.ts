@@ -1,7 +1,7 @@
 import { withinLimit } from '@goodvibes/sandbox';
 import type { CdpSessionClient } from './cdp-client.ts';
 import type { BrowserControllerHost, FrameAddress } from './controller-host.ts';
-import { PageBoxOpenError } from './page-box.ts';
+import { PageBoxOpenError } from './page-dialog.ts';
 import { FIND_ELEMENT_DEEP_HELPER, keyPressEvent, RICH_FIELD_OF_HELPER } from './snapshot.ts';
 
 /** The browser tells a page of a new selection with the next picture it draws. A page that isn't drawn is not waited for. */

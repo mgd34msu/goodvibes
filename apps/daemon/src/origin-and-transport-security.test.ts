@@ -10,7 +10,7 @@ import type { AgentDriver, DriverMcpServerSpec, DriverSessionOptions } from '@go
 import { describeSummary, NativeAgentDriver, ProviderHttpError, type CompactableMessage } from '@goodvibes/driver-native';
 import { isoTime, SqliteDecisionLog } from '@goodvibes/judgment';
 import { addSummary } from './conversation-summary.ts';
-import { packPiece } from './left-chat.ts';
+import { packPiece } from './compacted-messages.ts';
 import { isValidWildcardOriginPattern, ownBrowserOrigins, startDaemon } from './server.ts';
 
 /** Let a waiting Telegram message from an account that is not added through to a session. */

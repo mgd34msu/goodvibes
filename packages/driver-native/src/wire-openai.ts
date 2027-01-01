@@ -1,6 +1,6 @@
 /** Asks a model in OpenAI's format, at the one of its two addresses where the model answers. */
-import { isNoSuchAddress, otherWay, sendsTo, type Way } from './openai-ways.ts';
-import type { AskedLevel, ListedThinking } from './listed-thinking.ts';
+import { isNoSuchAddress, otherWay, sendsTo, type Way } from './openai-endpoints.ts';
+import type { AskedLevel, ListedThinking } from './thinking-capabilities.ts';
 import { providerName } from './provider-error.ts';
 import { ProviderHttpError } from './retry.ts';
 import { forgetTakenLevels, levelFor, noteOnLevel } from './thinking-levels.ts';
@@ -8,7 +8,7 @@ import { callOpenAiCompatible, forgetStreamOptions } from './wire-openai-chat.ts
 import { callOpenAiResponses, forgetRefusedParts, type ResponsesOptions } from './wire-openai-responses.ts';
 import { forgetRefusalsOfTools, withoutFinder } from './tools-on-demand.ts';
 import { stripProviderPrefix, type ParsedLlmResponse } from './wire-shared.ts';
-import { forgetRefusedWishes } from './wished-fields.ts';
+import { forgetRefusedWishes } from './sampling-options.ts';
 
 type Request = Parameters<typeof callOpenAiResponses>;
 

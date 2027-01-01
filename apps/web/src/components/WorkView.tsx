@@ -6,22 +6,22 @@ import {
   type ChangeableContract, type ClientRuntimeState, type ContractChange as ContractChangeInput, type ContractTask, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
-import { listedAgents } from '@goodvibes/client-runtime/agents-at-work';
+import { listedAgents } from '@goodvibes/client-runtime/agent-list';
 import { beforeQuestions, firstChars, mayCall, type ApprovalAnswer, type ApprovalScope, type DriverId } from '@goodvibes/contracts';
 import { refreshList, type ListPage } from '@goodvibes/contracts/paged-list';
-import { useAskedTab } from '../lib/use-asked-for.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
+import { useAskedTab } from '../lib/use-navigation-target.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { useOtherMachines, useOutsideAgents } from '../lib/machines.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { projectPlaces, useProjectOfForm } from '../lib/project-of-form.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { projectPlaces, useProjectOfForm } from '../lib/form-project.ts';
 import { mayDoEverything, pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useIsShown, useIsThere, useOnNew } from '../lib/use-on-change.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
-import { useWayToCard } from '../lib/way-to-card.ts';
+import { useWayToCard } from '../lib/scroll-to-card.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
 import {
   parseWorkApprovalParams,
@@ -38,7 +38,7 @@ import { AutomationView } from './AutomationView.tsx';
 import { ContractChange } from './ContractChange.tsx';
 import { ContractTasks, type TaskChange } from './ContractTasks.tsx';
 import { DeletedPaths } from './DeletedPaths.tsx';
-import { ListParts } from './ListParts.tsx';
+import { VirtualList } from './VirtualList.tsx';
 import { OutboxList } from './OutboxList.tsx';
 import { ProgramChoice } from './ProgramChoice.tsx';
 import { ProjectSelect } from './ProjectSelect.tsx';
@@ -77,14 +77,14 @@ const ChatRows = memo(function ChatRows({ chats, onSelect }: {
 }) {
   return (
     <div className="gv-long-list">
-      <ListParts rows={chats}>
+      <VirtualList rows={chats}>
         {(chat) => (
           <button type="button" className="gv-nav-item" data-row={chat.id} onClick={() => onSelect(chat.id)}>
             <span style={{ minWidth: 0 }}>{chat.title}</span>
             <span className="gv-pill">{nameOfProgram(chat.driverId)} · {stateWords(chat.status)}</span>
           </button>
         )}
-      </ListParts>
+      </VirtualList>
     </div>
   );
 });

@@ -1,7 +1,7 @@
 /** Reads one Office file in a thread of its own, which can be ended when nobody waits for its text any more. */
 import { closeSync, fstatSync, openSync, readSync, writeSync } from 'node:fs';
 import { crc32, createInflateRaw } from 'node:zlib';
-import { inBackground } from '@goodvibes/sandbox/in-thread';
+import { inBackground } from '@goodvibes/sandbox/worker-thread-state';
 import { DamagedDocument, partsOf, type FileParts } from './archive.ts';
 import { officeTextPieces } from './office-text.ts';
 import type { OfficeKind } from './office.ts';

@@ -40,11 +40,11 @@ import {
   type RememberedRule,
   type RuleWarning,
 } from './policy-types.ts';
-import { isKeptAsWhole, sameThing, type KeptAnswer } from './kept-answers.ts';
+import { isKeptAsWhole, sameThing, type KeptAnswer } from './approval-scope.ts';
 import { hasMalformedRawInputCommands } from './product-reach.ts';
 import { matchRulesFromList, validateAllowPathPrefix, workspaceRootsMatch } from './remembered-rules.ts';
 import { checkNeverRunAside, checkNeverRunWithPatterns, evaluatePolicyRequest } from './policy-gate-eval.ts';
-import { remembering } from './shell-ast/remembered.ts';
+import { remembering } from './shell-ast/judgment-cache.ts';
 
 const YOUR_NEVER_RUN = 'your never-run rule';
 

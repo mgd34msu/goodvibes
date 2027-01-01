@@ -115,12 +115,12 @@ export {
   type TurnInputParty,
 } from './product-reach.ts';
 export { inputWithPaths, ownsItsInput, walkInput, type CallOfTool } from './tool-input.ts';
-export { changeLeftOut } from './unchanged-calls.ts';
+export { changeLeftOut } from './hook-change-filter.ts';
 export {
   parseSearchPath,
   pathRunsByItself,
   writesRunByItself,
-} from './run-by-itself.ts';
+} from './autorun-files.ts';
 export {
   ExposureTracker,
   type ConversationExposure,
@@ -195,8 +195,8 @@ export {
   pathMatchesSensitivePattern,
 } from './command-expansion.ts';
 
-export { keptAnswerFor, type KeptAnswer } from './kept-answers.ts';
+export { keptAnswerFor, type KeptAnswer } from './approval-scope.ts';
 export { givenNote, PolicyGate } from './policy-gate.ts';
 export { isRelativePath, signInTheWay } from './remembered-rules.ts';
 export { runsOnAnotherMachine } from './policy-gate-eval.ts';
-export { remarkOnRule } from './rule-remarks.ts';
+export { remarkOnRule } from './rule-warnings.ts';

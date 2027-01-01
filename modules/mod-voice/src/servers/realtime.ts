@@ -16,7 +16,7 @@ import { PCM_RATE } from '@goodvibes/contracts/wav';
 import { SILENCE_MS } from '@goodvibes/sandbox';
 import { listIn } from '../providers/voice-lists.ts';
 import { belowVersion } from './openai-like.ts';
-import type { ServerAt } from './kinds.ts';
+import type { ServerAt } from './server-kinds.ts';
 
 const SENT_RATE = 24_000;
 /** From how sure it has to be that it hears a voice, and how much from before the first word belongs to it: what OpenAI takes when nothing is said. */

@@ -6,12 +6,12 @@ import {
   oneCalendarText, passwordHelp, REMOVING_CALENDAR, syncCalendar, syncedText, syncFeed, turnCalendar, type AccountCalendar, type CalendarAccount, type CalendarAccountDraft,
   type CalendarFeed, type Calendars, type CalendarSyncState, type CalendarWithoutAccount, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
-import type { Asker } from '../lib/asking-in-turn.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
-import { countOf } from '../lib/readings.ts';
+import type { Asker } from '../lib/sequential-passkey.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
+import { countOf } from '../lib/use-readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
-import { ChangeButton, ConnectedRow, toFormOf } from './ConnectedRow.tsx';
+import { ChangeButton, ConnectedAccountRow, toFormOf } from './ConnectedAccountRow.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
@@ -189,7 +189,7 @@ export function CalendarSources({ client, changes, accounts, withoutAccount, fee
       {isChange && <button type="button" className="gv-btn" onClick={() => setAccount(EMPTY_CALENDAR_ACCOUNT)}>Cancel</button>}
       {accounts.map((acc) => (
         <Fragment key={acc.id}>
-          <ConnectedRow name={acc.label} detail={`${CALENDAR_PROVIDERS[acc.provider]} · ${acc.emailOrUser}`} {...standing(acc)}>
+          <ConnectedAccountRow name={acc.label} detail={`${CALENDAR_PROVIDERS[acc.provider]} · ${acc.emailOrUser}`} {...standing(acc)}>
             <ChangeButton
               name={acc.label}
               hasServer={acc.provider === 'caldav'}
@@ -202,15 +202,15 @@ export function CalendarSources({ client, changes, accounts, withoutAccount, fee
             <button type="button" className="gv-icon-btn" title="Remove" aria-label={`Remove ${acc.label}`} onClick={() => setToDisconnect(acc)}>
               <Trash2 size={12} />
             </button>
-          </ConnectedRow>
+          </ConnectedAccountRow>
           {calendarsOf(acc)}
         </Fragment>
       ))}
       {withoutAccount.map((from) => (
         <Fragment key={from.provider}>
-          <ConnectedRow name={nameOf(from)} detail="set up in the settings" {...standing(from)}>
+          <ConnectedAccountRow name={nameOf(from)} detail="set up in the settings" {...standing(from)}>
             <button type="button" className="gv-btn" aria-label={`Sync ${nameOf(from)}`} onClick={() => sync(from)}>Sync</button>
-          </ConnectedRow>
+          </ConnectedAccountRow>
           {calendarsOf(from)}
         </Fragment>
       ))}
@@ -248,7 +248,7 @@ export function CalendarSources({ client, changes, accounts, withoutAccount, fee
         Follow Feed
       </button>
       {feeds.map((followed) => (
-        <ConnectedRow key={followed.id} name={followed.label} detail={followed.maskedUrl} {...standing(followed)}>
+        <ConnectedAccountRow key={followed.id} name={followed.label} detail={followed.maskedUrl} {...standing(followed)}>
           <button
             type="button"
             className="gv-btn"
@@ -260,7 +260,7 @@ export function CalendarSources({ client, changes, accounts, withoutAccount, fee
           <button type="button" className="gv-icon-btn" title="Stop following" aria-label={`Stop following ${followed.label}`} onClick={() => setToRemove(followed)}>
             <Trash2 size={12} />
           </button>
-        </ConnectedRow>
+        </ConnectedAccountRow>
       ))}
 
       <div className="gv-section-label" data-testid="calendar-import-ics-panel">Import a Calendar File</div>

@@ -3,14 +3,14 @@ import { useState } from 'react';
 import { Bell } from 'lucide-react';
 import { typedSecret } from '@goodvibes/contracts';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import { usePlaceState } from '../lib/page-place.ts';
-import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
-import { useAct } from '../lib/use-act.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
+import { useAct } from '../lib/use-action.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
-import { Fold } from './Fold.tsx';
+import { Collapsible } from './Collapsible.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SecretInput } from './SecretInput.tsx';
 
 const STORED = { apple: 'push.apns.privateKey', google: 'push.fcm.serviceAccountJson' } as const;
@@ -76,7 +76,7 @@ export function PhonePushKeys({ client, call, isConnected, changes, devices, onN
   });
 
   return (
-    <Fold
+    <Collapsible
       name="places.pushKeys"
       className="gv-card"
       data-testid="phone-push-keys"
@@ -86,7 +86,7 @@ export function PhonePushKeys({ client, call, isConnected, changes, devices, onN
         <div className="gv-muted" style={SMALL}>
           The web app on a phone needs none of this: switch its notifications on under Phone. The keys are stored encrypted, and you can delete them under Keys and Passwords.
         </div>
-        {readings['stored'] && <ReadingLine reading={readings['stored']} what="The names of the saved keys" onLoad={() => void readStored({ isByPerson: true })} />}
+        {readings['stored'] && <LoadStatusLine reading={readings['stored']} what="The names of the saved keys" onLoad={() => void readStored({ isByPerson: true })} />}
 
         <div className="gv-section-label">Through Apple{stored.has(STORED.apple) ? ' (a key is saved)' : ''}</div>
         <Field label="Team ID" help="10 letters and digits.">
@@ -141,6 +141,6 @@ export function PhonePushKeys({ client, call, isConnected, changes, devices, onN
           <button type="button" className="gv-btn" disabled={isOff || !device || !address.trim()} onClick={() => void addAddress()}>Send them there too</button>
         </div>
       </div>
-    </Fold>
+    </Collapsible>
   );
 }

@@ -4,7 +4,7 @@ import {
   type BegunCommit, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import type { CommitOutcome, CommitRun, CommitState, StageResult } from '@goodvibes/contracts';
-import { COMMITS } from './kept-names.ts';
+import { COMMITS } from './storage-keys.ts';
 import { errMsg } from './rpc-helpers.ts';
 import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
 import { unwrapStepUpRawClient } from './step-up-rpc.ts';

@@ -24,7 +24,7 @@ import {
 
 const NOT_THERE = 'Use `glob` to locate the exact path in the workspace.';
 
-/** The part that runs on the other computer. Texts are decoded, cut and counted as `file-text.ts` and `large-files.ts` of the tools do it. */
+/** The part that runs on the other computer. Texts are decoded, cut and counted as `file-text.ts` and `large-file-reader.ts` of the tools do it. */
 export const PYTHON_SSH_FILES = String.raw`
 PIECE = 1024 * 1024
 CONTROLS = re.compile(rb"[\x01-\x08\x0e-\x1a\x1c-\x1f]")
@@ -79,7 +79,7 @@ def look_through(disk):
   return walk
 
 def other_names(path, file=None, asked_at=None):
-  # What else a file is called in the workspace (hard links), as "other-names.ts" of the sandbox finds it.
+  # What else a file is called in the workspace (hard links), as "hard-links.ts" of the sandbox finds it.
   file = file or looked_at(path)
   if not file or not stat.S_ISREG(file.st_mode) or file.st_nlink < 2:
     return []

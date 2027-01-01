@@ -35,7 +35,7 @@ import {
   cleanValue,
   cleanValueInSteps,
   cleanWithFiles,
-} from './clean-messages.ts';
+} from './export-redaction.ts';
 import { resolveRpcAuthPolicy } from './rpc-auth-policy.ts';
 
 export type ResolvedAuthSource = 'token' | 'continuation' | 'cloudflare-jwt' | 'share-link' | 'oidc';

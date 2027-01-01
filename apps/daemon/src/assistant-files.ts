@@ -11,14 +11,14 @@ import { basename, dirname, join, relative } from 'node:path';
 import {
   ASSISTANT_CHAT_ID, eventWithFiles, type AssistantCopy, type AttachmentRecord, type EventEnvelope, type SessionEvent,
 } from '@goodvibes/contracts';
-import { unfinishedPath } from '@goodvibes/documents/whole-files';
+import { unfinishedPath } from '@goodvibes/documents/atomic-files';
 import { CLOCK_WAS_SET_MS, groupTimeOf, moveOf, setForwardBy, type GroupTime } from '@goodvibes/kernel';
 import type { AssistantStore, LiveKind, LiveRows, StoreClock } from '@goodvibes/mod-assistant';
 import { assistantFolder, escapesRelative, hasUnfinishedName, realPath, removeIfUnfinished, removeTree, unfinishedName } from '@goodvibes/sandbox';
 import { filesOf } from './assistant-chat-copy.ts';
 import { attachmentFilesDir } from './attachment-files.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { heldFilePath, keepWholeFile, letGoOfFile, SEEN_PREFIX } from './seen-files.ts';
+import { heldFilePath, keepWholeFile, letGoOfFile, SEEN_PREFIX } from './tool-output-files.ts';
 
 const FILE = 'file';
 const PIECE = 'piece';

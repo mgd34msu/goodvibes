@@ -17,15 +17,15 @@ import {
 import type { SpeechVoice, SpeechVoices } from '@goodvibes/contracts';
 import { speechLanguage } from '@goodvibes/contracts/speech-language';
 import { languageOfTag } from '@goodvibes/contracts/text-language';
-import { useChangesOf } from '../lib/changes.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { useChangesOf } from '../lib/use-changes.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
 import { AS_TYPED } from './FormField.tsx';
-import { ListParts } from './ListParts.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { VirtualList } from './VirtualList.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SpeechServices } from './SpeechServices.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 
 interface VoiceRow extends SpeechVoice {
   readonly id: string;
@@ -112,7 +112,7 @@ export function VoiceChooser({ client, call, isConnected, onNotify, value, unset
   };
 
   if (readings['services']?.isOff) {
-    return <SwitchedOff client={client} call={call} moduleId={VOICE_MODULE} onOn={() => load({ isByPerson: true })} onError={tellError}>{SPEECH_WORDS.isOff}</SwitchedOff>;
+    return <ModuleOffNotice client={client} call={call} moduleId={VOICE_MODULE} onOn={() => load({ isByPerson: true })} onError={tellError}>{SPEECH_WORDS.isOff}</ModuleOffNotice>;
   }
 
   const hearButton = (service: string, voice: SpeechVoice) => {
@@ -174,7 +174,7 @@ export function VoiceChooser({ client, call, isConnected, onNotify, value, unset
           </span>
         </div>
       )}
-      <ReadingLine reading={readings['services']} what="The speech services" onLoad={() => load({ isByPerson: true })} />
+      <LoadStatusLine reading={readings['services']} what="The speech services" onLoad={() => load({ isByPerson: true })} />
       {services && ready.length === 0 && (
         <>
           <div className="gv-muted">{WORDS.noService}</div>
@@ -210,8 +210,8 @@ export function VoiceChooser({ client, call, isConnected, onNotify, value, unset
             {found.map(({ service, rows }) => (
               <div key={service}>
                 {ready.length > 1 && <div className="gv-section-label">{nameOf(service)}</div>}
-                {!lists[service] && <ReadingLine reading={readings[service]} what={`The voices of ${nameOf(service)}`} onLoad={() => load({ isByPerson: true })} />}
-                <ListParts rows={rows}>{(voice) => row(service, voice)}</ListParts>
+                {!lists[service] && <LoadStatusLine reading={readings[service]} what={`The voices of ${nameOf(service)}`} onLoad={() => load({ isByPerson: true })} />}
+                <VirtualList rows={rows}>{(voice) => row(service, voice)}</VirtualList>
                 {!wanted && lists[service]?.areAll === false && rows.length === 0 && (
                   <div className="gv-muted" style={{ fontSize: 12 }}>{nameOf(service)} doesn't say which voices it has. Type the name of one.</div>
                 )}

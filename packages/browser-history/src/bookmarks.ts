@@ -4,7 +4,7 @@ import { KeptInMemory } from '@goodvibes/sandbox';
 import { openBrowserFile } from './database.ts';
 import { parsePlist, type PlistValue } from './plist.ts';
 import type { BrowserFamily } from './profiles.ts';
-import { fromCocoa, fromWebkit } from './times.ts';
+import { fromCocoa, fromWebkit } from './browser-timestamps.ts';
 
 export interface Bookmark {
   readonly url: string;

@@ -1,6 +1,6 @@
 /** The thread that waits for what programs start on macOS: some processes run for less than a millisecond, and GoodVibes itself may be busy then. */
 import { dlopen, FFIType } from 'bun:ffi';
-import { BEGUN, ForkWatch, SENT, type Beginning } from './mac-forks.ts';
+import { BEGUN, ForkWatch, SENT, type Beginning } from './mac-fork-watch.ts';
 
 /** After `begin`, each does what `ForkWatch` does under its name; `look` is its `noteLook`. */
 export type ForkMessage =

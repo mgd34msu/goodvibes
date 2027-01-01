@@ -13,7 +13,7 @@ import {
   type UpdateWay,
 } from '@goodvibes/driver-core';
 import { antigravitySetupEnvironment } from './environment.ts';
-import { AntigravityOwnCopy, offeredAntigravity, type AntigravityStarter } from './own-copy.ts';
+import { AntigravityOwnCopy, offeredAntigravity, type AntigravityStarter } from './managed-install.ts';
 import { isAntigravityAtLeast, MIN_ANTIGRAVITY_ACP_VERSION, parseAntigravityVersion } from './version.ts';
 
 /** `agy` is asked before each conversation until it has answered once, so a slow one is not waited for. */

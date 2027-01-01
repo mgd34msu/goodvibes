@@ -26,8 +26,8 @@ import {
 } from '@goodvibes/kernel';
 import { doAtOnce, isDiskFull, rest, withReason } from '@goodvibes/sandbox';
 import type { ReadImage } from '@goodvibes/tools-core';
-import { leftFor, packLeaving, packPiece, type LeftChat, type LeftModel } from './left-chat.ts';
-import { messagesOfModel } from './messages-of-model.ts';
+import { leftFor, packLeaving, packPiece, type LeftChat, type LeftModel } from './compacted-messages.ts';
+import { messagesOfModel } from './legacy-summary-messages.ts';
 import { keepConversation } from './model-conversation.ts';
 
 /** Messages of a session, on every branch, in their order. */

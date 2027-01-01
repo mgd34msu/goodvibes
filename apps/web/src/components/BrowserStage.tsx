@@ -1,9 +1,9 @@
 /** The picture of a page in the browser, in which the user clicks, types and scrolls as in the page itself. */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type ReactNode, type RefObject } from 'react';
 import type { BrowserAct, BrowserState, MouseButton, PageRect, TextPlace } from '@goodvibes/contracts/browser-view';
-import type { ShownPicture } from '@goodvibes/client-runtime/page-look';
-import type { WebLook } from '../lib/page-looks.ts';
-import { actsOfChange, actsOfKey, heldKeys, keyboardFor } from '../lib/page-typing.ts';
+import type { ShownPicture } from '@goodvibes/client-runtime/browser-page-view';
+import type { WebLook } from '../lib/browser-view-state.ts';
+import { actsOfChange, actsOfKey, heldKeys, keyboardFor } from '../lib/page-key-events.ts';
 import { useTouch } from '../lib/touch-keyboard.ts';
 
 const BUTTONS: readonly MouseButton[] = ['left', 'middle', 'right', 'back', 'forward'];

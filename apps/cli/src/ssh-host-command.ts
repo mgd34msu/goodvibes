@@ -4,7 +4,7 @@ import { sshHostKeyHelp, type SshRun } from '@goodvibes/contracts/ssh-runs';
 import { endAsInterrupted, endSignals } from '@goodvibes/sandbox/program-end';
 import { RemoteCommandError } from './ssh-commands.ts';
 import { stripAllAnsi } from './tui/ansi-sanitize.ts';
-import { PieceText, type CommandStarter } from './typed-command.ts';
+import { PieceText, type CommandStarter } from './shell-command-runner.ts';
 
 /** What can be done about the key of a host. */
 const UNDER_SSH_HOSTS = 'You can do something about that in the app under SSH Hosts, which /ssh opens in the terminal app.';

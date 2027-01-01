@@ -3,12 +3,12 @@ import { readdirSync, renameSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { KeptOfChat } from '@goodvibes/client-runtime';
 import { isProcessRunning, processName } from '@goodvibes/sandbox';
-import { privateFile, privateFolder, remove, type FilesBeside, type Steps } from '../files-beside.ts';
+import { privateFile, privateFolder, remove, type FilesBeside, type Steps } from '../async-file-writer.ts';
 import { readRegularPrivateFile } from '../private-state-file.ts';
 import type { UnansweredMessage } from '../send-message.ts';
 import { isSamePaste, tokensIn, type ComposerDraft, type PasteBlock } from './composer.ts';
 import { readImageBlock } from './draft-images.ts';
-import type { EnteredLine } from './entered-lines.ts';
+import type { EnteredLine } from './input-line-queue.ts';
 import { readUnanswered } from './work-tree.ts';
 
 export interface UnsentText {

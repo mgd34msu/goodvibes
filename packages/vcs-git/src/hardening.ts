@@ -5,7 +5,7 @@ import {
   escapesRelative, everyGitSetting, freeMemory, isGitDir, isGitFolderOf, isOwnWorktreeSetting, isWithoutSystemGitSettings, lineFor, realPath, tooManyLinks, withoutHook,
   withoutPersonalHooks,
 } from '@goodvibes/sandbox';
-import { isClosed } from './closed-places.ts';
+import { isClosed } from './protected-paths.ts';
 import { fileStamp, isSettled, readSubmodules, type HashSize, type Submodules } from './index-file.ts';
 
 /** A path fits into this, and nothing else stands in these files. */

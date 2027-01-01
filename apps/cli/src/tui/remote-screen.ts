@@ -40,7 +40,7 @@ import {
   readOwnAddresses,
   removeOwnAddress,
   type OwnAddress,
-} from '@goodvibes/client-runtime/own-addresses';
+} from '@goodvibes/client-runtime/reverse-proxy-addresses';
 import {
   aboutEndingAccessKey,
   aboutRemovingPasskey,
@@ -59,11 +59,11 @@ import {
   type AccessKey,
   type MadeAccessKey,
   type Passkey,
-} from '@goodvibes/client-runtime/own-keys';
+} from '@goodvibes/client-runtime/passkeys-and-access-keys';
 import { DATE_LANGUAGE, unrefTimer, type LentDevice } from '@goodvibes/contracts';
 import { withModule } from './modal-keys/loaders.ts';
 import { failedNotice } from './modals/notice.ts';
-import { askFirst, copyText, headed } from './page-parts.ts';
+import { askFirst, copyText, headed } from './page-components.ts';
 import { PagesScreen, type ChangeKind, type View as PagesView } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 

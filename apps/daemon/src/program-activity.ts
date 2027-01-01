@@ -6,7 +6,7 @@ import { sameProgram, unrefTimer, type ProgramActivity, type ProgramRef, type Se
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type { ActiveDriverSessionEntry } from './daemon-context.ts';
-import type { FinishedTurns } from './finished-turns.ts';
+import type { FinishedTurns } from './conversation-completion.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { programAsking } from './turn-driver.ts';
 

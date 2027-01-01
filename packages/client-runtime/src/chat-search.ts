@@ -1,8 +1,8 @@
 /** The search over all chats, as every client asks for it and says what came. */
 import { firstChars, shownMessage, type FoundChat, type FoundChats, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
-import { StoppedCallError } from './answered-call.ts';
+import { StoppedCallError } from './rpc-call-liveness.ts';
 import type { GoodVibesClient } from './client.ts';
-import { whyNotDone } from './not-reached.ts';
+import { whyNotDone } from './connection-errors.ts';
 
 /** What a service that doesn't count by chat answers. */
 interface FoundMessages {

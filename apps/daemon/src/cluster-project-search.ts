@@ -6,7 +6,7 @@ import { orAborted } from '@goodvibes/driver-core';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type { DaemonContext } from './daemon-context.ts';
 import { describeProjectHere, findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
-import { ANSWER_MS, machineName, MeshAsker, type MeshEnvelope } from './mesh-asker.ts';
+import { ANSWER_MS, machineName, MeshAsker, type MeshEnvelope } from './mesh-request-client.ts';
 
 const ASK_KIND = 'project.ask';
 /** Machines with an earlier version than this one say nothing when they are asked. */

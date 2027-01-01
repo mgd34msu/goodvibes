@@ -1,7 +1,7 @@
 import { closeSync, existsSync, fstatSync, statSync } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
 import { TO_READ, writeWholeIn, type HeldFolder } from '@goodvibes/sandbox';
-import { inOwnFolder, isNoFolder, openOwnFolder, readFileIn } from './own-folder.ts';
+import { inOwnFolder, isNoFolder, openOwnFolder, readFileIn } from './managed-folders.ts';
 
 export interface AntigravityProfilePaths {
   readonly profileDir: string;

@@ -4,20 +4,20 @@ import { ShieldCheck } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { UserWorkspaceRole } from '@goodvibes/contracts';
 import { isLoopbackHostName, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { isUpToDate, useReadings } from '../lib/readings.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
-import { useAct } from '../lib/use-act.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { isUpToDate, useReadings } from '../lib/use-readings.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
-import { Fold } from './Fold.tsx';
+import { Collapsible } from './Collapsible.tsx';
 import { AS_TYPED, Field, WARNING } from './FormField.tsx';
-import { ListEnd } from './ListEnd.tsx';
+import { LoadMore } from './LoadMore.tsx';
 import type { OidcStatusSnapshot } from './OidcSsoControls.tsx';
 import { StepUpVerificationModal } from './Overlays.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SecretInput } from './SecretInput.tsx';
 
 const ROLES: ReadonlyArray<readonly [UserWorkspaceRole, string]> = [
@@ -200,7 +200,7 @@ export function OidcAdminPanel({ client, connected, onNotify }: {
         <div className="gv-muted" style={SMALL}>
           For your own OpenID Connect provider, such as Keycloak or Authentik. GoodVibes then opens in a browser with the account you have there.
         </div>
-        <ReadingLine reading={readings['status']} what="What is stored for this" onLoad={() => void load()} />
+        <LoadStatusLine reading={readings['status']} what="What is stored for this" onLoad={() => void load()} />
         {isUpToDate(readings['status']) && !status?.configured && <div className="gv-muted" style={SMALL}>Nothing is set up yet.</div>}
         <Field label="Address of the provider">{text('issuer', 'https://id.example.com')}</Field>
         <Field label="Client ID">{text('clientId')}</Field>
@@ -237,7 +237,7 @@ export function OidcAdminPanel({ client, connected, onNotify }: {
             {ROLES.map(([role, can]) => <option key={role} value={role}>{role}: {can}</option>)}
           </select>
         </Field>
-        <Fold name="oidc.more" title="By group, and more">
+        <Collapsible name="oidc.more" title="By group, and more">
           <div className="gv-dest-stack" style={{ gap: 10, marginTop: 8 }}>
             <Field label="Field in which the provider sends your groups">{text('roleClaim', 'groups')}</Field>
             <Field label="What each group can do" help={`One per line, as engineering=editor. There is ${ROLES.map(([role]) => role).join(', ')}.`}>
@@ -253,7 +253,7 @@ export function OidcAdminPanel({ client, connected, onNotify }: {
             <Field label="Only these projects" help="Their IDs with a comma between them. Empty means all.">{text('projectIds')}</Field>
             <Field label="Scopes to ask the provider for" help="Empty means openid, profile and email.">{text('scopes', 'openid, profile, email')}</Field>
           </div>
-        </Fold>
+        </Collapsible>
         <div className="gv-row-wrap">
           <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !isReady}>{isBusy ? 'Saving…' : 'Save'}</button>
           {status?.configured && <span className="gv-muted" style={SMALL}>A change here ends the sessions that were opened this way.</span>}
@@ -272,7 +272,7 @@ export function OidcAdminPanel({ client, connected, onNotify }: {
                 <button type="button" className="gv-btn" disabled={isOff} data-testid={`oidc-unrevoke-btn-${userId}`} onClick={() => void unblock(userId)}>Unblock</button>
               </div>
             ))}
-            <ListEnd shown={drawn} hasMore={drawn < blocked.length} onMore={() => setDrawn((now) => now + LIST_PAGE_ROWS)} />
+            <LoadMore shown={drawn} hasMore={drawn < blocked.length} onMore={() => setDrawn((now) => now + LIST_PAGE_ROWS)} />
           </div>
         )}
         <Field label="ID of an account to block" help='The one the provider gives it, called "sub" there.'>

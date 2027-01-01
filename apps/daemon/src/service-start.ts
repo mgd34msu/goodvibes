@@ -20,8 +20,8 @@ import {
 } from './lifecycle-marker.ts';
 import { logProblem } from './log-problem.ts';
 import { isStartCheck, ownCheckout, relaunchWhenUnwatched } from './relaunch.ts';
-import { START_AGAIN } from './supervised.ts';
-import { readPlan } from './whole-checkout.ts';
+import { START_AGAIN } from './supervisor-detection.ts';
+import { readPlan } from './checkout-integrity.ts';
 
 const BUNDLED_WATCH = '/$bunfs/root/apps/daemon/src/start-watch-worker-entry.js';
 
@@ -88,7 +88,7 @@ async function goBackWhenDue(dataDir: string, marker: LifecycleMarker, lock: Hel
   if (!marker.undoNext?.begun && failedStarts(marker, GOODVIBES_VERSION, Date.now()).length < CRASH_LOOP_FAILED_START_THRESHOLD) return false;
   let message: string | undefined;
   try {
-    message = await (await import('./going-back.ts')).goBackBeforeStart(dataDir, (why, work) => {
+    message = await (await import('./update-rollback.ts')).goBackBeforeStart(dataDir, (why, work) => {
       console.warn(`[goodvibes-daemon] ${why}`);
       lock.noteService('waiting', why);
       return endAfter(dataDir, work);

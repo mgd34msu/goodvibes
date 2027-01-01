@@ -2,7 +2,7 @@ import { posix } from 'node:path';
 import type { BundleRuntimeStatusEntry } from './bundle-activation.ts';
 import { validateBundleManifest, type BundleManifestV1 } from './bundles.ts';
 import { DEFAULT_ENTRY_CANDIDATES, isSafeRelativeEntry } from './confinement.ts';
-import { oldOneRuns } from './not-running.ts';
+import { oldOneRuns } from './not-running-reasons.ts';
 import type { ActivePluginRecord, PluginRuntimeState, PluginRuntimeStatus } from './schema-zod.ts';
 import {
   MAX_MANIFEST_BYTES,

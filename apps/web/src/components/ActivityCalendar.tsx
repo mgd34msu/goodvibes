@@ -3,7 +3,7 @@ import { useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type
 import {
   ACTIVITY_LEVELS, ACTIVITY_VIEW_NAMES, ACTIVITY_VIEWS, activityCalendar, type ActivityView, type JoinedActivity,
 } from '@goodvibes/client-runtime/usage-activity';
-import { usePlaceState } from '../lib/page-place.ts';
+import { usePlaceState } from '../lib/page-state.ts';
 import { useTouch } from '../lib/touch-keyboard.ts';
 
 const DAYS_IN_WEEK = 7;

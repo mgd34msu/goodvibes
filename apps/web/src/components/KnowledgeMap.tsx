@@ -2,11 +2,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Code2, Network } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { firstChars } from '@goodvibes/contracts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { isRead, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { isRead, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { KnowledgeEntry } from './KnowledgeEntry.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 /** Entries that are read at a time. */
 const ENTRIES_AT_A_TIME = 60;
@@ -313,7 +313,7 @@ export function KnowledgeMap(props: {
         </button>
       </div>
 
-      <ReadingLine reading={readings['map']} what="The entries of the map" onLoad={() => void loadGraph({ isByPerson: true })} />
+      <LoadStatusLine reading={readings['map']} what="The entries of the map" onLoad={() => void loadGraph({ isByPerson: true })} />
 
       {isUpToDate(readings['map']) && nodes.length === 0 && !found.query && !searchText ? (
         <div className="gv-muted" style={{ fontSize: 12 }}>

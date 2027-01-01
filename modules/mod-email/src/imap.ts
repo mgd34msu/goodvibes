@@ -4,7 +4,7 @@ import type * as tls from 'node:tls';
 import { readCharacters } from '@goodvibes/contracts';
 import { KeptInMemory, type DnsLookupFn } from '@goodvibes/sandbox';
 import { formatDecodedAddressHeader, replyAddresses, sanitizeInboundHeader } from './headers-and-attachments.ts';
-import { joinPieces } from './large-answers.ts';
+import { joinPieces } from './large-response.ts';
 import type { MissingText } from './mail-text.ts';
 import { decodeRfc2047 } from './mime.ts';
 import { setNamedIn, type createLineSocketReader, type ImapResponseChunk } from './pinned-transport.ts';

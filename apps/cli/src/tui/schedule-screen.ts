@@ -21,8 +21,8 @@ import {
 } from '@goodvibes/contracts';
 import { reloadList, shownItems, type InspectorModal } from './modal-keys/inspector-items.ts';
 import { doneNotice, failedNotice } from './modals/notice.ts';
-import { foundRows, projectPage, ROW_CHARS } from './page-parts.ts';
-import { PagedRows } from './paged-rows.ts';
+import { foundRows, projectPage, ROW_CHARS } from './page-components.ts';
+import { PagedRows } from './paged-list.ts';
 import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 

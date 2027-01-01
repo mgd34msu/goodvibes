@@ -6,7 +6,7 @@ import { entryOfKey, isThisComputer, type SharedList } from '@goodvibes/contract
 import { z } from 'zod';
 import type { CalendarAccountRecord } from './accounts.ts';
 import type { CalendarStore } from './index.ts';
-import type { SyncedCalendar } from './sync-marks.ts';
+import type { SyncedCalendar } from './sync-tokens.ts';
 
 const SharedAccountSchema = z.object({
   label: z.string(),

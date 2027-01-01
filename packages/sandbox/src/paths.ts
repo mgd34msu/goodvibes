@@ -4,7 +4,7 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { removeTreeSync } from './fs-safety.ts';
-import { assertLeadsWhereAdded } from './project-places.ts';
+import { assertLeadsWhereAdded } from './project-path-guard.ts';
 import { parseIpv4AnyForm, parseIpv6Hextets } from './ssrf.ts';
 
 function joinRawPath(base: string, tail: string): string {
@@ -771,7 +771,7 @@ export function listV4GoodVibesWorktreeRoots(
 }
 
 /**
- * Folders that hold the new files of running commands (`new-files.ts`), the one to use first.
+ * Folders that hold the new files of running commands (`new-file-staging.ts`), the one to use first.
  * `GOODVIBES_HOME` comes before `~/.goodvibes/v4`, as for everything else GoodVibes stores.
  */
 export function listStandInRoots(
@@ -791,7 +791,7 @@ export function listStandInRoots(
   return [...roots];
 }
 
-/** The `<folder>`s of running commands that lie on another disk (`folders-on-disk.ts`). */
+/** The `<folder>`s of running commands that lie on another disk (`disk-backed-folders.ts`). */
 export const standInsElsewhere = new Set<string>();
 
 /** True for what a running command has made (`new-files/<command>/<folder>/<name>` and below), not for the folders around it. */

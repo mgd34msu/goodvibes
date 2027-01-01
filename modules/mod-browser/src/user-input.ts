@@ -1,7 +1,7 @@
 /** What the user does in a page from one of the apps, as the browser takes it from a mouse, a finger and a keyboard. */
 import type { BrowserAct, HeldKeys, MouseButton } from '@goodvibes/contracts/browser-view';
 import type { CdpSessionClient } from './cdp-client.ts';
-import { PageBoxOpenError } from './page-box.ts';
+import { PageBoxOpenError } from './page-dialog.ts';
 
 const ALT = 1;
 const CTRL = 2;

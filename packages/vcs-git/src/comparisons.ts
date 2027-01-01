@@ -1,7 +1,7 @@
 import { accessSync, constants } from 'node:fs';
 import { join } from 'node:path';
 import { makeWorkFolder, realPath, removeTreeSync } from '@goodvibes/sandbox';
-import { isClosed } from './closed-places.ts';
+import { isClosed } from './protected-paths.ts';
 import { copyIndex, joinNames, listAllGit, listGit, look, nameText, placeOf } from './file-names.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import { execHardenedGit, isGitContained, type GitExecOptions } from './index.ts';

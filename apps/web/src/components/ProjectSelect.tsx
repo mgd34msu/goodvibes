@@ -1,4 +1,4 @@
-import type { FormPlace } from '../lib/project-of-form.ts';
+import type { FormPlace } from '../lib/form-project.ts';
 
 /** Says in a form where it goes, and lets another place be chosen. With one place there is nothing to say. */
 export function ProjectSelect({ label, places, value, otherwise, onChange }: {

@@ -1,6 +1,6 @@
 /** How other devices reach this computer, as both apps show and change it: pairing them, the relay, and what is paired. */
 import type { LentDevice } from '@goodvibes/contracts';
-import { neverLine } from '@goodvibes/contracts/lent-devices';
+import { neverLine } from '@goodvibes/contracts/agent-device-grants';
 import { isLoopbackHostName } from './host-address.ts';
 import type { ProgramRpcCall } from './program-models.ts';
 import { isUnknownMethod } from './rpc-error.ts';

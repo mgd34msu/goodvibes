@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { ProjectRemotes } from '@goodvibes/contracts';
-import { useReadingByItself, useReadings, type Reading, type WhyRead } from './readings.ts';
+import { useReadingByItself, useReadings, type Reading, type WhyRead } from './use-readings.ts';
 
 const NONE: ProjectRemotes = { repositories: [] };
 

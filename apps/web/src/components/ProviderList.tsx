@@ -1,7 +1,7 @@
 /** Every provider in Settings with the button for its key: those that are set up first, then the others. */
 import { useMemo, type Dispatch, type SetStateAction } from 'react';
 import { KeyRound } from 'lucide-react';
-import { keyHoldLine, keyHoldReason } from '@goodvibes/contracts/key-hold';
+import { keyHoldLine, keyHoldReason } from '@goodvibes/contracts/key-availability';
 import { keyPlaceLine, onlyMissing } from '@goodvibes/contracts/provider-settings';
 import { resolveProviderDisplayName } from './ModelPicker.tsx';
 import { ProviderForm } from './ProviderForm.tsx';

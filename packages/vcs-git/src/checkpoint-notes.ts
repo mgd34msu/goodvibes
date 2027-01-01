@@ -5,18 +5,18 @@ import { dirname, join } from 'node:path';
 import { openInPlace, Pace } from '@goodvibes/sandbox';
 import { z } from 'zod';
 import { isAtOrIn } from './checkpoints.ts';
-import { hashObjects, OwnBytesSchema, type OwnBytes } from './exact-files.ts';
+import { hashObjects, OwnBytesSchema, type OwnBytes } from './raw-file-blobs.ts';
 import { findNameBytes, folderOf, listAllGit, listGit, look, placeOf, readGit } from './file-names.ts';
 import { readFileSettings, type FileSettings } from './file-settings.ts';
-import { closedNamesIn, findIgnoreList } from './git-runs.ts';
+import { closedNamesIn, findIgnoreList } from './git-runner.ts';
 import { sharedGitFolder } from './hardening.ts';
-import { HeldFiles, readAndClose } from './held-files.ts';
+import { HeldFiles, readAndClose } from './file-handles.ts';
 import { execHardenedGit, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
 import { entriesOf, isRepositoryDir } from './nested-repositories.ts';
 import { addToIndex } from './sparse-checkout.ts';
 import { findInTree, FOLDER, SUBMODULE } from './tree-files.ts';
-import { whenAllEnded } from './when-all-ended.ts';
-import { storeCommit, storeObject, type Signature } from './without-git.ts';
+import { whenAllEnded } from './all-settled.ts';
+import { storeCommit, storeObject, type Signature } from './native-git-objects.ts';
 
 const NotesSchema = z.object({
   ignored: z.string(),

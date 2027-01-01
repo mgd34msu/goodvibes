@@ -1,10 +1,10 @@
 /** What a Word, Excel or PowerPoint file says, without its looks. Of a long one it comes piece by piece. */
 import { Archive, DamagedDocument, elementsOf, holdsNothing, LONGEST_PART, partsOf, type ArchiveOptions, type Keeps } from './archive.ts';
-import { blockText, BlockReader, linesOf, noteMark, type BlockOptions, type DocxBlock, type Remark } from './blocks.ts';
+import { blockText, BlockReader, linesOf, noteMark, type BlockOptions, type DocxBlock, type Remark } from './docx-blocks.ts';
 import { drawnIn } from './drawings.ts';
 import { shownTarget, targetOfFormula, withAddress } from './links.ts';
-import { numberStyle, shownNumber, type NumberStyle } from './numbers.ts';
-import { linksOf, mainPart, partsInOrder, relationsOf, targetsOf, type Relation } from './parts.ts';
+import { numberStyle, shownNumber, type NumberStyle } from './excel-number-format.ts';
+import { linksOf, mainPart, partsInOrder, relationsOf, targetsOf, type Relation } from './office-parts.ts';
 import { marksFor, placeMarks, type Place, type PlaceMarks, type SlideMarks } from './slide-numbers.ts';
 import { WordStyles } from './word-styles.ts';
 import { attribute, decodeXmlEntities, elementsIn, isOn, readXml, relationId, rootTag, withoutRawTexts, XmlReader } from './xml.ts';

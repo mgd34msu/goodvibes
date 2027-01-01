@@ -1,8 +1,8 @@
 /** The calendar as the apps show it: when events are, loading them, and what a person writes about one. */
 import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
-import { NO_TOKENS, signInWith, tokensProblem, type AccountTokens } from './account-tokens.ts';
-import type { Caller } from './large-files.ts';
-import { whyNotDone } from './not-reached.ts';
+import { NO_TOKENS, signInWith, tokensProblem, type AccountTokens } from './mail-oauth-fields.ts';
+import type { Caller } from './chunked-file-transfer.ts';
+import { whyNotDone } from './connection-errors.ts';
 
 /** The dates of an event as the calendar gives them. An all-day event runs from 00:00:00Z of its first date to 23:59:59Z of its last. */
 export interface EventDates {

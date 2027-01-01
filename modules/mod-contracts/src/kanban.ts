@@ -8,7 +8,7 @@ import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy'
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { redactValue } from '@goodvibes/redaction';
 import { MOD_CONTRACTS_MIGRATIONS } from './migrations.ts';
-import type { NoAnswer } from './no-answer.ts';
+import type { NoAnswer } from './missing-verdict.ts';
 import { triageInboundForgeItem } from './triage.ts';
 import { buildHostExportRedactionContext } from './types.ts';
 

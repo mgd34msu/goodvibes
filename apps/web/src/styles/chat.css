@@ -374,7 +374,7 @@ pre.gv-reply-note {
 .gv-markdown table { display: block; margin: 0 0 12px; overflow-x: auto; border-collapse: collapse; }
 .gv-markdown th, .gv-markdown td { padding: 6px 12px; border: 1px solid var(--line); text-align: left; }
 
-/* The parts of a very long text or block of code. What isn't drawn yet has the height it probably gets. While one is drawn, late-parts.tsx keeps the place. */
+/* The parts of a very long text or block of code. What isn't drawn yet has the height it probably gets. While one is drawn, virtualized-content.tsx keeps the place. */
 [data-holding] { overflow-anchor: none !important; }
 .gv-part { margin-bottom: 12px; }
 .gv-part.goes-on, .gv-part.goes-on > :last-child, .gv-part:last-child { margin-bottom: 0; }

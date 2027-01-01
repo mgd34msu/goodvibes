@@ -55,7 +55,7 @@ import {
 } from './auth-principals.ts';
 import { antigravity, claudeCode, codex, muse, openCode, type AccountDriversDeps } from './account-drivers.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
-import type { IntoReplies } from './into-replies.ts';
+import type { IntoReplies } from './mid-reply-messages.ts';
 import type { ContextEdits } from './model-conversation.ts';
 import type { ProgramActivities } from './program-activity.ts';
 import { DaemonAutoUpdater } from './auto-updater.ts';
@@ -77,7 +77,7 @@ export { isExecutionReservedHttpPath };
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { ProgramAccounts } from './program-accounts.ts';
 import { resolveDefaultRollbackTargets, resolveRuntimeBinaryPath } from './rollback-targets.ts';
-import { createDaemonShareAndRoomsService } from './share-and-rooms.ts';
+import { createDaemonShareAndRoomsService } from './share-links-and-rooms.ts';
 import { ownPrices } from './usage-history.ts';
 
 const acpRegistryByDriverRegistry = new WeakMap<DriverRegistry, DynamicAcpRegistry>();

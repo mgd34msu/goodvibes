@@ -9,10 +9,10 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import type { AccountRequest } from './api-attachments.ts';
-import { connectFormer, isSameMailbox, keepFormer, type Mailbox } from './former-accounts.ts';
+import { connectFormer, isSameMailbox, keepFormer, type Mailbox } from './removed-accounts.ts';
 import { parseRecipients } from './headers-and-attachments.ts';
 import { sendWithOutlook, type MailLine, type Sending } from './mail-handover.ts';
-import { dropWalks, MAIL_WALKS_DDL, openGap } from './mail-walks.ts';
+import { dropWalks, MAIL_WALKS_DDL, openGap } from './mailbox-backfill.ts';
 import type { OutgoingFile } from './mime.ts';
 import { buildContainedUrl, notAMailServer, orLost, pinnedEmailHttpsFetch, type MailRequestInit } from './pinned-transport.ts';
 
@@ -199,7 +199,7 @@ export function runSingleFlight<T>(
   });
 }
 
-/** `mod_email_former_accounts`: see former-accounts.ts. */
+/** `mod_email_former_accounts`: see removed-accounts.ts. */
 export const EMAIL_ACCOUNTS_DDL = `
   CREATE TABLE IF NOT EXISTS mod_email_accounts (
     id TEXT PRIMARY KEY,

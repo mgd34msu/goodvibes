@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { ASSISTANT_CHAT_ID, firstPart, shortTitle, unrefTimer, writtenOf, type Happened, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { DaemonLiveServices } from './daemon-context.ts';
-import { instructionAfter } from './own-reply.ts';
+import { instructionAfter } from './native-reply-options.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 
 export interface Chat {

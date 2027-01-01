@@ -6,7 +6,7 @@ import { closeSync, fstatSync, openSync, readdirSync, readFileSync } from 'node:
 import { join } from 'node:path';
 import { askLocalPort } from '@goodvibes/driver-core';
 import { TO_READ } from '@goodvibes/sandbox';
-import { readOwnFile } from './own-folder.ts';
+import { readOwnFile } from './managed-folders.ts';
 import type { AntigravityProfilePaths } from './profile.ts';
 
 const WAIT_LIMIT_MS = 10_000;

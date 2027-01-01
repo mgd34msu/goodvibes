@@ -10,8 +10,8 @@ import {
   isDiskFull, readServerAddress, removeTree, removeTreeSync, roomAndWhy, SILENCE_MS, STUCK_AFTER_MS, waitsForRoom, whatHelpsSsh, whyDiskFull, whyNoRoom, writeFileAtomic,
 } from '@goodvibes/sandbox';
 import { BootRollbackCoordinator, failedAgain, type BootReceipt, type UndoReason, type Undone } from './boot-rollback.ts';
-import { holdUntil, REST_AFTER_TRY } from './hold-until.ts';
-import { whatIsKept } from './kept-database.ts';
+import { holdUntil, REST_AFTER_TRY } from './startup-hold.ts';
+import { whatIsKept } from './database-downgrade.ts';
 import { logProblem } from './log-problem.ts';
 import {
   byHand,
@@ -25,7 +25,7 @@ import {
   UPDATE_FOLDER,
   type CheckoutVersion,
   type UpdatePlan,
-} from './whole-checkout.ts';
+} from './checkout-integrity.ts';
 
 export type { CheckoutVersion };
 

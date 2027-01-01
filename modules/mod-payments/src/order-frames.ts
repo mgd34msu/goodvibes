@@ -1,7 +1,7 @@
 /** The frames of a page when an order is sent from it: where the button may lie, which total they show, and which of them can answer. */
 import { sameRegistrableDomain } from '@goodvibes/policy';
 import type { CheckoutAsk, CheckoutFrame, CheckoutFrames } from './fill-card.ts';
-import type { BankPlace, OtherPlace, SentOrder, StrangerPlace } from './order-answer.ts';
+import type { BankPlace, OtherPlace, SentOrder, StrangerPlace } from './order-result.ts';
 import { isAmongPayees, paymentServiceAt, receiverOf, secureHost, siteOf, type CardReceiver, type FrameOnPage } from './payment-services.ts';
 import type { TermsReading } from './terms-check.ts';
 

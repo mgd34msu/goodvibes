@@ -5,10 +5,10 @@ import { mediaTypeOf } from '@goodvibes/documents/pictures';
 import { doInSteps, roomForGrowing } from '@goodvibes/sandbox';
 import { textToShow } from './file-text.ts';
 import type { ToolRunOutput } from './index.ts';
-import { inThread, SMALL_BYTES } from './large-work.ts';
+import { inThread, SMALL_BYTES } from './worker-offload.ts';
 import type { CallProgress } from './mcp/progress.ts';
 import { pageText } from './page-text.ts';
-import { HEAD_BYTES } from './shown-file.ts';
+import { HEAD_BYTES } from './file-read-output.ts';
 import { MAX_READ_OUTPUT_CHARS } from './text-lines.ts';
 
 export interface PageInput {

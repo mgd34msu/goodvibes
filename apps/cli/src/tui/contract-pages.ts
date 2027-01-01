@@ -19,7 +19,7 @@ import {
 import type { AttemptSteps } from './attempt-screen.ts';
 import type { ContractChangeScreen } from './contract-change.ts';
 import { doneNotice, markFor } from './modals/notice.ts';
-import { askFirst } from './page-parts.ts';
+import { askFirst } from './page-components.ts';
 import { PagesScreen, stillDoing, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import type { TuiSessionState } from './tui-state.ts';
 

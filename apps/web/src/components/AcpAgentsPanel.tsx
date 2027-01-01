@@ -3,13 +3,13 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import { programKey, type ProgramAccountSettings } from '@goodvibes/contracts/programs';
-import { useReadings } from '../lib/readings.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
-import { useAct } from '../lib/use-act.ts';
+import { useReadings } from '../lib/use-readings.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ImportButton } from './ImportButton.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 interface AcpAgent {
   readonly id: string;
@@ -139,7 +139,7 @@ export function AcpAgentsPanel({ client, call, connected, accounts, onNotify }: 
       <span className="gv-muted" style={{ fontSize: 12 }}>
         Agent programs that GoodVibes talks to through the Agent Client Protocol. You choose one for a conversation.
       </span>
-      <ReadingLine reading={readings['agents']} what="The ACP agents" onLoad={() => void readAgents(true)} />
+      <LoadStatusLine reading={readings['agents']} what="The ACP agents" onLoad={() => void readAgents(true)} />
       {agents.map((agent) => (
         <div key={agent.id} className="gv-row-between" data-row={agent.id} style={{ flexWrap: 'wrap', gap: 6 }}>
           <span style={{ minWidth: 0 }}>

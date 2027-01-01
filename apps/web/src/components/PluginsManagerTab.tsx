@@ -10,20 +10,20 @@ import {
   pluginStateSentence,
   withPluginRow,
 } from '@goodvibes/contracts/plugin-states';
-import { usePlaceState } from '../lib/page-place.ts';
-import { isRead, isUpToDate, useReadings } from '../lib/readings.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { isRead, isUpToDate, useReadings } from '../lib/use-readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
 import { useWhyFailed } from '../lib/use-client-calls.ts';
 import { useIsThere, useOnChange } from '../lib/use-on-change.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
-import { ListEnd } from './ListEnd.tsx';
+import { LoadMore } from './LoadMore.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PluginLogView } from './PluginLogView.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 export type PluginTrustTierValue = 'untrusted' | 'limited' | 'trusted';
 export type BundleSourceKind = 'file' | 'url' | 'git';
@@ -777,7 +777,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
 
       <div className="gv-card">
         <strong>Your Plugins{isRead(readings['status']) ? ` (${plugins.length})` : ''}</strong>
-        <ReadingLine reading={readings['status']} what="The plugins" onLoad={() => void readStatus({ isByPerson: true })} />
+        <LoadStatusLine reading={readings['status']} what="The plugins" onLoad={() => void readStatus({ isByPerson: true })} />
         {plugins.length === 0 ? (
           isUpToDate(readings['status']) && <div className="gv-muted" style={{ fontSize: 12 }}>No plugin is installed.</div>
         ) : (
@@ -887,7 +887,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
           Plugins, skills, hooks and rules you installed. None of them runs until you choose Limited or Trusted for it.
           Limited: {TRUST_MEANINGS.limited} Trusted: {TRUST_MEANINGS.trusted}
         </div>
-        <ReadingLine reading={readings['bundles']} what="The plugins and skills you installed" onLoad={() => void readBundles({ isByPerson: true })} />
+        <LoadStatusLine reading={readings['bundles']} what="The plugins and skills you installed" onLoad={() => void readBundles({ isByPerson: true })} />
         {bundles.length > 0 && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {bundles.map((b) => (
@@ -1025,7 +1025,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
             }}
           />
         </Field>
-        <ReadingLine reading={readings['trust']} what="The plugins you trust" onLoad={() => void readTrust({ isByPerson: true })} />
+        <LoadStatusLine reading={readings['trust']} what="The plugins you trust" onLoad={() => void readTrust({ isByPerson: true })} />
         {trustRecords.length === 0 ? (
           isUpToDate(readings['trust']) && <div className="gv-muted" style={{ fontSize: 12 }}>You have not trusted any plugin yet.</div>
         ) : (
@@ -1175,7 +1175,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                 )}
               </div>
             ))}
-            <ListEnd shown={catalogDrawn} hasMore={catalogDrawn < catalogBundles.length} onMore={() => setCatalogDrawn((n) => n + LIST_PAGE_ROWS)} />
+            <LoadMore shown={catalogDrawn} hasMore={catalogDrawn < catalogBundles.length} onMore={() => setCatalogDrawn((n) => n + LIST_PAGE_ROWS)} />
           </div>
         )}
       </div>

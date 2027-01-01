@@ -4,9 +4,9 @@ import remarkGfm from 'remark-gfm';
 import { Image as ImageIcon } from 'lucide-react';
 import { codeFence, endsCode, type CodeFence } from '@goodvibes/contracts/code-fence';
 import { parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
-import { LateParts, type LatePart } from '../lib/late-parts.tsx';
+import { LateParts, type LatePart } from '../lib/virtualized-content.tsx';
 import { markdownParts, withDefinitions, type MarkdownPart, type MarkdownParts } from '../lib/markdown-parts.ts';
-import { withoutNames } from '../lib/named-files.ts';
+import { withoutNames } from '../lib/mention-markup.ts';
 import { CODE_LINE_PX, HighlightedCodeBlock } from '../lib/syntax.tsx';
 import { WebLink } from './WebLink.tsx';
 

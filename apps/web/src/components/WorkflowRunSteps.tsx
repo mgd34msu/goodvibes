@@ -2,9 +2,9 @@
 import { useState } from 'react';
 import { MessageSquare } from 'lucide-react';
 import { stateWords, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
-import { LongText } from './LongText.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
+import { ExpandableText } from './ExpandableText.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 /** So much of a step stands there before the rest is asked for. */
 const STEP_CHARS = 1_000;
@@ -43,7 +43,7 @@ export function WorkflowRunSteps({ client, isConnected, chats, onOpenChat, runId
 
   return (
     <>
-      <ReadingLine reading={readings['steps']} what="The steps" onLoad={() => load({ isByPerson: true })} />
+      <LoadStatusLine reading={readings['steps']} what="The steps" onLoad={() => load({ isByPerson: true })} />
       {steps?.map(({ stepId, status, output, error, where, sessionId }) => {
         const wrote = [error, output].filter((part) => part?.trim()).join('\n\n');
         const chat = sessionId === undefined ? undefined : chats.find(({ id }) => id === sessionId);
@@ -56,7 +56,7 @@ export function WorkflowRunSteps({ client, isConnected, chats, onOpenChat, runId
             {where && <div className="gv-muted">{where}</div>}
             {wrote && (
               <div tabIndex={0} style={{ maxHeight: 240, overflowY: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-                <LongText id={`step ${runId} ${stepId}`} text={wrote} chars={STEP_CHARS} />
+                <ExpandableText id={`step ${runId} ${stepId}`} text={wrote} chars={STEP_CHARS} />
               </div>
             )}
             {chat && (

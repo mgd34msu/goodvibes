@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { isSameList, rowsById, withKeptRows, withoutRepeats, withRestOf } from './same-rows.ts';
+import { isSameList, rowsById, withKeptRows, withoutRepeats, withRestOf } from './row-reconciliation.ts';
 import { useOnChange } from './use-on-change.ts';
 
 /** Rows that are read and drawn at a time, so a list of thousands opens as fast as a short one. */

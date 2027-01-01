@@ -3,7 +3,7 @@ import { Paperclip, Send, Square, X } from 'lucide-react';
 import type { MailFile, MailSender, UnsentMail } from '@goodvibes/client-runtime';
 import type { MailFilesNow } from '@goodvibes/client-runtime/mail-files';
 import { fileSizeText } from '@goodvibes/contracts';
-import { droppedFiles, pastedFiles } from '../lib/given-files.ts';
+import { droppedFiles, pastedFiles } from '../lib/dropped-files.ts';
 
 export type MailBusy = 'send' | 'draft';
 

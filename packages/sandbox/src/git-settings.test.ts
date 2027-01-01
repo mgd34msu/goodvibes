@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GitSettingsCopy } from './git-settings.ts';
 import { NOT_EMPTY, SettingsWrite } from './git-settings-file.ts';
-import { openFolder } from './held-folder.ts';
+import { openFolder } from './folder-handle.ts';
 import { ASIDE } from './mount-helper.ts';
-import { StandInFolders } from './new-files.ts';
+import { StandInFolders } from './new-file-staging.ts';
 import { listStandInRoots } from './paths.ts';
 
 const BRANCH = (name: string): string => `[branch "${name}"]\n\tremote = origin\n\tmerge = refs/heads/main\n`;

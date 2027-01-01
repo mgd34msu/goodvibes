@@ -3,7 +3,7 @@ import { Suspense } from 'react';
 import { ListTodo, MessageSquare, Pause, Play, SlidersHorizontal } from 'lucide-react';
 import { assistantDoes, assistantLine, placeLine, type AssistantDoes } from '@goodvibes/client-runtime';
 import type { AssistantState } from '@goodvibes/contracts';
-import { unseenOf, useAssistant, type AssistantHere } from '../lib/assistant-here.ts';
+import { unseenOf, useAssistant, type AssistantHere } from '../lib/assistant-state.ts';
 import { useActiveClientStore, useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { AssistantFace, type FaceMood } from './AssistantFace.tsx';

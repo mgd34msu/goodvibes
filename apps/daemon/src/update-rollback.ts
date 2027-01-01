@@ -1,0 +1,61 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
+import { BootRollbackCoordinator, type WaitForUser } from './boot-rollback.ts';
+import { CheckoutUpdate } from './checkout-update.ts';
+import { logProblem } from './log-problem.ts';
+import { ownCheckout } from './relaunch.ts';
+import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
+import { leaveServiceEntryToVersionBefore } from './service-entry.ts';
+import { isDaemonSupervised } from './supervisor-detection.ts';
+
+/**
+ * Finishes an update, or going back from one, that was cut off, and goes back from a version that has failed too often or
+ * that its last start wanted gone. Says what the user is told when it is the turn of another version now, and this start
+ * has to end. Nothing in the data folder may be open.
+ */
+export async function goBack(
+  dataDir: string,
+  bootRollback: BootRollbackCoordinator,
+  checkout: CheckoutUpdate | undefined,
+  wait?: WaitForUser,
+): Promise<string | undefined> {
+  const otherVersion = await bootRollback.untilInstalled() ?? bootRollback.finishCutOffInstallation();
+  if (otherVersion !== undefined) return otherVersion;
+  // Where it can't be done, the service still has to start.
+  try {
+    const undone = await checkout?.goBackFromFailure(dataDir, bootRollback);
+    if (undone) return undone.receipt.message;
+  } catch (err) {
+    logProblem('It could not be found out whether the last update has to be undone', err, dataDir);
+  }
+  try {
+    const result = await bootRollback.checkAndApplyRollbackOnly(wait);
+    if (result.rolledBack) return result.receipt.message;
+  } catch (err) {
+    logProblem('It could not be found out whether the version before has to come back', err, dataDir);
+  }
+  return undefined;
+}
+
+/** systemd ends the programs of 4.4.0 and earlier, a later version ends its own. */
+export async function leaveEntryToVersionBefore(): Promise<void> {
+  if (!isDaemonSupervised()) return;
+  await leaveServiceEntryToVersionBefore().catch((err: unknown) => {
+    logProblem('The entry of the service could not be made as it was before', err, homedir());
+  });
+}
+
+/** For a program that has not loaded the service yet, as that may be what fails. */
+export async function goBackBeforeStart(dataDir: string, wait: WaitForUser): Promise<string | undefined> {
+  const place = ownCheckout();
+  const bootRollback = new BootRollbackCoordinator({
+    dataDir,
+    currentVersion: GOODVIBES_VERSION,
+    targets: resolveDefaultRollbackTargets({}, dataDir),
+    dbPath: join(dataDir, 'goodvibes.db'),
+  });
+  const message = await goBack(dataDir, bootRollback, place && new CheckoutUpdate(place), wait);
+  if (message !== undefined) await leaveEntryToVersionBefore();
+  return message;
+}

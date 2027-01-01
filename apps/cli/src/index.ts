@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
-import '../../daemon/src/whole-checkout.ts';
-import '../../daemon/src/after-a-crash.ts';
+import '../../daemon/src/checkout-integrity.ts';
+import '../../daemon/src/crash-restart-entry.ts';
 
 const argv = process.argv.slice(2);
 if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-v' || argv[0] === '-V' || argv[0] === 'version')) {
@@ -9,13 +9,13 @@ if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-v' || argv[0]
   process.exit(0);
 }
 
-const { takeKeyboardAtOnce } = await import('./tui/typed-ahead.ts');
+const { takeKeyboardAtOnce } = await import('./tui/key-input-buffer.ts');
 const typedAhead = takeKeyboardAtOnce(argv);
 const { endProgram } = await import('@goodvibes/sandbox/program-end');
 const { cleanLogOutput } = await import('@goodvibes/redaction');
 cleanLogOutput(endProgram);
 const { runCli } = await import('./cli/runner.ts');
-const { outputWritten } = await import('./cli/output-written.ts');
+const { outputWritten } = await import('./cli/flush-stdout.ts');
 const code = await runCli({ argv, typedAhead });
 await outputWritten();
 endProgram(code && Number(process.exitCode ?? code));

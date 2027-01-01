@@ -29,7 +29,7 @@ import {
 } from '@goodvibes/client-runtime';
 import {
   aboutAgent, agentsInOrder, controlAgent, endedAgents, isOnlyWatched, isPlaced, listedAgents, modelOfNewAgent, startAgent, tellAgent, type NewAgent,
-} from '@goodvibes/client-runtime/agents-at-work';
+} from '@goodvibes/client-runtime/agent-list';
 import { firstChars, isAtWork, isBranchName, mayCall, shortTitle, toBranchName, type DriverId, type FleetNodeRecord, type StageResult } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { resolveClientAuthToken } from '../lib/auth-token.ts';
@@ -38,12 +38,12 @@ import { closeDesktopPreviewWindow, followDesktopPreviewWindow, openDesktopPrevi
 import { isLoopbackHostName, isTauriDesktop, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import { useIsOnThisComputer } from '../lib/desktop-hosts.ts';
 import type { ParsedDiffHunk } from '../lib/diff-parser.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
-import { fenced } from '../lib/fenced.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
+import { fenced } from '../lib/code-fence.ts';
 import { folderCommits } from '../lib/folder-commits.ts';
-import { useFollowing } from '../lib/following.ts';
-import { FramesOpen } from '../lib/frames-open.ts';
-import { goOnIn } from '../lib/kept-focus.ts';
+import { useFollowing } from '../lib/use-live-reading.ts';
+import { FramesOpen } from '../lib/plugin-frames.ts';
+import { goOnIn } from '../lib/focus-restore.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import {
   buildPreviewTunnelWsUrl,
@@ -57,14 +57,14 @@ import {
 } from '../lib/preview-tunnel-client.ts';
 import { useAgentModels } from '../lib/agent-models.ts';
 import { useOtherMachines, useOutsideAgents } from '../lib/machines.ts';
-import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
+import { usePlaceState, useTypedRef } from '../lib/page-state.ts';
 import { hasInspectorTab, mayDoEverything } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { useDevServers } from '../lib/use-dev-servers.ts';
-import { useNearPreview } from '../lib/use-near-preview.ts';
+import { useNearPreview } from '../lib/use-local-preview.ts';
 import { useIsShown, useIsThere, useOnChange } from '../lib/use-on-change.ts';
-import { useTypedFor } from '../lib/typed-for.ts';
+import { useTypedFor } from '../lib/use-keyed-draft.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
 import type { WayIn } from '../lib/work-deeplink.ts';
@@ -72,11 +72,11 @@ import { AgentModelChoice } from './AgentModelChoice.tsx';
 import { CommitBox } from './CommitBox.tsx';
 import { DiffFileCard, type BegunComment } from './DiffFileCard.tsx';
 import { ForgeCards } from './ForgeCards.tsx';
-import { ListEnd } from './ListEnd.tsx';
+import { LoadMore } from './LoadMore.tsx';
 import { MachineChoice, MachinesLine } from './MachineChoice.tsx';
 import { McpServerPages } from './McpServerPages.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { PreviewFromElsewhere } from './PreviewFromElsewhere.tsx';
+import { RemotePreview } from './RemotePreview.tsx';
 import { FramedPreview } from './PreviewPage.tsx';
 import { ProgramChoice } from './ProgramChoice.tsx';
 import { RemoveWorktreeDialog, type WorktreeToRemove } from './RemoveWorktreeDialog.tsx';
@@ -1229,7 +1229,7 @@ export function InspectorPanels(props: {
                   );
                 })
               )}
-              <ListEnd shown={drawnFiles} hasMore={drawnFiles < changedFiles.length} onMore={() => setDrawnFiles((n) => n + LIST_PAGE_ROWS)} />
+              <LoadMore shown={drawnFiles} hasMore={drawnFiles < changedFiles.length} onMore={() => setDrawnFiles((n) => n + LIST_PAGE_ROWS)} />
             </div>
 
             {/* Worktrees */}
@@ -1583,7 +1583,7 @@ export function InspectorPanels(props: {
                 )}
                 {currentPreview && devServers.hasPage && resolvedPreview && (
                   resolvedPreview.mode !== 'direct' ? (
-                    <PreviewFromElsewhere
+                    <RemotePreview
                       key={`${resolvedPreview.mode} ${resolvedPreview.url}`}
                       client={client}
                       mode={resolvedPreview.mode}

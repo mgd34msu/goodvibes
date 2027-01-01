@@ -1,6 +1,6 @@
 /** The files that are added to a mail while it is written. They go to the service at once, also while another mail or page is open. */
 import type { GoodVibesClient } from './client.ts';
-import { addMailFile, dropMailFile, type FileAtHand } from './large-files.ts';
+import { addMailFile, dropMailFile, type FileAtHand } from './chunked-file-transfer.ts';
 import { keepTyped, type MailFile, type UnsentMail } from './mail-writing.ts';
 import { newIdempotencyKey } from './rpc-error.ts';
 

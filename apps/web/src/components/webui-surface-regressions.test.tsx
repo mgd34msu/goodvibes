@@ -10,7 +10,7 @@ import { evaluateChatSearchKeydown } from '../lib/chat-keys.ts';
 import { ClientStore } from '../lib/client-store.ts';
 import { evaluateAppGlobalShortcut, isEditableKeyTarget } from '../lib/keyboard-shortcut-guards.ts';
 import { savePushDeviceId } from '../lib/push-client.ts';
-import { READ } from '../lib/readings.ts';
+import { READ } from '../lib/use-readings.ts';
 import { StepUpCancelledError, type StepUpChallengePrompt, type StepUpRpcClient } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { ArtifactsPanel } from './ArtifactsPanel.tsx';

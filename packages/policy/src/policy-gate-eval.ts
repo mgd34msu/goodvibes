@@ -7,7 +7,7 @@ import { homedir } from 'node:os';
 import { basename, relative } from 'node:path';
 import { notRunUnchecked, type ApprovalScope, type RiskClass } from '@goodvibes/contracts';
 import { hasSeveralNames, isPathAtOrInside, otherNamesIn } from '@goodvibes/sandbox';
-import { Aside, Kept, WasStopped } from './aside.ts';
+import { Aside, Kept, WasStopped } from './command-judging-thread.ts';
 import { isTooBig, whyUnread } from './command-reasons.ts';
 import { describeModelUnavailableReason, modelDecidesAlone } from './gate-reading.ts';
 import { applyManagedPolicyToPermissionMode, type ManagedPolicy } from './managed-policy.ts';
@@ -21,11 +21,11 @@ import { shellQuoteArgv } from './product-reach-paths.ts';
 import { namesFor } from './shell-ast/brace-values.ts';
 import { walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
 import { LongWalk } from './shell-ast/command-walk.ts';
-import { allFoundOnDisk, foundOnDisk, isStillOnDisk, type OnDisk } from './shell-ast/on-disk.ts';
-import { remembering, type Memory } from './shell-ast/remembered.ts';
+import { allFoundOnDisk, foundOnDisk, isStillOnDisk, type OnDisk } from './shell-ast/disk-lookups.ts';
+import { remembering, type Memory } from './shell-ast/judgment-cache.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
 import { detectScriptLanguage, isOfTheSystem, readScriptAsRun } from './shell-ast/walk-paths.ts';
-import { forAnyArguments, withoutArguments, writtenOut, type CarriedOut, type ForAny, type Surroundings } from './shell-ast/written-out.ts';
+import { forAnyArguments, withoutArguments, writtenOut, type CarriedOut, type ForAny, type Surroundings } from './shell-ast/shell-expansion.ts';
 import { stripLldbShellOptions, WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import {
   neverRunAtAll,
@@ -41,7 +41,7 @@ import {
 } from './policy-types.ts';
 import { inputWithPaths } from './tool-input.ts';
 import { findDeletions, type Deletions } from './deletion-paths.ts';
-import { plainCommand, plainRequest, theOneCommand, withFoldersWrittenOut } from './plain-command.ts';
+import { plainCommand, plainRequest, theOneCommand, withFoldersWrittenOut } from './command-normalization.ts';
 import {
   detectUnrecoverableDeletion,
   detectUnrecoverableFileOps,
@@ -66,7 +66,7 @@ import {
   unquoteShellRuleWord,
 } from './command-expansion.ts';
 import { withoutHarmlessCode } from './harmless-code.ts';
-import { detectRunByItselfMutation } from './run-by-itself-mutation.ts';
+import { detectRunByItselfMutation } from './autorun-mutation.ts';
 import {
   checkInlineCodeAgainstCustomNeverRun,
   extractInlineCodeForTool,

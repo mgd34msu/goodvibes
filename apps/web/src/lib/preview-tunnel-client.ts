@@ -148,10 +148,10 @@ export function resolveDaemonBaseUrlForPreviewTunnel(
 }
 
 /**
- * How the page of a dev server can be shown here. `isNear` says whether this is the computer it runs on (`use-near-preview.ts`).
+ * How the page of a dev server can be shown here. `isNear` says whether this is the computer it runs on (`use-local-preview.ts`).
  * - There the browser goes to it itself (`direct`).
  * - In the desktop app it comes to a port of this computer (`own-port`, see `preview-ports.ts`).
- * - Where this page is from the connected computer too, that one gives it an address (`own-address`, see `preview-from-elsewhere.ts`).
+ * - Where this page is from the connected computer too, that one gives it an address (`own-address`, see `remote-preview.ts`).
  * - Otherwise the computer that this page is from does, and this app brings what is asked for there (`placed`, see `preview-places.ts`).
  */
 export function resolvePreviewTunnelUrl(

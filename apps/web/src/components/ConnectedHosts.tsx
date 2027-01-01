@@ -1,10 +1,10 @@
 /** The computers this app is or can be connected with: how it reaches each, how it stands, switching between them and naming them. */
 import { MACHINE_GROUP_WORDS as WORDS, saidOfNewName, type EnvironmentPoolRecord, type RouteKind } from '@goodvibes/client-runtime';
-import { usePlaceState } from '../lib/page-place.ts';
+import { usePlaceState } from '../lib/page-state.ts';
 import { nameMachine, type Machine } from '../lib/pooled-machines.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { WARNING } from './FormField.tsx';
-import { NewName } from './NewName.tsx';
+import { RenameField } from './RenameField.tsx';
 
 const WAY: Readonly<Record<RouteKind, string>> = {
   loopback: 'on this computer',
@@ -53,7 +53,7 @@ function HostRow({ host, isCurrent, onSwitch, onDisconnect, onName }: {
         </span>
       </div>
       {isNamedHere && newName !== undefined && (
-        <NewName
+        <RenameField
           of={name}
           help="Only this app calls it that. Leave this empty to take away the name you gave it."
           typed={newName}

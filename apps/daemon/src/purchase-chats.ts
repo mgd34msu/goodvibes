@@ -12,7 +12,7 @@ import { LINKED, type ChannelReplies, type LinkedChats } from './channel-replies
 import { digestOf, ENDS, type PurchaseAsk } from './cluster-messages.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
-import type { ChatMachines } from './shared-chats.ts';
+import type { ChatMachines } from './chat-replication.ts';
 
 /** What the linked machines said last, also from before a restart. */
 const KNOWN_SETTING = 'cluster.purchaseChats';

@@ -5,8 +5,8 @@ import { unrefTimer } from '@goodvibes/contracts';
 import { canCloneIn, removeTreeSync, withReason } from '@goodvibes/sandbox';
 import { copyNeeds, DatabaseBackup, isRegularNonSymlinkFile, type DatabaseBackupMeta } from './database-backup.ts';
 import { installPackage, packageFile } from './desktop-package.ts';
-import { assertNobodyHas, keptDatabaseSince, whatIsKept, type PutBack } from './kept-database.ts';
-import { mainDatabase, otherDatabases } from './known-databases.ts';
+import { assertNobodyHas, keptDatabaseSince, whatIsKept, type PutBack } from './database-downgrade.ts';
+import { mainDatabase, otherDatabases } from './database-registry.ts';
 import {
   CRASH_LOOP_FAILED_START_THRESHOLD,
   failedStarts,
@@ -38,8 +38,8 @@ import {
   takeExchangeBack,
   writePreviousVersionSidecar,
   type Place,
-} from './program-places.ts';
-import { versionOfData, versionsNotedIn } from './version-of-data.ts';
+} from './release-folders.ts';
+import { versionOfData, versionsNotedIn } from './data-version.ts';
 
 export { CRASH_LOOP_FAILED_START_THRESHOLD, normalizeVersion, writePreviousVersionSidecar, type LifecycleMarker };
 

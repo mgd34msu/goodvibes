@@ -34,7 +34,7 @@ import {
   type RestoreAnswer,
   type SavedRule,
 } from '@goodvibes/client-runtime';
-import { agentsNow } from '@goodvibes/client-runtime/agents-at-work';
+import { agentsNow } from '@goodvibes/client-runtime/agent-list';
 import { HostNotPairedError, hostToPair } from '@goodvibes/client-runtime/hosts';
 import type { TailscaleState } from '@goodvibes/client-runtime/tailscale';
 import { failedAtTheEnd } from '@goodvibes/client-runtime/turn-failure';
@@ -82,7 +82,7 @@ import {
 } from '@goodvibes/contracts';
 import { USAGE_PERIODS } from '@goodvibes/contracts/usage';
 import { isGitDir } from '@goodvibes/sandbox';
-import { commitAndKeep } from './begun-commits.ts';
+import { commitAndKeep } from './pending-commits.ts';
 import { CLI_VERSION } from './cli/version.ts';
 import { isDisallowedSshDriverSetting } from './cli-daemon-bootstrap.ts';
 import {
@@ -95,7 +95,7 @@ import {
   type SavedHostProfile,
 } from './cli-hosts.ts';
 import { readKnowledge } from './knowledge-entries.ts';
-import { hasCommand, keepOrSay } from './limited-rights.ts';
+import { hasCommand, keepOrSay } from './restricted-connection.ts';
 import {
   acpAgentLines,
   askedRunLines,
@@ -131,7 +131,7 @@ import {
   type OpenPage,
   type SkillList,
   type TailscaleDevice,
-} from './list-lines.ts';
+} from './module-list-text.ts';
 import { mcpImportText, mcpRemovalText, mcpServerListText, type ListedMcpServer, type McpImport, type McpRemoval } from './mcp-server-lines.ts';
 import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import {
@@ -153,7 +153,7 @@ import { saveHostHere } from './saved-hosts.ts';
 import { sendMessage, type MessageHooks, type OutgoingMessage } from './send-message.ts';
 import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
-import { wholeTurn, type TakenBackMessage, type TakenBackMessages } from './taken-back.ts';
+import { wholeTurn, type TakenBackMessage, type TakenBackMessages } from './undone-messages.ts';
 import { sanitizeDisplayText, stripAllAnsi, stripLongText } from './tui/ansi-sanitize.ts';
 import { listChangedFiles, readChangesAsText } from './tui/git-changes.ts';
 import { writeUntoldEnd, writeUpdate } from './tui/goodvibes-update.ts';
@@ -170,7 +170,7 @@ import {
   PROGRAM_OVER_SSH,
   readSignInProvider,
   WORKTREES_OVER_SSH,
-} from './tui/setting-switches.ts';
+} from './tui/settings-toggles.ts';
 import { copyToClipboard, formatCopyReceipt } from './tui/selection-clipboard.ts';
 import { getAllTuiThemes, TUI_THEME_IDS, type TuiThemePalette } from './tui/themes.ts';
 import {
@@ -183,8 +183,8 @@ import {
   takenBack,
   type UndoRewindResult,
 } from './tree-and-checkpoints.ts';
-import type { CommandView } from './typed-command.ts';
-import { titleAndText, typedAfter, typedPath, wordsWithQuotes, type TypedLine } from './typed-words.ts';
+import type { CommandView } from './shell-command-runner.ts';
+import { titleAndText, typedAfter, typedPath, wordsWithQuotes, type TypedLine } from './command-arguments.ts';
 import { usageAsText, usagePeriodOf } from './usage-text.ts';
 
 const DELEGATE_USAGE = '/delegate [--node <machine>] [--capability <cap>...] [--fallback-local | --no-fallback-local] <title> :: <prompt>';
@@ -2204,7 +2204,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (args[0] === 'exec' && args[1] && args.length >= 3) {
           await callWithAutoEnable(ctx, 'mod-ssh', 'ssh.hosts.list', {});
           const [{ commandInLines }, { onSshHost }, { runTypedCommand }] = await Promise.all([
-            import('./cli/command-in-lines.ts'), import('./ssh-host-command.ts'), import('./typed-command.ts'),
+            import('./cli/plain-shell-output.ts'), import('./ssh-host-command.ts'), import('./shell-command-runner.ts'),
           ]);
           await runTypedCommand({
             command: `/ssh ${typedAfter(ctx, args)}`,

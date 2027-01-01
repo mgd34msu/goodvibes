@@ -3,15 +3,15 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isClosedInOtherHome } from './account-homes.ts';
 import { ContainmentUnavailableError } from './backends.ts';
-import type { HelpBeside, RightsBeside } from './beside-closed.ts';
+import type { HelpBeside, RightsBeside } from './landlock-sibling-access.ts';
 import { browserHome, WITHOUT_NAMESPACES } from './browser-home.ts';
 import { BUN_SCRIPTS, type BunLists, listsForBun, TAKES_LIBRARY } from './bun-lists.ts';
-import type { ForGit } from './git-box.ts';
+import type { ForGit } from './git-sandbox.ts';
 import type { GitCommand } from './git-command.ts';
-import type { LandlockRights } from './git-steps.ts';
+import type { LandlockRights } from './git-landlock-steps.ts';
 import { landlockArgs, type LandlockEntry, type LandlockHelper, landlockText } from './landlock-helper.ts';
-import { storesOnOtherDisks } from './other-disks.ts';
-import { IS_COMPILED, LEAVING_BUN_ARGS, SHELL_STARTS } from './own-bun.ts';
+import { storesOnOtherDisks } from './landlock-file-store.ts';
+import { IS_COMPILED, LEAVING_BUN_ARGS, SHELL_STARTS } from './bun-runtime.ts';
 import {
   assertNotForbiddenSystemCwd,
   CLOSED_HOME_SUBPATHS,
@@ -34,10 +34,10 @@ import {
   remembered,
   rememberedRealPaths,
 } from './paths.ts';
-import { canWatch } from './preloaded.ts';
+import { canWatch } from './preload-library.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
-import type { FoldersNotToChange } from './refused-changes.ts';
-import { toolPlaces } from './run-later.ts';
+import type { FoldersNotToChange } from './refused-change-hints.ts';
+import { toolPlaces } from './autorun-paths.ts';
 import { rulesInFile } from './seatbelt-start.ts';
 import { openSockets, showWay, type SharedTmp } from './session-folder.ts';
 import { closedIn, closedNamesIn, type GitFolder, oncePerList, type Submodule, thoseIn, worktreesOf } from './worktree-git.ts';
@@ -163,7 +163,7 @@ const LANDLOCK_BUN_LAUNCHER = [
   '    libc.close(above);',
   '  }',
   '};',
-  '// What the command is to make beside something closed comes from here, with its rights (see "beside-closed.ts").',
+  '// What the command is to make beside something closed comes from here, with its rights (see "landlock-sibling-access.ts").',
   'const { i32, u32, ptr: name } = FFIType;',
   'const { openat, mkdirat, mkfifoat } = cfg.stores?.length ? dlopen(libName, {',
   '  openat: { args: [i32, name, i32, u32], returns: i32 }, mkdirat: { args: [i32, name, u32], returns: i32 }, mkfifoat: { args: [i32, name, u32], returns: i32 },',
@@ -245,7 +245,7 @@ const LANDLOCK_BUN_LAUNCHER = [
   'const argvPtrs = new BigUint64Array(argvBufs.length + 1);',
   'for (let i = 0; i < argvBufs.length; i += 1) argvPtrs[i] = BigInt(ptr(argvBufs[i]));',
   'argvPtrs[argvBufs.length] = 0n;',
-  '// Nothing that Bun has open goes on to the command, but the file it was started with does (see "open-file.ts").',
+  '// Nothing that Bun has open goes on to the command, but the file it was started with does (see "mac-process-marker.ts").',
   'let first = 3;',
   'try { if (readlinkSync("/proc/self/fd/3").includes("/goodvibes-program-")) first = 4; } catch {}',
   'dlopen(libName, { syscall: { args: [FFIType.i64, FFIType.u32, FFIType.u32, FFIType.u32], returns: FFIType.i64 } }).symbols.syscall(436n, first, 0xffffffff, 4);',
@@ -306,7 +306,7 @@ function openInside(git: Submodule): OpenInside {
   if (!open) {
     const closed = new Set(closedNamesIn(git));
     open = {
-      // The ones that GoodVibes makes for the command (see `git-later.ts`) are added.
+      // The ones that GoodVibes makes for the command (see `git-lazy-folders.ts`) are added.
       folders: [...new Set([...git.folders, 'logs', 'worktrees'])].filter((name) => !closed.has(name)).sort(),
       files: git.files.filter((name) => !closed.has(name)).sort(),
     };
@@ -412,11 +412,11 @@ export function buildLandlockWrappedCommand(
     readonly gitCommand?: GitCommand | null | undefined;
     /** With `helper`: for each Git folder, the folder with the copy of its settings that the command changes instead. */
     readonly gitSettings?: ReadonlyMap<string, string> | undefined;
-    /** With `helper`: for each Git folder with submodules, where to ask about these (see `helper-questions.ts`). */
+    /** With `helper`: for each Git folder with submodules, where to ask about these (see `helper-ipc.ts`). */
     readonly questions?: ReadonlyMap<string, string> | undefined;
     /** Does what Landlock can't allow. Without it, nothing can be made, deleted or renamed beside something closed. */
     readonly helper?: LandlockHelper | null | undefined;
-    /** Without `helper`: has it done by a library instead, for the programs that load one (see `beside-closed.ts`). Null if there is none. */
+    /** Without `helper`: has it done by a library instead, for the programs that load one (see `landlock-sibling-access.ts`). Null if there is none. */
     readonly beside?: ((rights: RightsBeside) => HelpBeside | null) | undefined;
     /** Without `helper`: gets the folders in which that is so. */
     readonly tellFolders?: ((folders: FoldersNotToChange) => void) | undefined;

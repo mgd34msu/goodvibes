@@ -17,7 +17,7 @@ import {
 } from './modal-keys/plugins-panels.ts';
 import { useModel } from './modal-keys/mcp-models-providers.ts';
 import { chooseTheme, typeInSetup } from './modal-keys/settings-modules.ts';
-import { typedInLine } from './typed-line.ts';
+import { typedInLine } from './text-input-line.ts';
 import { clickSecretPrompt, handleTuiSessionControlEvent, handleTuiSecretPromptInput, isInSecretField } from './secret-prompt-handler.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
@@ -58,17 +58,17 @@ import {
   type ProviderFilterTab,
 } from './modals.ts';
 import { textColumns, type FullTable, type OfferedWay } from './cell-grid.ts';
-import { MAX_ROWS_TO_OPEN, searchedClosedRow } from './closed-matches.ts';
-import { shownContextUse } from './context-use.ts';
-import { firstRow, listRows, searchMessages, showArchive } from './found-chats.ts';
-import { openWithDesktop, writeFullTable } from './full-table.ts';
+import { MAX_ROWS_TO_OPEN, searchedClosedRow } from './collapsed-row-search.ts';
+import { shownContextUse } from './context-usage.ts';
+import { firstRow, listRows, searchMessages, showArchive } from './session-list.ts';
+import { openWithDesktop, writeFullTable } from './table-export.ts';
 import { handleMailHit, searchMails } from './mail-screen.ts';
 import { tableAsRecords } from './markdown-table.ts';
 import { changeMcpField, isMcpSecret, mcpFormFields } from './mcp-form.ts';
 import { afterLeader, keyOfAction } from './modal-key-contexts.ts';
-import { JUST_SHOWN_MS, PRESS_AGAIN_MS } from './one-press.ts';
+import { JUST_SHOWN_MS, PRESS_AGAIN_MS } from './keypress-guard.ts';
 import { openFleetScreen } from './fleet-screen.ts';
-import { browserInHeader, handBackBrowser, openBrowserView } from './open-browsers.ts';
+import { browserInHeader, handBackBrowser, openBrowserView } from './agent-browser-pages.ts';
 import { openAssistantsAgent, openChatOfAgent } from './open-chat.ts';
 import { filterPickerItems } from './palette.ts';
 import { clickConnection, pasteIntoConnection } from './connections.ts';

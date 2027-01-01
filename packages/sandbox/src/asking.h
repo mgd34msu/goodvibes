@@ -1,7 +1,7 @@
 /*
  * What `git-steps.c` and `beside-closed.c` have in common: how a library that is loaded into a program has GoodVibes do what
  * the system has refused. It puts the question into the named pipe `ask` in a folder that GoodVibes has made for the command
- * (`library-questions.ts`), and waits for the answer in a place of its own there.
+ * (`preload-ipc.ts`), and waits for the answer in a place of its own there.
  */
 #include "preloaded.h"
 

@@ -4,10 +4,10 @@
  * and hands to this window all that the page asks for. It goes over the connection of this app, and back the same way.
  */
 import { isRefused, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { PREVIEW_CLOSED_HEADER, type Pipe } from '@goodvibes/contracts/pipes';
+import { PREVIEW_CLOSED_HEADER, type Pipe } from '@goodvibes/contracts/preview-pipes';
 import { bootstrapLocalLoopbackSessionDetailed, getAppBasePath, isLoopbackBrowserOrigin } from './desktop-bridge.ts';
 import { PAGE_ADDRESS } from './pooled-machines.ts';
-import { CloudflareAsksError, isAnswered, letIn, PreviewNotReachedError, REPORT_WITHIN_MS, type OpenedPreview } from './preview-from-elsewhere.ts';
+import { CloudflareAsksError, isAnswered, letIn, PreviewNotReachedError, REPORT_WITHIN_MS, type OpenedPreview } from './remote-preview.ts';
 import { PreviewLine } from './preview-line.ts';
 import { openSocket, request, type AnswerHead, type HeaderList } from './preview-requests.ts';
 import { readPairings } from './relay-pairings.ts';

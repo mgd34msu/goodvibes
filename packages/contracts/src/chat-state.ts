@@ -1,5 +1,5 @@
 import type { SessionRecord } from './core-records.ts';
-import { CHAT_IS_CLOSED } from './rpc-parts.ts';
+import { CHAT_IS_CLOSED } from './chunked-rpc.ts';
 
 /** Why the messages of a chat stay as they are for now, when it isn't idle. */
 export function whyNotIdle({ status }: Pick<SessionRecord, 'status'>): string {

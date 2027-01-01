@@ -3,7 +3,7 @@ import type { SpeechServerStands } from '@goodvibes/contracts/speech-servers';
 import { isSpeechServerId } from '@goodvibes/contracts/voice-settings';
 import type { ProgramRpcCall } from './program-models.ts';
 import { filledIn, type AccessField } from './sign-in-fields.ts';
-import { storeKeys } from './stored-keys.ts';
+import { storeKeys } from './credential-form-save.ts';
 
 export const VOICE_MODULE = 'mod-voice';
 

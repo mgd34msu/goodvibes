@@ -4,13 +4,13 @@ import { GitBranch } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import { messagesBefore, pathTo, whyNotIdle, type BranchSummaryRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { shownMessage, whoWrote } from '@goodvibes/contracts/message-files';
-import { isUpToDate, useReadings } from '../lib/readings.ts';
-import { useAct } from '../lib/use-act.ts';
+import { isUpToDate, useReadings } from '../lib/use-readings.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
-import { Fold } from './Fold.tsx';
-import { ListEnd } from './ListEnd.tsx';
-import { LongText } from './LongText.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { Collapsible } from './Collapsible.tsx';
+import { LoadMore } from './LoadMore.tsx';
+import { ExpandableText } from './ExpandableText.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 type TreeMessage = Pick<MessageRecord, 'id' | 'role' | 'content' | 'ownTurn' | 'isSummary' | 'createdAt'>;
 
@@ -105,7 +105,7 @@ export function ChatBranches({ client, call, isConnected, session, onNotify }: {
   return (
     <div className="gv-card gv-dest-stack" style={{ gap: 8 }} data-testid="chat-branches">
       <strong className="gv-row"><GitBranch size={13} /> Branches{branches.length > 1 ? ` (${branches.length})` : ''}</strong>
-      <ReadingLine reading={readings['tree']} what="The branches" onLoad={load} />
+      <LoadStatusLine reading={readings['tree']} what="The branches" onLoad={load} />
       {isUpToDate(readings['tree']) && branches.length <= 1 && (
         <div className="gv-muted" style={SMALL}>
           This chat has one line. It gets a second one when you go on from an earlier message.
@@ -134,13 +134,13 @@ export function ChatBranches({ client, call, isConnected, session, onNotify }: {
                   <button type="button" className="gv-btn" disabled={isBusy || !isConnected || status === 'closed'} onClick={() => sumUp(end)}>Sum it up</button>
                 </span>
               </div>
-              {summary && <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><LongText id={`branch ${end.id}`} text={summary} chars={300} /></div>}
+              {summary && <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><ExpandableText id={`branch ${end.id}`} text={summary} chars={300} /></div>}
             </div>
           ))}
         </div>
       )}
       {past.length > 0 && (
-        <Fold name={`chat.earlier ${sessionId}`} title="Go on from an earlier message">
+        <Collapsible name={`chat.earlier ${sessionId}`} title="Go on from an earlier message">
           <div className="gv-muted" style={{ ...SMALL, margin: '6px 0' }}>What came after it stays as a branch of its own.</div>
           <div className="gv-long-list" style={{ maxHeight: 320 }}>
             {past.slice(0, earlier).map((message) => (
@@ -159,9 +159,9 @@ export function ChatBranches({ client, call, isConnected, session, onNotify }: {
                 </button>
               </div>
             ))}
-            <ListEnd shown={earlier} hasMore={past.length > earlier} onMore={() => setEarlier((now) => now + EARLIER_AT_ONCE)} />
+            <LoadMore shown={earlier} hasMore={past.length > earlier} onMore={() => setEarlier((now) => now + EARLIER_AT_ONCE)} />
           </div>
-        </Fold>
+        </Collapsible>
       )}
     </div>
   );

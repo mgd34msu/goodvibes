@@ -17,12 +17,12 @@ import { listedModels, resolveModelPricing, type ModelLimits, type ModelPrice } 
 import { ConnectionListError, readConnectionModels, whySilent } from './connection-check.ts';
 import { imageModelsOf, savedImageModels, type ImageModel } from './image-models.ts';
 import knownModels from './known-models.json.gz' with { type: 'file' };
-import { NO_THINKING, readListedThinking, savedThinking, type ListedThinking } from './listed-thinking.ts';
+import { NO_THINKING, readListedThinking, savedThinking, type ListedThinking } from './thinking-capabilities.ts';
 import { inputsOfKinds, KnownInputs, type ModelInputs } from './model-inputs.ts';
 import { SUBSCRIPTION_PROVIDERS, type ProviderWithStatus } from './provider-catalog.ts';
 import { NoModelListError } from './provider-discovery.ts';
 import type { KeySources } from './provider-keys.ts';
-import { atomicWriteJson } from './saved-json.ts';
+import { atomicWriteJson } from './atomic-json-write.ts';
 import { suggestModels } from './suggested-models.ts';
 import { lookupCredentialAsync, parseLocalEnvEndpoints } from './wire-shared.ts';
 

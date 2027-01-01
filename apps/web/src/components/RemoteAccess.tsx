@@ -3,13 +3,13 @@ import type { ReactNode } from 'react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { AccessKeys } from './AccessKeys.tsx';
-import { OwnAddresses } from './OwnAddresses.tsx';
+import { ReverseProxyAddresses } from './ReverseProxyAddresses.tsx';
 import { PairDevice } from './PairDevice.tsx';
 import { PairedDevices, usePairedDevices } from './PairedDevices.tsx';
 import { Passkeys } from './Passkeys.tsx';
 import { PhonePushKeys } from './PhonePushKeys.tsx';
 import { RelayAccess } from './RelayAccess.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 
 export function RemoteAccess({ client, call, isConnected, changes, passkeyChanges, relayChanges, addressChanges, accessKeyChanges, savedKeyChanges, onNotify, onError }: {
   readonly client: GoodVibesClient | null;
@@ -45,9 +45,9 @@ export function RemoteAccess({ client, call, isConnected, changes, passkeyChange
   return (
     <div className="gv-dest-grid">
       {isOff ? (
-        <SwitchedOff client={client} call={call} moduleId="mod-remote-access" onOn={() => load({ isByPerson: true })} onError={onError}>
+        <ModuleOffNotice client={client} call={call} moduleId="mod-remote-access" onOn={() => load({ isByPerson: true })} onError={onError}>
           Pairing devices, passkeys, the relay and keys for other programs are switched off.
-        </SwitchedOff>
+        </ModuleOffNotice>
       ) : (
         <>
           <PairDevice client={client} call={call} onNotify={onNotify} />
@@ -57,7 +57,7 @@ export function RemoteAccess({ client, call, isConnected, changes, passkeyChange
         </>
       )}
       {/* These count with the module off too, and what is typed there stays when it is switched on */}
-      <OwnAddresses {...shared} changes={addressChanges} />
+      <ReverseProxyAddresses {...shared} changes={addressChanges} />
       {!isOff && (
         <>
           <AccessKeys {...shared} changes={accessKeyChanges} />

@@ -1,7 +1,7 @@
 import type { DriverId, ProgramSetup, ProgramSetupJob } from '@goodvibes/contracts';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import type { AgentDriver } from './index.ts';
-import { programIdentity } from './program-check.ts';
+import { programIdentity } from './program-version-check.ts';
 import { runCommand, type CommandResult, type CommandRunner } from './run-command.ts';
 
 /** How long the newest version and the way to it hold, and a question that got no answer. */

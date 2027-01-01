@@ -3,9 +3,9 @@ import { lazy, Suspense, useEffect, useState } from 'react';
 import { lastProgramModels, nameOfProgram, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { DriverId, ReasoningChoice } from '@goodvibes/contracts';
 import { acpSelection, findProgramModel, modelSettingKey, type ProgramModels } from '@goodvibes/contracts/programs';
-import { callOf } from '../lib/asking-in-turn.ts';
-import { useReadings, type WhyRead } from '../lib/readings.ts';
-import { ReadingLine } from './ReadingLine.tsx';
+import { callOf } from '../lib/sequential-passkey.ts';
+import { useReadings, type WhyRead } from '../lib/use-readings.ts';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 const ModelPicker = lazy(() => import('./ModelPicker.tsx').then((m) => ({ default: m.ModelPicker })));
 const ProgramModelPicker = lazy(() => import('./ProgramModelPicker.tsx').then((m) => ({ default: m.ProgramModelPicker })));
@@ -71,7 +71,7 @@ export function DefaultModel({ client, isConnected, driverId, reasoningEffort, o
           <button type="button" className="gv-btn" disabled={isOff} aria-label="Choose the model for new chats and agents" onClick={() => setOpen(true)}>Choose</button>
         </span>
       </div>
-      {reading && <ReadingLine reading={reading} what="The settings for new chats" onLoad={() => load({ isByPerson: true })} />}
+      {reading && <LoadStatusLine reading={reading} what="The settings for new chats" onLoad={() => load({ isByPerson: true })} />}
       {isOpen && (
         <Suspense fallback={null}>
           {isOwn ? (

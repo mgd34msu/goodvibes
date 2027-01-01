@@ -12,7 +12,7 @@ import {
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import { freeMemory, Pace } from '@goodvibes/sandbox';
-import { leftBy, reportedEnd } from './left-calls.ts';
+import { leftBy, reportedEnd } from './background-calls.ts';
 import {
   getFromOpenCode,
   messagePages,
@@ -22,7 +22,7 @@ import {
   type OpenCodeAnswer,
   type OpenCodeMessage,
 } from './message-pages.ts';
-import { writtenIn, writtenInV2 } from './own-messages.ts';
+import { writtenIn, writtenInV2 } from './message-ownership.ts';
 import { encodeSafePathSegment, type OpenCodeGeneration, type OpenCodeServer } from './session-controls.ts';
 import { withoutPlace } from './session-servers.ts';
 import { finishedCall, openCodeToolOutput } from './tool-display.ts';

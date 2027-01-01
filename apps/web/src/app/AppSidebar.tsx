@@ -24,14 +24,14 @@ import {
 import { SECRET_WANTED, secretPromptIn, type ClientRuntimeState, type EnvironmentPoolRecord } from '@goodvibes/client-runtime';
 import type { PluginText, SessionRecord } from '@goodvibes/contracts';
 import { ImportButton } from '../components/ImportButton.tsx';
-import { KeyName } from '../components/KeyName.tsx';
+import { ShortcutHint } from '../components/ShortcutHint.tsx';
 import type { SettingsSection } from '../components/SettingsModal.tsx';
 import { Spark } from '../components/Spark.tsx';
-import { useCarrying } from '../lib/carry.ts';
-import { useKeptIds } from '../lib/kept-ids.ts';
+import { useCarrying } from '../lib/drag-row.ts';
+import { useKeptIds } from '../lib/remembered-ids.ts';
 import { lazy } from '../lib/lazy-part.ts';
-import { useNewNames, type NewNames, type Renamed } from '../lib/new-names.ts';
-import { useOwner } from '../lib/owner-here.ts';
+import { useNewNames, type NewNames, type Renamed } from '../lib/rename-drafts.ts';
+import { useOwner } from '../lib/owner-state.ts';
 import { fitAbove } from '../lib/plugin-ui-state.ts';
 import { hasDestination, mayDoEverything, type Rights } from '../lib/rights.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
@@ -613,7 +613,7 @@ export function AppSidebar(props: AppSidebarProps) {
               onClick={onOpenPalette}
             >
               <span className="gv-row"><Search size={15} /> Search</span>
-              <KeyName>{`${MOD_KEY} K`}</KeyName>
+              <ShortcutHint>{`${MOD_KEY} K`}</ShortcutHint>
             </button>
           </div>
 

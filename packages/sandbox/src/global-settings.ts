@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { noteNeeded, ownPlace } from './kept-folders.ts';
+import { noteNeeded, ownPlace } from './sandbox-support-folders.ts';
 
 /**
  * The person's own settings for Git are closed to commands, which are told others (`gitIdentityFolder`). This is a copy of

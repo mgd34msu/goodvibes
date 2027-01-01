@@ -9,7 +9,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::hosts::ShownHost;
 use crate::installed::version_of;
-use crate::outside::{self, own_app_image};
+use crate::appimage_env::{self, own_app_image};
 use crate::routes::validate_window_route;
 use crate::window_state::WindowState;
 
@@ -155,7 +155,7 @@ pub fn answer_without_window() {
             std::process::exit(0);
         }
         Some("--service") => {
-            let mut service = outside::command_of_service(own_service().unwrap_or_default());
+            let mut service = appimage_env::command_of_service(own_service().unwrap_or_default());
             service.args(args);
             #[cfg(unix)]
             let why = std::os::unix::process::CommandExt::exec(&mut service).to_string();
@@ -222,11 +222,11 @@ pub(crate) fn start_again_if_wanted() {
     let place = place();
     let mut next = match &place.bundle {
         Some(bundle) => {
-            let mut open = outside::command("/usr/bin/open");
+            let mut open = appimage_env::command("/usr/bin/open");
             open.arg("-n").arg(bundle).arg("--args");
             open
         }
-        None => outside::command(&place.file),
+        None => appimage_env::command(&place.file),
     };
     if let Err(err) = next.arg(windows).stdin(Stdio::null()).spawn() {
         eprintln!("GoodVibes could not be started again: {err}");
@@ -252,7 +252,7 @@ pub(crate) fn update_app(
         Ok(only) => only,
     };
     let could_not = |why: String| format!("The desktop app can't be updated: {why}");
-    let mut service = outside::command_of_service(own_service().unwrap_or_default());
+    let mut service = appimage_env::command_of_service(own_service().unwrap_or_default());
     service.arg("--update-app");
     if is_look_only {
         service.arg("look");

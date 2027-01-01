@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
 import { runCommand, type CommandResult } from '@goodvibes/driver-core';
 import { ensurePrivateDir, removeTreeSync, STUCK_AFTER_MS } from '@goodvibes/sandbox';
-import { OWN_APPIMAGE, type AppImage } from './own-appimage.ts';
+import { OWN_APPIMAGE, type AppImage } from './appimage-path.ts';
 
 /** What the programs are called in each of the packages, side by side. */
 const APP = 'goodvibes-desktop';

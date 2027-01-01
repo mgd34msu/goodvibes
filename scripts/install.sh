@@ -220,7 +220,7 @@ EOF
     written tee "${WORK_DIR}/note"
 
   # From here on things only get other names, which takes a moment. The note says what is to be done: after a power cut the
-  # next start of the service finishes it, and one meanwhile waits for this script (apps/daemon/src/program-places.ts).
+  # next start of the service finishes it, and one meanwhile waits for this script (apps/daemon/src/release-folders.ts).
   trap '' HUP INT TERM
   trap 'put_kept_back; rm -rf "$WORK_DIR"' EXIT
   if [ -n "$OLD_VERSION" ] && [ -z "$UNFINISHED" ]; then

@@ -26,31 +26,31 @@ import {
   type ReasoningChoice,
 } from '@goodvibes/contracts';
 import { clockFormat } from '@goodvibes/contracts/date-language';
-import { isSwitchedOn, START_AGAIN } from '@goodvibes/contracts/failed-modules';
+import { isSwitchedOn, START_AGAIN } from '@goodvibes/contracts/module-start-failures';
 import { OWN_AGENT_SWITCHES, PROGRAM_SWITCHES, programOfKey } from '@goodvibes/contracts/programs';
 import { savedAccess } from '@goodvibes/contracts/provider-settings';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { getDesktopInfo, type DesktopInfo } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
-import { useFollowing } from '../lib/following.ts';
+import { useFollowing } from '../lib/use-live-reading.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
-import { usePlaceState } from '../lib/page-place.ts';
+import { usePlaceState } from '../lib/page-state.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from '../lib/permission-mode-guard.ts';
 import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
-import { isRead, isUpToDate, useReadings } from '../lib/readings.ts';
+import { isRead, isUpToDate, useReadings } from '../lib/use-readings.ts';
 import { hasSettings, mayDoEverything } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { COLOR_THEMES, type UiTheme } from '../lib/themes.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
 import { useWhyFailed } from '../lib/use-client-calls.ts';
 import { useModelFailure } from '../lib/use-model-failure.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { useSubscriptionSignIn } from '../lib/use-subscription-sign-in.ts';
-import { useWantedRow } from '../lib/use-wanted-row.ts';
+import { useWantedRow } from '../lib/use-row-highlight.ts';
 import { AutonomySlider } from './AutonomySlider.tsx';
 import { Connections } from './Connections.tsx';
 import { DecisionModel, useDecisionModel } from './DecisionModel.tsx';
@@ -66,7 +66,7 @@ import { DefaultModel } from './DefaultModel.tsx';
 import { ProgramChoice } from './ProgramChoice.tsx';
 import { HistorySize, ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProviderList } from './ProviderList.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import {
   COPIED_HOME_SEARCH,
   SETTINGS_SEARCH_INDEX,
@@ -80,7 +80,7 @@ import {
   type SettingsSection,
 } from './settings-sections.ts';
 import { SubscriptionCard } from './SubscriptionCard.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 import { Tab } from './Tab.tsx';
 import { WakeWord } from './WakeWord.tsx';
 import '../styles/settings.css';
@@ -789,7 +789,7 @@ export function SettingsModal(props: {
                       {savingMaxToolRounds ? 'Saving…' : 'Save'}
                     </button>
                   </div>
-                  {readings['toolRounds'] && <ReadingLine reading={readings['toolRounds']} what="The number that is stored" />}
+                  {readings['toolRounds'] && <LoadStatusLine reading={readings['toolRounds']} what="The number that is stored" />}
                 </div>
 
                 <div className="gv-card">
@@ -799,8 +799,8 @@ export function SettingsModal(props: {
                       <RefreshCw size={12} /> Check again
                     </button>
                   </div>
-                  {readings['programs'] && <ReadingLine reading={readings['programs']} what="How the programs are now" />}
-                  {readings['usage'] && <ReadingLine reading={readings['usage']} what="What is used of their limits" />}
+                  {readings['programs'] && <LoadStatusLine reading={readings['programs']} what="How the programs are now" />}
+                  {readings['usage'] && <LoadStatusLine reading={readings['usage']} what="What is used of their limits" />}
                   {state.drivers.map((d) => {
                     const usage = driverUsage.find((u) => u.driverId === d.id);
                     const setup = programSetups.of(d.id);
@@ -838,7 +838,7 @@ export function SettingsModal(props: {
 
             <Tab id="providers" shown={section}>{section === 'providers' && (
               <div className="gv-dest-stack">
-                <ReadingLine reading={readings['providers']} what="The providers and which of them have a key" />
+                <LoadStatusLine reading={readings['providers']} what="The providers and which of them have a key" />
                 <div className="gv-card">
                   <div className="gv-row-between">
                     <strong>Default Reasoning Effort</strong>
@@ -1029,7 +1029,7 @@ export function SettingsModal(props: {
                       <Plus size={12} /> Add
                     </button>
                   </div>
-                  <ReadingLine reading={readings['rules']} what="The rules" onLoad={() => readRules(true)} />
+                  <LoadStatusLine reading={readings['rules']} what="The rules" onLoad={() => readRules(true)} />
                   {rules.length === 0 ? (
                     isUpToDate(readings['rules']) && <div className="gv-muted" style={{ fontSize: 12 }}>No rules yet.</div>
                   ) : (
@@ -1105,7 +1105,7 @@ export function SettingsModal(props: {
                       <Plus size={12} /> Add
                     </button>
                   </div>
-                  <ReadingLine reading={readings['neverRun']} what="These commands" onLoad={() => readNeverRun(true)} />
+                  <LoadStatusLine reading={readings['neverRun']} what="These commands" onLoad={() => readNeverRun(true)} />
                   {neverRunPatterns.map((p) => (
                     <div key={p.id} className="gv-row-between" data-row={p.id} style={{ fontSize: 12 }}>
                       <span style={LONG_TEXT}><code>{p.pattern}</code> {p.note && <span className="gv-muted">({p.note})</span>}</span>
@@ -1183,7 +1183,7 @@ export function SettingsModal(props: {
                   <div className="gv-muted" style={{ fontSize: 12 }}>
                     Web pages, mails, CI logs, channels and MCP servers. A chat can read from as many as it needs, and that never locks it or makes it ask more.
                   </div>
-                  {activeSessionId && <ReadingLine reading={readings[exposuresOf(activeSessionId)]} what="The list" />}
+                  {activeSessionId && <LoadStatusLine reading={readings[exposuresOf(activeSessionId)]} what="The list" />}
                   {!activeSessionId ? (
                     <div className="gv-muted" style={{ fontSize: 12 }}>No chat is open.</div>
                   ) : sessionExposures.length === 0 ? (
@@ -1215,9 +1215,9 @@ export function SettingsModal(props: {
             )}
 
             {section === 'remote' && isPairingOff && (
-              <SwitchedOff client={client} call={callWithStepUp} moduleId="mod-remote-access" onOn={readModules} onError={notifyRpcErr}>
+              <ModuleOffNotice client={client} call={callWithStepUp} moduleId="mod-remote-access" onOn={readModules} onError={notifyRpcErr}>
                 Switch this on to reach GoodVibes from your phone or another computer.
-              </SwitchedOff>
+              </ModuleOffNotice>
             )}
 
             <Tab id="remote" shown={section}>{section === 'remote' && !isPairingOff && (
@@ -1238,7 +1238,7 @@ export function SettingsModal(props: {
 
             {section === 'modules' && (
               <div className="gv-dest-stack">
-                <ReadingLine reading={readings['modules']} what="The modules" />
+                <LoadStatusLine reading={readings['modules']} what="The modules" />
                 {filteredModules.map((m) => (
                   <div key={m.id} className="gv-card" data-row={m.id}>
                     <div className="gv-row-between">

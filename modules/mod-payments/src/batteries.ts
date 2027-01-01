@@ -3,7 +3,7 @@ import { registerDecisionBatteries } from '@goodvibes/policy';
 
 /**
  * What the decision model reads around a purchase: the shop's page after the order was sent, and what the user answered
- * in their own words. Whether something is bought is never asked of it; purchase-waits.ts has that.
+ * in their own words. Whether something is bought is never asked of it; purchase-approval.ts has that.
  *
  * CRITICAL INVARIANT: NEVER pass raw PAN, CVV/CVC, or card expiry values into any battery state.
  */

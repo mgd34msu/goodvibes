@@ -13,8 +13,8 @@ import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
 import { failedNotice, failure } from './modals/notice.ts';
 import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { sessionFolderHere, type TuiSessionState } from './tui-state.ts';
-import { closeFiles, openFiles } from './typed-file.ts';
-import { mailKey } from './unsent-mails.ts';
+import { closeFiles, openFiles } from './file-path-input.ts';
+import { mailKey } from './mail-drafts.ts';
 
 type Page = { readonly at: 'mail' | 'from' | 'add-file' };
 type Row = PagesRow<unknown>;

@@ -10,7 +10,7 @@ import type { CopySource, FullTable } from './cell-grid.ts';
 import type { ReplyCodeRow } from './code-rows.ts';
 import { formatEmphasis } from './emphasis.ts';
 import { ansiBold, ansiWrap, hexToFgSgr, type TuiThemePalette } from './themes.ts';
-import { ADDRESS_LIKE, addressIn, urlOf } from './web-addresses.ts';
+import { ADDRESS_LIKE, addressIn, urlOf } from './url-detection.ts';
 import { getDisplayWidth, wrapAnsiLine } from './width.ts';
 
 /** One rendered row of Markdown. Table rows also say how they copy and which columns are drawing. */

@@ -25,7 +25,7 @@ import { runContained } from '@goodvibes/sandbox';
 import type { ResourceInspectorModalKind } from '../../commands.ts';
 import { isOnThisComputer } from '../../session-folder.ts';
 import { checkpointsOf } from '../../tree-and-checkpoints.ts';
-import { isByItself } from '../by-itself.ts';
+import { isByItself } from '../screen-auto-refresh.ts';
 import type { TerminalEvent } from '../compositor.ts';
 import type { KeybindingsManager } from '../keybindings.ts';
 import {
@@ -41,12 +41,12 @@ import {
 } from '../modals.ts';
 import { loadChangedFiles } from '../git-changes.ts';
 import { mcpFormAfter, mcpPlaceAfter, type McpForm } from '../mcp-form.ts';
-import { describeTool } from '@goodvibes/client-runtime/tool-words';
+import { describeTool } from '@goodvibes/client-runtime/tool-call-text';
 import type { ListedWorkflow } from '../modals/inspectors.ts';
 import { dayOrTime, oneLine } from '../modals/mail.ts';
 import { failure, type doneNotice } from '../modals/notice.ts';
-import { PRESS_AGAIN_MS } from '../one-press.ts';
-import { WORKTREES_OVER_SSH } from '../setting-switches.ts';
+import { PRESS_AGAIN_MS } from '../keypress-guard.ts';
+import { WORKTREES_OVER_SSH } from '../settings-toggles.ts';
 import { sessionFolder, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
 
 export type ModalKeyEvent = Extract<TerminalEvent, { kind: 'key' }>;

@@ -1,7 +1,7 @@
 import { createEmptyCell, stringToLine, type Cell, type Line } from './cell-grid.ts';
 import type { MarkdownRow } from './markdown-table.ts';
 import type { RowGroup } from './row-group.ts';
-import { linkedText } from './web-addresses.ts';
+import { linkedText } from './url-detection.ts';
 import { fitDisplayWidth, getDisplayWidth, stripAnsi, wrapAnsiLineDetailed } from './width.ts';
 
 /** A transcript line still to be wrapped, or a row already painted to the full width. */

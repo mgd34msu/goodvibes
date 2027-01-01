@@ -7,7 +7,7 @@ import { openSafePublic } from '@goodvibes/sandbox';
 import type { ImageWish } from '@goodvibes/tools-core';
 import { providerName } from './provider-error.ts';
 import { ProviderHttpError } from './retry.ts';
-import { isAboutField } from './wished-fields.ts';
+import { isAboutField } from './sampling-options.ts';
 import { requestInit } from './wire-openai-chat.ts';
 import {
   asRecord,

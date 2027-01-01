@@ -1,6 +1,6 @@
 /** What GoodVibes itself does with the code of the REPL before it runs. For long code a thread does it ("prepare-worker-entry.ts"). */
 import { randomUUID } from 'node:crypto';
-import { inBackground } from '@goodvibes/sandbox/in-thread';
+import { inBackground } from '@goodvibes/sandbox/worker-thread-state';
 
 /** Code that a program is to run, or a GraphQL query, which no program runs. */
 export type ReplCode =

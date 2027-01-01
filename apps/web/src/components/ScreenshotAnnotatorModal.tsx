@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPoi
 import { ArrowUpRight, Check, Pencil, RotateCcw, Square, Trash2, X } from 'lucide-react';
 import { fileSizeText } from '@goodvibes/contracts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
-import { KeyName } from './KeyName.tsx';
+import { ShortcutHint } from './ShortcutHint.tsx';
 
 export type AnnotatorTool = 'pen' | 'rect' | 'arrow';
 
@@ -243,7 +243,7 @@ export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
             <span className="gv-pill gv-mono">{fileSizeText(screenshot.size)}</span>
           </div>
           <div className="gv-row" style={{ gap: 6 }}>
-            <KeyName>Esc</KeyName>
+            <ShortcutHint>Esc</ShortcutHint>
             <button
               type="button"
               className="gv-icon-btn"

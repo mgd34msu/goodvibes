@@ -5,7 +5,7 @@ import { Copy, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { AnsiText, plainNote } from '../lib/ansi-renderer.tsx';
 import { safeCopyText } from '../lib/copy-text.ts';
-import { hasSignedOutSince } from '../lib/kept-drafts.ts';
+import { hasSignedOutSince } from '../lib/draft-storage.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 
 interface Output {

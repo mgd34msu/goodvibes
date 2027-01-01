@@ -55,13 +55,13 @@ import type {
   NarrowSessionCeilingOverrides,
 } from './daemon-context.ts';
 import type { NoticeAbout } from './device-notices.ts';
-import type { FinishedTurn } from './finished-turns.ts';
+import type { FinishedTurn } from './conversation-completion.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
-import type { IntoReplies } from './into-replies.ts';
+import type { IntoReplies } from './mid-reply-messages.ts';
 import { ensureChannelSessionBindingsSchema } from './daemon-migrations.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { attachFiles, removeFiles } from './program-messages.ts';
-import type { SharedChats } from './shared-chats.ts';
+import type { SharedChats } from './chat-replication.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
 /** What the chats of conversations with Home Assistant are kept under, among those of the channels. No channel has this ID. */

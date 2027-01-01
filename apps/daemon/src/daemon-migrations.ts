@@ -4,9 +4,9 @@ import { basename, dirname } from 'node:path';
 import { acpSelection, DRIVER_IDS, HOME_FIELD, modelSettingKey, type DriverId } from '@goodvibes/contracts';
 import { assertDriverModelCompatible, inferProviderFamily } from '@goodvibes/driver-core';
 import { runStatements, type EventSink, type SchemaMigrationResult, type SchemaMigrationSpec } from '@goodvibes/kernel';
-import { namedAccountFolders, PROGRAMS_WITH_NAMED_ACCOUNT } from './named-accounts.ts';
+import { namedAccountFolders, PROGRAMS_WITH_NAMED_ACCOUNT } from './legacy-named-accounts.ts';
 import type { StoredAccount } from './program-accounts.ts';
-import { takeOverUnanswered } from './unanswered-chats.ts';
+import { takeOverUnanswered } from './legacy-pending-messages.ts';
 
 export const DAEMON_MIGRATIONS_NAMESPACE = 'daemon';
 

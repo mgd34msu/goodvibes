@@ -1,5 +1,5 @@
 import { unrefTimer } from '@goodvibes/contracts';
-import { PageBoxOpenError, readPageBox, type PageBox } from './page-box.ts';
+import { PageBoxOpenError, readPageBox, type PageBox } from './page-dialog.ts';
 
 /** Calls that only the page itself can answer, which it doesn't while a box is open on it. */
 const ANSWERED_BY_THE_PAGE = /^(?:Runtime\.evaluate|Page\.(?:getFrameTree|createIsolatedWorld|captureScreenshot)|Input\.)/;

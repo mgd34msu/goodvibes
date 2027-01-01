@@ -1,6 +1,6 @@
 /** What is printed as text about modules. */
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
-import { failedModuleText, isSwitchedOn } from '@goodvibes/contracts/failed-modules';
+import { failedModuleText, isSwitchedOn } from '@goodvibes/contracts/module-start-failures';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
 /** An entry of `modules.list`. */

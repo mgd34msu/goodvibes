@@ -4,8 +4,8 @@ import {
   ABOUT_LIMITS, ADDRESS_FIELDS, addressDraft, addressProblem, addressText, cardName, limitDraft, limitProblem, limitText,
   type AddressDraft, type LimitDraft, type ShippingAddress, type ShopLimit,
 } from '@goodvibes/client-runtime';
-import { countOf } from '../lib/readings.ts';
-import { EntryRow, type Edited } from './EntryRow.tsx';
+import { countOf } from '../lib/use-readings.ts';
+import { EditableRow, type Edited } from './EditableRow.tsx';
 import { Field } from './FormField.tsx';
 
 /** What is typed stays with the page, which is there also while another tab is shown. */
@@ -42,7 +42,7 @@ export function ShippingAddresses({ entries, typed, edited, onTyped, onEdited, o
         const { id, label } = address;
         const draft = edited?.id === id ? edited.draft : undefined;
         return (
-          <EntryRow
+          <EditableRow
             key={id}
             id={id}
             name={`the address ${label}`}
@@ -53,7 +53,7 @@ export function ShippingAddresses({ entries, typed, edited, onTyped, onEdited, o
             onDelete={() => onDelete(address)}
           >
             <strong>{label}</strong>: {addressText(address)}
-          </EntryRow>
+          </EditableRow>
         );
       })}
     </>
@@ -101,7 +101,7 @@ export function ShopLimits({ cards, entries, typed, edited, onTyped, onEdited, o
         const draft = edited?.id === id ? edited.draft : undefined;
         const card = cards.find((one) => one.id === profileId);
         return (
-          <EntryRow
+          <EditableRow
             key={id}
             id={id}
             name={`the limit for ${merchantPattern}`}
@@ -112,7 +112,7 @@ export function ShopLimits({ cards, entries, typed, edited, onTyped, onEdited, o
             onDelete={() => onDelete(limit)}
           >
             <code>{merchantPattern}</code>: {limitText(limit)}{card && ` with ${cardName(card)}`}
-          </EntryRow>
+          </EditableRow>
         );
       })}
     </>

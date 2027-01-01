@@ -25,7 +25,7 @@ import { placeDisplayText } from './tui/sequence-diagram.ts';
 import { OscPaletteFilter, probeTerminalPalette, sweepPaletteReplies, type OscReplyEvent } from './tui/palette-probe.ts';
 import { renderMarkdownAnsi } from './tui/renderer.ts';
 import { runFullScreenTuiSession, type FullScreenTuiController } from './tui/session-loop.ts';
-import { CHANGES_OVER_SSH, MODULE_SWITCH_OVER_SSH } from './tui/setting-switches.ts';
+import { CHANGES_OVER_SSH, MODULE_SWITCH_OVER_SSH } from './tui/settings-toggles.ts';
 import { MAX_HIGHLIGHT_INPUT_CHARS, SyntaxHighlighter } from './tui/syntax-highlighter.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
 import { stripAnsi } from './tui/width.ts';

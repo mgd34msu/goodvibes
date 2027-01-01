@@ -14,11 +14,11 @@ import {
   resolveSafeServiceDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
-import { notAmong, sinceThere } from './arrived.ts';
+import { notAmong, sinceThere } from './delivery-check.ts';
 import { ircLines, sayOnIrc, type IrcSent, type IrcTransportFn } from './irc.ts';
-import type { Route, Sent } from './outgoing.ts';
-import { assertEncrypted, notUnencrypted, ownAddress } from './own-address.ts';
-import { lookedUp, movedText, noneSaved, refusalOf, serviceName } from './refusals.ts';
+import type { Route, Sent } from './message-delivery.ts';
+import { assertEncrypted, notUnencrypted, ownAddress } from './channel-addresses.ts';
+import { lookedUp, movedText, noneSaved, refusalOf, serviceName } from './channel-errors.ts';
 
 export const EXTENDED_CHANNEL_KINDS = ['matrix', 'teams', 'mattermost', 'irc'] as const;
 export type ExtendedChannelKind = (typeof EXTENDED_CHANNEL_KINDS)[number];

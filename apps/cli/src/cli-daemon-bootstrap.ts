@@ -50,9 +50,9 @@ import { createContainedKeychainRunner, endSignals, keepLauncher, launchDetached
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { CommandClient } from './command-client.ts';
 import { withWayOut } from './host-keys.ts';
-import { clearKilledServices, newPassingFolder, notePassingService, removePassingFolder } from './passing-services.ts';
-import { savedAtHome } from './saved-at-home.ts';
-import { webUiUrl } from './web-address.ts';
+import { clearKilledServices, newPassingFolder, notePassingService, removePassingFolder } from './ephemeral-services.ts';
+import { savedAtHome } from './ssh-credential-store.ts';
+import { webUiUrl } from './web-ui-url.ts';
 
 export interface DiscoveryFile {
   readonly pid?: number | undefined;

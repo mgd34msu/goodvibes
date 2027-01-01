@@ -33,11 +33,11 @@ import {
   type ListedMachines,
   type NewAgent,
   type OtherMachine,
-} from '@goodvibes/client-runtime/agents-at-work';
+} from '@goodvibes/client-runtime/agent-list';
 import { DRIVER_IDS, isAtWork, mayCall, type DriverId, type FleetNodeRecord, type ListedAgentModel } from '@goodvibes/contracts';
 import { ModelPages } from './model-page.ts';
 import { openChatOfAgent, type OpenChatActions } from './open-chat.ts';
-import { askFirst, foundRows, headed } from './page-parts.ts';
+import { askFirst, foundRows, headed } from './page-components.ts';
 import { PagesScreen, type ChangeKind, type Row, type View as PagesView } from './pages.ts';
 import { getActiveSession, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';
 

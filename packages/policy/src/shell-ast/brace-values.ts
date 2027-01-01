@@ -8,8 +8,8 @@ import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
 import { expandShellBraces, type NumberRange } from './braces-and-globs.ts';
-import { lookAtDisk } from './on-disk.ts';
-import { remembered } from './remembered.ts';
+import { lookAtDisk } from './disk-lookups.ts';
+import { remembered } from './judgment-cache.ts';
 import { resolvePathFollowSymlinks } from './walk-paths.ts';
 
 const MOST_VALUES = 4_096;

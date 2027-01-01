@@ -11,10 +11,10 @@ import type { ArrivedMessage, MessageSharing, MessageTaker, SaidAround } from '@
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type { DaemonContext } from './daemon-context.ts';
 import type { ChatsHandover } from './daemon-shutdown.ts';
-import { machineName, MeshAsker, type MeshEnvelope } from './mesh-asker.ts';
+import { machineName, MeshAsker, type MeshEnvelope } from './mesh-request-client.ts';
 import { MeshPaths } from './mesh-paths.ts';
 import type { PurchaseChats, PurchaseMachines } from './purchase-chats.ts';
-import type { ChatMachines } from './shared-chats.ts';
+import type { ChatMachines } from './chat-replication.ts';
 
 /** An earlier version sends nothing of this kind. */
 const KINDS = 'message.';

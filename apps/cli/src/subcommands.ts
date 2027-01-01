@@ -13,8 +13,8 @@ import {
   type GoodVibesClient,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
-import { agentsNow, isOnlyWatched, watchOutsideAgents } from '@goodvibes/client-runtime/agents-at-work';
-import { type AskingPause, askingPauseText, type WatchedCheck } from '@goodvibes/client-runtime/check-words';
+import { agentsNow, isOnlyWatched, watchOutsideAgents } from '@goodvibes/client-runtime/agent-list';
+import { type AskingPause, askingPauseText, type WatchedCheck } from '@goodvibes/client-runtime/ci-check-text';
 import type { TailscaleState } from '@goodvibes/client-runtime/tailscale';
 import {
   aboutDeletingWorkflow,
@@ -53,7 +53,7 @@ import {
   watchEndOfService,
   type ServiceFile,
 } from '../../daemon/src/service-entry.ts';
-import { LinesTogether, takeTerminalLine } from './cli/pasted-lines.ts';
+import { LinesTogether, takeTerminalLine } from './cli/readline-paste.ts';
 import { emitUsageError } from './cli-args.ts';
 import { readKnowledge } from './knowledge-entries.ts';
 import {
@@ -96,8 +96,8 @@ import {
   type SkillList,
   type TailscaleDevice,
   type WatchedChecks,
-} from './list-lines.ts';
-import { renewedEntry } from './renewed-entry.ts';
+} from './module-list-text.ts';
+import { renewedEntry } from './service-entry-update.ts';
 import type { ServiceRequest } from './service-control.ts';
 import { projectToStartIn } from './session-folder.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -106,8 +106,8 @@ import { TerminalInputDecoder, type TerminalEvent } from './tui/compositor.ts';
 import { runInteractivePicker } from './tui/palette.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
-import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './tui/typed-ahead.ts';
-import { UnmarkedPastes } from './tui/unmarked-pastes.ts';
+import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './tui/key-input-buffer.ts';
+import { UnmarkedPastes } from './tui/paste-detection.ts';
 import { deleteLastCodePoint } from './tui/width.ts';
 import { isYes, isYesNo, NEEDS_YES_NO } from './yes-no.ts';
 import { unrefTimer } from '@goodvibes/contracts';

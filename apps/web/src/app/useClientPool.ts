@@ -39,9 +39,9 @@ import {
   validateDaemonWsUrl,
   type ResolvedDaemonConnection,
 } from '../lib/desktop-bridge.ts';
-import { aboutToChange } from '../lib/click-place.ts';
+import { aboutToChange } from '../lib/click-guard.ts';
 import { eventStreams } from '../lib/event-streams.ts';
-import { forgetDeletedDraft } from '../lib/kept-drafts.ts';
+import { forgetDeletedDraft } from '../lib/draft-storage.ts';
 import { loadAhead, loadPart, noteServiceAway, whenIdle } from '../lib/lazy-part.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
 import { clearPluginUiState } from '../lib/plugin-ui-state.ts';
@@ -76,7 +76,7 @@ import {
   type DirectPairing,
   type Pairing,
 } from '../lib/relay-pairings.ts';
-import type { RemovedAt } from '../lib/removed-while-closed.ts';
+import type { RemovedAt } from '../lib/removed-device-check.ts';
 import { mayDoEverything } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import {
@@ -84,7 +84,7 @@ import {
   safeRemoveSessionStorage,
   safeSetSessionStorage,
 } from '../lib/safe-browser.ts';
-import { forgetShareSignIn, hasShareSignIn, isSharePage, setSharePageState, sharePageState } from '../lib/share-page.ts';
+import { forgetShareSignIn, hasShareSignIn, isSharePage, setSharePageState, sharePageState } from '../lib/share-link-state.ts';
 import { cookieIsFree, freeCookie, goOnSigningOut } from '../lib/sign-out.ts';
 import {
   clearCachedStepUpWsTickets,
@@ -458,7 +458,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       pool.registerEnvironment({ ...reachedBy(pairing), token: pairing.token, powerState: 'online' });
     }
     if (!isTauriDesktop() && pairings.every(({ environmentId }) => environmentId === activeEnvIdRef.current)) return;
-    whenIdle(() => void loadAhead(() => import('../lib/removed-while-closed.ts').then(({ askComputers }) => {
+    whenIdle(() => void loadAhead(() => import('../lib/removed-device-check.ts').then(({ askComputers }) => {
       void askComputers(pool, pairings, () => activeEnvIdRef.current, (...removal) => leaveRemovedRef.current(...removal)).catch(() => {});
     })));
   }, [activeEnvIdRef]);
@@ -697,7 +697,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         forgetDeletedDraft(activeClient, rawEv['sessionId'], knowsOtherServices());
       } else if (env.event.type === 'browser.asked' || (env.event.type === 'purchases.updated' && env.event.bankAsks)) {
         const asks = env.event.type === 'browser.asked' ? env.event : env.event.bankAsks!;
-        void loadPart(() => import('../lib/notes.ts')).then(({ tellOfNeed }) => tellOfNeed(asks, resolvePushHostScope(activeClient), notify)).catch(() => {});
+        void loadPart(() => import('../lib/browser-notifications.ts')).then(({ tellOfNeed }) => tellOfNeed(asks, resolvePushHostScope(activeClient), notify)).catch(() => {});
       } else {
         const said = pluginMessageIn(env.event);
         if (said) notify(`[${said.pluginId}] ${said.message.trim()}`, said.level === 'error' || said.level === 'success' ? said.level : 'info');
@@ -1164,7 +1164,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   useEffect(() => {
     const back = new AbortController();
     // Not with `loadPart`, which waits for the machine that is away
-    if (mayStandIn) void import('../lib/other-machines.ts').then(async ({ machineInstead }) => {
+    if (mayStandIn) void import('../lib/machine-failover.ts').then(async ({ machineInstead }) => {
       const other = await machineInstead(poolRef.current, activeEnvId, isConnected, back.signal);
       if (!other || back.signal.aborted) return;
       manualRemoteOverrideRef.current = true;

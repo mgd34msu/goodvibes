@@ -4,14 +4,14 @@ import { Trash2 } from 'lucide-react';
 import { firstChars } from '@goodvibes/contracts';
 import { renderInModalPortal, useModalPortalTarget } from '../lib/body-portal.ts';
 import { lazy } from '../lib/lazy-part.ts';
-import { countOf, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
-import { useAct } from '../lib/use-act.ts';
+import { countOf, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
+import { useAct } from '../lib/use-action.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 
 const BrowserView = lazy(() => import('./BrowserView.tsx').then((m) => ({ default: m.BrowserView })));
 
@@ -59,9 +59,9 @@ export function BrowserPages({ client, call, isConnected, changes, onNotify }: S
 
   if (reading?.isOff) {
     return (
-      <SwitchedOff client={client} call={call} moduleId="mod-browser" onOn={() => load({ isByPerson: true })} onError={tellError}>
+      <ModuleOffNotice client={client} call={call} moduleId="mod-browser" onOn={() => load({ isByPerson: true })} onError={tellError}>
         The browser that GoodVibes opens pages in is switched off.
-      </SwitchedOff>
+      </ModuleOffNotice>
     );
   }
   return (
@@ -83,7 +83,7 @@ export function BrowserPages({ client, call, isConnected, changes, onNotify }: S
       </form>
       <div className="gv-card">
         <strong>Open Pages{countOf(pages.length)}</strong>
-        <ReadingLine reading={reading} what="The open pages" onLoad={() => load({ isByPerson: true })} />
+        <LoadStatusLine reading={reading} what="The open pages" onLoad={() => load({ isByPerson: true })} />
         {isUpToDate(reading) && pages.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>No page is open.</div>}
         {pages.map((page) => (
           <div key={page.pageId} className="gv-card" data-row={page.pageId}>

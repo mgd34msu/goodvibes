@@ -13,7 +13,7 @@ import { asDone, DoneSchema, PassedSchema, resultOf } from './assistant-machines
 import { requestPrincipalStorage } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import type { PageContexts } from './mcp-pages.ts';
-import { askWhileThere, machineName } from './mesh-asker.ts';
+import { askWhileThere, machineName } from './mesh-request-client.ts';
 import { passkeyHolder } from './passkey-gate.ts';
 
 /** A row for each machine, with all pages that are open there. */

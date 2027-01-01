@@ -20,19 +20,19 @@ import {
   type MessagingChannel,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
-import { useAssistant } from '../lib/assistant-here.ts';
+import { useAssistant } from '../lib/assistant-state.ts';
 import { lazy } from '../lib/lazy-part.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
-import { useAct } from '../lib/use-act.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
+import { useAct } from '../lib/use-action.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ChannelAccountSetup } from './ChannelAccountSetup.tsx';
 import { MessagesOfBackup, UndeliveredMessages, UnknownSenderMessages } from './ChannelMessages.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 
 const ChannelSignIns = lazy(() => import('./ChannelSignIns.tsx').then((m) => ({ default: m.ChannelSignIns })));
 
@@ -393,9 +393,9 @@ export function Channels({ client, call, isConnected, changes, projects, onNotif
 
   if (reading?.isOff) {
     return (
-      <SwitchedOff client={client} call={call} moduleId="mod-channels" onOn={() => void readChannels({})} onError={tellError}>
+      <ModuleOffNotice client={client} call={call} moduleId="mod-channels" onOn={() => void readChannels({})} onError={tellError}>
         Channels are switched off.
-      </SwitchedOff>
+      </ModuleOffNotice>
     );
   }
   return (
@@ -404,7 +404,7 @@ export function Channels({ client, call, isConnected, changes, projects, onNotif
         <NewChannel call={call} isOff={isOff} projects={projects} change={change} />
         <div className="gv-card">
           <strong>Channels{reading?.isShown ? ` (${channels.length})` : ''}</strong>
-          <ReadingLine reading={reading} what="Your channels" onLoad={() => void readChannels({ isByPerson: true })} />
+          <LoadStatusLine reading={reading} what="Your channels" onLoad={() => void readChannels({ isByPerson: true })} />
           {isUpToDate(reading) && channels.length === 0 && <div className="gv-muted" style={SMALL}>There are none yet.</div>}
           {channels.map((channel) => (
             <ChannelRow

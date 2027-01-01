@@ -1,7 +1,7 @@
 import { commitDoneLine, commitRunLine, followCommit, limitedLine, splitCommitError, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
 import { mayCall, splitCommandLine, type CommitOutcome, type CommitRun, type CommitState, type StageResult } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
-import { commitAndKeep } from '../../begun-commits.ts';
+import { commitAndKeep } from '../../pending-commits.ts';
 import { folderOfSession, isOnThisComputer } from '../../session-folder.ts';
 import { formatLeftAlone } from '../../tree-and-checkpoints.ts';
 import { stripAllAnsi } from '../ansi-sanitize.ts';
@@ -31,7 +31,7 @@ import { openHook } from '../hook-screen.ts';
 import { openSchedule } from '../schedule-screen.ts';
 import { copyToClipboard, formatCopyReceipt } from '../selection-clipboard.ts';
 import { addTemplate, openTemplate } from '../template-screen.ts';
-import { pressedInLine } from '../typed-line.ts';
+import { pressedInLine } from '../text-input-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import { askToDeleteWorkflow, openWorkflow } from '../workflow-screen.ts';
 import {

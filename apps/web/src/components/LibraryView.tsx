@@ -18,17 +18,17 @@ import {
   type TemplateToSave,
 } from '@goodvibes/client-runtime';
 import { shortTitle } from '@goodvibes/contracts';
-import { useAskedFor } from '../lib/use-asked-for.ts';
-import { useTypedPlace } from '../lib/typed-place.ts';
-import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
+import { useAskedFor } from '../lib/use-navigation-target.ts';
+import { useTypedPlace } from '../lib/use-form-state.ts';
+import { emptiedSince, type Emptied } from '../lib/form-reset.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { countOf, isRead, isUpToDate, useListReading, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { countOf, isRead, isUpToDate, useListReading, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/use-readings.ts';
 import { mayDoEverything, pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
-import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-in-place-of-list.ts';
+import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-list-overlay.ts';
 import { useIsThere } from '../lib/use-on-change.ts';
 import { useStableCallback, type PagedList } from '../lib/use-paged-list.ts';
 import { ConsolidationReceipts } from './ConsolidationReceipts.tsx';
@@ -49,11 +49,11 @@ import {
   type LeftOutSkill,
   type MemoryItem,
 } from './LibraryLists.tsx';
-import { ListEnd } from './ListEnd.tsx';
+import { LoadMore } from './LoadMore.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SkillHistory } from './SkillHistory.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 import { Tab } from './Tab.tsx';
 import { editOf, editsAfter, isTouched, TemplateRow, type TemplateEdit, type TemplateEdits } from './TemplateRow.tsx';
 
@@ -523,7 +523,7 @@ export function LibraryView(props: {
       </div>
 
       {client && isTabOff && (
-        <SwitchedOff
+        <ModuleOffNotice
           key={tab}
           client={client}
           call={(method, params) => client.call(method, params)}
@@ -532,7 +532,7 @@ export function LibraryView(props: {
           onError={notifyRpcErr}
         >
           {WHEN_OFF[tab]}
-        </SwitchedOff>
+        </ModuleOffNotice>
       )}
         <>
           <Tab id="memory" shown={shown}>{shown === 'memory' && (
@@ -591,11 +591,11 @@ export function LibraryView(props: {
                     {isSearchingSimilar ? 'Searching…' : 'Find Similar'}
                   </button>
                 </form>
-                <ReadingLine reading={memories.reading} what="The memories" onLoad={memories.load} />
+                <LoadStatusLine reading={memories.reading} what="The memories" onLoad={memories.load} />
                 <div className="gv-long-list">
                   <EmptyList list={memoryList} reading={memories.reading} of="memories" />
                   <MemoryRows memories={memoryList.items} onDelete={confirmDeleteMemory} />
-                  <ListEnd shown={memoryList.items.length} hasMore={memoryList.hasMore} onMore={memoryList.loadMore} />
+                  <LoadMore shown={memoryList.items.length} hasMore={memoryList.hasMore} onMore={memoryList.loadMore} />
                 </div>
               </div>
               {memories.reading?.isShown && (
@@ -637,7 +637,7 @@ export function LibraryView(props: {
                 </button>
 
                 {isRead(entries.reading) && readings['titles']?.problem !== undefined && (
-                  <ReadingLine reading={readings['titles']} what="The entries you can link" />
+                  <LoadStatusLine reading={readings['titles']} what="The entries you can link" />
                 )}
                 {nodeTitles.length >= 2 && (
                   <>
@@ -704,11 +704,11 @@ export function LibraryView(props: {
                     value={nodeList.query}
                     onChange={(e) => nodeList.setQuery(e.target.value)}
                   />
-                  <ReadingLine reading={entries.reading} what="The entries" onLoad={() => void loadEntries({ isByPerson: true })} />
+                  <LoadStatusLine reading={entries.reading} what="The entries" onLoad={() => void loadEntries({ isByPerson: true })} />
                   <div ref={entriesRef} className="gv-long-list">
                     <EmptyList list={nodeList} reading={entries.reading} of="entries" />
                     <KnowledgeNodeRows nodes={nodeList.items} onOpen={openEntry} onDelete={confirmDeleteNode} />
-                    <ListEnd shown={nodeList.items.length} hasMore={nodeList.hasMore} onMore={nodeList.loadMore} />
+                    <LoadMore shown={nodeList.items.length} hasMore={nodeList.hasMore} onMore={nodeList.loadMore} />
                   </div>
                 </div>
               </div>
@@ -733,7 +733,7 @@ export function LibraryView(props: {
             <div className="gv-dest-stack">
               <div className="gv-card">
                 <strong>Skills{readings['skills']?.isShown ? ` (${skills.length})` : ''}</strong>
-                <ReadingLine reading={readings['skills']} what="The skills" onLoad={() => void loadSkills({ isByPerson: true })} />
+                <LoadStatusLine reading={readings['skills']} what="The skills" onLoad={() => void loadSkills({ isByPerson: true })} />
                 {skills.length === 0 ? (
                   isUpToDate(readings['skills']) && <div className="gv-muted">There are none yet. A skill is a folder with a file named SKILL.md.</div>
                 ) : (
@@ -932,7 +932,7 @@ export function LibraryView(props: {
               </div>
               <div className="gv-card">
                 <strong>Saved Templates{countOf(templates.length)}</strong>
-                <ReadingLine reading={readings['templates']} what="The templates" onLoad={() => void readTemplates({ isByPerson: true })} />
+                <LoadStatusLine reading={readings['templates']} what="The templates" onLoad={() => void readTemplates({ isByPerson: true })} />
                 {isUpToDate(readings['templates']) && templates.length === 0 && <div className="gv-muted">No templates saved yet.</div>}
                 {[...deletedTpls, ...templates].map((t, at) => {
                   const kept = tplEdits[t.id];
@@ -977,7 +977,7 @@ export function LibraryView(props: {
                   value={bookmarkList.query}
                   onChange={(e) => bookmarkList.setQuery(e.target.value)}
                 />
-                <ReadingLine reading={bookmarks.reading} what="The bookmarks" onLoad={bookmarks.load} />
+                <LoadStatusLine reading={bookmarks.reading} what="The bookmarks" onLoad={bookmarks.load} />
                 <div className="gv-long-list">
                   <EmptyList list={bookmarkList} reading={bookmarks.reading} of="bookmarks" />
                   <BookmarkRows
@@ -991,7 +991,7 @@ export function LibraryView(props: {
                     onSave={saveBookmarkEdit}
                     onCancel={closeBookmarkEdit}
                   />
-                  <ListEnd shown={bookmarkList.items.length} hasMore={bookmarkList.hasMore} onMore={bookmarkList.loadMore} />
+                  <LoadMore shown={bookmarkList.items.length} hasMore={bookmarkList.hasMore} onMore={bookmarkList.loadMore} />
                 </div>
               </div>
             </div>

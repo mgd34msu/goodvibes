@@ -3,7 +3,7 @@ import { inMediaWorker } from './media-worker.ts';
 import { isLost, namedPages, type LostPage } from './pages.ts';
 import { doesWebpMove, isOfInks, isPhoto, orientationOf, pictureTypeOf } from './picture-types.ts';
 import { ANY_SIZE, MOST_KEPT } from './pixels.ts';
-import { turned } from './turned-pictures.ts';
+import { turned } from './image-orientation.ts';
 
 export { COMMON_PICTURES, mediaTypeOf, orientationOf, pictureTypeOf } from './picture-types.ts';
 

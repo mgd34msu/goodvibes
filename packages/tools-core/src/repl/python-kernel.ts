@@ -30,7 +30,7 @@ import {
   type ToolExecutionContext,
   type ToolRegistry,
 } from '../index.ts';
-import { LongAnswer } from '../long-answer.ts';
+import { LongAnswer } from '../tool-result-truncation.ts';
 import { resolveWorkspaceRoots } from '../multi-workspace.ts';
 import { ScriptCalls, type CardTurn, type ScriptCall } from '../script-calls.ts';
 import { ScriptClock } from '../script-clock.ts';

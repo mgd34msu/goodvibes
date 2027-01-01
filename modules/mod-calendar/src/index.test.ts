@@ -4,7 +4,7 @@ import type { ModuleContext, ModuleToolRegistration } from '@goodvibes/contracts
 import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { CalendarAccountRegistry } from './accounts.ts';
 import { patchAttendeePartstatInIcs, reportCaldavEvents } from './caldav.ts';
-import { findCaldavCalendars } from './caldav-finding.ts';
+import { findCaldavCalendars } from './caldav-discovery.ts';
 import { CalendarStore, createCalendarModule, removeDateFromIcs } from './index.ts';
 
 describe('mod-calendar', () => {

@@ -19,11 +19,11 @@ import { pluginLineIn } from './plugin-ui-events.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
 import { sanitizeDisplayText, StreamingAnsiStripper, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { filesNotice, type NamedInMessage } from './tui-helpers.ts';
-import { wasStopped } from './waiting-note.ts';
+import { wasStopped } from './command-failure-text.ts';
 import { unrefTimer } from '@goodvibes/contracts';
-import { ANSWER_BEGINS_ANEW, GivenText, type GivenPiece } from '@goodvibes/contracts/given-text';
-import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
-import type { TurnOutcome } from '@goodvibes/contracts/rpc-parts';
+import { ANSWER_BEGINS_ANEW, GivenText, type GivenPiece } from '@goodvibes/contracts/partial-answer-text';
+import { saysNoAnswer } from '@goodvibes/contracts/connection-failure-text';
+import type { TurnOutcome } from '@goodvibes/contracts/chunked-rpc';
 import { endAsInterrupted, endSignals } from '@goodvibes/sandbox/program-end';
 
 function validateHeadlessSchemaOutput(

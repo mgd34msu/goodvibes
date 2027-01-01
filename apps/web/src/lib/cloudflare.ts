@@ -1,6 +1,6 @@
 /** What the service says about Cloudflare, and how the app puts it into words. */
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import type { Act } from './use-act.ts';
+import type { Act } from './use-action.ts';
 
 /** What reaching this computer through Cloudflare takes. The Worker parts are named because they are on unless switched off. */
 export const REMOTE_ACCESS_COMPONENTS = {

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { compareLines, type Step } from './compare-lines.ts';
 import type { AttachmentRecord } from './core-records.ts';
-import { cutAt } from './text-piece.ts';
+import { cutAt } from './text-truncation.ts';
 
 /**
  * What a tool call gave back, whole up to a size limit. Messages and events only carry

@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { chatsOf, defineModule, type GoodVibesModule, MOD_TEMPLATES_DDL, RefusedError, WEBSOCKET_MAX_MESSAGE_CHARS } from '@goodvibes/contracts';
-import { textsInHead } from '@goodvibes/contracts/file-head';
+import { textsInHead } from '@goodvibes/contracts/front-matter';
 import { rebuildTableSafely, runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_TEMPLATES_V2_REBUILD_SQL = `

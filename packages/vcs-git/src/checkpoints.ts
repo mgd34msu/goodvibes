@@ -7,20 +7,20 @@ import {
   type ChangedFiles, type LastCheckpoint, type LastIndex,
 } from './checkpoint-index.ts';
 import { findClosedRepository, findIgnoredNow, findLeftOut, isReadable, makeReadable, readIgnoreRules, storeNotes, type IgnoreRules } from './checkpoint-notes.ts';
-import { hashSizeOf, NO_OWN_BYTES, storeAsTheyAre, storeOwnBytes, tryDisk, type OwnBytes, type Worktree } from './exact-files.ts';
+import { hashSizeOf, NO_OWN_BYTES, storeAsTheyAre, storeOwnBytes, tryDisk, type OwnBytes, type Worktree } from './raw-file-blobs.ts';
 import { folderOf, isSafeName, listAllGit, listGit, look, nameText, placeOf, readGit, textName } from './file-names.ts';
 import { readFileSettings } from './file-settings.ts';
-import { closedNamesIn, missingClosedNamesIn } from './git-runs.ts';
+import { closedNamesIn, missingClosedNamesIn } from './git-runner.ts';
 import { discoverRepoLayout, sharedGitFolder } from './hardening.ts';
 import { indexEntries, type HashSize } from './index-file.ts';
 import { execHardenedGit as git, pickContainment, readHeadCommit, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
-import { clearEmptyFiles } from './leftovers.ts';
+import { clearEmptyFiles } from './temp-cleanup.ts';
 import { createFolderLookup, createNestedRepositoryLookup, entriesOf, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
 import { addToIndex, keepLeftOutFiles, updateIndex } from './sparse-checkout.ts';
 import { addWithoutSubmodules } from './submodule-commits.ts';
 import { findInIndex, findInTree, listDifferences, SUBMODULE, type Differences } from './tree-files.ts';
-import { whenAllEnded } from './when-all-ended.ts';
-import { addOwnRef, isRefStill, storeCommit } from './without-git.ts';
+import { whenAllEnded } from './all-settled.ts';
+import { addOwnRef, isRefStill, storeCommit } from './native-git-objects.ts';
 
 /** For commands that take the names of files: they are what Git reads. */
 const FROM_INPUT = ['--pathspec-from-file=-', '--pathspec-file-nul'] as const;

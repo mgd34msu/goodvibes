@@ -42,7 +42,7 @@ import {
   type ConfigSnapshotChunk,
   type HeldConfigEdit,
 } from './config-replication.ts';
-import { ConfigSnapshotsOut } from './config-snapshots-out.ts';
+import { ConfigSnapshotsOut } from './config-snapshot-send.ts';
 import {
   CLUSTER_ROLE_NAMES,
   clusterRoleGate,

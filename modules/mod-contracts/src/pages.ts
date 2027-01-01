@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import type { ListPage } from '@goodvibes/contracts';
 import { rowToAttempt, rowToContract, type ContractAttemptRecord, type RawAttemptRow, type RawContractRow, type WorkContractRecord } from './types.ts';
-import { noSuchContract } from './words.ts';
+import { noSuchContract } from './contract-messages.ts';
 
 const ATTEMPTS_PER_PAGE = 50;
 /** Answers and diffs can be long. A page ends after about this many characters, so that the first one is there at once. */

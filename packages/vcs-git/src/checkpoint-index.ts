@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { inDataFolder, Pace, removeTree, writeAllSync } from '@goodvibes/sandbox';
 import { z } from 'zod';
 import type { StoredNotes } from './checkpoint-notes.ts';
-import { OwnBytesSchema, type OwnBytes } from './exact-files.ts';
+import { OwnBytesSchema, type OwnBytes } from './raw-file-blobs.ts';
 import { look } from './file-names.ts';
 import { discoverRepoLayout, readHashSize } from './hardening.ts';
 import { execHardenedGit, isGitContained, type GitExecOptions, type VcsContainmentOptions } from './index.ts';

@@ -7,7 +7,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::Ordering;
 
 use crate::discovery::resolve_v4_home;
-use crate::{outside, sanitize_notification_text, NEXT_WINDOW_SEQ};
+use crate::{appimage_env, sanitize_notification_text, NEXT_WINDOW_SEQ};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenshotMode {
@@ -252,7 +252,7 @@ pub(crate) fn capture_desktop_screenshot_blocking(
         std::env::consts::OS,
         mode,
         is_wayland,
-        |tool| outside::find(tool).is_some(),
+        |tool| appimage_env::find(tool).is_some(),
     )?;
 
     let temp_dir = PrivateTempDir::create("shot")?;
@@ -261,39 +261,39 @@ pub(crate) fn capture_desktop_screenshot_blocking(
     let is_region = mode == ScreenshotMode::Region;
     let mut command = match backend {
         ScreenshotBackend::GrimSlurp => {
-            let chosen = output_of(&mut outside::command("slurp"))?;
+            let chosen = output_of(&mut appimage_env::command("slurp"))?;
             let place = String::from_utf8_lossy(&chosen.stdout).trim().to_string();
             if !chosen.status.success() || !is_part_of_screen(&place) {
                 let complaint = String::from_utf8_lossy(&chosen.stderr);
                 return picture_of(mode, false, &format!("{complaint} {place}"), Vec::new());
             }
-            let mut grim = outside::command("grim");
+            let mut grim = appimage_env::command("grim");
             grim.args(["-g", &place]);
             grim
         }
-        ScreenshotBackend::GrimFull => outside::command("grim"),
+        ScreenshotBackend::GrimFull => appimage_env::command("grim"),
         ScreenshotBackend::Spectacle => {
-            let mut spectacle = outside::command("spectacle");
+            let mut spectacle = appimage_env::command("spectacle");
             spectacle.args(["-b", "-n", if is_region { "-r" } else { "-f" }, "-o"]);
             spectacle
         }
         ScreenshotBackend::GnomeScreenshot => {
-            let mut gnome = outside::command("gnome-screenshot");
+            let mut gnome = appimage_env::command("gnome-screenshot");
             gnome.args(is_region.then_some("-a")).arg("-f");
             gnome
         }
         ScreenshotBackend::ImageMagickImport => {
-            let mut import = outside::command("import");
+            let mut import = appimage_env::command("import");
             import.args(if is_region { &[][..] } else { &["-window", "root"] });
             import
         }
         ScreenshotBackend::Scrot => {
-            let mut scrot = outside::command("scrot");
+            let mut scrot = appimage_env::command("scrot");
             scrot.arg("--overwrite").args(is_region.then_some("-s"));
             scrot
         }
         ScreenshotBackend::MacOsScreencapture => {
-            let mut screencapture = outside::command("screencapture");
+            let mut screencapture = appimage_env::command("screencapture");
             screencapture.args(is_region.then_some("-i")).arg("-x");
             screencapture
         }

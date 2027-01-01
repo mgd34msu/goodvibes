@@ -6,17 +6,17 @@ import {
 } from '@goodvibes/client-runtime';
 import { permissionModeToAutonomyLevel, type AutonomyLevel, type PermissionMode, type ReasoningChoice, type SessionRecord } from '@goodvibes/contracts';
 import { ASSISTANT_CHAT_ID } from '@goodvibes/contracts/assistant-chat';
-import { failedModuleText } from '@goodvibes/contracts/failed-modules';
+import { failedModuleText } from '@goodvibes/contracts/module-start-failures';
 import { NOTHING_SHOWN, PLUGIN_QUESTION_IS_OVER } from '@goodvibes/contracts/plugin-screen';
 import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
 import { ErrorBoundary, ToastStack, type ToastItem } from './components/AppChromeOverlays.tsx';
 import type { ImportStart } from './components/ImportConversations.tsx';
 import type { InspectorTab } from './components/InspectorPanels.tsx';
-import type { LeftOfChat } from './components/LeftWorktrees.tsx';
+import type { LeftOfChat } from './components/RemainingWorktrees.tsx';
 import type { SettingsSection, UiDensity } from './components/SettingsModal.tsx';
-import { ShareLinkWaits } from './components/ShareLinkWaits.tsx';
+import { ShareLinkPending } from './components/ShareLinkPending.tsx';
 import { Tab } from './components/Tab.tsx';
-import { aboutToChange, tellOfClicks } from './lib/click-place.ts';
+import { aboutToChange, tellOfClicks } from './lib/click-guard.ts';
 import {
   ClientStoreContext, useClientStore, useConnectionState, useDriverState, useFleet,
   useHasCursor, useLastError, useListedChats, usePendingApprovals, usePendingSecretPrompts, usePermissionState, useProjectList, useSessionList,
@@ -28,10 +28,10 @@ import {
 import { evaluateAppGlobalShortcut, hasOpenModalInDom, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
 import { lazy, loadPart, whenIdle } from './lib/lazy-part.ts';
 import { hasOpenModal } from './lib/modal-stack-state.ts';
-import type { Renamed } from './lib/new-names.ts';
-import { messageField } from './lib/notice-place.ts';
-import { OpenImport } from './lib/open-import.ts';
-import { chatBefore, forgetPlace, goOnFor, keepChat, pageBefore, placeBefore, usePlaceState } from './lib/page-place.ts';
+import type { Renamed } from './lib/rename-drafts.ts';
+import { messageField } from './lib/toast-placement.ts';
+import { OpenImport } from './lib/import-dialog-state.ts';
+import { chatBefore, forgetPlace, goOnFor, keepChat, pageBefore, placeBefore, usePlaceState } from './lib/page-state.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from './lib/permission-mode-guard.ts';
 import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui-state.ts';
 import { resolvePushHostScope } from './lib/push-scope.ts';
@@ -41,9 +41,9 @@ import { isInputMethodKey, isMobileViewport, safeGetLocalStorage, safeSetLocalSt
 import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
 import {
   forgetShareLink, keepShareLink, keepShareSignIn, keptShareLink, setSharePageState, sharePageState, type ShareLinkToOpen,
-} from './lib/share-page.ts';
+} from './lib/share-link-state.ts';
 import type { ShareRedeemSuccess } from './lib/share-redeem.ts';
-import { sayWhatIsShown } from './lib/shown-here.ts';
+import { sayWhatIsShown } from './lib/visible-chats.ts';
 import { isStepUpCancelledError } from './lib/step-up-rpc.ts';
 import { chooseTheme, keepTheme, readTheme, type UiTheme } from './lib/themes.ts';
 import { typeAhead } from './lib/type-ahead.ts';
@@ -172,10 +172,10 @@ export {
   buildClientRoutes, normalizeHttpBaseUrl, performSignOutReset, type AppPaletteContext, type AppSlashCommandContext, type SignOutResetHooks,
 };
 
-const AbovePage = lazy(() => import('./components/AbovePage.tsx').then((m) => ({ default: m.AbovePage })));
-const AssistantKeeper = lazy(() => import('./components/AssistantKeeper.tsx').then((m) => ({ default: m.AssistantKeeper })));
+const PageBanners = lazy(() => import('./components/PageBanners.tsx').then((m) => ({ default: m.PageBanners })));
+const AssistantStateSync = lazy(() => import('./components/AssistantStateSync.tsx').then((m) => ({ default: m.AssistantStateSync })));
 const AssistantPage = lazy(() => import('./components/AssistantPage.tsx').then((m) => ({ default: m.AssistantPage })));
-const AfterStart = lazy(() => import('./components/AfterStart.tsx').then((m) => ({ default: m.AfterStart })));
+const DeferredStartup = lazy(() => import('./components/DeferredStartup.tsx').then((m) => ({ default: m.DeferredStartup })));
 const AppSidebar = lazy(() => import('./app/AppSidebar.tsx').then((m) => ({ default: m.AppSidebar })));
 const LazyCommandPaletteHost = lazy(() => import('./app/LazyCommandPaletteHost.tsx').then((m) => ({ default: m.LazyCommandPaletteHost })));
 const ConfirmDialog = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })));
@@ -186,13 +186,13 @@ const ShareLinkOpening = lazy(() => import('./components/ShareLinkOpening.tsx').
 const ShortcutsModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ShortcutsModal })));
 const StepUpVerificationModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.StepUpVerificationModal })));
 const LazySignedOutGate = lazy(() => import('./app/SignedOutGate.tsx').then((m) => ({ default: m.SignedOutGate })));
-const NoticeRoom = lazy(() => import('./components/NoticeRoom.tsx').then((m) => ({ default: m.NoticeRoom })));
+const ToastSpacer = lazy(() => import('./components/ToastSpacer.tsx').then((m) => ({ default: m.ToastSpacer })));
 const ChatView = lazy(() => import('./components/ChatWithBrowser.tsx').then((m) => ({ default: m.ChatWithBrowser })));
 const InspectorPanels = lazy(() => import('./components/InspectorPanels.tsx').then((m) => ({ default: m.InspectorPanels })));
 const ImportConversations = lazy(() => import('./components/ImportConversations.tsx').then((m) => ({ default: m.ImportConversations })));
-const LeftWorktrees = lazy(() => import('./components/LeftWorktrees.tsx').then((m) => ({ default: m.LeftWorktrees })));
+const RemainingWorktrees = lazy(() => import('./components/RemainingWorktrees.tsx').then((m) => ({ default: m.RemainingWorktrees })));
 const LibraryView = lazy(() => import('./components/LibraryView.tsx').then((m) => ({ default: m.LibraryView })));
-const OwnerKeeper = lazy(() => import('./components/OwnerKeeper.tsx').then((m) => ({ default: m.OwnerKeeper })));
+const OwnerStateSync = lazy(() => import('./components/OwnerStateSync.tsx').then((m) => ({ default: m.OwnerStateSync })));
 const PersonalView = lazy(() => import('./components/PersonalView.tsx').then((m) => ({ default: m.PersonalView })));
 const PlacesView = lazy(() => import('./components/PlacesView.tsx').then((m) => ({ default: m.PlacesView })));
 const PhoneAnswers = lazy(() => import('./components/PhoneAnswers.tsx').then((m) => ({ default: m.PhoneAnswers })));
@@ -799,7 +799,7 @@ export function App() {
       toldApprovalsRef.current.add(approval.id);
       if (document.hasFocus()) continue;
       const scope = resolvePushHostScope(clientRef.current);
-      void loadPart(() => import('./lib/notes.ts')).then(({ tellOfApproval }) => tellOfApproval(approval, scope)).catch(() => {});
+      void loadPart(() => import('./lib/browser-notifications.ts')).then(({ tellOfApproval }) => tellOfApproval(approval, scope)).catch(() => {});
     }
   }, [approvals]);
 
@@ -1420,7 +1420,7 @@ export function App() {
       )}
 
       {shareLink && (
-        <Suspense fallback={<ShareLinkWaits onCancel={leaveShareLink} />}>
+        <Suspense fallback={<ShareLinkPending onCancel={leaveShareLink} />}>
           <ShareLinkOpening
             key={shareLink.openingId}
             link={shareLink}
@@ -1469,7 +1469,7 @@ export function App() {
           )}
         </Suspense>
 
-        <ToastStack toasts={toasts} onDismiss={dismissToast}><Suspense fallback={null}><NoticeRoom /></Suspense></ToastStack>
+        <ToastStack toasts={toasts} onDismiss={dismissToast}><Suspense fallback={null}><ToastSpacer /></Suspense></ToastStack>
       </ErrorBoundary>
     );
   }
@@ -1490,7 +1490,7 @@ export function App() {
       <OpenImport.Provider value={isEverythingHere ? openImport : undefined}>
       {isEverythingHere && (
         <Suspense fallback={null}>
-          <AssistantKeeper
+          <AssistantStateSync
             key={hostMountKey}
             client={activeClientState}
             isConnected={connection === 'connected'}
@@ -1499,7 +1499,7 @@ export function App() {
             onOpenSettings={() => openSettingsTab('assistant')}
             onNotify={notify}
           />
-          <OwnerKeeper key={`owner ${hostMountKey}`} client={activeClientState} isConnected={connection === 'connected'} />
+          <OwnerStateSync key={`owner ${hostMountKey}`} client={activeClientState} isConnected={connection === 'connected'} />
         </Suspense>
       )}
       <div className={`gv-shell ${sidebarOpen ? '' : 'sidebar-collapsed'}`}>
@@ -1599,7 +1599,7 @@ export function App() {
           )}
           {isAfterStart && (
             <Suspense fallback={null}>
-              <AbovePage
+              <PageBanners
                 connectionId={hostMountKey}
                 shownChatId={destination === 'chat' ? activeSessionId : undefined}
                 onOpenChat={openChat}
@@ -1931,7 +1931,7 @@ export function App() {
 
       {preservedWorktreeConfirm !== null && (
         <Suspense fallback={null}>
-          <LeftWorktrees
+          <RemainingWorktrees
             left={preservedWorktreeConfirm}
             call={callWithStepUp}
             hostEpochRef={hostEpochRef}
@@ -2055,7 +2055,7 @@ export function App() {
         )}
         {isAfterStart && (
           <Suspense fallback={null}>
-            <AfterStart client={activeClientState} computer={activeEnvId} store={clientStore} isConnected={connection === 'connected'} onNotify={notify} />
+            <DeferredStartup client={activeClientState} computer={activeEnvId} store={clientStore} isConnected={connection === 'connected'} onNotify={notify} />
           </Suspense>
         )}
       </ToastStack>

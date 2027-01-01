@@ -36,11 +36,11 @@ import {
   type WorkflowRemoteNodeAssignment,
   type WorkflowRemoteStepExecutor,
   type WorkflowStepPlacement,
-} from './placement.ts';
+} from './step-placement.ts';
 import { isNamedIn, type WorkflowStarter } from './starters.ts';
 import { doInSteps, Pace, safeRegexOrWhy, type SafeRegex } from '@goodvibes/sandbox';
 
-export * from './placement.ts';
+export * from './step-placement.ts';
 export type { WorkflowStarter } from './starters.ts';
 
 export interface WorkflowCondition {

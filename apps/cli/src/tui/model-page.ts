@@ -3,7 +3,7 @@ import {
   groupProgramModels, lastProgramModels, loadProgramModels, whyNotDone, whyNotLoaded, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import { acpModel, acpSelection, findProgramModel, programKey, type ProgramModels, type ProgramRef } from '@goodvibes/contracts';
-import { KeptRows } from './page-parts.ts';
+import { KeptRows } from './page-components.ts';
 import type { View } from './pages.ts';
 
 interface ModelToChoose {

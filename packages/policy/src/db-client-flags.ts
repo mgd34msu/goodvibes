@@ -3,7 +3,7 @@
  * used by both `product-reach-cli-exec-rules.ts` and `destructive-unrecoverable.ts`.
  */
 
-import { remembered } from './shell-ast/remembered.ts';
+import { remembered } from './shell-ast/judgment-cache.ts';
 
 export const SQLITE_SAFE_DISPLAY_DOT_CMDS: ReadonlySet<string> = new Set([
   '.tables', '.schema', '.headers', '.mode', '.width', '.nullvalue', '.separator',

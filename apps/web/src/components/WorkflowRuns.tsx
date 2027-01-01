@@ -3,11 +3,11 @@ import { useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { RUNS_KEPT } from '@goodvibes/contracts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { countOf, useListReading } from '../lib/readings.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { countOf, useListReading } from '../lib/use-readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
-import { ListEnd } from './ListEnd.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadMore } from './LoadMore.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { WorkflowRunSteps, type ChatsOfSteps, type WorkflowRunStep } from './WorkflowRunSteps.tsx';
 
 interface PendingApproval {
@@ -73,7 +73,7 @@ export function WorkflowRuns({ client, isConnected, workflows, chats, onOpenChat
     <>
     <strong>Runs{countOf(runs.total)}</strong>
     {/* That the workflows are turned off is said by the list of them */}
-    {!reading?.isOff && <ReadingLine reading={reading} what="The runs" onLoad={() => void load()} />}
+    {!reading?.isOff && <LoadStatusLine reading={reading} what="The runs" onLoad={() => void load()} />}
     {runs.items.length > 0 && <div className="gv-muted" style={{ fontSize: 12 }}>The newest {RUNS_KEPT} of each workflow are kept.</div>}
     <div className="gv-long-list">
       {runs.items.map((r) => {
@@ -158,7 +158,7 @@ export function WorkflowRuns({ client, isConnected, workflows, chats, onOpenChat
           </div>
         );
       })}
-      <ListEnd shown={runs.items.length} hasMore={runs.hasMore} onMore={runs.loadMore} />
+      <LoadMore shown={runs.items.length} hasMore={runs.hasMore} onMore={runs.loadMore} />
     </div>
     </>
   );

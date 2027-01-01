@@ -12,8 +12,8 @@ import {
 import type { BrowserControllerHost, FrameAddress, KnownName, PlacedFrame } from './controller-host.ts';
 import { ANSWER_LIMIT_MS } from './cdp-client.ts';
 import { isCardFrame, readOtherFrames, readPage, readPageScript } from './frames.ts';
-import { PageHeldError } from './held-page.ts';
-import { PageBoxOpenError, type PageBox } from './page-box.ts';
+import { PageHeldError } from './page-hold-guard.ts';
+import { PageBoxOpenError, type PageBox } from './page-dialog.ts';
 import {
   isPaymentCheckoutAction,
   ORDER_SUBMIT_REFUSAL_FIX,

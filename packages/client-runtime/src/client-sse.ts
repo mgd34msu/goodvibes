@@ -14,7 +14,7 @@ import {
   SignInRefusedError,
   SOMETHING_ELSE,
   StillStartingError,
-} from './not-reached.ts';
+} from './connection-errors.ts';
 import { deriveHttpBaseUrl, getRouteKey, type ClientRoute } from './routes.ts';
 import { shareHeaders } from './share-sign-in.ts';
 import {

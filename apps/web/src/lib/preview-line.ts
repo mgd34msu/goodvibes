@@ -1,6 +1,6 @@
 /** The line on which this page carries connections for previews to the service, see `PIPES_PATH`. */
 import { newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { MAX_PIPES_REQUESTS, nextRequest, Pipes, PIPES_NAME_PREFIX, PIPES_PATH, PIPES_SILENT_MS } from '@goodvibes/contracts/pipes';
+import { MAX_PIPES_REQUESTS, nextRequest, Pipes, PIPES_NAME_PREFIX, PIPES_PATH, PIPES_SILENT_MS } from '@goodvibes/contracts/preview-pipes';
 import { resolveClientAuthToken } from './auth-token.ts';
 import { resolveDaemonBaseUrlForPreviewTunnel } from './preview-tunnel-client.ts';
 

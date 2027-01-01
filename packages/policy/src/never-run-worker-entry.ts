@@ -3,7 +3,7 @@ import type { Answers, Asked } from './never-run-thread.ts';
 import { readForAny, readToItsEnd } from './policy-gate-eval.ts';
 import { walkForAnother } from './shell-ast/command-walk.ts';
 import { withOwnParenMemos } from './shell-ast/delimiter-memo.ts';
-import { Memory } from './shell-ast/remembered.ts';
+import { Memory } from './shell-ast/judgment-cache.ts';
 
 declare const self: {
   onmessage: ((event: MessageEvent<Asked>) => void) | null;

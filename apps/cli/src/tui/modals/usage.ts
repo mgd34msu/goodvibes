@@ -14,7 +14,7 @@ import {
   type KitHint, type KitInset, type KitRow, type ModalFrame, type SurfaceCanvas,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
-import { cursorIn } from '../typed-line.ts';
+import { cursorIn } from '../text-input-line.ts';
 import { getDisplayWidth } from '../width.ts';
 import { sanitizeModalInput } from './layout.ts';
 

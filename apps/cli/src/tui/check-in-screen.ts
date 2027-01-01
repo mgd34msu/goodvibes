@@ -13,8 +13,8 @@ import {
 import { firstChars } from '@goodvibes/contracts';
 import { withModule } from './modal-keys/loaders.ts';
 import { dayOrTime, oneLine } from './modals/mail.ts';
-import { askFirst, headed, KeptRows } from './page-parts.ts';
-import { PagedRows } from './paged-rows.ts';
+import { askFirst, headed, KeptRows } from './page-components.ts';
+import { PagedRows } from './paged-list.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { clipText } from './surface-kit.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';

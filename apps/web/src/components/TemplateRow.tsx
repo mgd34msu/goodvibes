@@ -2,7 +2,7 @@
 import { memo } from 'react';
 import { Pencil, Trash2 } from 'lucide-react';
 import type { SavedTemplate } from '@goodvibes/client-runtime';
-import { textBlocks } from './TextInBlocks.tsx';
+import { textBlocks } from './ChunkedText.tsx';
 
 /** What is typed for a saved template, which is kept as it was when that began. */
 export interface TemplateEdit {

@@ -6,11 +6,11 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { redactKnownValues } from '@goodvibes/redaction';
-import { environmentOfPerson, noSignIn, refusedSignIn, signInFromFile } from './git-as-person.ts';
+import { environmentOfPerson, noSignIn, refusedSignIn, signInFromFile } from './git-host-run.ts';
 import { forgetGitSettings } from './git-identity.ts';
 import { addressOf, type CommandRepositories, type ServerRepository } from './git-remotes.ts';
-import { personIn } from './git-ways.ts';
-import type { HeaderLines } from './passed-on.ts';
+import { personIn } from './git-remote-config.ts';
+import type { HeaderLines } from './http-passthrough.ts';
 import { makeWorkFolder } from './private-folder.ts';
 import type { AskProgram } from './ssh-keys.ts';
 

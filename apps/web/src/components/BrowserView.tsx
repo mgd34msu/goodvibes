@@ -6,13 +6,13 @@ import { theAgent, type AboutBrowser } from '@goodvibes/client-runtime/browsed-c
 import type { BrowserAct, BrowserState } from '@goodvibes/contracts/browser-view';
 import { safeCopyText } from '../lib/copy-text.ts';
 import { useIsServiceAway } from '../lib/lazy-part.ts';
-import { closeLook, lookAt } from '../lib/page-looks.ts';
-import { useHoldPage } from '../lib/page-place.ts';
+import { closeLook, lookAt } from '../lib/browser-view-state.ts';
+import { useHoldPage } from '../lib/page-state.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpRequiredError } from '../lib/step-up-rpc.ts';
 import { useTouch } from '../lib/touch-keyboard.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
-import { usePress } from '../lib/use-press.ts';
+import { usePress } from '../lib/use-press-action.ts';
 import { AS_TYPED } from './FormField.tsx';
 import { BrowserQuestions } from './BrowserQuestions.tsx';
 import { BrowserStage } from './BrowserStage.tsx';

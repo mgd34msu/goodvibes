@@ -2,7 +2,7 @@ import { isUtf8 } from 'node:buffer';
 import * as net from 'node:net';
 import * as tls from 'node:tls';
 import { firstChars, readCharacters, unrefTimer } from '@goodvibes/contracts';
-import { whyNoAnswer } from '@goodvibes/contracts/no-answer';
+import { whyNoAnswer } from '@goodvibes/contracts/connection-failure-text';
 import {
   assertSafePublicHttpsUrl,
   Pace,

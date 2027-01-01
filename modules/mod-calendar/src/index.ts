@@ -6,7 +6,7 @@ import {
   placesFor, SignInNeededError, userTimeZone, whyNotRead, type GoodVibesModule, type KeyLookUp, type OutsideKey, type RpcMethodRegistration,
   type SharedListHandle, type ShareList,
 } from '@goodvibes/contracts';
-import type { PiecedText } from '@goodvibes/contracts/long-json';
+import type { PiecedText } from '@goodvibes/contracts/large-json';
 import { ChangeNotice, runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CALENDAR_MIGRATIONS } from './migrations.ts';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
@@ -35,7 +35,7 @@ import {
   type SignedRequest,
 } from './accounts.ts';
 import { CalendarKeeper, hasPassed, SYNC_EVERY_MS, type SyncSource } from './calendar-keeper.ts';
-import { NewsOfCalendars, type CalendarNews } from './calendar-news.ts';
+import { NewsOfCalendars, type CalendarNews } from './calendar-changes.ts';
 import {
   assertSafeAttendeeEmail,
   assertSafeCaldavBaseUrl,
@@ -54,8 +54,8 @@ import {
   type CaldavResource,
   type RsvpStatus,
 } from './caldav.ts';
-import { findCaldavCalendars, isSamePlace, maySignInAt } from './caldav-finding.ts';
-import { ChangedHere } from './changed-here.ts';
+import { findCaldavCalendars, isSamePlace, maySignInAt } from './caldav-discovery.ts';
+import { ChangedHere } from './local-changes.ts';
 import { FileEvents } from './file-events.ts';
 import {
   GOOGLE_FILE_FIELDS, GoogleFileReader, MADE_BY_GOOGLE_RE, readGoogleItem, readGoogleNotes, readGoogleTime, type GoogleItem,
@@ -75,15 +75,15 @@ import { createIcsTimeReader, type IcsTime, type IcsTimeReader } from './ics-tim
 import { CUT_RULE, exportEventsToIcs, foldIcsLine, writeIcs, type FileEvent } from './ics-writing.ts';
 import { sharedCalendars } from './shared-calendars.ts';
 import { asSyncError, CALENDAR_IS_GONE, CalendarSyncError, NotWantedError, partlySynced, refusedSync, SWITCHED_OFF } from './sync-errors.ts';
-import { accountOf, FIRST_CALENDAR, FROM_ENVIRONMENT, isFirstCalendar, SyncMarks, syncKey, type SyncedCalendar } from './sync-marks.ts';
+import { accountOf, FIRST_CALENDAR, FROM_ENVIRONMENT, isFirstCalendar, SyncMarks, syncKey, type SyncedCalendar } from './sync-tokens.ts';
 import { expandRruleOccurrences, MAX_RRULE_LENGTH, startsOfSeries, type DatedEvent } from './recurrence.ts';
 import {
   EVER, KEPT_AHEAD_MS, KEPT_BACK_MS, LookedAt, partsWithout, withDayAround, withoutDayAtEnds, YEAR_MS, type NotRead, type Stretch,
-} from './stretches.ts';
+} from './sync-ranges.ts';
 import { clockAsUtcMs, clockToMs, isValidCalendarDate, isValidIanaTimeZone, parseIcsZonedDateTime, zonedWallClockToUtcMs } from './timezone.ts';
 
 export * from './accounts.ts';
-export type { CalendarNews } from './calendar-news.ts';
+export type { CalendarNews } from './calendar-changes.ts';
 export * from './caldav.ts';
 export { exportEventsToIcs, foldIcsLine } from './ics-writing.ts';
 export { expandRruleOccurrences } from './recurrence.ts';

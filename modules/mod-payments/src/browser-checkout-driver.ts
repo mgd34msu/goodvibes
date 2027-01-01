@@ -39,8 +39,8 @@ import {
   type SentOrder,
   type ShownPage,
   type StrangerPlace,
-} from './order-answer.ts';
-import { findNextStep, type Press, type StepPage } from './next-step.ts';
+} from './order-result.ts';
+import { findNextStep, type Press, type StepPage } from './checkout-next-step.ts';
 import { asksOfFrames, placeAtBank, placeOfButton, placesIn, readTotal } from './order-frames.ts';
 import { readPage } from './page-reading.ts';
 import { isServicePage, sayPageRefused, siteOf } from './payment-services.ts';

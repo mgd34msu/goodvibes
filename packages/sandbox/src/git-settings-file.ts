@@ -9,10 +9,10 @@ import { closeSync, constants, fstatSync, fsync, ftruncateSync, openSync, readFi
 import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { detectBubblewrapPath } from './backends.ts';
-import { openFolder, TO_READ, writeAllSync, writeBeside, type HeldFolder } from './held-folder.ts';
+import { openFolder, TO_READ, writeAllSync, writeBeside, type HeldFolder } from './folder-handle.ts';
 import { detectMountHelper } from './mounts.ts';
 import { processName } from './process-start.ts';
-import { removeIfPossible } from './rights.ts';
+import { removeIfPossible } from './file-permission-repair.ts';
 
 const HOOKS = 'hooks';
 const NEW_LINE = 10;

@@ -10,13 +10,13 @@ import { detectDocumentKind, getDocumentMimeType, type DocumentArtifactKind } fr
 import { decodeBase64Bytes, safeAtob } from '../lib/file-bytes.ts';
 import { lazy, loadPart } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
-import { usePlaceState } from '../lib/page-place.ts';
+import { usePlaceState } from '../lib/page-state.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { saveFile } from '../lib/save-file.ts';
-import { pdfOfMessage, storedFileOf } from '../lib/shown-pdf.ts';
+import { pdfOfMessage, storedFileOf } from '../lib/pdf-viewer-state.ts';
 import { HighlightedCodeBlock } from '../lib/syntax.tsx';
 import { AttachedPicture, attachedPictureType } from './AttachedPicture.tsx';
-import { KeyName } from './KeyName.tsx';
+import { ShortcutHint } from './ShortcutHint.tsx';
 import { isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
 
 const DocumentArtifactViewer = lazy(() =>
@@ -229,7 +229,7 @@ export function ArtifactsPanel(props: {
     };
     show(0);
     try {
-      const { getLargeFile } = await loadPart(() => import('../lib/large-files.ts'));
+      const { getLargeFile } = await loadPart(() => import('../lib/large-attachments.ts'));
       const content = await getLargeFile(client, { sessionId, messageId: art.messageId, fileId: attachment.id }, { onBytes: show, signal: stopper.signal });
       await saveFile(attachment.name, content, onNotify, `Downloaded ${attachment.name}`);
     } catch (err) {
@@ -291,7 +291,7 @@ export function ArtifactsPanel(props: {
             )}
           </div>
           <div className="gv-row">
-            <KeyName>Esc</KeyName>
+            <ShortcutHint>Esc</ShortcutHint>
             <button type="button" className="gv-icon-btn" aria-label="Close the files of this chat" onClick={onClose}><X size={16} /></button>
           </div>
         </div>

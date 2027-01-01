@@ -27,7 +27,7 @@ import {
   type ProgramRef,
   type SessionRecord,
 } from '@goodvibes/contracts';
-import { keepChoice } from './limited-rights.ts';
+import { keepChoice } from './restricted-connection.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import type { PickerItem } from './tui/palette.ts';
 

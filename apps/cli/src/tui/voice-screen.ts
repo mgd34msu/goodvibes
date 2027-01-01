@@ -17,7 +17,7 @@ import {
 } from '@goodvibes/client-runtime/speech-voices';
 import { speechLanguage, type SpeechVoice, type SpeechVoices } from '@goodvibes/contracts';
 import { languageName, languageOfTag } from '@goodvibes/contracts/text-language';
-import { headed, KeptRows, switchedOff } from './page-parts.ts';
+import { headed, KeptRows, switchedOff } from './page-components.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { playSound } from './play-sound.ts';
 import { openSpeechScreen } from './speech-screen.ts';

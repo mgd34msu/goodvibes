@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openGitServers, setTrustedFolderCheck } from './index.ts';
-import { certificateFor, ownAuthority } from './own-certificate.ts';
+import { certificateFor, ownAuthority } from './local-certificate.ts';
 
 const COMMIT = '1'.repeat(40);
 const packet = (text: string): string => (text.length + 4).toString(16).padStart(4, '0') + text;

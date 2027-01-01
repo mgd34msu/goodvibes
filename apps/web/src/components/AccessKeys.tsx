@@ -5,16 +5,16 @@ import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime'
 import {
   aboutEndingAccessKey, ACCESS_KEY_WORDS, endAccessKey, makeAccessKey, readAccessKeys, replaceAccessKey, sinceDay, withAccessKey, withoutAccessKey,
   type AccessKey, type MadeAccessKey,
-} from '@goodvibes/client-runtime/own-keys';
-import { OwnChanges } from '../lib/own-changes.ts';
-import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
-import { useAct } from '../lib/use-act.ts';
+} from '@goodvibes/client-runtime/passkeys-and-access-keys';
+import { OwnChanges } from '../lib/optimistic-changes.ts';
+import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
-import { ShownOnce } from './ShownOnce.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
+import { OneTimeSecret } from './OneTimeSecret.tsx';
 
 const SMALL = { fontSize: 12 } as const;
 
@@ -105,11 +105,11 @@ export function AccessKeys({ client, call, isConnected, changes, onNotify }: {
           {made && isThere(made.key) && (
             <>
               <div style={SMALL}>{ACCESS_KEY_WORDS.shownOnce}</div>
-              <ShownOnce text={made.text} onHide={() => setMade(undefined)} onNotify={onNotify} />
+              <OneTimeSecret text={made.text} onHide={() => setMade(undefined)} onNotify={onNotify} />
             </>
           )}
           {made && !isThere(made.key) && <div role="status" style={SMALL}>{ACCESS_KEY_WORDS.shownEnded}</div>}
-          <ReadingLine reading={reading} what="The keys" onLoad={() => readKeys({ isByPerson: true })} />
+          <LoadStatusLine reading={reading} what="The keys" onLoad={() => readKeys({ isByPerson: true })} />
           {isUpToDate(reading) && keys.length === 0 && <div className="gv-muted" style={SMALL}>There are none.</div>}
           {keys.map((key) => (
             <div key={key.id} className="gv-row-between" data-row={key.id} style={SMALL}>

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { StoppedWaitingError } from '@goodvibes/client-runtime/other-service';
+import { StoppedWaitingError } from '@goodvibes/client-runtime/remote-service-call';
 import {
   DriverIdSchema,
   permissionModeToAutonomyLevel,
@@ -42,10 +42,10 @@ import { redactKnownValues } from '@goodvibes/redaction';
 import { buildDefaultExportRedactionContext } from './auth-principals.ts';
 import {
   CHAT_CALL, ChatsElsewhere, FILE_CALL, isSameProgram, programOf, toAgent, type MoreWork, type WorkElsewhere, type WorksWith,
-} from './chats-elsewhere.ts';
+} from './remote-agent-chats.ts';
 import { OUTPUTS_CALL, replyOf, type KeptOutput } from './cluster-agent-replies.ts';
 import { CiFailures, type CiRepair } from './cluster-ci-failures.ts';
-import { GO_ON, type GoOn } from './cluster-goes-on.ts';
+import { GO_ON, type GoOn } from './cluster-job-continuation.ts';
 import { SharedMessages, type ChatSharer } from './cluster-messages.ts';
 import {
   isOverToken,
@@ -58,14 +58,14 @@ import {
   wentWith,
   type AgentElsewhere,
   type ClusterLink,
-} from './cluster-jobs-elsewhere.ts';
-import { JobsHere } from './cluster-jobs-here.ts';
+} from './cluster-outgoing-jobs.ts';
+import { JobsHere } from './cluster-incoming-jobs.ts';
 import { FoundProjectSchema, ProjectSearch } from './cluster-project-search.ts';
-import { startedFrom, stepReadTexts, stepStartedFrom, type StartedFrom } from './cluster-started-from.ts';
+import { startedFrom, stepReadTexts, stepStartedFrom, type StartedFrom } from './cluster-job-origin.ts';
 import { callNameOf, isThere, postToWorker, stopThere } from './cluster-worker-http.ts';
 import { chosenFor } from './handoff-security.ts';
-import { machineIdOf, machineName } from './mesh-asker.ts';
-import type { CutOffWork, JobSessions } from './cut-off-work.ts';
+import { machineIdOf, machineName } from './mesh-request-client.ts';
+import type { CutOffWork, JobSessions } from './interrupted-work-resume.ts';
 import type { DaemonContext, SpawnDelegatedSessionResult } from './daemon-context.ts';
 import type { ClusterRuntimePort } from './opt-in-ports.ts';
 import type { DelegateRequest } from './turn-pipeline.ts';

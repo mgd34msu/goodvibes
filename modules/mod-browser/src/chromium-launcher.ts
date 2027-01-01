@@ -29,7 +29,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { browserLaunchCauseBattery, browserProvisionFailureBattery } from './batteries.ts';
-import { endBrowser, endLeftBrowser, endLeftBrowsers, starterArgument } from './left-browser.ts';
+import { endBrowser, endLeftBrowser, endLeftBrowsers, starterArgument } from './orphan-browser-cleanup.ts';
 import { SessionFiles } from './session-files.ts';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 

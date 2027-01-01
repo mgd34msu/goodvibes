@@ -1,9 +1,9 @@
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { resolvePathThroughSymlinks, runStatements } from '@goodvibes/sandbox';
-import { COPIED_CHAT_DDL } from './copied-chat.ts';
-import { rejoinLostBranches } from './lost-parents.ts';
-import { noteTextsToMend } from './torn-texts.ts';
+import { COPIED_CHAT_DDL } from './chat-replica.ts';
+import { rejoinLostBranches } from './orphaned-branches.ts';
+import { noteTextsToMend } from './split-surrogate-repair.ts';
 
 const SAFE_SQLITE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 

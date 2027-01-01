@@ -10,10 +10,10 @@ import { orAborted } from '@goodvibes/driver-core';
 import type { Assistant, Kept } from '@goodvibes/mod-assistant';
 import type { DelegatedForLater, DelegateToolRequest } from '@goodvibes/tools-core';
 import { isClusterNodeAwake } from './cluster-bridges.ts';
-import { goesOnWith } from './cut-off-work.ts';
+import { goesOnWith } from './interrupted-work-resume.ts';
 import type { DaemonContext, SpawnDelegatedSessionResult } from './daemon-context.ts';
-import { machineIdOf, machineName } from './mesh-asker.ts';
-import type { MissingWork, ProjectMachine } from './project-stands.ts';
+import { machineIdOf, machineName } from './mesh-request-client.ts';
+import type { MissingWork, ProjectMachine } from './project-sync-status.ts';
 import type { DaemonTurnPipeline, DelegateRequest } from './turn-pipeline.ts';
 
 /** Work that waits for a machine. Its id is that of the entry on the list. */

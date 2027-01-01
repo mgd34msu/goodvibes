@@ -6,14 +6,14 @@ import {
   type TailscaleNetwork, type TailscaleOpening, type TailscaleOpenings,
 } from '@goodvibes/client-runtime/tailscale';
 import { safeCopyText } from '../lib/copy-text.ts';
-import { countOf, isRead, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
-import { useAct } from '../lib/use-act.ts';
+import { countOf, isRead, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
+import { useAct } from '../lib/use-action.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 import { WebLink } from './WebLink.tsx';
 
 const SMALL = { fontSize: 12 } as const;
@@ -98,7 +98,7 @@ export function TailscaleAccess({ client, call, isConnected, onNotify }: ScreenP
   });
 
   if (reading?.isOff) {
-    return <SwitchedOff client={client} call={call} moduleId={TAILSCALE_MODULE} onOn={() => load({ isByPerson: true })} onError={tellError}>{WORDS.isOff}</SwitchedOff>;
+    return <ModuleOffNotice client={client} call={call} moduleId={TAILSCALE_MODULE} onOn={() => load({ isByPerson: true })} onError={tellError}>{WORDS.isOff}</ModuleOffNotice>;
   }
   const peers = status?.peers ?? [];
   return (
@@ -111,7 +111,7 @@ export function TailscaleAccess({ client, call, isConnected, onNotify }: ScreenP
         }}
       >
         <strong>Open GoodVibes on Your Tailscale Devices</strong>
-        <ReadingLine reading={reading} what="Your Tailscale devices" onLoad={() => load({ isByPerson: true })} />
+        <LoadStatusLine reading={reading} what="Your Tailscale devices" onLoad={() => load({ isByPerson: true })} />
         {status && isRead(reading) && <div style={SMALL}>{tailscaleText(status)}</div>}
         <Field label={WORDS.port} help={WORDS.aboutPort}>
           <input className="gv-input" style={{ width: 100 }} inputMode="numeric" value={portText} onChange={(event) => setTypedPort(event.target.value)} />
@@ -119,7 +119,7 @@ export function TailscaleAccess({ client, call, isConnected, onNotify }: ScreenP
         <div className="gv-row-wrap">
           <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || port === undefined}>Open It to Them</button>
         </div>
-        {isRead(reading) && <ReadingLine reading={readings['open']} what="The addresses that are open" onLoad={() => loadOpen({ isByPerson: true })} />}
+        {isRead(reading) && <LoadStatusLine reading={readings['open']} what="The addresses that are open" onLoad={() => loadOpen({ isByPerson: true })} />}
         {open.length > 0 && <strong style={SMALL}>Open to Them Now</strong>}
         {open.map((opening) => (
           <div key={opening.address} className="gv-row-between" data-row={opening.address} style={SMALL}>

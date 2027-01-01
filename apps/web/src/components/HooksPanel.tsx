@@ -20,15 +20,15 @@ import {
   type RunningHook,
   type RunningHooksAnswer,
 } from '@goodvibes/contracts/hook-runs';
-import { usePlaceState } from '../lib/page-place.ts';
-import { countOf, isUpToDate, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
-import { useServiceNow } from '../lib/service-now.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { countOf, isUpToDate, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
+import { useServiceNow } from '../lib/service-clock.ts';
 import { quietly } from '../lib/step-up-rpc.ts';
-import { useTypedPlace } from '../lib/typed-place.ts';
+import { useTypedPlace } from '../lib/use-form-state.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 /** The hooks that run right now, those of plugins too, each with a way to stop it, and those of plugins that can't run. Nothing while there is none. */
 export function RunningHooks({ client, isConnected, onNotify }: {
@@ -60,7 +60,7 @@ export function RunningHooks({ client, isConnected, onNotify }: {
 
   const reading = readings['running'];
   const line = reading && (
-    <ReadingLine
+    <LoadStatusLine
       reading={reading}
       what="The hooks that run now"
       onLoad={() => void read<RunningHooksAnswer>('running', 'hooks.running', {}, (answer) => {
@@ -226,7 +226,7 @@ export function HooksPanel({ client, isConnected, changes, onNotify, onModuleOff
       />
       <div className="gv-card">
         <strong>Hooks{countOf(hooks.length)}</strong>
-        <ReadingLine reading={reading} what="Your hooks" onLoad={() => void load({ isByPerson: true })} />
+        <LoadStatusLine reading={reading} what="Your hooks" onLoad={() => void load({ isByPerson: true })} />
         {isUpToDate(reading) && hooks.length === 0 && <div className="gv-muted">There are no hooks yet.</div>}
         {hooks.map((h) => (
           <div key={h.id} className="gv-row-between" data-row={h.id}>

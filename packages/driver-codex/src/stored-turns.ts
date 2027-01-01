@@ -2,7 +2,7 @@
 import { basename } from 'node:path';
 import { readDataUrl, storedAttachment, storedFile, type SentFile, type StoredMessages } from '@goodvibes/driver-core';
 import type { Pace } from '@goodvibes/sandbox';
-import { REPORT_BEGINNING } from './ended-work.ts';
+import { REPORT_BEGINNING } from './finished-background-work.ts';
 import { list, record, words, type Fields } from './fields.ts';
 import { records, time } from './thread-turns.ts';
 import { codexItemLabel, codexItemOutcome, codexItemOutput, isCodexWorkItem } from './tool-display.ts';

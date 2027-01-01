@@ -7,8 +7,8 @@ import { createHostClient, openHost, type OpenHost } from '../host-connection.ts
 import { lastChat, placeOnHost } from '../session-folder.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import type { OpenedWindow } from '../tui/tui-state.ts';
-import type { TypedAhead } from '../tui/typed-ahead.ts';
-import { answerSoon } from '../waiting-note.ts';
+import type { TypedAhead } from '../tui/key-input-buffer.ts';
+import { answerSoon } from '../command-failure-text.ts';
 import { createDaemonSessionLifecycleState, opensFullScreen, undoSettingsOfRun, type DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 import {
@@ -16,7 +16,7 @@ import {
   type HeadlessIntakePrepContinue,
   type SessionPrepOrRunResult,
 } from './cmd-run.ts';
-import type { TypedLines } from './pasted-lines.ts';
+import type { TypedLines } from './readline-paste.ts';
 
 export interface DefaultHostStart {
   readonly parsed: ParsedCliArgs;

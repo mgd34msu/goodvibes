@@ -11,7 +11,7 @@ import type { InspectorTab } from '../components/InspectorPanels.tsx';
 import type { PaletteAction } from '../components/Overlays.tsx';
 import type { SettingsSection } from '../components/SettingsModal.tsx';
 import { plainNote } from '../lib/ansi-renderer.tsx';
-import { assistantNow } from '../lib/assistant-here.ts';
+import { assistantNow } from '../lib/assistant-state.ts';
 import { hasAppCommand, hasDestination, hasInspectorTab, hasSettings, mayDoEverything, type Rights } from '../lib/rights.ts';
 import { ALT_KEY, MOD_KEY } from '../lib/shortcut-registry.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';

@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import * as net from 'node:net';
 import * as tls from 'node:tls';
 import { unrefTimer } from '@goodvibes/contracts';
-import { whyNoAnswer } from '@goodvibes/contracts/no-answer';
+import { whyNoAnswer } from '@goodvibes/contracts/connection-failure-text';
 import { redactLocalText } from '@goodvibes/redaction';
 import { BlockedAddressError, isRestrictedHost, lookUpName, onlyToTheInternet, resolveSafePublicDestination, type DnsLookupFn } from '@goodvibes/sandbox';
 import {

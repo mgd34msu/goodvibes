@@ -24,10 +24,10 @@ import {
   type ProjectRecord,
 } from '@goodvibes/contracts';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import { placeBefore, useKeptPlace } from '../lib/page-place.ts';
-import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
-import { useTypedPlace } from '../lib/typed-place.ts';
-import { useAct } from '../lib/use-act.ts';
+import { placeBefore, useKeptPlace } from '../lib/page-state.ts';
+import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
+import { useTypedPlace } from '../lib/use-form-state.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
@@ -35,7 +35,7 @@ import { McpProjectSelect } from './McpProjectSelect.tsx';
 import { McpKeyFields, McpServerForm, McpVariableFields, variablesToKeep } from './McpServerForm.tsx';
 import { McpServerSignIn } from './McpServerSignIn.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 interface McpServer extends McpServerStanding {
   readonly id: string;
@@ -286,7 +286,7 @@ export function McpServers({ client, call, isConnected, changes, projects, activ
       </form>
       <div className="gv-card">
         <strong>MCP Servers{reading?.isShown ? ` (${servers.length})` : ''}</strong>
-        <ReadingLine reading={reading} what="The MCP servers" onLoad={() => void readServers({ isByPerson: true })} />
+        <LoadStatusLine reading={reading} what="The MCP servers" onLoad={() => void readServers({ isByPerson: true })} />
         {isUpToDate(reading) && servers.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>None is added yet.</div>}
         {rowsOf(listed).map((server) => {
           const { id, changedTools, lastError } = server;

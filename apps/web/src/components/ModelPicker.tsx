@@ -8,8 +8,8 @@ import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalT
 import { mayDoEverything, useRights } from '../lib/rights.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { usePinnedModels } from '../lib/use-pinned-models.ts';
-import { whenBack } from '../lib/when-back.ts';
-import { ListEnd } from './ListEnd.tsx';
+import { whenBack } from '../lib/on-reconnect.ts';
+import { LoadMore } from './LoadMore.tsx';
 
 const SUBSCRIPTION_PROVIDER_IDS = new Set([
   'anthropic',
@@ -614,7 +614,7 @@ export function ModelPicker(props: {
                   </div>
                 );
               })}
-              <ListEnd shown={drawn} hasMore={drawn < visibleModels.length} onMore={() => setDrawn((n) => n + LIST_PAGE_ROWS)} />
+              <LoadMore shown={drawn} hasMore={drawn < visibleModels.length} onMore={() => setDrawn((n) => n + LIST_PAGE_ROWS)} />
               {emptyText && (
                 <div className="gv-muted gv-row-between" style={{ padding: 10, fontSize: 12 }}>
                   {emptyText}

@@ -1,9 +1,9 @@
-import { PERL_OLDER_CALLS } from './older-calls.ts';
-import { BUN_REST_IN_GIT, PERL_REST_IN_GIT } from './git-folder-calls.ts';
-import { BUN_MOVED_FOLDERS, PERL_MOVED_FOLDERS, PERL_PLACES } from './moved-folders.ts';
-import { STAYS } from './stays-behind.ts';
-import { BUN_TREES, PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
-import { BUN_COPY, PERL_COPY_WHEN_NEEDED } from './whole-copies.ts';
+import { PERL_OLDER_CALLS } from './legacy-kernel-syscalls.ts';
+import { BUN_REST_IN_GIT, PERL_REST_IN_GIT } from './git-dir-syscalls.ts';
+import { BUN_MOVED_FOLDERS, PERL_MOVED_FOLDERS, PERL_PLACES } from './cross-mount-moves.ts';
+import { STAYS } from './background-process-rules.ts';
+import { BUN_TREES, PERL_TREES_WHEN_NEEDED } from './worktree-helper-scripts.ts';
+import { BUN_COPY, PERL_COPY_WHEN_NEEDED } from './cross-disk-copy.ts';
 
 /** Stands at the beginning of the programs that run beside a command and do things for it. */
 export const HELPER = 'A helper of GoodVibes.';
@@ -77,7 +77,7 @@ sub leads_elsewhere { print STDERR "goodvibes: \"$_[0]\" leads somewhere else by
  *   `project`, it stands in for a folder of the project or of another repository: what the command makes there is made in the
  *   real one right away.
  * - A `git` folder is read-only for the command. What it makes in there directly is made here. With `trees`, it is the one
- *   of a repository, and its worktrees are watched over as well (`tree-answers.ts`).
+ *   of a repository, and its worktrees are watched over as well (`worktree-helper-scripts.ts`).
  * - Names under `never` are left alone, as is every other call: it goes on as if nobody had looked. So nothing protected
  *   depends on this process. It stays closed by the mounts.
  * - Only where another program replaces a `fixed` or `hidden` file, the mount on it is made once more (`cover_again`).
@@ -86,7 +86,7 @@ sub leads_elsewhere { print STDERR "goodvibes: \"$_[0]\" leads somewhere else by
  * them itself in a folder of its own, also where something is closed in a Git folder, and there they get their second name
  * right away (`carry`). Such a Git folder is saved to by `save`, which sees to it that no change of another Git is lost.
  * A file can only have two names on one disk. So where the project is on another disk than GoodVibes' data, the command's own
- * folders for it are on that one (`folders-on-disk.ts`). Commands of other sessions may get there, so each is opened once and
+ * folders for it are on that one (`disk-backed-folders.ts`). Commands of other sessions may get there, so each is opened once and
  * only used through that handle (`held`). Where there can be none, as on a network drive, or no Git folder that can be replaced:
  *
  * - In a folder of the project, only what is there is protected.
@@ -97,7 +97,7 @@ sub leads_elsewhere { print STDERR "goodvibes: \"$_[0]\" leads somewhere else by
  *
  * It is the same with submodules, wherever they are: there can be thousands, too many for a folder of the command's own each.
  *
- * Before Linux 5.5, no call can go on once it has come here. The helper in Perl makes it instead (`older-calls.ts`).
+ * Before Linux 5.5, no call can go on once it has come here. The helper in Perl makes it instead (`legacy-kernel-syscalls.ts`).
  *
  * All of it goes by names read once and folders known by their number, never by what a path leads to a moment later.
  * The first process keeps the rights it needs for that. The command has none, and can't look into it.
@@ -118,7 +118,7 @@ our ($none, $tmpfs, $mode, $itself) = ('none', 'tmpfs', 'mode=0755', '');
 my $is_early = $list eq '';
 # What to say at the end, see "say_end". The command doesn't know it.
 my $last_word = '';
-# What the command leaves running goes on, see "stays-behind.ts": 3 and 4 are its input and output, and 5 is told when it has ended.
+# What the command leaves running goes on, see "background-process-rules.ts": 3 and 4 are its input and output, and 5 is told when it has ended.
 my $stays = delete $ENV{${STAYS}};
 # How each path of the list is shown, see "close_inside".
 my ($is_open_inside, %shown_as);
@@ -173,7 +173,7 @@ close $told;
 if ($stays) { syscall($n{close}, $_) for 3, 4 }
 rights(1 << 18 | 1 << 19 | 1 << 21);
 syscall($n{prctl}, 4, 0, 0, 0, 0);
-# %led, %ways, %gone, %near, %found, %held, $went, $has_moved, @to_set_back, @late: see "moved-folders.ts".
+# %led, %ways, %gone, %near, %found, %held, $went, $has_moved, @to_set_back, @late: see "cross-mount-moves.ts".
 our ($listener, $changes, $must_look, $waits, @makers, %led, %ways, %gone, %near, %found, %held, $went, $has_moved, @to_set_back, @late) = (-1, -1, 0);
 # Read here, because this process has nothing else to do while the other one makes the mounts.
 if ($watching || $is_early) { eval "$watcher; 1" or failed($@) }
@@ -2733,7 +2733,7 @@ const setFilter = (filter, ways = [44, 12, 8]) => {
 };
 /** Nothing of Bun's stays: what it has open is closed, and signals do what they do otherwise. */
 const becomeCommand = (argv, env) => {
-  // The file it was started with (see "open-file.ts") goes on to the command.
+  // The file it was started with (see "mac-process-marker.ts") goes on to the command.
   const first = readlink("/proc/self/fd/3")?.includes("/goodvibes-program-") ? 4 : 3;
   // Before Linux 5.11, one by one. 2, 1: that it is closed when the command starts.
   if (!does("close_range", first, 0xffffffff, 4)) for (const one of namesIn("/proc/self/fd")) if (Number(one) >= first) call("fcntl", Number(one), 2, 1);
@@ -2969,7 +2969,7 @@ const answered = (count) => {
 export const BUN_HELPER = String.raw`${BUN_CALLS}
 const [list, watchingText, host, cwd, numbers, filter, , ...argv] = all.slice(START);
 const watching = Number(watchingText);
-// What the command leaves running goes on, see "stays-behind.ts": 3 and 4 are its input and output, and 5 is told when it has ended.
+// What the command leaves running goes on, see "background-process-rules.ts": 3 and 4 are its input and output, and 5 is told when it has ended.
 const stays = environment().includes("${STAYS}=1");
 const rights = (which) => does("capset", new Uint32Array([0x20080522, 0]), new Uint32Array([which, which, 0, 0, 0, 0]));
 const CLOSED = () => new BigUint64Array([1n, 0n, 0n, 0n]);

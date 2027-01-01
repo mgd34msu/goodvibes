@@ -54,7 +54,7 @@ import { AntigravityError, innerError } from './error.ts';
 import { AntigravityHelpers } from './helpers.ts';
 import { AntigravityInstaller } from './installer.ts';
 import { profileMcpServerNames, profileMcpServersSettled } from './mcp-servers.ts';
-import { openOwnFolder, removeOwnFile } from './own-folder.ts';
+import { openOwnFolder, removeOwnFile } from './managed-folders.ts';
 import {
   ANTIGRAVITY_APP_DATA_NAME,
   bringProfileUpToDate,

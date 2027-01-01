@@ -10,9 +10,9 @@ import type {
   EmailAccountProvider,
   EmailAccountRecord,
 } from './accounts.ts';
-import type { NamedFile } from './added-files.ts';
+import type { NamedFile } from './outgoing-attachments.ts';
 import { attachmentView } from './attachment-view.ts';
-import { FileOpenings, OF_AN_OPENING } from './file-openings.ts';
+import { FileOpenings, OF_AN_OPENING } from './attachment-sessions.ts';
 import {
   EMAIL_FOLDERS,
   type EmailFolder,

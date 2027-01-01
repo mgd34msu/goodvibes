@@ -42,7 +42,7 @@ import { claudeCompaction, claudeConfigDir } from '@goodvibes/driver-claude-code
 import { accountEnv, AccountUnavailableError, codexHomeDir, expandHome, type AccountStart } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
-import { saveWithKeys } from './save-with-keys.ts';
+import { saveWithKeys } from './transactional-key-save.ts';
 
 /** A password manager that is unlocked answers before this, and nothing needs to be said about waiting for it. */
 const SAID_AFTER_MS = 2_000;

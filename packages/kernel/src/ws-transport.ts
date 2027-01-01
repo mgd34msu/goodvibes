@@ -3,7 +3,7 @@ import { lstatSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WEBSOCKET_CHUNK_CHARS, WEBSOCKET_MAX_MESSAGE_CHARS } from '@goodvibes/contracts';
-import { cutAnew, isLongerThan, JsonReader, type LongJson } from '@goodvibes/contracts/long-json';
+import { cutAnew, isLongerThan, JsonReader, type LongJson } from '@goodvibes/contracts/large-json';
 import { joinText, JSON_AT_ONCE_CHARS, noRoomText, readRestOfJson, roomForGrowing } from '@goodvibes/sandbox';
 
 /** Up to 4.4.0 a service kept what waits for its clients in such folders of the temporary folder. */

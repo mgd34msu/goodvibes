@@ -5,13 +5,13 @@ import type {
   WsClientFrame,
   WsServerFrame,
 } from '@goodvibes/contracts';
-import { cutAnew, jsonOf, JsonReader } from '@goodvibes/contracts/long-json';
+import { cutAnew, jsonOf, JsonReader } from '@goodvibes/contracts/large-json';
 import type { LargerMessages } from '@goodvibes/relay-protocol';
 import type { DeviceRemovedError } from './device-removed.ts';
 import { isLoopbackHostName } from './host-address.ts';
-import { inSteps } from './in-steps.ts';
+import { inSteps } from './incremental-work.ts';
 import { WS_READY_STATE_OPEN } from './mobile-adapter.ts';
-import { NotReachedError } from './not-reached.ts';
+import { NotReachedError } from './connection-errors.ts';
 import type { ClientRelayOptions, RelayTunnelConnection } from './relay-client.ts';
 import type { ClientRoute, MultiRouteSelector, ResumeRaceTimer } from './routes.ts';
 import type { ShareSignInOptions } from './share-sign-in.ts';

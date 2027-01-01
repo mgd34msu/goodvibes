@@ -11,10 +11,10 @@ import {
   betweenFolders, gitSettings, hasOsContainmentBackend, makeCommonFolder, openGitServers, ownTransfers, PrivateFolder, runContained, untilSandboxIsKnown, type ContainedRunResult, type GitServersFor,
 } from '@goodvibes/sandbox';
 import { listGit, nameText, readGit } from './file-names.ts';
-import { isGitContained } from './git-runs.ts';
+import { isGitContained } from './git-runner.ts';
 import { discoverRepoLayout, type DiscoveredRepoLayout } from './hardening.ts';
 import { execHardenedGit, type VcsContainmentOptions } from './index.ts';
-import { settingsOutside } from './settings-outside.ts';
+import { settingsOutside } from './external-filter-settings.ts';
 import { personFor } from './sign-in.ts';
 
 /** Its folder is there once it has kept a file, unless that is elsewhere. */

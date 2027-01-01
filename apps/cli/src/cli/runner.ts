@@ -1,8 +1,8 @@
 import { statSync } from 'node:fs';
 import { resolve } from 'node:path';
-import type { Closing } from '../closing.ts';
+import type { Closing } from '../shutdown-sequence.ts';
 import { stripAllAnsi } from '../tui/ansi-sanitize.ts';
-import { takeKeyboard } from '../tui/typed-ahead.ts';
+import { takeKeyboard } from '../tui/key-input-buffer.ts';
 import {
   CLI_VERSION,
   emitUsageError,
@@ -208,7 +208,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
   if (parsed.output === 'stream-json' && parsed.command !== 'run') parsed = { ...parsed, output: 'json' };
 
   if (parsed.command === 'daemon' && !parsed.standalone && !options.standaloneDaemonOptions) {
-    const { waitBehindAnother } = await import('../../../daemon/src/supervised.ts');
+    const { waitBehindAnother } = await import('../../../daemon/src/supervisor-detection.ts');
     await waitBehindAnother(dataDir);
   }
 
@@ -217,7 +217,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
   /** For the chat that opens. What is typed from now on is for it. */
   const takeTyping = async (): Promise<void> => {
     if (options.isTty === false || options.stdin || options.stdout) return;
-    if (parsed.accessible || process.env['TERM'] === 'dumb') (await import('./long-lines.ts')).takeLongLines();
+    if (parsed.accessible || process.env['TERM'] === 'dumb') (await import('./plain-line-input.ts')).takeLongLines();
     else typedAhead ??= takeKeyboard();
   };
   try {
@@ -382,7 +382,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       if (extCode !== null) return extCode;
 
       const { prepareSessionAndMaybeRunHeadless } = await import('./cmd-run.ts');
-      const { TypedLines } = await import('./pasted-lines.ts');
+      const { TypedLines } = await import('./readline-paste.ts');
       const typedLines = typedAhead ? undefined : new TypedLines(options.stdin ?? process.stdin);
       const start = { parsed, options, cwd, dataDir, intakePrep, typedAhead, typedLines, out, errOut };
       const there = await defaultHost?.startThere({ ...start, wsUrl, snapshot });
@@ -391,7 +391,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       if (ready.kind === 'exit') return ready.exitCode;
 
       const { runInteractiveCliSession } = await import('./cmd-interactive.ts');
-      const { Closing } = await import('../closing.ts');
+      const { Closing } = await import('../shutdown-sequence.ts');
       closing = new Closing(errOut);
       return await runInteractiveCliSession({
         options,

@@ -5,18 +5,18 @@ import {
   NO_LINK, readLinkedComputers, storeTokenOfLink, type LinkedComputer, type TypedLink,
 } from '@goodvibes/client-runtime';
 import type { PermissionMode } from '@goodvibes/contracts';
-import { OwnChanges } from '../lib/own-changes.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { countOf, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
-import { useTypedPlace } from '../lib/typed-place.ts';
-import { useAct } from '../lib/use-act.ts';
+import { OwnChanges } from '../lib/optimistic-changes.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { countOf, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
+import { useTypedPlace } from '../lib/use-form-state.ts';
+import { useAct } from '../lib/use-action.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SecretInput } from './SecretInput.tsx';
-import { ShownOnce } from './ShownOnce.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { OneTimeSecret } from './OneTimeSecret.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 
 const SMALL = { fontSize: 12 } as const;
 
@@ -109,7 +109,7 @@ export function LinkedComputers({ client, call, isConnected, changes, onNotify }
   });
 
   if (reading?.isOff) {
-    return <SwitchedOff client={client} call={call} moduleId={LINKED_COMPUTERS_MODULE} onOn={() => load({ isByPerson: true })} onError={tellError}>Links to other computers are switched off.</SwitchedOff>;
+    return <ModuleOffNotice client={client} call={call} moduleId={LINKED_COMPUTERS_MODULE} onOn={() => load({ isByPerson: true })} onError={tellError}>Links to other computers are switched off.</ModuleOffNotice>;
   }
   return (
     <div className="gv-dest-grid">
@@ -144,13 +144,13 @@ export function LinkedComputers({ client, call, isConnected, changes, onNotify }
         {made && isLinked(made.link) && (
           <div className="gv-dest-stack" style={{ gap: 4 }}>
             <div style={SMALL}>{aboutOwnToken(made.link.label)}</div>
-            <ShownOnce text={made.token} onHide={() => setMade(undefined)} onNotify={onNotify} />
+            <OneTimeSecret text={made.token} onHide={() => setMade(undefined)} onNotify={onNotify} />
           </div>
         )}
       </form>
       <div className="gv-card">
         <strong>Linked Computers{countOf(links.length)}</strong>
-        <ReadingLine reading={reading} what="The links to other computers" onLoad={() => load({ isByPerson: true })} />
+        <LoadStatusLine reading={reading} what="The links to other computers" onLoad={() => load({ isByPerson: true })} />
         {isUpToDate(reading) && links.length === 0 && <div className="gv-muted" style={SMALL}>None is linked yet.</div>}
         {[...links, ...entering.filter((link) => reading?.isShown && !isLinked(link))].sort((one, other) => other.createdAt - one.createdAt).map((link) => {
           const isEnded = !isLinked(link);

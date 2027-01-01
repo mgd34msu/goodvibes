@@ -25,7 +25,7 @@ import {
   normalizeHostname,
   shownHostname,
 } from './hostnames.ts';
-import { makeOnce, onlyNew, saidBy } from './make.ts';
+import { makeOnce, onlyNew, saidBy } from './idempotent-create.ts';
 import { requestPublic } from './request.ts';
 import {
   CloudflareControlPlaneError,

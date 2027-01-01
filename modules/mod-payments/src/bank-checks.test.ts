@@ -5,7 +5,7 @@ import { readBankPage } from './bank-page.ts';
 import { CardMaterialStore } from './card-material.ts';
 import { PurchaseWindowManager } from './checkout-flow.ts';
 import { PaymentVaultStore } from './index.ts';
-import type { SentOrder } from './order-answer.ts';
+import type { SentOrder } from './order-result.ts';
 
 const ORDER: SentOrder = { pageId: 'page_1', ledBy: [], known: [], before: { url: 'https://shop.example.com/', title: '', text: '', elsewhere: [], strangers: [] } };
 

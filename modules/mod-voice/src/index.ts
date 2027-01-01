@@ -47,7 +47,7 @@ import {
 } from './capture/recorder.ts';
 import { SpokenCalls, type ChatsOfCalls, type VoiceOfChat } from './calls.ts';
 import { Recordings, samplesOf, type SoundWriter } from './capture/recordings.ts';
-import { assertDone, PIPER, readTranscript, WHISPER, type SpokenSound } from './providers/answers.ts';
+import { assertDone, PIPER, readTranscript, WHISPER, type SpokenSound } from './providers/speech-response.ts';
 import {
   SAFE_VOICE_AUDIO_MIME_RE,
   audioFilenameForMimeType,
@@ -64,19 +64,19 @@ import {
   transcribeGoogleCloud,
   whisperLanguage,
 } from './providers/cloud-providers.ts';
-import { mayKeepConnection } from './providers/kept-connections.ts';
+import { mayKeepConnection } from './providers/connection-keepalive.ts';
 import {
   OPENAI_SPEECH_MODEL, OPENAI_VOICES, openSocket, SpeechSockets, synthesizeOpenAiSpeech, type SpeechSocketFactory,
 } from './providers/openai-speech.ts';
 import { oggOpusParts } from './providers/opus.ts';
-import type { TakesPiece } from './providers/pieces.ts';
+import type { TakesPiece } from './providers/audio-stream.ts';
 import { piperVoiceFor, type PiperVoices } from './providers/piper-voices.ts';
 import { voicesByName } from './providers/voice-lists.ts';
 import { MODELS_TO_CHOOSE, NoSpeechServiceError, NoVoiceError, serviceVoice, type ServiceVoice, type SpeechService } from './providers/voices.ts';
-import type { ServerAt } from './servers/kinds.ts';
+import type { ServerAt } from './servers/server-kinds.ts';
 import { OPENAI_LIKE } from './servers/openai-like.ts';
-import type { ServerEar } from './live-hearing.ts';
-import { KEEPS_NO_SERVERS, OwnServers, type KeepsServers } from './servers/own-servers.ts';
+import type { ServerEar } from './realtime-transcription.ts';
+import { KEEPS_NO_SERVERS, OwnServers, type KeepsServers } from './servers/custom-servers.ts';
 import { sharedServers } from './servers/shared-servers.ts';
 import { PIPER_SERVER, piperVoicesAt } from './servers/piper.ts';
 import { WHISPER_SERVER } from './servers/whisper.ts';
@@ -87,14 +87,14 @@ import {
   stripMarkdownForSpeech,
   VOICE_SWITCHED_OFF,
   type SpokenTurnStatus,
-} from './spoken-turn.ts';
+} from './reply-speech.ts';
 
 export * from './calls.ts';
 export * from './capture/noise-suppression.ts';
 export * from './capture/recorder.ts';
 export * from './capture/recordings.ts';
 export * from './providers/cloud-providers.ts';
-export * from './spoken-turn.ts';
+export * from './reply-speech.ts';
 
 /** A speech server of the user's own, as `voice.servers` names it. */
 export type OwnServerId = `server-${string}`;

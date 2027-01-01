@@ -1,7 +1,7 @@
 /** Asks for what a service outside needs to let GoodVibes in. */
 import { useState } from 'react';
 import { filledIn, keyFieldHelp, type AccessField } from '@goodvibes/client-runtime';
-import { emptiedSince } from '../lib/typed-text.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { SecretInput } from './SecretInput.tsx';
 

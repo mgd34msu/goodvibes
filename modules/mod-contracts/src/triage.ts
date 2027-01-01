@@ -8,7 +8,7 @@ import {
 } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import type { KanbanBoardStore, KanbanCardRecord } from './kanban.ts';
-import { noAnswerFrom } from './no-answer.ts';
+import { noAnswerFrom } from './missing-verdict.ts';
 
 export interface ForgeInboundComment {
   readonly author: string;

@@ -8,8 +8,8 @@ import { readHistoryUrl } from '@goodvibes/redaction';
 import { readBookmarks, type Bookmark } from './bookmarks.ts';
 import { readBrowserDatabase } from './database.ts';
 import type { BrowserFamily, BrowserProfile } from './profiles.ts';
-import { reasonOf } from './reasons.ts';
-import { fromCocoa, fromMicros, fromWebkit } from './times.ts';
+import { reasonOf } from './read-error-text.ts';
+import { fromCocoa, fromMicros, fromWebkit } from './browser-timestamps.ts';
 
 export interface BrowserEntry {
   readonly url: string;

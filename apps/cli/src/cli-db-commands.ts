@@ -11,9 +11,9 @@ import {
 } from '@goodvibes/kernel';
 import { redactLocalText } from '@goodvibes/redaction';
 import { A_LATER_VERSION } from '../../daemon/src/boot-rollback.ts';
-import { whatIsKept } from '../../daemon/src/kept-database.ts';
-import { newerDataText, newerVersionIn } from '../../daemon/src/newer-data.ts';
-import { whyNotReadable } from '../../daemon/src/why-not-started.ts';
+import { whatIsKept } from '../../daemon/src/database-downgrade.ts';
+import { newerDataText, newerVersionIn } from '../../daemon/src/newer-version-data.ts';
+import { whyNotReadable } from '../../daemon/src/start-failure-reason.ts';
 import { emitUsageError, resolveGoodVibesV4HomeFast } from './cli/args-parse.ts';
 import { helpForCommand } from './cli/help-texts.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';

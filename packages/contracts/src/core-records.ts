@@ -5,10 +5,10 @@
 import { z } from 'zod';
 import { AssistantAboutSchema, HappenedSchema } from './assistant.ts';
 import { AUTONOMY_LEVELS, PERMISSION_MODES } from './autonomy.ts';
-import { COPIED_PARTS, type CopiedHome } from './copied-home.ts';
+import { COPIED_PARTS, type CopiedHome } from './cloned-install.ts';
 import { AskingMachineSchema, SessionWorkspaceRootSchema } from './execution-schemas.ts';
-import type { FailedModule } from './failed-modules.ts';
-import { OWN_TURN_KINDS, OWN_TURN_RESULTS } from './own-turn.ts';
+import type { FailedModule } from './module-start-failures.ts';
+import { OWN_TURN_KINDS, OWN_TURN_RESULTS } from './unprompted-turn.ts';
 import {
   DRIVER_IDS,
   REASONING_EFFORTS,
@@ -20,7 +20,7 @@ import {
 } from './programs.ts';
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { MessagePartSchema } from './transcript.ts';
-import { TEXT_FORMATS, type TextFormat, type TypedAnswer } from './typed-answers.ts';
+import { TEXT_FORMATS, type TextFormat, type TypedAnswer } from './answer-validation.ts';
 import { COST_KINDS } from './usage.ts';
 
 // ---------------------------------------------------------------------------

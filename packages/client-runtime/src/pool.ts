@@ -1,5 +1,5 @@
 import { GoodVibesClient } from './client.ts';
-import type { NotConnectedError } from './not-reached.ts';
+import type { NotConnectedError } from './connection-errors.ts';
 import type { ConnectionState } from './state-reducer.ts';
 import type {
   ActiveClientTransport,

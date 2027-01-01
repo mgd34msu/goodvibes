@@ -10,7 +10,7 @@ import {
   type DriverId,
 } from '@goodvibes/contracts';
 import type { WorkspaceModalKind } from '../../commands.ts';
-import { keepChoice, keepOrSay } from '../../limited-rights.ts';
+import { keepChoice, keepOrSay } from '../../restricted-connection.ts';
 import { AGENT_MODELS_ENTRY, AUTOMATIC_MODEL_ENTRY, modelNames, NEW_MODEL_ENTRY, newChatsBeginWith, setModelOfNewChats, setSessionModel } from '../../program-models.ts';
 import {
   filterModuleModalEntries,
@@ -24,15 +24,15 @@ import {
 import { openAgentModels } from '../agent-models-screen.ts';
 import { openChatScreen } from '../chat-screen.ts';
 import { DECISION_MODEL_ENTRY, openDecisionModel } from '../decision-model-screen.ts';
-import { firstRow, isSearching, listRows, readMoreFound, searchMessages, showArchive, togglePlace, type ListRow } from '../found-chats.ts';
+import { firstRow, isSearching, listRows, readMoreFound, searchMessages, showArchive, togglePlace, type ListRow } from '../session-list.ts';
 import { chooseVersionEntry, isVersionEntry } from '../goodvibes-update.ts';
 import { doneNotice, failedNotice } from '../modals/notice.ts';
-import { PRESS_AGAIN_MS } from '../one-press.ts';
+import { PRESS_AGAIN_MS } from '../keypress-guard.ts';
 import { openChat } from '../open-chat.ts';
-import { MODULE_SWITCH_OVER_SSH, moduleBehind, PROGRAM_OVER_SSH, setModuleSwitch, SIGN_IN_PROVIDERS, SIGN_IN_SETTING } from '../setting-switches.ts';
+import { MODULE_SWITCH_OVER_SSH, moduleBehind, PROGRAM_OVER_SSH, setModuleSwitch, SIGN_IN_PROVIDERS, SIGN_IN_SETTING } from '../settings-toggles.ts';
 import { getAllTuiThemes } from '../themes.ts';
 import { LEVEL_SETTING, showThinkingLevel } from '../thinking-level.ts';
-import { pressedInLine } from '../typed-line.ts';
+import { pressedInLine } from '../text-input-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import { getActiveSession, getGeneralAutonomyLevel, hasOwnLevel, setReplyDetails, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
 import {

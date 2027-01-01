@@ -16,7 +16,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { projectPlace, stateWords, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { type AskingPause, askingPauseText, WATCHED_BRANCH_WORDS, watchedCheckWords, watchEndText, type WatchedCheck, type WatchEnd } from '@goodvibes/client-runtime/check-words';
+import { type AskingPause, askingPauseText, WATCHED_BRANCH_WORDS, watchedCheckWords, watchEndText, type WatchedCheck, type WatchEnd } from '@goodvibes/client-runtime/ci-check-text';
 import { CI_WATCH_NODE_PREFIX, splitCommandLine } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import {
@@ -28,16 +28,16 @@ import {
   type ListedTrigger,
   type TriggerCommand,
 } from '@goodvibes/contracts/triggers';
-import type { AskedFor } from '../lib/asked-for.ts';
+import type { AskedFor } from '../lib/navigation-target.ts';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { useOtherMachines } from '../lib/machines.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { folderPlaces, projectPlaces, useProjectOfForm } from '../lib/project-of-form.ts';
-import { countOf, isRead, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { folderPlaces, projectPlaces, useProjectOfForm } from '../lib/form-project.ts';
+import { countOf, isRead, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
-import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
+import { emptiedSince, type Emptied } from '../lib/form-reset.ts';
 import { useIsThere, useOnNew } from '../lib/use-on-change.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import type { SavedWorkflow } from '../lib/workflow-draft.ts';
@@ -45,14 +45,14 @@ import { ForgeCards } from './ForgeCards.tsx';
 import { HooksPanel, RunningHooks } from './HooksPanel.tsx';
 import { JiraIssues } from './JiraIssues.tsx';
 import { LinearIssues } from './LinearIssues.tsx';
-import { ListEnd } from './ListEnd.tsx';
+import { LoadMore } from './LoadMore.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProjectSelect } from './ProjectSelect.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SchedulesPanel } from './SchedulesPanel.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 import { Tab } from './Tab.tsx';
 import { TriggerRuns } from './TriggerRuns.tsx';
 import { WatchChecksForm } from './WatchChecksForm.tsx';
@@ -173,7 +173,7 @@ function CiCheckRows({ checks }: { readonly checks: readonly WatchedCheck[] }) {
           )}
         </div>
       ))}
-      <ListEnd shown={drawn} hasMore={drawn < checks.length} onMore={() => setDrawn((n) => n + LIST_PAGE_ROWS)} />
+      <LoadMore shown={drawn} hasMore={drawn < checks.length} onMore={() => setDrawn((n) => n + LIST_PAGE_ROWS)} />
     </div>
   );
 }
@@ -385,7 +385,7 @@ export function AutomationView(props: {
       {tab === 'hooks' && <RunningHooks client={client} isConnected={state.connection === 'connected'} onNotify={onNotify} />}
 
       {client && isTabOff && (
-        <SwitchedOff
+        <ModuleOffNotice
           key={tab}
           client={client}
           call={(method, params) => client.call(method, params)}
@@ -397,7 +397,7 @@ export function AutomationView(props: {
           onError={notifyRpcErr}
         >
           {WHEN_OFF[tab]}
-        </SwitchedOff>
+        </ModuleOffNotice>
       )}
         <>
           {shown === 'watchers' && (
@@ -419,7 +419,7 @@ export function AutomationView(props: {
               <WorkflowForm {...workflowPart} workflows={workflows} projects={state.projects} openProjectId={activeProjectId} />
               <div className="gv-card">
                 <strong>Workflows{countOf(workflows.length)}</strong>
-                <ReadingLine reading={readings['workflows']} what="The workflows" onLoad={() => void loadTab({ isByPerson: true })} />
+                <LoadStatusLine reading={readings['workflows']} what="The workflows" onLoad={() => void loadTab({ isByPerson: true })} />
                 {isUpToDate(readings['workflows']) && workflows.length === 0 && <div className="gv-muted">There are no workflows yet.</div>}
                 {workflows.map((w) => (
                   <WorkflowRow
@@ -501,7 +501,7 @@ export function AutomationView(props: {
               </div>
               <div className="gv-card">
                 <strong>Triggers{countOf(triggers.length)}</strong>
-                <ReadingLine reading={readings['triggers']} what="The triggers" onLoad={() => void loadTab({ isByPerson: true })} />
+                <LoadStatusLine reading={readings['triggers']} what="The triggers" onLoad={() => void loadTab({ isByPerson: true })} />
                 {isUpToDate(readings['triggers']) && triggers.length === 0 && <div className="gv-muted">There are no triggers yet.</div>}
                 {triggers.map((t) => {
                   const areCommandsKnown = readings['grants']?.isShown === true;
@@ -627,7 +627,7 @@ export function AutomationView(props: {
               </div>
               <div className="gv-card">
                 <strong>Commands for Triggers{countOf(triggerGrants.length)}</strong>
-                <ReadingLine reading={readings['grants']} what="The commands" onLoad={() => void loadTab({ isByPerson: true })} />
+                <LoadStatusLine reading={readings['grants']} what="The commands" onLoad={() => void loadTab({ isByPerson: true })} />
                 {triggerGrants.length === 0 ? (
                   isUpToDate(readings['grants']) && <div className="gv-muted">There are no commands yet.</div>
                 ) : (
@@ -745,7 +745,7 @@ export function AutomationView(props: {
               </div>
               <div className="gv-card">
                 <strong>Watched{countOf(watchers.length)}</strong>
-                <ReadingLine reading={readings['watchers']} what="The watched files and folders" onLoad={() => void loadTab({ isByPerson: true })} />
+                <LoadStatusLine reading={readings['watchers']} what="The watched files and folders" onLoad={() => void loadTab({ isByPerson: true })} />
                 {isUpToDate(readings['watchers']) && watchers.length === 0 && <div className="gv-muted">Nothing is watched yet.</div>}
                 {watchers.map((w) => {
                   const isPaused = w.state === 'paused' || w.state === 'stopped';
@@ -847,7 +847,7 @@ export function AutomationView(props: {
               />
               <div className="gv-card">
                 <strong>Watched{countOf(ciTargets.filter((t) => !t.retiredAt).length)}</strong>
-                <ReadingLine reading={readings['ci']} what="The watched checks" onLoad={() => void loadTab({ isByPerson: true })} />
+                <LoadStatusLine reading={readings['ci']} what="The watched checks" onLoad={() => void loadTab({ isByPerson: true })} />
                 {ciPauses.filter(({ until }) => until > Date.now()).map((pause) => <div key={pause.why} role="status" style={{ fontSize: 12 }}>{askingPauseText(pause)}</div>)}
                 {isUpToDate(readings['ci']) && ciTargets.length === 0 && <div className="gv-muted">Nothing is watched yet.</div>}
                 <div className="gv-long-list">

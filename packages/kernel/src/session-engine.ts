@@ -69,17 +69,17 @@ import {
 } from '@goodvibes/policy';
 import { isDiskFull, rest, withReason } from '@goodvibes/sandbox';
 import { readTurnContinuation, type CommitEntry, type CutOffTurn, type EventSink, type OutboxLine, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
-import { branchLeftOf } from './lost-parents.ts';
+import { branchLeftOf } from './orphaned-branches.ts';
 import { copyContextEdits, copyTurns, keysOfTurns, withNewName, type Renamed } from './model-conversation.ts';
-import { hasSameLevels, ownLevelsIn } from './own-level.ts';
-import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
+import { hasSameLevels, ownLevelsIn } from './session-level-overrides.ts';
+import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './unprompted-turns.ts';
 import { GO_ON_AFTER_PAUSE, PausedTurns } from './paused-turns.ts';
 import { ReplyParts, type ReplyPart } from './reply-parts.ts';
 import { BEFORE_FIRST_MESSAGE } from './session-tree-and-durable.ts';
-import { withNothingHidden, withUnseenNamed } from './shown-question.ts';
-import { VERY_LONG_CHARS } from './stored-events.ts';
+import { withNothingHidden, withUnseenNamed } from './hidden-character-escape.ts';
+import { VERY_LONG_CHARS } from './event-storage.ts';
 import { copyToolMemory } from './tool-memory.ts';
-import { HERE, type MessageForElsewhere, type PlaceOfTurn, type SentBy, type TurnsElsewhere } from './turns-elsewhere.ts';
+import { HERE, type MessageForElsewhere, type PlaceOfTurn, type SentBy, type TurnsElsewhere } from './remote-turn-routing.ts';
 
 /**
  * Clean module-load AsyncLocalStorage snapshot used to detach global outbox draining

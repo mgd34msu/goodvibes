@@ -80,7 +80,7 @@ import type { ForgeAddresses } from '@goodvibes/vcs-git';
 import { fromMailFile, mailPictureToShow, removeMailFiles } from './attachment-files.ts';
 import { isAdminPrincipal, isHostAdminPrincipal, isPeerPrincipal, isRestrictedDevicePrincipal, requestPrincipalStorage } from './auth-principals.ts';
 import type { OptInModuleEntry } from './daemon-context.ts';
-import { afterKeys, fetchKeys, READ_AT_ONCE } from './keys-before-calls.ts';
+import { afterKeys, fetchKeys, READ_AT_ONCE } from './key-prefetch.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
 import { STATIC_MANIFESTS } from './opt-in-manifests.ts';
 import { passkeyHolder } from './passkey-gate.ts';

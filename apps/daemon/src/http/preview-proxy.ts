@@ -1,5 +1,5 @@
 import { PLUGIN_PANEL_HTML_SANDBOX_CSP } from '@goodvibes/client-runtime/sandbox-html';
-import { PIPES_NAME_PREFIX } from '@goodvibes/contracts/pipes';
+import { PIPES_NAME_PREFIX } from '@goodvibes/contracts/preview-pipes';
 import { pageMadeSafe } from '@goodvibes/documents/safe-pages';
 import { requestHeld } from '@goodvibes/sandbox';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';

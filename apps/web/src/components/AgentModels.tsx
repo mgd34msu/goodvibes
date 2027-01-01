@@ -1,15 +1,15 @@
 /** The models for agents: which ones, what each is good for, and another one. */
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { nameOfProgram, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { AGENT_MODEL_WORDS as WORDS, agentModelName } from '@goodvibes/client-runtime/agents-at-work';
-import { answeringPrograms, readAcpAgents } from '@goodvibes/client-runtime/voice-parts';
+import { AGENT_MODEL_WORDS as WORDS, agentModelName } from '@goodvibes/client-runtime/agent-list';
+import { answeringPrograms, readAcpAgents } from '@goodvibes/client-runtime/voice-pipeline';
 import type { ReasoningChoice } from '@goodvibes/contracts';
 import { MAX_AGENT_MODEL_NOTE_CHARS, type AgentModel, type ListedAgentModel } from '@goodvibes/contracts/agent-models';
 import { acpModel, acpSelection, programKey } from '@goodvibes/contracts/programs';
 import { useAgentModels } from '../lib/agent-models.ts';
-import { callOf } from '../lib/asking-in-turn.ts';
-import { isRead } from '../lib/readings.ts';
-import { ReadingLine } from './ReadingLine.tsx';
+import { callOf } from '../lib/sequential-passkey.ts';
+import { isRead } from '../lib/use-readings.ts';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 const ModelPicker = lazy(() => import('./ModelPicker.tsx').then((m) => ({ default: m.ModelPicker })));
 const ProgramModelPicker = lazy(() => import('./ProgramModelPicker.tsx').then((m) => ({ default: m.ProgramModelPicker })));
@@ -77,7 +77,7 @@ export function AgentModels({ client, state, reasoningEffort, onChange, onError 
     <div className="gv-card">
       <strong>{WORDS.title}</strong>
       <div className="gv-muted" style={{ fontSize: 12 }}>{WORDS.about}{isRead(reading) && models.length === 0 ? ` ${WORDS.none}` : ''}</div>
-      {!isRead(reading) && <ReadingLine reading={reading} what="The models for agents" onLoad={() => load({ isByPerson: true })} />}
+      {!isRead(reading) && <LoadStatusLine reading={reading} what="The models for agents" onLoad={() => load({ isByPerson: true })} />}
       {models.map((entry) => {
         const { driverId, model, note = '', canBeUsed } = entry;
         const name = agentModelName(entry);

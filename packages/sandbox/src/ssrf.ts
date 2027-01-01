@@ -3,14 +3,14 @@ import https from 'node:https';
 import { pipeline, type Readable } from 'node:stream';
 import { createGunzip, type Gunzip } from 'node:zlib';
 import { fileSizeText } from '@goodvibes/contracts/file-size';
-import { isNeverSentCode, sentUnreadable, whyNoAnswer } from '@goodvibes/contracts/no-answer';
+import { isNeverSentCode, sentUnreadable, whyNoAnswer } from '@goodvibes/contracts/connection-failure-text';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { checkConnectionsTo, takingAt } from './connection-checks.ts';
-import { lookUpName, type FoundAddresses } from './name-lookup.ts';
-import { Pace } from './pace.ts';
+import { lookUpName, type FoundAddresses } from './dns-lookup.ts';
+import { Pace } from './cooperative-scheduling.ts';
 import { unrefTimer } from './spawn.ts';
-import { sayWhatArrives } from './until-silent.ts';
-import { abortReason, keepRunning, withinLimit } from './within-limit.ts';
+import { sayWhatArrives } from './idle-timeout-request.ts';
+import { abortReason, keepRunning, withinLimit } from './abortable-wait.ts';
 
 const RESTRICTED_HOSTS = new Set([
   'localhost',

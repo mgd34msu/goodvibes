@@ -26,13 +26,13 @@ import {
 import { z } from 'zod';
 import { Assistant, type AssistantHost } from './assistant.ts';
 import { ASSISTANT_TABLES, AssistantStore, type StoreClock } from './store.ts';
-import { listText, settingsText, type ListAround } from './texts.ts';
+import { listText, settingsText, type ListAround } from './prompts.ts';
 
 export { Assistant, NOT_SET_UP, type AssistantChat, type AssistantHost, type LookState, type UnaskedMessage } from './assistant.ts';
 export { assistantDecisionBatteries, newThingBattery } from './batteries.ts';
 export { AssistantStore, type Kept, type LiveKind, type LiveRows, type StoreClock } from './store.ts';
-export type { OutsideSource, OutsideText } from './outside.ts';
-export type { NewThing, Thing } from './things.ts';
+export type { OutsideSource, OutsideText } from './external-text.ts';
+export type { NewThing, Thing } from './inbox-items.ts';
 
 /** What the module asks of the service for its calls and tools, besides what the assistant itself does. */
 export interface AssistantModuleHost extends AssistantHost {

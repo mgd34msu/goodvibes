@@ -1,19 +1,19 @@
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { exchangePaths } from './exchange-paths.ts';
+import { exchangePaths } from './atomic-path-swap.ts';
 import { GitFiles, isGitAtWork, OpenedFolder, type GitPlaces, type GitUse } from './git-files.ts';
-import { FIND_COMMAND, findSettings, FORGET_COPY, hooksFindGit, type HooksThatFindGit, lfsThatFindsGit, putFirst, TAKE_BACK, TELL, WITH_HOOKS, withHooks } from './git-finds-settings.ts';
+import { FIND_COMMAND, findSettings, FORGET_COPY, hooksFindGit, type HooksThatFindGit, lfsThatFindsGit, putFirst, TAKE_BACK, TELL, WITH_HOOKS, withHooks } from './git-config-discovery.ts';
 import { lineFor } from './git-identity.ts';
 import { calledByGit, filesForSubmodules, PROGRAMS, worksInSubmodules } from './git-in-submodules.ts';
-import type { LaterGitFolders } from './git-later.ts';
+import type { LaterGitFolders } from './git-lazy-folders.ts';
 import { ASKS, BY_NAME, BY_NAME_AS_IT_IS, calledAs, type Gate, REPORTS, type GitPush, type GitReports, type GitWatcher } from './git-reports.ts';
 import { askGit, askGitIn, GitSettingsCopy, readFileAt } from './git-settings.ts';
-import { BY_VARIABLE, STEPS_VARIABLE, type GitSteps, type LandlockRights } from './git-steps.ts';
-import { openFolder, type HeldFolder } from './held-folder.ts';
-import { moveBeside, moveBetween, savedBeside } from './move-entry.ts';
-import { doAtOnce, type Steps } from './pace.ts';
+import { BY_VARIABLE, STEPS_VARIABLE, type GitSteps, type LandlockRights } from './git-landlock-steps.ts';
+import { openFolder, type HeldFolder } from './folder-handle.ts';
+import { moveBeside, moveBetween, savedBeside } from './safe-move.ts';
+import { doAtOnce, type Steps } from './cooperative-scheduling.ts';
 import { isPathEqual } from './paths.ts';
-import { openForOwner, OWNER } from './rights.ts';
+import { openForOwner, OWNER } from './file-permission-repair.ts';
 import { coreSetting, folderOfGitFolder, hasSeparateSettings, hooksPathOf } from './worktree-git.ts';
 
 /**
@@ -32,7 +32,7 @@ import { coreSetting, folderOfGitFolder, hasSeparateSettings, hooksPathOf } from
  * changes something works in the second folder altogether (`GIT_DIR`), with copies of the files that aren't in a folder of
  * their own. GoodVibes gives it these when it says that it starts, and puts them back when it has ended (`git-files.ts`).
  * What it starts itself is told the real folder again (`outsideScript`). What it has to make or delete directly in the top
- * folder of the repository, GoodVibes does for it (`git-steps.ts`).
+ * folder of the repository, GoodVibes does for it (`git-landlock-steps.ts`).
  *
  * A Git that is called by its full path comes past all this. Where the text of the command names one, the shell gets a
  * function of that name. With Landlock alone any other goes back and starts this one, if it loads the library for that
@@ -51,7 +51,7 @@ export interface GitCommand {
   readonly env: Readonly<Record<string, string>>;
   /** Where every Git says that it starts, if it does that at a socket. */
   readonly socket?: string | undefined;
-  /** With Landlock alone it has to know what the command may change, and which library helps its programs with that (`beside-closed.ts`). */
+  /** With Landlock alone it has to know what the command may change, and which library helps its programs with that (`landlock-sibling-access.ts`). */
   readonly setRights?: ((rights: LandlockRights, beside: string | null) => void) | undefined;
   /** What it has pushed. All of it is there once the command has ended. */
   readonly pushes: readonly GitPush[];
@@ -505,7 +505,7 @@ const TAKE_COMMITS = 'reset | restore | commit | merge-base | merge-tree | cherr
   + '| reflog | fast-export | verify-tag | request-pull';
 const NAMES_UPSTREAM = "*'@{'[uUpP]*";
 
-/** Runs the real one as it was called. With Landlock alone it may have to be started by the library of `git-steps.ts`. */
+/** Runs the real one as it was called. With Landlock alone it may have to be started by the library of `git-landlock-steps.ts`. */
 const AS_CALLED = `exec \${${BY_VARIABLE}:+"$${BY_VARIABLE}"} "$gv_git" "$@"`;
 
 /**
@@ -772,7 +772,7 @@ const outsideOf = ({ folder, real }: GitFolderCopy): string => `  ${quoted(folde
     ;;
 `;
 
-/** Beside the `git`: the lines about the second folder of a submodule that has got one while the command runs (see `git-later.ts`). */
+/** Beside the `git`: the lines about the second folder of a submodule that has got one while the command runs (see `git-lazy-folders.ts`). */
 const LATER = 'later';
 /** The same for what a Git that works there has started, by the number of the folder. */
 const LATER_OUTSIDE = 'outside-';

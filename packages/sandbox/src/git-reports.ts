@@ -6,11 +6,11 @@ import { startForAfterEnd } from './backends.ts';
 import { GIT_THAT_STAYS } from './git-files.ts';
 import { gitSettings } from './git-identity.ts';
 import { askGitForBytes, askGitIn, readFileAt, type GitSettingsCopy, type Settings } from './git-settings.ts';
-import { writeStepsLibrary } from './git-steps.ts';
-import { makePipe } from './held-folder.ts';
-import { STEP_MS } from './pace.ts';
+import { writeStepsLibrary } from './git-landlock-steps.ts';
+import { makePipe } from './folder-handle.ts';
+import { STEP_MS } from './cooperative-scheduling.ts';
 import { realPath } from './paths.ts';
-import { isRefused, openForOwner, OWNER, removeIfPossible } from './rights.ts';
+import { isRefused, openForOwner, OWNER, removeIfPossible } from './file-permission-repair.ts';
 
 /**
  * What every Git of a command reports, for those that are called past the `git` of `git-command.ts`: by their full path,
@@ -554,7 +554,7 @@ class Entrance {
   private isToCheck = false;
   /** How long it took last time to see whether a Git starts. A command can make any number of files there. */
   private searchMs = 0;
-  /** What the Gits of `git-steps.ts` load, once a command has needed it. */
+  /** What the Gits of `git-landlock-steps.ts` load, once a command has needed it. */
   private library: string | null | undefined;
 
   constructor(readonly folder: string) {
@@ -682,7 +682,7 @@ export interface Gate {
 
 /**
  * What the file begins with in which the `git` of a command names the Git folder of a submodule that it is about to use (see
- * `git-later.ts`). A zero is at the end of that.
+ * `git-lazy-folders.ts`). A zero is at the end of that.
  */
 export const ASKS = 'asks-';
 

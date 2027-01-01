@@ -22,10 +22,10 @@ import type { IntakeBinding } from '../intake-journal.ts';
 import { setForRun } from '../run-overrides.ts';
 import { folderOfSession, inStartFolder, lastChat, projectToStartIn, type StartedIn } from '../session-folder.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
-import type { TypedAhead } from '../tui/typed-ahead.ts';
+import type { TypedAhead } from '../tui/key-input-buffer.ts';
 import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
-import type { TypedLines } from './pasted-lines.ts';
+import type { TypedLines } from './readline-paste.ts';
 import { askWorkspaceTrust, isFolderRefused, withoutYoloText } from './workspace-trust-question.ts';
 
 const onlyOwnAgent = ({ id, driverId }: SessionRecord): string =>

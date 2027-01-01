@@ -26,7 +26,7 @@ import type { AssistantStore, LiveKind, LiveRows } from '@goodvibes/mod-assistan
 import { assistantFolder } from '@goodvibes/sandbox';
 import { attachmentFilesDir } from './attachment-files.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { isCallAtWork } from './own-turns.ts';
+import { isCallAtWork } from './unprompted-turns.ts';
 
 /** How often it goes to the other machines while a reply grows. A long one goes less often, so that it doesn't fill a slow line. */
 const EVERY_MS = 300;

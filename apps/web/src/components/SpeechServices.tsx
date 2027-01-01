@@ -14,10 +14,10 @@ import {
   type SpeechService,
 } from '@goodvibes/client-runtime';
 import { typedSecret } from '@goodvibes/contracts';
-import { callOf } from '../lib/asking-in-turn.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { useReadingByItself, useReadings } from '../lib/readings.ts';
-import { useAct } from '../lib/use-act.ts';
+import { callOf } from '../lib/sequential-passkey.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { useReadingByItself, useReadings } from '../lib/use-readings.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { ScreenPart } from '../lib/use-client-calls.ts';
 import { useNamesInEnvironment } from '../lib/use-names-in-environment.ts';
 import { AS_TYPED, Field, Form, KeyField } from './FormField.tsx';

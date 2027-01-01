@@ -68,7 +68,7 @@ import {
   whyNot,
   withKeyedLock,
 } from './auth-principals.ts';
-import { pickLevelIn } from './chat-level.ts';
+import { pickLevelIn } from './chat-autonomy-level.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { buildDaemonPerfMetricsSnapshot, buildTransportMetricsSnapshot } from './daemon-perf.ts';
 import { applyEventRetentionPolicyFromSettings, buildDaemonDbDiagnostics, validateEventRetentionSetting } from './daemon-storage.ts';
@@ -77,14 +77,14 @@ import { requestForDevice } from './device-requests.ts';
 import { findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
 import { isStepUpScope, resolveEffectiveStepUpScope } from './http/shared.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
-import { whyUnknownSetting } from './known-settings.ts';
-import { LentDeviceSchema } from './lent-devices.ts';
+import { whyUnknownSetting } from './setting-names.ts';
+import { LentDeviceSchema } from './agent-device-grants.ts';
 import { lateAnswerLine, OTHER_DEVICE_ASKED } from './phone-command-store.ts';
 import { ProjectFiles } from './project-files.ts';
 import { PROJECT_MOVES_SETTING } from './project-moves.ts';
-import { PROJECT_PLACES_SETTING } from './project-places.ts';
+import { PROJECT_PLACES_SETTING } from './moved-project-folders.ts';
 import { ALLOWED_ORIGINS_SETTING, originOf, parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
-import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './work-project.ts';
+import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './folder-project-lookup.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
   'owner.',

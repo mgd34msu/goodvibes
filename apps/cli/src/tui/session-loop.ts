@@ -56,10 +56,10 @@ import {
   unrefTimer,
 } from '@goodvibes/contracts';
 import { ASSISTANT_NAME } from '@goodvibes/contracts/assistant-calls';
-import { isSwitchedOn } from '@goodvibes/contracts/failed-modules';
+import { isSwitchedOn } from '@goodvibes/contracts/module-start-failures';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { launchDetachedCommand, shortenCrashFile } from '@goodvibes/sandbox';
-import { followBegunCommits } from '../begun-commits.ts';
+import { followBegunCommits } from '../pending-commits.ts';
 import type { RemovalByHost } from '../cli-hosts.ts';
 import {
   CORE_SLASH_COMMANDS,
@@ -69,7 +69,7 @@ import {
   type WorkspaceModalKind,
   type WorkspaceModalOptions,
 } from '../commands.ts';
-import { hasCommand, hasMenuRow, hasScreen, hasSetting, NOT_OVER_SSH, opensHere } from '../limited-rights.ts';
+import { hasCommand, hasMenuRow, hasScreen, hasSetting, NOT_OVER_SSH, opensHere } from '../restricted-connection.ts';
 import {
   isBesidePluginPrompt,
   parsePluginPromptAnswer,
@@ -96,33 +96,33 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
-import { agentModelName, readAgentModels } from '@goodvibes/client-runtime/agents-at-work';
-import { Closing } from '../closing.ts';
-import { COPIED_HOME_ABOUT, COPIED_HOME_ENTRY } from '../copied-home.ts';
-import { withMentionedFiles } from '../mentioned-files.ts';
+import { agentModelName, readAgentModels } from '@goodvibes/client-runtime/agent-list';
+import { Closing } from '../shutdown-sequence.ts';
+import { COPIED_HOME_ABOUT, COPIED_HOME_ENTRY } from '../cloned-install.ts';
+import { withMentionedFiles } from '../file-mentions.ts';
 import { promptsToPick, TypedHistory } from '../prompt-history.ts';
 import { rememberUnanswered, SendingStoppedError, sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
 import { folderOfSessionHere } from '../session-folder.ts';
 import { usagePeriodOf } from '../usage-text.ts';
-import type { CommandView } from '../typed-command.ts';
-import { answerSoon, failureText } from '../waiting-note.ts';
+import type { CommandView } from '../shell-command-runner.ts';
+import { answerSoon, failureText } from '../command-failure-text.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { approvalDetailLines } from './approval-details.ts';
 import {
   draftOfSent, FILES_NOT_KEPT, foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft,
 } from './composer.ts';
 import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
-import { doByItself } from './by-itself.ts';
+import { doByItself } from './screen-auto-refresh.ts';
 import { refreshChannels } from './channel-screen.ts';
 import { followHooks } from './hook-screen.ts';
-import { followList } from './follow-list.ts';
+import { followList } from './list-live-updates.ts';
 import { refreshSchedules } from './schedule-screen.ts';
 import { refreshContracts, showContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
 import { DATES_ENTRY } from './date-reminders.ts';
 import { DECISION_MODEL_ENTRY, decisionModelEntry, refreshDecisionModel } from './decision-model-screen.ts';
-import type { EnteredLine, LineKind } from './entered-lines.ts';
-import { chatScreens, endLeftSearch, firstRow, followSessions, searchMessages, sessionEntries, type SessionsModal } from './found-chats.ts';
+import type { EnteredLine, LineKind } from './input-line-queue.ts';
+import { chatScreens, endLeftSearch, firstRow, followSessions, searchMessages, sessionEntries, type SessionsModal } from './session-list.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import { showVersions, versionEntries } from './goodvibes-update.ts';
 import { openImportScreen } from './import-screen.ts';
@@ -143,7 +143,7 @@ import {
 } from './modal-keys/plugins-panels.ts';
 import { openConnection, refreshConnections } from './connections.ts';
 import { reloadList, searchMemories } from './modal-keys/inspector-items.ts';
-import { mustFillAgain, whatStays } from './fill-again.ts';
+import { mustFillAgain, whatStays } from './reconnect-refresh.ts';
 import {
   filterProviderModalEntries,
   newConnectionEntry,
@@ -182,7 +182,7 @@ import { openProviderForm } from './provider-form.ts';
 import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
 import { copyEnded, copyToClipboard, followCopy, formatCopyReceipt } from './selection-clipboard.ts';
-import { followModuleSwitches, isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
+import { followModuleSwitches, isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './settings-toggles.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
 import { LEVEL_ROW, LEVEL_SETTING, showThinkingLevel, thinkingLevel } from './thinking-level.ts';
@@ -241,10 +241,10 @@ import {
   type RpcModelCatalogResponse,
   type TuiSessionActions,
 } from './tui-state.ts';
-import { openSearchedRow } from './closed-matches.ts';
-import { UnmarkedPastes } from './unmarked-pastes.ts';
-import { loadContextUse } from './context-use.ts';
-import { sayBelowChat } from './below-chat.ts';
+import { openSearchedRow } from './collapsed-row-search.ts';
+import { UnmarkedPastes } from './paste-detection.ts';
+import { loadContextUse } from './context-usage.ts';
+import { sayBelowChat } from './status-notice.ts';
 import { openBoardScreen } from './board-screen.ts';
 import { goToAssistant, openAssistantScreen, pauseAssistant } from './assistant-screen.ts';
 import { openCalendarScreen } from './calendar-screen.ts';
@@ -252,7 +252,7 @@ import { openHandoverScreen } from './chat-handover-screen.ts';
 import { openAboutYouScreen } from './about-you-screen.ts';
 import { openProfileScreen } from './profile-screen.ts';
 import { openCheckInScreen } from './check-in-screen.ts';
-import { openCopiedHomeScreen } from './copied-home-screen.ts';
+import { openCopiedHomeScreen } from './cloned-install-screen.ts';
 import { openDatesScreen } from './dates-screen.ts';
 import { lookForFiles } from './file-search.ts';
 import { openFleetScreen, watchShownAgents } from './fleet-screen.ts';
@@ -269,7 +269,7 @@ import { forgetAway, tellPages } from './pages.ts';
 import { openProposalScreen } from './proposal-screen.ts';
 import { openQueueScreen } from './queue-screen.ts';
 import { openTriggerScreen } from './trigger-screen.ts';
-import { openWatchedChecks } from './watched-checks-screen.ts';
+import { openWatchedChecks } from './ci-watch-screen.ts';
 import { openRemoteScreen } from './remote-screen.ts';
 import { openRoomScreen } from './room-screen.ts';
 import { openSavedLinksScreen } from './saved-links-screen.ts';

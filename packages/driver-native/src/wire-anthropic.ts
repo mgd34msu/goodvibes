@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import { hasRoom, KeptInMemory, Pace, sizeText, TooLargeError } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
-import { answerBlocks, bindsThinking, bindThinking, isReplayable, isThinkingRefused, readRequest, type AnthropicTurn } from './bound-thinking.ts';
+import { answerBlocks, bindsThinking, bindThinking, isReplayable, isThinkingRefused, readRequest, type AnthropicTurn } from './anthropic-thinking-replay.ts';
 import { normalizedAnthropicCapKey } from './catalog.ts';
 import {
   buildVertexAnthropicUrl,
@@ -17,12 +17,12 @@ import {
   type AnthropicToolWire,
   type CacheStrategyConfig,
 } from './prompt-cache.ts';
-import { endOfAnswer } from './answer-end.ts';
-import { budgetFor, isLevelRefused, nearestLevel, NO_THINKING, type AskedLevel, type ListedThinking, type ThinkingLevel } from './listed-thinking.ts';
+import { endOfAnswer } from './answer-end-reason.ts';
+import { budgetFor, isLevelRefused, nearestLevel, NO_THINKING, type AskedLevel, type ListedThinking, type ThinkingLevel } from './thinking-capabilities.ts';
 import { brokenOffAnswer, providerName, refusedInProject, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
 import { loadedIn, noteRefusalOfTools, splitTools, withoutFinder } from './tools-on-demand.ts';
-import { SentSampling, shorter, type WishedFields } from './wished-fields.ts';
+import { SentSampling, shorter, type WishedFields } from './sampling-options.ts';
 import {
   asRecord,
   classifyResponseStream,

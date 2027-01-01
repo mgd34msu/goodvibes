@@ -37,10 +37,10 @@ import type { ResourceInspectorItem } from './modals.ts';
 import { doneNotice, failedNotice, failure, listNotLoaded, markFor } from './modals/notice.ts';
 import type { PageRow } from './modals/pages.ts';
 import { openChatOfAgent, type OpenChatActions } from './open-chat.ts';
-import { headed } from './page-parts.ts';
+import { headed } from './page-components.ts';
 import { isNoticeNew, rowOfHit, scrollOnPage, type PagesOnScreen, type Scrolled } from './pages.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
-import { cursorIn, pressedInLine, typedInLine } from './typed-line.ts';
+import { cursorIn, pressedInLine, typedInLine } from './text-input-line.ts';
 
 export interface ContractChangeScreen {
   readonly kind: 'contract-change';

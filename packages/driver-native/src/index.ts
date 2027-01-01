@@ -98,18 +98,18 @@ import {
   withRetry,
 } from './retry.ts';
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './tool-batch.ts';
-import { isCallMissing, noteStopped, StoppedByRules, withoutStopped } from './answer-end.ts';
+import { isCallMissing, noteStopped, StoppedByRules, withoutStopped } from './answer-end-reason.ts';
 import { providerName } from './provider-error.ts';
 import type { KeySources } from './provider-keys.ts';
-import { AnswerAhead } from './answer-ahead.ts';
+import { AnswerAhead } from './speculative-answer.ts';
 import { ModelFiles, type FileTarget } from './model-files.ts';
 import { askLocalServer, type ModelInputs } from './model-inputs.ts';
-import { askedLevel } from './listed-thinking.ts';
+import { askedLevel } from './thinking-capabilities.ts';
 import { callWithModelNames } from './model-tool-names.ts';
 import { FIND_TOOLS, finderFor, refusesToolsOnDemand, takesToolsOnDemand, toolsInContext, withFinder, withoutFinder } from './tools-on-demand.ts';
-import { stepWithTalk, type TalkDuringStep } from './answer-beside.ts';
+import { stepWithTalk, type TalkDuringStep } from './concurrent-answer.ts';
 import { executeToolCallRound } from './tool-round-executor.ts';
-import { WorkBeside } from './work-beside.ts';
+import { WorkBeside } from './concurrent-work.ts';
 import {
   canReach,
   compactConversationHistory,
@@ -150,8 +150,8 @@ import {
   type LastRequest,
   type ModelCallbacks,
   type ReplyWishes,
-} from './reply-wishes.ts';
-import { shorter, type WishedFields } from './wished-fields.ts';
+} from './reply-constraints.ts';
+import { shorter, type WishedFields } from './sampling-options.ts';
 import { callOpenAi, forgetRefusals } from './wire-openai.ts';
 import { callAnthropic } from './wire-anthropic.ts';
 import { callGemini } from './wire-gemini.ts';
@@ -203,7 +203,7 @@ export {
 } from './provider-catalog.ts';
 export * from './catalog.ts';
 export * from './model-catalog-service.ts';
-export * from './listed-thinking.ts';
+export * from './thinking-capabilities.ts';
 export * from './cloud-auth.ts';
 export * from './compaction.ts';
 export * from './routing-batteries.ts';
@@ -235,11 +235,11 @@ export {
   type ThinkingBlockRecord,
   type TruncatedToolCallResult,
 } from './wire-shared.ts';
-export { AnswerAhead } from './answer-ahead.ts';
-export { withoutStopped } from './answer-end.ts';
-export { answerFormOf, type AnswerForm } from './answer-form.ts';
-export { answerAs, askForForm, MAX_FORM_REPAIRS, WishKeeper, type AskedAnswer, type AskedReply, type ReplyWishes } from './reply-wishes.ts';
-export { askedLevel, type AskedLevel } from './listed-thinking.ts';
+export { AnswerAhead } from './speculative-answer.ts';
+export { withoutStopped } from './answer-end-reason.ts';
+export { answerFormOf, type AnswerForm } from './structured-output.ts';
+export { answerAs, askForForm, MAX_FORM_REPAIRS, WishKeeper, type AskedAnswer, type AskedReply, type ReplyWishes } from './reply-constraints.ts';
+export { askedLevel, type AskedLevel } from './thinking-capabilities.ts';
 export { resolveAnthropicReasoningParams } from './wire-anthropic.ts';
 export { resolveGeminiThinkingConfig } from './wire-gemini.ts';
 export {

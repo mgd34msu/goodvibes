@@ -2,12 +2,12 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronDown, ChevronRight, History, RotateCcw } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { mayCall } from '@goodvibes/contracts';
-import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { useRights } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 export interface CompactionSnapshotSummary {
   readonly snapshotId: string;
@@ -129,7 +129,7 @@ export function CompactionRestoreCard(props: {
   const reading = readings[sessionId ?? ''];
   const problem = !mayRead || reading?.problem === undefined
     ? null
-    : <ReadingLine reading={reading} what="The times this chat was shortened" onLoad={() => load({ isByPerson: true })} />;
+    : <LoadStatusLine reading={reading} what="The times this chat was shortened" onLoad={() => load({ isByPerson: true })} />;
   if (!shown && handoffText === undefined) return problem;
   const { compactedCount, savedTokens, savedPercent } = shown ? computeCompactionSavings(shown) : { compactedCount: 0, savedTokens: 0, savedPercent: 0 };
   const effectiveHandoff = (handoffText ?? shown?.handoffText ?? '').trim();

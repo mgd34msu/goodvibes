@@ -43,7 +43,7 @@ import {
   startsInBackground,
   toolGroup,
   type ResultPart,
-} from '@goodvibes/client-runtime/tool-words';
+} from '@goodvibes/client-runtime/tool-call-text';
 import type { BeadStatus, LaneEvent, RowFacts } from './work-tree.ts';
 
 /**

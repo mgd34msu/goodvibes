@@ -1,6 +1,6 @@
 /** What a person reads when a provider refuses a request, or sends something that is no answer. */
 import { answeredWithError, endedTooSoon, leadsElsewhere, projectRefused, providerRefusal, readableErrorBody, refusal, signInRefusal } from '@goodvibes/contracts';
-import { sentUnreadable } from '@goodvibes/contracts/no-answer';
+import { sentUnreadable } from '@goodvibes/contracts/connection-failure-text';
 import { redactKnownValues } from '@goodvibes/redaction';
 import { readBoundedTextStream } from '@goodvibes/sandbox';
 import { BrokenOffError, extractErrorCodeFromBody, parseRetryAfterMs, ProviderHttpError } from './retry.ts';

@@ -3,7 +3,7 @@ import { neverLine, type DeviceAbility, type LentDevice } from '@goodvibes/contr
 import type { CoreToolDefinition, ToolExecutionContext, ToolRunOutput } from '@goodvibes/tools-core';
 import { z } from 'zod';
 import { ASK_DEVICE, type DeviceRequests } from './device-requests.ts';
-import type { LentDevices } from './lent-devices.ts';
+import type { LentDevices } from './agent-device-grants.ts';
 
 const WANTED = ['camera', 'screen', 'location', 'clipboard', 'notification'] as const;
 type Wanted = (typeof WANTED)[number];

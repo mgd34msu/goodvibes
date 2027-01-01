@@ -2,8 +2,8 @@
 import { Suspense, useMemo, useState, type ReactNode } from 'react';
 import { ChevronDown, Folder, FolderOpen, Plus } from 'lucide-react';
 import type { ProjectRecord, SessionRecord } from '@goodvibes/contracts';
-import { ListEnd } from '../components/ListEnd.tsx';
-import { PLACE_ATTRIBUTE } from '../lib/carry.ts';
+import { LoadMore } from '../components/LoadMore.tsx';
+import { PLACE_ATTRIBUTE } from '../lib/drag-row.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 
@@ -42,7 +42,7 @@ export function ChatRows({ chats, rowOf }: {
   return (
     <>
       {chats.slice(0, drawn).map(rowOf)}
-      <ListEnd shown={drawn} hasMore={drawn < chats.length} onMore={() => setDrawn((n) => n + LIST_PAGE_ROWS)} />
+      <LoadMore shown={drawn} hasMore={drawn < chats.length} onMore={() => setDrawn((n) => n + LIST_PAGE_ROWS)} />
     </>
   );
 }

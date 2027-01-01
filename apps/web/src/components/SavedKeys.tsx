@@ -5,14 +5,14 @@ import { keyInEnvironmentNote, type ListedKeys } from '@goodvibes/contracts';
 import {
   companyOf, deleteNamedKey, SAVED_KEYS_WORDS as WORDS, storeNamedKey, type GoodVibesClient, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
-import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
-import { useAct } from '../lib/use-act.ts';
+import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SecretInput } from './SecretInput.tsx';
 
 export function SavedKeys({ client, call, isConnected, changes, onNotify }: {
@@ -91,7 +91,7 @@ export function SavedKeys({ client, call, isConnected, changes, onNotify }: {
       </form>
       <div className="gv-card">
         <strong>Stored{reading?.isShown ? ` (${names.length})` : ''}</strong>
-        <ReadingLine reading={reading} what="The names of the stored keys" onLoad={() => void readNames({ isByPerson: true })} />
+        <LoadStatusLine reading={reading} what="The names of the stored keys" onLoad={() => void readNames({ isByPerson: true })} />
         {isUpToDate(reading) && names.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>{WORDS.isEmpty}</div>}
         {names.map((key) => (
           <div key={key} className="gv-row-between" data-row={key}>

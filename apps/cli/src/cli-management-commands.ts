@@ -33,7 +33,7 @@ import {
   withNewestVersion,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
-import { runningAgents } from '@goodvibes/client-runtime/agents-at-work';
+import { runningAgents } from '@goodvibes/client-runtime/agent-list';
 import {
   acpSelection,
   autonomyLevelToPermissionMode,
@@ -62,7 +62,7 @@ import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import { homeHolder, quickCheck, whyItWaits } from '@goodvibes/kernel';
 import { loadManagedPolicy, PolicyGate, type ManagedPolicy } from '@goodvibes/policy';
 import { detectWhatConfines, endSignals, stripDynamicLinkerEnv, type SandboxBackend } from '@goodvibes/sandbox';
-import { newerDataText, newerVersionIn } from '../../daemon/src/newer-data.ts';
+import { newerDataText, newerVersionIn } from '../../daemon/src/newer-version-data.ts';
 import { historyFor } from './acp-history.ts';
 import { AcpReply } from './acp-reply.ts';
 import { CLI_VERSION, emitUsageError, type ParsedCliArgs } from './cli-args.ts';
@@ -73,7 +73,7 @@ import {
   type PersistedPolicyState,
 } from './cli-daemon-bootstrap.ts';
 import { createStdioLineReader } from './cli-mcp-commands.ts';
-import { acpAgentLines, shownAcpAgents, type AcpAgentsAnswer } from './list-lines.ts';
+import { acpAgentLines, shownAcpAgents, type AcpAgentsAnswer } from './module-list-text.ts';
 import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import { loadPrograms } from './program-models.ts';
 import { setForRun, takeBackFromRun, type RunOverrides } from './run-overrides.ts';

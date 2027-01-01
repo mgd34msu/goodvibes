@@ -4,16 +4,16 @@
  */
 import { loadsByItself, type ClientRuntimeState, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { firstChars } from '@goodvibes/contracts';
-import { isSwitchedOn, switchedOffText } from '@goodvibes/contracts/failed-modules';
-import { SAID_ELSEWHERE_MS, sayBelowChat } from './below-chat.ts';
+import { isSwitchedOn, switchedOffText } from '@goodvibes/contracts/module-start-failures';
+import { SAID_ELSEWHERE_MS, sayBelowChat } from './status-notice.ts';
 import { ComposerBuffer } from './composer.ts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
 import { doneNotice, failedNotice, failure, saysAway } from './modals/notice.ts';
 import { pageScroll, type PageEditorView, type PageRow, type PageView } from './modals/pages.ts';
-import { JUST_SHOWN_MS } from './one-press.ts';
-import { switchedOff } from './page-parts.ts';
+import { JUST_SHOWN_MS } from './keypress-guard.ts';
+import { switchedOff } from './page-components.ts';
 import type { TuiSessionState } from './tui-state.ts';
-import { cursorIn, keyInText, onOneLine, pressedInLine, typedInLine } from './typed-line.ts';
+import { cursorIn, keyInText, onOneLine, pressedInLine, typedInLine } from './text-input-line.ts';
 import { deleteLastCodePoint } from './width.ts';
 
 export interface PageEditor<Visit> {

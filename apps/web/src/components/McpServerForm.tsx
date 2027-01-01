@@ -16,8 +16,8 @@ import {
   type McpVariableDraft,
 } from '@goodvibes/contracts/programs';
 import { useRowKeys } from '../lib/row-keys.ts';
-import { useTypedPlace } from '../lib/typed-place.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
+import { useTypedPlace } from '../lib/use-form-state.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { SecretInput } from './SecretInput.tsx';

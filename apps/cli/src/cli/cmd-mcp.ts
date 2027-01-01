@@ -15,7 +15,7 @@ import {
 import { handlePluginSubcommand, saidByPluginCommand } from '../plugin-command.ts';
 import { sanitizeDisplayText, stripAllAnsi } from '../tui/ansi-sanitize.ts';
 import type { runInteractivePicker } from '../tui/palette.ts';
-import type { TypedAhead } from '../tui/typed-ahead.ts';
+import type { TypedAhead } from '../tui/key-input-buffer.ts';
 
 export interface CliRunOptions {
   readonly argv: readonly string[];

@@ -2,11 +2,11 @@
  * The HTTP server of Piper (github.com/OHF-Voice/piper1-gpl/blob/main/docs/API_HTTP.md): a `POST` to its address with
  * `{ "text", "voice" }` is answered with a WAV file, and `GET /voices` and `GET /info` say which voices it has.
  */
-import { readSound } from '../providers/answers.ts';
+import { readSound } from '../providers/speech-response.ts';
 import { readPiperVoices, type PiperVoices } from '../providers/piper-voices.ts';
 import { piperVoice } from '../providers/voice-lists.ts';
-import { askShort } from './asking.ts';
-import type { ServerAt, ServerKind } from './kinds.ts';
+import { askShort } from './server-probe.ts';
+import type { ServerAt, ServerKind } from './server-kinds.ts';
 
 /** Nothing when the server doesn't know how to say which it has. */
 export async function piperVoicesAt(at: ServerAt): Promise<PiperVoices | undefined> {

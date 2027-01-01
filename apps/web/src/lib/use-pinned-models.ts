@@ -8,7 +8,7 @@ import { isRefused, isUnknownMethod, notPinned, pinModel, whyNotDone, withPin, t
 import type { PinnedModels } from '@goodvibes/contracts';
 import { safeGetLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
 import { quietly } from './step-up-rpc.ts';
-import { whenBack } from './when-back.ts';
+import { whenBack } from './on-reconnect.ts';
 
 const KEPT_KEYS = { pinned: 'gv_pinned_models', recent: 'gv_recent_models' } as const;
 /** The computers that have what this browser kept. */

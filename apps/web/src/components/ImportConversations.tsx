@@ -15,7 +15,7 @@ import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '..
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
-import { ListEnd } from './ListEnd.tsx';
+import { LoadMore } from './LoadMore.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import '../styles/import-conversations.css';
 
@@ -195,7 +195,7 @@ export function ImportConversations(props: {
               )}
             </div>
           )}
-          {!view.isAsking && <ListEnd shown={rows.length} hasMore={hasMore} onMore={() => list.more()} />}
+          {!view.isAsking && <LoadMore shown={rows.length} hasMore={hasMore} onMore={() => list.more()} />}
         </div>
 
         {(pickable.length > 0 || picked.size > 0) && (

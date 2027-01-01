@@ -10,8 +10,8 @@ import {
 import { firstChars, lastChars, sentParts } from '@goodvibes/contracts';
 import { registerDecisionBatteries } from '@goodvibes/policy';
 import { PICTURE_TOKENS } from '@goodvibes/tools-core';
-import { tokensOfOutput } from './kept-output.ts';
-import { teller, type Told } from './told.ts';
+import { tokensOfOutput } from './openai-reasoning-replay.ts';
+import { teller, type Told } from './summary-source.ts';
 import type { ThinkingBlockRecord } from './wire-shared.ts';
 import {
   canBeFirst,

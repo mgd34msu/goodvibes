@@ -1,7 +1,7 @@
 import { ASIDE, BUN_ANSWERS, BUN_CALLS, HELPER, QUESTIONS } from './mount-helper.ts';
-import { KEEP_FOLDER } from './own-bun.ts';
+import { KEEP_FOLDER } from './bun-runtime.ts';
 import { BUN_PROCESS_FILES, SAID_OF_PROCESS } from './process-files.ts';
-import { BUN_TREES } from './tree-answers.ts';
+import { BUN_TREES } from './worktree-helper-scripts.ts';
 
 /**
  * The first process of a command that `BUN_LANDLOCK` runs. Bun can't fork, and a third one would take too long to start, so

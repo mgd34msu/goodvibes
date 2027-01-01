@@ -5,14 +5,14 @@ import {
   type ContractCriterion, type GoodVibesClient, type JudgeVerdict,
 } from '@goodvibes/client-runtime';
 import { parseUnifiedDiff } from '../lib/diff-parser.ts';
-import { usePlaceState } from '../lib/page-place.ts';
+import { usePlaceState } from '../lib/page-state.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useIsThere } from '../lib/use-on-change.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { AttemptTotal } from './ConversationTotal.tsx';
 import { DiffLine, DiffRows } from './DiffRows.tsx';
-import { ListEnd } from './ListEnd.tsx';
+import { LoadMore } from './LoadMore.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 
 export interface ContractAttemptView {
@@ -64,7 +64,7 @@ const AttemptChanges = memo(function AttemptChanges({ attemptId, changes, isOpen
               <DiffRows count={file.lines.length} maxHeight={180} row={(at) => <DiffLine key={at} {...file.lines[at]!} />} />
             </div>
           ))}
-          <ListEnd shown={drawnFiles} hasMore={drawnFiles < files.length} onMore={() => setDrawnFiles((n) => n + LIST_PAGE_ROWS)} />
+          <LoadMore shown={drawnFiles} hasMore={drawnFiles < files.length} onMore={() => setDrawnFiles((n) => n + LIST_PAGE_ROWS)} />
         </div>
       )}
     </div>

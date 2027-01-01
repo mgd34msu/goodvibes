@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { fenced } from '../lib/fenced.ts';
+import { fenced } from '../lib/code-fence.ts';
 import { PtyStreamWriter, type PendingPtyChunk } from '../lib/pty-hydration.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, quietly } from '../lib/step-up-rpc.ts';

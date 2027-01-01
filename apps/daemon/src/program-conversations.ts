@@ -41,8 +41,8 @@ import { Pace, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { removeAttachmentFiles } from './attachment-files.ts';
 import { validateWorkspacePath, withKeyedLock } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { keepLargeFiles, removeUnheldFiles } from './seen-files.ts';
-import { discoverProjectSkills } from './work-project.ts';
+import { keepLargeFiles, removeUnheldFiles } from './tool-output-files.ts';
+import { discoverProjectSkills } from './folder-project-lookup.ts';
 
 const PAGE_ROWS = 50;
 /** The programs do not all search, so with a search the rows are looked through here. */

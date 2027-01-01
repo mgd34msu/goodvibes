@@ -1,8 +1,8 @@
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { DeviceAbility, LentDevice, WhyNotDone } from '@goodvibes/contracts';
-import { isPasskeyMissing } from './asking-in-turn.ts';
+import { isPasskeyMissing } from './sequential-passkey.ts';
 import { matchesCurrentSwScope } from './desktop-bridge.ts';
-import { showNote } from './notes.ts';
+import { showNote } from './browser-notifications.ts';
 import {
   getPushOwnerScope,
   isPushOwnedByClient,

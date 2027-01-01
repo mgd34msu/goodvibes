@@ -14,7 +14,7 @@ import { describeSummary, type CompactableMessage } from '@goodvibes/driver-nati
 import { EncryptedSecretsStore } from '@goodvibes/secrets';
 import { mcpOAuthSecretKey } from '@goodvibes/tools-core';
 import { addSummary } from './conversation-summary.ts';
-import { packPiece } from './left-chat.ts';
+import { packPiece } from './compacted-messages.ts';
 import { createSavedTexts } from './opt-in-catalog.ts';
 import { startDaemon } from './server.ts';
 

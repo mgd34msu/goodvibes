@@ -37,9 +37,9 @@ import {
 } from './handoff-folders.ts';
 import { chosenFor, ChosenSchema, collectSecurityStateForSession, toHandoffContextEdits } from './handoff-security.ts';
 import { filesOfPart, MovedPartSchema, partsToMove } from './model-conversation.ts';
-import { memoryToMove, MovedMemorySchema } from './moved-memory.ts';
-import { keptOfCalls, linesOfSummary, MovedSummarySchema } from './moved-summaries.ts';
-import { heldFilePath } from './seen-files.ts';
+import { memoryToMove, MovedMemorySchema } from './tool-memory-transfer.ts';
+import { keptOfCalls, linesOfSummary, MovedSummarySchema } from './summary-transfer.ts';
+import { heldFilePath } from './tool-output-files.ts';
 
 const FORMAT = 'goodvibes-chat';
 const VERSION = 1;

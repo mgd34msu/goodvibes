@@ -1,4 +1,4 @@
-import { remembered } from './remembered.ts';
+import { remembered } from './judgment-cache.ts';
 import {
   COMPOUND_CONTINUATION_KEYWORDS,
   isEnvAssignmentToken,

@@ -31,15 +31,15 @@ import {
   type StateOfLook,
 } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { FailedLooks, type Piece } from './failed-looks.ts';
+import { FailedLooks, type Piece } from './failed-checks.ts';
 import {
   cantRead, MISSED_BRIEFING, momentHasCome, plannedNotDone, plannedPrompt, WITHOUT_DAY, WITHOUT_LIST, withoutThings, type Planned,
-} from './look-notes.ts';
-import { notAmong, OutsideNotes, type OutsideSource, type OutsideText } from './outside.ts';
+} from './check-prompts.ts';
+import { notAmong, OutsideNotes, type OutsideSource, type OutsideText } from './external-text.ts';
 import type { AssistantStore, Kept } from './store.ts';
-import { briefingPrompt, chatInstructions, happenedText, lookInstructions, lookPrompt, shortened, toldAgainText } from './texts.ts';
-import { isLookedAt, outsideOf, sortThing, type NewThing, type Thing } from './things.ts';
-import { ToldOnce, type Occasion, type Told as ToldOf } from './told-once.ts';
+import { briefingPrompt, chatInstructions, happenedText, lookInstructions, lookPrompt, shortened, toldAgainText } from './prompts.ts';
+import { isLookedAt, outsideOf, sortThing, type NewThing, type Thing } from './inbox-items.ts';
+import { ToldOnce, type Occasion, type Told as ToldOf } from './notification-dedup.ts';
 
 const MINUTE_MS = 60_000;
 /** Without the decision model everything new is looked at together this often, and a look that got no answer is made again after it. */

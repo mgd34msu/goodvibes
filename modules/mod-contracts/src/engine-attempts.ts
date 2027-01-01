@@ -17,7 +17,7 @@ import {
   type PendingSessionAttemptPatch,
   type RawAttemptRow,
 } from './types.ts';
-import { assertNotOver, CHAT_HAS_ATTEMPT, CHAT_OF_OTHER_PROJECT, noSuchContract, PASSED_NEEDS_CHECK } from './words.ts';
+import { assertNotOver, CHAT_HAS_ATTEMPT, CHAT_OF_OTHER_PROJECT, noSuchContract, PASSED_NEEDS_CHECK } from './contract-messages.ts';
 
 export class ContractAttemptStore {
   private readonly expectedLaunchSessions = new Map<string, { readonly at: number; readonly contractId: string }>();

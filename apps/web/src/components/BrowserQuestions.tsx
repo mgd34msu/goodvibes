@@ -1,8 +1,8 @@
 /** What a page asks with a window of the browser itself, such as an open list, a calendar, a box or files. It isn't in the picture, so it stands over it. */
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react';
 import type { BoxShown, BrowserAct, FilesAsked, ListChoice, PageChoice, PageRect } from '@goodvibes/contracts/browser-view';
-import { fileAtHand } from '../lib/file-at-hand.ts';
-import type { WebLook } from '../lib/page-looks.ts';
+import { fileAtHand } from '../lib/picked-file.ts';
+import type { WebLook } from '../lib/browser-view-state.ts';
 import type { Placed } from './BrowserStage.tsx';
 
 const GAP = 4;

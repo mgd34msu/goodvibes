@@ -9,7 +9,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { byteFields } from '@goodvibes/driver-core/protobuf';
 import { realPath, type HeldFolder } from '@goodvibes/sandbox';
-import { findOwnFolder, openFileIn, readOwnFile } from './own-folder.ts';
+import { findOwnFolder, openFileIn, readOwnFile } from './managed-folders.ts';
 import type { AntigravityProfilePaths } from './profile.ts';
 
 type Paths = Pick<AntigravityProfilePaths, 'profileDir' | 'appDataDir'>;

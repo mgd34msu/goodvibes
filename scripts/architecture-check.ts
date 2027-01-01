@@ -13,7 +13,7 @@ const UPWARD_PKG_RE = /^@goodvibes\/(?:mod-|forge-|tracker-|secrets-1password|da
 const ALLOWED_DIRECT_SPAWN_FILES = new Set([
   'packages/sandbox/src/spawn.ts',
   // Asks the `ps` of macOS whether a program waits for the disk, also in a thread that loads nothing else of the package.
-  'packages/sandbox/src/progress.ts',
+  'packages/sandbox/src/stall-detection.ts',
   // Starts the user's own Git and SSH outside of the sandbox, which sign in for a command. The command doesn't say what is started.
   'packages/sandbox/src/git-access.ts',
   'packages/pty/src/manager.ts',
@@ -27,13 +27,13 @@ const ALLOWED_DIRECT_SPAWN_FILES = new Set([
   // detached (`detached: true, stdio: 'ignore'`) + `unref()` after releasing port & SQLite lock.
   'apps/daemon/src/relaunch.ts',
   // Starts this program itself after an update, and stays until the new version runs.
-  'apps/daemon/src/start-watched.ts',
+  'apps/daemon/src/supervised-relaunch.ts',
   // Puts the desktop app's package of the version before back with the system's own installer, while a start goes back to it.
   'apps/daemon/src/desktop-package.ts',
   // Starts this program itself to read pictures and PDFs, without any of the user's environment.
   'packages/documents/src/media-worker.ts',
   // Starts the finishing of an update that was cut off, before any package can be loaded.
-  'apps/daemon/src/whole-checkout.ts',
+  'apps/daemon/src/checkout-integrity.ts',
 ]);
 
 /** Files allowed to call Bun.spawn ONLY because they wrap argv with `wrapContainedCommand` from `@goodvibes/sandbox`. */

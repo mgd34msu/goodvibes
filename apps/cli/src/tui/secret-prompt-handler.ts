@@ -9,7 +9,7 @@ import {
   type TuiSessionActions,
   type TuiSessionState,
 } from './tui-state.ts';
-import { cursorIn, pressedInLine, typedInLine } from './typed-line.ts';
+import { cursorIn, pressedInLine, typedInLine } from './text-input-line.ts';
 
 // ---------------------------------------------------------------------------
 // Masked Hidden-Echo Secret Prompt Handler

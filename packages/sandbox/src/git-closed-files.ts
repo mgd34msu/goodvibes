@@ -1,5 +1,5 @@
 import { dirname, join, relative } from 'node:path';
-import { FIND_COMMAND, FORGET_COPY } from './git-finds-settings.ts';
+import { FIND_COMMAND, FORGET_COPY } from './git-config-discovery.ts';
 import { hashOf, keptFolder } from './git-identity.ts';
 
 /*

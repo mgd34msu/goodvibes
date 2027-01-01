@@ -3,10 +3,10 @@ import { useState } from 'react';
 import { PauseCircle, Send } from 'lucide-react';
 import { goOnNow, waitText, type GoodVibesClient, type ProgramRpcCall, type SessionSignalSummary, type SessionSuspensionSummary } from '@goodvibes/client-runtime';
 import type { SessionRecord } from '@goodvibes/contracts';
-import { emptiedSince } from '../lib/typed-text.ts';
-import { useAct } from '../lib/use-act.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
-import { Fold } from './Fold.tsx';
+import { Collapsible } from './Collapsible.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
 
 const SMALL = { fontSize: 12 } as const;
@@ -61,7 +61,7 @@ export function ChatWait({ client, call, isConnected, session, wait, lastSignal,
         <div className="gv-muted" style={SMALL}>This chat waits for nothing.</div>
       )}
       {lastSignal && <div className="gv-muted" style={SMALL}>The last signal was &quot;{lastSignal.signalName}&quot;.</div>}
-      <Fold name={`chat.signal ${session.id}`} title="Send a signal by hand">
+      <Collapsible name={`chat.signal ${session.id}`} title="Send a signal by hand">
         <div className="gv-dest-stack" style={{ marginTop: 8, gap: 8 }}>
           <Field label="Name">
             <input {...AS_TYPED} className="gv-input" placeholder="deploy-approved" value={name} onChange={(event) => setName(event.target.value)} />
@@ -75,7 +75,7 @@ export function ChatWait({ client, call, isConnected, session, wait, lastSignal,
             </button>
           </span>
         </div>
-      </Fold>
+      </Collapsible>
     </div>
   );
 }

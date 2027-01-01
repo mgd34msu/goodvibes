@@ -17,7 +17,7 @@ import {
   type RiskClass,
   type RpcOutcome,
 } from '@goodvibes/contracts';
-import { hasLongText, isLongerThan, jsonOf, LongJson } from '@goodvibes/contracts/long-json';
+import { hasLongText, isLongerThan, jsonOf, LongJson } from '@goodvibes/contracts/large-json';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { ClientLiveDeltaTracker, EventFeed } from '@goodvibes/kernel';
 import {
@@ -61,15 +61,15 @@ import {
   type ResolvedRequestAuth,
   type WsData,
 } from '../auth-principals.ts';
-import { CleanedReplies } from '../cleaned-replies.ts';
+import { CleanedReplies } from '../streamed-reply-redaction.ts';
 import type { DaemonContext } from '../daemon-context.ts';
 import { MCP_RESTART_WAIT_MS } from '../mcp-manager.ts';
-import { tellingQuestions } from '../questions-of-work.ts';
-import { eventWithContents } from '../seen-files.ts';
-import { TextsOnce } from '../texts-once.ts';
-import { HeldNotes, type Note } from './held-notes.ts';
+import { tellingQuestions } from '../remote-work-questions.ts';
+import { eventWithContents } from '../tool-output-files.ts';
+import { TextsOnce } from '../text-delta-dedup.ts';
+import { HeldNotes, type Note } from './change-notifications.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
-import { callOfRequest, readCall, rpcParts, type ReadCall } from './rpc-parts.ts';
+import { callOfRequest, readCall, rpcParts, type ReadCall } from './chunked-rpc-body.ts';
 import {
   BodyTooLargeError,
   markWsDataRemoteNonLoopback,
@@ -79,7 +79,7 @@ import {
   type HttpRouterState,
 } from './shared.ts';
 import { SharedEvents } from './shared-events.ts';
-import { AnswerPortions, heldForSlowClient } from './unsent.ts';
+import { AnswerPortions, heldForSlowClient } from './response-backpressure.ts';
 import { createBunWebsocketHandler } from './ws-handler.ts';
 
 /** So much of the event stream is made before its reader takes it. */

@@ -10,7 +10,7 @@ import {
 } from '@goodvibes/client-runtime';
 import { acpSelection, findProgramModel, THINKING_OPTION, type ProgramModels, type ProgramRef } from '@goodvibes/contracts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
-import { whenBack } from '../lib/when-back.ts';
+import { whenBack } from '../lib/on-reconnect.ts';
 
 /** The model picker of a conversation an outside program answers: only what that program lists for its account. */
 export function ProgramModelPicker(props: {

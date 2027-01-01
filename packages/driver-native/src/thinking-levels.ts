@@ -1,5 +1,5 @@
 /** Which thinking level a model gets for the one that was chosen, and what the user reads when it is not the same. */
-import { nearestLevel, type AskedLevel, type ListedThinking } from './listed-thinking.ts';
+import { nearestLevel, type AskedLevel, type ListedThinking } from './thinking-capabilities.ts';
 
 /** The level a request asks for first: the chosen one, or of those the model has the closest. */
 export function levelFor(chosen: AskedLevel | undefined, listed: ListedThinking | undefined): AskedLevel | undefined {

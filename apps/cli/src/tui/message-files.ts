@@ -4,9 +4,9 @@ import { basename, dirname } from 'node:path';
 import { fileText, firstChars } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import type { MessageFile } from './cell-grid.ts';
-import { hasDesktop, openWithDesktop } from './full-table.ts';
+import { hasDesktop, openWithDesktop } from './table-export.ts';
 import { plainLines } from './ansi-sanitize.ts';
-import { beginDownload, FOR_THE_DESKTOP, MAX_TEXT_CHARS, placeToOpen } from './received-files.ts';
+import { beginDownload, FOR_THE_DESKTOP, MAX_TEXT_CHARS, placeToOpen } from './file-downloads.ts';
 import { collapseHome } from './splash.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
@@ -40,7 +40,7 @@ async function once(tui: TuiSessionState, actions: Actions, file: MessageFile, u
 }
 
 async function* pieces(tui: TuiSessionState, actions: Actions, { sessionId, messageId, fileId, sizeBytes, ...file }: MessageFile): AsyncGenerator<Uint8Array> {
-  const { largeFilePieces } = await import('@goodvibes/client-runtime/large-files');
+  const { largeFilePieces } = await import('@goodvibes/client-runtime/chunked-file-transfer');
   const name = sanitizeDisplayText(file.name);
   let bytes = 0;
   actions.setTransientStatus(`Fetching ${name}…`, FETCHING_MS);

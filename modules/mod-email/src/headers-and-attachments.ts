@@ -6,12 +6,12 @@ import type { ReadApart } from '@goodvibes/kernel';
 import type { UntrustedContentLedger } from '@goodvibes/policy';
 import { Pace, type DnsLookupFn } from '@goodvibes/sandbox';
 import type { EmailAccountRecord, EmailSecretStorePort } from './accounts.ts';
-import type { FileOpenings } from './file-openings.ts';
+import type { FileOpenings } from './attachment-sessions.ts';
 import {
   extractCanonicalEmailAddress,
   type InboundTriageNotice,
 } from './inbound-supervisor.ts';
-import type { WriteInSteps } from './kept-files.ts';
+import type { WriteInSteps } from './attachment-store.ts';
 import { addressOnTheWay, sameForAddress } from './mail-address.ts';
 import {
   decodeRfc2047,

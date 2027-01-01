@@ -8,10 +8,10 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { dlopen, FFIType } from 'bun:ffi';
 import { isPlaceInHomes } from './account-homes.ts';
 import { LIBRARIES } from './connection-checks.ts';
-import { openFolder } from './held-folder.ts';
+import { openFolder } from './folder-handle.ts';
 import type { Mount } from './mounts.ts';
 import { isPathAtOrInside, isProtectedCoverRoot, listStandInRoots, realPath } from './paths.ts';
-import { openForOwner, OWNER } from './rights.ts';
+import { openForOwner, OWNER } from './file-permission-repair.ts';
 
 /**
  * The folder of one session that its commands see as `/tmp`. It lies on disk beside GoodVibes' data and lasts as long as

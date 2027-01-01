@@ -4,7 +4,7 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isInUnit, listensOnPort, OUT_OF_MEMORY, readProcesses, watchMemory, type SeenProcess } from '@goodvibes/sandbox';
-import { belongsTo, type ProgramIdentity } from './program-remains.ts';
+import { belongsTo, type ProgramIdentity } from './orphan-process-cleanup.ts';
 
 interface SessionProgram extends ProgramIdentity {
   readonly pid: number;

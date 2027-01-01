@@ -1,8 +1,8 @@
 /** Waits until an agent is done, for the agent that has started it, or for a program that is no chat here. */
 import { unrefTimer } from '@goodvibes/contracts';
 import { NOT_WAITED_FOR, type DelegateWaitRequest, type DelegateWaitResponse } from '@goodvibes/tools-core';
-import { lastReplyText } from './after-restart.ts';
-import { isAgentOf } from './agents-in-hand.ts';
+import { lastReplyText } from './resume-message-text.ts';
+import { isAgentOf } from './agent-control.ts';
 import type { DaemonContext } from './daemon-context.ts';
 
 type Ended = Pick<DelegateWaitResponse, 'sessionId' | 'status' | 'content'>;

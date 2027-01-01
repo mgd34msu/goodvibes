@@ -1,7 +1,7 @@
 /** The ways to the user's other machines: a link of their own, or one over a machine that is linked with both. */
 import { z } from 'zod';
 import type { ClusterService } from '@goodvibes/mod-cluster';
-import type { MeshEnvelope } from './mesh-asker.ts';
+import type { MeshEnvelope } from './mesh-request-client.ts';
 
 const LINKS_KIND = 'message.links';
 const PASS_KIND = 'message.pass';

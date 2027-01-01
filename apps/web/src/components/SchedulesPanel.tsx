@@ -20,17 +20,17 @@ import {
   type ScheduleDraft,
   type ScheduleList,
 } from '@goodvibes/contracts/schedules';
-import { usePlaceState } from '../lib/page-place.ts';
-import { projectPlaces, useProjectOfForm } from '../lib/project-of-form.ts';
-import { countOf, isRead, isUpToDate, useListReading, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { projectPlaces, useProjectOfForm } from '../lib/form-project.ts';
+import { countOf, isRead, isUpToDate, useListReading, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
-import { ListEnd } from './ListEnd.tsx';
-import { LongText } from './LongText.tsx';
+import { LoadMore } from './LoadMore.tsx';
+import { ExpandableText } from './ExpandableText.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProjectSelect } from './ProjectSelect.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 const SWITCHES = [SCHEDULES_AND_WATCHERS];
 const PROMPT_CHARS = 300;
@@ -56,7 +56,7 @@ function ScheduleHistory({ client, isConnected, scheduleId, changes }: {
 
   return (
     <>
-      <ReadingLine reading={reading} what="Its runs" onLoad={() => void load()} />
+      <LoadStatusLine reading={reading} what="Its runs" onLoad={() => void load()} />
       {(runs.total === 0 ? isUpToDate(reading) : isRead(reading)) && (
         <div className="gv-muted" style={{ fontSize: 12 }}>{runs.total === 0 ? 'It has not run yet.' : runs.total === 1 ? '1 run' : `${runs.total} runs`}</div>
       )}
@@ -70,7 +70,7 @@ function ScheduleHistory({ client, isConnected, scheduleId, changes }: {
             <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}>{scheduleRunNote(run, (at) => new Date(at).toLocaleString())}</div>
           </div>
         ))}
-        <ListEnd shown={runs.items.length} hasMore={runs.hasMore} onMore={runs.loadMore} />
+        <LoadMore shown={runs.items.length} hasMore={runs.hasMore} onMore={runs.loadMore} />
       </div>
     </>
   );
@@ -230,7 +230,7 @@ export function SchedulesPanel(props: {
         />
         <div className="gv-card">
           <strong>Schedules{countOf(schedules.length)}</strong>
-          <ReadingLine reading={reading} what="The schedules" onLoad={() => void load()} />
+          <LoadStatusLine reading={reading} what="The schedules" onLoad={() => void load()} />
           {isUpToDate(reading) && schedules.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>There are no schedules yet.</div>}
           {schedules.map((s) => {
             const isOpen = openId === s.id;
@@ -257,7 +257,7 @@ export function SchedulesPanel(props: {
                     </label>
                   )}
                 </div>
-                <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}><LongText id={`schedule ${s.id}`} text={s.prompt} chars={PROMPT_CHARS} /></div>
+                <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}><ExpandableText id={`schedule ${s.id}`} text={s.prompt} chars={PROMPT_CHARS} /></div>
                 <div className="gv-row-between">
                   <button type="button" className="gv-btn" aria-expanded={isOpen} aria-label={`History of ${s.name}`} onClick={() => setOpenId(isOpen ? undefined : s.id)}>
                     {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />} History

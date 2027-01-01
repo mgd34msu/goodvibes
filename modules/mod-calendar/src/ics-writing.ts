@@ -1,5 +1,5 @@
 /** Writes events as a calendar file (RFC 5545). */
-import { PiecedText } from '@goodvibes/contracts/long-json';
+import { PiecedText } from '@goodvibes/contracts/large-json';
 import { CHARS_JOINED, inSlices, type Slice } from './ics-parts.ts';
 import type { CalendarEventRecord } from './index.ts';
 import { clockAsUtcMs, clockToMs, isValidIanaTimeZone, utcToZonedWallClock } from './timezone.ts';

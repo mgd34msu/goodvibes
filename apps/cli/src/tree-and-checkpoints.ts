@@ -2,7 +2,7 @@ import { describeLeftAlone, type RestoreAnswer } from '@goodvibes/client-runtime
 import { firstChars, shownMessage, type CheckpointRecord, type MessageRecord, type OwnTurnReason } from '@goodvibes/contracts';
 import type { SlashCommandContext } from './commands.ts';
 import { plainLines, sanitizeDisplayText } from './tui/ansi-sanitize.ts';
-import { CHAT_OVER_SSH } from './tui/setting-switches.ts';
+import { CHAT_OVER_SSH } from './tui/settings-toggles.ts';
 
 export interface SessionTreeNodeSummary {
   readonly id?: string | undefined;

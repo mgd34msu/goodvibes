@@ -8,14 +8,14 @@ import {
   detectBubblewrapPath,
   hasNetworkIsolationBackend,
 } from './backends.ts';
-import { becomePerson, secretsOf, type AsPerson } from './git-as-person.ts';
-import { prepareContents, type ContentsFetch, type ContentsSource } from './git-contents.ts';
+import { becomePerson, secretsOf, type AsPerson } from './git-host-run.ts';
+import { prepareContents, type ContentsFetch, type ContentsSource } from './git-partial-clone-fetch.ts';
 import { isLfsFilter } from './command-filters.ts';
 import { explainHookName, gitSettingsFiles, inBytes, UNKNOWN_TO_GIT, type GitSettings } from './git-identity.ts';
 import { lfsScript, LfsSandbox, type LfsPlaces } from './git-lfs.ts';
-import { inShort, isTooMuch } from './git-many-settings.ts';
+import { inShort, isTooMuch } from './git-config-overflow.ts';
 import { JOINING, mergeScript } from './git-merges.ts';
-import { questionsAbout } from './git-questions.ts';
+import { questionsAbout } from './git-queries.ts';
 import { makeRelay, relayed, relayProgram, settingsForPerson, WITHOUT_REST, withOwnPrograms, type GitRelay, type RelayPlaces } from './git-relay.ts';
 import { prepareSignIn, type GitSignIn, type SignInSource } from './git-sign-in.ts';
 import { isPathAtOrInside, realPath } from './paths.ts';
@@ -23,7 +23,7 @@ import { PrivateFolder } from './private-folder.ts';
 import { outOfSight, temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
 import { untilSandboxIsKnown } from './spawn.ts';
-import { withinLimit } from './within-limit.ts';
+import { withinLimit } from './abortable-wait.ts';
 import { wrapContainedCommand } from './wrap.ts';
 
 /**

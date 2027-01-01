@@ -31,10 +31,10 @@ import type { ClusterService } from '@goodvibes/mod-cluster';
 import { z } from 'zod';
 import { ARRIVED_CALL } from './assistant-channels.ts';
 import { answeredCard } from './assistant-chat-calls.ts';
-import { asCaller, limitedCaller, LimitedCallerSchema } from './limited-caller.ts';
-import { machineName } from './mesh-asker.ts';
-import type { OwnChoices } from './own-choices.ts';
-import { messageIn, type PassedMessage, type PassedMessages } from './passed-messages.ts';
+import { asCaller, limitedCaller, LimitedCallerSchema } from './caller-limits.ts';
+import { machineName } from './mesh-request-client.ts';
+import type { OwnChoices } from './machine-local-settings.ts';
+import { messageIn, type PassedMessage, type PassedMessages } from './assistant-message-relay.ts';
 
 /** What is copied, and the call that is passed on, under these names. */
 const COPY = 'assistant';

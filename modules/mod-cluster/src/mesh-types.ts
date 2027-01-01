@@ -249,11 +249,11 @@ export interface ClusterGroupRuntimeOptions {
   readonly onChanged?: (() => void) | undefined;
   /** Whether the user has disconnected that machine here. */
   readonly isDisconnected?: ((nodeId: string) => boolean) | undefined;
-  /** The answer to a machine that connects to this one and doesn't know yet who is no longer in the group (see `farewells.ts`). */
+  /** The answer to a machine that connects to this one and doesn't know yet who is no longer in the group (see `removal-notices.ts`). */
   readonly farewellFor?: ((attempt: InboundAuthAttempt) => InboundAuthDecision | undefined) | undefined;
 }
 
-/** What the election has to mind about single machines (see `earlier-machines.ts`). */
+/** What the election has to mind about single machines (see `legacy-machines.ts`). */
 export interface LeadRules {
   /** What each linked machine is told instead of this, undefined for nothing; undefined when all are told the same. */
   tells(message: ElectionMessage): ReadonlyMap<string, ElectionMessage | undefined> | undefined;

@@ -44,9 +44,9 @@ import {
 } from '@goodvibes/contracts/message-parts';
 import { agentRows } from '@goodvibes/contracts/fleet-rows';
 import { NOTHING_SHOWN, pluginScreenAfter } from '@goodvibes/contracts/plugin-screen';
-import type { WaitingCall } from './answered-call.ts';
-import { usersProjects } from './listed-chats.ts';
-import type { NotConnectedError } from './not-reached.ts';
+import type { WaitingCall } from './rpc-call-liveness.ts';
+import { usersProjects } from './chat-list-filter.ts';
+import type { NotConnectedError } from './connection-errors.ts';
 import { permissionModeToAutonomyLevel } from './runtime-helpers.ts';
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';

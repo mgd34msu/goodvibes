@@ -2,11 +2,11 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { markAssistantRead, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord } from '@goodvibes/contracts';
-import { callOf } from './asking-in-turn.ts';
-import { tellAssistantEnd, useAssistant } from './assistant-here.ts';
+import { callOf } from './sequential-passkey.ts';
+import { tellAssistantEnd, useAssistant } from './assistant-state.ts';
 import type { ChatScroll } from './chat-scroll.ts';
 import { unwrapStepUpRawClient } from './step-up-rpc.ts';
-import { useAskedFor } from './use-asked-for.ts';
+import { useAskedFor } from './use-navigation-target.ts';
 
 /** This far below the upper edge stands the message the chat opens at. */
 const TOP_PX = 14;

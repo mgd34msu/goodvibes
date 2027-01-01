@@ -2,13 +2,13 @@
 import { useState } from 'react';
 import { Check, Sparkles, Trash2, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { reachOfMemory } from '../lib/memory-words.ts';
-import { countOf, isUpToDate, useListReading, type WhyRead } from '../lib/readings.ts';
+import { reachOfMemory } from '../lib/memory-scope-text.ts';
+import { countOf, isUpToDate, useListReading, type WhyRead } from '../lib/use-readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
-import { ListEnd } from './ListEnd.tsx';
-import { LongText } from './LongText.tsx';
+import { LoadMore } from './LoadMore.tsx';
+import { ExpandableText } from './ExpandableText.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 const TEXT_CHARS = 400;
 const KINDS = { duplicate: 'the same twice', contradiction: 'do not agree', stale: 'old or unused' } as const;
@@ -119,7 +119,7 @@ export function ConsolidationReceipts({ client, isConnected, changes, onChanged,
         <strong>{of}: {memory.title}</strong>
         <span className="gv-pill">{reachOfMemory(memory.scope)}</span>
       </div>
-      <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><LongText id={`memory ${proposalId} ${of}`} text={memory.content} chars={TEXT_CHARS} /></div>
+      <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><ExpandableText id={`memory ${proposalId} ${of}`} text={memory.content} chars={TEXT_CHARS} /></div>
     </div>
   );
 
@@ -164,13 +164,13 @@ export function ConsolidationReceipts({ client, isConnected, changes, onChanged,
                 )}
               </div>
             ))}
-            <ListEnd shown={proposals.items.length} hasMore={proposals.hasMore} onMore={proposals.loadMore} />
+            <LoadMore shown={proposals.items.length} hasMore={proposals.hasMore} onMore={proposals.loadMore} />
           </div>
         </div>
       )}
 
       {/* Both come from the same answer of the service, so one line says it for both */}
-      <ReadingLine reading={isUpToDate(past.reading) ? open.reading : past.reading} what="The memories to decide on and the past runs" onLoad={() => void load({ isByPerson: true })} />
+      <LoadStatusLine reading={isUpToDate(past.reading) ? open.reading : past.reading} what="The memories to decide on and the past runs" onLoad={() => void load({ isByPerson: true })} />
       {receipts.items.length === 0 ? (
         isUpToDate(past.reading) && (
           <div className="gv-muted" style={{ fontSize: 12 }}>
@@ -188,7 +188,7 @@ export function ConsolidationReceipts({ client, isConnected, changes, onChanged,
               <span className="gv-muted">{new Date(receipt.createdAt).toLocaleString()}</span>
             </div>
           ))}
-          <ListEnd shown={receipts.items.length} hasMore={receipts.hasMore} onMore={receipts.loadMore} />
+          <LoadMore shown={receipts.items.length} hasMore={receipts.hasMore} onMore={receipts.loadMore} />
         </div>
       )}
 

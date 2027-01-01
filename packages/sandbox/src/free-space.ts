@@ -3,8 +3,8 @@ import { constants } from 'node:os';
 import { dirname, join } from 'node:path';
 import { dlopen, FFIType } from 'bun:ffi';
 import { LIBRARIES } from './connection-checks.ts';
-import { writeAllSync } from './held-folder.ts';
-import { unfinishedName } from './unfinished-files.ts';
+import { writeAllSync } from './folder-handle.ts';
+import { unfinishedName } from './partial-files.ts';
 
 /** The numbers Linux gives file systems that lie in memory: tmpfs and ramfs. */
 const IN_MEMORY: ReadonlySet<number> = new Set([0x01021994, 0x858458f6]);

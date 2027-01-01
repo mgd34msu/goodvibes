@@ -4,7 +4,7 @@ import type { CdpSessionClient } from './cdp-client.ts';
 import type { ManagedChromiumManager } from './chromium-launcher.ts';
 import type { FrameTreeNode } from './frames.ts';
 import type { OpenedTabs } from './opened-tabs.ts';
-import type { PageTrail } from './page-trail.ts';
+import type { PageTrail } from './page-referrer.ts';
 import type { CardDataHider, CardFieldGuard, SecretFillBatchResult, SecretFillTarget } from './secret-fill.ts';
 import type { BrowserControlSnapshot, BrowserPageControlSnapshot } from './snapshot.ts';
 import type { BrowserFetchLike, BrowserPageSession } from './url-guard.ts';

@@ -49,7 +49,7 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
     db.exec('CREATE INDEX IF NOT EXISTS idx_emails_thread ON mod_emails(thread_id, received_at ASC)');
   },
 }, {
-  // Only mails from IMAP servers have a uid. Those stored so far may be cut and carry a wrong date; see old-mails.ts.
+  // Only mails from IMAP servers have a uid. Those stored so far may be cut and carry a wrong date; see mail-repair.ts.
   version: 2,
   name: 'mod_email_v2_reread_imap_mails',
   checksumSource: '-- additive-v2:reread_tries',
@@ -92,7 +92,7 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
   },
 }, MAIL_LIST_MIGRATION, {
   // Every mail fetched so far is asked for again, until it is here or gone, for what versions 3 to 5 added; see
-  // old-mails.ts.
+  // mail-repair.ts.
   version: 7,
   name: 'mod_email_v7_ask_until_answered',
   checksumSource: '-- additive-v7:mod_emails.refusals,mod_emails.ask_at',
@@ -107,7 +107,7 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
     `);
   },
 }, {
-  // The mails of a removed account go to the one its mailbox is connected as later; see former-accounts.ts.
+  // The mails of a removed account go to the one its mailbox is connected as later; see removed-accounts.ts.
   version: 8,
   name: 'mod_email_v8_former_accounts',
   checksumSource: '-- additive-v8:mod_email_former_accounts,idx_emails_account',
@@ -139,7 +139,7 @@ import {
   mailSaysInSteps,
   referenceTo,
   type MailThread,
-} from './answered-mail.ts';
+} from './reply-threading.ts';
 import {
   EMAIL_ACCOUNTS_DDL,
   EmailAccountRegistry,
@@ -149,7 +149,7 @@ import {
   type EmailAccountRecord,
   type SingleFlightEntry,
 } from './accounts.ts';
-import { AddedFiles, newFileId, NO_MAIL, type ArrivedPart, type FileElsewhere, type FilePiece, type NamedFile } from './added-files.ts';
+import { AddedFiles, newFileId, NO_MAIL, type ArrivedPart, type FileElsewhere, type FilePiece, type NamedFile } from './outgoing-attachments.ts';
 import {
   fetchGmailFile,
   fetchOutlookFile,
@@ -161,8 +161,8 @@ import {
   type MailApi,
 } from './api-attachments.ts';
 import { emailStyleProfileBattery, imapRefusalReadingBattery } from './batteries.ts';
-import { DRAFT_COPIES_MIGRATION, DraftCopies } from './draft-copies.ts';
-import { findFormerAccounts, otherNames, takeOverMails } from './former-accounts.ts';
+import { DRAFT_COPIES_MIGRATION, DraftCopies } from './imap-draft-sync.ts';
+import { findFormerAccounts, otherNames, takeOverMails } from './removed-accounts.ts';
 import {
   deleteGmailDraft,
   fetchGmailMail,
@@ -174,8 +174,8 @@ import {
   type GmailRequest,
 } from './gmail.ts';
 import { syncGmail, walkGmail } from './gmail-sync.ts';
-import { GONE_DRAFTS_MIGRATION, GoneDrafts, type GoneDraft } from './gone-drafts.ts';
-import { GrowingPauses } from './growing-pauses.ts';
+import { GONE_DRAFTS_MIGRATION, GoneDrafts, type GoneDraft } from './deleted-drafts.ts';
+import { GrowingPauses } from './backoff.ts';
 import {
   ALLOWED_OP_MAIL_SECRET_REF_RE,
   assertNoHeaderInjection,
@@ -206,8 +206,8 @@ import { fetchImapFile, isOtherMail, readStoredImapMails } from './imap-known-ma
 import { withSentFolder } from './imap-session.ts';
 import type { ImapFetchedMessage, ImapMailbox } from './imap.ts';
 import { extractCanonicalEmailAddress, InboundMailSupervisor } from './inbound-supervisor.ts';
-import { FILE_PIECES_MIGRATION, KeptFiles } from './kept-files.ts';
-import { LONG_TEXTS_MIGRATION, LongTexts, readWhole, SHORTEST_BEGINNING, WHOLE_TEXT, type HeldText, type StoredText } from './long-texts.ts';
+import { FILE_PIECES_MIGRATION, KeptFiles } from './attachment-store.ts';
+import { LONG_TEXTS_MIGRATION, LongTexts, readWhole, SHORTEST_BEGINNING, WHOLE_TEXT, type HeldText, type StoredText } from './large-mail-text.ts';
 import { sameForAddress } from './mail-address.ts';
 import { assertFileFits, MailEndUnknownError, sendWithGmail, type Sending } from './mail-handover.ts';
 import { MAIL_LIST_MIGRATION, pageOfMails, readsOfMails, type MailRows } from './mail-list.ts';
@@ -222,7 +222,7 @@ import {
   type FetchedMail,
   type Reached,
   type WalkWish,
-} from './mail-walks.ts';
+} from './mailbox-backfill.ts';
 import {
   base64Of,
   composeRfc5322Message,
@@ -232,8 +232,8 @@ import {
   type MimeAttachmentSpec,
   type OutgoingFile,
 } from './mime.ts';
-import { isIncompleteMail, keepAnswers, lookAtOldMails, waitingMail, type FoundMail, type MailAnswer, type OldMail, type OldMailLookUp } from './old-mails.ts';
-import { OlderMails, type MailboxOnServer, type OnServer } from './older-mails.ts';
+import { isIncompleteMail, keepAnswers, lookAtOldMails, waitingMail, type FoundMail, type MailAnswer, type OldMail, type OldMailLookUp } from './mail-repair.ts';
+import { OlderMails, type MailboxOnServer, type OnServer } from './server-mail-list.ts';
 import { readOutlookMail, syncOutlook, walkOutlook } from './outlook-sync.ts';
 import { orLost, pinnedEmailHttpsFetch, type MailRequestInit } from './pinned-transport.ts';
 import {

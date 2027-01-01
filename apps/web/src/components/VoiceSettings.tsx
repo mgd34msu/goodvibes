@@ -16,21 +16,21 @@ import {
   whyNotFor,
   type SpeechPart,
   type VoiceParts,
-} from '@goodvibes/client-runtime/voice-parts';
+} from '@goodvibes/client-runtime/voice-pipeline';
 import type { SpeechVoices } from '@goodvibes/contracts';
 import { speechLanguage, speechLanguageChoices, speechLanguageName } from '@goodvibes/contracts/speech-language';
 import type { InsteadOf } from '@goodvibes/contracts/voice-settings';
-import { callOf } from '../lib/asking-in-turn.ts';
-import { useChangesOf } from '../lib/changes.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { insteadOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { callOf } from '../lib/sequential-passkey.ts';
+import { useChangesOf } from '../lib/use-changes.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { insteadOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
-import { AnsweringModels } from './AnsweringModels.tsx';
+import { CallModels } from './CallModels.tsx';
 import { ModelField } from './ModelField.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SpeechServices } from './SpeechServices.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 import { VoiceChooser } from './VoiceChooser.tsx';
 import { WakeWord } from './WakeWord.tsx';
 
@@ -93,7 +93,7 @@ export function VoiceSettings({ client, call, isConnected, onNotify, drivers }: 
   if (readings['services']?.isOff) {
     return (
       <div className="gv-dest-stack">
-        <SwitchedOff client={client} call={call} moduleId={VOICE_MODULE} onOn={() => readAll({ isByPerson: true })} onError={tellError}>{SPEECH_WORDS.isOff}</SwitchedOff>
+        <ModuleOffNotice client={client} call={call} moduleId={VOICE_MODULE} onOn={() => readAll({ isByPerson: true })} onError={tellError}>{SPEECH_WORDS.isOff}</ModuleOffNotice>
         <WakeWord writer="A speech service" onNotify={onNotify} />
       </div>
     );
@@ -181,8 +181,8 @@ export function VoiceSettings({ client, call, isConnected, onNotify, drivers }: 
           <strong>{WORDS.title}</strong>
           <div className="gv-muted" style={SMALL}>{WORDS.about}</div>
           {isRead(readings['services'])
-            ? <ReadingLine reading={readings['parts']} what="The parts you have chosen" onLoad={() => readAll({ isByPerson: true })} />
-            : <ReadingLine reading={readings['services']} what="The speech services" onLoad={() => readAll({ isByPerson: true })} />}
+            ? <LoadStatusLine reading={readings['parts']} what="The parts you have chosen" onLoad={() => readAll({ isByPerson: true })} />
+            : <LoadStatusLine reading={readings['services']} what="The speech services" onLoad={() => readAll({ isByPerson: true })} />}
         </div>
 
         <Part title={WORDS.listener} about={WORDS.aboutListener} problem={problemOf(listener)}>
@@ -204,7 +204,7 @@ export function VoiceSettings({ client, call, isConnected, onNotify, drivers }: 
         </Part>
 
         <Part title={WORDS.answering} about={WORDS.aboutAnswering}>
-          <AnsweringModels
+          <CallModels
             client={client}
             isOff={isOff}
             programs={answeringPrograms(drivers, agents, answering)}

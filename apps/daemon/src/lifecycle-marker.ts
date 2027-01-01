@@ -4,7 +4,7 @@ import { uptime } from 'node:os';
 import { join } from 'node:path';
 import { writeFileAside, writeFileAtomic } from '@goodvibes/sandbox';
 import type { BootReceipt, UndoNote } from './boot-rollback.ts';
-import { normalizeVersion } from './program-places.ts';
+import { normalizeVersion } from './release-folders.ts';
 
 /** So many failed starts in a row bring the version before back, however far they are apart. */
 export const CRASH_LOOP_FAILED_START_THRESHOLD = 3;

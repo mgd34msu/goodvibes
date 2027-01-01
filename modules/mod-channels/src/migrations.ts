@@ -24,7 +24,7 @@ const MOD_CHANNEL_FETCHED_UPDATES_DDL = `
   );
 `;
 
-/** The messages to Telegram: after which number each went out, and the number Telegram gave it (see `telegram-sends.ts`). */
+/** The messages to Telegram: after which number each went out, and the number Telegram gave it (see `telegram-delivery.ts`). */
 const MOD_CHANNEL_TELEGRAM_SENDS_DDL = `
   CREATE TABLE IF NOT EXISTS mod_channel_telegram_sends (
     id INTEGER PRIMARY KEY,

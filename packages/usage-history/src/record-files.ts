@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { lstat, open, readdir, readFile, realpath, stat, type FileHandle } from 'node:fs/promises';
 import { join, relative } from 'node:path';
-import { inBackground, isThreadEnding } from '@goodvibes/sandbox/in-thread';
+import { inBackground, isThreadEnding } from '@goodvibes/sandbox/worker-thread-state';
 
 export interface RecordFile {
   readonly path: string;

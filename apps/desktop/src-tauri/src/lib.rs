@@ -2,15 +2,15 @@ pub mod daemon;
 mod dictation;
 pub mod discovery;
 pub mod files;
-mod held_keys;
+mod key_repeat_guard;
 pub mod hosts;
 pub mod installed;
-mod kept_dictations;
+mod saved_dictations;
 #[cfg(target_os = "linux")]
 mod links;
 pub mod media;
 mod notifications;
-mod outside;
+mod appimage_env;
 #[cfg(unix)]
 mod page_storage;
 pub mod preview_ports;
@@ -89,7 +89,7 @@ use dictation::{
     end_last_recording, end_recording, is_recording, transcribe_desktop_speech_blocking,
     write_down_dictation_blocking, Turn,
 };
-use kept_dictations::{kept_dictations_blocking, Kept, KeptDictation};
+use saved_dictations::{kept_dictations_blocking, Kept, KeptDictation};
 use discovery::discover_daemon_blocking;
 use files::{open_with_system, open_workspace_file_blocking, reveal_in_file_manager_blocking};
 use media::capture_desktop_screenshot_blocking;
@@ -911,7 +911,7 @@ pub fn run() {
         }
     };
     #[cfg(target_os = "linux")]
-    outside::remember_plugins(&resolve_v4_home());
+    appimage_env::remember_plugins(&resolve_v4_home());
     #[cfg(unix)]
     page_storage::wait_until_free(wait_for_storage);
 
@@ -1001,12 +1001,12 @@ pub fn run() {
             let menu = build_app_menu(app.handle(), &initial_hosts, None)?;
             let _ = app.set_menu(menu);
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            held_keys::watch();
+            key_repeat_guard::watch();
             app.on_menu_event(|app_handle, event| {
                 let id = event.id().as_ref();
                 // The zoom goes on for as long as its keys are held
                 if !matches!(id, "zoom-in" | "zoom-out") {
-                    held_keys::spend();
+                    key_repeat_guard::spend();
                 }
                 if let Some(host_id) = id.strip_prefix(HOST_MENU_ITEM_PREFIX) {
                     choose_host(app_handle, host_id);

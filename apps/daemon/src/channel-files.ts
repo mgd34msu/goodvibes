@@ -2,7 +2,7 @@
 import { readFile } from 'node:fs/promises';
 import type { ArrivedFile, ChannelManager } from '@goodvibes/mod-channels';
 import type { VoiceService } from '@goodvibes/mod-voice';
-import { writeLoose } from './arriving-files.ts';
+import { writeLoose } from './file-upload-chunks.ts';
 import { plainName, plainType, removeFiles, type ReadyFile } from './program-messages.ts';
 
 export interface GotFiles {

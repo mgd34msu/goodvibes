@@ -8,7 +8,7 @@
 import { appendFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { runningIn } from './mac-families.ts';
+import { runningIn } from './mac-process-tree.ts';
 import { listensOnMac } from './mac-processes.ts';
 import { isPathAtOrInside } from './paths.ts';
 import { refusedIn } from './refused-names.ts';
@@ -32,7 +32,7 @@ export const ofGoodVibes = (): string =>
 const isOfGoodVibes = (name: string): boolean => new RegExp(`^${ofGoodVibes()}$`).test(name);
 
 interface Run {
-  /** What it is known by (see "mac-families.ts"). */
+  /** What it is known by (see "mac-process-tree.ts"). */
   readonly id: string;
   /** That of its session. */
   readonly folder: string;

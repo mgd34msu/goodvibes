@@ -1,9 +1,9 @@
 /** What was spent with a card today and this month, and all that was bought with it. */
 import { useState } from 'react';
 import { cardPurchaseAmount, readCardPurchases, spendingText, type CardPurchase, type CardSpending, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { useListReading } from '../lib/readings.ts';
-import { ListEnd } from './ListEnd.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { useListReading } from '../lib/use-readings.ts';
+import { LoadMore } from './LoadMore.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 export function CardBudget({ client, changes, profileId, label, onClose }: {
   readonly client: GoodVibesClient | null;
@@ -26,7 +26,7 @@ export function CardBudget({ client, changes, profileId, label, onClose }: {
         <strong>Budget of {label}</strong>
         <button type="button" className="gv-btn" onClick={onClose}>Close</button>
       </div>
-      <ReadingLine reading={reading} what="The purchases with this card" onLoad={load} />
+      <LoadStatusLine reading={reading} what="The purchases with this card" onLoad={load} />
       {spent && (
         <div className="gv-muted" style={{ fontSize: 12 }}>
           {spendingText(spent)}
@@ -43,7 +43,7 @@ export function CardBudget({ client, changes, profileId, label, onClose }: {
             <span>{cardPurchaseAmount(r)}</span>
           </div>
         ))}
-        <ListEnd shown={purchases.items.length} hasMore={purchases.hasMore} onMore={purchases.loadMore} />
+        <LoadMore shown={purchases.items.length} hasMore={purchases.hasMore} onMore={purchases.loadMore} />
       </div>
     </div>
   );

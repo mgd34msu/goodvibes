@@ -4,7 +4,7 @@ import { foldSearchText } from '@goodvibes/contracts';
 import { runStatements, searchedWords, TableReads, type IndexedTexts, type ReadApart, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import { doInSteps } from '@goodvibes/sandbox';
 import type { EmailFolder } from './headers-and-attachments.ts';
-import { TEXT_PIECES } from './long-texts.ts';
+import { TEXT_PIECES } from './large-mail-text.ts';
 
 const MAIL_TEXTS: IndexedTexts = { table: 'mod_emails', index: 'mod_emails_fts', text: 'body' };
 

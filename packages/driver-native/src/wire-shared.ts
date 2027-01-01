@@ -16,16 +16,16 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import type { PagePart, ReadImage } from '@goodvibes/tools-core';
-import { sendOrTake, type AnswerAhead } from './answer-ahead.ts';
+import { sendOrTake, type AnswerAhead } from './speculative-answer.ts';
 import { BUILTIN_PROVIDER_MAP, type BuiltinProviderSpec } from './provider-catalog.ts';
 import { BARE_MODEL_TAG_SUFFIX_RE, KNOWN_COLON_PROVIDER_PREFIXES } from './catalog.ts';
 import type { AwsCredentials } from './cloud-auth.ts';
 import type { ContextEditEntry, ContextEditInput } from './compaction.ts';
-import type { KeptOutput } from './kept-output.ts';
+import type { KeptOutput } from './openai-reasoning-replay.ts';
 import { providerName, refusedRequest, sentElsewhere, unreadableAnswer } from './provider-error.ts';
 import { addressOf } from './provider-keys.ts';
 import { ProviderHttpError } from './retry.ts';
-import { teller } from './told.ts';
+import { teller } from './summary-source.ts';
 import {
   canBeFirst,
   fillerBefore,
@@ -109,7 +109,7 @@ export interface ThinkingBlockRecord {
   /** How much of the text and how many of the calls of its answer came before it. */
   readonly textBefore?: number | undefined;
   readonly callsBefore?: number | undefined;
-  /** A fingerprint of all that stood before it, and which thinking it followed then; see bound-thinking.ts. */
+  /** A fingerprint of all that stood before it, and which thinking it followed then; see anthropic-thinking-replay.ts. */
   readonly before?: string | undefined;
   readonly previous?: string | undefined;
   /** Stands alone, for the whole answer: what an OpenAI model gave beside it. */

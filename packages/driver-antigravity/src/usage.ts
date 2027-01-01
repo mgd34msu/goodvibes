@@ -13,7 +13,7 @@ import type { AcpSubprocessLike } from '@goodvibes/driver-acp';
 import { ANTIGRAVITY_SIGN_IN_FIRST, usesGoogleAccount, type AntigravityAuthMethod } from './auth.ts';
 import { environmentForLimits } from './environment.ts';
 import { endedWith } from './error.ts';
-import { readFileIn, readOwnFile } from './own-folder.ts';
+import { readFileIn, readOwnFile } from './managed-folders.ts';
 import type { AntigravityProfilePaths } from './profile.ts';
 import { isAntigravityAtLeast, type AntigravityVersion } from './version.ts';
 

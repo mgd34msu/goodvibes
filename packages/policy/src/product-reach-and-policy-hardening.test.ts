@@ -14,7 +14,7 @@ import {
   wasPathWrittenInCommand,
 } from './product-reach-paths.ts';
 import { extractArgPathCandidates } from './product-reach-rules.ts';
-import { detectRunByItselfMutation } from './run-by-itself-mutation.ts';
+import { detectRunByItselfMutation } from './autorun-mutation.ts';
 import { inspectShellSendRecipients, walkShellCommand } from './shell-ast/index.ts';
 import {
   createClassicProtectedSourceOwner,

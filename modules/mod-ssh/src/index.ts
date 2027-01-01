@@ -6,7 +6,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { domainToASCII } from 'node:url';
 import { z } from 'zod';
 import { chatsOf, defineModule, firstChars, type CallHost, type GoodVibesModule } from '@goodvibes/contracts';
-import { whyNoAnswer } from '@goodvibes/contracts/no-answer';
+import { whyNoAnswer } from '@goodvibes/contracts/connection-failure-text';
 import { ipAddressOf, sshAddressProblem, sshUserProblem } from '@goodvibes/contracts/ssh-names';
 import { sshSignInText, type SshHostInList, type SshHostKey, type SshRun, type SshRunOutput } from '@goodvibes/contracts/ssh-runs';
 import {

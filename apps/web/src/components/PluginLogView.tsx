@@ -2,9 +2,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { PluginLog } from '@goodvibes/contracts';
 import { followPluginLog, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
-import { READ, readingAfter, type Reading } from '../lib/readings.ts';
+import { READ, readingAfter, type Reading } from '../lib/use-readings.ts';
 import { quietly } from '../lib/step-up-rpc.ts';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 const TONES: ReadonlyMap<string, string> = new Map([
   ['warn', 'var(--warn)'],
@@ -65,7 +65,7 @@ export function PluginLogView({ client, call, pluginId, name }: {
 
   return (
     <>
-      <ReadingLine reading={reading} what="The lines of this log" onLoad={() => setAsked(asked + 1)} />
+      <LoadStatusLine reading={reading} what="The lines of this log" onLoad={() => setAsked(asked + 1)} />
       {log && (
         <div
           ref={box}

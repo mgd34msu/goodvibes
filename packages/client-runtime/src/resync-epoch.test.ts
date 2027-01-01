@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import {
   applyEnvelope, applySessionDetail, applyShellSnapshot, createInitialClientState, renewOlderMessages, type ClientRuntimeState,
 } from './state-reducer.ts';
-import { applyFirstDetail } from './replies-here.ts';
+import { applyFirstDetail } from './reply-resync.ts';
 import { GoodVibesClient } from './client.ts';
 import type { EventEnvelope, MessageRecord, ShellSnapshot } from '@goodvibes/contracts';
 

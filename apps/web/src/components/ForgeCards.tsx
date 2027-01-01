@@ -8,24 +8,24 @@ import {
   type GoodVibesClient, type NewPullRequest, type ProgramRpcCall, type Review,
 } from '@goodvibes/client-runtime';
 import type { ForgeId, ProjectRemotes } from '@goodvibes/contracts';
-import { askingInTurn, type Asker } from '../lib/asking-in-turn.ts';
+import { askingInTurn, type Asker } from '../lib/sequential-passkey.ts';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
-import { takenOut, useKeptForm, useSending, type ChangeForm, type KeptForm } from '../lib/kept-form.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
-import { useAct } from '../lib/use-act.ts';
+import { takenOut, useKeptForm, useSending, type ChangeForm, type KeptForm } from '../lib/form-draft.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/use-readings.ts';
+import { useAct } from '../lib/use-action.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useForgeList, type ForgeList } from '../lib/use-forge-list.ts';
 import { useNamesInEnvironment } from '../lib/use-names-in-environment.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { useProjectRemotes, useReturns } from '../lib/use-project-remotes.ts';
-import { ElsewhereLine } from './ElsewhereLine.tsx';
-import { Fold } from './Fold.tsx';
+import { ForgeServerMismatch } from './ForgeServerMismatch.tsx';
+import { Collapsible } from './Collapsible.tsx';
 import { AS_TYPED } from './FormField.tsx';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SignInForm } from './SignInForm.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 
 interface ForgeCardsProps {
   readonly client: GoodVibesClient | null;
@@ -112,7 +112,7 @@ export function ForgeCards({ forgeId, changes, ...card }: ForgeCardsProps) {
   );
   return (
     <>
-      {reading && !reading.isOff && <ReadingLine reading={reading} what="The repositories of this project" onLoad={() => load()} />}
+      {reading && !reading.isOff && <LoadStatusLine reading={reading} what="The repositories of this project" onLoad={() => load()} />}
       {(isPicking ? FORGES.filter(({ id }) => id === picked) : own).map((forge) => (
         <ForgeCard
           {...card}
@@ -201,7 +201,7 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
 
   if (isElsewhere ? isModuleOff : all.every(({ reading }) => reading?.isOff)) {
     return (
-      <SwitchedOff
+      <ModuleOffNotice
         client={client}
         call={(method, params, options) => client?.call(method, params, options) ?? Promise.resolve()}
         moduleId={forge.moduleId}
@@ -212,7 +212,7 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
         onError={tellError}
       >
         {heading ?? forge.name} is switched off.
-      </SwitchedOff>
+      </ModuleOffNotice>
     );
   }
   const endTyping = (): void => {
@@ -264,9 +264,9 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
             : `${cwd && cwd !== '.' ? `GoodVibes found no repository of this project on ${forge.name}. ` : ''}Type one as ${forge.example}, or enter the address of your own server under "Sign-in".`}
         </div>
       )}
-      {isElsewhere && at && <ElsewhereLine server={at.server} forge={forge.name} />}
+      {isElsewhere && at && <ForgeServerMismatch server={at.server} forge={forge.name} />}
       {troubles.map(({ reading, parts: wanted }) => (
-        <ReadingLine
+        <LoadStatusLine
           key={wanted.map(({ label }) => label).join()}
           reading={reading}
           what={together(wanted.map(({ label }) => label))}
@@ -395,9 +395,9 @@ function Checks({ name, list, branch }: { readonly name: string; readonly list: 
         ? <ForgeListRows list={{ ...list, reading: undefined }} noun="checks">{row}</ForgeListRows>
         : isLoaded && others.length > 0 && <div className="gv-long-list">{others.map(row)}</div>}
       {passed.length > 0 && (
-        <Fold name={`checks.passed ${name}`} title={`${passed.length} passed`}>
+        <Collapsible name={`checks.passed ${name}`} title={`${passed.length} passed`}>
           <div className="gv-long-list">{passed.map(row)}</div>
-        </Fold>
+        </Collapsible>
       )}
     </div>
   );
@@ -603,7 +603,7 @@ function IssueForm({ name, typed, type, issues, repository, client, isConnected,
       />
       {isOpen && (
         <>
-          {readings['types'] && <ReadingLine reading={readings['types']} what="The types" onLoad={() => loadTypes({ isByPerson: true })} />}
+          {readings['types'] && <LoadStatusLine reading={readings['types']} what="The types" onLoad={() => loadTypes({ isByPerson: true })} />}
           {types && (
             <select className="gv-select" aria-label={`Type of the new ${noun}`} value={issueType} onChange={(event) => type(() => ({ issueType: event.target.value }))}>
               {types.types.map((one) => <option key={one} value={one}>{one}</option>)}

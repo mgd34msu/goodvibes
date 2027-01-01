@@ -4,12 +4,12 @@ import { Copy, Cpu, HeartPulse, Radio, RefreshCw, Server } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import type { CopiedHome, SessionRecord } from '@goodvibes/contracts';
 import { lazy } from '../lib/lazy-part.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { useReadings } from '../lib/readings.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { useReadings } from '../lib/use-readings.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
-import { CopiedHomeChoice } from './CopiedHome.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { CopiedHomeChoice } from './ClonedInstall.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { Tab } from './Tab.tsx';
 
 const ObservabilityOperatorPanel = lazy(() =>
@@ -148,7 +148,7 @@ function Overview({ client, connected, readAgain }: {
   return (
     <>
       <Card icon={<Server size={14} />} title="The service">
-        <ReadingLine reading={readings['status']} what="The state of the service" onLoad={() => void readStatus()} />
+        <LoadStatusLine reading={readings['status']} what="The state of the service" onLoad={() => void readStatus()} />
         {status && (
           <>
             <Fact label="Version">{status.version}</Fact>
@@ -172,7 +172,7 @@ function Overview({ client, connected, readAgain }: {
       </Card>
 
       <Card icon={<Radio size={14} />} title="Connections">
-        <ReadingLine reading={readings['transport']} what="The connections" onLoad={() => void readTransport()} />
+        <LoadStatusLine reading={readings['transport']} what="The connections" onLoad={() => void readTransport()} />
         {transport && (
           <>
             <Fact label="Apps connected">{transport.ws.connectedClients + transport.sseClients}</Fact>
@@ -190,7 +190,7 @@ function Overview({ client, connected, readAgain }: {
       </Card>
 
       <Card icon={<Cpu size={14} />} title="Speed">
-        <ReadingLine reading={readings['perf']} what="The times" onLoad={() => void readPerf()} />
+        <LoadStatusLine reading={readings['perf']} what="The times" onLoad={() => void readPerf()} />
         {perf && (
           <>
             <Fact label="Time to start">{ms(perf.bootTiming.totalBootMs)}</Fact>
@@ -230,7 +230,7 @@ function Overview({ client, connected, readAgain }: {
       </Card>
 
       <Card icon={<HeartPulse size={14} />} title="Providers that are left alone for now">
-        <ReadingLine reading={readings['providers']} what="The state of the providers" onLoad={() => void readHolds()} />
+        <LoadStatusLine reading={readings['providers']} what="The state of the providers" onLoad={() => void readHolds()} />
         {holds?.length === 0 && <div className="gv-muted">None. Every provider is used as chosen.</div>}
         {holds?.map((hold) => (
           <div key={hold.provider}>

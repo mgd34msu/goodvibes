@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetSt
 import { NOT_REACHED, type ConnectionState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { RECORDINGS_CHANGED, joinSpoken, type KeptRecording } from '@goodvibes/contracts/recordings';
 import { SPEECH_LANGUAGE_SETTING, speechLanguage } from '@goodvibes/contracts/speech-language';
-import { splitForSpeech } from '@goodvibes/contracts/speech-parts';
+import { splitForSpeech } from '@goodvibes/contracts/speech-segments';
 import { keptDesktopDictations } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { loadAhead, loadPart, whenIdle } from '../lib/lazy-part.ts';
@@ -10,7 +10,7 @@ import { errMsg } from '../lib/rpc-helpers.ts';
 import type { VoiceStreamClient } from '../lib/voice-stream-client.ts';
 import type { DictationTask } from '../lib/voice/dictation.ts';
 import { askForVoices, PIECE_CHARS, speakWithBrowserVoices } from '../lib/voice/browser-voice.ts';
-import { useCallNow } from '../lib/voice/call-now.ts';
+import { useCallNow } from '../lib/voice/call-state.ts';
 import { endAbandonedRecordings, holdRecording } from '../lib/voice/recording-pages.ts';
 import {
   DEFAULT_WAKE_PHRASES,

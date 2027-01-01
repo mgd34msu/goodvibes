@@ -2,10 +2,10 @@
 import { compareNames, typedSecret } from '@goodvibes/contracts';
 import { loadAssistant, loadProjectsEverywhere, wakeMachine } from './assistant.ts';
 import { lastUsedText } from './conversation-list.ts';
-import { StoppedWaitingError } from './not-reached.ts';
+import { StoppedWaitingError } from './connection-errors.ts';
 import type { ProgramRpcCall } from './program-models.ts';
 import { isUnknownMethod } from './rpc-error.ts';
-import { storeKeys } from './stored-keys.ts';
+import { storeKeys } from './credential-form-save.ts';
 
 export interface GroupMachine {
   readonly id: string;

@@ -2,15 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import { KeptInMemory } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
-import { endOfAnswer } from './answer-end.ts';
-import { answerAsGiven, isKeptRefused, keptOutput, serviceMark } from './kept-output.ts';
+import { endOfAnswer } from './answer-end-reason.ts';
+import { answerAsGiven, isKeptRefused, keptOutput, serviceMark } from './openai-reasoning-replay.ts';
 import { computeStablePromptCacheKey } from './prompt-cache.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
-import type { AskedLevel } from './listed-thinking.ts';
+import type { AskedLevel } from './thinking-capabilities.ts';
 import { LevelOfRequest } from './thinking-levels.ts';
 import { loadedIn, noteRefusalOfTools, splitTools, withoutFinder } from './tools-on-demand.ts';
-import { isWishRefused, SentSampling, shorter, wishFor } from './wished-fields.ts';
+import { isWishRefused, SentSampling, shorter, wishFor } from './sampling-options.ts';
 import { requestInit, setCopilotHeaders, type OpenAiOptions } from './wire-openai-chat.ts';
 import {
   asRecord,

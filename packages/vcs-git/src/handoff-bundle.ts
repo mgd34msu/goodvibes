@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { assertSafeWorkspaceDir, makeWorkFolder, realPath, removeTreeSync } from '@goodvibes/sandbox';
 import { beginIndex, takeLastIndex } from './checkpoint-index.ts';
 import { isReadable } from './checkpoint-notes.ts';
-import { hashSizeOf, type Worktree } from './exact-files.ts';
+import { hashSizeOf, type Worktree } from './raw-file-blobs.ts';
 import { listAllGit, listGit, nameText, placeOf, textName } from './file-names.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import {

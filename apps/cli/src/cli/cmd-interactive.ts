@@ -30,7 +30,7 @@ import {
   type createSwitchableGoodVibesClient,
   type RemovalByHost,
 } from '../cli-hosts.ts';
-import type { Closing } from '../closing.ts';
+import type { Closing } from '../shutdown-sequence.ts';
 import {
   buildSlashCommandMap,
   createBuiltinSlashCommands,
@@ -38,10 +38,10 @@ import {
   type SlashCommandContext,
 } from '../commands.ts';
 import type { OpenHost } from '../host-connection.ts';
-import { hasCommand } from '../limited-rights.ts';
+import { hasCommand } from '../restricted-connection.ts';
 import { sendMessage, type FileToSend, type MessageHooks } from '../send-message.ts';
-import { shellContext, ShellOutputs } from '../shell-outputs.ts';
-import { withMentionedFiles, writeFilesOf } from '../mentioned-files.ts';
+import { shellContext, ShellOutputs } from '../shell-command-context.ts';
+import { withMentionedFiles, writeFilesOf } from '../file-mentions.ts';
 import { historyProblem, loadCliHistory } from '../prompt-history.ts';
 import {
   installSshToolOverrides,
@@ -60,17 +60,17 @@ import {
   projectToStartIn,
   type StartedIn,
 } from '../session-folder.ts';
-import { TakenBackMessages } from '../taken-back.ts';
+import { TakenBackMessages } from '../undone-messages.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
-import { forgetServiceHere, isKeptHere } from '../tui/kept-chats.ts';
+import { forgetServiceHere, isKeptHere } from '../tui/chat-drafts.ts';
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
-import { HOST_OVER_SSH } from '../tui/setting-switches.ts';
+import { HOST_OVER_SSH } from '../tui/settings-toggles.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
 import type { OpenedWindow } from '../tui/tui-state.ts';
-import type { TypedAhead } from '../tui/typed-ahead.ts';
-import { runTypedCommand, type CommandStarter, type CommandView } from '../typed-command.ts';
+import type { TypedAhead } from '../tui/key-input-buffer.ts';
+import { runTypedCommand, type CommandStarter, type CommandView } from '../shell-command-runner.ts';
 import { TerminalUsageMachines } from '../usage-machines.ts';
-import { answerSoon, contextWindowOf, failureText } from '../waiting-note.ts';
+import { answerSoon, contextWindowOf, failureText } from '../command-failure-text.ts';
 import { opensFullScreen, type DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import {
   runInlineReplSession,
@@ -78,7 +78,7 @@ import {
 } from './cmd-interactive-repl.ts';
 import { tryInvokePluginSlashCommand, type CliRunOptions } from './cmd-mcp.ts';
 import { leaveHost, removeEmptyChat, type WindowBeforeHost } from './default-host.ts';
-import type { TypedLines } from './pasted-lines.ts';
+import type { TypedLines } from './readline-paste.ts';
 
 export interface RunInteractiveCliSessionInput {
   readonly options: CliRunOptions;

@@ -3,7 +3,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { PLUGIN_PANEL_HTML_SANDBOX_CSP } from '@goodvibes/client-runtime/sandbox-html';
 import { deviceRemovedAnswer, isThisComputer, MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION, RPC_PARTS_PATH } from '@goodvibes/contracts';
-import { PIPES_PATH } from '@goodvibes/contracts/pipes';
+import { PIPES_PATH } from '@goodvibes/contracts/preview-pipes';
 import { redactLocalText } from '@goodvibes/redaction';
 import { makePausable, realPath, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { BACKUP_BYTES_HEADER } from '@goodvibes/secrets';
@@ -33,7 +33,7 @@ import {
   createHttpRequestHelpers,
   type HttpRouterState,
 } from './http/shared.ts';
-import { heldForSlowClient, keptWhileRead } from './http/unsent.ts';
+import { heldForSlowClient, keptWhileRead } from './http/response-backpressure.ts';
 import { pageAddress, pageHeaders, withFirstScript } from './http/web-page.ts';
 import { createWebhookRouteHandlers } from './http/webhooks.ts';
 import { endExpiredMcpSignIns, refusalText } from './mcp-sign-ins.ts';

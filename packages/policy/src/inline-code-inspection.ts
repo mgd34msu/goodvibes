@@ -5,7 +5,7 @@
  */
 
 import { basename } from 'node:path';
-import { argumentsIn, closingBracket, findCodeEnds, trimmed, type CodeEnds, type Span } from './code-ends.ts';
+import { argumentsIn, closingBracket, findCodeEnds, trimmed, type CodeEnds, type Span } from './code-delimiters.ts';
 import {
   isPlainRecord,
   lineHasOrderedMatch,

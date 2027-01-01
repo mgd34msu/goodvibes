@@ -2,10 +2,10 @@
 import { useState, type ReactNode } from 'react';
 import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
 import type { CloudflarePart } from '../lib/cloudflare.ts';
-import { isUpToDate, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
+import { isUpToDate, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/use-readings.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
-import { ListEnd } from './ListEnd.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadMore } from './LoadMore.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 export interface CloudflareRead<T> {
   readonly items: readonly T[];
@@ -41,7 +41,7 @@ export function CloudflareList<T extends { readonly id: string }>({ list, what, 
   const found = terms.length > 0 ? items.filter((item) => holdsEveryTerm(foldSearchText(textOf(item)), terms)) : items;
   return (
     <>
-      <ReadingLine reading={reading} what={what} onLoad={() => load({ isByPerson: true })} />
+      <LoadStatusLine reading={reading} what={what} onLoad={() => load({ isByPerson: true })} />
       {items.length > LIST_PAGE_ROWS && (
         <input
           className="gv-input"
@@ -58,7 +58,7 @@ export function CloudflareList<T extends { readonly id: string }>({ list, what, 
       {found.length > 0 && (
         <div className="gv-long-list">
           {found.slice(0, drawn).map((item) => <div key={item.id} className="gv-list-part" data-row={item.id}>{children(item)}</div>)}
-          <ListEnd shown={drawn} hasMore={drawn < found.length} onMore={() => setDrawn((n) => n + LIST_PAGE_ROWS)} />
+          <LoadMore shown={drawn} hasMore={drawn < found.length} onMore={() => setDrawn((n) => n + LIST_PAGE_ROWS)} />
         </div>
       )}
       {isUpToDate(reading) && found.length === 0 && <div className="gv-muted">{query.trim() ? 'Nothing found.' : none}</div>}

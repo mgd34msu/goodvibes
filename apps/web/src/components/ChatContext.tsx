@@ -4,17 +4,17 @@ import { Layers } from 'lucide-react';
 import { nameOfProgram, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { whyNotIdle, type SessionRecord } from '@goodvibes/contracts';
 import { isInConversation, whoWrote } from '@goodvibes/contracts/message-files';
-import { usePlaceState } from '../lib/page-place.ts';
-import { isUpToDate, useReadings, type WhyRead } from '../lib/readings.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
-import { useAct } from '../lib/use-act.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { isUpToDate, useReadings, type WhyRead } from '../lib/use-readings.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { branchesOf, messagesAsOf, type ChatTree } from './ChatBranches.tsx';
-import { Fold } from './Fold.tsx';
+import { Collapsible } from './Collapsible.tsx';
 import { Field } from './FormField.tsx';
-import { ListEnd } from './ListEnd.tsx';
-import { LongText } from './LongText.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadMore } from './LoadMore.tsx';
+import { ExpandableText } from './ExpandableText.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 interface Edit {
   readonly editId: string;
@@ -162,7 +162,7 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
     <div className="gv-card gv-dest-stack" style={{ gap: 8 }} data-testid="context-edits">
       <strong>Messages the model doesn&apos;t get as they are{edits.length > 0 ? ` (${edits.length})` : ''}</strong>
       <div className="gv-muted" style={SMALL}>The chat itself keeps every message.</div>
-      <ReadingLine reading={readings['edits']} what="What was left out or replaced" onLoad={() => void loadEdits({ isByPerson: true })} />
+      <LoadStatusLine reading={readings['edits']} what="What was left out or replaced" onLoad={() => void loadEdits({ isByPerson: true })} />
       {isUpToDate(readings['edits']) && edits.length === 0 && <div className="gv-muted" style={SMALL}>None. The model gets every message.</div>}
       {edits.length > 0 && (
         <div className="gv-long-list" style={{ maxHeight: 260 }}>
@@ -173,18 +173,18 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
                 <button type="button" className="gv-btn" style={{ flexShrink: 0 }} disabled={isBusy || !isConnected || status !== 'idle'} onClick={() => void takeBack(edit)}>Take it back</button>
               </div>
               {edit.operation === 'rewrite' && (
-                <div style={{ whiteSpace: 'pre-wrap' }}>It gets: <LongText id={`edit ${edit.editId}`} text={edit.replacementContent || '(nothing)'} chars={200} /></div>
+                <div style={{ whiteSpace: 'pre-wrap' }}>It gets: <ExpandableText id={`edit ${edit.editId}`} text={edit.replacementContent || '(nothing)'} chars={200} /></div>
               )}
               {edit.reason && <div className="gv-muted">{edit.reason}</div>}
             </div>
           ))}
-          <ListEnd shown={drawn} hasMore={newestFirst.length > drawn} onMore={() => setDrawn((now) => now + EDITS_AT_ONCE)} />
+          <LoadMore shown={drawn} hasMore={newestFirst.length > drawn} onMore={() => setDrawn((now) => now + EDITS_AT_ONCE)} />
         </div>
       )}
       {edits.length > 0 && status !== 'idle' && <div className="gv-muted" style={SMALL}>{whyNotIdle(session)}</div>}
-      <Fold name={`chat.leaveOut ${sessionId}`} title="Leave out or replace a message">
+      <Collapsible name={`chat.leaveOut ${sessionId}`} title="Leave out or replace a message">
         <div className="gv-dest-stack" style={{ marginTop: 8, gap: 8 }}>
-          <ReadingLine reading={readings['messages']} what="The messages" onLoad={() => void loadMessages()} />
+          <LoadStatusLine reading={readings['messages']} what="The messages" onLoad={() => void loadMessages()} />
           <Field label="Message">
             <select className="gv-select" value={target} onChange={(event) => setChosen(event.target.value)}>
               <option value="">{messages.length === 0 ? 'No messages yet' : 'Choose one, the newest is first'}</option>
@@ -217,7 +217,7 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
             {status !== 'idle' && <span className="gv-muted" style={SMALL}>{whyNotIdle(session)}</span>}
           </span>
         </div>
-      </Fold>
+      </Collapsible>
     </div>
   );
 }

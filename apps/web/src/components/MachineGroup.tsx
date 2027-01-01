@@ -53,23 +53,23 @@ import {
   type TypedComputer,
   type WorkingMachine,
 } from '@goodvibes/client-runtime';
-import { usePlaceState } from '../lib/page-place.ts';
-import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
-import { useServiceNow } from '../lib/service-now.ts';
+import { useServiceNow } from '../lib/service-clock.ts';
 import { isStepUpCancelledError, quietly } from '../lib/step-up-rpc.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
-import { useAct, type Act } from '../lib/use-act.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
+import { useAct, type Act } from '../lib/use-action.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { AS_TYPED, Field, Form, WARNING } from './FormField.tsx';
-import { NewName } from './NewName.tsx';
+import { RenameField } from './RenameField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SecretInput } from './SecretInput.tsx';
-import { ShownOnce } from './ShownOnce.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { OneTimeSecret } from './OneTimeSecret.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 
 /** Another machine this app is connected with. */
 export interface OtherMachine {
@@ -196,7 +196,7 @@ function JoinGroup({ call, others, isOff, act, onNotify, onDone }: {
         ) : (
           <>
             <div style={SMALL}>{WORDS.aboutRequest}</div>
-            <ShownOnce text={request} onHide={() => setRequest(undefined)} onNotify={onNotify} />
+            <OneTimeSecret text={request} onHide={() => setRequest(undefined)} onNotify={onNotify} />
           </>
         )}
       </div>
@@ -284,7 +284,7 @@ function LetIn({ call, others, knownKey, isOff, act, onNotify, onDone }: {
         <div>
           <div className="gv-section-label">{WORDS.answer}</div>
           <div style={SMALL}>{aboutAnswer(made.machine)}</div>
-          <ShownOnce text={made.text} onHide={() => setMade(undefined)} onNotify={onNotify} />
+          <OneTimeSecret text={made.text} onHide={() => setMade(undefined)} onNotify={onNotify} />
         </div>
       )}
     </div>
@@ -370,7 +370,7 @@ function MachineRow({ machine, machines, now, worker, isOff, wake, onConnect, on
         </span>
       </div>
       {newName !== undefined && (
-        <NewName
+        <RenameField
           of={name}
           help={WORDS.aboutName}
           typed={newName}
@@ -576,9 +576,9 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
 
   if (readings['group']?.isOff) {
     return (
-      <SwitchedOff client={client} call={call} moduleId={MACHINE_GROUP_MODULE} onOn={() => read({ isByPerson: true })} onError={tellError}>
+      <ModuleOffNotice client={client} call={call} moduleId={MACHINE_GROUP_MODULE} onOn={() => read({ isByPerson: true })} onError={tellError}>
         Working with a group of your machines is switched off.
-      </SwitchedOff>
+      </ModuleOffNotice>
     );
   }
   const group = machines?.group;
@@ -588,14 +588,14 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
   const keyShown = shownKey !== undefined && (
     <div className="gv-dest-stack" style={{ gap: 4 }}>
       <div style={SMALL}>{WORDS.shownKey}</div>
-      <ShownOnce text={shownKey} onHide={() => setShownKey(undefined)} onNotify={onNotify} />
+      <OneTimeSecret text={shownKey} onHide={() => setShownKey(undefined)} onNotify={onNotify} />
     </div>
   );
   return (
     <div className="gv-card gv-dest-stack" style={{ gap: 10 }} data-testid="machine-group">
       <strong className="gv-row"><Server size={13} /> {isInGroup ? `Your group "${group.name}"` : 'A group of your machines'}</strong>
       <div className="gv-muted" style={SMALL}>{WORDS.about}</div>
-      <ReadingLine reading={readings['group']} what="The machines of your group" onLoad={() => read({ isByPerson: true })} />
+      <LoadStatusLine reading={readings['group']} what="The machines of your group" onLoad={() => read({ isByPerson: true })} />
       {group && !isInGroup && (
         <>
           <div style={SMALL}>{aboutNoGroup(group)}</div>
@@ -673,7 +673,7 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
             </button>
           </div>
           {newName !== undefined && group.name !== undefined && (
-            <NewName
+            <RenameField
               of={group.name}
               help={WORDS.aboutGroupName}
               typed={newName}

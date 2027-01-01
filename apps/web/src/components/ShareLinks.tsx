@@ -7,14 +7,14 @@ import { safeCopyText } from '../lib/copy-text.ts';
 import {
   addressForLinks, assessPairingOrigin, isThroughRelay, savePairingOrigin, type PairingOriginPosture,
 } from '../lib/pairing-origin.ts';
-import { useHoldPage, usePlaceState } from '../lib/page-place.ts';
-import { isUpToDate, useListReading } from '../lib/readings.ts';
-import { useAct } from '../lib/use-act.ts';
+import { useHoldPage, usePlaceState } from '../lib/page-state.ts';
+import { isUpToDate, useListReading } from '../lib/use-readings.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useLinkAddress } from '../lib/use-link-address.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
-import { ListEnd } from './ListEnd.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadMore } from './LoadMore.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { WebLink } from './WebLink.tsx';
 
 interface ShareLink {
@@ -169,7 +169,7 @@ export function ShareLinks({ client, call, isConnected, session, onNotify }: {
           <div className="gv-muted" style={SMALL}>It is shown only now. Opening it counts.</div>
         </>
       )}
-      <ReadingLine reading={reading} what="The links to this chat" onLoad={() => void load()} />
+      <LoadStatusLine reading={reading} what="The links to this chat" onLoad={() => void load()} />
       {isUpToDate(reading) && list.total === 0 && <div className="gv-muted" style={SMALL}>There is no link to this chat.</div>}
       {list.items.length > 0 && (
         <div className="gv-long-list" style={{ maxHeight: 260, gap: 6 }}>
@@ -182,7 +182,7 @@ export function ShareLinks({ client, call, isConnected, session, onNotify }: {
               <button type="button" className="gv-btn" disabled={isOff} onClick={() => void end(link)}>{link.expiresAt <= Date.now() ? 'Remove' : 'End it'}</button>
             </div>
           ))}
-          <ListEnd shown={list.items.length} hasMore={list.hasMore} onMore={list.loadMore} />
+          <LoadMore shown={list.items.length} hasMore={list.hasMore} onMore={list.loadMore} />
         </div>
       )}
     </div>

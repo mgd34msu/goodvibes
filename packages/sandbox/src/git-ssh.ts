@@ -5,11 +5,11 @@
 import { createHash } from 'node:crypto';
 import { hostname, userInfo } from 'node:os';
 import { askAsPerson } from './git-access.ts';
-import { ONLY_WHERE_TRUSTED } from './git-as-person.ts';
+import { ONLY_WHERE_TRUSTED } from './git-host-run.ts';
 import { addressOf, readServerAddress, repositoriesFor, type ServerRepository } from './git-remotes.ts';
-import { personalSetting } from './git-ways.ts';
+import { personalSetting } from './git-remote-config.ts';
 import { quote } from './shell.ts';
-import { folderBehind, type SshWay } from './ssh-here.ts';
+import { folderBehind, type SshWay } from './ssh-loopback.ts';
 
 /** Where SSH goes, and as whom. */
 export type SshTarget = Pick<ServerRepository, 'host' | 'user'>;

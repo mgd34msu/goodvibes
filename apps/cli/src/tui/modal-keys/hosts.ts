@@ -27,9 +27,9 @@ import {
   type HostModalEntry,
 } from '../modals/hosts.ts';
 import { doneNotice, failedNotice, failure, listNotLoaded } from '../modals/notice.ts';
-import { HOST_OVER_SSH } from '../setting-switches.ts';
+import { HOST_OVER_SSH } from '../settings-toggles.ts';
 import { forgetDeletedSessions, goOnOnOtherService, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
-import { pressedInLine, typedInLine } from '../typed-line.ts';
+import { pressedInLine, typedInLine } from '../text-input-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import { listStep, type ModalKeyEvent, type ModalNav } from './loaders.ts';
 

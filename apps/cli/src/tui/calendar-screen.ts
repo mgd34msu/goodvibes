@@ -56,15 +56,15 @@ import {
 } from '@goodvibes/client-runtime';
 import { clockFormat, DATE_LANGUAGE, momentOfText } from '@goodvibes/contracts';
 import { monthFormat } from '@goodvibes/contracts/month-names';
-import { SAID_ELSEWHERE_MS, sayBelowChat } from './below-chat.ts';
+import { SAID_ELSEWHERE_MS, sayBelowChat } from './status-notice.ts';
 import { withModule } from './modal-keys/loaders.ts';
 import { doneNotice, failedNotice, markFor } from './modals/notice.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
-import { saveToDownloads } from './received-files.ts';
+import { saveToDownloads } from './file-downloads.ts';
 import { collapseHome } from './splash.ts';
-import { tokenRows } from './token-rows.ts';
+import { tokenRows } from './mail-oauth-rows.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
-import { readTypedFile } from './typed-file.ts';
+import { readTypedFile } from './file-path-input.ts';
 
 type Page =
   | { readonly at: 'month' | 'calendars' | 'kind' | 'new-feed' }

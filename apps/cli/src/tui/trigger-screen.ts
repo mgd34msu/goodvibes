@@ -18,8 +18,8 @@ import {
   type TriggerFiring,
 } from '@goodvibes/contracts/triggers';
 import { doneNotice, failedNotice } from './modals/notice.ts';
-import { askFirst, headed, projectPage, ROW_CHARS, switchedOff } from './page-parts.ts';
-import { PagedRows } from './paged-rows.ts';
+import { askFirst, headed, projectPage, ROW_CHARS, switchedOff } from './page-components.ts';
+import { PagedRows } from './paged-list.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 

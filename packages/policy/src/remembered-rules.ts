@@ -641,7 +641,7 @@ export function matchRulesFromList<
 
   for (let i = rules.length - 1; i >= 0; i -= 1) {
     const rule = rules[i]!;
-    // Stands for exactly one thing and is compared as a whole, see kept-answers.ts.
+    // Stands for exactly one thing and is compared as a whole, see approval-scope.ts.
     if (rule.matchKey) continue;
     if (filterAction && rule.action !== filterAction) continue;
     const normRuleTool = rule.toolName.trim().toLowerCase();

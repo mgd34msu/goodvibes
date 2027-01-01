@@ -2,7 +2,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { whyFetchFailed } from '@goodvibes/contracts/no-answer';
+import { whyFetchFailed } from '@goodvibes/contracts/connection-failure-text';
 import {
   getKnownBinarySearchDirs,
   ProgramChecks,

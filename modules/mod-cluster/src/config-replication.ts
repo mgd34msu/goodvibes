@@ -10,7 +10,7 @@ import { canonicalJson, MAX_DATAGRAM_SKEW_MS } from './protocol-envelope.ts';
  *   `cluster.*`, `controlPlane.*`, machine ports (`*.port`, `listenPort`, `bindHost`),
  *   and unclassified paths are strictly refused.
  * - The change made last counts, for each path by itself (see `mergeConfigEntry`). Settings that hold several things
- *   the user changes one by one have a path for each of them (see `settings-in-parts.ts`).
+ *   the user changes one by one have a path for each of them (see `composite-settings.ts`).
  * - Privacy guard: raw credential literals are refused in replicated config values; only
  *   `goodvibes://secrets/goodvibes/<key>` pointers may appear in config. A machine asks another one for the keys
  *   themselves, and gets each sealed for itself alone (`MeshGroupState.sealFor`).

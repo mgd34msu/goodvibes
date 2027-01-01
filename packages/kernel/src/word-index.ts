@@ -1,7 +1,7 @@
 /** Looking up which rows of a table hold a word in their text, through an FTS5 index over the same rows. */
 import type { Database, Statement } from 'bun:sqlite';
 import { foldSearchText } from '@goodvibes/contracts';
-import type { TableQuery } from './table-reads.ts';
+import type { TableQuery } from './background-table-reads.ts';
 
 const MAX_SEARCH_QUERY_CHARS = 2_000;
 const MAX_SEARCH_WORDS = 24;

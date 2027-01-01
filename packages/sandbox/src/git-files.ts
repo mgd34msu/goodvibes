@@ -5,10 +5,10 @@ import {
 import { basename, join } from 'node:path';
 import { haveSameEntries } from './git-index.ts';
 import { readFileAt } from './git-settings.ts';
-import { openPlace } from './held-folder.ts';
-import type { LongStep, Steps } from './pace.ts';
+import { openPlace } from './folder-handle.ts';
+import type { LongStep, Steps } from './cooperative-scheduling.ts';
 import { watchFolder } from './paths.ts';
-import { removeAllSync, removeIfPossible } from './rights.ts';
+import { removeAllSync, removeIfPossible } from './file-permission-repair.ts';
 
 /**
  * The files that Git keeps directly in the folder of a repository, such as `index` and `HEAD`, for a command with Landlock

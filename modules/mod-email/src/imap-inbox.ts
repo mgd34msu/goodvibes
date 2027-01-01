@@ -28,7 +28,7 @@ import {
 } from './imap.ts';
 import { readMailContent, type WrittenText } from './mail-content.ts';
 import { KEEP_AFTER_MS, noteMissing, type MissingText } from './mail-text.ts';
-import { STEP_MAILS, type WalkStep, type WalkWish } from './mail-walks.ts';
+import { STEP_MAILS, type WalkStep, type WalkWish } from './mailbox-backfill.ts';
 import { decodeMimeBody, parseBodyStructure, type ImapPart } from './mime.ts';
 import {
   connectPinnedMailSocket,
@@ -287,7 +287,7 @@ interface FetchedMails {
   readonly isCutShort: boolean;
 }
 
-/** A mail that did not come, while others did. It is asked for again; see old-mails.ts. */
+/** A mail that did not come, while others did. It is asked for again; see mail-repair.ts. */
 function unsentMail(inbox: Inbox, user: string, { uid, arrivedAt }: Wanted['each'][number], why: MissingText): ImapFetchedMessage {
   return {
     ...(uid !== undefined ? { uid } : {}),

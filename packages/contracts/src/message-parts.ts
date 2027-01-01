@@ -1,6 +1,6 @@
 import type { AttachmentRecord, MessageRecord, ToolActivitySummary } from './core-records.ts';
 import type { SessionEvent } from './index.ts';
-import { firstChars } from './text-piece.ts';
+import { firstChars } from './text-truncation.ts';
 import type { MessagePart, ReplyDivision } from './transcript.ts';
 
 /**

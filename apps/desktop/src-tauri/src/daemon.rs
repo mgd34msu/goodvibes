@@ -17,7 +17,7 @@ use crate::discovery::{
 use crate::emit_webview_app_event;
 use crate::hosts::ensure_safe_state_dir;
 use crate::installed::{daemon_binary_candidates, newest_first};
-use crate::outside;
+use crate::appimage_env;
 use crate::update::{own_service, service_now};
 
 pub(crate) const DAEMON_BOOT_LOG_MAX_BYTES: u64 = 1024 * 1024;
@@ -351,17 +351,17 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<StartedDaemon, Stri
         let is_own = own_daemon.as_ref() == Some(&bin);
         let (mut cmd, label) = match app_image {
             Some(app) if is_own => {
-                let mut cmd = outside::command(app);
+                let mut cmd = appimage_env::command(app);
                 cmd.arg("--service");
                 (cmd, format!("{} --service", app.display()))
             }
-            _ if is_own => (outside::command_of_service(&bin), bin.display().to_string()),
+            _ if is_own => (appimage_env::command_of_service(&bin), bin.display().to_string()),
             _ if needs_daemon_arg => {
-                let mut cmd = outside::command(&bin);
+                let mut cmd = appimage_env::command(&bin);
                 cmd.arg("daemon");
                 (cmd, format!("{} daemon", bin.display()))
             }
-            _ => (outside::command(&bin), bin.display().to_string()),
+            _ => (appimage_env::command(&bin), bin.display().to_string()),
         };
         if let Ok(started) = spawn_daemon_with_log(&mut cmd, data_dir, &label) {
             return Ok(started);
@@ -380,8 +380,8 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<StartedDaemon, Stri
         }
         bun_bins.push(PathBuf::from("bun"));
         for bun in bun_bins {
-            let mut cmd = outside::command(&bun);
-            // `whole-checkout.ts` says what Bun would otherwise read in the folder it is started in.
+            let mut cmd = appimage_env::command(&bun);
+            // `checkout-integrity.ts` says what Bun would otherwise read in the folder it is started in.
             cmd.args(["--config=/dev/null", "--no-env-file", "--tsconfig-override=/dev"]);
             cmd.arg(&entry);
             let label = format!("{} {}", bun.display(), entry.display());

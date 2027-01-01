@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { Server } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
-import { isUpToDate, useReadings } from '../lib/readings.ts';
+import { isUpToDate, useReadings } from '../lib/use-readings.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -10,7 +10,7 @@ import { GoodVibesUpdate } from './GoodVibesUpdate.tsx';
 import { OutboxList } from './OutboxList.tsx';
 import { StepUpVerificationModal } from './Overlays.tsx';
 import { PowerControls } from './PowerControls.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 interface Starts {
   readonly failedStartTimestamps: readonly number[];
@@ -45,7 +45,7 @@ export function DaemonOpsPanel({ client, connected, listChanges, onNotify }: {
       <div className="gv-card gv-dest-stack" style={{ gap: 6 }}>
         <strong className="gv-row"><Server size={14} /> GoodVibes on this computer</strong>
         <GoodVibesUpdate client={client} connected={connected} callWithStepUp={callWithStepUp} onNotify={onNotify} />
-        <ReadingLine reading={readings['starts']} what="The last starts and updates" onLoad={readStarts} />
+        <LoadStatusLine reading={readings['starts']} what="The last starts and updates" onLoad={readStarts} />
         {failed > 0 && <div className="gv-banner-warn" style={SMALL}>It crashed {failed === 1 ? 'once' : `${failed} times`} right after a start.</div>}
         {starts?.rejectedVersion && (
           <div className="gv-muted" style={SMALL}>Version {starts.rejectedVersion} did not run here and is not installed again by itself.</div>

@@ -1,7 +1,7 @@
 /** The pages of a PDF, as the service draws and reads them: fetched as they are looked at, and kept while they are near. */
 import type { PdfWords } from '@goodvibes/documents/pdf';
-import { isPasskeyMissing } from './asking-in-turn.ts';
-import type { AskAboutPdf } from './shown-pdf.ts';
+import { isPasskeyMissing } from './sequential-passkey.ts';
+import type { AskAboutPdf } from './pdf-viewer-state.ts';
 
 export type { PdfWords };
 

@@ -77,15 +77,15 @@ import {
   type SessionScopeLookup,
   type WorkspaceContainmentTools,
 } from './auth-principals.ts';
-import { whileAskedInBrowser } from './browser-asks.ts';
-import { chatsOfCalls } from './calls-in-chats.ts';
-import { commandFolder } from './command-folder.ts';
+import { whileAskedInBrowser } from './browser-user-requests.ts';
+import { chatsOfCalls } from './voice-call-chat-bridge.ts';
+import { commandFolder } from './session-command-cwd.ts';
 import type { DaemonAuthoritySync } from './daemon-authority-sync.ts';
 import { canonicalizeWorktreePath } from './daemon-boot.ts';
 import type { ChannelReplies } from './channel-replies.ts';
-import { goBackInChat, type PutBackOptions, type WayBack } from './checkpoint-with-chat.ts';
+import { goBackInChat, type PutBackOptions, type WayBack } from './checkpoint-chat-restore.ts';
 import { createContractAttemptSessions } from './contract-sessions.ts';
-import { channelsOf, checksOf, registerCopiedHomeRpcs, schedulesOf, watchersOf } from './copied-home.ts';
+import { channelsOf, checksOf, registerCopiedHomeRpcs, schedulesOf, watchersOf } from './cloned-install.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type {
   ActiveDriverSessionEntry,
@@ -97,16 +97,16 @@ import type {
 import { registerDeviceAddressRpc } from './device-addresses.ts';
 import { createRepositoryFinder, forgeAddresses } from './forge-addresses.ts';
 import { resolveEffectiveStepUpScope } from './http/shared.ts';
-import { afterKeys, fetchKeys, READ_AT_ONCE } from './keys-before-calls.ts';
-import { namesInEnvironment } from './keys-in-environment.ts';
+import { afterKeys, fetchKeys, READ_AT_ONCE } from './key-prefetch.ts';
+import { namesInEnvironment } from './environment-keys.ts';
 import { MailNotices } from './mail-notices.ts';
-import { isOutside, ModuleStartError, thrownText } from './module-start.ts';
+import { isOutside, ModuleStartError, thrownText } from './module-start-error.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
-import type { OutsidePrograms } from './outside-programs.ts';
+import type { OutsidePrograms } from './external-agent-processes.ts';
 import { passkeyHolder } from './passkey-gate.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewGates } from './preview-gates.ts';
-import { folderInWorktree } from './project-places.ts';
+import { folderInWorktree } from './moved-project-folders.ts';
 import { PurchaseChats } from './purchase-chats.ts';
 import { createPurchaseHost } from './purchase-host.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
@@ -124,9 +124,9 @@ import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
 import { registerUsageRpcs } from './rpc-usage.ts';
 import { checkpointOf } from './safety-checkpoints.ts';
-import { sharedKeys } from './shared-keys.ts';
+import { sharedKeys } from './credential-replication.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
-import { createProjectResolver, projectFolderFor, projectFolderOf } from './work-project.ts';
+import { createProjectResolver, projectFolderFor, projectFolderOf } from './folder-project-lookup.ts';
 
 export const REMOTE_ACCESS_OPT_IN_MODULES: ReadonlySet<string> = new Set([
   'mod-remote-access',

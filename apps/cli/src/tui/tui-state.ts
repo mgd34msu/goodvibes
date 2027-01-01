@@ -78,7 +78,7 @@ import type {
   WorkspaceModalKind,
   WorkspaceModalOptions,
 } from '../commands.ts';
-import type { Closing } from '../closing.ts';
+import type { Closing } from '../shutdown-sequence.ts';
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
 import { programOf } from '../program-models.ts';
 import { formatPluginPromptLines, pluginQuestionOver, type QuestionProgress } from '../plugin-ui-events.ts';
@@ -88,8 +88,8 @@ import {
 } from '../send-message.ts';
 import { folderOfSession, folderOfSessionHere } from '../session-folder.ts';
 import { withItNotice } from '../tui-helpers.ts';
-import type { TakenBackMessage } from '../taken-back.ts';
-import type { CommandView, RunningCommand } from '../typed-command.ts';
+import type { TakenBackMessage } from '../undone-messages.ts';
+import type { CommandView, RunningCommand } from '../shell-command-runner.ts';
 import { sanitizeDisplayText, sanitizeStyledAnsi, stripDangerousAnsi, withLinesAsTheyEnded } from './ansi-sanitize.ts';
 import { probeTermCaps, type Line } from './cell-grid.ts';
 import {
@@ -105,25 +105,25 @@ import {
   type RunningKey,
   type ScreenFrame,
 } from './compositor.ts';
-import type { ContextUse } from './context-use.ts';
-import { AssistantHere } from './assistant-here.ts';
+import type { ContextUse } from './context-usage.ts';
+import { AssistantHere } from './assistant-state.ts';
 import { asideRows, type Aside } from './assistant-rows.ts';
 import { DateReminders } from './date-reminders.ts';
-import { EnteredLines, type EnteredLine } from './entered-lines.ts';
+import { EnteredLines, type EnteredLine } from './input-line-queue.ts';
 import { messageFileRows } from './file-rows.ts';
 import type { FileSearch } from './file-search.ts';
 import { failedReplyRows } from './failure-card.ts';
-import { bringNear, farReply, FarReply, hasProblem, placeReplies, SCREENS_AROUND, type FarLook } from './far-replies.ts';
-import type { FoundInMessages } from './found-chats.ts';
+import { bringNear, farReply, FarReply, hasProblem, placeReplies, SCREENS_AROUND, type FarLook } from './offscreen-replies.ts';
+import type { FoundInMessages } from './session-list.ts';
 import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts';
 import { ALT_KEY, KeybindingsManager } from './keybindings.ts';
-import { forgetKept, keptOfChats, openKeptChats, type KeptChats } from './kept-chats.ts';
+import { forgetKept, keptOfChats, openKeptChats, type KeptChats } from './chat-drafts.ts';
 import type { EnteredMessage, UnsentText } from './live-draft.ts';
 import type { EditedMcpServer, McpForm } from './mcp-form.ts';
 import { keyOfAction } from './modal-key-contexts.ts';
-import { howToChoose, offeredRows, type OfferedLook } from './offered-rows.ts';
-import { JUST_SHOWN_MS, OnePress, RowsOnScreen } from './one-press.ts';
-import { browserRows, browserStepRows, OpenBrowsers } from './open-browsers.ts';
+import { howToChoose, offeredRows, type OfferedLook } from './action-rows.ts';
+import { JUST_SHOWN_MS, OnePress, RowsOnScreen } from './keypress-guard.ts';
+import { browserRows, browserStepRows, OpenBrowsers } from './agent-browser-pages.ts';
 import type {
   ChangedFileEntry,
   ChangesViewScope,
@@ -159,7 +159,7 @@ import type {
 import type { ConnectionScreen } from './connections.ts';
 import type { ImportScreen } from './modals/import-conversations.ts';
 import type { Mail, MailScreen } from './modals/mail.ts';
-import type { PagedRows } from './paged-rows.ts';
+import type { PagedRows } from './paged-list.ts';
 import type { PluginLogView } from './modals/plugin-log.ts';
 import type { PanelReach, PluginStatusRow } from './modals/plugins-panels.ts';
 import type { DecisionModelState } from './modals/settings.ts';
@@ -175,18 +175,18 @@ import type { ContractChangeScreen } from './contract-change.ts';
 import type { PagesModal } from './pages.ts';
 import type { ProgramAccountsScreen } from './program-accounts.ts';
 import type { MarkdownRow } from './markdown-table.ts';
-import { LongMarkdown } from './long-markdown.ts';
+import { LongMarkdown } from './large-markdown.ts';
 import { StreamingMarkdownRenderer } from './renderer.ts';
 import { isRowGroup, type GroupLink, type RowGroup, type SelectedLook } from './row-group.ts';
 import type { BlockStart } from './transcript-rows.ts';
 import { BookmarkStore, movedPoint, SelectionManager, type ClipboardContent } from './selection-clipboard.ts';
 import { SyntaxHighlighter } from './syntax-highlighter.ts';
-import { isLongText, textGroups } from './text-pieces.ts';
+import { isLongText, textGroups } from './text-chunks.ts';
 import { ansiWrap, getThemeTokens, type TuiThemePalette } from './themes.ts';
 import { linkBlock, selectTextRow, textRowBlock } from './tree-row.ts';
 import { waitingCall, type AgentWork, type ReplyLook } from './reply-events.ts';
 import type { TextOnItsWay } from './tool-outputs.ts';
-import { countOf } from '@goodvibes/client-runtime/tool-words';
+import { countOf } from '@goodvibes/client-runtime/tool-call-text';
 import { createTurnTree, forgetRows, paintTurnTree, updateTurnTree, type TurnTree, type TurnTreePaintContext } from './turn-tree.ts';
 import {
   detectLaneGlyphMode,

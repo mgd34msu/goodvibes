@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use crate::hosts::ensure_safe_state_dir;
-use crate::outside;
+use crate::appimage_env;
 
 const ENTRY: &str = "goodvibes-links.desktop";
 const KIND: &str = "x-scheme-handler/goodvibes";
@@ -64,7 +64,7 @@ fn link_to(file: &Path, state_dir: &Path) -> Option<PathBuf> {
 
 /// Without an AppImage it does nothing.
 pub(crate) fn take_links(state_dir: &Path) {
-    let Some((entry, folder)) = outside::own_app_image()
+    let Some((entry, folder)) = appimage_env::own_app_image()
         .and_then(|image| entry_for(&link_to(&image.file, state_dir)?))
         .zip(folder_of_entries())
     else {
@@ -78,7 +78,7 @@ pub(crate) fn take_links(state_dir: &Path) {
         return;
     }
     let is_done = |program: &str, arguments: &[&OsStr]| {
-        outside::command(program)
+        appimage_env::command(program)
             .args(arguments)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

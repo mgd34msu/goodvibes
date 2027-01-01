@@ -8,7 +8,7 @@ import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { isDaemonSupervised } from '@goodvibes/daemon';
 import { homeHolder, whyItWaits, type HomeOwnerClaim } from '@goodvibes/kernel';
 import { compareVersions } from '../../daemon/src/boot-rollback.ts';
-import { newerDataText, newerVersionIn } from '../../daemon/src/newer-data.ts';
+import { newerDataText, newerVersionIn } from '../../daemon/src/newer-version-data.ts';
 import {
   serviceOfSystemd,
   SYSTEMD_UNIT,

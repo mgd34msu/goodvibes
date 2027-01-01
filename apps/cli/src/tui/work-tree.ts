@@ -1,7 +1,7 @@
 import { dirname } from 'node:path';
 import type { KeptOfChat } from '@goodvibes/client-runtime';
 import { costText, type AssistantAbout, type Cost, type ProgramServerRef, type ToolOutputInfo } from '@goodvibes/contracts';
-import { inTurn, NOTHING_TO_DO, privateFile, type Steps } from '../files-beside.ts';
+import { inTurn, NOTHING_TO_DO, privateFile, type Steps } from '../async-file-writer.ts';
 import { readPrivateJson, whyNotReadable, type PrivateJson } from '../private-state-file.ts';
 import type { UnansweredMessage } from '../send-message.ts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
@@ -21,7 +21,7 @@ import { paintToolBody, type PaintedBody, type ToolBody } from './code-rows.ts';
 import { isRowGroup, type RowGroup } from './row-group.ts';
 import type { SyntaxHighlighter } from './syntax-highlighter.ts';
 import { DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS, type TuiThemeTokens } from './themes.ts';
-import { countOf, formatCost, type ResultPart, type ToolGroup } from '@goodvibes/client-runtime/tool-words';
+import { countOf, formatCost, type ResultPart, type ToolGroup } from '@goodvibes/client-runtime/tool-call-text';
 import type { Place } from './transcript-rows.ts';
 import {
   drawColumnNames,

@@ -2,7 +2,7 @@
 import { refusalOf, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
 import type { RefusalCode } from '@goodvibes/contracts';
 import { eachListPage, type ReadListPage } from '@goodvibes/contracts/paged-list';
-import { askedNow } from './by-itself.ts';
+import { askedNow } from './screen-auto-refresh.ts';
 import type { Row, View } from './pages.ts';
 
 export interface Failure {

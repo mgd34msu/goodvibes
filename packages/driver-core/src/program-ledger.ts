@@ -1,11 +1,11 @@
 /**
  * A small file for each running program, so that the next daemon can end what this one had to leave
- * behind. Mostly the program's own watcher has done that by then (see `program-remains.ts`).
+ * behind. Mostly the program's own watcher has done that by then (see `orphan-process-cleanup.ts`).
  */
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { canReadProcesses, lookAt, unfinishedName, type SeenProcess } from '@goodvibes/sandbox';
-import { endRemains, type ProgramIdentity } from './program-remains.ts';
+import { endRemains, type ProgramIdentity } from './orphan-process-cleanup.ts';
 
 /** The daemon's start waits for this, so it is shorter than for a program that is stopped. */
 const LEFTOVER_GRACE_MS = 2_000;

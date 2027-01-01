@@ -20,10 +20,10 @@ import {
   type AuthPrincipal,
   type ResolvedRequestAuth,
 } from './auth-principals.ts';
-import { createChatArrivals } from './chat-arrival.ts';
-import { addOnTheWay, dropOnTheWay, putStreamOnTheWay, type PartOnTheWay } from './chat-on-the-way.ts';
-import { createChatSaves } from './chat-saving.ts';
-import { createChatMoves, type ChatMoves } from './chat-sending.ts';
+import { createChatArrivals } from './chat-transfer-receive.ts';
+import { addOnTheWay, dropOnTheWay, putStreamOnTheWay, type PartOnTheWay } from './chat-transfer-files.ts';
+import { createChatSaves } from './chat-archive-export.ts';
+import { createChatMoves, type ChatMoves } from './chat-transfer-send.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { prepareForChat, PrepareSchema, Sha256Schema } from './handoff-folders.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';

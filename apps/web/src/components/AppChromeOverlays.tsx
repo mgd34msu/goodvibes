@@ -3,8 +3,8 @@ import { X } from 'lucide-react';
 import { renderInModalPortal, useModalPortalTarget } from '../lib/body-portal.ts';
 import { useIsPartMissing } from '../lib/lazy-part.ts';
 import { NOTICES_ID } from '../lib/modal-stack-state.ts';
-import { useNoticePlace } from '../lib/notice-place.ts';
-import { forgetOpen } from '../lib/page-place.ts';
+import { useNoticePlace } from '../lib/toast-placement.ts';
+import { forgetOpen } from '../lib/page-state.ts';
 import { applyPwaUpdate } from '../lib/pwa.ts';
 
 export interface ToastItem {

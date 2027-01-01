@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { firstChars } from '@goodvibes/contracts';
 import { randomUUID } from 'node:crypto';
 import { runStatements } from '@goodvibes/kernel';
-import type { ArrivedFile, Said } from './arrived-files.ts';
+import type { ArrivedFile, Said } from './incoming-files.ts';
 
 /**
  * Durable Telegram update offset store + delegated third-party message review queue:

@@ -4,17 +4,17 @@ import {
   askForBriefing, ASSISTANT_WORDS, assistantVoiceLine, MANNER_WORDS, readMachineGroup, setAssistantPicture, type MachineGroup,
 } from '@goodvibes/client-runtime';
 import { VOICE_CHOICE_WORDS } from '@goodvibes/client-runtime/speech-voices';
-import { programsOfChat } from '@goodvibes/client-runtime/voice-parts';
+import { programsOfChat } from '@goodvibes/client-runtime/voice-pipeline';
 import type { AnsweringModels as Answering, AssistantState } from '@goodvibes/contracts';
 import { ASSISTANT_MANNERS, MAX_ASSISTANT_NAME } from '@goodvibes/contracts/assistant-calls';
-import { callOf } from '../lib/asking-in-turn.ts';
-import { useAssistant, type AssistantHere } from '../lib/assistant-here.ts';
-import { useActiveState } from '../lib/changes.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { useReadingByItself, useReadings } from '../lib/readings.ts';
-import { squarePicture } from '../lib/square-picture.ts';
+import { callOf } from '../lib/sequential-passkey.ts';
+import { useAssistant, type AssistantHere } from '../lib/assistant-state.ts';
+import { useActiveState } from '../lib/use-changes.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { useReadingByItself, useReadings } from '../lib/use-readings.ts';
+import { squarePicture } from '../lib/avatar-image.ts';
 import { useClientCalls } from '../lib/use-client-calls.ts';
-import { AnsweringModels } from './AnsweringModels.tsx';
+import { CallModels } from './CallModels.tsx';
 import { AssistantFace } from './AssistantFace.tsx';
 import { AssistantAway, Briefing, ChannelChoices, FigureChoices, LookButtons, LooksAt, NotSetUp, useChannels, type AssistantPart } from './AssistantParts.tsx';
 import { Field } from './FormField.tsx';
@@ -130,7 +130,7 @@ function InCalls({ client, isConnected, chat, chosen, onChange }: Pick<Assistant
   const drivers = useActiveState((state) => state.drivers) ?? [];
   return (
     <Card title={ASSISTANT_WORDS.inCalls} about={ASSISTANT_WORDS.aboutInCalls}>
-      <AnsweringModels
+      <CallModels
         client={client}
         isOff={!isConnected}
         programs={programsOfChat(drivers, session, chosen)}

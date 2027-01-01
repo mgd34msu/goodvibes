@@ -1,10 +1,10 @@
 /** The services that hold repositories, as the apps show and use them. */
 import type { ForgeId, ForgeRepository, RemoteRepository } from '@goodvibes/contracts';
 import type { ListPage } from '@goodvibes/contracts/paged-list';
-import { checkWords } from './check-words.ts';
+import { checkWords } from './ci-check-text.ts';
 import type { ProgramRpcCall } from './program-models.ts';
 import { filledIn, type AccessField } from './sign-in-fields.ts';
-import { storeKeys } from './stored-keys.ts';
+import { storeKeys } from './credential-form-save.ts';
 
 /** A pull request, an issue or a work item. */
 export interface ForgeItem {

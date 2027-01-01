@@ -49,8 +49,8 @@ import {
 import { readRegularFileBounded, verifyCliMarketplaceCatalog } from './plugin-catalog-policy.ts';
 import { posixSingleQuote } from './ssh-remote.ts';
 import { plainLines, sanitizeDisplayText } from './tui/ansi-sanitize.ts';
-import { PLUGINS_OVER_SSH } from './tui/setting-switches.ts';
-import { doStoppably } from './waiting-note.ts';
+import { PLUGINS_OVER_SSH } from './tui/settings-toggles.ts';
+import { doStoppably } from './command-failure-text.ts';
 import type { SlashCommandContext } from './commands.ts';
 
 const MAX_KEY_FILE_BYTES = 64 * 1024;

@@ -2,7 +2,7 @@ import { memo, useMemo } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { compareChats, whyNotDone } from '@goodvibes/client-runtime';
 import type { ClientStore } from '../lib/client-store.ts';
-import { useWholeChat } from '../lib/whole-chat.ts';
+import { useWholeChat } from '../lib/full-chat.ts';
 import { DiffRows } from './DiffRows.tsx';
 
 const ROW_KINDS = { same: ['', '  '], add: ['add', '+ '], del: ['del', '- '] } as const;

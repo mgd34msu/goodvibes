@@ -6,12 +6,12 @@
 import { firstChars, lastChars, type Happened, type MessageRecord, type SessionEvent, type SessionRecord } from '@goodvibes/contracts';
 import type { EventSink } from '@goodvibes/kernel';
 import type { Assistant, OutsideText } from '@goodvibes/mod-assistant';
-import { lastReplyText } from './after-restart.ts';
+import { lastReplyText } from './resume-message-text.ts';
 import { readFromIn } from './assistant-sources.ts';
 import { replyOf } from './cluster-agent-replies.ts';
-import { endOfAgent, isToldLater, MAX_SHOWN_CHARS, mayStillFinish } from './cluster-jobs-elsewhere.ts';
+import { endOfAgent, isToldLater, MAX_SHOWN_CHARS, mayStillFinish } from './cluster-outgoing-jobs.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { machineName } from './mesh-asker.ts';
+import { machineName } from './mesh-request-client.ts';
 import { TURN_HUNG } from './turn-hang.ts';
 
 const RUN = 'run';

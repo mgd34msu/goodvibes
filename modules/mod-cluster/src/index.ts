@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { availableParallelism, loadavg } from 'node:os';
 import { z } from 'zod';
-import { callOtherService, RefusedThereError } from '@goodvibes/client-runtime/other-service';
+import { callOtherService, RefusedThereError } from '@goodvibes/client-runtime/remote-service-call';
 import { defineModule, unrefTimer, type GoodVibesModule } from '@goodvibes/contracts';
 import { setForwardBy } from '@goodvibes/kernel';
 import { redactKnownValues } from '@goodvibes/redaction';
@@ -25,14 +25,14 @@ import {
 } from './authority-record.ts';
 import type { ClusterClock } from './clock.ts';
 import { AddressCards } from './address-cards.ts';
-import { EarlierMachines, LEAD } from './earlier-machines.ts';
+import { EarlierMachines, LEAD } from './legacy-machines.ts';
 import { compareKeepers, DEFAULT_ELECTION_TIMING, providerSurface, surfaceIdFor, type ClusterConsumerGate } from './election.ts';
-import { Farewells, HEARD_MS } from './farewells.ts';
+import { Farewells, HEARD_MS } from './removal-notices.ts';
 import { GroupCalls } from './group-calls.ts';
 import { GroupCopies } from './group-copies.ts';
 import { GroupJoining } from './group-joining.ts';
 import { GroupRows } from './group-rows.ts';
-import { KnownMachines } from './known-machines.ts';
+import { KnownMachines } from './machine-registry.ts';
 import { CLOCK_KIND, MachineClocks, type ClockOff } from './machine-clocks.ts';
 import { MAX_MACHINE_NAME_CHARS } from './machine-names.ts';
 import { MemberWorkers } from './member-workers.ts';
@@ -47,7 +47,7 @@ import {
   type WsMeshPeerConfig,
 } from './mesh-transport.ts';
 import { createEphemeralClusterSecretStore, LEFT_REASON, SWITCHED_OFF } from './mesh-types.ts';
-import { ownAddresses } from './own-addresses.ts';
+import { ownAddresses } from './local-addresses.ts';
 import { AuthorityEntryIdSchema, MeshPeerIdSchema, MutableAuthorityKindSchema } from './schemas.ts';
 
 export * from './clock.ts';
@@ -63,7 +63,7 @@ export * from './mesh-transport.ts';
 export * from './job-lease.ts';
 export * from './memory-replication.ts';
 export * from './session-replication.ts';
-export * as settingsInParts from './settings-in-parts.ts';
+export * as settingsInParts from './composite-settings.ts';
 export {
   AdmissionBundleSchema,
   AuthorityEntrySchema,

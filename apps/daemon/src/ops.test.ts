@@ -9,7 +9,7 @@ import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { describeSummary, type CompactableMessage } from '@goodvibes/driver-native';
 import { BootRollbackCoordinator, BootRollbackTriggeredError, decideCrashLoopRollback, writePreviousVersionSidecar } from './boot-rollback.ts';
 import { addSummary } from './conversation-summary.ts';
-import { packPiece } from './left-chat.ts';
+import { packPiece } from './compacted-messages.ts';
 import { compareVersions, DaemonAutoUpdater } from './auto-updater.ts';
 import { startDaemon } from './server.ts';
 

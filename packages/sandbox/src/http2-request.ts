@@ -5,10 +5,10 @@
 import { connect, type ClientHttp2Session, type ClientHttp2Stream, type IncomingHttpHeaders } from 'node:http2';
 import type { Socket } from 'node:net';
 import { TLSSocket } from 'node:tls';
-import { proxyTo, startConnection } from './held-request.ts';
+import { proxyTo, startConnection } from './pinned-http-request.ts';
 import { unrefTimer } from './spawn.ts';
 import { inWords, NoAnswerError, overAnyAddress, type PinnedRequestInit } from './ssrf.ts';
-import { abortReason } from './within-limit.ts';
+import { abortReason } from './abortable-wait.ts';
 
 /** Apple takes many connections one after the other for an attack, so each waits a while for the next request. */
 const WAITS_MS = 60_000;

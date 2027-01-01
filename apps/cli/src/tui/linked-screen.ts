@@ -19,7 +19,7 @@ import {
 import { typedSecret } from '@goodvibes/contracts';
 import { withModule } from './modal-keys/loaders.ts';
 import { failedNotice } from './modals/notice.ts';
-import { askFirst, copyText } from './page-parts.ts';
+import { askFirst, copyText } from './page-components.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 

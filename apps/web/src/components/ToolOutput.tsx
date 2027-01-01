@@ -4,7 +4,7 @@ import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { parseDiffLines, type ToolActivitySummary, type ToolOutputInfo } from '@goodvibes/contracts';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { errMsg } from '../lib/rpc-helpers.ts';
-import { CallWords } from './CallWords.tsx';
+import { ToolCallText } from './ToolCallText.tsx';
 import { DiffLine, DiffRows } from './DiffRows.tsx';
 
 const HEIGHT_PX = 320;
@@ -63,7 +63,7 @@ export function ToolOutput({ client, sessionId, turnId, tool, info }: {
   const isSaid = (words: string | undefined): boolean => Boolean(words && text?.includes(words.trim()));
   return (
     <>
-      <CallWords detail={isSaid(detail) ? undefined : detail} />
+      <ToolCallText detail={isSaid(detail) ? undefined : detail} />
       {text !== undefined ? <Output kind={info.kind} text={text} /> : (
         <div className="gv-row-wrap gv-muted" role={problem === undefined ? 'status' : 'alert'} style={{ fontSize: 'var(--text-xs)' }}>
           <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
@@ -72,7 +72,7 @@ export function ToolOutput({ client, sessionId, turnId, tool, info }: {
           {problem !== undefined && <button type="button" className="gv-btn" onClick={() => setTries((now) => now + 1)}>Try again</button>}
         </div>
       )}
-      <CallWords error={isSaid(error) ? undefined : error} />
+      <ToolCallText error={isSaid(error) ? undefined : error} />
     </>
   );
 }

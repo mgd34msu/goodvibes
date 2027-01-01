@@ -49,17 +49,17 @@ import {
   type SteeredMessage,
 } from '@goodvibes/driver-core';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
-import { readAddedV2 } from './added-messages.ts';
+import { readAddedV2 } from './external-messages.ts';
 import { openCodeCommandOf } from './commands.ts';
 import { openOpenCodeEvents, type OpenCodeEvent } from './event-stream.ts';
 import { openCodeFormCard } from './form-card.ts';
 import type { OpenCodeHelperSessions } from './helper-sessions.ts';
-import { leftBy, OpenCodeLeftCalls } from './left-calls.ts';
+import { leftBy, OpenCodeLeftCalls } from './background-calls.ts';
 import { positionOf } from './message-pages.ts';
-import { cutReplyError, readAnswer, silentError } from './missed.ts';
+import { cutReplyError, readAnswer, silentError } from './missed-events.ts';
 import type { OpenCodeChoices } from './model-options.ts';
-import { isMarked, markOf, typedMessage, writtenInV2 } from './own-messages.ts';
-import { pointsInCopy } from './rewound-copy.ts';
+import { isMarked, markOf, typedMessage, writtenInV2 } from './message-ownership.ts';
+import { pointsInCopy } from './rewind-copy.ts';
 import {
   addOpenCodeStepUsage,
   answerOpenCodeRequest,
@@ -97,7 +97,7 @@ import {
   readShell,
   readV2MessagesFrom,
   removeShell,
-} from './v2-missed.ts';
+} from './v2-missed-events.ts';
 
 type Fields = Readonly<Record<string, unknown>>;
 

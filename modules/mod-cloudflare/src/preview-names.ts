@@ -8,7 +8,7 @@ import { untilNameIsKnown } from '@goodvibes/sandbox';
 import { type CloudflareApiClient, withCatchAllRule } from './client.ts';
 import { DNS_RECORD_COMMENT } from './constants.ts';
 import { normalizeHostname, shownHostname } from './hostnames.ts';
-import { makeOnce, mayBeDone, saidBy } from './make.ts';
+import { makeOnce, mayBeDone, saidBy } from './idempotent-create.ts';
 import { createClientWithSecrets, type CloudflareManagerRuntimeContext } from './manager-token-ops.ts';
 import { isOwnIngressRule } from './resources.ts';
 import { CloudflareControlPlaneError, type CloudflareDnsRecord, type CloudflareProvisionedResources } from './types.ts';

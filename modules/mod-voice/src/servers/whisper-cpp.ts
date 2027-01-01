@@ -3,11 +3,11 @@
  * `POST /inference`, a form with the field `file`, answers `{ "text": … }`. It has the one model it was started with, and
  * reads WAV, unless it was started with `--convert`.
  */
-import { readTranscript } from '../providers/answers.ts';
+import { readTranscript } from '../providers/speech-response.ts';
 import { audioFilenameForMimeType } from '../providers/cloud-providers.ts';
 import { listIn } from '../providers/voice-lists.ts';
-import { askNowhere, askShort, isThere, silentWav } from './asking.ts';
-import type { ServerKind } from './kinds.ts';
+import { askNowhere, askShort, isThere, silentWav } from './server-probe.ts';
+import type { ServerKind } from './server-kinds.ts';
 
 const PATH = '/inference';
 

@@ -1,7 +1,7 @@
 /** What a failed reply is about, and what can be done about it: the same in every app. */
 import { failureInWords, firstChars, NO_MODEL_YET, saysKeyNotGiven, saysNoKeyYet, saysNoProvider, saysNothingFitted, saysProviderSetting, saysSignInUnusable, saysStoppedByRules, saysToolsFailed, type MessageRecord } from '@goodvibes/contracts';
-import { aboutElsewhere } from '@goodvibes/contracts/agent-elsewhere';
-import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
+import { aboutElsewhere } from '@goodvibes/contracts/remote-agent-status';
+import { saysNoAnswer } from '@goodvibes/contracts/connection-failure-text';
 import { endedForSignIn, endedProgram, saysNoAgent } from '@goodvibes/contracts/programs';
 
 export type TurnFailureCategory =

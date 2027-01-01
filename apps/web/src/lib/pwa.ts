@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { appOnDisk, restartDesktopApp, type AppOnDisk } from './desktop-app.ts';
 import { getAppBasePath, isTauriDesktop } from './desktop-bridge.ts';
-import { keepPage, watchTyping } from './page-place.ts';
+import { keepPage, watchTyping } from './page-state.ts';
 
 export type PwaSwState = 'idle' | 'registering' | 'active' | 'error' | 'unsupported';
 export type PwaInstallOutcome = 'accepted' | 'dismissed' | 'unavailable';

@@ -19,8 +19,8 @@ import {
   type SshHostKey,
   type SshRun,
 } from '@goodvibes/contracts/ssh-runs';
-import type { OwnChanges } from '../lib/own-changes.ts';
-import { usePlaceState } from '../lib/page-place.ts';
+import type { OwnChanges } from '../lib/optimistic-changes.ts';
+import { usePlaceState } from '../lib/page-state.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';

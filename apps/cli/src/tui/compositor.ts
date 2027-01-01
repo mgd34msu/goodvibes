@@ -3,7 +3,7 @@ import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, approvalSummary, askerElsewhere, formatElapsed, nameOfProgram, stateWords } from '@goodvibes/client-runtime';
 import { formatQuestionLines, inOneLine, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import { widthBelowChat } from './below-chat.ts';
+import { widthBelowChat } from './status-notice.ts';
 import {
   clampTerminalDimension,
   composeLayers,
@@ -20,7 +20,7 @@ import { ComposerBuffer } from './composer.ts';
 import { ALT_KEY, type KeybindingsManager } from './keybindings.ts';
 import { buildTuiShortcutsHelpLines, type MainKeys } from './modal-key-contexts.ts';
 import { buildCommandPaletteModal, buildShortcutsHelpModal, buildSurfaceModalLayer } from './modals.ts';
-import type { PlaceOnScreen } from './one-press.ts';
+import type { PlaceOnScreen } from './keypress-guard.ts';
 import { filterPickerItems, type PickerItem } from './palette.ts';
 import {
   buildComposerPopupLayer,
@@ -54,10 +54,10 @@ import {
   type TuiThemeTokens,
 } from './themes.ts';
 import type { GroupLink } from './row-group.ts';
-import { isLongText, textGroups } from './text-pieces.ts';
+import { isLongText, textGroups } from './text-chunks.ts';
 import { TranscriptRows, type BlockStart, type FoundRow, type Place } from './transcript-rows.ts';
-import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './typed-ahead.ts';
-import { linkedText } from './web-addresses.ts';
+import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './key-input-buffer.ts';
+import { linkedText } from './url-detection.ts';
 import { fitDisplayWidth, getDisplayWidth, segmentGraphemes, stripAnsi, truncateDisplay, wrapAnsiLine, wrapAnsiLineDetailed } from './width.ts';
 import { computeWrappedTranscriptRows, type DrawnRow, type TranscriptRow, type WrapCacheStats } from './wrap-cache.ts';
 

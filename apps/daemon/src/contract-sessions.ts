@@ -2,7 +2,7 @@ import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { SessionRecord } from '@goodvibes/contracts';
 import type { ContractAttemptSessions } from '@goodvibes/mod-contracts';
-import { GO_ON_AFTER_RESTART, leftOff, WORK_GOES_ON } from './after-restart.ts';
+import { GO_ON_AFTER_RESTART, leftOff, WORK_GOES_ON } from './resume-message-text.ts';
 import type { ActiveDriverSessionEntry, DaemonContext } from './daemon-context.ts';
 
 /** How long a stopped session gets to end its commands. */

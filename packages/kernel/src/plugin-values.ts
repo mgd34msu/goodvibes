@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { freeSpaceIn, freeText, isDiskFull, rest, sizeText, STEP_MS } from '@goodvibes/sandbox';
-import type { StepwiseWrites } from './stepwise-writes.ts';
-import { SPACE_LEFT_BYTES } from './waiting-on-disk.ts';
+import type { StepwiseWrites } from './incremental-writes.ts';
+import { SPACE_LEFT_BYTES } from './disk-spill-queue.ts';
 
 const MAX_KEY_CHARS = 256;
 

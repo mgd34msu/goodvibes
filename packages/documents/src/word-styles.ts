@@ -1,9 +1,9 @@
 /** What a Word file keeps apart from its text: which styles are headings, and how its lists and headings are numbered. */
 import { DamagedDocument, LONGEST_PART, type Archive } from './archive.ts';
-import type { ParagraphSettings, ParagraphStart, Starts } from './blocks.ts';
+import type { ParagraphSettings, ParagraphStart, Starts } from './docx-blocks.ts';
 import { listNumber } from './list-numbers.ts';
 import { AutoNumbers, LISTS_OF_WORD, numberField, USUAL_LIST } from './number-fields.ts';
-import { targetsOf, type Relation } from './parts.ts';
+import { targetsOf, type Relation } from './office-parts.ts';
 import { attribute, isOn, XmlReader, type XmlHandler } from './xml.ts';
 
 /** Lists have so many levels. */

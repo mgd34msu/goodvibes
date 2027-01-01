@@ -4,7 +4,7 @@
  */
 import { writeSync } from 'node:fs';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { bytesMoved, Progress, STUCK_AFTER_MS, waitsForDisk } from '@goodvibes/sandbox/progress';
+import { bytesMoved, Progress, STUCK_AFTER_MS, waitsForDisk } from '@goodvibes/sandbox/stall-detection';
 
 const progress = new Progress(STUCK_AFTER_MS);
 

@@ -3,8 +3,8 @@ import { spawn as spawnChildProcess, type ChildProcess, type SpawnOptions } from
 import { existsSync, fstatSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { CheckoutPlace } from './checkout-update.ts';
-import { OWN_APPIMAGE } from './own-appimage.ts';
-import { CHECK_START_ENV, startArgs } from './whole-checkout.ts';
+import { OWN_APPIMAGE } from './appimage-path.ts';
+import { CHECK_START_ENV, startArgs } from './checkout-integrity.ts';
 
 /** Set for a service that an update has started: the process that starts it again while it stays. */
 const UNWATCHED_ENV = 'GOODVIBES_UNWATCHED';

@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut } from 'lucide-react';
 import { whyNotDone } from '@goodvibes/client-runtime';
-import { placeBefore, usePlaceState } from '../lib/page-place.ts';
+import { placeBefore, usePlaceState } from '../lib/page-state.ts';
 import {
   layoutOf,
   pageAt,
@@ -17,7 +17,7 @@ import {
   type PdfWords,
   type ReadPdf,
 } from '../lib/pdf-pages.ts';
-import type { ShownPdf } from '../lib/shown-pdf.ts';
+import type { ShownPdf } from '../lib/pdf-viewer-state.ts';
 import { useIsConnected } from './AttachedPicture.tsx';
 import '../styles/pdf.css';
 

@@ -1,8 +1,8 @@
 /** The user's other machines by name, for the places in the app where one is chosen or named, and the agents that run without GoodVibes. */
 import { useEffect, useMemo, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { otherMachinesOf, watchOutsideAgents, type ListedMachines, type OtherMachine } from '@goodvibes/client-runtime/agents-at-work';
-import { useReadingByItself, useReadings, type Reading, type WhyRead } from './readings.ts';
+import { otherMachinesOf, watchOutsideAgents, type ListedMachines, type OtherMachine } from '@goodvibes/client-runtime/agent-list';
+import { useReadingByItself, useReadings, type Reading, type WhyRead } from './use-readings.ts';
 import { mayDoEverything, useRights } from './rights.ts';
 
 export interface OtherMachines {

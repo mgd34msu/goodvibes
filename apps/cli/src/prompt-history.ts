@@ -9,7 +9,7 @@ import { firstChars } from '@goodvibes/contracts';
 import { redactCommandLineForHistory, type SlashCommandDef } from './commands.ts';
 import {
   FilesBeside, giveName, inTurn, privateFile, privateFolder, privateTextAside, remove, sameFileAt, type Steps,
-} from './files-beside.ts';
+} from './async-file-writer.ts';
 import { assertNotSymlinkOrDir, readPrivateJson, readRegularPrivateFile, whyNotReadable, type PrivateJson } from './private-state-file.ts';
 import { countLineBreaks } from './tui/composer.ts';
 import type { PickerItem } from './tui/palette.ts';

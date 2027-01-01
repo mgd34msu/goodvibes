@@ -1,6 +1,6 @@
 import { memo } from 'react';
 import { Trash2 } from 'lucide-react';
-import { ListParts } from './ListParts.tsx';
+import { VirtualList } from './VirtualList.tsx';
 
 export interface KnowledgeNode { readonly id: string; readonly title: string; readonly body: string; readonly revision: number }
 
@@ -51,7 +51,7 @@ export const MemoryRows = memo(function MemoryRows({ memories, onDelete }: {
   readonly memories: readonly MemoryItem[];
   readonly onDelete: (memory: MemoryItem) => void;
 }) {
-  return <ListParts rows={memories}>{(m) => <MemoryRow memory={m} onDelete={onDelete} />}</ListParts>;
+  return <VirtualList rows={memories}>{(m) => <MemoryRow memory={m} onDelete={onDelete} />}</VirtualList>;
 });
 
 const KnowledgeNodeRow = memo(function KnowledgeNodeRow({ node: n, onOpen, onDelete }: {
@@ -80,7 +80,7 @@ export const KnowledgeNodeRows = memo(function KnowledgeNodeRows({ nodes, onOpen
   readonly onOpen: (id: string) => void;
   readonly onDelete: (node: KnowledgeNode) => void;
 }) {
-  return <ListParts rows={nodes}>{(n) => <KnowledgeNodeRow node={n} onOpen={onOpen} onDelete={onDelete} />}</ListParts>;
+  return <VirtualList rows={nodes}>{(n) => <KnowledgeNodeRow node={n} onOpen={onOpen} onDelete={onDelete} />}</VirtualList>;
 });
 
 const KnowledgeNodeOption = memo(function KnowledgeNodeOption({ id, title }: { readonly id: string; readonly title: string }) {

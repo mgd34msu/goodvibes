@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { firstChars, lastChars, parseDiffLines, type DiffLine } from '@goodvibes/contracts';
 import { stripAllAnsi, withLinesAsTheyEnded } from './ansi-sanitize.ts';
 import { createEmptyCell, mixHex, stringToLine, type Cell, type FoldedCode, type Line } from './cell-grid.ts';
-import { changedWords, type TextRange } from './changed-words.ts';
+import { changedWords, type TextRange } from './word-diff.ts';
 import { RowGroup } from './row-group.ts';
 import {
   codeRoleStyles,
@@ -12,10 +12,10 @@ import {
   type RoleLine,
   type SyntaxHighlighter,
 } from './syntax-highlighter.ts';
-import { isLongText, PIECE_CHARS, PIECE_LINES, rowsOfLine, textGroups, type TextPiece } from './text-pieces.ts';
+import { isLongText, PIECE_CHARS, PIECE_LINES, rowsOfLine, textGroups, type TextPiece } from './text-chunks.ts';
 import { readableOn } from './surface-kit.ts';
 import type { TuiThemeTokens } from './themes.ts';
-import { linkedCells } from './web-addresses.ts';
+import { linkedCells } from './url-detection.ts';
 import { getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } from './width.ts';
 
 /**

@@ -33,7 +33,7 @@ import {
   type McpServerConfig,
   type ToolRegistry,
 } from '@goodvibes/tools-core';
-import { keepToolFile } from './arriving-files.ts';
+import { keepToolFile } from './file-upload-chunks.ts';
 import { validateWorkspacePath, withKeyedLock } from './auth-principals.ts';
 import { programAsking } from './turn-driver.ts';
 import type {
@@ -49,9 +49,9 @@ import type {
 } from './daemon-context.ts';
 import { ensureMcpServersSchema, savedMcpFolder } from './daemon-migrations.ts';
 import { headersNotKept, isAuthorization, keyHeaderOf, shownNames, withKey, withVariables } from './mcp-keys.ts';
-import { saveWithKeys } from './save-with-keys.ts';
-import { TellingMap } from './telling-map.ts';
-import { projectFolderOf } from './work-project.ts';
+import { saveWithKeys } from './transactional-key-save.ts';
+import { TellingMap } from './observable-map.ts';
+import { projectFolderOf } from './folder-project-lookup.ts';
 
 const heldMcpServerLocksStorage = new AsyncLocalStorage<ReadonlyMap<string, AbortSignal>>();
 

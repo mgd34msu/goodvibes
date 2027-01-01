@@ -6,9 +6,9 @@ import { removeTreeSync } from './fs-safety.ts';
 import { BUN_LANDLOCK, SHELL_WAITS } from './landlock-bun.ts';
 import { ASIDE, BUN_START, HELPER, PERL_ANSWERS, PERL_OPEN, QUESTIONS } from './mount-helper.ts';
 import { callsForLandlock, PERL } from './mounts.ts';
-import { LEAVING_BUN_ARGS, SHELL_STARTS } from './own-bun.ts';
+import { LEAVING_BUN_ARGS, SHELL_STARTS } from './bun-runtime.ts';
 import { PERL_PROCESS_FILES, SAID_OF_PROCESS } from './process-files.ts';
-import { PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
+import { PERL_TREES_WHEN_NEEDED } from './worktree-helper-scripts.ts';
 
 /**
  * The programs that run a command under Landlock and do for it what Landlock can't allow.
@@ -26,7 +26,7 @@ import { PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
  *   to use and that are taken are written to `taken`. `memory` is another one: `/dev/shm`, whose names have `shm/` in front in
  *   both lists.
  * - `trees`: the folder with the worktrees of a repository. Of all but the command's own, the command has no rights to
- *   anything, so each change comes here (`tree-answers.ts`).
+ *   anything, so each change comes here (`worktree-helper-scripts.ts`).
  *
  * It also opens what a program says about its own processes (`process-files.ts`), and keeps a command that ends programs by a
  * word in their arguments from ending it as well.
@@ -39,7 +39,7 @@ import { PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
  * only possible with a right, there is a store (`pool`) of empty folders, pipes and files that the command has the rights to
  * already. A folder and a pipe get their name when the command makes one, and a new program gets a file from there when it is
  * started. That goes only on one disk, so there is another store in `/tmp`, and one on the disk of the project
- * (`other-disks.ts`), for as long as the command runs (`brief`): nothing deletes them there with the session.
+ * (`landlock-file-store.ts`), for as long as the command runs (`brief`): nothing deletes them there with the session.
  *
  * Arguments: the numbers of the system calls, the filter, how many parts the list has, these parts, and the command. The
  * list has one line for each thing: its kind, a space, and a path. Without a filter, nobody is asked, and no process stays above
@@ -1628,7 +1628,7 @@ sub same_open {
  * folder that can be listed, but not what is in it. `instead`: which one is shown in its place. `settings`: after a Git folder that is `held`, the folder with the copy of its settings that the
  * command changes instead. `trees`: the folder that is `held` is the one with the worktrees of a repository, and this is the
  * name of the command's own, or nothing. `asks`: the Git folder that is `held` has submodules, and this is where to ask about
- * them (see `helper-questions.ts`). `set`: a variable for the command. `preload`: a library that is loaded into it, after the
+ * them (see `helper-ipc.ts`). `set`: a variable for the command. `preload`: a library that is loaded into it, after the
  * person's. `for-bun`: a folder that comes first on `PATH` if there is a Bun. `tmpdir`: where the command's temporary files
  * go. `tmux`: a folder in `/tmp` for the sockets of tmux, there as long as commands of the session run. `in-use`: the file that
  * each of them keeps locked for that. `covered`: a closed file with the person's settings for

@@ -1,5 +1,5 @@
 import { firstChars, type KeyHold, type KeyPlace, type ProviderAccess, type ProviderSetting } from '@goodvibes/contracts';
-import type { AskedLevel } from './listed-thinking.ts';
+import type { AskedLevel } from './thinking-capabilities.ts';
 
 export type ProviderProtocol = 'openai' | 'anthropic' | 'gemini';
 

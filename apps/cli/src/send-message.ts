@@ -1,7 +1,7 @@
 import { GoodVibesRpcError, newIdempotencyKey, type GoodVibesClient, type RestoreAnswer } from '@goodvibes/client-runtime';
 import type { AttachmentRecord } from '@goodvibes/contracts';
 import { sentParts } from '@goodvibes/contracts/message-files';
-import { standsInMessage } from '@goodvibes/contracts/rpc-parts';
+import { standsInMessage } from '@goodvibes/contracts/chunked-rpc';
 
 export interface FileToSend extends AttachmentRecord {
   /** For one that is read from the disk while it goes out: the bytes from one place up to another, in Base64. */
@@ -171,7 +171,7 @@ async function sendFiles(
   }
   const large = attachments.filter((file) => !inMessage.includes(file));
   if (large.length === 0) return attachments;
-  const { sendLargeFile } = await import('@goodvibes/client-runtime/large-files');
+  const { sendLargeFile } = await import('@goodvibes/client-runtime/chunked-file-transfer');
   const stopper = new AbortController();
   const signal = AbortSignal.any([stopper.signal, outboxesOf(client).giveUp.signal]);
   const totalBytes = large.reduce((sum, { sizeBytes }) => sum + sizeBytes, 0);

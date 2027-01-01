@@ -7,9 +7,9 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { wavHeader } from '@goodvibes/contracts/wav';
-import { readSound, readSoundInJson, readTranscript, readVoices, type SpokenSound } from './answers.ts';
-import { readSoundInPieces, type TakesPiece } from './pieces.ts';
-import { mayKeepConnection } from './kept-connections.ts';
+import { readSound, readSoundInJson, readTranscript, readVoices, type SpokenSound } from './speech-response.ts';
+import { readSoundInPieces, type TakesPiece } from './audio-stream.ts';
+import { mayKeepConnection } from './connection-keepalive.ts';
 import { oggOpus, readWebmOpus } from './opus.ts';
 import { azureVoices, elevenLabsVoices, googleVoices, listIn } from './voice-lists.ts';
 

@@ -9,7 +9,7 @@ import { randomInt } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { connect, isIP } from 'node:net';
 import { hostname, networkInterfaces } from 'node:os';
-import { abortReason } from './within-limit.ts';
+import { abortReason } from './abortable-wait.ts';
 
 const PORT = 53;
 /** The numbers of the records that hold an address of IPv4 and of IPv6. */

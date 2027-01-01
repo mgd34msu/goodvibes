@@ -1,9 +1,9 @@
 /** Opens the link that the page was opened with. Asks for its passcode, and goes on trying while GoodVibes can't be reached. */
 import { useEffect, useRef, useState } from 'react';
-import type { ShareLinkToOpen } from '../lib/share-page.ts';
+import type { ShareLinkToOpen } from '../lib/share-link-state.ts';
 import { openShareLink, type ShareRedeemSuccess } from '../lib/share-redeem.ts';
 import { SecretInput } from './SecretInput.tsx';
-import { ShareLinkWaits } from './ShareLinkWaits.tsx';
+import { ShareLinkPending } from './ShareLinkPending.tsx';
 
 export function ShareLinkOpening({ link, onOpened, onRefused, onCancel }: {
   readonly link: ShareLinkToOpen;
@@ -37,7 +37,7 @@ export function ShareLinkOpening({ link, onOpened, onRefused, onCancel }: {
   }, [link, tried]);
 
   const isOpening = tried !== undefined;
-  if (question === undefined) return <ShareLinkWaits why={why} onCancel={onCancel} />;
+  if (question === undefined) return <ShareLinkPending why={why} onCancel={onCancel} />;
   const isOff = isOpening || !passcode.trim();
   return (
     <>
@@ -55,7 +55,7 @@ export function ShareLinkOpening({ link, onOpened, onRefused, onCancel }: {
           <button type="button" className="gv-btn" onClick={onCancel}>Cancel</button>
         </form>
       </div>
-      {isOpening && <ShareLinkWaits why={why} />}
+      {isOpening && <ShareLinkPending why={why} />}
     </>
   );
 }

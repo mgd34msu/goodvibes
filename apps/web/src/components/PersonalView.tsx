@@ -55,15 +55,15 @@ import {
   type ShopLimit,
 } from '@goodvibes/client-runtime';
 import { isPurchaseWait, PURCHASE_WAIT } from '@goodvibes/contracts';
-import type { AskedFor } from '../lib/asked-for.ts';
-import type { Asker } from '../lib/asking-in-turn.ts';
-import { OwnChanges } from '../lib/own-changes.ts';
-import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
-import { countOf, insteadOf, isUpToDate, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import type { AskedFor } from '../lib/navigation-target.ts';
+import type { Asker } from '../lib/sequential-passkey.ts';
+import { OwnChanges } from '../lib/optimistic-changes.ts';
+import { usePlaceState, useTypedRef } from '../lib/page-state.ts';
+import { countOf, insteadOf, isUpToDate, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
-import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
-import { useAskedTab } from '../lib/use-asked-for.ts';
+import { emptiedSince, type Emptied } from '../lib/form-reset.ts';
+import { useAskedTab } from '../lib/use-navigation-target.ts';
 import { useIsThere } from '../lib/use-on-change.ts';
 import { CalendarEvents } from './CalendarEvents.tsx';
 import { CalendarSources, withoutSecrets, type TypedCalendarSource } from './CalendarSources.tsx';
@@ -72,17 +72,17 @@ import { CardCvvField } from './CardCvvField.tsx';
 import { CardExpiryFields } from './CardExpiryFields.tsx';
 import { CheckInsPage } from './CheckInsPage.tsx';
 import { DatesPage, type TypedDates } from './DatesPage.tsx';
-import type { Edited } from './EntryRow.tsx';
+import type { Edited } from './EditableRow.tsx';
 import { EventForm } from './EventForm.tsx';
 import { Field } from './FormField.tsx';
 import { HomePage } from './HomePage.tsx';
 import { MailPage } from './MailPage.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { OwnerNotes } from './OwnerNotes.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SecretInput } from './SecretInput.tsx';
 import { ShippingAddresses, ShopLimits } from './ShopSettings.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 import { Tab } from './Tab.tsx';
 
 type PersonalTab = 'mail' | 'calendar' | 'occasions' | 'checkins' | 'payments' | 'home' | 'profile';
@@ -451,7 +451,7 @@ export function PersonalView(props: {
       </div>
 
       {client && isTabOff && (
-        <SwitchedOff
+        <ModuleOffNotice
           key={tab}
           client={client}
           call={(method, params) => client.call(method, params)}
@@ -460,10 +460,10 @@ export function PersonalView(props: {
           onError={notifyRpcErr}
         >
           {PARTS[tab].whenOff}
-        </SwitchedOff>
+        </ModuleOffNotice>
       )}
         <>
-          {shown && !isOwnPage && <ReadingLine reading={shownReading} what={shownWhat} onLoad={() => void loadTab()} />}
+          {shown && !isOwnPage && <LoadStatusLine reading={shownReading} what={shownWhat} onLoad={() => void loadTab()} />}
           <Tab id="payments" shown={shown}>{shown === 'payments' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
@@ -599,7 +599,7 @@ export function PersonalView(props: {
               </div>
               <div className="gv-card gv-first-on-phone">
                 <strong>Purchases{purchasesWaiting > 0 ? ` (${purchasesWaiting} waiting for you)` : ''}</strong>
-                <ReadingLine reading={readings['purchases']} what="The purchases" onLoad={() => void loadPurchases({ isByPerson: true })} />
+                <LoadStatusLine reading={readings['purchases']} what="The purchases" onLoad={() => void loadPurchases({ isByPerson: true })} />
                 {purchaseList?.purchases && (purchaseList.purchases.length === 0 ? (
                   isUpToDate(readings['purchases']) && <div className="gv-muted" style={{ fontSize: 12 }}>The agent has bought nothing yet.</div>
                 ) : (

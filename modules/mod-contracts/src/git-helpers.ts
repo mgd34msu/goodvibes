@@ -33,7 +33,7 @@ import {
   outsideOfFolder,
   tooManyFiles,
   twoHashes,
-} from './words.ts';
+} from './contract-messages.ts';
 
 const noCommit = ({ stderr, stdout }: { readonly stderr: string; readonly stdout: string }): string =>
   gitFailed('find a commit in its worktree', (stderr || stdout).trim() || 'there is none');

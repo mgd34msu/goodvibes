@@ -20,9 +20,9 @@ import {
   type ShellRedirect,
 } from './parser.ts';
 import { braceValues, tooManyValues } from './brace-values.ts';
-import { SharedMap, SharedSet } from './shared-copies.ts';
+import { SharedMap, SharedSet } from './copy-on-write.ts';
 import { printedText } from './stdin-text.ts';
-import { isOnlyShownAt, onlyShows } from './where-output-goes.ts';
+import { isOnlyShownAt, onlyShows } from './output-destination.ts';
 import {
   extractArithmeticExprsFromWord,
   extractCompoundArraySubscripts,
@@ -80,8 +80,8 @@ import {
   type WalkState,
 } from './walk-types.ts';
 import { createPathWalkHelpers, resolvePathFollowSymlinks } from './walk-paths.ts';
-import { foundOnDisk, lookAtDisk, type OnDisk } from './on-disk.ts';
-import { isInHaste, remembered, remembering, type Memory } from './remembered.ts';
+import { foundOnDisk, lookAtDisk, type OnDisk } from './disk-lookups.ts';
+import { isInHaste, remembered, remembering, type Memory } from './judgment-cache.ts';
 import type { KnownFolders } from './temporary-folder.ts';
 import {
   createWrapperHelpers,

@@ -39,7 +39,7 @@ import {
 } from '@goodvibes/policy';
 import { knownValuesOfAddress, secretValuesInAddress } from '@goodvibes/redaction';
 import { asTyped, freeSpaceIn, whyDiskFull, withReason, writeFileAside } from '@goodvibes/sandbox';
-import { type ChangedEntries, type ChangeOnTheWay, ChangesOnTheWay, type Together, withChanges } from './changes-on-the-way.ts';
+import { type ChangedEntries, type ChangeOnTheWay, ChangesOnTheWay, type Together, withChanges } from './pending-changes.ts';
 import { readTextFileNoFollowSync } from './fs-nofollow.ts';
 import {
   computeMasterKeyFingerprint,

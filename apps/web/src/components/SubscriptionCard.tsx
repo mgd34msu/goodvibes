@@ -1,7 +1,7 @@
 /** One subscription in Settings: sign in, sign out, and what is to be done elsewhere while signing in. */
 import { keyHoldReason, keyInEnvironmentNote } from '@goodvibes/contracts';
 import type { SubscriptionSignIn } from '../lib/use-subscription-sign-in.ts';
-import { AccountHead } from './AccountHead.tsx';
+import { AccountCardHeader } from './AccountCardHeader.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
 import type { ProviderEntry } from './settings-sections.ts';
 import { WebLink } from './WebLink.tsx';
@@ -22,7 +22,7 @@ export function SubscriptionCard(props: {
   const isSignedIn = account?.configured === true && !account.hold;
   return (
     <div className="gv-card" data-row={props.row}>
-      <AccountHead
+      <AccountCardHeader
         name={title}
         line={(
           <>
@@ -36,7 +36,7 @@ export function SubscriptionCard(props: {
         <button type="button" className={`gv-btn ${isSignedIn ? '' : 'gv-btn-accent'}`} onClick={() => void signIn.start()}>
           {isSignedIn ? 'Change account' : `Sign in with ${provider}`}
         </button>
-      </AccountHead>
+      </AccountCardHeader>
       {open && (
         <div role="status" style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12, marginTop: 6 }}>
           <div>

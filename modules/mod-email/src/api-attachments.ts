@@ -1,7 +1,7 @@
 /** Finds mails in Gmail and Outlook, what they have attached, and the files themselves. */
 import { readFittingJson } from '@goodvibes/sandbox';
 import type { GmailMessagePart } from './gmail.ts';
-import { readFile, readFileInJson } from './large-answers.ts';
+import { readFile, readFileInJson } from './large-response.ts';
 import { readMailContent, type MailPart, type WrittenText } from './mail-content.ts';
 import { buildContainedUrl } from './pinned-transport.ts';
 import { placedAttachments, receivedAttachment, type AttachmentPlace, type ReceivedAttachment } from './received-attachments.ts';

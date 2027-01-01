@@ -1,6 +1,6 @@
 /** One of the models of a speech service, or one whose name is typed. */
 import { useState } from 'react';
-import { PART_WORDS as WORDS } from '@goodvibes/client-runtime/voice-parts';
+import { PART_WORDS as WORDS } from '@goodvibes/client-runtime/voice-pipeline';
 import { AS_TYPED } from './FormField.tsx';
 
 const ANOTHER = '…';

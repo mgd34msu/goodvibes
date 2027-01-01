@@ -4,12 +4,12 @@ import { KeptInMemory } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { signAwsSigV4Request } from './cloud-auth.ts';
 import { computeStablePromptCacheKey } from './prompt-cache.ts';
-import { endOfAnswer } from './answer-end.ts';
+import { endOfAnswer } from './answer-end-reason.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
-import type { AskedLevel } from './listed-thinking.ts';
+import type { AskedLevel } from './thinking-capabilities.ts';
 import { LevelOfRequest } from './thinking-levels.ts';
-import { isAboutField, isWishRefused, SentSampling, shorter, wishFor, type WishedFields } from './wished-fields.ts';
+import { isAboutField, isWishRefused, SentSampling, shorter, wishFor, type WishedFields } from './sampling-options.ts';
 import {
   asRecord,
   classifyOpenAiErrorStatus,

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { firstChars, type PluginText } from '@goodvibes/contracts';
 import type { InspectorTab } from '../components/InspectorPanels.tsx';
-import { placeBefore, usePlaceState } from './page-place.ts';
+import { placeBefore, usePlaceState } from './page-state.ts';
 import {
   safeGetSessionStorage,
   safeRemoveSessionStorage,

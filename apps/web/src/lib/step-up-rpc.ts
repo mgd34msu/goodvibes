@@ -1,6 +1,6 @@
 import { relayBase64UrlEncode, type ActiveClientTransport, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { loadPart } from './lazy-part.ts';
-import { askOnce } from './pressed-twice.ts';
+import { askOnce } from './double-click-guard.ts';
 import { errMsg } from './rpc-helpers.ts';
 
 /**

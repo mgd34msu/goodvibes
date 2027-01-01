@@ -5,10 +5,10 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { changesLfs, insteadOfFilter, isLfsFilter } from './command-filters.ts';
 import { relayed, relayedMerge, relayProgram } from './git-relay.ts';
-import { openInPlace } from './held-folder.ts';
-import { folderWith, keepFolders, noteNeeded, ownPlace } from './kept-folders.ts';
+import { openInPlace } from './folder-handle.ts';
+import { folderWith, keepFolders, noteNeeded, ownPlace } from './sandbox-support-folders.ts';
 import { isPathAtOrInside, listStandInRoots, resolveRealOrParent } from './paths.ts';
-import { placesClosedToCommands } from './project-places.ts';
+import { placesClosedToCommands } from './project-path-guard.ts';
 
 /** The lists that Git finds by a setting: of files that it ignores, and of attributes. */
 type ListKind = 'ignore' | 'attributes';

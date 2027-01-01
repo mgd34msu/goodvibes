@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { callOtherService, RefusedThereError } from '@goodvibes/client-runtime/other-service';
+import { callOtherService, RefusedThereError } from '@goodvibes/client-runtime/remote-service-call';
 import { defineModule, MAY_ONLY, notAllowed, PermissionModeSchema, type GoodVibesModule, type PermissionMode } from '@goodvibes/contracts';
 import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import { redactKnownValues } from '@goodvibes/redaction';

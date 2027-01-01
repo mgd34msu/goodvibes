@@ -15,9 +15,9 @@ import {
   sharedServiceOf,
   TEXT_PREFIX,
   withFiles,
-} from './kept-drafts.ts';
-import { forgetText, keepFields, keepText } from './keep-written.ts';
-import { dropLeftOver, sharedText } from './large-texts.ts';
+} from './draft-storage.ts';
+import { forgetText, keepFields, keepText } from './draft-autosave.ts';
+import { dropLeftOver, sharedText } from './large-text-storage.ts';
 import {
   dropOfClosedWindows,
   fieldsOf,
@@ -28,7 +28,7 @@ import {
   SERVICE_PREFIX,
   setOwnCopy,
   tellWindows,
-} from './own-copies.ts';
+} from './draft-copies.ts';
 import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
 
 export interface DraftFile {

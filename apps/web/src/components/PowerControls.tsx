@@ -2,15 +2,15 @@
 import { useEffect, useState } from 'react';
 import { Moon, Plus } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import { useSwitchings } from '../lib/changes.ts';
-import { isRead, isUpToDate, useReadings } from '../lib/readings.ts';
-import { useAct } from '../lib/use-act.ts';
+import { useSwitchings } from '../lib/use-changes.ts';
+import { isRead, isUpToDate, useReadings } from '../lib/use-readings.ts';
+import { useAct } from '../lib/use-action.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
-import { Fold } from './Fold.tsx';
+import { Collapsible } from './Collapsible.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 
 const MODES = [
   ['while-active', 'While there is work, or when you say so'],
@@ -102,16 +102,16 @@ export function PowerControls({ client, call, isConnected, changes, onNotify }: 
 
   if (readings['power']?.isOff) {
     return (
-      <SwitchedOff client={client} call={call} moduleId="mod-power" onOn={readAll} onError={tellError}>
+      <ModuleOffNotice client={client} call={call} moduleId="mod-power" onOn={readAll} onError={tellError}>
         Keeping this computer awake is switched off.
-      </SwitchedOff>
+      </ModuleOffNotice>
     );
   }
   const reasons = status?.work.reasons ?? [];
   return (
     <div className="gv-card gv-dest-stack" style={{ gap: 10 }} data-testid="power-controls">
       <strong className="gv-row"><Moon size={14} /> Keeping this computer awake</strong>
-      <ReadingLine reading={readings['power']} what="How it stands with sleep" onLoad={readAll} />
+      <LoadStatusLine reading={readings['power']} what="How it stands with sleep" onLoad={readAll} />
       {status && (
         <>
           <div role="status">{stateLine(status)}</div>
@@ -181,7 +181,7 @@ export function PowerControls({ client, call, isConnected, changes, onNotify }: 
         </>
       )}
       <strong>When it slept</strong>
-      <ReadingLine reading={readings['edges']} what="The times it slept" onLoad={readAll} />
+      <LoadStatusLine reading={readings['edges']} what="The times it slept" onLoad={readAll} />
       {isUpToDate(readings['edges']) && edges.length === 0 && <span className="gv-muted" style={SMALL}>Not since GoodVibes was started.</span>}
       {edges.length > 0 && (
         <div className="gv-long-list" style={{ maxHeight: 220, gap: 3, ...SMALL }}>
@@ -216,7 +216,7 @@ function WorkCount({ counts, isBusy, onCount }: {
   readonly onCount: (signal: Work, action: 'increment' | 'decrement') => void;
 }) {
   return (
-    <Fold name="power.work" title="What counts as work now">
+    <Collapsible name="power.work" title="What counts as work now">
       <div className="gv-dest-stack" style={{ gap: 6, marginTop: 6, ...SMALL }}>
         {WORK.map(([signal, label]) => (
           <div key={signal} className="gv-row-between">
@@ -228,6 +228,6 @@ function WorkCount({ counts, isBusy, onCount }: {
           </div>
         ))}
       </div>
-    </Fold>
+    </Collapsible>
   );
 }

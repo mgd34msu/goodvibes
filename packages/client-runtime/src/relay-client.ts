@@ -16,7 +16,7 @@ import {
   type RelayTunnelSocketPort,
   type RelayVerificationCode,
 } from '@goodvibes/relay-protocol';
-import { NotConnectedError } from './not-reached.ts';
+import { NotConnectedError } from './connection-errors.ts';
 import type { RedeemPairingCodeOverRelayOptions, RelayedPairingRedeemResult } from './relay-pair-redeem.ts';
 
 export const CLIENT_RELAY_PAIRING_PREFIX = RELAY_PAIRING_PREFIX;

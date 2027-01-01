@@ -1,6 +1,6 @@
 import { freeMemory } from './free-memory.ts';
 import { boundedPieces, NoAnswerError, pinnedHttpRequestAnyAddress, UnreadableAnswerError, wasNeverSent } from './ssrf.ts';
-import { requestUntilSilent } from './until-silent.ts';
+import { requestUntilSilent } from './idle-timeout-request.ts';
 
 export interface ServiceRequest {
   readonly method: string;

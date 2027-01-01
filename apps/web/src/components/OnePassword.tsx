@@ -1,12 +1,12 @@
 /** What 1Password holds for GoodVibes: the names of the entries, and whether a reference to one works. */
 import { useState } from 'react';
-import { usePlaceState } from '../lib/page-place.ts';
-import { countOf, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
-import { useAct } from '../lib/use-act.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { countOf, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
+import { useAct } from '../lib/use-action.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 
 interface Entry {
   readonly id: string;
@@ -41,7 +41,7 @@ export function OnePassword({ client, call, isConnected, onNotify }: ScreenPart)
   });
 
   if (reading?.isOff) {
-    return <SwitchedOff client={client} call={call} moduleId="secrets-1password" onOn={() => load({ isByPerson: true })} onError={tellError}>1Password is switched off.</SwitchedOff>;
+    return <ModuleOffNotice client={client} call={call} moduleId="secrets-1password" onOn={() => load({ isByPerson: true })} onError={tellError}>1Password is switched off.</ModuleOffNotice>;
   }
   return (
     <div className="gv-dest-grid">
@@ -73,7 +73,7 @@ export function OnePassword({ client, call, isConnected, onNotify }: ScreenPart)
           <input {...AS_TYPED} className="gv-input" style={{ flex: '1 1 130px', minWidth: 0 }} placeholder="Every vault" aria-label="Only the vault" value={typedVault} onChange={(event) => setTypedVault(event.target.value)} />
           <button type="submit" className="gv-btn" disabled={!isConnected || typedVault.trim() === vault}>Show only this vault</button>
         </form>
-        <ReadingLine reading={reading} what="The entries in 1Password" onLoad={() => load({ isByPerson: true })} />
+        <LoadStatusLine reading={reading} what="The entries in 1Password" onLoad={() => load({ isByPerson: true })} />
         {isUpToDate(reading) && entries.length === 0 && <div className="gv-muted" style={SMALL}>There is no entry here.</div>}
         {entries.map(({ id, title, vault: from }) => (
           <div key={id} className="gv-row-between" data-row={id} style={SMALL}>

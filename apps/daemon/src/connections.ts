@@ -37,7 +37,7 @@ import {
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import { RESERVED_BUILTIN_PROVIDER_IDS } from '@goodvibes/tools-core';
 import { z } from 'zod';
-import type { LastingPlace } from './lasting-place.ts';
+import type { LastingPlace } from './persistent-credentials.ts';
 
 export type ConnectionQuestion = Omit<ConnectionInput, 'name' | 'models'>;
 

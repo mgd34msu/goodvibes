@@ -50,30 +50,30 @@ export {
   writeFileAside,
   writeFileAtomic,
 } from './fs-safety.ts';
-export { carryOver, carryWhole } from './carry-over.ts';
-export { fileAsItWas } from './file-as-it-was.ts';
+export { carryOver, carryWhole } from './file-metadata-copy.ts';
+export { fileAsItWas } from './consistent-file-read.ts';
 export {
   openFolder, openInPlace, openOrMakeFolder, putWholeIn, removeInPlace, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type EntryName, type HeldFolder,
-} from './held-folder.ts';
-export { filesBelow, type FileBelow } from './folder-files.ts';
-export { finishChanges, notesOnChanges, saveIn, textOnChange, whenWhole, type UnfinishedChange } from './several-names.ts';
-export { hasSeveralNames, otherNamesIn, otherNamesOf } from './other-names.ts';
-export { hasUnfinishedName, isLeftBehind, isMakerRunning, removeIfUnfinished, removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
-export { WrittenFolders } from './written-folders.ts';
+} from './folder-handle.ts';
+export { filesBelow, type FileBelow } from './walk-files.ts';
+export { finishChanges, notesOnChanges, saveIn, textOnChange, whenWhole, type UnfinishedChange } from './hard-link-writes.ts';
+export { hasSeveralNames, otherNamesIn, otherNamesOf } from './hard-links.ts';
+export { hasUnfinishedName, isLeftBehind, isMakerRunning, removeIfUnfinished, removeUnfinishedFiles, unfinishedName } from './partial-files.ts';
+export { WrittenFolders } from './write-journal.ts';
 export { freeMemory, hasRoomForText, LONGEST_TEXT, roomForGrowing } from './free-memory.ts';
-export { fetchPublicFile, piecesOfBody } from './public-file.ts';
-export { lookUpName, untilNameIsKnown } from './name-lookup.ts';
-export { ANY_ADDRESS, isForOthers, networkHosts } from './own-network.ts';
+export { fetchPublicFile, piecesOfBody } from './public-file-fetch.ts';
+export { lookUpName, untilNameIsKnown } from './dns-lookup.ts';
+export { ANY_ADDRESS, isForOthers, networkHosts } from './network-hosts.ts';
 export { askerAt, reasonGiven, serviceRefusal, waitSaid } from './service-refusal.ts';
-export { endThread, keepGoingFor, startThread } from './busy-threads.ts';
-export { joinText } from './join-thread.ts';
-export { KeptThread } from './kept-thread.ts';
+export { endThread, keepGoingFor, startThread } from './thread-lifecycle.ts';
+export { joinText } from './string-join-thread.ts';
+export { KeptThread } from './persistent-thread.ts';
 export { endAsInterrupted, endProgram, endSignals, endWithout } from './program-end.ts';
-export { terminalLine, type TerminalLine } from './terminal-line.ts';
-export { bytesMoved, Progress, STUCK_AFTER_MS, Unanswered, waitsForDisk } from './progress.ts';
+export { terminalLine, type TerminalLine } from './terminal-line-mode.ts';
+export { bytesMoved, Progress, STUCK_AFTER_MS, Unanswered, waitsForDisk } from './stall-detection.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';
-export { exchangePaths } from './exchange-paths.ts';
-export { writeOut } from './write-out.ts';
+export { exchangePaths } from './atomic-path-swap.ts';
+export { writeOut } from './sync-file-range.ts';
 export { syncTree } from './sync-tree.ts';
 export { freeSpaceIn, freeText, isDiskFull, liesInMemory, openUnseen, roomAndWhy, sizeText, waitsForRoom, whyDiskFull, whyNoRoom, withReason } from './free-space.ts';
 export { runStatements } from './sql-statements.ts';
@@ -88,7 +88,7 @@ export {
   renewMessageIndex,
   takeIntoIndex,
   UNINDEXED_ROWS,
-} from './message-index.ts';
+} from './message-search-index.ts';
 export {
   commitHomeReplacement,
   dropHomeReplacement,
@@ -170,8 +170,8 @@ export {
   whyNotThere,
   type PlacesNow,
   type ProjectPlaces,
-} from './project-places.ts';
-export { START_FILES, START_FOLDERS } from './run-later.ts';
+} from './project-path-guard.ts';
+export { START_FILES, START_FOLDERS } from './autorun-paths.ts';
 export {
   buildSanitizedEnv,
   DANGEROUS_INJECTION_ENV_KEYS,
@@ -229,12 +229,12 @@ export {
   type LoopbackPeerOwnerOptions,
   type LoopbackTcpSocketRecord,
 } from './loopback-peer.ts';
-export { markWhatIsStarted } from './connection-holder.ts';
-export { shortenCrashFile } from './crash-file.ts';
-export { getReadyToFindHolders, isUsersConnection } from './holder-thread.ts';
+export { markWhatIsStarted } from './socket-owner.ts';
+export { shortenCrashFile } from './crash-log-trim.ts';
+export { getReadyToFindHolders, isUsersConnection } from './socket-owner-thread.ts';
 export { buildSeatbeltProfile } from './seatbelt.ts';
 export { buildLandlockWrappedCommand } from './landlock.ts';
-export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
+export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-file-staging.ts';
 export { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 export { isGitDir } from './git-dir.ts';
 export { folderOfGitFolder, gitFoldersToShow, isGitFolderOf, isOwnWorktreeSetting, isTrustedFolder, setTrustedFolderCheck } from './worktree-git.ts';
@@ -243,36 +243,36 @@ export {
   CommitHookRun, endGit, findCommitHooks, hookLabel, HooksUnderWay, type CommitHook, type CommitHookEnd, type CommitHookProgram, type CommitHooks,
 } from './git-hooks.ts';
 export { JOINING } from './git-merges.ts';
-export { boxGit, canGitWriteInSandbox, hasGitBox, type BoxedGit, type ForGit, type GitReach } from './git-box.ts';
+export { boxGit, canGitWriteInSandbox, hasGitBox, type BoxedGit, type ForGit, type GitReach } from './git-sandbox.ts';
 export { ownTransfers } from './git-lfs.ts';
 export { betweenFolders, thatStays } from './git-relay.ts';
-export { LEAVING_BUN_ARGS, OWN_BUN_ARGS } from './own-bun.ts';
+export { LEAVING_BUN_ARGS, OWN_BUN_ARGS } from './bun-runtime.ts';
 export { inDataFolder, isInWorkFolder, isOwnPlace, makeWorkFolder, PrivateFolder } from './private-folder.ts';
 export { isMacKeychainUnlocked } from './mac-keychain.ts';
 export { findTailscale, TAILSCALE_ENV, TAILSCALE_IN_MAC_APP } from './tailscale-program.ts';
 export { inSessionOnMac, programOnMac } from './mac-processes.ts';
 export { isProcessRunning, lockHolder, processName } from './process-start.ts';
 export { everyGitSetting, forgetGitSettings, gitIgnoreFolder, gitSettings, inBytes, isSystemGitSettingsBroken, isWithoutSystemGitSettings, keepGitSettings, lineFor, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';
-export { inOneLine, noSignIn, ONLY_WHERE_TRUSTED, refusedSignIn, type AsPerson } from './git-as-person.ts';
-export { personIn } from './git-ways.ts';
+export { inOneLine, noSignIn, ONLY_WHERE_TRUSTED, refusedSignIn, type AsPerson } from './git-host-run.ts';
+export { personIn } from './git-remote-config.ts';
 export { readServerAddress } from './git-remotes.ts';
 export { placeOfSshRemote, whatHelpsSsh, type SshPlace } from './git-ssh.ts';
 export { openGitServers, type GitServers, type GitServersFor } from './git-servers.ts';
-export { NOT_STORED, UNFINISHED_CONTENTS, type ContentsSource } from './git-contents.ts';
+export { NOT_STORED, UNFINISHED_CONTENTS, type ContentsSource } from './git-partial-clone-fetch.ts';
 export type { SignInSource } from './git-sign-in.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
-export { changedInSteps, doAtOnce, doInSteps, Pace, rest, sortedInSteps, STEP_MS, textPieces, type LongStep, type Steps } from './pace.ts';
-export { isLongJson, JSON_AT_ONCE_CHARS, JsonInOrder, parseLongJson, readJsonBytes, readJsonLine, readRestOfJson } from './long-json.ts';
+export { changedInSteps, doAtOnce, doInSteps, Pace, rest, sortedInSteps, STEP_MS, textPieces, type LongStep, type Steps } from './cooperative-scheduling.ts';
+export { isLongJson, JSON_AT_ONCE_CHARS, JsonInOrder, parseLongJson, readJsonBytes, readJsonLine, readRestOfJson } from './large-json.ts';
 export { makePausable, unsentTo } from './connection-checks.ts';
-export { afterAwake, awakeTime, computingTime } from './computing-time.ts';
+export { afterAwake, awakeTime, computingTime } from './thread-cpu-time.ts';
 export { OUT_OF_MEMORY, startExpendable, watchMemory } from './memory-shortage.ts';
 export { memoryBelow } from './memory-use.ts';
-export { proxyTo, requestHeld, type HeldRequestInit } from './held-request.ts';
-export { answerConnection, headerOf, type AskedRequest, type HeaderLines, type OwnAnswer, type PassedOn } from './passed-on.ts';
+export { proxyTo, requestHeld, type HeldRequestInit } from './pinned-http-request.ts';
+export { answerConnection, headerOf, type AskedRequest, type HeaderLines, type OwnAnswer, type PassedOn } from './http-passthrough.ts';
 export { pinnedHttp2Request } from './http2-request.ts';
-export { isRefused, removeIfPossible } from './rights.ts';
-export { requestUntilSilent, SILENCE_MS } from './until-silent.ts';
+export { isRefused, removeIfPossible } from './file-permission-repair.ts';
+export { requestUntilSilent, SILENCE_MS } from './idle-timeout-request.ts';
 export { mayHaveArrived, requestFromService, requestsToOther, whyServiceFailed } from './service-request.ts';
 export {
   hasRoom,
@@ -285,19 +285,19 @@ export {
   type ParsedSseEvent,
   type RoomFor,
   type TooLargeMessage,
-} from './messages.ts';
-export { amountText, JoinedOutput, LongOutput, newLinesIn, shownOutput, shownParts, startSizeOf, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
-export { readOn, type RestOfStream } from './left-running.ts';
+} from './message-framing.ts';
+export { amountText, JoinedOutput, LongOutput, newLinesIn, shownOutput, shownParts, startSizeOf, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './large-output.ts';
+export { readOn, type RestOfStream } from './background-output-reader.ts';
 export { startWithOutputs, type OutputEnd, type WithOutputs } from './output-pipes.ts';
-export { LONGEST_ARGUMENT_BYTES, overSsh } from './long-command.ts';
+export { LONGEST_ARGUMENT_BYTES, overSsh } from './large-command-file.ts';
 export { listenForPushes } from './git-pushes.ts';
 export type { GitPush } from './git-reports.ts';
-export { endCommand } from './ending-commands.ts';
-export { finishingProcesses, letCommandsFinish, letFinish } from './let-finish.ts';
-export { takeOver, UNIT_GROUPS, withoutService } from './own-scope.ts';
-export { hangUp } from './terminal-end.ts';
-export { carriedWith, hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
-export { forgetOpenFile } from './open-file.ts';
+export { endCommand } from './command-termination.ts';
+export { finishingProcesses, letCommandsFinish, letFinish } from './graceful-shutdown.ts';
+export { takeOver, UNIT_GROUPS, withoutService } from './systemd-scope.ts';
+export { hangUp } from './terminal-hangup.ts';
+export { carriedWith, hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './process-ownership.ts';
+export { forgetOpenFile } from './mac-process-marker.ts';
 export {
   canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, numbersBelow, processorTime, readProcesses, readUntold, readWithHolders, saysItHelps,
   signalProcesses, stillRunning, withChildren, type SeenProcess,
@@ -326,8 +326,8 @@ export {
   type SpawnSandboxPolicy,
   type StopChildOptions,
 } from './spawn.ts';
-export { byProgram, endToldPrograms, programName, waitingFor, type SayWaiting } from './told-to-end.ts';
-export { withinLimit } from './within-limit.ts';
+export { byProgram, endToldPrograms, programName, waitingFor, type SayWaiting } from './shutdown-wait.ts';
+export { withinLimit } from './abortable-wait.ts';
 export {
   createContainedKeychainRunner,
   KEYCHAIN_ALLOWED_EXECUTABLES,

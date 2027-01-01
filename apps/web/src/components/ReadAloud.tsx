@@ -1,14 +1,14 @@
 /** Which services can speak and understand speech, and hearing one of them read a text. */
 import { useEffect, useRef, useState } from 'react';
 import { SPEECH_WORDS, speechServiceName, VOICE_MODULE, type SpeechService } from '@goodvibes/client-runtime';
-import { useChangesOf } from '../lib/changes.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { useChangesOf } from '../lib/use-changes.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SpeechServices } from './SpeechServices.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 
 export function ReadAloud({ client, call, isConnected, onNotify }: ScreenPart) {
   const [services, setServices] = useState<readonly SpeechService[]>([]);
@@ -50,13 +50,13 @@ export function ReadAloud({ client, call, isConnected, onNotify }: ScreenPart) {
   };
 
   if (readings['voices']?.isOff) {
-    return <SwitchedOff client={client} call={call} moduleId={VOICE_MODULE} onOn={() => load({ isByPerson: true })} onError={tellError}>{SPEECH_WORDS.isOff}</SwitchedOff>;
+    return <ModuleOffNotice client={client} call={call} moduleId={VOICE_MODULE} onOn={() => load({ isByPerson: true })} onError={tellError}>{SPEECH_WORDS.isOff}</ModuleOffNotice>;
   }
   return (
     <div className="gv-dest-grid">
       <div className="gv-card">
         <strong>{SPEECH_WORDS.title}</strong>
-        <ReadingLine reading={readings['voices']} what="The voices" onLoad={() => load({ isByPerson: true })} />
+        <LoadStatusLine reading={readings['voices']} what="The voices" onLoad={() => load({ isByPerson: true })} />
         <SpeechServices where="places" client={client} call={call} services={services} onNotify={onNotify} onSaved={() => load({ isByPerson: true })} />
       </div>
       <form

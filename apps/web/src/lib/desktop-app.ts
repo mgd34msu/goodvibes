@@ -1,6 +1,6 @@
 /** The version of the desktop app itself, in which this page is open, and starting the one that is in its place now. */
 import { invokeTauri } from './desktop-bridge.ts';
-import { untilFilesAreKept } from './kept-drafts.ts';
+import { untilFilesAreKept } from './draft-storage.ts';
 
 export interface AppOnDisk {
   /** The version that starts the next time. Empty when it doesn't say it. */

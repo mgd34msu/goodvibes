@@ -1,6 +1,6 @@
 /**
  * Canonical option flag tables shared across policy AST analyzers (`fetch-write-flags.ts`,
- * `walk-paths.ts`, `product-reach-rules.ts`, `run-by-itself-mutation.ts`, `send-recipients.ts`,
+ * `walk-paths.ts`, `product-reach-rules.ts`, `autorun-mutation.ts`, `send-recipients.ts`,
  * `walk-inline.ts`, `product-reach-interpreters.ts`).
  *
  * Every option parser uses these sets with a `prevFlagCouldTakeValue` state machine so that

@@ -35,7 +35,7 @@ export interface NetworkExecWriteTargets {
 /**
  * Shared write-target extractor for `socat` and `ncat`/`nc`/`netcat` used by both
  * same-command script write tracking (`walk-paths.ts`) and auto-execution persistence
- * protection (`run-by-itself-mutation.ts`).
+ * protection (`autorun-mutation.ts`).
  */
 export function extractNetworkExecWriteTargets(
   prog: 'socat' | 'ncat' | 'nc' | 'netcat',

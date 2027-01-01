@@ -1,4 +1,4 @@
-export type { AnswerWatches } from './answer-watch.ts';
+export type { AnswerWatches } from './recovery-probe.ts';
 export { checkAnswers } from './answers.ts';
 export { CALL_LIMIT_MS, withCallLimit, type CallLimitOptions } from './deadline.ts';
 export {
@@ -16,7 +16,7 @@ export {
   JudgmentError, JudgmentContextLimitError, JUDGMENT_FAILURE_REASONS, isJudgmentFailureReason, isServerFailure, isTooLongToRead, sendsElsewhere,
   type JudgmentErrorKind, type JudgmentFailureReason,
 } from './errors.ts';
-export type { ShorterState } from './long-state.ts';
+export type { ShorterState } from './state-shortening.ts';
 export { LIMITS, estimateTokens, validateContextBudget, validateQuestions } from './limits.ts';
 export { createModelCatalog, type ModelCatalog } from './models.ts';
 export {

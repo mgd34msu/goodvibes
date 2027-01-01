@@ -4,7 +4,7 @@ import {
   acknowledgeReminder, loadReminders, noteRemindersShown, reminderText, type GoodVibesClient, type OccasionReminder,
 } from '@goodvibes/client-runtime';
 import { useClientStore, type ClientStore } from '../lib/client-store.ts';
-import { useReadingByItself, useReadings } from '../lib/readings.ts';
+import { useReadingByItself, useReadings } from '../lib/use-readings.ts';
 import { mayDoEverything, useRights } from '../lib/rights.ts';
 import { isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { quietly } from '../lib/step-up-rpc.ts';

@@ -3,9 +3,9 @@ import { Suspense, useContext, useEffect, useRef, useState } from 'react';
 import { whyNotDone, whyNotLoaded, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { PageOfServer } from '@goodvibes/contracts';
 import { MCP_LOOK_EVERY_MS } from '@goodvibes/contracts/programs';
-import { FramesOpen } from '../lib/frames-open.ts';
+import { FramesOpen } from '../lib/plugin-frames.ts';
 import { lazy } from '../lib/lazy-part.ts';
-import { usePlaceState } from '../lib/page-place.ts';
+import { usePlaceState } from '../lib/page-state.ts';
 import type { PlaceOfPage } from './McpAppFrame.tsx';
 import { Tab } from './Tab.tsx';
 

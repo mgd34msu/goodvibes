@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import { type BegunThing, BegunThings, describeBegun, isEarlierKey } from './begun.ts';
+import { type BegunThing, BegunThings, describeBegun, isEarlierKey } from './pending-resources.ts';
 import { DEFAULT_CLOUDFLARE_CONFIG } from './constants.ts';
 import { shownHostname } from './hostnames.ts';
 import { ensureCloudflareStateSchema } from './schema.ts';

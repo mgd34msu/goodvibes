@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
 import { MAY_ONLY, notAllowed } from '@goodvibes/contracts';
 import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
-import { ToldRows } from './told-rows.ts';
+import { ToldRows } from './observable-rows.ts';
 
 const MOD_STEPUP_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_stepup_credentials (

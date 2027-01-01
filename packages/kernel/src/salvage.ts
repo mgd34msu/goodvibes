@@ -26,7 +26,7 @@ import {
   verifyHomeCustody,
   writeAllSync,
 } from '@goodvibes/sandbox';
-import { deleteAside } from './chat-changes.ts';
+import { deleteAside } from './bulk-message-writes.ts';
 import { acquireHomeSingleWriterLock, type HeldHomeLock } from './home-lock.ts';
 import { CORE_MIGRATIONS, runSchemaMigrations } from './migrations.ts';
 

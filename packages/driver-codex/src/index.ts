@@ -36,7 +36,7 @@ import {
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
-import { hasGoneOn } from './added-turns.ts';
+import { hasGoneOn } from './external-turns.ts';
 import { CodexAppServer, type CodexSubprocessLike } from './app-server.ts';
 import { CodexConversation } from './conversation.ts';
 import { record, type Fields } from './fields.ts';

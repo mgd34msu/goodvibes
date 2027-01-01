@@ -5,9 +5,9 @@ import {
   RPC_PARTS_PATH,
   rpcPartsNamedIn,
   type RpcParts,
-} from '@goodvibes/contracts/rpc-parts';
+} from '@goodvibes/contracts/chunked-rpc';
 import { RELAY_PIPE_BYTES_PER_SECOND } from '@goodvibes/relay-protocol';
-import { NotReachedError } from './not-reached.ts';
+import { NotReachedError } from './connection-errors.ts';
 import { GoodVibesRpcError, newIdempotencyKey, parseStructuredRpcError } from './rpc-error.ts';
 
 /** One request to the service over the line in use, the relay or plain HTTP. */

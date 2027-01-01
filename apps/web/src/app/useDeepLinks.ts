@@ -6,7 +6,7 @@ import type {
 } from '@goodvibes/client-runtime';
 import type { InspectorTab } from '../components/InspectorPanels.tsx';
 import type { SettingsSection } from '../components/SettingsModal.tsx';
-import { askFor } from '../lib/asked-for.ts';
+import { askFor } from '../lib/navigation-target.ts';
 import {
   matchesCurrentSwScope,
   takePendingDeepLink,
@@ -161,7 +161,7 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
           if (isMobileViewport(960)) setSidebarOpen(false);
           // The page that the agent of the chat, or one it has started, has open
           const browser = params.get('browser')?.trim();
-          if (browser) void loadPart(() => import('../lib/shown-browsers.ts')).then(({ showBrowser }) => showBrowser(browser));
+          if (browser) void loadPart(() => import('../lib/browser-panel-state.ts')).then(({ showBrowser }) => showBrowser(browser));
           const message = params.get('message')?.trim();
           if (message) askFor({ page: 'chat', tab: sid, id: message });
           if (message || browser) {

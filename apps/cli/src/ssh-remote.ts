@@ -25,7 +25,7 @@ import {
   type WriteInput,
 } from '@goodvibes/tools-core';
 import { lastChars, unrefTimer } from '@goodvibes/contracts';
-import { createRemoteChanger, PYTHON_SSH_CHANGES, readyChange, type ChangeMethod } from './ssh-changes.ts';
+import { createRemoteChanger, PYTHON_SSH_CHANGES, readyChange, type ChangeMethod } from './ssh-file-edits.ts';
 import { createRemoteReader, keepFile, placeThere, PYTHON_SSH_FILES, type JudgedCall, type PlaceThere } from './ssh-files.ts';
 import {
   LostLineError,

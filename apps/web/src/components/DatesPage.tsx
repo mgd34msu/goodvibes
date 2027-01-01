@@ -9,14 +9,14 @@ import {
   type OccasionReminders, type Occasions, type PlanDraft,
 } from '@goodvibes/client-runtime';
 import { monthFormat } from '@goodvibes/contracts/month-names';
-import { usePlaceState } from '../lib/page-place.ts';
-import { isUpToDate, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { isUpToDate, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
-import { EntryRow, type Edited } from './EntryRow.tsx';
+import { EditableRow, type Edited } from './EditableRow.tsx';
 import { COLUMN } from './FormField.tsx';
-import { LongText } from './LongText.tsx';
+import { ExpandableText } from './ExpandableText.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 const NONE: Occasions = { occasions: [], plans: [] };
 const SMALL = { fontSize: 12 } as const;
@@ -37,7 +37,7 @@ const Problem = ({ text }: { readonly text: string | undefined }) => (text ? <di
 
 const NOTES_CHARS = 400;
 const Notes = ({ of, text }: { readonly of: string; readonly text: string | undefined }) => (text
-  ? <div style={{ ...SMALL, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}><LongText id={`notes ${of}`} text={text} chars={NOTES_CHARS} /></div>
+  ? <div style={{ ...SMALL, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}><ExpandableText id={`notes ${of}`} text={text} chars={NOTES_CHARS} /></div>
   : null);
 
 const NotesField = ({ label, value, onChange }: { readonly label: string; readonly value: string; readonly onChange: (notes: string) => void }) => (
@@ -225,7 +225,7 @@ export function DatesPage({ client, isConnected, changes, unsaved, onNotify, onM
     const draft = editedGift?.id === id ? editedGift.draft : undefined;
     const problem = draft && giftProblem(draft);
     return (
-      <EntryRow
+      <EditableRow
         key={id}
         id={id}
         name={giftName(one)}
@@ -244,7 +244,7 @@ export function DatesPage({ client, isConnected, changes, unsaved, onNotify, onM
       >
         <span className="gv-pill">{year}</span> <span style={PLAIN}>{[item, giftPrice(one)].filter(Boolean).join(', ')}</span>
         <Notes of={id} text={notes} />
-      </EntryRow>
+      </EditableRow>
     );
   };
 
@@ -253,7 +253,7 @@ export function DatesPage({ client, isConnected, changes, unsaved, onNotify, onM
     const known = gifts?.of === date.id ? gifts.gifts : [];
     return (
       <div className="gv-dest-stack" style={{ gap: 6, marginTop: 4 }}>
-        <ReadingLine reading={reading} what="The gifts" onLoad={() => void readGifts(date.id, { isByPerson: true })} />
+        <LoadStatusLine reading={reading} what="The gifts" onLoad={() => void readGifts(date.id, { isByPerson: true })} />
         {isUpToDate(reading) && known.length === 0 && <div className="gv-muted" style={SMALL}>No gifts noted yet.</div>}
         {known.map((one) => giftRow(date, one))}
         <GiftFields draft={gift} onChange={setGift} />
@@ -277,7 +277,7 @@ export function DatesPage({ client, isConnected, changes, unsaved, onNotify, onM
     const draft = editedPlan?.id === id ? editedPlan.draft : undefined;
     const problem = draft && planProblem(draft);
     return (
-      <EntryRow
+      <EditableRow
         key={id}
         id={id}
         name={title}
@@ -297,13 +297,13 @@ export function DatesPage({ client, isConnected, changes, unsaved, onNotify, onM
         <strong style={PLAIN}>{title}</strong>
         <div>{[planDays(plan), destination].filter(Boolean).join(' · ')}</div>
         <Notes of={id} text={notes} />
-      </EntryRow>
+      </EditableRow>
     );
   };
 
   return (
     <>
-      <ReadingLine reading={readings['dates']} what="The dates" onLoad={() => void readDates({ isByPerson: true })} />
+      <LoadStatusLine reading={readings['dates']} what="The dates" onLoad={() => void readDates({ isByPerson: true })} />
       <div className="gv-dest-grid">
         <div className="gv-card">
           <strong>New Date</strong>

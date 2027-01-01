@@ -4,7 +4,7 @@
  */
 import { hasCardNumber } from './card-data.ts';
 import { stripInvisibleFormatChars } from './money.ts';
-import type { BankPlace, SentOrder } from './order-answer.ts';
+import type { BankPlace, SentOrder } from './order-result.ts';
 
 export interface BankCheck {
   readonly order: SentOrder;

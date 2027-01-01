@@ -1,7 +1,7 @@
 export * from './batteries.ts';
 export * from './chromium-launcher.ts';
 export * from './order-submission.ts';
-export type { SavedTexts } from './saved-texts.ts';
+export type { SavedTexts } from './saved-credentials.ts';
 export * from './secret-fill.ts';
 export * from './snapshot.ts';
 export {

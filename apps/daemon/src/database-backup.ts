@@ -5,9 +5,9 @@ import { copyFile, open } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { cloneFile, freeSpaceIn, freeText, isDiskFull, sizeText, syncDirectoryBestEffort, whyDiskFull, whyNoRoom, writeFileAtomic } from '@goodvibes/sandbox';
 import type { UndoReason } from './boot-rollback.ts';
-import { putDatabaseBack, removeDatabaseBackup, type PutBack } from './kept-database.ts';
-import type { KnownDatabase } from './known-databases.ts';
-import { normalizeVersion } from './program-places.ts';
+import { putDatabaseBack, removeDatabaseBackup, type PutBack } from './database-downgrade.ts';
+import type { KnownDatabase } from './database-registry.ts';
+import { normalizeVersion } from './release-folders.ts';
 
 export interface DatabaseBackupMeta {
   readonly fromVersion: string;

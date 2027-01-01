@@ -5,10 +5,10 @@ import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime'
 import {
   lastTryLine, MEASURED_TIMES, MEASUREMENT_WORDS as WORDS, measurementsFileName, saveSending, sendingAsTyped, sendNow, sentLine, type SendingStatus,
 } from '@goodvibes/client-runtime/measurements';
-import { usePlaceState } from '../lib/page-place.ts';
+import { usePlaceState } from '../lib/page-state.ts';
 import { savedAs } from '../lib/save-file.ts';
 import { quietly } from '../lib/step-up-rpc.ts';
-import { useAct } from '../lib/use-act.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field, KeyField, WARNING } from './FormField.tsx';
 import { Switch } from './ProgramAccountForm.tsx';

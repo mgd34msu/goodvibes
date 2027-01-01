@@ -1073,7 +1073,7 @@ export class CliMultiHostController {
       // Its key stays when it removes this computer, and that would be told anew at every start
       && !(isFromVariable(host) && host.serviceId === undefined));
     if (hosts.length === 0) return;
-    const { askIfRemoved } = await import('@goodvibes/client-runtime/ask-removed');
+    const { askIfRemoved } = await import('@goodvibes/client-runtime/device-removal-check');
     await Promise.all(hosts.map(async (host) => {
       const access = await readHostAccess(dataDir, host).catch(() => undefined);
       const token = access?.token;

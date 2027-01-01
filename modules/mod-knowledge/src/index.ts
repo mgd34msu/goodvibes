@@ -29,7 +29,7 @@ import { doInSteps, Pace } from '@goodvibes/sandbox';
 import { hasSignInName, isSameWithoutSigns, normalizeAlias } from './alias.ts';
 import { connectionsOf, edgesOf, relationOf, type KnowledgeConnections, type KnowledgeEdgeRow } from './connections.ts';
 import { MOD_KNOWLEDGE_MIGRATIONS } from './migrations.ts';
-import { moveSavedTasks, type SavedTask } from './saved-tasks.ts';
+import { moveSavedTasks, type SavedTask } from './legacy-task-migration.ts';
 import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import {
   type CloseEntry,

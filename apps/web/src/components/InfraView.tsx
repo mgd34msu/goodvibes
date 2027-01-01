@@ -3,7 +3,7 @@ import { Suspense } from 'react';
 import { Cloud, Globe, KeyRound, Link2, Mic, Network, Server, Terminal } from 'lucide-react';
 import type { ClientRuntimeState } from '@goodvibes/client-runtime';
 import { lazy } from '../lib/lazy-part.ts';
-import { usePlaceState } from '../lib/page-place.ts';
+import { usePlaceState } from '../lib/page-state.ts';
 import type { Machine } from '../lib/pooled-machines.ts';
 import { pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import type { ScreenPart } from '../lib/use-client-calls.ts';

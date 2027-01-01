@@ -9,11 +9,11 @@ const partFiles: Plugin = {
   enforce: 'pre',
   load: {
     filter: { id: /^\0vite\/preload-helper\.js$/ },
-    handler: () => `export { importPart as __vitePreload } from ${JSON.stringify(fileURLToPath(new URL('src/lib/part-files.ts', import.meta.url)))};`,
+    handler: () => `export { importPart as __vitePreload } from ${JSON.stringify(fileURLToPath(new URL('src/lib/chunk-loader.ts', import.meta.url)))};`,
   },
 };
 
-/** The names of all files, for `src/lib/keep-parts.ts`. */
+/** The names of all files, for `src/lib/offline-parts.ts`. */
 const fileList: Plugin = {
   name: 'goodvibes:file-list',
   apply: 'build',

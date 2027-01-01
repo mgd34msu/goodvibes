@@ -23,7 +23,7 @@ import {
   type ModelOption,
 } from '@goodvibes/driver-core';
 import { readBoundedJsonStrict, readBoundedTextStrict } from '@goodvibes/sandbox';
-import { markOf } from './own-messages.ts';
+import { markOf } from './message-ownership.ts';
 
 export type OpenCodeControlFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 

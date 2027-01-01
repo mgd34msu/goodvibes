@@ -14,7 +14,7 @@ import {
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import { Pace } from '@goodvibes/sandbox';
-import { addedIn, positionOf } from './added-turns.ts';
+import { addedIn, positionOf } from './external-turns.ts';
 import { record, records, time, words, type Json } from './fields.ts';
 import type { MuseSubprocessLike } from './index.ts';
 import { sentIn } from './stored-files.ts';

@@ -1,7 +1,7 @@
 /** Installing and updating outside programs from a client: what is there, and how a running job goes on. */
 import { fileSizeText } from '@goodvibes/contracts';
 import type { DriverId, ProgramSetup, ProgramSetupJob } from '@goodvibes/contracts/programs';
-import { formatRunning } from './call-times.ts';
+import { formatRunning } from './duration-format.ts';
 import type { ProgramRpcCall } from './program-models.ts';
 
 const LOOK_EVERY_MS = 1_500;

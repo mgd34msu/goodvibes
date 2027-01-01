@@ -2,7 +2,7 @@
 import { olderMailLines, whyNotDone, type MailOnServer, type OlderMailLine } from '@goodvibes/client-runtime';
 import { clockFormat, DATE_LANGUAGE, fileSizeText, firstChars, mailRemarks, mailTextWithFiles, type MailState } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
-import { rowsInView, type RowsView } from '../paged-rows.ts';
+import { rowsInView, type RowsView } from '../paged-list.ts';
 import {
   beginModal,
   clipText,
@@ -21,7 +21,7 @@ import {
   type KitRow,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
-import { longTextRows } from './long-rows.ts';
+import { longTextRows } from './large-text-rows.ts';
 
 export const MAIL_FOLDERS = [
   { id: 'inbox', name: 'Inbox', whenEmpty: 'No received mail yet. Email accounts are connected under Mailboxes.' },

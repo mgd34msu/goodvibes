@@ -3,7 +3,7 @@
  * that GoodVibes here or on another computer gave out. With what both apps say about it.
  */
 import { fileSizeText } from '@goodvibes/contracts';
-import { sendInPieces, type Arrived, type Caller, type FileAtHand, type LargeFileHooks } from './large-files.ts';
+import { sendInPieces, type Arrived, type Caller, type FileAtHand, type LargeFileHooks } from './chunked-file-transfer.ts';
 import type { ProgramRpcCall } from './program-models.ts';
 import { isUnknownMethod, newIdempotencyKey } from './rpc-error.ts';
 

@@ -39,9 +39,9 @@
       "types": "./src/safe-pages.ts",
       "default": "./src/safe-pages.ts"
     },
-    "./whole-files": {
-      "types": "./src/whole-files.ts",
-      "default": "./src/whole-files.ts"
+    "./atomic-files": {
+      "types": "./src/atomic-files.ts",
+      "default": "./src/atomic-files.ts"
     }
   },
   "dependencies": {

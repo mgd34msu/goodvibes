@@ -2,8 +2,8 @@
 import { createHash } from 'node:crypto';
 import { ASSISTANT_CHAT_ID, type AssistantMachines, type RpcCall } from '@goodvibes/contracts';
 import type { EventSink, PlaceOfCall } from '@goodvibes/kernel';
-import { addPiece, FilePieceSchema } from './arriving-files.ts';
-import { messageIn } from './passed-messages.ts';
+import { addPiece, FilePieceSchema } from './file-upload-chunks.ts';
+import { messageIn } from './assistant-message-relay.ts';
 
 /** Those that change the chat they name, or what it does. */
 const CHANGES_CHAT: ReadonlySet<string> = new Set([

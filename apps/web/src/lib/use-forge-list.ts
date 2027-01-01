@@ -1,8 +1,8 @@
 import { useMemo, useSyncExternalStore } from 'react';
 import { whyNotLoaded, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { eachListPage, type ListPage } from '@goodvibes/contracts/paged-list';
-import { isPasskeyMissing, sayingAwaited, type Asker } from './asking-in-turn.ts';
-import { readingAfter, readingWhile, type Reading, type WhyRead } from './readings.ts';
+import { isPasskeyMissing, sayingAwaited, type Asker } from './sequential-passkey.ts';
+import { readingAfter, readingWhile, type Reading, type WhyRead } from './use-readings.ts';
 import { unwrapStepUpRawClient } from './step-up-rpc.ts';
 
 interface ShownForgeList<T> {

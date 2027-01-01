@@ -1,7 +1,7 @@
 import { nameOfProgram, SECRET_WANTED, secretPromptIn, stateWords } from '@goodvibes/client-runtime';
 import { DATE_LANGUAGE, firstChars, type OneUseSecretPromptRecord } from '@goodvibes/contracts';
 import { ASSISTANT_NAME } from '@goodvibes/contracts/assistant-calls';
-import { START_AGAIN } from '@goodvibes/contracts/failed-modules';
+import { START_AGAIN } from '@goodvibes/contracts/module-start-failures';
 import { foldSearchText } from '@goodvibes/contracts/search-text';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { PickerItem } from '../palette.ts';

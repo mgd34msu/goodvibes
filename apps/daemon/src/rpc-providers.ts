@@ -66,7 +66,7 @@ import {
 } from './auth-principals.ts';
 import type { ActiveSubscriptionFlow, DaemonContext, McpConnectConfig, McpServerConnectionState } from './daemon-context.ts';
 import { savedMcpFolder } from './daemon-migrations.ts';
-import { isInEnvironment } from './keys-in-environment.ts';
+import { isInEnvironment } from './environment-keys.ts';
 import { shownKey, shownNames, shownVariables } from './mcp-keys.ts';
 import {
   endPendingMcpSignIns,
@@ -89,8 +89,8 @@ import {
   sanitizeRenderedPanelForRpc,
 } from './rpc-plugin-admin.ts';
 import { registerRunningHooksRpcs } from './running-hooks.ts';
-import { saveWithKeys } from './save-with-keys.ts';
-import { projectFolderFor } from './work-project.ts';
+import { saveWithKeys } from './transactional-key-save.ts';
+import { projectFolderFor } from './folder-project-lookup.ts';
 
 const MAX_SUBSCRIPTION_FLOWS = 64;
 const TERMINAL_SUBSCRIPTION_FLOW_RETENTION_MS = 5 * 60 * 1000;

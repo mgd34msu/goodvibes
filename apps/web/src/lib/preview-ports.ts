@@ -5,7 +5,7 @@
 import { isRefused, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { followDesktopPreviewWindow } from './desktop-actions.ts';
 import { invokeTauri } from './desktop-bridge.ts';
-import { letIn, type OpenedPreview, type PreviewNotReachedError } from './preview-from-elsewhere.ts';
+import { letIn, type OpenedPreview, type PreviewNotReachedError } from './remote-preview.ts';
 import { PreviewLine } from './preview-line.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
 

@@ -9,11 +9,11 @@
 import { z } from 'zod';
 import { unrefTimer } from '@goodvibes/contracts';
 import { MAX_LIST_PAGE_BYTES, readBoundedJsonStrict, readBoundedTextStream } from '@goodvibes/sandbox';
-import { isMarkedInDiscord, isMarkedInSlack, isSignature, markedOnNtfy, type ServiceCall } from './answer-marks.ts';
-import { slackSaid, type Said } from './arrived-files.ts';
+import { isMarkedInDiscord, isMarkedInSlack, isSignature, markedOnNtfy, type ServiceCall } from './answer-claims.ts';
+import { slackSaid, type Said } from './incoming-files.ts';
 import { discordMessageOf } from './discord-gateway.ts';
-import { isDroppedInbound } from './own-accounts.ts';
-import { refusalOf, refusalSaid, SLACK_FOR_NOW } from './refusals.ts';
+import { isDroppedInbound } from './allowed-accounts.ts';
+import { refusalOf, refusalSaid, SLACK_FOR_NOW } from './channel-errors.ts';
 import { MAX_NTFY_LINE_BUFFER_CHARS, NTFY_SELF_TAG } from './whatsapp-ntfy.ts';
 
 export interface WrittenMessage {

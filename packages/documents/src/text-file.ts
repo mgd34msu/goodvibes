@@ -7,7 +7,7 @@ import { endThread, freeSpaceIn, freeText, KeptInMemory, sizeText, startThread, 
 import { isArchive } from './archive.ts';
 import { officeKindOf } from './office-text.ts';
 import type { OfficeTextAnswer, OfficeTextRequest } from './office-text-worker-entry.ts';
-import { unfinishedPath } from './whole-files.ts';
+import { unfinishedPath } from './atomic-files.ts';
 
 /** A file of any size is read as long as something comes. After this long without a sign the thread hangs. */
 const SILENT_MS = 60_000;

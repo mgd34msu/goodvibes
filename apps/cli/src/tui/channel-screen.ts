@@ -38,7 +38,7 @@ import {
 } from './modal-keys/loaders.ts';
 import { dayOrTime, oneLine } from './modals/mail.ts';
 import { doneNotice, failedNotice } from './modals/notice.ts';
-import { PagedRows, type RowsView } from './paged-rows.ts';
+import { PagedRows, type RowsView } from './paged-list.ts';
 import {
   escapeOnPage,
   pagesOnScreen,

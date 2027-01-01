@@ -2,7 +2,7 @@
 import { useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { ListedAgentModel } from '@goodvibes/contracts/agent-models';
-import { useReadingByItself, useReadings, type Reading, type WhyRead } from './readings.ts';
+import { useReadingByItself, useReadings, type Reading, type WhyRead } from './use-readings.ts';
 import { mayDoEverything, useRights } from './rights.ts';
 
 const NONE: readonly ListedAgentModel[] = [];

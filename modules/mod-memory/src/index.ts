@@ -26,8 +26,8 @@ import {
   memoryReviewPriorityBattery,
   memorySearchRerankBattery,
 } from './batteries.ts';
-import { memoryChangeTools } from './change-tools.ts';
-import { compareByMeaning, countWaiting, keepComparison, nextTurn, pairKey, type Comparison } from './comparing.ts';
+import { memoryChangeTools } from './memory-edit-tools.ts';
+import { compareByMeaning, countWaiting, keepComparison, nextTurn, pairKey, type Comparison } from './duplicate-detection.ts';
 import {
   MemoryConsolidationScheduler,
   MemoryUsageTracker,

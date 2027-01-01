@@ -3,8 +3,8 @@ import { firstChars, isCalledAfter, ownNameBeside, unrefTimer } from '@goodvibes
 import { GoodVibesClient } from './client.ts';
 import { askWhyRefused, DeviceRemovedError } from './device-removed.ts';
 import { isLoopbackHostName, normalizeDaemonWsUrl, sameEndpointUrl, whyNobodyThere } from './host-address.ts';
-import { NotReachedError, RELAY_BROKE, SignInRefusedError, SOMETHING_ELSE, StillStartingError, whyNotDone } from './not-reached.ts';
-import { PairingRefusedError, refusedCode } from './pairing-refused.ts';
+import { NotReachedError, RELAY_BROKE, SignInRefusedError, SOMETHING_ELSE, StillStartingError, whyNotDone } from './connection-errors.ts';
+import { PairingRefusedError, refusedCode } from './pairing-errors.ts';
 import { parseRelayPairingPayload } from './relay-client.ts';
 import { redeemPairingCodeOverRelay } from './relay-pair-redeem.ts';
 import { inferRouteKindFromUrl, type ClientRoute, type RouteKind } from './routes.ts';

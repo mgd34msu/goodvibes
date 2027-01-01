@@ -14,7 +14,7 @@ import {
   type ToolOutput,
 } from '@goodvibes/contracts';
 import { hasRoom } from '@goodvibes/sandbox';
-import type { AddedMessages, AddedMessagesQuestion, KnownPosition } from './added-messages.ts';
+import type { AddedMessages, AddedMessagesQuestion, KnownPosition } from './external-messages.ts';
 
 export interface StoredConversationPage {
   readonly conversations: readonly ProgramConversation[];

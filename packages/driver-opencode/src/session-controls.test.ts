@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { OpenCodeAgentDriver } from './index.ts';
 import type { OpenCodeServer } from './session-controls.ts';
-import { takeBack } from './take-back.ts';
+import { takeBack } from './rewind.ts';
 
 describe('OpenCodeAgentDriver steer and rewind', () => {
   test('takes back a message and what came after it, the newest first, but nothing the user wrote in OpenCode', async () => {

@@ -12,12 +12,12 @@ import {
   type UndeliveredMessage,
   type WaitingMessages,
 } from '@goodvibes/client-runtime';
-import { isRead, isUpToDate, useListReading } from '../lib/readings.ts';
+import { isRead, isUpToDate, useListReading } from '../lib/use-readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
-import { ListEnd } from './ListEnd.tsx';
-import { LongText } from './LongText.tsx';
+import { LoadMore } from './LoadMore.tsx';
+import { ExpandableText } from './ExpandableText.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 const TEXT_CHARS = 160;
 
@@ -48,12 +48,12 @@ function WaitingList<T extends { readonly id: string }>({ waiting: { list, readi
 }) {
   return (
     <>
-      <ReadingLine reading={reading} what="The messages" onLoad={load} />
+      <LoadStatusLine reading={reading} what="The messages" onLoad={load} />
       {isUpToDate(reading) && list.total === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>{whenNone}</div>}
       {list.total > 0 && (
         <div className="gv-long-list" style={{ maxHeight: 420 }}>
           {list.items.map((item) => <div key={item.id} data-row={item.id}>{children(item)}</div>)}
-          <ListEnd shown={list.items.length} hasMore={list.hasMore} onMore={list.loadMore} />
+          <LoadMore shown={list.items.length} hasMore={list.hasMore} onMore={list.loadMore} />
         </div>
       )}
     </>
@@ -92,7 +92,7 @@ export function MessagesOfBackup(props: PanelProps) {
         {(message) => (
           <div style={{ fontSize: 12 }}>
             <strong>{channelName(message.channelId)}</strong> · {message.sender} · <span className="gv-muted">{new Date(message.createdAt).toLocaleString()}</span>
-            <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: '4px 0' }}><LongText id={`message ${message.id}`} text={message.text} chars={TEXT_CHARS} /></div>
+            <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: '4px 0' }}><ExpandableText id={`message ${message.id}`} text={message.text} chars={TEXT_CHARS} /></div>
             <div className="gv-row" style={{ gap: 4 }}>
               <button type="button" className="gv-btn gv-btn-accent" onClick={() => decide(message, 'approved')}>Answer It</button>
               <button type="button" className="gv-btn" onClick={() => decide(message, 'denied')}>Remove</button>
@@ -121,7 +121,7 @@ export function UnknownSenderMessages(props: PanelProps) {
           <div className="gv-row-between" style={{ gap: 8, fontSize: 12 }}>
             <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
               <strong>From {message.sender}</strong> · {channelName(message.channelId)} · <span className="gv-muted">{new Date(message.createdAt).toLocaleString()}</span>
-              <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><LongText id={`message ${message.id}`} text={message.text} chars={TEXT_CHARS} /></div>
+              <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><ExpandableText id={`message ${message.id}`} text={message.text} chars={TEXT_CHARS} /></div>
             </div>
             <div className="gv-row" style={{ gap: 4, flexShrink: 0 }}>
               <button type="button" className="gv-btn gv-btn-accent" onClick={() => decide(message, 'approved')}>Approve</button>
@@ -165,7 +165,7 @@ export function UndeliveredMessages(props: PanelProps) {
             <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
               <strong>{channelName(message.channelId)}</strong> · <span className="gv-muted">{message.originalTarget && `${message.originalTarget} · `}{new Date(message.createdAt).toLocaleString()}</span>
               <div>{message.errorReason}</div>
-              <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><LongText id={`message ${message.id}`} text={message.text} chars={TEXT_CHARS} /></div>
+              <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><ExpandableText id={`message ${message.id}`} text={message.text} chars={TEXT_CHARS} /></div>
             </div>
             <div className="gv-row" style={{ gap: 4, flexShrink: 0 }}>
               <button type="button" className="gv-btn gv-btn-accent" onClick={() => sendAgain(message)}>Send Again</button>

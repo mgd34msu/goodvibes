@@ -1,6 +1,6 @@
 /** The text of an Office file as Markdown, for a model that cannot open the file itself. It comes piece by piece. */
 import { Archive, DamagedDocument, type ArchiveOptions, type FileParts } from './archive.ts';
-import { blockText, type DocxBlock } from './blocks.ts';
+import { blockText, type DocxBlock } from './docx-blocks.ts';
 import { noteText, pptxSlides, WordFile, Workbook, type OfficeKind, type PptxSlide, type SheetRow } from './office.ts';
 
 /** The first rows of a sheet say how wide its table is. */

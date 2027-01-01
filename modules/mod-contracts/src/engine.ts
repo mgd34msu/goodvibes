@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { firstChars, type ListPage } from '@goodvibes/contracts';
 import { onceAfterImport, runSchemaMigrations } from '@goodvibes/kernel';
-import { canGoOn } from './after-restart.ts';
+import { canGoOn } from './attempt-resume.ts';
 import { MOD_CONTRACTS_MIGRATIONS } from './migrations.ts';
 import { allAttempts, attemptsPage, contractsPage } from './pages.ts';
 import {
@@ -64,7 +64,7 @@ import {
   type ContractVerificationHost,
 } from './verification.ts';
 import { assertInOrder } from './task-order.ts';
-import { assertNotOver, CHANGED_WHILE_CHECKED, noSuchContract, OTHER_FOLDER, PROJECT_GONE } from './words.ts';
+import { assertNotOver, CHANGED_WHILE_CHECKED, noSuchContract, OTHER_FOLDER, PROJECT_GONE } from './contract-messages.ts';
 
 export class ContractEngine {
   private readonly pendingSessionPatches = new Map<string, BufferedSessionPatch>();

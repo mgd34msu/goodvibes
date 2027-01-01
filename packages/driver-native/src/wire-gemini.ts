@@ -8,12 +8,12 @@ import {
   type CoreToolDefinition,
 } from '@goodvibes/tools-core';
 import { encodeSafePathSegment } from './cloud-auth.ts';
-import { budgetFor, isLevelRefused, nearestLevel, type AskedLevel, type ListedThinking, type ThinkingLevel } from './listed-thinking.ts';
+import { budgetFor, isLevelRefused, nearestLevel, type AskedLevel, type ListedThinking, type ThinkingLevel } from './thinking-capabilities.ts';
 import type { GeminiExplicitCacheManager } from './prompt-cache.ts';
-import { endOfAnswer, reasonInWords, StoppedByRules } from './answer-end.ts';
+import { endOfAnswer, reasonInWords, StoppedByRules } from './answer-end-reason.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
-import { isWishRefused, SentSampling, wishFor, type WishedFields } from './wished-fields.ts';
+import { isWishRefused, SentSampling, wishFor, type WishedFields } from './sampling-options.ts';
 import {
   asRecord,
   classifyResponseStream,

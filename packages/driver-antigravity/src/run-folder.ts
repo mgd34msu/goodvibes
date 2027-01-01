@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync
 import { basename, dirname, join } from 'node:path';
 import type { AcpSubprocessLike } from '@goodvibes/driver-acp';
 import { isMakerRunning, openFolder, type HeldFolder } from '@goodvibes/sandbox';
-import { isMissing, isNoFolder } from './own-folder.ts';
+import { isMissing, isNoFolder } from './managed-folders.ts';
 
 const FOLDER_PREFIX = 'agy-';
 

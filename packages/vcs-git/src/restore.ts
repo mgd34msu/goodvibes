@@ -3,18 +3,18 @@ import { CHECKPOINT_IS_GONE, type CheckpointRecord } from '@goodvibes/contracts'
 import { assertSafeWorkspaceDir, makeWorkFolder, Pace, removeTreeSync } from '@goodvibes/sandbox';
 import { findFilesToKeep, findIgnoredNow, foldersOf, foldersOfAll, nameTogether, readCheckpoint } from './checkpoint-notes.ts';
 import { createSafetyCheckpoint, isAtOrIn, storeFiles, type StoredFiles } from './checkpoints.ts';
-import { compareWithCheckpoint, findOthers, hashSizeOf, putFilesBack, type OwnBytes, type Worktree } from './exact-files.ts';
+import { compareWithCheckpoint, findOthers, hashSizeOf, putFilesBack, type OwnBytes, type Worktree } from './raw-file-blobs.ts';
 import { folderOf, isSafeName, look, nameText, placeOf, textName } from './file-names.ts';
-import { closedNamesIn } from './git-runs.ts';
+import { closedNamesIn } from './git-runner.ts';
 import { discoverRepoLayout } from './hardening.ts';
-import { HeldFiles } from './held-files.ts';
+import { HeldFiles } from './file-handles.ts';
 import {
   pickContainment, SingleRepoRestoreRollbackError, type KeepSafetyCheckpoints, type RollbackSyncResult,
   type VcsContainmentOptions,
 } from './index.ts';
 import { createFolderLookup, createNestedRepositoryLookup, entriesOf, findRepositoriesBelow } from './nested-repositories.ts';
 import { findInIndex, findInTree, FOLDER, SUBMODULE } from './tree-files.ts';
-import { whenAllEnded } from './when-all-ended.ts';
+import { whenAllEnded } from './all-settled.ts';
 
 const COMMIT_SHA_RE = /^[0-9a-f]{7,64}$/i;
 

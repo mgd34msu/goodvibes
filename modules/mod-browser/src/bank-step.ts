@@ -3,8 +3,8 @@ import { UserHasBrowserError } from './browser-views.ts';
 import { noteNewName } from './controller-actions.ts';
 import type { BrowserControllerHost } from './controller-host.ts';
 import { isFrameSeen } from './frames.ts';
-import { PageHeldError } from './held-page.ts';
-import { PageBoxOpenError } from './page-box.ts';
+import { PageHeldError } from './page-hold-guard.ts';
+import { PageBoxOpenError } from './page-dialog.ts';
 import { FIND_ELEMENT_DEEP_HELPER, NAME_NOW_HELPER, SEEN_HELPER } from './snapshot.ts';
 import { parsePinnedHttpsOrigin } from './url-guard.ts';
 

@@ -1,6 +1,6 @@
 /** Something on the list of the assistant while a person writes it, for both apps. */
 import type { AssistantItem, SaveItem } from '@goodvibes/contracts';
-import { dueAt } from './assistant-words.ts';
+import { dueAt } from './assistant-text.ts';
 
 export interface ItemDraft {
   readonly title: string;

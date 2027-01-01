@@ -72,10 +72,10 @@ const AFTER_THE_END = `ExecStopPost=-/bin/sh -c '${SCRIPT_AFTER_THE_END.trim().r
 /** The program that runs now is a file of its own, or part of a checkout. */
 function lineAfterTheEnd(): string {
   const isRelease = import.meta.dir.startsWith('/$bunfs/');
-  // `whole-checkout.ts` says what the arguments are for. It is not loaded here, since it would finish an update first.
+  // `checkout-integrity.ts` says what the arguments are for. It is not loaded here, since it would finish an update first.
   const words = isRelease
     ? [process.execPath]
-    : [process.execPath, '--config=/dev/null', '--no-env-file', '--tsconfig-override=/dev', join(import.meta.dir, 'after-a-crash.ts')];
+    : [process.execPath, '--config=/dev/null', '--no-env-file', '--tsconfig-override=/dev', join(import.meta.dir, 'crash-restart-entry.ts')];
   return AFTER_THE_END + systemdCommand(words);
 }
 

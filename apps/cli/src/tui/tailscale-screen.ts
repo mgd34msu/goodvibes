@@ -18,7 +18,7 @@ import {
 } from '@goodvibes/client-runtime/tailscale';
 import { unrefTimer } from '@goodvibes/contracts';
 import { failedNotice } from './modals/notice.ts';
-import { askFirst, copyText, headed, switchedOff } from './page-parts.ts';
+import { askFirst, copyText, headed, switchedOff } from './page-components.ts';
 import { PagesScreen, type ChangeKind, type View as PagesView } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 

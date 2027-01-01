@@ -45,8 +45,8 @@ import {
   STOPPED_STARTING,
   UNLOADED,
   WAITS_FOR_ANSWER,
-} from './not-running.ts';
-import { forgetRan, keptVersion, noteRuns } from './ran-last.ts';
+} from './not-running-reasons.ts';
+import { forgetRan, keptVersion, noteRuns } from './last-run-version.ts';
 import {
   clampPluginToolRiskClass,
   isPluginEventSubscriptionAllowed,
@@ -115,7 +115,7 @@ import {
   type CapturedPluginDirectorySnapshot,
   type PluginTrustTier,
 } from './trust.ts';
-import type { ValuesInMemory } from './values-in-memory.ts';
+import type { ValuesInMemory } from './memory-storage.ts';
 import {
   normalizePluginWorkspaceRoot,
   runWithPluginWorkspaceRoot,

@@ -8,7 +8,7 @@ import { openCalendarScreen } from './calendar-screen.ts';
 import { openMailboxes } from './mailboxes.ts';
 import type { Field, Row as PagesRow, View as PagesView } from './pages.ts';
 import type { TuiSessionState } from './tui-state.ts';
-import { openWatchedChecks } from './watched-checks-screen.ts';
+import { openWatchedChecks } from './ci-watch-screen.ts';
 
 type Row = PagesRow<unknown>;
 type View = PagesView<unknown>;

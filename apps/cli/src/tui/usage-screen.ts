@@ -18,7 +18,7 @@ import {
 } from './modals/usage.ts';
 import { openChat } from './open-chat.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
-import { pressedInLine } from './typed-line.ts';
+import { pressedInLine } from './text-input-line.ts';
 
 type UsageModal = Extract<ActiveWorkspaceModal, { kind: 'usage' }>;
 

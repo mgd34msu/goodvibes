@@ -1,9 +1,9 @@
 /** Which model answers in calls, as pages of the terminal app: for each program its model and how much it thinks. */
 import { modelOptionsView } from '@goodvibes/client-runtime';
-import { answeringLine, effortAsOption, otherAnswer, PART_WORDS as WORDS, type AnsweringProgram } from '@goodvibes/client-runtime/voice-parts';
+import { answeringLine, effortAsOption, otherAnswer, PART_WORDS as WORDS, type AnsweringProgram } from '@goodvibes/client-runtime/voice-pipeline';
 import { REASONING_CHOICES, THINKING_OPTION, type AnsweringModels, type ProgramRef } from '@goodvibes/contracts';
 import { ModelPages } from './model-page.ts';
-import { headed } from './page-parts.ts';
+import { headed } from './page-components.ts';
 import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import type { TuiSessionState } from './tui-state.ts';
 

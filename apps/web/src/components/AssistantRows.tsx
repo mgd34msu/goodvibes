@@ -2,9 +2,9 @@
 import type { ReactNode } from 'react';
 import { aboutLine, canOpenAbout, clockTime, openAboutLabel } from '@goodvibes/client-runtime';
 import type { AssistantAbout, Happened, MessageRecord } from '@goodvibes/contracts';
-import { useAssistant } from '../lib/assistant-here.ts';
+import { useAssistant } from '../lib/assistant-state.ts';
 import { AssistantFace } from './AssistantFace.tsx';
-import { FromHere } from './OwnTurnRow.tsx';
+import { FromHere } from './UnpromptedTurnRow.tsx';
 
 /** At its messages, where other chats have the sign of GoodVibes. */
 export function ChatFace() {

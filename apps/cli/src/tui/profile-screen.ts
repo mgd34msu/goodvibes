@@ -8,7 +8,7 @@ import { linkAddress, linkName } from '@goodvibes/contracts/owner-profile';
 import { terminalTimeZone } from '../usage-text.ts';
 import { withModule } from './modal-keys/loaders.ts';
 import { CHART_SHADES } from './modals/pages.ts';
-import { headed, openInBrowser } from './page-parts.ts';
+import { headed, openInBrowser } from './page-components.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { computeModalFrameLayout } from './surface-kit.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';

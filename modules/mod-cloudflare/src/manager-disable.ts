@@ -1,5 +1,5 @@
 import { redactLocalText } from '@goodvibes/redaction';
-import { type BegunKind, describeBegun, isEarlierKey, removeBegun } from './begun.ts';
+import { type BegunKind, describeBegun, isEarlierKey, removeBegun } from './pending-resources.ts';
 import { withCatchAllRule, type CloudflareApiClient } from './client.ts';
 import {
   ACCESS_APP_NAME,
@@ -13,7 +13,7 @@ import {
   DEFAULT_CLOUDFLARE_CONFIG,
   WORKER_OPERATOR_TOKEN_SECRET,
 } from './constants.ts';
-import { deleteEarlierKey, earlierKeys, isStillThere, valueNameOf } from './earlier-keys.ts';
+import { deleteEarlierKey, earlierKeys, isStillThere, valueNameOf } from './stale-tokens.ts';
 import { cleanString, normalizeHostname, shownHostname } from './hostnames.ts';
 import {
   buildTokenResolverContext,

@@ -1,6 +1,6 @@
 /**
  * Finding files and texts on another computer. The program there goes through the same steps as the search on this one,
- * which `search-as-data.ts` of the tools hands to it, so that both find the same and show it the same way.
+ * which `serialized-search.ts` of the tools hands to it, so that both find the same and show it the same way.
  */
 import {
   globAsData,
@@ -17,7 +17,7 @@ import {
   type ToolRunOutput,
 } from '@goodvibes/tools-core';
 import { throughLinks, type JudgedCall } from './ssh-files.ts';
-import { PYTHON_SSH_IGNORED } from './ssh-ignored.ts';
+import { PYTHON_SSH_IGNORED } from './ssh-ignore-rules.ts';
 
 /** The part that runs on the other computer: `file-walk.ts`, `search-in-file.ts`, `text-search.ts` and `pattern-scan.ts` in Python. */
 export const PYTHON_SSH_SEARCH = String.raw`

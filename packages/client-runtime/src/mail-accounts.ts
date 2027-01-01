@@ -1,5 +1,5 @@
 /** The mailboxes the mails come from, and connecting one. */
-import { NO_TOKENS, signInWith, tokensProblem, type AccountTokens } from './account-tokens.ts';
+import { NO_TOKENS, signInWith, tokensProblem, type AccountTokens } from './mail-oauth-fields.ts';
 import type { GoodVibesClient } from './client.ts';
 
 export const MAIL_PROVIDERS = { 'imap-smtp': 'Any mailbox, over IMAP and SMTP', 'gmail-oauth': 'Gmail', 'msgraph-oauth': 'Outlook / Microsoft 365' } as const;

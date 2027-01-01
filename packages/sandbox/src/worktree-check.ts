@@ -4,15 +4,15 @@ import { shortTitle } from '@goodvibes/contracts';
 import { freeMemory } from './free-memory.ts';
 import { readStart } from './fs-safety.ts';
 import { MEMORY_SHARE } from './git-settings.ts';
-import { openFolder, openInPlace, writeAllSync, type HeldFolder } from './held-folder.ts';
-import { KeptWorktree } from './kept-worktree.ts';
+import { openFolder, openInPlace, writeAllSync, type HeldFolder } from './folder-handle.ts';
+import { KeptWorktree } from './worktree-guard.ts';
 import { isInOneOf, isPathAtOrInside, isStandInContentPath, realPath } from './paths.ts';
-import { FolderRights, giveBackMode, isRefused, openForOwner, OWNER, setMode } from './rights.ts';
+import { FolderRights, giveBackMode, isRefused, openForOwner, OWNER, setMode } from './file-permission-repair.ts';
 import { hasChanged, oncePerList, submoduleNow, worktreesOf, type GitFolder, type Submodule, type SubmoduleThen } from './worktree-git.ts';
 
 /**
  * The worktrees of a repository, where nobody can decide for each call of a command what it may do with them: on macOS, on
- * Linux before 5.9, and with Landlock alone. (Elsewhere the helpers do, see `tree-answers.ts`.)
+ * Linux before 5.9, and with Landlock alone. (Elsewhere the helpers do, see `worktree-helper-scripts.ts`.)
  *
  * What can be closed beforehand is: everything of a worktree whose files the command can't change either, and where all others
  * find their repository. The rest is open, because `git worktree add`, `move`, `remove` and `repair` write there. So GoodVibes
@@ -24,7 +24,7 @@ import { hasChanged, oncePerList, submoduleNow, worktreesOf, type GitFolder, typ
  * A worktree that somebody else makes while the command runs can't be closed any more. When a rebase is begun in it that runs a
  * program, nobody can tell who began it. So it stays as it is, and is told.
  *
- * The rights a command has taken away are given back for that (see `rights.ts`). What can't be put right all the same is
+ * The rights a command has taken away are given back for that (see `file-permission-repair.ts`). What can't be put right all the same is
  * said, and tried again before the next command and at the next start of GoodVibes. Until then, no other command takes it
  * for what was there before.
  */

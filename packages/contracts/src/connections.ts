@@ -2,7 +2,7 @@
  * Connections: the proxies and model servers a person added, as the service and its clients see them.
  * Without zod, so the web app's first load stays small.
  */
-import { keyHoldLine, keyHoldReason, type KeyHold } from './key-hold.ts';
+import { keyHoldLine, keyHoldReason, type KeyHold } from './key-availability.ts';
 
 /** The wire formats a connection can speak. */
 export const CONNECTION_FORMATS = ['openai', 'anthropic', 'gemini'] as const;

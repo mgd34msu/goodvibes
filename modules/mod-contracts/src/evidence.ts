@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import { firstChars, lastChars } from '@goodvibes/contracts';
 import type { Candidate, JsonValue } from '@goodvibes/judgment';
 import { assertSafeWorkspaceDir, assertWithinWorkspace, openInPlace } from '@goodvibes/sandbox';
-import { fileChanged, hashWithoutFile, NO_FILES, noHash, noPlainFile, otherContent, outsideOfFolder, tooManyFiles, twoHashes } from './words.ts';
+import { fileChanged, hashWithoutFile, NO_FILES, noHash, noPlainFile, otherContent, outsideOfFolder, tooManyFiles, twoHashes } from './contract-messages.ts';
 
 export type ContractStakes = 'high' | 'critical';
 

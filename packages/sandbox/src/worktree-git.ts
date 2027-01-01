@@ -76,7 +76,7 @@ export const settingsFileOf = (git: GitFolder): string => join(git.path, 'config
  * What a command sees of a writable Git folder. Each folder with something fixed in it is read-only as a whole, and only
  * the folders in it are writable: the protection of a single file would be gone as soon as another program puts a new
  * file in its place, as Git does each time it saves settings. What Git makes beside the fixed files, the helper makes. And
- * what a command does with the other worktrees of the repository goes through the helper as well (see `tree-answers.ts`).
+ * what a command does with the other worktrees of the repository goes through the helper as well (see `worktree-helper-scripts.ts`).
  */
 export function gitFolderView(git: GitFolder): { readonly mounts: readonly Mount[]; readonly watched: readonly WatchedFolder[] } {
   const never = new Map<string, Set<string>>([[git.path, new Set(['worktrees', ...(git.rebase ? [basename(git.rebase)] : [])])]]);

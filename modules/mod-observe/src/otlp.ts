@@ -12,7 +12,7 @@ import {
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
 import { MOD_OBSERVE_WAITING_DDL } from './migrations.ts';
-import { WaitingItems, type Signal, type WaitingItem } from './waiting.ts';
+import { WaitingItems, type Signal, type WaitingItem } from './export-queue.ts';
 
 /** The name of the secret that is sent as the Authorization header. */
 export const OTLP_HEADER_KEY = 'OTEL_EXPORTER_OTLP_AUTH_HEADER';

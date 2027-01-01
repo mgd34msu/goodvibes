@@ -1,5 +1,5 @@
 import { Activity, useLayoutEffect, useRef, type ReactNode } from 'react';
-import { goOnIn } from '../lib/kept-focus.ts';
+import { goOnIn } from '../lib/focus-restore.ts';
 
 /**
  * What stands on one tab of a page, or on one of the pages. It is drawn once the tab is opened, and stays while another one

@@ -1,6 +1,6 @@
 /** What a card with questions says and accepts, for the apps and the service. Without the schemas of `core-records.ts`. */
 import type { ApprovalQuestion, ApprovalRecord } from './core-records.ts';
-import { isTypedAnswer, typedAnswerText } from './typed-answers.ts';
+import { isTypedAnswer, typedAnswerText } from './answer-validation.ts';
 
 /** How many choices a question takes, or what is to be typed, when it says. */
 export function answerLimitText({ minSelections: min, maxSelections: max, typed }: ApprovalQuestion): string | undefined {

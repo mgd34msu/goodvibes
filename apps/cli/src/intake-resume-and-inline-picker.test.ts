@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import type { TurnOutcome } from '@goodvibes/contracts/rpc-parts';
+import type { TurnOutcome } from '@goodvibes/contracts/chunked-rpc';
 import type { AgentDriver, DriverSession } from '@goodvibes/driver-core';
 import { processName } from '@goodvibes/sandbox';
 import { parseCliArgs, runCli } from './cli.ts';

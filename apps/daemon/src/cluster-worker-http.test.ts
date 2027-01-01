@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { z } from 'zod';
-import type { NamedCall } from '@goodvibes/client-runtime/other-service';
+import type { NamedCall } from '@goodvibes/client-runtime/remote-service-call';
 import { defineModule } from '@goodvibes/contracts';
 import { EventSink, ModuleRegistry } from '@goodvibes/kernel';
 import type { ClusterNodeRecord } from '@goodvibes/mod-cluster';

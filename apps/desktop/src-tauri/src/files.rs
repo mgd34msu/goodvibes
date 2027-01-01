@@ -5,7 +5,7 @@ use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::outside;
+use crate::appimage_env;
 
 const FORBIDDEN_SYSTEM_ROOTS: &[&str] = &[
     "/",
@@ -156,7 +156,7 @@ const OPENS_WITHIN: Duration = Duration::from_secs(5);
 pub(crate) fn open_with_system(what: impl AsRef<OsStr>, option: Option<&str>) -> Result<(), String> {
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     let failed = |why: String| format!("This computer did not open it: {opener} {why}");
-    let mut child = outside::command(opener)
+    let mut child = appimage_env::command(opener)
         .args(option)
         .arg(what)
         .stdin(Stdio::null())

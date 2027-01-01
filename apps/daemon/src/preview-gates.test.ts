@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { nextRequest, Pipes, PIPES_NAME_PREFIX, PIPES_PATH } from '@goodvibes/contracts/pipes';
+import { nextRequest, Pipes, PIPES_NAME_PREFIX, PIPES_PATH } from '@goodvibes/contracts/preview-pipes';
 import type { OpenedPreview } from '@goodvibes/preview';
 import { keepUsedPreviewNames } from './preview-addresses.ts';
 import { startDaemon, type RunningDaemon } from './server.ts';

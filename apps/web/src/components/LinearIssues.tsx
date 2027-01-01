@@ -2,16 +2,16 @@
 import { useState } from 'react';
 import { createLinearIssue, LINEAR_SIGN_IN, linearTeamOf, readLinearIssues, type GoodVibesClient, type LinearIssue, type LinearTeam } from '@goodvibes/client-runtime';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
-import { takenOut, useKeptForm, useSending } from '../lib/kept-form.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { takenOut, useKeptForm, useSending } from '../lib/form-draft.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useForgeList } from '../lib/use-forge-list.ts';
 import { useReturns } from '../lib/use-project-remotes.ts';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SignInDetails } from './SignInDetails.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 
 const CHANGED: WhyRead = { isByPerson: true, isChanged: true };
 
@@ -47,7 +47,7 @@ export function LinearIssues({ client, isConnected, hostId, onNotify }: {
 
   if (issues.reading?.isOff) {
     return (
-      <SwitchedOff
+      <ModuleOffNotice
         client={client}
         call={(method, params, options) => client?.call(method, params, options) ?? Promise.resolve()}
         moduleId="tracker-linear"
@@ -55,7 +55,7 @@ export function LinearIssues({ client, isConnected, hostId, onNotify }: {
         onError={tellError}
       >
         Linear is switched off.
-      </SwitchedOff>
+      </ModuleOffNotice>
     );
   }
   const team = linearTeamOf(teams, typed['team']);
@@ -83,7 +83,7 @@ export function LinearIssues({ client, isConnected, hostId, onNotify }: {
           </select>
         )}
         {/* What helps without a sign-in is the form for it, which is open then. */}
-        {issues.reading && <ReadingLine reading={issues.reading} what="The issues" onLoad={isSignInNeeded ? undefined : issues.goOn} />}
+        {issues.reading && <LoadStatusLine reading={issues.reading} what="The issues" onLoad={isSignInNeeded ? undefined : issues.goOn} />}
         <ForgeListRows list={{ ...issues, reading: undefined }} noun="issues" none="There are no issues.">
           {({ identifier, title: name, state, url }) => (
             <button type="button" className="gv-nav-item" onClick={() => void openExternalUrl(url)}>
@@ -103,7 +103,7 @@ export function LinearIssues({ client, isConnected, hostId, onNotify }: {
           }}
         >
           <strong>New Issue on Linear</strong>
-          {!isSignInNeeded && <ReadingLine reading={teamsReading} what="The teams" onLoad={() => void loadTeams({ isByPerson: true })} />}
+          {!isSignInNeeded && <LoadStatusLine reading={teamsReading} what="The teams" onLoad={() => void loadTeams({ isByPerson: true })} />}
           {isUpToDate(teamsReading) && teams.length === 0 && <div className="gv-muted">Linear shows no team for this key.</div>}
           {teams.length > 1 && (
             <select className="gv-select" aria-label="Team of the new issue" value={team?.id ?? ''} onChange={(event) => type(() => ({ team: event.target.value }))}>

@@ -7,23 +7,23 @@ import {
   type CalendarEvent, type Calendars, type CalendarStretch, type EventAnswer, type EventDraft, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { monthFormat } from '@goodvibes/contracts/month-names';
-import type { AskedFor } from '../lib/asked-for.ts';
-import type { Asker } from '../lib/asking-in-turn.ts';
+import type { AskedFor } from '../lib/navigation-target.ts';
+import type { Asker } from '../lib/sequential-passkey.ts';
 import { calendarFiles, saveCalendarFile, useCalendarFile } from '../lib/calendar-file.ts';
 import { firstWeekday } from '../lib/first-weekday.ts';
-import type { OwnChanges } from '../lib/own-changes.ts';
-import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
-import { isRead, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
+import type { OwnChanges } from '../lib/optimistic-changes.ts';
+import { usePlaceState, useTypedRef } from '../lib/page-state.ts';
+import { isRead, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/use-readings.ts';
 import { isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useOnChange, useOnNew } from '../lib/use-on-change.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { EventForm } from './EventForm.tsx';
 import { Field, WARNING } from './FormField.tsx';
-import { ListEnd } from './ListEnd.tsx';
-import { LongText } from './LongText.tsx';
+import { LoadMore } from './LoadMore.tsx';
+import { ExpandableText } from './ExpandableText.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import '../styles/calendar.css';
 
 const NOTES_CHARS = 300;
@@ -255,11 +255,11 @@ export function CalendarEvents({
           <datalist id={invitedId}>
             {ownAddress === undefined && [...new Set(events.flatMap(({ attendees = [] }) => attendees.map(({ email }) => email)))].map((email) => <option key={email} value={email} />)}
           </datalist>
-          {ownerReading && !ownerReading.isOff && <ReadingLine reading={ownerReading} what="Your details" onLoad={onLoadOwner} />}
+          {ownerReading && !ownerReading.isOff && <LoadStatusLine reading={ownerReading} what="Your details" onLoad={onLoadOwner} />}
         </>
       )}
-      <ReadingLine reading={reading} what="The events" onLoad={() => void load()} />
-      {isPartial && isRead(reading) && <ReadingLine reading={restReading} what="More events of this time" onLoad={() => void load()} />}
+      <LoadStatusLine reading={reading} what="The events" onLoad={() => void load()} />
+      {isPartial && isRead(reading) && <LoadStatusLine reading={restReading} what="More events of this time" onLoad={() => void load()} />}
       {notRead.map((missing) => <div key={missing.calendar} role="alert" style={WARNING}>{notReadText(missing)}</div>)}
       {areAllHere && events.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>No events in this time.</div>}
       {/* Another month is shown, or somebody else has moved or deleted it: what is typed stays */}
@@ -318,14 +318,14 @@ export function CalendarEvents({
             </div>
             {ev.notes?.trim() && (
               <div style={{ fontSize: 12, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-                <LongText id={`event ${ev.id}`} text={ev.notes.trim()} chars={NOTES_CHARS} />
+                <ExpandableText id={`event ${ev.id}`} text={ev.notes.trim()} chars={NOTES_CHARS} />
               </div>
             )}
             {changing?.id === ev.id && changeForm}
           </div>
         );
       })}
-      <ListEnd shown={drawn} hasMore={drawn < events.length} onMore={() => setDrawn((n) => n + LIST_PAGE_ROWS)} />
+      <LoadMore shown={drawn} hasMore={drawn < events.length} onMore={() => setDrawn((n) => n + LIST_PAGE_ROWS)} />
       <ConfirmDialog
         open={toDelete !== undefined}
         title={toDelete && eventRepeats(toDelete) ? 'Delete Repeating Event?' : 'Delete Calendar Event?'}

@@ -37,11 +37,11 @@ import {
   whyNotFor,
   type SpeechPart,
   type VoiceParts,
-} from '@goodvibes/client-runtime/voice-parts';
+} from '@goodvibes/client-runtime/voice-pipeline';
 import { speechLanguage, speechLanguageChoices, speechLanguageName, typedSecret, type SpeechVoice, type SpeechVoices } from '@goodvibes/contracts';
 import { openAnsweringScreen } from './answering-screen.ts';
 import { failedNotice } from './modals/notice.ts';
-import { askFirst, headed, switchedOff } from './page-parts.ts';
+import { askFirst, headed, switchedOff } from './page-components.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 import { openVoiceScreen } from './voice-screen.ts';

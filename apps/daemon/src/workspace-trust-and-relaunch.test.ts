@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import type { SpawnOptions } from 'node:child_process';
 import { relaunchDaemonDetached, resolveDaemonRelaunchArgs, stripInheritedSupervisorEnv } from './relaunch.ts';
 import { startDaemon } from './server.ts';
-import { isDaemonSupervised } from './supervised.ts';
+import { isDaemonSupervised } from './supervisor-detection.ts';
 
 describe('daemon protocolVersion /health, workspace trust RPCs, and unsupervised self-relaunch', () => {
   test('isDaemonSupervised detects exact supervisor ownership without false positives from inherited terminal env', () => {

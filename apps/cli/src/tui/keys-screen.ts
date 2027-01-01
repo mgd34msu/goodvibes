@@ -9,7 +9,7 @@ import {
 } from '@goodvibes/client-runtime';
 import { keyInEnvironmentNote, typedSecret, type ListedKeys } from '@goodvibes/contracts';
 import { failedNotice } from './modals/notice.ts';
-import { askFirst, headed } from './page-parts.ts';
+import { askFirst, headed } from './page-components.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 

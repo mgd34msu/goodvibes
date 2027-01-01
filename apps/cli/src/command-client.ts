@@ -1,6 +1,6 @@
 import { GoodVibesClient, StoppedCallError, type GoodVibesClientOptions, type GoodVibesRpcCallOptions } from '@goodvibes/client-runtime';
 import { endAsInterrupted, endProgram, ignoresSignal } from '@goodvibes/sandbox/program-end';
-import { LONG_MS, noteWaiting, stopWaiting } from './waiting-note.ts';
+import { LONG_MS, noteWaiting, stopWaiting } from './command-failure-text.ts';
 
 /** What ends a call, as `onBegun` hands it over. */
 type EndCall = () => Promise<boolean>;

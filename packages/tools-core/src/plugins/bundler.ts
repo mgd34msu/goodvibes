@@ -12,7 +12,7 @@ import {
   SAFE_PLUGIN_CAPABILITIES,
 } from '@goodvibes/plugin-sdk';
 import { realPath } from '@goodvibes/sandbox';
-import { inBackground, isThreadEnding } from '@goodvibes/sandbox/in-thread';
+import { inBackground, isThreadEnding } from '@goodvibes/sandbox/worker-thread-state';
 import {
   addressInStyleSheet,
   isStyleSheetImport,

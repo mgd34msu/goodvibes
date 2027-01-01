@@ -5,7 +5,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { becomePerson, signInFromFile, type AsPerson } from './git-as-person.ts';
+import { becomePerson, signInFromFile, type AsPerson } from './git-host-run.ts';
 import { askForSignIn } from './git-relay.ts';
 import type { PrivateFolder } from './private-folder.ts';
 import { quote } from './shell.ts';

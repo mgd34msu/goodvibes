@@ -929,7 +929,7 @@ export interface PluginTrustRecord {
   readonly ranLast?: RanLastTrust | undefined;
 }
 
-/** The version that ran last, and what it could do. `ran-last.ts` keeps its files when another one is installed over it. */
+/** The version that ran last, and what it could do. `last-run-version.ts` keeps its files when another one is installed over it. */
 export interface RanLastTrust {
   readonly tier: 'limited' | 'trusted';
   readonly contentDigest: string;

@@ -8,9 +8,9 @@ import { join } from 'node:path';
 import { hasOsContainmentBackend } from './backends.ts';
 import { settingsIn } from './git-identity.ts';
 import { askGitWithin, type Shared } from './git-settings.ts';
-import { otherNames, personalSetting, whereTo, type OtherName } from './git-ways.ts';
+import { otherNames, personalSetting, whereTo, type OtherName } from './git-remote-config.ts';
 import { isPathAtOrInside, realPath } from './paths.ts';
-import { placesClosedToCommands } from './project-places.ts';
+import { placesClosedToCommands } from './project-path-guard.ts';
 import { isTrustedFolder, repositoryAround } from './worktree-git.ts';
 
 /** A repository on a server, as the person's Git goes there. */

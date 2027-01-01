@@ -3,8 +3,8 @@
  * closed: it shows that again. With what both apps say about it.
  */
 import type { CalendarNotRead } from './calendar.ts';
-import type { Caller } from './large-files.ts';
-import { whyNotDone } from './not-reached.ts';
+import type { Caller } from './chunked-file-transfer.ts';
+import { whyNotDone } from './connection-errors.ts';
 
 export const CALENDAR_FILE = {
   name: 'goodvibes-calendar.ics',

@@ -9,10 +9,10 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
-import type { Sent } from './outgoing.ts';
-import { whatsAppSaid, type Said } from './arrived-files.ts';
-import { ownAddress, ownDestination } from './own-address.ts';
-import { errorText, listenRefused, LISTEN_SENTENCES, lookedUp, movedText, refusalOf, TokenRefusedError } from './refusals.ts';
+import type { Sent } from './message-delivery.ts';
+import { whatsAppSaid, type Said } from './incoming-files.ts';
+import { ownAddress, ownDestination } from './channel-addresses.ts';
+import { errorText, listenRefused, LISTEN_SENTENCES, lookedUp, movedText, refusalOf, TokenRefusedError } from './channel-errors.ts';
 
 export const MAX_NTFY_LINE_BUFFER_CHARS = 256 * 1024;
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;

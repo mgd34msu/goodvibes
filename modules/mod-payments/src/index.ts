@@ -31,7 +31,7 @@ import {
   type PaymentEntryTransport,
   type PurchaseWindowRecord,
 } from './checkout-flow.ts';
-import type { OrderAnswerTiming } from './order-answer.ts';
+import type { OrderAnswerTiming } from './order-result.ts';
 import { repriceCheckout } from './checkout-repricing.ts';
 import { ExchangeRates } from './exchange-rates.ts';
 import { extractCanonicalHostname, receiverAt, registrableDomain, type CheckoutBrowserEngine, type ShopStep } from './fill-card.ts';
@@ -44,7 +44,7 @@ import {
   stripInvisibleFormatChars,
 } from './money.ts';
 import { isOtherService, receiverOf, sayPageRefused, sayWhoGetsCard, type CardReceiver } from './payment-services.ts';
-import { buysWithoutAnswer, PurchaseWaits, type PurchaseHost } from './purchase-waits.ts';
+import { buysWithoutAnswer, PurchaseWaits, type PurchaseHost } from './purchase-approval.ts';
 import { sharedPayments } from './shared-payments.ts';
 
 export interface TokenizedPaymentProfile {
@@ -2497,4 +2497,4 @@ export * from './checkout-repricing.ts';
 export * from './fill-card.ts';
 export * from './money.ts';
 export * from './payment-services.ts';
-export * from './purchase-waits.ts';
+export * from './purchase-approval.ts';

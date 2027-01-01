@@ -19,7 +19,7 @@ import {
 } from './intake-journal.ts';
 import { handlePluginSubcommand } from './plugin-command.ts';
 import { installSshToolOverrides, parseSshTarget, SshToolShimClient } from './ssh-remote.ts';
-import { PLUGINS_OVER_SSH } from './tui/setting-switches.ts';
+import { PLUGINS_OVER_SSH } from './tui/settings-toggles.ts';
 
 function makeTmpDir(prefix: string): string {
   return realpathSync(mkdtempSync(join(tmpdir(), prefix)));

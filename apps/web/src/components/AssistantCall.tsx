@@ -1,7 +1,7 @@
 /** Calls the assistant, at the top of its chat and its list. */
 import { Phone, PhoneOff } from 'lucide-react';
-import type { AssistantHere } from '../lib/assistant-here.ts';
-import { useCallNow } from '../lib/voice/call-now.ts';
+import type { AssistantHere } from '../lib/assistant-state.ts';
+import { useCallNow } from '../lib/voice/call-state.ts';
 
 export function AssistantCall({ here: { state, name, call } }: { readonly here: AssistantHere }) {
   const now = useCallNow();

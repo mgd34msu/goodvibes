@@ -13,12 +13,12 @@
  */
 import type { SpeechVoices } from '@goodvibes/contracts';
 import { languageName } from '@goodvibes/contracts/text-language';
-import { readTranscript } from '../providers/answers.ts';
+import { readTranscript } from '../providers/speech-response.ts';
 import { audioFilenameForMimeType } from '../providers/cloud-providers.ts';
-import { readSoundInPieces, readWholeSound } from '../providers/pieces.ts';
+import { readSoundInPieces, readWholeSound } from '../providers/audio-stream.ts';
 import { listIn, voicesOfServer } from '../providers/voice-lists.ts';
-import { askNowhere, askShort, isThere } from './asking.ts';
-import type { ServerAt, ServerKind } from './kinds.ts';
+import { askNowhere, askShort, isThere } from './server-probe.ts';
+import type { ServerAt, ServerKind } from './server-kinds.ts';
 import { hearLive, whetherHearsLive } from './realtime.ts';
 
 /** What such servers send when they don't say how many numbers there are in a second. */

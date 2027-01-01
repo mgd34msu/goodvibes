@@ -7,17 +7,17 @@ import {
 } from '@goodvibes/client-runtime';
 import type { AssistantChannel, AssistantLook, AssistantLooksAt } from '@goodvibes/contracts';
 import { ASSISTANT_MODULE, BRIEFING_TIME, FIRST_LOOK } from '@goodvibes/contracts/assistant-calls';
-import { callOf, type Asker } from '../lib/asking-in-turn.ts';
-import type { AssistantHere } from '../lib/assistant-here.ts';
-import { useTypedRef } from '../lib/page-place.ts';
-import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { callOf, type Asker } from '../lib/sequential-passkey.ts';
+import type { AssistantHere } from '../lib/assistant-state.ts';
+import { useTypedRef } from '../lib/page-state.ts';
+import { useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { AssistantFace } from './AssistantFace.tsx';
 import { CalendarSources, withoutSecrets, type TypedCalendarSource } from './CalendarSources.tsx';
 import { EmailAccounts } from './MailSetup.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 import { WatchChecksForm } from './WatchChecksForm.tsx';
 
 const NO_CALL: ProgramRpcCall = async () => undefined;
@@ -54,13 +54,13 @@ export function AssistantAway({ here, client, onNotify, onLeave }: Pick<Assistan
   readonly onLeave?: (() => void) | undefined;
 }) {
   const { tellError } = useClientCalls(client, onNotify);
-  if (here?.begins === 'switchingOn') return <ReadingLine reading={undefined} what="The assistant and its list" />;
+  if (here?.begins === 'switchingOn') return <LoadStatusLine reading={undefined} what="The assistant and its list" />;
   if (here?.begins === 'new') return <NotSetUp onSetUp={() => { onLeave?.(); here.openList(); }} />;
-  if (!here?.reading?.isOff) return <ReadingLine reading={here?.reading} what="The assistant and its list" onLoad={here?.load} />;
+  if (!here?.reading?.isOff) return <LoadStatusLine reading={here?.reading} what="The assistant and its list" onLoad={here?.load} />;
   return (
-    <SwitchedOff client={client} call={client ? callOf(client) : NO_CALL} moduleId={ASSISTANT_MODULE} onOn={here.load} onError={tellError}>
+    <ModuleOffNotice client={client} call={client ? callOf(client) : NO_CALL} moduleId={ASSISTANT_MODULE} onOn={here.load} onError={tellError}>
       {ASSISTANT_WORDS.isOff}
-    </SwitchedOff>
+    </ModuleOffNotice>
   );
 }
 
@@ -221,7 +221,7 @@ export function LooksAt({ chosen, onChange, ...page }: AssistantPart & { readonl
   };
   return (
     <>
-      <ReadingLine reading={readings['sources']} what="Your accounts" onLoad={() => void read({ isByPerson: true })} />
+      <LoadStatusLine reading={readings['sources']} what="Your accounts" onLoad={() => void read({ isByPerson: true })} />
       {lookedAtParts(sources).map((one) => {
         const { part, name, text, offModule, connect } = one;
         const isOn = chosen[part] && offModule === undefined;

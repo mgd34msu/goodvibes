@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { firstChars } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { openInPlace } from '@goodvibes/sandbox';
-import { placeBehindLinks } from '../behind-links.ts';
+import { placeBehindLinks } from '../symlink-paths.ts';
 import { contentAt } from '../file-content.ts';
 import { readableFileText } from '../file-text.ts';
 import { IGNORE_LISTS } from '../ignored-files.ts';
@@ -19,9 +19,9 @@ import {
   SHORT_BREAK_MS,
   type EmbeddingBreak,
 } from './embeddings.ts';
-import { resolveSafeNonSymlinkFile } from './file-in-place.ts';
-import { WHOLE_FILE_BYTES } from './file-pieces.ts';
-import { askedAbout, hitOf, inDecidedOrder, MAX_EMBED_QUERY_CHARS, type FoundText } from './found-pieces.ts';
+import { resolveSafeNonSymlinkFile } from './safe-file-resolve.ts';
+import { WHOLE_FILE_BYTES } from './file-chunks.ts';
+import { askedAbout, hitOf, inDecidedOrder, MAX_EMBED_QUERY_CHARS, type FoundText } from './search-hits.ts';
 import { buildIndex, errorText, indexFile, someFiles, vectorsOfProvider, type CodeIndexBuildReport, type VectorSource } from './index-build.ts';
 import { askIndex, countsOf, stateOf, wordsToFind, type FoundFiles, type FoundPiece, type IndexAnswer, type IndexQuestion, type IndexState, type PieceRow } from './index-search.ts';
 import { CODE_INDEX_SCHEMA_VERSION, IndexTables } from './index-tables.ts';

@@ -4,7 +4,7 @@ import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judg
 import { compileSafeRegex, doInSteps, Pace, type SafeRegex } from '@goodvibes/sandbox';
 import { editTargetBattery, whyNoAnswer } from './batteries.ts';
 import { AST_GREP_LANG_BY_EXTENSION, findNamedScopes, loadAstGrep, type AstGrepNodeLike, type CodeRange, type NamedScopes } from './code-scopes.ts';
-import { aboutUnnamedCode, newTextBySyntax, unknownPlaceholders, withEveryName, type NewText } from './edit-by-syntax.ts';
+import { aboutUnnamedCode, newTextBySyntax, unknownPlaceholders, withEveryName, type NewText } from './syntax-edit.ts';
 import { fittedToPlaces, type SameIn } from './edit-indentation.ts';
 import { EditedFile, withPlainBreaks } from './edit-line-breaks.ts';
 

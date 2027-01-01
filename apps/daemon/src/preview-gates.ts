@@ -18,7 +18,7 @@ import { createServer, type AddressInfo, type Server } from 'node:net';
 import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { isThisComputer, RefusedError } from '@goodvibes/contracts';
-import { PREVIEW_CLOSED_HEADER } from '@goodvibes/contracts/pipes';
+import { PREVIEW_CLOSED_HEADER } from '@goodvibes/contracts/preview-pipes';
 import type { EventSink } from '@goodvibes/kernel';
 import type { ManagedPolicy } from '@goodvibes/policy';
 import type { OpenedPreview } from '@goodvibes/preview';

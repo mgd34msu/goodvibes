@@ -10,12 +10,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::discovery::resolve_v4_home;
-use crate::kept_dictations::{mend_wav, Kept, WAV_HEADER_BYTES};
+use crate::saved_dictations::{mend_wav, Kept, WAV_HEADER_BYTES};
 use crate::media::{
     resolve_whisper_model_candidates, select_speech_backend, spoken_language, whisper_language,
     DesktopSpeechResult, SpeechBackendPlan,
 };
-use crate::{outside, sanitize_notification_text};
+use crate::{appimage_env, sanitize_notification_text};
 
 /// After a pause this long, `hear` may begin again with only what was said since.
 const PAUSE: Duration = Duration::from_secs(1);
@@ -314,7 +314,7 @@ pub(crate) fn dictate_with_hear(
 ) -> DesktopSpeechResult {
     const BACKEND: &str = "macos-hear";
     // Without a time of silence after which it would end by itself
-    let mut child = match start(outside::command(program).args(["-p", "-d", "-l", language])) {
+    let mut child = match start(appimage_env::command(program).args(["-p", "-d", "-l", language])) {
         Ok(child) => child,
         Err(reason) => return unavailable(BACKEND, reason),
     };
@@ -352,7 +352,7 @@ pub(crate) fn dictate_with_hear(
 
 /// It gives the sound to its output, so that it can't go on when the app is gone.
 fn record_command(recorder: &str) -> Command {
-    let mut cmd = outside::command(recorder);
+    let mut cmd = appimage_env::command(recorder);
     match recorder {
         "arecord" => {
             cmd.args(["-q", "-f", "S16_LE", "-r", "16000", "-c", "1"])
@@ -420,7 +420,7 @@ fn transcribe(whisper: &str, model: &Path, kept: &Kept, language: &str) -> Deskt
         return failure(e.to_string());
     }
     let started = start(
-        outside::command(whisper)
+        appimage_env::command(whisper)
             .arg("-m")
             .arg(model)
             .arg("-f")
@@ -487,7 +487,7 @@ fn keep(kept: &Kept, result: DesktopSpeechResult) -> DesktopSpeechResult {
 fn speech_plan(language: &str) -> Result<SpeechBackendPlan, String> {
     let data_dir = resolve_v4_home();
     let explicit_model = std::env::var("GOODVIBES_WHISPER_MODEL").ok();
-    select_speech_backend(std::env::consts::OS, |tool| outside::find(tool).is_some(), || {
+    select_speech_backend(std::env::consts::OS, |tool| appimage_env::find(tool).is_some(), || {
         resolve_whisper_model_candidates(&data_dir, explicit_model.as_deref(), language)
             .into_iter()
             .find(|p| fs::metadata(p).map(|m| m.is_file()).unwrap_or(false))

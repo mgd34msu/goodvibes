@@ -5,7 +5,7 @@ import type { DnsLookupFn } from '@goodvibes/sandbox';
 import { CloudflareApiClient } from './client.ts';
 import { type CloudflareDnsRecordInput, DNS_RECORD_TYPES, dnsContentKey, dnsRecordBody } from './dns-content.ts';
 import { assertValidDnsRecordName, cleanString, normalizeHostname, shownHostname } from './hostnames.ts';
-import { makeOnce, onlyNew } from './make.ts';
+import { makeOnce, onlyNew } from './idempotent-create.ts';
 import { CloudflareControlPlaneManager, type CloudflareManagerOptions } from './manager.ts';
 import {
   CloudflareControlPlaneError,

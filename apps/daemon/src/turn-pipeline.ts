@@ -100,16 +100,16 @@ import {
   stepCallStorage,
   writeSessionCeiling,
 } from './auth-principals.ts';
-import { GO_ON_AFTER_RESTART, lastReplyText, leftOff, WORK_GOES_ON } from './after-restart.ts';
+import { GO_ON_AFTER_RESTART, lastReplyText, leftOff, WORK_GOES_ON } from './resume-message-text.ts';
 import { waitForAgent } from './agent-wait.ts';
-import { manageAgents } from './agents-in-hand.ts';
-import { keepToolFile } from './arriving-files.ts';
-import { replyAsAsked } from './asked-program-reply.ts';
-import { MAX_IN_A_ROW } from './cut-off-work.ts';
-import { holdToStartedFrom, StartedFromSchema } from './cluster-started-from.ts';
-import { isReadOnlySession } from './command-folder.ts';
-import { CallsOfReply } from './calls-of-reply.ts';
-import type { CallsOfTurn } from './calls-to-servers.ts';
+import { manageAgents } from './agent-control.ts';
+import { keepToolFile } from './file-upload-chunks.ts';
+import { replyAsAsked } from './v1-reply-constraints.ts';
+import { MAX_IN_A_ROW } from './interrupted-work-resume.ts';
+import { holdToStartedFrom, StartedFromSchema } from './cluster-job-origin.ts';
+import { isReadOnlySession } from './session-command-cwd.ts';
+import { CallsOfReply } from './reply-skill-usage.ts';
+import type { CallsOfTurn } from './program-mcp-calls.ts';
 import { addSummary } from './conversation-summary.ts';
 import type {
   ActiveDriverSessionEntry,
@@ -119,24 +119,24 @@ import type {
   SpawnDelegatedSessionResult,
 } from './daemon-context.ts';
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
-import { fetchKeys, READ_AT_ONCE } from './keys-before-calls.ts';
-import { makePictures } from './made-pictures.ts';
+import { fetchKeys, READ_AT_ONCE } from './key-prefetch.ts';
+import { makePictures } from './image-generation.ts';
 import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
 import { PagesOfTurn } from './mcp-pages.ts';
-import type { BegunAhead, Recalled } from './answers-ahead.ts';
-import type { AnsweredTurn } from './answers-in-calls.ts';
-import { MAY_BE_READ } from './into-replies.ts';
+import type { BegunAhead, Recalled } from './call-speculative-answers.ts';
+import type { AnsweredTurn } from './call-answers.ts';
+import { MAY_BE_READ } from './mid-reply-messages.ts';
 import { asDriverChoice } from './model-choices.ts';
 import { keepConversation, storedConversation, withFileTexts } from './model-conversation.ts';
-import { folderInWorktree } from './project-places.ts';
-import { removeUnheldFiles } from './seen-files.ts';
+import { folderInWorktree } from './moved-project-folders.ts';
+import { removeUnheldFiles } from './tool-output-files.ts';
 import type { SessionWaits } from './session-waits.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectInstructions } from './project-instructions.ts';
-import { isSameFolder, projectFolderOf, projectOfFolder } from './work-project.ts';
+import { isSameFolder, projectFolderOf, projectOfFolder } from './folder-project-lookup.ts';
 import { instructionsHash, knownPosition, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
-import { aboutOwnTools, isForOwnTool, labelOfOwnCall, type UseOwnTool } from './own-tools.ts';
-import { asHistory, isWrittenElsewhere } from './own-turns.ts';
+import { aboutOwnTools, isForOwnTool, labelOfOwnCall, type UseOwnTool } from './native-tool-server.ts';
+import { asHistory, isWrittenElsewhere } from './unprompted-turns.ts';
 import { CHAT_IS_PAUSED, conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 import { agentModelTools, toldOfAgentModels } from './rpc-agent-models.ts';
 import { connectionTools } from './rpc-connections.ts';

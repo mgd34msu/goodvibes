@@ -16,7 +16,7 @@ import {
   type ToolFile,
   type ToolRunOutput,
 } from '@goodvibes/tools-core';
-import { keepToolFile } from './arriving-files.ts';
+import { keepToolFile } from './file-upload-chunks.ts';
 import {
   assertPrincipalCanAccessSession,
   FORWARDING_HEADERS,
@@ -30,14 +30,14 @@ import {
   parseHostHeaderHostname,
   reclampSessionCeilingForLiveGlobal,
 } from './auth-principals.ts';
-import { CallsOfTurn } from './calls-to-servers.ts';
+import { CallsOfTurn } from './program-mcp-calls.ts';
 import type { DaemonContext, McpClientEntry } from './daemon-context.ts';
 import { GatewayCalls, type GatewayCallContext } from './mcp-gateway-calls.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readRequestPieces, UnreadPieces, type HttpRequestHelpers } from './http/shared.ts';
 import { folderWithoutChat, toolNamed } from './mcp-pages.ts';
-import { ownServerName, ownToolShownAs, ownToolsFor } from './own-tools.ts';
-import { projectFolderOf } from './work-project.ts';
+import { ownServerName, ownToolShownAs, ownToolsFor } from './native-tool-server.ts';
+import { projectFolderOf } from './folder-project-lookup.ts';
 
 // ---------------------------------------------------------------------------
 // Upstream MCP Gateway (`/mcp/up/:name`) & Opaque-Origin MCP Apps Route

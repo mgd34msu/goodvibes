@@ -29,9 +29,9 @@ import type { DaemonContext } from './daemon-context.ts';
 import { lineOfSignal, promptOfSignal } from './execution-runtime.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readRequestPieces, type HttpRequestHelpers } from './http/shared.ts';
-import { UnreadReply } from './http/unread-reply.ts';
-import { AnswerPortions } from './http/unsent.ts';
-import { OwnReply, type OwnReplyListeners, type ReplyTokens } from './own-reply.ts';
+import { UnreadReply } from './http/reply-backpressure.ts';
+import { AnswerPortions } from './http/response-backpressure.ts';
+import { OwnReply, type OwnReplyListeners, type ReplyTokens } from './native-reply-options.ts';
 import {
   a2aMessage, attachFiles, NotTakenError, openAiMessages, openAiWishes, readyMessage, removeFiles, type ReadyMessage, type SentMessage,
 } from './program-messages.ts';

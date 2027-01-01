@@ -12,7 +12,7 @@ import {
   KnowledgeGraphStore,
   TurnInjectionHistory,
 } from './index.ts';
-import type { SavedTask } from './saved-tasks.ts';
+import type { SavedTask } from './legacy-task-migration.ts';
 
 /** The pages of a profile, the newest first. One that is also a bookmark comes once. */
 async function pagesOf(profile: BrowserProfile, { limit, sinceMs }: { readonly limit?: number; readonly sinceMs?: number } = {}): Promise<BrowserEntry[]> {

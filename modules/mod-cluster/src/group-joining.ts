@@ -19,7 +19,7 @@ import {
 } from './group-crypto.ts';
 import type { ClusterGroupRuntime } from './mesh-group-runtime.ts';
 import type { ClusterMemberView, ClusterSecretStore } from './mesh-types.ts';
-import { AddressesSchema } from './own-addresses.ts';
+import { AddressesSchema } from './local-addresses.ts';
 import { AdmissionBundleSchema, CandidateNodeIdSchema, NodeKeyBundleSchema, NodePublicKeysSchema, WrappedKeyEnvelopeSchema } from './schemas.ts';
 
 const CLUSTER_JOIN_REQUEST_SECRET_KEY = 'GOODVIBES_CLUSTER_JOIN_REQUEST';

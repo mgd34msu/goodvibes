@@ -17,10 +17,10 @@ import {
   validateAccessPolicyInput,
   type CloudflareAccessPoliciesBefore,
 } from './access-client.ts';
-import { type BegunThings, cameUpSince, noting } from './begun.ts';
+import { type BegunThings, cameUpSince, noting } from './pending-resources.ts';
 import { withCatchAllRule, withTunnelIngressRule, type CloudflareApiClient } from './client.ts';
 import { assertValidHostname, cleanString, hostnameBelongsToZone, isPlaceholderHostname, normalizeHostname, shownHostname } from './hostnames.ts';
-import { changeNoted, foundNextTime, freeKeyName, makeKey, makeOnce, mayBeDone, onlyNew } from './make.ts';
+import { changeNoted, foundNextTime, freeKeyName, makeKey, makeOnce, mayBeDone, onlyNew } from './idempotent-create.ts';
 import { assertAllowedCloudflareSecretRef, extractVaultSecretKey, formatVaultSecretRef } from './token-resolvers.ts';
 import {
   CloudflareControlPlaneError,

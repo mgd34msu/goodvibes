@@ -10,7 +10,7 @@ import {
   type HighlightLinesResult,
   type HighlightToken,
 } from './highlight.ts';
-import { LateParts, type LatePart } from './late-parts.tsx';
+import { LateParts, type LatePart } from './virtualized-content.tsx';
 
 const STREAMING_HIGHLIGHT_IDLE_MS = 120;
 /** How high a line of code is, unless it goes on in the next one. */

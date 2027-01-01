@@ -2,16 +2,16 @@ import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, rea
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { detectBubblewrapPath } from './backends.ts';
-import { makePipe } from './held-folder.ts';
-import { carryOverNewFiles } from './new-files.ts';
+import { makePipe } from './folder-handle.ts';
+import { carryOverNewFiles } from './new-file-staging.ts';
 import { isPathStrictlyInside, isV4GoodVibesWorktreePath, listStandInRoots } from './paths.ts';
 import { isProcessRunning, processName, serviceName } from './process-start.ts';
 import { hasVariable, lookAt, readWithHolders, stillRunning, withChildren, type SeenProcess } from './processes.ts';
 import { removeSessionFolder, removeWithContents, sessionFolder } from './session-folder.ts';
 import { quote } from './shell.ts';
 import { unrefTimer, untilSandboxIsKnown } from './spawn.ts';
-import { COMMAND_ID, forgetMark, keepMark } from './started-program.ts';
-import { LIVES, sandboxesLeftIn } from './stays-behind.ts';
+import { COMMAND_ID, forgetMark, keepMark } from './process-ownership.ts';
+import { LIVES, sandboxesLeftIn } from './background-process-rules.ts';
 import type { WrappedCommand } from './wrap.ts';
 
 /** What runs in a sandbox for one run of Git sees the same `/tmp`: what `sessionFolder` makes under the path of its private folder. */

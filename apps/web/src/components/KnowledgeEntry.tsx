@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { MarkdownMessage } from './MarkdownMessage.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 interface WholeEntry {
   readonly node: {
@@ -42,7 +42,7 @@ export function KnowledgeEntry({ client, isConnected, id, changes, onOpen }: {
   };
   useReadingByItself(client, isConnected, changes, load);
 
-  const line = <ReadingLine reading={readings['entry']} what="The text and the links of this entry" onLoad={() => load({ isByPerson: true })} />;
+  const line = <LoadStatusLine reading={readings['entry']} what="The text and the links of this entry" onLoad={() => load({ isByPerson: true })} />;
   if (entry === undefined) return line;
   if (entry === null) return <div className="gv-muted" role="status">This entry was deleted.</div>;
   const { node, links, aliases } = entry;

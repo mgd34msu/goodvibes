@@ -21,7 +21,7 @@ import {
   type ReadImage,
 } from '@goodvibes/tools-core';
 import { estimateConversationTokens, neededMessages, setFileTokens } from './compaction.ts';
-import { hasContent, MadeFiles } from './made-files.ts';
+import { hasContent, MadeFiles } from './converted-file-cache.ts';
 import type { ModelInputs } from './model-inputs.ts';
 import { isContextSizeExceededError, ProviderHttpError } from './retry.ts';
 import type { ConversationMessage, NativeProviderKind, WireMessage, WirePart } from './wire-shared.ts';

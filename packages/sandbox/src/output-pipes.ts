@@ -6,7 +6,7 @@
 import { closeSync, constants, openSync, readSync, writeSync } from 'node:fs';
 import { dlopen, FFIType } from 'bun:ffi';
 import { LIBRARIES } from './connection-checks.ts';
-import { Pace } from './pace.ts';
+import { Pace } from './cooperative-scheduling.ts';
 
 /** What stands for an output in the `stdio` of a program. */
 export type OutputEnd = 'pipe' | number;

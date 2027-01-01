@@ -3,7 +3,7 @@ import { useMemo } from 'react';
 import { backgroundWorkLine, elsewhereLine, isStopping, suggestedNextMessage } from '@goodvibes/client-runtime';
 import type { NextMessageSuggestion, QueuedMessageRecord, SessionNote, TurnUsage } from '@goodvibes/contracts';
 import { isReplyNote, MCP_APP_NOTE } from '@goodvibes/contracts/message-parts';
-import { MISSING_OWN_TURN_NOTE } from '@goodvibes/contracts/own-turn';
+import { MISSING_OWN_TURN_NOTE } from '@goodvibes/contracts/unprompted-turn';
 import { useClientStore, type ClientStore } from './client-store.ts';
 
 const EMPTY_QUEUED: readonly QueuedMessageRecord[] = Object.freeze([]);

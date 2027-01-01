@@ -1,11 +1,11 @@
 /** Every change of a skill, the newest first, with the way back to what it was before one of them. */
 import { useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { isUpToDate, useListReading } from '../lib/readings.ts';
+import { isUpToDate, useListReading } from '../lib/use-readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
-import { ListEnd } from './ListEnd.tsx';
+import { LoadMore } from './LoadMore.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 interface SkillChange {
   readonly entryId: string;
@@ -49,7 +49,7 @@ export function SkillHistory({ client, news, skillId, project, name, isDbBacked,
   return (
     <div className="gv-dest-stack" style={{ gap: 6, marginTop: 8 }} data-testid={`skill-ledger-panel-${skillId}`}>
       <span className="gv-section-label">History{reading?.isShown ? ` (${changes.total})` : ''}</span>
-      <ReadingLine reading={reading} what="The changes" onLoad={load} />
+      <LoadStatusLine reading={reading} what="The changes" onLoad={load} />
       {changes.items.length === 0 ? (
         isUpToDate(reading) && <div className="gv-muted" style={{ fontSize: 12 }}>No change was recorded yet.</div>
       ) : (
@@ -72,7 +72,7 @@ export function SkillHistory({ client, news, skillId, project, name, isDbBacked,
               )}
             </div>
           ))}
-          <ListEnd shown={changes.items.length} hasMore={changes.hasMore} onMore={changes.loadMore} />
+          <LoadMore shown={changes.items.length} hasMore={changes.hasMore} onMore={changes.loadMore} />
         </div>
       )}
       <ConfirmDialog

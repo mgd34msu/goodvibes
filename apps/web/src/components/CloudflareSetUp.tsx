@@ -5,13 +5,13 @@ import {
   DELETE_EVERYTHING, GOODVIBES_HERE, REMOTE_ACCESS_COMPONENTS, hasStores, isTunnelOpen, made, tunnelLine,
   type CloudflarePart, type CloudflarePlaces, type CloudflareStatus, type DeployedThing, type Named, type Step,
 } from '../lib/cloudflare.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { useReadings } from '../lib/readings.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
-import { Fold } from './Fold.tsx';
+import { usePlaceState } from '../lib/page-state.ts';
+import { useReadings } from '../lib/use-readings.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
+import { Collapsible } from './Collapsible.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SecretInput } from './SecretInput.tsx';
 
 const SMALL = { fontSize: 12 } as const;
@@ -170,12 +170,12 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
           </div>
         )}
         {status.deployed.length > 0 && (
-          <Fold name="cloudflare.made" title="What GoodVibes has at Cloudflare">
+          <Collapsible name="cloudflare.made" title="What GoodVibes has at Cloudflare">
             <ul style={{ ...SMALL, margin: '6px 0 0', paddingLeft: 18, overflowWrap: 'anywhere' }}>
               {/* Two accounts can have something of the same name. */}
               {status.deployed.map(({ kind, id, message }) => <li key={`${kind}:${id}:${message}`}>{message}</li>)}
             </ul>
-          </Fold>
+          </Collapsible>
         )}
       </div>
 
@@ -210,7 +210,7 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
           >
             <input {...AS_TYPED} className="gv-input" placeholder="me@example.com" value={form.emails} onChange={(event) => type({ emails: event.target.value })} />
           </Field>
-          <Fold name="cloudflare.more" title="More">
+          <Collapsible name="cloudflare.more" title="More">
             <div className="gv-dest-stack" style={{ gap: 10, marginTop: 8 }}>
               <Field label="Address of GoodVibes on its computer" help="The name on the internet leads there.">
                 <input {...AS_TYPED} className="gv-input" placeholder={GOODVIBES_HERE} value={form.address} onChange={(event) => type({ address: event.target.value })} />
@@ -219,7 +219,7 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
                 <input {...AS_TYPED} className="gv-input" value={form.tunnel} onChange={(event) => type({ tunnel: event.target.value })} />
               </Field>
             </div>
-          </Fold>
+          </Collapsible>
           <span>
             <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !form.hostname.trim() || !account}>{configured.tunnel ? 'Save' : 'Set up'}</button>
           </span>
@@ -264,7 +264,7 @@ function Rights({ client }: Pick<CloudflarePart, 'client'>) {
       {isShown && (
         <div className="gv-dest-stack" style={{ gap: 6, marginTop: 6 }}>
           <div className="gv-muted" style={SMALL}>You make it at Cloudflare under My Profile, API Tokens.</div>
-          <ReadingLine reading={readings['rights']} what="The rights" onLoad={() => void load(true)} />
+          <LoadStatusLine reading={readings['rights']} what="The rights" onLoad={() => void load(true)} />
           {rights.map(({ permission, scope, reason }) => (
             <div key={`${scope}:${permission}`} style={SMALL}><strong>{SCOPES[scope]}: {permission}</strong> <span className="gv-muted">{reason}</span></div>
           ))}

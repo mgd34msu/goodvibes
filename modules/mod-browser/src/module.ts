@@ -6,11 +6,11 @@ import { UserHasBrowserError, WAS_BUSY, WAS_THERE, type AgentStep } from './brow
 import type { HistoryAnswer } from './controller-secrets.ts';
 import { BrowserController } from './controller.ts';
 import { describeActionReport } from './opened-tabs.ts';
-import { PageBoxOpenError } from './page-box.ts';
+import { PageBoxOpenError } from './page-dialog.ts';
 import { showText, STILL_ARRIVING, type PageView } from './page-view.ts';
-import { describeSaved } from './saved-texts.ts';
+import { describeSaved } from './saved-credentials.ts';
 import { BROWSER_REF_ACTIONS, type BrowserRefActionInput, type BrowserTaintLedgerPort } from './url-guard.ts';
-import { registerViewCalls, VIEW_METHODS } from './view-calls.ts';
+import { registerViewCalls, VIEW_METHODS } from './view-rpcs.ts';
 
 interface ToolAnswer {
   readonly output: string;

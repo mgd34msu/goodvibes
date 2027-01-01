@@ -4,14 +4,14 @@
  */
 import { readdirSync, readFileSync } from 'node:fs';
 import { lstat, readdir, readFile, readlink } from 'node:fs/promises';
-import { openFileOf } from './left-on-mac.ts';
+import { openFileOf } from './mac-orphan-record.ts';
 import { lockLimitsOf, NO_LIMIT, numberOf } from './lock-limit.ts';
-import { doubtfulOf, familiesOf, isFamilyKnown, noteFollowed } from './mac-families.ts';
+import { doubtfulOf, familiesOf, isFamilyKnown, noteFollowed } from './mac-process-tree.ts';
 import { childrenOnMac, sessionOnMac } from './mac-processes.ts';
 import { HELPER } from './mount-helper.ts';
-import { openFileIn } from './open-file.ts';
+import { openFileIn } from './mac-process-marker.ts';
 import { ensurePrivateSafeTmpCwd } from './paths.ts';
-import { STUCK_AFTER_MS } from './progress.ts';
+import { STUCK_AFTER_MS } from './stall-detection.ts';
 import { runContained } from './spawn.ts';
 
 /** Linux counts the start of a process in hundredths of a second. */

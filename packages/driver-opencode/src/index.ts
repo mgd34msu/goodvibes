@@ -72,23 +72,23 @@ import {
   type spawnContainedProcess,
   type ContainedProcessHandle,
 } from '@goodvibes/sandbox';
-import { hasGoneOn, readAddedLater, readAddedV1, readNewestMessageV1 } from './added-messages.ts';
+import { hasGoneOn, readAddedLater, readAddedV1, readNewestMessageV1 } from './external-messages.ts';
 import { listOpenCodeCommands, openCodeCommandOf, openCodeLastModel } from './commands.ts';
 import { openedOrAborted, QUIET_LIMIT_MS, readData, type OpenCodeEvent } from './event-stream.ts';
-import { joinGivenServer, missingServersNote, type GivenServerConversation } from './given-mcp.ts';
-import { checkGivenServer, givenServerBase, openCodeAuthorization, type GivenOpenCodeServer } from './given-server.ts';
-import { leftBy, OpenCodeLeftCalls } from './left-calls.ts';
+import { joinGivenServer, missingServersNote, type GivenServerConversation } from './user-server-mcp.ts';
+import { checkGivenServer, givenServerBase, openCodeAuthorization, type GivenOpenCodeServer } from './user-server.ts';
+import { leftBy, OpenCodeLeftCalls } from './background-calls.ts';
 import { openCodeMessage, positionOf, type OpenCodeMessage } from './message-pages.ts';
-import { cutReplyError, isCutShort, MISSED_MESSAGES, readMessagesFrom, readOpenRequests, silentError } from './missed.ts';
+import { cutReplyError, isCutShort, MISSED_MESSAGES, readMessagesFrom, readOpenRequests, silentError } from './missed-events.ts';
 import { OpenCodeChoices, readAgentOption, readOpenCodeOffer } from './model-options.ts';
 import { filesGiven, finishedCall, openCodeToolOutput } from './tool-display.ts';
 import { OpenCodeHelperSessions, openCodeSessionReader } from './helper-sessions.ts';
-import { isHelperReport, isMarked, isOfCompaction, TypedMessages } from './own-messages.ts';
-import { OpenCodeOwnReplies } from './own-replies.ts';
-import { pointsInCopy } from './rewound-copy.ts';
+import { isHelperReport, isMarked, isOfCompaction, TypedMessages } from './message-ownership.ts';
+import { OpenCodeOwnReplies } from './unprompted-replies.ts';
+import { pointsInCopy } from './rewind-copy.ts';
 import { openCodeConversations, type RunningOpenCode } from './stored-conversations.ts';
 import { isEndedCommand, OpenCodeShellCommands } from './shell-commands.ts';
-import { takeBack } from './take-back.ts';
+import { takeBack } from './rewind.ts';
 import { firstChars, programBusy, programClosed, programEnded, skillCallLabel, unrefTimer } from '@goodvibes/contracts';
 import {
   addOpenCodeStepUsage,
@@ -144,7 +144,7 @@ export {
   type OpenCodeSseStreamState,
 } from './session-controls.ts';
 
-export { takeLeftServersAway } from './given-mcp.ts';
+export { takeLeftServersAway } from './user-server-mcp.ts';
 
 export type OpenCodeFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 

@@ -9,8 +9,8 @@ import { ONLY_NAMED, type CommandAccess } from './git-access.ts';
 import { standInFor } from './git-over-http.ts';
 import { addressOf, type ServerRepository } from './git-remotes.ts';
 import { NEEDS_BASH, onlyFolder, partsOf, placeOverSsh, portFlags, sshArgv, sshOfPerson, targetName, whatHelpsSsh } from './git-ssh.ts';
-import type { Arriving } from './held-request.ts';
-import { write } from './passed-on.ts';
+import type { Arriving } from './pinned-http-request.ts';
+import { write } from './http-passthrough.ts';
 import { quote } from './shell.ts';
 
 export interface Opened {

@@ -15,7 +15,7 @@ import { isStepUpCancelledError, isStepUpRequiredError, quietly } from '../lib/s
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
 import { PageFrame } from './PageFrame.tsx';
-import { TextInBlocks } from './TextInBlocks.tsx';
+import { ChunkedText } from './ChunkedText.tsx';
 
 type Fields = Readonly<Record<string, unknown>>;
 type Call = ReturnType<typeof useStepUpRpc>['callWithStepUp'];
@@ -480,7 +480,7 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
         </div>
       )}
       {sourceProblem && <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>{whyNotDone('The source could not be loaded', sourceProblem)}</div>}
-      {source && <TextInBlocks text={source} maxHeight={240} />}
+      {source && <ChunkedText text={source} maxHeight={240} />}
     </div>
   );
 }

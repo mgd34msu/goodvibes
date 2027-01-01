@@ -1,5 +1,5 @@
-import type { OutsideKey } from './key-hold.ts';
-import { hasLineBreak, hasToLookLike, notEntered, SignInNeededError, whyNotRead, type SecretChanges } from './saved-keys.ts';
+import type { OutsideKey } from './key-availability.ts';
+import { hasLineBreak, hasToLookLike, notEntered, SignInNeededError, whyNotRead, type SecretChanges } from './service-credentials.ts';
 
 /** Reads what is entered under a name. */
 type ReadKey = (name: string) => string | undefined;

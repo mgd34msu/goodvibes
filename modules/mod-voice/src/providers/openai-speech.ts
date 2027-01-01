@@ -1,9 +1,9 @@
 import { refusal, unrefTimer } from '@goodvibes/contracts';
 import { wavHeader } from '@goodvibes/contracts/wav';
 import { proxyTo, SILENCE_MS } from '@goodvibes/sandbox';
-import { roomForSound, type SpokenSound } from './answers.ts';
-import { isSameNetwork, KEPT_FOR_MS } from './kept-connections.ts';
-import { PiecesOfSound, type TakesPiece } from './pieces.ts';
+import { roomForSound, type SpokenSound } from './speech-response.ts';
+import { isSameNetwork, KEPT_FOR_MS } from './connection-keepalive.ts';
+import { PiecesOfSound, type TakesPiece } from './audio-stream.ts';
 
 /*
  * Reading aloud with OpenAI itself. The models behind `/audio/speech` are switched off on January 6, 2027, and the one

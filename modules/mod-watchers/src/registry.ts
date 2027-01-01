@@ -7,7 +7,7 @@ import { assertSafeWorkspaceDir, assertWithinWorkspace, realPath } from '@goodvi
 import { lookAt } from './file-content.ts';
 import { FolderWatches } from './folder-watches.ts';
 import { MOD_WATCHERS_MIGRATIONS } from './migrations.ts';
-import { WatchedTree, type FileChange, type TreeSetup, type TreeState } from './watched-tree.ts';
+import { WatchedTree, type FileChange, type TreeSetup, type TreeState } from './tree-watcher.ts';
 
 export type WatcherKind = 'file' | 'directory' | 'glob';
 export type WatcherState = 'running' | 'paused' | 'degraded' | 'stopped' | 'failed';

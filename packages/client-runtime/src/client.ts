@@ -6,9 +6,9 @@ import type {
   WsClientFrame,
   WsServerFrame,
 } from '@goodvibes/contracts';
-import { ANSWER_LATER_STATUS, CALL_ENDED, SOCKET_FILES_CHARS, type CallFate } from '@goodvibes/contracts/rpc-parts';
+import { ANSWER_LATER_STATUS, CALL_ENDED, SOCKET_FILES_CHARS, type CallFate } from '@goodvibes/contracts/chunked-rpc';
 import { isLoopbackRelayHost } from '@goodvibes/relay-protocol';
-import { callUntilAnswered, resultOf, type CallLine, type CallRequest, type WaitingCall } from './answered-call.ts';
+import { callUntilAnswered, resultOf, type CallLine, type CallRequest, type WaitingCall } from './rpc-call-liveness.ts';
 import { unrefTimer } from './runtime-helpers.ts';
 import {
   WS_READY_STATE_OPEN,
@@ -21,7 +21,7 @@ import {
   dialSseRoute,
   scheduleSseReconnect,
 } from './client-sse.ts';
-import { addressRefusalIn } from './address-refused.ts';
+import { addressRefusalIn } from './refused-origin.ts';
 import {
   adoptConnectedWebSocket,
   attachRelayTunnel,
@@ -37,8 +37,8 @@ import {
   scheduleReconnectAfterFailure,
 } from './client-transport.ts';
 import { DeviceRemovedError, removalSaidIn } from './device-removed.ts';
-import { LateFiles } from './late-files.ts';
-import { asNotConnected, NotReachedError, SIGNED_OUT, STOPPED_LOADING } from './not-reached.ts';
+import { LateFiles } from './deferred-message-files.ts';
+import { asNotConnected, NotReachedError, SIGNED_OUT, STOPPED_LOADING } from './connection-errors.ts';
 import {
   loadRelayTunnel,
   relayDialer,
@@ -56,7 +56,7 @@ import {
   withTextOnItsWay,
   withTextsHere,
   type LackingReply,
-} from './replies-here.ts';
+} from './reply-resync.ts';
 import {
   DEFAULT_RESUME_REPLACEMENT_AFTER_MS,
   DEFAULT_ROUTE_ENVIRONMENT,
@@ -93,7 +93,7 @@ import {
 } from './state-reducer.ts';
 import { shareHeaders } from './share-sign-in.ts';
 import { isWithCookie, relaySignIn, type SignInToEnd } from './sign-out.ts';
-import { seekSocket } from './socket-seek.ts';
+import { seekSocket } from './socket-reconnect.ts';
 import {
   areRoutesEquivalent,
   buildRelativeSsePath,

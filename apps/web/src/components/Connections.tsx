@@ -25,14 +25,14 @@ import {
   type ConnectionList,
   type ConnectionTest,
 } from '@goodvibes/contracts/connections';
-import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { AS_TYPED, COLUMN, Field, KeyField, WARNING } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { programCallOf, SignInDialogFrame } from './ProgramSignIn.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 type Notify = (message: string, tone?: 'info' | 'success' | 'error') => void;
 
@@ -351,7 +351,7 @@ export function Connections(props: {
         </button>
       </div>
       <span className="gv-muted" style={{ fontSize: 12 }}>Proxies and model servers of your own. Their models are in the model picker.</span>
-      <ReadingLine reading={readings['connections']} what="Connections" onLoad={() => void load({ isByPerson: true })} />
+      <LoadStatusLine reading={readings['connections']} what="Connections" onLoad={() => void load({ isByPerson: true })} />
       {list?.problem && <span role="alert" style={WARNING}>{list.problem}</span>}
       {connections.map((connection) => (
         <ConnectionRow

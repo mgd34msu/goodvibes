@@ -31,7 +31,7 @@ import {
 import type { DaemonContext } from './daemon-context.ts';
 import { NOT_ITS_ADDRESS, type HttpRequestHelpers } from './http/shared.ts';
 import { rootFrom } from './http/web-page.ts';
-import { saveWithKeys } from './save-with-keys.ts';
+import { saveWithKeys } from './transactional-key-save.ts';
 
 export const OIDC_CONFIG_SETTING_KEY = 'auth.oidc.config';
 export const OIDC_REVOKED_USERS_SETTING_KEY = 'auth.oidc.revokedUsers';

@@ -10,7 +10,7 @@ import { answeredCard } from './assistant-chat-calls.ts';
 import { asDone, DoneSchema, PassedSchema, resultOf } from './assistant-machines.ts';
 import { requestPrincipalStorage } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { askWhileThere, machineName } from './mesh-asker.ts';
+import { askWhileThere, machineName } from './mesh-request-client.ts';
 import { isRestrictedDevicePrincipal } from './principal-isolation.ts';
 
 /** A row for each machine, with all that is asked there. */

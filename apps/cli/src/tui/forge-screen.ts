@@ -25,8 +25,8 @@ import {
 import { firstChars, typedSecret, type ProjectRemotes, type RemoteRepository } from '@goodvibes/contracts';
 import { withModule } from './modal-keys/loaders.ts';
 import { failedNotice } from './modals/notice.ts';
-import { copyText, headed, openInBrowser } from './page-parts.ts';
-import { READ_AHEAD } from './paged-rows.ts';
+import { copyText, headed, openInBrowser } from './page-components.ts';
+import { READ_AHEAD } from './paged-list.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { failureOf, ServiceList, warned, type Failure } from './service-list.ts';
 import { sessionFolder, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';

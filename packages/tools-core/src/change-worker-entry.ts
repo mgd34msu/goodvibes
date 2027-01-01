@@ -1,10 +1,10 @@
 /** Works out the change of one large file, or the text of a large page, in a thread of its own, while the conversations go on. */
 import type { WebPageText } from '@goodvibes/documents/html-text';
 import { doAtOnce } from '@goodvibes/sandbox';
-import { changeBytes, restoreBytes, type ChangedFile, type FileChange, type RestoredFile } from './changed-bytes.ts';
+import { changeBytes, restoreBytes, type ChangedFile, type FileChange, type RestoredFile } from './file-edit-bytes.ts';
 import type { EditSite, SiteDecision } from './edit-match.ts';
 import { pageText, type PageBytes } from './page-text.ts';
-import type { ChangeToTakeBack } from './undo-change.ts';
+import type { ChangeToTakeBack } from './edit-undo.ts';
 
 type Bytes = Uint8Array<ArrayBuffer>;
 

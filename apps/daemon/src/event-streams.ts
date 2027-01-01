@@ -1,5 +1,5 @@
 import type { SessionDetailSnapshot } from '@goodvibes/contracts';
-import type { Note } from './http/held-notes.ts';
+import type { Note } from './http/change-notifications.ts';
 import { toPrincipalKey, type AuthPrincipal } from './principal-isolation.ts';
 
 export interface EventStream {

@@ -14,7 +14,7 @@ import {
 import { replyAddresses, type EmailFolder } from './headers-and-attachments.ts';
 import { notGiven } from './mail-handover.ts';
 import { KEEP_AFTER_MS, noteMissing } from './mail-text.ts';
-import { fetchInTurn, STEP_MAILS, type FetchedMail, type WalkStep, type WalkWish } from './mail-walks.ts';
+import { fetchInTurn, STEP_MAILS, type FetchedMail, type WalkStep, type WalkWish } from './mailbox-backfill.ts';
 import { isSafeRemotePathSegment } from './pinned-transport.ts';
 
 export interface GmailSync {
@@ -249,7 +249,7 @@ export async function walkGmail(
     const mail = fetched.get(id);
     if (mail === undefined || mail === 'gone') continue;
     if (mail === 'failed') {
-      // Gmail sends the others. This one is asked for again; see old-mails.ts.
+      // Gmail sends the others. This one is asked for again; see mail-repair.ts.
       mails.push({
         remoteId: id, fromAddr: 'unknown@gmail.com', toAddr: '', subject: '(no subject)', body: noteMissing('', 'refused'), receivedAt: lowest,
         folder: wish.folder, received: 'not known', isIncomplete: true,

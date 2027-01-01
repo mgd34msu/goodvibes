@@ -5,15 +5,15 @@ import { HomeLockBusyError, HomeLockUnavailableError } from '@goodvibes/kernel';
 import { endProgram, endSignals } from '@goodvibes/sandbox';
 import { SecretStoreUnreadableError } from '@goodvibes/secrets';
 import { BootRollbackTriggeredError } from './boot-rollback.ts';
-import { NewerDataError, untilDataMayBeReadable } from './newer-data.ts';
+import { NewerDataError, untilDataMayBeReadable } from './newer-version-data.ts';
 import { isStartCheck, notStartedAgain, ownCheckout, relaunchWhenUnwatched } from './relaunch.ts';
-import { startWhenThereIsRoom } from './room-to-start.ts';
+import { startWhenThereIsRoom } from './disk-full-startup.ts';
 import type { RunningDaemon } from './server.ts';
 import type { ServiceStart } from './service-start.ts';
 import { adoptUmaskOfShell } from './shell-umask.ts';
-import { relaunchUntilItRuns } from './start-watched.ts';
-import { isDaemonSupervised, resolveGoodVibesV4Home, START_AGAIN } from './supervised.ts';
-import { NotStartedError } from './why-not-started.ts';
+import { relaunchUntilItRuns } from './supervised-relaunch.ts';
+import { isDaemonSupervised, resolveGoodVibesV4Home, START_AGAIN } from './supervisor-detection.ts';
+import { NotStartedError } from './start-failure-reason.ts';
 
 export interface ResolveDaemonWebDistDirOptions {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;

@@ -1,6 +1,6 @@
 /** Which calendars each connected account has, and which of them are taken over and kept up to date here. */
 import type { Database } from 'bun:sqlite';
-import { isFirstCalendar, syncKey, type SyncedCalendar } from './sync-marks.ts';
+import { isFirstCalendar, syncKey, type SyncedCalendar } from './sync-tokens.ts';
 
 /** A calendar as the list of its account gives it. */
 export interface ListedCalendar extends Omit<SyncedCalendar, 'source'> {

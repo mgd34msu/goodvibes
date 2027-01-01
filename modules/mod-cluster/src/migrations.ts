@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
-import { FORMER_WHOLES, partsOf } from './settings-in-parts.ts';
+import { FORMER_WHOLES, partsOf } from './composite-settings.ts';
 
 const MOD_CLUSTER_MESH_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_cluster_identity (

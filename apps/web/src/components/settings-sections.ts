@@ -1,6 +1,6 @@
 import type { SavedRule } from '@goodvibes/client-runtime';
 import type { KeyPlace } from '@goodvibes/contracts';
-import type { KeyHold } from '@goodvibes/contracts/key-hold';
+import type { KeyHold } from '@goodvibes/contracts/key-availability';
 import type { ProviderAccess, ProviderSetting } from '@goodvibes/contracts/provider-settings';
 
 export type SettingsSection =

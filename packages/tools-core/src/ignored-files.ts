@@ -1,6 +1,6 @@
 /**
  * What a search leaves out because a list such as `.gitignore` says so, by the rules of Git, which ripgrep follows as well.
- * The program for another computer does the same in Python (`apps/cli/src/ssh-ignored.ts`).
+ * The program for another computer does the same in Python (`apps/cli/src/ssh-ignore-rules.ts`).
  */
 import { closeSync, fstatSync, lstatSync, readFileSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';

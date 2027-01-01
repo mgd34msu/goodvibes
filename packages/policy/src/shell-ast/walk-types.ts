@@ -1,5 +1,5 @@
 import type { ShellNode, ShellRedirect } from './parser.ts';
-import { SharedMap, SharedSet } from './shared-copies.ts';
+import { SharedMap, SharedSet } from './copy-on-write.ts';
 import type { KnownFolders } from './temporary-folder.ts';
 import { stripRedirectFdPrefix, type ShellWord } from './tokenizer.ts';
 

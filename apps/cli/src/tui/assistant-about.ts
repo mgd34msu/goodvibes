@@ -8,7 +8,7 @@ import { openMailScreen } from './mail-screen.ts';
 import { failedNotice } from './modals/notice.ts';
 import { openAssistantsAgent, openChatOfAgent } from './open-chat.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
-import { openWatchedChecks } from './watched-checks-screen.ts';
+import { openWatchedChecks } from './ci-watch-screen.ts';
 
 interface OpenedFrom {
   /** Shows it again. Without it the chat is there again. */

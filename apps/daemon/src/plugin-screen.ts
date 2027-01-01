@@ -11,7 +11,7 @@ import {
   type PluginScreenEvent,
 } from '@goodvibes/contracts';
 import type { PluginRuntimeUiNotification, PluginRuntimeUiPromptRequest } from '@goodvibes/tools-core';
-import type { Note } from './http/held-notes.ts';
+import type { Note } from './http/change-notifications.ts';
 import { isAdminPrincipal, isSessionScopedPrincipal, type AuthPrincipal } from './principal-isolation.ts';
 
 type Answer = string | boolean | undefined;

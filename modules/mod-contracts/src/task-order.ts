@@ -1,6 +1,6 @@
 /** The order of a contract's tasks: which has to be done before which. */
 import type { ContractTaskRecord, ContractTaskStatus } from './types.ts';
-import { comesAfterAlready, notDoneBefore } from './words.ts';
+import { comesAfterAlready, notDoneBefore } from './contract-messages.ts';
 
 /** The tasks from `from` back to `to`, each one after the next. Undefined when `from` doesn't come after `to`. */
 function wayBack(tasks: ReadonlyMap<string, ContractTaskRecord>, from: string, to: string): readonly ContractTaskRecord[] | undefined {

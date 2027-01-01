@@ -2,7 +2,7 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, readFileSync, rm
 import { basename, dirname, join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { writeFileAtomic } from './fs-safety.ts';
-import { openFolder } from './held-folder.ts';
+import { openFolder } from './folder-handle.ts';
 import { listStandInRoots, pathEntryLstat, resolveRealOrParent } from './paths.ts';
 import { processName } from './process-start.ts';
 import { denyInAnySpelling, escapeSbplString, type SeatbeltRules, withReadableTexts } from './seatbelt.ts';

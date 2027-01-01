@@ -1,7 +1,7 @@
 /** A page of a plugin or of an MCP server, kept apart from the web app, in which its own scripts run. */
 import { useContext, useEffect, useInsertionEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { getAppBasePath } from '../lib/desktop-bridge.ts';
-import { FramesOpen } from '../lib/frames-open.ts';
+import { FramesOpen } from '../lib/plugin-frames.ts';
 
 export interface PageFrameProps {
   /** The page as `hardenSandboxedSrcDocHtml` gives it. */

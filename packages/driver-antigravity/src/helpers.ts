@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import type { AcpHelper, AcpUnseenWork } from '@goodvibes/driver-acp';
 import { GrowingRecord, type RanCommand } from '@goodvibes/driver-core';
 import { Pace, type HeldFolder } from '@goodvibes/sandbox';
-import { findOwnFolder, openFileIn, readEnd } from './own-folder.ts';
+import { findOwnFolder, openFileIn, readEnd } from './managed-folders.ts';
 import type { AntigravityProfilePaths } from './profile.ts';
 
 type Paths = Pick<AntigravityProfilePaths, 'profileDir' | 'appDataDir'>;

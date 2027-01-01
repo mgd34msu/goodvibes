@@ -3,7 +3,7 @@ import { classifyTurnFailure, type ClassifiedTurnFailure } from '@goodvibes/clie
 import { failureInWords } from '@goodvibes/contracts';
 import { plainLines } from './ansi-sanitize.ts';
 import type { WayOn } from './cell-grid.ts';
-import { howToChoose, offeredRows } from './offered-rows.ts';
+import { howToChoose, offeredRows } from './action-rows.ts';
 import { ansiWrap, getThemeTokens, hexToFgSgr, type TuiThemePalette } from './themes.ts';
 import type { TranscriptRow } from './wrap-cache.ts';
 

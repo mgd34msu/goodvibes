@@ -8,7 +8,7 @@ import type { SignInMethod } from '@goodvibes/contracts';
 import { readStoredModels, type DriverModelInfo } from '@goodvibes/driver-core';
 import { writeWholeIn, type HeldFolder } from '@goodvibes/sandbox';
 import { AntigravityError } from './error.ts';
-import { inOwnFolder, readFileIn, readOwnFile, removeOwnFile } from './own-folder.ts';
+import { inOwnFolder, readFileIn, readOwnFile, removeOwnFile } from './managed-folders.ts';
 import type { AntigravityProfilePaths } from './profile.ts';
 
 export const ANTIGRAVITY_AUTH_METHODS = ['oauth-personal', 'oauth-business', 'gemini-api-key', 'agent-platform'] as const;

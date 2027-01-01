@@ -5,7 +5,7 @@ import {
   actingChat, type ActingChat, defineModule, type GoodVibesModule, homeAssistantSignIn, type OutsideKey, RefusedError, type SharedListHandle, type SharedPut,
   type ShareList, unrefTimer, whyNotRead,
 } from '@goodvibes/contracts';
-import { sentUnreadable } from '@goodvibes/contracts/no-answer';
+import { sentUnreadable } from '@goodvibes/contracts/connection-failure-text';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
@@ -17,33 +17,33 @@ import { registerChannelsAbiHandlers } from './abi-routes.ts';
 export { MOD_CHANNELS_OWNED_TABLES } from './abi-routes.ts';
 import { MOD_CHANNELS_PROFILES_MIGRATIONS } from './migrations.ts';
 import { DiscordGatewayClient } from './discord-gateway.ts';
-import { albumSaid, ArrivedFileSchema, contentOf, FileLaterError, inWords, ntfySaid, slackSaid, type ArrivedFile, type FileAsking, type Said } from './arrived-files.ts';
-export type { ArrivedFile } from './arrived-files.ts';
+import { albumSaid, ArrivedFileSchema, contentOf, FileLaterError, inWords, ntfySaid, slackSaid, type ArrivedFile, type FileAsking, type Said } from './incoming-files.ts';
+export type { ArrivedFile } from './incoming-files.ts';
 import { ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hashChannelTarget, type ChannelDeadLetterRecord, type ChannelHealthAnnouncement } from './dlq-health.ts';
 import { HomeAssistantChatRuntime, type HomeAssistantInputMode } from './homeassistant-chat.ts';
-import { AccountCodeUsedError, AccountNotAddedError, DuplicateMessageError, accountCodeIn, accountId, isDroppedInbound, isKnownAccount, needsKnownAccount, newAccountCode } from './own-accounts.ts';
-import { markInDiscord, markInSlack, markOnNtfy, type ServiceCall } from './answer-marks.ts';
-import { inOrder, isSameText, saidInDiscord, saidInSlack, saidOnNtfy, type SaidInChat } from './last-messages.ts';
-import { ownAddress, ownDestination } from './own-address.ts';
+import { AccountCodeUsedError, AccountNotAddedError, DuplicateMessageError, accountCodeIn, accountId, isDroppedInbound, isKnownAccount, needsKnownAccount, newAccountCode } from './allowed-accounts.ts';
+import { markInDiscord, markInSlack, markOnNtfy, type ServiceCall } from './answer-claims.ts';
+import { inOrder, isSameText, saidInDiscord, saidInSlack, saidOnNtfy, type SaidInChat } from './channel-history.ts';
+import { ownAddress, ownDestination } from './channel-addresses.ts';
 import { sharedChannels, type SharedChannel } from './shared-channels.ts';
-import { placeOf, type AnsweringMachine, type ArrivedMessage, type MessageSharing, type MessageTaker, type SaidAround } from './sharing.ts';
-import { numberRowOf, saidOnTelegram, telegramMessageId, TelegramNumbers, type AskTelegram, type HeardUpTo } from './telegram-said.ts';
-import { TelegramDelivery, TelegramSends } from './telegram-sends.ts';
-import { BESIDE_EARLIER_POLL_MS, HURRIED_POLL_MS, TELEGRAM_POLL_MS, TELEGRAM_WAIT_S, TelegramTurn } from './telegram-turn.ts';
-import { EarlierFetches, type FetchedUpdate, type TimeSpan } from './earlier-fetches.ts';
-import { HeardChannels } from './heard.ts';
+import { placeOf, type AnsweringMachine, type ArrivedMessage, type MessageSharing, type MessageTaker, type SaidAround } from './answer-coordination.ts';
+import { numberRowOf, saidOnTelegram, telegramMessageId, TelegramNumbers, type AskTelegram, type HeardUpTo } from './telegram-history.ts';
+import { TelegramDelivery, TelegramSends } from './telegram-delivery.ts';
+import { BESIDE_EARLIER_POLL_MS, HURRIED_POLL_MS, TELEGRAM_POLL_MS, TELEGRAM_WAIT_S, TelegramTurn } from './telegram-poll-lease.ts';
+import { EarlierFetches, type FetchedUpdate, type TimeSpan } from './legacy-poll-detection.ts';
+import { HeardChannels } from './channel-cursors.ts';
 import {
   discordHistory, discordMessageId, discordTime, MissedMessages, ntfyMessageId, seenOnNtfy, slackHistory, slackMessageId,
   type OwnMessages, type SeenOnNtfy,
 } from './missed-messages.ts';
-import { hasArrivedInDiscord, hasArrivedInSlack, hasArrivedOnNtfy, SLACK_MESSAGE, type Asked } from './arrived.ts';
-import { channelInWords, channelNamed, type NamedChannel } from './named-channel.ts';
-import { AGAIN_AFTER_MS, deliver, pause, type Delivery, type DeliveryOptions, type Route, type Sent } from './outgoing.ts';
-import { asSentence, errorText, isOwnWord, LISTEN_SENTENCES, lookedUp, mayPass, movedText, noAnswerOf, noneSaved, refusalOf, refusalSaid, serviceName, TokenRefusedError } from './refusals.ts';
+import { hasArrivedInDiscord, hasArrivedInSlack, hasArrivedOnNtfy, SLACK_MESSAGE, type Asked } from './delivery-check.ts';
+import { channelInWords, channelNamed, type NamedChannel } from './channel-lookup.ts';
+import { AGAIN_AFTER_MS, deliver, pause, type Delivery, type DeliveryOptions, type Route, type Sent } from './message-delivery.ts';
+import { asSentence, errorText, isOwnWord, LISTEN_SENTENCES, lookedUp, mayPass, movedText, noAnswerOf, noneSaved, refusalOf, refusalSaid, serviceName, TokenRefusedError } from './channel-errors.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
 import { sizeInSlack, SlackNames, toSlack } from './slack-text.ts';
 import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
-import { WaitingMessages, type ReceivedMessage } from './waiting-messages.ts';
+import { WaitingMessages, type ReceivedMessage } from './pending-messages.ts';
 import { normalizeWhatsAppPhone, NtfySubscriber, type NtfyInboundEvent, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature, whatsAppNumberId } from './whatsapp-ntfy.ts';
 
 import {
@@ -55,7 +55,7 @@ export * from './discord-gateway.ts';
 export * from './dlq-health.ts';
 export * from './extended-adapters.ts';
 export * from './homeassistant-chat.ts';
-export type { AnsweringMachine, ArrivedMessage, MessageSharing, MessageTaker, SaidAround } from './sharing.ts';
+export type { AnsweringMachine, ArrivedMessage, MessageSharing, MessageTaker, SaidAround } from './answer-coordination.ts';
 export * from './slack-socket.ts';
 export * from './telegram-delegated.ts';
 export * from './whatsapp-ntfy.ts';
@@ -1284,7 +1284,7 @@ export class ChannelManager implements MessageTaker {
         const token = await this.ntfyTokenFor(profile.target);
         return markOnNtfy(this.callService, token, profile.target, { id: id.slice(ntfyMessageId('').length), since: writtenAt }, me);
       }
-      // Telegram gave it to this machine alone (see `telegram-turn.ts`), and WhatsApp knows only one address to send to.
+      // Telegram gave it to this machine alone (see `telegram-poll-lease.ts`), and WhatsApp knows only one address to send to.
       default: return true;
     }
   }

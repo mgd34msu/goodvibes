@@ -43,11 +43,11 @@ import {
   type CiUntrustedContentScreener,
 } from './abi-routes.ts';
 import { KnownCiFailures, runAddress, type CiBranch, type CiFailure } from './known-failures.ts';
-import { LookRounds } from './look-rounds.ts';
-import { CiPauses, type CiPause } from './pauses.ts';
-import { PushWatch } from './pushes.ts';
+import { LookRounds } from './poll-scheduler.ts';
+import { CiPauses, type CiPause } from './rate-limit-pauses.ts';
+import { PushWatch } from './push-detection.ts';
 import { buildCiRepairPrompt, stripUntrustedLogControls, type CiRepairBrief } from './repair-prompt.ts';
-import { failedJobsOf, noteFailures, noteRunsSince, parseFailedRuns, type FailedRun } from './told-failures.ts';
+import { failedJobsOf, noteFailures, noteRunsSince, parseFailedRuns, type FailedRun } from './reported-failures.ts';
 
 export * from './auto-watch.ts';
 export * from './known-failures.ts';

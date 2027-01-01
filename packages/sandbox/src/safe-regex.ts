@@ -6,7 +6,7 @@
  * across untrusted user-supplied patterns in triggers, stream watchers, and workflows.
  */
 
-import { doAtOnce } from './pace.ts';
+import { doAtOnce } from './cooperative-scheduling.ts';
 
 /** Each level is a call inside a call while the pattern is read. */
 const MAX_GROUP_DEPTH = 24;

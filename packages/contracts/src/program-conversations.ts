@@ -1,5 +1,5 @@
 import type { DriverId } from './programs.ts';
-import { firstChars } from './text-piece.ts';
+import { firstChars } from './text-truncation.ts';
 
 /**
  * The conversations other programs keep themselves, as the user picks from them to import some.

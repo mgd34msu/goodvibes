@@ -3,15 +3,15 @@ import { useEffect, useState } from 'react';
 import { mayCall } from '@goodvibes/contracts';
 import { getSharedPhoneNodeExecutor, type PhoneNodeExecutor } from '../lib/phone-node.ts';
 import { getSavedPushDeviceId, savePushDeviceId } from '../lib/push-client.ts';
-import { isRead } from '../lib/readings.ts';
+import { isRead } from '../lib/use-readings.ts';
 import { mayDoEverything, useRights } from '../lib/rights.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
-import { AgentOnDevice } from './AgentOnDevice.tsx';
+import { AgentDeviceAccess } from './AgentDeviceAccess.tsx';
 import { DeviceNotifications } from './DeviceNotifications.tsx';
 import { PairDevice } from './PairDevice.tsx';
 import { PairedDevices, usePairedDevices, type PairedDeviceList } from './PairedDevices.tsx';
 import { Passkeys } from './Passkeys.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 import { ThisDevice } from './ThisDevice.tsx';
 
 /** Which of the paired devices this browser is. The one it was paired as counts also where the list can't be read. */
@@ -55,7 +55,7 @@ export function PhoneNodeView({ client, call, isConnected, changes, passkeyChang
   if (!isEverythingHere && !deviceId) return <div className="gv-dest-stack"><ThisDevice onNotify={onNotify} /></div>;
   // This computer's own browser can be lent without the way in for other devices.
   const agent = (
-    <AgentOnDevice
+    <AgentDeviceAccess
       client={client}
       call={call}
       isConnected={isConnected}
@@ -72,9 +72,9 @@ export function PhoneNodeView({ client, call, isConnected, changes, passkeyChang
       <ThisDevice onNotify={onNotify} />
       {isOff ? (
         <>
-          <SwitchedOff client={client} call={call} moduleId="mod-remote-access" onOn={() => load({ isByPerson: true })} onError={tellError}>
+          <ModuleOffNotice client={client} call={call} moduleId="mod-remote-access" onOn={() => load({ isByPerson: true })} onError={tellError}>
             Reaching this computer from other devices is switched off, and phones need it.
-          </SwitchedOff>
+          </ModuleOffNotice>
           {agent}
         </>
       ) : (

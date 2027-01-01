@@ -35,7 +35,7 @@ import {
   isAllowedDecisionSecretKey,
   isAllowedEmbeddingsSecretKey,
 } from './judgment-wiring.ts';
-import { isChoice, type OwnChoices } from './own-choices.ts';
+import { isChoice, type OwnChoices } from './machine-local-settings.ts';
 import { bringAgentModels } from './agent-models.ts';
 import { bringPinnedModels } from './pinned-models.ts';
 

@@ -3,7 +3,7 @@ import { ChevronLeft, ChevronRight, Paperclip } from 'lucide-react';
 import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AttachmentRecord } from '@goodvibes/contracts';
 import { pictureTypeOf } from '@goodvibes/documents/picture-types';
-import type { Asker } from '../lib/asking-in-turn.ts';
+import type { Asker } from '../lib/sequential-passkey.ts';
 import { useActiveClientStore } from '../lib/client-store.ts';
 import { safeAtob } from '../lib/file-bytes.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';

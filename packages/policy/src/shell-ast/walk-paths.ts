@@ -37,8 +37,8 @@ import {
   SORT_SHORT_VALUE_CHARS,
 } from './option-flag-specs.ts';
 import type { ShellNode, ShellRedirect } from './parser.ts';
-import { isThere, lookAtDisk } from './on-disk.ts';
-import { remembered } from './remembered.ts';
+import { isThere, lookAtDisk } from './disk-lookups.ts';
+import { remembered } from './judgment-cache.ts';
 import { withTemporaryFolders } from './temporary-folder.ts';
 import {
   extractCompoundArraySubscripts,
@@ -1513,7 +1513,7 @@ export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
 
 type PlainForm = (script: string, cwd: string | undefined) => string;
 let plainForm: PlainForm = (script) => script;
-/** `plain-command.ts` makes the plain form. It is built on this folder, so it says so itself. */
+/** `command-normalization.ts` makes the plain form. It is built on this folder, so it says so itself. */
 export const makesPlainForm = (make: PlainForm): void => { plainForm = make; };
 export const inPlainForm: PlainForm = (script, cwd) => plainForm(script, cwd);
 

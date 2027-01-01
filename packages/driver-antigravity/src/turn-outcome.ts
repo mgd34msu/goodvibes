@@ -9,7 +9,7 @@ import { basename, dirname, join } from 'node:path';
 import type { AcpPromptFailure, AcpPromptWatch } from '@goodvibes/driver-acp';
 import { byteFields } from '@goodvibes/driver-core/protobuf';
 import { limitReached, modelFailure } from './model-error.ts';
-import { inOwnFolder, openFileIn, readEnd } from './own-folder.ts';
+import { inOwnFolder, openFileIn, readEnd } from './managed-folders.ts';
 import type { AntigravityProfilePaths } from './profile.ts';
 import { conversationDatabase, openConversation } from './session-files.ts';
 

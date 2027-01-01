@@ -1,12 +1,12 @@
 /** How much of a chat a model takes in at once, and setting it where GoodVibes has it wrong. */
 import { useEffect, useState } from 'react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import { useReadings } from '../lib/readings.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
-import { useAct } from '../lib/use-act.ts';
+import { useReadings } from '../lib/use-readings.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 interface Resolved {
   readonly tokens: number;
@@ -87,7 +87,7 @@ export function ContextWindows({ client, call, isConnected, onNotify }: {
         </Field>
         <button type="button" className="gv-btn" disabled={!isConnected || !name} onClick={() => void readWindows(name)}>Look it up</button>
       </div>
-      <ReadingLine reading={readings['windows']} what="The context windows" onLoad={() => void readWindows(name)} />
+      <LoadStatusLine reading={readings['windows']} what="The context windows" onLoad={() => void readWindows(name)} />
       {found && <div role="status"><code>{found.model}</code>: {sizeLine(found)}</div>}
       <div className="gv-row-wrap" style={{ alignItems: 'end' }}>
         <Field label="Tokens it takes">

@@ -30,11 +30,11 @@ import type { DaemonExecutionRuntime } from './execution-runtime.ts';
 import type { PreviewGates } from './preview-gates.ts';
 import type { PreviewPipes } from './preview-pipes.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
-import type { ProjectPlaces } from './project-places.ts';
+import type { ProjectPlaces } from './moved-project-folders.ts';
 import { endRestOfService, onceEach } from './service-entry.ts';
-import type { StartNotice } from './start-notice.ts';
+import type { StartNotice } from './startup-status.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
-import type { DraftsOfDeletedChats } from './unsent-drafts.ts';
+import type { DraftsOfDeletedChats } from './draft-cleanup.ts';
 
 /** The modules end the programs and connections they have; each of those has a time of its own to go. */
 const MODULES_END_WITHIN_MS = 60_000;

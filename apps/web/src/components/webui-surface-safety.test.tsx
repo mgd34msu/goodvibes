@@ -14,7 +14,7 @@ import {
   extractLocalBootstrapNonceFromHtml,
   resolveDaemonConnection,
 } from '../lib/desktop-bridge.ts';
-import { APPROVAL_HOTKEY_GRACE_MS } from '../lib/one-press.ts';
+import { APPROVAL_HOTKEY_GRACE_MS } from '../lib/keypress-guard.ts';
 import { ArtifactsPanel } from './ArtifactsPanel.tsx';
 import { ChatView } from './ChatView.tsx';
 import { ModelPicker } from './ModelPicker.tsx';

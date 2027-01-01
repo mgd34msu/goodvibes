@@ -2,9 +2,9 @@
  * What a provider needs beside its key, such as the project or the region it is used in, as the service and its clients
  * see it. Without zod, so the web app's first load stays small.
  */
-import { keyHoldLine, type KeyHold } from './key-hold.ts';
+import { keyHoldLine, type KeyHold } from './key-availability.ts';
 import { typedSecret } from './pasted-secret.ts';
-import { keyInEnvironmentNote, type KeyPlace } from './stored-keys.ts';
+import { keyInEnvironmentNote, type KeyPlace } from './stored-credentials.ts';
 
 export interface ProviderSetting {
   /** The name it is stored under. */

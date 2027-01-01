@@ -22,7 +22,7 @@ import type { EventSink } from '@goodvibes/kernel';
 import { serverKeyPart } from '@goodvibes/policy';
 import { assertSafeServiceBaseUrlResolved, ONLY_TO_SAVE } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
-import { saveWithKeys } from './save-with-keys.ts';
+import { saveWithKeys } from './transactional-key-save.ts';
 
 /** Which servers there is a key for. */
 export const DECISION_KEYS_SETTING = 'local.decision.keys';

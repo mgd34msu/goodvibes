@@ -2,9 +2,9 @@
 import { Suspense, useEffect, useState } from 'react';
 import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, Smartphone } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
-import { useAskedTab } from '../lib/use-asked-for.ts';
+import { useAskedTab } from '../lib/use-navigation-target.ts';
 import { lazy } from '../lib/lazy-part.ts';
-import { usePlaceState } from '../lib/page-place.ts';
+import { usePlaceState } from '../lib/page-state.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
 import { pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
@@ -19,7 +19,7 @@ import { PhoneNodeView } from './PhoneNodeView.tsx';
 import { RemoteAccess } from './RemoteAccess.tsx';
 import { SavedKeys } from './SavedKeys.tsx';
 import { SchedulesPanel } from './SchedulesPanel.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 import { Tab } from './Tab.tsx';
 
 const PowerControls = lazy(() => import('./PowerControls.tsx').then((m) => ({ default: m.PowerControls })));
@@ -105,7 +105,7 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
       <Tab id="secrets" shown={tab}><SavedKeys {...part} changes={state.listChanges?.savedKeys} /></Tab>
       <Tab id="schedules" shown={tab}>
         {areSchedulesOff ? (
-          <SwitchedOff client={client} call={callWithStepUp} moduleId="mod-schedules" onOn={() => setSchedulesOff(false)} onError={tellError}>Schedules are switched off.</SwitchedOff>
+          <ModuleOffNotice client={client} call={callWithStepUp} moduleId="mod-schedules" onOn={() => setSchedulesOff(false)} onError={tellError}>Schedules are switched off.</ModuleOffNotice>
         ) : (
           <SchedulesPanel
             where="places"

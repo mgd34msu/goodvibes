@@ -1,6 +1,6 @@
 import type { DnsLookupFn } from '@goodvibes/sandbox';
 import type { Fetch } from './wire-types.ts';
-import type { AnswerWatches } from './answer-watch.ts';
+import type { AnswerWatches } from './recovery-probe.ts';
 import { JudgmentError } from './errors.ts';
 import { retryPolicy, type JudgmentRetryPolicy } from './retry.ts';
 import { validEndpointURL } from './endpoint-validation.ts';

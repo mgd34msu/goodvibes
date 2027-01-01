@@ -18,16 +18,16 @@ import { basename, dirname, join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { freeMemory } from './free-memory.ts';
 import { readStart } from './fs-safety.ts';
-import { boxGit, hasGitBox, type GitReach } from './git-box.ts';
+import { boxGit, hasGitBox, type GitReach } from './git-sandbox.ts';
 import { lineFor } from './git-identity.ts';
 import { NOT_EMPTY, sameStart, SettingsWrite } from './git-settings-file.ts';
-import { isPiecedTogether } from './git-settings-pieces.ts';
-import { openFolder, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
+import { isPiecedTogether } from './git-config-continuation.ts';
+import { openFolder, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './folder-handle.ts';
 import { ASIDE } from './mount-helper.ts';
 import type { Mount } from './mounts.ts';
 import { realPath } from './paths.ts';
-import { FolderRights, giveBackMode, openForOwner, OWNER, removeIfPossible } from './rights.ts';
-import { whileUnopened } from './while-unopened.ts';
+import { FolderRights, giveBackMode, openForOwner, OWNER, removeIfPossible } from './file-permission-repair.ts';
+import { whileUnopened } from './file-lease.ts';
 import { isUnchanged, settledStats, type Submodule } from './worktree-git.ts';
 
 /**

@@ -19,7 +19,7 @@ function firstBelow(these: NodeListOf<HTMLElement>, edge: number): HTMLElement |
 /**
  * Keeps the place of a list that scrolls by itself: what stands in view stays there while rows come and go above it, or
  * get another height. A list that shows its beginning goes on showing its beginning, and another list begins there.
- * Each row carries its id as `data-row`, and stands in one of the `ListParts`.
+ * Each row carries its id as `data-row`, and stands in one of the `VirtualList`s.
  * @param listed which list this is, such as the name of a folder with what is searched in it
  */
 export function useListPlace(listed: string, rows: readonly unknown[] | undefined): RefObject<HTMLDivElement | null> {

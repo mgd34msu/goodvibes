@@ -6,7 +6,7 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import type { EventSink } from '@goodvibes/kernel';
-import { projectFolderFor } from './work-project.ts';
+import { projectFolderFor } from './folder-project-lookup.ts';
 
 const FILE_NAMES = ['AGENTS.md', 'CLAUDE.md'] as const;
 

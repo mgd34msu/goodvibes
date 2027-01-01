@@ -5,7 +5,7 @@
  */
 import { entryOfKey, isThisComputer, speechServerKey, SpeechServerSchema, type SharedList, type SpeechServer } from '@goodvibes/contracts';
 import { z } from 'zod';
-import type { OwnServers } from './own-servers.ts';
+import type { OwnServers } from './custom-servers.ts';
 
 const SharedServerSchema = SpeechServerSchema.pick({ name: true, address: true }).extend({ hasKey: z.boolean() });
 

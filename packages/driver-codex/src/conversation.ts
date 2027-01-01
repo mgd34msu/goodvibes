@@ -41,7 +41,7 @@ import {
   type SteeredMessage,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully } from '@goodvibes/sandbox';
-import { hasGoneOn, readAddedTurns, resultsOfCalls } from './added-turns.ts';
+import { hasGoneOn, readAddedTurns, resultsOfCalls } from './external-turns.ts';
 import {
   CodexAppServer,
   CodexRefusalError,
@@ -49,7 +49,7 @@ import {
   type CodexRequestId,
   type CodexSubprocessLike,
 } from './app-server.ts';
-import { CodexEndedWork } from './ended-work.ts';
+import { CodexEndedWork } from './finished-background-work.ts';
 import { list, record, words, type Fields } from './fields.ts';
 import { CodexGoal, NEXT_TURN_WAIT_MS } from './goal.ts';
 import {
@@ -63,11 +63,11 @@ import {
 } from './models.ts';
 import type { CodexPermissions } from './permissions.ts';
 import { answerCodexRequest } from './requests.ts';
-import { CodexRunningWork } from './running-work.ts';
+import { CodexRunningWork } from './background-work.ts';
 import { serverNeedingSignIn, ServerSignInEnds, signInToCodexServer } from './server-sign-in.ts';
-import { canShortenInBackground, shorteningSettings } from './shortening.ts';
-import { CodexThreadHold, hasSessionHooks } from './thread-hold.ts';
-import { hasStoredValues, recordOf } from './thread-record.ts';
+import { canShortenInBackground, shorteningSettings } from './background-compaction.ts';
+import { CodexThreadHold, hasSessionHooks } from './thread-lock.ts';
+import { hasStoredValues, recordOf } from './thread-log.ts';
 import { ENDED_WITH_CODEX } from './tool-display.ts';
 import { CodexTurn, type CodexTurnEnd } from './turn.ts';
 import { CodexTurnUsage } from './turn-usage.ts';

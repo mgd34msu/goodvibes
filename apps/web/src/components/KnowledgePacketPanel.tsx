@@ -4,7 +4,7 @@ import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useIsThere, useOnChange } from '../lib/use-on-change.ts';
-import { LongText } from './LongText.tsx';
+import { ExpandableText } from './ExpandableText.tsx';
 
 interface KnowledgePacketItem {
   readonly id: string;
@@ -147,7 +147,7 @@ export function KnowledgePacketPanel(props: {
                   <strong>{node.title}</strong>
                   <span className="gv-pill">About {node.estimatedTokens} tokens</span>
                 </div>
-                <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}><LongText id={`packet ${node.id}`} text={node.snippet} chars={260} /></div>
+                <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}><ExpandableText id={`packet ${node.id}`} text={node.snippet} chars={260} /></div>
               </div>
             ))
           )}

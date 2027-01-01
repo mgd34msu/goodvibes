@@ -16,7 +16,7 @@ export interface SwapNames {
   readonly receipt: string;
 }
 
-/** The folder with the files of the version that ran last, until a newer one has started (`ran-last.ts`). */
+/** The folder with the files of the version that ran last, until a newer one has started (`last-run-version.ts`). */
 export const keptName = (plugin: string): string => `.ran-last-${plugin}`;
 
 /** The folders this process is in the middle of writing or deleting, by their names. */

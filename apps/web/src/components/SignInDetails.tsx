@@ -1,7 +1,7 @@
 /** The sign-in for a service with issues, under a heading that opens and closes. It is open by itself while one is missing. */
 import { filledIn, type AccessField, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { usePlaceState } from '../lib/page-place.ts';
-import { useAct } from '../lib/use-act.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { SignInForm } from './SignInForm.tsx';
 

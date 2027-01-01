@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { inBackground } from '@goodvibes/sandbox/in-thread';
+import { inBackground } from '@goodvibes/sandbox/worker-thread-state';
 import RELEASE_SYNC from '@jitl/quickjs-wasmfile-release-sync';
 import quickjsWasmPath from '@jitl/quickjs-wasmfile-release-sync/wasm' with { type: 'file' };
 import {

@@ -8,8 +8,8 @@ import { rm } from 'node:fs/promises';
 import { lastChars, shortTitle, type AttachmentRecord } from '@goodvibes/contracts';
 import { answerFormOf, askedLevel, type ReplyWishes } from '@goodvibes/driver-native';
 import { fetchPublicFile } from '@goodvibes/sandbox';
-import { storedFiles, writeLoose, type LooseFile } from './arriving-files.ts';
-import { heldFilePath, keepWholeFile } from './seen-files.ts';
+import { storedFiles, writeLoose, type LooseFile } from './file-upload-chunks.ts';
+import { heldFilePath, keepWholeFile } from './tool-output-files.ts';
 
 type Kind = 'picture' | 'sound' | 'file';
 

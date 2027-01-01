@@ -6,7 +6,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { ASSISTANT_CHAT_ID, RefusedError, type EventEnvelope, type MessageRecord, type RpcCall, type RpcOutcome, type SessionDetailSnapshot, type SessionEvent, type SessionRecord } from '@goodvibes/contracts';
-import { noSuchChat } from '@goodvibes/contracts/rpc-parts';
+import { noSuchChat } from '@goodvibes/contracts/chunked-rpc';
 import { withTimesMoved } from '@goodvibes/kernel';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import { z } from 'zod';
@@ -14,7 +14,7 @@ import type { ChatOfAgent } from './assistant-agents.ts';
 import { asDone, DoneSchema, resultOf } from './assistant-machines.ts';
 import { requestPrincipalStorage } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { askWhileThere, lookNow } from './mesh-asker.ts';
+import { askWhileThere, lookNow } from './mesh-request-client.ts';
 import { isRestrictedDevicePrincipal } from './principal-isolation.ts';
 
 /** What an app does in a chat that it has open. */

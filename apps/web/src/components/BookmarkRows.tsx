@@ -3,8 +3,8 @@ import { memo } from 'react';
 import { bookmarkChanges, typedBookmark, type BookmarkItem, type TypedBookmark } from '@goodvibes/client-runtime';
 import { Pencil, Trash2 } from 'lucide-react';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
-import { ListParts } from './ListParts.tsx';
-import { LongText } from './LongText.tsx';
+import { VirtualList } from './VirtualList.tsx';
+import { ExpandableText } from './ExpandableText.tsx';
 
 /** What is typed for a saved bookmark, which is kept as it was when that began. */
 export interface BookmarkEdit {
@@ -95,7 +95,7 @@ const BookmarkRow = memo(function BookmarkRow({ bookmark: b, edit, isBegun, isSa
           )}
           {b.notes && (
             <div className="gv-muted" style={{ padding: '4px 10px 0', fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-              <LongText id={`bookmark ${b.id}`} text={b.notes} chars={NOTE_CHARS} />
+              <ExpandableText id={`bookmark ${b.id}`} text={b.notes} chars={NOTE_CHARS} />
             </div>
           )}
         </>
@@ -114,11 +114,11 @@ export const BookmarkRows = memo(function BookmarkRows({ bookmarks, edits, begun
   readonly saving: string | undefined;
 }) {
   return (
-    <ListParts rows={bookmarks}>
+    <VirtualList rows={bookmarks}>
       {(b) => {
         const kept = edits[b.id];
         return <BookmarkRow bookmark={b} edit={kept && !isBookmarkTouched(kept) ? editOfBookmark(b) : kept} isBegun={begun === b.id} isSaving={saving === b.id} {...actions} />;
       }}
-    </ListParts>
+    </VirtualList>
   );
 });

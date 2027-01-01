@@ -14,14 +14,14 @@ import { pictureFiles, picturePage, withoutPageEnding } from '@goodvibes/documen
 import { picturesWithin, type PictureLimits } from '@goodvibes/documents/pictures';
 import { COMMON_PICTURES, mediaTypeOf, orientationOf, pictureTypeOf } from '@goodvibes/documents/picture-types';
 import { officeTextFile, renewOfficeTexts } from '@goodvibes/documents/text-file';
-import { removeUnfinished, unfinishedPath, writeWhole } from '@goodvibes/documents/whole-files';
+import { removeUnfinished, unfinishedPath, writeWhole } from '@goodvibes/documents/atomic-files';
 import { attachedText, newestWithin, whoAttached, withAttachmentPaths, type DriverSessionOptions } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import type { LongText } from '@goodvibes/mod-contracts';
 import { doInSteps, freeMemory, realPath, removeTree } from '@goodvibes/sandbox';
 import { ATTACHMENT_PATH, bytesOfFile, countLines, countTokens, readTextPart, type AttachedFile, type FileOfConversation } from '@goodvibes/tools-core';
-import { heldFilePath, withContent, withContents } from './seen-files.ts';
-import { asFileText, CHARS_PER_TOKEN, partShown, roomForTexts, withinRoom, type FileText } from './texts-in-window.ts';
+import { heldFilePath, withContent, withContents } from './tool-output-files.ts';
+import { asFileText, CHARS_PER_TOKEN, partShown, roomForTexts, withinRoom, type FileText } from './file-text-budget.ts';
 import { workingCopy } from './working-copies.ts';
 
 /** Up to this size an outside program gets a text in the message too, and need not open the file. */

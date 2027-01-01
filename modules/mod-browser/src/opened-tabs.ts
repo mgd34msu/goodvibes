@@ -1,6 +1,6 @@
 import { unrefTimer } from '@goodvibes/contracts';
 import { withinLimit } from '@goodvibes/sandbox';
-import { describePageBox, type PageBox } from './page-box.ts';
+import { describePageBox, type PageBox } from './page-dialog.ts';
 import type { BrowserPageSession } from './url-guard.ts';
 
 /** A tab that a page opened: the page it became, or the address that could not be opened. */

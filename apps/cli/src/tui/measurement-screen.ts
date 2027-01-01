@@ -14,9 +14,9 @@ import {
 } from '@goodvibes/client-runtime/measurements';
 import { typedSecret, unrefTimer } from '@goodvibes/contracts';
 import { failedNotice } from './modals/notice.ts';
-import { switchedOff } from './page-parts.ts';
+import { switchedOff } from './page-components.ts';
 import { PagesScreen, type ChangeKind, type View as PagesView } from './pages.ts';
-import { saveToDownloads } from './received-files.ts';
+import { saveToDownloads } from './file-downloads.ts';
 import { collapseHome } from './splash.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 

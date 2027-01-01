@@ -2,7 +2,7 @@ import { memo, useEffect, useMemo, useState } from 'react';
 import { BookOpen, Brain, ChevronDown, ChevronRight, GitBranch } from 'lucide-react';
 import { limitedLine, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { mayCall, type MessageRecord, type ToolActivitySummary } from '@goodvibes/contracts';
-import { reachOfMemory } from '../lib/memory-words.ts';
+import { reachOfMemory } from '../lib/memory-scope-text.ts';
 import { useRights } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';

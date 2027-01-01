@@ -3,7 +3,7 @@
  * stream of its own for each, the seventh tab would wait for good, and before it every call of the others.
  */
 import type { EventsAsk, FromHub, NoConnection, Port, ToHub } from './events-hub.ts';
-import { portAtFrontTab } from './front-tab.ts';
+import { portAtFrontTab } from './tab-leader.ts';
 
 type HubPort = Port<ToHub, FromHub>;
 

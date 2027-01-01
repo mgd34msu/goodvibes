@@ -17,14 +17,14 @@ import {
   type DecisionKind,
   type DecisionVolume,
 } from '@goodvibes/client-runtime/decision-checks';
-import { useSwitchings } from '../lib/changes.ts';
-import { useReadings, type WhyRead } from '../lib/readings.ts';
-import { useAct } from '../lib/use-act.ts';
+import { useSwitchings } from '../lib/use-changes.ts';
+import { useReadings, type WhyRead } from '../lib/use-readings.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { Field, WARNING } from './FormField.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 const SMALL = { fontSize: 12 } as const;
 const NUMBER = { textAlign: 'right', fontWeight: 400, whiteSpace: 'nowrap', paddingLeft: 10 } as const;
@@ -59,7 +59,7 @@ export function DecisionChecks({ client, call, isConnected, onNotify }: {
   useOnChange([client], () => setChecks({}));
 
   const line = (part: DecisionCheck, onLoad = (): void => readPart(part)) => (
-    <ReadingLine reading={readings[part]} what={DECISION_CHECKS[part].what} onLoad={onLoad} />
+    <LoadStatusLine reading={readings[part]} what={DECISION_CHECKS[part].what} onLoad={onLoad} />
   );
   const { measured, last, results, changes, volume } = checks;
   const lastLine = last && lastDecisionsLine(last, measured);

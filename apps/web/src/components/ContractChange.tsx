@@ -12,7 +12,7 @@ import {
   type ContractChange as Change,
   type CriterionDraft,
 } from '@goodvibes/client-runtime';
-import { usePlaceState } from '../lib/page-place.ts';
+import { usePlaceState } from '../lib/page-state.ts';
 import { useRowKeys } from '../lib/row-keys.ts';
 import { ConfirmDialog } from './Overlays.tsx';
 

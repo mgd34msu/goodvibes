@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import { hasSignedOutSince } from './kept-drafts.ts';
+import { hasSignedOutSince } from './draft-storage.ts';
 import { errMsg } from './rpc-helpers.ts';
 import { isStepUpCancelledError } from './step-up-rpc.ts';
 import { useHostEpoch } from './use-host-epoch.ts';

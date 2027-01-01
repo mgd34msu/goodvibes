@@ -5,7 +5,7 @@ import {
   type EventEnvelope,
   type SessionEvent,
 } from '@goodvibes/contracts';
-import { endsInHalf } from './whole-texts.ts';
+import { endsInHalf } from './surrogate-pair-guard.ts';
 
 export type StreamingDeltaEvent = Extract<SessionEvent, { type: 'turn.delta' | 'turn.thinking_delta' }>;
 export type StreamingDeltaKind = StreamingDeltaEvent['type'];

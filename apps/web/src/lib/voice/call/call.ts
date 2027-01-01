@@ -9,14 +9,14 @@ import { SPOKEN_CALLS, type BegunCall, type CallNews } from '@goodvibes/contract
 import type { InsteadOf } from '@goodvibes/contracts/voice-settings';
 import { errMsg } from '../../rpc-helpers.ts';
 import { unwrapStepUpRawClient } from '../../step-up-rpc.ts';
-import type { CallControls, CallPhase, CallState } from '../call-now.ts';
+import type { CallControls, CallPhase, CallState } from '../call-state.ts';
 import { callUntilAnswered } from '../recording.ts';
 import { hasRecognition, onAndroid, recognize } from '../recognition.ts';
 import { beTheOnlyOne, holdDevice } from './device.ts';
-import { Ears, FRAME_MS } from './ears.ts';
+import { Ears, FRAME_MS } from './voice-activity.ts';
 import { Microphone, noMicrophone } from './microphone.ts';
-import { SentSpeech } from './sent-speech.ts';
-import { Speaker } from './speaker.ts';
+import { SentSpeech } from './speech-upload.ts';
+import { Speaker } from './audio-player.ts';
 import { FRAME, VoiceDetector } from './voice-detector.ts';
 
 /** So much from before somebody was noticed belongs to what they say: the first sound of a word is soft. */

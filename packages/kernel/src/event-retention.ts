@@ -7,7 +7,7 @@ import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { assertWithinOwnFolder, doInSteps, ensurePrivateDir, writeFileAside } from '@goodvibes/sandbox';
-import { storedEvent } from './stored-events.ts';
+import { storedEvent } from './event-storage.ts';
 
 export const DEFAULT_EVENT_RETENTION_MAX_EVENTS = 25_000;
 export const MIN_EVENT_RETENTION_MAX_EVENTS = 1_000;

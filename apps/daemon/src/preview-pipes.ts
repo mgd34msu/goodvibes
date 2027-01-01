@@ -6,7 +6,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { Duplex } from 'node:stream';
-import { MAX_PIPES_REQUEST_BYTES, Pipes, PIPES_SILENT_MS, RequestsInOrder, stillHere, type Pipe } from '@goodvibes/contracts/pipes';
+import { MAX_PIPES_REQUEST_BYTES, Pipes, PIPES_SILENT_MS, RequestsInOrder, stillHere, type Pipe } from '@goodvibes/contracts/preview-pipes';
 import { toPrincipalKey, type CallLogin, type DaemonAuthManager, type PreviewSocket } from './auth-principals.ts';
 import { BodyTooLargeError, readBoundedRequestBytes } from './http/shared.ts';
 import { whenSignedOut, type PreviewGates } from './preview-gates.ts';

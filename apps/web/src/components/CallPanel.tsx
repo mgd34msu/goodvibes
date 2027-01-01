@@ -2,15 +2,15 @@
 import { useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, PhoneOff, VolumeX } from 'lucide-react';
 import { SPEECH_WORDS, VOICE_MODULE, readSpeechServices, type SpeechService } from '@goodvibes/client-runtime';
-import { callOf } from '../lib/asking-in-turn.ts';
-import { useChangesOf } from '../lib/changes.ts';
+import { callOf } from '../lib/sequential-passkey.ts';
+import { useChangesOf } from '../lib/use-changes.ts';
 import { useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
-import type { CallNow } from '../lib/voice/call-now.ts';
+import type { CallNow } from '../lib/voice/call-state.ts';
 import { SpeechServices } from './SpeechServices.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 import '../styles/call.css';
 
 interface GoesOn {
@@ -149,9 +149,9 @@ export function CallPanel({ call, store, onNotify }: CallShown & { readonly onNo
   if (isOver && isOff) {
     return (
       <section className="gv-call" aria-label="Call">
-        <SwitchedOff client={client} call={callOf(client)} moduleId={VOICE_MODULE} onOn={call.again} onError={(err) => onNotify(errMsg(err), 'error')}>
+        <ModuleOffNotice client={client} call={callOf(client)} moduleId={VOICE_MODULE} onOn={call.again} onError={(err) => onNotify(errMsg(err), 'error')}>
           {SPEECH_WORDS.isOff}
-        </SwitchedOff>
+        </ModuleOffNotice>
       </section>
     );
   }

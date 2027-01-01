@@ -24,26 +24,26 @@ import {
 } from '@goodvibes/client-runtime';
 import { mailRemarks, sendingRemark, type MailState } from '@goodvibes/contracts';
 import { clockFormat } from '@goodvibes/contracts/date-language';
-import type { AskedFor } from '../lib/asked-for.ts';
-import { fileAtHand } from '../lib/file-at-hand.ts';
+import type { AskedFor } from '../lib/navigation-target.ts';
+import { fileAtHand } from '../lib/picked-file.ts';
 import { filesOfMails, mailInWork, useMailFiles } from '../lib/mail-files.ts';
-import { placeBefore, useKeptPlace, usePlaceState } from '../lib/page-place.ts';
-import { isRead as isKnown, useListReading, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { placeBefore, useKeptPlace, usePlaceState } from '../lib/page-state.ts';
+import { isRead as isKnown, useListReading, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpRequiredError, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
-import { unsentMail, unsentMailIds } from '../lib/unsent-mail.ts';
+import { unsentMail, unsentMailIds } from '../lib/mail-drafts.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
-import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-in-place-of-list.ts';
+import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-list-overlay.ts';
 import { useListPlace } from '../lib/use-list-place.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
-import { ListEnd } from './ListEnd.tsx';
-import { ListParts } from './ListParts.tsx';
+import { LoadMore } from './LoadMore.tsx';
+import { VirtualList } from './VirtualList.tsx';
 import { MailAttachments, MailContent, type MailAttachment } from './MailAttachments.tsx';
 import { MailForm, type MailBusy } from './MailForm.tsx';
 import { MailSetup } from './MailSetup.tsx';
-import { OlderMail } from './OlderMail.tsx';
+import { ServerMailLoader } from './ServerMailLoader.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 type MailFolder = 'inbox' | 'sent' | 'drafts' | 'archive';
 
@@ -132,7 +132,7 @@ const MailRow = memo(function MailRow({ mail, client, onOpen, onNotify }: MailRo
 
 /** Gone through only when a mail changes, not at every key pressed in a field beside them, and then only that mail is drawn again. */
 const MailRows = memo(function MailRows({ mails, ...actions }: MailRowActions & { readonly mails: readonly Mail[] }) {
-  return <ListParts rows={mails}>{(mail) => <MailRow mail={mail} {...actions} />}</ListParts>;
+  return <VirtualList rows={mails}>{(mail) => <MailRow mail={mail} {...actions} />}</VirtualList>;
 });
 
 function OpenedMail({ mail, isLoading, client, onNotify }: {
@@ -525,7 +525,7 @@ export function MailPage(props: {
               value={mails.query}
               onChange={(e) => mails.setQuery(e.target.value)}
             />
-            <ReadingLine reading={reading} what="The mails" onLoad={() => void loadMails()} />
+            <LoadStatusLine reading={reading} what="The mails" onLoad={() => void loadMails()} />
             {rows.length === 0 && isRead && isKnown(reading) && !isMissingSome && (
               <div className="gv-muted" role="status">
                 {mails.shownQuery ? `No mail found for "${mails.shownQuery}".` : shownFolder.whenEmpty}
@@ -536,7 +536,7 @@ export function MailPage(props: {
                 <Fragment key={i}>
                   <MailRows mails={part.mails} client={client} onOpen={openListed} onNotify={onNotify} />
                   {part.lines.map((line) => (
-                    <OlderMail
+                    <ServerMailLoader
                       key={line.text}
                       line={line}
                       pauseMs={mails.shownQuery && askedFor.current !== listed ? MAIL_SEARCH_PAUSE_MS : 0}
@@ -547,7 +547,7 @@ export function MailPage(props: {
                   ))}
                 </Fragment>
               ))}
-              <ListEnd shown={rows.length} hasMore={isRead && mails.hasMore} onMore={mails.loadMore} />
+              <LoadMore shown={rows.length} hasMore={isRead && mails.hasMore} onMore={mails.loadMore} />
             </div>
           </div>
         </div>

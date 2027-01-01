@@ -8,9 +8,9 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
-    "./agent-elsewhere": {
-      "types": "./src/agent-elsewhere.ts",
-      "default": "./src/agent-elsewhere.ts"
+    "./remote-agent-status": {
+      "types": "./src/remote-agent-status.ts",
+      "default": "./src/remote-agent-status.ts"
     },
     "./agent-models": {
       "types": "./src/agent-models.ts",
@@ -48,9 +48,9 @@
       "types": "./src/connections.ts",
       "default": "./src/connections.ts"
     },
-    "./copied-home": {
-      "types": "./src/copied-home.ts",
-      "default": "./src/copied-home.ts"
+    "./cloned-install": {
+      "types": "./src/cloned-install.ts",
+      "default": "./src/cloned-install.ts"
     },
     "./date-language": {
       "types": "./src/date-language.ts",
@@ -64,13 +64,13 @@
       "types": "./src/device-removed.ts",
       "default": "./src/device-removed.ts"
     },
-    "./failed-modules": {
-      "types": "./src/failed-modules.ts",
-      "default": "./src/failed-modules.ts"
+    "./module-start-failures": {
+      "types": "./src/module-start-failures.ts",
+      "default": "./src/module-start-failures.ts"
     },
-    "./file-head": {
-      "types": "./src/file-head.ts",
-      "default": "./src/file-head.ts"
+    "./front-matter": {
+      "types": "./src/front-matter.ts",
+      "default": "./src/front-matter.ts"
     },
     "./file-size": {
       "types": "./src/file-size.ts",
@@ -84,25 +84,25 @@
       "types": "./src/fleet-rows.ts",
       "default": "./src/fleet-rows.ts"
     },
-    "./given-text": {
-      "types": "./src/given-text.ts",
-      "default": "./src/given-text.ts"
+    "./partial-answer-text": {
+      "types": "./src/partial-answer-text.ts",
+      "default": "./src/partial-answer-text.ts"
     },
     "./hook-runs": {
       "types": "./src/hook-runs.ts",
       "default": "./src/hook-runs.ts"
     },
-    "./key-hold": {
-      "types": "./src/key-hold.ts",
-      "default": "./src/key-hold.ts"
+    "./key-availability": {
+      "types": "./src/key-availability.ts",
+      "default": "./src/key-availability.ts"
     },
-    "./lent-devices": {
-      "types": "./src/lent-devices.ts",
-      "default": "./src/lent-devices.ts"
+    "./agent-device-grants": {
+      "types": "./src/agent-device-grants.ts",
+      "default": "./src/agent-device-grants.ts"
     },
-    "./long-json": {
-      "types": "./src/long-json.ts",
-      "default": "./src/long-json.ts"
+    "./large-json": {
+      "types": "./src/large-json.ts",
+      "default": "./src/large-json.ts"
     },
     "./mentions": {
       "types": "./src/mentions.ts",
@@ -120,13 +120,13 @@
       "types": "./src/month-names.ts",
       "default": "./src/month-names.ts"
     },
-    "./no-answer": {
-      "types": "./src/no-answer.ts",
-      "default": "./src/no-answer.ts"
+    "./connection-failure-text": {
+      "types": "./src/connection-failure-text.ts",
+      "default": "./src/connection-failure-text.ts"
     },
-    "./own-turn": {
-      "types": "./src/own-turn.ts",
-      "default": "./src/own-turn.ts"
+    "./unprompted-turn": {
+      "types": "./src/unprompted-turn.ts",
+      "default": "./src/unprompted-turn.ts"
     },
     "./paged-list": {
       "types": "./src/paged-list.ts",
@@ -136,9 +136,9 @@
       "types": "./src/panel-table.ts",
       "default": "./src/panel-table.ts"
     },
-    "./pipes": {
-      "types": "./src/pipes.ts",
-      "default": "./src/pipes.ts"
+    "./preview-pipes": {
+      "types": "./src/preview-pipes.ts",
+      "default": "./src/preview-pipes.ts"
     },
     "./plugin-screen": {
       "types": "./src/plugin-screen.ts",
@@ -180,9 +180,9 @@
       "types": "./src/recordings.ts",
       "default": "./src/recordings.ts"
     },
-    "./rpc-parts": {
-      "types": "./src/rpc-parts.ts",
-      "default": "./src/rpc-parts.ts"
+    "./chunked-rpc": {
+      "types": "./src/chunked-rpc.ts",
+      "default": "./src/chunked-rpc.ts"
     },
     "./schedules": {
       "types": "./src/schedules.ts",
@@ -200,9 +200,9 @@
       "types": "./src/speech-language.ts",
       "default": "./src/speech-language.ts"
     },
-    "./speech-parts": {
-      "types": "./src/speech-parts.ts",
-      "default": "./src/speech-parts.ts"
+    "./speech-segments": {
+      "types": "./src/speech-segments.ts",
+      "default": "./src/speech-segments.ts"
     },
     "./speech-servers": {
       "types": "./src/speech-servers.ts",
@@ -228,9 +228,9 @@
       "types": "./src/text-language.ts",
       "default": "./src/text-language.ts"
     },
-    "./texts-once": {
-      "types": "./src/texts-once.ts",
-      "default": "./src/texts-once.ts"
+    "./text-hash": {
+      "types": "./src/text-hash.ts",
+      "default": "./src/text-hash.ts"
     },
     "./triggers": {
       "types": "./src/triggers.ts",

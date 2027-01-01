@@ -1,8 +1,8 @@
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { HOST_OF_WINDOW, isDesktopShell } from '../lib/desktop-bridge.ts';
-import { forgetAllDrafts } from '../lib/kept-drafts.ts';
-import { forgetAllWork } from '../lib/kept-names.ts';
-import { voidClosedWindows } from '../lib/own-copies.ts';
+import { forgetAllDrafts } from '../lib/draft-storage.ts';
+import { forgetAllWork } from '../lib/storage-keys.ts';
+import { voidClosedWindows } from '../lib/draft-copies.ts';
 import { clearPluginUiState } from '../lib/plugin-ui-state.ts';
 import { forgetAnswers } from '../lib/pooled-machines.ts';
 import { forgetAllPairings, tellOtherTabs } from '../lib/relay-pairings.ts';

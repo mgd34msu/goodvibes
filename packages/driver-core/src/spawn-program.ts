@@ -4,7 +4,7 @@ import type { DriverId } from '@goodvibes/contracts';
 import { isInHarnessProfile, resolvePathThroughSymlinks, sessionFolder, spawnContainedProcess, type ContainedProcessHandle } from '@goodvibes/sandbox';
 import { resolveHarnessSandboxBinds } from './env.ts';
 import { recordProgram } from './program-ledger.ts';
-import { endRemains, programLaunch, type ProgramIdentity } from './program-remains.ts';
+import { endRemains, programLaunch, type ProgramIdentity } from './orphan-process-cleanup.ts';
 import { noteStart } from './session-programs.ts';
 
 export interface ExternalProgramOptions {

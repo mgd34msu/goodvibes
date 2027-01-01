@@ -7,19 +7,19 @@ import {
 } from '@goodvibes/client-runtime';
 import type { AssistantItem } from '@goodvibes/contracts';
 import { isOpenItem } from '@goodvibes/contracts/assistant-calls';
-import { callOf } from '../lib/asking-in-turn.ts';
-import type { AssistantHere } from '../lib/assistant-here.ts';
+import { callOf } from '../lib/sequential-passkey.ts';
+import type { AssistantHere } from '../lib/assistant-state.ts';
 import { useActiveClientStore, useClientStore, type ClientStore } from '../lib/client-store.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { isUpToDate, useListReading } from '../lib/readings.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { isUpToDate, useListReading } from '../lib/use-readings.ts';
 import { useClientCalls } from '../lib/use-client-calls.ts';
 import type { AssistantPart } from './AssistantParts.tsx';
-import type { Edited } from './EntryRow.tsx';
+import type { Edited } from './EditableRow.tsx';
 import { COLUMN, WARNING } from './FormField.tsx';
-import { ListEnd } from './ListEnd.tsx';
-import { ListParts } from './ListParts.tsx';
-import { LongText } from './LongText.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadMore } from './LoadMore.tsx';
+import { VirtualList } from './VirtualList.tsx';
+import { ExpandableText } from './ExpandableText.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 type Page = Pick<AssistantPart, 'client' | 'isConnected' | 'onNotify'>;
 
@@ -102,7 +102,7 @@ function ItemRow({ item, here, edited, onEdit, onSave, onState }: {
         {!edited && <div>{title}</div>}
         {needsYouNow(item) && !edited &&<div className="gv-item-line needs-you">It can’t go on without you</div>}
         {line && !edited && <div className="gv-item-line">{line}</div>}
-        {note && !edited && <div className="gv-item-line" style={{ whiteSpace: 'pre-wrap' }}><LongText id={`item ${item.id}`} text={note} chars={NOTE_CHARS} /></div>}
+        {note && !edited && <div className="gv-item-line" style={{ whiteSpace: 'pre-wrap' }}><ExpandableText id={`item ${item.id}`} text={note} chars={NOTE_CHARS} /></div>}
         {(agentSessionId || (about && about.source !== 'agent' && about.source !== 'chat')) && !edited && (
           <div className="gv-item-links">
             {agentSessionId && (
@@ -168,11 +168,11 @@ function Items({ client, isConnected, onNotify, here, isOver, changes }: Page & 
   };
   return (
     <div className="gv-card">
-      <ReadingLine reading={reading} what="Its list" onLoad={() => void load({ isByPerson: true })} />
+      <LoadStatusLine reading={reading} what="Its list" onLoad={() => void load({ isByPerson: true })} />
       {isUpToDate(reading) && list.items.length === 0 && (
         <div className="gv-muted">{isOver ? 'Nothing is done yet.' : 'Nothing is on it now. It adds what it finds, and what you tell it in the chat.'}</div>
       )}
-      <ListParts rows={list.items}>
+      <VirtualList rows={list.items}>
         {(item) => (
           <ItemRow
             item={item}
@@ -183,8 +183,8 @@ function Items({ client, isConnected, onNotify, here, isOver, changes }: Page & 
             onState={(state) => setState(item, state)}
           />
         )}
-      </ListParts>
-      <ListEnd shown={list.items.length} hasMore={list.hasMore} onMore={list.loadMore} />
+      </VirtualList>
+      <LoadMore shown={list.items.length} hasMore={list.hasMore} onMore={list.loadMore} />
     </div>
   );
 }

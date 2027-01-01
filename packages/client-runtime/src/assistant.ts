@@ -9,7 +9,7 @@ import type {
   StartAssistant,
   WakeAnswer,
 } from '@goodvibes/contracts';
-import { chatNotHere } from './assistant-words.ts';
+import { chatNotHere } from './assistant-text.ts';
 import type { GoodVibesClient } from './client.ts';
 import type { ProgramRpcCall } from './program-models.ts';
 import { isRefused, isUnknownMethod } from './rpc-error.ts';

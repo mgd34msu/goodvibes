@@ -19,7 +19,7 @@ import {
   type RenderedPluginPanelData,
 } from './plugin-command.ts';
 import { plainLines, sanitizeDisplayText } from './tui/ansi-sanitize.ts';
-import { typedAfter } from './typed-words.ts';
+import { typedAfter } from './command-arguments.ts';
 import { GOES_TO_CHAT, isYes, isYesNo } from './yes-no.ts';
 
 export function formatPluginNotifyLine({ pluginId, message, level = 'info' }: { readonly pluginId: string; readonly message: string; readonly level?: string | undefined }): string {

@@ -1,8 +1,8 @@
 import type { WsClientFrame, WsServerFrame } from '@goodvibes/contracts';
 import { DEVICE_REMOVED } from '@goodvibes/contracts/device-removed';
-import { addressRefusalIn, askNothing } from './address-refused.ts';
+import { addressRefusalIn, askNothing } from './refused-origin.ts';
 import { askWhyRefused, DeviceRemovedError, removalIn, removalSaidIn, saidIn } from './device-removed.ts';
-import { StepQueue } from './in-steps.ts';
+import { StepQueue } from './incremental-work.ts';
 import { unrefTimer } from './runtime-helpers.ts';
 import {
   WS_READY_STATE_CONNECTING,
@@ -20,7 +20,7 @@ import {
   scheduleSseReconnect,
   whyNotLetIn,
 } from './client-sse.ts';
-import { asNotConnected, fromService, mostTelling, NOT_REACHED, NotConnectedError, NotReachedError } from './not-reached.ts';
+import { asNotConnected, fromService, mostTelling, NOT_REACHED, NotConnectedError, NotReachedError } from './connection-errors.ts';
 import {
   relayDialer,
   validateClientRelayUrl,
@@ -35,7 +35,7 @@ import {
   type ClientRoute,
 } from './routes.ts';
 import { shareSubprotocols } from './share-sign-in.ts';
-import { tellReads } from './socket-reads.ts';
+import { tellReads } from './socket-read-acks.ts';
 import {
   buildRelativeSsePath,
   computeReconnectDelayMs,

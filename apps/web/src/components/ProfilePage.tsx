@@ -7,15 +7,15 @@ import {
 } from '@goodvibes/client-runtime/usage-activity';
 import type { AssistantPicture } from '@goodvibes/contracts';
 import { linkAddress, linkName } from '@goodvibes/contracts/owner-profile';
-import { callOf } from '../lib/asking-in-turn.ts';
+import { callOf } from '../lib/sequential-passkey.ts';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
-import { useOwner, type OwnerHere } from '../lib/owner-here.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { squarePicture } from '../lib/square-picture.ts';
+import { useOwner, type OwnerHere } from '../lib/owner-state.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { squarePicture } from '../lib/avatar-image.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ActivityCalendar } from './ActivityCalendar.tsx';
 import { AS_TYPED, Field, Form, WARNING } from './FormField.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import '../styles/profile.css';
 
 /** Outlives the page, so that it shows the last figures at once when it is opened again. */
@@ -189,7 +189,7 @@ function Who({ here, client, onNotify }: { readonly here: OwnerHere; readonly cl
           <button ref={editRef} type="button" className="gv-btn gv-profile-edit" disabled={isWanted} onClick={() => void edit()}><Pencil size={13} /> Edit</button>
         )}
       </header>
-      {!isOff && !details && <ReadingLine reading={reading} what="Your name, picture and links" onLoad={load} />}
+      {!isOff && !details && <LoadStatusLine reading={reading} what="Your name, picture and links" onLoad={load} />}
       {draft && (
         <EditForm
           draft={draft} wrongLink={wrongLink} hasPicture={face !== undefined} isSaving={isSaving}

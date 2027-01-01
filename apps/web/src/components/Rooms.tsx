@@ -23,16 +23,16 @@ import {
   type RoomPage,
 } from '@goodvibes/client-runtime/rooms';
 import type { DriverId, ProjectRecord, RoomRecord } from '@goodvibes/contracts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
-import { isUpToDate, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
-import { useAct } from '../lib/use-act.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
+import { isUpToDate, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { Field } from './FormField.tsx';
-import { ListEnd } from './ListEnd.tsx';
-import { LongText } from './LongText.tsx';
+import { LoadMore } from './LoadMore.tsx';
+import { ExpandableText } from './ExpandableText.tsx';
 import { ProgramChoice } from './ProgramChoice.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { Tab } from './Tab.tsx';
 
 interface RoomsProps {
@@ -90,7 +90,7 @@ export function Rooms(props: RoomsProps) {
       <div className="gv-card gv-dest-stack" style={{ gap: 8 }}>
         <strong className="gv-row"><Users size={13} /> Rooms{list.total > 0 ? ` (${list.total})` : ''}</strong>
         <div className="gv-muted" style={SMALL}>{ABOUT_ROOMS}</div>
-        <ReadingLine reading={reading} what="The rooms" onLoad={() => void load()} />
+        <LoadStatusLine reading={reading} what="The rooms" onLoad={() => void load()} />
         {isUpToDate(reading) && list.total === 0 && <div className="gv-muted" style={SMALL}>There is no room yet.</div>}
         {list.items.length > 0 && (
           <div className="gv-long-list" style={{ maxHeight: 180, gap: 4 }}>
@@ -107,7 +107,7 @@ export function Rooms(props: RoomsProps) {
                 <span className="gv-muted" style={SMALL}>{timeOf(room.updatedAt)}</span>
               </button>
             ))}
-            <ListEnd shown={list.items.length} hasMore={list.hasMore} onMore={list.loadMore} />
+            <LoadMore shown={list.items.length} hasMore={list.hasMore} onMore={list.loadMore} />
           </div>
         )}
         <form className="gv-row-wrap" onSubmit={(event) => { event.preventDefault(); void create(); }}>
@@ -169,7 +169,7 @@ function Room({ client, call, isConnected, changes, projects, drivers, onSelectS
   return (
     <div className="gv-card gv-dest-stack" style={{ gap: 8 }} data-testid="room">
       <strong style={{ overflowWrap: 'anywhere' }}>{room?.title ?? 'Room'}</strong>
-      <ReadingLine reading={readings['room']} what="The messages of this room" onLoad={() => void load({ isByPerson: true })} />
+      <LoadStatusLine reading={readings['room']} what="The messages of this room" onLoad={() => void load({ isByPerson: true })} />
       {room && (
         <>
           {worksIn !== undefined && <div className="gv-muted" style={SMALL}>{worksIn}</div>}
@@ -233,12 +233,12 @@ function Room({ client, call, isConnected, changes, projects, drivers, onSelectS
                 {messages.toReversed().map(({ id, senderKind, senderDisplayName, content, createdAt }) => (
                   <div key={id} data-row={id}>
                     <div className="gv-muted" style={SMALL}>{senderKind === 'agent' ? senderDisplayName : 'You'}, {timeOf(createdAt)}</div>
-                    <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}><LongText id={`room ${id}`} text={content} chars={SHOWN_CHARS} /></div>
+                    <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}><ExpandableText id={`room ${id}`} text={content} chars={SHOWN_CHARS} /></div>
                   </div>
                 ))}
                 {readings['older']?.problem !== undefined
-                  ? <ReadingLine reading={readings['older']} what="The older messages" onLoad={() => loadOlder({ isByPerson: true })} />
-                  : <ListEnd shown={messages.length} hasMore={hasOlder} onMore={() => loadOlder()} />}
+                  ? <LoadStatusLine reading={readings['older']} what="The older messages" onLoad={() => loadOlder({ isByPerson: true })} />
+                  : <LoadMore shown={messages.length} hasMore={hasOlder} onMore={() => loadOlder()} />}
               </div>
             )}
         </>

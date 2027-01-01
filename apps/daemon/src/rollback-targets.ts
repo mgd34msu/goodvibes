@@ -4,7 +4,7 @@ import type { RollbackTargetFile } from './boot-rollback.ts';
 import type { DaemonOptions } from './daemon-context.ts';
 import { isRegularNonSymlinkFile } from './database-backup.ts';
 import { OWN_PACKAGE, packagesFolder } from './desktop-package.ts';
-import { resolveGoodVibesV4Home } from './supervised.ts';
+import { resolveGoodVibesV4Home } from './supervisor-detection.ts';
 
 const POSIX_RUNTIME_SIBLINGS = ['goodvibes-daemon', 'goodvibes', 'goodvibes-agent'] as const;
 const WIN32_RUNTIME_SIBLINGS = ['goodvibes-daemon.exe', 'goodvibes.exe', 'goodvibes-agent.exe'] as const;

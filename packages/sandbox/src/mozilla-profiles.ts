@@ -5,7 +5,7 @@
  */
 import { closeSync, lstatSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
-import { openFolder, TO_READ, writeBeside, type HeldFolder } from './held-folder.ts';
+import { openFolder, TO_READ, writeBeside, type HeldFolder } from './folder-handle.ts';
 import { resolveRealOrParent } from './paths.ts';
 
 /** In the home folder, where these programs keep their profiles. */

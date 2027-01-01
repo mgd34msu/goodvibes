@@ -1,5 +1,5 @@
 /** A thread that finds out who holds a connection: going through all processes must not hold up the conversations. */
-import { holdersOf, type Hidden, type Holder, type Marking, type Part } from './connection-holder.ts';
+import { holdersOf, type Hidden, type Holder, type Marking, type Part } from './socket-owner.ts';
 import { ownLoopbackPeerSockets, queryNativeDarwinLoopbackSockets, readProcFileSafe, type DarwinLoopbackSocketProbe } from './loopback-peer.ts';
 
 export interface AskedConnection {

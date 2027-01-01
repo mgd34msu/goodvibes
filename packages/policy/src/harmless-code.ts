@@ -5,9 +5,9 @@
 
 import { basename } from 'node:path';
 import { readStringLiteral } from './inline-code-inspection.ts';
-import { pathRunsByItself } from './run-by-itself.ts';
+import { pathRunsByItself } from './autorun-files.ts';
 import { parseCommandASTBounded, type CommandNode, type ShellNode } from './shell-ast/parser.ts';
-import { onlyShows, wordsIn } from './shell-ast/where-output-goes.ts';
+import { onlyShows, wordsIn } from './shell-ast/output-destination.ts';
 import type { ShellWord } from './shell-ast/word-parser.ts';
 
 /** They don't run what stands in a file. */

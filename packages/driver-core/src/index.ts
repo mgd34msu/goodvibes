@@ -3,19 +3,19 @@ import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScop
 import { fileSizeText, firstChars, HISTORY_AS_TEXT, lastChars, PROGRAM_NAMES } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
 import { IncomingMessage, type RoomFor, type TooLargeMessage } from '@goodvibes/sandbox';
-import type { AddedMessages, AddedMessagesQuestion, AddedTurn, KnownPosition } from './added-messages.ts';
+import type { AddedMessages, AddedMessagesQuestion, AddedTurn, KnownPosition } from './external-messages.ts';
 import type { DriverBackgroundWork } from './background-work.ts';
 import type { DriverCommand } from './commands.ts';
 import type { DriverMcpServerSpec } from './env.ts';
 import type { DriverChoice } from './model-choice.ts';
-import type { DriverOwnTurn, DriverTypedMessage } from './own-turns.ts';
+import type { DriverOwnTurn, DriverTypedMessage } from './unprompted-turns.ts';
 import { isListedModel, type DriverModelList } from './program-models.ts';
 import type { ProgramInstaller } from './program-setup.ts';
 import type { ProgramAccount } from './provider-service.ts';
 import type { DriverShellCommand } from './shell-commands.ts';
 import type { SignInRun } from './sign-in-flow.ts';
 import type { StoredConversations } from './stored-conversations.ts';
-export { ProgramChecks, programIdentity, versionIn, type ProgramCheck } from './program-check.ts';
+export { ProgramChecks, programIdentity, versionIn, type ProgramCheck } from './program-version-check.ts';
 export {
   ProgramSetups,
   SERVICE_ENDS,
@@ -48,8 +48,8 @@ export { COMPACT_COMMAND, isCompactCommand, programCommand, type DriverCommand }
 export { displayPath } from './tool-display.ts';
 export { usableChoice, type DriverChoice, type UsableChoice } from './model-choice.ts';
 export { chosenValue, findOption, offeredEffort, thinkingLevels, thinkingOption, type ModelOption, type OptionValue } from '@goodvibes/contracts';
-export { limitResetText, usedUpUntil } from './limits.ts';
-export { AskedProgram, ProgramRefusalError } from './asked-program.ts';
+export { limitResetText, usedUpUntil } from './limit-reset-text.ts';
+export { AskedProgram, ProgramRefusalError } from './json-rpc-program.ts';
 export { describeTaskList, readTaskList, showTaskList } from './task-list.ts';
 export {
   CannotListConversationsError,
@@ -73,8 +73,8 @@ export {
   type AddedMessagesQuestion,
   type AddedTurn,
   type KnownPosition,
-} from './added-messages.ts';
-export { firstStart, type FirstStart } from './first-start.ts';
+} from './external-messages.ts';
+export { firstStart, type FirstStart } from './shared-start.ts';
 export { folderOfDay, GrowingRecord, hasNewTurn, newestIn, timeOfId, writtenAt } from './record-file.ts';
 export { attachedImages, attachedText, whoAttached, withAttachmentPaths, type AttachedImage } from './attachments.ts';
 export {
@@ -89,8 +89,8 @@ export {
   type DriverBackgroundWork,
   type DriverCallOutcome,
 } from './background-work.ts';
-export { type DriverOwnTurn, type DriverOwnTurnContent, type DriverTypedMessage } from './own-turns.ts';
-export { SILENCE_LIMIT_MS, watchReply, type WatchedReply } from './reply-watch.ts';
+export { type DriverOwnTurn, type DriverOwnTurnContent, type DriverTypedMessage } from './unprompted-turns.ts';
+export { SILENCE_LIMIT_MS, watchReply, type WatchedReply } from './reply-liveness.ts';
 export { folderAfter, ShellCommands, type DriverShellCommand, type RanCommand } from './shell-commands.ts';
 export { answerValues, askQuestions, questionRequest } from './questions.ts';
 export { formAsQuestions, type ElicitationForm } from './elicitation-form.ts';
@@ -140,8 +140,8 @@ export {
 } from './env.ts';
 export { containedTmpFolder, remainsEnded, spawnExternalProgram, type ExternalProgramOptions } from './spawn-program.ts';
 export { stopLeftoverPrograms } from './program-ledger.ts';
-export { endWholeProgram, markForProgram, PROGRAM_STOP_GRACE_MS, type NotEnded } from './program-remains.ts';
-export { AFTER_A_CRASH, endRestOfUnit, freeEndedUnit, programsInEndingUnit } from './unit-remains.ts';
+export { endWholeProgram, markForProgram, PROGRAM_STOP_GRACE_MS, type NotEnded } from './orphan-process-cleanup.ts';
+export { AFTER_A_CRASH, endRestOfUnit, freeEndedUnit, programsInEndingUnit } from './systemd-unit-cleanup.ts';
 export { hasServerRunning, noteMessage, workForSession } from './session-programs.ts';
 export {
   discoverAcpPresets,

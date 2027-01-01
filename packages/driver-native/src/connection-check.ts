@@ -19,7 +19,7 @@ import {
 } from '@goodvibes/sandbox';
 import { addressProblem } from './connection-file.ts';
 import { aboutEntry, type ListedAbout } from './model-inputs.ts';
-import { otherWay, sendsTo, type Way } from './openai-ways.ts';
+import { otherWay, sendsTo, type Way } from './openai-endpoints.ts';
 import { asRecord, finiteNumber, isOpenAiItself, nonEmptyString, type FetchLike } from './wire-shared.ts';
 
 export interface ConnectionNet {

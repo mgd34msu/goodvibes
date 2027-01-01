@@ -1,4 +1,4 @@
-import { firstChars } from './text-piece.ts';
+import { firstChars } from './text-truncation.ts';
 
 /** A question of a plugin. It is there until it is answered or the plugin doesn't wait for it any more. */
 export interface PluginQuestion {

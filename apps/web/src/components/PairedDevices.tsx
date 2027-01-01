@@ -4,13 +4,13 @@ import { Smartphone } from 'lucide-react';
 import {
   aboutRemovingDevice, readPairedDevices, removeDevice, renameDevice, rightsLine, type GoodVibesClient, type PairedDevice, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
-import { letMakePasskey, PASSKEY_WORDS } from '@goodvibes/client-runtime/own-keys';
-import { usePlaceState } from '../lib/page-place.ts';
-import { isUpToDate, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
-import { useAct } from '../lib/use-act.ts';
+import { letMakePasskey, PASSKEY_WORDS } from '@goodvibes/client-runtime/passkeys-and-access-keys';
+import { usePlaceState } from '../lib/page-state.ts';
+import { isUpToDate, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/use-readings.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 export interface PairedDeviceList {
   readonly devices: readonly PairedDevice[];
@@ -62,7 +62,7 @@ export function PairedDevices({ client, call, list, onNotify }: {
   return (
     <div className="gv-card" data-testid="paired-devices">
       <strong className="gv-row"><Smartphone size={13} /> Paired devices</strong>
-      <ReadingLine reading={reading} what="The paired devices" onLoad={() => load({ isByPerson: true })} />
+      <LoadStatusLine reading={reading} what="The paired devices" onLoad={() => load({ isByPerson: true })} />
       {isUpToDate(reading) && devices.length === 0 && <div className="gv-muted" style={SMALL}>There are none yet.</div>}
       {isOnlyOwn && <div className="gv-muted" style={SMALL}>Here you see only this device. The others are shown on the computer GoodVibes runs on.</div>}
       {devices.map((device) => (naming?.id === device.id ? (

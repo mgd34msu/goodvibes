@@ -1,6 +1,6 @@
 /** What the agent buys, as the apps show it and what a person can do about it there. */
 import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
-import { whyNotLoaded } from './not-reached.ts';
+import { whyNotLoaded } from './connection-errors.ts';
 
 export interface Purchase {
   readonly id: string;

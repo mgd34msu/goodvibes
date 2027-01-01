@@ -5,8 +5,8 @@
  */
 import { flushSync } from 'react-dom';
 import { canTakeFocus, hasOpenModal } from './modal-stack-state.ts';
-import { messageField } from './notice-place.ts';
-import { wasTouched } from './one-press.ts';
+import { messageField } from './toast-placement.ts';
+import { wasTouched } from './keypress-guard.ts';
 import { isInputMethodKey } from './safe-browser.ts';
 
 /** Writes at the cursor, as the keyboard does. */

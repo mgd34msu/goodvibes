@@ -17,9 +17,9 @@ import {
 import { shortTitle, type ProjectRecord, type SessionRecord } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import { ChatComparison } from './chat-comparison.ts';
-import { showListAgain, type SessionsModal } from './found-chats.ts';
+import { showListAgain, type SessionsModal } from './session-list.ts';
 import type { SessionModalEntry } from './modals.ts';
-import { askFirst } from './page-parts.ts';
+import { askFirst } from './page-components.ts';
 import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 

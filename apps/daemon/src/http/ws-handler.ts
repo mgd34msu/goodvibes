@@ -9,7 +9,7 @@ import {
   type RiskClass,
   type WsServerFrame,
 } from '@goodvibes/contracts';
-import { isLongerThan, jsonOf } from '@goodvibes/contracts/long-json';
+import { isLongerThan, jsonOf } from '@goodvibes/contracts/large-json';
 import { waitingFolder, WebSocketOutbox, WS_FRAME_TOO_LARGE } from '@goodvibes/kernel';
 import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
 import { describeStepUpRefusal } from '../opt-in-ports.ts';
@@ -41,16 +41,16 @@ import {
   type SessionScopeLookup,
   type WsData,
 } from '../auth-principals.ts';
-import { CleanedReplies } from '../cleaned-replies.ts';
+import { CleanedReplies } from '../streamed-reply-redaction.ts';
 import type { DaemonContext } from '../daemon-context.ts';
 import {
   createPreviewTunnelSession,
   hasPreviewTunnelScope,
 } from '../preview-tunnel.ts';
-import { eventWithContents } from '../seen-files.ts';
-import { TextsOnce } from '../texts-once.ts';
+import { eventWithContents } from '../tool-output-files.ts';
+import { TextsOnce } from '../text-delta-dedup.ts';
 import { createWsRevalidationCache } from '../ws-auth-cache.ts';
-import { HeldNotes, type Note } from './held-notes.ts';
+import { HeldNotes, type Note } from './change-notifications.ts';
 import {
   isWsDataRemoteNonLoopback,
   resolveEffectiveStepUpScope,

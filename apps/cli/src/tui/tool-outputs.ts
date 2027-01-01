@@ -1,5 +1,5 @@
 import type { AgentRunRecord } from '@goodvibes/contracts';
-import { closedQuery } from './closed-matches.ts';
+import { closedQuery } from './collapsed-row-search.ts';
 import { replaceInlineDataImages } from './inline-images.ts';
 import type { Bead } from './reply-events.ts';
 import { copyableText, failToolText, keepToolText, beadsOfBlock, type TurnTree } from './turn-tree.ts';

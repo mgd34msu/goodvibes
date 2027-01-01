@@ -23,8 +23,8 @@ import { Ignored, isFileIgnored } from '../ignored-files.ts';
 import { isSensitiveByOtherName, isSensitiveWorkspaceFilePath } from '../sensitive-files.ts';
 import { chunkedRevision, type CodeChunkDraft } from './chunking.ts';
 import { embeddingSpaceKey, HASHED_EMBEDDING_PROVIDER, type EmbeddingBreak, type EmbeddingProvider } from './embeddings.ts';
-import { escapesRelativePath, resolveRelativeWithinWorkspaceRoots, resolveSafeNonSymlinkFile } from './file-in-place.ts';
-import { readFileToCut, type CutFile } from './file-pieces.ts';
+import { escapesRelativePath, resolveRelativeWithinWorkspaceRoots, resolveSafeNonSymlinkFile } from './safe-file-resolve.ts';
+import { readFileToCut, type CutFile } from './file-chunks.ts';
 import { PIECES_AT_ONCE, type IndexTables, type KnownFile } from './index-tables.ts';
 import { encodeEmbeddingBlob, type VectorBackend } from './sqlite-vec-loader.ts';
 

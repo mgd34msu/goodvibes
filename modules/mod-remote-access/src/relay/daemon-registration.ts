@@ -27,7 +27,7 @@ import {
   tunnelFragmentRawChunkBytes,
   type RelayTunnelMessage,
 } from '../relay-tunnel.ts';
-import { RelayClientPace } from './client-pace.ts';
+import { RelayClientPace } from './client-backpressure.ts';
 import {
   DEFAULT_DAEMON_OUTBOUND_BACKPRESSURE_BYTES,
   type RelaySocket,

@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import { createInitialClientState } from '@goodvibes/client-runtime';
 import { JoinedOutput, sessionFolder } from '@goodvibes/sandbox';
 import { SendingStoppedError } from './send-message.ts';
-import { ShellOutputs, SHOWN_TO_MODEL } from './shell-outputs.ts';
-import { EnteredLines, type EnteredLine } from './tui/entered-lines.ts';
+import { ShellOutputs, SHOWN_TO_MODEL } from './shell-command-context.ts';
+import { EnteredLines, type EnteredLine } from './tui/input-line-queue.ts';
 
 const client = { getState: createInitialClientState, subscribeState: () => () => {} };
 

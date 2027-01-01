@@ -32,7 +32,7 @@ import { listInstalledBundles, validateBundleManifest, type BundleKind, type Ins
 import { resolveConfinedInstallDir } from './confinement.ts';
 import { DevPluginHotReloadWatcher } from './dev-hot-reload.ts';
 import { whyHookCommandsDoNotRun } from './hook-commands.ts';
-import { isNamed, UNLOADED } from './not-running.ts';
+import { isNamed, UNLOADED } from './not-running-reasons.ts';
 import type {
   ActivePluginRecord,
   PluginCommandInvokeContext,
@@ -70,8 +70,8 @@ import {
   type PluginCapability,
   type PluginTrustTier,
 } from './trust.ts';
-import { ToldMap } from './told-map.ts';
-import { ValuesInMemory } from './values-in-memory.ts';
+import { ToldMap } from './observable-map.ts';
+import { ValuesInMemory } from './memory-storage.ts';
 import { getActivePluginWorkspaceRoot } from './workspace-context.ts';
 
 const pluginIdOf = (key: string): string | undefined => (key.startsWith('plugin:') ? key.slice('plugin:'.length) : undefined);

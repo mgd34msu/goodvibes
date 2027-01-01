@@ -1,4 +1,4 @@
-import { inShell, putFirst } from './git-finds-settings.ts';
+import { inShell, putFirst } from './git-config-discovery.ts';
 
 /**
  * What a Git does in the submodules of its repository, for a command on macOS and where Landlock is alone (see `git-command.ts`).

@@ -2,7 +2,7 @@
 import { useRef } from 'react';
 import { CHANNEL_SIGN_INS, saveChannelSignIn, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { useOnChange } from '../lib/use-on-change.ts';
-import { useAct } from '../lib/use-act.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { SignInForm } from './SignInForm.tsx';
 import { Tab } from './Tab.tsx';

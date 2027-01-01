@@ -19,17 +19,17 @@ import {
   type JiraIssueTypes,
 } from '@goodvibes/client-runtime';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
-import { takenOut, useKeptForm, useSending } from '../lib/kept-form.ts';
-import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { takenOut, useKeptForm, useSending } from '../lib/form-draft.ts';
+import { useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useForgeList } from '../lib/use-forge-list.ts';
 import { useReturns } from '../lib/use-project-remotes.ts';
 import { AS_TYPED, WARNING } from './FormField.tsx';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
 import { JiraFields } from './JiraFields.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SignInDetails } from './SignInDetails.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 
 const CHANGED: WhyRead = { isByPerson: true, isChanged: true };
 
@@ -117,7 +117,7 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
 
   if (issues.reading?.isOff) {
     return (
-      <SwitchedOff
+      <ModuleOffNotice
         client={client}
         call={(method, params, options) => client?.call(method, params, options) ?? Promise.resolve()}
         moduleId="tracker-jira"
@@ -125,7 +125,7 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
         onError={tellError}
       >
         Jira is switched off.
-      </SwitchedOff>
+      </ModuleOffNotice>
     );
   }
   const typesReading = readings[chosenProject];
@@ -173,7 +173,7 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
         <strong>{jql === MY_OPEN_JIRA_ISSUES ? 'Your Open Issues' : 'Issues Found'}{forgeListCount(issues)}</strong>
         {above?.jql === jql && above.note && <div className="gv-muted" role="status" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{above.note}</div>}
         {/* What helps without a sign-in is the form for it, which is open then. */}
-        {issues.reading && <ReadingLine reading={issues.reading} what="The issues" onLoad={isSignInNeeded ? undefined : issues.goOn} />}
+        {issues.reading && <LoadStatusLine reading={issues.reading} what="The issues" onLoad={isSignInNeeded ? undefined : issues.goOn} />}
         <ForgeListRows list={{ ...issues, reading: undefined }} noun="issues" none={jql === MY_OPEN_JIRA_ISSUES ? 'No open issue is assigned to you.' : 'No issue fits.'}>
           {({ key, summary, status, url }) => (
             <button type="button" className="gv-nav-item" style={{ whiteSpace: 'normal' }} disabled={!url} onClick={() => { if (url) void openExternalUrl(url); }}>
@@ -193,7 +193,7 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
           }}
         >
           <strong>New Issue on Jira</strong>
-          {typesReading && !isSignInNeeded && <ReadingLine reading={typesReading} what="The types of issues" onLoad={() => loadTypes({ isByPerson: true })} />}
+          {typesReading && !isSignInNeeded && <LoadStatusLine reading={typesReading} what="The types of issues" onLoad={() => loadTypes({ isByPerson: true })} />}
           <div className="gv-row-wrap">
             <input
               {...AS_TYPED}
@@ -248,7 +248,7 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
             />
           </div>
           {titleProblem && <div role="alert" style={WARNING}>{titleProblem}</div>}
-          {readings[typeKey] && !isSignInNeeded && <ReadingLine reading={readings[typeKey]} what="The other fields" onLoad={() => loadFields({ isByPerson: true })} />}
+          {readings[typeKey] && !isSignInNeeded && <LoadStatusLine reading={readings[typeKey]} what="The other fields" onLoad={() => loadFields({ isByPerson: true })} />}
           <JiraFields
             fields={fields}
             values={values}

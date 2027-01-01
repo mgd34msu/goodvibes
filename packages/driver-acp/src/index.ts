@@ -73,7 +73,7 @@ import {
   acpLevelAllows,
   acpLevelNote,
 } from './level-modes.ts';
-import { acpGoesOnByItself, AcpOwnReplies, endedHelper, NO_LONG_WORK, type AcpOwnReply } from './own-replies.ts';
+import { acpGoesOnByItself, AcpOwnReplies, endedHelper, NO_LONG_WORK, type AcpOwnReply } from './unprompted-replies.ts';
 import { acpPromptBlocks } from './prompt-blocks.ts';
 import {
   ACP_AUTH_REQUIRED_CODE,

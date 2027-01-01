@@ -8,7 +8,7 @@ import { cutAt } from '@goodvibes/contracts';
 import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import { doInSteps } from '@goodvibes/sandbox';
 import type { EmailMessageRecord } from './headers-and-attachments.ts';
-import type { StoredText } from './long-texts.ts';
+import type { StoredText } from './large-mail-text.ts';
 
 const SENT_MAILS_DDL = `
   CREATE TABLE IF NOT EXISTS mod_email_sendings (

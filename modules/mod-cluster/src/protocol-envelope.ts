@@ -17,7 +17,7 @@ import {
  *   with header-bound AAD (`v, groupId, gen, senderId, seq, sentAt, kind, nonce`). Plaintext never hits the wire.
  * - Integrity: outer HMAC-SHA-256 (`mac`) using HKDF-SHA-256 epoch `'mac'` subkey over canonical header + ciphertext.
  * - Replay & skew protection: rejects frames outside `MAX_DATAGRAM_SKEW_MS` (5 minutes) by the time of the group, which no
- *   clock that is set changes (`group-time.ts`), and rejects replayed `(senderId, nonce)` / `(senderId, seq)` pairs via a
+ *   clock that is set changes (`group-clock.ts`), and rejects replayed `(senderId, nonce)` / `(senderId, seq)` pairs via a
  *   bounded replay cache populated ONLY after auth succeeds. A machine that remembers nothing of a sender, such as after a
  *   restart, rejects all that this one had sent before the two were linked: the signed handshake says up to which `seq`.
  * - Dual-generation cutover with grace window: signs with `currentGen`; accepts `currentGen - 1` ONLY while

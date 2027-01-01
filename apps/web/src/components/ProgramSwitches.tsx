@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { HISTORY_AS_TEXT, isHistoryTokens, isSwitchOn, type ProgramSwitch } from '@goodvibes/contracts/programs';
-import { useReadings, type Reading } from '../lib/readings.ts';
+import { useReadings, type Reading } from '../lib/use-readings.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 interface StoredSettings {
   readonly client: GoodVibesClient | null;
@@ -63,7 +63,7 @@ export function ProgramSwitches(props: StoredSettings & {
   return (
     <div className="gv-card">
       <strong>{title}</strong>
-      {problem && <ReadingLine reading={problem} what="What is switched on here" />}
+      {problem && <LoadStatusLine reading={problem} what="What is switched on here" />}
       {switches.map((option) => (
         <div key={option.key}>
           <label className="gv-check-label">
@@ -122,7 +122,7 @@ export function HistorySize(props: StoredSettings) {
         />
         tokens
       </label>
-      {problem && <ReadingLine reading={problem} what="The number that is stored" />}
+      {problem && <LoadStatusLine reading={problem} what="The number that is stored" />}
       <div className="gv-muted" style={{ fontSize: 12 }}>
         {description} From {least.toLocaleString('en-US')} to {most.toLocaleString('en-US')}; a model with less room gets less.
       </div>

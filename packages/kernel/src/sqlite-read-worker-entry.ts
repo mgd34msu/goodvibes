@@ -22,9 +22,9 @@ import {
   type TurnUsage,
 } from '@goodvibes/contracts';
 import { doAtOnce, UNINDEXED_ROWS } from '@goodvibes/sandbox';
-import { readApprovalExtra } from './approval-extra.ts';
+import { readApprovalExtra } from './approval-extra-fields.ts';
 import { findChats, foundTexts } from './chat-search.ts';
-import { ownLevelsOf, SELECT_SESSIONS } from './own-level.ts';
+import { ownLevelsOf, SELECT_SESSIONS } from './session-level-overrides.ts';
 import { rowToProject, SELECT_ALL_PROJECTS, type ProjectRow } from './project-rows.ts';
 import {
   CHECKPOINTS_OF_CHAT_SQL,
@@ -38,7 +38,7 @@ import {
   type SessionPart,
 } from './session-tree-and-durable.ts';
 import { withTranscript } from './transcript.ts';
-import { tornTexts } from './torn-texts.ts';
+import { tornTexts } from './split-surrogate-repair.ts';
 import { archiveLines, readCurrentSeqFromDb } from './event-retention.ts';
 import { readEventsSince } from './events-since.ts';
 import {
@@ -51,7 +51,7 @@ import {
   type SearchSessionsAndMessagesResult,
   type WorkerShellSnapshotData,
 } from './sqlite-read-worker.ts';
-import { paramsOf, rowsAsText, rowsHolding } from './table-reads.ts';
+import { paramsOf, rowsAsText, rowsHolding } from './background-table-reads.ts';
 import { wordsOf } from './word-index.ts';
 
 const MAX_CHECKPOINT_TIMES = 5;

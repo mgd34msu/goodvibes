@@ -12,8 +12,8 @@ import {
   withKeptScans,
   type MinorUnits,
 } from './money.ts';
-import { CHARGE, DISCOUNT, GOODS, isFree, nameOf, NOT_PAYABLE, PAYABLE_TOTAL, withoutLimits, withoutNotes, type LineName } from './line-names.ts';
-import { DISCOUNT_PATTERN, inPlainLetters, TOTAL_LABEL_PATTERN, WITH_TAX_PATTERN } from './shop-words.ts';
+import { CHARGE, DISCOUNT, GOODS, isFree, nameOf, NOT_PAYABLE, PAYABLE_TOTAL, withoutLimits, withoutNotes, type LineName } from './checkout-line-types.ts';
+import { DISCOUNT_PATTERN, inPlainLetters, TOTAL_LABEL_PATTERN, WITH_TAX_PATTERN } from './checkout-vocabulary.ts';
 
 export interface ShownTerms {
   readonly title: string;

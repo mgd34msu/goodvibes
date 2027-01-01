@@ -3,7 +3,7 @@ import { z } from 'zod';
 import type { CiBranch, CiFailure } from '@goodvibes/mod-ci-watch';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type { DaemonContext } from './daemon-context.ts';
-import { MeshAsker, type MeshEnvelope } from './mesh-asker.ts';
+import { MeshAsker, type MeshEnvelope } from './mesh-request-client.ts';
 
 const ASK_KIND = 'ci.ask';
 const TAKEN_KIND = 'ci.taken';

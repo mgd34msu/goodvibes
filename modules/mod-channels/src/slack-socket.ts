@@ -9,7 +9,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
-import { errorText, listenRefused, LISTEN_SENTENCES, movedText, NotNowError, notOpenedText, refusalOf, refusalSaid, SLACK_FOR_NOW, TokenRefusedError } from './refusals.ts';
+import { errorText, listenRefused, LISTEN_SENTENCES, movedText, NotNowError, notOpenedText, refusalOf, refusalSaid, SLACK_FOR_NOW, TokenRefusedError } from './channel-errors.ts';
 import { socketAddress } from './socket-address.ts';
 
 export interface SlackSocketEnvelope {

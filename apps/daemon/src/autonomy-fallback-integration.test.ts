@@ -10,7 +10,7 @@ import { describeSummary } from '@goodvibes/driver-native';
 import { RELAY_VIA_HEADER } from '@goodvibes/mod-remote-access';
 import { DaemonAutoUpdater } from './auto-updater.ts';
 import { addSummary } from './conversation-summary.ts';
-import { leftFor, packPiece } from './left-chat.ts';
+import { leftFor, packPiece } from './compacted-messages.ts';
 import { isValidWildcardOriginPattern, startDaemon } from './server.ts';
 
 async function callRpc<T = unknown>(

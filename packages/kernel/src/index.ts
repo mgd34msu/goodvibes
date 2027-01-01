@@ -35,19 +35,19 @@ export {
   type SuspendTurnInput,
   type SwitchSessionBranchResult,
 } from './session-tree-and-durable.ts';
-export { type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
-export { HERE, type MessageForElsewhere, type PlaceOfTurn, type SentBy, type TurnsElsewhere } from './turns-elsewhere.ts';
-export { noteAwaited } from './call-book.ts';
+export { type OwnTurnOwner, type OwnTurnRequest } from './unprompted-turns.ts';
+export { HERE, type MessageForElsewhere, type PlaceOfTurn, type SentBy, type TurnsElsewhere } from './remote-turn-routing.ts';
+export { noteAwaited } from './rpc-call-dedup.ts';
 export { ChangeNotice } from './change-notice.ts';
 export { EventFeed, type EventReader } from './event-feed.ts';
-export { followComputerZone } from './computer-zone.ts';
-export * from './group-time.ts';
+export { followComputerZone } from './system-time-zone.ts';
+export * from './group-clock.ts';
 export { GO_ON_AFTER_PAUSE } from './paused-turns.ts';
 export { type PluginValue, type PluginValueStore, type TakeRoom } from './plugin-values.ts';
-export { importedHome, onceAfterImport, type ImportedHome } from './imported-home.ts';
+export { importedHome, onceAfterImport, type ImportedHome } from './home-import-marker.ts';
 export { addChatSummary, dropChatSummaries, listChatSummaries, readSummaryPieces, type ChatSummary } from './chat-summaries.ts';
-export { deleteAside, type ChatChanges, type MessagePlace, type MessagesChange } from './chat-changes.ts';
-export { CHAT_SETTINGS, CHAT_STATE, ONE_ROW, copiedId, isCopiedRow, keyInCopiedId, type CopiedChat, type CopiedRow } from './copied-chat.ts';
+export { deleteAside, type ChatChanges, type MessagePlace, type MessagesChange } from './bulk-message-writes.ts';
+export { CHAT_SETTINGS, CHAT_STATE, ONE_ROW, copiedId, isCopiedRow, keyInCopiedId, type CopiedChat, type CopiedRow } from './chat-replica.ts';
 export {
   addModelMessages,
   changeModelMessages,
@@ -154,7 +154,7 @@ export {
   type TurnExecutor,
 } from './session-engine.ts';
 export type { ReplyPart } from './reply-parts.ts';
-export { withUnseenNamed } from './shown-question.ts';
+export { withUnseenNamed } from './hidden-character-escape.ts';
 export { KernelWsHub, ModuleRegistry, WS_FRAME_TOO_LARGE, type KernelWsHubMetrics, type PlaceOfCall, type WsConnectionAdapter } from './module-registry.ts';
 export {
   buildDeltaAckEnvelope,
@@ -177,11 +177,11 @@ export {
   type RpcLatencyTrackerOptions,
   type RpcMethodLatencyStats,
 } from './rpc-latency.ts';
-export { RunPlaces, type LeavePlace, type RunGroup } from './run-places.ts';
-export { ClientPace, GONE_AFTER_MS, TOLD_SOON, type UnreadBytes } from './client-pace.ts';
-export { keepTextsWhole } from './whole-texts.ts';
-export { clearWaiting, waitingFolder } from './waiting-on-disk.ts';
-export { TableReads, type ReadApart } from './table-reads.ts';
+export { RunPlaces, type LeavePlace, type RunGroup } from './run-slots.ts';
+export { ClientPace, GONE_AFTER_MS, TOLD_SOON, type UnreadBytes } from './client-backpressure.ts';
+export { keepTextsWhole } from './surrogate-pair-guard.ts';
+export { clearWaiting, waitingFolder } from './disk-spill-queue.ts';
+export { TableReads, type ReadApart } from './background-table-reads.ts';
 export { searchedWords, type IndexedTexts } from './word-index.ts';
 export { WebSocketOutbox, type BackpressureSocketLike } from './ws-outbox.ts';
 export { encodeWebSocketMessage, sweepStaleWebSocketOutboxes, WebSocketMessageAssembler } from './ws-transport.ts';

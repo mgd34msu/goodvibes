@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import type { DnsLookupFn } from '@goodvibes/sandbox';
 import { ProviderHttpError } from './retry.ts';
-import { atomicWriteJson } from './saved-json.ts';
+import { atomicWriteJson } from './atomic-json-write.ts';
 import { asRecord, fetchProviderOnce, type FetchLike, type NativeProviderEndpoint } from './wire-shared.ts';
 
 /** What is missing is not known. */

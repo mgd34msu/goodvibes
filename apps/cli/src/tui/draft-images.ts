@@ -2,7 +2,7 @@
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { AttachmentRecordSchema } from '@goodvibes/contracts';
-import { privateFile, remove, type Steps } from '../files-beside.ts';
+import { privateFile, remove, type Steps } from '../async-file-writer.ts';
 import { readRegularPrivateFile } from '../private-state-file.ts';
 import type { ComposerDraft, PasteBlock } from './composer.ts';
 

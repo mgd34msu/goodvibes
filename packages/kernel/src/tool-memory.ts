@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { Pace } from '@goodvibes/sandbox';
 import type { Renamed } from './model-conversation.ts';
-import type { StepwiseWrites } from './stepwise-writes.ts';
+import type { StepwiseWrites } from './incremental-writes.ts';
 
 /** One takes 1 to 3 ms to write. */
 const PIECE_BYTES = 256 * 1024;

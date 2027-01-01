@@ -51,11 +51,11 @@ import {
 import { braceValues, hasBraces, namesFor } from './shell-ast/brace-values.ts';
 import { isOnlyWildcards } from './shell-ast/braces-and-globs.ts';
 import { parseCommandASTBounded } from './shell-ast/parser.ts';
-import { lookAtDisk } from './shell-ast/on-disk.ts';
-import { isInHaste, noteLookPast, remembered } from './shell-ast/remembered.ts';
+import { lookAtDisk } from './shell-ast/disk-lookups.ts';
+import { isInHaste, noteLookPast, remembered } from './shell-ast/judgment-cache.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
 import { inPlainForm, resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
-import { takenNames } from './shell-ast/where-output-goes.ts';
+import { takenNames } from './shell-ast/output-destination.ts';
 import { WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import { collectCombinedShellAssignments } from './destructive-ops.ts';
 

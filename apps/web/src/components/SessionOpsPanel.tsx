@@ -3,7 +3,7 @@ import { useRef } from 'react';
 import { ArrowRightLeft, GitBranch, Layers, Link2, Users } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { mayCall } from '@goodvibes/contracts';
-import { usePlaceState } from '../lib/page-place.ts';
+import { usePlaceState } from '../lib/page-state.ts';
 import { mayDoEverything } from '../lib/rights.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';

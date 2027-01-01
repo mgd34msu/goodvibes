@@ -12,15 +12,15 @@ import {
   UNINDEXED_ROWS,
   withReason,
 } from '@goodvibes/sandbox';
-import { approvalExtraJson, readApprovalExtra } from './approval-extra.ts';
+import { approvalExtraJson, readApprovalExtra } from './approval-extra-fields.ts';
 import { ChangeNotice, LIST_TOLD_EVERY_MS } from './change-notice.ts';
-import { ChatChanges, deleteUnlessAdded, isAside } from './chat-changes.ts';
+import { ChatChanges, deleteUnlessAdded, isAside } from './bulk-message-writes.ts';
 import { findChats, foundTexts, type ChatSearch, type FoundTexts } from './chat-search.ts';
 import { CLAUDE_COST_MIGRATIONS, CLAUDE_COST_MIGRATIONS_NAMESPACE } from './claude-cost-migration.ts';
-import { CopiedChat } from './copied-chat.ts';
+import { CopiedChat } from './chat-replica.ts';
 import { detectFilesystemTypeForPath, isWalUnsafeFilesystem } from './home-lock.ts';
-import { keepStatements } from './kept-statements.ts';
-import { lockAtBegin } from './lock-at-begin.ts';
+import { keepStatements } from './prepared-statement-cache.ts';
+import { lockAtBegin } from './immediate-transactions.ts';
 import {
   CORE_MIGRATIONS,
   runSchemaMigrations,
@@ -48,24 +48,24 @@ import {
   type SearchSessionsAndMessagesResult,
 } from './sqlite-read-worker.ts';
 import { readEventsSince, type ReadEventsSinceResult } from './events-since.ts';
-import { LongEvents } from './long-events.ts';
+import { LongEvents } from './large-event-cache.ts';
 import {
   StreamingDeltaCoalescer,
   type PendingStreamingDelta,
   type StreamingDeltaKind,
 } from './delta-coalescer.ts';
-import { ownLevelsOf, SELECT_SESSIONS, withOwnLevels } from './own-level.ts';
+import { ownLevelsOf, SELECT_SESSIONS, withOwnLevels } from './session-level-overrides.ts';
 import { rowToProject, SELECT_ALL_PROJECTS, type ProjectRow } from './project-rows.ts';
 import * as treeDurable from './session-tree-and-durable.ts';
 import { leadsToLeaf, newestMessageId, TranscriptProjection } from './transcript-projection.ts';
 import { listFailureNotes, listNotes, readAgentRun, readAgentRuns, withTranscript } from './transcript.ts';
 import { PluginValues } from './plugin-values.ts';
-import { StepwiseWrites } from './stepwise-writes.ts';
-import { bringsVeryLongText, eventToStore } from './stored-events.ts';
-import { readHere, type TableQuery } from './table-reads.ts';
+import { StepwiseWrites } from './incremental-writes.ts';
+import { bringsVeryLongText, eventToStore } from './event-storage.ts';
+import { readHere, type TableQuery } from './background-table-reads.ts';
 import { ToolMemory } from './tool-memory.ts';
-import { hasTextsToMend, mendTexts, tornTexts } from './torn-texts.ts';
-import { keepTextsWhole } from './whole-texts.ts';
+import { hasTextsToMend, mendTexts, tornTexts } from './split-surrogate-repair.ts';
+import { keepTextsWhole } from './surrogate-pair-guard.ts';
 import { wordsOf, type NextWord } from './word-index.ts';
 import {
   ASSISTANT_CHAT_ID,

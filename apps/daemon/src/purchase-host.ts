@@ -4,7 +4,7 @@ import { firstChars, goingOn, isPurchaseWait, PURCHASE_TOOL, PURCHASE_WAIT, type
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { PurchaseHost } from '@goodvibes/mod-payments';
 import type { ChannelReplies } from './channel-replies.ts';
-import type { CutOffWork } from './cut-off-work.ts';
+import type { CutOffWork } from './interrupted-work-resume.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
 import { answerCutOffCalls } from './model-conversation.ts';
 import type { PurchaseChats } from './purchase-chats.ts';

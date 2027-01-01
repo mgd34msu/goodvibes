@@ -1,6 +1,6 @@
-import type { OtherMachine } from '@goodvibes/client-runtime/agents-at-work';
+import type { OtherMachine } from '@goodvibes/client-runtime/agent-list';
 import type { OtherMachines } from '../lib/machines.ts';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 /** Chooses one of the user's other machines by its name. `value` is its ID, or empty for none in particular. */
 export function MachineChoice({ label, machines, value, onChange }: {
@@ -21,5 +21,5 @@ export function MachineChoice({ label, machines, value, onChange }: {
 /** Why the other machines are not shown. Nothing where there can't be any. */
 export function MachinesLine({ reading, load }: OtherMachines) {
   if (!reading || reading.isOff || reading.isRefused) return null;
-  return <ReadingLine reading={reading} what="Your other machines" onLoad={() => load({ isByPerson: true })} />;
+  return <LoadStatusLine reading={reading} what="Your other machines" onLoad={() => load({ isByPerson: true })} />;
 }

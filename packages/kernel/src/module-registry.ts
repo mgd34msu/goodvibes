@@ -42,9 +42,9 @@ import {
   WEBSOCKET_MAX_MESSAGE_CHARS,
   WsClientFrameSchema,
 } from '@goodvibes/contracts';
-import { jsonOf } from '@goodvibes/contracts/long-json';
+import { jsonOf } from '@goodvibes/contracts/large-json';
 import { doInSteps, isLongJson, parseLongJson, rest, STEP_MS } from '@goodvibes/sandbox';
-import { CallBook, DONE_ALREADY } from './call-book.ts';
+import { CallBook, DONE_ALREADY } from './rpc-call-dedup.ts';
 import { ChangeNotice, LIST_TOLD_EVERY_MS } from './change-notice.ts';
 import { EventFeed } from './event-feed.ts';
 import type { EventSink } from './event-sink.ts';

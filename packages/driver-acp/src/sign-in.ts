@@ -32,7 +32,7 @@ import {
 } from '@goodvibes/driver-core';
 import type { AcpAgentDriver } from './index.ts';
 import { asRecord } from './protocol.ts';
-import { AcpShortRun } from './short-run.ts';
+import { AcpShortRun } from './one-shot-run.ts';
 
 const MAX_METHODS = 32;
 const SIGN_OUT_LIMIT_MS = 5 * 60_000;

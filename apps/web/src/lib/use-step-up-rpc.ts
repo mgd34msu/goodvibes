@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { NotReachedError } from '@goodvibes/client-runtime';
-import { askOnce } from './pressed-twice.ts';
+import { askOnce } from './double-click-guard.ts';
 import {
   PASSKEY_NOT_ASKED,
   StepUpCancelledError,

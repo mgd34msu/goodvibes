@@ -1,6 +1,6 @@
 /** Requests to a machine whose access token was set by hand, which need no link between the machines. */
 import { createHash } from 'node:crypto';
-import { callOtherService, LostAnswerError, RefusedThereError, type NamedCall } from '@goodvibes/client-runtime/other-service';
+import { callOtherService, LostAnswerError, RefusedThereError, type NamedCall } from '@goodvibes/client-runtime/remote-service-call';
 import { MAX_RPC_BODY_BYTES, RefusedError } from '@goodvibes/contracts';
 import type { ClusterNodeRecord, JobLeaseRecord } from '@goodvibes/mod-cluster';
 import {

@@ -3,19 +3,19 @@ import { Download, ExternalLink, Eye, Paperclip, X } from 'lucide-react';
 import { MailFileOpening, readMailFile, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { fileSizeText, fileText, firstChars, mailPieces } from '@goodvibes/contracts';
 import { pictureTypeOf } from '@goodvibes/documents/picture-types';
-import { askingInTurn } from '../lib/asking-in-turn.ts';
+import { askingInTurn } from '../lib/sequential-passkey.ts';
 import { detectDocumentKind } from '../lib/document-kind.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
-import { isRead, READ, readingAfter, type Reading } from '../lib/readings.ts';
+import { isRead, READ, readingAfter, type Reading } from '../lib/use-readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { saveFile } from '../lib/save-file.ts';
-import { pdfOfMail } from '../lib/shown-pdf.ts';
+import { pdfOfMail } from '../lib/pdf-viewer-state.ts';
 import { isStepUpCancelledError, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { PictureFromService, readPage, useIsConnected, type ServicePicture } from './AttachedPicture.tsx';
 import { isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
-import { textBlocks } from './TextInBlocks.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
+import { textBlocks } from './ChunkedText.tsx';
 import { WebLink } from './WebLink.tsx';
 
 const DocumentArtifactViewer = lazy(() =>
@@ -248,7 +248,7 @@ function MissingPictures({ files, pictures: { byId, load } }: {
     missing.set(why, same);
   }
   return [...missing].map(([why, { reading, files: same }]) => (
-    <ReadingLine
+    <LoadStatusLine
       key={why}
       reading={reading}
       what={same.length === 1 && reading.problem !== undefined ? `“${same[0]!.filename}”` : 'Pictures'}

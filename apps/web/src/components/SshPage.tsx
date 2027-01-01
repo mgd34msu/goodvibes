@@ -1,12 +1,12 @@
 /** Loads the SSH hosts, and says why they aren't there when they can't be read. */
 import { useMemo, useState } from 'react';
 import type { SshHostInList } from '@goodvibes/contracts/ssh-runs';
-import { OwnChanges } from '../lib/own-changes.ts';
-import { countOf, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { OwnChanges } from '../lib/optimistic-changes.ts';
+import { countOf, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SshHosts } from './SshHosts.tsx';
-import { SwitchedOff } from './SwitchedOff.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 
 export function SshPage({ client, call, isConnected, changes, onNotify }: ScreenPart & {
   /** Another number whenever a host was added, changed or removed, or its key was shown or decided on. */
@@ -27,14 +27,14 @@ export function SshPage({ client, call, isConnected, changes, onNotify }: Screen
 
   if (reading?.isOff) {
     return (
-      <SwitchedOff client={client} call={call} moduleId="mod-ssh" onOn={() => load({ isByPerson: true })} onError={tellError}>
+      <ModuleOffNotice client={client} call={call} moduleId="mod-ssh" onOn={() => load({ isByPerson: true })} onError={tellError}>
         Work on other computers over SSH is switched off.
-      </SwitchedOff>
+      </ModuleOffNotice>
     );
   }
   return (
     <>
-      <ReadingLine reading={reading} what="The SSH hosts" onLoad={() => load({ isByPerson: true })} />
+      <LoadStatusLine reading={reading} what="The SSH hosts" onLoad={() => load({ isByPerson: true })} />
       {client && reading?.isShown && (
         <SshHosts
           client={client}

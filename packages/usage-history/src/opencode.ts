@@ -5,7 +5,7 @@
 import { Database } from 'bun:sqlite';
 import { readdir, readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { inBackground } from '@goodvibes/sandbox/in-thread';
+import { inBackground } from '@goodvibes/sandbox/worker-thread-state';
 import { count, fields, hasTokens, text, time, type Fields, type UsageEntry } from './entry.ts';
 import { isMissing, recordFile, type RecordFile } from './record-files.ts';
 import { progressOf, type RecordReader, type SaveProgress } from './readers.ts';

@@ -4,7 +4,7 @@
  */
 import { z } from 'zod';
 import { verifyWithIdentity } from './group-crypto.ts';
-import { AddressesSchema } from './own-addresses.ts';
+import { AddressesSchema } from './local-addresses.ts';
 
 const CardSchema = z.object({
   id: z.string().min(1).max(128),

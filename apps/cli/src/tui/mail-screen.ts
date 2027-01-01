@@ -11,7 +11,7 @@ import {
   type MailOnServer,
 } from '@goodvibes/client-runtime';
 import { fileText, firstChars } from '@goodvibes/contracts';
-import { openWithDesktop } from './full-table.ts';
+import { openWithDesktop } from './table-export.ts';
 import { keepTypedMails, NEW_MAIL, openDraftDeletion, openMailForm, unsentMail, type MailFormStart } from './mail-form.ts';
 import { openMailboxes } from './mailboxes.ts';
 import { callAutoEnableRpc, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
@@ -29,10 +29,10 @@ import {
   type OlderMails,
   type OpenedMail,
 } from './modals/mail.ts';
-import { keepRows } from './modals/long-rows.ts';
+import { keepRows } from './modals/large-text-rows.ts';
 import { saysAway } from './modals/notice.ts';
-import { PagedRows, READ_AHEAD } from './paged-rows.ts';
-import { FOR_THE_DESKTOP, MAX_TEXT_CHARS, placeToOpen, saveToDownloads } from './received-files.ts';
+import { PagedRows, READ_AHEAD } from './paged-list.ts';
+import { FOR_THE_DESKTOP, MAX_TEXT_CHARS, placeToOpen, saveToDownloads } from './file-downloads.ts';
 import { collapseHome } from './splash.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
 import { deleteLastCodePoint } from './width.ts';

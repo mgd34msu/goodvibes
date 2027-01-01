@@ -10,7 +10,7 @@ import { DaemonAutoUpdater } from './auto-updater.ts';
 import { BootRollbackCoordinator } from './boot-rollback.ts';
 import { OWN_PACKAGE, packagesFolder } from './desktop-package.ts';
 import { lifecycleFile, readLifecycle } from './lifecycle-marker.ts';
-import { resolveGoodVibesV4Home } from './supervised.ts';
+import { resolveGoodVibesV4Home } from './supervisor-detection.ts';
 import { Updates } from './updates.ts';
 
 const LOOK_MS = 200;

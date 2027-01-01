@@ -3,7 +3,7 @@ import { useSyncExternalStore } from 'react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import { ChatFiles, HANDOVER_WORDS as WORDS, saveChat, takeInChat, type ChatFileNow } from '@goodvibes/client-runtime/chat-handover';
 import { firstChars } from '@goodvibes/contracts';
-import { fileAtHand } from './file-at-hand.ts';
+import { fileAtHand } from './picked-file.ts';
 import { safeBase64UrlToUint8Array } from './file-bytes.ts';
 import { errMsg } from './rpc-helpers.ts';
 import { saveFile } from './save-file.ts';

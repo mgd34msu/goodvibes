@@ -4,9 +4,9 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { isClosedInOtherHome } from './account-homes.ts';
 import { HEADLESS_PROFILES } from './browser-home.ts';
 import { ancestorChain } from './fs-safety.ts';
-import type { ForGit } from './git-box.ts';
+import type { ForGit } from './git-sandbox.ts';
 import type { GitCommand } from './git-command.ts';
-import { sandboxNameOf } from './mac-families.ts';
+import { sandboxNameOf } from './mac-process-tree.ts';
 import { ofGoodVibes } from './mac-tmp.ts';
 import {
   assertNotForbiddenSystemCwd,
@@ -321,7 +321,7 @@ export function buildSeatbeltRules(
     readonly closedInTmp?: ReadonlySet<string> | undefined;
     readonly readOnlyCwd?: boolean | undefined;
     readonly ownExecPathOverride?: string | undefined;
-    /** What the command is known by (see "mac-families.ts"). */
+    /** What the command is known by (see "mac-process-tree.ts"). */
     readonly id?: string | undefined;
   },
 ): SeatbeltRules {

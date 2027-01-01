@@ -17,7 +17,7 @@ import {
 import { ComposerBuffer } from './composer.ts';
 import { buildScreenFrame } from './compositor.ts';
 import { createBuiltinSlashCommands, buildSlashCommandMap } from '../commands.ts';
-import { FilesBeside } from '../files-beside.ts';
+import { FilesBeside } from '../async-file-writer.ts';
 import { followEvent } from '../test-live-state.ts';
 import { runFullScreenTuiSession, sanitizeTranscriptAnsi, type FullScreenTuiController } from './session-loop.ts';
 import {

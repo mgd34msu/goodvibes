@@ -43,7 +43,7 @@ import {
   type PackagedProgram,
 } from './desktop-package.ts';
 import { logProblem } from './log-problem.ts';
-import { dropInstallation, endInstallation, newWorkFolder, putInPlace, removeLeftovers, stageOf, type Installation, type Place } from './program-places.ts';
+import { dropInstallation, endInstallation, newWorkFolder, putInPlace, removeLeftovers, stageOf, type Installation, type Place } from './release-folders.ts';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { runCommand } from '@goodvibes/driver-core';
 

@@ -3,8 +3,8 @@ import {
   CORE_SLASH_COMMANDS,
   type SlashCommandDef,
 } from './commands.ts';
-import { hasCommand } from './limited-rights.ts';
-import type { FilePage } from './mentioned-files.ts';
+import { hasCommand } from './restricted-connection.ts';
+import type { FilePage } from './file-mentions.ts';
 import { stripAllAnsi } from './tui/ansi-sanitize.ts';
 
 export * from './cli/args-parse.ts';

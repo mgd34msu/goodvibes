@@ -5,15 +5,15 @@ import {
   aboutEndingCode, endRelayCode, makeRelayCode, readRelay, RELAY_WORDS, renewRelayIdentity, saveRelayAddress, turnRelay,
   type GoodVibesClient, type MadeRelayCode, type ProgramRpcCall, type RelayCode, type RelayStatus,
 } from '@goodvibes/client-runtime';
-import { usePlaceState } from '../lib/page-place.ts';
-import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
-import { useAct } from '../lib/use-act.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
-import { ShownOnce } from './ShownOnce.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
+import { OneTimeSecret } from './OneTimeSecret.tsx';
 
 const SMALL = { fontSize: 12 } as const;
 
@@ -92,7 +92,7 @@ export function RelayAccess({ client, call, isConnected, changes, devices, onNot
       <div className="gv-muted" style={SMALL}>
         {RELAY_WORDS.about} {RELAY_WORDS.own} <code>{RELAY_WORDS.ownCommand}</code>
       </div>
-      <ReadingLine reading={readings['relay']} what="The relay and its codes" onLoad={() => void read({ isByPerson: true })} />
+      <LoadStatusLine reading={readings['relay']} what="The relay and its codes" onLoad={() => void read({ isByPerson: true })} />
       {isOn && <div role="status" style={SMALL}>{status.words}</div>}
       <Field label="Address of the relay">
         <span className="gv-row">
@@ -127,7 +127,7 @@ export function RelayAccess({ client, call, isConnected, changes, devices, onNot
             On that device, open GoodVibes in the browser, choose &quot;Relay&quot;, and scan this or paste the text.
             {made.pairingCode && <> The pairing code it asks for is <strong className="gv-mono">{made.pairingCode}</strong></>}
           </div>
-          <ShownOnce text={made.text} picture={made.svg} onHide={() => setMade(undefined)} onNotify={onNotify} />
+          <OneTimeSecret text={made.text} picture={made.svg} onHide={() => setMade(undefined)} onNotify={onNotify} />
         </>
       )}
       {isRead(readings['relay']) && codes.length > 0 && (

@@ -23,7 +23,7 @@ import {
   type GoodVibesClient,
   type LevelPicked,
 } from '@goodvibes/client-runtime';
-import { agentsNow, runningAgents } from '@goodvibes/client-runtime/agents-at-work';
+import { agentsNow, runningAgents } from '@goodvibes/client-runtime/agent-list';
 import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
 import {
   type ApprovalQuestion,
@@ -58,17 +58,17 @@ import {
   type SessionRecord,
   type ShellSnapshot,
 } from '@goodvibes/contracts';
-import { copiedHomeText } from '@goodvibes/contracts/copied-home';
-import { isSwitchedOn } from '@goodvibes/contracts/failed-modules';
-import { ANSWER_BEGINS_ANEW, GivenText, type GivenPiece } from '@goodvibes/contracts/given-text';
-import { followBegunCommits } from '../begun-commits.ts';
+import { copiedHomeText } from '@goodvibes/contracts/cloned-install';
+import { isSwitchedOn } from '@goodvibes/contracts/module-start-failures';
+import { ANSWER_BEGINS_ANEW, GivenText, type GivenPiece } from '@goodvibes/contracts/partial-answer-text';
+import { followBegunCommits } from '../pending-commits.ts';
 import {
   CLI_VERSION,
   createInlineLineCompleter,
   type ParsedCliArgs,
 } from '../cli-args.ts';
 import type { CliMultiHostController, RemovalByHost } from '../cli-hosts.ts';
-import type { Closing } from '../closing.ts';
+import type { Closing } from '../shutdown-sequence.ts';
 import {
   PARAMETERIZED_SLASH_COMMANDS,
   redactCommandLineForHistory,
@@ -77,8 +77,8 @@ import {
   type WorkspaceModalKind,
   type WorkspaceModalOptions,
 } from '../commands.ts';
-import { COPIED_HOME_ABOUT, COPIED_HOME_ENTRY, copiedHomeChoices, decideOnCopy, noteCopiedHome } from '../copied-home.ts';
-import { hasMenuRow, hasScreen, keepChoice } from '../limited-rights.ts';
+import { COPIED_HOME_ABOUT, COPIED_HOME_ENTRY, copiedHomeChoices, decideOnCopy, noteCopiedHome } from '../cloned-install.ts';
+import { hasMenuRow, hasScreen, keepChoice } from '../restricted-connection.ts';
 import { mcpServerListText, type ListedMcpServer } from '../mcp-server-lines.ts';
 import { moduleMark, moduleText, noteFailedModules, type ListedModule } from '../module-list.ts';
 import {
@@ -114,19 +114,19 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
-import { findFilesHere, withMentionedFiles, writeFilesOf, type FilePage } from '../mentioned-files.ts';
+import { findFilesHere, withMentionedFiles, writeFilesOf, type FilePage } from '../file-mentions.ts';
 import { sendMessage, stopSending, unansweredMessage, wasSentHere, type MessageHooks } from '../send-message.ts';
 import { placeOfSession, type StartedIn } from '../session-folder.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
-import type { TakenBackMessages } from '../taken-back.ts';
+import type { TakenBackMessages } from '../undone-messages.ts';
 import { otherMessagesText } from '../tree-and-checkpoints.ts';
 import { InlineViewportRenderer, sanitizeTerminalPlainText } from '../tui/accessible.ts';
 import { plainLines, sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
 import { createPasteBurstGuard, trackPasteFloodGuard } from '../tui/composer.ts';
 import { describeChangesError, listChangedFiles } from '../tui/git-changes.ts';
 import { emitToolResultImages, type InlineImagePayload } from '../tui/inline-images.ts';
-import { JUST_SHOWN_MS, OnePress, PRESS_AGAIN_MS } from '../tui/one-press.ts';
-import { CHANGES_OVER_SSH, MCP_OVER_SSH, MODULE_SWITCH_OVER_SSH, PROGRAM_OVER_SSH, YOLO_QUESTION } from '../tui/setting-switches.ts';
+import { JUST_SHOWN_MS, OnePress, PRESS_AGAIN_MS } from '../tui/keypress-guard.ts';
+import { CHANGES_OVER_SSH, MCP_OVER_SSH, MODULE_SWITCH_OVER_SSH, PROGRAM_OVER_SSH, YOLO_QUESTION } from '../tui/settings-toggles.ts';
 import { runInteractivePicker, type PickerItem } from '../tui/palette.ts';
 import { pinnedFirst, readPinnedModels } from '../tui/pinned-models.ts';
 import {
@@ -148,13 +148,13 @@ import {
   type TuiThemePalette,
 } from '../tui/themes.ts';
 import type { OpenedWindow } from '../tui/tui-state.ts';
-import type { CommandView, RunningCommand } from '../typed-command.ts';
-import { failureText, noteWaiting, stopWaiting } from '../waiting-note.ts';
+import type { CommandView, RunningCommand } from '../shell-command-runner.ts';
+import { failureText, noteWaiting, stopWaiting } from '../command-failure-text.ts';
 import { GOES_TO_CHAT, isYes, isYesNo } from '../yes-no.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
-import { commandInLines, endsLine } from './command-in-lines.ts';
-import { longLinesOf } from './long-lines.ts';
-import { isLineEditor, LinesTogether, PastesInLine, type TypedLines } from './pasted-lines.ts';
+import { commandInLines, endsLine } from './plain-shell-output.ts';
+import { longLinesOf } from './plain-line-input.ts';
+import { isLineEditor, LinesTogether, PastesInLine, type TypedLines } from './readline-paste.ts';
 
 /** After this the picker opens without the list of a program that is still starting. */
 const MODELS_WAIT_MS = 15_000;

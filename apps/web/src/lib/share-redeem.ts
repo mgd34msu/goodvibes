@@ -1,6 +1,6 @@
 /** Lets a page in that was opened with a share link. Loaded by such a page. */
 import { getAppBasePath } from './desktop-bridge.ts';
-import { OPENS_LATER, type ShareLinkToOpen } from './share-page.ts';
+import { OPENS_LATER, type ShareLinkToOpen } from './share-link-state.ts';
 
 const LOOK_AGAIN_MS = 1_000;
 

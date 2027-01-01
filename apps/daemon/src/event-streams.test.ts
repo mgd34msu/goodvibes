@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import type { EventEnvelope, MessageRecord, SessionDetailSnapshot } from '@goodvibes/contracts';
 import { ClientLiveDeltaTracker, EventFeed } from '@goodvibes/kernel';
 import { EventStreams } from './event-streams.ts';
-import { TextsOnce } from './texts-once.ts';
+import { TextsOnce } from './text-delta-dedup.ts';
 
 const of = { sessionId: 's', turnId: 't', assistantMessageId: 'reply' };
 const piece = (seq: number, offset: number, delta: string): EventEnvelope =>

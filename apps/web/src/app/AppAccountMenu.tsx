@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import type { ClientRuntimeState, EnvironmentPoolRecord } from '@goodvibes/client-runtime';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { KeyName } from '../components/KeyName.tsx';
+import { ShortcutHint } from '../components/ShortcutHint.tsx';
 import type { SettingsSection } from '../components/SettingsModal.tsx';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { hasDestination, hasSettings, type Rights } from '../lib/rights.ts';
@@ -84,7 +84,7 @@ function HelpMenu({ onClose, onOpenShortcuts }: { readonly onClose: () => void; 
             }}
           >
             <span className="gv-row"><Keyboard size={14} /> Keyboard shortcuts</span>
-            <KeyName>?</KeyName>
+            <ShortcutHint>?</ShortcutHint>
           </button>
           {HELP_PAGES.map(([label, Icon, url]) => (
             <button
@@ -156,7 +156,7 @@ export function AppAccountMenu(props: AppAccountMenuProps) {
         }}
       >
         <span className="gv-row"><Settings size={14} /> Settings</span>
-        <KeyName>{`${MOD_KEY} ,`}</KeyName>
+        <ShortcutHint>{`${MOD_KEY} ,`}</ShortcutHint>
       </button>
       {hasSettings(rights, 'remote') && (
         <button

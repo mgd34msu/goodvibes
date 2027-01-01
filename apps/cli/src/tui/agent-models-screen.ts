@@ -1,7 +1,7 @@
 /** The models for agents, as pages of the terminal app: which ones, what each is good for, and another one. */
 import { nameOfProgram, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
-import { AGENT_MODEL_WORDS as WORDS, agentModelName } from '@goodvibes/client-runtime/agents-at-work';
-import { answeringPrograms, readAcpAgents, type AnsweringProgram } from '@goodvibes/client-runtime/voice-parts';
+import { AGENT_MODEL_WORDS as WORDS, agentModelName } from '@goodvibes/client-runtime/agent-list';
+import { answeringPrograms, readAcpAgents, type AnsweringProgram } from '@goodvibes/client-runtime/voice-pipeline';
 import { acpModel, acpSelection, MAX_AGENT_MODEL_NOTE_CHARS, type AgentModel, type ListedAgentModel } from '@goodvibes/contracts';
 import { ModelPages } from './model-page.ts';
 import { PagesScreen, type ChangeKind, type Row, type View as PagesView } from './pages.ts';

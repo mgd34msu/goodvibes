@@ -9,12 +9,12 @@ import { connect as connectTls, getCACertificates, rootCertificates, type Connec
 import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } from 'node:zlib';
 import { ONLY_NAMED, type CommandAccess, type FilesPlace } from './git-access.ts';
 import { addressOf, withOtherName, withUsualName, type ServerRepository } from './git-remotes.ts';
-import { wayTo, type WayTo } from './git-ways.ts';
-import { Arriving, LOOK_FOR_CONNECTION_MS, MAX_HEAD_BYTES } from './held-request.ts';
-import { lookUpForSocket } from './name-lookup.ts';
+import { wayTo, type WayTo } from './git-remote-config.ts';
+import { Arriving, LOOK_FOR_CONNECTION_MS, MAX_HEAD_BYTES } from './pinned-http-request.ts';
+import { lookUpForSocket } from './dns-lookup.ts';
 import {
   BadRequest, CLIENT, headerOf, headText, lengthOfAnswer, lengthOfRequest, OF_ONE_CONNECTION, pausable, readHeaders, sendBody, without, write, type HeaderLines, type Length,
-} from './passed-on.ts';
+} from './http-passthrough.ts';
 import { NoAnswerError } from './ssrf.ts';
 
 /** In place of the addresses that a server gives for files of Git LFS. No server has this name. */

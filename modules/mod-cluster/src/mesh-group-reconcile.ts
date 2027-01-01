@@ -28,7 +28,7 @@ import {
   type ConfigSnapshotChunk,
   type SnapshotReceiveResult,
 } from './config-replication.ts';
-import { isConfigSnapshotNext, type ConfigSnapshotNext } from './config-snapshots-out.ts';
+import { isConfigSnapshotNext, type ConfigSnapshotNext } from './config-snapshot-send.ts';
 import {
   isSurfaceId,
   isValidElectionMessage,

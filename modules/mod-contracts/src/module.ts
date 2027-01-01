@@ -16,10 +16,10 @@ import {
   finalAnswerReviewBattery,
   groupJudgeBattery,
 } from './batteries.ts';
-import { pickUpAttempts } from './after-restart.ts';
+import { pickUpAttempts } from './attempt-resume.ts';
 import { earlierFailures, readAttempt } from './earlier-failures.ts';
 import { ContractEngine } from './engine.ts';
-import { deliverableOf, judgedState, type JudgedDeliverable } from './judged-texts.ts';
+import { deliverableOf, judgedState, type JudgedDeliverable } from './judge-input.ts';
 import {
   createAcceptancePolicySnapshot,
   excerptCitedLines,
@@ -33,7 +33,7 @@ import {
   canonicalizeExistingDir,
   isSafeGitBranchName,
 } from './git-helpers.ts';
-import { doItYourself, noAnswerFrom, withoutModel, type NoAnswer } from './no-answer.ts';
+import { doItYourself, noAnswerFrom, withoutModel, type NoAnswer } from './missing-verdict.ts';
 import {
   buildHostExportRedactionContext,
   isFixRoundBudgetExhausted,
@@ -67,7 +67,7 @@ import {
   PASSED_NEEDS_CHECK,
   PROJECT_GONE,
   SWITCHED_OFF,
-} from './words.ts';
+} from './contract-messages.ts';
 
 const EXPECTED_DIGESTS_SCHEMA = z
   .record(z.string())

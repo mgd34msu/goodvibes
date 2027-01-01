@@ -15,7 +15,7 @@ const SHELL_CACHE = `goodvibes-v4-shell-${CACHE_VERSION}`;
 const ASSET_CACHE = `goodvibes-v4-assets-${CACHE_VERSION}`;
 const ALLOWED_CACHES = new Set([SHELL_CACHE, ASSET_CACHE]);
 const OWN_CACHE_PREFIXES = ['goodvibes-'];
-/** The page keeps all its files here (`keep-parts.ts`), about 270 for each version. */
+/** The page keeps all its files here (`offline-parts.ts`), about 270 for each version. */
 const MAX_ASSET_ENTRIES = 900;
 const SHELL_NETWORK_WAIT_MS = 1500;
 const HASHED_ASSET_RE = /^\/assets\/.+-[A-Za-z0-9_-]{3,}\.(?:js|mjs|css|woff2|png|svg|webp|jpg|jpeg|wasm|map|f16)$/i;
@@ -861,7 +861,7 @@ self.addEventListener('pushsubscriptionchange', (event) => {
 
 /**
  * The window that shows the chat, otherwise the last used one on that computer, otherwise the last used one, which says so.
- * What each shows is in the name of a lock it holds (src/lib/shown-here.ts).
+ * What each shows is in the name of a lock it holds (src/lib/visible-chats.ts).
  */
 async function windowFor(clients, sessionId, hostScope) {
   const locks = self.navigator && self.navigator.locks;

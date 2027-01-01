@@ -9,7 +9,7 @@ import {
   hashRelayCode,
   type RelayCodeRecord,
 } from '@goodvibes/relay-protocol';
-import { ToldRows } from './told-rows.ts';
+import { ToldRows } from './observable-rows.ts';
 
 export {
   MAX_RELAY_CODES,

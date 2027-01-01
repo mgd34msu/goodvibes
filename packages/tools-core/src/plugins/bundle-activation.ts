@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { shortTitle } from '@goodvibes/contracts';
-import { textsInHead } from '@goodvibes/contracts/file-head';
+import { textsInHead } from '@goodvibes/contracts/front-matter';
 import { PLUGIN_HOOK_STAGES, type PluginHookStage } from '@goodvibes/plugin-sdk';
 import { doInSteps, realPath, safeRegexOrWhy, type SafeRegex } from '@goodvibes/sandbox';
 import {
@@ -26,11 +26,11 @@ import {
   oldOneRuns,
   REFUSED_BY_POLICY,
   UNLOADED,
-} from './not-running.ts';
-import { forgetRan, keptVersion, noteRuns, type PluginPlaces } from './ran-last.ts';
+} from './not-running-reasons.ts';
+import { forgetRan, keptVersion, noteRuns, type PluginPlaces } from './last-run-version.ts';
 import { nearForms, pathFits, slashesOfCall, someFits, type FitSteps } from './rule-paths.ts';
 import { isBundleAllowedByPolicy, normalizeAllowedPluginsSet } from './status-mappers.ts';
-import { ToldMap } from './told-map.ts';
+import { ToldMap } from './observable-map.ts';
 import {
   checkMinRuntimeVersion,
   DEFAULT_PLUGIN_RUNTIME_VERSION,

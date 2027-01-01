@@ -3,12 +3,12 @@ import { useMemo, useState } from 'react';
 import { Pencil, Play, Plus, Trash2 } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { ProjectRecord } from '@goodvibes/contracts';
-import { takenOut, useKeptForm, useSending } from '../lib/kept-form.ts';
-import { FORMS } from '../lib/kept-names.ts';
+import { takenOut, useKeptForm, useSending } from '../lib/form-draft.ts';
+import { FORMS } from '../lib/storage-keys.ts';
 import type { OtherMachines } from '../lib/machines.ts';
-import { keptIn } from '../lib/own-copies.ts';
-import { usePlaceState } from '../lib/page-place.ts';
-import { projectPlaces } from '../lib/project-of-form.ts';
+import { keptIn } from '../lib/draft-copies.ts';
+import { usePlaceState } from '../lib/page-state.ts';
+import { projectPlaces } from '../lib/form-project.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import {

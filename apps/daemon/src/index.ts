@@ -1,6 +1,6 @@
-import './whole-checkout.ts';
-import './own-appimage.ts';
-import './after-a-crash.ts';
+import './checkout-integrity.ts';
+import './appimage-path.ts';
+import './crash-restart-entry.ts';
 
 // An update of a release asks the new program for its version before it takes the place of the old one.
 if (['--version', '-v', '-V', 'version'].includes(process.argv[2] ?? '')) {
@@ -21,7 +21,7 @@ if (process.argv[2] === '--update-app') {
   }
   endProgram(0);
 }
-const { resolveGoodVibesV4Home, waitBehindAnother } = await import('./supervised.ts');
+const { resolveGoodVibesV4Home, waitBehindAnother } = await import('./supervisor-detection.ts');
 await waitBehindAnother(resolveGoodVibesV4Home());
 const { beginServiceStart } = await import('./service-start.ts');
 const start = await beginServiceStart(resolveGoodVibesV4Home());

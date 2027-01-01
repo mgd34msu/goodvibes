@@ -3,7 +3,7 @@ import { loadSkillProposals, rejectSkillProposal, takeSkillProposal, whyNotDone,
 import { firstChars } from '@goodvibes/contracts';
 import { proposalSourceLine, type SkillProposal } from '@goodvibes/contracts/board';
 import { withModule } from './modal-keys/loaders.ts';
-import { PagedRows } from './paged-rows.ts';
+import { PagedRows } from './paged-list.ts';
 import { PagesScreen, type ChangeKind, type View as PagesView } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 

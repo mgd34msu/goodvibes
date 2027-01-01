@@ -44,7 +44,7 @@ import {
   extractUnquotedHeredocSubstitutions,
 } from './substitutions.ts';
 import { hasUnquotedBraceExpansionAt } from './braces-and-globs.ts';
-import { isInHaste, Memory, remembered, remembering } from './remembered.ts';
+import { isInHaste, Memory, remembered, remembering } from './judgment-cache.ts';
 
 
 export interface ShellWord {

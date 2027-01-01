@@ -1,7 +1,7 @@
 /** Two Git branches of the project as pages of the terminal app: which files differ between them, and the changed lines of each. */
 import { describeChangesError, loadBranchChanges, loadCutFile, type BranchPair } from './git-changes.ts';
 import type { ChangedFileEntry } from './modals/changes-diff.ts';
-import { headed } from './page-parts.ts';
+import { headed } from './page-components.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { sessionFolder, type TuiSessionState } from './tui-state.ts';
 

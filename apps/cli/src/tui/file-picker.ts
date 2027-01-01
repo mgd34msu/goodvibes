@@ -2,7 +2,7 @@
 import { join } from 'node:path';
 import type { Pages, View } from './pages.ts';
 import { collapseHome } from './splash.ts';
-import { asTyped, droppedFiles, entriesLike, entriesOf, typedPlace, type FolderEntry } from './typed-file.ts';
+import { asTyped, droppedFiles, entriesLike, entriesOf, typedPlace, type FolderEntry } from './file-path-input.ts';
 
 interface PickerPage {
   readonly screen: Pick<Pages<unknown, unknown>, 'search' | 'selectedIndex'>;

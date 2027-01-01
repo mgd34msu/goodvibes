@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { emptiedSince } from '../lib/typed-text.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
 import { SecretInput } from './SecretInput.tsx';
 
 /** Whether the CVV of a stored card is stored too, and the field to enter it. */

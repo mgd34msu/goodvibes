@@ -2,7 +2,7 @@
 import type { ProgramRpcCall } from './program-models.ts';
 import { isRefused } from './rpc-error.ts';
 import { filledIn, type AccessField } from './sign-in-fields.ts';
-import { storeKeys } from './stored-keys.ts';
+import { storeKeys } from './credential-form-save.ts';
 
 export interface MessagingChannel {
   readonly id: string;

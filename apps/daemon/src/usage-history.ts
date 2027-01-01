@@ -17,7 +17,7 @@ import { harnessProfileOf, resolvePathThroughSymlinks } from '@goodvibes/sandbox
 import { UsageHistoryThread, type HistoryQuestion, type NotedEntry, type ProgramFolders, type StoredHistory } from '@goodvibes/usage-history';
 import { UsageLedger, type LedgerRow, type ReplyUsage, type ReplyWork } from '@goodvibes/usage-history/ledger';
 import type { DaemonContext } from './daemon-context.ts';
-import { projectOfFolder } from './work-project.ts';
+import { projectOfFolder } from './folder-project-lookup.ts';
 
 const AFTER_START_MS = 60_000;
 const HOUR_MS = 60 * 60_000;

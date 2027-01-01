@@ -6,7 +6,7 @@
  */
 import { unrefTimer } from '@goodvibes/contracts';
 import type { HttpRequestContext } from './loopback-uid.ts';
-import { AnswerPortions } from './unsent.ts';
+import { AnswerPortions } from './response-backpressure.ts';
 
 /** So much is taken from the streams before the reader has taken it. */
 const QUEUE_BYTES = 65_536;

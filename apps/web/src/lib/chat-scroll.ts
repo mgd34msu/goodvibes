@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { MessageRecord } from '@goodvibes/contracts';
-import { drawPart, HELD, partsIn, undrawnAround } from './late-parts.tsx';
+import { drawPart, HELD, partsIn, undrawnAround } from './virtualized-content.tsx';
 
 /** A chat with more messages than this draws only the rows around the ones in sight. */
 const DRAW_ALL_UP_TO = 40;

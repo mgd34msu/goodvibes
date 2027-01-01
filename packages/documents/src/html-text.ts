@@ -1,5 +1,5 @@
 /** What an HTML mail or a page of the web says, as plain text. */
-import { changedInSteps, doAtOnce, textPieces } from '@goodvibes/sandbox/pace';
+import { changedInSteps, doAtOnce, textPieces } from '@goodvibes/sandbox/cooperative-scheduling';
 import { decodeHTML, decodeHTMLAttribute } from 'entities/decode';
 import { saysItself, shownAddress } from './links.ts';
 

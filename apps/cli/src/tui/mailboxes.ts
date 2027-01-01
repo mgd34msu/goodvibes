@@ -31,7 +31,7 @@ import {
 } from '@goodvibes/client-runtime';
 import { failedNotice } from './modals/notice.ts';
 import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
-import { tokenRows } from './token-rows.ts';
+import { tokenRows } from './mail-oauth-rows.ts';
 import type { TuiSessionState } from './tui-state.ts';
 
 type Page =

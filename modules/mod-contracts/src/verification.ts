@@ -66,7 +66,7 @@ import {
   SWITCHED_OFF,
   tooManyFiles,
   WORKTREES_OFF,
-} from './words.ts';
+} from './contract-messages.ts';
 
 const ANOTHER_PICKED = 'Stopped, because another attempt was picked.';
 

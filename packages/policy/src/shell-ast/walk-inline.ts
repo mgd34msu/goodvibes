@@ -9,7 +9,7 @@ import {
   usesMore,
   valueOnlyWhenRun,
 } from '../command-reasons.ts';
-import { isThere } from './on-disk.ts';
+import { isThere } from './disk-lookups.ts';
 import { hereText } from './stdin-text.ts';
 import { stripRedirectFdPrefix, type ShellWord } from './tokenizer.ts';
 import {

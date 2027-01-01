@@ -1,6 +1,6 @@
 import { constants, existsSync, readlinkSync } from 'node:fs';
 import { runBackendSyncProbe } from './backends.ts';
-import { MAY_WRITE, REST_IN_GIT } from './git-folder-calls.ts';
+import { MAY_WRITE, REST_IN_GIT } from './git-dir-syscalls.ts';
 import { BUN_HELPER, BUN_START, HELPER, PERL_HELPER, PERL_WATCHER } from './mount-helper.ts';
 import { realPath } from './paths.ts';
 
@@ -74,7 +74,7 @@ export interface WatchedFolder {
   readonly ownWorktree?: string | undefined;
   /** For a Git folder whose settings the command has a copy of: the folder with that copy, where Git writes new ones. */
   readonly settings?: string | undefined;
-  /** For a Git folder with a `modules` in it: where to ask about what is in there (see `helper-questions.ts`). */
+  /** For a Git folder with a `modules` in it: where to ask about what is in there (see `helper-ipc.ts`). */
   readonly questions?: string | undefined;
 }
 
@@ -158,7 +158,7 @@ const MAKE = [...MAKE_FOLDER, 'creat', 'openat2'];
 const CHANGE_MODE = ['chmod', 'fchmodat', 'fchmodat2'];
 /** Says when a file was changed. */
 const CHANGE_TIMES = 'utimensat';
-/** The helper only hears of these, see `settle_places` in `moved-folders.ts`. */
+/** The helper only hears of these, see `settle_places` in `cross-mount-moves.ts`. */
 const GO = ['chdir', 'fchdir'];
 /** What reads a link, and which argument says how much of it is wanted. The helper knows some that the kernel doesn't, see `name_of` there. */
 const READ_LINK: Readonly<Record<string, number>> = { readlink: 2, readlinkat: 3 };

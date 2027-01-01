@@ -3,12 +3,12 @@ import { DATE_LANGUAGE, hookStageText, type HooksThatCannotRun, type RunningHook
 import { filterInspectorItems, type ResourceInspectorItem } from '../modals.ts';
 import { failure, isListNotLoaded } from '../modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
-import { JUST_SHOWN_MS } from '../one-press.ts';
+import { JUST_SHOWN_MS } from '../keypress-guard.ts';
 import {
   callAutoEnableRpc, inspectorRefreshTicketMap, loadResourceInspector, memoryItem,
   type MemoryEntry, type ModalKeyEvent, type ModalNav, type ResourceInspectorList,
 } from './loaders.ts';
-import { NEW_ENTRIES } from './new-entries.ts';
+import { NEW_ENTRIES } from './list-add-rows.ts';
 
 export type InspectorModal = Extract<ActiveWorkspaceModal, { kind: 'inspector' }>;
 

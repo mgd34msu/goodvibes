@@ -4,17 +4,17 @@ import { Fingerprint } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import {
   aboutRemovingPasskey, PASSKEY_WORDS, passkeyLine, passkeysOf, removePasskey, type Passkey, type PasskeyList,
-} from '@goodvibes/client-runtime/own-keys';
+} from '@goodvibes/client-runtime/passkeys-and-access-keys';
 import { localhostAddress } from '../lib/address-settings.ts';
-import { OwnChanges } from '../lib/own-changes.ts';
-import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { OwnChanges } from '../lib/optimistic-changes.ts';
+import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { registerPasskey } from '../lib/register-passkey.ts';
-import { emptiedSince } from '../lib/typed-text.ts';
-import { useAct } from '../lib/use-act.ts';
+import { emptiedSince } from '../lib/form-reset.ts';
+import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { ReadingLine } from './ReadingLine.tsx';
+import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 /** When the passkey is asked for, by the values of `remote.stepUpScope`. */
 const WHEN = {
@@ -118,11 +118,11 @@ export function Passkeys({ client, call, isConnected, changes, isPaired, mayChoo
           </select>
         </Field>
       )}
-      {readings['when'] && <ReadingLine reading={readings['when']} what="The rules for the passkey" onLoad={() => readWhen({ isByPerson: true })} />}
+      {readings['when'] && <LoadStatusLine reading={readings['when']} what="The rules for the passkey" onLoad={() => readWhen({ isByPerson: true })} />}
       {mayChoose && isRead(reading) && !mayAsk && when === 'off' && (
         <div className="gv-muted" style={SMALL}>{passkeys.length > 0 || isPaired ? PASSKEY_WORDS.needsOneThere : PASSKEY_WORDS.needsOne}</div>
       )}
-      <ReadingLine reading={reading} what="Your passkeys" onLoad={() => readPasskeys({ isByPerson: true })} />
+      <LoadStatusLine reading={reading} what="Your passkeys" onLoad={() => readPasskeys({ isByPerson: true })} />
       {passkeys.map((passkey) => (
         <div key={passkey.credentialId} className="gv-row-between" data-row={passkey.credentialId} style={SMALL}>
           <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>

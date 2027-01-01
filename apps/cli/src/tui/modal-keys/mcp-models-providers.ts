@@ -13,7 +13,7 @@ import {
   type McpNotKept,
   type McpServerSignIn,
 } from '@goodvibes/contracts';
-import { keepOrSay } from '../../limited-rights.ts';
+import { keepOrSay } from '../../restricted-connection.ts';
 import { newChatsBeginWith, setModelOfNewChats, setSessionModel } from '../../program-models.ts';
 import {
   driverSetupKeys,
@@ -46,8 +46,8 @@ import { changeProgram } from '../program-setups.ts';
 import { handleSignInKey, signInToMcp, signInToProgram, signOutOfMcp, signOutOfProgramAccount, useProgramServersAgain } from '../program-sign-in.ts';
 import { loadModelsOf, openProviderForm } from '../provider-form.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
-import { MCP_OVER_SSH, PROGRAM_OVER_SSH } from '../setting-switches.ts';
-import { pressedInLine } from '../typed-line.ts';
+import { MCP_OVER_SSH, PROGRAM_OVER_SSH } from '../settings-toggles.ts';
+import { pressedInLine } from '../text-input-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import type { ActiveWorkspaceModal, RpcModelCatalogResponse, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
 import {

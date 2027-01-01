@@ -3,7 +3,7 @@ import type { JudgmentPort } from '@goodvibes/judgment';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 import { paceProgress } from '../mcp/progress.ts';
 import { resolveWorkspaceRoots, type MultiWorkspaceContextLike } from '../multi-workspace.ts';
-import { hitOf, inDecidedOrder, type FoundText } from './found-pieces.ts';
+import { hitOf, inDecidedOrder, type FoundText } from './search-hits.ts';
 import { MOST_NAMES, type FoundFiles } from './index-search.ts';
 import type { CodeIndexBuildReport, CodeIndexSearchHit, CodeIndexStatus, CodeIndexStore } from './store.ts';
 

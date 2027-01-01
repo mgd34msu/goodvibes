@@ -2,7 +2,7 @@
  * What a browser does by itself where it can go there: requests and WebSockets, over the connections that this app carries to
  * a preview (`preview-line.ts`).
  */
-import type { Pipe, Pipes } from '@goodvibes/contracts/pipes';
+import type { Pipe, Pipes } from '@goodvibes/contracts/preview-pipes';
 
 export type HeaderList = readonly (readonly [name: string, value: string])[];
 

@@ -2,10 +2,10 @@ import { existsSync, mkdirSync, readdirSync, statSync, symlinkSync, unlinkSync, 
 import { dirname, join } from 'node:path';
 import forArm64 from './bun-lists-arm64.so' with { type: 'file' };
 import forX64 from './bun-lists-x64.so' with { type: 'file' };
-import { inShell } from './git-finds-settings.ts';
+import { inShell } from './git-config-discovery.ts';
 import { hashOf, keptIn } from './git-identity.ts';
-import { folderWith, ownPlace } from './kept-folders.ts';
-import { keptLibrary, libraryFor } from './preloaded.ts';
+import { folderWith, ownPlace } from './sandbox-support-folders.ts';
+import { keptLibrary, libraryFor } from './preload-library.ts';
 import { removeWithContents, showWay } from './session-folder.ts';
 
 /**

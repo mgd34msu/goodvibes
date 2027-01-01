@@ -18,11 +18,11 @@ import {
   type BrowserState,
 } from '@goodvibes/contracts/browser-view';
 import type { BrowserControllerHost } from './controller-host.ts';
-import type { FilesForPages } from './files-for-pages.ts';
+import type { FilesForPages } from './page-uploads.ts';
 import type { PageWindows } from './page-windows.ts';
-import type { Pace, PageSize } from './shown-page.ts';
+import type { Pace, PageSize } from './page-screencast.ts';
 import type { BrowserPageSession } from './url-guard.ts';
-import { WatchedPage } from './watched-page.ts';
+import { WatchedPage } from './page-viewer.ts';
 
 /** How large the browser lays a page out for the agent. */
 const AGENT_WIDTH = 780;

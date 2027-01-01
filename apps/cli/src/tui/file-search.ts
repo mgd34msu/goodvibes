@@ -1,7 +1,7 @@
 /** The files of the project that fit what is typed behind an `@`. */
 import { whyNotDone } from '@goodvibes/client-runtime';
 import { begunMention, completeMention, firstMarked, listedAs, mentionOf, typedName } from '@goodvibes/contracts/mentions';
-import { findFilesHere, type FilePage } from '../mentioned-files.ts';
+import { findFilesHere, type FilePage } from '../file-mentions.ts';
 import type { SlashCompletionOverlayState } from './compositor.ts';
 import { getActiveSession, isAnswering, sessionFolderHere, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';
 

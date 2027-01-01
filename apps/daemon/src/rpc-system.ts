@@ -21,7 +21,6 @@ import {
   permissionModeToAutonomyLevel,
   programOfKey,
   PURCHASE_WAIT,
-  REASONING_EFFORTS,
   ReasoningEffortSchema,
   settingsOfChoice,
   thinkingLevels,
@@ -282,17 +281,19 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   } = daemon;
   const projectFiles = new ProjectFiles({ requireOsContainment: () => policy.requiresOsContainment() });
 
-  /** The program is only asked for its levels when it hasn't said yet which it has. */
+  /**
+   * A level with a name of its own can always be set, as a model that isn't listed can have it. The program is only asked
+   * for others when it hasn't said yet which it has.
+   */
   const assertProgramHasLevel = async ({ driverId, acpAgentId }: ProgramRef, key: string, level: string): Promise<void> => {
-    if (REASONING_EFFORTS.some((usual) => usual === level)) return;
+    if (NAMED_THINKING_LEVELS.includes(level)) return;
     const levelsIn = ({ models, options: ofAll }: ProgramModels): readonly string[] =>
       [ofAll, ...models.map(({ options: ofModel }) => ofModel)].flatMap((ofOne) => thinkingLevels(ofOne)?.choices.map(({ id }) => id) ?? []);
     const saved = levelsIn(harnessProviderService.savedModels(driverId, { acpAgentId }));
     const said = saved.length > 0 ? saved : levelsIn(await harnessProviderService.getModels(driverId, { acpAgentId }));
     const canHaveOthers = driverId === 'acp' || driverId === 'opencode';
-    const levels = said.length > 0 || canHaveOthers ? said : NAMED_THINKING_LEVELS;
-    if (levels.length > 0 && !levels.includes(level)) {
-      throw new Error(`${key} must be one of ${[...new Set([...REASONING_EFFORTS, ...levels])].join(', ')}.`);
+    if (said.length > 0 ? !said.includes(level) : !canHaveOthers) {
+      throw new Error(`${key} must be one of ${[...new Set([...NAMED_THINKING_LEVELS, ...said])].join(', ')}.`);
     }
   };
 

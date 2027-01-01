@@ -24,6 +24,11 @@ function formatSafeOAuthError(json: Record<string, unknown>): string {
   return firstChars(redactLocalText(summary), 240);
 }
 
+/** Some services answer a refusal with HTTP 200. Others put an empty `error` beside the token that they give. */
+function isRefusalInJson(json: Readonly<Record<string, unknown>>): boolean {
+  return typeof json['error'] === 'string' && json['error'] !== '' && !json['access_token'];
+}
+
 const SIGN_IN_ADDRESS = 'the address for signing in';
 const noDetailsText = (url: string, status: number): string => `${url} gave no details for signing in (HTTP ${status})`;
 const noBrowserSignInText = (issuer: string): string => `${issuer} doesn't offer a sign-in in the browser`;
@@ -881,8 +886,7 @@ export async function exchangeMcpOAuthCode(
     body: form.toString(),
   });
   const tokenHost = hostOf(params.asMetadata.token_endpoint);
-  // Some services answer a refusal with HTTP 200.
-  if (status !== 200 || typeof json['error'] === 'string') {
+  if (status !== 200 || isRefusalInJson(json)) {
     const isAboutClient = json['error'] === 'invalid_client';
     throw new Error(`${tokenHost} refused the sign-in: ${isAboutClient ? 'the client ID or the client secret is wrong or missing. It said ' : ''}${formatSafeOAuthError(json)} (HTTP ${status})`);
   }
@@ -1100,9 +1104,8 @@ export async function refreshMcpOAuthTokens(
         // Decouple shared refresh request from single caller abort signal
         signal: undefined,
       });
-      // Some services answer a refusal with HTTP 200.
       const code = json['error'];
-      const isRefusedWith200 = status === 200 && typeof code === 'string';
+      const isRefusedWith200 = status === 200 && isRefusalInJson(json);
       if (status !== 200 || isRefusedWith200) {
         const said = `HTTP ${status}, ${formatSafeOAuthError(json)}`;
         const isRefused = isRefusedWith200

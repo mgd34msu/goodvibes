@@ -6,7 +6,9 @@ import {
 } from '@goodvibes/sandbox';
 import { CLOUDFLARE_OPERATIONAL_TOKEN_KEY } from './constants.ts';
 import { cleanString, normalizeHostname, shownHostname } from './hostnames.ts';
+import { saidBy } from './idempotent-create.ts';
 import { requestPublic } from './request.ts';
+import { isOwnIngressRule } from './resources.ts';
 import {
   extractVaultSecretKey,
   isOperationalTokenExpired,
@@ -251,6 +253,34 @@ export async function switchOnAgain(ctx: CloudflareManagerRuntimeContext): Promi
     if (!isAsked || ctx.isDisposed()) return;
   }
   ctx.state.updateConfig({ enabled: true });
+}
+
+const sameAddress = (one: string, other: string): boolean => one.replace(/\/+$/, '') === other.replace(/\/+$/, '');
+
+/**
+ * GoodVibes can have another port than when its name was set up. The name is led there then, unless it leads to an address
+ * that was chosen for it, here or at Cloudflare. Returns why it still leads to the earlier port.
+ */
+export async function leadToOwnPort(ctx: CloudflareManagerRuntimeContext): Promise<string | undefined> {
+  const provisioned = ctx.state.readProvisioned();
+  const tunnel = provisioned?.accountId === ctx.state.readConfig().accountId ? provisioned.tunnel : undefined;
+  const here = tunnelTarget(ctx);
+  if (!provisioned || !tunnel?.hostname || !tunnel.serviceUrl || here !== ctx.getLocalUrl?.() || sameAddress(tunnel.serviceUrl, here)) return undefined;
+  if (ctx.isDisposed() || ctx.connector.status().tunnelId !== tunnel.id) return undefined;
+  const hostname = normalizeHostname(tunnel.hostname);
+  try {
+    const { client } = await createClientWithSecrets(ctx, { accountId: provisioned.accountId });
+    const { ingress } = await client.readTunnelConfiguration(provisioned.accountId, tunnel.id);
+    const service = ingress.find((rule) => isOwnIngressRule(rule, new Set([hostname])))?.service ?? '';
+    if (!sameAddress(service, here)) {
+      if (!sameAddress(service, tunnel.serviceUrl)) return undefined;
+      await client.setTunnelIngressRule(provisioned.accountId, tunnel.id, { hostname, service: here });
+    }
+  } catch (err) {
+    return `${shownHostname(hostname)} still leads to ${tunnel.serviceUrl}, but GoodVibes is at ${here} now, and this could not be changed at Cloudflare: ${saidBy(err)}. Set it up again.`;
+  }
+  if (!ctx.isDisposed()) ctx.state.replaceProvisioned({ ...provisioned, tunnel: { ...tunnel, serviceUrl: here } });
+  return undefined;
 }
 
 export async function startConnectorOperation(

@@ -12,8 +12,8 @@ export interface OpenedTabsReport {
   readonly failedTabs?: readonly string[];
 }
 
-/** An action waits this long for the tab it opened to show its page; a later one is reported with the next action. */
-const MAX_TAB_WAIT_MS = 6_000;
+/** An action waits this long for the tab it opened to show its page, or for a file to be there; a later one is reported with the next action. */
+export const MAX_FOLLOWS_MS = 6_000;
 
 /** The tabs that one page opened and that nobody has been told about yet. */
 export class OpenedTabs {
@@ -24,7 +24,7 @@ export class OpenedTabs {
   begin(): (tab?: OpenedTab) => void {
     let stopWaiting: () => void = () => {};
     const settled = new Promise<void>((resolve) => { stopWaiting = resolve; });
-    const timer = setTimeout(stopWaiting, MAX_TAB_WAIT_MS);
+    const timer = setTimeout(stopWaiting, MAX_FOLLOWS_MS);
     unrefTimer(timer);
     this.loading.add(settled);
     void settled.then(() => this.loading.delete(settled));

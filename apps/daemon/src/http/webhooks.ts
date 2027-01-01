@@ -46,6 +46,11 @@ export interface WebhookRouteHandlers {
   readonly handlePluginChannelWebhook: (req: Request, helpers: HttpRequestHelpers) => Response | Promise<Response> | null;
 }
 
+/** What a plugin wants to answer with nothing around it, as services want that check an address by having their own word sent back. */
+function plainTextOf(result: unknown): string | undefined {
+  return typeof result === 'object' && result !== null && 'plainText' in result && typeof result.plainText === 'string' ? result.plainText : undefined;
+}
+
 function extractPluginChannelInboundMessages(
   raw: unknown,
   surface: string,
@@ -113,11 +118,15 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
     handleCiFailure,
   } = daemon;
 
-  /** What a service sends proves where it is from. Only what doesn't counts, for each address and webhook apart. */
+  /**
+   * What a service sends proves where it is from. Only what doesn't counts, for each address and webhook apart. Where nobody
+   * names the address, the service can't be told from a stranger before its proof is read, so that is always read there.
+   */
   const unproven = new FailedTries({ max: 60, withinMs: 60_000, maxCallers: 10_000 });
   const unprovenAt = ({ resolveCaller, withCors }: HttpRequestHelpers, webhook: string): { readonly count: () => void; readonly refusal: Response | undefined } => {
-    const key = `${resolveCaller().key} ${webhook}`;
-    const seconds = unproven.secondsToWait(key, clockNow());
+    const caller = resolveCaller();
+    const key = `${caller.key} ${webhook}`;
+    const seconds = caller.isOne ? unproven.secondsToWait(key, clockNow()) : undefined;
     return {
       count: () => unproven.count(key, clockNow()),
       refusal: seconds === undefined ? undefined : withCors(Response.json(
@@ -585,6 +594,10 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
             ...(msg.sessionId ? { sessionId: msg.sessionId } : {}),
           });
           if (isRouted) routedInbound += 1;
+        }
+        const plainText = plainTextOf(invoked.result);
+        if (plainText !== undefined) {
+          return withCors(new Response(plainText, { status: 200, headers: { ...securityHeaders(), 'content-type': 'text/plain; charset=utf-8' } }));
         }
         return withCors(
           Response.json(

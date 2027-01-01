@@ -63,6 +63,7 @@ import {
 } from '../session-folder.ts';
 import { TakenBackMessages } from '../undone-messages.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
+import { lineAnswersCard, SCOPE_OF_KEY } from '../tui/approval-answer.ts';
 import { forgetServiceHere, isKeptHere } from '../tui/chat-drafts.ts';
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
 import { HOST_OVER_SSH } from '../tui/settings-toggles.ts';
@@ -382,9 +383,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
 
     const pendingApproval = hooks.getCard();
     const isOfOther = pendingApproval !== undefined && approvalsIn([pendingApproval], curSid).length === 0;
-    // A capital A is an answer only where the card offers always; otherwise it is text.
-    if (pendingApproval && (trimmed === 'y' || trimmed === 'a' || trimmed === 'w' || trimmed === 'n'
-      || (trimmed === 'A' && approvalChoices(pendingApproval).includes('always')))) {
+    // A capital A or an o is an answer only where the card offers it; otherwise it is text.
+    if (pendingApproval && lineAnswersCard(pendingApproval, trimmed)) {
       const now = Date.now();
       if (hooks.getVisibleApprovalId) {
         const visibleId = hooks.getVisibleApprovalId();
@@ -417,7 +417,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         hooks.out(`This question has only just come up. Read it, then enter "${trimmed}" once more.\n`);
         return;
       }
-      const wanted = trimmed === 'y' ? 'once' : trimmed === 'a' ? 'session' : trimmed === 'w' ? 'workspace' : trimmed === 'A' ? 'always' : undefined;
+      const wanted = SCOPE_OF_KEY[trimmed];
+      const isOnline = trimmed === 'o';
       if (wanted && !approvalChoices(pendingApproval).includes(wanted)) {
         hooks.out(`${unofferedApprovalText(pendingApproval, wanted)}\n`);
         return;
@@ -451,9 +452,10 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         approvalId: pendingApproval.id,
         approved: trimmed !== 'n',
         scope: wanted ?? 'once',
+        ...(isOnline ? { allowNetworkOnce: true } : {}),
       });
       const res = await (hooks.sendAnswer?.(pendingApproval.id, answer) ?? answer);
-      hooks.out(`${trimmed === 'n' ? 'Denied' : approvedText(res?.scope, isOfOther)}: ${sanitizeDisplayText(pendingApproval.toolName)}\n`);
+      hooks.out(`${trimmed === 'n' ? 'Denied' : approvedText(res?.scope, isOfOther, isOnline)}: ${sanitizeDisplayText(pendingApproval.toolName)}\n`);
       return;
     }
     state.pendingLineScopeConfirm = null;

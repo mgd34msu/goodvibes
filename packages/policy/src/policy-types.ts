@@ -165,7 +165,7 @@ export interface PolicyPackRule {
 
 /** What a rule has to say about a call that goes on. */
 export interface RuleWarning {
-  /** Tells the rule from others, so that one is shown once for a turn. */
+  /** Tells the rule from others. The same words of one are shown once for a turn. */
   readonly id: string;
   readonly text: string;
   /** Shown once in the whole chat. */

@@ -280,7 +280,17 @@ export class ForgejoService {
     };
   }
 
-  async getCommitChecks(owner: string, repo: string, ref: string): Promise<ForgejoCommitCheck[]> {
+  /** The branch that changes go into unless another one is named. Undefined when nothing was pushed yet. */
+  async mainBranch(owner: string, repo: string): Promise<string | undefined> {
+    const repository = await this.request<unknown>(`/api/v1/repos/${assertSlug(owner, 'owner')}/${assertSlug(repo, 'repository')}`);
+    if (!isRecord(repository) || repository['empty'] === true) return undefined;
+    return typeof repository['default_branch'] === 'string' && repository['default_branch'] ? repository['default_branch'] : undefined;
+  }
+
+  /** What has checked the newest commit of a branch, or of the main one when none is named. */
+  async getCommitChecks(owner: string, repo: string, branch?: string): Promise<ForgejoCommitCheck[]> {
+    const ref = branch ?? await this.mainBranch(owner, repo);
+    if (ref === undefined) return [];
     const o = assertSlug(owner, 'owner');
     const r = assertSlug(repo, 'repository');
     const safeRef = assertRef(ref);
@@ -429,7 +439,7 @@ export function createForgejoModule(
       version: '4.7.1',
       kind: 'forge',
       description: 'Forgejo and Gitea pull requests, commit status checks, and issues via REST API v1',
-      capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.checks.get', 'forgejo.issues.list', 'forgejo.issues.create'],
+      capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.mainBranch.get', 'forgejo.checks.get', 'forgejo.issues.list', 'forgejo.issues.create'],
     },
     setup(ctx) {
       const chats = chatsOf(options, 'your Forgejo account');
@@ -482,13 +492,23 @@ export function createForgejoModule(
         },
       });
       ctx.registerRpc({
+        method: 'forgejo.mainBranch.get',
+        riskClass: 'network',
+        description: 'Read which branch of a Forgejo repository changes go into unless another one is named',
+        inputSchema: z.object({ owner: z.string().min(1).max(100), repo: z.string().min(1).max(100) }),
+        handler: async (p, call) => {
+          chats.ofCall();
+          return { mainBranch: await service.until(call?.signal).mainBranch(p.owner, p.repo) };
+        },
+      });
+      ctx.registerRpc({
         method: 'forgejo.checks.get',
         riskClass: 'network',
-        description: 'Fetch Forgejo commit status checks',
+        description: 'What has checked the newest commit of a branch at Forgejo, or without ref of the main branch',
         inputSchema: z.object({
           owner: z.string().min(1).max(100),
           repo: z.string().min(1).max(100),
-          ref: z.string().min(1).max(200),
+          ref: z.string().min(1).max(200).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p, call) => {

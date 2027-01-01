@@ -145,7 +145,9 @@ function fieldValue(field: FormField, choice: Exclude<McpPromptChoice, 'no'>, co
 function questionsOf(prompt: McpPrompt): ElicitationForm | undefined {
   if (prompt.mode === 'url' || !readForm(prompt.requestedSchema)?.length) return undefined;
   const { action, content = {} } = answerOfButton(prompt, 'once');
-  const isAnswered = action === 'accept' && (prompt.codex || Object.keys(content).length > 0);
+  // A null only stands for what was left empty.
+  const filled = Object.values(content);
+  const isAnswered = action === 'accept' && (filled.some((value) => value !== null) || (prompt.codex && filled.length === 0));
   const form = isAnswered ? undefined : formAsQuestions(prompt.requestedSchema, prompt.message.replace(/\s+/g, ' ').trim());
   return typeof form === 'string' ? undefined : form;
 }

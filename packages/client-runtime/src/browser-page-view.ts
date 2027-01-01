@@ -6,6 +6,7 @@ import {
   type BrowserLook,
   type BrowserSight,
   type BrowserState,
+  type DownloadPiece,
   type HeldKeys,
   type PagePicture,
 } from '@goodvibes/contracts/browser-view';
@@ -269,6 +270,20 @@ export class PageLook<Image> {
       ),
       ({ isWhole }) => isWhole,
     );
+  }
+
+  /** Gets a file that a page has downloaded, in pieces, one after the other, in Base64. */
+  async* downloaded(client: Caller, id: string, signal?: AbortSignal): AsyncGenerator<string> {
+    for (let offset: number | undefined = 0; offset !== undefined;) {
+      const piece: DownloadPiece = await client.call('browser.view.download', { ...this.about, id, offset }, { isRepeatable: true, signal, isShown: true });
+      yield piece.dataBase64;
+      offset = piece.nextOffset;
+    }
+  }
+
+  /** Deletes a file that a page has downloaded, or ends its download. Over a client that may ask for the passkey. */
+  async dropDownload(client: Caller, id: string): Promise<void> {
+    await client.call('browser.view.dropDownload', { ...this.about, id }, { isRepeatable: true });
   }
 
   /** Over a client that may ask for the passkey. */

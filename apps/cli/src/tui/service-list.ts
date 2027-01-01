@@ -56,6 +56,11 @@ export class ServiceList<T extends { readonly id: string | number }> {
     else void this.readNext();
   }
 
+  /** Shows an entry as it is now. A search at the service may know of the change only later. */
+  replace(item: T): void {
+    this.change(() => { this.items = this.items.map((one) => (one.id === item.id ? item : one)); });
+  }
+
   private async readNext(): Promise<void> {
     const page = await this.pages.next();
     this.change(() => {

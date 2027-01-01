@@ -50,6 +50,10 @@ function fileSafe(text: string): string {
 
 const filesPath = (dataDir: string, sessionId: string): string => join(dataDir, 'attachments', `s-${fileSafe(sessionId)}`);
 
+/** Where the pages in the browser download to, for a session or, without one, for the pages that none has opened. It goes with the session. */
+export const browserDownloadsDir = (dataDir: string, sessionId: string): string =>
+  join(sessionId === '' ? join(dataDir, 'attachments') : filesPath(dataDir, sessionId), 'browser');
+
 /** The folder a session's attachments are kept in, made if it is not there. */
 export function attachmentFilesDir(dataDir: string, sessionId: string): string {
   const dir = filesPath(dataDir, sessionId);

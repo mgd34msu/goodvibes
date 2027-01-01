@@ -30,6 +30,8 @@ export interface ForgeList<T> extends ShownForgeList<T> {
   readonly load: (readPage: ReadForgePage<T>, why?: WhyRead, asker?: Asker) => Promise<void>;
   /** Reads what is missing: the next page, or the list itself. After a page that did not come it is for a press. */
   readonly goOn: () => void;
+  /** Shows an item as it is now, in each list that has it. A search at the service may know of the change only later. */
+  readonly replace: (item: T) => void;
 }
 
 const NOTHING: ShownForgeList<never> = { items: [], isLoaded: false, isLoading: false, rest: 'none' };
@@ -46,6 +48,8 @@ class PagesOfForge<T> {
   private reads: 'by itself' | 'by person' | undefined;
   private readAt = -Infinity;
   private next: (() => void) | undefined;
+  /** The items of the pages that came since the list was read from its start. */
+  private come: readonly T[] = [];
 
   constructor(private readonly client: GoodVibesClient, private readonly idOf: (item: T) => string | number) {}
 
@@ -57,6 +61,14 @@ class PagesOfForge<T> {
   };
 
   readonly goOn = (): void => this.next?.();
+
+  replace(item: T, idOf: (item: T) => string | number): void {
+    if (idOf !== this.idOf) return;
+    const id = idOf(item);
+    const replaced = (items: readonly T[]): readonly T[] => items.map((one) => (idOf(one) === id ? item : one));
+    this.come = replaced(this.come);
+    this.set({ items: replaced(this.shown.items) });
+  }
 
   private set(change: Partial<ShownForgeList<T>>): void {
     this.shown = { ...this.shown, ...change };
@@ -97,11 +109,12 @@ class PagesOfForge<T> {
         }
       }
     }, this.idOf);
-    let come: readonly T[] = [];
+    this.come = [];
     const showNext = async (): Promise<void> => {
       const page = await pages.next();
       if (page.done || turn !== this.turn) return;
-      come = [...come, ...page.value.items];
+      const come = [...this.come, ...page.value.items];
+      this.come = come;
       const isLast = page.value.nextCursor === undefined;
       this.next = isLast ? undefined : () => {
         this.next = undefined;
@@ -166,5 +179,9 @@ export function useForgeList<T>(idOf: (item: T) => string | number, client: Good
     idOf,
     load: async (readPage, why, asker) => pages?.load(readPage, why, asker),
     goOn: () => pages?.goOn(),
+    replace: (item) => {
+      const named = client && name !== undefined ? lists.get(client)?.values() : undefined;
+      for (const list of (named ? [...named] : [pages]) as readonly (PagesOfForge<T> | undefined)[]) list?.replace(item, idOf);
+    },
   };
 }

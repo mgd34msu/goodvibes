@@ -3,6 +3,7 @@ import { UserHasBrowserError } from './browser-views.ts';
 import { noteNewName } from './controller-actions.ts';
 import type { BrowserControllerHost } from './controller-host.ts';
 import { isFrameSeen } from './frames.ts';
+import { PRESS_BY_SCRIPT_HELPER } from './mouse-press.ts';
 import { PageHeldError } from './page-hold-guard.ts';
 import { PageBoxOpenError } from './page-dialog.ts';
 import { FIND_ELEMENT_DEEP_HELPER, NAME_NOW_HELPER, SEEN_HELPER } from './snapshot.ts';
@@ -176,7 +177,7 @@ export async function bankStepImpl(host: BrowserControllerHost, pageId: string, 
       const isGoneOn = step.field !== undefined && (await run(step.field.ref).catch(() => ({ status: 'gone' }))).status === 'gone';
       return isGoneOn ? done : stop(problem);
     }
-    const status = await act(ref, 'el.click(); return \'ok\';');
+    const status = await act(ref, `${PRESS_BY_SCRIPT_HELPER} pressByScript(el); return 'ok';`);
     if (status !== 'ok') return stop(`${ref} ${PROBLEMS[status as Exclude<Look, 'ok'>]}`);
     done.isPressed = true;
   }

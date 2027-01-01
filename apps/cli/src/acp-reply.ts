@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { parseDiffLines, type ApprovalChange, type ApprovalRecord, type EventEnvelope, type SessionEvent } from '@goodvibes/contracts';
 import { ANSWER_BEGINS_ANEW, GivenText, type GivenPiece } from '@goodvibes/contracts/partial-answer-text';
 import type { TurnOutcome } from '@goodvibes/contracts/chunked-rpc';
-import type { AcpHostFileChange, AcpHostTurnHandler, AcpPromptOutcome } from '@goodvibes/driver-acp';
+import { PERMISSION_OPTIONS, type AcpHostFileChange, type AcpHostTurnHandler, type AcpPromptOutcome } from '@goodvibes/driver-acp';
 import { acpToolKind } from './acp-tool-kinds.ts';
 import { folderOfSession } from './session-folder.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
@@ -17,6 +17,13 @@ export interface AcpEditor {
   readonly onToolUpdate?: RunPrompt[3];
   readonly extra?: RunPrompt[4];
 }
+
+const ONCE_ONLINE = 'allow-once-online';
+/** The answers for a command that runs without the network. The first one is what an editor takes that answers by itself. */
+const OFFLINE_OPTIONS = PERMISSION_OPTIONS.flatMap((option) => (option.kind !== 'allow_once' ? [option] : [
+  { ...option, name: 'Allow once, without the network' },
+  { optionId: ONCE_ONLINE, name: 'Allow once, with the network', kind: option.kind },
+]));
 
 /** How long the reply has to end by itself once GoodVibes was told to stop it. */
 const STOPS_WITHIN_MS = 1500;
@@ -435,6 +442,7 @@ export class AcpReply {
       ...(card.detail ? { rawInput: isCommand ? { command: card.detail } : { detail: card.detail } } : {}),
       ...(card.change ? { changes: changedTexts(card.change, folderOfSession(this.client, card.sessionId, process.cwd())) } : {}),
       scopes: approvalChoices(card),
+      ...(card.networkIsolated ? { options: OFFLINE_OPTIONS } : {}),
     });
     if (!decision) {
       tellNotShown();
@@ -444,6 +452,7 @@ export class AcpReply {
       approvalId: card.id,
       approved: decision.approved,
       scope: decision.scope,
+      ...(decision.approved && decision.optionId === ONCE_ONLINE ? { allowNetworkOnce: true } : {}),
       ...(decision.approved ? { reason: 'Approved via ACP client' } : {}),
     });
   }

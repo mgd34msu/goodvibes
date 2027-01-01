@@ -5595,8 +5595,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     {
       expect(qualifyDiscoveredModelId('openrouter', 'anthropic/claude-sonnet-4')).toBe('openrouter/anthropic/claude-sonnet-4');
       expect(qualifyDiscoveredModelId('openrouter', 'meta-llama/llama-3.3-70b-instruct')).toBe('openrouter/meta-llama/llama-3.3-70b-instruct');
-      expect(qualifyDiscoveredModelId('openrouter', 'openrouter/anthropic/claude-sonnet-4')).toBe('openrouter/anthropic/claude-sonnet-4');
-      expect(qualifyDiscoveredModelId('openrouter', 'OpenRouter/anthropic/claude-sonnet-4')).toBe('OpenRouter/anthropic/claude-sonnet-4');
+      expect(qualifyDiscoveredModelId('openrouter', 'openrouter/auto')).toBe('openrouter/openrouter/auto');
       expect(qualifyDiscoveredModelId('together', 'meta-llama/Llama-3.3-70B-Instruct-Turbo')).toBe('together/meta-llama/Llama-3.3-70B-Instruct-Turbo');
 
       const fakeCodexJwt = makeFakeJwt({
@@ -5632,7 +5631,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
             return Response.json({
               data: [
                 { id: 'anthropic/claude-sonnet-4', capabilities: { type: 'chat' }, model_picker_enabled: true },
-                { id: 'github-copilot/gpt-4.1', capabilities: { type: 'chat' }, model_picker_enabled: true },
+                { id: 'gpt-4.1', capabilities: { type: 'chat' }, model_picker_enabled: true },
               ],
             });
           }
@@ -5640,7 +5639,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
             return Response.json({
               models: [
                 { slug: 'openai/gpt-5.4-codex' },
-                { slug: 'openai-codex/gpt-5-codex' },
+                { slug: 'gpt-5-codex' },
               ],
             });
           }
@@ -5648,7 +5647,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
             return Response.json({
               data: [
                 { id: 'vendor/claude-sonnet-4' },
-                { id: 'anthropic/claude-opus-4-6' },
+                { id: 'claude-opus-4-6' },
               ],
             });
           }
@@ -5656,7 +5655,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
             return Response.json({
               models: [
                 { name: 'models/partner/gemini-2.5-pro' },
-                { name: 'models/google/gemini-2.5-flash' },
+                { name: 'models/gemini-2.5-flash' },
               ],
             });
           }

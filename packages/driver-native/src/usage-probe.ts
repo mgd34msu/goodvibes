@@ -12,6 +12,8 @@ export interface ProviderRateLimitSnapshot {
   readonly updatedAt: number;
   readonly statusCode?: number | undefined;
   readonly windows: readonly DriverUsageWindow[];
+  /** The provider gives no numbers. All there is to know is that it refused a request. */
+  readonly isFromRefusal?: boolean | undefined;
 }
 
 function clampPct(raw: number): number {
@@ -93,15 +95,9 @@ function buildWindow(
   };
 }
 
-/** Extract provider rate-limit windows from HTTP response headers. */
-export function extractRateLimitWindowsFromHeaders(
-  providerId: string,
-  headers: Headers,
-  statusCode?: number,
-  now = Date.now(),
-): DriverUsageWindow[] {
+/** The limits a provider gives numbers for. */
+function windowsWithNumbers(prefix: string, headers: Headers, now: number): DriverUsageWindow[] {
   const windows: DriverUsageWindow[] = [];
-  const prefix = providerId.trim().toLowerCase() || 'provider';
   const push = (w: DriverUsageWindow | undefined): void => {
     if (w) windows.push(w);
   };
@@ -164,8 +160,20 @@ export function extractRateLimitWindowsFromHeaders(
       now,
     ));
   }
+  return windows;
+}
 
-  // 4. Explicit `retry-after` on HTTP 429 (or when no numeric limit headers were present)
+/** Extract provider rate-limit windows from HTTP response headers. */
+export function extractRateLimitWindowsFromHeaders(
+  providerId: string,
+  headers: Headers,
+  statusCode?: number,
+  now = Date.now(),
+): DriverUsageWindow[] {
+  const prefix = providerId.trim().toLowerCase() || 'provider';
+  const windows = windowsWithNumbers(prefix, headers, now);
+
+  // Explicit `retry-after` on HTTP 429 (or when no numeric limit headers were present)
   const retryAfterHeader = headers.get('retry-after');
   const retryAfterMs = parseRetryAfterMs(retryAfterHeader, now);
   if (windows.length === 0 && (statusCode === 429 || retryAfterMs !== undefined)) {
@@ -211,7 +219,11 @@ export class HeaderRateLimitTracker {
     const now = this.now();
     const normalizedProvider = providerId.trim().toLowerCase() || 'provider';
     const windows = extractRateLimitWindowsFromHeaders(normalizedProvider, headers, statusCode, now);
-    if (windows.length === 0) return undefined;
+    if (windows.length === 0) {
+      const isAnswered = statusCode !== undefined && statusCode >= 200 && statusCode < 300;
+      if (isAnswered && this.snapshots.get(normalizedProvider)?.isFromRefusal) this.snapshots.delete(normalizedProvider);
+      return undefined;
+    }
 
     if (this.snapshots.size >= this.maxEntries && !this.snapshots.has(normalizedProvider)) {
       const oldest = this.snapshots.keys().next().value;
@@ -222,6 +234,7 @@ export class HeaderRateLimitTracker {
       updatedAt: now,
       ...(statusCode !== undefined ? { statusCode } : {}),
       windows,
+      isFromRefusal: windowsWithNumbers(normalizedProvider, headers, now).length === 0,
     });
     return {
       driverId: 'native',
@@ -232,20 +245,30 @@ export class HeaderRateLimitTracker {
     };
   }
 
-  /** Return all fresh snapshots (optionally only that of `providerId`). */
+  /** Says until when a provider is left alone that refused a request without saying for how long. */
+  refusedUntil(providerId: string, until: number): void {
+    const key = providerId.trim().toLowerCase() || 'provider';
+    const snapshot = this.snapshots.get(key);
+    if (!snapshot?.isFromRefusal) return;
+    const resetsAt = new Date(until).toISOString();
+    this.snapshots.set(key, { ...snapshot, windows: snapshot.windows.map((window) => ({ resetsAt, ...window })) });
+  }
+
+  /** Return all fresh snapshots (optionally only that of `providerId`). What is over by its time is not used up any more. */
   getSnapshots(filter?: {
     readonly providerId?: string | undefined;
   }): readonly ProviderRateLimitSnapshot[] {
     const now = this.now();
     const targetProv = filter?.providerId?.trim().toLowerCase();
+    const isOver = ({ resetsAt }: DriverUsageWindow): boolean => resetsAt !== undefined && Date.parse(resetsAt) <= now;
     const out: ProviderRateLimitSnapshot[] = [];
     for (const [k, snap] of this.snapshots.entries()) {
-      if (now - snap.updatedAt > this.maxAgeMs) {
+      if (now - snap.updatedAt > this.maxAgeMs || (snap.isFromRefusal && snap.windows.every(isOver))) {
         this.snapshots.delete(k);
         continue;
       }
       if (targetProv && snap.providerId !== targetProv) continue;
-      out.push(snap);
+      out.push({ ...snap, windows: snap.windows.map((window) => (isOver(window) ? { label: window.label, usedPct: 0 } : window)) });
     }
     return out;
   }

@@ -110,6 +110,7 @@ import { resolveTuiTheme } from './tui/themes.ts';
 import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './tui/key-input-buffer.ts';
 import { UnmarkedPastes } from './tui/paste-detection.ts';
 import { deleteLastCodePoint } from './tui/width.ts';
+import { waitForWatchedChecks } from './watched-checks-wait.ts';
 import { isYes, isYesNo, NEEDS_YES_NO } from './yes-no.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
@@ -1702,34 +1703,54 @@ export async function handleExtendedSubcommand(input: {
   }
 
   if (command === 'ci') {
-    const act = subArgs[0];
+    const isWaiting = subArgs.includes('--wait');
+    const [act, ...given] = subArgs.filter((one) => one !== '--wait');
+    const waitFor = async (id: string): Promise<number> => {
+      const { watch, code } = await waitForWatchedChecks(
+        <T>(method: string, params: Record<string, unknown>) => ensureModuleRpc<T>(client, 'mod-ci-watch', method, params, { autoEnable: false }),
+        id,
+        { timeoutMs, tell: (line) => errOut(`${sanitizeDisplayText(line)}\n`) },
+      );
+      const [row = watch] = await withProjectNames(client, [watch]);
+      show({ target: watch }, () => watchedChecksLines([row]));
+      if (code !== undefined) return code;
+      errOut('Stopped waiting. The checks are still watched; `goodvibes ci` shows how they end.\n');
+      return 124;
+    };
     if (act === 'add') {
-      const [, owner, repo, ref, at] = subArgs;
+      const [owner, repo, ref, at] = given;
       const forge = WATCHED_FORGES.find(({ id }) => id === at?.toLowerCase())?.id;
       if (!owner || !repo || !ref || (at !== undefined && forge === undefined)) {
-        return emitUsageError(`Usage: goodvibes ci add <owner> <repository> <branch> [${WATCHED_FORGES.map(({ id }) => id).join('|')}]`, output, out, errOut);
+        return emitUsageError(
+          `Usage: goodvibes ci add <owner> <repository> <branch> [${WATCHED_FORGES.map(({ id }) => id).join('|')}] [--wait [--timeout <time>]]`, output, out, errOut,
+        );
       }
       const added = await ensureModuleRpc<WatchedChecks & { readonly projectId?: string }>(
         client, 'mod-ci-watch', 'ci.watch.add', { ...(forge ? { forge } : {}), owner, repo, ref, from: { cwd } },
       );
       const rows = await withProjectNames(client, [added]);
-      show(added, () => `${watchedChecksLines(rows)}${sanitizeDisplayText(whatFailureDoes(rows[0]?.project ?? (added.projectId && 'its project')))}\n`);
-      return 0;
+      if (isInWords || !isWaiting) {
+        show(added, () => `${watchedChecksLines(rows)}${sanitizeDisplayText(whatFailureDoes(rows[0]?.project ?? (added.projectId && 'its project')))}\n`);
+      }
+      return isWaiting ? waitFor(added.id) : 0;
     }
     if (act === 'check') {
-      if (!subArgs[1]) {
-        return emitUsageError('Usage: goodvibes ci check <id>', output, out, errOut);
+      const [id] = given;
+      if (!id) {
+        return emitUsageError('Usage: goodvibes ci check <id> [--wait [--timeout <time>]]', output, out, errOut);
       }
+      if (isWaiting) return waitFor(id);
       show(
         await ensureModuleRpc<{ readonly target: WatchedChecks; readonly checks: readonly WatchedCheck[] }>(
-          client, 'mod-ci-watch', 'ci.watch.check', { id: subArgs[1] }, { autoEnable: false },
+          client, 'mod-ci-watch', 'ci.watch.check', { id }, { autoEnable: false },
         ),
         checkLines,
       );
       return 0;
     }
-    if (act !== undefined && act !== 'list') {
-      return emitUsageError(`Unknown ci subcommand "${act}". Usage: goodvibes ci [list|add <owner> <repository> <branch>|check <id>]`, output, out, errOut);
+    if (isWaiting || (act !== undefined && act !== 'list')) {
+      const problem = isWaiting ? '--wait stands behind `goodvibes ci add` and `goodvibes ci check`.' : `Unknown ci subcommand "${act}".`;
+      return emitUsageError(`${problem} Usage: goodvibes ci [list|add <owner> <repository> <branch>|check <id>]`, output, out, errOut);
     }
     const listed = await ensureModuleRpc<{ readonly targets: ReadonlyArray<WatchedChecks & { readonly projectId?: string }>; readonly pauses?: readonly AskingPause[] }>(
       client, 'mod-ci-watch', 'ci.watch.list', { isOpened: true }, { autoEnable: false },

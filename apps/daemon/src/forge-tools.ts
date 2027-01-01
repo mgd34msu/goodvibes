@@ -180,8 +180,9 @@ export function createForgeTools({ invoke, chats: known }: ForgeToolsHost): read
     }),
     execute: ({ title, description, branch, into, service, repository }, ctx) => inChat(ctx, async () => {
       const { forge, repository: place, at, remotes } = await targetOf(call, ctx.workspaceRoot, service, repository);
-      const sourceBranch = branch ?? branchFor(at, remotes.repositories[0], remotes.branch);
-      const targetBranch = into ?? at?.mainBranch ?? 'main';
+      const mainBranch = at?.mainBranch ?? (branch !== undefined && into !== undefined ? into : await forge.readMainBranch(call, place));
+      const sourceBranch = branch ?? branchFor(at, remotes.repositories[0], remotes.branch, mainBranch);
+      const targetBranch = into ?? mainBranch;
       if (!sourceBranch) {
         throw new Error(remotes.branch === undefined
           ? 'No branch is checked out here. Name the one with the changes.'

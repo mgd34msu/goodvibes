@@ -371,6 +371,13 @@ export class AzureDevOpsForgeService {
     }, (pr) => pr.pullRequestId);
   }
 
+  /** The branch that changes go into unless another one is named. Undefined when nothing was pushed yet. */
+  async mainBranch(organization: string, project: string, repository: string): Promise<string | undefined> {
+    const at = `/${assertSegment(organization, 'organization')}/${assertSegment(project, 'project')}/_apis/git/repositories/${assertSegment(repository, 'repository')}`;
+    const found = await this.request<unknown>(`${at}?api-version=7.1`);
+    return isRecord(found) && typeof found['defaultBranch'] === 'string' ? found['defaultBranch'].replace(/^refs\/heads\//, '') : undefined;
+  }
+
   async createPullRequest(input: {
     readonly organization: string;
     readonly project: string;
@@ -535,6 +542,7 @@ export function createAzureDevOpsForgeModule(
       capabilities: [
         'azdo.prs.list',
         'azdo.prs.create',
+        'azdo.mainBranch.get',
         'azdo.workItems.list',
         'azdo.workItems.create',
         'azdo.workItemTypes.list',
@@ -594,6 +602,17 @@ export function createAzureDevOpsForgeModule(
         handler: async (p) => {
           chats.ofCall(p.sessionId);
           return service.createPullRequest(p);
+        },
+      });
+
+      ctx.registerRpc({
+        method: 'azdo.mainBranch.get',
+        riskClass: 'network',
+        description: 'Read which branch of an Azure DevOps repository changes go into unless another one is named',
+        inputSchema: z.object({ organization: z.string().min(1).max(128), project: z.string().min(1).max(128), repository: z.string().min(1).max(128) }),
+        handler: async (p, call) => {
+          chats.ofCall();
+          return { mainBranch: await service.until(call?.signal).mainBranch(p.organization, p.project, p.repository) };
         },
       });
 

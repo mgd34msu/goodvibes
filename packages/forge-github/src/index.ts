@@ -763,6 +763,12 @@ export class GitHubForgeService {
     return { ok: true, output: redactKnownValues(res.stdout || res.stderr, secrets) };
   }
 
+  /** The branch that changes go into unless another one is named. */
+  async mainBranch(owner: string, repo: string): Promise<string | undefined> {
+    const repository = await this.requestJson<{ readonly default_branch?: string | null }>(`/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}`);
+    return repository.default_branch || undefined;
+  }
+
   async createPullRequest(input: {
     readonly owner: string;
     readonly repo: string;
@@ -1153,7 +1159,7 @@ export function createForgeGitHubModule(service = new GitHubForgeService()): Goo
       version: '4.7.1',
       kind: 'forge',
       description: 'Commit, push, open pull requests, comment, manage issues, and inspect CI checks on GitHub',
-      capabilities: ['github.commit', 'github.push', 'github.pr', 'github.issues', 'github.checks'],
+      capabilities: ['github.commit', 'github.push', 'github.pr', 'github.mainBranch', 'github.issues', 'github.checks'],
     },
     setup(ctx) {
       ctx.registerRpc({
@@ -1202,6 +1208,13 @@ export function createForgeGitHubModule(service = new GitHubForgeService()): Goo
           draft: z.boolean().optional(),
         }),
         handler: async (p) => service.createPullRequest(p),
+      });
+      ctx.registerRpc({
+        method: 'github.mainBranch.get',
+        riskClass: 'network',
+        description: 'Read which branch of a GitHub repository changes go into unless another one is named',
+        inputSchema: z.object({ owner: z.string().min(1), repo: z.string().min(1) }),
+        handler: async (p, call) => ({ mainBranch: await service.until(call?.signal).mainBranch(p.owner, p.repo) }),
       });
       ctx.registerRpc({
         method: 'github.pr.comment',

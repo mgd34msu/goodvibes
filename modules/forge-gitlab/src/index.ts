@@ -602,7 +602,7 @@ export function createGitLabForgeModule(
       version: '4.7.1',
       kind: 'forge',
       description: 'GitLab merge requests, pipeline status checks, and issues via GitLab REST API v4',
-      capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.checks.get', 'gitlab.issues.list', 'gitlab.issues.create'],
+      capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.mainBranch.get', 'gitlab.checks.get', 'gitlab.issues.list', 'gitlab.issues.create'],
     },
     setup(ctx) {
       const chats = chatsOf(options, 'your GitLab account');
@@ -650,6 +650,16 @@ export function createGitLabForgeModule(
         handler: async (p) => {
           chats.ofCall(p.sessionId);
           return service.createMergeRequest(p);
+        },
+      });
+      ctx.registerRpc({
+        method: 'gitlab.mainBranch.get',
+        riskClass: 'network',
+        description: 'Read which branch of a GitLab project changes go into unless another one is named',
+        inputSchema: z.object({ projectPath: z.string().min(3).max(256) }),
+        handler: async (p, call) => {
+          chats.ofCall();
+          return { mainBranch: await service.until(call?.signal).mainBranch(p.projectPath) };
         },
       });
       ctx.registerRpc({

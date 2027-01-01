@@ -360,11 +360,26 @@ export class BitbucketForgeService {
     return (await this.pageOfList(access, path, query, undefined, readCheck, (check) => JSON.stringify(check))).items;
   }
 
+  /** The branch that changes go into unless another one is named. Undefined when nothing was pushed yet. */
+  async mainBranch(workspace: string, repoSlug: string): Promise<string | undefined> {
+    const { access, repository } = this.at(workspace, repoSlug);
+    return this.mainBranchOf(access, repository);
+  }
+
+  private async mainBranchOf(access: Access, repository: string): Promise<string | undefined> {
+    try {
+      return access.kind.readMainBranch(rowOf(await this.request(access, access.kind.mainBranchAt(repository))));
+    } catch (err) {
+      if (await this.isMissingIn(access, repository, err, [404])) return undefined;
+      throw err;
+    }
+  }
+
   /** Undefined when nothing was pushed yet. */
   private async newestCommit(access: Access, repository: string, ref: string | undefined): Promise<string | undefined> {
-    const { mainBranch, newestCommit, idOfCommit } = access.kind;
-    const branch = ref ?? mainBranch?.(rowOf(await this.request(access, repository)));
-    if (mainBranch && branch === undefined) return undefined;
+    const { hasToNameBranch, newestCommit, idOfCommit } = access.kind;
+    const branch = ref ?? (hasToNameBranch ? await this.mainBranchOf(access, repository) : undefined);
+    if (hasToNameBranch && branch === undefined) return undefined;
     try {
       const page = await this.request(access, `${repository}/commits?${pageQuery(newestCommit(branch), '')}`);
       const commit = rowsOf(rowOf(page))[0]?.[idOfCommit];
@@ -411,6 +426,7 @@ export function createBitbucketForgeModule(
       capabilities: [
         'bitbucket.prs.list',
         'bitbucket.prs.create',
+        'bitbucket.mainBranch.get',
         'bitbucket.checks.get',
         'bitbucket.issues.list',
         'bitbucket.webhooks.verify',
@@ -467,6 +483,17 @@ export function createBitbucketForgeModule(
         handler: async (p) => {
           chats.ofCall(p.sessionId);
           return service.createPullRequest(p);
+        },
+      });
+
+      ctx.registerRpc({
+        method: 'bitbucket.mainBranch.get',
+        riskClass: 'network',
+        description: 'Read which branch of a Bitbucket repository changes go into unless another one is named',
+        inputSchema: z.object({ workspace: z.string().min(1).max(MAX_NAME_CHARS), repoSlug: z.string().min(1).max(MAX_NAME_CHARS) }),
+        handler: async (p, call) => {
+          chats.ofCall();
+          return { mainBranch: await service.until(call?.signal).mainBranch(p.workspace, p.repoSlug) };
         },
       });
 

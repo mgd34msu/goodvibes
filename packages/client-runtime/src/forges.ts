@@ -88,6 +88,8 @@ export interface Forge {
   readonly lists: readonly ForgeList[];
   /** What has checked a branch, or the newest state of the repository when none is named. */
   readonly readChecks?: ((call: ProgramRpcCall, repository: string, branch: string | undefined) => Promise<readonly ForgeCheck[]>) | undefined;
+  /** The branch that changes go into unless another one is named. `main` when the service can't say. */
+  readonly readMainBranch: (call: ProgramRpcCall, repository: string) => Promise<string>;
   readonly createPullRequest: (call: ProgramRpcCall, repository: string, pullRequest: NewPullRequest) => Promise<ForgeItem>;
   /** Missing where there are none. They are the second of the lists. */
   readonly issues?: ForgeIssues | undefined;
@@ -118,6 +120,8 @@ interface Described extends Pick<Forge, 'id' | 'name' | 'moduleId' | 'example' |
     readonly ask: (branch: string | undefined) => Readonly<Record<string, string>>;
     readonly check: (row: unknown) => ForgeCheck;
   } | undefined;
+  /** The call that reads the main branch. */
+  readonly mainBranch: string;
   readonly newPullRequest: {
     readonly method: string;
     readonly ask: (pullRequest: NewPullRequest) => Readonly<Record<string, unknown>>;
@@ -139,10 +143,12 @@ interface Described extends Pick<Forge, 'id' | 'name' | 'moduleId' | 'example' |
 
 /**
  * Where the changes of a new pull request to `at` come from, as that repository names it. The branch of the project is
- * at `first`, the remote that it follows. Empty when it is the main branch, or can't be named there.
+ * at `first`, the remote that it follows. Empty when it is `mainBranch`, the one they go into, or can't be named there.
  */
-export function branchFor(at: RemoteRepository | undefined, first: RemoteRepository | undefined, branch: string | undefined): string {
-  if (!at || !first || branch === undefined || branch === (at.mainBranch ?? 'main')) return '';
+export function branchFor(
+  at: RemoteRepository | undefined, first: RemoteRepository | undefined, branch: string | undefined, mainBranch: string | undefined,
+): string {
+  if (!at || !first || branch === undefined || branch === mainBranch) return '';
   if (at === first) return branch;
   return 'owner' in first ? `${first.owner}:${branch}` : '';
 }
@@ -157,7 +163,7 @@ function readParts(parts: readonly string[], typed: string): Record<string, stri
 
 type Answer = Readonly<Record<string, unknown>>;
 
-function forge({ parts, lists, checks, newPullRequest, newIssue, review, configure, ...known }: Described): Forge {
+function forge({ parts, lists, checks, mainBranch: mainBranchMethod, newPullRequest, newIssue, review, configure, ...known }: Described): Forge {
   const placeOf = (repository: string, wanted = parts): Record<string, string> => {
     const place = readParts(parts, repository);
     if (!place) throw new Error(`A repository on ${known.name} is written as ${known.example}.`);
@@ -179,6 +185,10 @@ function forge({ parts, lists, checks, newPullRequest, newIssue, review, configu
       const answer = await call(checks.method, { ...placeOf(repository), ...checks.ask(branch) }) as Answer;
       return (answer[checks.rows] as readonly unknown[]).map(checks.check);
     }),
+    readMainBranch: async (call, repository) => {
+      const { mainBranch } = await call(mainBranchMethod, placeOf(repository)).catch(() => ({})) as { readonly mainBranch?: string };
+      return mainBranch ?? 'main';
+    },
     createPullRequest: async (call, repository, pullRequest) => (
       newPullRequest.item(await call(newPullRequest.method, { ...placeOf(repository), ...newPullRequest.ask(pullRequest) }))
     ),
@@ -302,6 +312,7 @@ export const FORGES: readonly Forge[] = [
         return checked(name, conclusion ?? status, detailsUrl);
       },
     },
+    mainBranch: 'github.mainBranch.get',
     newPullRequest: { method: 'github.pr.create', ask: headAndBase, item: numbered },
     newIssue: { noun: 'issue', method: 'github.issues.create', ask: titleAndBody, item: numbered },
     review: { method: 'github.pr.review', ask: ({ number, verdict: event, text: body }) => ({ number, event, body }) },
@@ -333,6 +344,7 @@ export const FORGES: readonly Forge[] = [
         return checked(`Pipeline ${id}${of ? ` of ${of}` : ''}`, status, webUrl);
       },
     },
+    mainBranch: 'gitlab.mainBranch.get',
     newPullRequest: { method: 'gitlab.mrs.create', ask: sourceAndTarget, item: atGitLab('!') },
     newIssue: { noun: 'issue', method: 'gitlab.issues.create', ask: titleAndDescription, item: atGitLab('#') },
     signIn: [
@@ -355,12 +367,13 @@ export const FORGES: readonly Forge[] = [
     checks: {
       method: 'forgejo.checks.get',
       rows: 'checks',
-      ask: (branch) => ({ ref: branch ?? 'HEAD' }),
+      ask: (branch) => (branch ? { ref: branch } : {}),
       check: (row) => {
         const { context, status, targetUrl } = row as { readonly context: string; readonly status: string; readonly targetUrl?: string };
         return checked(context, status, targetUrl);
       },
     },
+    mainBranch: 'forgejo.mainBranch.get',
     newPullRequest: { method: 'forgejo.prs.create', ask: headAndBase, item: numbered },
     newIssue: { noun: 'issue', method: 'forgejo.issues.create', ask: titleAndBody, item: numbered },
     signIn: [
@@ -389,6 +402,7 @@ export const FORGES: readonly Forge[] = [
         return checked(name, state, url);
       },
     },
+    mainBranch: 'bitbucket.mainBranch.get',
     newPullRequest: { method: 'bitbucket.prs.create', ask: sourceAndTarget, item: atBitbucket },
     signIn: [
       { key: 'token', label: 'Access token', isSecret: true },
@@ -409,6 +423,7 @@ export const FORGES: readonly Forge[] = [
       { label: 'Pull requests', method: 'azdo.prs.list', rows: 'pullRequests', item: azurePullRequest },
       { label: 'Work items', method: 'azdo.workItems.list', rows: 'workItems', item: azureWorkItem, parts: AZURE_PROJECT },
     ],
+    mainBranch: 'azdo.mainBranch.get',
     newPullRequest: { method: 'azdo.prs.create', ask: sourceAndTarget, item: azurePullRequest },
     newIssue: {
       noun: 'work item', method: 'azdo.workItems.create', ask: titleAndDescription, item: azureWorkItem, parts: AZURE_PROJECT, types: 'azdo.workItemTypes.list',

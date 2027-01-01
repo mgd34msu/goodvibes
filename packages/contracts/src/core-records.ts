@@ -400,6 +400,7 @@ export const TypedAnswerSchema: z.ZodType<TypedAnswer> = z.object({
   above: z.number().optional(),
   below: z.number().optional(),
   multipleOf: z.number().optional(),
+  pattern: z.string().optional(),
 });
 
 /** A question an external program asks the user. */

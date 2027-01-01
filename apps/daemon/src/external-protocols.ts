@@ -11,6 +11,7 @@ import {
   createSessionScopeLookup,
   isGuestPrincipal,
   isRelayedHttpRequest,
+  isRemoteAccess,
   isRestrictedDevicePrincipal,
   isUserPrincipal,
   linkSessionLimit,
@@ -590,8 +591,7 @@ export class ExternalProtocolsHandler {
     }
     if (opts?.requireMutatingStepUp) {
       const reqTransport = helpers.classifyRequestTransport(liveAuth);
-      const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
-      if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
+      if (isRemoteAccess(isRelayedHttpRequest(req.headers), reqTransport) && relayStepUpVerifiedStorage.getStore() !== true) {
         const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
           ?? req.headers.get('x-goodvibes-step-up-assertion')
           ?? undefined;

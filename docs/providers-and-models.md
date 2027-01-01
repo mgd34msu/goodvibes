@@ -183,6 +183,19 @@ How many of them stand in a request depends on the model:
 - <a id="tools-that-fit"></a>**A model that takes in little at once** gets most of them in a short form. All 33 take 6,000 to 9,000 tokens, depending on the model. That is nothing for a model with room for 200,000, but half of what many models on your own computer have, and reading them can take such a computer a minute or more. So the tools get a fifth to a quarter of what the model takes in. Those that read, write and edit files and run commands always come in full. The others come as one sentence with what they take, and when the model calls one wrongly, it gets the explanations with the error. A model with room for 16,000 tokens has all 33 that way, and one with 32,000 has them in full. With less room, or with many modules switched on, search and the web come first, then what you have used most. Of the rest the model knows the names, looks one up with `describe_tools` and uses it with `call_tool`. The chat shows the tool that ran, and the same questions and rules hold for it. This stays as it is until the chat is shortened, so that the model doesn't have to read everything anew.
 - **Every other model** gets all of them.
 
+### A Model for Searching by Meaning
+
+GoodVibes searches code, memories and notes by their words. With an embedding model it also finds what says the same in other words. The texts that are searched then go to the server of that model. You set it with `goodvibes config set <name> <value>`:
+
+| Name | Value |
+| --- | --- |
+| `embeddings.provider` | `openai`, `gemini`, `mistral` or `ollama`, and `openai-compatible` for every other server |
+| `embeddings.model` | The model, by the name it has there |
+| `embeddings.baseUrl` | The address of the server. Only `openai-compatible` needs it, and an Ollama on another computer |
+| `embeddings.dimensions` | How many numbers stand for a text, from 1 to 16,384. Without it, there are 384. OpenAI and Gemini are asked for that many, and those of other models are combined into that many. It finds best with as many as the model gives by itself, and the index then takes more space |
+
+GoodVibes uses the key you have stored for OpenAI, Gemini or Mistral. For another server, or to use another key for this, store it with `goodvibes secrets set EMBEDDINGS_API_KEY`. After a change, let the agent build the index of the code again. Until then it searches the code by its words.
+
 ---
 
 ## Models on Your Own Computer

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { dirname } from 'node:path';
 import type { ZodIssue } from 'zod';
 import type {
   CallFate,
@@ -43,7 +44,7 @@ import {
   WsClientFrameSchema,
 } from '@goodvibes/contracts';
 import { jsonOf } from '@goodvibes/contracts/large-json';
-import { doInSteps, isLongJson, parseLongJson, rest, STEP_MS } from '@goodvibes/sandbox';
+import { doInSteps, isLongJson, parseLongJson, rest, STEP_MS, withReason } from '@goodvibes/sandbox';
 import { CallBook, DONE_ALREADY } from './rpc-call-dedup.ts';
 import { ChangeNotice, LIST_TOLD_EVERY_MS } from './change-notice.ts';
 import { EventFeed } from './event-feed.ts';
@@ -994,6 +995,14 @@ export class ModuleRegistry {
     return this.calls.run(principalScope, callId, reg, (call) => this.handle(reg, parsed.data, call, nameOfKey));
   }
 
+  /** What a call that failed answers. Of a full disk SQLite says neither where it is nor how much is free. */
+  private whyItFailed(error: unknown): string {
+    if ((error as { readonly code?: unknown } | null | undefined)?.code === 'SQLITE_FULL') {
+      return withReason('That could not be saved', error, dirname(this.sink.db.filename));
+    }
+    return error instanceof Error ? error.message : String(error);
+  }
+
   private async handle(
     reg: RpcMethodRegistration,
     params: unknown,
@@ -1016,7 +1025,7 @@ export class ModuleRegistry {
         return {
           ok: false,
           code: 'INTERNAL_ERROR',
-          message: error instanceof Error ? error.message : String(error),
+          message: this.whyItFailed(error),
           status: 500,
         };
       }
@@ -1036,7 +1045,7 @@ export class ModuleRegistry {
         return {
           ok: false,
           code: error instanceof StoppedError ? STOPPED_CODE : error instanceof RefusedError ? error.code : 'INTERNAL_ERROR',
-          message: error instanceof Error ? error.message : String(error),
+          message: this.whyItFailed(error),
           status: 500,
         };
       }

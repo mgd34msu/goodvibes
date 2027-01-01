@@ -5,6 +5,7 @@
 import { ASSISTANT_CHAT_ID, CONTINUE_AFTER_RESTART, goingOn, isSwitchOn, programKey, withoutMiddle, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { bringsResult, isCompactCommand } from '@goodvibes/driver-core';
 import type { CutOffTurn, EventSink, SessionEngine, TurnContinuation } from '@goodvibes/kernel';
+import { goOnWithRun } from '@goodvibes/tools-core';
 import { WORK_GOES_ON } from './resume-message-text.ts';
 import type { ChannelReplies } from './channel-replies.ts';
 import type { DriverConversations, ReopenableConversation } from './driver-reopen.ts';
@@ -360,6 +361,8 @@ export class CutOffWork {
       const text = [
         on === undefined ? CONTINUE_REPLY : continueHere(on, isBack),
         ...(beside.length === 0 ? [] : [cutOffToo(beside.map(({ label }) => label))]),
+        // Those of another machine are only there.
+        ...(on === undefined ? this.sink.takeCutOffCodemodeRuns(sessionId, reply.createdAt).map(({ id, code }) => `This script of codemode was cut off. ${goOnWithRun(id)}\n\n${code}`) : []),
         ...(asked === undefined ? [] : [stillNeeded(asked)]),
         ...foundOut,
       ].join('\n\n');

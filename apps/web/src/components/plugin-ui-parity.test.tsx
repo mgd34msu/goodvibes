@@ -1083,7 +1083,8 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
       ) {
         return client.call<TResult>(method, params);
       }
-      return { ok: true, activeVmCount: 1, plugins: [] } as TResult;
+      const receipt = { id: 'cat-bundle', kind: 'plugin', version: '1.0.0', sha256: 'e'.repeat(64), grantedCapabilities: { runtime: ['register.panel'] }, revokedCapabilities: [] };
+      return { ok: true, activeVmCount: 1, plugins: [], receipt } as TResult;
     };
 
     const root = createRoot(toDomContainer(rootEl));

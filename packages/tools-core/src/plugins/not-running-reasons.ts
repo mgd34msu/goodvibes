@@ -1,4 +1,6 @@
 /** Why an installed plugin, skill, hook pack or policy pack does not run. Every screen shows these sentences as they are. */
+import { runsOnce } from '@goodvibes/contracts';
+import type { BundleManifestV1 } from './bundles.ts';
 import type { ResolvedPluginTrust } from './trust.ts';
 
 const asSentence = (text: string): string => (/[.!?]$/.test(text) ? text : `${text}.`);
@@ -29,12 +31,12 @@ export const noneRuns = (why: string, whyNotOlder: string): string =>
   `The new version did not start: ${asSentence(why)} The one before it did not start again: ${asSentence(whyNotOlder)}`;
 
 /** For one that may not run at all with the trust it has. */
-export function notTrusted({ unappliedTier }: Pick<ResolvedPluginTrust, 'unappliedTier'>): string {
+export function notTrusted({ unappliedTier }: Pick<ResolvedPluginTrust, 'unappliedTier'>, { capabilities }: BundleManifestV1): string {
   switch (unappliedTier) {
     case 'files-changed': return 'Its files have changed since its trust was set. Set its trust again to let it run.';
     case 'moved': return 'Its folder has moved since its trust was set. Set its trust again to let it run.';
     case 'unbound': return 'Its trust was set without a record of its files. Set its trust again to let it run.';
-    default: return 'It is not trusted yet. It runs once it is limited or trusted.';
+    default: return `It is not trusted yet. ${runsOnce(capabilities.runtime)}`;
   }
 }
 

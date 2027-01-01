@@ -20,6 +20,9 @@ const SCREEN_OF_ROUTE: ReadonlyMap<string, ParsedCliArgs['screen']> = new Map([
   ['library', 'memory'],
   ['personal', 'calendar'],
   ['places', 'mcp'],
+  ['plugins', 'plugins'],
+  ['assistant', 'assistant-list'],
+  ['profile', 'profile'],
 ]);
 
 async function handleEarlyCliCommandsLazy(input: {
@@ -157,17 +160,18 @@ async function handleEarlyCliCommandsLazy(input: {
   if (parsed.command === 'open') {
     const target = parsed.subArgs[0]?.trim() ?? '';
     const route = target.replace(/^goodvibes:\/\//i, '').replace(/^\/+/, '');
-    const allowedTop = new Set(['chat', 'work', 'library', 'personal', 'places', 'settings']);
     const sessionMatch = /^session\/([A-Za-z0-9_-]{1,80})$/.exec(route);
     const isValidRoute = target.toLowerCase().startsWith('goodvibes://') && (
       route === ''
-      || allowedTop.has(route)
+      || route === 'chat'
+      || route === 'work'
+      || SCREEN_OF_ROUTE.has(route)
       || Boolean(sessionMatch)
     );
     if (!isValidRoute) {
       return {
         kind: 'exit',
-        exitCode: emitUsageError('Usage: goodvibes open goodvibes://<chat|work|library|personal|places|settings|session/<id>>', parsed.output, out, errOut),
+        exitCode: emitUsageError('Usage: goodvibes open goodvibes://<chat|work|library|personal|places|plugins|assistant|profile|settings|session/<id>>', parsed.output, out, errOut),
       };
     }
     const isInteractive = (options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)) && parsed.output === 'text';

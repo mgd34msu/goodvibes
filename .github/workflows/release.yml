@@ -386,6 +386,8 @@ jobs:
       - name: Add the licenses of the desktop program's Rust crates
         run: bun scripts/collect-licenses.ts --out apps/web/dist/licenses --desktop "${{ matrix.rust_triple }}"
 
+      # The service in a package gives phones and browsers the web app from web-dist (`resolveDaemonWebDistDir`). What is built
+      # into the desktop app itself only that app can read.
       - name: Build Tauri v2 desktop install images (${{ matrix.target }})
         shell: bash
         env:
@@ -395,7 +397,7 @@ jobs:
             {
               "bundle": {
                 "externalBin": ["binaries/goodvibes-daemon"],
-                "resources": { "../../web/dist/licenses/": "licenses/" },
+                "resources": { "../../web/dist/": "web-dist/", "../../web/dist/licenses/": "licenses/" },
                 "linux": { "appimage": { "bundleMediaFramework": true } }
               }
             }
@@ -439,6 +441,8 @@ jobs:
           # Verify both goodvibes-desktop and goodvibes-daemon sidecar are bundled inside .deb and .AppImage
           dpkg-deb -c "${DEB_SRC}" | grep -E '/goodvibes-desktop$'
           dpkg-deb -c "${DEB_SRC}" | grep -E '/goodvibes-daemon$'
+          dpkg-deb -c "${DEB_SRC}" | grep -E '/usr/lib/GoodVibes/web-dist/index\.html$'
+          dpkg-deb -c "${DEB_SRC}" | grep -E '/usr/lib/GoodVibes/web-dist/assets/index-[^/]+\.js$'
           dpkg-deb -c "${DEB_SRC}" | grep -E '/licenses/LIST\.txt$'
           dpkg-deb -c "${DEB_SRC}" | grep -E '/licenses/desktop-crates\.txt$'
           CHECK_DIR="$(mktemp -d)"
@@ -449,6 +453,8 @@ jobs:
           ls -lh "${CHECK_DIR}/squashfs-root/usr/bin/"
           test -x "${CHECK_DIR}/squashfs-root/usr/bin/goodvibes-desktop"
           test -x "${CHECK_DIR}/squashfs-root/usr/bin/goodvibes-daemon"
+          test -s "${CHECK_DIR}/squashfs-root/usr/lib/GoodVibes/web-dist/index.html"
+          ls "${CHECK_DIR}/squashfs-root/usr/lib/GoodVibes/web-dist/assets/" | grep -E '^index-.+\.js$'
           test -s "${CHECK_DIR}/squashfs-root/usr/lib/GoodVibes/licenses/LIST.txt"
           test -s "${CHECK_DIR}/squashfs-root/usr/lib/GoodVibes/licenses/desktop-crates.txt"
           # It starts with the C library that the docs name, and the files of Ubuntu in it bring their licenses with them.
@@ -481,6 +487,8 @@ jobs:
           # changed the service, which was tried before that, so it has to start once more.
           codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
           "${APP_BUNDLE}/Contents/MacOS/goodvibes-daemon" --version
+          test -s "${APP_BUNDLE}/Contents/Resources/web-dist/index.html"
+          ls "${APP_BUNDLE}/Contents/Resources/web-dist/assets/" | grep -E '^index-.+\.js$'
           ls -l "${APP_BUNDLE}/Contents/Resources/licenses/"
           test -s "${APP_BUNDLE}/Contents/Resources/licenses/LIST.txt"
           test -s "${APP_BUNDLE}/Contents/Resources/licenses/npm-packages.txt"

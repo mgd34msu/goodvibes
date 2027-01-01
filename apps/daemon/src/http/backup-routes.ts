@@ -134,14 +134,27 @@ function streamOf(backup: HomeBackup, close: () => void): ReadableStream<Uint8Ar
   });
 }
 
+const EXPORT_PATH = '/api/backup/export';
+
+interface StepUpInput {
+  readonly boundPort: number;
+  readonly validatedOrigin: string | null;
+  readonly assertionHeader: string | undefined;
+}
+
+const assertionOf = (req: Request): string | undefined =>
+  req.headers.get(STEP_UP_ASSERTION_HEADER) ?? req.headers.get('x-goodvibes-step-up-assertion') ?? undefined;
+
+async function verifyBackupStepUpBySetting(helpers: HttpRequestHelpers, principal: AuthPrincipal, input: StepUpInput): Promise<Response | null> {
+  const denial = await helpers.evaluateHttpRouteStepUp({ principal, bindingMethod: 'POST', bindingPath: EXPORT_PATH, ...input, isRelayed: false });
+  return denial && jsonNoStore({ ...denial }, denial.status);
+}
+
 export function createBackupRouteHandlers(daemon: DaemonContext): BackupRouteHandlers {
   const { dataDir, dbPath, options, sink, live, auth, secretValuesProvider } = daemon;
 
-  const verifyMandatoryRelayedBackupStepUp = async (input: {
-    readonly req: Request;
-    readonly boundPort: number;
-    readonly validatedOrigin: string | null;
-  }): Promise<Response | null> => {
+  /** Through the relay the passkey is always asked for, whatever the setting says. */
+  const verifyMandatoryRelayedBackupStepUp = async (input: StepUpInput): Promise<Response | null> => {
     if (!live.remoteAccessService) {
       const guidance = describeStepUpRefusal('no-credentials-registered');
       return jsonNoStore(
@@ -156,10 +169,6 @@ export function createBackupRouteHandlers(daemon: DaemonContext): BackupRouteHan
         428,
       );
     }
-    const assertionHeader =
-      input.req.headers.get(STEP_UP_ASSERTION_HEADER)
-      ?? input.req.headers.get('x-goodvibes-step-up-assertion')
-      ?? undefined;
     const { expectedOrigins, expectedRpId } = auth.resolveStepUpWebAuthnExpectations(
       input.boundPort,
       input.validatedOrigin,
@@ -173,13 +182,13 @@ export function createBackupRouteHandlers(daemon: DaemonContext): BackupRouteHan
         requireStepUp: true,
         binding: {
           method: 'POST',
-          path: '/api/backup/export',
+          path: EXPORT_PATH,
           principalId: 'owner',
           ...(activeRid ? { rendezvousId: activeRid } : {}),
         },
         expectedOrigin: expectedOrigins,
         expectedRpId,
-        assertionHeader,
+        assertionHeader: input.assertionHeader,
         requireUserVerification: true,
       });
     } catch {
@@ -226,7 +235,7 @@ export function createBackupRouteHandlers(daemon: DaemonContext): BackupRouteHan
   };
 
   const handleBackupExport: BackupRouteHandlers['handleBackupExport'] = async (req, httpCtx, helpers) => {
-    const { allowedCorsOrigin, withCors, isAllowedForRequest, classifyRequestTransport } = helpers;
+    const { allowedCorsOrigin, withCors, isAllowedForRequest } = helpers;
 
     if (req.signal.aborted) {
       return withCors(new Response('Client Closed Request', { status: 499 }));
@@ -324,14 +333,10 @@ export function createBackupRouteHandlers(daemon: DaemonContext): BackupRouteHan
       );
     }
 
-    const reqTransport = classifyRequestTransport(liveAuth);
-    const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
-    if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
-      const stepUpBlock = await verifyMandatoryRelayedBackupStepUp({
-        req,
-        boundPort: httpCtx.boundPort,
-        validatedOrigin: allowedCorsOrigin,
-      });
+    const isRelayed = isRelayedHttpRequest(req.headers);
+    if ((isRelayed || helpers.shouldRequireStepUp(false)) && relayStepUpVerifiedStorage.getStore() !== true) {
+      const input = { boundPort: httpCtx.boundPort, validatedOrigin: allowedCorsOrigin, assertionHeader: assertionOf(req) };
+      const stepUpBlock = isRelayed ? await verifyMandatoryRelayedBackupStepUp(input) : await verifyBackupStepUpBySetting(helpers, liveAuth.principal, input);
       if (req.signal.aborted) {
         return withCors(new Response('Client Closed Request', { status: 499 }));
       }

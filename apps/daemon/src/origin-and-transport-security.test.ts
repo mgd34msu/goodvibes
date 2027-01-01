@@ -1629,14 +1629,13 @@ describe('origin and transport security', () => {
       writeDiscoveryFile: false,
     });
     try {
-      // Non-boolean values rejected by settings.set
-      const strRes = await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'remote.trustProxy', value: 'false' });
+      const strRes = await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'remote.trustProxy', value: 'maybe' });
       expect(strRes.ok).toBe(false);
-      expect(strRes.message ?? '').toMatch(/boolean/i);
+      expect(strRes.message ?? '').toMatch(/true or false/i);
 
       const numRes = await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'remote.trustProxy', value: 1 });
       expect(numRes.ok).toBe(false);
-      expect(numRes.message ?? '').toMatch(/boolean/i);
+      expect(numRes.message ?? '').toMatch(/true or false/i);
 
       const plainRes = await fetch(`${daemon.url}/api/browser-session`, { method: 'POST', headers: { Authorization: `Bearer ${daemon.token}` } });
       expect(plainRes.status).toBe(200);
@@ -5732,12 +5731,10 @@ describe('origin and transport security', () => {
         ['hooks.list', {}],
         ['hooks.traces', { limit: 10 }],
         ['hooks.dispatch', { stage: 'pre-tool', toolName: 'exec' }],
-        // host-mic capture voice.capture.{start,stop,cancel,backends,noiseSuppressionSupport,diagnoseFailure} stay strictly admin-only
+        // host-mic capture voice.capture.{start,stop,cancel,diagnoseFailure} stay strictly admin-only
         ['voice.capture.start', {}],
         ['voice.capture.stop', { captureId: 'vcap_none' }],
         ['voice.capture.cancel', { captureId: 'vcap_none' }],
-        ['voice.capture.backends', {}],
-        ['voice.capture.noiseSuppressionSupport', {}],
         ['voice.capture.diagnoseFailure', { stderr: 'no device' }],
         // P2-4: owner.notes.classify
         ['owner.notes.classify', { text: 'Prefers espresso' }],
@@ -5750,14 +5747,9 @@ describe('origin and transport security', () => {
         expect(res.body.message ?? '').toMatch(/may only/);
       }
 
-      // scoped voice status & spoken-TTS read RPCs are allowed for paired devices with session:read
-      for (const [method, params] of [
-        ['voice.providers', {}],
-        ['voice.capture.status', {}],
-        ['voice.spoken.status', {}],
-        ['voice.spoken.stripMarkdown', { text: '**hi**' }],
-      ] as Array<[string, Record<string, unknown>]>) {
-        const res = await rawRpc(deviceToken, method, params);
+      // what reads is allowed for paired devices with session:read
+      for (const method of ['voice.providers', 'voice.capture.status']) {
+        const res = await rawRpc(deviceToken, method, {});
         expect(res.status, `${method} must be permitted for scoped paired device`).toBe(200);
         expect(res.body.ok).toBe(true);
       }

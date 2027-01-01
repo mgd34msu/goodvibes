@@ -3,7 +3,6 @@ import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judg
 import { doInSteps, Pace, withinLimit, type Steps } from '@goodvibes/sandbox';
 import {
   askWhatFieldsAreFor,
-  browserActionSafetyBattery,
   browserFailureRemediationBattery,
   pageContentBattery,
   pageSummaryBattery,
@@ -31,13 +30,13 @@ import {
   NAME_NOW_HELPER,
   SEEN_HELPER,
   snapshotInSteps,
+  SWITCHED_OFF_HELPER,
   type BrowserControlSnapshot,
   type BrowserPageControlSnapshot,
   type RawDomControl,
 } from './snapshot.ts';
 import {
   DESCRIBE_DOM_ACTIVATION_HELPER,
-  isDestructiveSubmitLabel,
   parsePinnedHttpsOrigin,
   type BrowserFailureRemediationResult,
   type BrowserPageSession,
@@ -92,12 +91,26 @@ function* giveRefs(
 /** What the controls say of themselves, a line for each piece. */
 function* wordsOf(controls: readonly BrowserControlSnapshot[], withValues: boolean): Steps<string> {
   const words: string[] = [];
-  for (const [i, { name, selector, sensitive, value = '' }] of controls.entries()) {
-    words.push(...[name, selector, withValues && !sensitive ? value : ''].filter(Boolean));
+  for (const [i, { name, selector, sensitive, value = '', choices = [] }] of controls.entries()) {
+    words.push(...[name, selector, withValues && !sensitive ? value : '', ...choices].filter(Boolean));
     if (i % CONTROLS_A_STEP === 0) yield;
   }
   return words.join('\n');
 }
+
+const sayOff = (control: string): string =>
+  `Nothing was done: ${control} is disabled. The page may want something else first, such as a field that is still empty.`;
+const MARKED_OFF = 'The page marks this control as disabled, so it may not have done anything.';
+
+/** What a field that takes only one form of writing is for, and that form. */
+const WRITTEN_AS: Readonly<Record<string, readonly [what: string, form: string]>> = {
+  date: ['a date', '2026-01-31'],
+  time: ['a time', '14:30'],
+  'datetime-local': ['a date and a time', '2026-01-31T14:30'],
+  month: ['a month', '2026-01'],
+  week: ['a week', '2026-W05'],
+  number: ['a number', '12.50'],
+};
 
 /** The press on the button that sends an order. */
 export interface OrderPress {
@@ -391,44 +404,6 @@ export function assertNotBlockedOrderOrContainedSubmitImpl(
     }
   }
 
-export async function assertSafeSubmissionActionImpl(
-  host: BrowserControllerHost,
-  
-    page: BrowserPageSession,
-    action: string,
-    targetLabel: string,
-    confirmed?: boolean,
-  ): Promise<void> {
-    if (confirmed || host.runsWithoutAsking?.(page.sessionId)) return;
-    const safeLabel = host.scrubForPage(targetLabel, page.pageId, page.sessionId);
-    const safeUrl = host.scrubForPage(page.url, page.pageId, page.sessionId);
-    const port = host.judgmentPort?.();
-    if (port) {
-      let safetyRun: Awaited<ReturnType<typeof browserActionSafetyBattery.run>> | undefined;
-      try {
-        safetyRun = await withCallLimit(port, CALL_LIMIT_MS, host.stop, (signal) => browserActionSafetyBattery.run(
-          port,
-          { action, targetLabel: safeLabel, url: safeUrl },
-          { site: 'mod-browser.action-safety', signal },
-        ));
-      } catch {
-        // Without an answer the label decides below, as when no decision model is set
-      }
-      host.stop?.throwIfAborted();
-      if (safetyRun) {
-        const { safe_to_execute: safe } = safetyRun.readings;
-        if (safe.outcome === 'act' && safe.verdict === 'yes') return;
-        const next = isDestructiveSubmitLabel(safeLabel)
-          ? 'Tell the user.'
-          : 'If it leads on in the checkout of a purchase, open the purchase and press it with payments_window_submit_order. Otherwise tell the user.';
-        throw new Error(`Blocked potentially irreversible form submission on "${safeLabel}": the check could not make sure that it can be undone. ${next}`);
-      }
-    }
-    if (isDestructiveSubmitLabel(safeLabel)) {
-      throw new Error(`Blocked potentially irreversible submission on "${safeLabel}": its label says that it can't be undone. Tell the user.`);
-    }
-  }
-
 /** The box that is open on a page as the agent may see it: without secrets, and with no wording from a page that holds some. */
 export function openPageBoxImpl(
   host: BrowserControllerHost,
@@ -446,14 +421,11 @@ export function openPageBoxImpl(
   return { type: box.type, message, ...(box.defaultText !== undefined ? { defaultText: show(box.defaultText) } : {}) };
 }
 
-/**
- * Answers the box that is open on a page. OK is held to the same checks as a click: a question that says it places an
- * order belongs to the payment flow, and one that says it deletes something is checked like a button that does.
- */
+/** Answers the box that is open on a page. A question that says it places an order belongs to the payment flow, like such a button. */
 export async function answerPageBoxImpl(
   host: BrowserControllerHost,
   pageId: string,
-  answer: { readonly accept: boolean; readonly text?: string | undefined; readonly confirmed?: boolean | undefined },
+  answer: { readonly accept: boolean; readonly text?: string | undefined },
   paymentActionToken?: object | undefined,
 ): Promise<void> {
   const { page, cdp } = host.requireCdp(pageId);
@@ -467,7 +439,6 @@ export async function answerPageBoxImpl(
       submits: true,
       paymentActionToken,
     });
-    if (isDestructiveSubmitLabel(box.message)) await assertSafeSubmissionActionImpl(host, page, 'click', box.message, answer.confirmed);
   }
   await host.untilAgents(true);
   if (cdp.openBox() !== box) throw new Error('The box on this page has changed; read it again with browser_snapshot.');
@@ -486,7 +457,7 @@ export async function actRefInternalImpl(
     paymentActionToken: object | undefined,
     expectedOrigin?: string | undefined,
     press?: OrderPress | undefined,
-  ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined }> {
+  ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined; readonly notes?: readonly string[] | undefined }> {
     let pinnedOrigin: string | undefined;
     if (expectedOrigin !== undefined) {
       pinnedOrigin = parsePinnedHttpsOrigin(expectedOrigin);
@@ -494,6 +465,8 @@ export async function actRefInternalImpl(
         throw new Error('Refused checkout submit: expectedOrigin must be a valid https: origin without URL userinfo.');
       }
     }
+    /** What the agent is told besides that it was done. */
+    const notes: string[] = [];
     /** Of an order it has to be known that it was not sent. */
     const nothingDone = (why: string): Error => new Error(pinnedOrigin !== undefined ? `Refused checkout submit: ${why}` : why);
     const { page, cdp } = host.requireCdp(pageId);
@@ -507,8 +480,6 @@ export async function actRefInternalImpl(
     const rawTargetSelector = ctrl ? host.resolveInternalSelector(pageId, ctrl) : '';
     const frameOf = (ref: string): FrameAddress | undefined => host.controlFrames.get(pageId)?.get(ref)?.address;
     const frame = ctrl ? frameOf(ctrl.ref) : undefined;
-    let gatedBySnapshot = false;
-    let liveGated = false;
     let expectedActivationState: {
       readonly tag?: string | undefined;
       readonly submits?: boolean | undefined;
@@ -522,8 +493,7 @@ export async function actRefInternalImpl(
         .map((t) => `${t.submits ? '1' : '0'}:${t.inForm ? '1' : '0'}:${String(t.label ?? '').trim()}:${String(t.formSubmitLabel ?? '').trim()}`)
         .join('|');
     if (ctrl) {
-      // Outward-effect form submission, order placement, secret-contained submit, and destructive action safety gate
-      const targetLabel = ctrl.name || ctrl.selector;
+      // An order and what leads on from a page that holds a card belong to the payment flow
       const submits = isFormSubmittingAction(ctrl, input.action, effectiveKey);
       const isSubmitOrClickAction =
         input.action === 'click'
@@ -532,7 +502,6 @@ export async function actRefInternalImpl(
         ? snap.controls.filter((c) => c.submits && Boolean(c.name.trim()) && frameOf(c.ref) === frame)
         : [];
       const snapFormOrderSubmit = snapFormSubmitControls.find((c) => placesOrder({ name: c.name, role: c.role }))?.name;
-      const snapDestructiveFormSubmit = snapFormSubmitControls.find((c) => isDestructiveSubmitLabel(c.name))?.name;
       const snapDefaultFormSubmit = snapFormSubmitControls[0]?.name;
       if (isSubmitOrClickAction) {
         assertNotBlockedOrderOrContainedSubmitImpl(host, page, {
@@ -545,20 +514,8 @@ export async function actRefInternalImpl(
           paymentActionToken,
         });
       }
-      const destructiveAction = isSubmitOrClickAction && (
-        isDestructiveSubmitLabel(targetLabel)
-        || Boolean(snapDestructiveFormSubmit)
-      );
-      const snapshotGateLabel = snapDestructiveFormSubmit
-        || (isDestructiveSubmitLabel(targetLabel) ? targetLabel : undefined)
-        || (submits && !ctrl.submits ? snapDefaultFormSubmit : undefined)
-        || targetLabel;
-      if (submits || destructiveAction) {
-        gatedBySnapshot = true;
-        await assertSafeSubmissionActionImpl(host, page, input.action, snapshotGateLabel, input.confirmed);
-      }
 
-      // Re-verify live DOM identity (tag must still match snapshot) and live submission/order/destructive state
+      // Re-verify live DOM identity (tag must still match snapshot) and live submission/order state
       // inside a fresh isolated V8 world so main-world script tampering cannot spoof attributes/JSON/location.
       const originCheckPrefix = pinnedOrigin !== undefined
         ? `
@@ -575,6 +532,7 @@ export async function actRefInternalImpl(
       const verifyExpr = `(() => {
         ${FIND_ELEMENT_DEEP_HELPER}
         ${NAME_NOW_HELPER}
+        ${SWITCHED_OFF_HELPER}
         ${DESCRIBE_DOM_ACTIVATION_HELPER}${originCheckPrefix}
         const el = findEl(${JSON.stringify(rawTargetSelector)});
         if (!el) return null;${ownerDocOriginCheck}
@@ -588,6 +546,8 @@ export async function actRefInternalImpl(
         return JSON.stringify({
           tag,
           name: nameNow(el),
+          isOff: isSwitchedOff(el),
+          isMarkedOff: el.getAttribute('aria-disabled') === 'true',
           inForm,
           submits,
           label: selfInfo.label,
@@ -639,13 +599,14 @@ export async function actRefInternalImpl(
       }
       const newName = input.action === 'scroll' ? undefined : noteNewName(host, page, ctrl.ref, liveInfo?.name);
       if (newName !== undefined) throw nothingDone(newName);
+      if (input.action !== 'scroll' && liveInfo?.isOff) throw nothingDone(sayOff(ctrl.ref));
+      if (input.action === 'click' && liveInfo?.isMarkedOff) notes.push(MARKED_OFF);
 
       if (isSubmitOrClickAction) {
         const liveTargets = Array.isArray(liveInfo?.targets) ? liveInfo.targets : [];
         const liveInForm = Boolean(liveInfo?.inForm) || liveTargets.some((t) => Boolean(t.inForm));
         const liveSubmits = Boolean(liveInfo?.submits) || liveTargets.some((t) => Boolean(t.submits));
         const rawLiveLabel = String(liveInfo?.label ?? '').trim();
-        const liveLabel = rawLiveLabel || targetLabel;
         const liveRole = typeof liveInfo?.role === 'string' && liveInfo.role ? liveInfo.role : ctrl.role;
         const liveSubmittingPress = input.action === 'press' && effectiveKey !== undefined && (
           (liveInForm && keyCanSubmit(effectiveKey, false))
@@ -683,41 +644,6 @@ export async function actRefInternalImpl(
             paymentActionToken,
           });
         }
-        const liveFormSubmitLabel = (
-          (typeof liveInfo?.formSubmitLabel === 'string' && liveInfo.formSubmitLabel.trim())
-          || liveTargets.map((t) => String(t.formSubmitLabel ?? '').trim()).find(Boolean)
-          || (liveSubmittingPress ? (snapDestructiveFormSubmit || snapDefaultFormSubmit || '') : '')
-        );
-        const destructiveTargetLabel = liveTargets
-          .map((t) => String(t.label ?? '').trim())
-          .find((lbl) => Boolean(lbl && isDestructiveSubmitLabel(lbl)));
-        const destructiveFormSubmitLabel = effectiveLiveSubmits && liveFormSubmitLabel && isDestructiveSubmitLabel(liveFormSubmitLabel)
-          ? liveFormSubmitLabel
-          : undefined;
-        const liveDestructive = isDestructiveSubmitLabel(liveLabel)
-          || Boolean(destructiveTargetLabel)
-          || Boolean(destructiveFormSubmitLabel);
-        const submittingTargetLabel = liveTargets
-          .find((t) => Boolean(t.submits) && String(t.label ?? '').trim())
-          ?.label?.trim();
-        const gateLabel = destructiveFormSubmitLabel
-          || destructiveTargetLabel
-          || (isDestructiveSubmitLabel(liveLabel) ? liveLabel : undefined)
-          || (liveSubmittingPress && liveFormSubmitLabel ? liveFormSubmitLabel : undefined)
-          || submittingTargetLabel
-          || liveLabel;
-        const labelDrifted = liveLabel !== targetLabel || gateLabel !== snapshotGateLabel;
-        if (
-          labelDrifted
-          || (!gatedBySnapshot && (liveSubmits || liveSubmittingPress || liveDestructive))
-          || (liveSubmits && !submits)
-          || liveDestructive
-        ) {
-          await assertSafeSubmissionActionImpl(host, page, input.action, gateLabel, input.confirmed);
-          liveGated = true;
-        } else if (gatedBySnapshot) {
-          liveGated = true;
-        }
         if (hadStructuredLiveInfo) {
           expectedActivationState = {
             tag: ctrl.tag,
@@ -734,8 +660,6 @@ export async function actRefInternalImpl(
     switch (input.action) {
       case 'click':
         await clickInternalImpl(host, pageId, rawTargetSelector, {
-          confirmed: input.confirmed,
-          skipSafetyCheck: liveGated,
           paymentActionToken,
           ...(pinnedOrigin !== undefined ? { expectedOrigin: pinnedOrigin } : {}),
           press,
@@ -743,11 +667,14 @@ export async function actRefInternalImpl(
           displaySelector: ctrl!.selector,
           frame,
         });
-        return { ok: true, ref: input.ref, action: 'click', control: ctrl };
+        return { ok: true, ref: input.ref, action: 'click', control: ctrl, notes };
       case 'type':
-      case 'paste':
-        await typeImpl(host, pageId, rawTargetSelector, input.text ?? '', frame, input.action === 'paste');
+      case 'paste': {
+        const text = input.text ?? input.value;
+        if (text === undefined) throw new Error('Nothing was typed: give the text. An empty text empties the field.');
+        await typeImpl(host, pageId, rawTargetSelector, text, frame, input.action === 'paste');
         return { ok: true, ref: input.ref, action: input.action, control: ctrl };
+      }
       case 'select': {
         const val = input.value ?? input.text ?? '';
         const expr = `(() => {
@@ -802,7 +729,13 @@ export async function actRefInternalImpl(
           if (_fsl !== ${JSON.stringify(expectedActivationState.formSubmitLabel ?? '')}) return 'toctou_form_submit_changed';
           if (_tsig !== ${JSON.stringify(expectedActivationState.targetSignature ?? '')}) return 'toctou_targets_changed';`
           : '';
-        const expr = `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(rawTargetSelector)}); if (!el) return false;${toctouPressGuard} el.focus(); if (el.getRootNode().activeElement === el) return 'focused'; el.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true })); el.dispatchEvent(new KeyboardEvent('keyup', { key: ${JSON.stringify(key)}, bubbles: true })); return true; })()`;
+        const expr = `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(rawTargetSelector)}); if (!el) return false;${toctouPressGuard}
+          const isIn = () => el.getRootNode().activeElement === el;
+          const wasIn = isIn();
+          el.focus();
+          // The cursor goes behind what is there already, unless it was in the field before.
+          if (!wasIn && isIn()) try { el.setSelectionRange(el.value.length, el.value.length); } catch { /* no field for text */ }
+          if (isIn()) return 'focused'; el.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true })); el.dispatchEvent(new KeyboardEvent('keyup', { key: ${JSON.stringify(key)}, bubbles: true })); return true; })()`;
         const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr, { ...frame, action: true });
         const rawPressVal = (res['result'] as { value?: unknown } | undefined)?.value;
         if (typeof rawPressVal === 'string' && rawPressVal.startsWith('toctou_')) {
@@ -961,13 +894,12 @@ export async function clickInternalImpl(
     pageId: string,
     selector: string,
     options?: {
-      readonly confirmed?: boolean | undefined;
-      readonly skipSafetyCheck?: boolean | undefined;
       readonly paymentActionToken?: object | undefined;
       readonly expectedOrigin?: string | undefined;
       readonly press?: OrderPress | undefined;
       readonly displaySelector?: string | undefined;
       readonly frame?: FrameAddress | undefined;
+      /** What was found when the control was last looked at, and checked. Without it, it is looked at and checked here. */
       readonly expectedState?: {
         readonly tag?: string | undefined;
         readonly submits?: boolean | undefined;
@@ -977,7 +909,8 @@ export async function clickInternalImpl(
         readonly targetSignature?: string | undefined;
       } | undefined;
     },
-  ): Promise<{ readonly ok: boolean; readonly selector: string }> {
+  ): Promise<{ readonly ok: boolean; readonly selector: string; readonly notes?: readonly string[] | undefined }> {
+    const notes: string[] = [];
     let pinnedOrigin: string | undefined;
     if (options?.expectedOrigin !== undefined) {
       pinnedOrigin = parsePinnedHttpsOrigin(options.expectedOrigin);
@@ -988,9 +921,12 @@ export async function clickInternalImpl(
     const { page, cdp } = host.requireCdp(pageId);
     const publicSelector = options?.displaySelector ?? host.scrubForPage(selector, pageId, page.sessionId);
     let expectedState = options?.expectedState;
-    if (!options?.skipSafetyCheck) {
+    if (!expectedState) {
+      const shown = options?.frame ? undefined : host.controlSnapshots.get(pageId)?.controls.find((each) => each.selector === selector && each.frame === undefined);
       const inspectExpr = `(() => {
         ${FIND_ELEMENT_DEEP_HELPER}
+        ${shown ? NAME_NOW_HELPER : ''}
+        ${SWITCHED_OFF_HELPER}
         ${DESCRIBE_DOM_ACTIVATION_HELPER}
         const el = findEl(${JSON.stringify(selector)});
         if (!el) return null;
@@ -1002,6 +938,9 @@ export async function clickInternalImpl(
         /* JSON.stringify({ submits, label }) */
         return JSON.stringify({
           tag: selfInfo.tag,
+          ${shown ? 'name: nameNow(el),' : ''}
+          isOff: isSwitchedOff(el),
+          isMarkedOff: el.getAttribute('aria-disabled') === 'true',
           submits,
           inForm,
           role: selfInfo.role,
@@ -1027,6 +966,10 @@ export async function clickInternalImpl(
       } catch {
         throw new Error(`Refused browser click on "${publicSelector}": live control safety inspection returned malformed metadata.`);
       }
+      const newName = shown && noteNewName(host, page, shown.ref, info.name);
+      if (newName !== undefined) throw new Error(newName);
+      if (info.isOff) throw new Error(sayOff(`"${publicSelector}"`));
+      if (info.isMarkedOff) notes.push(MARKED_OFF);
       const targets = Array.isArray(info.targets) ? info.targets : [];
       const effectiveSubmits = Boolean(info.submits) || targets.some((t) => Boolean(t.submits));
       const effectiveInForm = Boolean(info.inForm) || targets.some((t) => Boolean(t.inForm));
@@ -1051,36 +994,6 @@ export async function clickInternalImpl(
             : info.formSubmitLabel,
           paymentActionToken: options?.paymentActionToken,
         });
-      }
-      const selfLabel = host.scrubForPage(info.label || publicSelector, pageId, page.sessionId);
-      const scrubbedTargetLabels = targets
-        .map((t) => String(t.label ?? '').trim())
-        .filter(Boolean)
-        .map((lbl) => host.scrubForPage(lbl, pageId, page.sessionId));
-      const scrubbedSubmittingTargetLabel = targets
-        .filter((t) => Boolean(t.submits))
-        .map((t) => String(t.label ?? '').trim())
-        .filter(Boolean)
-        .map((lbl) => host.scrubForPage(lbl, pageId, page.sessionId))[0];
-      const scrubbedFormSubmitLabel = effectiveSubmits && info.formSubmitLabel?.trim()
-        ? host.scrubForPage(info.formSubmitLabel.trim(), pageId, page.sessionId)
-        : undefined;
-      const destructiveTargetLabel = scrubbedTargetLabels.find((lbl) => isDestructiveSubmitLabel(lbl));
-      const destructiveFormSubmitLabel = scrubbedFormSubmitLabel && isDestructiveSubmitLabel(scrubbedFormSubmitLabel)
-        ? scrubbedFormSubmitLabel
-        : undefined;
-      const isDestructive = isDestructiveSubmitLabel(selfLabel)
-        || Boolean(destructiveTargetLabel)
-        || Boolean(destructiveFormSubmitLabel);
-      if (effectiveSubmits || isDestructive) {
-        const gateLabel = destructiveTargetLabel
-          || destructiveFormSubmitLabel
-          || (isDestructiveSubmitLabel(selfLabel) ? selfLabel : undefined)
-          || scrubbedSubmittingTargetLabel
-          || scrubbedTargetLabels[0]
-          || scrubbedFormSubmitLabel
-          || selfLabel;
-        await assertSafeSubmissionActionImpl(host, page, 'click', gateLabel, options?.confirmed);
       }
       expectedState = {
         ...(typeof info.tag === 'string' && info.tag ? { tag: info.tag } : {}),
@@ -1177,7 +1090,7 @@ export async function clickInternalImpl(
       const ok = rawVal === 'ok' || rawVal === true;
       if (!ok) throw new Error(`Element not found for selector "${publicSelector}"`);
     }
-    return { ok: true, selector: publicSelector };
+    return { ok: true, selector: publicSelector, notes };
   }
 
 /**
@@ -1210,13 +1123,21 @@ export async function typeImpl(
         && (idlType === '' || EDITABLE_INPUT_TYPES.has(idlType));
       const isRich = tag !== 'textarea' && !isEditableTextInput && el.isContentEditable === true;
       if (tag !== 'textarea' && !isEditableTextInput && !isRich) return 'non_editable';
+      ${SWITCHED_OFF_HELPER}
+      if (isSwitchedOff(el)) return 'off';
       ${isPasted ? '' : 'if (isRich) return \'rich\';'}
       const text = ${JSON.stringify(text)};
       el.focus();
       ${isPasted ? `if (!isRich) el.select();
       if (${pasteAt('el', 'text')}) return 'ok';
       if (isRich) return 'rejected';` : ''}
+      const before = el.value;
       el.value = text;
+      // A field for a date, a time or a number empties itself when it is written in another way.
+      if (text.trim() && el.value === '') {
+        el.value = before;
+        return 'other_form ' + el.type;
+      }
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
       return 'ok';
@@ -1227,6 +1148,9 @@ export async function typeImpl(
     const safeSelector = host.scrubForPage(selector, pageId, page.sessionId);
     if (status === 'hidden') throw new Error(`Refused typing into hidden input "${safeSelector}"`);
     if (status === 'non_editable') throw new Error(`Refused typing into non-editable control "${safeSelector}"`);
+    if (status === 'off') throw new Error(sayOff(`"${safeSelector}"`));
+    const written = status.startsWith('other_form ') ? WRITTEN_AS[status.slice('other_form '.length)] : undefined;
+    if (written) throw new Error(`Nothing was ${isPasted ? 'pasted' : 'typed'}: "${safeSelector}" takes ${written[0]} only as ${written[1]}. What was in it is still there.`);
     if (status === 'rejected') throw new Error(`Nothing was ${isPasted ? 'pasted' : 'typed'}: "${safeSelector}" takes no text now.`);
     if (status === 'unshown') throw new Error(`"${safeSelector}" got the text and shows nothing new. Look at the page with browser_snapshot before you type it again.`);
     if (status !== 'ok') throw new Error(`Input not found for selector "${safeSelector}"`);

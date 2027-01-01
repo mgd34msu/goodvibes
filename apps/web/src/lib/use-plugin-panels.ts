@@ -1,9 +1,10 @@
-/** The panels of plugins, for the page of one and for the list beside a conversation. */
+/** The panels of plugins, for the page of one, for Work and Places and for the list beside a conversation. */
 import { useEffect, useRef, useState } from 'react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { folderOfChat, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { loadedRowsOf, PANEL_TABLE_ROWS, panelWithRows, type PanelRowsAnswer } from '@goodvibes/contracts/panel-table';
 import { panelsNow, type PluginPanelsAnswer } from '@goodvibes/contracts/plugin-states';
 import type { PluginPanelDescriptor, PluginPanelSlot, RenderedPluginPanel } from '../components/PluginPanelRenderer.tsx';
+import { usePlaceState } from './page-state.ts';
 import { errMsg, isRpcNotFound } from './rpc-helpers.ts';
 import { unwrapStepUpRawClient } from './step-up-rpc.ts';
 import { useOnChange } from './use-on-change.ts';
@@ -62,7 +63,26 @@ function changes(event: Readonly<Record<string, unknown>>, pluginId: string): bo
 const withRows = (client: GoodVibesClient, panel: RenderedPluginPanel, count: number): Promise<RenderedPluginPanel | undefined> =>
   panelWithRows(panel, count, (request) => client.call<PanelRowsAnswer>('plugins.panelRows', { ...request }));
 
+/** Where the panels are open. What they read and do is done there. */
+export interface PluginPanelPlace {
+  readonly folder: string;
+  readonly sessionId?: string | undefined;
+  /** Counts when there is no chat. */
+  readonly projectId?: string | undefined;
+}
+
+/** That of the open chat, or else that of a project. */
+export function panelPlaceOf({ sessions, projects, assistantProject }: ClientRuntimeState, open: Omit<PluginPanelPlace, 'folder'>): PluginPanelPlace {
+  const chat = open.sessionId === undefined ? undefined : sessions.find(({ id }) => id === open.sessionId);
+  const project = projects.find(({ id }) => id === (chat?.projectId ?? open.projectId)) ?? projects[0];
+  return { folder: folderOfChat(chat, { projects, assistantProject }) ?? project?.path ?? '', sessionId: chat?.id, projectId: project?.id };
+}
+
+/** The same panel in another project is another one. */
+export const panelInPlace = ({ folder }: PluginPanelPlace, panelKey: string): string => `${folder} ${panelKey}`;
+
 export interface PluginPanels {
+  readonly place: PluginPanelPlace;
   /** `undefined` until they are loaded. */
   readonly panels: readonly PluginPanelDescriptor[] | undefined;
   /** The one that is open: the wanted one, or the first when that doesn't exist. */
@@ -84,12 +104,18 @@ export interface PluginPanels {
 
 /**
  * A panel is made once when it is opened, and again only when its plugin changed, the connection came back, one of its
- * own actions ran or the user asks. The one before stays until then. What arrives for a panel that is no longer open is dropped.
+ * own actions ran or the user asks. The one before stays until then. In another project it is made for that one. What arrives
+ * for a panel that is no longer open is dropped.
  */
 export function usePluginPanels(input: {
   readonly client: GoodVibesClient | null;
   /** They are on the screen and the service is there. */
   readonly isShown: boolean;
+  /** Until then only the list is read. They are open when this isn't given. */
+  readonly isOpen?: boolean | undefined;
+  readonly place: PluginPanelPlace;
+  /** Only the panels that their plugins made for this page. */
+  readonly slot?: PluginPanelSlot | undefined;
   readonly wantedKey: string;
   /** The panels that fill a page come first. */
   readonly isPageFirst?: boolean | undefined;
@@ -97,8 +123,10 @@ export function usePluginPanels(input: {
   readonly height: number;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }): PluginPanels {
-  const { client, isShown, wantedKey, isPageFirst, width, height, onNotify } = input;
-  const [panels, setPanels] = useState<readonly PluginPanelDescriptor[]>();
+  const { client, isShown, isOpen: isOneOpen = true, place, slot, wantedKey, isPageFirst, width, height, onNotify } = input;
+  const [all, setPanels] = useState<readonly PluginPanelDescriptor[]>();
+  const panels = slot === undefined ? all : all?.filter((panel) => panel.slot === slot);
+  /** Under `inPlace`. */
   const [made, setMade] = useState<{ readonly key: string; readonly panel: RenderedPluginPanel }>();
   const [remade, setRemade] = useState<ReadonlyMap<string, number>>(new Map());
   const [isLoading, setLoading] = useState(false);
@@ -111,11 +139,15 @@ export function usePluginPanels(input: {
   const isThere = known.some((panel) => panelKeyOf(panel) === wantedKey);
   const first = inOrder[0];
   const openKey = isThere || !first ? wantedKey : panelKeyOf(first);
+  const inPlace = (key: string): string => panelInPlace(place, key);
+  const shown = inPlace(openKey);
 
   /** What is on the screen now. Every answer is held against it. */
-  const now = useRef({ client, openKey, made, asked: 0, listed: 0, isReadingRows: false });
+  const now = useRef({ client, isOneOpen, openKey, shown, made, asked: 0, listed: 0, isReadingRows: false });
   now.current.client = client;
+  now.current.isOneOpen = isOneOpen;
   now.current.openKey = openKey;
+  now.current.shown = shown;
   now.current.made = made;
 
   const list = async (): Promise<void> => {
@@ -135,18 +167,20 @@ export function usePluginPanels(input: {
   const make = async (key: string, isAskedFor = false): Promise<void> => {
     if (!client || !key) return;
     const at = ++now.current.asked;
-    const isCurrent = (): boolean => at === now.current.asked && client === now.current.client && key === now.current.openKey;
+    const own = inPlace(key);
+    const isCurrent = (): boolean => at === now.current.asked && client === now.current.client && own === now.current.shown;
     setLoading(true);
     try {
-      const panel = await client.call<RenderedPluginPanel>('plugins.renderPanel', { panelId: key, width, height });
+      const { sessionId, projectId } = place;
+      const panel = await client.call<RenderedPluginPanel>('plugins.renderPanel', { panelId: key, width, height, sessionId, projectId });
       if (!isCurrent()) return;
       const before = now.current.made;
       // Who has scrolled down in its table stays there
-      const filled = before?.key === key ? await withRows(client, panel, loadedRowsOf(before.panel)) : panel;
+      const filled = before?.key === own ? await withRows(client, panel, loadedRowsOf(before.panel)) : panel;
       if (!isCurrent()) return;
-      setMade({ key, panel: filled ?? panel });
+      setMade({ key: own, panel: filled ?? panel });
       setPanelError(undefined);
-      if (isAskedFor) setRemade((counts) => new Map(counts).set(key, (counts.get(key) ?? 0) + 1));
+      if (isAskedFor) setRemade((counts) => new Map(counts).set(own, (counts.get(own) ?? 0) + 1));
     } catch (err) {
       if (isCurrent()) setPanelError(errMsg(err));
     } finally {
@@ -155,14 +189,14 @@ export function usePluginPanels(input: {
   };
 
   const loadMoreRows = async (): Promise<void> => {
-    if (!client || made?.key !== openKey || now.current.isReadingRows) return;
+    if (!client || made?.key !== shown || now.current.isReadingRows) return;
     const at = now.current.asked;
     now.current.isReadingRows = true;
     try {
       const panel = await withRows(client, made.panel, loadedRowsOf(made.panel) + PANEL_TABLE_ROWS);
       if (at !== now.current.asked) return;
       if (panel) setMade({ key: made.key, panel });
-      else await make(made.key);
+      else await make(openKey);
     } catch (err) {
       if (at === now.current.asked) setPanelError(errMsg(err));
     } finally {
@@ -194,24 +228,29 @@ export function usePluginPanels(input: {
       if (event?.['type'] !== 'plugin.changed') return;
       void latest.current.list();
       const key = now.current.openKey;
-      if (changes(event, key.slice(0, key.lastIndexOf(':')))) void latest.current.make(key);
+      if (now.current.isOneOpen && changes(event, key.slice(0, key.lastIndexOf(':')))) void latest.current.make(key);
     });
   }, [client, isShown]);
 
+  const isMade = isShown && isOneOpen;
   useEffect(() => {
     setPanelError(undefined);
-    if (isShown) void latest.current.make(openKey);
-  }, [client, isShown, openKey]);
+    if (isMade) void latest.current.make(openKey);
+  }, [client, isMade, shown]);
 
   const invoke = async (panelKey: string, actionId: string, payload?: unknown): Promise<boolean> => {
-    if (!client || !panelKey || !actionId || running.has(panelKey)) return false;
-    const isOpen = (): boolean => client === now.current.client && panelKey === now.current.openKey;
-    setRunning((all) => new Map(all).set(panelKey, actionId));
+    const own = inPlace(panelKey);
+    if (!client || !panelKey || !actionId || running.has(own)) return false;
+    const isOpen = (): boolean => client === now.current.client && own === now.current.shown;
+    setRunning((runs) => new Map(runs).set(own, actionId));
     setPanelError(undefined);
     try {
+      const { sessionId, projectId } = place;
       const answer = await client.call<{ readonly message?: string | undefined }>('plugins.invokePanelAction', {
         panelId: panelKey,
         actionId,
+        sessionId,
+        projectId,
         ...(payload !== undefined ? { payload } : {}),
       });
       if (client !== now.current.client) return false;
@@ -224,9 +263,9 @@ export function usePluginPanels(input: {
       return false;
     } finally {
       if (client === now.current.client) {
-        setRunning((all) => {
-          const left = new Map(all);
-          left.delete(panelKey);
+        setRunning((runs) => {
+          const left = new Map(runs);
+          left.delete(own);
           return left;
         });
       }
@@ -234,13 +273,14 @@ export function usePluginPanels(input: {
   };
 
   return {
+    place,
     panels: panels && inOrder,
     openKey,
-    panel: made?.key === openKey ? made.panel : undefined,
-    remade: remade.get(openKey) ?? 0,
+    panel: made?.key === shown ? made.panel : undefined,
+    remade: remade.get(shown) ?? 0,
     isLoading,
     error: panelError ?? listError,
-    runningActionId: running.get(openKey) ?? null,
+    runningActionId: running.get(shown) ?? null,
     refresh: () => {
       void list();
       void make(openKey, true);
@@ -248,4 +288,21 @@ export function usePluginPanels(input: {
     loadMoreRows: () => void loadMoreRows(),
     invoke,
   };
+}
+
+/** Those that their plugins made for Work or for Places. */
+export function usePluginPanelsOf(slot: 'work' | 'places', input: {
+  readonly client: GoodVibesClient | null;
+  readonly isShown: boolean;
+  readonly isOpen: boolean;
+  readonly place: PluginPanelPlace;
+  readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+}): PluginPanels & {
+  /** Also while the page that was open there before looks for them. */
+  readonly isThere: boolean;
+  readonly select: (panelKey: string) => void;
+} {
+  const [wantedKey, select] = usePlaceState(`${slot}.plugins`, '');
+  const plugins = usePluginPanels({ ...input, slot, wantedKey, width: 120, height: 40 });
+  return { ...plugins, isThere: plugins.panels ? plugins.panels.length > 0 : input.isOpen, select };
 }

@@ -1,7 +1,7 @@
 import { firstChars } from '@goodvibes/contracts';
 import { CALL_LIMIT_MS, mapLimit, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { copyExactly, isLongNumber, parseJsonExactly } from '@goodvibes/redaction';
-import type { JsonSchemaObject } from './json-schema.ts';
+import { withoutNull, type JsonSchemaObject } from './json-schema.ts';
 import { booleanValueBattery, paramFillBattery, whyNoAnswer } from './batteries.ts';
 
 const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -100,7 +100,7 @@ function getProperties(schema: JsonSchemaObject | undefined): Record<string, Jso
   let hasAny = false;
   for (const [k, v] of Object.entries(raw)) {
     if (FORBIDDEN_PROTO_KEYS.has(k) || !isPlainObject(v)) continue;
-    safe[k] = v as JsonSchemaObject;
+    safe[k] = withoutNull(v);
     hasAny = true;
   }
   return hasAny ? safe : undefined;

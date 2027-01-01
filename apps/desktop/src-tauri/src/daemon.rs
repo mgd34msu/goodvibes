@@ -347,6 +347,8 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<StartedDaemon, Stri
         &own_version,
     );
 
+    // Why the first of them, which is the one to use, could not be started.
+    let mut problem: Option<String> = None;
     for (bin, needs_daemon_arg) in candidates {
         let is_own = own_daemon.as_ref() == Some(&bin);
         let (mut cmd, label) = match app_image {
@@ -363,8 +365,9 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<StartedDaemon, Stri
             }
             _ => (appimage_env::command(&bin), bin.display().to_string()),
         };
-        if let Ok(started) = spawn_daemon_with_log(&mut cmd, data_dir, &label) {
-            return Ok(started);
+        match spawn_daemon_with_log(&mut cmd, data_dir, &label) {
+            Ok(started) => return Ok(started),
+            Err(why) => _ = problem.get_or_insert(why),
         }
     }
 
@@ -385,13 +388,14 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<StartedDaemon, Stri
             cmd.args(["--config=/dev/null", "--no-env-file", "--tsconfig-override=/dev"]);
             cmd.arg(&entry);
             let label = format!("{} {}", bun.display(), entry.display());
-            if let Ok(started) = spawn_daemon_with_log(&mut cmd, data_dir, &label) {
-                return Ok(started);
+            match spawn_daemon_with_log(&mut cmd, data_dir, &label) {
+                Ok(started) => return Ok(started),
+                Err(why) => _ = problem.get_or_insert(why),
             }
         }
     }
 
-    let err = "GoodVibes itself isn't installed on this computer, only its desktop app: there is no goodvibes-daemon and no goodvibes beside the app, in ~/.goodvibes/bin, in ~/.local/bin or in the PATH. Install it and try again.".to_string();
+    let err = problem.unwrap_or_else(|| "GoodVibes itself isn't installed on this computer, only its desktop app: there is no goodvibes-daemon and no goodvibes beside the app, in ~/.goodvibes/v4/runtime, in ~/.goodvibes/bin, in ~/.local/bin or in the PATH. Install it and try again.".to_string());
     append_daemon_boot_log_line(data_dir, &format!("Boot error: {err}"));
     Err(err)
 }

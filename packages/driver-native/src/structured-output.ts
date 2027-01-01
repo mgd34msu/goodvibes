@@ -1,6 +1,6 @@
 /** The form in which a program wants an answer: what the model is told of it, and whether an answer has it. */
 import { firstChars } from '@goodvibes/contracts';
-import { safeRegexOrWhy } from '@goodvibes/sandbox';
+import { fitsPattern, safeRegexOrWhy } from '@goodvibes/sandbox';
 
 export interface AnswerForm {
   /** What the model reads after the message. */
@@ -117,8 +117,7 @@ class SchemaCheck {
     if (typeof minLength === 'number' && [...value].length < minLength) return `${at} must have at least ${minLength} characters.`;
     if (typeof maxLength === 'number' && [...value].length > maxLength) return `${at} must have at most ${maxLength} characters.`;
     if (typeof pattern !== 'string' || !pattern) return undefined;
-    const regex = safeRegexOrWhy(pattern);
-    return typeof regex === 'string' || regex.test(value) ? undefined : `${at} must match ${shown(pattern)}.`;
+    return fitsPattern(pattern, value) ? undefined : `${at} must match ${shown(pattern)}.`;
   }
 
   #ofNumber(value: number, schema: Fields, at: string): string | undefined {

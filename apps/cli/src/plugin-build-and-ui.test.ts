@@ -2,6 +2,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Database } from 'bun:sqlite';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createInitialClientState, GoodVibesClient, type ClientRuntimeState } from '@goodvibes/client-runtime';
 import { NOTHING_SHOWN, pluginScreenAfter, type EventEnvelope, type SessionRecord } from '@goodvibes/contracts';
@@ -1130,11 +1131,34 @@ describe('TUI Plugins & Panels modals, plugin.changed, and setStatus/setWidget s
     // 5. Rollback to v2 seq=4 is REFUSED by persisted sequence floor in BOTH browse and validate --index!
     const rollbackBrowse = await runCli(['bundles', 'browse', v2Seq4Path, '--require-signed', '--trusted-publisher', fpA]);
     expect(rollbackBrowse.code).toBe(1);
-    expect(rollbackBrowse.out + rollbackBrowse.err).toMatch(/sequence|rollback/i);
+    expect(rollbackBrowse.out + rollbackBrowse.err).toMatch(/older one/i);
 
     const rollbackValidate = await runCli(['validate', '--index', v2Seq4Path, '--require-signed', '--trusted-publisher', fpA]);
     expect(rollbackValidate.code).toBe(1);
-    expect(rollbackValidate.out + rollbackValidate.err).toMatch(/sequence|rollback/i);
+    expect(rollbackValidate.out + rollbackValidate.err).toMatch(/older one/i);
+
+    // 6. Another publisher who gives their catalog the same name doesn't shut out the first one
+    const loud = signMarketplaceIndexV2({
+      catalogId: 'acme-official',
+      sequence: Number.MAX_SAFE_INTEGER,
+      expiresAt: '2099-01-01T00:00:00.000Z',
+      bundles: sampleBundles,
+      privateKeyPem: keyB.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+      publicKeyPem: pubPemB,
+    });
+    const loudPath = join(tmpDir, 'v2-of-another.json');
+    writeFileSync(loudPath, JSON.stringify(loud), 'utf8');
+    expect((await runCli(['bundles', 'browse', loudPath])).code).toBe(0);
+    expect((await runCli(['bundles', 'browse', v2Seq5Path])).code).toBe(0);
+
+    // 7. The publishers that are saved in the settings count without an option
+    const settings = new Database(join(dataDir, 'goodvibes.db'));
+    settings.run('CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)');
+    settings.query('INSERT INTO settings VALUES (?, ?)').run('plugins.catalog.trustedPublisherFingerprints', JSON.stringify([fpA]));
+    settings.close();
+    expect((await runCli(['bundles', 'browse', loudPath])).code).toBe(1);
+    expect((await runCli(['bundles', 'browse', v1Path])).code).toBe(1);
+    expect((await runCli(['bundles', 'browse', v2Seq5Path])).code).toBe(0);
   });
 
   test('non-code plugin init (--kind skill|hook-pack|policy-pack) scaffolds valid starter files and packs cleanly without JS entrypoint', async () => {

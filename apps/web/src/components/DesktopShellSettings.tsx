@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { ExternalLink, Play, RefreshCw, SquarePlus } from 'lucide-react';
 import { getDaemonBootDiagnostics, openDeepLink, runLocalDaemon, type DesktopInfo } from '../lib/desktop-actions.ts';
 import { isDesktopShell, openNewDesktopWindow } from '../lib/desktop-bridge.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
 import { DesktopHostsCard } from './DesktopHosts.tsx';
 
 export interface DesktopShellSettingsProps {
@@ -40,7 +41,7 @@ export function DesktopShellSettings(props: DesktopShellSettingsProps) {
             <button
               type="button"
               className="gv-btn"
-              onClick={() => void openNewDesktopWindow('#/chat')}
+              onClick={() => { openNewDesktopWindow('#/chat').catch((err: unknown) => onNotify(errMsg(err), 'error')); }}
             >
               <SquarePlus size={12} /> New Window
             </button>

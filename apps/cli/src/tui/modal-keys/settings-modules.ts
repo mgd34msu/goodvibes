@@ -29,7 +29,7 @@ import { chooseVersionEntry, isVersionEntry } from '../goodvibes-update.ts';
 import { doneNotice, failedNotice } from '../modals/notice.ts';
 import { PRESS_AGAIN_MS } from '../keypress-guard.ts';
 import { openChat } from '../open-chat.ts';
-import { MODULE_SWITCH_OVER_SSH, moduleBehind, PROGRAM_OVER_SSH, setModuleSwitch, SIGN_IN_PROVIDERS, SIGN_IN_SETTING } from '../settings-toggles.ts';
+import { MODULE_SWITCH_OVER_SSH, moduleBehind, PROGRAM_OVER_SSH, setModuleSwitch, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, whyNoSuchName } from '../settings-toggles.ts';
 import { getAllTuiThemes } from '../themes.ts';
 import { keepContextSize } from '../context-size.ts';
 import { LEVEL_SETTING, showThinkingLevel } from '../thinking-level.ts';
@@ -749,7 +749,6 @@ export function handleOnboardingModalKey(
     const allowedDrivers: readonly DriverId[] = tui.deps.sshActive
       ? ['native']
       : DRIVER_IDS;
-    const allowedThemes = ['auto', 'system', ...getAllTuiThemes(tui.dataDir).map((t) => t.id)];
     let firstInvalid: { readonly topicIdx: number; readonly fieldIdx: number; readonly label: string; readonly error: string } | null = null;
 
     for (let tIdx = 0; tIdx < ONBOARDING_TOPICS.length; tIdx += 1) {
@@ -790,16 +789,8 @@ export function handleOnboardingModalKey(
           if (!/^\d+$/.test(val) || !Number.isSafeInteger(num)) {
             validationError = 'It needs a whole number, or 0 for as many as a reply needs.';
           }
-        } else if (f.id === 'theme') {
-          const val = typeof f.value === 'string' ? f.value.trim() : '';
-          if (!allowedThemes.includes(val)) {
-            validationError = `There is no theme "${val}". There are: ${allowedThemes.join(', ')}`;
-          }
-        } else if (f.id === SIGN_IN_SETTING) {
-          const val = typeof f.value === 'string' ? f.value.trim() : '';
-          if (!SIGN_IN_PROVIDERS.some((name) => name === val)) {
-            validationError = `There is no provider "${val}". There are: ${SIGN_IN_PROVIDERS.join(', ')}`;
-          }
+        } else if (f.id === 'theme' || f.id === SIGN_IN_SETTING) {
+          validationError = whyNoSuchName(f.id === 'theme' ? 'display.theme' : f.id, f.value, tui.dataDir);
         }
         topicFields[fIdx] = { ...f, validationError };
         if (validationError && !firstInvalid) {

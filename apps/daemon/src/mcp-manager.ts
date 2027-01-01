@@ -1,11 +1,15 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { firstChars, isAtServerOf, StoppedError, unrefTimer, type DriverId, type McpNotKept, type PermissionMode } from '@goodvibes/contracts';
 import {
   canShowMcpPrompt,
+  formAsQuestions,
   mcpPromptAnswer,
   mcpPromptRequest,
   orAborted,
+  unshownPromptNote,
+  unshownQuestionNote,
   type DriverMcpServerSpec,
   type McpPrompt,
   type NotEnded,
@@ -359,23 +363,32 @@ export function endPendingMcpSignIns(flows: Map<string, PendingMcpOAuthFlow>, se
  */
 export async function resolveMcpRecordSecretRefs(
   secrets: EncryptedSecretsStore,
-  serverId: string,
   rec: Record<string, string> | undefined,
   kindLabel: 'header' | 'env',
 ): Promise<Record<string, string> | undefined> {
   if (!rec) return undefined;
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(rec)) {
-    const resolved = await secrets.resolveSecretStringAsync(v);
+    let failure: unknown;
+    const resolved = await secrets.resolveSecretStringAsync(v).catch((err: unknown) => {
+      failure = err;
+      return undefined;
+    });
     if (resolved === undefined) {
-      throw new Error(
-        `The ${kindLabel === 'env' ? 'variable' : 'header'} "${k}" of the MCP server "${serverId}" takes its value from a stored key that isn't there.`,
-      );
+      const what = `The ${kindLabel === 'env' ? 'variable' : 'header'} "${k}"`;
+      const outside = secrets.outsideKey(v, {});
+      if (!outside && failure !== undefined) throw failure;
+      throw new McpKeyNotReadError(outside
+        ? `${what} comes from ${outside.by}. ${outside.problem ?? 'Unlock it if it is locked.'}`
+        : `${what} takes its value from a stored key that isn't there.`, { cause: failure });
     }
     out[k] = resolved;
   }
   return out;
 }
+
+/** What a reference leads to can't be read at the moment. The server has not failed by that. */
+class McpKeyNotReadError extends Error {}
 
 /** Takes the tools of a server from the agent. */
 export function withdrawMcpTools(tools: ToolRegistry, entry: McpClientEntry | undefined): void {
@@ -890,7 +903,10 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       codex: false,
     };
     // A prompt that a card cannot answer is cancelled: the server may keep a decline.
-    if (!canShowMcpPrompt(prompt)) return { action: 'cancel', wasHandedBackToAgent: true };
+    if (!canShowMcpPrompt(prompt)) {
+      engine.addNote({ sessionId: call.sessionId, id: `unshown_${randomUUID()}`, text: unshownPromptNote(prompt), tone: 'plain' });
+      return { action: 'cancel', wasHandedBackToAgent: true };
+    }
     const callId = `elicit_${req.serverName}_${String(req.requestId)}_${Date.now().toString(36)}`;
     const askedBy = `${programAsking(driverId)} · ${req.serverName}`;
     const { summary, questions } = mcpPromptRequest(prompt, callId, askedBy);
@@ -910,14 +926,31 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     return mcpPromptAnswer(prompt, asked.allowed ? 'once' : 'no', asked.answers);
   };
 
+  /** The call a server asks for. */
+  const callAsking = (serverId: string) => {
+    const running = activeMcpCallsByServer.get(serverId) ?? [];
+    const from = activeMcpToolCallStorage.getStore();
+    const isFromCall = from !== undefined && running.includes(from);
+    return { calls: isFromCall ? [from] : running, call: isFromCall ? from : resolveFallbackMcpCall(serverId) ?? from };
+  };
+
+  /** The chat of another program says it. GoodVibes' own agent reads from the server what became of its question. */
+  const sayUnreadableQuestion = (serverId: string): NonNullable<McpServerConfig['onUnreadableQuestion']> =>
+    ({ message, requestedSchema }, error) => {
+      const { call } = callAsking(serverId);
+      if (!call || live.daemonStopped || sink.isClosed() || !sink.getSession(call.sessionId) || !outsideProgramIn(call.sessionId)) return;
+      const form = formAsQuestions(requestedSchema, message);
+      const why = typeof form === 'string' ? form : `The form it sent isn't right: ${error}`;
+      const text = unshownQuestionNote(`The MCP server "${serverId}"`, message, why);
+      engine.addNote({ sessionId: call.sessionId, id: `unshown_${randomUUID()}`, text, tone: 'plain' });
+    };
+
   const createServerElicitationHandler = (serverId: string) =>
     async (req: ElicitationRequest, takenBack?: AbortSignal): Promise<ElicitationResponse> => {
-      const running = activeMcpCallsByServer.get(serverId) ?? [];
-      const from = activeMcpToolCallStorage.getStore();
-      const isFromCall = from !== undefined && running.includes(from);
-      let call = isFromCall ? from : resolveFallbackMcpCall(serverId) ?? from;
+      const { calls, call: first } = callAsking(serverId);
+      let call = first;
       if (!call) return await answerElicitation(req) ?? { action: 'cancel' };
-      const question: OpenQuestion = { shownFor: call, calls: new Set(isFromCall ? [from] : running), end: new AbortController() };
+      const question: OpenQuestion = { shownFor: call, calls: new Set(calls), end: new AbortController() };
       openQuestions.add(question);
       const nobodyWaits = AbortSignal.any([question.end.signal, ...(takenBack ? [takenBack] : [])]);
       const over = new Set<string>();
@@ -1161,8 +1194,22 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       /** The new key takes the place of a sign-in: both would be sent in the same header. */
       const replacesSignIn = Boolean(cfg.key) && isAuthorization(sentKeyHeader);
       const end = AbortSignal.any([daemonShutdownAbort.signal, isWanted, ...(cfg.stop ? [cfg.stop] : [])]);
-      const resolvedHeaders = await orAborted(resolveMcpRecordSecretRefs(secrets, cfg.id, effectiveHeaders, 'header'), end);
-      const resolvedEnv = await orAborted(resolveMcpRecordSecretRefs(secrets, cfg.id, effectiveEnv, 'env'), end);
+      // Unless it runs, there is nothing that could go on until it is up: it is saved at once and started beside that.
+      const goesOnMeanwhile = isRunning(cfg.id) || (cfg.renames !== undefined && isRunning(cfg.renames));
+      const isSavedFirst = cfg.persist !== false && !cfg.waitsUnderLock && !goesOnMeanwhile;
+      const asBefore = (err: unknown): Error =>
+        new Error(`The MCP server "${cfg.renames ?? cfg.id}" runs on as before. With the change it did not start: ${reasonOf(err)}`, { cause: err });
+      // Where a reference leads to is only looked up for the start: what can't be read now may be there later.
+      const valuesOf = async (rec: Record<string, string> | undefined, kind: 'header' | 'env'): Promise<Record<string, string> | undefined> => {
+        if (isSavedFirst) return rec;
+        try {
+          return await orAborted(resolveMcpRecordSecretRefs(secrets, rec, kind), end);
+        } catch (err) {
+          throw err instanceof McpKeyNotReadError && goesOnMeanwhile && cfg.persist !== false ? asBefore(err) : err;
+        }
+      };
+      const resolvedHeaders = await valuesOf(effectiveHeaders, 'header');
+      const resolvedEnv = await valuesOf(effectiveEnv, 'env');
       const prevOrigin = prevEntry ? clientCredentialOrigin.get(prevEntry.client) : undefined;
       const headersInheritedFromPrev = Boolean(
         keepsHeaders
@@ -1230,6 +1277,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             expectedToolsDigest,
             pinStore: mcpPinStore,
             onElicitation: serverElicitationHandler,
+            onUnreadableQuestion: sayUnreadableQuestion(cfg.id),
             onToolsChanged: () => readToolsAgain(cfg.id, client),
             onEnded: (why) => serverEnded(cfg.id, client, why),
             onUnauthorized: (why) => {
@@ -1265,6 +1313,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             expectedToolsDigest,
             pinStore: mcpPinStore,
             onElicitation: serverElicitationHandler,
+            onUnreadableQuestion: sayUnreadableQuestion(cfg.id),
             onToolsChanged: () => readToolsAgain(cfg.id, client),
             onEnded: (why) => serverEnded(cfg.id, client, why),
             onLeft: (left) => programIsLeft(cfg.id, left),
@@ -1334,9 +1383,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         return saved;
       };
 
-      // Unless it runs, there is nothing that could go on until it is up: it is saved at once and started beside that.
-      const goesOnMeanwhile = isRunning(cfg.id) || (cfg.renames !== undefined && isRunning(cfg.renames));
-      if (cfg.persist !== false && !cfg.waitsUnderLock && !goesOnMeanwhile) {
+      if (isSavedFirst) {
         assertRunning();
         if (isProgram && !cfg.command?.length) throw new Error(`The MCP server "${cfg.id}" needs a command or an address.`);
         if (!isProgram) assertSafeServiceBaseUrl(cfg.url ?? '', `the address of the MCP server "${cfg.id}"`, { allowQuery: true, preserveTrailingSlash: true });
@@ -1437,7 +1484,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         const needs = await orAborted(needsOf(err, client.config, sendsKey(client.config, sentKeyHeader)), end);
         if (!needs || isStopping()) {
           if (!goesOnMeanwhile || cfg.persist === false) throw err;
-          throw new Error(`The MCP server "${cfg.renames ?? cfg.id}" runs on as before. With the change it did not start: ${reasonOf(err)}`, { cause: err });
+          throw asBefore(err);
         }
         const refused = new McpRefusedError(cfg.id, needs, err);
         if (cfg.persist === false) throw refused;
@@ -1565,7 +1612,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   const startAgainLater = (id: string, err: unknown, ranBefore = false): void => {
     if (isStopping()) return;
     const now = Date.now();
-    const isProgram = loadSavedMcpServerRow(id)?.transport === 'stdio';
+    const isProgram = loadSavedMcpServerRow(id)?.transport === 'stdio' && !(err instanceof McpKeyNotReadError);
     // One that is reached over the network costs nothing to try, so only what failed since it last worked counts.
     const worked = !isProgram && ranBefore && now - (mcpServerStates.get(id)?.lastAttemptAt ?? now) >= WORKED_MS;
     const recent = [...(worked ? [] : failedAt.get(id) ?? []).filter((at) => now - at < FAILURES_WITHIN_MS), now];

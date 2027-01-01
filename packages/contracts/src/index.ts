@@ -45,6 +45,7 @@ import { ReplyDivisionSchema, SessionNoteSchema, WorkflowRunViewSchema } from '.
 
 export * from './agent-models.ts';
 export * from './approval-questions.ts';
+export * from './asked-form.ts';
 export * from './assistant.ts';
 export * from './replicated-list.ts';
 export * from './autonomy.ts';
@@ -88,6 +89,8 @@ export * from './paged-list.ts';
 export * from './panel-table.ts';
 export * from './plugin-screen.ts';
 export * from './plugin-states.ts';
+export * from './plugin-source.ts';
+export * from './plugin-trust.ts';
 export * from './pasted-secret.ts';
 export * from './chunked-rpc.ts';
 export * from './tool-call-files.ts';
@@ -844,6 +847,16 @@ export interface CallHost {
   readonly name: string;
 }
 
+/** What a call acts on, where its input has only an ID for it, such as a button on a page. */
+export interface CallTarget {
+  /** The same for two calls that do the same for the user. What they allow or refuse for longer than once counts for this. */
+  readonly id: string;
+  /** In the words of the card, such as `Click "Sign in" on shop.example`. */
+  readonly words: string;
+  /** What the decision model reads of it. */
+  readonly about: Readonly<Record<string, string>>;
+}
+
 export interface ModuleToolRegistration {
   readonly name: string;
   readonly description: string;
@@ -870,6 +883,8 @@ export interface ModuleToolRegistration {
    * for exactly this call, with every text in it.
    */
   readonly needsUser?: ((input: Readonly<Record<string, unknown>>) => boolean) | undefined;
+  /** For a tool whose input names what it acts on by an ID. */
+  readonly actsOn?: ((input: Readonly<Record<string, unknown>>) => CallTarget | undefined) | undefined;
   readonly execute: (
     input: unknown,
     ctx: {

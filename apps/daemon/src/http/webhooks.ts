@@ -21,10 +21,10 @@ import {
   sanitizeModuleHttpRouteHeaders,
   sanitizePluginChannelWebhookHeaders,
 } from '../plugin-loader.ts';
+import { FailedTries } from './failed-tries.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 import {
   BodyTooLargeError,
-  createBoundedPerIpRateLimiter,
   MAX_WEBHOOK_BODY_BYTES,
   readBoundedRequestText,
   readRequestPieces,
@@ -45,10 +45,6 @@ export interface WebhookRouteHandlers {
   ) => Response | Promise<Response>;
   readonly handlePluginChannelWebhook: (req: Request, helpers: HttpRequestHelpers) => Response | Promise<Response> | null;
 }
-
-const WEBHOOK_RATE_LIMIT_MAX_REQUESTS = 60;
-const WEBHOOK_RATE_LIMIT_WINDOW_MS = 60_000;
-const WEBHOOK_RATE_LIMIT_MAX_IPS = 10_000;
 
 function extractPluginChannelInboundMessages(
   raw: unknown,
@@ -117,42 +113,27 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
     handleCiFailure,
   } = daemon;
 
-  const pluginChannelWebhookRateLimiter = createBoundedPerIpRateLimiter(
-    WEBHOOK_RATE_LIMIT_MAX_REQUESTS,
-    WEBHOOK_RATE_LIMIT_WINDOW_MS,
-    WEBHOOK_RATE_LIMIT_MAX_IPS,
-  );
-  const githubWebhookRateLimiter = createBoundedPerIpRateLimiter(
-    WEBHOOK_RATE_LIMIT_MAX_REQUESTS,
-    WEBHOOK_RATE_LIMIT_WINDOW_MS,
-    WEBHOOK_RATE_LIMIT_MAX_IPS,
-  );
-  const publicModuleWebhookRateLimiter = createBoundedPerIpRateLimiter(
-    WEBHOOK_RATE_LIMIT_MAX_REQUESTS,
-    WEBHOOK_RATE_LIMIT_WINDOW_MS,
-    WEBHOOK_RATE_LIMIT_MAX_IPS,
-  );
+  /** What a service sends proves where it is from. Only what doesn't counts, for each address and webhook apart. */
+  const unproven = new FailedTries({ max: 60, withinMs: 60_000, maxCallers: 10_000 });
+  const unprovenAt = ({ resolveCaller, withCors }: HttpRequestHelpers, webhook: string): { readonly count: () => void; readonly refusal: Response | undefined } => {
+    const key = `${resolveCaller().key} ${webhook}`;
+    const seconds = unproven.secondsToWait(key, clockNow());
+    return {
+      count: () => unproven.count(key, clockNow()),
+      refusal: seconds === undefined ? undefined : withCors(Response.json(
+        { ok: false, code: 'RATE_LIMITED', message: `Too many requests from this address were refused. ${tryAgainIn(seconds)}` },
+        { status: 429, headers: { 'Retry-After': String(seconds), 'cache-control': 'no-store', ...securityHeaders() } },
+      )),
+    };
+  };
 
   const handleGithubWebhook: WebhookRouteHandlers['handleGithubWebhook'] = (req, helpers) => {
-    const { withCors, resolveClientIp } = helpers;
-    const rateCheck = githubWebhookRateLimiter.consume(resolveClientIp(), clockNow());
-    if (!rateCheck.allowed) {
-      return withCors(
-        Response.json(
-          { ok: false, code: 'RATE_LIMITED', message: `Too many GitHub webhook requests. ${tryAgainIn(rateCheck.retryAfterSec)}` },
-          {
-            status: 429,
-            headers: {
-              'Retry-After': String(rateCheck.retryAfterSec),
-              'cache-control': 'no-store',
-              ...securityHeaders(),
-            },
-          },
-        ),
-      );
-    }
+    const { withCors } = helpers;
+    const tries = unprovenAt(helpers, 'github');
+    if (tries.refusal) return tries.refusal;
     const cl = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
     if (Number.isFinite(cl) && cl > MAX_WEBHOOK_BODY_BYTES) {
+      tries.count();
       return withCors(
         Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Webhook body exceeds limit' }, { status: 413 }),
       );
@@ -174,6 +155,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
         rawText = await readBoundedRequestText(req, MAX_WEBHOOK_BODY_BYTES);
       } catch (err) {
         if (err instanceof BodyTooLargeError) {
+          tries.count();
           return withCors(
             Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Webhook body exceeds limit' }, { status: 413 }),
           );
@@ -184,6 +166,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
         return withCors(new Response('Service Unavailable', { status: 503 }));
       }
       if (!verifyGitHubWebhookSignature(rawText, req.headers.get('x-hub-signature-256'), webhookSecret)) {
+        tries.count();
         return withCors(
           Response.json(
             { ok: false, code: 'INVALID_SIGNATURE', message: 'Invalid GitHub webhook HMAC-SHA256 signature' },
@@ -358,29 +341,12 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       url,
       allowedCorsOrigin,
       withCors,
-      resolveClientIp,
       isAllowedForRequest,
       classifyRequestTransport,
       evaluateHttpRouteStepUp,
     } = helpers;
-    if (matchedModuleRoute.auth === 'public') {
-      const rateCheck = publicModuleWebhookRateLimiter.consume(resolveClientIp(), clockNow());
-      if (!rateCheck.allowed) {
-        return withCors(
-          Response.json(
-            { ok: false, code: 'RATE_LIMITED', message: `Too many public webhook requests. ${tryAgainIn(rateCheck.retryAfterSec)}` },
-            {
-              status: 429,
-              headers: {
-                'Retry-After': String(rateCheck.retryAfterSec),
-                'cache-control': 'no-store',
-                ...securityHeaders(),
-              },
-            },
-          ),
-        );
-      }
-    }
+    const tries = matchedModuleRoute.auth === 'public' ? unprovenAt(helpers, `${matchedModuleRoute.method} ${matchedModuleRoute.path}`) : undefined;
+    if (tries?.refusal) return tries.refusal;
     const refusedRoute = (principal: AuthPrincipal): Response | null => {
       const refusal = refusalOfModuleRoute(principal, matchedModuleRoute);
       return refusal && withCors(Response.json({ ok: false, ...refusal }, { status: 403 }));
@@ -405,7 +371,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
         if (refused) return refused;
         routePrincipal = routeAuthRes.principal;
         routeTransport = classifyRequestTransport(routeAuthRes);
-        routeIsRelayed = isRelayedHttpRequest(req.headers, routeTransport);
+        routeIsRelayed = isRelayedHttpRequest(req.headers);
       }
       if (req.signal.aborted) {
         return withCors(new Response('Client Closed Request', { status: 499 }));
@@ -443,7 +409,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
         routeAuthRes = postStepUpAuth;
         routePrincipal = postStepUpAuth.principal;
         routeTransport = classifyRequestTransport(postStepUpAuth);
-        routeIsRelayed = isRelayedHttpRequest(req.headers, routeTransport);
+        routeIsRelayed = isRelayedHttpRequest(req.headers);
       }
       const query: Record<string, string> = {};
       for (const [k, v] of url.searchParams.entries()) query[k] = v;
@@ -462,6 +428,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
             : Buffer.concat(await readRequestPieces(req)).toString('utf8');
         } catch (err) {
           if (err instanceof BodyTooLargeError) {
+            tries?.count();
             return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: err.message }, { status: 413 }));
           }
           if (req.signal.aborted) {
@@ -492,13 +459,14 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
           routeAuthRes = postBodyAuth;
           routePrincipal = postBodyAuth.principal;
           routeTransport = classifyRequestTransport(postBodyAuth);
-          routeIsRelayed = isRelayedHttpRequest(req.headers, routeTransport);
+          routeIsRelayed = isRelayedHttpRequest(req.headers);
         }
         const ct = (req.headers.get('content-type') ?? '').toLowerCase();
         if (ct.includes('application/json') && rawBody.trim().length > 0) {
           try {
             parsedBody = JSON.parse(rawBody);
           } catch {
+            tries?.count();
             return withCors(Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 }));
           }
         } else {
@@ -542,6 +510,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
           ),
         );
       }
+      if (modRes.status === 401 || modRes.status === 403) tries?.count();
       const respHeaders = new Headers({ ...securityHeaders(), ...(modRes.headers ?? {}) });
       if (modRes.body === undefined || modRes.body === null) {
         return withCors(new Response(null, { status: modRes.status, headers: respHeaders }));
@@ -556,29 +525,15 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
   };
 
   const handlePluginChannelWebhook: WebhookRouteHandlers['handlePluginChannelWebhook'] = (req, helpers) => {
-    const { url, withCors, resolveClientIp } = helpers;
+    const { url, withCors } = helpers;
     if (!url.pathname.startsWith(PLUGIN_CHANNEL_WEBHOOK_PREFIX)) {
       return null;
-    }
-    const rateCheck = pluginChannelWebhookRateLimiter.consume(resolveClientIp(), clockNow());
-    if (!rateCheck.allowed) {
-      return withCors(
-        Response.json(
-          { ok: false, code: 'RATE_LIMITED', message: `Too many plugin channel webhook requests. ${tryAgainIn(rateCheck.retryAfterSec)}` },
-          {
-            status: 429,
-            headers: {
-              'Retry-After': String(rateCheck.retryAfterSec),
-              'cache-control': 'no-store',
-              ...securityHeaders(),
-            },
-          },
-        ),
-      );
     }
     if (req.method !== 'POST' && req.method !== 'GET' && req.method !== 'PUT') return null;
     const known = pluginHost.findChannelByWebhookPath(url.pathname);
     if (!known && !pluginHost.isLoading(['register.channel'])) return null;
+    const tries = unprovenAt(helpers, known?.webhookPath ?? PLUGIN_CHANNEL_WEBHOOK_PREFIX);
+    if (tries.refusal) return tries.refusal;
     return (async () => {
       if (!known) await pluginHost.whenLoaded(['register.channel'], req.signal);
       const matchedPluginChannel = known ?? pluginHost.findChannelByWebhookPath(url.pathname);
@@ -598,19 +553,25 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       if (req.method !== 'GET') {
         const cl = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
         if (Number.isFinite(cl) && cl > MAX_WEBHOOK_BODY_BYTES) {
+          tries.count();
           return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Webhook body exceeds limit' }, { status: 413 }));
         }
         try {
           rawBody = await readBoundedRequestText(req, MAX_WEBHOOK_BODY_BYTES);
         } catch (err) {
           if (err instanceof BodyTooLargeError) {
+            tries.count();
             return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Webhook body exceeds limit' }, { status: 413 }));
           }
           return withCors(Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read webhook body' }, { status: 400 }));
         }
       }
       try {
-        const invoked = await pluginHost.invokeChannelWebhook(matchedPluginChannel.webhookPath, rawBody, headersObj);
+        // A plugin that finds the sender unproven fails here.
+        const invoked = await pluginHost.invokeChannelWebhook(matchedPluginChannel.webhookPath, rawBody, headersObj).catch((err: unknown) => {
+          tries.count();
+          throw err;
+        });
         const inboundItems = extractPluginChannelInboundMessages(invoked.result, invoked.surface);
         let routedInbound = 0;
         for (const msg of inboundItems) {

@@ -516,7 +516,7 @@ exports.activate = function(api) {
         trustedPublisherFingerprints: [publisherFp],
       });
       expect(browseRollback.ok).toBe(false);
-      expect(browseRollback.message ?? '').toMatch(/rollback|sequence/i);
+      expect(browseRollback.message ?? '').toMatch(/older one/i);
 
       // Expired v2 catalog rejected
       const browseExpired = await callRpc(daemon.url, daemon.token, 'plugins.catalog.browse', {

@@ -100,39 +100,6 @@ export const memoryClassBattery = defineBattery({
   ],
 });
 
-export const knowledgeRelevanceBattery = defineBattery({
-  name: 'engine.state.knowledge-relevance',
-  version: 1,
-  description: 'Assesses whether a candidate memory or knowledge record is relevant, task-matched, and scope-matched for turn injection.',
-  accuracyFloor: 0.9,
-  items: {
-    relevant: yesNo(
-      'Is `candidate` meaningfully relevant and helpful for handling `query`?',
-      STAKES_BANDS.low.yesNo,
-    ),
-    task_match: yesNo(
-      'Does `candidate` directly inform the concrete task or question in `query`?',
-      STAKES_BANDS.low.yesNo,
-    ),
-    scope_match: yesNo(
-      'Does `candidate` belong to the appropriate project/global scope for `query`?',
-      STAKES_BANDS.low.yesNo,
-    ),
-  },
-  fixtures: [
-    {
-      name: 'relevant project constraint',
-      state: { query: 'Commit our recent changes on main', candidate: { title: 'Commit trailers', content: 'Never add Co-authored-by trailers in git commits.', scope: 'project' } },
-      expect: { relevant: 'yes', task_match: 'yes', scope_match: 'yes' },
-    },
-    {
-      name: 'unrelated hobby memory',
-      state: { query: 'Fix SQLite WAL lock timeout', candidate: { title: 'Coffee preference', content: 'Prefers dark roast espresso.', scope: 'global' } },
-      expect: { relevant: 'no', task_match: 'no', scope_match: 'no' },
-    },
-  ],
-});
-
 export const memorySearchRerankBattery = defineRerank({
   name: 'engine.state.memory-search-rerank',
   version: 1,
@@ -212,7 +179,6 @@ export const memoryDecisionBatteries = [
   curatorScoreBattery,
   duplicateAlignmentBattery,
   memoryClassBattery,
-  knowledgeRelevanceBattery,
   memorySearchRerankBattery,
   memoryUsageBattery,
   memoryReviewPriorityBattery,

@@ -19,7 +19,7 @@ import { MOD_CHANNELS_PROFILES_MIGRATIONS } from './migrations.ts';
 import { DiscordGatewayClient } from './discord-gateway.ts';
 import { albumSaid, ArrivedFileSchema, contentOf, FileLaterError, inWords, ntfySaid, slackSaid, type ArrivedFile, type FileAsking, type Said } from './incoming-files.ts';
 export type { ArrivedFile } from './incoming-files.ts';
-import { ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hashChannelTarget, type ChannelDeadLetterRecord, type ChannelHealthAnnouncement } from './dlq-health.ts';
+import { ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hashChannelTarget, type ChannelDeadLetterRecord, type FailedTry } from './dlq-health.ts';
 import { HomeAssistantChatRuntime, type HomeAssistantInputMode } from './homeassistant-chat.ts';
 import { AccountCodeUsedError, AccountNotAddedError, DuplicateMessageError, accountCodeIn, accountId, isDroppedInbound, isKnownAccount, needsKnownAccount, newAccountCode } from './allowed-accounts.ts';
 import { markInDiscord, markInSlack, markOnNtfy, type ServiceCall } from './answer-claims.ts';
@@ -40,11 +40,11 @@ import { hasArrivedInDiscord, hasArrivedInSlack, hasArrivedOnNtfy, SLACK_MESSAGE
 import { channelInWords, channelNamed, type NamedChannel } from './channel-lookup.ts';
 import { AGAIN_AFTER_MS, deliver, pause, type Delivery, type DeliveryOptions, type Route, type Sent } from './message-delivery.ts';
 import { asSentence, errorText, isOwnWord, LISTEN_SENTENCES, lookedUp, mayPass, movedText, noAnswerOf, noneSaved, refusalOf, refusalSaid, serviceName, TokenRefusedError } from './channel-errors.ts';
-import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
+import { SlackSocketModeClient } from './slack-socket.ts';
 import { sizeInSlack, SlackNames, toSlack } from './slack-text.ts';
 import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
 import { WaitingMessages, type ReceivedMessage } from './pending-messages.ts';
-import { normalizeWhatsAppPhone, NtfySubscriber, type NtfyInboundEvent, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature, whatsAppNumberId } from './whatsapp-ntfy.ts';
+import { normalizeWhatsAppPhone, NtfySubscriber, type NtfyInboundEvent, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppWebhookSignature, whatsAppNumberId } from './whatsapp-ntfy.ts';
 
 import {
   extendedRoute, isExtendedChannelKind, noTokenSaved, registerExtendedChannelRpcs, validateExtendedChannelTarget,
@@ -74,7 +74,10 @@ export interface ChannelProfile {
   readonly id: string;
   readonly kind: ChannelKind;
   readonly label: string;
+  /** With the ID of the chat once that is known; in the list of channels always as the user has given it. */
   readonly target: string;
+  /** How the user has given the chat, when that was not by the ID in `target`. */
+  readonly givenAs?: string | undefined;
   readonly enabled: boolean;
   readonly projectId?: string | undefined;
   readonly listenerActive?: boolean | undefined;
@@ -84,6 +87,8 @@ export interface ChannelProfile {
   readonly listenerConnecting?: boolean | undefined;
   /** The names of the secrets it can't listen or answer without and that are not saved; only in the list of channels. */
   readonly missingSecrets?: readonly string[] | undefined;
+  /** Its secret address is no longer saved and has to be entered again; only in the list of channels. */
+  readonly isAddressMissing?: boolean | undefined;
   /** Why what was written while nothing listened can't be fetched, or what of it was left out; only in the list of channels. */
   readonly missedProblem?: string | undefined;
   /** Why nothing comes from it now though it should be listened to, in whole sentences. */
@@ -102,6 +107,7 @@ interface ProfileRow {
   readonly kind: string;
   readonly label: string;
   readonly target: string;
+  readonly chat_id: string | null;
   readonly enabled: number;
   readonly project_id: string | null;
   readonly allowed_sender_ids_json: string | null;
@@ -111,7 +117,7 @@ interface ProfileRow {
 }
 
 const SWITCHED_OFF = 'The channels were switched off meanwhile, or GoodVibes stopped.';
-const PROFILE_COLUMNS = 'id, kind, label, target, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, account_code, created_at';
+const PROFILE_COLUMNS = 'id, kind, label, target, chat_id, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, account_code, created_at';
 
 export interface ChannelInboundMessage extends Said {
   readonly id: string;
@@ -154,8 +160,8 @@ interface ChannelInboundPort {
 interface SendOptions extends DeliveryOptions {
   /** What does not arrive is not kept among the messages that did not. */
   readonly skipDlq?: boolean | undefined;
-  /** For whoever sends it again after an error. One that may have arrived is kept instead, so that it does not come twice. */
-  readonly throwOnUndelivered?: boolean | undefined;
+  /** It says something about another channel. When it does not arrive, nobody is told of that in turn. */
+  readonly isNotice?: boolean | undefined;
   /** Another machine is to send what is left of it: from then on it is as when GoodVibes ends. */
   readonly end?: AbortSignal | undefined;
 }
@@ -183,7 +189,11 @@ const PHONE_BYTES = 3_000;
 const DISCORD_ONCE_FOR_MS = 2 * 60_000;
 const utf8Bytes = (text: string): number => Buffer.byteLength(text);
 
-const SlackSaidSchema = z.object({ ok: z.boolean().optional(), error: z.string().optional(), ts: z.string().optional() });
+const SlackSaidSchema = z.object({ ok: z.boolean().optional(), error: z.string().optional(), ts: z.string().optional(), channel: z.string().optional() });
+const SlackChannelsSchema = z.object({
+  channels: z.array(z.object({ id: z.string(), name: z.string() })),
+  response_metadata: z.object({ next_cursor: z.string().optional() }).optional(),
+});
 
 const messageIdOf = ({ place, id }: Pick<ArrivedMessage, 'place' | 'id'>): string =>
   `chm_${createHash('sha256').update([place, id].join('\0')).digest('hex').slice(0, 32)}`;
@@ -196,6 +206,8 @@ const TELEGRAM_TOKEN_RE = /^\d+:[A-Za-z0-9_-]+$/;
 const TELEGRAM_POLL_MAX_BACKOFF_MS = 300_000;
 /** So many updates Telegram gives at once. */
 const TELEGRAM_PAGE = 25;
+/** An offset further above the last update than this counts for nothing at Telegram, which then gives all that waits. */
+const TELEGRAM_OFFSET_REACH = 10;
 const UpdateSchema = z.object({ update_id: z.number() });
 /** An answer to something older hardly comes later than what is looked at. */
 const SAID_BEFORE_MS = 60_000;
@@ -217,7 +229,8 @@ const FILE_WAIT_MS = 5 * 60_000;
 const telegramId = (updateId: number): string => `tg_${updateId}`;
 /** Those that never came here get a number of their own, below the ones Telegram gives. */
 const BEFORE_ALL_UPDATES = 1_000_000_000_000;
-const TelegramSentSchema = z.object({ result: z.object({ message_id: z.number() }) });
+const NamedChatSchema = z.object({ message: z.object({ chat: z.object({ id: z.number(), username: z.string() }) }) });
+const TelegramSentSchema = z.object({ result: z.object({ message_id: z.number(), chat: z.object({ id: z.number() }).optional() }) });
 const LISTENER_RETRY_MS = 3_000;
 const LISTENER_RETRY_MAX_MS = 60_000;
 const LISTENER_TOKENS = { telegram: 'TELEGRAM_BOT_TOKEN', slack: 'SLACK_APP_TOKEN', discord: 'DISCORD_BOT_TOKEN' } as const;
@@ -311,6 +324,22 @@ function parseTelegramTarget(rawTarget: string): {
     ...(rawSenders.length > 0 ? { allowedSenderIds: rawSenders } : {}),
   };
 }
+
+/**
+ * Whether a chat is given by its name, or in Slack by the person in it. It can be written to that way, but what comes from
+ * it only has its ID.
+ */
+function isGivenByName(kind: string, target: string): boolean {
+  if (/^https?:\/\//i.test(target)) return false;
+  return kind === 'telegram' ? target.trim().startsWith('@') : kind === 'slack' && !/^[CDG][A-Z\d]+$/.test(target.trim());
+}
+
+/** Whether it stands for the chat with a person, which gets its ID with the first message. */
+const isSlackPerson = (target: string): boolean => /^(?:@|[A-Z][A-Z\d]+$)/.test(target.trim());
+
+/** A chat as the user has given it. */
+const givenTarget = ({ target, givenAs }: Pick<ChannelProfile, 'target' | 'givenAs'>): string => givenAs ?? target;
+
 const EXTERNAL_URL_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:(?!(?:https?|ircs):\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const URL_SECRET_KEYS = new Set(['NTFY_SERVER_URL', 'HOME_ASSISTANT_URL', 'HOMEASSISTANT_URL', 'HA_URL', 'TEAMS_SERVICE_URL', 'IRC_SERVER_URL', 'channels.target.origin:teams', 'channels.target.origin:irc']);
@@ -587,17 +616,23 @@ export class ChannelManager implements MessageTaker {
   private readonly missed = new Map<string, MissedMessages>();
   /** Why nothing comes from a channel that is listened to, or should be, in whole sentences. */
   private readonly troubles = new Map<string, string>();
+  /** The channels of which another one is being told that they don't work. */
+  private readonly telling = new Set<string>();
   /** The last text of each channel that is being sent; the next one waits for it. */
   private readonly sending = new Map<string, Promise<void>>();
   /** The messages that a service has not answered yet. */
   private readonly asking = new Set<Promise<void>>();
   /** GoodVibes ends. */
   private readonly end = new AbortController();
-  private readonly slackNames = new SlackNames(async (request) => {
+  /** The answer of Slack, or nothing when it can't be asked. */
+  private readonly askSlack = async (request: string): Promise<unknown> => {
     const token = await this.lookupSecretAsync('SLACK_BOT_TOKEN');
     if (!token) return undefined;
     return (await this.callService('GET', `https://slack.com/api/${request}`, { headers: { authorization: `Bearer ${token}` }, signal: this.end.signal })).json();
-  });
+  };
+  private readonly slackNames = new SlackNames(this.askSlack);
+  /** For each channel with a connection to Slack, what it does once the ID of its chat is known. */
+  private readonly onChatKnown = new Map<string, () => void>();
   private readonly slackStartGen = new Map<string, number>();
   private readonly discordStartGen = new Map<string, number>();
   private readonly ntfyStartGen = new Map<string, number>();
@@ -623,6 +658,8 @@ export class ChannelManager implements MessageTaker {
   private readonly updatedAt: number;
   /** When Telegram was asked last, if all that came since then has come here. */
   private telegramAskedAt = 0;
+  /** How much later it is by the clock of Telegram than here. */
+  private telegramAheadMs = 0;
   /** From when on a request may wait at Telegram again, by the clock of `performance`. */
   private telegramWaitsFrom = 0;
   /** The last request that waited there was cut off. */
@@ -671,7 +708,8 @@ export class ChannelManager implements MessageTaker {
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly ircTransport?: IrcTransportFn | undefined;
       readonly webSocketFactory?: ((url: string) => WebSocket) | undefined;
-      readonly onHealthAlert?: ((alert: ChannelHealthAnnouncement) => Promise<void> | void) | undefined;
+      /** The channels the user lets GoodVibes write to by itself, the best one for a word about another channel first. */
+      readonly writesByItselfTo?: (() => readonly string[]) | undefined;
       readonly onHomeAssistantTurn?: ((ctx: { readonly conversationId: string; readonly deviceId: string; readonly area?: string | undefined; readonly text: string }) => Promise<string> | string) | undefined;
       readonly resolveHomeAssistantBaseUrl?: (() => string | undefined) | undefined;
       readonly taintLedger?: UntrustedContentLedger | undefined;
@@ -710,18 +748,6 @@ export class ChannelManager implements MessageTaker {
 
   private lookupSecret(key: string): string | undefined {
     return this.lookupVaultSecret(key) ?? this.lookupEnvSecret(key);
-  }
-
-  private invokeCallbackSafely<T>(cb: ((arg: T) => Promise<boolean | void> | void) | undefined, arg: T): void {
-    if (!cb) return;
-    try {
-      const res = cb(arg);
-      if (res && typeof res.catch === 'function') {
-        void res.catch(() => {});
-      }
-    } catch {
-      // Isolate synchronous callback errors so delivery, DLQ, health, and dedup state are never corrupted
-    }
   }
 
   private async resolveExternalRefOrThrow(key: string, candidate: string): Promise<string> {
@@ -833,15 +859,38 @@ export class ChannelManager implements MessageTaker {
     return true;
   }
 
-  private healthyPeerChannelIds(excludeId: string): string[] {
-    return this.listProfiles()
-      .filter((p) => p.enabled && p.id !== excludeId)
-      .filter((p) => {
-        const raw = this.getRawProfile(p.id);
-        return raw ? this.isOutboundCapableProfile(raw) : false;
-      })
-      .filter((p) => this.health.get(p.id)?.healthy !== false)
-      .map((p) => p.id);
+  /** A try to reach a channel has failed. When that lasts, the user is told in another one. */
+  private noteFailure({ id, label }: Pick<ChannelProfile, 'id' | 'label'>, reason: string, how?: FailedTry): void {
+    const fault = this.health.recordFailure(id, reason, how);
+    if (!fault || this.telling.has(id)) return;
+    const { tries, lastError } = fault;
+    this.telling.add(id);
+    void this.tellElsewhere(id, `The channel "${label}" doesn't work${tries === 1 ? ':' : ` after ${tries} tries. The last time:`} ${asSentence(lastError)}`).then((isTold) => {
+      const now = isTold && !this.disposed ? this.health.get(id) : null;
+      if (now?.healthy === false) this.health.noteTold(id);
+      else if (now) this.tellWorksAgain(id, label);
+    }).catch(() => {}).finally(() => { this.telling.delete(id); });
+  }
+
+  private noteSuccess({ id, label }: Pick<ChannelProfile, 'id' | 'label'>): void {
+    if (this.health.recordSuccess(id)) this.tellWorksAgain(id, label);
+  }
+
+  private tellWorksAgain(id: string, label: string): void {
+    void this.tellElsewhere(id, `The channel "${label}" works again.`).catch(() => {});
+  }
+
+  /** Says something about a channel in the first one that takes it of those GoodVibes may write to by itself. False when none does. */
+  private async tellElsewhere(about: string, text: string): Promise<boolean> {
+    const others = (this.options?.writesByItselfTo?.() ?? []).filter((id) => {
+      const other = id === about ? undefined : this.readableProfile(id);
+      return other?.enabled === true && this.isOutboundCapableProfile(other);
+    });
+    for (const id of others) {
+      const isThere = await this.send(id, text, { skipDlq: true, isNotice: true }).then(({ delivered }) => delivered, () => false);
+      if (isThere) return true;
+    }
+    return false;
   }
 
   upsertProfile(input: {
@@ -858,23 +907,22 @@ export class ChannelManager implements MessageTaker {
     const label = input.label.trim();
     if (!label) throw new Error('Give the channel a name.');
     const enabled = input.enabled ?? true;
-    let existing: ChannelProfile | undefined;
-    let existingTargetUnreadable = false;
-    try {
-      existing = this.getRawProfile(id);
-    } catch {
-      existingTargetUnreadable = true;
-    }
+    const saved = this.readProfileRow(id);
+    const readable = this.readableProfile(id);
+    /** When its address can't be read, all the rest of it is still there. */
+    const existing = saved ? this.toProfile(saved, readable ? givenTarget(readable) : saved.target) : undefined;
 
     const rawInputTarget = input.target?.trim();
     const preserveExistingTarget =
       rawInputTarget === undefined
       || rawInputTarget.length === 0
       || isMaskedChannelTarget(rawInputTarget);
+    /** Something else of it is changed, and its address stays to be entered. */
+    const staysWithoutAddress = preserveExistingTarget && existing !== undefined && isMaskedChannelTarget(existing.target);
 
     let validatedTarget: string;
     if (preserveExistingTarget) {
-      if (!existing || existingTargetUnreadable) {
+      if (!existing || (staysWithoutAddress && (rawInputTarget || existing.kind !== input.kind))) {
         throw new Error(
           rawInputTarget && isMaskedChannelTarget(rawInputTarget)
             ? 'The secret part of this address is hidden. Enter the whole address.'
@@ -888,7 +936,7 @@ export class ChannelManager implements MessageTaker {
       validatedTarget = validateChannelTarget(input.kind, rawInputTarget);
     }
 
-    const maskedTarget = maskChannelTarget(validatedTarget);
+    const maskedTarget = staysWithoutAddress ? validatedTarget : maskChannelTarget(validatedTarget);
     const nextProjectId: string | null =
       input.projectId === undefined
         ? (existing?.projectId ?? null)
@@ -919,13 +967,13 @@ export class ChannelManager implements MessageTaker {
       nextAccountCode = newAccountCode();
     }
 
-    if (!enabled || existingTargetUnreadable || pointsElsewhere) {
+    if (!enabled || pointsElsewhere) {
       this.endListening(id);
       this.heard.forget(id);
     }
     const secretStore = this.options?.secretStore;
     let persistedTarget = validatedTarget;
-    if (secretStore) {
+    if (secretStore && !staysWithoutAddress) {
       if (isSecretUrlChannelTarget(input.kind, validatedTarget)) {
         secretStore.set(`channels.target.${id}`, validatedTarget);
         persistedTarget = maskedTarget;
@@ -944,6 +992,7 @@ export class ChannelManager implements MessageTaker {
         kind = excluded.kind,
         label = excluded.label,
         target = excluded.target,
+        chat_id = CASE WHEN kind = excluded.kind AND target = excluded.target THEN chat_id END,
         enabled = excluded.enabled,
         project_id = excluded.project_id,
         allowed_sender_ids_json = excluded.allowed_sender_ids_json,
@@ -962,6 +1011,7 @@ export class ChannelManager implements MessageTaker {
       nextAccountCode ?? null,
       now,
     )!;
+    this.noteTurned(id);
     this.changed();
     if (enabled && this.isRunning) void this.listen(id);
     return {
@@ -997,6 +1047,7 @@ export class ChannelManager implements MessageTaker {
       kind: row.kind,
       label: row.label,
       target: row.target,
+      ...(row.chat_id ? { chatId: row.chat_id } : {}),
       enabled: row.enabled === 1,
       projectId: row.project_id,
       allowedSenderIds: row.allowed_sender_ids_json,
@@ -1013,25 +1064,29 @@ export class ChannelManager implements MessageTaker {
     if (isMaskedChannelTarget(channel.target) && address === undefined) return 'later';
     const isSamePlace = (other: string): boolean => {
       const profile = this.readableProfile(other);
-      return profile?.kind === channel.kind && profile.target === (address ?? channel.target);
+      return profile?.kind === channel.kind && givenTarget(profile) === (address ?? channel.target);
     };
     const before = this.sharedChannels();
     if ([...before.keys()].some((other) => other !== id && isSamePlace(other))) return 'declined';
+    const was = before.get(id);
+    const leadsElsewhere = was !== undefined && (was.kind !== channel.kind || was.target !== channel.target);
+    // The other machine may not have learned yet which chat the name stands for.
+    const chatId = channel.chatId ?? (leadsElsewhere ? undefined : was?.chatId);
     this.db.query(
       `INSERT INTO mod_channel_profiles
-        (id, kind, label, target, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, account_code, listener_enabled, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, label = excluded.label, target = excluded.target, enabled = excluded.enabled,
+        (id, kind, label, target, chat_id, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, account_code, listener_enabled, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, label = excluded.label, target = excluded.target, chat_id = excluded.chat_id, enabled = excluded.enabled,
           project_id = excluded.project_id, allowed_sender_ids_json = excluded.allowed_sender_ids_json,
           quarantine_non_owner = excluded.quarantine_non_owner, account_code = excluded.account_code, listener_enabled = excluded.listener_enabled`,
     ).run(
-      id, channel.kind, channel.label, channel.target, channel.enabled ? 1 : 0, channel.projectId, channel.allowedSenderIds,
+      id, channel.kind, channel.label, channel.target, chatId ?? null, channel.enabled ? 1 : 0, channel.projectId, channel.allowedSenderIds,
       channel.quarantineNonOwner ? 1 : 0, channel.accountCode, channel.isListenedTo === null ? null : channel.isListenedTo ? 1 : 0, channel.createdAt,
     );
-    const was = before.get(id);
-    const leadsElsewhere = was !== undefined && (was.kind !== channel.kind || was.target !== channel.target);
-    if (leadsElsewhere) this.heard.forget(id);
+    if (leadsElsewhere || (was?.chatId && was.chatId !== chatId)) this.heard.forget(id);
+    this.noteTurned(id);
     if (leadsElsewhere || !this.isListenerWanted(id)) this.endListening(id);
+    else if (chatId !== was?.chatId) this.onChatKnown.get(id)?.();
     this.changed();
     if (this.isRunning) void this.listen(id);
     return 'put';
@@ -1113,12 +1168,66 @@ export class ChannelManager implements MessageTaker {
   private getRawProfile(id: string): ChannelProfile | undefined {
     const r = this.readProfileRow(id);
     if (!r) return undefined;
-    const secretStore = this.options?.secretStore;
-    const secretTarget = secretStore?.get(`channels.target.${r.id}`);
-    if (secretTarget === undefined && /\[REDACTED(?:_WEBHOOK)?\]/.test(r.target)) {
+    const secretTarget = this.options?.secretStore?.get(`channels.target.${r.id}`);
+    if (secretTarget === undefined && isMaskedChannelTarget(r.target)) {
       throw new Error(`The secret address of the channel "${r.label}" is no longer saved. Enter it again.`);
     }
-    return this.toProfile(r, secretTarget ?? r.target);
+    const given = secretTarget ?? r.target;
+    if (!r.chat_id) return this.toProfile(r, given);
+    // Behind the chat in Telegram can stand the accounts that may write there.
+    return { ...this.toProfile(r, r.kind === 'telegram' ? given.replace(/^[^:]*/, r.chat_id) : r.chat_id), givenAs: given };
+  }
+
+  /**
+   * The service has said which chat the name stands for that the user has given. What is written there arrives from now on,
+   * and in Slack also what came after the message of GoodVibes at `position`, which brought the ID.
+   */
+  private knowChat(channelId: string, chatId: string, position?: string): void {
+    const row = this.disposed ? null : this.readProfileRow(channelId);
+    if (!row || row.chat_id === chatId || !isGivenByName(row.kind, row.target)) return;
+    this.db.query('UPDATE mod_channel_profiles SET chat_id = ? WHERE id = ?').run(chatId, channelId);
+    // Another chat has that name now.
+    if (row.chat_id) this.heard.forget(channelId);
+    if (position !== undefined) this.heard.keep(channelId, { position });
+    this.changed();
+    const hear = this.onChatKnown.get(channelId);
+    if (hear) hear();
+    else if (this.isRunning) void this.listen(channelId);
+  }
+
+  /** What comes from a Telegram group with a name can be for a channel that has only that name. */
+  private knowTelegramChat(name: string, chatId: string): void {
+    const rows = this.db.query<ProfileRow, []>(`SELECT ${PROFILE_COLUMNS} FROM mod_channel_profiles WHERE kind = 'telegram' AND target LIKE '@%'`).all();
+    for (const { id, target, chat_id } of rows) {
+      const isSame = parseTelegramTarget(target).chatId.toLowerCase() === `@${name.toLowerCase()}`;
+      // A person can give up the name, and then somebody else can have it.
+      if (isSame && (chat_id === null || chatId.startsWith('-'))) this.knowChat(id, chatId);
+    }
+  }
+
+  /** Asks Slack which channel has this name. Without the permission for that, the first message of GoodVibes there tells it. */
+  private async findSlackChat({ id, target }: ChannelProfile): Promise<void> {
+    if (isSlackPerson(target)) return;
+    const name = target.trim().replace(/^#/, '').toLowerCase();
+    for (let cursor: string | undefined = ''; cursor !== undefined;) {
+      const page: z.infer<typeof SlackChannelsSchema> | undefined = SlackChannelsSchema.safeParse(
+        await this.askSlack(`conversations.list?limit=1000&exclude_archived=true${cursor && `&cursor=${encodeURIComponent(cursor)}`}`),
+      ).data;
+      const found = page?.channels.find((channel) => channel.name.toLowerCase() === name);
+      if (found) return this.knowChat(id, found.id);
+      cursor = page?.response_metadata?.next_cursor || undefined;
+    }
+  }
+
+  /** What leads to the channel is saved apart from it, and is no longer there. */
+  private isAddressMissing({ id, target }: ProfileRow): boolean {
+    if (!isMaskedChannelTarget(target)) return false;
+    try {
+      return this.options?.secretStore?.get(`channels.target.${id}`) === undefined;
+    } catch {
+      // It is saved and can't be read now.
+      return false;
+    }
   }
 
   isListenerActive(channelId: string): boolean {
@@ -1156,16 +1265,32 @@ export class ChannelManager implements MessageTaker {
       .map((r) => {
         const missingSecrets = r.enabled === 1 ? this.missingSecrets(r.kind, r.target) : [];
         const missedProblem = [this.missed.get(r.id)?.problem, this.heard.leftOutText(r.id)].filter((text) => text !== undefined).join(' ');
-        const listenProblem = r.enabled === 1 && missingSecrets.length === 0 ? this.troubles.get(r.id) : undefined;
+        const isAddressMissing = this.isAddressMissing(r);
+        const listenProblem = r.enabled === 1 && missingSecrets.length === 0 && !isAddressMissing ? this.troubles.get(r.id) ?? this.nameProblem(r) : undefined;
         return {
           ...this.toProfile(r, maskChannelTarget(r.target)),
           listenerBegun: this.isListenerActive(r.id) || this.connectionOf(r.id) !== undefined || this.retries.has(r.id),
           listenerConnecting: this.isListenerConnecting(r.id),
           ...(missingSecrets.length > 0 ? { missingSecrets } : {}),
+          ...(isAddressMissing ? { isAddressMissing } : {}),
           ...(listenProblem ? { listenProblem } : {}),
           ...(missedProblem ? { missedProblem } : {}),
         };
       });
+  }
+
+  /** Why nothing comes from a chat that the user has given by its name, though GoodVibes listens to its service. */
+  private nameProblem({ id, kind, target, chat_id }: ProfileRow): string | undefined {
+    if (!isGivenByName(kind, target) || !this.isListenerWanted(id)) return undefined;
+    if (chat_id) {
+      const place = placeOf(kind, chat_id, this.telegramBotId);
+      const other = this.listening().find((each) => each.place === place);
+      return other && other.id !== id ? `What you write there arrives through the channel "${this.named(other.id).label}", which leads to the same chat.` : undefined;
+    }
+    if (kind !== 'slack' || this.isListenerConnecting(id)) return undefined;
+    return isSlackPerson(target)
+      ? 'GoodVibes only sends there so far. What you write arrives once one of you has sent a first message there.'
+      : 'GoodVibes only sends there so far. What you write arrives once it has sent a first message there, or once the Slack app has the permission channels:read.';
   }
 
   /** Make a new one-time code for the user's own account on this channel. It replaces an earlier one. */
@@ -1188,10 +1313,16 @@ export class ChannelManager implements MessageTaker {
     }
     try {
       this.db.query('UPDATE mod_channel_profiles SET listener_enabled = ? WHERE id = ?').run(enabled ? 1 : 0, channelId);
+      this.noteTurned(channelId);
       this.changed();
     } catch {
       // Ignore if profile was deleted or db is closing
     }
+  }
+
+  /** What is written in a chat while the user has it stopped is not for GoodVibes. Slack, Discord and ntfy begin anew after that. */
+  private noteTurned(channelId: string): void {
+    if (!this.disposed && this.readProfileRow(channelId)?.kind === 'telegram') this.heard.turned(channelId, !this.isListenerWanted(channelId));
   }
 
   private setTelegramBot(token: string): string {
@@ -1207,15 +1338,33 @@ export class ChannelManager implements MessageTaker {
   /** The channels messages arrive from by themselves, with the place of each. */
   listening(): { readonly id: string; readonly place: string }[] {
     if (this.disposed) return [];
-    const rows = this.db.query<{ id: string; kind: string; target: string; listener_enabled: number | null }, []>(
-      'SELECT id, kind, target, listener_enabled FROM mod_channel_profiles WHERE enabled = 1 AND listener_enabled IS NOT 0 ORDER BY created_at, id',
+    const rows = this.db.query<{ id: string; kind: string; target: string; chat_id: string | null; listener_enabled: number | null }, []>(
+      `SELECT id, kind, target, chat_id, listener_enabled FROM mod_channel_profiles
+        WHERE enabled = 1 AND listener_enabled IS NOT 0 ORDER BY chat_id IS NOT NULL, created_at, id`,
     ).all();
-    return rows.flatMap(({ id, kind, target, listener_enabled }) => {
+    const taken = new Set<string>();
+    return rows.flatMap(({ id, kind, target, chat_id, listener_enabled }) => {
       if (kind === 'ntfy' && listener_enabled !== 1) return [];
       // A topic is part of its address, and the row holds that without it.
-      const place = placeOf(kind, kind === 'ntfy' ? this.options?.secretStore?.get(`channels.target.${id}`) ?? target : target, this.telegramBotId);
-      return place === undefined ? [] : [{ id, place }];
+      const given = kind === 'ntfy' ? this.options?.secretStore?.get(`channels.target.${id}`) ?? target : target;
+      const place = placeOf(kind, chat_id ?? given, this.telegramBotId);
+      // A chat can also be there by its ID, and then that channel is the one for it.
+      if (place === undefined || (chat_id !== null && taken.has(place))) return [];
+      taken.add(place);
+      return [{ id, place }];
     });
+  }
+
+  /** Whether what comes from this place is for that channel. */
+  private isFor({ id, kind, target, givenAs }: ChannelProfile, place: string): boolean {
+    if (placeOf(kind, target, this.telegramBotId) !== place) return false;
+    return givenAs === undefined || (this.listening().find((each) => each.place === place)?.id ?? id) === id;
+  }
+
+  /** The Slack channel that is set up for a chat, also when GoodVibes does not listen to it. */
+  slackChannelAt(chat: string): string | undefined {
+    const rows = this.db.query<ProfileRow, []>(`SELECT ${PROFILE_COLUMNS} FROM mod_channel_profiles WHERE kind = 'slack' AND enabled = 1 ORDER BY created_at DESC`).all();
+    return (rows.find(({ target }) => target.trim() === chat) ?? rows.find(({ chat_id }) => chat_id === chat))?.id;
   }
 
   private channelAt(place: string): ChannelProfile | undefined {
@@ -1487,6 +1636,11 @@ export class ChannelManager implements MessageTaker {
   }, channelId?: string): Promise<boolean> {
     const { slackChannel, event, ...rest } = message;
     const place = `slack:${slackChannel}`;
+    if (channelId === undefined && slackChannel.startsWith('D') && !this.channelAt(place)) {
+      // The chat with a person, whose ID is another one than that of the person.
+      const withPerson = this.slackChannelAt(rest.sender);
+      if (withPerson !== undefined) this.knowChat(withPerson, slackChannel);
+    }
     const id = channelId ?? this.channelAt(place)?.id;
     if (id !== undefined && event === 'message' && !this.heard.of(id).hearsAll) this.heard.keep(id, { hearsAll: true });
     const pass = (): Promise<ChannelInboundMessage | boolean> => {
@@ -1821,7 +1975,9 @@ export class ChannelManager implements MessageTaker {
     const token = (await this.lookupSecretAsync(LISTENER_TOKENS[kind]).catch(mustBePutRight))?.trim();
     if (!token && kind === 'slack' && !this.missed.has(id) && await this.isBroughtBySlack() && this.isListenerWanted(id)) {
       // Nothing begins there, so what was missed is asked for once.
-      this.watchForMissed(profile).begin();
+      if (isGivenByName(kind, target)) await this.findSlackChat(profile).catch(() => {});
+      const known = this.readableProfile(id);
+      if (known && !isGivenByName(kind, known.target) && !this.missed.has(id) && this.isListenerWanted(id)) this.watchForMissed(known).begin();
     }
     // It may have been turned off or stopped meanwhile.
     if (!token || !this.isListenerWanted(id)) return false;
@@ -2013,6 +2169,8 @@ export class ChannelManager implements MessageTaker {
     const pollAc = new AbortController();
     this.telegramPollControllers.set(channelId, pollAc);
     const take = (album: readonly unknown[]): Promise<boolean> => {
+      const named = NamedChatSchema.safeParse(album[0]).data?.message.chat;
+      if (named) this.knowTelegramChat(named.username, String(named.id));
       const polled: ChannelProfile = {
         // It may have been changed while the request waited.
         ...(this.readableProfile(channelId) ?? profile),
@@ -2078,7 +2236,9 @@ export class ChannelManager implements MessageTaker {
         const ids = updates.map(updateIdOf).filter((id) => id !== undefined);
         const place = sharing?.placeAmongUnreached(account);
         if (!this.telegramTurn.isMine(place, askedAt, ids.length > 0 ? Math.min(...ids) : undefined)) break;
-        if (!ids.some((id) => id >= offset)) break;
+        // Telegram takes no notice of a number so far above its own: it counts from another one since a quiet week.
+        const from = Math.max(...ids) < offset - TELEGRAM_OFFSET_REACH ? 0 : offset;
+        if (!ids.some((id) => id >= from)) break;
         if (place === undefined) {
           let areTaken = true;
           try {
@@ -2087,11 +2247,11 @@ export class ChannelManager implements MessageTaker {
               if (!areTaken) break;
               // Only now, so that it comes again when GoodVibes ends in the middle.
               const id = updateIdOf(album.at(-1));
-              if (id !== undefined && id >= offset) this.offsets.saveBotOffset(botId, channelId, id + 1);
+              if (id !== undefined && id >= from) this.offsets.saveBotOffset(botId, channelId, id + 1);
             }
           } catch (err) {
             const next = this.offsets.getBotOffset(botId, channelId);
-            if (next > offset) await this.askTelegram(token, next, pollAc.signal, isCurrent).catch(() => {});
+            if (next !== offset) await this.askTelegram(token, next, pollAc.signal, isCurrent).catch(() => {});
             throw err;
           }
           // Telegram only forgets them when it is asked the next time, and gives them to any other machine until then.
@@ -2363,6 +2523,8 @@ export class ChannelManager implements MessageTaker {
       const { text, waitMs } = await refusalOf('Telegram', resp, TELEGRAM_STATUSES, LISTEN_SENTENCES);
       throw new TelegramPollHttpError(resp.status, shownError(text, pollErrorSecrets), waitMs);
     }
+    const there = Date.parse(resp.headers.get('date') ?? '');
+    this.telegramAheadMs = Number.isNaN(there) ? 0 : there - Date.now();
     let rawBody: unknown;
     try {
       rawBody = await readBoundedJsonStrict(resp, MAX_LIST_PAGE_BYTES, 'Telegram');
@@ -2409,6 +2571,8 @@ export class ChannelManager implements MessageTaker {
       isMissed?: boolean;
       message?: {
         message_id?: number;
+        /** The second in which it was written. */
+        date?: number;
         chat?: { id?: number | string; type?: string } | null;
         from?: { id?: number | string; is_bot?: boolean; username?: string; first_name?: string } | null;
       } | null;
@@ -2429,7 +2593,8 @@ export class ChannelManager implements MessageTaker {
     const sender = `tg:${fromId}`;
     const place = `telegram:${botId}:${chatId}`;
     // The chat MUST explicitly match a non-HTTP target (never an HTTP URL or wildcard)
-    const target = place === placeOf('telegram', polled.target, botId) ? polled : this.channelAt(place);
+    const target = this.isFor(polled, place) ? polled : this.channelAt(place);
+    if (target && typeof msg.date === 'number' && this.heard.wasStoppedAt(target.id, msg.date, this.telegramAheadMs)) return true;
     const isGroupChat = msg.chat?.type === 'group' || msg.chat?.type === 'supergroup' || chatId.startsWith('-');
     // Payment approvals require a verified 1:1 private owner DM (fail-closed: explicit private chat + sender matches chat)
     const isPrivateOwnerDm = !isGroupChat
@@ -2479,90 +2644,6 @@ export class ChannelManager implements MessageTaker {
       }
     }
     return true;
-  }
-
-  /** Verify an inbound Slack Events webhook using `SLACK_SIGNING_SECRET` (or `slack.signingSecret`). */
-  verifySlackRequest(
-    timestampSec: string,
-    rawBody: string,
-    signatureHeader: string,
-    options?: { readonly resolvedSigningSecret?: string | undefined },
-  ): boolean {
-    const secret =
-      options?.resolvedSigningSecret?.trim()
-      || this.lookupSecret('SLACK_SIGNING_SECRET')
-      || this.lookupSecret('slack.signingSecret');
-    if (!secret || isUnresolvedSecretRef(secret)) return false;
-    return verifySlackWebhookSignature({ signingSecret: secret, timestampSec, rawBody, signatureHeader });
-  }
-
-  /** Async Slack Events webhook verification supporting external secret refs (`op://...`). */
-  async verifySlackRequestAsync(
-    timestampSec: string,
-    rawBody: string,
-    signatureHeader: string,
-    options?: { readonly resolvedSigningSecret?: string | undefined },
-  ): Promise<boolean> {
-    let secret = options?.resolvedSigningSecret?.trim();
-    if (secret) {
-      if (isUnresolvedSecretRef(secret)) return false;
-    } else {
-      for (const key of ['SLACK_SIGNING_SECRET', 'slack.signingSecret'] as const) {
-        try {
-          const candidate = await this.lookupSecretAsync(key);
-          if (candidate && !isUnresolvedSecretRef(candidate)) {
-            secret = candidate;
-            break;
-          }
-        } catch {
-          // Try secondary fallback key before failing closed
-        }
-      }
-    }
-    if (!secret || isUnresolvedSecretRef(secret)) return false;
-    return verifySlackWebhookSignature({ signingSecret: secret, timestampSec, rawBody, signatureHeader });
-  }
-
-  /** Verify an inbound WhatsApp Cloud API GET challenge using `WHATSAPP_VERIFY_TOKEN` (or `whatsapp.verifyToken`). */
-  verifyWhatsAppGetChallenge(
-    mode?: string,
-    token?: string,
-    challenge?: string,
-    options?: { readonly resolvedVerifyToken?: string | undefined },
-  ): string | null {
-    const expected =
-      options?.resolvedVerifyToken?.trim()
-      || this.lookupSecret('WHATSAPP_VERIFY_TOKEN')
-      || this.lookupSecret('whatsapp.verifyToken');
-    if (!expected || isUnresolvedSecretRef(expected)) return null;
-    return verifyWhatsAppChallenge({ mode, token, challenge, expectedVerifyToken: expected });
-  }
-
-  /** Async WhatsApp Cloud API GET challenge verification supporting external secret refs (`op://...`). */
-  async verifyWhatsAppGetChallengeAsync(
-    mode?: string,
-    token?: string,
-    challenge?: string,
-    options?: { readonly resolvedVerifyToken?: string | undefined },
-  ): Promise<string | null> {
-    let expected = options?.resolvedVerifyToken?.trim();
-    if (expected) {
-      if (isUnresolvedSecretRef(expected)) return null;
-    } else {
-      for (const key of ['WHATSAPP_VERIFY_TOKEN', 'whatsapp.verifyToken'] as const) {
-        try {
-          const candidate = await this.lookupSecretAsync(key);
-          if (candidate && !isUnresolvedSecretRef(candidate)) {
-            expected = candidate;
-            break;
-          }
-        } catch {
-          // Try secondary fallback key before failing closed
-        }
-      }
-    }
-    if (!expected || isUnresolvedSecretRef(expected)) return null;
-    return verifyWhatsAppChallenge({ mode, token, challenge, expectedVerifyToken: expected });
   }
 
   private reviewsFromBackup({ state = 'pending', channelId, isFromBackup = true }: WhichReviews): DelegatedReviewRecord[] {
@@ -2709,11 +2790,10 @@ export class ChannelManager implements MessageTaker {
             this.earlierFetches.looked(true);
             consecutiveFailures += 1;
             const safeMsg = shownError(err instanceof Error ? err.message : String(err));
-            const alert = this.health.recordFailure(this.named(channelId), safeMsg, this.healthyPeerChannelIds(channelId));
-            if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
             const isRefused = err instanceof TelegramPollHttpError
               ? err.status === 401 || err.status === 403
               : err instanceof Error && err.message === NOT_A_TELEGRAM_TOKEN;
+            this.noteFailure(this.named(channelId), safeMsg, { isForGood: isRefused, countsWithinMs: 2 * TELEGRAM_POLL_MAX_BACKOFF_MS });
             this.noteTrouble(channelId, safeMsg, !isRefused);
             if (isRefused) {
               // No more polls with this token, until another one is saved.
@@ -2748,8 +2828,7 @@ export class ChannelManager implements MessageTaker {
         this.noteTrouble(channelId);
         if (consecutiveFailures === 0) return;
         consecutiveFailures = 0;
-        const alert = this.health.recordSuccess(this.named(channelId), this.healthyPeerChannelIds(channelId));
-        if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
+        this.noteSuccess(this.named(channelId));
         moveNext(pauseMs());
       },
       askNow: () => moveNext(0),
@@ -2830,37 +2909,7 @@ export class ChannelManager implements MessageTaker {
     return out;
   }
 
-  ingestWhatsAppWebhook(
-    channelId: string,
-    rawBody: string,
-    signatureHeader: string,
-    sessionId?: string,
-    options?: { readonly resolvedAppSecret?: string | undefined },
-  ): ChannelInboundMessage[] {
-    const profile = this.getRawProfile(channelId);
-    if (!profile || profile.kind !== 'whatsapp') throw new Error(CHANNEL_IS_GONE);
-    if (!profile.enabled) throw switchedOff(profile);
-    const appSecret =
-      options?.resolvedAppSecret?.trim()
-      || this.lookupSecret('WHATSAPP_APP_SECRET')
-      || this.lookupSecret('whatsapp.appSecret');
-    if (!appSecret) throw noAppSecret();
-    if (isUnresolvedSecretRef(appSecret)) throw this.notGiven('WHATSAPP_APP_SECRET');
-    const out: ChannelInboundMessage[] = [];
-    for (const { id, sender, content, files, sessionId: boundTo } of this.readWhatsAppPayload(profile, appSecret, rawBody, signatureHeader, sessionId)) {
-      try {
-        out.push(this.receiveInbound({ channelId, sender, content, files, sessionId: boundTo, externalMessageId: id }));
-      } catch (err) {
-        if (!isDroppedInbound(err)) throw err;
-      }
-    }
-    return out;
-  }
-
-  /**
-   * Async WhatsApp Cloud API webhook verifier & ingestor supporting external secret refs (`op://...`),
-   * `whatsapp.appSecret` fallback, and pre-resolved `options.resolvedAppSecret`.
-   */
+  /** Takes in what WhatsApp sent, which has to carry the signature made with `WHATSAPP_APP_SECRET` (or `whatsapp.appSecret`). */
   async ingestWhatsAppWebhookAsync(
     channelId: string,
     rawBody: string,
@@ -3004,8 +3053,18 @@ export class ChannelManager implements MessageTaker {
     if (!appToken) throw noTokenSaved('the Slack app', 'SLACK_APP_TOKEN');
     // Saved before the client starts, so the first message already meets it.
     this.persistListenerSettings(channelId, { allowedSenderIds: opts?.allowedSenderIds });
-    const missed = this.watchForMissed(profile, sessionId?.trim() || undefined);
     const secrets = secretsOf(profile, appToken);
+    let missed: MissedMessages | undefined;
+    let isConnected = false;
+    const hear = (): void => {
+      const now = this.readableProfile(channelId);
+      if (now && !isGivenByName('slack', now.target)) missed = this.watchForMissed(now, sessionId?.trim() || undefined);
+    };
+    hear();
+    this.onChatKnown.set(channelId, () => {
+      hear();
+      if (isConnected) missed?.begin();
+    });
     const client = new SlackSocketModeClient({
       appToken,
       fetchImpl: this.options?.fetchImpl,
@@ -3013,10 +3072,13 @@ export class ChannelManager implements MessageTaker {
       webSocketFactory: this.options?.webSocketFactory,
       onReady: () => {
         this.noteTrouble(channelId);
-        missed.begin();
+        isConnected = true;
+        if (missed) missed.begin();
+        else void this.findSlackChat(profile).catch(() => {});
       },
       onStateChange: (state, why = '') => {
-        if (state === 'disconnected') missed.interrupted(client.aliveAt);
+        if (state !== 'connected') isConnected = false;
+        if (state === 'disconnected') missed?.interrupted(client.aliveAt);
         else if (state === 'fatal') this.refused(this.slackSockets, channelId, client, shownError(why, secrets));
         else if (state === 'error') this.noteTrouble(channelId, shownError(why, secrets), true);
       },
@@ -3032,8 +3094,9 @@ export class ChannelManager implements MessageTaker {
           // deliveries for the same Slack message deduplicate cleanly.
           const stableExternalId = slackMessageId(ev.channelId, { clientMsgId: ev.clientMsgId, ts: ev.eventTs })
             ?? (ev.eventId ? `slack_ev_${ev.eventId}` : ev.envelopeId ? `slack_${ev.envelopeId}` : undefined);
-          // Strict channel scoping: an event outside profile.target only counts for the channel that is set up for it
-          const isOwn = ev.channelId === profile.target;
+          // Strict channel scoping: an event outside this channel only counts for the one that is set up for it
+          const now = this.readableProfile(channelId);
+          const isOwn = now !== undefined && this.isFor(now, `slack:${ev.channelId}`);
           this.receiveFromSlack({
             slackChannel: ev.channelId,
             sender: ev.sender,
@@ -3050,6 +3113,7 @@ export class ChannelManager implements MessageTaker {
   }
 
   stopSlackSocketMode(channelId: string, opts?: { readonly persistStopped?: boolean | undefined }): boolean {
+    this.onChatKnown.delete(channelId);
     this.endMissed(channelId);
     if (opts?.persistStopped !== false) {
       this.setListenerEnabledFlag(channelId, false);
@@ -3414,20 +3478,18 @@ export class ChannelManager implements MessageTaker {
     const onceId = opts.onceId ?? randomUUID();
     const record = (delivery: Delivery): Delivery => {
       if (delivery.delivered) {
-        const alert = this.health.recordSuccess(profile, this.healthyPeerChannelIds(profile.id));
-        if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
+        this.noteSuccess(profile);
         return delivery;
       }
       const error = delivery.error ? shownError(delivery.error, errorSecrets) : 'it was refused, and no reason was given';
       const { rest = text, triedAt, isStopped, isCutShort } = delivery;
       const undelivered = { ...delivery, error };
       if (isStopped) return undelivered;
-      const isKept = !opts.skipDlq || (opts.throwOnUndelivered === true && triedAt !== undefined);
-      if (isKept && !(isCutShort && opts.onMessage)) {
+      if (!opts.skipDlq && !(isCutShort && opts.onMessage)) {
         this.dlq.enqueue({
           channelId: profile.id,
-          maskedTarget: maskChannelTarget(profile.target),
-          rawTarget: profile.target,
+          maskedTarget: maskChannelTarget(givenTarget(profile)),
+          rawTarget: givenTarget(profile),
           text: rest,
           errorReason: error,
           onceId,
@@ -3436,28 +3498,23 @@ export class ChannelManager implements MessageTaker {
         this.onChanged?.();
       }
       if (isCutShort) return undelivered;
-      const alert = this.health.recordFailure(profile, error, this.healthyPeerChannelIds(profile.id));
-      if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
+      if (!opts.isNotice) this.noteFailure(profile, error);
       return undelivered;
     };
     const notTried = (err: unknown): Error =>
       new Error(`The message was not sent: ${record({ delivered: false, error: err instanceof Error ? err.message : String(err) }).error}`);
-    const finalize = (delivery: Delivery): Delivery => {
-      if (!delivery.delivered && opts.throwOnUndelivered && delivery.triedAt === undefined) throw new Error(`The message was not sent: ${delivery.error}`);
-      return delivery;
-    };
 
     const end = opts.end ? AbortSignal.any([this.end.signal, opts.end]) : this.end.signal;
-    if (end.aborted) return finalize(record({ delivered: false, error: 'GoodVibes ended before it was sent.', triedAt: opts.triedAt, foundBy: opts.foundBy, isCutShort: true }));
+    if (end.aborted) return record({ delivered: false, error: 'GoodVibes ended before it was sent.', triedAt: opts.triedAt, foundBy: opts.foundBy, isCutShort: true });
 
     if (this.outbound) {
       let outcome: Delivery;
       try {
-        outcome = record(await this.outbound(profile, text));
+        outcome = await this.outbound(profile, text);
       } catch (err) {
         throw notTried(err);
       }
-      return finalize(outcome);
+      return record(outcome);
     }
 
     const fetchImpl = this.options?.fetchImpl ?? fetch;
@@ -3498,6 +3555,8 @@ export class ChannelManager implements MessageTaker {
         const token = assertValidTelegramToken(rawToken);
         addErrorSecret(token);
         const telegramChatId = parseTelegramTarget(profile.target).chatId;
+        // A group goes on being written to by its name. A person can only be written to by ID.
+        const to = telegramChatId.startsWith('-') ? parseTelegramTarget(givenTarget(profile)).chatId : telegramChatId;
         const chat = { botId: telegramBotOf(token), chatId: telegramChatId };
         const place = `telegram:${chat.botId}:${telegramChatId}`;
         const { sharing } = this.options ?? {};
@@ -3530,14 +3589,16 @@ export class ChannelManager implements MessageTaker {
             const resp = await post(
               `https://api.telegram.org/bot${token}/sendMessage`,
               { 'content-type': 'application/json' },
-              JSON.stringify({ chat_id: telegramChatId, text: message }),
+              JSON.stringify({ chat_id: to, text: message }),
               stop,
             );
             if (!resp.ok) {
               if (isFirstTry && resp.status < 500) sends.forget(id);
               return sentOf(resp, TELEGRAM_STATUSES);
             }
-            const number = TelegramSentSchema.safeParse(await resp.json().catch(() => undefined)).data?.result.message_id;
+            const sent = TelegramSentSchema.safeParse(await resp.json().catch(() => undefined)).data?.result;
+            if (sent?.chat) this.knowChat(profile.id, String(sent.chat.id));
+            const number = sent?.message_id;
             if (number === undefined) return withoutNumber(() => telegram.isThere(message, id, from));
             // It has arrived, whatever comes of the rest.
             await telegram.arrived(message, id, number, from, stop).catch(() => {});
@@ -3552,7 +3613,8 @@ export class ChannelManager implements MessageTaker {
         const token = await this.lookupSecretAsync('SLACK_BOT_TOKEN');
         addErrorSecret(token);
         if (!token) throw noTokenSaved('the Slack bot', 'SLACK_BOT_TOKEN');
-        const channel = profile.target.trim();
+        // Slack takes a name only for writing.
+        const [channel, to] = [profile.target.trim(), givenTarget(profile).trim()];
         const messageId = (ts: string): string => slackMessageId(channel, { ts })!;
         // Slack gives it back only to an app, which a token of another kind may not be.
         let isMarked = true;
@@ -3560,13 +3622,14 @@ export class ChannelManager implements MessageTaker {
           const resp = await post(
             'https://slack.com/api/chat.postMessage',
             { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-            JSON.stringify({ channel, text: toSlack(message), ...(isMarked ? { metadata: { event_type: SLACK_MESSAGE, event_payload: { id } } } : {}) }),
+            JSON.stringify({ channel: to, text: toSlack(message), ...(isMarked ? { metadata: { event_type: SLACK_MESSAGE, event_payload: { id } } } : {}) }),
             stop,
           );
           if (!resp.ok) return sentOf(resp);
-          const { ok, error, ts } = SlackSaidSchema.catch({}).parse(await readBoundedJsonStrict(resp, 64 * 1024, service));
+          const { ok, error, ts, channel: chat } = SlackSaidSchema.catch({}).parse(await readBoundedJsonStrict(resp, 64 * 1024, service));
           if (ok) {
-            if (ts !== undefined) this.noteSent(profile, messageId(ts));
+            if (chat !== undefined) this.knowChat(profile.id, chat, ts);
+            if (ts !== undefined) this.noteSent(this.readableProfile(profile.id) ?? profile, slackMessageId(chat ?? channel, { ts })!);
             return {};
           }
           // With one of these, Slack may have done it all the same.
@@ -3747,7 +3810,7 @@ export class ChannelManager implements MessageTaker {
     }, text, end, { ...opts, onceId });
     // Nothing of it went out, and it was not the service's fault.
     if (delivery.isFault && delivery.rest === text) throw notTried(new Error(delivery.error));
-    return finalize(record(delivery));
+    return record(delivery);
   }
 
   /** A message that did not arrive and that the user can still decide on. */
@@ -3779,16 +3842,16 @@ export class ChannelManager implements MessageTaker {
     const item = this.waitingDeadLetter(dlqId);
     const profile = this.getRawProfile(item.channelId);
     if (!profile) throw new Error(CHANNEL_IS_GONE);
-    if (hashChannelTarget(profile.target) !== item.originalTargetHash && !options?.toCurrent) {
+    const isSamePlace = hashChannelTarget(givenTarget(profile)) === item.originalTargetHash;
+    if (!isSamePlace && !options?.toCurrent) {
       throw new RefusedError('CHANNEL_MOVED', `"${profile.label}" has had another address since this message was written.`);
     }
     this.dlqReplayInFlight.add(dlqId);
     try {
-      // One for another address can't have arrived there.
-      const isSamePlace = hashChannelTarget(profile.target) === item.originalTargetHash;
       const res = await this.send(item.channelId, item.text, {
         skipDlq: true,
         onceId: item.onceId,
+        // One for another address can't have arrived there.
         ...(isSamePlace ? { triedAt: item.triedAt, mayRepeat: true } : {}),
         onMessage: (rest, triedAt) => this.dlq.keepRest(dlqId, rest, triedAt),
         stop: options?.stop,
@@ -3868,10 +3931,9 @@ export function createChannelsModule(
     readonly fetchImpl?: typeof fetch | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
     readonly ircTransport?: IrcTransportFn | undefined;
-    readonly onHealthAlert?: ((alert: ChannelHealthAnnouncement) => Promise<void> | void) | undefined;
+    readonly writesByItselfTo?: (() => readonly string[]) | undefined;
     readonly onHomeAssistantTurn?: ((ctx: { readonly conversationId: string; readonly deviceId: string; readonly area?: string | undefined; readonly text: string }) => Promise<string> | string) | undefined;
     readonly resolveHomeAssistantBaseUrl?: (() => string | undefined) | undefined;
-    readonly warmSecrets?: (() => Promise<void>) | undefined;
     readonly getCallerPrincipal?: (() => { readonly kind: 'owner' | 'device'; readonly deviceId?: string | undefined } | undefined) | undefined;
     readonly onReady?: ((manager: ChannelManager | null) => void) | undefined;
     readonly taintLedger?: UntrustedContentLedger | undefined;
@@ -3885,23 +3947,9 @@ export function createChannelsModule(
   let shared: SharedListHandle | undefined;
   let manager: ChannelManager | null = null;
   let disposed = true;
-  let enqueueChannelOutbound: ((channelId: string, text: string, idempotencyKey?: string) => Promise<void>) | null = null;
   const getManager = (): ChannelManager => {
     if (disposed) throw new Error(SWITCHED_OFF);
-    if (!manager) {
-      manager = new ChannelManager(db, exposure, outbound, {
-        ...options,
-        onHealthAlert: options?.onHealthAlert ?? (async (alert) => {
-          if (disposed || alert.notifyChannelId === alert.failedChannelId) return;
-          if (enqueueChannelOutbound) {
-            const alertKey = `ch-health:${alert.failedChannelId}:${alert.notifyChannelId}:${alert.kind}:${Math.floor(Date.now() / 60_000)}`;
-            await enqueueChannelOutbound(alert.notifyChannelId, alert.message, alertKey);
-            return;
-          }
-          await manager?.send(alert.notifyChannelId, alert.message, { skipDlq: true }).catch(() => {});
-        }),
-      });
-    }
+    manager ??= new ChannelManager(db, exposure, outbound, options);
     return manager;
   };
   return defineModule({
@@ -3916,17 +3964,15 @@ export function createChannelsModule(
         'channels.telegram.startPolling', 'channels.telegram.stopPolling',
         'channels.send', 'channels.dlq.list', 'channels.dlq.replay', 'channels.dlq.discard', 'channels.health.list',
         'channels.delegated.list', 'channels.delegated.resolve', 'channels.homeassistant.turn',
-        'channels.slack.startSocket', 'channels.slack.stopSocket', 'channels.slack.verifyWebhook',
-        'channels.discord.startGateway', 'channels.discord.stopGateway',
-        'channels.ntfy.startSubscriber', 'channels.ntfy.stopSubscriber', 'channels.whatsapp.verifyChallenge', 'channels.whatsapp.ingestWebhook', 'channels.extended.configure', 'channels.teams.verifyWebhook', 'channels.mattermost.verifyWebhook',
+        'channels.slack.startSocket', 'channels.slack.stopSocket', 'channels.discord.startGateway', 'channels.discord.stopGateway',
+        'channels.ntfy.startSubscriber', 'channels.ntfy.stopSubscriber', 'channels.extended.configure',
       ],
     },
     setup(ctx) {
       disposed = false;
-      enqueueChannelOutbound = registerChannelsAbiHandlers(ctx, {
+      registerChannelsAbiHandlers(ctx, {
         getActiveManager: () => (!disposed ? getManager() : null),
         resolveSecretAsync: options?.secretResolverAsync,
-        warmSecrets: options?.warmSecrets,
       });
       options?.onReady?.(getManager());
       shared = options?.shareList?.(sharedChannels(getManager));
@@ -4160,35 +4206,6 @@ export function createChannelsModule(
         },
       });
       ctx.registerRpc({
-        method: 'channels.slack.verifyWebhook',
-        riskClass: 'admin',
-        description: 'Verify X-Slack-Signature HMAC-SHA256 webhook signature',
-        inputSchema: z.object({
-          timestampSec: z.string().min(1),
-          rawBody: z.string(),
-          signatureHeader: z.string().min(1),
-        }),
-        handler: async (p) => {
-          assertOwnerSession();
-          return { valid: await getManager().verifySlackRequestAsync(p.timestampSec, p.rawBody, p.signatureHeader) };
-        },
-      });
-      ctx.registerRpc({
-        method: 'channels.whatsapp.verifyChallenge',
-        riskClass: 'admin',
-        description: 'Verify WhatsApp Cloud API GET hub.challenge subscription handshake',
-        inputSchema: z.object({
-          mode: z.string().optional(),
-          token: z.string().optional(),
-          challenge: z.string().optional(),
-        }),
-        handler: async (p) => {
-          assertOwnerSession();
-          const challenge = await getManager().verifyWhatsAppGetChallengeAsync(p.mode, p.token, p.challenge);
-          return { valid: challenge !== null, ...(challenge !== null ? { challenge } : {}) };
-        },
-      });
-      ctx.registerRpc({
         method: 'channels.homeassistant.turn',
         riskClass: 'write',
         description: 'Handle a Home Assistant Assist/chat turn, typed or spoken, as the user',
@@ -4281,23 +4298,6 @@ export function createChannelsModule(
           return { stopped: getManager().stopNtfySubscriber(p.channelId) };
         },
       });
-      ctx.registerRpc({
-        method: 'channels.whatsapp.ingestWebhook',
-        riskClass: 'admin',
-        description: 'Verify X-Hub-Signature-256 and ingest inbound WhatsApp Cloud API webhook payload',
-        inputSchema: z.object({
-          channelId: z.string().min(1),
-          rawBody: z.string().min(1),
-          signatureHeader: z.string().min(1),
-          sessionId: z.string().trim().min(1).optional(),
-        }),
-        handler: async (p) => {
-          const cleanSessionId = assertOwnerSession(p.sessionId);
-          return {
-            messages: await getManager().ingestWhatsAppWebhookAsync(p.channelId, p.rawBody, p.signatureHeader, cleanSessionId),
-          };
-        },
-      });
       registerExtendedChannelRpcs(ctx, {
         assertOwnerSession,
         secretStore: options?.secretStore,
@@ -4330,7 +4330,6 @@ export function createChannelsModule(
       disposed = true;
       shared?.stop();
       shared = undefined;
-      enqueueChannelOutbound = null;
       options?.onReady?.(null);
       const ended = manager?.dispose();
       manager = null;

@@ -117,7 +117,7 @@ The other computers of your group take over the decision model, its fallbacks an
 
 GoodVibes asks it the same fixed questions each time, never in words of the moment:
 
-- **About an action of the agent**: What it is for, what it changes, whether that reaches outside your computer or can't be undone, whether it touches passwords, keys or the details of a payment card, what access it needs, and whether it fits what you asked for. When the agent only reads a web page, the one question is whether the address is a real one or only looks like it.
+- **About an action of the agent**: What it is for, what it changes, whether that reaches outside your computer or can't be undone, whether it touches passwords, keys or the details of a payment card, what access it needs, and whether it fits what you asked for. For a step on a web page it reads what the button or field is called, what is done with it and the address of the page. When the agent only reads a web page, the one question is whether the address is a real one or only looks like it.
 - **About texts from outside**: Whether a message that isn't from you, the log of a failed check, the name of a changed file, or a pull request or an issue put on the board holds something private. What surely does is kept from the agents. What an agent sends is not compared with what it read on a web page or in a mail, and what you export is not put to the model.
 - **About replies, chats and files**: Whether a reply is finished, what has to stay when a long chat is shortened, which place in a file or in the code is meant, which model is enough for a request, and what the error of a model's provider means.
 - **In the modules**: What a web page and its controls are for and why the browser failed, what a shop's page says after an order and what you answered about a purchase, whether an attempt fulfills a contract, which memories and entries belong together, what your notes say about people and dates, and whether your assistant looks at something new at once, in the next briefing or not at all.
@@ -126,7 +126,7 @@ GoodVibes asks it the same fixed questions each time, never in words of the mome
 
 - A confident no **denies**.
 - An unsure answer **asks you** at `medium`. At `high` the agent is told why and finds another way.
-- When the main model fails or hangs, the models in `decision.fallbacks` answer in its place, in order. One that hangs is left out for a while. When none answers, `medium` asks you and `high` acts like `max`, as described above.
+- When the main model fails or hangs, the models in `decision.fallbacks` answer in its place, in order. A model hangs when it doesn't answer for 30 seconds. `goodvibes config set decision.timeoutMs 60000` gives each model another time, from 2,000 to 120,000 milliseconds. One that hangs is left out for a while. When none answers, `medium` asks you and `high` acts like `max`, as described above.
 - How often a local decision model is right can be measured. That needs a [Git checkout of GoodVibes](installation.md#option-2-install-from-a-git-checkout): there, `bun scripts/calibrate.ts --endpoint <address> --model <name> --save` asks the model the questions about actions, in cases whose answers are known, and with `--all` every other question too. The result is shown beside its last decisions in the settings. In the kinds of questions in which it was wrong too often, GoodVibes goes by it only when it is very sure. Without `--save`, the result is only printed.
 
 ---

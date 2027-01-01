@@ -80,6 +80,7 @@ export function PairDevice({ client, call, onNotify, children }: {
       </div>
       {made && (
         <>
+          {made.warning && <div style={WARNING}>{made.warning}</div>}
           <div style={SMALL}>
             Scan it with that device, or open the link there. Where GoodVibes already asks for a pairing code, enter <strong className="gv-mono">{made.code}</strong>
           </div>

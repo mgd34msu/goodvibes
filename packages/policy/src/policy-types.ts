@@ -2,7 +2,7 @@
  * Core policy request, decision, rule, and evaluator types for `@goodvibes/policy`.
  */
 
-import type { ApprovalScope, AutonomyLevel, LookAhead, PermissionMode, RiskClass } from '@goodvibes/contracts';
+import type { ApprovalScope, AutonomyLevel, CallTarget, LookAhead, PermissionMode, RiskClass } from '@goodvibes/contracts';
 import type { GateCalibrationRecord } from './gate-calibration-record.ts';
 import type { TurnInputParty } from './product-reach.ts';
 import type { TemporaryFolders } from './shell-ast/temporary-folder.ts';
@@ -49,6 +49,8 @@ export interface PolicyRequest {
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
   /** The tool is one of a plugin, so what its input means is up to that. See `ownsItsInput` in tool-input.ts. */
   readonly ownsItsInput?: boolean | undefined;
+  /** What it acts on, when its input names that by an ID. */
+  readonly actsOn?: CallTarget | undefined;
   readonly rawCommandUnverifiable?: string | undefined;
   /** Whose work the action is part of. Levels act as chosen only for the owner's, whether they are watching or a schedule started it. */
   readonly turnInputParty?: TurnInputParty | undefined;

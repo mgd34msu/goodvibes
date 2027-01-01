@@ -58,7 +58,7 @@ The desktop shell (`apps/desktop/src-tauri`) embeds the production `apps/web/dis
 
 At runtime, `apps/daemon/src/daemon-perf.ts` (`CONTROL_PLANE_RPC_BUDGET_MS`) monitors control-plane RPCs, emits structured `rpc.budget_exceeded` warnings when any call exceeds its budget, and surfaces latency percentiles (`p50Ms`, `p95Ms`, `maxMs`) via `daemon.perf.metrics`:
 
-- **Snapshot & list queries (`100 ms` budget):** `shell.snapshot`, `session.detail`, `session.list`, `project.list`, `fleet.status`
+- **Snapshot & list queries (`100 ms` budget):** `shell.snapshot`, `session.detail`, `fleet.status`
 - **Control mutations & diagnostics (`50 ms` budget):** `approval.resolve`, `autonomy.set`, `autonomy.get`, `settings.get`, `settings.set`, `modules.list`, `daemon.status`, `daemon.health`, `daemon.transport.metrics`, `daemon.perf.metrics`
 
 ### Client-Runtime Frame & Buffer Invariants

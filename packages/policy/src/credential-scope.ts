@@ -181,9 +181,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'AZURE_DEVOPS_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon forge-azure-devops verifies inbound webhook signatures.' },
   { key: 'MATRIX_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels authenticates Matrix homeserver requests.' },
   { key: 'TEAMS_BOT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels authenticates Microsoft Teams Bot Framework requests.' },
-  { key: 'TEAMS_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon mod-channels verifies Microsoft Teams outgoing webhook HMAC signatures.' },
   { key: 'MATTERMOST_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels authenticates Mattermost API requests.' },
-  { key: 'MATTERMOST_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon mod-channels verifies Mattermost webhook tokens/signatures.' },
   { key: 'IRC_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels authenticates IRC server/SASL connections.' },
 
   // Active namespaced prefixes
@@ -209,7 +207,8 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
 
 /**
  * Daemon-internal vault key prefixes written via helper functions or consulted as
- * read-only fallback aliases (e.g. outbound peer daemon bearer tokens).
+ * read-only fallback aliases (e.g. outbound peer daemon bearer tokens), and keys that
+ * an earlier version has stored and nothing reads any more.
  * Always classified `daemon-needed` (case-insensitively) so they can never be
  * downgraded to `surface-local`.
  */
@@ -218,6 +217,8 @@ export const INTERNAL_RESERVED_CREDENTIAL_PREFIXES: readonly CredentialScopeDecl
   { key: 'peers.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Outbound peer daemon bearer tokens (alternate peers.* prefix) resolved server-side by the daemon.' },
   { key: 'peer_link.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Outbound peer daemon bearer tokens (alternate peer_link.* prefix) resolved server-side by the daemon.' },
   { key: 'provider.pool.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Keys that 4.4 kept for a provider beside its own; those of a provider that is not there now are still stored.' },
+  { key: 'TEAMS_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Could be saved up to 4.7.1, for messages from Microsoft Teams, and is still stored then.' },
+  { key: 'MATTERMOST_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Could be saved up to 4.7.1, for messages from Mattermost, and is still stored then.' },
 ];
 
 const INTERNAL_SECRET_REF_BLOCKED_PREFIXES: readonly string[] = [

@@ -36,6 +36,7 @@ import { ScriptCalls, type CardTurn, type ScriptCall } from '../script-calls.ts'
 import { ScriptClock } from '../script-clock.ts';
 import { keepScriptFiles } from '../tool-files.ts';
 import { parseToolInput } from '../tool-input.ts';
+import { ownToolName } from '../tool-names.ts';
 import {
   applyPythonPtcUpdatedInput,
   resolveDesiredPythonPtcPosture,
@@ -1121,10 +1122,13 @@ export class PythonPtcKernelManager {
     ctx: ToolExecutionContext,
     call: ScriptCall,
   ): Promise<{ readonly ok: true; readonly output: string } | { readonly ok: false; readonly error: string }> {
-    if (!name || FORBIDDEN_RECURSIVE_TOOLS.has(name)) {
+    const { registry } = this.options;
+    // By its own name or the one the model has for it.
+    const own = registry.get(name, ctx.sessionId) ? name : ownToolName(name, registry.list(ctx.sessionId).map((one) => one.name));
+    if (!name || FORBIDDEN_RECURSIVE_TOOLS.has(own)) {
       return { ok: false, error: `Refused recursive or invalid tool call "${name}" from Python PTC kernel.` };
     }
-    const tool = this.options.registry.get(name, ctx.sessionId);
+    const tool = registry.get(own, ctx.sessionId);
     if (!tool) {
       return { ok: false, error: `Unknown tool "${name}".` };
     }

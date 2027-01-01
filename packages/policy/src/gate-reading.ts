@@ -674,6 +674,7 @@ export async function readGateAction(
     ...(primaryCommand ? { command: fit(primaryCommand) } : {}),
     ...(extraCommands.length > 0 ? { additionalCommands: extraCommands.map(fit) } : {}),
     ...(safeTargetPaths && safeTargetPaths.length > 0 ? { targetPaths: [...safeTargetPaths] } : {}),
+    ...(req.actsOn ? { actsOn: Object.fromEntries(Object.entries(req.actsOn.about).map(([name, text]) => [name, fit(masked(text))])) } : {}),
     ...(safeRawInputValue !== undefined ? { rawInput: safeRawInputValue } : {}),
   };
   const conversation = decidesAlone ? req.conversation?.() : undefined;

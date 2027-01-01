@@ -170,6 +170,7 @@ import {
   PLUGINS_OVER_SSH,
   PROGRAM_OVER_SSH,
   readSignInProvider,
+  whyNoSuchName,
   WORKTREES_OVER_SSH,
 } from './tui/settings-toggles.ts';
 import { copyToClipboard, formatCopyReceipt } from './tui/selection-clipboard.ts';
@@ -1788,8 +1789,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx.write(`${MODULE_SWITCH_OVER_SSH}\n`);
             return;
           }
-          await ctx.client.call('settings.set', { key: args[1], value: val });
-          ctx.write(`${sanitizeDisplayText(args[1])} is changed.\n`);
+          const problem = whyNoSuchName(args[1], val || null, ctx.dataDir);
+          if (!problem) await ctx.client.call('settings.set', { key: args[1], value: val });
+          ctx.write(`${sanitizeDisplayText(problem ?? `${args[1]} is changed.`)}\n`);
           return;
         }
         if (!args[0] && ctx.openWorkspaceModal) {

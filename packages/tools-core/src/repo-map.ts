@@ -29,11 +29,39 @@ const LONGEST_SHOWN = 100;
 const LOOKED_AT = 1_000;
 
 const SOURCE_FILE = /\.(?:[cm]?[jt]s|[jt]sx|rs|py|go)$/;
-const DECLARATION = /^(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const\s+[A-Za-z_]\w*\s*=\s*(?:async\s+)?\(|pub\s+(?:fn|struct|enum|trait)|fn\s+|def\s+|func\s+)/;
+/** How a line begins that declares something, by the end of the file's name. Everything else is JavaScript or TypeScript. */
+const DECLARATIONS: Readonly<Record<string, RegExp>> = {
+  rs: /^(?:(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?(?:fn|struct|enum|trait|type)|pub(?:\([^)]*\))?\s+(?:const|static|mod|union))\s+[\p{L}_]/u,
+  py: /^(?:(?:async\s+)?def|class|type)\s+[\p{L}_][\p{L}\p{N}_]*\s*[([:=]/u,
+  go: /^(?:func\s+[\p{L}_(]|type\s+[\p{L}_(]|(?:const|var)\s+\p{Lu})/u,
+};
+const SCRIPT_DECLARATION = new RegExp([
+  String.raw`^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:`,
+  String.raw`(?:async\s+)?function(?:\s+|\s*\*\s*)[\p{L}_$][\p{L}\p{N}_$]*\s*[(<]`,
+  String.raw`|(?:(?:abstract\s+)?class|interface|(?:const\s+)?enum|namespace)\s+[\p{L}_$][\p{L}\p{N}_$]*(?=$|[\s{<])(?!\s*[=:(.,;)])`,
+  String.raw`|type\s+[\p{L}_$][\p{L}\p{N}_$]*\s*(?:$|[<=])(?!=)`,
+  String.raw`|const\s+[\p{L}_$][\p{L}\p{N}_$]*\s*(?::[^=]*)?=\s*(?:async\s+)?(?:\(|function\b|<|[\p{L}_$][\p{L}\p{N}_$]*\s*=>)`,
+  ')',
+  // What is only exported, or has no name of its own.
+  String.raw`|^export\s+(?:declare\s+)?(?:const|let|var)\s+[\p{L}_$[{]`,
+  String.raw`|^export\s+default\s+(?:async\s+)?(?:function\b|(?:abstract\s+)?class\b)`,
+  String.raw`|^declare\s+(?:(?:const|let|var)\s+[\p{L}_$]|module\s|global\b)`,
+].join(''), 'u');
+/** What the rest of the program can use wherever it stands. */
+const EXPORTED = /^(?:export|declare|pub)\b/;
 
-/** What is declared in a file of any size: the first lines of that, and how many there are. None for one that holds no text. */
-async function declarationsIn(fd: number, most: number, pace: SearchPace): Promise<{ readonly shown: readonly string[]; readonly total: number } | undefined> {
-  const shown: string[] = [];
+interface Declared {
+  readonly line: number;
+  readonly text: string;
+}
+
+/**
+ * What is declared in a file of any size, and how many lines do that. Where not all of them are shown, what stands within something
+ * else comes last. None for a file that holds no text.
+ */
+async function declarationsIn(path: string, fd: number, most: number, pace: SearchPace): Promise<{ readonly shown: readonly string[]; readonly total: number } | undefined> {
+  const declaration = DECLARATIONS[path.slice(path.lastIndexOf('.') + 1)] ?? SCRIPT_DECLARATION;
+  const [outer, inner]: [Declared[], Declared[]] = [[], []];
   let [total, isFirst] = [0, true];
   for await (const { bytes, line, before } of textPieces(fd)) {
     if (isFirst && bytes.subarray(0, TOLD_BY_BYTES).includes(0)) return undefined;
@@ -42,14 +70,16 @@ async function declarationsIn(fd: number, most: number, pace: SearchPace): Promi
       // The line began in the piece before.
       if (i === 0 && before > 0) continue;
       const beginning = text.slice(0, LOOKED_AT).trim();
-      if (!DECLARATION.test(beginning)) continue;
+      if (!declaration.test(beginning)) continue;
       total += 1;
-      if (shown.length < most) shown.push(`  L${line + i}: ${shortTitle(beginning, LONGEST_SHOWN)}`);
+      const list = (text.startsWith(' ') || text.startsWith('\t')) && !EXPORTED.test(beginning) ? inner : outer;
+      if (list.length < most) list.push({ line: line + i, text: beginning });
       if (pace.isDue()) await pace.rest();
     }
     if (pace.isDue()) await pace.rest();
   }
-  return { shown, total };
+  const shown = [...outer, ...inner.slice(0, most - outer.length)].sort((a, b) => a.line - b.line);
+  return { shown: shown.map(({ line, text }) => `  L${line}: ${shortTitle(text, LONGEST_SHOWN)}`), total };
 }
 
 async function mapHere({ dir, offset = 0, maxFiles = FILES_AT_ONCE }: RepoMapInput, ctx: ToolExecutionContext): Promise<ToolRunOutput> {
@@ -74,10 +104,10 @@ async function mapHere({ dir, offset = 0, maxFiles = FILES_AT_ONCE }: RepoMapInp
     }
     try {
       if (await isSensitiveByLink(folder, path, fstatSync(fd), began)) return;
-      const found = await declarationsIn(fd, most, pace);
+      const found = await declarationsIn(path, fd, most, pace);
       const { shown = [], total: count = 0 } = found ?? {};
       if (count > shown.length) isCut = true;
-      const note = !found ? ' (holds no text)' : count > shown.length ? ` (the first ${shown.length} of ${count})` : '';
+      const note = !found ? ' (holds no text)' : count > shown.length ? ` (${shown.length} of ${count} shown)` : '';
       entries.push([shownIn(folder, path) + note, ...shown].join('\n'));
     } finally {
       closeSync(fd);

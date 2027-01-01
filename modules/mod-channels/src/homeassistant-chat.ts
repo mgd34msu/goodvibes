@@ -24,12 +24,10 @@ export interface HomeAssistantTurnResult {
   readonly reply: string;
 }
 
-export interface HomeAssistantSessionEntry {
-  readonly conversationId: string;
+interface Conversation {
   readonly deviceId: string;
   readonly area?: string | undefined;
   readonly lastActiveAt: number;
-  readonly turnCount: number;
 }
 
 const MAX_HA_SESSIONS = 500;
@@ -72,7 +70,7 @@ function pruneMap<T>(map: Map<string, T>, maxSize: number, ttlMs: number, nowMs:
 }
 
 export class HomeAssistantChatRuntime {
-  private readonly sessions = new Map<string, HomeAssistantSessionEntry>();
+  private readonly sessions = new Map<string, Conversation>();
   private readonly seenMessages = new Map<string, number>();
 
   constructor(
@@ -117,13 +115,7 @@ export class HomeAssistantChatRuntime {
     const text = input.text.trim();
     // Refresh Map insertion order on active turns so size-cap eviction removes least-recently-used sessions.
     this.sessions.delete(conversationId);
-    this.sessions.set(conversationId, {
-      conversationId,
-      deviceId,
-      ...(area ? { area } : {}),
-      lastActiveAt: nowMs,
-      turnCount: (existing?.turnCount ?? 0) + 1,
-    });
+    this.sessions.set(conversationId, { deviceId, ...(area ? { area } : {}), lastActiveAt: nowMs });
     this.prune(nowMs);
 
     let reply: string;
@@ -142,10 +134,5 @@ export class HomeAssistantChatRuntime {
     }
 
     return { conversationId, deduplicated: false, reply };
-  }
-
-  listSessions(): HomeAssistantSessionEntry[] {
-    this.prune(Date.now());
-    return [...this.sessions.values()];
   }
 }

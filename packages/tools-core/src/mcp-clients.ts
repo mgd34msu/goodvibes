@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import { fileSizeText, lastChars, readableErrorBody, unrefTimer, type McpLeftOutTool } from '@goodvibes/contracts';
+import { fileSizeText, lastChars, readableErrorBody, unrefTimer, withNulls, type McpLeftOutTool } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { endWholeProgram, markForProgram, type NotEnded } from '@goodvibes/driver-core';
 import { isLongNumber, parseJsonExactly, redactKnownValues, roundLongNumbers, secretValuesIn } from '@goodvibes/redaction';
@@ -139,6 +139,8 @@ export interface McpServerConfig {
   readonly pinStore?: McpToolPinStore | undefined;
   /** Optional elicitation handler; `{ elicitation: {} }` capability is advertised only when set. */
   readonly onElicitation?: ElicitationHandler | undefined;
+  /** The server asked with a form that can't be read, and was told why. */
+  readonly onUnreadableQuestion?: ((question: { readonly message: string; readonly requestedSchema: unknown }, why: string) => void) | undefined;
   /** The server says that its tools changed. */
   readonly onToolsChanged?: (() => void) | undefined;
   /** The server ended by itself, cannot be reached or no longer answers. */
@@ -296,9 +298,8 @@ function verifyToolPins(
 }
 
 async function handleServerInitiatedRequest(
-  serverId: string,
+  { id: serverId, onElicitation, onUnreadableQuestion }: McpServerConfig,
   msg: JsonRpcMessage,
-  onElicitation: ElicitationHandler | undefined,
   takenBack: AbortSignal,
 ): Promise<Record<string, unknown> | undefined> {
   if (msg.id === undefined || msg.id === null || typeof msg.method !== 'string') return undefined;
@@ -317,8 +318,11 @@ async function handleServerInitiatedRequest(
       error: { code: MCP_ERROR_CODES.METHOD_NOT_FOUND, message: 'Client does not support elicitation' },
     };
   }
-  const parsed = parseElicitationParams(isLongNumber(msg.id) ? msg.id.rawJSON : msg.id, serverId, roundLongNumbers(msg.params));
+  const params = roundLongNumbers(msg.params);
+  const parsed = parseElicitationParams(isLongNumber(msg.id) ? msg.id.rawJSON : msg.id, serverId, params);
   if (!parsed.ok) {
+    const { message, requestedSchema } = isPlainJsonObject(params) ? params : {};
+    onUnreadableQuestion?.({ message: typeof message === 'string' ? message : '', requestedSchema }, parsed.error);
     return {
       jsonrpc: '2.0',
       id: msg.id,
@@ -338,7 +342,7 @@ async function handleServerInitiatedRequest(
     return {
       jsonrpc: '2.0',
       id: msg.id,
-      result: { action: 'accept', content: validated.content },
+      result: { action: 'accept', content: withNulls({ mayBeNull: parsed.request.mayBeNull ?? [] }, validated.content) },
     };
   }
   return {
@@ -369,7 +373,7 @@ class ServerRequests {
     }
     const takenBack = new AbortController();
     this.open.set(key, takenBack);
-    void handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation, takenBack.signal)
+    void handleServerInitiatedRequest(this.config, msg, takenBack.signal)
       .catch((err: unknown) => ({
         jsonrpc: '2.0',
         id: msg.id,
@@ -1023,7 +1027,7 @@ function sendMcpHttpRequest(
     readonly headers: Record<string, string>;
     readonly body?: string | undefined;
     readonly signal?: AbortSignal | undefined;
-    /** A call hangs on it, for as long as that takes. */
+    /** A call hangs on it, or what the server has to say, for as long as that takes. */
     readonly isOpenEnded?: boolean | undefined;
   },
 ): Promise<Response> {
@@ -2426,6 +2430,8 @@ export class McpHttpClient extends McpClientBase {
     let consecutive = 0;
     let delayMs = 100;
     let lastEventId: string | undefined;
+    /** What the server said on the connection meanwhile went nowhere, for example while the computer slept. */
+    let wasLost = false;
     const reconnectTimestamps: number[] = [];
     const requests = new ServerRequests(this.config);
 
@@ -2446,6 +2452,7 @@ export class McpHttpClient extends McpClientBase {
               },
             ),
             signal: abort.signal,
+            isOpenEnded: true,
           }));
         } catch {
           break;
@@ -2461,6 +2468,10 @@ export class McpHttpClient extends McpClientBase {
           return;
         }
         this.standaloneSseStatus = 'open';
+        if (wasLost) {
+          wasLost = false;
+          this.reportChangedTools();
+        }
         const openedAt = Date.now();
         let receivedAnyEvent = false;
         let serverRetryMs: number | undefined;
@@ -2513,6 +2524,7 @@ export class McpHttpClient extends McpClientBase {
             this.checkIsAlive(0);
             return;
           }
+          wasLost = true;
         } finally {
           await reader.cancel().catch(() => {});
           reader.releaseLock();

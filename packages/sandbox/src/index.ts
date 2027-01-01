@@ -104,6 +104,7 @@ export {
 export {
   compileSafeRegex,
   SafeRegex,
+  fitsPattern,
   safeRegexOrWhy,
   type SafeRegexOptions,
 } from './safe-regex.ts';

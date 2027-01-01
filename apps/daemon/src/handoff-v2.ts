@@ -11,6 +11,7 @@ import {
   buildDefaultExportRedactionContext,
   getPrincipalRedactionContext,
   isRelayedHttpRequest,
+  isRemoteAccess,
   isRestrictedDevicePrincipal,
   relayStepUpVerifiedStorage,
   requestPrincipalStorage,
@@ -285,8 +286,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
     };
 
     const reqTransport = classifyRequestTransport(liveAuth);
-    const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
-    if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
+    if (isRemoteAccess(isRelayedHttpRequest(req.headers), reqTransport) && relayStepUpVerifiedStorage.getStore() !== true) {
       const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
         ?? req.headers.get('x-goodvibes-step-up-assertion')
         ?? undefined;

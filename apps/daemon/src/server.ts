@@ -40,6 +40,7 @@ import {
   CORE_MIGRATIONS,
   EventSink,
   followComputerZone,
+  importedHome,
   KernelWsHub,
   ModuleRegistry,
   noteAwaited,
@@ -96,8 +97,6 @@ import {
 import {
   McpToolPinStore,
   ToolRegistry,
-  type CodeIndexReindexScheduler,
-  type CodeIndexStore,
   type CoreToolDefinition,
 } from '@goodvibes/tools-core';
 import { pruneOrphanManagedWorktrees } from '@goodvibes/vcs-git';
@@ -152,6 +151,7 @@ import { commandFolder } from './session-command-cwd.ts';
 import { Connections, isOwnName, savedEndpoints } from './connections.ts';
 import { RENEWED_BY_ITSELF } from './persistent-credentials.ts';
 import { CopiedHomeState } from './cloned-install.ts';
+import { CodeIndexes } from './code-indexes.ts';
 import { DecisionModel } from './decision-model.ts';
 import { letGoOfFormerAccounts, takeOverSecretsOfNamedAccounts } from './legacy-account-migration.ts';
 import { FormerKeys } from './legacy-provider-key-migration.ts';
@@ -194,7 +194,7 @@ import { FailedModules, whyMissing } from './module-start-failures.ts';
 import { FinishedTurns } from './conversation-completion.ts';
 import { forgeAddresses } from './forge-addresses.ts';
 import { goBack, leaveEntryToVersionBefore } from './update-rollback.ts';
-import { getReadyForPages } from './http/loopback-uid.ts';
+import { getReadyForPages, isSignInByItselfOn } from './http/loopback-uid.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
 import { CheckpointLists } from './checkpoint-lists.ts';
 import { CutOffWork } from './interrupted-work-resume.ts';
@@ -700,6 +700,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       hostOf: (toolName, input) => tools.get(toolName)?.hostOf?.(input),
       needsUser: (toolName, input) => tools.get(toolName)?.needsUser?.(input) === true,
+      actsOn: (toolName, input) => tools.get(toolName)?.actsOn?.(input),
       onModelFailure: () => {
         if (!live.daemonStopped) cleanupRefs.auth?.broadcastCustomEvent({ type: 'list.updated', list: 'decisionModel' });
       },
@@ -970,10 +971,16 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       isCutOffByPause: (sessionId) => engine.isCutOffByPause(sessionId),
       hasOtherParty: (sessionId) => engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other',
     });
-    const codeIndexStores = new Map<string, CodeIndexStore>();
-    cleanupRefs.codeIndexStores = codeIndexStores;
-    const codeIndexSchedulers = new Map<string, CodeIndexReindexScheduler>();
-    cleanupRefs.codeIndexSchedulers = codeIndexSchedulers;
+    const codeIndexes = new CodeIndexes({
+      place: dbPath === ':memory:' ? undefined : join(dataDir, 'code-indexes'),
+      embeddingProvider: () => embeddings.resolveEmbeddingProvider(),
+      folders: () => [
+        ...sink.allProjects().map(({ path }) => path),
+        ...sink.listSessions().flatMap((chat) => [chat.worktreePath, ...sink.listSessionWorkspaces(chat.id).flatMap(({ path, worktreePath }) => [path, worktreePath])]),
+      ].flatMap((folder) => folder ?? []),
+      importedAt: importedHome(sink.db)?.at,
+    });
+    cleanupRefs.codeIndexes = codeIndexes;
     const mcpServersChanged = (): void => registry.listChanged('mcpServers');
     const mcpClients = new TellingMap<string, McpClientEntry>(mcpServersChanged);
     cleanupRefs.mcpClients = mcpClients;
@@ -1031,7 +1038,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       sink,
       secrets,
       live,
-      codeIndexStores,
+      codeIndexes,
     });
 
     const isSurfaceLeader = (surface: string): boolean => {
@@ -1104,6 +1111,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       sink,
       live,
       requireGitOsContainment,
+      codeIndexes,
     });
 
     const resolvePrimaryWorkspaceRoot = (): string => {
@@ -2004,8 +2012,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       delegatedChildSessions: provenance.delegatedChildSessions,
       delegationDepth: provenance.delegationDepth,
       triggerOriginSessions: provenance.triggerOriginSessions,
-      codeIndexStores,
-      codeIndexSchedulers,
+      codeIndexes,
       optInMap,
       moduleLifecycleLocks,
       sessionMutationLocks,
@@ -2026,7 +2033,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       reloadCalibrationIfDiskChanged,
       getProtectedContractWorktreePaths,
       computeDecisionDrift,
-      resolveEmbeddingProvider: embeddings.resolveEmbeddingProvider,
       refreshEmbeddingProviders: embeddings.refreshEmbeddingProviders,
       refreshEmbeddingProvidersAsync: embeddings.refreshEmbeddingProvidersAsync,
       updatePromptCacheWarming,
@@ -2308,9 +2314,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           activeWorktrees.add(canonicalizeWorktreePath(worktreePath));
         }
       }
+      const pruned: Promise<void>[] = [];
       for (const proj of sink.listProjects()) {
         if (existsSync(join(proj.path, '.git'))) {
-          void pruneOrphanManagedWorktrees(proj.path, activeWorktrees, {
+          pruned.push(pruneOrphanManagedWorktrees(proj.path, activeWorktrees, {
             deleteBranches: true,
             requireOsContainment: requireGitOsContainment,
           })
@@ -2321,9 +2328,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
                 );
               }
             })
-            .catch(() => {});
+            .catch(() => {}));
         }
       }
+      void Promise.all(pruned).then(() => codeIndexes.removeGone()).catch(() => {});
     }
     if (!options.checkStartOnly) {
       autoUpdater.start();
@@ -2461,8 +2469,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       drivers,
       mcpClients,
       disposeMcpReconnectTimers: mcpManager.disposeMcpReconnectTimers,
-      codeIndexSchedulers,
-      codeIndexStores,
+      codeIndexes,
       universalHttpMcp: httpRouter.universalHttpMcp,
       turnPipeline,
       registry,
@@ -2499,6 +2506,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       host,
       url: httpUrl,
       localUrl,
+      signsInByItself: isSignInByItselfOn(daemonCtx),
       wsUrl,
       token,
       dataDir,
@@ -2564,7 +2572,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 export { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD } from './boot-rollback.ts';
 export { NewerDataError, untilDataMayBeReadable } from './newer-version-data.ts';
 export { KEEPS_COPY } from './startup-status.ts';
-export { setUpAsInTerminal } from './daemon-cli.ts';
+export { howToSignIn, setUpAsInTerminal } from './daemon-cli.ts';
 export { dropConnection, isOwnName, storeConnection } from './connections.ts';
 export type { LastingPlace } from './persistent-credentials.ts';
 export { withMentionedFiles } from './file-mentions.ts';

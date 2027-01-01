@@ -13,7 +13,6 @@ import { askForVoices, PIECE_CHARS, speakWithBrowserVoices } from '../lib/voice/
 import { useCallNow } from '../lib/voice/call-state.ts';
 import { endAbandonedRecordings, holdRecording } from '../lib/voice/recording-pages.ts';
 import {
-  DEFAULT_WAKE_PHRASES,
   getStoredWakePhrase,
   isWakeEnabledInStorage,
   type WakeRuntimeState,
@@ -261,15 +260,12 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     }
     let disposed = false;
     let activeCtrl: { stop(): void } | null = null;
-    const phrases = wakePhrase.trim()
-      ? [wakePhrase.trim(), ...DEFAULT_WAKE_PHRASES]
-      : DEFAULT_WAKE_PHRASES;
     // A command follows its phrase at once, so what takes it is there before the phrase is
-    void Promise.all([loadPart(() => import('../lib/voice/wake-runtime.ts')), loadDictation()]).then(async ([{ WakeWordController }, { dictateFrom, heardCommand, isBetterRecorded }]) => {
+    void Promise.all([loadPart(() => import('../lib/voice/wake-runtime.ts')), loadDictation()]).then(async ([{ WakeWordController, wakePhrases }, { dictateFrom, heardCommand, isBetterRecorded }]) => {
       const isRecorded = await isBetterRecorded(client);
       if (disposed) return;
       const ctrl = new WakeWordController({
-        phrases,
+        phrases: wakePhrases(wakePhrase),
         language,
         onStateChange: (next, detail) => {
           if (disposed) return;

@@ -1,20 +1,19 @@
 import { existsSync, lstatSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import { StoppedError, type ModuleContext } from '@goodvibes/contracts';
+import { pluginSourceKind, StoppedError, type ModuleContext } from '@goodvibes/contracts';
 import { notInManagedPolicy, pluginsAllowedByManagedPolicy } from '@goodvibes/policy';
 import { doInSteps } from '@goodvibes/sandbox';
 import {
   archivedSignatureInSteps,
+  catalogByRules,
   computeEd25519SpkiFingerprint,
   fetchAndVerifyBundle,
   fetchCatalog,
   installInSteps,
-  isAddressForSsh,
   KNOWN_BUNDLE_TRUST_KINDS,
   listInstalledBundles,
   MAX_MANIFEST_BYTES,
-  parseMarketplaceIndex,
   PLUGIN_NAME_RE,
   planBundleActivation,
   PluginTrustStore,
@@ -25,11 +24,13 @@ import {
   SHA256_HEX_RE,
   signatureInSteps,
   snapshotInSteps,
+  TRUSTED_PUBLISHERS_SETTING,
   uninstallBundle,
   unpackInSteps,
   validateBundleManifest,
   validatePluginManifest,
   type BundleKind,
+  type CatalogRules,
   type GovernedMarketplaceIndex,
   type InstalledBundleReceipt,
   type PinnedBundleSource,
@@ -193,87 +194,16 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
     }
   };
 
-  const resolveCatalogVerifyPolicy = (opts?: {
-    readonly requireSigned?: boolean | undefined;
-    readonly trustedPublisherFingerprints?: readonly string[] | undefined;
-  }): {
-    readonly requireSigned: boolean;
-    readonly trustedPublisherFingerprints?: readonly string[] | undefined;
-  } => {
-    const locked = managedPolicy?.lockedSettings;
-    const requireSigned = locked?.['plugins.catalog.requireSigned'] === true || Boolean(opts?.requireSigned);
-
-    const lockedFingerprints = locked?.['plugins.catalog.trustedPublisherFingerprints'];
-    if (lockedFingerprints !== undefined) {
-      return { requireSigned, trustedPublisherFingerprints: lockedFingerprints };
-    }
-    if (opts?.trustedPublisherFingerprints !== undefined) {
-      return { requireSigned, trustedPublisherFingerprints: opts.trustedPublisherFingerprints };
-    }
-    const savedFingerprints = sink.getSetting<unknown>('plugins.catalog.trustedPublisherFingerprints', undefined);
-    if (Array.isArray(savedFingerprints)) {
-      const clean = savedFingerprints
-        .filter((v): v is string => typeof v === 'string')
-        .map((v) => v.trim())
-        .filter((v) => v.length > 0);
-      if (clean.length > 0) {
-        return { requireSigned, trustedPublisherFingerprints: clean };
-      }
-    }
-    return { requireSigned };
-  };
-
-  const readStoredCatalogSequences = (): Record<string, number> => {
-    const raw = sink.getSetting<unknown>(CATALOG_SEQUENCES_SETTING_KEY, {});
-    const out: Record<string, number> = {};
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-        if (typeof v === 'number' && Number.isInteger(v) && v >= 1) {
-          out[k] = v;
-        }
-      }
-    }
-    return out;
-  };
-
-  const parseAndRecordCatalog = (
-    rawParsed: unknown,
-    opts?: {
-      readonly requireSigned?: boolean | undefined;
-      readonly trustedPublisherFingerprints?: readonly string[] | undefined;
-      readonly minSequence?: number | undefined;
-    },
-  ): GovernedMarketplaceIndex => {
-    const verifyPolicy = resolveCatalogVerifyPolicy(opts);
-    const storedSeqs = readStoredCatalogSequences();
-    const peekCatalogId =
-      rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed)
-      && typeof (rawParsed as Record<string, unknown>)['catalogId'] === 'string'
-        ? ((rawParsed as Record<string, unknown>)['catalogId'] as string).trim()
-        : undefined;
-    const storedFloor = peekCatalogId ? (storedSeqs[peekCatalogId] ?? 0) : 0;
-    const callerFloor = opts?.minSequence ?? 0;
-    const effectiveMinSequence = Math.max(storedFloor, callerFloor);
-
-    const parsed = parseMarketplaceIndex(rawParsed, {
-      requireSigned: verifyPolicy.requireSigned,
-      ...(verifyPolicy.trustedPublisherFingerprints !== undefined
-        ? { trustedPublisherFingerprints: verifyPolicy.trustedPublisherFingerprints }
-        : {}),
-      ...(effectiveMinSequence > 0 ? { minSequence: effectiveMinSequence } : {}),
+  const parseAndRecordCatalog = (rawParsed: unknown, named: Pick<CatalogRules, 'requireSigned' | 'trustedPublishers' | 'minSequence'>): GovernedMarketplaceIndex => {
+    const { index, seen } = catalogByRules(rawParsed, {
+      ...named,
+      locked: managedPolicy?.lockedSettings,
+      savedPublishers: sink.getSetting<unknown>(TRUSTED_PUBLISHERS_SETTING, undefined),
+      seen: sink.getSetting<unknown>(CATALOG_SEQUENCES_SETTING_KEY, {}),
       nowMs: daemon.clockNow(),
     });
-
-    if (parsed.version === 2) {
-      const prev = storedSeqs[parsed.catalogId] ?? 0;
-      if (parsed.sequence > prev) {
-        sink.setSetting(CATALOG_SEQUENCES_SETTING_KEY, {
-          ...storedSeqs,
-          [parsed.catalogId]: parsed.sequence,
-        });
-      }
-    }
-    return parsed;
+    if (seen) sink.setSetting(CATALOG_SEQUENCES_SETTING_KEY, seen);
+    return index;
   };
 
   // 1. plugins.bundles.list
@@ -350,7 +280,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
 
       const index = parseAndRecordCatalog(rawParsed, {
         requireSigned: p.requireSigned,
-        trustedPublisherFingerprints: p.trustedPublisherFingerprints,
+        trustedPublishers: p.trustedPublisherFingerprints,
         minSequence: p.minSequence,
       });
 
@@ -419,7 +349,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       if (p.catalogIndex !== undefined) {
         const verifiedCatalog = parseAndRecordCatalog(p.catalogIndex, {
           requireSigned: true,
-          trustedPublisherFingerprints: p.trustedPublisherFingerprints,
+          trustedPublishers: p.trustedPublisherFingerprints,
         });
         const targetSha = (p.source?.sha256 ?? p.sha256)?.trim().toLowerCase();
         const entry = verifiedCatalog.bundles.find((b) => {
@@ -448,9 +378,8 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
         if (!loc || !sha || !SHA256_HEX_RE.test(sha)) {
           throw new Error('plugins.bundles.install requires a pinned source with location and 64-hex sha256 (or a verified catalogIndex + bundleId).');
         }
-        const inferredKind: 'file' | 'url' | 'git' = p.kind ?? (p.ref || isAddressForSsh(loc) ? 'git' : /^https?:\/\//i.test(loc) ? 'url' : 'file');
         resolvedSource = {
-          kind: inferredKind,
+          kind: p.kind ?? pluginSourceKind(loc, p.ref),
           location: loc,
           sha256: sha,
           ...(p.ref !== undefined ? { ref: p.ref } : {}),

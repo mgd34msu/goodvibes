@@ -33,7 +33,6 @@ import type {
 } from './daemon-context.ts';
 import {
   isAllowedDecisionSecretKey,
-  isAllowedEmbeddingsSecretKey,
 } from './judgment-wiring.ts';
 import { isChoice, type OwnChoices } from './machine-local-settings.ts';
 import { bringAgentModels } from './agent-models.ts';
@@ -777,18 +776,6 @@ export function createDaemonAuthoritySync(deps: {
               continue;
             }
           } catch {
-            continue;
-          }
-        }
-
-        if (entry.path === 'decision.secretKey' && !entry.deleted) {
-          if (typeof entry.value !== 'string' || !isAllowedDecisionSecretKey(entry.value)) {
-            continue;
-          }
-        }
-
-        if (entry.path === 'embeddings.secretKey' && !entry.deleted) {
-          if (typeof entry.value !== 'string' || !isAllowedEmbeddingsSecretKey(entry.value)) {
             continue;
           }
         }

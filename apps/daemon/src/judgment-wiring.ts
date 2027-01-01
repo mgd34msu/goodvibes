@@ -67,8 +67,7 @@ const ALLOWED_PROVIDER_API_KEY_NAMES: ReadonlySet<string> = (() => {
 const SAFE_SECRET_KEY_SYNTAX_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
 /**
- * Strict allowlist for secret key names referenced by `decision.fallbacks[].secretKey` or
- * `decision.secretKey`. Permits ONLY decision/judgment-scoped keys and built-in LLM provider
+ * Strict allowlist for secret key names referenced by `decision.fallbacks[].secretKey`. Permits ONLY decision/judgment-scoped keys and built-in LLM provider
  * API key names, strictly blocking non-LLM/vault-private keys (`payments.*`,
  * `OP_SERVICE_ACCOUNT_TOKEN`, `peer.*`, `cloudflare.*`, `email.*`, `cluster.*`, raw URI refs).
  */
@@ -82,19 +81,6 @@ export function isAllowedDecisionSecretKey(rawKey: string): boolean {
     return true;
   }
   return ALLOWED_PROVIDER_API_KEY_NAMES.has(trimmed);
-}
-
-/**
- * Strict allowlist for `embeddings.secretKey`: permits `embeddings.*` / `EMBEDDINGS_*` plus
- * decision/LLM provider API keys, rejecting all unrelated vault-private secrets.
- */
-export function isAllowedEmbeddingsSecretKey(rawKey: string): boolean {
-  const trimmed = rawKey.trim();
-  if (!trimmed || !SAFE_SECRET_KEY_SYNTAX_RE.test(trimmed)) return false;
-  const lower = trimmed.toLowerCase();
-  if (lower === '__proto__' || lower === 'constructor' || lower === 'prototype') return false;
-  if (lower.startsWith('embeddings.') || trimmed.startsWith('EMBEDDINGS_')) return true;
-  return isAllowedDecisionSecretKey(trimmed);
 }
 
 export function decisionTimeoutMs(sink: EventSink): number {

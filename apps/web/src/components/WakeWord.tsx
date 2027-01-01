@@ -6,10 +6,9 @@ import {
   setWakeSettingsInStorage,
 } from '../lib/voice/wake-settings.ts';
 
-export function WakeWord({ writer, onSwitched, onNotify }: {
+export function WakeWord({ writer, onNotify }: {
   /** What writes down the message after the wake word. */
   readonly writer: string;
-  readonly onSwitched?: ((isOn: boolean) => void) | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
   const [isOn, setIsOn] = useState<boolean>(isWakeEnabledInStorage);
@@ -28,7 +27,6 @@ export function WakeWord({ writer, onSwitched, onNotify }: {
             const next = e.target.checked;
             setIsOn(next);
             setWakeSettingsInStorage(next, phrase);
-            onSwitched?.(next);
           }}
         />
         Listen for the wake word in this browser

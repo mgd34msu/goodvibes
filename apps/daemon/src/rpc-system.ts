@@ -77,7 +77,7 @@ import { DECISION_KEYS_SETTING } from './decision-model.ts';
 import { requestForDevice } from './device-requests.ts';
 import { findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
 import { isStepUpScope, resolveEffectiveStepUpScope } from './http/shared.ts';
-import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
+import { isAllowedDecisionSecretKey } from './judgment-wiring.ts';
 import { whyUnknownSetting } from './setting-names.ts';
 import { LentDeviceSchema } from './agent-device-grants.ts';
 import { lateAnswerLine, OTHER_DEVICE_ASKED } from './phone-command-store.ts';
@@ -1232,20 +1232,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
               );
             }
           }
-        }
-      }
-      if (p.key === 'decision.secretKey') {
-        if (typeof p.value !== 'string' || !isAllowedDecisionSecretKey(p.value)) {
-          throw new Error(
-            `Disallowed decision.secretKey "${String(p.value)}": only decision/judgment and built-in LLM provider API keys are permitted`,
-          );
-        }
-      }
-      if (p.key === 'embeddings.secretKey') {
-        if (typeof p.value !== 'string' || !isAllowedEmbeddingsSecretKey(p.value)) {
-          throw new Error(
-            `Disallowed embeddings.secretKey "${String(p.value)}": only embeddings/decision/LLM provider API keys are permitted`,
-          );
         }
       }
       if (p.key === 'autonomy.level') {

@@ -252,7 +252,6 @@ export function VoiceSettings({ client, call, isConnected, onNotify, drivers }: 
       </div>
       <WakeWord
         writer={writer ? speechServiceName(writer, known) : 'A speech service from above'}
-        onSwitched={(isOn) => void call('settings.set', { key: 'voice.wake.enabled', value: isOn }).catch(() => {})}
         onNotify={onNotify}
       />
     </div>

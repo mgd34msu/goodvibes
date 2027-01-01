@@ -199,8 +199,7 @@ export class DecisionModel {
   dropFormerKeys(): void {
     const known = this.known();
     if (known.copied.length === 0) return;
-    const isNamed = (name: string): boolean => this.text('embeddings.secretKey') === name
-      || storedFallbacks(this.sink).some((stored) => textOf(stored['secretKey']) === name);
+    const isNamed = (name: string): boolean => storedFallbacks(this.sink).some((stored) => textOf(stored['secretKey']) === name);
     const done = known.copied.filter((name) => !isNamed(name));
     for (const name of done) this.secrets.delete(name);
     this.remember({ ...known, copied: known.copied.filter((name) => !done.includes(name)) });

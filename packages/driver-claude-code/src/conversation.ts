@@ -763,6 +763,7 @@ export class ClaudeConversation implements DriverSession {
       systemPrompt: { type: 'preset', preset: 'claude_code', append },
       ...claudeRequestHandlers({
         isNonOwnerSession,
+        cwd: session.cwd,
         isFullAccess: () => running.mode === 'bypassPermissions',
         sessionAnswers: this.sessionAnswers,
         open: (withdrawn, isHelpers) => this.openRequest(running, withdrawn, isHelpers),

@@ -6,10 +6,11 @@
  * that when the program was ended in the middle. If it isn't found any more, the session says so, and both contents stay there.
  */
 import { randomUUID } from 'node:crypto';
-import { fileSizeText, MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
+import { fileSizeText, MAX_ATTACHMENT_BYTES, type CallAhead } from '@goodvibes/contracts';
 import {
   ChangedMeanwhile,
   changeFile,
+  lookAtChange,
   NotChanged,
   paceProgress,
   whyTooLarge,
@@ -683,14 +684,14 @@ CHANGERS = {
 export type ChangeMethod = 'change_piece' | 'change_put' | 'change_save' | 'change_drop';
 
 /** What the program there needs to begin a change: not what it is, except for a small file, which it can make at once if it isn't there. */
-export function readyChange({ path, calledAs, asksBehindLinks, alsoCalled, change, content }: Record<string, unknown>): Record<string, unknown> {
+export function readyChange({ path, calledAs, asksBehindLinks, alsoCalled, change, content, isOnlyLooking }: Record<string, unknown>): Record<string, unknown> {
   const opened = { path, calledAs, asksBehindLinks, alsoCalled, change, length: SMALLEST_PIECE };
   if (typeof content !== 'string') return opened;
   return {
     ...opened,
     // No character has more than three bytes, and when so many more characters go than come, that isn't shown.
     seenUpTo: 3 * (MAX_ATTACHMENT_BYTES + content.length),
-    ...(content.length <= SMALLEST_PIECE ? { data: Buffer.from(content).toString('base64') } : {}),
+    ...(!isOnlyLooking && content.length <= SMALLEST_PIECE ? { data: Buffer.from(content).toString('base64') } : {}),
   };
 }
 
@@ -711,14 +712,18 @@ interface OpenedThere extends Partial<Pick<FoundFile, 'head' | 'sizeBytes' | 'st
   readonly isUnseen?: boolean | undefined;
 }
 
-type RemoteChanger = (change: FileChange, ctx: Pick<ToolExecutionContext, 'signal' | 'onProgress' | 'judgmentPort'>, judged: JudgedCall) => Promise<ToolRunOutput>;
+export type LookingContext = Pick<ToolExecutionContext, 'signal' | 'judgmentPort'>;
+
+interface RemoteChanger {
+  readonly make: (change: FileChange, ctx: LookingContext & Pick<ToolExecutionContext, 'onProgress'>, judged: JudgedCall) => Promise<ToolRunOutput>;
+  /** What a change would make of the file there. Nothing is saved. */
+  readonly lookAt: (change: FileChange, ctx: LookingContext, judged: JudgedCall) => Promise<CallAhead>;
+}
 
 export function createRemoteChanger({ begin, goOn, destination, kept }: ChangesThere): RemoteChanger {
-  return async (change, ctx, judged) => {
-    const { signal, onProgress } = ctx;
+  const opener = (change: FileChange, signal: AbortSignal, judged: JudgedCall, progress: ReturnType<typeof paceProgress> | undefined, isOnlyLooking = false) => {
     const { path } = change.input;
     const isOverwriting = change.tool === 'write';
-    const progress = onProgress && paceProgress(onProgress);
     /** `mayBeDone`: when the answer is missing, it may have been saved nevertheless. */
     const answerOf = async (answer: Promise<unknown>, mayBeDone: boolean): Promise<unknown> => {
       try {
@@ -730,7 +735,7 @@ export function createRemoteChanger({ begin, goOn, destination, kept }: ChangesT
       }
     };
 
-    const open = async (isLastTry: boolean): Promise<FileToChange> => {
+    return async (isLastTry: boolean): Promise<FileToChange> => {
       const id = randomUUID();
       const goOnWith = (method: ChangeMethod, params: Record<string, unknown>): Promise<unknown> =>
         answerOf(goOn(method, { ...params, change: id }, signal), method === 'change_save');
@@ -772,7 +777,10 @@ export function createRemoteChanger({ begin, goOn, destination, kept }: ChangesT
       };
       try {
         const { answer } = await throughLinks(
-          (params) => answerOf(begin(change.tool, { ...change.input, ...params, change: id }, signal), isOverwriting && change.input.content.length <= SMALLEST_PIECE),
+          (params) => answerOf(
+            begin(change.tool, { ...change.input, ...params, change: id, isOnlyLooking }, signal),
+            !isOnlyLooking && isOverwriting && change.input.content.length <= SMALLEST_PIECE,
+          ),
           { path }, judged,
         );
         const opened = answer as OpenedThere;
@@ -783,13 +791,27 @@ export function createRemoteChanger({ begin, goOn, destination, kept }: ChangesT
         throw err instanceof WrittenMeanwhile ? new ChangedMeanwhile(path) : err;
       }
     };
-    try {
-      return await changeFile(change, { open }, ctx);
-    } catch (err) {
-      if (signal.aborted) throw err;
-      return { ok: false, output: '', error: err instanceof Error ? err.message : String(err) };
-    } finally {
-      progress?.end();
-    }
+  };
+  return {
+    make: async (change, ctx, judged) => {
+      const { signal, onProgress } = ctx;
+      const progress = onProgress && paceProgress(onProgress);
+      try {
+        return await changeFile(change, { open: opener(change, signal, judged, progress) }, ctx);
+      } catch (err) {
+        if (signal.aborted) throw err;
+        return { ok: false, output: '', error: err instanceof Error ? err.message : String(err) };
+      } finally {
+        progress?.end();
+      }
+    },
+    lookAt: async (change, ctx, judged) => {
+      try {
+        return await lookAtChange(change, () => opener(change, ctx.signal, judged, undefined, true)(false), ctx);
+      } catch (err) {
+        if (ctx.signal.aborted) throw err;
+        return { whyNot: err instanceof Error ? err.message : String(err) };
+      }
+    },
   };
 }

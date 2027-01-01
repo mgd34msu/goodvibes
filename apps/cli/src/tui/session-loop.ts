@@ -1,6 +1,6 @@
 import { StringDecoder } from 'node:string_decoder';
 import {
-  approvalsIn,
+  chatOfCard,
   DeviceRemovedError,
   heldLevelText,
   isUnknownMethod,
@@ -108,7 +108,7 @@ import type { CommandView } from '../shell-command-runner.ts';
 import { answerSoon, failureText } from '../command-failure-text.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { sendCardAnswer } from './approval-answer.ts';
-import { approvalDetailLines, approvalKeysText } from './approval-details.ts';
+import { approvalDetailLines, approvalKeysText, changeRowInColour } from './approval-details.ts';
 import {
   draftOfSent, FILES_NOT_KEPT, foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft,
 } from './composer.ts';
@@ -227,6 +227,8 @@ import {
   mapRpcModelToEntry,
   modelListsOf,
   noteAsked,
+  putCardAway,
+  shownCard,
   openQuestionCard,
   pluginQuestions,
   readSafeSavedBookmarkFile,
@@ -623,6 +625,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   const openApprovalDetailModal = (approval: ApprovalRecord): void => {
     if (tui.closed) return;
+    const isOfOther = approval.id === tui.openedCardId;
     tui.keybindings.cancelLeader();
     tui.modalGen += 1;
     cancelActiveOAuthIfAny();
@@ -640,9 +643,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       selectedIndex: 0,
       approvalId: approval.id,
       bodyLines: [
-        ...approvalDetailLines(approval),
+        ...approvalDetailLines(approval, changeRowInColour(getTuiTheme(tui)), isOfOther ? chatOfCard(approval, tui.client.getState().sessions) : undefined),
         '',
-        approval.questions?.length ? 'Esc or Enter goes back to the question.' : `${approvalKeysText(approval)}. Esc or Enter goes back.`,
+        approval.questions?.length ? 'Esc or Enter goes back to the question.' : `${approvalKeysText(approval, isOfOther)}. Esc or Enter goes back.`,
       ],
     };
     renderNow();
@@ -2342,9 +2345,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.sessionSwitchGen += 1;
       tui.modalGen += 1;
       if (id !== tui.activeSessionId) {
+        putCardAway(tui);
         keepSessionView(tui);
         leaveSecretField(tui);
       }
+      tui.openedCardId = tui.leftCardId = undefined;
       tui.activeSessionId = id;
       refreshCanAnswer(tui, { renderNow });
       tui.openedFrom.length = 0;
@@ -2446,6 +2451,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.shownApprovalId === approvalId ? tui.shownApprovalAt : 0,
     getVisibleApprovalId: (): string | undefined =>
       pluginQuestions(tui).length === 0 ? tui.compositor.getLastFrame()?.visibleApprovalId : undefined,
+    getCard: (): ApprovalRecord | undefined => shownCard(tui),
     refreshTools: async (): Promise<void> => {
       const hostGen = tui.hostGen;
       const res = await tui.client.call<{ tools?: unknown[] }>('tools.list', { sessionId: tui.activeSessionId }).catch(() => null);
@@ -2476,6 +2482,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.dateReminders.clear();
       tui.assistant.clear();
       tui.openBrowsers.clear();
+      tui.openedCardId = tui.leftCardId = undefined;
       tui.resolvingApprovalIds.clear();
       tui.shownApprovalId = undefined;
       tui.shownApprovalAt = 0;
@@ -3162,7 +3169,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (isSent) followMessage(line, draft ?? foldDraft(trimmed));
     const kindOf = (): LineKind => {
       if (isShellCommand) return 'command';
-      const isAnswer = /^[yawAn]$/.test(trimmed) && approvalsIn(tui.client.getState().approvals, line.sessionId).length > 0;
+      const isAnswer = /^[yawAn]$/.test(trimmed) && shownCard(tui) !== undefined;
       return isMessage && !isAnswer ? 'after-commands' : 'at-once';
     };
     renderNow();

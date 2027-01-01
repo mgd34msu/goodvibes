@@ -54,6 +54,7 @@ export * from './stop-target.ts';
 export * from './deleted-chats.ts';
 export { DeviceRemovedError } from './device-removed.ts';
 export * from './approval-choices.ts';
+export * from './approval-change.ts';
 export * from './mobile-adapter.ts';
 export * from './mail-oauth-fields.ts';
 export * from './calendar.ts';

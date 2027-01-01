@@ -24,8 +24,8 @@ import {
   type ToolRunOutput,
   type WriteInput,
 } from '@goodvibes/tools-core';
-import { lastChars, unrefTimer } from '@goodvibes/contracts';
-import { createRemoteChanger, PYTHON_SSH_CHANGES, readyChange, type ChangeMethod } from './ssh-file-edits.ts';
+import { lastChars, unrefTimer, type CallAhead } from '@goodvibes/contracts';
+import { createRemoteChanger, PYTHON_SSH_CHANGES, readyChange, type ChangeMethod, type LookingContext } from './ssh-file-edits.ts';
 import { createRemoteReader, keepFile, placeThere, PYTHON_SSH_FILES, type JudgedCall, type PlaceThere } from './ssh-files.ts';
 import {
   LostLineError,
@@ -897,13 +897,18 @@ export function installSshToolOverrides(
   const wrapFileTool = <Input = Record<string, unknown>>(
     name: string,
     handler: (input: Input, judged: JudgedCall, ctx: ToolExecutionContext) => Promise<ToolRunOutput>,
-    { pathOf = namedPath, ...differs }: { readonly pathOf?: (input: unknown) => string; readonly description?: string } = {},
+    { pathOf = namedPath, lookAt, ...differs }: {
+      readonly pathOf?: (input: unknown) => string;
+      readonly description?: string;
+      /** What the call would change there. */
+      readonly lookAt?: (input: Input, judged: JudgedCall, ctx: LookingContext) => Promise<CallAhead>;
+    } = {},
   ): void => {
     const existing = registry.get(name);
     if (!existing) return;
     const describe = (input: unknown, ctx: ToolActivityContext | undefined, there: PlaceThere | undefined): ReturnType<CoreToolDefinition['describeActivity']> => {
       const said = existing.describeActivity(input, { ...ctx, placeOf: () => there?.place });
-      return there ? { ...said, targetPaths: [...(said.targetPaths ?? []), ...pathsOf(there)], placesThere: there.placesThere, whyNot: () => there.why } : said;
+      return there ? { ...said, targetPaths: [...(said.targetPaths ?? []), ...pathsOf(there)], placesThere: there.placesThere } : said;
     };
     wrapTool<Input>(name, async (input, _signal, ctx) => {
       const path = pathOf(input);
@@ -936,7 +941,26 @@ export function installSshToolOverrides(
         if (!path || (places.has(path) && places.get(path)?.why === undefined) || (existing.riskClass === 'read' && !await isAskedAbout(name, path))) return;
         places.set(path, await sshClient.placeOf(path, signal));
       },
-      describeActivity: (input, ctx) => describe(input, ctx, places.get(pathOf(input))),
+      describeActivity: (input, ctx) => {
+        const path = pathOf(input);
+        const there = places.get(path);
+        return {
+          ...describe(input, ctx, there),
+          lookAhead: async (signal) => {
+            if (there?.why !== undefined) return { whyNot: there.why };
+            // It can lead somewhere else by now. The call itself has that judged.
+            let isMoved = false;
+            const ahead = await lookAt?.(input as Input, {
+              known: there,
+              found: async (now) => {
+                isMoved = now !== undefined && !pathsOf(now).every((one) => there !== undefined && pathsOf(there).includes(one));
+                if (isMoved) throw new Error(`"${path}" leads somewhere else now.`);
+              },
+            }, { judgmentPort: ctx?.judgmentPort, signal: signal ?? new AbortController().signal });
+            return (isMoved ? undefined : ahead) ?? {};
+          },
+        };
+      },
     });
   };
 
@@ -990,11 +1014,16 @@ export function installSshToolOverrides(
     destination: sshClient.target.destination,
     kept,
   });
-  wrapFileTool<WriteInput>('write', async (input, judged, ctx) => overSsh(await changeThere({ tool: 'write', input }, ctx, judged)), {
+  wrapFileTool<WriteInput>('write', async (input, judged, ctx) => overSsh(await changeThere.make({ tool: 'write', input }, ctx, judged)), {
     description: 'Create or overwrite a file inside the workspace.',
+    lookAt: (input, judged, ctx) => changeThere.lookAt({ tool: 'write', input }, ctx, judged),
   });
-  wrapFileTool<EditInput>('edit', async (input, judged, ctx) => overSsh(await changeThere({ tool: 'edit', input }, ctx, judged)));
-  wrapFileTool<MultiEditInput>('multi_edit', async (input, judged, ctx) => overSsh(await changeThere({ tool: 'multi_edit', input }, ctx, judged)));
+  wrapFileTool<EditInput>('edit', async (input, judged, ctx) => overSsh(await changeThere.make({ tool: 'edit', input }, ctx, judged)), {
+    lookAt: (input, judged, ctx) => changeThere.lookAt({ tool: 'edit', input }, ctx, judged),
+  });
+  wrapFileTool<MultiEditInput>('multi_edit', async (input, judged, ctx) => overSsh(await changeThere.make({ tool: 'multi_edit', input }, ctx, judged)), {
+    lookAt: (input, judged, ctx) => changeThere.lookAt({ tool: 'multi_edit', input }, ctx, judged),
+  });
 
   wrapTool('exec', async (input, signal) => {
     const cwd = typeof input['cwd'] === 'string' && input['cwd'].trim() ? input['cwd'] : '.';

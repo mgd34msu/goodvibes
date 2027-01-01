@@ -11,7 +11,7 @@ import {
   type DriverTurnUsage,
 } from '@goodvibes/driver-core';
 import { codexErrorText } from './app-server.ts';
-import { codexChangedFiles } from './approval-card.ts';
+import { codexFileChange, type CodexFileChange } from './approval-card.ts';
 import { record, words, type Fields } from './fields.ts';
 import { codexItemLabel, codexItemResult, isCodexWorkItem } from './tool-display.ts';
 import { isCodexLimitError, type CodexAccountLimits } from './usage-limits.ts';
@@ -28,7 +28,7 @@ export class CodexTurn {
   /** Aborted when the turn ends or is being stopped: its cards close. */
   readonly over = new AbortController();
   /** The files of each change by its item: the request to make it does not name them. */
-  readonly changedFiles = new Map<string, string>();
+  readonly changedFiles = new Map<string, CodexFileChange>();
   readonly result: Promise<DriverTurnResult>;
   /** Resolves when Codex has given the turn its id, without which it cannot be stopped. */
   readonly named: Promise<void>;
@@ -140,8 +140,8 @@ export class CodexTurn {
 
   /** The files of a change that has begun, in this thread or a helper's. */
   noteChangedFiles(item: Fields): void {
-    const files = item['type'] === 'fileChange' ? codexChangedFiles(item) : undefined;
-    if (files) this.changedFiles.set(String(item['id']), files);
+    const change = item['type'] === 'fileChange' ? codexFileChange(item, this.cwd) : undefined;
+    if (change) this.changedFiles.set(String(item['id']), change);
   }
 
   note(method: string, params: Fields): void {

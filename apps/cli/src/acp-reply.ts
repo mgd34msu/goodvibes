@@ -1,8 +1,10 @@
 import { approvalChoices, isNotReached, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
-import type { ApprovalRecord, EventEnvelope, SessionEvent } from '@goodvibes/contracts';
+import { resolve } from 'node:path';
+import { parseDiffLines, type ApprovalChange, type ApprovalRecord, type EventEnvelope, type SessionEvent } from '@goodvibes/contracts';
 import { ANSWER_BEGINS_ANEW, GivenText, type GivenPiece } from '@goodvibes/contracts/partial-answer-text';
 import type { TurnOutcome } from '@goodvibes/contracts/chunked-rpc';
-import type { AcpHostTurnHandler, AcpPromptOutcome } from '@goodvibes/driver-acp';
+import type { AcpHostFileChange, AcpHostTurnHandler, AcpPromptOutcome } from '@goodvibes/driver-acp';
+import { folderOfSession } from './session-folder.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
 
 type RunPrompt = Parameters<AcpHostTurnHandler['runPrompt']>;
@@ -20,6 +22,21 @@ const STOPS_WITHIN_MS = 1500;
 const LOST = 'The connection to GoodVibes was lost during this reply.';
 const WAITS_FOR_CONNECTION = '\n\nThere is no connection to GoodVibes. This goes on once it is back.\n\n';
 const CUT_OFF = 'GoodVibes was restarted during this reply, and the reply does not go on by itself. Send a message and the agent goes on.';
+
+/** What a change takes out and puts in, place by place, as an editor shows it. */
+function changedTexts({ text, path }: ApprovalChange, cwd: string): AcpHostFileChange[] {
+  const places: { path: string; readonly before: string[]; readonly after: string[] }[] = [];
+  let file = path ?? '';
+  for (const { kind, text: line } of parseDiffLines(text.split('\n'))) {
+    if (kind === 'file') file = line;
+    else if (kind === 'hunk') places.push({ path: resolve(cwd, file), before: [], after: [] });
+    else {
+      if (kind !== 'added') places.at(-1)?.before.push(line);
+      if (kind !== 'removed') places.at(-1)?.after.push(line);
+    }
+  }
+  return places.map(({ path: where, before, after }) => ({ path: where, oldText: before.join('\n'), newText: after.join('\n') }));
+}
 
 /**
  * One message from an editor, and the reply to it. The chat may work for the web app or another client too: only what
@@ -295,13 +312,13 @@ export class AcpReply {
         return;
       case 'turn.tool_result':
         if (this.isAnswered) return;
-        this.running.delete(event.callId);
         editor.onToolUpdate?.({
           callId: event.callId,
-          title: event.detail ?? event.callId,
+          title: this.running.get(event.callId) ?? event.detail ?? event.callId,
           status: event.status === 'done' ? 'completed' : 'failed',
           ...(event.error ? { error: event.error } : {}),
         });
+        this.running.delete(event.callId);
         return;
       case 'turn.completed':
         this.giveRest(event.assistantMessageId, event.content);
@@ -387,6 +404,7 @@ export class AcpReply {
       ...asked,
       kind,
       ...(card.detail ? { rawInput: isCommand ? { command: card.detail } : { detail: card.detail } } : {}),
+      ...(card.change ? { changes: changedTexts(card.change, folderOfSession(this.client, card.sessionId, process.cwd())) } : {}),
       scopes: approvalChoices(card),
     }) ?? { approved: false, scope: 'once' as const };
     await this.client.call('approval.resolve', {

@@ -1125,7 +1125,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const parsed = readToolInput(tool.inputSchema, repaired.args);
     const { additionalWorkspaceRoots } = ctx;
     const desc = await call.begin(tool, () =>
-      tool.describeActivity(parsed, { sessionId: ctx.sessionId, workspaceRoot: ctx.workspaceRoot, additionalWorkspaceRoots }));
+      tool.describeActivity(parsed, { ...ctx, additionalWorkspaceRoots }));
     const sess = sink.getSession(ctx.sessionId);
     const rawInputObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
@@ -1161,9 +1161,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ...(desc.targetPaths !== undefined ? { targetPaths: desc.targetPaths } : {}),
       placesThere: desc.placesThere,
       temporaryFolders: desc.temporaryFolders,
-      whyNot: desc.whyNot,
+      lookAhead: desc.lookAhead,
       rawInput: rawInputObj,
-      describe: (input) => describeCall(tool, input, { sessionId: ctx.sessionId, workspaceRoot: ctx.workspaceRoot, additionalWorkspaceRoots, signal: ctx.signal }),
+      describe: (input) => describeCall(tool, input, { ...ctx, additionalWorkspaceRoots }),
       ownsItsInput: tool.ownsItsInput,
       rawCommandUnverifiable: unverifiable,
       ...(party ? { turnInputParty: party } : {}),
@@ -1179,7 +1179,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     };
     const gate = await call.judged((cardTurn) => engine.gateToolAction({ ...asked, cardTurn }));
     if (!gate.allowed) {
-      throw new Error(gate.deniedByUser ? deniedByUser(`"${tool.name}"`, gate.deniedWhy) : `${what} "${tool.name}" blocked by policy: ${gate.reason}`);
+      throw new Error(gate.deniedByUser ? deniedByUser(`"${tool.name}"`, gate.deniedWhy)
+        : gate.cannotWork ? gate.reason : `${what} "${tool.name}" blocked by policy: ${gate.reason}`);
     }
     const effectiveArgs = gate.updatedInput
       ? readToolInput(tool.inputSchema, gate.updatedInput)
@@ -1218,7 +1219,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         judged: {
           targetPaths: desc.targetPaths ?? [],
           again: ({ label, ...found }) => call.judged(
-            (cardTurn) => engine.gateToolAction({ ...asked, rawInput: called.input, describe: undefined, whyNot: undefined, summary: label, ...found, cardTurn }),
+            (cardTurn) => engine.gateToolAction({ ...asked, rawInput: called.input, describe: undefined, lookAhead: undefined, summary: label, ...found, cardTurn }),
           ),
         },
         ...(requireOsContainment ? { requireOsContainment: true } : {}),
@@ -2350,6 +2351,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 summary: req.summary,
                 detail,
                 detailKind,
+                change: req.change,
                 folder: req.folder,
                 reason: req.reason,
                 ...(req.questions ? {} : { takesWhy }),
@@ -2411,7 +2413,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               targetPaths: mergedTargetPaths.length > 0 ? mergedTargetPaths : req.targetPaths,
               placesThere: req.placesThere,
               temporaryFolders: req.temporaryFolders,
-              whyNot: req.whyNot,
+              lookAhead: req.lookAhead,
               rawInput: effectiveRawInput,
               describe: req.describe && (async (rawInput) => {
                 const described = await req.describe?.(rawInput);
@@ -2446,6 +2448,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               scope: driver.id === 'native' ? decision.scope : ('once' as const),
               ...(decision.reason ? { reason: decision.reason } : {}),
               ...(decision.deniedByUser ? { deniedByUser: true as const, deniedWhy: decision.deniedWhy } : {}),
+              ...(decision.cannotWork ? { cannotWork: true as const } : {}),
               ...(decision.confirmedByUser ? { confirmedByUser: true as const } : {}),
               ...(decision.updatedInput ? { updatedInput: decision.updatedInput } : {}),
               ...(decision.additionalContext ? { additionalContext: decision.additionalContext } : {}),
@@ -3397,7 +3400,15 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     noteToolBegun(sess.id, 0);
     if (isAnsweredStep(context)) markAnsweredByUser(sess.id);
     const wfWsCtx = daemon.execution?.getSessionWorkspaceContext(sess.id);
-    const desc = tool.describeActivity(parsed, { sessionId: sess.id, workspaceRoot: startFolder, additionalWorkspaceRoots: wfWsCtx?.additionalWorkspaceRoots });
+    const activityContext = {
+      sessionId: sess.id,
+      workspaceRoot: startFolder,
+      additionalWorkspaceRoots: wfWsCtx?.additionalWorkspaceRoots,
+      readOnlyWorkspaceRoots: wfWsCtx?.readOnlyWorkspaceRoots,
+      isReadOnlySession: isReadOnlySession({ engine, sink, policy }, sess.id),
+      judgmentPort: live.currentJudgmentPort,
+    };
+    const desc = tool.describeActivity(parsed, activityContext);
     const parsedInputObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : rawArgs;
@@ -3443,11 +3454,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ...(desc.targetPaths !== undefined ? { targetPaths: desc.targetPaths } : {}),
       placesThere: desc.placesThere,
       temporaryFolders: desc.temporaryFolders,
-      whyNot: desc.whyNot,
+      lookAhead: desc.lookAhead,
       rawInput: parsedInputObj,
-      describe: (input) => describeCall(tool, input, {
-        sessionId: sess.id, workspaceRoot: startFolder, additionalWorkspaceRoots: wfWsCtx?.additionalWorkspaceRoots, signal: combinedSignal,
-      }),
+      describe: (input) => describeCall(tool, input, { ...activityContext, signal: combinedSignal }),
       ownsItsInput: tool.ownsItsInput,
       rawCommandUnverifiable: wfUnverifiable,
       ...(wfGateParty ? { turnInputParty: wfGateParty } : {}),
@@ -3468,7 +3477,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     if (!gate.allowed) {
       settleCall(combinedSignal.aborted ? 'cancelled' : 'error', { error: gate.deniedByUser ? deniedByYou(gate.deniedWhy) : gate.reason });
       snapshotWorkflowRunExposure(context, sess.id);
-      throw new Error(gate.deniedByUser ? deniedByUser(`"${tool.name}"`, gate.deniedWhy) : `Workflow tool "${tool.name}" blocked by policy: ${gate.reason}`);
+      throw new Error(gate.deniedByUser ? deniedByUser(`"${tool.name}"`, gate.deniedWhy)
+        : gate.cannotWork ? gate.reason : `Workflow tool "${tool.name}" blocked by policy: ${gate.reason}`);
     }
     const wfToolStartedAt = Date.now();
     const called = {
@@ -3494,7 +3504,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         onProgress: (said, since) => engine.emitToolProgress(sess.id, turnId, callId, said, since),
         judged: {
           targetPaths: desc.targetPaths ?? [],
-          again: ({ label, ...found }) => engine.gateToolAction({ ...asked, rawInput: called.input, describe: undefined, whyNot: undefined, summary: label, ...found }),
+          again: ({ label, ...found }) => engine.gateToolAction({ ...asked, rawInput: called.input, describe: undefined, lookAhead: undefined, summary: label, ...found }),
         },
         exposure,
         taintLedger: policy.taintLedger,

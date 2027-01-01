@@ -5,7 +5,7 @@ import {
   unrefTimer,
   type EventEnvelope,
 } from '@goodvibes/contracts';
-import { approvalsIn, goOnNow, limitedLine, listedChats, whyNotDone } from '@goodvibes/client-runtime';
+import { goOnNow, limitedLine, listedChats, whyNotDone } from '@goodvibes/client-runtime';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
 import { programOf } from '../program-models.ts';
 import { otherMessagesText } from '../tree-and-checkpoints.ts';
@@ -89,6 +89,9 @@ import {
   getTuiTheme,
   hydrateSessionTranscript,
   cardBeingDenied,
+  cardsElsewhere,
+  putCardAway,
+  shownCard,
   isAnswering,
   isMeantForAnother,
   isSessionScopedWorkspaceModal,
@@ -403,7 +406,7 @@ export function handleTerminalEvent(tui: TuiSessionState, actions: TuiSessionAct
   const { name, char, ctrl, alt, shift } = ev;
   const key = `${ctrl ? 'ctrl+' : ''}${alt ? 'alt+' : ''}${shift ? 'shift+' : ''}${name}:${char ?? ''}`;
   const isWriting = Boolean(char) && !ctrl && !alt && !tui.modal && !tui.activeWorkspaceModal
-    && !approvalsIn(tui.client.getState().approvals, tui.activeSessionId).some(({ id }) => !tui.resolvingApprovalIds.has(id));
+    && !shownCard(tui);
   if (isWriting) tui.onePress.begin(key);
   if (isWriting || tui.onePress.admits(key, later(act))) act();
 }
@@ -813,15 +816,19 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         openFleetScreen(tui, actions, hit.id.slice('agent:'.length) || undefined);
         return;
       }
+      if (hit?.id.startsWith('card:')) {
+        tui.openedCardId = hit.id.slice('card:'.length);
+        actions.renderNow();
+        return;
+      }
       if (hit?.id.startsWith('approval:')) {
         if (pluginQuestions(tui).length > 0) return;
         const rest = hit.id.slice('approval:'.length);
         const sep = rest.indexOf(':');
         const key = sep >= 0 ? rest.slice(0, sep) : rest;
         const targetApprovalId = sep >= 0 ? rest.slice(sep + 1) : undefined;
-        const pendingApproval = approvalsIn(tui.client.getState().approvals, tui.activeSessionId).find(
-          (a) => !tui.resolvingApprovalIds.has(a.id) && (targetApprovalId ? a.id === targetApprovalId : a.id === tui.shownApprovalId),
-        );
+        const shown = shownCard(tui);
+        const pendingApproval = shown?.id === (targetApprovalId || tui.shownApprovalId) ? shown : undefined;
         if (pendingApproval && key === 'd' && frame.visibleApprovalId === pendingApproval.id) {
           actions.openApprovalDetailModal(pendingApproval);
           return;
@@ -1086,8 +1093,8 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       const { cols, rows } = tui.getSize();
       const { maxScroll } = measureSurfaceModalScroll(tui.modal.bodyLines ?? [], cols, rows);
       const { approvalId } = tui.modal;
-      const card = approvalId === undefined ? undefined : approvalsIn(tui.client.getState().approvals, tui.activeSessionId)
-        .find(({ id }) => id === approvalId && !tui.resolvingApprovalIds.has(id));
+      const shown = shownCard(tui);
+      const card = approvalId !== undefined && shown?.id === approvalId ? shown : undefined;
       if (card && !card.questions?.length && ev.char && !ev.ctrl && !ev.alt && !opts?.isBurstBatch && answersCard(card, ev.char)) {
         actions.closeModal(null);
         answerCard(tui, actions, card, ev.char);
@@ -1271,6 +1278,10 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       actions.renderNow();
       return;
     }
+    if (putCardAway(tui)) {
+      actions.renderNow();
+      return;
+    }
     if (tui.keybindings.isLeaderPending()) {
       tui.keybindings.cancelLeader();
       actions.setTransientStatus(`Left ${keyOfAction(tui.keybindings, 'leader', 'Ctrl+G')}`);
@@ -1446,7 +1457,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     ? trackPasteFloodGuard(tui.approvalPasteGuard, nowMs)
     : { dispatch: !tui.approvalPasteGuard.suspended, showHintNow: false };
   const allowSingleKeyApproval = !isBurstBatch && approvalPasteRes.dispatch;
-  const pendingApproval = approvalsIn(tui.client.getState().approvals, tui.activeSessionId).find((a) => !tui.resolvingApprovalIds.has(a.id));
+  const pendingApproval = shownCard(tui);
   const lastFrame = tui.compositor.getLastFrame();
   const approvalVisible =
     pendingApproval !== undefined
@@ -1468,6 +1479,14 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   ) {
     actions.openApprovalDetailModal(pendingApproval);
     return;
+  }
+  if (!pendingApproval && allowSingleKeyApproval && tui.composer.isEmpty() && ev.alt && ev.name === 'd' && !ev.ctrl && !ev.shift) {
+    const [next] = cardsElsewhere(tui);
+    if (next) {
+      tui.openedCardId = next.id;
+      actions.renderNow();
+      return;
+    }
   }
   const approvalReady =
     approvalVisible

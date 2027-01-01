@@ -1,6 +1,9 @@
 import { shownMessage, type ApprovalRecord, type AutonomyLevel, type FleetNodeRecord, type PermissionMode, type PluginText, type QueuedMessageRecord } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, approvalReasonText, approvalSummary, askerElsewhere, formatElapsed, nameOfProgram, stateWords } from '@goodvibes/client-runtime';
+import {
+  AGENT_WORDS, approvalChangeTitle, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, approvalReasonText, approvalSummary, askerElsewhere,
+  changeRows, formatElapsed, nameOfProgram, stateWords, type ChangeRow,
+} from '@goodvibes/client-runtime';
 import { formatQuestionLines, inOneLine, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { widthBelowChat } from './status-notice.ts';
@@ -1051,6 +1054,10 @@ export interface CompositorRenderState {
   /** Shown in the empty message box, where Tab takes it over. */
   readonly nextMessage?: string | undefined;
   readonly pendingApproval?: ApprovalRecord | undefined;
+  /** The name of the chat it comes from, when that is another one. */
+  readonly askedIn?: string | undefined;
+  /** What other chats ask. A click on its row or a key opens one. */
+  readonly otherCards?: ReadonlyArray<{ readonly id: string; readonly chat: string; readonly asks: string }> | undefined;
   /** The reason why it is denied is typed now. */
   readonly isDenying?: boolean | undefined;
   /** Which question of the card is being asked. */
@@ -1189,6 +1196,20 @@ function highlightSearchRow(line: string, query: string, isCurrentMatch: boolean
 
 /** So many lines and so many widgets of plugins stand under the chat. All of them stand on the page of the plugins. */
 const MAX_PLUGIN_TEXTS_BELOW = 2;
+
+/** A row of the card between its head and its answers. */
+interface ApprovalRow {
+  readonly text: string;
+  readonly kind: 'summary' | 'detail' | 'added' | 'removed' | 'network-isolated' | 'network-unavailable';
+}
+
+let lastChange: { readonly text: string; readonly rows: readonly ChangeRow[] } | undefined;
+
+/** What a change takes out and puts in, without the lines around it. Kept, as the card is drawn over and over. */
+function changedRowsOf(text: string): readonly ChangeRow[] {
+  if (lastChange?.text !== text) lastChange = { text, rows: changeRows(text).filter(({ kind }) => kind !== 'context' && kind !== 'hunk') };
+  return lastChange.rows;
+}
 
 function singleLine(text: string): string {
   return sanitizeDisplayText(text);
@@ -1416,17 +1437,28 @@ export function buildScreenFrame(
 
     const maxBodyLines = height <= 16
       ? 2
-      : Math.min(8, Math.max(3, Math.floor((height - headerRows.length - composerChromeRows - 7) / 2)));
+      : Math.min(a.change ? 14 : 8, Math.max(3, Math.floor((height - headerRows.length - composerChromeRows - 7) / 2)));
     const summaryWrapped = wrapApprovalText(approvalSummary(a), availW);
     const asker = askerElsewhere(a);
     const detailText = [
+      state.askedIn ? `Asked in: ${singleLine(state.askedIn)} · Esc puts it away` : '',
       a.detail?.trim() ? `${approvalDetailLabel(a.detailKind)}: ${a.detail}` : '',
-      asker ? `Asked in: ${asker}` : '',
+      asker && !state.askedIn ? `Asked in: ${asker}` : '',
       a.folder ? `Folder: ${a.folder}` : '',
       approvalReasonText(a) ?? '',
     ].filter(Boolean).join('\n');
-    const hasDetail = detailText.length > 0;
-    const detailWrapped = hasDetail ? wrapApprovalText(detailText, availW) : [];
+    const changeTitle = approvalChangeTitle(a);
+    const changedRows = a.change ? changedRowsOf(a.change.text) : [];
+    const detailWrapped: ApprovalRow[] = [
+      ...wrapApprovalText(detailText, availW).map((text): ApprovalRow => ({ text, kind: 'detail' })),
+      ...(changeTitle ? [{ text: truncateDisplay(singleLine(changeTitle), availW), kind: 'detail' } as const] : []),
+      // No more of them than the card has lines.
+      ...changedRows.slice(0, maxBodyLines + 1).map(({ kind, sign, text }): ApprovalRow => ({
+        text: truncateDisplay(`${sign}${sign && ' '}${stripAllAnsi(text).trimEnd()}`, availW),
+        kind: kind === 'added' || kind === 'removed' ? kind : 'detail',
+      })),
+    ];
+    const hasDetail = detailWrapped.length > 0;
     const networkKind: 'network-isolated' | 'network-unavailable' | null = a.networkIsolated
       ? 'network-isolated'
       : a.networkIsolationUnavailable
@@ -1464,12 +1496,9 @@ export function buildScreenFrame(
       || networkWrapped.length > shownNetwork.length
       || coversWrapped.length > shownCovers.length;
 
-    const bodyEntries: Array<{
-      readonly text: string;
-      readonly kind: 'summary' | 'detail' | 'network-isolated' | 'network-unavailable';
-    }> = [
+    const bodyEntries: ApprovalRow[] = [
       ...shownSummary.map((text) => ({ text, kind: 'summary' as const })),
-      ...shownDetail.map((text) => ({ text, kind: 'detail' as const })),
+      ...shownDetail,
       ...(networkKind ? shownNetwork.map((text) => ({ text, kind: networkKind })) : []),
     ];
     let approvalTruncationVisible = true;
@@ -1496,8 +1525,8 @@ export function buildScreenFrame(
       ? [{ key: 'y', label: 'once', color: tokens.success }]
       : [];
     const lastingActions = [
-      ...(choices.includes('session') ? [{ key: 'a', label: 'this chat', color: tokens.primary }] : []),
-      ...(choices.includes('workspace') ? [{ key: 'w', label: 'this project', color: tokens.primary }] : []),
+      ...(choices.includes('session') ? [{ key: 'a', label: state.askedIn ? 'that chat' : 'this chat', color: tokens.primary }] : []),
+      ...(choices.includes('workspace') ? [{ key: 'w', label: state.askedIn ? 'that project' : 'this project', color: tokens.primary }] : []),
       ...(choices.includes('always') ? [{ key: 'A', label: 'always', color: tokens.primary }] : []),
       ...(a.takesWhy && !question && !state.isDenying ? [{ key: 'N', label: 'deny with a reason', color: tokens.error }] : []),
     ];
@@ -1522,6 +1551,10 @@ export function buildScreenFrame(
       for (const entry of bodyEntries) {
         const lineColor = entry.kind === 'detail'
           ? fg(tokens.text)
+          : entry.kind === 'added'
+            ? fg(readableOn(tokens.backgroundElement, tokens.success))
+          : entry.kind === 'removed'
+            ? fg(readableOn(tokens.backgroundElement, tokens.error))
           : entry.kind === 'network-isolated'
             ? fg(tokens.primary)
             : entry.kind === 'network-unavailable'
@@ -1567,7 +1600,9 @@ export function buildScreenFrame(
   const pluginWidgetRowsCount = Math.min(MAX_PLUGIN_TEXTS_BELOW, state.pluginWidgets?.length ?? 0);
   // Between the output and what is running stands an empty row. A low window keeps it for the output.
   const emptyRows = (hasLiveThrobber || state.waiting) && useComposerPadRows ? 1 : 0;
-  const reservedNonFleetFooterPre = emptyRows + approvalBarRows.length + (state.queued.length > 0 ? 1 : 0) + (state.assistantNews ? 1 : 0) + (hasLiveThrobber ? 1 : 0) + (state.secretPrompt ? 1 : 0) + (state.troubles?.length ?? 0) + (state.waiting ? 1 : 0) + pluginWidgetRowsCount;
+  const otherCards = state.otherCards ?? [];
+  const otherCardRows = otherCards.slice(0, height <= 16 ? 1 : 3);
+  const reservedNonFleetFooterPre = emptyRows + approvalBarRows.length + otherCardRows.length + (state.queued.length > 0 ? 1 : 0) + (state.assistantNews ? 1 : 0) + (hasLiveThrobber ? 1 : 0) + (state.secretPrompt ? 1 : 0) + (state.troubles?.length ?? 0) + (state.waiting ? 1 : 0) + pluginWidgetRowsCount;
   const footerPreRows: string[] = emptyRows > 0 ? [' '.repeat(cols)] : [];
   /** Rows of them that open something when they are clicked. */
   const openingRows: Array<{ readonly id: string; readonly offset: number }> = [];
@@ -1637,6 +1672,18 @@ export function buildScreenFrame(
       approvalActionRowOffsets.push(footerPreRows.length - i);
     }
   }
+
+  otherCardRows.forEach(({ id, chat, asks }, at) => {
+    openingRows.push({ id: `card:${id}`, offset: footerPreRows.length });
+    const left = at === otherCardRows.length - 1 ? otherCards.length - otherCardRows.length : 0;
+    const end = `${left > 0 ? ` · and ${left} more` : ''}${at === 0 && !state.pendingApproval && state.composer.isEmpty() ? ` · ${ALT_KEY}+D answers it` : ''}`;
+    const room = Math.max(12, cols - 7 - getDisplayWidth(end));
+    const name = truncateDisplay(singleLine(chat), Math.max(8, Math.floor(room / 2)));
+    const words = truncateDisplay(singleLine(asks), Math.max(4, room - getDisplayWidth(name) - 2));
+    footerPreRows.push(fitDisplayWidth(
+      `   ${fg(tokens.warning, { bold: true })}▲ ${name}:${rst} ${fg(tokens.text)}${words}${rst}${fg(tokens.textFaint)}${end}${rst}`, cols,
+    ));
+  });
 
   if (state.queued.length > 0) {
     const preview = state.queued
@@ -2221,7 +2268,7 @@ export function buildScreenFrame(
         - trimmedBottomCount
         - trimmedTopCount;
       const plainApprovalRow = stripAnsi(footerPreRows[rowOffset] ?? '');
-      for (const [key, label] of [['y', 'once'], ['a', 'this chat'], ['w', 'this project'], ['A', 'always'], ['N', 'deny with a reason'], ['n', 'deny'], [`${ALT_KEY}+D`, 'details'], ['d', 'details']] as const) {
+      for (const [key, label] of [['y', 'once'], ['a', 'this chat'], ['a', 'that chat'], ['w', 'this project'], ['w', 'that project'], ['A', 'always'], ['N', 'deny with a reason'], ['n', 'deny'], [`${ALT_KEY}+D`, 'details'], ['d', 'details']] as const) {
         const needle = `${key}  ${label}`;
         const altNeedle = `[${key}] ${label}`;
         const matchNeedle = plainApprovalRow.indexOf(needle) >= 0 ? needle : altNeedle;

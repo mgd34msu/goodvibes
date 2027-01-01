@@ -1,17 +1,31 @@
 /** What the card for a Codex approval request shows. */
-import type { ApprovalDetailKind } from '@goodvibes/contracts';
+import type { ApprovalDetailKind, ToolOutput } from '@goodvibes/contracts';
 import { list, record, words, type Fields } from './fields.ts';
+import { codexItemOutput } from './tool-display.ts';
 
 export interface CodexCard {
   readonly summary: string;
   readonly detail?: string | undefined;
   readonly detailKind?: ApprovalDetailKind | undefined;
+  readonly change?: ToolOutput | undefined;
   readonly folder?: string | undefined;
   readonly reason?: string | undefined;
 }
 
-/** The files of a `fileChange` item, one line each; undefined when it names none. */
-export function codexChangedFiles(item: Fields): string | undefined {
+/** What a `fileChange` item is about to do. */
+export interface CodexFileChange {
+  /** The files, one line each. */
+  readonly files: string;
+  readonly change: ToolOutput | undefined;
+}
+
+/** Undefined when it names no files. */
+export function codexFileChange(item: Fields, cwd: string): CodexFileChange | undefined {
+  const files = changedFiles(item);
+  return files === undefined ? undefined : { files, change: codexItemOutput(item, cwd) };
+}
+
+function changedFiles(item: Fields): string | undefined {
   const lines = list(item['changes']).flatMap((entry) => {
     const { path, kind } = record(entry) ?? {};
     if (!words(path)) return [];
@@ -32,12 +46,15 @@ export function codexCommandCard(params: Fields, command: string | undefined): C
   };
 }
 
-export function codexFileChangeCard(params: Fields, files: string | undefined): CodexCard {
+export function codexFileChangeCard(params: Fields, { files, change }: Partial<CodexFileChange> = {}): CodexCard {
   const folder = words(params['grantRoot']);
+  // The change names its files. That one is new, goes or moves stands beside it.
+  const named = change ? files?.split('\n').filter((line) => !/^changed (?!.* -> )/.test(line)) ?? [] : [files ?? 'Codex did not name the files'];
+  const detail = [...named, ...(folder ? [`write ${folder}`] : [])].join('\n');
   return {
     summary: 'Change files',
-    detail: [files ?? 'Codex did not name the files', ...(folder ? [`write ${folder}`] : [])].join('\n'),
-    detailKind: 'files',
+    ...(detail ? { detail, detailKind: 'files' } : {}),
+    change,
     reason: words(params['reason']),
   };
 }

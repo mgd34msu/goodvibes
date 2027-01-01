@@ -40,7 +40,7 @@ import {
 } from './execution-schemas.ts';
 import { ChangingListSchema, type ChangingList } from './live-lists.ts';
 import type { LimitedRights } from './restricted-connection.ts';
-import { ToolOutputInfoSchema } from './tool-output.ts';
+import { ToolOutputInfoSchema, type ToolOutput } from './tool-output.ts';
 import { ReplyDivisionSchema, SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
 export * from './agent-models.ts';
@@ -815,9 +815,19 @@ export interface CallDescription {
   readonly placesThere?: ReadonlyMap<string, string> | undefined;
   /** What the command finds in TMPDIR, TEMP and TMP, an empty text for one that isn't set. Nothing where that isn't known. */
   readonly temporaryFolders?: ((isSandboxed: boolean) => Readonly<Record<string, string>> | undefined) | undefined;
-  /** Why it can't be done, whatever the user says. Found out only when they are about to be asked. */
-  readonly whyNot?: (() => string | undefined) | undefined;
+  readonly lookAhead?: LookAhead | undefined;
 }
+
+/** What is known of a call before it is made. */
+export interface CallAhead {
+  /** Why it can't be done, whatever the user says. */
+  readonly whyNot?: string | undefined;
+  /** What it changes in files. */
+  readonly change?: ToolOutput | undefined;
+}
+
+/** Finds out what will come of a call. Done only when the user is about to be asked about it. */
+export type LookAhead = (signal: AbortSignal | undefined) => Promise<CallAhead>;
 
 /** Describes a call with another input. Nothing when its tool doesn't take that. */
 export type DescribeCall = (input: Readonly<Record<string, unknown>>) => Promise<CallDescription | undefined> | CallDescription | undefined;

@@ -2,7 +2,7 @@
  * Core policy request, decision, rule, and evaluator types for `@goodvibes/policy`.
  */
 
-import type { ApprovalScope, AutonomyLevel, PermissionMode, RiskClass } from '@goodvibes/contracts';
+import type { ApprovalScope, AutonomyLevel, LookAhead, PermissionMode, RiskClass } from '@goodvibes/contracts';
 import type { GateCalibrationRecord } from './gate-calibration-record.ts';
 import type { TurnInputParty } from './product-reach.ts';
 import type { TemporaryFolders } from './shell-ast/temporary-folder.ts';
@@ -45,7 +45,7 @@ export interface PolicyRequest {
   /** What the command finds in TMPDIR, TEMP and TMP, an empty text for one that isn't set. Nothing where that isn't known. */
   readonly temporaryFolders?: ((isSandboxed: boolean) => TemporaryFolders | undefined) | undefined;
   /** As in `describeActivity` of the tool, for whoever asks the user. */
-  readonly whyNot?: (() => string | undefined) | undefined;
+  readonly lookAhead?: LookAhead | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
   /** The tool is one of a plugin, so what its input means is up to that. See `ownsItsInput` in tool-input.ts. */
   readonly ownsItsInput?: boolean | undefined;

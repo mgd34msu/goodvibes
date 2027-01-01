@@ -296,7 +296,7 @@ describe('tui session sync', () => {
     // Wait for initial inline prompt via microtask/event yield without using timers/sleeps
     await new Promise<void>((resolveReady) => {
       const check = (): void => {
-        if (stdoutBuf.includes('gv> ')) {
+        if (stdoutBuf.includes('You: ')) {
           resolveReady();
         } else {
           setImmediate(check);
@@ -313,7 +313,7 @@ describe('tui session sync', () => {
     stdinStream.write('/menu\n');
     await new Promise<void>((resolveSwitched) => {
       const check = (): void => {
-        if (pickerStep >= 2 && stdoutBuf.slice(beforeSwitchLen).includes('gv> ')) {
+        if (pickerStep >= 2 && stdoutBuf.slice(beforeSwitchLen).includes('You: ')) {
           resolveSwitched();
         } else {
           setImmediate(check);

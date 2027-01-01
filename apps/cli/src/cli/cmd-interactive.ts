@@ -4,6 +4,7 @@ import {
 import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
 import {
   permissionModeToAutonomyLevel,
+  type ApprovalRecord,
   type ApprovalScope,
   type AttachmentRecord,
   type AutonomyLevel,
@@ -369,6 +370,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       readonly markApprovalShown?: ((approvalId: string, at: number) => void) | undefined;
       readonly sendAnswer?: (<T>(approvalId: string, answer: Promise<T>) => Promise<T>) | undefined;
       readonly getVisibleApprovalId?: (() => string | undefined) | undefined;
+      readonly getCard: () => ApprovalRecord | undefined;
       /** Images pasted into this message. */
       readonly attachments?: readonly AttachmentRecord[] | undefined;
     },
@@ -378,7 +380,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     const curSid = hooks.getSessionId();
     if (curSid === session.id && !['/quit', '/exit'].includes(trimmed.toLowerCase())) isChatUsed = true;
 
-    const [pendingApproval] = approvalsIn(activeClient.getState().approvals, curSid);
+    const pendingApproval = hooks.getCard();
+    const isOfOther = pendingApproval !== undefined && approvalsIn([pendingApproval], curSid).length === 0;
     // A capital A is an answer only where the card offers always; otherwise it is text.
     if (pendingApproval && (trimmed === 'y' || trimmed === 'a' || trimmed === 'w' || trimmed === 'n'
       || (trimmed === 'A' && approvalChoices(pendingApproval).includes('always')))) {
@@ -434,11 +437,11 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             armedAt: now,
             expiresAt: now + 5_000,
           };
-          hooks.out(`Enter "${trimmed}" again within 5s to approve ${sanitizeDisplayText(pendingApproval.toolName)} ${scopeText(targetScope)} (or "n" to deny it).\n`);
+          hooks.out(`Enter "${trimmed}" again within 5s to approve ${sanitizeDisplayText(pendingApproval.toolName)} ${scopeText(targetScope, isOfOther)} (or "n" to deny it).\n`);
           return;
         }
         if (now - curLineConfirm.armedAt < 250) {
-          hooks.out(`That was too quick. Enter "${trimmed}" once more to approve it ${scopeText(targetScope)}.\n`);
+          hooks.out(`That was too quick. Enter "${trimmed}" once more to approve it ${scopeText(targetScope, isOfOther)}.\n`);
           return;
         }
       }
@@ -450,7 +453,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         scope: wanted ?? 'once',
       });
       const res = await (hooks.sendAnswer?.(pendingApproval.id, answer) ?? answer);
-      hooks.out(`${trimmed === 'n' ? 'Denied' : approvedText(res?.scope)}: ${sanitizeDisplayText(pendingApproval.toolName)}\n`);
+      hooks.out(`${trimmed === 'n' ? 'Denied' : approvedText(res?.scope, isOfOther)}: ${sanitizeDisplayText(pendingApproval.toolName)}\n`);
       return;
     }
     state.pendingLineScopeConfirm = null;
@@ -674,6 +677,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             getModeOverride: io.getModeOverride,
             getApprovalShownAt: io.getApprovalShownAt,
             getVisibleApprovalId: io.getVisibleApprovalId,
+            getCard: io.getCard,
             buildContext: () => ({
               client: activeClient,
               messageHooks: io.messageHooks,

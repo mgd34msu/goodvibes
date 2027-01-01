@@ -13,6 +13,7 @@ const EXTRA_FIELDS = [
   'takesWhy',
   'folder',
   'detailKind',
+  'change',
   'scopes',
   'scope',
   'questions',

@@ -49,14 +49,14 @@ export function withoutMiddle(text: string, maxChars: number, fate: 'left out' |
 }
 
 /** Cut an output to what is kept: text loses its middle, code and diffs lose their end. */
-export function boundToolOutput(output: ToolOutput): ToolOutput {
+export function boundToolOutput(output: ToolOutput, maxChars = MAX_TOOL_OUTPUT_KEPT_CHARS): ToolOutput {
   const { text } = output;
-  if (text.length <= MAX_TOOL_OUTPUT_KEPT_CHARS) return output;
+  if (text.length <= maxChars) return output;
   return {
     ...output,
     text: output.kind === 'text'
-      ? withoutMiddle(text, MAX_TOOL_OUTPUT_KEPT_CHARS, 'not kept')
-      : text.slice(0, cutBefore(text, MAX_TOOL_OUTPUT_KEPT_CHARS, 4_096)),
+      ? withoutMiddle(text, maxChars, 'not kept')
+      : text.slice(0, cutBefore(text, maxChars, 4_096)),
   };
 }
 

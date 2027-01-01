@@ -19,6 +19,7 @@ import {
   type McpPromptReply,
 } from '@goodvibes/driver-core';
 import { asPlainRecord, evaluateClaudeCanUseToolRequest, plainRecords, validateClaudeUpdatedToolInput } from './approval-guard.ts';
+import { claudePlannedChange } from './tool-display.ts';
 
 /** Who is asked, and until when. Without callbacks nobody is there. */
 export interface ClaudeAsker {
@@ -29,6 +30,7 @@ export interface ClaudeAsker {
 export interface ClaudeRequestContext {
   /** The session answers a message from a channel, whose sender decides nothing here. */
   readonly isNonOwnerSession: boolean;
+  readonly cwd: string;
   /** Claude Code runs without asking, so that what it still asks has a reason of its own. */
   readonly isFullAccess: () => boolean;
   /** The questions of MCP servers the user has approved for the whole conversation. */
@@ -223,6 +225,7 @@ export function claudeRequestHandlers(context: ClaudeRequestContext): ClaudeRequ
     const mayMakeRules = options.suppressAlwaysAllowRule !== true;
     const outcome = await ask(asker, {
       ...approvalReq,
+      change: claudePlannedChange(toolName, toolInput, context.cwd),
       takesChange: true,
       describe: (changed) => {
         const { summary: label, command, targetPaths } = evaluateClaudeCanUseToolRequest({ requestId, toolName, rawInputUnknown: changed, isNonOwnerSession }).approvalReq;

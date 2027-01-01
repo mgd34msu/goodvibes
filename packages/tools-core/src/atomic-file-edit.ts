@@ -1,5 +1,5 @@
 /** How the agent's tools change a file, on this computer or on another: it is read, changed in memory, and put in its place whole. */
-import { fileSizeText } from '@goodvibes/contracts';
+import { fileSizeText, type CallAhead } from '@goodvibes/contracts';
 import { hasRoomForText, LONGEST_TEXT } from '@goodvibes/sandbox';
 import { changeBytes, restoreBytes, type ChangedFile, type FileChange, type IsIntended, type RestoredFile } from './file-edit-bytes.ts';
 import { isIntendedSite } from './edit-match.ts';
@@ -62,6 +62,22 @@ export interface HowToChange {
   readonly open: (isLastTry: boolean) => Promise<FileToChange>;
   /** The change can be taken back. */
   readonly isKept?: boolean | undefined;
+}
+
+/** What a change would make of a file, or why it can't be made. Nothing is saved. */
+export async function lookAtChange(change: FileChange, open: () => Promise<Pick<FileToChange, 'bytes' | 'leave'>>, ctx: Context): Promise<CallAhead> {
+  let file: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    file = await open();
+    const { bytes } = file;
+    const changed = await computeChange(change, bytes ?? new Uint8Array(), ctx, false);
+    return typeof changed === 'string' ? { whyNot: changed } : { change: bytes && changed.shown };
+  } catch (err) {
+    if (err instanceof NotChanged) return { whyNot: err.message };
+    throw err;
+  } finally {
+    await file?.leave?.();
+  }
 }
 
 /** When another program is quicker, it is done again on what that has made. */

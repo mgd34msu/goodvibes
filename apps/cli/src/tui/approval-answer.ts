@@ -23,6 +23,7 @@ export async function sendCardAnswer(
   answer: { readonly approved: boolean; readonly scope?: ApprovalScope | undefined; readonly reason?: string | undefined },
 ): Promise<boolean> {
   const { hostGen } = tui;
+  const isOfOther = card.id === tui.openedCardId;
   const isLeft = (): boolean => tui.closed || tui.hostGen !== hostGen;
   tui.pendingApprovalScopeConfirm = null;
   tui.denialFor = undefined;
@@ -31,7 +32,7 @@ export async function sendCardAnswer(
   try {
     const { approved, scope = 'once', reason } = answer;
     const res = await tui.client.call<{ scope?: ApprovalScope }>('approval.resolve', { approvalId: card.id, approved, scope, ...(reason ? { reason } : {}) });
-    if (!isLeft()) setTransientStatus(approved ? approvedText(res?.scope) : reason ? 'Denied, and the agent reads why' : 'Denied');
+    if (!isLeft()) setTransientStatus(approved ? approvedText(res?.scope, isOfOther) : reason ? 'Denied, and the agent reads why' : 'Denied');
     return true;
   } catch (err) {
     if (!isLeft()) setTransientStatus(whyNotDone("Your answer didn't arrive", err));
@@ -57,7 +58,7 @@ export function answerCard(tui: TuiSessionState, actions: Shown, card: ApprovalR
     if (armed?.approvalId !== card.id || armed.scope !== wanted || now > armed.expiresAt) {
       tui.pendingApprovalScopeConfirm = { approvalId: card.id, scope: wanted, armedAt: now, expiresAt: now + ASKED_AGAIN_MS };
       actions.setTransientStatus(
-        `${isClick ? 'Click' : 'Press'} "${key}" again within 5s to approve ${card.toolName} ${scopeText(wanted)} (Esc to leave it)`,
+        `${isClick ? 'Click' : 'Press'} "${key}" again within 5s to approve ${card.toolName} ${scopeText(wanted, card.id === tui.openedCardId)} (Esc to leave it)`,
         ASKED_AGAIN_MS,
       );
       if (!isClick) tui.onePress.spend(PRESS_AGAIN_MS);

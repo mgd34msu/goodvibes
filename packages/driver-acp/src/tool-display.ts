@@ -1,5 +1,5 @@
 import { diffOutput, diffText, firstChars, MAX_TOOL_OUTPUT_KEPT_CHARS, type ToolOutput } from '@goodvibes/contracts';
-import { displayPath, type DriverCallOutcome } from '@goodvibes/driver-core';
+import { displayPath, plannedChange, type DriverCallOutcome, type PlannedEdit } from '@goodvibes/driver-core';
 import { extractCommandCandidatesFromRawInput } from '@goodvibes/policy';
 import { linesOfEdits, type Edit } from './edit-lines.ts';
 import { asRecord, extractAcpPlainText } from './protocol.ts';
@@ -154,6 +154,20 @@ function filesOfPatch(patch: string, cwd: string): readonly { readonly path: str
     const path = added === '/dev/null' ? removed : added;
     return path ? [{ path: displayPath(path.replace(/^"(.*)"$/, '$1'), cwd), hunks: section.trimEnd() }] : [];
   });
+}
+
+/** What a call that hasn't run yet would change in files, as far as its agent says it. */
+export function acpPlannedChange(toolCall: Readonly<Record<string, unknown>> | null, cwd: string): ToolOutput | undefined {
+  const diffs = (Array.isArray(toolCall?.['content']) ? toolCall['content'] : []).map(asRecord).filter((entry) => entry?.['type'] === 'diff');
+  const edits = diffs.flatMap((diff): PlannedEdit[] => {
+    const { path, oldText, newText } = diff ?? {};
+    return typeof path === 'string' && typeof newText === 'string' ? [{ path, before: typeof oldText === 'string' ? oldText : undefined, after: newText }] : [];
+  });
+  if (edits.length > 0) return plannedChange(edits, cwd);
+  return diffOutput(diffs.flatMap((diff) => {
+    const patch = asRecord(diff?.['patch'])?.['text'];
+    return typeof patch === 'string' ? filesOfPatch(patch, cwd) : [];
+  }));
 }
 
 /**

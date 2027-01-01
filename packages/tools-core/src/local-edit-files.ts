@@ -113,18 +113,32 @@ export async function putFile(ctx: MultiWorkspaceContextLike, path: string, { by
 /** Notes what was changed so that it can be taken back, and gives what there is to say when it can't. */
 export type NoteChange = (path: string, change: NotedChange) => Promise<string | undefined>;
 
-/** Opens the file a tool is to change. After the last try, `write` doesn't mind any more what another program does with it. */
-export async function openToChange(ctx: ToolExecutionContext, { tool, input: { path: label } }: FileChange, isLastTry: boolean, note: NoteChange): Promise<FileToChange> {
+/** Finds the file a tool is to change, and reads it. */
+export async function findToChange(ctx: MultiWorkspaceContextLike, { tool, input: { path: label } }: FileChange): Promise<{
+  readonly fullPath: string;
+  readonly found: FoundFileToChange | undefined;
+  readonly bytes: FileToChange['bytes'];
+}> {
   const isOverwriting = tool === 'write';
   const action = isOverwriting ? 'write' : 'edit';
   const at = inspectWorkspacePath(ctx, label, { requireExisting: !isOverwriting, requireWritable: true, actionLabel: action });
   if (!at.ok) throw new NotChanged(at.error);
   const found = at.stat ? await readToChange(at, label, action, isOverwriting) : undefined;
   if (!found && !isOverwriting) throw new NotChanged(notFound(label));
+  return { fullPath: at.fullPath, found, bytes: found ? found.bytes : new Uint8Array() };
+}
+
+/** Opens the file a tool is to change. After the last try, `write` doesn't mind any more what another program does with it. */
+export async function openToChange(ctx: ToolExecutionContext, change: FileChange, isLastTry: boolean, note: NoteChange): Promise<FileToChange> {
+  const { fullPath, found, bytes: before } = await findToChange(ctx, change);
+  const isOverwriting = change.tool === 'write';
+  const { path: label } = change.input;
   return {
-    bytes: found ? found.bytes : new Uint8Array(),
+    bytes: before,
     save: async ({ bytes, kept }) => {
-      const path = await putFile(ctx, at.fullPath, { bytes, label, action, signal: ctx.signal, found: found?.stat, isAnyway: isOverwriting && isLastTry });
+      const path = await putFile(ctx, fullPath, {
+        bytes, label, action: isOverwriting ? 'write' : 'edit', signal: ctx.signal, found: found?.stat, isAnyway: isOverwriting && isLastTry,
+      });
       return note(path, found ? (found.bytes && kept) ?? 'unseen' : 'made');
     },
   };

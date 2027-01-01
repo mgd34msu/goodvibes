@@ -1,13 +1,13 @@
 import { memo, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Briefcase, Download, Plus, ShieldAlert } from 'lucide-react';
 import {
-  AGENT_WORDS, approvalDetailLabel, approvalKind, approvedText, askerElsewhere, CANDIDATE_COUNTS, CANDIDATE_DRIVERS,
+  AGENT_WORDS, approvalKind, approvedText, askerElsewhere, CANDIDATE_COUNTS, CANDIDATE_DRIVERS,
   contractCandidates, fleetNodeStatus, isContractOver, isRefused, listedChats, nameOfProgram, newIdempotencyKey, parseContractCriteria, stateWords, TASK_NOT_CHANGED,
   type ChangeableContract, type ClientRuntimeState, type ContractChange as ContractChangeInput, type ContractTask, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import { listedAgents } from '@goodvibes/client-runtime/agent-list';
-import { beforeQuestions, firstChars, mayCall, type ApprovalAnswer, type ApprovalScope, type DriverId } from '@goodvibes/contracts';
+import { firstChars, mayCall, type ApprovalAnswer, type ApprovalScope, type DriverId } from '@goodvibes/contracts';
 import { refreshList, type ListPage } from '@goodvibes/contracts/paged-list';
 import { useAskedTab } from '../lib/use-navigation-target.ts';
 import { emptiedSince } from '../lib/form-reset.ts';
@@ -31,13 +31,12 @@ import {
   type WorkSubTab,
 } from '../lib/work-deeplink.ts';
 import { ApprovalAnswers } from './ApprovalAnswers.tsx';
-import { ApprovalNetwork } from './ApprovalNetwork.tsx';
+import { ApprovalCardText } from './ApprovalCardText.tsx';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { AttemptComparison, type ContractAttemptView } from './AttemptComparison.tsx';
 import { AutomationView } from './AutomationView.tsx';
 import { ContractChange } from './ContractChange.tsx';
 import { ContractTasks, type TaskChange } from './ContractTasks.tsx';
-import { DeletedPaths } from './DeletedPaths.tsx';
 import { VirtualList } from './VirtualList.tsx';
 import { OutboxList } from './OutboxList.tsx';
 import { ProgramChoice } from './ProgramChoice.tsx';
@@ -845,18 +844,7 @@ export function WorkView(props: {
                       <span className="gv-pill">{askerElsewhere(app) ?? state.sessions.find(({ id }) => id === app.sessionId)?.title ?? app.sessionId}</span>
                     </div>
                   </div>
-                  {(!app.questions || beforeQuestions(app)) && <div>{app.summary}</div>}
-                  <DeletedPaths id={app.id} deletes={app.deletes} />
-                  {app.detail && app.detailKind && (
-                    <div className="gv-muted" style={{ fontSize: 12 }}>{approvalDetailLabel(app.detailKind)}</div>
-                  )}
-                  {app.detail && <pre className="gv-code">{app.detail}</pre>}
-                  {app.folder && <div className="gv-muted" style={{ fontSize: 12 }}>Folder: {app.folder}</div>}
-                  {app.reason && <div className="gv-muted" style={{ fontSize: 12 }}>Reason: {app.reason}</div>}
-                  <ApprovalNetwork approval={app} />
-                  {app.covers && (
-                    <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>Longer answers cover: {app.covers}</div>
-                  )}
+                  <ApprovalCardText approval={app} />
                   {app.questions ? (
                     <ApprovalQuestions
                       questions={app.questions}

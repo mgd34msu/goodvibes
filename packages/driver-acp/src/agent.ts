@@ -42,12 +42,20 @@ export type AcpHostHistoryPart =
   | { readonly from: 'user' | 'agent' | 'thought'; readonly text: string }
   | (AcpHostToolUpdate & { readonly from: 'tool' });
 
+/** The text at one place of a file, before and after a change. */
+export interface AcpHostFileChange {
+  readonly path: string;
+  readonly oldText: string;
+  readonly newText: string;
+}
+
 export interface AcpHostPermissionRequest {
   readonly sessionId: string;
   readonly toolCallId: string;
   readonly title: string;
   readonly kind?: string | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
+  readonly changes?: readonly AcpHostFileChange[] | undefined;
   readonly options?: readonly AcpPermissionOption[] | undefined;
   /** The answers that work for this card; only those are offered to the editor. */
   readonly scopes?: readonly ApprovalScope[] | undefined;
@@ -424,6 +432,7 @@ export function createAcpStdioHost(
             ...(req.kind ? { kind: req.kind } : {}),
             status: 'pending',
             ...(req.rawInput ? { rawInput: req.rawInput } : {}),
+            ...(req.changes?.length ? { content: req.changes.map((change) => ({ type: 'diff', ...change })) } : {}),
           },
           options,
         },

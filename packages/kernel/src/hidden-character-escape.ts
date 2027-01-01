@@ -17,12 +17,13 @@ export const withUnseenNamed = (text: string): string => text.replace(UNSEEN, na
 
 /** A question as it is shown everywhere: whoever answers it sees all that is in the command, the paths and the texts. */
 export function withNothingHidden(approval: ApprovalRecord): ApprovalRecord {
-  const { summary, detail, folder, reason, covers, deletes, detectedDestinations, questions } = approval;
+  const { summary, detail, change, folder, reason, covers, deletes, detectedDestinations, questions } = approval;
   const shown = withUnseenNamed;
   return {
     ...approval,
     summary: shown(summary),
     ...(detail !== undefined ? { detail: shown(detail) } : {}),
+    ...(change ? { change: { ...change, text: shown(change.text), ...(change.path !== undefined ? { path: shown(change.path) } : {}) } } : {}),
     ...(folder !== undefined ? { folder: shown(folder) } : {}),
     ...(reason !== undefined ? { reason: shown(reason) } : {}),
     ...(covers !== undefined ? { covers: shown(covers) } : {}),

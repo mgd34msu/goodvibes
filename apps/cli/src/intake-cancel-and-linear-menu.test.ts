@@ -476,7 +476,7 @@ describe('intake cancel and linear menu', () => {
 
     const onStdout = (chunk: string): void => {
       stdoutBuf += chunk;
-      if (stage === 0 && stdoutBuf.includes('gv> ')) {
+      if (stage === 0 && stdoutBuf.includes('You: ')) {
         stage = 1;
         queueMicrotask(() => { stdin.write('/menu\n'); });
       } else if (stage === 1 && stdoutBuf.includes('Enter number or filter text (blank to cancel): ')) {
@@ -487,7 +487,7 @@ describe('intake cancel and linear menu', () => {
         stage = 3;
         // Blank line cancels cleanly without polluting readline's buffer
         queueMicrotask(() => { stdin.write('\n'); });
-      } else if (stage === 3 && stdoutBuf.includes('Cancelled.\n') && stdoutBuf.split('gv> ').length >= 3) {
+      } else if (stage === 3 && stdoutBuf.includes('Cancelled.\n') && stdoutBuf.split('You: ').length >= 3) {
         stage = 4;
         // Re-open `/menu`, pick `/effort`, and provide a real argument linearly
         queueMicrotask(() => { stdin.write('/menu\n'); });
@@ -497,7 +497,7 @@ describe('intake cancel and linear menu', () => {
       } else if (stage === 5 && stdoutBuf.split('Arguments for /effort (blank to cancel): ').length >= 3) {
         stage = 6;
         queueMicrotask(() => { stdin.write('high\n'); });
-      } else if (stage === 6 && stdoutBuf.includes('high') && stdoutBuf.split('gv> ').length >= 4) {
+      } else if (stage === 6 && stdoutBuf.includes('high') && stdoutBuf.split('You: ').length >= 4) {
         stage = 7;
         // `/quit` must execute cleanly as `/quit` (NOT `/effort /quit`!)
         queueMicrotask(() => { stdin.write('/quit\n'); });
@@ -638,14 +638,14 @@ describe('intake cancel and linear menu', () => {
 
     const onStdout = (chunk: string): void => {
       stdoutBuf += chunk;
-      if (stage === 0 && stdoutBuf.includes('gv> ')) {
+      if (stage === 0 && stdoutBuf.includes('You: ')) {
         stage = 1;
         queueMicrotask(() => { stdin.write('/menu\n'); });
       } else if (stage === 1 && stdoutBuf.includes('Enter number or filter text (blank to cancel): ')) {
         stage = 2;
         // Fire SIGINT while `--accessible` modal picker is waiting on `pendingAccessibleLineResolver`
         queueMicrotask(() => { triggerCliSigint(); });
-      } else if (stage === 2 && stdoutBuf.includes('[Cancelled]') && stdoutBuf.split('gv> ').length >= 3) {
+      } else if (stage === 2 && stdoutBuf.includes('[Cancelled]') && stdoutBuf.split('You: ').length >= 3) {
         stage = 3;
         // Verify outer session is NOT wedged: send a real prompt
         queueMicrotask(() => { stdin.write('still alive after sigint\n'); });

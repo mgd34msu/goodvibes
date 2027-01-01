@@ -582,7 +582,7 @@ describe('intake dispatch claims', () => {
 
       const onStdout = (chunk: string): void => {
         stdoutBuf += chunk;
-        if (stage === 0 && stdoutBuf.includes('gv> ')) {
+        if (stage === 0 && stdoutBuf.includes('You: ')) {
           stage = 1;
           queueMicrotask(() => { stdin.write('/menu\n'); });
         } else if (stage === 1 && stdoutBuf.includes('Search and Actions') && stdoutBuf.includes('Enter number or filter text (blank to cancel): ')) {
@@ -644,7 +644,7 @@ describe('intake dispatch claims', () => {
         stdin,
         stdout: (chunk) => {
           stdoutBuf += chunk;
-          if (!sentBuffered && stdoutBuf.includes('gv> ')) {
+          if (!sentBuffered && stdoutBuf.includes('You: ')) {
             sentBuffered = true;
             stdin.end('/menu\n1\n1\n');
           }

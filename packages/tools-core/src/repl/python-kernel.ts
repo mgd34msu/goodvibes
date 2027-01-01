@@ -73,6 +73,8 @@ export type PythonPtcPolicyDecision = PolicyDecision & {
   /** The user was asked and said no. */
   readonly deniedByUser?: true | undefined;
   readonly deniedWhy?: string | undefined;
+  /** The call itself can't work, so nobody was asked; `reason` says why. */
+  readonly cannotWork?: true | undefined;
   /** The user approved exactly this call. */
   readonly confirmedByUser?: true | undefined;
   readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
@@ -1139,6 +1141,9 @@ export class PythonPtcKernelManager {
       sessionId: ctx.sessionId,
       workspaceRoot: ctx.workspaceRoot,
       additionalWorkspaceRoots: wsRoots.additionalRoots,
+      readOnlyWorkspaceRoots: ctx.readOnlyWorkspaceRoots,
+      isReadOnlySession: ctx.isReadOnlySession,
+      judgmentPort: ctx.judgmentPort,
     }));
     const preCtx = this.withLiveContainment(ctx);
     const containment = resolveToolContainment(preCtx);
@@ -1157,7 +1162,7 @@ export class PythonPtcKernelManager {
       ...(activity.command !== undefined ? { command: activity.command } : {}),
       ...(activity.targetPaths !== undefined ? { targetPaths: activity.targetPaths } : {}),
       temporaryFolders: activity.temporaryFolders,
-      whyNot: activity.whyNot,
+      lookAhead: activity.lookAhead,
       rawInput: args,
       ownsItsInput: tool.ownsItsInput,
       sandboxed: containment.hasOsContainment && containment.useSandbox,
@@ -1177,7 +1182,8 @@ export class PythonPtcKernelManager {
       if (decision.action === 'deny') {
         return {
           ok: false,
-          error: decision.deniedByUser ? `The user denied "${name}"${decision.deniedWhy ? `, and says: ${decision.deniedWhy}` : '.'}` : `Policy denied tool "${name}": ${decision.reason}`,
+          error: decision.deniedByUser ? `The user denied "${name}"${decision.deniedWhy ? `, and says: ${decision.deniedWhy}` : '.'}`
+            : decision.cannotWork ? decision.reason : `Policy denied tool "${name}": ${decision.reason}`,
         };
       }
       ({ confirmedByUser } = decision);

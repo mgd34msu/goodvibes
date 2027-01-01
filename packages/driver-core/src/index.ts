@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, Cost, DescribeCall, DriverId, DriverStatusRecord, OptionValue, PermissionMode, ProgramModel, RiskClass, SignInAnswer, SignInMethod, SignInState, SignInStep, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
+import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, Cost, DescribeCall, DriverId, DriverStatusRecord, LookAhead, OptionValue, PermissionMode, ProgramModel, RiskClass, SignInAnswer, SignInMethod, SignInState, SignInStep, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
 import { fileSizeText, firstChars, HISTORY_AS_TEXT, lastChars, PROGRAM_NAMES } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
 import { IncomingMessage, type RoomFor, type TooLargeMessage } from '@goodvibes/sandbox';
@@ -46,6 +46,7 @@ export {
 } from './program-models.ts';
 export { COMPACT_COMMAND, isCompactCommand, programCommand, type DriverCommand } from './commands.ts';
 export { displayPath } from './tool-display.ts';
+export { plannedChange, textOfFile, withPlainLineEnds, type PlannedEdit } from './planned-change.ts';
 export { usableChoice, type DriverChoice, type UsableChoice } from './model-choice.ts';
 export { chosenValue, findOption, offeredEffort, thinkingLevels, thinkingOption, type ModelOption, type OptionValue } from '@goodvibes/contracts';
 export { limitResetText, usedUpUntil } from './limit-reset-text.ts';
@@ -186,7 +187,7 @@ export interface DriverApprovalRequest {
   readonly targetPaths?: readonly string[] | undefined;
   readonly placesThere?: ReadonlyMap<string, string> | undefined;
   readonly temporaryFolders?: ((isSandboxed: boolean) => Readonly<Record<string, string>> | undefined) | undefined;
-  readonly whyNot?: (() => string | undefined) | undefined;
+  readonly lookAhead?: LookAhead | undefined;
   readonly kind?: 'command' | 'file-change' | 'permissions' | 'tool' | undefined;
   readonly acpKind?: string | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
@@ -201,6 +202,8 @@ export interface DriverApprovalRequest {
   /** What an external program's card shows, and which answers it takes. */
   readonly detail?: string | undefined;
   readonly detailKind?: ApprovalDetailKind | undefined;
+  /** What the call changes in files, when the program says it. */
+  readonly change?: ToolOutput | undefined;
   readonly folder?: string | undefined;
   readonly reason?: string | undefined;
   readonly askedBy?: string | undefined;
@@ -219,6 +222,8 @@ export interface DriverApprovalOutcome {
   readonly deniedByUser?: true | undefined;
   /** What the user said with it. */
   readonly deniedWhy?: string | undefined;
+  /** The call itself can't work, so nobody was asked; `reason` says why. */
+  readonly cannotWork?: true | undefined;
   /** The user approved exactly this call; it is missing when something else let it run. */
   readonly confirmedByUser?: true | undefined;
   readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;

@@ -17,10 +17,13 @@ import {
   type QueuedMessageRecord,
   type ToolActivitySummary,
 } from '@goodvibes/contracts';
-import { AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, approvalReasonText, approvalSummary, askerElsewhere, nameOfProgram, stateWords } from '@goodvibes/client-runtime';
+import {
+  AGENT_WORDS, approvalChangeTitle, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, approvalReasonText, approvalSummary, askerElsewhere,
+  changeRows, nameOfProgram, stateWords,
+} from '@goodvibes/client-runtime';
 import { formatQuestionLines, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import { approvalDetailLines } from './approval-details.ts';
+import { approvalDetailLines, changeRowInColour } from './approval-details.ts';
 import {
   detectRasterImageMagicFromBase64,
   MAX_INLINE_IMAGE_BASE64_BYTES,
@@ -126,6 +129,21 @@ export function getTerminalWidth(explicitColumns?: number): number {
   return Math.max(40, Math.min(120, raw - 2));
 }
 
+/** What answers and how freely it works, in words for a screen reader. */
+export function statusInWords(info: TuiStatusBarInfo): string {
+  const level = info.autonomyLevel ?? permissionModeToAutonomyLevel(info.permissionMode);
+  const program = info.driverId === 'native' ? undefined : nameOfProgram(info.driverId);
+  const model = [program, info.model].filter(Boolean).join(', ');
+  return sanitizeDisplayText([
+    ...(model ? [`Model: ${model}.`] : []),
+    `Autonomy: ${AUTONOMY_LEVEL_SPECS.find((spec) => spec.level === level)?.label ?? level}.`,
+    ...(info.gitBranch ? [`Branch: ${info.gitBranch}.`] : []),
+    ...(info.activeFleetCount > 0 ? [`Agents at work: ${info.activeFleetCount}.`] : []),
+    ...(info.pendingApprovals > 0 ? [`Waits for you: ${info.pendingApprovals}.`] : []),
+    ...(info.queuedCount > 0 ? [`Queued messages: ${info.queuedCount}.`] : []),
+  ].join(' '));
+}
+
 /** Render a persistent compact ANSI status bar with contextual key hints. */
 export function renderStatusBar(info: TuiStatusBarInfo, theme: TuiThemePalette = resolveTuiTheme(info.themeId)): string {
   const colorOn = Boolean(theme.accent);
@@ -141,7 +159,6 @@ export function renderStatusBar(info: TuiStatusBarInfo, theme: TuiThemePalette =
     ansiWrap(theme.accent, '◆ GoodVibes v4'),
     ...(answers ? [ansiBold(answers, colorOn)] : []),
     `autonomy: ${ansiWrap(autonomyColor, sanitizeDisplayText(autonomyLabel))}`,
-    `mode: ${ansiWrap(theme.warning, sanitizeDisplayText(info.permissionMode))}`,
     ...(safeBranch ? [`branch ${ansiWrap(theme.success, safeBranch)}`] : []),
     ...(info.activeFleetCount > 0 ? [`agents at work: ${ansiWrap(theme.accent, String(info.activeFleetCount))}`] : []),
     ...(info.pendingApprovals > 0 ? [`waits for you: ${ansiWrap(theme.danger, String(info.pendingApprovals))}`] : []),
@@ -191,6 +208,9 @@ function wrapApprovalTextLines(raw: string, maxWidth: number, maxLines: number):
   return { lines: out, truncated };
 }
 
+/** So many lines of a change stand on the card. */
+const CHANGE_ROWS = 20;
+
 /** Render an inline terminal approval prompt with single-key shortcuts (`y`/`a`/`w`/`n`/`d`). */
 export function renderApprovalCard(
   approval: ApprovalRecord,
@@ -199,6 +219,8 @@ export function renderApprovalCard(
   questionIndex = 0,
   /** Without a frame, for a screen reader. */
   isPlain = false,
+  /** The name of the chat it comes from, when that is another one. */
+  askedIn?: string,
 ): string {
   const width = getTerminalWidth();
   const innerW = Math.max(24, width - 4);
@@ -233,9 +255,16 @@ export function renderApprovalCard(
     }
     detailBlock = `${detailLines.join('\n')}\n`;
   }
-  const asker = askerElsewhere(approval);
+  const changeTitle = approvalChangeTitle(approval);
+  if (approval.change && changeTitle) {
+    const rows = changeRows(approval.change.text).filter(({ kind }) => kind !== 'context');
+    const shown = rows.slice(0, CHANGE_ROWS).map((row) => truncateDisplay(changeRowInColour(theme, isPlain)(row), innerW));
+    if (shown.length < rows.length || approval.change.leftOut) shown.push(ansiWrap(theme.muted, '… (d shows all of it)'));
+    detailBlock += `${[sanitizeDisplayText(changeTitle), ...shown].map((line) => `${side}${line}`).join('\n')}\n`;
+  }
+  const asker = askedIn ?? askerElsewhere(approval);
   for (const extra of [
-    ...(asker ? [`Asked in: ${sanitizeDisplayText(asker)}`] : []),
+    ...(asker ? [`Asked in: ${sanitizeDisplayText(asker)}${askedIn ? '. Enter on an empty line puts it away.' : ''}`] : []),
     ...(approval.folder ? [`Folder: ${approval.folder}`] : []),
     ...(approval.reason ? [approvalReasonText(approval)!] : []),
   ]) {
@@ -249,27 +278,28 @@ export function renderApprovalCard(
   const coversBlock = approval.covers
     ? `${wrapApprovalTextLines(`Longer answers cover: ${approval.covers}`, innerW, atMost(4)).lines.map((line) => `${side}${ansiWrap(theme.muted, line)}`).join('\n')}\n`
     : '';
-  const keys = `${side}${question ? questionHint : approvalKeys(approval, theme)}`;
+  const keys = `${side}${question ? questionHint : approvalKeys(approval, theme, askedIn !== undefined)}`;
   return `\n${border}\n${headerLine}\n${summaryBlock ? `${summaryBlock}\n` : ''}${detailBlock}${networkBlock}${coversBlock}${keys}\n${footer}`;
 }
 
 /** The keys that answer it, and the one for all that it says. */
-function approvalKeys(approval: ApprovalRecord, theme: TuiThemePalette): string {
+function approvalKeys(approval: ApprovalRecord, theme: TuiThemePalette, isOfOther: boolean): string {
+  const which = isOfOther ? 'that' : 'this';
   const choices = approvalChoices(approval);
   const onceLabel = approval.networkIsolated ? 'once (offline)' : 'once';
   return [
     ...(choices.includes('once') ? [`[${ansiWrap(theme.success, 'y')}] ${onceLabel}`] : []),
-    ...(choices.includes('session') ? [`[${ansiWrap(theme.accent, 'a')}] this chat`] : []),
-    ...(choices.includes('workspace') ? [`[${ansiWrap(theme.accent, 'w')}] this project`] : []),
+    ...(choices.includes('session') ? [`[${ansiWrap(theme.accent, 'a')}] ${which} chat`] : []),
+    ...(choices.includes('workspace') ? [`[${ansiWrap(theme.accent, 'w')}] ${which} project`] : []),
     ...(choices.includes('always') ? [`[${ansiWrap(theme.accent, 'A')}] always`] : []),
     `[${ansiWrap(theme.danger, 'n')}] deny`,
     `[${ansiWrap(theme.muted, 'd')}] details`,
   ].join('  ');
 }
 
-/** All that an approval says, and its keys once more, because the card has scrolled away by then. */
-export function renderApprovalDetails(approval: ApprovalRecord, theme: TuiThemePalette = resolveTuiTheme()): string {
-  return `\n${approvalDetailLines(approval).join('\n')}\n\n${approvalKeys(approval, theme)}\n`;
+/** All that an approval says, and its keys once more, because the card has scrolled away by then. `isPlain`: for a screen reader. */
+export function renderApprovalDetails(approval: ApprovalRecord, theme: TuiThemePalette = resolveTuiTheme(), isPlain = false, askedIn?: string): string {
+  return `\n${approvalDetailLines(approval, changeRowInColour(theme, isPlain), askedIn).join('\n')}\n\n${approvalKeys(approval, theme, askedIn !== undefined)}\n`;
 }
 
 /** Render live queued follow-up messages visibly below the stream. */

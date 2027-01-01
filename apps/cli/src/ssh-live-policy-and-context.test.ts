@@ -241,7 +241,7 @@ describe('ssh live policy and context', () => {
     const waitForPromptCount = async (minCount: number): Promise<void> => {
       await new Promise<void>((resolveReady) => {
         const check = (): void => {
-          const count = (stdoutBuf.match(/gv> /g) ?? []).length;
+          const count = (stdoutBuf.match(/You: /g) ?? []).length;
           if (count >= minCount) {
             resolveReady();
           } else {

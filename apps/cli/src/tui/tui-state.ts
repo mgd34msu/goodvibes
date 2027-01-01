@@ -3,6 +3,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   agentsStartedBy,
   approvalsIn,
+  cardsOfOtherChats,
   asKnownHere,
   askedElsewhereLine,
   backgroundWorkLine,
@@ -668,6 +669,8 @@ export interface FullScreenTuiDeps {
       readonly confirmAction: (title: string, detail?: string) => Promise<boolean>;
       readonly getApprovalShownAt?: ((approvalId: string) => number | undefined) | undefined;
       readonly getVisibleApprovalId?: (() => string | undefined) | undefined;
+      /** The card that a letter answers. */
+      readonly getCard: () => ApprovalRecord | undefined;
       readonly refreshTools?: (() => Promise<void>) | undefined;
       readonly resetHostState?: (() => void) | undefined;
       readonly exitTui: () => void;
@@ -896,6 +899,9 @@ export interface TuiSessionState extends KeptChats {
   readonly resolvingApprovalIds: Set<string>;
   shownApprovalId: string | undefined;
   shownApprovalAt: number;
+  /** The card of another chat that was opened in this one, and the one that was put away last. */
+  openedCardId: string | undefined;
+  leftCardId: string | undefined;
   pendingApprovalScopeConfirm: {
     readonly approvalId: string;
     readonly scope: 'session' | 'workspace' | 'always';
@@ -1241,6 +1247,8 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     resolvingApprovalIds: new Set(),
     shownApprovalId: undefined,
     shownApprovalAt: 0,
+    openedCardId: undefined,
+    leftCardId: undefined,
     pendingApprovalScopeConfirm: null,
     denialFor: undefined,
     asked: undefined,
@@ -1291,16 +1299,38 @@ export function isTurnRunning(s: TuiSessionState): boolean {
   return cur.status === 'running' || cur.status === 'waiting_approval' || Boolean(cur.activeTurnId);
 }
 
+/** The card on screen: one of another chat as long as it is opened here, else the next one of this chat. */
+export function shownCard(s: TuiSessionState): ApprovalRecord | undefined {
+  const open = s.client.getState().approvals.filter((a) => !s.resolvingApprovalIds.has(a.id));
+  return (s.openedCardId === undefined ? undefined : open.find(({ id }) => id === s.openedCardId)) ?? approvalsIn(open, s.activeSessionId)[0];
+}
+
+/** What other chats ask, beginning with the one that is opened next. */
+export const cardsElsewhere = (s: TuiSessionState): readonly ApprovalRecord[] =>
+  cardsOfOtherChats(s.client.getState().approvals, s.activeSessionId, s.leftCardId)
+    .filter(({ id }) => id !== s.openedCardId && !s.resolvingApprovalIds.has(id));
+
+/** Puts the card of another chat back into its row; false when none is opened. */
+export function putCardAway(s: TuiSessionState): boolean {
+  const card = s.openedCardId === undefined ? undefined : shownCard(s);
+  if (!card || card.id !== s.openedCardId) return false;
+  // What is typed for a secret is hidden only as long as the question is there.
+  if (card.questions?.[s.questionProgress.get(card.id)?.length ?? 0]?.secret) s.composer.clear();
+  s.openedCardId = undefined;
+  s.leftCardId = card.id;
+  return true;
+}
+
 /** The card on screen, when an external program asks a question with it. */
 export function openQuestionCard(s: TuiSessionState): ApprovalRecord | undefined {
-  const shown = approvalsIn(s.client.getState().approvals, s.activeSessionId).find((a) => !s.resolvingApprovalIds.has(a.id));
+  const shown = shownCard(s);
   return shown?.questions?.length ? shown : undefined;
 }
 
 /** The card that is being denied with a reason, which is typed now. */
 export function cardBeingDenied(s: TuiSessionState): ApprovalRecord | undefined {
   if (s.denialFor === undefined) return undefined;
-  const shown = approvalsIn(s.client.getState().approvals, s.activeSessionId).find((a) => !s.resolvingApprovalIds.has(a.id));
+  const shown = shownCard(s);
   return shown?.id === s.denialFor ? shown : undefined;
 }
 

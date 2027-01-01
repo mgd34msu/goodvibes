@@ -175,7 +175,7 @@ describe('System One AbortSignal threading across tools-core batteries', () => {
     };
     const repaired = await repairToolCall(
       'read',
-      { filePath: 'src/app.ts', verbose: 'enabled' },
+      { whereItIs: 'src/app.ts', verbose: 'enabled' },
       schema,
       { judgmentPort: repairPort.port },
     );

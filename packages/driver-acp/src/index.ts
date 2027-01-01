@@ -109,6 +109,7 @@ import { MODEL_LIST_FOLDER, openAcpConversations } from './stored-conversations.
 import {
   acpCallOutcome,
   acpFinalStatus,
+  acpPlannedChange,
   acpRequestToolCall,
   acpToolOutput,
   acpToolResultChanged,
@@ -170,6 +171,7 @@ export {
 export { AcpAccounts, type AcpAccountsOptions } from './sign-in.ts';
 export {
   createAcpStdioHost,
+  type AcpHostFileChange,
   type AcpHostPermissionRequest,
   type AcpHostHistoryPart,
   type AcpHostToolUpdate,
@@ -1109,11 +1111,13 @@ export class AcpAgentDriver implements AgentDriver {
               // A file tool may name its action in a field called `command`: its card names the files too.
               const fileTool = ['read', 'search', 'edit', 'delete', 'move'].includes(lowerAcpKind);
               // The input and locations may leave a file out that the change itself names.
-              const named = [...new Set([...targetPaths, ...acpDiffPaths(toolCall)])];
+              const changed = acpDiffPaths(toolCall);
+              const named = [...new Set([...targetPaths, ...changed])];
               const files = named.length === 0 && fileTool && own?.file ? [own.file] : named;
+              const change = acpPlannedChange(toolCall, sessionOpts.cwd);
               const shown: Pick<DriverApprovalRequest, 'detail' | 'detailKind'> = command && !(fileTool && files.length > 0)
                 ? { detail: command, detailKind: 'command' }
-                : files.length > 0
+                : change && files.every((file) => changed.includes(file)) ? {} : files.length > 0
                   ? { detail: [...(command ? [command] : []), ...files].join('\n'), detailKind: command ? 'input' : 'files' }
                   : rawInput && Object.keys(rawInput).length > 0
                     ? { detail: JSON.stringify(rawInput, null, 2), detailKind: 'input' }
@@ -1125,6 +1129,7 @@ export class AcpAgentDriver implements AgentDriver {
                 riskClass: effectiveRiskClass,
                 summary: title,
                 ...shown,
+                change,
                 ...(command && own?.folder ? { folder: own.folder } : {}),
                 ...(lasting ? { reason: `Before you allow this for the whole conversation: ${lasting}` } : {}),
                 kind: approvalKind,

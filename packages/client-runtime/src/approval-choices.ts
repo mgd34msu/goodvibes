@@ -1,9 +1,27 @@
 /** The answers an approval card offers, and the words every client says about them. */
-import { ASSISTANT_CHAT_ID, type ApprovalDetailKind, type ApprovalRecord, type ApprovalScope } from '@goodvibes/contracts';
+import { ASSISTANT_CHAT_ID, type ApprovalDetailKind, type ApprovalRecord, type ApprovalScope, type SessionRecord } from '@goodvibes/contracts';
 
 /** The cards that stand in a chat. Those of another machine stand in the assistant's, as the chats they come from aren't here. */
 export const approvalsIn = (approvals: readonly ApprovalRecord[], openId: string): readonly ApprovalRecord[] =>
   approvals.filter(({ sessionId, elsewhere }) => sessionId === openId || (elsewhere !== undefined && openId === ASSISTANT_CHAT_ID));
+
+/** The cards of other chats, beginning with the one after `leftId`, which was put away last. */
+export function cardsOfOtherChats(approvals: readonly ApprovalRecord[], openId: string, leftId?: string): readonly ApprovalRecord[] {
+  const here = approvalsIn(approvals, openId);
+  const others = approvals.filter((card) => !here.includes(card));
+  const next = others.findIndex(({ id }) => id === leftId) + 1;
+  return [...others.slice(next), ...others.slice(0, next)];
+}
+
+/** The name of the chat a card comes from. */
+export const chatOfCard = (card: Pick<ApprovalRecord, 'elsewhere' | 'sessionId'>, sessions: readonly Pick<SessionRecord, 'id' | 'title'>[]): string =>
+  askerElsewhere(card) ?? sessions.find(({ id }) => id === card.sessionId)?.title ?? 'Another chat';
+
+/** What a card asks, in one line. */
+export function approvalInOneLine({ summary, questions, change }: Pick<ApprovalRecord, 'summary' | 'questions' | 'change'>): string {
+  const asks = (questions?.[0]?.question ?? summary).replace(/\s+/g, ' ');
+  return change ? `${asks} +${change.added} −${change.removed}` : asks;
+}
 
 /** What asks on another machine; undefined for a card of this one. */
 export const askerElsewhere = ({ elsewhere }: Pick<ApprovalRecord, 'elsewhere'>): string | undefined =>
@@ -74,13 +92,13 @@ const KIND_WORDS: Readonly<Partial<Record<string, string>>> = {
 export const approvalKind = (record: Pick<ApprovalRecord, 'riskClass'>): string => KIND_WORDS[record.riskClass] ?? record.riskClass;
 
 /** What was applied, as `approval.resolve` reports it; an older daemon reports no scope. */
-export function approvedText(scope: ApprovalScope | undefined): string {
-  return scope ? `Approved ${scopeText(scope)}` : 'Approved';
+export function approvedText(scope: ApprovalScope | undefined, isOfOther = false): string {
+  return scope ? `Approved ${scopeText(scope, isOfOther)}` : 'Approved';
 }
 
-/** How long an answer holds. */
-export const scopeText = (scope: ApprovalScope): string =>
-  (scope === 'session' ? 'for this chat' : scope === 'workspace' ? 'for this project' : scope);
+/** How long an answer holds. `isOfOther`: the card comes from another chat than the one that is open. */
+export const scopeText = (scope: ApprovalScope, isOfOther = false): string =>
+  (scope === 'session' ? `for ${isOfOther ? 'that' : 'this'} chat` : scope === 'workspace' ? `for ${isOfOther ? 'that' : 'this'} project` : scope);
 
 /** Why an answer the card does not offer did nothing. */
 export function unofferedApprovalText(record: Pick<ApprovalRecord, 'scopes'>, scope: ApprovalScope): string {

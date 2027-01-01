@@ -10,6 +10,7 @@ function asking(answer: Partial<DriverApprovalOutcome>, context: Partial<ClaudeR
   const cards: DriverApprovalRequest[] = [];
   const handlers = claudeRequestHandlers({
     isNonOwnerSession: false,
+    cwd: '/work',
     isFullAccess: () => false,
     sessionAnswers: new Set(),
     open: async (signal) => ({

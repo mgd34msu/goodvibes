@@ -3,13 +3,10 @@
  * either may be in the file many times. So the file is read before the step runs: the edit is at the
  * place where the replacement turns that text into the one the file has now.
  */
-import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import { displayPath } from '@goodvibes/driver-core';
-import { isGoodVibesDatabaseFile, TO_READ } from '@goodvibes/sandbox';
+import { displayPath, textOfFile, withPlainLineEnds as plain } from '@goodvibes/driver-core';
 import { asRecord } from './protocol.ts';
 
-const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_FILES_OF_A_STEP = 16;
 /** Places tried for the edits of one file before the last one. Each costs a pass over the file. */
 const MAX_TRIES = 64;
@@ -22,23 +19,10 @@ export interface Edit {
   readonly after: string;
 }
 
-/** An agent may leave out the carriage returns of a file that has them. */
-const plain = (text: string): string => text.replaceAll('\r\n', '\n');
-
 /** What a file inside the folder holds now. */
 function textOf(path: string, cwd: string): string | undefined {
   const full = resolve(cwd, path);
-  if (isAbsolute(displayPath(full, cwd)) || isGoodVibesDatabaseFile(full)) return undefined;
-  let fd: number | undefined;
-  try {
-    fd = openSync(full, TO_READ);
-    const stat = fstatSync(fd);
-    return stat.isFile() && stat.size <= MAX_FILE_BYTES ? plain(readFileSync(fd, 'utf8')) : undefined;
-  } catch {
-    return undefined;
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
+  return isAbsolute(displayPath(full, cwd)) ? undefined : textOfFile(full);
 }
 
 /** What the files of the steps that still run held before. */

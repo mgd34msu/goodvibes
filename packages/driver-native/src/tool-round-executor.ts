@@ -2,7 +2,7 @@ import { firstChars, lastChars, MAX_ATTACHMENT_BASE64_CHARS, type CallDescriptio
 import { deniedByUser, deniedByYou, type DriverMcpCall, type DriverTurnCallbacks } from '@goodvibes/driver-core';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
-import { describeCall, parseToolInput, toolAttachments, toolFailureText, withFileIds, type CoreToolDefinition, type ReadImage, type ToolRegistry } from '@goodvibes/tools-core';
+import { describeCall, parseToolInput, toolAttachments, toolFailureText, withFileIds, type CoreToolDefinition, type ReadImage, type ToolActivityContext, type ToolRegistry } from '@goodvibes/tools-core';
 import { withCompletionRepairContext } from './retry.ts';
 import { AdmittedLanes, planToolBatch, runBounded, toolCallLane } from './tool-batch.ts';
 import { WorkBeside } from './concurrent-work.ts';
@@ -159,6 +159,10 @@ export async function executeToolCallRound(
     beside,
   } = input;
 
+  const judgmentPortNow = (): JudgmentPort | undefined => (typeof judgmentPort === 'function' ? judgmentPort() : judgmentPort);
+  const activityContext = (): ToolActivityContext => ({
+    sessionId, workspaceRoot: cwd, additionalWorkspaceRoots, readOnlyWorkspaceRoots, isReadOnlySession: isReadOnlySession?.(), judgmentPort: judgmentPortNow(),
+  });
   const toolNamed = (name: string): CoreToolDefinition | undefined => (name === finder?.name ? finder : tools.get(name, sessionId));
   const preparedCalls: PreparedCall[] = [];
   const toolResultsByIndex = new Array<ConversationMessage | undefined>(toolCalls.length);
@@ -253,7 +257,7 @@ export async function executeToolCallRound(
   const preparations = toolCalls.map(async (call) => {
     const tool = call.malformedArgs ? undefined : toolNamed(call.name);
     if (!tool || tool === finder || tool.exposure === 'codemode') return { args: call.args, repairs: [], warnings: [], unknownParamHints: [] };
-    return tools.prepareArguments(call.name, call.args, { judgmentPort: typeof judgmentPort === 'function' ? judgmentPort() : judgmentPort, signal, sessionId });
+    return tools.prepareArguments(call.name, call.args, { judgmentPort: judgmentPortNow(), signal, sessionId });
   });
   for (const preparation of preparations) preparation.catch(() => { /* said at its call */ });
 
@@ -316,7 +320,7 @@ export async function executeToolCallRound(
       }
       let desc: ReturnType<CoreToolDefinition['describeActivity']>;
       try {
-        desc = tool.describeActivity(parsed.data, { sessionId, workspaceRoot: cwd, additionalWorkspaceRoots });
+        desc = tool.describeActivity(parsed.data, activityContext());
       } catch (descErr) {
         const errMsg = `Failed to describe activity for ${tool.name}: ${descErr instanceof Error ? descErr.message : String(descErr)}`;
         safeOnToolCall({ callId: call.id, toolName: tool.name, label: `Invalid ${tool.name} input`, status: 'error', error: errMsg, startedAt: Date.now() });
@@ -414,13 +418,14 @@ export async function executeToolCallRound(
                 readonly reason?: string | undefined;
                 readonly deniedByUser?: true | undefined;
                 readonly deniedWhy?: string | undefined;
+                readonly cannotWork?: true | undefined;
                 readonly confirmedByUser?: true | undefined;
                 readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
                 readonly additionalContext?: string | undefined;
                 readonly isolateNetwork?: boolean | undefined;
               }
               const judge = async (
-                input: unknown, { label, command, targetPaths, placesThere, temporaryFolders, whyNot }: CallDescription, describe?: DescribeCall,
+                input: unknown, { label, command, targetPaths, placesThere, temporaryFolders, lookAhead }: CallDescription, describe?: DescribeCall,
               ): Promise<ApprovalOutcome> => {
                 // It does nothing outside of the conversation.
                 if (tool === finder) return { approved: true };
@@ -435,7 +440,7 @@ export async function executeToolCallRound(
                   targetPaths,
                   placesThere,
                   temporaryFolders,
-                  whyNot,
+                  lookAhead,
                   // Some models fill in every field there is. Nothing is run here.
                   rawInput: isAboutOwnCall && rawInput ? Object.fromEntries(Object.entries(rawInput).filter(([key]) => key !== 'command')) : rawInput,
                   describe,
@@ -454,6 +459,7 @@ export async function executeToolCallRound(
                       approved: decision.approved,
                       ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
                       ...(decision.deniedByUser ? { deniedByUser: true, deniedWhy: decision.deniedWhy } : {}),
+                      ...(decision.cannotWork ? { cannotWork: true } : {}),
                       ...(decision.confirmedByUser ? { confirmedByUser: true } : {}),
                       ...(decision.updatedInput !== undefined ? { updatedInput: decision.updatedInput } : {}),
                       ...(decision.additionalContext !== undefined ? { additionalContext: decision.additionalContext } : {}),
@@ -468,7 +474,7 @@ export async function executeToolCallRound(
               let approvalOutcome: ApprovalOutcome = { approved: false };
               try {
                 approvalOutcome = await judge(data, desc, (changed) =>
-                  describeCall(tool, changed, { sessionId, workspaceRoot: cwd, additionalWorkspaceRoots, signal }));
+                  describeCall(tool, changed, { ...activityContext(), signal }));
               } catch (approvalErr) {
                 if (signal.aborted) {
                   safeOnToolResult(item.callId, 'cancelled', undefined, whyCutOff(own.stopped.signal));
@@ -505,13 +511,15 @@ export async function executeToolCallRound(
               }
               if (!approvalOutcome.approved) {
                 const reason = boundTextHeadTail(approvalOutcome.reason?.trim() ?? '', MAX_TOOL_ERROR_CHARS, 'approval denial reason');
+                const cannotWork = approvalOutcome.cannotWork === true;
                 safeOnToolResult(
                   item.callId,
-                  'cancelled',
-                  undefined,
-                  approvalOutcome.deniedByUser ? deniedByYou(approvalOutcome.deniedWhy) : reason ? `Denied: ${reason}` : 'Denied by policy or operator',
+                  cannotWork ? 'error' : 'cancelled',
+                  cannotWork ? desc.detail || undefined : undefined,
+                  cannotWork ? reason : approvalOutcome.deniedByUser ? deniedByYou(approvalOutcome.deniedWhy)
+                    : reason ? `Denied: ${reason}` : 'Denied by policy or operator',
                 );
-                const deniedBase = approvalOutcome.deniedByUser
+                const deniedBase = cannotWork ? `Error: ${reason}` : approvalOutcome.deniedByUser
                   ? deniedByUser('this', approvalOutcome.deniedWhy)
                   : reason
                     ? `Tool execution denied: ${reason}`
@@ -549,7 +557,7 @@ export async function executeToolCallRound(
                 }
                 effectiveData = parsedUpdated.data;
                 try {
-                  effectiveDesc = tool.describeActivity(effectiveData, { sessionId, workspaceRoot: cwd, additionalWorkspaceRoots });
+                  effectiveDesc = tool.describeActivity(effectiveData, activityContext());
                 } catch (descErr) {
                   const msg = `Failed to describe updated activity for ${tool.name}: ${descErr instanceof Error ? descErr.message : String(descErr)}`;
                   safeOnToolResult(item.callId, 'error', desc.detail || undefined, msg);
@@ -635,7 +643,7 @@ export async function executeToolCallRound(
                   passMcpResult: (result) => safeOnMcpCall(item.callId, { toolName: tool.name, arguments: effectiveData, result }),
                   exposure,
                   taintLedger,
-                  judgmentPort: typeof judgmentPort === 'function' ? judgmentPort() : judgmentPort,
+                  judgmentPort: judgmentPortNow(),
                   ...(resolvedRequireOsContainment ? { requireOsContainment: true } : {}),
                   ...(isSandboxOff?.() ? { isSandboxOff: true } : {}),
                   ...(approvalOutcome.isolateNetwork !== undefined ? { isolateNetwork: approvalOutcome.isolateNetwork } : {}),

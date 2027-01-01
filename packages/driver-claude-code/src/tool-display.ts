@@ -1,5 +1,6 @@
+import { resolve } from 'node:path';
 import { diffOutput, diffText, firstChars, skillCallLabel, type ToolOutput } from '@goodvibes/contracts';
-import { displayPath } from '@goodvibes/driver-core';
+import { displayPath, plannedChange, textOfFile, type PlannedEdit } from '@goodvibes/driver-core';
 
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null;
@@ -56,6 +57,42 @@ export function claudeMcpResult(content: unknown, isError: boolean): { readonly 
     }),
     ...(isError ? { isError } : {}),
   };
+}
+
+/** The text of a cell of a notebook. */
+function cellOf(path: string, id: unknown, cwd: string): string | undefined {
+  try {
+    const cells: unknown = asRecord(JSON.parse(textOfFile(resolve(cwd, path)) ?? ''))?.['cells'];
+    const source = Array.isArray(cells) ? cells.map(asRecord).find((cell) => cell?.['id'] === id)?.['source'] : undefined;
+    return Array.isArray(source) ? source.join('') : str(source);
+  } catch {
+    return undefined;
+  }
+}
+
+/** What a call that isn't made yet would change in a file. */
+export function claudePlannedChange(name: string, input: Readonly<Record<string, unknown>>, cwd: string): ToolOutput | undefined {
+  const path = str(input['file_path']) ?? str(input['notebook_path']);
+  if (!path) return undefined;
+  const editOf = (fields: Readonly<Record<string, unknown>>): PlannedEdit[] => {
+    const { old_string: before, new_string: after, replace_all: isEverywhere } = fields;
+    return typeof before === 'string' && typeof after === 'string' ? [{ path, before, after, isEverywhere: isEverywhere === true }] : [];
+  };
+  switch (name) {
+    case 'Write':
+      return typeof input['content'] === 'string' ? plannedChange([{ path, after: input['content'] }], cwd) : undefined;
+    case 'Edit':
+      return plannedChange(editOf(input), cwd);
+    case 'MultiEdit':
+      return plannedChange((Array.isArray(input['edits']) ? input['edits'] : []).flatMap((edit: unknown) => editOf(asRecord(edit) ?? {})), cwd);
+    case 'NotebookEdit': {
+      const { edit_mode: mode, cell_id: id, new_source: source } = input;
+      const before = mode === 'insert' ? '' : cellOf(path, id, cwd) ?? '';
+      return diffOutput([{ path: displayPath(path, cwd), hunks: diffText(before, mode === 'delete' || typeof source !== 'string' ? '' : source, 0) }]);
+    }
+    default:
+      return undefined;
+  }
 }
 
 /** What a finished call gave back: the lines an edit changed, the part of a file it read, or its text. */

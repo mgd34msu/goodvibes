@@ -488,7 +488,7 @@ describe('intake resume and inline picker', () => {
 
     const onAccStdout = (chunk: string): void => {
       accStdout += chunk;
-      if (accStage === 0 && accStdout.includes('gv> ')) {
+      if (accStage === 0 && accStdout.includes('You: ')) {
         accStage = 1;
         queueMicrotask(() => { stdinAcc.write('/menu\n'); });
       } else if (accStage === 1 && accStdout.includes('accessible-sanitized-frame')) {

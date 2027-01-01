@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { CallDescription, FoundFile, ModuleToolRegistration, RiskClass, ToolOutput } from '@goodvibes/contracts';
+import type { CallAhead, CallDescription, FoundFile, LookAhead, ModuleToolRegistration, RiskClass, ToolOutput } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import {
@@ -54,7 +54,7 @@ import {
 import { zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 import { repairToolCall, type AutoRepairResult } from './auto-repair.ts';
 import { inspectWorkspacePath, placeBehindLinks, whyNotThere } from './symlink-paths.ts';
-import { changeFile, NotChanged, restore } from './atomic-file-edit.ts';
+import { changeFile, lookAtChange, NotChanged, restore } from './atomic-file-edit.ts';
 import type { EditInput, FileChange, MultiEditInput, WriteInput } from './file-edit-bytes.ts';
 import { agentAnswer, agentBegun, NOT_WAITED_FOR } from './delegate-results.ts';
 import { formatExecResult, type ExecVerbosity } from './exec-format.ts';
@@ -73,7 +73,7 @@ import { fileSizeText, firstChars, managesAgentLabel, startsAgentLabel, WAIT_IS_
 import { ChatMemoryHere, type ChatMemory } from './chat-memory.ts';
 import { isNoAccessError } from './file-search.ts';
 import { textToShow } from './file-text.ts';
-import { openToChange, putFile, readToChange } from './local-edit-files.ts';
+import { findToChange, openToChange, putFile, readToChange } from './local-edit-files.ts';
 import { findForTool, inspectReadPath, notAttached, notOpened, openForTool, openRegularFile, type SessionFiles } from './local-read-files.ts';
 import { aboutGhSignIn } from './gh-sign-in.ts';
 import { gitServersFor } from './git-servers.ts';
@@ -113,7 +113,7 @@ export * from './pdf-pages.ts';
 export { beginningOfFile, bytesOfFile, countLines, readTextPart, type TextPart } from './large-file-reader.ts';
 export { asAttachment, attachedAs, findNamedFile, sameFileAs, whyUnreadable, type NamedFile } from './mentioned-file.ts';
 export { inspectWorkspacePath, realPathOf, shownPlace, whyNotBehindLinks, type BehindLinks } from './symlink-paths.ts';
-export { ChangedMeanwhile, changeFile, NotChanged, whyTooLarge, type FileToChange, type HowToChange } from './atomic-file-edit.ts';
+export { ChangedMeanwhile, changeFile, lookAtChange, NotChanged, whyTooLarge, type FileToChange, type HowToChange } from './atomic-file-edit.ts';
 export type { EditInput, FileChange, MultiEditInput, WriteInput } from './file-edit-bytes.ts';
 export type { FileOfConversation, SessionFiles } from './local-read-files.ts';
 export { globAsData, grepAsData, SEARCH_RULES } from './serialized-search.ts';
@@ -426,10 +426,9 @@ export interface CoreToolDefinition<TInput = unknown> {
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
 }
 
-export interface ToolActivityContext {
+export interface ToolActivityContext extends Pick<Partial<ToolExecutionContext>, 'additionalWorkspaceRoots' | 'readOnlyWorkspaceRoots' | 'isReadOnlySession' | 'judgmentPort'> {
   readonly sessionId?: string | undefined;
   readonly workspaceRoot?: string | undefined;
-  readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   /** Where a path leads that goes through a link on another computer, as far as that is known. */
   readonly placeOf?: ((path: string) => string | undefined) | undefined;
 }
@@ -448,15 +447,27 @@ export async function describeCall(
   }
 }
 
-/** Why a call with this path can't be done. On another computer only that one knows. */
-const whyNotAt = (path: string, { workspaceRoot, placeOf, ...context }: ToolActivityContext = {}): CallDescription['whyNot'] =>
-  (workspaceRoot === undefined || placeOf ? undefined : () => whyNotThere({ ...context, workspaceRoot }, path));
+/** Whether a call with this path can be done. On another computer only that one knows. */
+const lookAtPath = (path: string, { workspaceRoot, placeOf, ...context }: ToolActivityContext = {}): LookAhead | undefined =>
+  (workspaceRoot === undefined || placeOf ? undefined : async () => ({ whyNot: whyNotThere({ ...context, workspaceRoot }, path) }));
 
 /** A call that changes a file. When its path goes through a link, the user is asked about the file that is really changed. */
-function describeChange(path: string, context: ToolActivityContext | undefined, label: (name: string) => string): ReturnType<CoreToolDefinition['describeActivity']> {
+function describeChange(path: string, context: ToolActivityContext | undefined, label: (name: string) => string, change?: FileChange): ReturnType<CoreToolDefinition['describeActivity']> {
   const { workspaceRoot, placeOf } = context ?? {};
   const place = placeOf ? placeOf(path) : workspaceRoot === undefined ? undefined : placeBehindLinks({ ...context, workspaceRoot }, path);
-  return { label: label(place === undefined ? path : `${path}, which is ${place}`), detail: place ?? path, targetPaths: [path], whyNot: whyNotAt(path, context) };
+  const lookAtIt = lookAtPath(path, context);
+  return {
+    label: label(place === undefined ? path : `${path}, which is ${place}`),
+    detail: place ?? path,
+    targetPaths: [path],
+    lookAhead: lookAtIt && (async (signal) => {
+      const { whyNot } = await lookAtIt(signal);
+      if (whyNot !== undefined || !change || workspaceRoot === undefined) return { whyNot };
+      return lookAtChange(change, () => findToChange({ ...context, workspaceRoot }, change), {
+        judgmentPort: context?.judgmentPort, signal: signal ?? new AbortController().signal,
+      });
+    }),
+  };
 }
 
 /** A wide window has room for this much of a command beside what came of it. */
@@ -848,7 +859,7 @@ export function createBuiltinCoreTools(options?: {
       const pages = input.pages === undefined ? '' : `, ${/^\s*\d+\s*$/.test(input.pages) ? 'page' : 'pages'} ${input.pages.trim()}`;
       const isAttached = input.path.startsWith(ATTACHMENT_PATH);
       const name = `${isAttached ? attachedName(input.path) : input.path}${range}${pages}`;
-      return { label: `Reading ${name}`, detail: name, ...(isAttached ? { targetPaths: [] } : { targetPaths: [input.path], whyNot: whyNotAt(input.path, actCtx) }) };
+      return { label: `Reading ${name}`, detail: name, ...(isAttached ? { targetPaths: [] } : { targetPaths: [input.path], lookAhead: lookAtPath(input.path, actCtx) }) };
     },
     async execute(input, ctx) {
       if (input.path.startsWith(ATTACHMENT_PATH)) {
@@ -887,7 +898,7 @@ export function createBuiltinCoreTools(options?: {
       path: z.string().min(1).describe('File path inside workspace'),
       content: z.string().describe('Full text content to write'),
     }),
-    describeActivity: (input, actCtx) => describeChange(input.path, actCtx, (name) => `Writing ${name}`),
+    describeActivity: (input, actCtx) => describeChange(input.path, actCtx, (name) => `Writing ${name}`, { tool: 'write', input }),
     execute: (input, ctx) => change({ tool: 'write', input }, ctx),
   };
 
@@ -917,7 +928,7 @@ export function createBuiltinCoreTools(options?: {
       cellIndex: z.number().int().nonnegative().optional().describe('0-based cell index for .ipynb Jupyter notebook edits'),
     }),
     describeActivity: (input, actCtx) =>
-      describeChange(input.path, actCtx, (name) => `Editing ${name}${input.cellIndex !== undefined ? ` [cell ${input.cellIndex}]` : ''}`),
+      describeChange(input.path, actCtx, (name) => `Editing ${name}${input.cellIndex !== undefined ? ` [cell ${input.cellIndex}]` : ''}`, { tool: 'edit', input }),
     execute: (input, ctx) => change({ tool: 'edit', input }, ctx),
   };
 
@@ -935,8 +946,26 @@ export function createBuiltinCoreTools(options?: {
         replaceAll: z.boolean().optional(),
       })).min(1).describe('Ordered list of edits to apply atomically'),
     }),
-    describeActivity: (input, actCtx) => describeChange(input.path, actCtx, (name) => `Editing ${name} (${input.edits.length} hunks)`),
+    describeActivity: (input, actCtx) => describeChange(input.path, actCtx, (name) => `Editing ${name} (${input.edits.length} hunks)`, { tool: 'multi_edit', input }),
     execute: (input, ctx) => change({ tool: 'multi_edit', input }, ctx),
+  };
+
+  /** What `undo_edit` would change. Why it can't be done it says itself: that also decides which edit comes next. */
+  const lookAtUndo = async (sessionId: string | undefined, context: ToolActivityContext | undefined, path: string | undefined, signal: AbortSignal | undefined): Promise<CallAhead> => {
+    const { workspaceRoot } = context ?? {};
+    if (sessionId === undefined || workspaceRoot === undefined) return {};
+    const at = { ...context, workspaceRoot };
+    const asked = path === undefined ? undefined : inspectWorkspacePath(at, path, { actionLabel: 'restore', requireWritable: true });
+    if (asked && !asked.ok) return { whyNot: asked.error };
+    const entry = keptEdits.next(sessionId, asked?.fullPath);
+    if (!entry || typeof entry.change === 'string') return {};
+    const inspected = inspectMultiWorkspacePathNoSymlinks(at, entry.path, { displayPath: path ?? entry.path, actionLabel: 'restore', requireWritable: true });
+    if (!inspected.ok) return {};
+    const name = relative(inspected.matchedRoot, entry.path);
+    const found = await readToChange(inspected, name, 'restore');
+    const change = await keptEdits.toTakeBack(sessionId, entry.name, entry.change, found?.bytes, found?.bytes && hashOf(found.bytes));
+    const restored = await restore(name, change, found?.bytes, signal ?? new AbortController().signal);
+    return typeof restored === 'string' ? {} : { change: restored.shown };
   };
 
   const undoEditTool: CoreToolDefinition<{ path?: string | undefined }> = {
@@ -947,7 +976,11 @@ export function createBuiltinCoreTools(options?: {
       path: z.string().optional().describe('Optional workspace file path to restore; defaults to most recently edited file'),
     }),
     describeActivity(input, actCtx) {
-      if (input.path) return describeChange(input.path, actCtx, (name) => `Undoing edit on ${name}`);
+      const sessionId = actCtx?.sessionId;
+      if (input.path) {
+        const described = describeChange(input.path, actCtx, (name) => `Undoing edit on ${name}`);
+        return { ...described, lookAhead: (signal) => lookAtUndo(sessionId, actCtx, input.path, signal) };
+      }
       const formatTarget = (absPath: string): string => {
         if (actCtx?.workspaceRoot) {
           try {
@@ -958,12 +991,13 @@ export function createBuiltinCoreTools(options?: {
         }
         return absPath;
       };
-      const next = actCtx?.sessionId === undefined ? undefined : keptEdits.next(actCtx.sessionId);
+      const next = sessionId === undefined ? undefined : keptEdits.next(sessionId);
       const target = next && formatTarget(next.path);
       return {
         label: `Undoing edit${target ? ` on ${target}` : ''}`,
         detail: target,
         ...(target ? { targetPaths: [target] } : {}),
+        lookAhead: (signal) => lookAtUndo(sessionId, actCtx, undefined, signal),
         amongOthers: 'alone',
       };
     },
@@ -1871,7 +1905,7 @@ export class ToolRegistry {
           : findForTool({ sessionId, workspaceRoot, ...this.sessionFiles?.contextOf(sessionId) }, name, this.folderOf?.(sessionId), this.sessionFiles));
         return {
           label: reg.activityLabel ? reg.activityLabel(input, findFile) : `Running ${reg.name}`,
-          ...(typeof path === 'string' ? { detail: path, targetPaths: [path], whyNot: whyNotAt(path, { ...actCtx, workspaceRoot }) } : {}),
+          ...(typeof path === 'string' ? { detail: path, targetPaths: [path], lookAhead: lookAtPath(path, { ...actCtx, workspaceRoot }) } : {}),
         };
       },
       execute: async (input, ctx) => {

@@ -20,8 +20,6 @@ import {
 import {
   accountTrouble,
   approvalChoices,
-  approvalDetailLabel,
-  approvalSummary,
   approvalKind,
   approvedText,
   askedElsewhereLine,
@@ -55,7 +53,6 @@ import { waitsWhilePaused } from '@goodvibes/client-runtime/agent-list';
 import { failedAtTheEnd } from '@goodvibes/client-runtime/turn-failure';
 import {
   acpSelection,
-  beforeQuestions,
   isAgentGone,
   NO_MODEL_YET,
   PROGRAM_NAMES,
@@ -160,13 +157,12 @@ import { beginCall, callSound } from '../lib/voice/call-launcher.ts';
 import { callNow, useCallNow } from '../lib/voice/call-state.ts';
 import { setWakeSettingsInStorage } from '../lib/voice/wake-settings.ts';
 import { ApprovalAnswers } from './ApprovalAnswers.tsx';
-import { ApprovalNetwork } from './ApprovalNetwork.tsx';
+import { ApprovalCardText } from './ApprovalCardText.tsx';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { AssistantGreeting, HappenedRow } from './AssistantRows.tsx';
 import { AutonomyChoice } from './AutonomyChoice.tsx';
 import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
 import { ConversationTotal } from './ConversationTotal.tsx';
-import { DeletedPaths } from './DeletedPaths.tsx';
 import type { EarlyKey, ListKeys } from './FileMentionList.tsx';
 import { ImportButton } from './ImportButton.tsx';
 import { ImportNote } from './ImportNote.tsx';
@@ -1987,25 +1983,7 @@ export function ChatView(props: {
                     <span className="gv-pill">{app.toolName}</span>
                   </span>
                 </div>
-                {(!app.questions || beforeQuestions(app)) && approvalSummary(app) && <div>{approvalSummary(app)}</div>}
-                <DeletedPaths id={app.id} deletes={app.deletes} />
-                {app.detail && app.detailKind && (
-                  <div className="gv-muted" style={{ fontSize: 12 }}>{approvalDetailLabel(app.detailKind)}</div>
-                )}
-                {app.detail && <pre className="gv-code">{app.detail}</pre>}
-                {app.folder && <div className="gv-muted" style={{ fontSize: 12 }}>Folder: {app.folder}</div>}
-                {app.reason && (
-                  <div className="gv-row-wrap">
-                    <span className="gv-muted" style={{ fontSize: 12, flex: '1 1 260px' }}>Reason: {app.reason}</span>
-                    {app.needsDecisionModel && hasEverything && (
-                      <button type="button" className="gv-btn" onClick={() => onOpenSettings('permissions', 'decision-model')}>Set Up a Decision Model</button>
-                    )}
-                  </div>
-                )}
-                <ApprovalNetwork approval={app} />
-                {app.covers && (
-                  <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>Longer answers cover: {app.covers}</div>
-                )}
+                <ApprovalCardText approval={app} onSetUpDecisionModel={hasEverything ? () => onOpenSettings('permissions', 'decision-model') : undefined} />
                 {app.questions ? (
                   <ApprovalQuestions
                     questions={app.questions}

@@ -52,6 +52,21 @@ export function finishedCall(metadata: unknown, text: string | undefined): { rea
   return { status: 'done', ...(text ? { detail: firstChars(text, MAX_DETAIL_CHARS) } : {}) };
 }
 
+/** The changed lines OpenCode gives with a call that changes files, and with the question whether it may. */
+export function changeIn(metadata: unknown, cwd: string, file?: string): ToolOutput | undefined {
+  const meta = asRecord(metadata);
+  const named = file ?? str(meta?.['filepath']);
+  const path = named ? displayPath(named, cwd) : '';
+  const files = Array.isArray(meta?.['files']) ? meta['files'].flatMap((entry) => {
+    const f = asRecord(entry);
+    const hunks = str(f?.['diff']) ?? str(f?.['patch']);
+    const at = str(f?.['relativePath']) ?? str(f?.['filePath']) ?? str(f?.['file']);
+    return hunks && at ? [{ path: displayPath(at, cwd), hunks }] : [];
+  }) : [];
+  const hunks = str(meta?.['diff']) ?? str(asRecord(meta?.['filediff'])?.['patch']);
+  return diffOutput(files.length > 0 ? files : hunks ? [{ path, hunks }] : []);
+}
+
 /** What a finished OpenCode call gave back: the lines an edit changed, the part of a file it read, or its text. */
 export function openCodeToolOutput(
   tool: string,
@@ -63,14 +78,7 @@ export function openCodeToolOutput(
   const meta = asRecord(state?.['metadata']);
   const file = str(input?.['filePath']) ?? str(meta?.['filepath']);
   const path = file ? displayPath(file, cwd) : '';
-  const files = Array.isArray(meta?.['files']) ? meta['files'].flatMap((entry) => {
-    const f = asRecord(entry);
-    const hunks = str(f?.['diff']) ?? str(f?.['patch']);
-    const at = str(f?.['relativePath']) ?? str(f?.['filePath']) ?? str(f?.['file']);
-    return hunks && at ? [{ path: displayPath(at, cwd), hunks }] : [];
-  }) : [];
-  const hunks = str(meta?.['diff']) ?? str(asRecord(meta?.['filediff'])?.['patch']);
-  const changed = diffOutput(files.length > 0 ? files : hunks ? [{ path, hunks }] : []);
+  const changed = changeIn(meta, cwd, file);
   if (changed) return changed;
   if (tool === 'write' && meta?.['exists'] === false && typeof input?.['content'] === 'string') {
     const created = diffOutput([{ path, hunks: diffText('', input['content']) }]);

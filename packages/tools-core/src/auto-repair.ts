@@ -28,6 +28,9 @@ const ALIAS_FAMILIES: readonly (readonly string[])[] = [
   ['tool', 'tool_name'],
   ['command', 'cli_command', 'command_name'],
   ['session_id', 'session'],
+  ['path', 'file_path'],
+  ['target', 'old_string', 'old_str', 'old_text'],
+  ['replacement', 'new_string', 'new_str', 'new_text'],
 ];
 
 const PLAIN_DECIMAL_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;

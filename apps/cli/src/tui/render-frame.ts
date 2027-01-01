@@ -1,4 +1,4 @@
-import { accountTrouble, approvalsIn, fleetNodeStatus, inferRouteKindFromUrl, isStopping, listedChats, nameOfProgram } from '@goodvibes/client-runtime';
+import { accountTrouble, approvalInOneLine, approvalsIn, chatOfCard, fleetNodeStatus, inferRouteKindFromUrl, isStopping, listedChats, nameOfProgram } from '@goodvibes/client-runtime';
 import { listedAgents, runningAgents, waitsWhilePaused } from '@goodvibes/client-runtime/agent-list';
 import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, NOTHING_SHOWN, shownMessage } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
@@ -74,6 +74,8 @@ import {
   hasFarReplyOnScreen,
   hasOwnLevel,
   cardBeingDenied,
+  cardsElsewhere,
+  shownCard,
   isAnswering,
   isTurnRunning,
   describeRunning,
@@ -783,7 +785,7 @@ function drawFrame(s: TuiSessionState): void {
   const waiting = shownWaiting(s);
   const isBeingStopped = isStopping(st, s.activeSessionId);
   const pendingApprovals = approvalsIn(st.approvals, s.activeSessionId).filter((a) => !s.resolvingApprovalIds.has(a.id));
-  const [pendingApproval] = pendingApprovals;
+  const pendingApproval = shownCard(s);
   const queued = st.queuedBySession[s.activeSessionId] ?? [];
   const theme = getTuiTheme(s);
   const cols = clampTerminalDimension(s.getSize().cols, 80, MAX_TERMINAL_DIMENSION, 1);
@@ -901,6 +903,8 @@ function drawFrame(s: TuiSessionState): void {
     composer: s.composer,
     ...(nextMessage && !pendingApproval ? { nextMessage: sanitizeDisplayText(nextMessage.text) } : {}),
     pendingApproval,
+    ...(pendingApproval && pendingApproval.id === s.openedCardId ? { askedIn: chatOfCard(pendingApproval, st.sessions) } : {}),
+    otherCards: cardsElsewhere(s).map((card) => ({ id: card.id, chat: chatOfCard(card, st.sessions), asks: approvalInOneLine(card) })),
     isDenying: cardBeingDenied(s) !== undefined,
     ...(pendingApproval?.questions ? { questionIndex: s.questionProgress.get(pendingApproval.id)?.length ?? 0 } : {}),
     secretPrompt: getSecretPromptRow(s),

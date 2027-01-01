@@ -81,7 +81,7 @@ import { leftBy, OpenCodeLeftCalls } from './background-calls.ts';
 import { openCodeMessage, positionOf, type OpenCodeMessage } from './message-pages.ts';
 import { cutReplyError, isCutShort, MISSED_MESSAGES, readMessagesFrom, readOpenRequests, silentError } from './missed-events.ts';
 import { OpenCodeChoices, readAgentOption, readOpenCodeOffer } from './model-options.ts';
-import { filesGiven, finishedCall, openCodeToolOutput } from './tool-display.ts';
+import { changeIn, filesGiven, finishedCall, openCodeToolOutput } from './tool-display.ts';
 import { OpenCodeHelperSessions, openCodeSessionReader } from './helper-sessions.ts';
 import { isHelperReport, isMarked, isOfCompaction, TypedMessages } from './message-ownership.ts';
 import { OpenCodeOwnReplies } from './unprompted-replies.ts';
@@ -1423,20 +1423,24 @@ export class OpenCodeAgentDriver implements AgentDriver {
                 : (riskClass === 'write' && (permPaths.length > 0 || carriesWritePayload))
                   ? 'file-change'
                   : 'tool';
+          const change = changeIn(permSourceObj['metadata'], sessionOpts.cwd);
+          const isAboutFiles = !isShellTool && !isPermissionsKind && permPaths.length > 0;
           const approvalReq = {
             callId: permId,
             toolName: permToolName,
             riskClass,
             kind: approvalKind,
             summary: permSummary,
-            ...(shown.length > 0
+            // The change names its files.
+            ...(shown.length > 0 && !(change && isAboutFiles)
               ? {
                 detail: shown.join('\n'),
                 detailKind: isShellTool
                   ? 'command' as const
-                  : isPermissionsKind ? 'permissions' as const : permPaths.length > 0 ? 'files' as const : 'input' as const,
+                  : isPermissionsKind ? 'permissions' as const : isAboutFiles ? 'files' as const : 'input' as const,
               }
               : {}),
+            change,
             ...(permCommand ? { command: permCommand } : {}),
             ...(permPaths.length > 0 ? { targetPaths: permPaths } : {}),
             rawInput: extracted.normalizedRawInput ?? effectivePermSourceObj,
@@ -1470,7 +1474,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
               const card = {
                 ...approvalReq,
                 signal: waiting,
-                ...(input ? { detail: JSON.stringify(input, null, 2), detailKind: 'input' as const } : {}),
+                ...(input && !approvalReq.change ? { detail: JSON.stringify(input, null, 2), detailKind: 'input' as const } : {}),
                 ...(reason ? { reason } : {}),
               };
               try {

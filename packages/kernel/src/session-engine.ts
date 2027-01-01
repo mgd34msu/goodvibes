@@ -19,6 +19,7 @@ import {
   permissionModeToAutonomyLevel,
   whyNotIdle,
   type ApprovalAnswer,
+  type ApprovalChange,
   type ApprovalDetailKind,
   type ApprovalQuestion,
   type ApprovalRecord,
@@ -30,6 +31,7 @@ import {
   type DescribeCall,
   type DriverId,
   type FleetNodeRecord,
+  type LookAhead,
   type MessageRecord,
   type OptionValue,
   type OwnTurnReason,
@@ -97,6 +99,14 @@ const MAX_CARD_DETAIL_CHARS = 100_000;
 function cutCardDetail(detail: string): string {
   if (detail.length <= MAX_CARD_DETAIL_CHARS) return detail;
   return `${firstChars(detail, MAX_CARD_DETAIL_CHARS)}\n[cut: ${detail.length - MAX_CARD_DETAIL_CHARS} more characters]`;
+}
+
+/** The same for what a call changes in files, with how many lines are missing. */
+function changeOnCard(change: ToolOutput): ApprovalChange {
+  const { text, path } = boundToolOutput(change, MAX_CARD_DETAIL_CHARS);
+  const { lines, added = 0, removed = 0 } = describeToolOutput(change);
+  const leftOut = text.length < change.text.length ? Math.max(1, lines - describeToolOutput({ ...change, text }).lines) : 0;
+  return { text, ...(path ? { path } : {}), added, removed, ...(leftOut > 0 ? { leftOut } : {}) };
 }
 
 /**
@@ -281,6 +291,7 @@ export interface AskOwnerInput {
   readonly summary: string;
   readonly detail?: string | undefined;
   readonly detailKind?: ApprovalDetailKind | undefined;
+  readonly change?: ToolOutput | undefined;
   readonly folder?: string | undefined;
   readonly reason?: string | undefined;
   readonly takesWhy?: ApprovalRecord['takesWhy'];
@@ -416,6 +427,8 @@ export class SessionEngine {
       readonly callDetail?: string | undefined;
       readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
       readonly startedAt: number;
+      /** When the user answered the card of it, which is when it began to work. */
+      readonly answeredAt?: number | undefined;
       /** The call as last shown, and the full paths it deletes. */
       readonly shown?: ToolActivitySummary | undefined;
       readonly deletes?: readonly string[] | undefined;
@@ -1820,12 +1833,24 @@ export class SessionEngine {
     this.sink.commit([{ event: { type: 'turn.tool_call', sessionId, turnId, tool: row }, sessionId }]);
   }
 
-  emitToolCall(sessionId: string, turnId: string, tool: ToolActivitySummary): void {
-    if (!isWaitRow(tool)) this.markTurnExecutedTool(sessionId, turnId);
-    this.replyParts.calls(sessionId, turnId, tool);
-    const metaKey = SessionEngine.toolMetaKey(sessionId, turnId, tool.callId);
+  /** A step takes as long as it works: the time it waited for the user's answer is no part of that. */
+  private beginAtAnswer({ sessionId, turnId, callId }: { readonly sessionId: string; readonly turnId: string; readonly callId: string }): void {
+    const metaKey = SessionEngine.toolMetaKey(sessionId, turnId, callId);
+    const meta = this.activeToolMeta.get(metaKey);
+    if (!meta) return;
+    const now = Date.now();
+    this.activeToolMeta.set(metaKey, { ...meta, startedAt: now, answeredAt: now });
+    if (meta.shown?.status === 'running') this.emitToolCall(sessionId, turnId, meta.shown);
+  }
+
+  emitToolCall(sessionId: string, turnId: string, shown: ToolActivitySummary): void {
+    if (!isWaitRow(shown)) this.markTurnExecutedTool(sessionId, turnId);
+    this.replyParts.calls(sessionId, turnId, shown);
+    const metaKey = SessionEngine.toolMetaKey(sessionId, turnId, shown.callId);
     const prev = this.activeToolMeta.get(metaKey);
+    const tool = prev?.answeredAt !== undefined && shown.startedAt < prev.answeredAt ? { ...shown, startedAt: prev.answeredAt } : shown;
     this.activeToolMeta.set(metaKey, {
+      ...(prev?.answeredAt !== undefined ? { answeredAt: prev.answeredAt } : {}),
       toolName: tool.toolName,
       ...(prev?.riskClass !== undefined ? { riskClass: prev.riskClass } : {}),
       callDetail: tool.detail ?? prev?.callDetail,
@@ -2315,7 +2340,7 @@ export class SessionEngine {
     readonly targetPaths?: readonly string[] | undefined;
     readonly placesThere?: ReadonlyMap<string, string> | undefined;
     readonly temporaryFolders?: ((isSandboxed: boolean) => Readonly<Record<string, string>> | undefined) | undefined;
-    readonly whyNot?: (() => string | undefined) | undefined;
+    readonly lookAhead?: LookAhead | undefined;
     readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
     /** For the input that a hook has made of `rawInput`. */
     readonly describe?: DescribeCall | undefined;
@@ -2362,6 +2387,8 @@ export class SessionEngine {
     readonly ownerApproval?: OwnerApproval | undefined;
     /** Not run only because nobody could be asked here. */
     readonly needsApproval?: boolean | undefined;
+    /** The call itself can't work, so nobody was asked; `reason` says why. */
+    readonly cannotWork?: true | undefined;
   }> {
     if (this.disposed || this.sink.isClosed()) {
       return { allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' };
@@ -2382,7 +2409,7 @@ export class SessionEngine {
     let effectiveCommand = input.command;
     let effectiveSummary = input.summary;
     let effectiveTargetPaths = input.targetPaths;
-    let { placesThere, temporaryFolders, whyNot } = input;
+    let { placesThere, temporaryFolders, lookAhead } = input;
     let isCallOnCard = true;
     let effectiveOutgoingFields = input.outgoingFields;
     let effectiveExactMatchFields = input.exactMatchFields;
@@ -2435,7 +2462,7 @@ export class SessionEngine {
           const ownSummary = hookRes.updatedInput['summary'];
           isCallOnCard = !isAnother || (described !== undefined && typeof ownSummary !== 'string');
           if (described) {
-            ({ label: effectiveSummary, command: effectiveCommand, targetPaths: effectiveTargetPaths, placesThere, temporaryFolders, whyNot } = described);
+            ({ label: effectiveSummary, command: effectiveCommand, targetPaths: effectiveTargetPaths, placesThere, temporaryFolders, lookAhead } = described);
             const shown = this.activeToolMeta.get(metaKey)?.shown;
             if (shown) this.emitToolCall(input.sessionId, input.turnId, { ...shown, label: described.label, detail: described.detail });
           }
@@ -2612,8 +2639,11 @@ export class SessionEngine {
       };
     }
 
-    const cannot = whyNot?.();
-    if (cannot !== undefined) return { allowed: false, scope: 'once', reason: cannot, ...hookExtras };
+    // What goes wrong here goes wrong in the call too, which then says it.
+    const ahead = await lookAhead?.(input.signal).catch(() => undefined);
+    if (ahead?.whyNot !== undefined) return { allowed: false, scope: 'once', reason: ahead.whyNot, cannotWork: true, ...hookExtras };
+    if (this.disposed || this.sink.isClosed()) return { allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' };
+    if (input.signal?.aborted) return { allowed: false, scope: 'once', reason: OVER_BEFORE_ANSWER, ...hookExtras };
 
     // Nobody can answer in a session a schedule or an incoming event started.
     if (input.autonomous && !input.interactiveOwnerPresent) {
@@ -2686,6 +2716,7 @@ export class SessionEngine {
       ...(isNetworkIsolationUnavailable ? { networkIsolationUnavailable: true } : {}),
       ...(decision.detectedDestinations?.length ? { detectedDestinations: [...decision.detectedDestinations] } : {}),
       ...(decision.deletes && decision.deletes.length > MAX_PATHS_NAMED ? { deletes: [...decision.deletes] } : {}),
+      ...(ahead?.change ? { change: changeOnCard(ahead.change) } : {}),
       covers: keep.covers,
       reason: decision.reason,
       ...(decision.modelUnavailableReason === 'unconfigured' ? { needsDecisionModel: true as const } : {}),
@@ -2695,6 +2726,7 @@ export class SessionEngine {
       createdAt: Date.now(),
     };
     const outcome = await this.waitForOwner(approval, fields, input.signal);
+    if (outcome.answered) this.beginAtAnswer(input);
 
     if (this.disposed || this.sink.isClosed()) {
       return { allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' };
@@ -2768,6 +2800,7 @@ export class SessionEngine {
       summary: input.summary,
       ...(input.detail ? { detail: cutCardDetail(input.detail) } : {}),
       ...(input.detailKind ? { detailKind: input.detailKind } : {}),
+      ...(input.change ? { change: changeOnCard(input.change) } : {}),
       ...(input.folder ? { folder: input.folder } : {}),
       ...(input.reason ? { reason: input.reason } : {}),
       ...(input.takesWhy ? { takesWhy: input.takesWhy } : {}),
@@ -2792,6 +2825,7 @@ export class SessionEngine {
     if (this.disposed || this.sink.isClosed()) {
       return { allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' };
     }
+    if (outcome.answered) this.beginAtAnswer(input);
     const unavailableAfter = this.getSessionUnavailableReason(input.sessionId);
     if (unavailableAfter) {
       return { allowed: false, scope: 'once', reason: unavailableAfter };

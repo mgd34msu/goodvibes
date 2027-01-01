@@ -18,7 +18,7 @@ import {
   type DriverTurnCallbacks,
   type McpPrompt,
 } from '@goodvibes/driver-core';
-import { codexCommandCard, codexFileChangeCard, codexPermissionsCard, type CodexCard } from './approval-card.ts';
+import { codexCommandCard, codexFileChangeCard, codexPermissionsCard, type CodexCard, type CodexFileChange } from './approval-card.ts';
 import { list, record, words, type Fields } from './fields.ts';
 
 /** The turn in which Codex asks, and who is there to answer. */
@@ -30,7 +30,7 @@ export interface CodexAskingTurn {
   /** The helper that asks; its requests come over the same connection. */
   readonly helperName?: string | undefined;
   /** The files of each change by its item: a request to change files does not name them. */
-  readonly changedFiles: ReadonlyMap<string, string>;
+  readonly changedFiles: ReadonlyMap<string, CodexFileChange>;
   /** The user has approved something for the whole session, which only Codex remembers. */
   readonly onSessionApproval?: (() => void) | undefined;
 }
@@ -142,7 +142,7 @@ function approvalRequest(subject: Subject, params: Fields, turn: CodexAskingTurn
   };
 }
 
-function cardOf(subject: Subject, params: Fields, command: string | undefined, changedFiles: ReadonlyMap<string, string>): CodexCard {
+function cardOf(subject: Subject, params: Fields, command: string | undefined, changedFiles: CodexAskingTurn['changedFiles']): CodexCard {
   switch (subject) {
     case 'command':
       return codexCommandCard(params, command);

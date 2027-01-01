@@ -287,7 +287,7 @@ describe('TERM=dumb disables alt-screen, raw-mode, ANSI readline/pickers, and OS
       expect(combinedOut).not.toContain('\x1b');
       expect(combinedErr).not.toContain('\x1b');
       expect(combinedOut).toContain('Accessible screen-reader mode');
-      expect(combinedOut).toContain('gv> ');
+      expect(combinedOut).toContain('You: ');
       // Picker triggered from `/menu` in TERM=dumb MUST receive accessible: true
       expect(pickerCalls.length).toBe(1);
       expect(pickerCalls[0]!.accessible).toBe(true);

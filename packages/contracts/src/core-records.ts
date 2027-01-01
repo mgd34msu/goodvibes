@@ -426,6 +426,19 @@ export const ApprovalAnswerSchema = z.object({
 });
 export type ApprovalAnswer = z.infer<typeof ApprovalAnswerSchema>;
 
+/** What a call would change in files, as its card shows it. */
+export const ApprovalChangeSchema = z.object({
+  /** Unified-diff hunks with real line numbers, as far as those are known. */
+  text: z.string(),
+  /** The file, when it is only one. Of several each is named in `text`. */
+  path: z.string().optional(),
+  added: z.number().int().nonnegative(),
+  removed: z.number().int().nonnegative(),
+  /** How many lines at the end were too many for the card. */
+  leftOut: z.number().int().positive().optional(),
+});
+export type ApprovalChange = z.infer<typeof ApprovalChangeSchema>;
+
 export const ApprovalRecordSchema = z.object({
   id: z.string().min(1),
   sessionId: z.string().min(1),
@@ -453,6 +466,7 @@ export const ApprovalRecordSchema = z.object({
   folder: z.string().optional(),
   /** What `detail` holds. */
   detailKind: ApprovalDetailKindSchema.optional(),
+  change: ApprovalChangeSchema.optional(),
   /** The answers that work for this card. */
   scopes: z.array(ApprovalScopeSchema).optional(),
   /** On a resolved record, the scope that was applied. */

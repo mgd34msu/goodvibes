@@ -66,6 +66,7 @@ import { readClientFile } from './client-files.ts';
 import { acpChildEnvironment, acpConnectionParty } from './connection-party.ts';
 import { FilesBeforeEdits } from './edit-lines.ts';
 import { AcpHostError, parseAcpAgentCommandEnv } from './manager.ts';
+import { serverOverStdio, withoutServersNote } from './mcp-over-stdio.ts';
 import { type AcpHelper, type AcpPromptFailure, OpenTurn } from './open-turn.ts';
 import { AcpPermissionWire } from './permission-wire.ts';
 import {
@@ -699,6 +700,7 @@ export class AcpAgentDriver implements AgentDriver {
             ...(sessionOpts.attachmentsDir ? [sessionOpts.attachmentsDir] : []),
           ],
           extraRwBinds: [...optionRwBinds, ...(sessionOpts.workingCopiesDir ? [sessionOpts.workingCopiesDir] : [])],
+          startsOwnProgram: true,
           stateDir: this.options.stateDir,
           spawnContainedImpl: this.options.spawnContainedImpl,
         }));
@@ -1736,6 +1738,8 @@ export class AcpAgentDriver implements AgentDriver {
     let canReopen = false;
     /** The conversation that was to be reopened is gone, and this one is new. */
     let startedAnew = false;
+    /** The servers the agent has no way to take. The chat says so once, when the conversation begins. */
+    let serversLeftOut: string[] = [];
     let promptCaps: Record<string, unknown> | null = null;
     try {
       const agentCaps = asRecord(initResult?.['agentCapabilities']);
@@ -1751,26 +1755,20 @@ export class AcpAgentDriver implements AgentDriver {
         || capEnabled(sessionCaps?.['usage'])
         || capEnabled(sessionCaps?.['usageProbe']);
       const mcpCaps = asRecord(agentCaps?.['mcpCapabilities']);
-      const supportsHttpMcp = mcpCaps?.['http'] !== false;
+      const takesHttp = mcpCaps?.['http'] === true || (mcpCaps?.['http'] === undefined && traits?.takesHttpServers === true);
+      // In version 1 of the protocol every agent has to take programs, and none says so.
+      const takesPrograms = mcpCaps?.['stdio'] !== false;
       const acpMcpServers: Array<Record<string, unknown>> = [];
+      const toPairs = (values: Readonly<Record<string, string>> = {}) => Object.entries(values).map(([name, value]) => ({ name, value }));
       if (!isNonOwnerSession) {
-        for (const s of sanitizeMcpServers(sessionOpts.mcpServers)) {
-          if (s.url) {
-            if (!supportsHttpMcp) continue;
-            acpMcpServers.push({
-              name: s.id,
-              type: 'http',
-              url: s.url,
-              headers: Object.entries(s.headers ?? {}).map(([name, value]) => ({ name, value })),
-            });
-          } else if (mcpCaps?.['stdio'] !== false && s.command && s.command.length > 0 && s.command[0]) {
-            acpMcpServers.push({
-              name: s.id,
-              command: s.command[0],
-              args: s.command.slice(1),
-              env: Object.entries(s.env ?? {}).map(([name, value]) => ({ name, value })),
-            });
+        for (const server of sanitizeMcpServers(sessionOpts.mcpServers)) {
+          if (server.url && takesHttp) {
+            acpMcpServers.push({ name: server.id, type: 'http', url: server.url, headers: toPairs(server.headers) });
+            continue;
           }
+          const { command: [command, ...args] = [], env } = server.url ? serverOverStdio(server) : server;
+          if (takesPrograms && command) acpMcpServers.push({ name: server.id, command, args, env: toPairs(env) });
+          else serversLeftOut.push(server.id);
         }
       }
 
@@ -1839,7 +1837,9 @@ export class AcpAgentDriver implements AgentDriver {
       this.options.onSignInSeen?.(true);
       const { created: sessionCreated, resumed: resumedExisting } = setup;
       // A resumed or loaded session already holds its history on the agent; do not send the handoff text again.
-      if (!resumedExisting) {
+      if (resumedExisting) {
+        serversLeftOut = [];
+      } else {
         handoffPrefix = formatHandoffPrefix({
           systemPrompt: hasInstructions ? undefined : sessionOpts.systemPrompt,
           history: sessionOpts.history,
@@ -2019,6 +2019,11 @@ export class AcpAgentDriver implements AgentDriver {
         if (startedAnew && !own) {
           startedAnew = false;
           try { callbacks.onStartedAnew?.(); } catch { /* isolate observer callback error */ }
+        }
+        if (serversLeftOut.length > 0 && !own) {
+          const note = withoutServersNote(this.displayName, serversLeftOut);
+          serversLeftOut = [];
+          try { callbacks.onNote?.(note); } catch { /* isolate observer callback error */ }
         }
         const refused = own ? [] : settings.takeRefused();
         if (refused.length > 0) {

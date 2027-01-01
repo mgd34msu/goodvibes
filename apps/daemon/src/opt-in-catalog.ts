@@ -1138,7 +1138,6 @@ export function createDefaultOptInCatalog(deps: {
       };
       const { dataDir } = deps;
       const skillOpts = {
-        isKeySaved: hasVaultKey,
         isNonOwnerSession: deps.isNonOwnerSession,
         isSessionExposed: holdsOutsideText,
         isSessionTainted: (sid: string) => holdsOutsideText(sid) || Boolean(deps.taintLedger?.hasSources(sid)),

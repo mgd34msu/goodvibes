@@ -17,13 +17,13 @@ import { SKILLS_CHANGE_TAG, SKILLS_HEADING } from '@goodvibes/contracts/message-
 import { runSchemaMigrations, runStatements } from '@goodvibes/kernel';
 import { FORGET_SKILL_TEXTS_SQL, MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 import { formerSkillIdOf, skillIdOf } from './skill-id.ts';
+import { missingNeeds, needsProblem, type MissingNeeds } from './skill-needs.ts';
 import { MOD_SKILLS_OWNED_TABLES, publishSkillsCatalogEvent } from './events.ts';
 import { readSkillFile, readSkillText, type CopiedFolder } from './skill-files.ts';
 import { projectOfSkillsFolder } from './skill-project.ts';
 import { isStillThere, NoSkillError, skillFileOf, whyLeftOut, type LeftOutSkill } from './skipped-skills.ts';
 import { wireSkillAutoCurator } from './auto-curator.ts';
 export * from './auto-curator.ts';
-import { classifyCredentialScope } from '@goodvibes/policy';
 import {
   assertSafeWorkspaceDir,
   assertWithinWorkspace,
@@ -71,11 +71,9 @@ export interface DiscoveredSkill {
   readonly sourceTier?: 'workspace' | 'user' | 'builtin' | 'db' | undefined;
 }
 
-export interface SkillReadinessReport {
+export interface SkillReadinessReport extends MissingNeeds {
   readonly id: string;
   readonly ready: boolean;
-  readonly missingEnv: readonly string[];
-  readonly missingCommands: readonly string[];
   readonly blockedReason?: string | undefined;
 }
 
@@ -1041,42 +1039,6 @@ export function parseSkillFrontmatter(rawContent: string): {
   };
 }
 
-const SAFE_SKILL_COMMAND_RE = /^[a-zA-Z0-9._-]+$/;
-
-const SKILL_SECRET_ENV_KEY_RE =
-  /(?:^|_)(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASS|CREDENTIAL|CREDS|AUTH|COOKIE|SESSION|PRIVATE|CERT|PEM|DSN|WEBHOOK|APIKEY)(?:$|_)/i;
-
-const BLOCKED_SKILL_ENV_KEYS = new Set([
-  'DATABASE_URL',
-  'REDIS_URL',
-  'MONGO_URI',
-  'MONGODB_URI',
-  'CONNECTION_STRING',
-  'POSTGRES_URL',
-  'MYSQL_URL',
-]);
-
-/**
- * Strict allowlist for `skills.readiness` secret/env checks:
- * Prevents probing existence of internal encrypted vault keys (`payments.card.*`, `email.account.*`,
- * `calendar.account.*`, `mcp.*`, `GOODVIBES_*`, `OTEL_*`), secret-patterned env/vault keys
- * (`STRIPE_SECRET_KEY`, `DATABASE_URL`, `NPM_TOKEN`, `JWT_SECRET`, `CUSTOM_API_KEY`, etc.),
- * and ALL `daemon-needed` credentials registered in `@goodvibes/policy`.
- */
-export function isAllowedSkillEnvKey(rawKey: string): boolean {
-  const trimmed = rawKey.trim();
-  if (!/^[A-Z][A-Z0-9_]{1,63}$/.test(trimmed)) return false;
-  if (trimmed.startsWith('GOODVIBES_') || trimmed.startsWith('OTEL_')) return false;
-  if (BLOCKED_SKILL_ENV_KEYS.has(trimmed) || SKILL_SECRET_ENV_KEY_RE.test(trimmed)) return false;
-  if (
-    classifyCredentialScope(trimmed)?.scope === 'daemon-needed'
-    || classifyCredentialScope(trimmed.toLowerCase())?.scope === 'daemon-needed'
-  ) {
-    return false;
-  }
-  return true;
-}
-
 function checkBundleSourceUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   let parsed: URL;
@@ -1339,7 +1301,6 @@ export class SkillRegistry {
   private readonly trustedUserDataDirs = new Set<string>();
   private readonly preCheckerWorkspaceSkills = new Set<string>();
   private readonly db?: Database | undefined;
-  private readonly isKeySaved?: ((key: string) => boolean) | undefined;
   private isWorkspaceTrusted?: ((rootPath: string) => boolean) | undefined;
   private readonly getProjectRoots: () => readonly string[];
   readonly ledger: SkillLedger;
@@ -1350,8 +1311,6 @@ export class SkillRegistry {
   constructor(
     db?: Database,
     options?: {
-      /** Whether a value is saved under a name. */
-      readonly isKeySaved?: ((key: string) => boolean) | undefined;
       readonly dataDir?: string | undefined;
       readonly isWorkspaceTrusted?: ((rootPath: string) => boolean) | undefined;
       readonly getProjectRoots?: (() => readonly string[]) | undefined;
@@ -1359,7 +1318,6 @@ export class SkillRegistry {
   ) {
     this.db = db;
     this.getProjectRoots = options?.getProjectRoots ?? (() => []);
-    this.isKeySaved = options?.isKeySaved;
     this.isWorkspaceTrusted = options?.isWorkspaceTrusted;
     this.registerTrustedUserDataDir(options?.dataDir);
     this.ledger = new SkillLedger(db);
@@ -2455,38 +2413,32 @@ export class SkillRegistry {
     };
   }
 
-  checkReadiness(
-    id: string,
-    env: Readonly<Record<string, string | undefined>> = process.env,
-    whichFn: (cmd: string) => string | null = (c) => Bun.which(c),
-    project?: string,
-  ): SkillReadinessReport {
+  /** Whether commands have here what a skill says it needs. For one that isn't used, nothing is looked for. */
+  checkReadiness(id: string, project?: string, env?: Readonly<Record<string, string | undefined>>): SkillReadinessReport {
     this.loadFromDb();
     const skill = this.find(id, project);
     if (!skill) throw noSuchSkill(id);
     if (!skill.enabled || skill.reviewState !== 'approved') {
-      return {
-        id: skill.id,
-        ready: false,
-        missingEnv: [],
-        missingCommands: [],
-        blockedReason: 'unapproved_or_disabled',
-      };
+      return { id: skill.id, ready: false, missingEnv: [], missingCommands: [], withheldEnv: [], blockedReason: 'unapproved_or_disabled' };
     }
-    const missingEnv = skill.requiresEnv.filter((k) => {
-      if (!isAllowedSkillEnvKey(k)) return true;
-      return !env[k]?.trim() && !this.isKeySaved?.(k);
-    });
-    const missingCommands = skill.requiresCommands.filter((c) => {
-      if (!SAFE_SKILL_COMMAND_RE.test(c) || c === '.' || c === '..') return true;
-      return !whichFn(c);
-    });
-    return {
-      id: skill.id,
-      ready: missingEnv.length === 0 && missingCommands.length === 0,
-      missingEnv,
-      missingCommands,
-    };
+    const missing = this.missingFor(skill, env);
+    return { id: skill.id, ready: needsProblem(missing) === undefined, ...missing };
+  }
+
+  /** What a skill needs and doesn't have here, in sentences. Undefined when it has everything or isn't used. */
+  needsProblemOf(skill: DiscoveredSkill): string | undefined {
+    return skill.enabled && skill.reviewState === 'approved' ? needsProblem(this.missingFor(skill)) : undefined;
+  }
+
+  private missingFor(skill: DiscoveredSkill, env?: Readonly<Record<string, string | undefined>>): MissingNeeds {
+    if (skill.requiresEnv.length === 0 && skill.requiresCommands.length === 0) return { missingEnv: [], missingCommands: [], withheldEnv: [] };
+    let folder: string | undefined;
+    try {
+      folder = this.folderOf(skill);
+    } catch {
+      // Reading the skill says what is wrong with its folder
+    }
+    return missingNeeds(skill, folder, env);
   }
 
   recordBundle(input: { readonly id?: string | undefined; readonly name: string; readonly sha256: string; readonly sourceUrl?: string | undefined }): SkillBundleRecord {
@@ -2607,7 +2559,6 @@ export function createSkillsModule(
   registryOrDb?: SkillRegistry | Database,
   options?: {
     readonly db?: Database | undefined;
-    readonly isKeySaved?: ((key: string) => boolean) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
     readonly isSessionTainted?: ((sessionId: string) => boolean) | undefined;
@@ -2738,8 +2689,8 @@ export function createSkillsModule(
         }).optional(),
         handler: async (p) => ({
           skills: reg.list({ onlyEnabled: p?.onlyEnabled, project: projectFor(p?.project) }).map((skill) => {
-            const problem = triggerProblem(skill);
-            return problem === undefined ? skill : { ...skill, problem };
+            const problem = [triggerProblem(skill), reg.needsProblemOf(skill)].filter(Boolean).join(' ');
+            return problem ? { ...skill, problem } : skill;
           }),
           leftOut: reg.listLeftOut(projectFor(p?.project)),
         }),
@@ -2834,7 +2785,7 @@ export function createSkillsModule(
         riskClass: 'admin',
         description: 'Check whether a skill required environment variables and host commands are satisfied',
         inputSchema: z.object({ id: z.string().min(1), project: SkillProjectSchema }),
-        handler: async (p) => reg.checkReadiness(p.id, undefined, undefined, projectFor(p.project)),
+        handler: async (p) => reg.checkReadiness(p.id, projectFor(p.project)),
       });
       ctx.registerRpc({
         method: 'skills.delete',
@@ -2935,9 +2886,10 @@ export function createSkillsModule(
             signal: toolCtx?.signal,
             forCommands: async () => (sessionId ? options?.folderForCommands?.(sessionId, skill.id, path, toolCtx?.signal) : undefined),
           };
-          return file === undefined
-            ? readSkillText(skill.name, content, folder, { from, maxBytes })
-            : readSkillFile(skill.name, file, folder, { from, maxBytes });
+          if (file !== undefined) return readSkillFile(skill.name, file, folder, { from, maxBytes });
+          const answer = await readSkillText(skill.name, content, folder, { from, maxBytes });
+          const problem = from === 0 ? reg.needsProblemOf(skill) : undefined;
+          return problem === undefined ? answer : { ...answer, output: `${answer.output}\n\n[${problem}]` };
         },
       });
     },

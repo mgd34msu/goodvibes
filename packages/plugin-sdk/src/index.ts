@@ -124,6 +124,12 @@ export interface PluginFsAPI {
 
 export interface PluginFetchInit {
   readonly method?: string | undefined;
+  /**
+   * Headers such as `Authorization` go out as they are, but not to another server that the answer leads to. A plugin can't
+   * set `Cookie`, `Cookie2`, `Set-Cookie`, nor those of the connection: `Host`, `Connection`, `Keep-Alive`,
+   * `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade` and
+   * `Content-Length`. The request goes out without these, and the plugin's log names each of them once.
+   */
   readonly headers?: Readonly<Record<string, string>> | undefined;
   readonly body?: string | undefined;
   /** When the request is ended, its answer included. Without it, that happens when nothing at all has come or gone for a minute. */

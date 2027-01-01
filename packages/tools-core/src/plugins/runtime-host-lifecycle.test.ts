@@ -902,6 +902,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
         'user-agent': `GoodVibes-Plugin/${GOODVIBES_VERSION}`,
         Accept: 'application/json',
         'X-Plugin-Trace': 'trace-1',
+        Authorization: 'Bearer raw-token',
       });
 
       host.dispose();
@@ -942,6 +943,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
     expect(normalizedGet.body).toBeUndefined();
     expect(normalizedGet.headers).toEqual({
       'user-agent': `GoodVibes-Plugin/${GOODVIBES_VERSION}`,
+      Authorization: 'Bearer tok',
       'X-Safe': 'yes',
     });
 

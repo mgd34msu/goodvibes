@@ -109,6 +109,7 @@ export const ALLOWED_PLUGIN_FETCH_METHODS = new Set([
   'DELETE',
 ]);
 
+/** Named in the SDK, at `PluginFetchInit`. */
 export const FORBIDDEN_PLUGIN_FETCH_HEADERS = new Set([
   'host',
   'connection',
@@ -124,7 +125,6 @@ export const FORBIDDEN_PLUGIN_FETCH_HEADERS = new Set([
   'cookie',
   'cookie2',
   'set-cookie',
-  'authorization',
 ]);
 
 export const RESERVED_BUILTIN_PROVIDER_IDS: ReadonlySet<string> = new Set([

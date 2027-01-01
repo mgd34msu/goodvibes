@@ -692,7 +692,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     const mockCtx: ModuleContext = {
       registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
       registerTool: () => {},
-      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
     };
     await mod.setup(mockCtx);
     await rpcs.get('calendar.caldav.discover')!({
@@ -859,7 +859,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
       await mod.setup({
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const store = new CalendarStore(db, {
@@ -1854,7 +1854,7 @@ END:VCALENDAR</c:calendar-data>
       await mod.setup({
         registerRpc: (spec) => { rpcRisk.set(spec.method, spec.riskClass); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
       expect(rpcRisk.get('calendar.rsvp')).toBe('admin');
       expect(rpcRisk.get('calendar.delete')).toBe('admin');
@@ -1992,7 +1992,7 @@ END:VCALENDAR</c:calendar-data>
         registerRpc: (spec) => {
           rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const store = new CalendarStore(db, {
@@ -2093,7 +2093,7 @@ END:VCALENDAR</c:calendar-data>
         registerRpc: (spec) => {
           rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const store = new CalendarStore(db, { exposure, taintLedger });
@@ -2179,7 +2179,7 @@ END:VCALENDAR</c:calendar-data>
         registerTool: (spec) => {
           tools.set(spec.name, async (input) => spec.execute(input, { sessionId: 's1' } as Parameters<typeof spec.execute>[1]) as Promise<{ readonly output: string }>);
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
       const written = {
         title: `Board sync ${customSecret}`,
@@ -2276,7 +2276,7 @@ END:VCALENDAR</c:calendar-data>
       const mockCtx: ModuleContext = {
         registerRpc: (spec) => { riskByMethod.set(spec.method, spec.riskClass); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       };
       await mod.setup(mockCtx);
       expect(riskByMethod.get('calendar.subscriptions.add')).toBe('admin');
@@ -2340,7 +2340,7 @@ END:VCALENDAR</c:calendar-data>
         registerTool: (t) => {
           tools.set(t.name, (i, ctx) => t.execute(i, ctx));
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const store = new CalendarStore(db);
@@ -2400,7 +2400,7 @@ END:VCALENDAR</c:calendar-data>
             execute: (i, ctx) => t.execute(i, ctx),
           });
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const upsertTool = tools.get('calendar_upsert')!;
@@ -2523,7 +2523,7 @@ END:VCALENDAR</c:calendar-data>
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       expect(rpcRisks.size).toBeGreaterThanOrEqual(16);
@@ -2758,7 +2758,7 @@ END:VCALENDAR</c:calendar-data>
           rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       // 1. calendar.caldav.discover gives the address the calendar really has

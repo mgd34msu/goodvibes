@@ -102,7 +102,7 @@ describe('mod-skills discovery, deltas, and ledger', () => {
           rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       };
       await mod.setup(ctx);
 
@@ -253,7 +253,7 @@ describe('mod-skills discovery, deltas, and ledger', () => {
           rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const rpcIdx = (await rpcs.get('skills.availableIndex')!({ maxChars: 1024 })) as { index: string; count: number };
@@ -298,7 +298,7 @@ describe('mod-skills discovery, deltas, and ledger', () => {
         registerTool: (t) => {
           tools.set(t.name, (i, ctx) => t.execute(i, ctx as never));
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const readTool = tools.get('skills_read')!;
@@ -415,7 +415,7 @@ describe('mod-skills discovery, deltas, and ledger', () => {
           rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const rpcSkill = (await rpcs.get('skills.upsert')!({ name: 'rpc-rb', body: 'RPC v1', reviewState: 'draft' })) as { id: string };

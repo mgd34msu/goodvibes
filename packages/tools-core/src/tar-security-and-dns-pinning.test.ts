@@ -472,8 +472,7 @@ describe('tar security and dns pinning', () => {
         expect(sawTaint).toBe(true);
         expect(sawJudgment).toBe(true);
         expect(exposure.isExposed('http-sess-42')).toBe(true);
-        expect(taintLedger.hasSources('http-sess-42')).toBe(true);
-        expect(taintLedger.hasOrigin('http-sess-42', 'mcp', 'ext-source')).toBe(true);
+        expect(taintLedger.getSources('http-sess-42').map(({ surface, origin }) => ({ surface, origin }))).toContainEqual({ surface: 'mcp', origin: 'ext-source' });
         expect(hookEvents.length).toBe(1);
         expect(hookEvents[0]!.sessionId).toBe('http-sess-42');
         expect(hookEvents[0]!.toolName).toBe('ctx_probe');

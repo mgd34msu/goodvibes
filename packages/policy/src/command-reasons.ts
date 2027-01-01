@@ -101,6 +101,8 @@ export const folderUnknown = (spot: string): string => `In which folder "${spot}
 
 export const worksInUnknownFolder = (command: string): string => `In which folder "${command}" works is only known when it runs.`;
 
+export const USES_GIT_HOOKS = 'It uses something in ".git/hooks", and Git runs what is in there by itself.';
+
 export const writesUnknown = (command: string): string => `Where "${command}" writes to is only known when it runs.`;
 
 export const namedByServer = (spot: string, command: string): string => (

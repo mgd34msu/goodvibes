@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { firstChars, goingOn, isPurchaseWait, PURCHASE_TOOL, PURCHASE_WAIT, type ApprovalRecord, type AssistantMachines, type BankAsksNote, type ToolActivitySummary } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { PurchaseHost } from '@goodvibes/mod-payments';
+import { isStorageError } from '@goodvibes/sandbox';
 import type { ChannelReplies } from './channel-replies.ts';
 import type { CutOffWork } from './interrupted-work-resume.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
@@ -128,7 +129,8 @@ export function createPurchaseHost(deps: {
           beganByItself: deps.worksByItself(sessionId),
           happened: goingOn(line),
         }));
-      } catch {
+      } catch (err) {
+        if (isStorageError(err)) throw err;
         // The session was closed in the meantime; the purchase keeps its state on the Payments page.
       }
     },

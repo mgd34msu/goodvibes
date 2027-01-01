@@ -41,7 +41,7 @@ function service(projects: readonly KnownProject[]) {
     const host = {
       machines, timeZone: () => 'UTC', judgmentPort: () => undefined,
       openChat: () => ({ sessionId: 'assistant', projectId: 'assistant' }), isThere: () => true, tell: async () => false,
-      lastShown: () => undefined, unreadSince: () => 0, atWork: () => [], changed: () => {}, beginWaiting: () => handoff.beginWaiting(),
+      lastShown: () => undefined, unreadSince: () => 0, atWork: () => [], storeWhenPossible: (store: () => void) => store(), changed: () => {}, beginWaiting: () => handoff.beginWaiting(),
     } as Partial<Record<keyof AssistantHost, unknown>> as AssistantHost;
     const assistant = new Assistant(new AssistantStore(db, HERE), host);
     const handoff = new AssistantHandoff(daemon, assistant, async (request) => {

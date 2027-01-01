@@ -27,7 +27,7 @@ export function channelNamed(channels: readonly NamedChannel[], asked: string): 
   const byKind = on.filter(({ kind }) => [kind, kindName(kind)].some((name) => bareKind(name) === bareKind(asked)));
   const fitting = [called(asked).filter(({ enabled }) => enabled), called(asked), byKind].find((found) => found.length > 0) ?? [];
   if (fitting.length === 1) return fitting[0]!;
-  if (channels.length === 0) return 'There is no channel yet. The user adds one in the settings.';
+  if (channels.length === 0) return 'There is no channel yet. The user adds one in the web app under Places, Channels, or in the terminal app under /channels in the menu.';
   if (on.length === 0) return `No channel is on. Switched off: ${channels.map(channelInWords).join(', ')}.`;
   /** Two with the same name are told apart by their IDs. */
   const list = (fitting.length > 0 ? fitting : on)

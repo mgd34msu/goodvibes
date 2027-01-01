@@ -300,6 +300,9 @@ export function readLocalScriptBounded(
 /** `at` is the most bytes that it may have, a space, and its path. */
 const lookAtScript = lookAtDisk('script', (at) => readLocalScriptBounded(at.slice(at.indexOf(' ') + 1), Number.parseInt(at, 10)));
 
+/** So many bytes of a script are read for what is never run. Those that programs come with have up to about one million. */
+export const LONGEST_SCRIPT = 4 * 1024 * 1024;
+
 /** A script as a shell carries it out, which passes over zero bytes: up to so many bytes of it. Nothing for a program of the machine. */
 export function readScriptAsRun(filePath: string, maxBytes: number): Buffer | undefined {
   try {
@@ -2232,6 +2235,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
     ctx.totalScriptReads += 1;
     const readRes = lookAtScript(`${maxScriptBytes} ${resolved}`);
     if (!readRes.ok) {
+      visitor?.onScript?.(resolved);
       if (propagateCwd) { markOpaqueControlFlow(state); state.mutations += 1; }
       if (readRes.tooLarge !== undefined) {
         ctx.scriptTooLarge = true;
@@ -2252,6 +2256,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       ? 'shell'
       : (forcedLanguage ?? detectScriptLanguage(resolved, readRes.content));
     if (lang === 'shell') {
+      visitor?.onScript?.(resolved);
       ctx.noteWork(readRes.content.length / CHARS_A_STEP);
       activeScripts.add(resolved);
       try {

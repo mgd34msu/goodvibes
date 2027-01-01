@@ -1,4 +1,4 @@
-import { extractSendRecipientsFromProgram, walkShellCommand, type WalkedProgram } from '@goodvibes/policy';
+import { walkShellCommand, type WalkedProgram } from '@goodvibes/policy';
 import { everyGitSetting, type GitServersFor } from '@goodvibes/sandbox';
 
 /** Those of Git's own options that have a value behind them. */
@@ -7,6 +7,8 @@ const WITH_VALUE: ReadonlySet<string> = new Set(['-C', '-c', '--git-dir', '--wor
 const ABOUT_SERVERS: ReadonlySet<string> = new Set(['push', 'fetch', 'pull', 'clone', 'ls-remote', 'remote', 'submodule', 'lfs']);
 /** The command gets the text of an alias, and nothing in there may sign in. */
 const CAN_SIGN_IN = /:\/\/[^/\s]*@|header/i;
+/** An alias for a command of the shell, or one that begins with options. */
+const IS_NO_COMMAND_OF_GIT = /^\s*[!-]/;
 
 type Aliases = ReadonlyMap<string, string>;
 
@@ -15,7 +17,7 @@ function aliasesOfPerson(folder: string): Aliases {
   try {
     return new Map(everyGitSetting(folder).flatMap(({ key, value }) => {
       const [, name] = /^alias\.([^.]+)$/.exec(key) ?? [];
-      return name === undefined || !value || /^\s*[!-]/.test(value) ? [] : [[name, Buffer.from(value, 'latin1').toString()] as const];
+      return name === undefined || !value || IS_NO_COMMAND_OF_GIT.test(value) ? [] : [[name, Buffer.from(value, 'latin1').toString()] as const];
     }));
   } catch {
     // Git itself says what is wrong with its settings.
@@ -38,20 +40,26 @@ function gitCallIn({ program, args, words }: WalkedProgram, aliases: Aliases): G
   if (program !== 'git' && program !== 'git-lfs') return undefined;
   const all = args.map((arg, i) => (words[i + 1]?.built ? '' : arg));
   if (program === 'git-lfs') return { words: ['lfs', ...all], used: [] };
+  /** The call can have an alias of its own, as in `git -c alias.p=push p`. */
+  const known = new Map(aliases);
   let at = 0;
-  while (all[at]?.startsWith('-')) at += WITH_VALUE.has(all[at]!) ? 2 : 1;
+  while (all[at]?.startsWith('-')) {
+    const [, name, text = ''] = /^alias\.([^.=]+)=([^]*)$/i.exec(all[at] === '-c' ? all[at + 1] ?? '' : all[at]!.slice(2)) ?? [];
+    if (name !== undefined && !IS_NO_COMMAND_OF_GIT.test(text)) known.set(name.toLowerCase(), text);
+    at += WITH_VALUE.has(all[at]!) ? 2 : 1;
+  }
   let own = all.slice(at);
   const used: string[] = [];
   for (;;) {
     const name = own[0]?.toLowerCase() ?? '';
-    const text = aliases.get(name);
+    const text = known.get(name);
     if (text === undefined || used.includes(name)) return { words: own, used };
     used.push(name);
     own = [...wordsOf(text), ...own.slice(1)];
   }
 }
 
-const isPush = ([first, second]: readonly string[] = []): boolean => first === 'push' || (first === 'lfs' && second === 'push');
+const isPush = ([first, second]: readonly string[] = []): boolean => first === 'push' || first === 'send-pack' || (first === 'lfs' && second === 'push');
 const withoutOptions = (words: readonly string[]): readonly string[] => words.filter((word) => word !== '' && !word.startsWith('-'));
 
 /**
@@ -75,7 +83,6 @@ export function gitServersFor(command: string, cwd: string, folders: readonly st
       return first === 'submodule' && what === 'add' ? addresses : [];
     }),
     aliases: [...aliases].filter(([name, value]) => used.has(name) && !CAN_SIGN_IN.test(value)),
-    mayPush: () => walkShellCommand(command, { cwd, readScripts: true }).programs.some((program) =>
-      extractSendRecipientsFromProgram(program).some(({ program: name, kind }) => name === 'git' && kind === 'remote') || isPush(gitCallIn(program, aliases)?.words)),
+    mayPush: () => walkShellCommand(command, { cwd, readScripts: true }).programs.some((program) => isPush(gitCallIn(program, aliases)?.words)),
   };
 }

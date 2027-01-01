@@ -1,14 +1,15 @@
 /** The wake word this browser listens for. It is kept in the browser, so every connection has it. */
 import { useState } from 'react';
+import { onAndroid } from '../lib/voice/recognition.ts';
 import {
   getStoredWakePhrase,
   isWakeEnabledInStorage,
   setWakeSettingsInStorage,
 } from '../lib/voice/wake-settings.ts';
 
-export function WakeWord({ writer, onNotify }: {
-  /** What writes down the message after the wake word. */
-  readonly writer: string;
+export function WakeWord({ service, onNotify }: {
+  /** The speech service that is ready to write down. Only on Android it does it for the message after the wake word, see `isBetterRecorded`. */
+  readonly service?: string | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
   const [isOn, setIsOn] = useState<boolean>(isWakeEnabledInStorage);
@@ -17,7 +18,7 @@ export function WakeWord({ writer, onNotify }: {
     <div className="gv-card">
       <strong>Wake Word</strong>
       <div className="gv-muted" style={{ fontSize: 12 }}>
-        Say the wake word and then your message, without touching the page. This browser listens for it with its own speech recognition while GoodVibes is open, in one tab at a time. {writer} writes down what you say after it.
+        Say the wake word and then your message, without touching the page. This browser listens for it with its own speech recognition while GoodVibes is open, in one tab at a time. {service && onAndroid() ? `${service} writes` : 'The browser also writes'} down what you say after it.
       </div>
       <label className="gv-check-label">
         <input

@@ -69,7 +69,7 @@ Everything that was said stands in the chat, and you can type during a call too.
 Under **Voice** in the settings, and under **Speech Services** in the terminal app, each part of a conversation is chosen for itself. **Add** sets up another service right there. When the one you chose can't do its part, another one that is ready does it, and the call says why.
 
 - **Listening** notices when you begin and stop to speak. GoodVibes does this itself, in your browser, and needs no server for it. A speech server that hears live can do it instead.
-- **Writing down** turns speech into text, in calls and when you dictate: the service, its model, and the language you speak.
+- **Writing down** turns speech into text, in calls and when you dictate: the service, its model, and the language you speak. Until you choose one, a browser with its own speech recognition writes down what you dictate itself, and so it does when no service is ready. The desktop app does the same with `whisper-cli`, or `hear` on a Mac, when that is installed. On Android the first service that is ready does it. What follows the wake word is written down by the browser that listens for it, and on Android by the service too.
 - **Answering** is the model that answers in calls, with how much it thinks. Until you choose one, it is the model of the chat. A smaller and quicker model, also one that runs on your own computer, answers sooner. For Claude Code, Codex and the other programs you choose one of theirs. What you type is answered by the chat's own model as before, and both know all that was said. The assistant can have a model for calls of its own.
 - **Speaking** reads answers aloud, in calls and in chats: the service, its model, the voice and the speed.
 
@@ -93,6 +93,8 @@ GoodVibes knows servers with the interface of OpenAI, such as Speaches, vLLM, Ko
 | Writing down with a server for Whisper | `POST` to the address itself, JSON with `audioBase64`, `mimeType` and `language` | `{"text": "…"}` |
 
 For hearing live, GoodVibes sends `session.update` with `turn_detection` (`server_vad` and the `silence_duration_ms` it wants) and the sound as `input_audio_buffer.append`, PCM of 16 bits at 24,000 Hz in Base64. After a short gap in the middle of a sentence, a server that writes down recordings too gets the whole of it once more as one recording, because the words around the gap are often wrong otherwise. A key goes along as `Authorization: Bearer …`. `http://` and `ws://` are fine in your own network and on this computer.
+
+The server of whisper.cpp reads only WAV, and dictations and calls are recorded as that for it. Voice messages from chats come as other files. GoodVibes makes WAV of them with ffmpeg when that is installed on its computer. Without it, start the server with `--convert`.
 
 ### Packaged Desktop Install Images
 

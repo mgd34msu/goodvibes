@@ -25,7 +25,7 @@ import {
   RELAY_CODE_HEADER,
   STEP_UP_ASSERTION_HEADER,
 } from '../opt-in-ports.ts';
-import { extractOutgoingTaintSpecForTool, type PolicyRequest } from '@goodvibes/policy';
+import type { PolicyRequest } from '@goodvibes/policy';
 import { Pace, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import {
   createUniversalHttpMcpHandler,
@@ -532,8 +532,6 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       }
       const sid = req.sessionId ?? 'daemon-http-mcp';
       const mode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
-      const mcpTaintSpec = extractOutgoingTaintSpecForTool(req.toolName, argsRec);
-      const mcpOwnerEmail = live.ownerProfileStore?.get()?.email?.trim();
       const asked: PolicyRequest = {
         sessionId: sid,
         workspaceRoot: req.workspaceRoot,
@@ -549,10 +547,6 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         temporaryFolders: req.temporaryFolders,
         rawInput: argsRec,
         ownsItsInput: tools.get(req.toolName)?.ownsItsInput,
-        ...(mcpTaintSpec && Object.keys(mcpTaintSpec.outgoingFields).length > 0 ? { outgoingFields: mcpTaintSpec.outgoingFields } : {}),
-        ...(mcpTaintSpec && mcpTaintSpec.exactMatchFields.length > 0 ? { exactMatchFields: mcpTaintSpec.exactMatchFields } : {}),
-        ...(mcpTaintSpec && mcpTaintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: mcpTaintSpec.stripQuotedFields } : {}),
-        ...(mcpOwnerEmail ? { ownerAddresses: [mcpOwnerEmail] } : {}),
         ...(cmd ? { command: cmd } : {}),
         ...(targetPaths.length > 0 ? { targetPaths } : {}),
       };

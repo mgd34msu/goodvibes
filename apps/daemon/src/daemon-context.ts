@@ -464,6 +464,8 @@ export interface ManagedPolicySummary {
   readonly organization: string;
   readonly supportUrl?: string | undefined;
   readonly limits?: ManagedPolicy['limits'] | undefined;
+  /** For the user: which of its locks do nothing, and why. */
+  readonly withoutEffect?: string | undefined;
 }
 
 export interface DaemonLiveServices {
@@ -752,10 +754,6 @@ export interface DaemonContext {
     hint?: { readonly cwd?: string | undefined; readonly sessionId?: string | undefined },
   ) => ProjectRecord;
   readonly resolveSessionCwd: (sessionId: string) => string | undefined;
-  readonly screenUntrustedContent: (
-    sourceLabel: string,
-    rawContent: string,
-  ) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>;
   readonly notifySettingChanged: (key: string, newValue: unknown) => void;
   readonly reconcileRelayReachability: () => Promise<void>;
   readonly getEnabledModules: () => string[];

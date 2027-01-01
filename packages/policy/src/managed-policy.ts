@@ -33,7 +33,8 @@ export { DEFAULT_MAX_MANAGED_POLICY_BYTES, ManagedPolicyError, type ManagedPolic
  * - Present policy file with ANY parse error, unreadable permissions, unsupported binary plist
  *   version, unsupported `schemaVersion`, or unknown top-level/nested key -> throws
  *   `ManagedPolicyError` (fail-closed so older binaries can never silently ignore newer
- *   enterprise restrictions).
+ *   enterprise restrictions). Under `lockedSettings` an unknown key has no effect, and
+ *   `locksWithoutEffect` tells the user.
  * - Zero subprocesses (`Bun.spawn`/`plutil` never invoked); both XML and binary `bplist00`
  *   plists are parsed in pure TypeScript.
  */
@@ -55,6 +56,11 @@ export const ManagedPolicyLimitsSchema = z
   })
   .strict();
 
+/** What a policy can lock. `plugins.allowlist` is another name for `plugins.allowed`. */
+const LOCKS: ReadonlySet<string> = new Set([
+  'plugins.allowed', 'plugins.allowlist', 'plugins.catalog.requireSigned', 'plugins.catalog.trustedPublisherFingerprints',
+]);
+
 export const ManagedPolicySchema = z
   .object({
     schemaVersion: z.literal(1),
@@ -73,6 +79,7 @@ export const ManagedPolicySchema = z
       .optional(),
     allowedAcpAgents: z.array(z.string().trim().min(1)).optional(),
     limits: ManagedPolicyLimitsSchema.optional(),
+    /** One that GoodVibes can't lock has no effect, and the user is told. */
     lockedSettings: z.record(z.string(), z.unknown()).optional(),
   })
   .strict();
@@ -703,6 +710,29 @@ export function applyManagedPolicyToAutonomyLevel(
 /** Why something isn't done where the managed policy rules it out, in the same words everywhere. */
 export const notInManagedPolicy = (policy: ManagedPolicy | null | undefined, what: string): string =>
   `The managed policy of this computer${policy ? ` (${policy.organization})` : ''} does not allow ${what}.`;
+
+/** The plugins it allows, each by its ID or as `kind:ID`. Undefined when it names none, so that every plugin is allowed. */
+export function pluginsAllowedByManagedPolicy(policy: ManagedPolicy | null | undefined): readonly string[] | undefined {
+  const locked = policy?.lockedSettings;
+  const allowed = locked?.['plugins.allowed'] === undefined ? locked?.['plugins.allowlist'] : locked['plugins.allowed'];
+  if (allowed === undefined) return undefined;
+  // What is no list names none that is allowed.
+  return Array.isArray(allowed) ? allowed.flatMap((id: unknown) => (typeof id === 'string' && id.trim() ? [id.trim()] : [])) : [];
+}
+
+/** For the user: which locks of the policy do nothing, and why. Undefined when all of them count. */
+export function locksWithoutEffect(policy: ManagedPolicy): string | undefined {
+  const locked = policy.lockedSettings ?? {};
+  const names = new Intl.ListFormat('en');
+  const unknown = Object.keys(locked).filter((name) => !LOCKS.has(name));
+  const requireSigned = locked['plugins.catalog.requireSigned'];
+  const reasons = [
+    ...(unknown.length > 0 ? [`GoodVibes can't lock ${names.format(unknown)}, only ${names.format([...LOCKS])}`] : []),
+    ...(requireSigned !== undefined && typeof requireSigned !== 'boolean' ? ['plugins.catalog.requireSigned is neither true nor false'] : []),
+  ];
+  if (reasons.length === 0) return undefined;
+  return `Not everything under lockedSettings in the managed policy of this computer (${policy.organization}) has an effect: ${reasons.join('. ')}.`;
+}
 
 /** Check whether `driverId` is permitted by `policy.limits.allowedDrivers` (returns `true` if unrestricted). */
 export function isDriverAllowedByManagedPolicy(

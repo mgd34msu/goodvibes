@@ -58,6 +58,8 @@ export interface ServerKind {
   readonly look: (at: ServerAt) => Promise<SpeechServerSkills | undefined>;
   readonly voices?: (at: ServerAt, model: string | undefined) => Promise<SpeechVoices>;
   readonly writeDown?: (at: ServerAt, sound: SoundToWrite) => Promise<string>;
+  /** Plain sound is best recorded for it: of other recordings `writeDown` makes WAV only where it can. */
+  readonly readsOnlyWav?: boolean;
   readonly readAloud?: (at: ServerAt, text: TextToRead) => Promise<SpokenSound | undefined>;
   readonly hearLive?: (at: ServerAt, wanted: LiveHearingWanted) => LiveEar;
 }

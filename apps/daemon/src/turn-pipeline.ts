@@ -63,7 +63,6 @@ import type { DecisionRouterTier, NativeDriverSession, NativeDriverTurnCallbacks
 import type { TurnExecutionContext } from '@goodvibes/kernel';
 import type { LongText } from '@goodvibes/mod-contracts';
 import type { WorkflowStepDef, WorkflowStepRunContext, WorkflowToolRunner } from '@goodvibes/mod-workflows';
-import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import {
   CoreToolSessionState,
   createBuiltinCoreTools,
@@ -1140,8 +1139,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       rawInput: rawInputObj,
       ownsItsInput: tool.ownsItsInput,
     });
-    const taintSpec = rawInputObj ? extractOutgoingTaintSpecForTool(tool.name, rawInputObj) : undefined;
-    const ownerEmail = live.ownerProfileStore?.get()?.email?.trim();
     reclampSessionCeilingForLiveGlobal(sink, engine, policy, ctx.sessionId);
     const party = engine.getSessionOverrides(ctx.sessionId)?.turnInputParty;
     const asked: Parameters<typeof engine.gateToolAction>[0] = {
@@ -1162,10 +1159,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ownsItsInput: tool.ownsItsInput,
       rawCommandUnverifiable: unverifiable,
       ...(party ? { turnInputParty: party } : {}),
-      ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
-      ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
-      ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
-      ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
       goodvibesHomes: [dataDir],
       sandboxed: await hasOsContainment() && !isSandboxOff(),
       canIsolateNetwork: await hasOsContainment() && hasNetworkIsolationBackend(),
@@ -2382,8 +2375,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ...req,
                 riskClass: effectiveRiskClass,
               });
-            const taintSpec = effectiveRawInput ? extractOutgoingTaintSpecForTool(req.toolName, effectiveRawInput) : undefined;
-            const ownerEmail = live.ownerProfileStore?.get()?.email?.trim();
             const turnGateParty = engine.getSessionOverrides(ctx.session.id)?.turnInputParty;
             const decision = await engine.gateToolAction({
               sessionId: ctx.session.id,
@@ -2410,10 +2401,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               takesNoChange: driver.id === 'native' || req.takesChange ? undefined : PROGRAM_NAMES[driver.id],
               rawCommandUnverifiable: unverifiable,
               ...(turnGateParty ? { turnInputParty: turnGateParty } : {}),
-              ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
-              ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
-              ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
-              ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
               goodvibesHomes: [dataDir],
               sandboxed: await hasOsContainment() && !(driver.id === 'native' && isSandboxOff()),
               canIsolateNetwork: driver.id === 'native' && await hasOsContainment() && hasNetworkIsolationBackend(),
@@ -3415,8 +3402,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       rawInput: parsedInputObj,
       ownsItsInput: tool.ownsItsInput,
     });
-    const wfTaintSpec = extractOutgoingTaintSpecForTool(tool.name, parsedInputObj);
-    const wfOwnerEmail = live.ownerProfileStore?.get()?.email?.trim();
     const wfGateParty = engine.getSessionOverrides(sess.id)?.turnInputParty;
     const callId = `wftool_${randomUUID()}`;
     const turnId = `wf_${context.runId}_${step.id}`;
@@ -3444,10 +3429,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ownsItsInput: tool.ownsItsInput,
       rawCommandUnverifiable: wfUnverifiable,
       ...(wfGateParty ? { turnInputParty: wfGateParty } : {}),
-      ...(wfTaintSpec && Object.keys(wfTaintSpec.outgoingFields).length > 0 ? { outgoingFields: wfTaintSpec.outgoingFields } : {}),
-      ...(wfTaintSpec && wfTaintSpec.exactMatchFields.length > 0 ? { exactMatchFields: wfTaintSpec.exactMatchFields } : {}),
-      ...(wfTaintSpec && wfTaintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: wfTaintSpec.stripQuotedFields } : {}),
-      ...(wfOwnerEmail ? { ownerAddresses: [wfOwnerEmail] } : {}),
       goodvibesHomes: [dataDir],
       sandboxed: await hasOsContainment() && !isSandboxOff(),
       canIsolateNetwork: await hasOsContainment() && hasNetworkIsolationBackend(),

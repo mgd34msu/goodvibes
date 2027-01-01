@@ -1,10 +1,10 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MAY_ONLY, type PreviewTargetRecord } from '@goodvibes/contracts';
 import { NativeAgentDriver } from '@goodvibes/driver-native';
-import { gateRegistry, saveGateCalibrationRecord, type GateCalibrationRecord } from '@goodvibes/policy';
+import { gateRegistry, resolveGateCalibrationPath, type GateCalibrationRecord } from '@goodvibes/policy';
 import type { StoredPhoneCommand } from './phone-command-store.ts';
 import { startDaemon } from './server.ts';
 
@@ -317,7 +317,7 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       expect(configuredUncal.result?.calibrationRecord).toBeNull();
 
       // 3. Write a valid gate-calibration.json on disk -> calibration.reload picks it up live!
-      saveGateCalibrationRecord(dataDir, makeCalibrationRecord(endpoint, model, true));
+      writeFileSync(resolveGateCalibrationPath(dataDir), JSON.stringify(makeCalibrationRecord(endpoint, model, true)), 'utf8');
 
       const reloaded = await callRpc<{
         readonly ok: boolean;
@@ -334,8 +334,8 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       expect(reloaded.result?.calibrationRecord?.endpoint).toBe(endpoint);
       expect(reloaded.result?.calibrationRecord?.passed).toBe(true);
 
-      // 4. Overwrite with a failed calibration record (passed: false) -> fail closed to uncalibrated
-      saveGateCalibrationRecord(dataDir, makeCalibrationRecord(endpoint, model, false));
+      // 4. Overwrite with a failed calibration record (passed: false) -> it is shown, but doesn't count as calibrated
+      writeFileSync(resolveGateCalibrationPath(dataDir), JSON.stringify(makeCalibrationRecord(endpoint, model, false)), 'utf8');
       const reloadedFailed = await callRpc<{
         readonly ok: boolean;
         readonly calibrated: boolean;
@@ -343,7 +343,7 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       }>(daemon.url, daemon.token, 'calibration.reload', {});
       expect(reloadedFailed.ok).toBe(true);
       expect(reloadedFailed.result?.calibrated).toBe(false);
-      expect(reloadedFailed.result?.calibrationRecord).toBeNull();
+      expect(reloadedFailed.result?.calibrationRecord?.passed).toBe(false);
 
       // 5. Auth boundary: non-admin device and peer are denied; admin device allowed
       const nonAdminDevice = await pairDevice(daemon.url, daemon.token, {

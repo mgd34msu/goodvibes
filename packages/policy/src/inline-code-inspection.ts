@@ -1,6 +1,6 @@
 /**
  * Linear-time inspection of inline code fields (`python_ptc.code`, `repl.expression`)
- * for MODEL_NEVER calls, built-in/owner never-run shell commands, direct catastrophic
+ * for MODEL_NEVER calls, the shell commands it runs, direct catastrophic
  * filesystem/raw-device operations, and product-reach binding checks.
  */
 
@@ -8,20 +8,15 @@ import { basename } from 'node:path';
 import { argumentsIn, closingBracket, findCodeEnds, trimmed, type CodeEnds, type Span } from './code-delimiters.ts';
 import {
   isPlainRecord,
-  lineHasOrderedMatch,
   matchesModelNeverName,
   shellQuoteArgv,
 } from './product-reach-paths.ts';
-import { neverRunAtAll, type CompiledNeverRunPattern } from './policy-types.ts';
-import { unquoteShellRuleWord } from './command-expansion.ts';
+import { neverRunAtAll } from './policy-types.ts';
 
 const INLINE_CODE_TOOLS: ReadonlySet<string> = new Set(['python_ptc', 'repl']);
 
 const RAW_BLOCK_DEV_RE =
   /\/dev\/(?:sd[a-z]\d*|nvme\d+n\d+(?:p\d+)?|hd[a-z]\d*|vd[a-z]\d*|xvd[a-z]\d*|mmcblk\d+(?:p\d+)?|r?disk\d+(?:s\d+)?|loop\d+|md\d+|dm-\d+)(?=$|[\s'"`)/;,])/;
-
-const CURL_WGET_RE = /\b(?:curl|wget)\b/;
-const PIPE_SHELL_RE = /\|\s*(?:\/[^\s;|&]*\/)?(?:sh|bash|zsh|dash|ksh|ash|python\d*(?:\.\d+)?)\b/;
 
 const PYTHON_EXEC_METHOD_NAMES: ReadonlySet<string> = new Set([
   'system',
@@ -540,7 +535,6 @@ export interface InlineCodeInspectionResult {
  * - `call_tool("<MODEL_NEVER>", ...)` invocations
  * - Shell commands passed to `os.system`, `os.popen`, `subprocess.*`, `pty.spawn`, `os.exec*`, `os.spawn*`, `child_process.*`, `Bun.spawn*`
  * - Direct catastrophic filesystem / device writes (`shutil.rmtree('/')`, `open('/dev/sda', 'wb')`, etc.)
- * - Direct pipe-to-shell commands (`curl ... | sh`, `wget ... | bash`)
  */
 export function inspectInlineCode(code: string): InlineCodeInspectionResult {
   const commands = new Set<string>();
@@ -769,65 +763,10 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
     }
   }
 
-  // 6. Check extracted shell commands for remote pipe-to-shell (`curl ... | sh`, `wget ... | bash`)
-  for (const cmd of commands) {
-    if (cmd.includes('|') && lineHasOrderedMatch(cmd, CURL_WGET_RE, PIPE_SHELL_RE)) {
-      directNeverRunReasons.add(neverRunAtAll('code that runs a script straight from the internet'));
-    }
-  }
-
   return {
     commands: [...commands],
     hasDynamicShellExec,
     directNeverRunReasons: [...directNeverRunReasons],
     modelNeverCalls: [...modelNeverCalls],
   };
-}
-
-/**
- * Match owner & policy-pack never-run rules directly against inline code snippets
- * (both regex match and ordered program+arg token-window match).
- */
-export function checkInlineCodeAgainstCustomNeverRun(
-  code: string,
-  activeCustomNeverRun: readonly CompiledNeverRunPattern[],
-): string | undefined {
-  if (activeCustomNeverRun.length === 0) return undefined;
-  const decoded = decodeInlineCodeEscapes(code);
-  const forms = decoded !== code ? [code, decoded] : [code];
-
-  for (const { re, pattern, label } of activeCustomNeverRun) {
-    for (const text of forms) {
-      if (re.test(text)) {
-        return `Blocked by ${label}: this code does it.`;
-      }
-      const ruleTokens = pattern
-        .trim()
-        .split(/\s+/)
-        .map((tok) => unquoteShellRuleWord(tok).toLowerCase())
-        .filter(Boolean);
-      if (ruleTokens.length > 0) {
-        const ruleProg = basename(ruleTokens[0]!);
-        const ruleArgs = ruleTokens.slice(1);
-        const words = text
-          .split(/[^A-Za-z0-9_./+:=@-]+/)
-          .filter((word) => word.length > 0)
-          .map((word) => word.toLowerCase());
-        for (let wi = 0; wi < words.length; wi += 1) {
-          if (basename(words[wi]!) !== ruleProg) continue;
-          if (ruleArgs.length === 0) {
-            return `Blocked by ${label}: this code does it.`;
-          }
-          let need = 0;
-          for (let look = wi + 1; look < Math.min(words.length, wi + 1 + 12) && need < ruleArgs.length; look += 1) {
-            if (words[look] === ruleArgs[need]) need += 1;
-          }
-          if (need === ruleArgs.length) {
-            return `Blocked by ${label}: this code does it.`;
-          }
-        }
-      }
-    }
-  }
-  return undefined;
 }

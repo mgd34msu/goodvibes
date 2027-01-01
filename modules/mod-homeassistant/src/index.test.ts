@@ -269,7 +269,7 @@ describe('mod-homeassistant', () => {
           def.execute(def.inputSchema.parse(i), { cwd: process.cwd(), workspaceRoot: process.cwd(), sessionId: sid ?? 'default-session' }),
         );
       },
-      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
     });
 
     // 1. ha.states with sessionId records exposure & taintLedger
@@ -355,7 +355,7 @@ describe('mod-homeassistant', () => {
           def.execute(def.inputSchema.parse(i), { cwd: process.cwd(), workspaceRoot: process.cwd(), sessionId: sid ?? 'default-session' }),
         );
       },
-      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
     });
 
     // 1. ha_call_service tool with returnResponse: true records exposure & JSON in taintLedger
@@ -461,7 +461,7 @@ describe('mod-homeassistant', () => {
         registerTool: (def) => {
           tools.set(def.name, (i, ctx) => def.execute(def.inputSchema.parse(i), ctx));
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       await mod.setup(registerCtx());
@@ -537,7 +537,7 @@ describe('mod-homeassistant', () => {
         rpcs.set(def.method, async (p) => def.handler((def.inputSchema ? def.inputSchema.parse(p) : p) as never));
       },
       registerTool: () => {},
-      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
     });
 
     expect(rpcRisks.size).toBe(7);
@@ -979,7 +979,7 @@ describe('mod-homeassistant', () => {
           rpcs.set(def.method, async (p) => def.handler((def.inputSchema ? def.inputSchema.parse(p) : p) as never));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       // F-1: ha.configure refuses secret://, goodvibes://, op://, env:, file: even with secretStore configured

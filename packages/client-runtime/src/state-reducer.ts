@@ -1014,12 +1014,6 @@ export function applySessionEvent(
       return ev.project.assistant || ev.project.id === state.assistantProject?.id
         ? { ...state, assistantProject: ev.project }
         : { ...state, projects: upsertById(state.projects, ev.project) };
-    case 'project.deleted':
-      return {
-        ...state,
-        projects: state.projects.filter((p) => p.id !== ev.projectId),
-        ...(state.assistantProject?.id === ev.projectId ? { assistantProject: undefined } : {}),
-      };
     case 'session.created': {
       if (ev.agent && ev.session.parentSessionId) {
         const { agent: _agent, ...rest } = ev;

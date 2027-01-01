@@ -16,7 +16,7 @@ import {
   type FetchArgWordLike,
 } from './shell-ast/fetch-write-flags.ts';
 import { remembered } from './shell-ast/judgment-cache.ts';
-import { SSH_VALUE_FLAG_CHARS } from './shell-ast/ssh-recipients.ts';
+import { SSH_VALUE_FLAG_CHARS } from './shell-ast/ssh-options.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
 import { collectProgramSameCommandWrites, isFolder, resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
 import { ownsItsInput, walkInput, type CallOfTool } from './tool-input.ts';
@@ -342,9 +342,6 @@ export const INLINE_INTERPRETERS = new Set([
 ]);
 export const CONTAINER_OTHER_SHORT_VALUE_FLAGS = new Set(['a', 'c', 'e', 'h', 'l', 'm', 'p', 'u', 'w']);
 export const SYSTEM_PROGRAM_FOLDERS: readonly string[] = ['/usr/', '/bin/', '/sbin/', '/opt/', '/nix/', '/System/', '/Library/'];
-export const MOSH_VALUE_LONG_OPTIONS = new Set([
-  '--port', '--bind-server', '--family', '--predict', '--experimental-remote-ip',
-]);
 export const SSH_VALUE_FLAGS: ReadonlySet<string> = SSH_VALUE_FLAG_CHARS;
 export const SCP_VALUE_FLAGS = new Set(['c', 'i', 'l', 'P', 'X']);
 export const SFTP_VALUE_FLAGS = new Set(['B', 'b', 'c', 'i', 'l', 'P', 'R', 's', 'X']);

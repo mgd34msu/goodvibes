@@ -14,6 +14,9 @@ import {
   matchesForbiddenSystemPath,
   withSlashes,
 } from '@goodvibes/sandbox';
+import { commandsStartedBy } from './commands-in-code.ts';
+import { codeLanguageOf, extractInlineCodeForTool } from './inline-code-inspection.ts';
+import { placesInCode } from './places-in-code.ts';
 import { extractTokenPathCandidates } from './short-flag-paths.ts';
 import {
   extractCommandCandidatesFromRawInput,
@@ -562,6 +565,7 @@ export function matchRulesFromList<
   const normReqTool = req.toolName.trim().toLowerCase();
   let denyTargetPaths: readonly string[] | undefined;
   let wholeFolders: readonly WholeFolder[] | undefined;
+  let takenByCode: { readonly named: readonly string[]; readonly whole: readonly WholeFolder[] } | undefined;
   let denyCmdViews: {
     readonly rawCmdsCount: number;
     readonly candidates: readonly string[];
@@ -598,14 +602,46 @@ export function matchRulesFromList<
     return denyTargetPaths;
   };
 
+  const getCommandsAndCwds = (): { readonly commands: readonly string[]; readonly cwds: readonly string[] } => ({
+    commands: [...(req.command ? [req.command] : []), ...extractCommandCandidatesFromRawInput(req.rawInput, req.command)].filter((c) => c.trim()),
+    cwds: precomputed?.candidateCwds ?? resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput).dirs,
+  });
+
+  /** What code takes: in a command, in a script that it runs or in the input of a tool, and with the commands that the code starts. */
+  const getTakenByCode = (): { readonly named: readonly string[]; readonly whole: readonly WholeFolder[] } => {
+    if (takenByCode === undefined) {
+      const { commands, cwds } = getCommandsAndCwds();
+      const pieces: Array<{ readonly language: string; readonly code: string; readonly path?: string | undefined; readonly cwd: string }> =
+        extractInlineCodeForTool(req.toolName, req.rawInput).map((code) => ({ language: codeLanguageOf(req), code, cwd: cwds[0] ?? req.workspaceRoot }));
+      for (const command of commands) {
+        for (const startsIn of cwds) {
+          let cwd = startsIn;
+          const add = (given: { readonly language: string; readonly code: string; readonly path?: string | undefined }): void => { pieces.push({ ...given, cwd }); };
+          walkShellCommand(command, { cwd: startsIn, readScripts: true }, { onProgram: (prog) => { cwd = prog.cwd || startsIn; }, onCode: add, onStdinCode: add });
+        }
+      }
+      const refused = rules.filter(({ action }) => action === 'deny').flatMap(pathsOfRule);
+      const named: string[] = [];
+      const whole: WholeFolder[] = [];
+      for (const piece of pieces) {
+        const places = placesInCode(piece, piece.cwd, homeDir);
+        const started = commandsStartedBy(piece.code, piece.language, homeDir);
+        named.push(...places.named, ...expandCommandPathsForSensitiveCheck(started, piece.cwd, undefined, undefined, refused));
+        whole.push(...places.taken.map((path) => ({ path, leftOut: [] })), ...wholeFoldersIn(started, [piece.cwd], refused));
+      }
+      takenByCode = { named, whole };
+    }
+    return takenByCode;
+  };
+
   const getWholeFolders = (): readonly WholeFolder[] => {
     if (wholeFolders === undefined) {
-      const cwds = precomputed?.candidateCwds ?? resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput).dirs;
-      const commands = [...(req.command ? [req.command] : []), ...extractCommandCandidatesFromRawInput(req.rawInput, req.command)].filter((c) => c.trim());
+      const { commands, cwds } = getCommandsAndCwds();
       wholeFolders = [
         ...(precomputed?.deletes ?? []).filter((path) => isAbsolute(path)).map((path) => ({ path, leftOut: [] })),
         ...movedByInput(req.rawInput, cwds[0] ?? req.workspaceRoot),
         ...wholeFoldersIn(commands, cwds, rules.filter(({ action }) => action === 'deny').flatMap(pathsOfRule)),
+        ...getTakenByCode().whole,
       ];
     }
     return wholeFolders;
@@ -866,7 +902,7 @@ export function matchRulesFromList<
           }
         }
         // For DENY rules, ANY touching path (from targetPaths OR rawInput, lexical OR realpath) triggers the deny
-        const anyTouching = getDenyTargetPaths().some((p) => {
+        const isTouching = (p: string): boolean => {
           const trimmedP = p.trim();
           const isWinCand = isWindowsStylePath(trimmedP);
           const abs = isAbsolute(trimmedP) || isWinCand ? trimmedP : resolve(req.workspaceRoot, trimmedP);
@@ -884,9 +920,9 @@ export function matchRulesFromList<
             || pathMatchesPrefix(real, lexPrefix)
             || pathMatchesPrefix(real, normPrefix)
           );
-        });
+        };
         // What deletes, moves or copies a folder around it does that to everything in there.
-        if (!anyTouching) {
+        if (!getDenyTargetPaths().some(isTouching) && !(rule.action === 'deny' && getTakenByCode().named.some(isTouching))) {
           if (
             rule.action !== 'deny'
             || !getWholeFolders().some((folder) => pathMatchesPrefix(normPrefix, folder.path) && !isLeftOut(normPrefix, folder))

@@ -70,7 +70,7 @@ import { withoutHarmlessCode } from './harmless-code.ts';
 import type { FoundRule, ReadOfRequest } from './remembered-rules.ts';
 import { detectRunByItselfMutation, RUN_BY_ITSELF_WRITER_PROGS } from './autorun-mutation.ts';
 import { mayChangeGitHook } from './git-hook-changes.ts';
-import { extractInlineCodeForTool, inspectInlineCode } from './inline-code-inspection.ts';
+import { codeLanguageOf, extractInlineCodeForTool, inspectInlineCode } from './inline-code-inspection.ts';
 import { hasWordsOf, namesNeverRun, withoutShownTexts } from './never-run-in-code.ts';
 
 export interface SemanticAllowCacheEntry {
@@ -977,11 +977,6 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
   } finally {
     aside.end();
   }
-}
-
-function codeLanguageOf({ toolName, rawInput }: PolicyRequest): string {
-  const runtime = rawInput?.['runtime'];
-  return /python/i.test(toolName) ? 'python' : typeof runtime === 'string' ? runtime : 'javascript';
 }
 
 function findRequestedDeletions(req: PolicyRequest): Deletions {

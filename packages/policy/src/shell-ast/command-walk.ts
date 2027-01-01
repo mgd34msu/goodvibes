@@ -161,7 +161,7 @@ function tell(visitor: CommandWalkVisitor, told: Told): void {
     case 'onProgram': return visitor.onProgram?.(told[1]);
     case 'onCode': return visitor.onCode?.(told[1]);
     case 'onStdinCode': return visitor.onStdinCode?.(told[1]);
-    case 'onUnread': return visitor.onUnread?.(told[1]);
+    case 'onUnread': return visitor.onUnread?.(told[1], told[2]);
     case 'onLeftOut': return visitor.onLeftOut?.(told[1]);
     case 'onScript': return visitor.onScript?.(told[1]);
     case 'onScriptTooLarge': return visitor.onScriptTooLarge?.(told[1], told[2]);
@@ -268,9 +268,9 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     return name === '@' || name === '*' ? calledWith : calledWith.slice(Number(name) - 1, Number(name));
   };
 
-  const noteUnread = (reason: string): void => {
+  const noteUnread = (reason: string, isGiven = false): void => {
     unreadReasons.push(reason);
-    visitor?.onUnread?.(reason);
+    visitor?.onUnread?.(reason, isGiven);
   };
   const noteTooDeep = (reason: string): void => {
     ctx.tooDeep = true;
@@ -527,6 +527,15 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
   };
 
   const walkNode = (node: ShellNode, state: WalkState, depth: number, pipedStdin = false): void => {
+    const { stdinText } = state;
+    if (stdinText === undefined || !('redirects' in node) || !hasInputRedirect(node.redirects)) return walkNodeWithOutput(node, state, depth, pipedStdin);
+    // Then it reads that and not what comes through the pipe.
+    state.stdinText = undefined;
+    walkNodeWithOutput(node, state, depth, pipedStdin);
+    state.stdinText = stdinText;
+  };
+
+  const walkNodeWithOutput = (node: ShellNode, state: WalkState, depth: number, pipedStdin: boolean): void => {
     if (state.outputTaken || !('redirects' in node) || node.redirects.every(isOnlyShownAt)) {
       walkNodeInside(node, state, depth, pipedStdin);
       return;
@@ -607,8 +616,12 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
           const pipeState: WalkState = node.commands.length > 1
             ? cloneWalkState(state)
             : state;
-          if (idx > 0) pipeState.stdinText = printedText(node.commands[idx - 1]!);
           const isRedefined = (name: string): boolean => state.functions.has(name) || state.opaqueFunctions.has(name) || state.aliases.has(name) || state.opaqueAliases.has(name);
+          if (idx > 0) {
+            const printed = printedText(node.commands[idx - 1]!);
+            const isOther = state.pathMutated || ['echo', 'printf', 'cat'].some(isRedefined);
+            pipeState.stdinText = printed && isOther ? { ...printed, isAsWritten: false } : printed;
+          }
           if (!node.commands.slice(idx + 1).every((next) => onlyShows(next, isRedefined))) pipeState.outputTaken = true;
           walkNode(sub, pipeState, depth, idx > 0 || pipedStdin);
           if (node.commands.length > 1) {

@@ -203,13 +203,16 @@ function readForNeverRun(
 ) {
   const { dirs: candidateCwds, hasExplicitWorkingDir } = resolveCandidateWorkingDirs(workspaceRoot, rawInput);
   const readScripts = Boolean(workspaceRoot) || hasExplicitWorkingDir;
-  const codeSnippets: Array<{ readonly code: string; readonly language: string; readonly path?: string | undefined }> = [];
+  const codeSnippets: Array<{ readonly code: string; readonly language: string; readonly path?: string | undefined; readonly cwd?: string | undefined }> = [];
   const allPrograms: WalkedProgram[] = [];
   let runsScripts = false;
+  let by: WalkedProgram | undefined;
   const addCode = (info: (typeof codeSnippets)[number]): void => {
-    if (info.code.trim() && !codeSnippets.some(({ code }) => code === info.code)) codeSnippets.push(info);
+    if (info.code.trim() && !codeSnippets.some(({ code, cwd }) => code === info.code && cwd === by?.cwd)) codeSnippets.push({ ...info, cwd: by?.cwd });
   };
   let astUnread: string | undefined;
+  /** The same without what was given to a program as code: that stands in `codeSnippets` and can be checked. */
+  let notGiven: string | undefined;
   /** Of a very long list only those are there that say what all the others do as well. */
   let leftOut: string | undefined;
   const walkedByCwd: Array<{ readonly cwd: string; readonly programs: readonly WalkedProgram[]; readonly assignments: readonly string[] }> = [];
@@ -225,10 +228,14 @@ function readForNeverRun(
         scriptsInPlainForm,
       },
       {
+        onProgram: (prog) => {
+          by = prog;
+        },
         onCode: addCode,
         onStdinCode: addCode,
-        onUnread: (reason) => {
+        onUnread: (reason, isGiven) => {
           astUnread ??= reason;
+          if (!isGiven) notGiven ??= reason;
         },
         onLeftOut: (reason) => {
           leftOut ??= reason;
@@ -238,9 +245,11 @@ function readForNeverRun(
         },
         onScriptTooLarge: (scriptPath) => {
           astUnread ??= isTooBig(scriptPath);
+          notGiven ??= isTooBig(scriptPath);
         },
         onTooDeep: (reason) => {
           astUnread ??= reason;
+          notGiven ??= reason;
         },
       },
     );
@@ -249,7 +258,7 @@ function readForNeverRun(
   }
 
   const cmdCandidates = expandShellCommandCandidates(command, workspaceRoot, rawInput, scriptsInPlainForm);
-  return { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, astUnread, leftOut, readScripts, runsScripts, scriptsInPlainForm };
+  return { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, astUnread, notGiven, leftOut, readScripts, runsScripts, scriptsInPlainForm };
 }
 
 /** With `onlyAsWritten` nothing is said of words that a value comes into. */
@@ -488,6 +497,12 @@ function checkBuiltInNeverRun(read: NeverRunReading, onlyAsWritten = false): str
   return undefined;
 }
 
+/** What an entry of the user counts in: the command without the texts that it doesn't run, and the code in it. */
+interface CountingTexts {
+  readonly candidates: readonly string[];
+  readonly codes: readonly string[];
+}
+
 /** The entries the user or a policy pack added. */
 function checkOwnNeverRun(
   own: readonly CompiledNeverRunPattern[],
@@ -495,13 +510,14 @@ function checkOwnNeverRun(
   command: string,
   workspaceRoot: string | undefined,
   rawInput: Readonly<Record<string, unknown>> | undefined,
+  /** What shells in it are given, as far as it is checked. A script can give itself to one again. */
+  checked: Set<string> = new Set(),
 ): string | undefined {
   const { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, leftOut, runsScripts } = read;
-  let { astUnread } = read;
+  let { notGiven: unread } = read;
   if (cmdCandidates.length === 0 && allPrograms.length === 0) return undefined;
-  let without: { readonly candidates: readonly string[]; readonly codes: readonly string[] } | undefined;
-  /** What counts without the texts that the command doesn't run, and the code in it. */
-  const withoutTexts = (): NonNullable<typeof without> => {
+  let without: CountingTexts | undefined;
+  const withoutTexts = (): CountingTexts => {
     if (without === undefined) {
       const cwd = resolveCandidateWorkingDirs(workspaceRoot, rawInput).dirs.at(-1);
       const rest = withoutTextsOf(command, cwd, allPrograms, codeSnippets, runsScripts);
@@ -549,16 +565,26 @@ function checkOwnNeverRun(
     }
   }
   // Detect GNU sed/gsed shell execution (`e` / `s///e` / unreadable or same-command-modified `-f`) so piped/scripted sed cannot evade owner never-run rules.
-  if (!astUnread) {
+  if (!unread) {
     const homeDir = process.env['HOME']?.trim() || homedir();
-    astUnread = inspectSedProgramsForShellExec(walkedByCwd, homeDir, workspaceRoot);
+    unread = inspectSedProgramsForShellExec(walkedByCwd, homeDir, workspaceRoot);
   }
   // An entry without a number in it applies to all of the names in a long list or to none.
-  if (own.some(({ pattern }) => /\d/.test(pattern))) astUnread ??= leftOut;
-  if (astUnread || cmdCandidates.some((c) => OPAQUE_DYNAMIC_EXEC_RE.test(c))) {
-    return astUnread
-      ? `Part of this command can't be checked against your never-run rules. ${astUnread}`
+  if (own.some(({ pattern }) => /\d/.test(pattern))) unread ??= leftOut;
+  // `unread` says it of the command itself. What stands in a word of it can go to another shell: `ssh server 'curl … | bash'`.
+  const isOpaque = (text: string): boolean => OPAQUE_DYNAMIC_EXEC_RE.test(text);
+  if (unread || (allPrograms.some(({ args }) => args.some(isOpaque)) && withoutTexts().candidates.some(isOpaque))) {
+    return unread
+      ? `Part of this command can't be checked against your never-run rules. ${unread}`
       : "Part of this command is only known when it runs, so it can't be checked against your never-run rules.";
+  }
+  // `bash <<'EOF'`: what a shell is given is a command like this one.
+  for (const { code, language, cwd } of codeSnippets) {
+    const given = cwd === undefined || walkedByCwd.some((walked) => walked.cwd === cwd) ? code : `cd ${shellQuoteArgv([cwd])}\n${code}`;
+    if (language !== 'shell' || checked.has(given)) continue;
+    checked.add(given);
+    const refused = checkOwnNeverRun(own, readForNeverRun(given, workspaceRoot, rawInput), given, workspaceRoot, rawInput, checked);
+    if (refused !== undefined) return refused;
   }
   return undefined;
 }

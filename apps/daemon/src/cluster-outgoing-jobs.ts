@@ -19,6 +19,7 @@ import type {
   JobResultFrame,
 } from '@goodvibes/mod-cluster';
 import type { WorkflowEngine, WorkflowStepRunContext } from '@goodvibes/mod-workflows';
+import { regularJob } from '@goodvibes/sandbox';
 import { z } from 'zod';
 import { requestPrincipalStorage } from './auth-principals.ts';
 import {
@@ -250,6 +251,8 @@ export class JobsElsewhere {
   /** How far the clock of this machine is ahead of those of the others, measured since `since`. */
   private readonly clocks = new Map<string, { ahead: number; since: number }>();
   private lastSweepAt = elapsedMs();
+  /** The last look failed, such as on a full disk, so what was heard of the others meanwhile may not be stored. */
+  private isBehind = false;
 
   /** `link` is the last one there was while the link is off. */
   constructor(
@@ -285,7 +288,8 @@ export class JobsElsewhere {
       }),
     );
     leases.takesUpAgain = (lease) => this.takeUpAgain(lease);
-    const timer = setInterval(() => { this.sweep(); }, SWEEP_MS);
+    const look = regularJob('Looking after the work that other machines do for this one', () => { this.sweep(); });
+    const timer = setInterval(() => { this.isBehind = !look(); }, SWEEP_MS);
     unrefTimer(timer);
     this.detach.push(() => clearInterval(timer));
   }
@@ -684,7 +688,8 @@ export class JobsElsewhere {
   noticeOwnAbsence(): void {
     // When only the clock was set, no time has passed, and what goes by the clock is put right now.
     this.svc.group.time.look();
-    if (elapsedMs() - this.lastSweepAt > 2.5 * SWEEP_MS) this.leases.extendLeases(AFTER_AWAY_MS);
+    if (this.isBehind || elapsedMs() - this.lastSweepAt > 2.5 * SWEEP_MS) this.leases.extendLeases(AFTER_AWAY_MS);
+    this.isBehind = false;
     this.lastSweepAt = elapsedMs();
   }
 

@@ -10,6 +10,7 @@ export {
   type EventSinkDiagnostics,
   type EventSinkOptions,
   type EventSubscriber,
+  type IfUndone,
   type ExternalProtocolRunKind,
   type ExternalProtocolRunRecord,
   type ExternalProtocolRunStatus,

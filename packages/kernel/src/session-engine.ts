@@ -69,7 +69,7 @@ import {
   type RuleWarning,
   type TurnInputParty,
 } from '@goodvibes/policy';
-import { isDiskFull, rest, withReason } from '@goodvibes/sandbox';
+import { isStorageError, rest, withReason } from '@goodvibes/sandbox';
 import { readTurnContinuation, type CommitEntry, type CutOffTurn, type EventSink, type OutboxLine, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
 import { branchLeftOf } from './orphaned-branches.ts';
 import { copyContextEdits, copyTurns, keysOfTurns, withNewName, type Renamed } from './model-conversation.ts';
@@ -3706,12 +3706,6 @@ export class SessionEngine {
       }
     }
   }
-}
-
-/** Nothing can be written or read at the moment, and the same can go through later. What SQLite refuses for good is none of these. */
-function isStorageError(error: unknown): boolean {
-  const code = String((error as { readonly code?: unknown } | null | undefined)?.code);
-  return isDiskFull(error) || /^SQLITE_(?!CONSTRAINT|ERROR|MISMATCH|MISUSE|RANGE|SCHEMA|TOOBIG)/.test(code);
 }
 
 /** Something else writes at the moment, and is soon done. */

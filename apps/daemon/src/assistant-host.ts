@@ -16,7 +16,7 @@ import { isLost } from '@goodvibes/documents/pages';
 import { picturesWithin } from '@goodvibes/documents/pictures';
 import { groupTimeOf } from '@goodvibes/kernel';
 import type { AssistantModuleHost, AssistantModuleOptions, LookState, OutsideText } from '@goodvibes/mod-assistant';
-import { assistantFolder } from '@goodvibes/sandbox';
+import { assistantFolder, StoreWhenPossible } from '@goodvibes/sandbox';
 import { AssistantAbility } from './assistant-availability.ts';
 import { AssistantAgents } from './assistant-agents.ts';
 import { AssistantChatCopy } from './assistant-chat-copy.ts';
@@ -89,6 +89,7 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
   const folder = assistantFolder(dataDir);
   const timeZone = (): string => timeZoneOf(daemon);
   const clock = assistantClock(daemon);
+  const notes = new StoreWhenPossible('Noting what is new for your assistant', () => live.daemonStopped || sink.isClosed());
 
   const stateOf = (lookId: string): LookState => {
     const session = sink.getSession(lookId);
@@ -121,6 +122,7 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
     folder,
     timeZone,
     judgmentPort: () => live.currentJudgmentPort,
+    storeWhenPossible: (store) => notes.keep(store),
     changed,
     smallPicture,
     channels: () => live.channelManager?.listProfiles().map(({ id, label }) => ({ id, name: label || id })) ?? [],

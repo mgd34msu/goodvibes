@@ -74,6 +74,7 @@ describe('mod-channels', () => {
       // Verified sessionId records exposure cleanly
       mgr.listDelegatedReviews('pending', 'real_sess');
       expect(exposure.isExposed('real_sess')).toBe(true);
+      void mgr.dispose();
     } finally {
       db.close();
     }

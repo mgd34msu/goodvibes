@@ -11,7 +11,7 @@ import { runSchemaMigrations } from '@goodvibes/kernel';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
-  assertSafeServiceBaseUrl, CloudAddressError, isAtHome, isCloudMetadataHost, MAX_LIST_PAGE_BYTES, pinnedHttpRequestAnyAddress, readBoundedJsonStrict, requestUntilSilent, resolveSafePublicDestination, resolveSafeServiceDestination, type DnsLookupFn, type ResolvedDestination,
+  assertSafeServiceBaseUrl, CloudAddressError, isAtHome, isCloudMetadataHost, isStorageError, MAX_LIST_PAGE_BYTES, NEXT_TRY_MS, pinnedHttpRequestAnyAddress, readBoundedJsonStrict, requestUntilSilent, resolveSafePublicDestination, resolveSafeServiceDestination, StoreWhenPossible, type DnsLookupFn, type ResolvedDestination,
 } from '@goodvibes/sandbox';
 import { registerChannelsAbiHandlers } from './abi-routes.ts';
 export { MOD_CHANNELS_OWNED_TABLES } from './abi-routes.ts';
@@ -580,6 +580,8 @@ export class ChannelManager implements MessageTaker {
   private disposed = false;
   /** Nothing is on its way any more, and nothing more is kept. */
   private isClosed = false;
+  /** Notes that hold up no message when they can't be stored. */
+  private readonly notes = new StoreWhenPossible('Noting what went through your channels', () => this.isClosed);
   private readonly slackSockets = new Map<string, SlackSocketModeClient>();
   private readonly discordGateways = new Map<string, DiscordGatewayClient>();
   private readonly ntfySubscribers = new Map<string, NtfySubscriber>();
@@ -721,6 +723,26 @@ export class ChannelManager implements MessageTaker {
       }
     } catch {
       // Isolate synchronous callback errors so delivery, DLQ, health, and dedup state are never corrupted
+    }
+  }
+
+  /** `record` notes how a channel does, and gives what is to be told of that. */
+  private noteHealth(record: () => ChannelHealthAnnouncement | null): void {
+    this.notes.keep(() => {
+      const alert = record();
+      if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
+    });
+  }
+
+  /** Does this, and again as long as nothing can be stored on this computer and `isWanted`. */
+  private async onceStored<T>(work: () => Promise<T>, isWanted: () => boolean): Promise<T> {
+    for (;;) {
+      try {
+        return await work();
+      } catch (err) {
+        if (!isStorageError(err) || this.disposed || !isWanted()) throw err;
+        await pause(NEXT_TRY_MS, [this.end.signal]);
+      }
     }
   }
 
@@ -1488,7 +1510,7 @@ export class ChannelManager implements MessageTaker {
     const { slackChannel, event, ...rest } = message;
     const place = `slack:${slackChannel}`;
     const id = channelId ?? this.channelAt(place)?.id;
-    if (id !== undefined && event === 'message' && !this.heard.of(id).hearsAll) this.heard.keep(id, { hearsAll: true });
+    if (id !== undefined && event === 'message' && !this.heard.of(id).hearsAll) this.notes.keep(() => this.heard.keep(id, { hearsAll: true }));
     const pass = (): Promise<ChannelInboundMessage | boolean> => {
       const hand = (content: string): Promise<ChannelInboundMessage | boolean> => this.pass({ ...rest, content, place }, id);
       const said = this.slackNames.read(rest.content);
@@ -1525,7 +1547,7 @@ export class ChannelManager implements MessageTaker {
       seenUpTo: () => heard.of(id).seenUpTo,
       keepSeenUpTo: (seenUpTo) => heard.keep(id, { seenUpTo }),
       listenedUntil: () => heard.of(id).listenedUntil,
-      keepListenedUntil: (listenedUntil) => heard.keep(id, { listenedUntil }),
+      keepListenedUntil: (listenedUntil) => this.notes.keep(() => heard.keep(id, { listenedUntil })),
       repliesMissing: () => heard.of(id).repliesMissing,
       keepRepliesMissing: (repliesMissing) => heard.keep(id, { repliesMissing }),
       take: (message, position) => this.pass({ ...message, ...about(position), sessionId }, id),
@@ -1649,10 +1671,10 @@ export class ChannelManager implements MessageTaker {
   /** It stays among the waiting ones until its session has it; the rejection says that GoodVibes ends before that. */
   private handOver(waitingId: number, record: ChannelInboundMessage): void {
     const { onInboundMessage } = this.options ?? {};
-    void (async () => onInboundMessage?.(record))().then(() => {
-      this.waiting.remove(waitingId);
-      this.tellLeftOut(record.channelId);
-    }).catch(() => {});
+    void this.onceStored(async () => onInboundMessage?.(record), () => this.waiting.has(waitingId)).then(() => {
+      this.notes.keep(() => this.waiting.remove(waitingId));
+      this.notes.keep(() => this.tellLeftOut(record.channelId));
+    }, () => {});
   }
 
   /**
@@ -2709,8 +2731,7 @@ export class ChannelManager implements MessageTaker {
             this.earlierFetches.looked(true);
             consecutiveFailures += 1;
             const safeMsg = shownError(err instanceof Error ? err.message : String(err));
-            const alert = this.health.recordFailure(this.named(channelId), safeMsg, this.healthyPeerChannelIds(channelId));
-            if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
+            this.noteHealth(() => this.health.recordFailure(this.named(channelId), safeMsg, this.healthyPeerChannelIds(channelId)));
             const isRefused = err instanceof TelegramPollHttpError
               ? err.status === 401 || err.status === 403
               : err instanceof Error && err.message === NOT_A_TELEGRAM_TOKEN;
@@ -2748,8 +2769,7 @@ export class ChannelManager implements MessageTaker {
         this.noteTrouble(channelId);
         if (consecutiveFailures === 0) return;
         consecutiveFailures = 0;
-        const alert = this.health.recordSuccess(this.named(channelId), this.healthyPeerChannelIds(channelId));
-        if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
+        this.noteHealth(() => this.health.recordSuccess(this.named(channelId), this.healthyPeerChannelIds(channelId)));
         moveNext(pauseMs());
       },
       askNow: () => moveNext(0),
@@ -3192,15 +3212,17 @@ export class ChannelManager implements MessageTaker {
         if (arrived.has(ev.id) || (before.time === time && before.ids?.includes(ev.id))) return;
         arrived.add(ev.id);
         const cameAt = around(Date.now());
-        inOrder = inOrder.then(() => settle(ev, cameAt)).then(() => true, isDroppedInbound).then((isSettled) => {
+        inOrder = inOrder.then(() => this.onceStored(() => settle(ev, cameAt), isListening)).then(() => true, isDroppedInbound).then((isSettled) => {
           arrived.delete(ev.id);
           // What could not be taken before GoodVibes ended is fetched again at the next start, and what follows it too.
           isBehind ||= !isSettled || this.disposed;
           if (isBehind || !isListening()) return;
-          const last = heard.of(channelId);
-          if (last.time === undefined || last.time < time) heard.keep(channelId, { time, ids: [ev.id] });
-          else if (last.time === time) heard.keep(channelId, { time, ids: [...last.ids ?? [], ev.id] });
-          if (arrived.size === 0) this.tellLeftOut(channelId);
+          this.notes.keep(() => {
+            const last = heard.of(channelId);
+            if (last.time === undefined || last.time < time) heard.keep(channelId, { time, ids: [ev.id] });
+            else if (last.time === time) heard.keep(channelId, { time, ids: [...last.ids ?? [], ev.id] });
+          });
+          if (arrived.size === 0) this.notes.keep(() => this.tellLeftOut(channelId));
         });
       },
     };
@@ -3394,8 +3416,10 @@ export class ChannelManager implements MessageTaker {
   private noteSent({ id: channelId, kind, target }: ChannelProfile, messageId: string): void {
     const place = placeOf(kind, target, this.telegramBotId);
     // Also of a channel that isn't listened to, as none is when GoodVibes is ending: a message whose answer got lost is looked for among them.
-    if (place !== undefined || this.disposed) this.dedup.claim(`${channelId}:${messageId}`);
-    if (place !== undefined && !this.disposed) this.noteTaken({ place, id: messageId });
+    this.notes.keep(() => {
+      if (place !== undefined || this.disposed) this.dedup.claim(`${channelId}:${messageId}`);
+      if (place !== undefined && !this.disposed) this.noteTaken({ place, id: messageId });
+    });
   }
 
   private async sendText(channelId: string, text: string, opts: SendOptions): Promise<Delivery> {
@@ -3414,8 +3438,7 @@ export class ChannelManager implements MessageTaker {
     const onceId = opts.onceId ?? randomUUID();
     const record = (delivery: Delivery): Delivery => {
       if (delivery.delivered) {
-        const alert = this.health.recordSuccess(profile, this.healthyPeerChannelIds(profile.id));
-        if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
+        this.noteHealth(() => this.health.recordSuccess(profile, this.healthyPeerChannelIds(profile.id)));
         return delivery;
       }
       const error = delivery.error ? shownError(delivery.error, errorSecrets) : 'it was refused, and no reason was given';
@@ -3436,8 +3459,7 @@ export class ChannelManager implements MessageTaker {
         this.onChanged?.();
       }
       if (isCutShort) return undelivered;
-      const alert = this.health.recordFailure(profile, error, this.healthyPeerChannelIds(profile.id));
-      if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
+      this.noteHealth(() => this.health.recordFailure(profile, error, this.healthyPeerChannelIds(profile.id)));
       return undelivered;
     };
     const notTried = (err: unknown): Error =>

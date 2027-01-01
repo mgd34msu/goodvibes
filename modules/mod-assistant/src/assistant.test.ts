@@ -59,6 +59,7 @@ function service() {
     answeredAt: () => 0,
     unreadSince: () => 0,
     atWork: () => [],
+    storeWhenPossible: (store) => store(),
     changed: () => {},
   } as Pick<AssistantHost, 'write' | 'tell' | 'look' | 'hasMessage' | 'stateOf'> as AssistantHost;
   const start = (): Assistant => {

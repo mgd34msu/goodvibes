@@ -14,6 +14,7 @@ import {
 } from '@goodvibes/contracts';
 import type { DriverOwnTurn, DriverOwnTurnContent, DriverTypedMessage } from '@goodvibes/driver-core';
 import type { EventSink, OwnTurnOwner, OwnTurnRequest, SessionEngine, TurnExecutionContext } from '@goodvibes/kernel';
+import { canBeStoredLater, NEXT_TRY_MS } from '@goodvibes/sandbox';
 import type { ActiveDriverSessionEntry } from './daemon-context.ts';
 import { keepLargeFiles } from './tool-output-files.ts';
 import { programAsking } from './turn-driver.ts';
@@ -188,9 +189,10 @@ export class OwnTurns implements OwnTurnOwner {
       if (!started) this.dropped(messageId);
       // Its place among the running turns may have to be waited for, but the program changes files already.
       else if (started.turnId && content.reason.isHeld) void this.checkpoint(sessionId, started.turnId);
-    } catch {
-      if (isFirstTry) {
-        unrefTimer(setTimeout(() => this.start(messageId, false), AGAIN_MS));
+    } catch (err) {
+      const waitsForRoom = canBeStoredLater(err);
+      if (isFirstTry || waitsForRoom) {
+        unrefTimer(setTimeout(() => this.start(messageId, false), waitsForRoom ? NEXT_TRY_MS : AGAIN_MS));
         return;
       }
       this.sayMissing(sessionId, messageId, driverId, content.reason.isHeld);

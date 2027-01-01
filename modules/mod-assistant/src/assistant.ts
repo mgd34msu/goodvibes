@@ -142,6 +142,8 @@ export interface AssistantHost {
   atWork(chat: AssistantChat): AssistantState['doing'];
   /** What the calendar, the dates, the agents, failures and open questions have for a briefing. `since` is when the work on the last one that came began. */
   day(chat: AssistantChat, since: number, signal: AbortSignal): Promise<string>;
+  /** Stores something that nobody gives once more: now, or as soon as the disk has room again. */
+  storeWhenPossible(store: () => void): void;
   /** Tells the open screens that something in `assistant.state` or in the list is different now. */
   changed(): void;
 }
@@ -627,13 +629,17 @@ export class Assistant {
 
   /** Something new in the mail, the calendar, the dates, the checks or the schedules. */
   arrived(things: readonly NewThing[]): void {
+    const now = this.now();
+    const came = things.map((thing) => ({ ...thing, at: thing.at ?? now }));
+    this.host.storeWhenPossible(() => this.keepNew(came));
+  }
+
+  private keepNew(things: readonly (NewThing & { readonly at: number })[]): void {
     if (things.length === 0 || !this.chat) return;
     const { looksAt } = this.settings;
     // What came before the user has set it up is over for them. The clocks of others can go a bit wrong.
     const from = this.lastAt(LAST, 'setUp') - TOGETHER_MS;
-    const now = this.now();
-    const wanted = things.map((thing) => ({ ...thing, at: thing.at ?? now }))
-      .filter(({ source, key, at }) => at >= from && isLookedAt(source, looksAt) && !this.store.knows(THING, keyOf(source, key)));
+    const wanted = things.filter(({ source, key, at }) => at >= from && isLookedAt(source, looksAt) && !this.store.knows(THING, keyOf(source, key)));
     if (wanted.length === 0) return;
     this.store.together(() => {
       for (const { key, text, ...thing } of wanted) {
@@ -673,9 +679,11 @@ export class Assistant {
 
   /** The assistant is told of this in its chat, and answers. `id` is the same for the same thing, so it is told once. */
   happened(id: string, what: string, happened: Happened): void {
-    if (this.store.knows(TELL, id)) return;
-    this.store.put(TELL, id, { what, happened } satisfies ToTell);
-    this.goOn();
+    this.host.storeWhenPossible(() => {
+      if (this.store.knows(TELL, id)) return;
+      this.store.put(TELL, id, { what, happened } satisfies ToTell);
+      this.goOn();
+    });
   }
 
   /** The user has asked for a reply again with the message `askedWith`. What had come into the first one is told once more, as nothing of that stands before the new one. */

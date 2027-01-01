@@ -34,7 +34,7 @@ export interface BrowserControlSnapshot {
 export type ControlPlace = 'screen' | 'hidden';
 
 /** As it is shown to the agent. */
-export type ControlState = 'checked' | 'not checked' | 'partly checked' | 'chosen' | 'open' | 'closed';
+export type ControlState = 'checked' | 'not checked' | 'partly checked' | 'chosen' | 'open' | 'closed' | 'read-only';
 
 export interface BrowserPageControlSnapshot {
   readonly pageId: string;
@@ -758,6 +758,7 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
     if (said('selected') === 'true') states.push('chosen');
     const isOpen = el.tagName === 'SUMMARY' && el.parentElement && el.parentElement.tagName === 'DETAILS' ? String(el.parentElement.open) : said('expanded');
     if (isOpen === 'true' || isOpen === 'false') states.push(isOpen === 'true' ? 'open' : 'closed');
+    if (el.readOnly && !/^(?:checkbox|radio|range|color|file|button|submit|reset|image)$/.test(inputType)) states.push('read-only');
     return states.length > 0 ? states : undefined;
   }
 

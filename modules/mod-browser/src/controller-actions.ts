@@ -1036,6 +1036,8 @@ export async function typeImpl(
       ${isPasted ? `if (!isRich) el.select();
       if (${pasteAt('el', 'text')}) return 'ok';
       if (isRich) return 'rejected';` : ''}
+      // Some pages lock a field only until it has the focus, to keep saved passwords out.
+      if (el.readOnly) return 'locked';
       const before = el.value;
       el.value = text;
       // A field for a date, a time or a number empties itself when it is written in another way.
@@ -1054,6 +1056,7 @@ export async function typeImpl(
     if (status === 'hidden') throw new Error(`Refused typing into hidden input "${safeSelector}"`);
     if (status === 'non_editable') throw new Error(`Refused typing into non-editable control "${safeSelector}"`);
     if (status === 'off') throw new Error(sayOff(`"${safeSelector}"`));
+    if (status === 'locked') throw new Error(`Nothing was ${isPasted ? 'pasted' : 'typed'}: "${safeSelector}" can only be read. The page may fill it itself, such as from a calendar that a click opens, or want something else first.`);
     const written = status.startsWith('other_form ') ? WRITTEN_AS[status.slice('other_form '.length)] : undefined;
     if (written) throw new Error(`Nothing was ${isPasted ? 'pasted' : 'typed'}: "${safeSelector}" takes ${written[0]} only as ${written[1]}. What was in it is still there.`);
     if (status === 'rejected') throw new Error(`Nothing was ${isPasted ? 'pasted' : 'typed'}: "${safeSelector}" takes no text now.`);

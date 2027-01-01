@@ -46,7 +46,7 @@ function inPlace(servers: readonly DriverMcpServerSpec[], place: number): readon
 }
 
 /** Whether OpenCode can reach what only programs of this computer can. */
-async function runsOnThisComputer(address: string): Promise<boolean> {
+export async function runsOnThisComputer(address: string): Promise<boolean> {
   const host = new URL(address).hostname.replace(/^\[|\]$/g, '');
   const own = new Set(Object.values(networkInterfaces()).flatMap((all) => (all ?? []).map((entry) => entry.address)));
   const found = await lookUpName(host).catch(() => []);

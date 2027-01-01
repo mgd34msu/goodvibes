@@ -444,6 +444,8 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly resumeTitle?: string | undefined;
   /** The mode of its own the program was in before GoodVibes set another one in this conversation. */
   readonly resumeMode?: string | undefined;
+  /** GoodVibes has set a model in a reopened conversation, and the program goes on with it until it gets another one. */
+  readonly resumeHasModel?: boolean | undefined;
   /** What the attachments in a reopened conversation take of what the model accepts. */
   readonly resumeAttached?: DriverAttachedSize | undefined;
   /** Work that ended with the program that had the conversation before; the next prompt says so. */
@@ -621,6 +623,8 @@ export interface DriverResumeState {
   readonly title?: string | undefined;
   /** Passed back as `resumeMode`. */
   readonly mode?: string | undefined;
+  /** Passed back as `resumeHasModel`. */
+  readonly hasModel?: boolean | undefined;
   /** Passed back as `resumeAttached`. */
   readonly attached?: DriverAttachedSize | undefined;
   /** Passed back as `resumeBackgroundWork`: what the program works on by itself, or was not yet told it lost. */

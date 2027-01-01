@@ -80,7 +80,8 @@ import { checkGivenServer, givenServerBase, openCodeAuthorization, type GivenOpe
 import { leftBy, OpenCodeLeftCalls } from './background-calls.ts';
 import { openCodeMessage, positionOf, type OpenCodeMessage } from './message-pages.ts';
 import { cutReplyError, isCutShort, MISSED_MESSAGES, readMessagesFrom, readOpenRequests, silentError } from './missed-events.ts';
-import { OpenCodeChoices, readAgentOption, readOpenCodeOffer } from './model-options.ts';
+import { openCodeDefaultModel } from './default-model.ts';
+import { NO_DEFAULT_NOTE, OpenCodeChoices, readAgentOption, readOpenCodeOffer } from './model-options.ts';
 import { changeIn, filesGiven, finishedCall, openCodeToolOutput } from './tool-display.ts';
 import { OpenCodeHelperSessions, openCodeSessionReader } from './helper-sessions.ts';
 import { isHelperReport, isMarked, isOfCompaction, TypedMessages } from './message-ownership.ts';
@@ -128,6 +129,7 @@ import {
 import { StartedServers, withoutPlace } from './session-servers.ts';
 import {
   createOpenCodeV2Session,
+  openCodeV2DefaultModel,
   listOpenCodeV2Models,
   openCodeV2Rules,
   openCodeV2Session,
@@ -698,8 +700,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
     const choices = new OpenCodeChoices(sessionOpts, {
       models: () => (generation === 'v2' ? listOpenCodeV2Models(server, sessionOpts.cwd) : listOpenCodeModels(server)),
       agents: () => (generation === 'v2' ? Promise.resolve([]) : readAgentOption(server)),
+      defaultModel: (agent) => (generation === 'v2' ? openCodeV2DefaultModel(server, sessionOpts.cwd) : openCodeDefaultModel(server, agent)),
     });
     let activeModel = sessionOpts.model;
+    /** GoodVibes has set a model in the conversation. OpenCode goes on with it until it gets another one. */
+    let hadModel = activeModel !== undefined || (reopened && sessionOpts.resumeHasModel === true);
+    let isDefaultMissed = false;
     let completedTurns = 0;
     const helpers = new OpenCodeHelperSessions(
       () => remoteSessionId,
@@ -1804,7 +1810,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       sessionId: sessionOpts.sessionId,
       isAlive: () => !closed && !hasExited,
       commands: () => commands,
-      resumeState: () => ({ sessionId: remoteSessionId, turns: rewindPoints, known, openCalls: left.openCalls() }),
+      resumeState: () => ({ sessionId: remoteSessionId, turns: rewindPoints, hasModel: hadModel, known, openCalls: left.openCalls() }),
       readAdded: async (signal) => {
         if (closed || turnInFlight || ownReplies.hasReply || childExitAbort.signal.aborted) return undefined;
         if (inGiven && hasHadTurn) {
@@ -2183,7 +2189,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           const isCompaction = isCompactCommand(prompt);
           const preparing = Promise.all([
             isCompaction ? undefined : openCodeCommandOf(prompt, loadCommands),
-            choices.of(activeModel),
+            choices.of(activeModel, { hadModel, isReadOnly: permPolicy.isReadOnly }),
           ]);
           await doneOrAborted(preparing, combinedSignal);
           if (combinedSignal.aborted) {
@@ -2195,7 +2201,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
             turnFailedAbort.signal.throwIfAborted();
             return { content: streamedFromEventBus, cancelled: true };
           }
-          const [command, { variant, agent, refused }] = await preparing;
+          const [command, { model, variant, agent, refused, isDefaultUnknown }] = await preparing;
+          hadModel ||= model !== undefined;
           if (startedAnew) {
             startedAnew = false;
             try { callbacks.onStartedAnew?.(); } catch { /* isolate observer callback error */ }
@@ -2205,11 +2212,14 @@ export class OpenCodeAgentDriver implements AgentDriver {
           if (refused.length > 0) {
             try { callbacks.onOptionsRefused?.(refused); } catch { /* isolate observer callback error */ }
           }
+          if (isDefaultUnknown && !isDefaultMissed) {
+            try { callbacks.onNote?.(NO_DEFAULT_NOTE); } catch { /* isolate observer callback error */ }
+          }
+          isDefaultMissed = isDefaultUnknown;
           const promptedWith = {
             system: appendSystem,
-            // Off is always the plan agent, whichever the user picked.
-            ...(permPolicy.isReadOnly ? { agent: 'plan' } : agent ? { agent } : {}),
-            ...(activeModel ? { model: splitOpenCodeModel(activeModel) } : {}),
+            ...(agent ? { agent } : {}),
+            ...(model ? { model: splitOpenCodeModel(model) } : {}),
             ...(variant ? { variant } : {}),
           };
           state.promptedWith = promptedWith;
@@ -2226,8 +2236,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
             timeout: false,
             body: JSON.stringify(isCompaction
               ? {
-                  ...(activeModel
-                    ? splitOpenCodeModel(activeModel)
+                  ...(model
+                    ? splitOpenCodeModel(model)
                     : await openCodeLastModel(server, encodedRemoteSessionId, combinedSignal).catch(() => undefined)),
                   auto: false,
                 }
@@ -2236,7 +2246,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
                     ...promptedWith,
                     command: command.name,
                     arguments: command.rest,
-                    ...(activeModel ? { model: activeModel } : {}),
+                    ...(model ? { model } : {}),
                     parts: openCodeParts('', callbacks.attachments, sessionOpts.sessionId).slice(1),
                   }
                 : {

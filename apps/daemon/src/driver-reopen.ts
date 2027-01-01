@@ -141,6 +141,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
         ...(typeof headId === 'string' ? { headId } : {}),
         ...(typeof title === 'string' ? { title } : {}),
         ...(typeof mode === 'string' ? { mode } : {}),
+        ...(resume?.['hasModel'] === true ? { hasModel: true } : {}),
         ...(attached ? { attached } : {}),
         ...(known ? { known } : {}),
         ...(work.length > 0 ? { backgroundWork: work } : {}),

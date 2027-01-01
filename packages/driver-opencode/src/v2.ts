@@ -57,7 +57,7 @@ import type { OpenCodeHelperSessions } from './helper-sessions.ts';
 import { leftBy, OpenCodeLeftCalls } from './background-calls.ts';
 import { positionOf } from './message-pages.ts';
 import { cutReplyError, readAnswer, silentError } from './missed-events.ts';
-import type { OpenCodeChoices } from './model-options.ts';
+import { NO_DEFAULT_NOTE, type OpenCodeChoices } from './model-options.ts';
 import { isMarked, markOf, typedMessage, writtenInV2 } from './message-ownership.ts';
 import { pointsInCopy } from './rewind-copy.ts';
 import {
@@ -286,6 +286,15 @@ export async function listOpenCodeV2Models(server: OpenCodeServer, directory: st
   }));
 }
 
+/** The model OpenCode takes by itself when a conversation has none. */
+export async function openCodeV2DefaultModel(server: OpenCodeServer, directory: string): Promise<string | undefined> {
+  const where = new URLSearchParams({ 'location[directory]': directory }).toString();
+  const model = record(await ask(server, 'GET', `/api/model/default?${where}`, 'OpenCode did not say which model it takes'));
+  const id = words(model['id']);
+  const providerId = words(model['providerID']);
+  return id && providerId ? `${providerId}/${id}` : undefined;
+}
+
 // ---------------------------------------------------------------------------
 // The conversation
 // ---------------------------------------------------------------------------
@@ -455,6 +464,9 @@ class OpenCodeV2Conversation implements DriverSession {
   private model: string | undefined;
   /** The model and level the session was last given, as `useModel` compares them. */
   private modelInSession: string | undefined;
+  /** GoodVibes has set a model in the session. OpenCode cannot take one away, only put another in its place. */
+  private hadModel: boolean;
+  private isDefaultMissed = false;
 
   /** Whether an execution of our session is running, and how many have begun. */
   private isAtWork = false;
@@ -496,6 +508,7 @@ class OpenCodeV2Conversation implements DriverSession {
     this.startedAnew = input.startedAnew;
     this.model = sessionOpts.model;
     this.modelInSession = reopened ? undefined : JSON.stringify(modelReference(sessionOpts.model));
+    this.hadModel = sessionOpts.model !== undefined || (reopened && sessionOpts.resumeHasModel === true);
     this.rewindPoints = reopened ? (sessionOpts.resumeTurns ?? []).map((turn) => ({ ...turn, completedBefore: 0 })) : [];
     this.known = reopened ? sessionOpts.resumeKnown : { at: 0 };
     this.knowsReplies = !reopened;
@@ -519,7 +532,7 @@ class OpenCodeV2Conversation implements DriverSession {
   }
 
   resumeState(): DriverResumeState {
-    return { sessionId: this.ownId, turns: this.rewindPoints, known: this.known, openCalls: this.left.openCalls() };
+    return { sessionId: this.ownId, turns: this.rewindPoints, hasModel: this.hadModel, known: this.known, openCalls: this.left.openCalls() };
   }
 
   async readAdded(signal: AbortSignal): Promise<AddedMessages | undefined> {
@@ -658,9 +671,11 @@ class OpenCodeV2Conversation implements DriverSession {
   private async begin(turn: Turn, prompt: string): Promise<void> {
     const { callbacks, over } = turn;
     await this.follow(over.signal);
-    const { variant, refused } = await this.input.choices.of(this.model);
-    await this.useModel(variant, over.signal);
+    const { model, variant, refused, isDefaultUnknown } = await this.input.choices.of(this.model, { hadModel: this.hadModel });
+    await this.useModel(model, variant, over.signal);
     if (refused.length > 0) isolated(() => { callbacks.onOptionsRefused?.(refused); });
+    if (isDefaultUnknown && !this.isDefaultMissed) isolated(() => { callbacks.onNote?.(NO_DEFAULT_NOTE); });
+    this.isDefaultMissed = isDefaultUnknown;
     await this.giveInstructions(over.signal);
     await doneOrAborted(this.input.beforeTurn(callbacks), over.signal);
     const isCompaction = isCompactCommand(prompt);
@@ -750,12 +765,13 @@ class OpenCodeV2Conversation implements DriverSession {
     return isMarked(item, this.sessionId) || isMarked(record(item['payload']), this.sessionId);
   }
 
-  private async useModel(variant: string | undefined, signal: AbortSignal): Promise<void> {
-    const model = modelReference(this.model, variant);
+  private async useModel(name: string | undefined, variant: string | undefined, signal: AbortSignal): Promise<void> {
+    const model = modelReference(name, variant);
     const wanted = JSON.stringify(model);
     if (!model || wanted === this.modelInSession) return;
     await tell(this.server, 'POST', sessionPath(this.ownId, '/model'), 'OpenCode did not change its model', { body: { model }, signal });
     this.modelInSession = wanted;
+    this.hadModel = true;
   }
 
   private async giveInstructions(signal: AbortSignal): Promise<void> {

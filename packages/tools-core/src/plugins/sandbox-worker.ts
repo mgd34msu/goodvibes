@@ -33,6 +33,7 @@ export {
   containsSecretReference,
   derivePluginToolRiskClassFloor,
   extractPluginToolMetadata,
+  hearsOfEvent,
   isPluginEventEmissionAllowed,
   isPluginEventSubscriptionAllowed,
   normalizePanelRenderOutput,

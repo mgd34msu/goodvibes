@@ -18,6 +18,7 @@ import {
   clampPluginToolRiskClass,
   containsSecretReference,
   getActivePluginWorkspaceRoot,
+  hearsOfEvent,
   isPluginEventSubscriptionAllowed,
   isPluginHookStage,
   normalizePluginCommandName,
@@ -2348,7 +2349,7 @@ export class DaemonPluginHost {
     for (const [pluginId, set] of this.eventSubscriptions.entries()) {
       const trustTier = this.getPluginTrustTier(pluginId);
       for (const sub of set) {
-        if (sub.eventName !== eventName && sub.eventName !== '*') continue;
+        if (!hearsOfEvent(sub.eventName, eventName)) continue;
         // Defense-in-depth: even if a subscription exists in `eventSubscriptions`, verify `isPluginEventSubscriptionAllowed`
         // (note: plugins with explicit `events:read` capability are verified authoritatively in `PluginRuntimeHost.emitEvent`)
         if (trustTier === 'trusted' || sub.eventName === '*' || isPluginEventSubscriptionAllowed(eventName, trustTier, new Set()).allowed) {

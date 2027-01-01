@@ -37,6 +37,7 @@ import {
   VALID_HOOK_ACTIONS,
   bytesOfText,
   extractPluginToolMetadata,
+  hearsOfEvent,
   isInvalidPluginSelectorIdentifier,
   isPluginEventSubscriptionAllowed,
   normalizePanelRenderOutput,
@@ -147,11 +148,8 @@ export async function loadLimitedPluginInSandbox(
 
   const dispatchLocalEvent = async (eventName: string, payload: unknown, inheritedDepth?: number): Promise<void> => {
     if (vm.isDisposed()) return;
-    const exact = eventListeners.get(eventName);
-    const wildcard = eventName !== '*' ? eventListeners.get('*') : undefined;
-    const listeners: QuickJSHandle[] = [];
-    if (exact) listeners.push(...exact);
-    if (wildcard) listeners.push(...wildcard);
+    const listening = [...eventListeners].filter(([wanted]) => hearsOfEvent(wanted, eventName)).map(([, its]) => its);
+    const listeners = listening.flatMap((its) => [...its]);
     if (listeners.length === 0) return;
     const currentDepth = localEventDepthStore.getStore() ?? 0;
     const nextDepth = inheritedDepth !== undefined
@@ -163,9 +161,7 @@ export async function loadLimitedPluginInSandbox(
     // None waits until another is done with it: that can take as long as a program or a request does
     const heard = await localEventDepthStore.run(nextDepth, () => Promise.allSettled(listeners.map(async (listener) => {
       if (vm.isDisposed() || !listener.alive) return;
-      const stillSubscribed =
-        eventListeners.get(eventName)?.has(listener) === true
-        || (eventName !== '*' && eventListeners.get('*')?.has(listener) === true);
+      const stillSubscribed = listening.some((its) => its.has(listener));
       if (stillSubscribed) await vm.callVmFunction(listener, [payload]);
     })));
     for (const one of heard) if (one.status === 'rejected') throw one.reason;

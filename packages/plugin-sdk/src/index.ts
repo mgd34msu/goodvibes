@@ -550,7 +550,10 @@ export interface PluginAPI {
   /** Host UI notifications, status/widget updates, and interactive prompts. */
   readonly ui: PluginUiAPI;
 
-  /** Subscribe to `plugin:*` events (or any event with `trusted` tier / `events:read`). */
+  /**
+   * Subscribe to events that plugins send, such as `plugin:tick` (or any event with `trusted` tier / `events:read`). A name that ends
+   * in `:*`, such as `plugin:*`, stands for all that begin with it, and `*` for every event.
+   */
   onEvent(eventName: string, handler: PluginEventHandler): UnregisterFn;
 
   /** Emit an event on the plugin runtime event bus. All who listen hear it at the same time; it is over when all are done with it. */

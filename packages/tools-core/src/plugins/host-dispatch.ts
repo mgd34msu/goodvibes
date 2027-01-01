@@ -22,6 +22,7 @@ import {
 import { runForPlugin } from './host-calls.ts';
 import { pluginFolders } from './plugin-folders.ts';
 import {
+  hearsOfEvent,
   isPluginEventEmissionAllowed,
   isPluginEventSubscriptionAllowed,
   LIMITED_PLUGIN_MEMORY_BYTES,
@@ -1081,7 +1082,7 @@ export async function emitPluginEvent(
         if (!isSystemSource && active.id === sourcePluginId) return false;
         const grantedSet = new Set<string>(active.instance.grantedCapabilities);
         return isPluginEventSubscriptionAllowed(trimmed, active.trustTier, grantedSet).allowed
-          && active.eventSubscriptions.some((s) => s.eventName === trimmed || s.eventName === '*');
+          && active.eventSubscriptions.some((s) => hearsOfEvent(s.eventName, trimmed));
       });
       // All at the same time: what one of them does with it can take as long as it likes
       for (const problem of await Promise.all(listening.map(giveTo))) {

@@ -48,6 +48,7 @@ export function decodeRelayPairing(
     daemonStaticPubBase64Url: decoded.k,
     relayCode: decoded.c,
     ...(decoded.l !== undefined ? { label: decoded.l } : {}),
+    ...(decoded.h !== undefined ? { signInMark: decoded.h } : {}),
   };
 }
 

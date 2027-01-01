@@ -1013,9 +1013,13 @@ export class PhoneNodeExecutor {
     return this.grants;
   }
 
-  resetGrants(opts?: { readonly allowLegacyDefault?: boolean | undefined }): DeviceGrants {
-    this.grants = { ...DEFAULT_DEVICE_GRANTS };
+  /** Asks again for what was allowed. What is never allowed stays so. */
+  endAllowing(opts?: { readonly allowLegacyDefault?: boolean | undefined }): DeviceGrants {
+    const askAgain = (decision: DeviceGrantDecision): DeviceGrantDecision => (decision === 'allow' ? 'ask' : decision);
+    const { camera, screen, location, clipboard, notify } = this.grants;
+    this.grants = { camera: askAgain(camera), screen: askAgain(screen), location: askAgain(location), clipboard: askAgain(clipboard), notify: askAgain(notify) };
     clearDeviceGrants(this.hostScope, opts);
+    saveDeviceGrants(this.grants, this.hostScope);
     this.notifyListeners();
     return this.grants;
   }
@@ -1591,11 +1595,11 @@ export const lentDeviceOf = ({ nodeId, label }: PhoneNodeIdentity, grants: Devic
   deviceId: nodeId, name: label, never: DEVICE_CAPABILITIES.filter((ability) => grants[ability] === 'deny'),
 });
 
-/** Nothing of the lending stays in this browser. */
+/** Nothing of the lending stays in this browser but what the agent is never allowed here. */
 export function endLendingHere(client: GoodVibesClient | null, executor: PhoneNodeExecutor, kept: KeptWithoutScope): void {
   executor.clearExecutedMarkers();
-  executor.resetGrants(kept);
   clearPhoneNodeIdentity(client, kept);
+  executor.endAllowing(kept);
   window.dispatchEvent(new CustomEvent(LENDING_CHANGED));
 }
 

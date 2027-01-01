@@ -89,10 +89,11 @@ export function DeviceNotifications({ client, deviceId, choice, onDevice, onNoti
           This browser gets them from another computer now{state.ownerScope ? ` (${state.ownerScope})` : ''}. Only one at a time can send them.
         </div>
       )}
-      {!deviceId && <div style={SMALL}>Pair this device first, so that the computer knows where to send them.</div>}
+      {!deviceId && <div style={SMALL}>{choice.length > 0 ? 'Say which one this is, or pair it first' : 'Pair this device first'}, so that the computer knows where to send them.</div>}
       {choice.length > 0 && (
         <Field label="Which of the paired devices is this one?">
           <select className="gv-select" value={deviceId} onChange={(event) => onDevice(event.target.value)}>
+            <option value="">none of them</option>
             {choice.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
           </select>
         </Field>

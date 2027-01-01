@@ -78,10 +78,11 @@ Below them, `/model` shows the providers: the ones that are ready (with a key or
 
 ## The Same Model at Several Providers (`multi/<name>`)
 
-When **two or more of your providers** have the same model and bill it the same way (`free`, `paid`, or `subscription`), GoodVibes offers it once more as `multi/<name>`, for example `multi/gpt-oss-120b`. When the provider that answers is overloaded (`429`) or fails (`5xx`), the next one goes on.
+When **two or more of your providers** have the same model and bill it the same way (`free`, `paid`, or `subscription`), GoodVibes offers it once more as `multi/<name>`, for example `multi/gpt-oss-120b-paid`. The last word says how it is billed. You can leave it out when your providers all bill the model the same way. When the provider that answers is overloaded (`429`) or fails (`5xx`), the next one goes on.
 
 - A free one is never followed by a paid one, and a subscription only by another subscription.
-- `/model` shows how many of the providers are ready.
+- Of the providers that are ready, the one that lets the model read the most at once is asked first, and among equals the cheapest.
+- `/model` shows how many of the providers are ready, in which order they are asked, and what the first one takes.
 
 ---
 
@@ -100,7 +101,7 @@ Run `/login` or `/providers` (or open **Settings → Providers** in WebUI/Deskto
 
 `openai-codex` and `codex` are two things: the first gives your ChatGPT account to GoodVibes' own agent, the second signs in the Codex program.
 
-A program's sign-in page opens in the browser of the device you sign in from, never on the machine GoodVibes runs on. In a browser on that same machine the page usually finishes the sign-in by itself; otherwise it shows a code, which you paste into GoodVibes. Antigravity's page for a Google account always shows a code. For Gemini Enterprise the browser ends on an address that begins with `http://127.0.0.1`: from another device, paste that address. For Codex it is the other way round: on another device GoodVibes shows a code, and you type it into the page. If your account refuses that, turn on device code sign-in for Codex in ChatGPT's security settings, or use an API key.
+A program's sign-in page opens in the browser of the device you sign in from, never on the machine GoodVibes runs on. In a browser on that same machine the page usually finishes the sign-in by itself; otherwise it shows a code, which you paste into GoodVibes. Antigravity's page for a Google account always shows a code. For a Google account for work (Gemini Enterprise) the browser ends on an address that begins with `http://127.0.0.1`: from another device, paste that address. For Codex it is the other way round: on another device GoodVibes shows a code, and you type it into the page. If your account refuses that, turn on device code sign-in for Codex in ChatGPT's security settings, or use an API key.
 
 When an ACP agent asks to open a page, you see its address and decide. A sign-in in a terminal shows what the agent prints with a line for your answer; the terminal app hands your own terminal to the agent instead, until it is done or you press `Ctrl+\`. ACP itself has no question for whether an agent is signed in, so GoodVibes opens a session to see whether a sign-in worked, and says "not known" as long as it has not seen it. Signing out from GoodVibes is possible when the agent offers it. Signing out, or signing in another way, deletes the values you typed for the agent.
 
@@ -137,6 +138,16 @@ Agents can have other models than the chat that starts them, of other providers 
 - **Chats with Claude Code, Codex and other programs** start agents of GoodVibes in the same way, with every model you have, and not only their own.
 - **On all your computers**: In a group the list is the same everywhere. A model that a computer has no key or no program for says so there.
 
+### Backup Models and Models by Difficulty
+
+Besides the model of a chat, GoodVibes' own agent can use others. You choose them under **Settings → Programs** in the web app, or under **Models** in `/settings` of the terminal app. In a group they are the same on every computer, and one that a computer can't use is left out there.
+
+- **Backup models**: When the model of a chat gives no answer, because its provider is down, has reached a limit or refuses the key, the agent goes on with the first of these that does, in the order you give them. With a [decision model](autonomy-and-permissions.md#without-a-decision-model), it also takes one when that is sure that the chat's model is not up to a message.
+- **Models by difficulty**: You choose a model for easy, ordinary and hard messages, or for some of them only. The decision model judges each message before the agent begins with it, and the model you chose for that answers, also in a chat with another model. For a kind without one, the chat's model answers. When the chosen model gives no answer, the chat's model and then the backup models do.
+- **Without a decision model** no message is judged, so the chat's model answers all of them. While the one you set doesn't answer, no message counts as easy or hard, and the chat and the settings say so.
+
+In a script, `goodvibes config set model.fallbackChain '["<model>", "<model>"]'` sets the backup models, and `goodvibes config set routing.tierModels '{"fast": "<model>", "standard": "<model>", "deep": "<model>"}'` those for easy, ordinary and hard messages. `null` clears either of them.
+
 ---
 
 ## What Keeps Long Chats Cheap
@@ -155,7 +166,7 @@ A model reads the whole chat anew with every request: its tools, its instruction
 
 GoodVibes stops as soon as going on would cost more than your next message saves. A chat you don't return to costs no more than reading it once more at the full price. Providers that keep a chat for hours by themselves, such as DeepSeek, those that don't say how long they keep it, and models on your own computer get no such requests.
 
-To switch this off, use **Keep chats ready at the provider while you pause** under **Settings → Programs → Pauses in a Chat** in the web app, or under **Models** in `/settings` of the terminal app. `goodvibes config set` changes the rest: `promptCache.warming.intervalMinutes` has it done more often, `promptCache.warming.maxIdleWindowMinutes` ends it that many minutes after the agent last asked the model, and `promptCache.warming.budgetAlertUsd` ends it once the chat has cost that many dollars.
+To switch this off, use **Keep chats ready at the provider while you pause** under **Settings → Programs → Chats Kept at the Provider** in the web app, or under **Models** in `/settings` of the terminal app. Two more switches stand there, for Claude. **Have Claude keep what it has read of a chat** is on: each step then pays about a tenth of the price for what Claude has read before. **Have Claude keep the instructions and tools for an hour** is off: switched on, they are still there after a pause of up to an hour, and storing them costs twice their price instead of a quarter more than it. `goodvibes config set` changes the rest: `promptCache.warming.intervalMinutes` has it done more often, `promptCache.warming.maxIdleWindowMinutes` ends it that many minutes after the agent last asked the model, and `promptCache.warming.budgetAlertUsd` ends it once the chat has cost that many dollars.
 
 ---
 
@@ -252,7 +263,7 @@ GoodVibes supports **7 drivers** behind one `AgentDriver` contract:
 | `acp` | Bidirectional ACP (Agent Client Protocol) JSON-RPC 2.0 driver |
 | `antigravity` | Google Antigravity (`agy`), with its own sign-in |
 
-Antigravity gets your rules, skills and MCP servers from `~/.gemini`; its sign-in is separate from your own. Sign in under Providers (`/login antigravity`), with a Google account in your browser or with a stored Gemini API key. The two Google Cloud methods (`oauth-business`, `agent-platform`) are started from the driver panel and read `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` of the daemon. GoodVibes needs Antigravity 1.5.1 or newer; older ones serve only Google's own list of editors.
+Antigravity gets your rules, skills and MCP servers from `~/.gemini`; its sign-in is separate from your own. Sign in under Providers (`/login antigravity`), with a Google account in your browser or with a stored Gemini API key. For a **Google account for work (Gemini Enterprise)** and for **Agent Platform (Google Cloud)**, choose the sign-in method in the [settings of the account](#accounts-and-settings-of-a-program) and enter the Google Cloud project and its location there, for Agent Platform a key if you like that better. A project or location left empty is taken from `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`, if the GoodVibes service was started with them. GoodVibes needs Antigravity 1.5.1 or newer; older ones serve only Google's own list of editors.
 
 Per-provider routing (`drivers.providers` / `drivers.setProvider`) lets you route e.g. `anthropic` to `claude-code` and `openai` to `codex` concurrently while strictly blocking cross-vendor account-ban routing (such as sending Anthropic models through a Codex harness).
 
@@ -270,7 +281,7 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents run on your compu
   - **Fast mode that did not run**: When Claude Code answers at normal speed although fast mode is on, one line says why.
   - **The autonomy level comes first**: At Off, OpenCode always answers with its plan agent. A mode of an ACP agent that allows more than your autonomy level cannot be picked.
 - **Messages while it works**: What you send while a reply runs goes into it, and the answer stands below your message. So you can talk with the agent all through its work.
-  - **GoodVibes' own agent** answers at once. A command, an agent it waits for, or a step that needs your approval goes on beside the conversation, and the agent goes on with the result as soon as it is there. While it thinks or writes a file, it answers you at the same time. When the model gives no answer to a message in between, the reason stands below it, what runs goes on, and the model is asked again with your next message or the next result. The agent looks at what runs beside and stops it when you ask for that, on every autonomy level and without a card. **Stop** ends the reply with everything that runs in it. An agent the chat waited for goes on, and its answer is in its own chat.
+  - **GoodVibes' own agent** answers at once. A command, an agent it waits for, or a step that needs your approval goes on beside the conversation, and the agent goes on with the result as soon as it is there. While it thinks or writes a file, it answers you at the same time. When the model gives no answer to a message in between, or one that breaks off in the middle, the reason stands below it, what runs goes on, and the model is asked again with its next step, your next message or the next result. The agent looks at what runs beside and stops it when you ask for that, on every autonomy level and without a card. **Stop** ends the reply with everything that runs in it. An agent the chat waited for goes on, and its answer is in its own chat.
   - **Other programs** read your message as soon as they can. Claude Code and OpenCode 2 move commands and helpers they are waiting for to the background, so they read it at once. A program that can't take a message in the middle of its work gets it when the reply has ended. When you press **Stop** or the reply breaks off before a program has read a message, the program is told it again with your next one.
   - **Going back to such a message**: When the files go back as well, only what was made after that message is undone. What the reply had made before it stays.
   - **After the reply**: **Send After** or `Ctrl+Enter` in the web app keeps a message until the reply has ended, and so does **Write a Message** in the window **Waiting to Be Sent** of the terminal app.
@@ -308,7 +319,7 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents run on your compu
 
 Each program is used with one account, and you can set how it is started. In the web app, also on a phone, the programs are under **Settings → Providers**; in the terminal app under **Accounts of Other Programs** in `/settings`, or with `a` in `/drivers`. They run on the computer GoodVibes runs on, whose name is shown there.
 
-- **Adding an ACP agent**: **Add an ACP agent** offers the public list of ACP agents, or takes the command of any other. The sign-in follows. An agent the list only offers as a download has to be installed first and added by its command. A conversation whose agent was removed says so above the message box, and the settings opened from it offer to add the agent again.
+- **Adding an ACP agent**: **Add an ACP agent** offers the public list of ACP agents, or takes the command of any other. The sign-in follows. An agent the list only offers as a download has to be installed first and added by its command. **Remove** takes an agent you have added away again, with its settings and stored keys: on its page in the terminal app, in the web app in its row under **ACP agents**. A conversation whose agent was removed says so above the message box, and the settings opened from it offer to add the agent again.
 - **Another account**: Sign in again with it, and it takes the place of the one before.
 - **Settings**: Name, sign-in, limits, path of the program, launch arguments and environment variables, and what else the program has:
   - **Claude Code**: its folder (`CLAUDE_CONFIG_DIR`), and at how many tokens it shortens a conversation. Empty leaves that to Claude Code's own settings.

@@ -309,9 +309,13 @@ export class CloudflareControlPlaneManager {
     });
   }
 
+  /** After a failure it is tried again by itself, until it is closed. */
+  isTunnelOpen(status: CloudflareTunnelConnectorStatus = this.connector.status()): boolean {
+    return ['starting', 'connected', 'failed'].includes(status.state);
+  }
+
   private noteOpened(status: CloudflareTunnelConnectorStatus | undefined): boolean {
-    // After a failure it is tried again by itself, until it is closed.
-    const isOpened = status !== undefined && ['starting', 'connected', 'failed'].includes(status.state);
+    const isOpened = status !== undefined && this.isTunnelOpen(status);
     if (isOpened) this.state.noteTunnel(true);
     return isOpened;
   }

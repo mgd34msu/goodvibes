@@ -121,6 +121,7 @@ export class BrowserController {
   private readonly bankChecks = new Map<string, BankCheckPages>();
   private readonly inFlightCdpOpens = new Set<CdpSessionClient>();
   private readonly rebindingBlockedHosts = new Set<string>();
+  private readonly openedInward = new Set<string>();
   private clearGen = 0;
   private secretContainmentEpochSeq = 0;
   private readonly controlSnapshots = new Map<string, BrowserPageControlSnapshot>();
@@ -762,6 +763,7 @@ export class BrowserController {
       downloads: this.downloads,
       inFlightCdpOpens: this.inFlightCdpOpens,
       rebindingBlockedHosts: this.rebindingBlockedHosts,
+      openedInward: this.openedInward,
       controlSnapshots: this.controlSnapshots,
       secretFilledPages: this.secretFilledPages,
       secretFilledSelectorsByPage: this.secretFilledSelectorsByPage,

@@ -21,6 +21,7 @@ import { endOfAnswer } from './answer-end-reason.ts';
 import { budgetFor, isLevelRefused, nearestLevel, NO_THINKING, type AskedLevel, type ListedThinking, type ThinkingLevel } from './thinking-capabilities.ts';
 import { brokenOffAnswer, providerName, refusedInProject, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
+import { ANTHROPIC_IDS, callIdFor } from './tool-call-ids.ts';
 import { loadedIn, noteRefusalOfTools, splitTools, withoutFinder } from './tools-on-demand.ts';
 import { SentSampling, shorter, type WishedFields } from './sampling-options.ts';
 import {
@@ -385,7 +386,7 @@ function anthropicTurns(
           : m.content);
       const block: Record<string, unknown> = {
         type: 'tool_result',
-        tool_use_id: m.toolCallId ?? 'call',
+        tool_use_id: callIdFor(ANTHROPIC_IDS, m.toolCallId ?? 'call'),
         content: toolContent,
         ...(m.isError ? { is_error: true } : {}),
       };
@@ -405,7 +406,7 @@ function anthropicTurns(
         const calls = (m.toolCalls ?? []).map((tc) => {
           let input: Record<string, unknown> = {};
           try { input = asRecord(parseJsonExactly(tc.arguments || '{}')) ?? {}; } catch { /* ignore */ }
-          return { id: tc.id, name: tc.name, input };
+          return { id: callIdFor(ANTHROPIC_IDS, tc.id), name: tc.name, input };
         });
         const blocks = answerBlocks(m.content, calls, signed, toLeaveOut, (block, record) => thinking.set(block, record));
         toLeaveOut = Math.max(0, toLeaveOut - signed.length);

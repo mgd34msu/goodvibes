@@ -1211,24 +1211,39 @@ export class DaemonPluginHost {
           leaveOut(trustTier === 'trusted' ? 'to allow something, it must name the tool.' : 'only a trusted pack can allow something.');
           continue;
         }
-        if (meant === 'allow' && commandPattern && !commandPrefix) {
-          leaveOut('to allow a command, it must name with "commandPrefix" what the command begins with.');
-          continue;
+        const riskClass = this.tools.get(toolName)?.riskClass;
+        if (meant === 'allow') {
+          if (riskClass === 'network' || riskClass === 'admin') {
+            leaveOut(`a pack can't allow what ${toolName} does, only commands and changes to files.`);
+            continue;
+          }
+          if (!commandPrefix && (riskClass === 'exec' || (commandPattern && riskClass === undefined))) {
+            leaveOut('to allow a command, it must name with "commandPrefix" what the command begins with.');
+            continue;
+          }
+          if (!commandPrefix && !commandPattern && !pathPrefix && riskClass === 'write') {
+            leaveOut('to allow changes to files, it must name with "pathPrefix" the file or the folder.');
+            continue;
+          }
         }
-        const about = { toolName, ...(commandPrefix ? { commandPrefix } : {}), ...(pathPrefix ? { pathPrefix } : {}) };
+        const pathOnly = pathPrefix ? { pathPrefix } : {};
         packRules.push({
           id: `ppack_${bundle.id}_${i + 1}`,
           scope: 'always',
-          ...about,
+          toolName,
+          ...(commandPrefix ? { commandPrefix } : {}),
           ...(commandPattern ? { commandPattern } : {}),
+          ...pathOnly,
           action: meant,
           ...(reason ? { reason } : {}),
         });
-        if (meant === 'allow') {
-          void remarkOnRule({ scope: 'always', ...about, action: 'allow' }, this.tools.get(toolName)?.riskClass).then((remark) => {
-            if (remark) this.recordLog(logName, 'warn', `Rule ${i + 1}: ${remark}`);
-          }, () => {});
-        }
+        const words = commandPrefix ?? commandPattern;
+        void remarkOnRule(
+          { scope: 'always', toolName, ...(words ? { commandPrefix: words } : {}), ...pathOnly, action: meant === 'allow' ? 'allow' : 'deny' },
+          riskClass,
+        ).then((remark) => {
+          if (remark) this.recordLog(logName, 'warn', `Rule ${i + 1}: ${remark}`);
+        }, () => {});
       }
 
       // Apply strictly into PolicyGate's volatile ephemeral policy-pack overlay (NEVER SQLite `permission_rules` or user `permissions.neverRun`!)

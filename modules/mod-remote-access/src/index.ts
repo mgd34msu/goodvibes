@@ -36,7 +36,7 @@ import {
 } from './pairing-authority.ts';
 import { PushNotifier, type Notice, type NoticeHooks, type PushDispatcherFn, type PushMessage } from './push-notifier.ts';
 import type { PushRequestOptions } from './push-service.ts';
-import { RelayCodeStore, type RelayCodeRecord } from './relay-codes.ts';
+import { markOfSignIn, RelayCodeStore, type RelayCodeRecord } from './relay-codes.ts';
 import { base64UrlDecode, RelayIdentityStore, type RelaySecretStorePort } from './relay-crypto.ts';
 import { encodeRelayPairingPayload, validateRelayUrl, type RelayPairingPayload } from './relay-protocol.ts';
 import {
@@ -994,7 +994,9 @@ export class RemoteAccessService {
   listRelayCodesForCaller(includeRevoked = false, callerDeviceId?: string): RelayCodeRecord[] {
     const now = this.nowFn();
     this.revokeExpiredPairingRelayCodes(now);
-    const all = this.relayCodes.list(includeRevoked);
+    const names = new Map(this.db.query<{ id: string; name: string }, []>('SELECT id, name FROM mod_paired_devices').all().map(({ id, name }) => [id, name]));
+    // A device may have been named or renamed after its code was made.
+    const all = this.relayCodes.list(includeRevoked).map((code) => ({ ...code, name: names.get(code.deviceId) ?? code.name }));
     if (callerDeviceId === undefined) return all;
     const cleanCaller = callerDeviceId.trim();
     if (!cleanCaller) throw notAllowed(NOT_PAIRED_ANY_MORE);
@@ -1275,7 +1277,7 @@ export class RemoteAccessService {
 
   /**
    * How a paired device gets to this machine over the relay: a code of its own, which its app keeps. With the id of a code
-   * that still works it needs no other one, and there is no `pairing` then.
+   * that still works and leads to this relay it needs no other one, and there is no `pairing` then.
    */
   async wayOverRelay({ deviceId, relayUrl, knownId }: {
     readonly deviceId: string;
@@ -1284,9 +1286,12 @@ export class RemoteAccessService {
   }): Promise<{ readonly id: string; readonly pairing?: string | undefined } | undefined> {
     const device = this.getDevice(deviceId);
     if (!device || device.revokedAt !== undefined) return undefined;
-    if (knownId !== undefined && this.relayCodes.list().some((code) => code.id === knownId && code.deviceId === deviceId)) return { id: knownId };
+    const known = this.relayCodes.list().find((code) => code.id === knownId && code.deviceId === deviceId);
+    if (known?.relayUrl === relayUrl) return { id: known.id };
     const identity = await this.relayIdentity.getOrCreate();
-    const { record, code } = this.relayCodes.mint({ deviceId, name: device.name });
+    // The one it has leads to where the relay was before. Where that isn't known, one that was used may be in use right now.
+    if (known && (known.relayUrl !== undefined || known.lastSeenAt === undefined)) this.relayCodes.revoke(known.id);
+    const { record, code } = this.relayCodes.mint({ deviceId, name: device.name, relayUrl, isByItself: true });
     return {
       id: record.id,
       pairing: encodeNamedPairing({ p: 1, u: relayUrl, r: identity.rendezvousId, k: identity.publicKeyBase64Url, c: code }, undefined, { allowLoopback: true }),
@@ -2051,13 +2056,15 @@ export function createRemoteAccessModule(
           return db.transaction(() => {
             svc.revokeExpiredPairingRelayCodes();
             svc.assertRelayCodeTargetValid(p.deviceId, callerDeviceId);
-            const minted = svc.relayCodes.mint({ deviceId: p.deviceId, name: p.name });
+            const minted = svc.relayCodes.mint({ deviceId: p.deviceId, name: p.name, relayUrl });
+            const signIn = db.query<{ token_hash: string }, [string]>('SELECT token_hash FROM mod_paired_devices WHERE id = ?').get(p.deviceId);
             const payload = encodeNamedPairing({
               p: 1,
               u: relayUrl,
               r: identity.rendezvousId,
               k: identity.publicKeyBase64Url,
               c: minted.code,
+              ...(signIn ? { h: markOfSignIn(signIn.token_hash) } : {}),
             }, p.label);
             const qr = generatePairingQr(payload);
             return { record: minted.record, payload, qr };

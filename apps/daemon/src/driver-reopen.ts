@@ -29,6 +29,8 @@ export interface ReopenableConversation extends DriverConversationScope {
   readonly lastMessageId: string;
   /** What stands before that, and the program hasn't been told of: the assistant wrote it by itself beside a reply. */
   readonly untold?: readonly string[] | undefined;
+  /** The summaries that stand in the chat for what the program still has whole: with one of them there, it begins a new conversation. */
+  readonly summaries?: readonly string[] | undefined;
   /** The last message of each turn in `resume.turns`, by the message the turn began with. */
   readonly turnEnds: Readonly<Record<string, string>>;
 }
@@ -68,6 +70,7 @@ export function sharedPart(
   messages: readonly MessageRecord[],
 ): { readonly lastMessageId: string; readonly rewindTo?: string | undefined } | undefined {
   const inTranscript = new Set(messages.map((m) => m.id));
+  if (earlier.summaries?.some((id) => inTranscript.has(id))) return undefined;
   if (earlier.lastMessageId === NOT_TOLD || inTranscript.has(earlier.lastMessageId)) return { lastMessageId: earlier.lastMessageId };
   const turns = earlier.resume.turns ?? [];
   let lastMessageId: string | undefined;
@@ -121,6 +124,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
     const work = Array.isArray(resume?.['backgroundWork']) ? resume['backgroundWork'].flatMap(parseWork) : [];
     const turns = Array.isArray(resume?.['turns']) ? resume['turns'].flatMap(parseTurn) : [];
     const untold = Array.isArray(row['untold']) ? row['untold'].filter((id) => typeof id === 'string') : [];
+    const summaries = Array.isArray(row['summaries']) ? row['summaries'].filter((id) => typeof id === 'string') : [];
     const openCalls = Array.isArray(resume?.['openCalls']) ? resume['openCalls'].flatMap(parseOpenCall) : [];
     if (typeof cwd !== 'string' || typeof hash !== 'string' || typeof sessionId !== 'string') return undefined;
     return {
@@ -130,6 +134,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
       instructionsHash: hash,
       ...(row['isWorkStopped'] === true ? { isWorkStopped: true } : {}),
       ...(untold.length > 0 ? { untold } : {}),
+      ...(summaries.length > 0 ? { summaries } : {}),
       lastMessageId,
       turnEnds: Object.fromEntries(
         Object.entries(row['turnEnds'] ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
@@ -141,6 +146,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
         ...(typeof headId === 'string' ? { headId } : {}),
         ...(typeof title === 'string' ? { title } : {}),
         ...(typeof mode === 'string' ? { mode } : {}),
+        ...(resume?.['hasModel'] === true ? { hasModel: true } : {}),
         ...(attached ? { attached } : {}),
         ...(known ? { known } : {}),
         ...(work.length > 0 ? { backgroundWork: work } : {}),
@@ -342,6 +348,14 @@ export class DriverConversations {
     this.sink.db
       .query('INSERT OR IGNORE INTO daemon_program_conversations (program, native_id, session_id) VALUES (?, ?, ?)')
       .run(program, resume.sessionId, sessionId);
+  }
+
+  /** The chat was shortened and the program was not. Its conversation counts again once the summary is taken back. */
+  shortenedWithout(sessionId: string, program: string, summaryId: string): void {
+    const earlier = this.get(sessionId, program);
+    if (!earlier) return;
+    const { turnEnds: _kept, ...conversation } = earlier;
+    this.set(sessionId, program, { ...conversation, summaries: [...(earlier.summaries ?? []), summaryId] }, undefined);
   }
 
   delete(sessionId: string, program: string): void {

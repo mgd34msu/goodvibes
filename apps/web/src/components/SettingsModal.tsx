@@ -28,7 +28,8 @@ import {
 import { SANDBOX_FOR_COMMANDS } from '@goodvibes/contracts/command-sandbox';
 import { clockFormat } from '@goodvibes/contracts/date-language';
 import { isSwitchedOn, START_AGAIN } from '@goodvibes/contracts/module-start-failures';
-import { OWN_AGENT_SWITCHES, PROGRAM_SWITCHES, programOfKey } from '@goodvibes/contracts/programs';
+import { PROGRAM_SWITCHES, programOfKey } from '@goodvibes/contracts/programs';
+import { OWN_AGENT_SWITCHES } from '@goodvibes/contracts/provider-cache';
 import { savedAccess } from '@goodvibes/contracts/provider-settings';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { getDesktopInfo, type DesktopInfo } from '../lib/desktop-actions.ts';
@@ -64,6 +65,7 @@ import { PairDevice } from './PairDevice.tsx';
 import { ProgramSetupLine, useProgramSetups } from './ProgramSetup.tsx';
 import { ProgramAccounts } from './ProgramAccounts.tsx';
 import { AgentModels } from './AgentModels.tsx';
+import { BackupModels } from './BackupModels.tsx';
 import { DefaultModel } from './DefaultModel.tsx';
 import { ProgramChoice } from './ProgramChoice.tsx';
 import { HistorySize, ProgramSwitches } from './ProgramSwitches.tsx';
@@ -479,7 +481,7 @@ export function SettingsModal(props: {
   const storedSettings = {
     client,
     isConnected: state.connection === 'connected',
-    onSet: (key: string, value: boolean | number) => callWithStepUp('settings.set', { key, value }),
+    onSet: (key: string, value: boolean | number | string) => callWithStepUp('settings.set', { key, value }),
     onError: notifyRpcErr,
   };
 
@@ -712,6 +714,14 @@ export function SettingsModal(props: {
                   onError={notifyRpcErr}
                 />
 
+                <BackupModels
+                  client={client}
+                  isConnected={state.connection === 'connected'}
+                  reasoningEffort={reasoningEffort}
+                  call={callWithStepUp}
+                  onError={notifyRpcErr}
+                />
+
                 <div className="gv-card">
                   <strong>Programs by provider</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
@@ -744,7 +754,7 @@ export function SettingsModal(props: {
                 </ProgramSwitches>
                 <ProgramSwitches title="Usage History" switches={USAGE_SWITCHES} {...storedSettings} />
 
-                <ProgramSwitches title="Pauses in a Chat" switches={OWN_AGENT_SWITCHES} {...storedSettings} />
+                <ProgramSwitches title="Chats Kept at the Provider" switches={OWN_AGENT_SWITCHES} {...storedSettings} />
 
                 <div className="gv-card">
                   <strong>Tool rounds in a reply</strong>

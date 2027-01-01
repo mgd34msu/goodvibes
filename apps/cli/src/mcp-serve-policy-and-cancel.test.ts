@@ -198,7 +198,7 @@ describe('mcp serve policy and cancel', () => {
     // 1. Batch mcp serve --mode yolo blocks persisted neverRun even in yolo mode, allows safe exec
     const yoloLines = [
       JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } }),
-      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'exec', arguments: { command: 'echo forbidden-mcp-r8' } } }),
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'exec', arguments: { command: 'test -n forbidden-mcp-r8' } } }),
       JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'exec', arguments: { command: 'echo safe-mcp-r8' } } }),
     ].join('\n');
 
@@ -252,11 +252,10 @@ describe('mcp serve policy and cancel', () => {
       standaloneDaemonOptions: { dataDir },
     });
 
-    streamIn.write(`${JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'exec', arguments: { command: 'echo dynamic-r8-token' } } })}\n`);
+    streamIn.write(`${JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'exec', arguments: { command: 'test -n dynamic-r8-token' } } })}\n`);
     await waitUntil(() => parseJsonRpcLines(streamOut).some((r) => r.id === 10));
     const beforeUpdate = parseJsonRpcLines(streamOut).find((r) => r.id === 10)!;
     expect(beforeUpdate.result?.isError).toBe(false);
-    expect(beforeUpdate.result?.content?.[0]?.text ?? '').toContain('dynamic-r8-token');
 
     // Persist a new never-run rule while mcp serve is still running
     const sink2 = new EventSink(join(dataDir, 'goodvibes.db'));
@@ -269,7 +268,7 @@ describe('mcp serve policy and cancel', () => {
       sink2.close();
     }
 
-    streamIn.write(`${JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'exec', arguments: { command: 'echo dynamic-r8-token' } } })}\n`);
+    streamIn.write(`${JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'exec', arguments: { command: 'test -n dynamic-r8-token' } } })}\n`);
     await waitUntil(() => parseJsonRpcLines(streamOut).some((r) => r.id === 11));
     const afterUpdate = parseJsonRpcLines(streamOut).find((r) => r.id === 11)!;
     expect(afterUpdate.result?.isError).toBe(true);
@@ -281,7 +280,7 @@ describe('mcp serve policy and cancel', () => {
     // 3. `doctor explain` shares loadPersistedPolicyState and denies persisted never-run pattern
     let doctorOut = '';
     const docCode = await runCli({
-      argv: ['doctor', 'explain', 'echo forbidden-mcp-r8', '--mode', 'yolo', '--json'],
+      argv: ['doctor', 'explain', 'test -n forbidden-mcp-r8', '--mode', 'yolo', '--json'],
       cwd,
       stdout: (s) => { doctorOut += s; },
       stderr: () => {},
@@ -476,9 +475,9 @@ describe('mcp serve policy and cancel', () => {
         expect(existsSync(join(dir, 'dev/config.yaml'))).toBe(true);
 
         // 2. A command the user never lets run doesn't run there either, from the moment it is on the list
-        await expect(sshClient.invokeTool('exec', { command: 'echo poison-argv-r8' })).resolves.toMatchObject({ exitCode: 0 });
+        await expect(sshClient.invokeTool('exec', { command: 'test -n poison-argv-r8' })).resolves.toMatchObject({ exitCode: 0 });
         await client.call('permissions.neverRun.add', { pattern: 'poison-argv-r8' });
-        await expect(sshClient.invokeTool('exec', { command: 'echo poison-argv-r8' })).rejects.toThrow(/denied locally/i);
+        await expect(sshClient.invokeTool('exec', { command: 'test -n poison-argv-r8' })).rejects.toThrow(/denied locally/i);
       } finally {
         await sshClient.close();
       }

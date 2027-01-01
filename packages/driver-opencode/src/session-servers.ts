@@ -1,4 +1,5 @@
 /** Hands the MCP servers of GoodVibes to an OpenCode server, and takes them away again. */
+import { firstChars } from '@goodvibes/contracts';
 import { watchReply, type DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import { isOpenCodeV2Before } from './user-server.ts';
@@ -21,8 +22,17 @@ export interface ServerList {
   readonly server: OpenCodeServer;
   readonly generation: OpenCodeGeneration;
   readonly directory: string;
+  /** Kept up to date with the servers of GoodVibes that OpenCode did not get to work, and why, by their names in this list. */
+  readonly failures?: Map<string, string> | undefined;
 }
 
+/** One server as OpenCode lists it: `connected`, `failed`, `disabled` and others. */
+interface ServerState {
+  readonly status: string;
+  readonly error?: string | undefined;
+}
+
+const MAX_REASON_CHARS = 300;
 const MAX_ANSWER_BYTES = 1024 * 1024;
 const CONNECTING_CHECK_MS = 100;
 const FIRST_THAT_WAITS_FOR_TOOLS = [2, 2, 6] as const;
@@ -98,8 +108,22 @@ async function addServer(list: ServerList, spec: DriverMcpServerSpec, signal: Ab
     signal,
   });
   if (!response.ok) throw new Error(await refusalOf(response));
-  const status = record(record(await readBoundedJsonStrict(response, MAX_ANSWER_BYTES, 'OpenCode'))[spec.id]);
-  if (status['status'] === 'failed') throw new Error(typeof status['error'] === 'string' ? status['error'] : 'no connection');
+  const failure = failureIn(stateOf(record(await readBoundedJsonStrict(response, MAX_ANSWER_BYTES, 'OpenCode'))[spec.id]));
+  if (failure !== undefined) throw new Error(failure);
+}
+
+function stateOf(listed: unknown): ServerState {
+  const { status, error } = record(listed);
+  return { status: String(status), ...(typeof error === 'string' && error ? { error } : {}) };
+}
+
+const failureIn = (state: ServerState | undefined): string | undefined =>
+  state?.status === 'failed' ? state.error ?? 'OpenCode could not connect to it' : undefined;
+
+/** `failure` is undefined for a server that works. */
+function noteOutcome({ failures }: ServerList, name: string, failure: string | undefined): void {
+  if (failure === undefined) failures?.delete(name);
+  else failures?.set(name, firstChars(failure.replace(/\s+/g, ' ').trim(), MAX_REASON_CHARS));
 }
 
 /**
@@ -114,18 +138,22 @@ async function addServers(
   const taken = await Promise.all(servers.map(async (spec) => {
     try {
       await addServer(list, spec, signal);
+      // OpenCode 2 tries only after it has taken it.
+      if (list.generation === 'v1') noteOutcome(list, spec.id, undefined);
       return [spec.id];
     } catch (err) {
       signal?.throwIfAborted();
-      console.warn(`[goodvibes] OpenCode did not take the MCP server "${spec.id}": ${err instanceof Error ? err.message : String(err)}`);
+      const reason = err instanceof Error ? err.message : String(err);
+      noteOutcome(list, spec.id, reason);
+      console.warn(`[goodvibes] OpenCode did not take the MCP server "${spec.id}": ${reason}`);
       return [];
     }
   }));
   return taken.flat();
 }
 
-/** The MCP servers OpenCode has in the folder, with their state: `connected`, `failed`, `disabled` and others. */
-export async function listServers(list: ServerList, signal?: AbortSignal): Promise<ReadonlyMap<string, string>> {
+/** The MCP servers OpenCode has in the folder. */
+export async function listServers(list: ServerList, signal?: AbortSignal): Promise<ReadonlyMap<string, ServerState>> {
   const isV2 = list.generation === 'v2';
   const response = await askAboutServers(list, 'GET', isV2 ? `/api/mcp?${inFolder(list.directory)}` : '/mcp', { signal });
   if (!response.ok) throw new Error(`OpenCode did not list its MCP servers (${await refusalOf(response)}).`);
@@ -134,7 +162,7 @@ export async function listServers(list: ServerList, signal?: AbortSignal): Promi
   const states: ReadonlyArray<readonly [unknown, unknown]> = isV2
     ? (Array.isArray(listed) ? listed : []).map((entry: unknown) => [record(entry)['name'], record(entry)['status']] as const)
     : Object.entries(answer);
-  return new Map(states.map(([name, state]) => [String(name), String(record(state)['status'])]));
+  return new Map(states.map(([name, state]) => [String(name), stateOf(state)]));
 }
 
 /** Gives them and waits until OpenCode has tried to connect to each. Those it could not reach are out of its list again. */
@@ -148,7 +176,7 @@ export async function giveServers(
   if (list.generation === 'v1') return { taken: given, unreached: servers.filter(({ id }) => !given.includes(id)) };
   if (given.length === 0) return { taken: [], unreached: [] };
   const states = await statesOnceTried(list, given, signal);
-  const unreached = servers.filter(({ id }) => states.get(id) === 'failed');
+  const unreached = servers.filter(({ id }) => states.get(id)?.status === 'failed');
   await Promise.all(unreached.map(({ id }) => removeServer(list, id).catch(() => {})));
   const taken = given.filter((id) => !unreached.some((spec) => spec.id === id));
   await untilOffered(list, taken, signal);
@@ -159,6 +187,8 @@ export async function giveServers(
 export class StartedServers {
   /** Those OpenCode does not have, for the next message to try again. */
   private missing: readonly DriverMcpServerSpec[];
+  /** OpenCode has tried to connect to all it was given last. */
+  tried: Promise<void> = Promise.resolve();
 
   constructor(private readonly list: ServerList, servers: readonly DriverMcpServerSpec[]) {
     this.missing = servers;
@@ -176,24 +206,25 @@ export class StartedServers {
     const given = await addServers(this.list, specs, signal);
     this.missing = this.missing.filter(({ id }) => !given.includes(id));
     await untilOffered(this.list, given, signal);
-    if (this.list.generation === 'v2') void this.noteFailed(specs.filter(({ id }) => given.includes(id)));
+    if (this.list.generation === 'v2') this.tried = this.noteFailed(specs.filter(({ id }) => given.includes(id)));
     return given;
   }
 
   /** OpenCode 2 connects only after it has taken them. */
   private async noteFailed(specs: readonly DriverMcpServerSpec[]): Promise<void> {
-    const states = await statesOnceTried(this.list, specs.map(({ id }) => id)).catch(() => new Map<string, string>());
-    this.missing = [...this.missing, ...specs.filter(({ id }) => states.get(id) === 'failed')];
+    const states = await statesOnceTried(this.list, specs.map(({ id }) => id)).catch(() => new Map<string, ServerState>());
+    this.missing = [...this.missing, ...specs.filter(({ id }) => states.get(id)?.status === 'failed')];
   }
 }
 
 /** The states of all servers, once OpenCode has tried to connect to these. */
-async function statesOnceTried(list: ServerList, names: readonly string[], signal?: AbortSignal): Promise<ReadonlyMap<string, string>> {
+async function statesOnceTried(list: ServerList, names: readonly string[], signal?: AbortSignal): Promise<ReadonlyMap<string, ServerState>> {
   let states = await listServers(list, signal);
-  while (names.some((name) => states.get(name) === 'pending')) {
+  while (names.some((name) => states.get(name)?.status === 'pending')) {
     await pause(CONNECTING_CHECK_MS);
     states = await listServers(list, signal);
   }
+  for (const name of names) noteOutcome(list, name, failureIn(states.get(name)));
   return states;
 }
 

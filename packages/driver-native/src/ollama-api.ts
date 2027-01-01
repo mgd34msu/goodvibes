@@ -49,6 +49,7 @@ export function ollamaBody(body: Readonly<Record<string, unknown>>, contextToken
     return {
       role: message['role'],
       ...contentOf(message['content']),
+      ...(message['reasoning_content'] === undefined ? {} : { thinking: message['reasoning_content'] }),
       ...(calls.length > 0 ? { tool_calls: calls } : {}),
       ...(message['role'] === 'tool' ? { tool_name: nameOfCall.get(message['tool_call_id']) } : {}),
     };

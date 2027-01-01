@@ -1,7 +1,7 @@
 /** Reaching GoodVibes through Cloudflare, and what there is in the account at Cloudflare. */
 import { useEffect, useState } from 'react';
+import { chosenPlaces, CLOUDFLARE_MODULE, CLOUDFLARE_WORDS, readAgainAfterMs, type CloudflarePlaces, type CloudflareStatus, type CloudflareThing } from '@goodvibes/client-runtime/cloudflare';
 import { useSwitchings } from '../lib/use-changes.ts';
-import type { CloudflarePlaces, CloudflareStatus, Named } from '../lib/cloudflare.ts';
 import { usePlaceState } from '../lib/page-state.ts';
 import { isUpToDate, useReadings, type Reading, type WhyRead } from '../lib/use-readings.ts';
 import { useAct } from '../lib/use-action.ts';
@@ -19,12 +19,12 @@ import { Tab } from './Tab.tsx';
 const TABS = [['tunnels', 'Tunnels'], ['names', 'Names (DNS)'], ['access', 'Who gets in'], ['workers', 'Workers']] as const;
 
 /** What is found and not known yet. */
-const moreOf = <T extends Named>(known: readonly T[], found: readonly T[]): readonly T[] => found.filter(({ id }) => !known.some((one) => one.id === id));
+const moreOf = <T extends CloudflareThing>(known: readonly T[], found: readonly T[]): readonly T[] => found.filter(({ id }) => !known.some((one) => one.id === id));
 
 /** An account or a zone is only asked for where there is more than one. */
 function Choice({ label, items, value, onChoose }: {
   readonly label: string;
-  readonly items: readonly Named[];
+  readonly items: readonly CloudflareThing[];
   readonly value: string | undefined;
   readonly onChoose: (id: string) => void;
 }) {
@@ -66,9 +66,8 @@ export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }:
   useEffect(() => {
     if (isConnected && hasKey && !unsaved.includes(chosen.accountId ?? '')) void readPlaces({ isOther: true });
   }, [client, isConnected, hasKey, chosen, changes]);
-  // Nobody says when the tunnel has opened or closed. After a failure it is opened again by itself.
   const tunnel = status?.tunnelConnector?.state;
-  const readEveryMs = tunnel === 'starting' || tunnel === 'failed' ? 2_000 : tunnel === 'connected' ? 10_000 : undefined;
+  const readEveryMs = status && readAgainAfterMs(status);
   useEffect(() => {
     if (!isConnected || !readEveryMs) return;
     const timer = setInterval(() => void readStatus(), readEveryMs);
@@ -76,9 +75,7 @@ export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }:
   }, [client, isConnected, readEveryMs]);
 
   // What was chosen counts at once: as long as there is no key, the service can't be asked again.
-  const account = places?.accounts.find(({ id }) => id === chosen.accountId) ?? places?.selectedAccount;
-  const zones = places?.zones.filter(({ accountId }) => !accountId || accountId === account?.id) ?? [];
-  const zone = zones.find(({ id }) => id === (chosen.zoneId ?? places?.selectedZone?.id)) ?? (zones.length === 1 ? zones[0] : undefined);
+  const { account, zone, zones } = chosenPlaces(places, chosen);
   /** How it stands with the domains of an account that was chosen after the last answer: none of them are shown yet. */
   const readingOfOther = (): Reading | undefined => {
     const reading = readings['places'];
@@ -88,7 +85,7 @@ export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }:
   // The list of tunnels says whether each is open.
   const part = { client, call, act, isOff: isBusy || !isConnected, changes: `${changes} ${tunnel === 'connected'}` };
   if (readings['status']?.isOff) {
-    return <ModuleOffNotice client={client} call={call} moduleId="mod-cloudflare" onOn={() => void readStatus({ isByPerson: true })} onError={tellError}>Cloudflare is switched off.</ModuleOffNotice>;
+    return <ModuleOffNotice client={client} call={call} moduleId={CLOUDFLARE_MODULE} onOn={() => void readStatus({ isByPerson: true })} onError={tellError}>{CLOUDFLARE_WORDS.isOff}</ModuleOffNotice>;
   }
   return (
     <div className="gv-dest-stack" data-testid="cloudflare-operator-panel">
@@ -118,9 +115,9 @@ export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }:
         >
           {places && (
             <>
-              <Choice label="Account at Cloudflare" items={places.accounts} value={account?.id} onChoose={(accountId) => setChosen({ accountId })} />
+              <Choice label={CLOUDFLARE_WORDS.account} items={places.accounts} value={account?.id} onChoose={(accountId) => setChosen({ accountId })} />
               <Choice
-                label="Domain at Cloudflare"
+                label={CLOUDFLARE_WORDS.domain}
                 items={zones}
                 value={zone?.id}
                 onChoose={(zoneId) => setChosen({ ...(account ? { accountId: account.id } : {}), zoneId })}

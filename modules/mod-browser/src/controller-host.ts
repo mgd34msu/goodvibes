@@ -101,6 +101,8 @@ export interface BrowserControllerHost {
   readonly downloads: PageDownloads;
   readonly inFlightCdpOpens: Set<CdpSessionClient>;
   readonly rebindingBlockedHosts: Set<string>;
+  /** Browsers of the person, by their address, in which a page's script has reached this computer or the private network. */
+  readonly openedInward: Set<string>;
   readonly controlSnapshots: Map<string, BrowserPageControlSnapshot>;
   readonly secretFilledPages: Set<string>;
   readonly secretFilledSelectorsByPage: Map<string, Set<string>>;

@@ -48,11 +48,11 @@ export function startPairingQrSession(opts: PairingQrSessionOptions): {
   const start = async (): Promise<void> => {
     opts.onError(null);
     if (!opts.isSecureContext) {
-      opts.onError('Browsers allow the camera only on https:// pages. Type the pairing code instead.');
+      opts.onError('Browsers allow the camera only on https:// pages. Enter the code instead.');
       return;
     }
     if (!opts.getUserMedia) {
-      opts.onError("This browser doesn't give GoodVibes the camera. Type the pairing code instead.");
+      opts.onError("This browser doesn't give GoodVibes the camera. Enter the code instead.");
       return;
     }
     try {
@@ -159,9 +159,9 @@ export function PairingQrScanner(props: {
 
   const modal = (
     <div ref={backdropRef} className="gv-modal-backdrop" onClick={onClose}>
-      <div ref={dialogRef} tabIndex={-1} className="gv-modal" role="dialog" aria-modal="true" aria-label="Scan the Pairing Code" onClick={(e) => e.stopPropagation()}>
+      <div ref={dialogRef} tabIndex={-1} className="gv-modal" role="dialog" aria-modal="true" aria-label="Scan the Code" onClick={(e) => e.stopPropagation()}>
         <div className="gv-row-between">
-          <h3><Camera size={16} /> Scan the Pairing Code</h3>
+          <h3><Camera size={16} /> Scan the Code</h3>
           <button type="button" className="gv-icon-btn" aria-label="Close scanner" onClick={onClose}>
             <X size={16} />
           </button>

@@ -179,6 +179,7 @@ goodvibes completion fish
 | --- | --- |
 | `GOODVIBES_HOME` | Override v4 state directory (default: `~/.goodvibes/v4`) |
 | `GOODVIBES_BIN_DIR` | Override shim installation directory (default: `~/.local/bin`) |
+| `GOODVIBES_BROWSER_CDP_URL` | Let the agent use a Chrome or Chromium that you started yourself with `--remote-debugging-port`, in place of the browser GoodVibes starts, such as `http://127.0.0.1:9222`. It is set for the GoodVibes service |
 | `EDITOR` / `VISUAL` | External editor launched by `Alt+E` / `Ctrl+G E` for drafting prompts |
 | `NO_COLOR` | Disable ANSI color output (`NO_COLOR=1`) |
 | `GOODVIBES_REQUIRE_LIVE_BWRAP` | Require live Linux `bwrap` execution in sandbox tests (`1`) |

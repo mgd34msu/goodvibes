@@ -113,6 +113,7 @@ export interface RelayPairingPayload {
   readonly k: string; // daemon 65B uncompressed P-256 static pub (base64url)
   readonly c: string; // per-device revocable relay code
   readonly l?: string | undefined; // optional human label
+  readonly h?: string | undefined; // `markOfSignIn` of the paired device it was made for
 }
 
 export interface RelayRegisterSignerPort {
@@ -411,6 +412,7 @@ export function decodeRelayPairingPayloadCore(
     k: parsed.k,
     c: parsed.c.trim(),
     ...(typeof parsed.l === 'string' && parsed.l.trim() ? { l: parsed.l.trim() } : {}),
+    ...(typeof parsed.h === 'string' && parsed.h ? { h: parsed.h } : {}),
   };
 }
 

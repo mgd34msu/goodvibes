@@ -1,5 +1,5 @@
 import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -534,6 +534,13 @@ export class SessionEngine {
     this.policy.noteModelAnswers(answers);
     if (answers) this.endModelFailure();
     else for (const sessionId of this.activeAbortControllers.keys()) this.showModelFailure(sessionId, 'targets-slow');
+  }
+
+  /** A question got no answer, because of the decision model's server. Every session at work shows it once, whatever was asked. */
+  noteModelFails(reason: string): void {
+    if (this.disposed || this.sink.isClosed()) return;
+    this.policy.noteModelFails(reason);
+    for (const sessionId of this.activeAbortControllers.keys()) this.showModelFailure(sessionId, reason);
   }
 
   /** The decision model answered a question, whatever that was about. */
@@ -3059,9 +3066,10 @@ export class SessionEngine {
     });
   }
 
-  /** Tell the user what a rule or a hook has to say in a session: once for a turn, however many calls it is about, or once for the chat. */
+  /** Tell the user what a rule or a hook has to say in a session: the same words once for a turn, however many calls they are about, or once for the chat. */
   addRuleNote(sessionId: string, { id, text, isForChat }: RuleWarning, turnId = this.sink.getSession(sessionId)?.activeTurnId ?? randomUUID()): void {
-    this.addNote({ sessionId: this.userSessionOf(sessionId), id: ruleNoteId(isForChat ? 'chat' : turnId, id), text, tone: 'plain' });
+    const said = isForChat ? id : createHash('sha256').update(`${id}\n${text}`, 'utf8').digest('hex');
+    this.addNote({ sessionId: this.userSessionOf(sessionId), id: ruleNoteId(isForChat ? 'chat' : turnId, said), text, tone: 'plain' });
   }
 
   // -------------------------------------------------------------------------

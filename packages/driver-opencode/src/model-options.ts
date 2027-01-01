@@ -59,16 +59,32 @@ function readOnce<T>(read: () => Promise<T>): () => Promise<T | undefined> {
   };
 }
 
+/** What goes with a message to OpenCode. */
+export interface OpenCodeSent {
+  /** Undefined leaves it to OpenCode, which goes on with the model of the conversation. */
+  readonly model: string | undefined;
+  readonly variant: string | undefined;
+  readonly agent: string | undefined;
+  readonly refused: readonly OptionValue[];
+  /** The default is to answer again, and OpenCode doesn't say which model that is. */
+  readonly isDefaultUnknown: boolean;
+}
+
+export const NO_DEFAULT_NOTE = 'OpenCode does not say which model is its default, so it goes on with the one it used last in this chat.';
+
 /** What the user has set in a conversation, as far as its server has it. */
 export class OpenCodeChoices {
   private readonly models: () => Promise<readonly DriverModelInfo[] | undefined>;
   private readonly agents: () => Promise<readonly ModelOption[] | undefined>;
+  /** By the agent that answers, which can have a model of its own. */
+  private readonly defaults = new Map<string | undefined, () => Promise<string | undefined>>();
 
   constructor(
     private chosen: DriverChoice,
-    server: {
+    private readonly server: {
       readonly models: () => Promise<readonly DriverModelInfo[]>;
       readonly agents: () => Promise<readonly ModelOption[]>;
+      readonly defaultModel: (agent: string | undefined) => Promise<string | undefined>;
     },
   ) {
     this.models = readOnce(server.models);
@@ -79,27 +95,37 @@ export class OpenCodeChoices {
     this.chosen = chosen;
   }
 
-  /** What goes with a message to a model. The server is only asked for lists when something was chosen. */
-  async of(model: string | undefined): Promise<{
-    readonly variant?: string | undefined;
-    readonly agent?: string | undefined;
-    readonly refused: readonly OptionValue[];
-  }> {
+  /**
+   * The server is only asked for lists when something was chosen, and for its default model when a level is to go with that, or
+   * when another one was set in the conversation (`hadModel`) and OpenCode would go on with it.
+   */
+  async of(chosenModel: string | undefined, { hadModel, isReadOnly = false }: { readonly hadModel: boolean; readonly isReadOnly?: boolean }): Promise<OpenCodeSent> {
     const { reasoningEffort, options = [] } = this.chosen;
-    const hasLevel = model && reasoningEffort && reasoningEffort !== 'none' && reasoningEffort !== LEFT_TO_OPENCODE;
-    const offered = hasLevel ? (await this.models())?.find(({ id }) => id === model)?.options : undefined;
-    const level = offered ? usableChoice({ reasoningEffort }, offered) : undefined;
-    const agent = chosenValue(options, AGENT_OPTION);
-    const agents = agent === undefined ? undefined : await this.agents();
+    const wanted = chosenValue(options, AGENT_OPTION);
+    const agents = wanted === undefined ? undefined : await this.agents();
     const isAgentGone = agents !== undefined && usableChoice({ options }, agents).refused.length > 0;
+    // Off is always the plan agent, whichever the user picked.
+    const agent = isReadOnly ? 'plan' : typeof wanted === 'string' && !isAgentGone ? wanted : undefined;
+    const hasLevel = Boolean(reasoningEffort) && reasoningEffort !== 'none' && reasoningEffort !== LEFT_TO_OPENCODE;
+    const model = chosenModel ?? (hasLevel || hadModel ? await this.defaultModel(agent) : undefined);
+    // A level of a model that isn't in the list counts as refused: nobody knows whether it has it.
+    const level = hasLevel ? usableChoice({ reasoningEffort }, (await this.models())?.find(({ id }) => id === model)?.options ?? []) : undefined;
     return {
+      model,
       variant: level?.effort,
-      agent: typeof agent === 'string' && !isAgentGone ? agent : undefined,
+      agent,
       refused: [
         ...(level?.refused ?? []),
         ...options.filter(({ id }) => id === AGENT_OPTION && isAgentGone),
       ],
+      isDefaultUnknown: hadModel && model === undefined,
     };
+  }
+
+  private defaultModel(agent: string | undefined): Promise<string | undefined> {
+    const read = this.defaults.get(agent) ?? readOnce(() => this.server.defaultModel(agent));
+    this.defaults.set(agent, read);
+    return read();
   }
 }
 

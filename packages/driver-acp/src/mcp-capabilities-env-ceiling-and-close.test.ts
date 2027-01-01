@@ -58,8 +58,8 @@ function createAcpStub(onMessage: (msg: Record<string, unknown>, send: (obj: Rec
 }
 
 describe('driver-acp MCP capability, SSL_CERT_FILE case-shadowing, interrupt, ceiling, close, and env fallback guards', () => {
-  test('AcpAgentDriver omits HTTP MCP servers when initialize advertises mcpCapabilities.http: false', async () => {
-    let seenNewMcp: unknown;
+  test('AcpAgentDriver gives an agent without mcpCapabilities.http its HTTP servers as programs, without the key in their arguments', async () => {
+    let seenNewMcp: readonly { readonly name: string; readonly args: readonly string[]; readonly env: readonly unknown[] }[] = [];
     const driver = new AcpAgentDriver({
       command: ['stub-acp'],
       spawnImpl: () =>
@@ -70,13 +70,11 @@ describe('driver-acp MCP capability, SSL_CERT_FILE case-shadowing, interrupt, ce
               id: msg['id'],
               result: {
                 protocolVersion: 1,
-                agentCapabilities: {
-                  mcpCapabilities: { http: false, sse: false },
-                },
+                agentCapabilities: {},
               },
             });
           } else if (msg['method'] === 'session/new') {
-            seenNewMcp = (msg['params'] as Record<string, unknown>)?.['mcpServers'];
+            seenNewMcp = (msg['params'] as { mcpServers: typeof seenNewMcp }).mcpServers;
             send({ jsonrpc: '2.0', id: msg['id'], result: { sessionId: 'acp_1' } });
           } else if (msg['method'] === 'session/close') {
             send({ jsonrpc: '2.0', id: msg['id'], result: {} });
@@ -88,13 +86,19 @@ describe('driver-acp MCP capability, SSL_CERT_FILE case-shadowing, interrupt, ce
       sessionId: 'acp-http-cap',
       cwd: '/tmp',
       mcpServers: [
-        { id: 'remote-http', url: 'https://mcp.example.com/sse' },
+        { id: 'remote-http', url: 'https://mcp.example.com/mcp', headers: { Authorization: 'Bearer abc' } },
         { id: 'local-stdio', command: ['/usr/bin/env', 'true'] },
       ],
     });
-    expect(seenNewMcp).toEqual([
-      { name: 'local-stdio', command: '/usr/bin/env', args: ['true'], env: [] },
+    const [overHttp, local] = seenNewMcp;
+    expect(overHttp?.name).toBe('remote-http');
+    expect(overHttp).not.toHaveProperty('url');
+    expect(overHttp?.args.join(' ')).not.toContain('abc');
+    expect(overHttp?.env).toEqual([
+      { name: 'MCP_SERVER_URL', value: 'https://mcp.example.com/mcp' },
+      { name: 'MCP_SERVER_HEADERS', value: '{"Authorization":"Bearer abc"}' },
     ]);
+    expect(local as unknown).toEqual({ name: 'local-stdio', command: '/usr/bin/env', args: ['true'], env: [] });
     await session.stop();
   });
 

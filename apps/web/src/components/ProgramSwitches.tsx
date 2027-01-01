@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { HISTORY_AS_TEXT, isHistoryTokens, isSwitchOn, type ProgramSwitch } from '@goodvibes/contracts/programs';
+import { HISTORY_AS_TEXT, isHistoryTokens, isSwitchOn, switchedTo, type ProgramSwitch } from '@goodvibes/contracts/programs';
 import { useReadings, type Reading } from '../lib/use-readings.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { LoadStatusLine } from './LoadStatusLine.tsx';
@@ -8,7 +8,7 @@ import { LoadStatusLine } from './LoadStatusLine.tsx';
 interface StoredSettings {
   readonly client: GoodVibesClient | null;
   readonly isConnected: boolean;
-  readonly onSet: (key: string, value: boolean | number) => Promise<unknown>;
+  readonly onSet: (key: string, value: boolean | number | string) => Promise<unknown>;
   readonly onError: (err: unknown) => void;
 }
 
@@ -36,7 +36,7 @@ function useStored(settings: readonly { readonly key: string }[], { client, isCo
     return () => known.clear();
   }, [client, isConnected, settings]);
 
-  const change = (key: string, value: boolean | number): void => {
+  const change = (key: string, value: boolean | number | string): void => {
     const before = stored[key];
     const mine = {};
     newest.current.set(key, mine);
@@ -71,7 +71,7 @@ export function ProgramSwitches(props: StoredSettings & {
               type="checkbox"
               checked={isSwitchOn(option, stored[option.key])}
               disabled={!client || !isConnected}
-              onChange={(e) => change(option.key, e.target.checked)}
+              onChange={(e) => change(option.key, switchedTo(option, e.target.checked))}
             />
             {option.label}
           </label>

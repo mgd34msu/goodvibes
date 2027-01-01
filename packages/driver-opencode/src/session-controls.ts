@@ -338,7 +338,7 @@ export async function listOpenCodeModels(server: OpenCodeServer): Promise<readon
   return sortOpenCodeModels(providers.flatMap((entry: unknown) => modelsOfProvider(asRecord(entry))));
 }
 
-function modelsOfProvider(provider: Record<string, unknown> | null): readonly DriverModelInfo[] {
+export function modelsOfProvider(provider: Readonly<Record<string, unknown>> | null): readonly DriverModelInfo[] {
   const providerId = text(provider?.['id']);
   if (!providerId) return [];
   const providerName = text(provider?.['name']);

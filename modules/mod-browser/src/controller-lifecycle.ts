@@ -44,8 +44,14 @@ interface PageDocument {
  * In GoodVibes' own browser everything goes through its proxy, which looks at the address of each request and at where that
  * leads. These kinds are looked at here as well. What scripts ask for is left to the proxy: the browser puts all that is sent
  * into what it tells here, and with a large file it would stand still for that, or lose the connection.
+ *
+ * A browser of the person's own doesn't go through that proxy. There Chrome itself keeps the scripts of a page from the
+ * internet away from its computer and the private network, unless the person has allowed the site that. One that lets them
+ * through all the same is found out by where an answer came from, and every request is looked at in it from then on.
  */
-const CHECKED_BESIDES_PROXY = ['Document', 'Stylesheet', 'Image', 'Media', 'Font', 'Script', 'Ping', 'CSPViolationReport', 'Other'];
+const CHECKED_HERE = ['Document', 'Stylesheet', 'Image', 'Media', 'Font', 'Script', 'Ping', 'CSPViolationReport', 'Other'];
+/** The first version of Chrome that does this. */
+const CHROME_KEEPS_PAGES_OUT_SINCE = 142;
 
 /**
  * `openTabId` is a tab that a page has opened and that already shows `safeUrl`: it becomes a page instead of a new tab.
@@ -139,6 +145,7 @@ export async function tryOpenViaCdpImpl(
       const activePinningProxyPort = managedEndpoints?.cdpBaseUrl === cdpBaseUrl
         ? managedEndpoints.pinningProxyPort
         : undefined;
+      let keepsPagesOut = false;
       if (managedEndpoints?.cdpBaseUrl === cdpBaseUrl && managedEndpoints.wsEndpoint) {
         resolvedCdpBase = cdpBaseUrl;
         const expectedOrigin = new URL(resolvedCdpBase);
@@ -151,7 +158,10 @@ export async function tryOpenViaCdpImpl(
           if (verFetch.resp.ok) {
             const verInfo = (await readBoundedJsonStrict(verFetch.resp, 64 * 1024, 'The browser')) as {
               webSocketDebuggerUrl?: string;
+              Browser?: string;
             };
+            const version = Number(/^(?:Headless)?Chrome\/(\d+)/.exec(String(verInfo.Browser))?.[1]);
+            keepsPagesOut = version >= CHROME_KEEPS_PAGES_OUT_SINCE && !host.openedInward.has(cdpBaseUrl);
             if (verInfo.webSocketDebuggerUrl) {
               browserWsUrl = validateSameOriginCdpWsUrl(verInfo.webSocketDebuggerUrl, expectedOrigin);
             }
@@ -579,6 +589,7 @@ export async function tryOpenViaCdpImpl(
           rememberRemotePeer(netKey, { ip: remoteIp, ...(remotePort !== undefined ? { port: remotePort } : {}) });
         }
         if (remoteIp && recordRebindingHostIfRestricted(respUrl, remoteIp, remotePort)) {
+          if (keepsPagesOut) host.openedInward.add(cdpBaseUrl);
           // Under Chromium CDP event ordering, Network.responseReceived often arrives AFTER
           // Fetch.requestPaused (Response stage) / Fetch.continueResponse. Fail any paused response
           // AND immediately abort/close the offending page/target + poison rebindingBlockedHosts!
@@ -811,9 +822,9 @@ export async function tryOpenViaCdpImpl(
         const addressCheck = activeCdp.send(
           'Fetch.enable',
           {
-            patterns: (['Request', 'Response'] as const).flatMap((requestStage) => (activePinningProxyPort === undefined
-              ? [{ urlPattern: '*', requestStage }]
-              : CHECKED_BESIDES_PROXY.map((resourceType) => ({ urlPattern: '*', requestStage, resourceType })))),
+            patterns: (['Request', 'Response'] as const).flatMap((requestStage) => (
+              activePinningProxyPort !== undefined || keepsPagesOut ? CHECKED_HERE : [undefined]
+            ).map((resourceType) => ({ urlPattern: '*', requestStage, ...(resourceType ? { resourceType } : {}) }))),
           },
           targetSessionId,
         ).catch((err: unknown) => {

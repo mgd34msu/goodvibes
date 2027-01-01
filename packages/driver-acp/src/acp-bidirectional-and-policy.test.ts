@@ -297,6 +297,7 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
           kind: 'edit',
           rawInput: { file_path: '/tmp/main.ts' },
         });
+        if (!perm) throw new Error('The question was not answered');
         hostPermissionDecisions.push(perm);
         onToolUpdate?.({ callId: 'tc_1', title: 'Edit main.ts', status: perm.approved ? 'completed' : 'failed' });
         onDelta(`Processed: ${prompt} (approved=${perm.approved}, scope=${perm.scope})`);

@@ -577,7 +577,7 @@ export class JiraTrackerService {
       const there = [...new Set(steps.map(({ status }) => status))].join(', ');
       throw new Error(`This issue can't go to "${firstChars(asked ?? wanted, 120)}" at Jira now. It can go to: ${there || 'nothing'}.`);
     }
-    const values = entered ? await this.valuesOf(entered, step.fields, issueKey.replace(/-\d+$/, ''), { takesMarkup: true, isMarkdown: false }) : {};
+    const values: Record<string, unknown> = entered ? await this.valuesOf(entered, step.fields, issueKey.replace(/-\d+$/, ''), { takesMarkup: true, isMarkdown: false }) : {};
     const missing = step.fields.filter(({ id, isRequired }) => isRequired && values[id] === undefined);
     if (missing.length > 0) throw new Error(`To go to "${step.status}", this issue also needs these fields at Jira: ${missing.map(fieldText).join('; ')}.`);
     await move(step.id, values);

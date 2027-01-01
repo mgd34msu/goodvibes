@@ -82,6 +82,12 @@ export interface IndexState {
   readonly piecesAtMost: number;
   /** Which files are missing, and why, in a sentence. */
   readonly lacks?: string | undefined;
+  /** The folder of its project. Missing until it is opened once by this version. */
+  readonly folder?: string | undefined;
+  /** Where the disk begins that the folder is on. */
+  readonly disk?: string | undefined;
+  /** When the folder was last there as the index was opened, 0 when that isn't known. */
+  readonly seenAt: number;
 }
 
 export function stateOf(db: Database): IndexState {
@@ -94,6 +100,9 @@ export function stateOf(db: Database): IndexState {
     isComplete: marks.has('complete'),
     piecesAtMost: db.query<{ n: number | null }, []>('SELECT max(rowid) AS n FROM code_chunks').get()?.n ?? 0,
     lacks: marks.get('lacks'),
+    folder: marks.get('folder'),
+    disk: marks.get('disk'),
+    seenAt: Number(marks.get('seen_at') ?? 0),
   };
 }
 

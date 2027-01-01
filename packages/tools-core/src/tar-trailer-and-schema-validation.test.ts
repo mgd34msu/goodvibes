@@ -297,7 +297,7 @@ describe('regressions', () => {
     });
   });
 
-  describe('CodeIndexReindexScheduler live isKeepCurrent() check at debounce fire and resume()', () => {
+  describe('CodeIndexReindexScheduler asks at the end of the debounce and at resume() whether the index is kept current', () => {
     test('suppresses reindex when keepCurrent is disabled mid-debounce or while paused', async () => {
       const parent = makeTempDir('gv-r7-codeidx-');
       try {
@@ -311,8 +311,8 @@ describe('regressions', () => {
         const store = new CodeIndexStore({ workspaceRoot: ws1, dbPath: join(parent, 'idx1.sqlite') });
         const sentinelStore = new CodeIndexStore({ workspaceRoot: ws2, dbPath: join(parent, 'idx2.sqlite') });
         try {
-          store.setKeepCurrent(true);
-          sentinelStore.setKeepCurrent(true);
+          await store.setKeepCurrent(true);
+          await sentinelStore.setKeepCurrent(true);
           await store.buildFull();
           await sentinelStore.buildFull();
 
@@ -343,7 +343,7 @@ describe('regressions', () => {
           const sched = new CodeIndexReindexScheduler(store, 0);
           const sentinelSched = new CodeIndexReindexScheduler(sentinelStore, 5);
           sched.notifyToolWrite({ path: 'src/a.ts' });
-          store.setKeepCurrent(false);
+          await store.setKeepCurrent(false);
           sentinelSched.notifyToolWrite({ path: 'src/b.ts' });
           await sentinelFired;
 
@@ -355,13 +355,13 @@ describe('regressions', () => {
           sentinelSched.dispose();
 
           // Case 2: disable keepCurrent while paused with pending missedEdits, then resume()
-          store.setKeepCurrent(true);
+          await store.setKeepCurrent(true);
           const pauseSched = new CodeIndexReindexScheduler(store, 60_000);
           pauseSched.notifyToolWrite({ path: 'src/a.ts' });
           pauseSched.pause();
-          store.setKeepCurrent(false);
+          await store.setKeepCurrent(false);
           pauseSched.resume();
-          await Promise.resolve();
+          expect(await store.isKeptCurrent()).toBe(false);
           expect(buildCalls).toBe(0);
           pauseSched.dispose();
         } finally {

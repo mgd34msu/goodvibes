@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { join, relative, resolve } from 'node:path';
 import {
   acpSelection,
@@ -64,14 +64,11 @@ import type { LongText } from '@goodvibes/mod-contracts';
 import type { WorkflowStepDef, WorkflowStepRunContext, WorkflowToolRunner } from '@goodvibes/mod-workflows';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import {
-  CodeIndexReindexScheduler,
-  CodeIndexStore,
   CoreToolSessionState,
   createBuiltinCoreTools,
   createCodebaseTools,
   createCodemodeTools,
   describeCall,
-  EmbeddingProviderRegistry,
   readToolInput,
   toolAttachments,
   toolFailureText,
@@ -325,7 +322,6 @@ export interface DaemonTurnPipeline {
 export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipeline {
   const {
     dataDir,
-    dbPath,
     daemonShutdownAbort,
     secrets,
     sink,
@@ -362,12 +358,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     pendingContextEdits,
     delegatedChildSessions,
     delegationDepth,
-    codeIndexStores,
-    codeIndexSchedulers,
+    codeIndexes,
     hasOsContainment,
     isSandboxOff,
     assertDriverAllowedByManagedPolicy,
-    resolveEmbeddingProvider,
     resolveTargetProject,
     resolveSessionCwd,
     runPreSessionHooks,
@@ -1075,7 +1069,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           && (hctx.toolName === 'write' || hctx.toolName === 'edit' || hctx.toolName === 'multi_edit' || hctx.toolName === 'undo_edit' || toolDef?.writesPath)
           && writePath
         ) {
-          codeIndexSchedulers.get(resolve(cwd))?.notifyToolWrite({ path: writePath });
+          codeIndexes.noteWrite({ ...daemon.execution?.getSessionWorkspaceContext(hctx.sessionId), workspaceRoot: cwd }, { path: writePath });
           live.watchersRegistry?.noteOwnWrite(resolve(cwd, writePath));
         }
         const additionalContext = await runHooksAfterTool({
@@ -1236,7 +1230,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const endedAt = Date.now();
     if (out.ok && (tool.name === 'write' || tool.name === 'edit' || tool.name === 'multi_edit' || tool.name === 'undo_edit' || tool.writesPath)) {
       const reindexInput = tool.name === 'undo_edit' && out.summary ? { path: out.summary } : effectiveArgs;
-      codeIndexSchedulers.get(resolve(ctx.workspaceRoot))?.notifyToolWrite(reindexInput);
+      codeIndexes.noteWrite(ctx, reindexInput);
       const argPath = effectiveArgs && typeof effectiveArgs === 'object' && !Array.isArray(effectiveArgs)
         && typeof (effectiveArgs as Record<string, unknown>)['path'] === 'string'
         ? (effectiveArgs as Record<string, unknown>)['path'] as string
@@ -1328,24 +1322,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ),
     );
 
-    // Workspace-isolated lazy semantic code index stores + debounced incremental reindex schedulers
-    const getCodeIndexForWorkspace = (workspaceRoot: string): CodeIndexStore => {
-      const key = resolve(workspaceRoot);
-      let store = codeIndexStores.get(key);
-      if (!store) {
-        const slug = createHash('sha256').update(key).digest('hex').slice(0, 16);
-        const indexDbPath = dbPath === ':memory:' ? ':memory:' : join(dataDir, 'code-indexes', `${slug}.sqlite`);
-        store = new CodeIndexStore({
-          workspaceRoot: key,
-          dbPath: indexDbPath,
-          embeddings: new EmbeddingProviderRegistry(resolveEmbeddingProvider()),
-        });
-        codeIndexStores.set(key, store);
-        codeIndexSchedulers.set(key, new CodeIndexReindexScheduler(store));
-      }
-      return store;
-    };
-    tools.registerAll(createCodebaseTools(getCodeIndexForWorkspace));
+    tools.registerAll(createCodebaseTools((folder) => codeIndexes.of(folder)));
     if (daemon.connections) tools.registerAll(connectionTools(daemon.connections));
     tools.registerAll(agentModelTools(daemon.agentModels));
 

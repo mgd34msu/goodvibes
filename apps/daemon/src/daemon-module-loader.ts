@@ -83,6 +83,7 @@ import { commandFolder } from './session-command-cwd.ts';
 import type { DaemonAuthoritySync } from './daemon-authority-sync.ts';
 import { canonicalizeWorktreePath } from './daemon-boot.ts';
 import type { ChannelReplies } from './channel-replies.ts';
+import type { CodeIndexes } from './code-indexes.ts';
 import { goBackInChat, type PutBackOptions, type WayBack } from './checkpoint-chat-restore.ts';
 import { createContractAttemptSessions } from './contract-sessions.ts';
 import { channelsOf, checksOf, registerCopiedHomeRpcs, schedulesOf, watchersOf } from './cloned-install.ts';
@@ -161,11 +162,12 @@ export function createContractWorktreeTools(deps: {
   readonly sink: EventSink;
   readonly live: DaemonLiveServices;
   readonly requireGitOsContainment: () => boolean;
+  readonly codeIndexes: CodeIndexes;
 }): {
   readonly getProtectedContractWorktreePaths: () => Set<string>;
   readonly contractWorktreeProvisioner: ContractWorktreeProvisioner;
 } {
-  const { dataDir, sink, live, requireGitOsContainment } = deps;
+  const { dataDir, sink, live, requireGitOsContainment, codeIndexes } = deps;
 
   const getProtectedContractWorktreePaths = (): Set<string> => {
     const out = new Set<string>();
@@ -296,6 +298,7 @@ export function createContractWorktreeTools(deps: {
         force: input.force ?? true,
         requireOsContainment: requireGitOsContainment,
       });
+      void codeIndexes.removeGone().catch(() => {});
     },
     verifyWorktree: async (input) => {
       try {
@@ -1389,6 +1392,7 @@ export async function registerCoreAndBuiltinModules(deps: {
     isSandboxOff: daemonCtx.isSandboxOff,
     forgeAddresses: () => forgeAddresses(secrets),
     nextCheckpointNumber: (sessionId) => sink.nextCheckpointNumber(sessionId),
+    onWorktreeRemoved: () => { void daemonCtx.codeIndexes.removeGone().catch(() => {}); },
   });
   await registry.register(
     containment.wrapModuleWithWorkspaceContainment(

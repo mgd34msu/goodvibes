@@ -2,7 +2,7 @@
 import { existsSync } from 'node:fs';
 import { endThread, KeptThread, projectPlacesNow, startThread, unrefTimer } from '@goodvibes/sandbox';
 import { errorText, type CodeIndexBuildReport, type SingleFileResult, type VectorSource } from './index-build.ts';
-import type { FromBuildThread, JobForThread, OpeningForThread, ToBuildThread, WorkForThread } from './index-build-worker-entry.ts';
+import type { FromBuildThread, JobForThread, OpenedIndex, OpeningForThread, ToBuildThread, WorkForThread } from './index-build-worker-entry.ts';
 import type { FromSearchThread, SearchForThread } from './index-search-worker-entry.ts';
 import type { IndexAnswer, IndexCounts, IndexLoss, IndexQuestion, IndexState } from './index-search.ts';
 
@@ -47,7 +47,7 @@ export interface WorkInThread extends Pick<WorkForThread, 'workspaceRoot' | 'dbP
   readonly signal: AbortSignal;
 }
 
-type Answer = Extract<FromBuildThread, { readonly isOutdated: unknown } | { readonly report: unknown } | { readonly singles: unknown }>;
+type Answer = Extract<FromBuildThread, { readonly opened: unknown } | { readonly isDeleted: unknown } | { readonly report: unknown } | { readonly singles: unknown }>;
 
 /** What a job needs from the service. */
 interface Needs {
@@ -137,11 +137,18 @@ class BuildThread {
 
 const builds = new BuildThread();
 
-/** True when it is outdated: it was built before, and lacks what only a new build finds. */
-export async function openIndexInThread(opening: OpeningForThread): Promise<boolean> {
+export async function openIndexInThread(opening: OpeningForThread): Promise<OpenedIndex> {
   const answer = await builds.do(opening);
-  if (!('isOutdated' in answer)) throw new Error('The thread of the code index gave another answer.');
-  return answer.isOutdated;
+  if (!('opened' in answer)) throw new Error('The thread of the code index gave another answer.');
+  return answer.opened;
+}
+
+/** The folder of the project that an index is of. Fails when there is no index in the file. */
+export const folderOfCodeIndex = async (dbPath: string): Promise<Pick<IndexState, 'folder' | 'disk' | 'seenAt'>> => stateInThread(dbPath);
+
+/** After what is being done with it, which whoever has it open ends first. */
+export async function deleteCodeIndex(dbPath: string): Promise<void> {
+  await builds.do({ dbPath, isToGo: true });
 }
 
 export async function buildInThread(work: WorkInThread, said: (files: number) => void): Promise<CodeIndexBuildReport> {

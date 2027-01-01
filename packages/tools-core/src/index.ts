@@ -112,7 +112,7 @@ export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-fil
 export * from './pdf-pages.ts';
 export { beginningOfFile, bytesOfFile, countLines, readTextPart, type TextPart } from './large-file-reader.ts';
 export { asAttachment, attachedAs, findNamedFile, sameFileAs, whyUnreadable, type NamedFile } from './mentioned-file.ts';
-export { inspectWorkspacePath, realPathOf, shownPlace, whyNotBehindLinks, type BehindLinks } from './symlink-paths.ts';
+export { inspectWorkspacePath, placeBehindLinks, realPathOf, shownPlace, whyNotBehindLinks, type BehindLinks } from './symlink-paths.ts';
 export { ChangedMeanwhile, changeFile, lookAtChange, NotChanged, whyTooLarge, type FileToChange, type HowToChange } from './atomic-file-edit.ts';
 export type { EditInput, FileChange, MultiEditInput, WriteInput } from './file-edit-bytes.ts';
 export type { FileOfConversation, SessionFiles } from './local-read-files.ts';
@@ -141,6 +141,8 @@ export * from './code-index/sqlite-vec-loader.ts';
 export * from './code-index/embeddings.ts';
 export * from './code-index/chunking.ts';
 export * from './code-index/store.ts';
+export { diskOf, isFolderGone } from './code-index/disk-of-folder.ts';
+export { deleteCodeIndex, folderOfCodeIndex } from './code-index/index-thread.ts';
 export * from './code-index/multi-root.ts';
 export * from './code-index/entry-embeddings.ts';
 export { wordsInText } from './code-index/match-excerpt.ts';

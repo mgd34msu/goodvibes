@@ -187,7 +187,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     exposure,
     live,
     auth,
-    codeIndexSchedulers,
+    codeIndexes,
     hasOsContainment,
   } = daemon;
   const { sessionScopeLookup, stepUpVerifiedWsTickets } = state;
@@ -563,11 +563,11 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         isReadOnlySession: mode === 'plan',
       };
     },
-    onToolResult: ({ toolName, args, result, workspaceRoot: wsRoot }) => {
+    onToolResult: ({ toolName, args, result, workspaceRoot: wsRoot, additionalWorkspaceRoots }) => {
       if (!result.ok) return;
       if (toolName === 'write' || toolName === 'edit' || toolName === 'multi_edit' || toolName === 'undo_edit' || tools.get(toolName)?.writesPath) {
         const reindexInput = toolName === 'undo_edit' && result.summary ? { path: result.summary } : args;
-        codeIndexSchedulers.get(resolve(wsRoot))?.notifyToolWrite(reindexInput);
+        codeIndexes.noteWrite({ workspaceRoot: wsRoot, additionalWorkspaceRoots }, reindexInput);
         const argPath = args && typeof args === 'object' && !Array.isArray(args)
           && typeof (args as Record<string, unknown>)['path'] === 'string'
           ? (args as Record<string, unknown>)['path'] as string

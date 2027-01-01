@@ -770,7 +770,7 @@ describe('tar security and dns pinning', () => {
 
         const store = new CodeIndexStore({ workspaceRoot: ws, dbPath: join(parent, 'index.sqlite') });
         try {
-          store.setKeepCurrent(true);
+          await store.setKeepCurrent(true);
           expect(await store.hasCompletedBuild()).toBe(false);
 
           // Unbuilt-index guard: notifyToolWrite must NOT fabricate a 1-file index

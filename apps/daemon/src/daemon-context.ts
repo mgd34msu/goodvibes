@@ -68,9 +68,6 @@ import type { EncryptedSecretsStore, MasterKeyStorageMode } from '@goodvibes/sec
 import type {
   AuthorizationServerMetadata,
   BearerChallenge,
-  CodeIndexReindexScheduler,
-  CodeIndexStore,
-  EmbeddingProvider,
   McpHttpClient,
   McpOAuthClientRegistration,
   McpStdioPluginClient,
@@ -97,6 +94,7 @@ import type { McpKeyChange, McpVariableChange } from './mcp-keys.ts';
 import type { PageContexts } from './mcp-pages.ts';
 import type { Connections } from './connections.ts';
 import type { CopiedHomeState } from './cloned-install.ts';
+import type { CodeIndexes } from './code-indexes.ts';
 import type { DaemonBootTiming, DaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import type { LastingPlace } from './persistent-credentials.ts';
 import type { DriverStatuses } from './driver-statuses.ts';
@@ -674,8 +672,7 @@ export interface DaemonContext {
   readonly delegatedChildSessions: Set<string>;
   readonly delegationDepth: Map<string, number>;
   readonly triggerOriginSessions: Set<string>;
-  readonly codeIndexStores: Map<string, CodeIndexStore>;
-  readonly codeIndexSchedulers: Map<string, CodeIndexReindexScheduler>;
+  readonly codeIndexes: CodeIndexes;
   readonly optInMap: Map<string, OptInModuleEntry>;
   readonly moduleLifecycleLocks: Map<string, Promise<void>>;
   readonly sessionMutationLocks: Map<string, Promise<void>>;
@@ -700,7 +697,6 @@ export interface DaemonContext {
   readonly reloadCalibrationIfDiskChanged: () => Promise<boolean>;
   readonly getProtectedContractWorktreePaths: () => Set<string>;
   readonly computeDecisionDrift: (limit?: number) => DecisionDriftSummary;
-  readonly resolveEmbeddingProvider: () => EmbeddingProvider;
   readonly refreshEmbeddingProviders: () => void;
   readonly refreshEmbeddingProvidersAsync: () => Promise<void>;
   readonly updatePromptCacheWarming: () => void;

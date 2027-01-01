@@ -10,6 +10,7 @@ import { contentAt } from '../file-content.ts';
 import { readableFileText } from '../file-text.ts';
 import { IGNORE_LISTS } from '../ignored-files.ts';
 import type { CoreToolDefinition } from '../index.ts';
+import { resolveWorkspaceRoots } from '../multi-workspace.ts';
 import { isSensitiveByOtherName, isSensitiveWorkspaceFilePath } from '../sensitive-files.ts';
 import {
   breakText,
@@ -24,6 +25,7 @@ import { WHOLE_FILE_BYTES } from './file-chunks.ts';
 import { askedAbout, hitOf, inDecidedOrder, MAX_EMBED_QUERY_CHARS, type FoundText } from './search-hits.ts';
 import { buildIndex, errorText, identityOf, indexFiles, someFiles, vectorsOfProvider, type CodeIndexBuildReport, type SingleFileResult, type VectorSource } from './index-build.ts';
 import { askIndex, countsOf, stateOf, wordsToFind, type FoundFiles, type FoundPiece, type IndexAnswer, type IndexQuestion, type IndexState, type PieceRow } from './index-search.ts';
+import type { OpenedIndex } from './index-build-worker-entry.ts';
 import { CODE_INDEX_SCHEMA_VERSION, IndexTables } from './index-tables.ts';
 import { askIndexInThread, buildInThread, countsInThread, IndexLostError, indexFilesInThread, openIndexInThread, stateInThread } from './index-thread.ts';
 import { encodeEmbeddingBlob, type VectorBackend } from './sqlite-vec-loader.ts';
@@ -158,13 +160,14 @@ export class CodeIndexStore {
   private lastBuild?: CodeIndexBuildReport | undefined;
   /** Known here before the index says it, which it can't when the disk is full. */
   private lacks: string | undefined;
-  private keepCurrentFlag: boolean;
+  /** Whether what a tool writes is taken in at once. Until the index is open it is only known when somebody has chosen it here. */
+  private keepsCurrent: boolean | undefined;
 
   constructor(opts: CodeIndexStoreOptions) {
     this.workspaceRoot = resolve(opts.workspaceRoot);
     this.dbPath = opts.dbPath === ':memory:' ? ':memory:' : resolve(opts.dbPath);
     this.embeddings = opts.embeddings ?? new EmbeddingProviderRegistry(HASHED_EMBEDDING_PROVIDER);
-    this.keepCurrentFlag = opts.keepCurrent ?? false;
+    this.keepsCurrent = opts.keepCurrent;
     if (this.dbPath === ':memory:') {
       const db = new Database(this.dbPath);
       this.memory = { db, tables: new IndexTables(db, this.embeddings.getActive().dimensions) };
@@ -182,15 +185,22 @@ export class CodeIndexStore {
     const { isDamaged } = this;
     // What a build has written until now goes with the damaged index.
     if (isDamaged) this.build?.again.abort();
-    let isOutdated: boolean;
+    let opened: OpenedIndex;
     try {
-      isOutdated = await openIndexInThread({ dbPath: this.dbPath, dims: this.embeddings.getActive().dimensions, isDamaged });
+      opened = await this.openInThread(isDamaged);
     } catch (err) {
       this.opening = undefined;
       throw err;
     }
     this.isDamaged = false;
-    if (isOutdated && !this.isClosed) void this.takePart().catch(() => {});
+    this.keepsCurrent ??= opened.isKeptCurrent;
+    if (opened.isOutdated && !this.isClosed) void this.takePart().catch(() => {});
+  }
+
+  /** What was chosen here is also kept when the index is made anew. */
+  private openInThread(isDamaged: boolean): Promise<OpenedIndex> {
+    const { dbPath, workspaceRoot: folder, keepsCurrent: keepCurrent } = this;
+    return openIndexInThread({ dbPath, dims: this.embeddings.getActive().dimensions, isDamaged, folder, keepCurrent });
   }
 
   /**
@@ -224,12 +234,21 @@ export class CodeIndexStore {
     return this.memory ? askIndex(this.memory.db, question) : askIndexInThread(this.dbPath, state, question);
   }
 
-  setKeepCurrent(enabled: boolean): void {
-    this.keepCurrentFlag = enabled;
+  /** Kept in the index, so that it holds after a restart too. When it can't be kept there, it stays as it was. */
+  async setKeepCurrent(enabled: boolean): Promise<void> {
+    const before = this.keepsCurrent;
+    this.keepsCurrent = enabled;
+    try {
+      if (!this.memory) await this.withIndex(() => this.openInThread(false));
+    } catch (err) {
+      this.keepsCurrent = before;
+      throw err;
+    }
   }
 
-  isKeepCurrent(): boolean {
-    return this.keepCurrentFlag;
+  async isKeptCurrent(): Promise<boolean> {
+    await this.open();
+    return this.keepsCurrent ?? false;
   }
 
   /** True once `buildFull()` has completed at least once (or for pre-existing populated DBs). */
@@ -263,7 +282,7 @@ export class CodeIndexStore {
       semanticReady: provider.semanticRetrievalAvailable && storedSpace === activeSpace && chunks > 0,
       fileCount: files,
       chunkCount: chunks,
-      keepCurrent: this.keepCurrentFlag,
+      keepCurrent: this.keepsCurrent ?? false,
       ...(lacks === undefined ? {} : { lacks }),
       ...(this.lastBuild ? { lastBuild: this.lastBuild } : {}),
     };
@@ -741,12 +760,14 @@ export class CodeIndexReindexScheduler {
 
   /** Only an index that has been built once is kept current. */
   private keepCurrent(bringUpToDate: () => Promise<unknown>): void {
-    if (!this.store.isKeepCurrent()) return;
-    void this.store.hasCompletedBuild().then((isBuilt) => (isBuilt ? bringUpToDate() : undefined)).catch(() => {});
+    const { store } = this;
+    const bring = async (): Promise<void> => {
+      if (await store.isKeptCurrent() && await store.hasCompletedBuild()) await bringUpToDate();
+    };
+    void bring().catch(() => {});
   }
 
   notifyToolWrite(toolInput: unknown): void {
-    if (!this.store.isKeepCurrent()) return;
     const { workspaceRoot } = this.store;
     // The index has a file only under its own path, which one that goes through a link stands for.
     const paths = extractReindexPaths(toolInput).map((path) => placeBehindLinks({ workspaceRoot }, path) ?? path);
@@ -826,13 +847,13 @@ export function createCodebaseTools(
   const keepCurrentTool: CoreToolDefinition<{ enabled: boolean }> = {
     name: 'codebase_keep_current',
     riskClass: 'write',
-    description: 'Enable or disable automatic incremental semantic code re-indexing on file writes/edits.',
+    description: 'Enable or disable automatic incremental semantic code re-indexing on file writes/edits, for every folder of the project. It stays so until it is changed.',
     inputSchema: z.object({ enabled: z.boolean() }),
     describeActivity: (input) => ({ label: `Setting codebase keep-current=${input.enabled}` }),
-    async execute(input, ctx) {
-      const st = resolveStore(ctx.workspaceRoot);
-      st.setKeepCurrent(input.enabled);
-      return { ok: true, output: JSON.stringify({ keepCurrent: st.isKeepCurrent() }) };
+    async execute({ enabled }, ctx) {
+      const roots = typeof storeOrResolver === 'function' ? resolveWorkspaceRoots(ctx).allRoots : [ctx.workspaceRoot];
+      await Promise.all(roots.map((root) => resolveStore(root).setKeepCurrent(enabled)));
+      return { ok: true, output: JSON.stringify({ keepCurrent: enabled, ...(roots.length > 1 ? { roots } : {}) }) };
     },
   };
 

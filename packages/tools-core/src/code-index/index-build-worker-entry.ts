@@ -1,8 +1,9 @@
 /** The thread that brings the code indexes up to date. It reads and writes much, and the conversations go on meanwhile. */
-import { mkdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { Database } from 'bun:sqlite';
-import { takeProjectPlaces, type PlacesNow } from '@goodvibes/sandbox';
+import { isDiskFull, takeProjectPlaces, type PlacesNow } from '@goodvibes/sandbox';
+import { diskOf } from './disk-of-folder.ts';
 import { HASHED_EMBEDDING_PROVIDER } from './embeddings.ts';
 import { buildIndex, errorText, indexFiles, vectorsOfProvider, type CodeIndexBuildReport, type SingleFileResult, type VectorSource } from './index-build.ts';
 import { lossIn, type IndexLoss } from './index-search.ts';
@@ -15,6 +16,16 @@ export interface OpeningForThread {
   readonly dims: number;
   /** It was found damaged: another one takes its place. */
   readonly isDamaged: boolean;
+  /** The folder of its project. */
+  readonly folder: string;
+  /** From now on what a tool writes is taken in at once, or isn't. Without, that stays as it was. */
+  readonly keepCurrent?: boolean | undefined;
+}
+
+/** Deletes an index. */
+export interface DeletionForThread {
+  readonly dbPath: string;
+  readonly isToGo: true;
 }
 
 /** Brings an index up to date, with some files or with the whole project. */
@@ -27,7 +38,13 @@ export interface WorkForThread {
   readonly files?: { readonly paths: readonly string[]; readonly isAnew: boolean } | undefined;
 }
 
-export type JobForThread = OpeningForThread | WorkForThread;
+export type JobForThread = OpeningForThread | DeletionForThread | WorkForThread;
+
+export interface OpenedIndex {
+  /** It was built before, and lacks what only a new build finds. */
+  readonly isOutdated: boolean;
+  readonly isKeptCurrent: boolean;
+}
 
 export type ToBuildThread =
   | { readonly job: number; readonly asked: JobForThread }
@@ -41,8 +58,8 @@ export type FromBuildThread =
   | { readonly job: number; readonly files: number }
   /** Asks for their vectors, each with so many numbers. */
   | { readonly job: number; readonly texts: readonly string[]; readonly dims: number }
-  /** It is open. `isOutdated`: it was built before, and lacks what only a new build finds. */
-  | { readonly job: number; readonly isOutdated: boolean }
+  | { readonly job: number; readonly opened: OpenedIndex }
+  | { readonly job: number; readonly isDeleted: true }
   | { readonly job: number; readonly report: CodeIndexBuildReport }
   | { readonly job: number; readonly singles: readonly SingleFileResult[] }
   | { readonly job: number; readonly problem: string; readonly loss: IndexLoss | undefined };
@@ -104,8 +121,7 @@ function deleteIndex(dbPath: string): void {
   for (const file of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) rmSync(file, { force: true });
 }
 
-/** True when it is outdated. */
-function open({ dbPath, dims, isDamaged }: OpeningForThread): boolean {
+function open({ dbPath, dims, isDamaged, folder, keepCurrent }: OpeningForThread): OpenedIndex {
   mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
   if (isDamaged) deleteIndex(dbPath);
   let db = connect(dbPath, { create: true });
@@ -121,7 +137,17 @@ function open({ dbPath, dims, isDamaged }: OpeningForThread): boolean {
     db.run('PRAGMA journal_mode = WAL');
     db.run('PRAGMA synchronous = NORMAL');
     const tables = new IndexTables(db, dims);
-    return isEmptied || (tables.meta('built_at') !== undefined && tables.meta('complete') === undefined);
+    try {
+      if (existsSync(folder)) tables.change({ kind: 'marks', marks: { folder, disk: diskOf(folder), seen_at: String(Date.now()) } });
+    } catch (err) {
+      // It can be searched all the same.
+      if (!isDiskFull(err)) throw err;
+    }
+    if (keepCurrent !== undefined) tables.change({ kind: 'marks', marks: { keep_current: keepCurrent ? '1' : undefined } });
+    return {
+      isOutdated: isEmptied || (tables.meta('built_at') !== undefined && tables.meta('complete') === undefined),
+      isKeptCurrent: tables.meta('keep_current') !== undefined,
+    };
   } finally {
     db.close();
   }
@@ -159,12 +185,12 @@ const failed = (job: number, dbPath: string, err: unknown): Extract<FromBuildThr
 /** Not after a build of the same index, since a search waits for this. Only a damaged one is still written by that build. */
 function openAtOnce(id: number, opening: OpeningForThread): void {
   if (opening.isDamaged) {
-    inTurn(id, opening.dbPath, () => ({ job: id, isOutdated: open(opening) }));
+    inTurn(id, opening.dbPath, () => ({ job: id, opened: open(opening) }));
     return;
   }
   let answer: FromBuildThread;
   try {
-    answer = { job: id, isOutdated: open(opening) };
+    answer = { job: id, opened: open(opening) };
   } catch (err) {
     const problem = failed(id, opening.dbPath, err);
     if (problem.loss === 'damaged') {
@@ -198,8 +224,14 @@ function inTurn(id: number, dbPath: string, run: () => FromBuildThread | Promise
 
 self.onmessage = ({ data }) => {
   if ('asked' in data) {
-    if ('places' in data.asked) begin(data.job, data.asked);
-    else openAtOnce(data.job, data.asked);
+    const { job, asked } = data;
+    if ('places' in asked) begin(job, asked);
+    else if ('isToGo' in asked) {
+      inTurn(job, asked.dbPath, () => {
+        deleteIndex(asked.dbPath);
+        return { job, isDeleted: true };
+      });
+    } else openAtOnce(job, asked);
   } else if ('isStopped' in data) jobs.get(data.job)?.stop.abort();
   else if ('vectors' in data) jobs.get(data.job)?.answered?.resolve(data.vectors);
   else jobs.get(data.job)?.answered?.reject(new Error(data.noVectors));

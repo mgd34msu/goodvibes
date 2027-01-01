@@ -320,7 +320,7 @@ describe('Codex CLI approvalPolicy, requestUserInput, acceptForSession & live pr
     await staleCodexSess.stop();
 
     // Codex approval and session-control regression checks:
-    // - item/completed with status 'declined' or 'failed' emits 'error' (not 'done')
+    // - item/completed with status 'failed' emits 'error', and with 'declined' 'cancelled' (not 'done')
     // - post-stop() rollback/setModel/steer reject immediately without hanging
     // - probeStatus() and authStatus() read lowercase `home` case-insensitively
     const toolResultStatuses: Array<{ id: string; status: string }> = [];
@@ -352,7 +352,7 @@ describe('Codex CLI approvalPolicy, requestUserInput, acceptForSession & live pr
       new AbortController().signal,
     );
     expect(toolResultStatuses).toEqual([
-      { id: 'tc_dec', status: 'error' },
+      { id: 'tc_dec', status: 'cancelled' },
       { id: 'tc_fail', status: 'error' },
       { id: 'tc_ok', status: 'done' },
     ]);

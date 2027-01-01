@@ -166,6 +166,44 @@ const MOD_MEMORY_V8_UNUSED_SQL = `
   UPDATE mod_memories SET assessed_count = 0 WHERE referenced_count = 0 AND assessed_count > 0;
 `;
 
+/**
+ * A suggestion holds for the memories as they were when it was made, so it goes when one of them has another text or another
+ * place, or is gone, and one about an old memory also when the user has looked at it. The next run suggests what still holds.
+ */
+const MOD_MEMORY_V9_SUGGESTIONS_SQL = `
+  DELETE FROM mod_memory_consolidation_proposals
+    WHERE status = 'pending' AND (
+      primary_id NOT IN (SELECT id FROM mod_memories)
+      OR (secondary_id IS NOT NULL AND secondary_id NOT IN (SELECT id FROM mod_memories))
+      OR (
+        EXISTS (
+          SELECT 1 FROM mod_memories m
+          WHERE m.id IN (primary_id, secondary_id) AND m.updated_at > mod_memory_consolidation_proposals.created_at
+        )
+        -- What the decision model said of two texts is not asked again, so it goes only when one of them is another
+        AND NOT EXISTS (
+          SELECT 1 FROM mod_memory_compared_pairs p
+          JOIN mod_memories a ON a.id = p.first_id AND a.revision = p.first_revision
+          JOIN mod_memories b ON b.id = p.second_id AND b.revision = p.second_revision
+          WHERE (p.first_id = primary_id AND p.second_id = secondary_id) OR (p.first_id = secondary_id AND p.second_id = primary_id)
+        )
+      )
+    );
+  CREATE TRIGGER mod_memories_changed AFTER UPDATE OF title, content, scope, scope_id, updated_at ON mod_memories BEGIN
+    DELETE FROM mod_memory_consolidation_proposals
+      WHERE status = 'pending' AND (
+        (kind = 'stale' AND primary_id = new.id AND new.updated_at != old.updated_at)
+        OR (
+          new.id IN (primary_id, secondary_id)
+          AND (new.title, new.content, new.scope, new.scope_id) IS NOT (old.title, old.content, old.scope, old.scope_id)
+        )
+      );
+  END;
+  CREATE TRIGGER mod_memories_gone AFTER DELETE ON mod_memories BEGIN
+    DELETE FROM mod_memory_consolidation_proposals WHERE status = 'pending' AND old.id IN (primary_id, secondary_id);
+  END;
+`;
+
 export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -286,6 +324,14 @@ export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_MEMORY_V8_UNUSED_SQL,
     up(db: Database): void {
       runStatements(db, MOD_MEMORY_V8_UNUSED_SQL);
+    },
+  },
+  {
+    version: 9,
+    name: 'mod_memory_v9_suggestions_that_hold',
+    checksumSource: MOD_MEMORY_V9_SUGGESTIONS_SQL,
+    up(db: Database): void {
+      runStatements(db, MOD_MEMORY_V9_SUGGESTIONS_SQL);
     },
   },
 ];

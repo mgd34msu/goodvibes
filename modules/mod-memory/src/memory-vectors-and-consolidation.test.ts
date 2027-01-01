@@ -472,7 +472,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       const staleRun = store.consolidate();
       const singleProp = staleRun.proposals.find((p) => p.primaryId === staleSingle.id && !p.secondaryId);
       expect(singleProp).toBeDefined();
-      expect(() => store.decideProposal(singleProp!.id, 'merge')).toThrow(/no secondary record/i);
+      expect(() => store.decideProposal(singleProp!.id, 'merge')).toThrow(/nothing to merge/i);
       // Proposal must still be pending (not silently mutated to 'kept')
       expect(store.listConsolidationReceipts().pendingProposals.some((p) => p.id === singleProp!.id)).toBe(true);
       // Deleting the record cleans up its pending proposal
@@ -487,7 +487,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       expect(pairProp).toBeDefined();
       // Remove secondary directly via SQL to simulate missing record while proposal is still pending
       db.query('DELETE FROM mod_memories WHERE id = ?').run(pairProp!.secondaryId!);
-      expect(() => store.decideProposal(pairProp!.id, 'merge')).toThrow(/no longer exists/i);
+      expect(() => store.decideProposal(pairProp!.id, 'merge')).toThrow(/changed or deleted/i);
 
       // 5. memory_search tool passes judgmentPort to hybridSearch
       const toolDb = new Database(':memory:');

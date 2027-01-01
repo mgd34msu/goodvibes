@@ -129,6 +129,28 @@ export interface MemoryConsolidationProposal {
   readonly createdAt: number;
 }
 
+/** With the texts it was made for. One of them can change while the others are still compared. */
+interface FoundProposal extends MemoryConsolidationProposal {
+  readonly fingerprint?: string | undefined;
+}
+
+type MemoryVersion = Pick<MemoryRecord, 'id' | 'revision'>;
+
+function fingerprintOf(a: MemoryVersion, b: MemoryVersion): string {
+  const [first, second] = a.id <= b.id ? [a, b] : [b, a];
+  return `${first.id}:${first.revision}|${second.id}:${second.revision}`;
+}
+
+/** What a suggestion about memories was asked to do, and can't. */
+export class SuggestionGoneError extends Error {
+  constructor(isDecided: boolean) {
+    super(isDecided
+      ? 'This suggestion was decided already.'
+      : 'This suggestion is gone, because one of its memories was changed or deleted.');
+    this.name = 'SuggestionGoneError';
+  }
+}
+
 export interface MemoryVectorStats extends EntryVectorStats {
   readonly totalRecords: number;
 }
@@ -1250,7 +1272,7 @@ export class MemoryStore {
     readonly now?: number | undefined;
   }): Generator<void, {
     readonly receipt: MemoryConsolidationReceipt;
-    readonly proposals: readonly MemoryConsolidationProposal[];
+    readonly proposals: readonly FoundProposal[];
     readonly now: number;
   }> {
     const now = opts?.now !== undefined && Number.isFinite(opts.now) ? opts.now : Date.now();
@@ -1280,7 +1302,7 @@ export class MemoryStore {
       yield;
     }
 
-    const proposals: MemoryConsolidationProposal[] = [];
+    const proposals: FoundProposal[] = [];
 
     const seenPairs = new Set<string>();
     for (const ids of byTitle.values()) {
@@ -1303,6 +1325,7 @@ export class MemoryStore {
           secondaryId: secondary.id,
           summary,
           createdAt: now,
+          fingerprint: fingerprintOf(primary, secondary),
         });
       }
     }
@@ -1326,6 +1349,7 @@ export class MemoryStore {
           secondaryId: secondary.id,
           summary: `"${primary.title}" and "${secondary.title}" say the same, word for word`,
           createdAt: now,
+          fingerprint: fingerprintOf(primary, secondary),
         });
       }
     }
@@ -1401,7 +1425,7 @@ export class MemoryStore {
     let step = steps.next();
     for (; !step.done; step = steps.next()) await nextTurn();
     const base = step.value;
-    const proposals: MemoryConsolidationProposal[] = [...base.proposals];
+    const proposals: FoundProposal[] = [...base.proposals];
     let receipt = base.receipt;
     let comparison: Comparison | undefined;
     let spaceId = '';
@@ -1437,6 +1461,7 @@ export class MemoryStore {
           secondaryId: secondary.id,
           summary: `"${item.title}" and "${other.title}" mean the same`,
           createdAt: now,
+          fingerprint: fingerprintOf(item, other),
         });
       }
       problem = comparison.problem ?? problem;
@@ -1463,15 +1488,13 @@ export class MemoryStore {
   }
 
   private computePairFingerprint(idA: string, idB: string): string | null {
-    const [firstId, secondId] = idA <= idB ? [idA, idB] : [idB, idA];
-    const first = this.versionOf(firstId);
-    const second = this.versionOf(secondId);
-    if (!first || !second) return null;
-    return `${firstId}:${first.revision}|${secondId}:${second.revision}`;
+    const a = this.versionOf(idA);
+    const b = this.versionOf(idB);
+    return a && b ? fingerprintOf({ id: idA, revision: a.revision }, { id: idB, revision: b.revision }) : null;
   }
 
   private computeConsolidationPlan(
-    proposals: readonly MemoryConsolidationProposal[],
+    proposals: readonly FoundProposal[],
     staleOptions?: {
       readonly scope?: 'global' | 'project' | 'session' | undefined;
       readonly now: number;
@@ -1480,7 +1503,9 @@ export class MemoryStore {
     readonly staleTargets: readonly { readonly id: string; readonly reason: string }[];
     readonly freshProposals: readonly MemoryConsolidationProposal[];
   } {
-    const staleTargets = !staleOptions ? [] : this.listStale(staleOptions.scope, staleOptions.now)
+    const stale = staleOptions ? this.listStale(staleOptions.scope, staleOptions.now) : [];
+    const staleIds = new Set(stale.map(({ id }) => id));
+    const staleTargets = stale
       .filter(({ isMarked }) => !isMarked)
       .map(({ id, isUnused }) => ({ id, reason: isUnused ? NEVER_USED : 'Inactive >90 days' }));
 
@@ -1522,14 +1547,16 @@ export class MemoryStore {
       if (!primary) return false;
       const secondary = p.secondaryId !== undefined ? this.versionOf(p.secondaryId) : undefined;
       if (p.secondaryId !== undefined && !secondary) return false;
+      if (p.kind === 'stale' && staleOptions && !staleIds.has(p.primaryId)) return false;
 
       const key = canonicalProposalKey(p.kind, p.primaryId, p.secondaryId);
       if (pendingKeys.has(key)) return false;
       if (p.secondaryId && secondary) {
+        const currentFingerprint = this.computePairFingerprint(p.primaryId, p.secondaryId);
+        if (currentFingerprint !== p.fingerprint) return false;
         const kept = latestKeptByKey.get(key);
         if (kept) {
           const timestampsUnchanged = primary.updated_at <= kept.watermark && secondary.updated_at <= kept.watermark;
-          const currentFingerprint = this.computePairFingerprint(p.primaryId, p.secondaryId);
           const revisionsUnchanged = kept.fingerprint === null || currentFingerprint === kept.fingerprint;
           if (timestampsUnchanged && revisionsUnchanged) {
             return false;
@@ -1538,14 +1565,14 @@ export class MemoryStore {
       }
       pendingKeys.add(key);
       return true;
-    });
+    }).map(({ fingerprint: _, ...proposal }) => proposal);
 
     return { staleTargets, freshProposals };
   }
 
   private persistConsolidation(
     receipt: MemoryConsolidationReceipt,
-    proposals: readonly MemoryConsolidationProposal[],
+    proposals: readonly FoundProposal[],
     dryRun?: boolean,
     staleOptions?: {
       readonly scope?: 'global' | 'project' | 'session' | undefined;
@@ -1689,21 +1716,19 @@ export class MemoryStore {
         { id: string; kind: string; primary_id: string; secondary_id: string | null; status: string },
         [string]
       >('SELECT id, kind, primary_id, secondary_id, status FROM mod_memory_consolidation_proposals WHERE id = ?').get(proposalId);
-      if (!prop) throw new Error(`Consolidation proposal not found: ${proposalId}`);
-      if (prop.status !== 'pending') {
-        throw new Error(`Consolidation proposal "${proposalId}" is already ${prop.status}`);
-      }
+      if (!prop) throw new SuggestionGoneError(false);
+      if (prop.status !== 'pending') throw new SuggestionGoneError(true);
+      const now = Date.now();
+      // Written down before the memories change, as that takes back what still waits about them
+      const decide = (status: 'merged' | 'deleted', goneId: string): void => void this.db.query(
+        "UPDATE mod_memory_consolidation_proposals SET status = ?, decided_at = ? WHERE status = 'pending' AND (id = ? OR primary_id = ? OR secondary_id = ?)",
+      ).run(status, now, proposalId, goneId, goneId);
       if (action === 'merge') {
-        if (!prop.secondary_id) {
-          throw new Error(`Consolidation proposal "${proposalId}" has no secondary record to merge`);
-        }
+        if (!prop.secondary_id) throw new Error('This suggestion is about one memory, so there is nothing to merge.');
         const primary = this.get(prop.primary_id);
         const secondary = this.get(prop.secondary_id);
-        if (!primary || !secondary) {
-          throw new Error(
-            `Cannot merge consolidation proposal "${proposalId}": referenced memory record no longer exists`,
-          );
-        }
+        if (!primary || !secondary) throw new SuggestionGoneError(false);
+        decide('merged', secondary.id);
         // The merged memory has the title of the first; the title of the second stays in the text
         const mergedContent = [
           primary.content,
@@ -1731,26 +1756,16 @@ export class MemoryStore {
           ...(primary.validUntil !== undefined ? { validUntil: primary.validUntil } : {}),
         });
         this.remove(secondary.id);
-        const now = Date.now();
-        this.db.query("UPDATE mod_memory_consolidation_proposals SET status = 'merged', decided_at = ? WHERE id = ?").run(now, proposalId);
-        this.db.query(
-          "UPDATE mod_memory_consolidation_proposals SET status = 'merged', decided_at = ? WHERE status = 'pending' AND (primary_id = ? OR secondary_id = ?)",
-        ).run(now, prop.secondary_id, prop.secondary_id);
         this.pruneConsolidationProposals();
         return { ok: true, status: 'merged' };
       }
       if (action === 'delete') {
         const deletedId = this.deletedByProposal(prop);
+        decide('deleted', deletedId);
         this.remove(deletedId);
-        const now = Date.now();
-        this.db.query("UPDATE mod_memory_consolidation_proposals SET status = 'deleted', decided_at = ? WHERE id = ?").run(now, proposalId);
-        this.db.query(
-          "UPDATE mod_memory_consolidation_proposals SET status = 'deleted', decided_at = ? WHERE status = 'pending' AND (primary_id = ? OR secondary_id = ?)",
-        ).run(now, deletedId, deletedId);
         this.pruneConsolidationProposals();
         return { ok: true, status: 'deleted' };
       }
-      const now = Date.now();
       const keptFingerprint = prop.secondary_id
         ? this.computePairFingerprint(prop.primary_id, prop.secondary_id)
         : null;

@@ -148,7 +148,7 @@ import { settleAfterImport } from './backup-import-settlement.ts';
 import { ChannelReplies } from './channel-replies.ts';
 import { CheckoutUpdate } from './checkout-update.ts';
 import { commandFolder } from './session-command-cwd.ts';
-import { Connections, isOwnName } from './connections.ts';
+import { Connections, isOwnName, savedEndpoints } from './connections.ts';
 import { RENEWED_BY_ITSELF } from './persistent-credentials.ts';
 import { CopiedHomeState } from './cloned-install.ts';
 import { DecisionModel } from './decision-model.ts';
@@ -1481,7 +1481,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       secrets,
       native: nativeDriver,
       lasting: options.lasting,
-      isTaken: (id) => isOwnName(id) || pluginHost.listProviders().some(({ name }) => name.toLowerCase() === id),
+      isTaken: (id) => isOwnName(id, savedEndpoints(sink)) || pluginHost.listProviders().some(({ name }) => name.toLowerCase() === id),
       onChanged: () => {
         if (!sink.isClosed()) auth.broadcastCustomEvent({ type: 'connections.updated' }, { adminOnly: true });
         sharedConnections?.changed();

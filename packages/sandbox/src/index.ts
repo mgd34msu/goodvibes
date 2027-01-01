@@ -99,11 +99,6 @@ export {
 } from './home-replacement.ts';
 export {
   DEFAULT_LOCAL_OPENAI_RUNTIMES,
-  discoverLocalOpenAiRuntimes,
-  discoverOpenAiModels,
-  type CustomLocalEndpointInput,
-  type DiscoveredLocalRuntime,
-  type DiscoverOpenAiModelsOptions,
   type LocalRuntimeDescriptor,
 } from './local-discovery.ts';
 export {

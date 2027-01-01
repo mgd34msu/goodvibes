@@ -17,8 +17,6 @@ import {
   detectBubblewrapPath,
   detectContainmentCapabilities,
   detectLandlockBackend,
-  discoverLocalOpenAiRuntimes,
-  discoverOpenAiModels,
   ensurePrivateDir,
   hasNetworkIsolationBackend,
   isPathAtOrInside,
@@ -479,56 +477,6 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     }
   });
 
-  test('discoverOpenAiModels falls back from /v1/models to /models on non-JSON or null 200 OK responses', async () => {
-    // 1. /v1/models returns 200 OK HTML, /models returns valid OpenAI model list
-    const seenHtmlFallback: string[] = [];
-    const modelsFromHtml = await discoverOpenAiModels('http://127.0.0.1:11434', {
-      fetchImpl: async (input) => {
-        const url = String(input);
-        seenHtmlFallback.push(url);
-        if (url.endsWith('/v1/models')) {
-          return new Response('<html><body>not json</body></html>', {
-            status: 200,
-            headers: { 'content-type': 'text/html' },
-          });
-        }
-        return new Response(JSON.stringify({ data: [null, { id: 'qwen-local' }, { id: 123 }] }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        });
-      },
-    });
-    expect(seenHtmlFallback).toEqual([
-      'http://127.0.0.1:11434/v1/models',
-      'http://127.0.0.1:11434/models',
-    ]);
-    expect(modelsFromHtml).toEqual(['qwen-local']);
-
-    // 2. /v1/models returns 200 OK JSON `null`, /models returns valid models array
-    const seenNullFallback: string[] = [];
-    const modelsFromNull = await discoverOpenAiModels('http://127.0.0.1:11434', {
-      fetchImpl: async (input) => {
-        const url = String(input);
-        seenNullFallback.push(url);
-        if (url.endsWith('/v1/models')) {
-          return new Response('null', {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          });
-        }
-        return new Response(JSON.stringify({ models: [{ name: 'llama-local' }] }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        });
-      },
-    });
-    expect(seenNullFallback).toEqual([
-      'http://127.0.0.1:11434/v1/models',
-      'http://127.0.0.1:11434/models',
-    ]);
-    expect(modelsFromNull).toEqual(['llama-local']);
-  });
-
   test('cwd = $HOME keeps files with sign-ins closed across Seatbelt, Landlock, and bwrap, and ~/.cargo/config* open', async () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'gv-sandbox-home-persist-')));
     const origHome = process.env['HOME'];
@@ -938,43 +886,6 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     expect(unc[0]).not.toBe('\\');
     expect(unc[unc.length - 1]).toBe('\\\\server\\share\\dir\\file');
     expect(ancestorChain('/a/b/c')).toEqual(['/', '/a', '/a/b', '/a/b/c']);
-  });
-
-  test('discoverLocalOpenAiRuntimes preserves apiKey from authenticated extraEndpoints sharing a default URL', async () => {
-    const seenAuth = new Map<string, string | null>();
-    const found = await discoverLocalOpenAiRuntimes({
-      env: {},
-      includeDefaults: true,
-      extraEndpoints: [
-        {
-          id: 'auth-vllm',
-          displayName: 'Authenticated vLLM',
-          baseUrl: 'http://127.0.0.1:8000/v1',
-          apiKey: 'local-vllm-secret-123',
-        },
-      ],
-      fetchImpl: async (url, init) => {
-        const urlStr = typeof url === 'string' ? url : url instanceof URL ? url.toString() : url.url;
-        const hdrs = init?.headers as Record<string, string> | undefined;
-        const auth = hdrs?.['authorization'] ?? hdrs?.['Authorization'] ?? null;
-        seenAuth.set(urlStr, auth);
-        if (urlStr === 'http://127.0.0.1:8000/v1/models') {
-          if (auth === 'Bearer local-vllm-secret-123') {
-            return new Response(JSON.stringify({ data: [{ id: 'llama-3.1-8b' }] }), {
-              status: 200,
-              headers: { 'content-type': 'application/json' },
-            });
-          }
-          return new Response('Unauthorized', { status: 401 });
-        }
-        return new Response('Not Found', { status: 404 });
-      },
-    });
-    expect(seenAuth.get('http://127.0.0.1:8000/v1/models')).toBe('Bearer local-vllm-secret-123');
-    const vllm = found.find((r) => r.baseUrl === 'http://127.0.0.1:8000/v1');
-    expect(vllm?.reachable).toBe(true);
-    expect(vllm?.models).toEqual(['llama-3.1-8b']);
-    expect(vllm?.displayName).toBe('Authenticated vLLM');
   });
 
   test('hasNetworkIsolationBackend enforces security invariant: true ONLY for bwrap(+net) or seatbelt', () => {

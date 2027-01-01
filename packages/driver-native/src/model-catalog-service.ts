@@ -24,7 +24,7 @@ import { NoModelListError } from './provider-discovery.ts';
 import type { KeySources } from './provider-keys.ts';
 import { atomicWriteJson } from './atomic-json-write.ts';
 import { suggestModels } from './suggested-models.ts';
-import { lookupCredentialAsync, parseLocalEnvEndpoints } from './wire-shared.ts';
+import { localEndpoints, lookupCredentialAsync } from './wire-shared.ts';
 
 export type ModelCatalogFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -672,6 +672,8 @@ export interface ModelCatalogServiceOptions extends KeySources {
   readonly listProvidersAsync?: (() => Promise<readonly ProviderWithStatus[]>) | undefined;
   readonly discoverProviderModels: (providerId: string, signal: AbortSignal) => Promise<string[]>;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  /** The addresses of model servers of one's own that are set beside those in the environment. */
+  readonly savedEndpoints?: (() => readonly string[]) | undefined;
   readonly fetchImpl?: ModelCatalogFetchLike | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly now?: (() => number) | undefined;
@@ -755,7 +757,7 @@ export class ModelCatalogService {
       this.loadProviderCacheFromDisk(rt.id.toLowerCase());
     }
     const env = this.options.env ?? process.env;
-    for (const localEp of parseLocalEnvEndpoints(env)) {
+    for (const localEp of localEndpoints(env, this.options.savedEndpoints?.())) {
       this.loadProviderCacheFromDisk(localEp.id);
     }
   }
@@ -1195,11 +1197,13 @@ export class ModelCatalogService {
       }
     }
 
-    // 1b. Include discovered local / GOODVIBES_LOCAL_ENDPOINTS (`custom:*`) runtimes absent from `listProviders()`
+    // 1b. Model servers on this computer that are not among `listProviders()`, and those of one's own that are still set
+    const ownServers = new Set(localEndpoints(this.options.env ?? process.env, this.options.savedEndpoints?.()).map(({ id }) => id));
     for (const [cachedPid, cached] of this.providerCaches.entries()) {
       const pid = cachedPid.toLowerCase();
       if (visitedProviders.has(pid)) continue;
       if (!isLocalProviderId(pid)) continue;
+      if (pid.startsWith('local-endpoint-') && !ownServers.has(pid)) continue;
       if (directFilter && pid !== directFilter) continue;
       if (cached.models.length === 0) continue;
       visitedProviders.add(pid);
@@ -1539,7 +1543,7 @@ export class ModelCatalogService {
         const baseUrl = (rt.baseUrlEnv && Object.hasOwn(env, rt.baseUrlEnv) ? env[rt.baseUrlEnv]?.trim() : undefined) || rt.defaultBaseUrl;
         addLocal(pid, baseUrl, providers.some((p) => p.id.toLowerCase() === pid && p.configured), rt.apiKeyEnv);
       }
-      for (const localEp of parseLocalEnvEndpoints(env)) {
+      for (const localEp of localEndpoints(env, this.options.savedEndpoints?.())) {
         if (targetFilter && localEp.id !== targetFilter) continue;
         addLocal(localEp.id, localEp.baseUrl, true);
       }

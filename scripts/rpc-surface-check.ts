@@ -633,7 +633,6 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'providers.connections.test': 'ui',
   'providers.contextWindows': 'ui',
   'providers.contextWindows.setOverride': 'ui',
-  'providers.discoverLocal': 'ui',
   'providers.discoverModels': 'ui',
   'providers.health': 'ui',
   'providers.list': 'ui',

@@ -498,6 +498,8 @@ interface BackgroundProcessRecord {
   readonly output: JoinedOutput;
   readonly exitCode: null;
   stopping: boolean;
+  /** Its session is gone, and nobody can ask for its output any more. */
+  isForgotten: boolean;
   readonly sandboxedWithBwrap: boolean;
   readonly processesAbove: number;
   readonly mark: ProgramMark;
@@ -506,9 +508,14 @@ interface BackgroundProcessRecord {
 /** What is left of a command in the background that has ended. */
 interface EndedProcessRecord extends Pick<BackgroundProcessRecord, 'id' | 'sessionId' | 'command'> {
   readonly exitCode: number;
+  readonly isStopped: boolean;
   /** What it has put out, or the file that holds it. */
   readonly output: string | { readonly file: string };
+  /** The agent has read all of its output. */
+  isRead: boolean;
 }
+
+const stateOfEnded = ({ isStopped, exitCode }: EndedProcessRecord): string => (isStopped ? 'stopped' : `exit ${exitCode}`);
 
 function outputOfEnded({ output }: EndedProcessRecord): string {
   if (typeof output === 'string') return output;
@@ -554,8 +561,8 @@ export class CoreToolSessionState {
   }
 
   /** It stays in the list until the agent takes it out or the session is gone. */
-  keepEnded({ id, sessionId, command }: BackgroundProcessRecord, exitCode: number, output: string): void {
-    this.bgProcesses.set(id, { id, sessionId, command, exitCode, output });
+  keepEnded({ id, sessionId, command, stopping: isStopped }: BackgroundProcessRecord, exitCode: number, output: string): void {
+    this.bgProcesses.set(id, { id, sessionId, command, exitCode, isStopped, output, isRead: false });
     let chars = 0;
     for (const ended of [...this.bgProcesses.values()].reverse()) {
       if (ended.exitCode === null || typeof ended.output !== 'string') continue;
@@ -597,8 +604,12 @@ export class CoreToolSessionState {
 
   private endBackground(isMeant: (rec: BackgroundProcessRecord | EndedProcessRecord) => boolean): void {
     for (const rec of [...this.bgProcesses.values()].filter(isMeant)) {
-      if (rec.exitCode === null) terminateBgProcess(rec);
-      else this.forgetEnded(rec);
+      if (rec.exitCode !== null) {
+        this.forgetEnded(rec);
+        continue;
+      }
+      rec.isForgotten = true;
+      terminateBgProcess(rec);
     }
   }
 }
@@ -1497,7 +1508,7 @@ export function createBuiltinCoreTools(options?: {
       if (input.action === 'list') {
         const owned = [...bgProcesses.values()].filter((p) => p.sessionId === ctx.sessionId);
         const lines = owned.map((p) => {
-          const state = p.exitCode === null ? (p.stopping ? 'stopping' : 'running') : `exit ${p.exitCode}`;
+          const state = p.exitCode === null ? (p.stopping ? 'stopping' : 'running') : stateOfEnded(p);
           return `${p.id} [${state}] ${p.command}`;
         });
         for (const { callId, toolName, label, startedAt } of ctx.callsBeside?.list() ?? []) {
@@ -1513,7 +1524,10 @@ export function createBuiltinCoreTools(options?: {
         if (!rec || rec.sessionId !== ctx.sessionId) return { ok: false, output: '', error: `Unknown background process: ${input.id ?? ''}` };
         // What the process says it has written has to be there for the next tool.
         carryOverNewFiles();
-        if (rec.exitCode !== null) return { ok: true, output: outputOfEnded(rec) || '(no output)', summary: `exit ${rec.exitCode}` };
+        if (rec.exitCode !== null) {
+          rec.isRead = true;
+          return { ok: true, output: outputOfEnded(rec) || '(no output)', summary: stateOfEnded(rec) };
+        }
         await rec.output.settled();
         return { ok: true, output: rec.output.text() || '(no output yet)', summary: rec.stopping ? 'stopping' : 'running' };
       }
@@ -1523,10 +1537,12 @@ export function createBuiltinCoreTools(options?: {
         const rec = input.id ? bgProcesses.get(input.id) : undefined;
         if (!rec || rec.sessionId !== ctx.sessionId) return { ok: false, output: '', error: `Unknown background process: ${input.id ?? ''}` };
         if (rec.exitCode !== null) {
+          const unread = rec.isRead ? '' : outputOfEnded(rec);
           sessionState.forgetEnded(rec);
-          return { ok: true, output: `Stopped background process ${rec.id}`, summary: rec.id };
+          const isOver = `${rec.id} is over already (${stateOfEnded(rec)}), and no longer in the list.`;
+          return { ok: true, output: unread ? `${isOver} This is what it had put out:\n${unread}` : isOver, summary: rec.id };
         }
-        // Kill the entire process group with SIGKILL escalation; it stays in the list until the child actually exits
+        // Its whole group, and with SIGKILL when that isn't enough.
         terminateBgProcess(rec);
         return { ok: true, output: `Stopping background process ${rec.id}`, summary: rec.id };
       }
@@ -1630,6 +1646,7 @@ export function createBuiltinCoreTools(options?: {
         output,
         exitCode: null,
         stopping: false,
+        isForgotten: false,
         sandboxedWithBwrap: wrapped.sandboxedWithBwrap,
         processesAbove: wrapped.processesAbove,
         mark,
@@ -1665,7 +1682,7 @@ export function createBuiltinCoreTools(options?: {
         }
         await output.finish();
         activeBgProcessesGlobal.delete(rec);
-        if (rec.stopping) bgProcesses.delete(rec.id);
+        if (rec.isForgotten) bgProcesses.delete(rec.id);
         else sessionState.keepEnded(rec, code, output.text());
       });
       const bgWarning =

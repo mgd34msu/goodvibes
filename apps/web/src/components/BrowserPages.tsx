@@ -52,7 +52,7 @@ export function BrowserPages({ client, call, isConnected, changes, onNotify }: S
 
   const open = (): Promise<boolean> => act(async () => {
     const emptied = emptiedSince();
-    await call('browser.open', { url: address.trim() });
+    await call('browser.open', { url: address });
     setAddress(emptied(address));
     load({ isChanged: true });
     return 'The page is open.';
@@ -82,7 +82,7 @@ export function BrowserPages({ client, call, isConnected, changes, onNotify }: S
         <strong>Open a Page</strong>
         <Field label="Address" help="It opens in the browser on the computer GoodVibes runs on, where the agent can use it.">
           <span className="gv-row">
-            <input {...AS_TYPED} className="gv-input" style={{ flex: 1, minWidth: 0 }} placeholder="https://example.com" value={address} onChange={(event) => setAddress(event.target.value)} />
+            <input {...AS_TYPED} className="gv-input" style={{ flex: 1, minWidth: 0 }} placeholder="example.com" value={address} onChange={(event) => setAddress(event.target.value)} />
             <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !address.trim()}>Open</button>
           </span>
         </Field>

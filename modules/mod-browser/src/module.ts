@@ -9,6 +9,7 @@ import { describeActionReport, MAX_FOLLOWS_MS } from './opened-tabs.ts';
 import { PageBoxOpenError } from './page-dialog.ts';
 import { FileInsteadError } from './page-downloads.ts';
 import { showText, STILL_ARRIVING, type PageView } from './page-view.ts';
+import { asAddress } from './page-viewer.ts';
 import { describeSaved } from './saved-credentials.ts';
 import { describeStep, type StepOnPage } from './step-words.ts';
 import { BROWSER_REF_ACTIONS, type BrowserRefActionInput, type BrowserTaintLedgerPort } from './url-guard.ts';
@@ -261,13 +262,13 @@ export function createBrowserModule(
       ctx.registerRpc({
         method: 'browser.open',
         riskClass: 'admin',
-        description: 'Open a web URL safely and record session external exposure',
+        description: 'Open a web URL safely, also one without https:// as people type it, and record session external exposure',
         inputSchema: z.object({ url: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
           const ctrl = assertActive();
           const sid = chats.ofCall(p.sessionId);
           const since = performance.now();
-          return ctrl.open(p.url, sid).catch(async (err: unknown) => {
+          return ctrl.open(asAddress(p.url), sid).catch(async (err: unknown) => {
             if (!(err instanceof FileInsteadError)) throw err;
             await ctrl.downloads.settled(sid ?? '', { since, until: performance.now() + MAX_FOLLOWS_MS });
             throw new Error(`${err.message} ${ctrl.downloads.saidOf(sid ?? '', since)}`.trim(), { cause: err });

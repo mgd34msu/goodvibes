@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { StoppedCallError, whyNotDone } from '@goodvibes/client-runtime';
@@ -1580,12 +1580,21 @@ export async function handlePluginSubcommand(input: {
     if (pluginDir && !existsSync(pluginDir)) {
       return emitError(`There is no folder ${pluginDir}`, 1, 'not_found');
     }
+    const installedMatches = listInstalledBundles(ecosystemDir).filter(
+      (b) => b.id === bareId && (qualifiedKind === undefined || b.kind === qualifiedKind),
+    );
+    const dirAsGiven = pluginDir;
+    if (dirAsGiven && tier !== 'untrusted' && installedMatches.length > 0
+      && !installedMatches.some(({ installDir }) => existsSync(installDir) && realpathSync(installDir) === realpathSync(dirAsGiven))) {
+      return emitError(
+        `${notSet} It is installed in ${installedMatches.map(({ installDir }) => installDir).join(' and in ')}, and would not run with a trust for ${dirAsGiven}. Leave out --dir to trust the installed one.`,
+        2,
+        'not_the_installed_one',
+      );
+    }
     // Auto-resolve installed bundle directory when `--dir` is omitted so CLI `plugin trust <id> <tier>`
     // produces a content-bound grant (matching daemon `plugins.trust.set`) that activates cleanly on load.
     if (!pluginDir) {
-      const installedMatches = listInstalledBundles(ecosystemDir).filter(
-        (b) => b.id === bareId && (qualifiedKind === undefined || b.kind === qualifiedKind),
-      );
       // What was stored for a plugin that is gone can still be taken back.
       if (installedMatches.length === 0 && (tier !== 'untrusted' || trustStore.getTrust(id) === undefined)) {
         return emitError(
@@ -1752,7 +1761,7 @@ export async function handlePluginSubcommand(input: {
       }
       if (!signatureVerified && !confirmYes) {
         return emitError(
-          `${notSet} A trusted plugin can do everything it asks for. Give its signature with --dir <folder> --pubkey <file.pem>, or confirm it with --yes.`,
+          `${notSet} A trusted plugin can do everything it asks for. Name the public key it is signed with, with --pubkey <file.pem>, or confirm it with --yes.`,
           2,
           'trust_confirmation_required',
         );

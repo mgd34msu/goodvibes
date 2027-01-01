@@ -713,6 +713,7 @@ const SESSION_SCOPED_FILTERED_READ_METHODS = new Set<string>([
   'drivers.models',
   'providers.list',
   'providers.contextWindows',
+  'models.canAnswer',
   'models.catalog',
   'daemon.health',
   'stepup.challenge.mint',

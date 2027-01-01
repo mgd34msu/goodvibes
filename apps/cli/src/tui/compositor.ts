@@ -1,6 +1,6 @@
 import { shownMessage, type ApprovalRecord, type AutonomyLevel, type FleetNodeRecord, type PermissionMode, type PluginText, type QueuedMessageRecord } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, approvalSummary, askerElsewhere, formatElapsed, nameOfProgram, stateWords } from '@goodvibes/client-runtime';
+import { AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, approvalReasonText, approvalSummary, askerElsewhere, formatElapsed, nameOfProgram, stateWords } from '@goodvibes/client-runtime';
 import { formatQuestionLines, inOneLine, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { widthBelowChat } from './status-notice.ts';
@@ -966,6 +966,8 @@ export interface CompositorHeaderState {
   readonly conversationTotal?: string | undefined;
   /** How the level acts while the decision model that it needs does not answer. */
   readonly fallbackLevel?: AutonomyLevel | undefined;
+  /** The reason for it is a fault: the decision model that is set does not answer. */
+  readonly isFallbackFault?: boolean | undefined;
   readonly throbberText?: string | undefined;
   readonly throbberElapsedMs?: number | undefined;
   readonly throbberKey?: RunningKey | undefined;
@@ -1010,6 +1012,8 @@ export interface CompositorModalState {
   readonly items: readonly PickerItem[];
   readonly selectedIndex: number;
   readonly bodyLines?: readonly string[] | undefined;
+  /** The card that all this is about. */
+  readonly approvalId?: string | undefined;
   readonly surfaceLayer?: SurfaceLayer | undefined;
 }
 
@@ -1047,6 +1051,8 @@ export interface CompositorRenderState {
   /** Shown in the empty message box, where Tab takes it over. */
   readonly nextMessage?: string | undefined;
   readonly pendingApproval?: ApprovalRecord | undefined;
+  /** The reason why it is denied is typed now. */
+  readonly isDenying?: boolean | undefined;
   /** Which question of the card is being asked. */
   readonly questionIndex?: number | undefined;
   readonly secretPrompt?: SecretPromptRow | undefined;
@@ -1417,7 +1423,7 @@ export function buildScreenFrame(
       a.detail?.trim() ? `${approvalDetailLabel(a.detailKind)}: ${a.detail}` : '',
       asker ? `Asked in: ${asker}` : '',
       a.folder ? `Folder: ${a.folder}` : '',
-      a.reason ? `Reason: ${a.reason}` : '',
+      approvalReasonText(a) ?? '',
     ].filter(Boolean).join('\n');
     const hasDetail = detailText.length > 0;
     const detailWrapped = hasDetail ? wrapApprovalText(detailText, availW) : [];
@@ -1480,12 +1486,12 @@ export function buildScreenFrame(
     }
     bodyEntries.push(...shownCovers.map((text) => ({ text, kind: 'summary' as const })));
 
-    if (question) {
-      bodyEntries.push(...wrapApprovalText(QUESTION_HINT, availW).map((text) => ({ text, kind: 'summary' as const })));
+    if (question || state.isDenying) {
+      bodyEntries.push(...wrapApprovalText(question ? QUESTION_HINT : 'Write why, or what to do instead. Enter denies it, Esc goes back.', availW).map((text) => ({ text, kind: 'summary' as const })));
     }
 
     // Only the answers the card offers get a button; a question is answered by typing.
-    const choices = question ? [] : approvalChoices(a);
+    const choices = question || state.isDenying ? [] : approvalChoices(a);
     const onceAction = choices.includes('once')
       ? [{ key: 'y', label: 'once', color: tokens.success }]
       : [];
@@ -1493,8 +1499,9 @@ export function buildScreenFrame(
       ...(choices.includes('session') ? [{ key: 'a', label: 'this chat', color: tokens.primary }] : []),
       ...(choices.includes('workspace') ? [{ key: 'w', label: 'this project', color: tokens.primary }] : []),
       ...(choices.includes('always') ? [{ key: 'A', label: 'always', color: tokens.primary }] : []),
+      ...(a.takesWhy && !question && !state.isDenying ? [{ key: 'N', label: 'deny with a reason', color: tokens.error }] : []),
     ];
-    const denyAndDetails = [
+    const denyAndDetails = state.isDenying ? [] : [
       ...(question ? [] : [{ key: 'n', label: 'deny', color: tokens.error }]),
       // A typed answer may begin with any letter, so its card names a key that types nothing.
       { key: question?.allowText ? `${ALT_KEY}+D` : 'd', label: 'details', color: tokens.textMuted },
@@ -1668,11 +1675,55 @@ export function buildScreenFrame(
     footerPreRows.push(fitDisplayWidth(`   ${fg(tokens.warning)}${truncateDisplay(`${start}${end}`, room)}${rst}`, cols));
   }
 
-  // What is said below the chat for some seconds: in the last line where that has room for it, or else in rows of its own.
+  const renderAutonomySlider = (lvl: AutonomyLevel | undefined): string => {
+    if (!lvl) {
+      return `${fg(tokens.textFaint)}Permissions:${rst} ${fg(tokens.text)}${sanitizeDisplayText(state.header.permissionMode)}${rst}`;
+    }
+    const idx = AUTONOMY_ORDER.indexOf(lvl);
+    const stopColors = [tokens.info, tokens.primary, tokens.accent, tokens.warning, '#f5a97a', tokens.error];
+    const bar = AUTONOMY_ORDER.map((_, i) => {
+      if (i > idx) return `${fg(tokens.borderActive)}┄${rst}`;
+      if (lvl === 'yolo') {
+        const pulseHex = (i + spinnerTick) % 2 === 0 ? tokens.error : '#ff4fd8';
+        return `${fg(pulseHex, { bold: true })}━${rst}`;
+      }
+      return `${fg(stopColors[i] ?? tokens.primary)}━${rst}`;
+    }).join('');
+    const labelText = lvl === 'yolo'
+      ? 'YOLO!'
+      : lvl === 'off'
+        ? 'off (plan)'
+        : state.header.fallbackLevel
+          ? `${lvl}→${state.header.fallbackLevel}`
+          : lvl;
+    const labelStyled = lvl === 'yolo'
+      ? `${fg(spinnerTick % 2 === 0 ? tokens.error : '#ff4fd8', { bold: true })}${labelText}${rst}`
+      : state.header.isFallbackFault
+        ? `${fg(tokens.warning)}${labelText}${rst}`
+        : `${fg(tokens.text)}${labelText}${rst}`;
+    return `${fg(tokens.textFaint)}Autonomy:${rst} ${bar} ${labelStyled}`;
+  };
+
+  const { menu: menuKey, autonomy: autonomyKey } = {
+    menu: (state.header.keys?.menu ?? 'ctrl+k').toLowerCase(),
+    autonomy: (state.header.keys?.autonomy ?? 'shift+tab').toLowerCase(),
+  };
+  const leftParts: string[] = [
+    renderAutonomySlider(state.header.autonomyLevel),
+    ...(state.header.isLimited || !autonomyKey ? [] : [renderKeycapPill(autonomyKey, tokens, colorOn)]),
+  ];
+  if (state.header.pendingApprovals > 0) {
+    leftParts.push(`${fg(tokens.error, { bold: true })}! ${state.header.pendingApprovals} approval${state.header.pendingApprovals === 1 ? '' : 's'}${rst}`);
+  }
+  if (state.header.activeFleetCount > 0) {
+    leftParts.push(`${fg(tokens.primary)}${state.header.activeFleetCount} agent${state.header.activeFleetCount === 1 ? '' : 's'}${rst}`);
+  }
+  // What is said below the chat for some seconds: in the last line where it has room beside the level and what waits for an
+  // answer, or else in rows of its own.
   const saidWidth = widthBelowChat(cols);
   const said = state.header.statusMessage ? singleLine(state.header.statusMessage) : '';
   const saidRow = (line: string): string => fitDisplayWidth(`   ${fg(tokens.warning)}${line}${rst}`, cols);
-  const isSaidLong = getDisplayWidth(said) > saidWidth;
+  const isSaidLong = getDisplayWidth(stripAnsi(leftParts.join('  '))) + 2 + getDisplayWidth(said) > saidWidth;
   const saidRows: string[] = [];
   if (isSaidLong && !state.modal) {
     // A row of the message box and three of the chat stay in sight.
@@ -1803,55 +1854,12 @@ export function buildScreenFrame(
   }
 
   // 4. Crisp 1-Row Bottom Status Bar with Progressive Autonomy Slider + Keycap Pills (matches main-tui-cockpit.png)
-  const renderAutonomySlider = (lvl: AutonomyLevel | undefined): string => {
-    if (!lvl) {
-      return `${fg(tokens.textFaint)}Permissions:${rst} ${fg(tokens.text)}${sanitizeDisplayText(state.header.permissionMode)}${rst}`;
-    }
-    const idx = AUTONOMY_ORDER.indexOf(lvl);
-    const stopColors = [tokens.info, tokens.primary, tokens.accent, tokens.warning, '#f5a97a', tokens.error];
-    const bar = AUTONOMY_ORDER.map((_, i) => {
-      if (i > idx) return `${fg(tokens.borderActive)}┄${rst}`;
-      if (lvl === 'yolo') {
-        const pulseHex = (i + spinnerTick) % 2 === 0 ? tokens.error : '#ff4fd8';
-        return `${fg(pulseHex, { bold: true })}━${rst}`;
-      }
-      return `${fg(stopColors[i] ?? tokens.primary)}━${rst}`;
-    }).join('');
-    const labelText = lvl === 'yolo'
-      ? 'YOLO!'
-      : lvl === 'off'
-        ? 'off (plan)'
-        : state.header.fallbackLevel
-          ? `${lvl}→${state.header.fallbackLevel}`
-          : lvl;
-    const labelStyled = lvl === 'yolo'
-      ? `${fg(spinnerTick % 2 === 0 ? tokens.error : '#ff4fd8', { bold: true })}${labelText}${rst}`
-      : state.header.fallbackLevel
-        ? `${fg(tokens.warning)}${labelText}${rst}`
-        : `${fg(tokens.text)}${labelText}${rst}`;
-    return `${fg(tokens.textFaint)}Autonomy:${rst} ${bar} ${labelStyled}`;
-  };
-
-  const { menu: menuKey, autonomy: autonomyKey } = {
-    menu: (state.header.keys?.menu ?? 'ctrl+k').toLowerCase(),
-    autonomy: (state.header.keys?.autonomy ?? 'shift+tab').toLowerCase(),
-  };
-  const leftParts: string[] = [
-    renderAutonomySlider(state.header.autonomyLevel),
-    ...(state.header.isLimited || !autonomyKey ? [] : [renderKeycapPill(autonomyKey, tokens, colorOn)]),
-  ];
-  if (state.header.pendingApprovals > 0) {
-    leftParts.push(`${fg(tokens.error, { bold: true })}! ${state.header.pendingApprovals} approval${state.header.pendingApprovals === 1 ? '' : 's'}${rst}`);
-  }
-  if (state.header.activeFleetCount > 0) {
-    leftParts.push(`${fg(tokens.primary)}${state.header.activeFleetCount} agent${state.header.activeFleetCount === 1 ? '' : 's'}${rst}`);
-  }
   if (state.modal && saidRows.length > 0) {
     const last = saidRows.pop()!;
     composerBoxRows.push(...saidRows.map(saidRow));
     leftParts.splice(0, leftParts.length, `${fg(tokens.warning)}${last}${rst}`);
   } else if (said && saidRows.length === 0) {
-    // It stands there for some seconds only. Where it doesn't fit beside the others, it is shown instead of them.
+    // It stands there for some seconds only. In a window too low for a row of its own it is shown instead of the others.
     if (getDisplayWidth(stripAnsi(leftParts.join('  '))) + 2 + getDisplayWidth(said) > saidWidth) leftParts.length = 0;
     leftParts.push(`${fg(tokens.warning)}${truncateDisplay(said, saidWidth)}${rst}`);
   }
@@ -2213,7 +2221,7 @@ export function buildScreenFrame(
         - trimmedBottomCount
         - trimmedTopCount;
       const plainApprovalRow = stripAnsi(footerPreRows[rowOffset] ?? '');
-      for (const [key, label] of [['y', 'once'], ['a', 'this chat'], ['w', 'this project'], ['A', 'always'], ['n', 'deny'], [`${ALT_KEY}+D`, 'details'], ['d', 'details']] as const) {
+      for (const [key, label] of [['y', 'once'], ['a', 'this chat'], ['w', 'this project'], ['A', 'always'], ['N', 'deny with a reason'], ['n', 'deny'], [`${ALT_KEY}+D`, 'details'], ['d', 'details']] as const) {
         const needle = `${key}  ${label}`;
         const altNeedle = `[${key}] ${label}`;
         const matchNeedle = plainApprovalRow.indexOf(needle) >= 0 ? needle : altNeedle;

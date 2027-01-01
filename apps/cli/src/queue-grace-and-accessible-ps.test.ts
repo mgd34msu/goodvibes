@@ -273,7 +273,7 @@ function startR13FleetAndSetupDaemon(dataDir: string, wsDir: string) {
   const token = 'r13-fleet-local-token';
   const now = Date.now();
   let defaultDriver = 'native';
-  let permissionMode = 'jev-decides';
+  let autonomyLevel = 'medium';
   const fleetNodes: FleetNodeRecord[] = [
     {
       id: 'node-alpha-1',
@@ -328,7 +328,7 @@ function startR13FleetAndSetupDaemon(dataDir: string, wsDir: string) {
         if (msg.method === 'shell.snapshot') {
           replyOk({
             cursor: 1,
-            permissionMode,
+            permissionMode: 'jev-decides',
             autonomyLevel: 'medium',
             defaultDriver,
             providerDrivers: {},
@@ -361,11 +361,11 @@ function startR13FleetAndSetupDaemon(dataDir: string, wsDir: string) {
           replyOk({ ok: true, defaultDriver });
           return;
         }
-        if (msg.method === 'permissions.setMode') {
-          if (typeof msg.params?.['mode'] === 'string') {
-            permissionMode = msg.params['mode'];
+        if (msg.method === 'autonomy.set') {
+          if (typeof msg.params?.['level'] === 'string') {
+            autonomyLevel = msg.params['level'];
           }
-          replyOk({ ok: true, mode: permissionMode });
+          replyOk({ ok: true, level: autonomyLevel });
           return;
         }
         if (msg.method === 'fleet.list') {
@@ -387,7 +387,7 @@ function startR13FleetAndSetupDaemon(dataDir: string, wsDir: string) {
 
   return {
     url,
-    getState: () => ({ defaultDriver, permissionMode }),
+    getState: () => ({ defaultDriver, autonomyLevel }),
     emitFleetUpdate: (label: string) => {
       const updatedNode: FleetNodeRecord = {
         id: 'node-alpha-1',
@@ -854,9 +854,9 @@ describe('queue grace and accessible ps', () => {
     const daemon = startR13FleetAndSetupDaemon(dataDir, wsDir);
 
     try {
-      // (A) Single-chunk `"2\n2\n"` fed to `goodvibes setup --accessible` completes BOTH driver (2=codex) AND permission mode (2=ask) cleanly!
+      // (A) Single-chunk `"2\n3\n"` fed to `goodvibes setup --accessible` completes BOTH driver (2=codex) AND autonomy level (3=low) cleanly!
       const stdin = new PassThrough();
-      stdin.write('2\n2\n');
+      stdin.write('2\n3\n');
       stdin.end();
       let setupOut = '';
       // The pickers listen to both signals with one function, and SIGINT also has the listener of the commands' client
@@ -871,7 +871,7 @@ describe('queue grace and accessible ps', () => {
         standaloneDaemonOptions: { dataDir },
       });
       expect(code).toBe(0);
-      expect(daemon.getState()).toEqual({ defaultDriver: 'codex', permissionMode: 'ask' });
+      expect(daemon.getState()).toEqual({ defaultDriver: 'codex', autonomyLevel: 'low' });
       expect(setupOut).toContain('GoodVibes Quick Setup (1/2)');
       expect(setupOut).toContain('GoodVibes Quick Setup (2/2)');
       expect(setupOut).not.toContain('\x1b');

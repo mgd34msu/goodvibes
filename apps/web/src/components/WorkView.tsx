@@ -156,6 +156,7 @@ export function WorkView(props: {
     scope?: 'once' | 'session' | 'workspace' | 'always',
     allowNetworkOnce?: boolean,
     answers?: readonly ApprovalAnswer[],
+    reason?: string,
   ): Promise<void> => {
     const reqClient = client;
     if (!reqClient || inFlightApprovalIdsRef.current.has(approvalId)) return;
@@ -170,6 +171,7 @@ export function WorkView(props: {
         ...(scope ? { scope } : {}),
         ...(allowNetworkOnce === true ? { allowNetworkOnce: true } : {}),
         ...(answers ? { answers } : {}),
+        ...(reason ? { reason } : {}),
       });
       if (approved && isCurrentHost(reqClient, reqHostGen)) onNotify(answers ? 'Answer sent' : approvedText(res?.scope), 'success');
     } catch (err) {

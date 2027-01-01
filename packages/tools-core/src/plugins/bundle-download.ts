@@ -215,16 +215,16 @@ async function archiveOfRepository(
     const instead = place && ` If anybody can read this repository, enter https://${place.host.replace(/:\d+$/, '')}/${place.path.replace(/^\/+/, '')} instead.`;
     throw new BundlePinRefusal(`${ONLY_OVER_HTTPS}${instead ?? ''}`);
   }
-  const ref = source.ref?.trim() ?? '';
+  // Without one it is the branch the repository shows first.
+  const ref = source.ref?.trim() || 'HEAD';
   if (
-    !ref
-    || ref.startsWith('-')
+    ref.startsWith('-')
     || ref.startsWith('+')
     || /[\s\0:\\]/.test(ref)
     || ref.includes('..')
     || ref.includes('@{')
   ) {
-    throw new BundlePinRefusal('Git bundle source requires a safe non-empty --ref (commit/tag/branch).');
+    throw new BundlePinRefusal(`"${ref}" can't be the name of a branch, a tag or a commit.`);
   }
   const destination = await resolveBundleRemoteDestination(source.location, allowLocalhostUrl, false, { useRealTransport: true, dnsLookupFn });
   const { url, addresses } = destination;

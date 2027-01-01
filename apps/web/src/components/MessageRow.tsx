@@ -14,11 +14,11 @@ import {
   Volume2,
 } from 'lucide-react';
 import { agentAtWork, beganAt, formatElapsed, progressText, workWord, type GoodVibesClient, type KnownAgent } from '@goodvibes/client-runtime';
-import { callLine } from '@goodvibes/client-runtime/tool-call-text';
+import { callLine, didNotHappen } from '@goodvibes/client-runtime/tool-call-text';
 import { openStep, PROGRAM_NAMES, type AttachmentRecord, type FileInMessage, type MessageRecord, type OutputInMessage, type SessionNote, type ToolActivitySummary } from '@goodvibes/contracts';
 import { usesBrowser } from '@goodvibes/contracts/browser-view';
 import { sentParts } from '@goodvibes/contracts/message-files';
-import { agentNameIn, callIn, callWord, endWord, isWaitForAgent, wasDenied } from '@goodvibes/contracts/message-parts';
+import { agentNameIn, callIn, callWord, endWord, isWaitForAgent } from '@goodvibes/contracts/message-parts';
 import { useActiveClientStore, useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { safeCopyText } from '../lib/copy-text.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-kind.ts';
@@ -151,7 +151,7 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
           {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           <span className={`gv-dot ${openEnd || isWaiting ? '' : status}`} />
           <span className="gv-tool-label">
-            {callLine(tool.toolName, tool.label, isWaiting || wasDenied(tool) ? 'not begun' : status === 'running' || openEnd ? 'running' : 'over')}
+            {callLine(tool.toolName, tool.label, isWaiting || didNotHappen(tool) ? 'not begun' : status === 'running' || openEnd ? 'running' : 'over')}
           </span>
         </span>
         <span className="gv-tool-right">

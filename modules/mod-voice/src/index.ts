@@ -706,7 +706,7 @@ export class VoiceService {
     const sound = await this.speak({ ...input, onInstead: (one) => { instead = one; } });
     // Only what goes out in pieces has none
     if (!sound) throw new NoSpeechServiceError('reading aloud');
-    const { speed } = input.provider === undefined ? this.speedOf(input.sessionId) : {};
+    const { speed } = this.speedOf(input.sessionId);
     return { ...sound, ...(instead ? { instead } : {}), ...(speed === undefined ? {} : { speed }) };
   }
 

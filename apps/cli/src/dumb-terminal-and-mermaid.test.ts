@@ -347,8 +347,8 @@ describe('TERM=dumb disables alt-screen, raw-mode, ANSI readline/pickers, and OS
       errOut: (s) => errChunks.push(s),
     });
 
-    // Pick item 2 ("codex") then item 2 ("ask") via linear numbered picker
-    stdin.write('2\n2\n');
+    // Pick item 2 ("codex") then item 3 ("low") via linear numbered picker
+    stdin.write('2\n3\n');
     stdin.end();
     const code = await setupPromise;
 
@@ -360,7 +360,7 @@ describe('TERM=dumb disables alt-screen, raw-mode, ANSI readline/pickers, and OS
     expect(outText).toContain('GoodVibes Quick Setup (2/2)');
     expect(outText).toContain('Enter number or filter text (blank to cancel): ');
     expect(calls.some((c) => c.method === 'drivers.setDefault' && (c.params as { driverId: string }).driverId === 'codex')).toBe(true);
-    expect(calls.some((c) => c.method === 'permissions.setMode' && (c.params as { mode: string }).mode === 'ask')).toBe(true);
+    expect(calls.find((c) => c.method === 'autonomy.set')?.params).toEqual({ level: 'low' });
   });
 
   test('runInteractivePicker with TERM=dumb falls back to linear accessible picker even when accessible=false', async () => {

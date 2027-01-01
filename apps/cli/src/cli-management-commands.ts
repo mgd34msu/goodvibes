@@ -40,11 +40,13 @@ import {
   DATE_LANGUAGE,
   DRIVER_IDS,
   DriverIdSchema,
+  getAutonomyLevelSpec,
   listedKeysNotes,
   modelSettingKey,
   programVersionLine,
   providerStandingLine,
   readListPage,
+  type AutonomyLevel,
   type DriverId,
   type ListedKeys,
   type MessageRecord,
@@ -604,9 +606,11 @@ export async function handleDaemonManagementCommand(input: {
     if (parsed.subArgs.length > 0) {
       return emitUsageError(`Unexpected argument "${parsed.subArgs[0]}" for status. Usage: goodvibes status`, parsed.output, out, errOut);
     }
+    const { level } = await client.call<{ level: AutonomyLevel }>('autonomy.get', {});
     const summary = {
       connected: true,
       cursor: snapshot.cursor,
+      autonomyLevel: level,
       permissionMode: snapshot.permissionMode,
       defaultDriver: snapshot.defaultDriver,
       sessions: listedChats(snapshot).length,
@@ -618,7 +622,7 @@ export async function handleDaemonManagementCommand(input: {
     const version = update && { installed: update.installed, newest: update.newest, problem: update.problem?.message };
     out(parsed.output === 'json'
       ? `${JSON.stringify({ ...summary, version }, null, 2)}\n`
-      : `The GoodVibes service runs.\nPermission mode: ${summary.permissionMode}\nProgram for new chats: ${nameOfProgram(summary.defaultDriver)}\nChats: ${summary.sessions}\nAgents at work: ${summary.activeFleet}\n${
+      : `The GoodVibes service runs.\nAutonomy: ${getAutonomyLevelSpec(level).label}\nProgram for new chats: ${nameOfProgram(summary.defaultDriver)}\nChats: ${summary.sessions}\nAgents at work: ${summary.activeFleet}\n${
         update ? `GoodVibes ${sanitizeDisplayText(versionLine(update))}\n` : ''}`);
     return 0;
   }

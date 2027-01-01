@@ -1253,7 +1253,7 @@ export function populateOptInCatalog(deps: {
     projectHere: daemonCtx.projectHere,
     isNeverRun: (command, workspaceRoot, stop) => policy.checkNeverRunAside(command, workspaceRoot, stop),
     isProgramNeverRun: (path) => policy.checkNeverRun(path) !== undefined,
-    runsWithoutAsking: (sessionId) => policy.runsLikeMax(engine.permissionModeOf(sessionId))
+    runsWithoutAsking: (sessionId) => policy.runsLikeMax(engine.permissionModeOf(sessionId), engine.effectiveAutonomyLevel(sessionId))
       && !(sessionId && engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other'),
   })) {
     builtinOptInIds.add(entry.manifest.id);

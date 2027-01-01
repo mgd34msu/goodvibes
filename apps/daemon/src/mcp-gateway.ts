@@ -1140,7 +1140,7 @@ export class McpUpstreamGateway {
       }
     } else if (!targetSess) {
       const effectiveMode = this.daemon.policy.clampPermissionMode(
-        ov?.permissionMode ?? this.daemon.sink.getSetting<PermissionMode>('permissions.mode', 'ask'),
+        ov?.permissionMode ?? this.daemon.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
       );
       const decision = await this.daemon.policy.evaluate({
         sessionId,

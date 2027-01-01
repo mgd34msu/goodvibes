@@ -529,7 +529,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         if (typeof v === 'string' && v.trim()) targetPaths.push(v);
       }
       const sid = req.sessionId ?? 'daemon-http-mcp';
-      const mode = sink.getSetting<PermissionMode>('permissions.mode', 'ask');
+      const mode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
       const mcpTaintSpec = extractOutgoingTaintSpecForTool(req.toolName, argsRec);
       const mcpOwnerEmail = live.ownerProfileStore?.get()?.email?.trim();
       const asked: PolicyRequest = {

@@ -72,6 +72,7 @@ const VARIABLES_GO_WITHIN_MS = 300_000;
 export type PythonPtcPolicyDecision = PolicyDecision & {
   /** The user was asked and said no. */
   readonly deniedByUser?: true | undefined;
+  readonly deniedWhy?: string | undefined;
   /** The user approved exactly this call. */
   readonly confirmedByUser?: true | undefined;
   readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
@@ -1176,7 +1177,7 @@ export class PythonPtcKernelManager {
       if (decision.action === 'deny') {
         return {
           ok: false,
-          error: decision.deniedByUser ? `The user denied "${name}".` : `Policy denied tool "${name}": ${decision.reason}`,
+          error: decision.deniedByUser ? `The user denied "${name}"${decision.deniedWhy ? `, and says: ${decision.deniedWhy}` : '.'}` : `Policy denied tool "${name}": ${decision.reason}`,
         };
       }
       ({ confirmedByUser } = decision);

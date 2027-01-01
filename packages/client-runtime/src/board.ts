@@ -100,8 +100,10 @@ export async function loadSkillProposals(
   return { items: proposals, total };
 }
 
-export async function takeSkillProposal(call: ProgramRpcCall, proposalId: string): Promise<void> {
-  await call('skills.promoteProposal', { proposalId, approveAndEnable: true });
+/** The answer is what the skill is called: one that was there already keeps its name, and this one gets a number. */
+export async function takeSkillProposal(call: ProgramRpcCall, proposalId: string): Promise<string> {
+  const { skill } = await call('skills.promoteProposal', { proposalId, approveAndEnable: true }) as { readonly skill: { readonly name: string } };
+  return skill.name;
 }
 
 export async function rejectSkillProposal(call: ProgramRpcCall, proposalId: string, reason?: string): Promise<void> {

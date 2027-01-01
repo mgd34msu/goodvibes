@@ -41,9 +41,10 @@ export function ReadAloud({ client, call, isConnected, onNotify }: ScreenPart) {
       ...(chosen ? { provider: chosen } : {}),
       ...(voice.trim() ? { voice: voice.trim() } : {}),
     }), async (answer) => {
-      const { mimeType, audioBase64 } = answer as { readonly mimeType: string; readonly audioBase64: string };
+      const { mimeType, audioBase64, speed = 1 } = answer as { readonly mimeType: string; readonly audioBase64: string; readonly speed?: number };
       stop();
       playing.current = new Audio(`data:${mimeType};base64,${audioBase64}`);
+      playing.current.playbackRate = speed;
       await playing.current.play();
     });
     setBusy(false);

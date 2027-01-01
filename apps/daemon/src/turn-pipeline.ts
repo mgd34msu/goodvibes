@@ -36,7 +36,8 @@ import {
 } from '@goodvibes/contracts';
 import {
   DELETE_BY_FULL_PATH,
-  DENIED_BY_YOU,
+  deniedByUser,
+  deniedByYou,
   assertDriverModelCompatible,
   detectUnverifiableCommand,
   doneOrAborted,
@@ -1178,7 +1179,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     };
     const gate = await call.judged((cardTurn) => engine.gateToolAction({ ...asked, cardTurn }));
     if (!gate.allowed) {
-      throw new Error(gate.deniedByUser ? `The user denied "${tool.name}".` : `${what} "${tool.name}" blocked by policy: ${gate.reason}`);
+      throw new Error(gate.deniedByUser ? deniedByUser(`"${tool.name}"`, gate.deniedWhy) : `${what} "${tool.name}" blocked by policy: ${gate.reason}`);
     }
     const effectiveArgs = gate.updatedInput
       ? readToolInput(tool.inputSchema, gate.updatedInput)
@@ -2326,6 +2327,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               .filter((s): s is AbortSignal => Boolean(s));
             const uniqueSignals = [...new Set(signals)];
             const effectiveSignal = uniqueSignals.length <= 1 ? uniqueSignals[0] : AbortSignal.any(uniqueSignals);
+            // Claude Code and OpenCode take a reason along with the refusal, and the others a yes or a no alone.
+            const takesWhy = driver.id === 'native' || driver.id === 'claude-code' || driver.id === 'opencode' ? 'with-answer' as const : 'as-message' as const;
             const whyNot = await live.assistant?.beforeStep(ctx.session.id)?.then(() => undefined, (err: unknown) => (err instanceof Error ? err.message : String(err)));
             if (whyNot !== undefined) return { approved: false, scope: 'once' as const, reason: whyNot };
             // The model needn't be told of a step that isn't taken any more, and be asked for the next one.
@@ -2349,6 +2352,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 detailKind,
                 folder: req.folder,
                 reason: req.reason,
+                ...(req.questions ? {} : { takesWhy }),
                 askedBy: req.askedBy ?? programAsking(driver.id),
                 scopes: req.scopes ?? ['once'],
                 questions: req.questions,
@@ -2362,6 +2366,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 approved: answer.allowed,
                 scope: answer.scope,
                 ...(answer.reason ? { reason: answer.reason } : {}),
+                ...(answer.deniedWhy ? { deniedByUser: true as const, deniedWhy: answer.deniedWhy } : {}),
                 ...(answer.answers !== undefined ? { answers: answer.answers } : {}),
               };
             }
@@ -2428,6 +2433,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               canIsolateNetwork: driver.id === 'native' && await hasOsContainment() && hasNetworkIsolationBackend(),
               autonomous: isTurnAutonomous,
               signal: effectiveSignal,
+              takesWhy,
             });
             if (live.daemonStopped || sink.isClosed() || effectiveSignal?.aborted || !isCurrentTurnActive()) {
               return { approved: false, scope: 'once' as const };
@@ -2439,7 +2445,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               // while external CLIs must stay one-shot so they always call back on subsequent actions.
               scope: driver.id === 'native' ? decision.scope : ('once' as const),
               ...(decision.reason ? { reason: decision.reason } : {}),
-              ...(decision.deniedByUser ? { deniedByUser: true as const } : {}),
+              ...(decision.deniedByUser ? { deniedByUser: true as const, deniedWhy: decision.deniedWhy } : {}),
               ...(decision.confirmedByUser ? { confirmedByUser: true as const } : {}),
               ...(decision.updatedInput ? { updatedInput: decision.updatedInput } : {}),
               ...(decision.additionalContext ? { additionalContext: decision.additionalContext } : {}),
@@ -3460,9 +3466,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       throw err;
     });
     if (!gate.allowed) {
-      settleCall(combinedSignal.aborted ? 'cancelled' : 'error', { error: gate.deniedByUser ? DENIED_BY_YOU : gate.reason });
+      settleCall(combinedSignal.aborted ? 'cancelled' : 'error', { error: gate.deniedByUser ? deniedByYou(gate.deniedWhy) : gate.reason });
       snapshotWorkflowRunExposure(context, sess.id);
-      throw new Error(gate.deniedByUser ? `The user denied "${tool.name}".` : `Workflow tool "${tool.name}" blocked by policy: ${gate.reason}`);
+      throw new Error(gate.deniedByUser ? deniedByUser(`"${tool.name}"`, gate.deniedWhy) : `Workflow tool "${tool.name}" blocked by policy: ${gate.reason}`);
     }
     const wfToolStartedAt = Date.now();
     const called = {

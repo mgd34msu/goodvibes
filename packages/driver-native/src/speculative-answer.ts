@@ -86,8 +86,11 @@ export class AnswerAhead {
   private readonly sent = Promise.withResolvers<void>();
   private ended: Promise<void> = Promise.resolve();
 
-  /** @param onDropped gets what it has used, when no turn has taken it over */
-  constructor(private readonly onDropped: (usage: DriverTurnUsage) => void) {}
+  /**
+   * @param onDropped gets what it has used, when no turn has taken it over
+   * @param now what the message says of the moment it is sent. The turn says the same, or its request would be another one.
+   */
+  constructor(private readonly onDropped: (usage: DriverTurnUsage) => void, readonly now?: string) {}
 
   /** Settles when the request is on its way, or when none will be. */
   get isOnItsWay(): Promise<void> {

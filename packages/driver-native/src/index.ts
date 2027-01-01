@@ -323,6 +323,8 @@ export interface NativeDriverOptions extends KeySources {
   readonly modelsDevUrl?: string | undefined;
   /** What the user says models cost. */
   readonly ownPrices?: (() => readonly OwnPrice[]) | undefined;
+  /** What the agent is told with each message about the moment it is sent, such as the time. */
+  readonly aboutNow?: ((folder: string, isOwner: boolean) => string) | undefined;
   readonly cacheConfig?: CacheStrategyConfig | undefined;
   /** Whether, and for how long, a conversation is kept at its provider while nothing is sent; for as long as it pays when left out. */
   readonly cacheKeepalive?: (() => KeepaliveSettings) | undefined;
@@ -1171,6 +1173,9 @@ export class NativeAgentDriver implements AgentDriver {
       };
     };
 
+    const aboutNow = (): string | undefined => this.options.aboutNow?.(
+      sessionOpts.cwd, !isNonOwnerTurn(sessionOpts.turnInputParty, this.options.env) && !isNonOwnerTurn(sessionOpts.turnInputParty, process.env),
+    );
     const session: NativeDriverSession = {
       driverId: 'native',
       sessionId: sessionOpts.sessionId,
@@ -1210,7 +1215,8 @@ export class NativeAgentDriver implements AgentDriver {
         const wishes: ReplyWishes = callbacks.asked?.wishes ?? {};
         const keeper = new WishKeeper(wishes);
         const typed = callbacks.userText ?? prompt;
-        const told = wishes.form ? `${prompt}\n\n[${wishes.form.note}]` : prompt;
+        const now = (from?.ahead ?? callbacks.ahead)?.now ?? aboutNow();
+        const told = [now, prompt, wishes.form && `[${wishes.form.note}]`].filter(Boolean).join('\n\n');
         history.push({
           id: turnUserMessageId,
           role: 'user',
@@ -2987,7 +2993,7 @@ export class NativeAgentDriver implements AgentDriver {
         answerAhead: async (prompt: string, about: AboutTurn): Promise<AnswerAhead> => {
           if (closed) throw new Error(programClosed(PROGRAM_NAMES.native));
           if (turnInFlight) throw new Error(programBusy(PROGRAM_NAMES.native));
-          const answer = new AnswerAhead(({ costUsd = 0 }) => { sessionSpendUsd += costUsd; });
+          const answer = new AnswerAhead(({ costUsd = 0 }) => { sessionSpendUsd += costUsd; }, aboutNow());
           const twin = this.openSession({ ...sessionOpts, model: activeModel, reasoningEffort, history }, {
             ahead: answer, isModelChosen, automaticModel, isThinkingRefused, countedPerEstimated, answerOfProvider, turnOneCompleted,
             pinnedWireTools, lastToolNames, contextEdits: compactionManager.getContextEdits(), lastAnswering, answeredFor,

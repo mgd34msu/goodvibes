@@ -108,6 +108,12 @@ export async function handleDaemonRelayAndGuards(input: {
     });
   }
 
+  // Asking how the service is does not start one.
+  if (parsed.command === 'status' && parsed.subArgs.length === 0 && !parsed.standalone && !parsed.sshTarget && !options.standaloneDaemonOptions && !await runningService(dataDir)) {
+    out(parsed.output === 'text' ? 'The GoodVibes service does not run. "goodvibes" starts it by itself.\n' : `${JSON.stringify({ connected: false }, null, 2)}\n`);
+    return 0;
+  }
+
   // Fail-closed `--ssh` driver enforcement: remote SSH tool overrides only wrap NativeAgentDriver.
   if (parsed.sshTarget) {
     if (parsed.driver && parsed.driver !== 'native') {

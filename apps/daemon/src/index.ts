@@ -9,6 +9,20 @@ if (['--version', '-v', '-V', 'version'].includes(process.argv[2] ?? '')) {
   process.exit(0);
 }
 
+if (['--help', '-h', 'help'].includes(process.argv[2] ?? '')) {
+  process.stdout.write([
+    'goodvibes-daemon runs the GoodVibes service that the apps connect to. "goodvibes" starts it by itself.',
+    '',
+    '  goodvibes-daemon             Run the service in this window',
+    '  goodvibes-daemon --version   Show the version',
+    '  goodvibes-daemon --help      Show this text',
+    '',
+    'Look at, start and stop the installed service: goodvibes service status|start|stop|restart',
+    '',
+  ].join('\n'));
+  process.exit(0);
+}
+
 const { endProgram } = await import('@goodvibes/sandbox/program-end');
 const { cleanLogOutput } = await import('@goodvibes/redaction');
 cleanLogOutput(endProgram);

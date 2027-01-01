@@ -73,7 +73,7 @@ function echoingProvider(dataDir: string): Disposable & { readonly sentPrompts: 
     async fetch(req) {
       if (!req.url.endsWith('/chat/completions')) return Response.json({ data: [{ id: 'one' }] });
       const { messages } = await req.json() as { messages: Array<{ role: string; content: string }> };
-      const prompt = messages.findLast((m) => m.role === 'user')?.content ?? '';
+      const prompt = (messages.findLast((m) => m.role === 'user')?.content ?? '').replace(/^\[Now\] .*\n\n/, '');
       sentPrompts.push(prompt);
       const events = [
         { choices: [{ index: 0, delta: { content: `echo:${prompt}` } }] },

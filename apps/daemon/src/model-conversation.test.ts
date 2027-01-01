@@ -77,8 +77,9 @@ const say = async (sessionId: string, content: string, ...next: Said[]): Promise
   daemon.engine.sendMessage(sessionId, content);
   return done;
 };
+/** Without the line with the time that stands above each message. */
 const brief = (messages: readonly SentMessage[]): string[] =>
-  messages.map((m) => `${m.role}: ${m.content ?? ''}${(m.tool_calls ?? []).map((c) => ` ${c.function.name} ${c.function.arguments}`).join('')}`);
+  messages.map((m) => `${m.role}: ${(m.content ?? '').replace(/^\[Now\] .*\n\n/gm, '')}${(m.tool_calls ?? []).map((c) => ` ${c.function.name} ${c.function.arguments}`).join('')}`);
 
 describe("the conversation of GoodVibes' own model", () => {
   test('a stopped and a failed message, the calls and their output are still there after a restart', async () => {

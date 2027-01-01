@@ -61,6 +61,7 @@ import type { ProgramActivities } from './program-activity.ts';
 import { DaemonAutoUpdater } from './auto-updater.ts';
 import type { BootRollbackCoordinator } from './boot-rollback.ts';
 import { createDaemonClusterBridges } from './cluster-bridges.ts';
+import { dateAndBranch } from './date-and-branch.ts';
 import type {
   ActiveSubscriptionFlow,
   DaemonContext,
@@ -692,10 +693,6 @@ export function createDaemonDrivers(deps: {
           : value;
       },
     });
-    const cacheEnabled = sink.getSetting<boolean>('promptCache.enabled', true) !== false;
-    const extendedTtlRaw = sink.getSetting<unknown>('promptCache.extendedTtl', null);
-    const extended1hFlag = sink.getSetting<boolean>('promptCache.extended1hTtl', false) === true;
-    const stableTtl: '5m' | '1h' = extendedTtlRaw === '1h' || extended1hFlag ? '1h' : '5m';
     nativeDriver = new NativeAgentDriver({
       tools: directToolsRegistry,
       exposure,
@@ -715,7 +712,14 @@ export function createDaemonDrivers(deps: {
       contextWindowOverridesPath: dbPath !== ':memory:' ? join(dataDir, 'context-window-overrides.json') : undefined,
       modelCatalogCacheDir: dbPath !== ':memory:' ? join(dataDir, 'cache') : undefined,
       ownPrices: () => ownPrices(sink),
-      cacheConfig: { enabled: cacheEnabled, stableTtl },
+      aboutNow: (folder, isOwner) => dateAndBranch(folder, isOwner ? live.ownerProfileStore?.get()?.timezone : undefined),
+      // Read with each request, so that a change counts at once.
+      cacheConfig: {
+        get enabled() { return sink.getSetting<boolean>('promptCache.enabled', true) !== false; },
+        get stableTtl() {
+          return sink.getSetting<unknown>('promptCache.extendedTtl', null) === '1h' || sink.getSetting<boolean>('promptCache.extended1hTtl', false) === true ? '1h' : '5m';
+        },
+      },
       cacheKeepalive,
       tierModels: effectiveTierModelsProxy,
       preferDistillerCompaction: true,

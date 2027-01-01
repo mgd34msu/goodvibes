@@ -266,7 +266,9 @@ export interface SettingsModalEntry {
 /** What the service says of the decision model along with the level. */
 export interface DecisionModelState {
   readonly decisionModelAvailable?: boolean | undefined;
-  /** One is set, does not answer, and is needed at the level that counts. */
+  /** One is set and does not answer. */
+  readonly decisionModelFails?: boolean | undefined;
+  /** The level that counts acts like another one meanwhile, which is worth saying. */
   readonly fallbackActive?: boolean | undefined;
   /** The level that counts meanwhile. */
   readonly effectiveLevel?: AutonomyLevel | undefined;
@@ -276,11 +278,11 @@ export interface DecisionModelState {
 
 /** What stands beside the levels about it; nothing until the service has said it. */
 function decisionModelLine(
-  { decisionModelAvailable, fallbackActive, fallbackReason }: DecisionModelState, tokens: TuiThemeTokens,
+  { decisionModelAvailable, decisionModelFails, fallbackReason }: DecisionModelState, tokens: TuiThemeTokens,
 ): { readonly text: string; readonly fg: string; readonly bold: boolean } | undefined {
   if (decisionModelAvailable) return { text: '● The decision model decides at Medium and High.', fg: tokens.success, bold: false };
   if (!fallbackReason) return undefined;
-  return fallbackActive
+  return decisionModelFails
     ? { text: `⚠ ${fallbackReason}`, fg: tokens.warning, bold: true }
     : { text: `○ ${fallbackReason}`, fg: tokens.textMuted, bold: false };
 }

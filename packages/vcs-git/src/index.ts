@@ -924,6 +924,9 @@ export async function readBranch(cwd: string, c: VcsContainmentOptions): Promise
   return (head ? head.branch : await askGit())?.replace(/^refs\/heads\//, '') || undefined;
 }
 
+/** The same without asking Git: undefined also where only Git can say it. */
+export const branchHere = (folder: string): string | undefined => readHead(folder)?.branch?.replace(/^refs\/heads\//, '');
+
 /** The commit that is checked out in the folder. Undefined before the first one. */
 export async function readHeadCommit(cwd: string, c: VcsContainmentOptions): Promise<string | undefined> {
   const known = readHead(cwd)?.commit;

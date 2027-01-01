@@ -4,6 +4,7 @@ import { SecretInput } from './SecretInput.tsx';
 
 export const AS_TYPED = { autoCapitalize: 'off', autoCorrect: 'off', spellCheck: false } as const;
 export const COLUMN = { display: 'flex', flexDirection: 'column', gap: 4 } as const;
+export const NOTE = { color: 'var(--text-3)', fontSize: 12 } as const;
 export const WARNING = { color: 'var(--warn)', fontSize: 12 } as const;
 
 export function Field(props: { readonly label: string; readonly help?: string | undefined; readonly children: ReactNode }) {

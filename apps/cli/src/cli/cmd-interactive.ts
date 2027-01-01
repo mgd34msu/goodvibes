@@ -71,6 +71,7 @@ import type { TypedAhead } from '../tui/key-input-buffer.ts';
 import { runTypedCommand, type CommandStarter, type CommandView } from '../shell-command-runner.ts';
 import { TerminalUsageMachines } from '../usage-machines.ts';
 import { answerSoon, contextWindowOf, failureText } from '../command-failure-text.ts';
+import { commandMeant } from '../command-typos.ts';
 import { opensFullScreen, type DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import {
   runInlineReplSession,
@@ -239,7 +240,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           if (!last) throw err;
           startedThere = { id: last.projectId, path: folderOfSession(client, last.id, cwd) };
         }
-        openThere = last?.id ?? (await client.call<SessionRecord>('session.create', { ...inStartFolder(startedThere), title: 'Terminal session' })).id;
+        openThere = last?.id ?? (await client.call<SessionRecord>('session.create', inStartFolder(startedThere))).id;
       },
     });
     state.startedIn = startedThere ?? state.startedIn;
@@ -465,9 +466,6 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         const modeOverride = hooks.getModeOverride();
         const curMode = modeOfChat({ permissionMode: modeOverride ?? level.permissionMode }, chat);
         const isHigh = curMode === 'jev-decides' && (chat?.autonomyLevel ?? (modeOverride ? undefined : level.autonomyLevel)) === 'high';
-        // Medium acts like Max while no decision model answers.
-        const withoutModel = curMode === 'jev-decides' && !isHigh
-          && (await activeClient.call<{ decisionModelAvailable?: boolean }>('autonomy.get', { sessionId: curSid }).catch(() => null))?.decisionModelAvailable === false;
         const dec = await evaluateSshPolicy({
           sessionId: curSid,
           toolName: 'ssh.exec',
@@ -478,7 +476,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           command: rawCmd,
           sandboxed: false,
           typedByUser: true,
-          ...(isHigh || withoutModel || curMode === 'just-vibes' || curMode === 'yolo' ? { turnInputParty: { party: 'owner' as const } } : {}),
+          ...(isHigh || curMode === 'just-vibes' || curMode === 'yolo' ? { turnInputParty: { party: 'owner' as const } } : {}),
           rawInput: { command: rawCmd },
         });
         if (dec.action === 'deny') {
@@ -564,7 +562,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           ? await activeClient.call<ProgramCommands>('session.commands', { sessionId: curSid }).catch(() => undefined)
           : undefined;
         if (!own?.program) {
-          hooks.out(`Unknown command "/${sanitizeDisplayText(cmdName ?? '')}". /menu searches the screens and actions, and /help lists the commands.\n`);
+          const meant = cmdName === undefined ? undefined : commandMeant(cmdName.toLowerCase(), slashMap);
+          hooks.out(`Unknown command "/${sanitizeDisplayText(cmdName ?? '')}".${meant ? ` Did you mean /${meant}?` : ''} /menu searches the screens and actions, and /help lists the commands.\n`);
           return;
         }
       } else {

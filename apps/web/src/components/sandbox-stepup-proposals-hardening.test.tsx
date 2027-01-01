@@ -728,7 +728,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       'skills.proposals.list': () => ({ proposals, total: proposals.length }),
       'skills.promoteProposal': (params) => {
         proposals = proposals.filter(({ id }) => id !== params?.['proposalId']);
-        return { ok: true };
+        return { skill: { name: 'deploy-helper' } };
       },
     });
 
@@ -923,7 +923,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       'skills.promoteProposal': (_params, opts) => {
         if (!opts?.stepUpAssertion) throw makeStepUpError('skills.promoteProposal');
         isTaken = true;
-        return { ok: true };
+        return { skill: { name: 'verified-skill' } };
       },
     });
     await act(async () => {

@@ -4,7 +4,7 @@
  * plain words for the common ones.
  */
 
-import { agentNameIn, firstChars, isBackgroundCheck, isWaitForAgent, type ToolOutputInfo } from '@goodvibes/contracts';
+import { agentNameIn, firstChars, isBackgroundCheck, isWaitForAgent, type ToolActivitySummary, type ToolOutputInfo } from '@goodvibes/contracts';
 
 export type ToolGroup = 'read' | 'search' | 'check';
 
@@ -180,6 +180,10 @@ export function failedExit(detail: string): string | undefined {
   const code = /^(?:exit|Exit code) (?!0\b)(-?\d+)/.exec(detail)?.[1];
   return code && `exit ${code}`;
 }
+
+/** Whether a call did not do what it was to: it could not be made, was denied or was cut off. A command that ran and failed has run. */
+export const didNotHappen = ({ status, detail = '' }: Pick<ToolActivitySummary, 'status' | 'detail'>): boolean =>
+  status === 'cancelled' || (status === 'error' && failedExit(detail) === undefined);
 
 const HTTP_WORDS: Readonly<Record<string, string>> = {
   400: 'bad request', 401: 'not signed in', 403: 'forbidden', 404: 'not found', 408: 'timed out', 410: 'gone', 429: 'too many requests',

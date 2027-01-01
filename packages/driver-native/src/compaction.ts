@@ -1419,7 +1419,7 @@ export function extractCumulativeTrackedFiles(
                 ? parsed['filePath'].trim()
                 : '';
           if (!pathVal) continue;
-          if (name === 'write' || name === 'edit' || name === 'write_file' || name === 'edit_file' || name === 'apply_patch') {
+          if (name === 'write' || name === 'edit' || name === 'multi_edit' || name === 'write_file' || name === 'edit_file' || name === 'apply_patch') {
             modified.add(pathVal);
           } else if (name === 'read' || name === 'read_file' || name === 'view_file') {
             read.add(pathVal);

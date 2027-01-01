@@ -84,8 +84,7 @@ class ProposalScreen extends PagesScreen<Page> {
           label: 'Take it',
           decides: true,
           run: () => this.settle(proposal, 'Taking it', async () => {
-            await takeSkillProposal(this.callSkills, id);
-            return `Agents can use the skill "${name}" now`;
+            return `Agents can use the skill "${await takeSkillProposal(this.callSkills, id)}" now`;
           }),
         },
         {

@@ -55,6 +55,7 @@ import {
   mcpServerAfterCallsLine,
   parseAutonomyLevel,
   PERMISSION_MODES,
+  getAutonomyLevelSpec,
   permissionModeToAutonomyLevel,
   providerStandingLine,
   REASONING_CHOICES,
@@ -610,15 +611,15 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       summary: 'Begin a new chat in this folder',
       usage: '/new [title]',
       async run(args, ctx) {
-        const title = args.join(' ').trim() || 'New terminal chat';
+        const title = args.join(' ').trim();
         const created = await ctx.client.call<SessionRecord>('session.create', {
           ...inStartFolder({ id: ctx.projectId, startIn: ctx.startIn }),
-          title,
+          ...(title ? { title } : {}),
           ...(ctx.sshActive ? { driverId: 'native' } : {}),
         });
         ctx.setSessionId(created.id);
         ctx.refreshStatus?.();
-        ctx.write(`You are in the new chat "${sanitizeDisplayText(created.title)}" (${sanitizeDisplayText(created.id)}).\n`);
+        ctx.write(title ? `You are in the new chat "${sanitizeDisplayText(created.title)}".\n` : 'You are in a new chat. Your first message gives it its name.\n');
       },
     }),
     defineCommand({
@@ -703,7 +704,6 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (targetId === ctx.sessionId) {
           const fresh = await ctx.client.call<SessionRecord>('session.create', {
             ...inStartFolder({ id: ctx.projectId, startIn: ctx.startIn }),
-            title: 'New terminal chat',
             ...(ctx.sshActive ? { driverId: 'native' } : {}),
           });
           ctx.setSessionId(fresh.id);
@@ -991,7 +991,6 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(_args, ctx) {
         const fresh = await ctx.client.call<SessionRecord>('session.create', {
           ...inStartFolder({ id: ctx.projectId, startIn: ctx.startIn }),
-          title: 'New terminal chat',
           ...(ctx.sshActive ? { driverId: 'native' } : {}),
         });
         ctx.setSessionId(fresh.id);
@@ -1480,11 +1479,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'deny',
       category: 'permissions',
       summary: 'Deny what the agent asks for',
-      usage: '/deny <id>',
+      usage: '/deny <id> [why]',
       async run(args, ctx) {
-        const id = args[0];
-        if (!id) { ctx.write('Usage: /deny <id>\n'); return; }
-        await ctx.client.call('approval.resolve', { approvalId: id, approved: false });
+        const [id, ...words] = args;
+        if (!id) { ctx.write('Usage: /deny <id> [why]\n'); return; }
+        const reason = words.join(' ');
+        await ctx.client.call('approval.resolve', { approvalId: id, approved: false, ...(reason ? { reason } : {}) });
         ctx.write(`Denied ${sanitizeDisplayText(id)}.\n`);
       },
     }),
@@ -2474,11 +2474,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'status',
       category: 'system',
-      summary: 'Whether GoodVibes is connected, its permission mode and its program',
+      summary: 'Whether GoodVibes is connected, the autonomy of this chat and the program for new ones',
       usage: '/status',
-      run(_args, ctx) {
+      async run(_args, ctx) {
         const st = ctx.client.getState();
-        ctx.write(`Connection to the service: ${st.connection}\nPermission mode: ${st.permissionMode}\nProgram for new chats: ${nameOfProgram(st.defaultDriver)}\nChats: ${listedChats(st).length}\n`);
+        const level = await ctx.client.call<{ level: AutonomyLevel }>('autonomy.get', { sessionId: ctx.sessionId })
+          .then((now) => now.level, () => permissionModeToAutonomyLevel(st.permissionMode));
+        ctx.write(`Connection to the service: ${st.connection}\nAutonomy: ${getAutonomyLevelSpec(level).label}\nProgram for new chats: ${nameOfProgram(st.defaultDriver)}\nChats: ${listedChats(st).length}\n`);
       },
     }),
     defineCommand({

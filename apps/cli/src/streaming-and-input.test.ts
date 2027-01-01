@@ -1070,7 +1070,7 @@ describe('P2 & P3 Parity & Edge Cases', () => {
     expect(wtGridText()).not.toContain('Searched needle');
     controller!.feedInput('\x1b[1;3A');
     controller!.feedInput('\x1b[C');
-    expect(wtGridText()).toMatch(/Searched needle +cancelled/); // its agent ended before a result came
+    expect(wtGridText()).toMatch(/Search needle +cancelled/); // its agent ended before a result came
     controller!.feedInput('\x1b');
 
     // 4. P2-4: Ctrl+G followed by unbound 'z' MUST consume chord and NOT insert 'z' into composer!

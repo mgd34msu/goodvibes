@@ -44,10 +44,10 @@ export function SkillProposals({ where, client, call, state, onNotify, onError }
     setSettled(new Set());
   });
 
-  const settle = async (proposal: SkillProposal, run: () => Promise<void>, said: string): Promise<void> => {
+  const settle = async (proposal: SkillProposal, run: () => Promise<string>): Promise<void> => {
     setBusyId(proposal.id);
     try {
-      await run();
+      const said = await run();
       setSettled((before) => new Set(before).add(proposal.id));
       onNotify(said, 'success');
     } catch (err) {
@@ -96,7 +96,7 @@ export function SkillProposals({ where, client, call, state, onNotify, onError }
                   type="button"
                   className="gv-btn gv-btn-accent"
                   disabled={busyId !== undefined}
-                  onClick={() => void settle(proposal, () => takeSkillProposal(call, proposal.id), `Agents can use the skill "${proposal.name}" now.`)}
+                  onClick={() => void settle(proposal, async () => `Agents can use the skill "${await takeSkillProposal(call, proposal.id)}" now.`)}
                 >
                   <CheckCircle2 size={12} /> Take it
                 </button>
@@ -109,7 +109,8 @@ export function SkillProposals({ where, client, call, state, onNotify, onError }
                     void settle(proposal, async () => {
                       await rejectSkillProposal(call, proposal.id, reason.trim() || undefined);
                       setReason(emptied(reason));
-                    }, `Turned down "${proposal.name}".`);
+                      return `Turned down "${proposal.name}".`;
+                    });
                   }}
                 >
                   <XCircle size={12} /> Turn it down

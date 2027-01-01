@@ -3,10 +3,9 @@ import {
   isAgentGone,
   pastedSecret,
   unrefTimer,
-  type ApprovalScope,
   type EventEnvelope,
 } from '@goodvibes/contracts';
-import { approvalChoices, approvalsIn, approvedText, goOnNow, limitedLine, listedChats, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
+import { approvalsIn, goOnNow, limitedLine, listedChats, whyNotDone } from '@goodvibes/client-runtime';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
 import { programOf } from '../program-models.ts';
 import { otherMessagesText } from '../tree-and-checkpoints.ts';
@@ -25,6 +24,7 @@ import { FILES_NOT_KEPT, trackPasteFloodGuard } from './composer.ts';
 import type { ModalScreenHitTarget, ScreenFrame, TerminalEvent } from './compositor.ts';
 import { clickChannel, typeInChannel } from './channel-screen.ts';
 import { refreshDecisionModel } from './decision-model-screen.ts';
+import { isGuideWay, refreshCanAnswer, takeGuideWay } from './model-guide.ts';
 import { clickContractChange, typeInContractChange } from './contract-change.ts';
 import { insertFile, moveInFiles, pickFile } from './file-search.ts';
 import { openAbout } from './assistant-about.ts';
@@ -66,6 +66,7 @@ import { handleMailHit, searchMails } from './mail-screen.ts';
 import { tableAsRecords } from './markdown-table.ts';
 import { changeMcpField, isMcpSecret, mcpFormFields } from './mcp-form.ts';
 import { afterLeader, keyOfAction } from './modal-key-contexts.ts';
+import { answerCard, answersCard } from './approval-answer.ts';
 import { JUST_SHOWN_MS, PRESS_AGAIN_MS } from './keypress-guard.ts';
 import { openFleetScreen } from './fleet-screen.ts';
 import { browserInHeader, handBackBrowser, openBrowserView } from './agent-browser-pages.ts';
@@ -87,6 +88,7 @@ import {
   getCurrentAutonomyLevel,
   getTuiTheme,
   hydrateSessionTranscript,
+  cardBeingDenied,
   isAnswering,
   isMeantForAnother,
   isSessionScopedWorkspaceModal,
@@ -115,13 +117,6 @@ import { openMessageFile, saveMessageFile } from './message-files.ts';
 import { withBlockText } from './tool-outputs.ts';
 import { handleUsageHit } from './usage-screen.ts';
 import { TREE_KEYS_HINT, type PaintedWorkTreeBlock, type WorkTreeKeyAction } from './work-tree.ts';
-
-const APPROVAL_SCOPE_CONFIRM_MS = 5_000;
-
-/** The scope an approval key asks for; `n` asks for none. */
-function approvalKeyScope(key: string): ApprovalScope | undefined {
-  return key === 'y' ? 'once' : key === 'a' ? 'session' : key === 'w' ? 'workspace' : key === 'A' ? 'always' : undefined;
-}
 
 /** Paste what the clipboard holds: text goes wherever typing would, an image goes into the message. */
 async function pasteFromClipboard(tui: TuiSessionState, actions: TuiSessionActions): Promise<void> {
@@ -192,6 +187,10 @@ function takeWay(tui: TuiSessionState, actions: TuiSessionActions, { way, replyI
       if (tui.endedWait === replyId) tui.endedWait = undefined;
       if (!tui.closed) actions.setTransientStatus(whyNotDone('The chat still waits', err));
     });
+    return;
+  }
+  if (isGuideWay(way)) {
+    takeGuideWay(tui, actions, way);
     return;
   }
   if (way === 'retry') {
@@ -838,63 +837,13 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
           && frame.visibleApprovalId === pendingApproval.id
           && pendingApproval.id === tui.shownApprovalId
           && !pendingApproval.questions?.length
-          && (key === 'y' || key === 'a' || key === 'w' || key === 'A' || key === 'n')
+          && answersCard(pendingApproval, key)
         ) {
           if (!approvalReady) {
             actions.setTransientStatus('Click again: this question has just come up', 1500);
             return;
           }
-          const wanted = approvalKeyScope(key);
-          if (wanted && !approvalChoices(pendingApproval).includes(wanted)) {
-            actions.setTransientStatus(unofferedApprovalText(pendingApproval, wanted));
-            return;
-          }
-          if (wanted && wanted !== 'once') {
-            const targetScope = wanted;
-            const now = Date.now();
-            const curConfirm = tui.pendingApprovalScopeConfirm;
-            const sameArmed =
-              curConfirm !== null
-              && curConfirm.approvalId === pendingApproval.id
-              && curConfirm.scope === targetScope
-              && now <= curConfirm.expiresAt;
-            if (!sameArmed) {
-              tui.pendingApprovalScopeConfirm = {
-                approvalId: pendingApproval.id,
-                scope: targetScope,
-                armedAt: now,
-                expiresAt: now + APPROVAL_SCOPE_CONFIRM_MS,
-              };
-              actions.setTransientStatus(
-                `Click "${key}" again within 5s to approve ${pendingApproval.toolName} ${scopeText(targetScope)} (Esc to leave it)`,
-                APPROVAL_SCOPE_CONFIRM_MS,
-              );
-              return;
-            }
-            if (now - curConfirm.armedAt < PRESS_AGAIN_MS) {
-              return;
-            }
-          }
-          const hostGen = tui.hostGen;
-          tui.pendingApprovalScopeConfirm = null;
-          tui.resolvingApprovalIds.add(pendingApproval.id);
-          actions.renderNow();
-          void tui.client.call<{ scope?: ApprovalScope }>('approval.resolve', {
-            approvalId: pendingApproval.id,
-            approved: key !== 'n',
-            scope: wanted ?? 'once',
-          }).then((res) => {
-            if (tui.closed || tui.hostGen !== hostGen) return;
-            actions.setTransientStatus(key === 'n' ? 'Denied' : approvedText(res?.scope));
-          }).catch((err) => {
-            if (tui.closed || tui.hostGen !== hostGen) return;
-            actions.setTransientStatus(whyNotDone("Your answer didn't arrive", err));
-          }).finally(() => {
-            if (tui.hostGen === hostGen) {
-              tui.resolvingApprovalIds.delete(pendingApproval.id);
-              actions.renderNow();
-            }
-          });
+          answerCard(tui, actions, pendingApproval, key, true);
         }
         return;
       }
@@ -1136,7 +1085,13 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     if (tui.modal.kind === 'surface' && !tui.modal.surfaceLayer) {
       const { cols, rows } = tui.getSize();
       const { maxScroll } = measureSurfaceModalScroll(tui.modal.bodyLines ?? [], cols, rows);
-      if (nav === 'choose' || ev.char === 'q') {
+      const { approvalId } = tui.modal;
+      const card = approvalId === undefined ? undefined : approvalsIn(tui.client.getState().approvals, tui.activeSessionId)
+        .find(({ id }) => id === approvalId && !tui.resolvingApprovalIds.has(id));
+      if (card && !card.questions?.length && ev.char && !ev.ctrl && !ev.alt && !opts?.isBurstBatch && answersCard(card, ev.char)) {
+        actions.closeModal(null);
+        answerCard(tui, actions, card, ev.char);
+      } else if (nav === 'choose' || ev.char === 'q') {
         actions.closeModal(null);
       } else if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
         const step = ev.name === 'home' ? maxScroll : ev.name === 'pageup' ? 8 : 1;
@@ -1306,6 +1261,13 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     if (tui.pendingApprovalScopeConfirm) {
       tui.pendingApprovalScopeConfirm = null;
       actions.setTransientStatus('Left it: nothing was approved');
+      actions.renderNow();
+      return;
+    }
+    if (cardBeingDenied(tui)) {
+      tui.denialFor = undefined;
+      tui.composer.clear();
+      actions.setTransientStatus('Left it: nothing was denied');
       actions.renderNow();
       return;
     }
@@ -1497,6 +1459,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     && !clearedSelectionThisEvent
     && !exitedWorkTreeThisEvent
     && tui.composer.isEmpty()
+    && !cardBeingDenied(tui)
     && !ev.ctrl
     && !ev.shift
     && ev.name === 'd'
@@ -1518,66 +1481,14 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     && !clearedSelectionThisEvent
     && !exitedWorkTreeThisEvent
     && tui.composer.isEmpty()
+    && !cardBeingDenied(tui)
     && !ev.ctrl
     && !ev.alt
-    && (!ev.shift || exactChar === 'A')
+    && (!ev.shift || exactChar === 'A' || exactChar === 'N')
     && !pendingApproval.questions?.length
-    && (exactChar === 'y' || exactChar === 'a' || exactChar === 'w' || exactChar === 'n'
-      // A message may begin with a capital A: it is an answer only where the card offers always.
-      || (exactChar === 'A' && approvalChoices(pendingApproval).includes('always')))
+    && answersCard(pendingApproval, exactChar)
   ) {
-    const wanted = approvalKeyScope(exactChar);
-    if (wanted && !approvalChoices(pendingApproval).includes(wanted)) {
-      actions.setTransientStatus(unofferedApprovalText(pendingApproval, wanted));
-      return;
-    }
-    if (wanted && wanted !== 'once') {
-      const targetScope = wanted;
-      const curConfirm = tui.pendingApprovalScopeConfirm;
-      const sameArmed =
-        curConfirm !== null
-        && curConfirm.approvalId === pendingApproval.id
-        && curConfirm.scope === targetScope
-        && nowMs <= curConfirm.expiresAt;
-      if (!sameArmed) {
-        tui.pendingApprovalScopeConfirm = {
-          approvalId: pendingApproval.id,
-          scope: targetScope,
-          armedAt: nowMs,
-          expiresAt: nowMs + APPROVAL_SCOPE_CONFIRM_MS,
-        };
-        actions.setTransientStatus(
-          `Press "${exactChar}" again within 5s to approve ${pendingApproval.toolName} ${scopeText(targetScope)} (Esc to leave it)`,
-          APPROVAL_SCOPE_CONFIRM_MS,
-        );
-        tui.onePress.spend(PRESS_AGAIN_MS);
-        return;
-      }
-      if (nowMs - curConfirm.armedAt < PRESS_AGAIN_MS) {
-        return;
-      }
-    }
-    tui.onePress.spend();
-    tui.pendingApprovalScopeConfirm = null;
-    const hostGen = tui.hostGen;
-    tui.resolvingApprovalIds.add(pendingApproval.id);
-    actions.renderNow();
-    void tui.client.call<{ scope?: ApprovalScope }>('approval.resolve', {
-      approvalId: pendingApproval.id,
-      approved: exactChar !== 'n',
-      scope: wanted ?? 'once',
-    }).then((res) => {
-      if (tui.closed || tui.hostGen !== hostGen) return;
-      actions.setTransientStatus(exactChar === 'n' ? 'Denied' : approvedText(res?.scope));
-    }).catch((err) => {
-      if (tui.closed || tui.hostGen !== hostGen) return;
-      actions.setTransientStatus(whyNotDone("Your answer didn't arrive", err));
-    }).finally(() => {
-      if (tui.hostGen === hostGen) {
-        tui.resolvingApprovalIds.delete(pendingApproval.id);
-        actions.renderNow();
-      }
-    });
+    answerCard(tui, actions, pendingApproval, exactChar);
     return;
   }
   if (tui.pendingApprovalScopeConfirm) {
@@ -1753,6 +1664,7 @@ export function handleDaemonEvent(
   if (handleTuiSessionControlEvent(tui, actions, env.event, noteId)) return;
   // The level below the chat shows how it acts while the model fails.
   if (env.event.type === 'list.updated' && env.event.list === 'decisionModel') actions.refreshAutonomyFallback();
+  if (env.event.type === 'settings.updated' || env.event.type === 'turn.failed' || (env.event.type === 'list.updated' && env.event.list === 'models')) refreshCanAnswer(tui, actions);
 
   if (env.event.type === 'settings.updated') {
     tui.sawSettingsUpdate = true;

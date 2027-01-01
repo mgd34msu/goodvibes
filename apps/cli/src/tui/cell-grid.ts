@@ -53,7 +53,10 @@ export interface FullTable {
 }
 
 /** What can be done about a failed reply, `go-on` about a chat that waits, and `browser` and `hand-back` about the pages an agent has open. */
-export type WayOn = 'retry' | 'model' | 'sign-in' | 'connection' | 'permissions' | 'go-on' | 'browser' | 'hand-back';
+export type WayOn = 'retry' | 'model' | 'sign-in' | 'connection' | 'permissions' | 'go-on' | 'browser' | 'hand-back' | GuideWay;
+
+/** What can answer, to choose while nothing does: a program by its id, a sign-in, a key or a model on the computer. */
+export type GuideWay = `use:${string}` | 'chatgpt' | 'key' | 'local';
 
 /** On a row that is there only while something can be done about the reply. */
 export interface OfferedWay {

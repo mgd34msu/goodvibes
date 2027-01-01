@@ -417,9 +417,9 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const { nodes } = sink.getSessionTree(p.sessionId);
       const named = p.branchId?.trim();
       // Without a message it is the branch that was named, or the one the chat shows.
-      const targetLeafId = p.leafMessageId?.trim()
-        || (named ? nodes.findLast((n) => (n.branchId ?? 'main') === named)?.message.id : undefined)
-        || sink.lastMessage(p.sessionId)?.id;
+      const ofBranch = named ? nodes.findLast((n) => (n.branchId ?? 'main') === named)?.message.id : undefined;
+      if (named && !ofBranch && !p.leafMessageId?.trim()) throw new Error(`This chat has no branch "${firstChars(named, 80)}".`);
+      const targetLeafId = p.leafMessageId?.trim() || ofBranch || sink.lastMessage(p.sessionId)?.id;
       if (!targetLeafId) throw new Error('This chat has no messages yet.');
       const targetNode = nodes.find((n) => n.message.id === targetLeafId);
       if (!targetNode) throw noSuchMessage();
@@ -701,7 +701,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         }
       } else if (!targetSess) {
         const effectiveMode = policy.clampPermissionMode(
-          ov?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'ask'),
+          ov?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
         );
         const decision = await policy.evaluate({
           sessionId,
@@ -858,7 +858,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         isolateNetwork = gate.isolateNetwork === true;
       } else {
         const effectiveMode = policy.clampPermissionMode(
-          ov?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'ask'),
+          ov?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
         );
         const decision = await policy.evaluate({
           sessionId,

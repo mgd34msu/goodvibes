@@ -1149,7 +1149,8 @@ export class ExternalProtocolsHandler {
     const attachments = await attachFiles(this.daemon.dataDir, session.id, files);
     const completionId = `chatcmpl_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
     const createdSec = Math.floor(this.daemon.clockNow() / 1000);
-    const effectiveModel = model ?? session.model ?? 'goodvibes-default';
+    // A chat that is there already keeps its own model.
+    const effectiveModel = session.model ?? model ?? 'goodvibes-default';
     const wishes = openAiWishes(body);
     /** One that is not in the form that was asked for says so where programs look for it. */
     const messageOf = ({ text, wrong }: AskedAnswer, principal: AuthPrincipal): Record<string, string> => {

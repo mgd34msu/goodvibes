@@ -3,6 +3,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
 import {
+  askCanAnswer,
   isUnknownMethod,
   nameOfProgram,
   readNamesInEnvironment,
@@ -24,7 +25,7 @@ import {
   keyInEnvironmentNote,
   listedKeysNotes,
   pastedSecret,
-  PERMISSION_MODE_MEANINGS,
+  getAutonomyLevelSpec,
   scheduleTimeText,
   typedSecret,
   type DeletedKey,
@@ -32,7 +33,7 @@ import {
   type FleetNodeRecord,
   type ListedHook,
   type ListedKeys,
-  type PermissionMode,
+  type AutonomyLevel,
   type ProjectRecord,
   type ScheduleList,
   type WorkflowUse,
@@ -719,11 +720,14 @@ export async function handleExtendedSubcommand(input: {
     if (setupSub !== undefined && setupSub !== 'status') {
       return emitUsageError(`Unknown setup subcommand "${subArgs[0]}". Usage: goodvibes setup [status]`, output, out, errOut);
     }
-    let [provs, drvs, snap] = await Promise.all([
+    const readState = () => Promise.all([
       client.call<{ providers: Array<{ id: string; configured: boolean }> }>('providers.list', {}),
       client.call<{ drivers: Array<{ id: string; installed: boolean; authenticated: boolean }> }>('drivers.status', {}),
       client.call<{ permissionMode: string; defaultDriver: string }>('shell.snapshot', {}),
+      client.call<{ level: AutonomyLevel }>('autonomy.get', {}),
+      askCanAnswer((method, params) => client.call(method, params), {}),
     ]);
+    let [provs, drvs, snap, { level }, answering] = await readState();
     const interactive = Boolean(isTty && output === 'text' && (subArgs[0] ?? '').toLowerCase() !== 'status');
     if (interactive) {
       const effectiveAccessible = Boolean(accessible || process.env['TERM'] === 'dumb');
@@ -795,7 +799,7 @@ export async function handleExtendedSubcommand(input: {
           .map((d) => ({
             id: d.id,
             label: d.id === 'native' ? 'GoodVibes (recommended)' : nameOfProgram(d.id),
-            category: d.authenticated ? 'Signed in' : 'Installed',
+            category: d.id === 'native' ? (provs.providers.some((p) => p.configured) ? 'Ready' : 'Needs a key') : d.authenticated ? 'Signed in' : 'Installed',
             detail: d.id === snap.defaultDriver ? 'current' : undefined,
           }));
         const pickedDriver = await invokeSetupPicker({
@@ -811,23 +815,19 @@ export async function handleExtendedSubcommand(input: {
           await client.call('drivers.setDefault', { driverId: pickedDriver.id as DriverId });
         }
         if (!setupAborted) {
-          const pickedMode = await invokeSetupPicker({
-            title: 'GoodVibes Quick Setup (2/2) — Permission Mode',
-            items: [
-              { id: 'jev-decides', label: 'jev-decides (recommended)', category: 'Mode', detail: PERMISSION_MODE_MEANINGS['jev-decides'] },
-              { id: 'ask', label: 'ask', category: 'Mode', detail: PERMISSION_MODE_MEANINGS.ask },
-              { id: 'just-vibes', label: 'just-vibes', category: 'Mode', detail: PERMISSION_MODE_MEANINGS['just-vibes'] },
-              { id: 'plan', label: 'plan', category: 'Mode', detail: PERMISSION_MODE_MEANINGS.plan },
-            ],
+          const pickedLevel = await invokeSetupPicker({
+            title: 'GoodVibes Quick Setup (2/2) — How Much It May Do on Its Own',
+            items: (['medium', 'off', 'low', 'high', 'max'] as const).map((id) => {
+              const { label, description } = getAutonomyLevelSpec(id);
+              return { id, label: id === 'medium' ? `${label} (recommended)` : label, category: id === level ? 'Current' : 'Autonomy', detail: description };
+            }),
             out,
             accessible: effectiveAccessible,
             onAbort: () => { setupAborted = true; },
             ...(setupTheme ? { theme: setupTheme } : {}),
             ...(sharedReadLine ? { readLine: sharedReadLine } : stdin ? { stdin } : {}),
           });
-          if (!setupAborted && pickedMode && pickedMode.id !== snap.permissionMode) {
-            await client.call('permissions.setMode', { mode: pickedMode.id as PermissionMode });
-          }
+          if (!setupAborted && pickedLevel && pickedLevel.id !== level) await client.call('autonomy.set', { level: pickedLevel.id });
         }
       } finally {
         for (const signal of endSignals()) process.off(signal, onSetupAbort);
@@ -838,21 +838,18 @@ export async function handleExtendedSubcommand(input: {
       if (setupAborted) {
         return 130;
       }
-      [provs, drvs, snap] = await Promise.all([
-        client.call<{ providers: Array<{ id: string; configured: boolean }> }>('providers.list', {}),
-        client.call<{ drivers: Array<{ id: string; installed: boolean; authenticated: boolean }> }>('drivers.status', {}),
-        client.call<{ permissionMode: string; defaultDriver: string }>('shell.snapshot', {}),
-      ]);
+      [provs, drvs, snap, { level }, answering] = await readState();
     }
     const configuredProviders = provs.providers.filter((p) => p.configured).map((p) => p.id);
     const installedDrivers = drvs.drivers.filter((d) => d.installed).map((d) => d.id);
     const summary = {
       ok: true,
+      autonomyLevel: level,
       permissionMode: snap.permissionMode,
       defaultDriver: snap.defaultDriver,
       configuredProviders,
       installedDrivers,
-      nextSteps: configuredProviders.length === 0
+      nextSteps: !answering.canAnswer
         ? ['GoodVibes needs the key of a provider to answer itself, such as `goodvibes auth set OPENAI_API_KEY`. It asks for the key without showing it.']
         : ['GoodVibes is ready. Open it with `goodvibes` here, or with `goodvibes web` in the browser.'],
     };
@@ -861,7 +858,7 @@ export async function handleExtendedSubcommand(input: {
       out([
         'GoodVibes v4 Setup Check:',
         `  Answers in your chats:   ${sanitizeDisplayText(nameOfProgram(summary.defaultDriver))}`,
-        `  Permission mode:         ${sanitizeDisplayText(summary.permissionMode)}`,
+        `  Autonomy:                ${getAutonomyLevelSpec(level).label}`,
         `  Programs installed:      ${installedDrivers.map((id) => sanitizeDisplayText(nameOfProgram(id))).join(', ') || nameOfProgram('native')}`,
         `  Providers ready for use: ${configuredProviders.map(sanitizeDisplayText).join(', ') || 'none yet'}`,
         ...summary.nextSteps.map((s) => `  Next: ${s}`),

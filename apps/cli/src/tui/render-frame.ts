@@ -73,6 +73,7 @@ import {
   getTuiTheme,
   hasFarReplyOnScreen,
   hasOwnLevel,
+  cardBeingDenied,
   isAnswering,
   isTurnRunning,
   describeRunning,
@@ -865,6 +866,7 @@ function drawFrame(s: TuiSessionState): void {
       ...(contextPercent !== undefined ? { contextPercent } : {}),
       conversationTotal: shownConversationTotal(s),
       fallbackLevel: s.decisionModel.fallbackActive ? s.decisionModel.effectiveLevel : undefined,
+      isFallbackFault: s.decisionModel.fallbackActive && s.decisionModel.decisionModelFails,
       ...(files
         ? {
             throbberText: `Sending ${Math.floor((files.sentBytes / files.totalBytes) * 100)}% of ${fileSizeText(files.totalBytes)}`,
@@ -899,6 +901,7 @@ function drawFrame(s: TuiSessionState): void {
     composer: s.composer,
     ...(nextMessage && !pendingApproval ? { nextMessage: sanitizeDisplayText(nextMessage.text) } : {}),
     pendingApproval,
+    isDenying: cardBeingDenied(s) !== undefined,
     ...(pendingApproval?.questions ? { questionIndex: s.questionProgress.get(pendingApproval.id)?.length ?? 0 } : {}),
     secretPrompt: getSecretPromptRow(s),
     queued,

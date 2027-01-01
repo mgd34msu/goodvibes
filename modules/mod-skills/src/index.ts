@@ -1922,6 +1922,8 @@ export class SkillRegistry {
     readonly body: string;
     readonly reviewState?: SkillReviewState | undefined;
     readonly enabled?: boolean | undefined;
+    /** It is a new one: when another skill has its name, it gets a number behind it. */
+    readonly isNew?: boolean | undefined;
   }): DiscoveredSkill {
     return this.upsertSkillInternal(input, undefined);
   }
@@ -2045,6 +2047,7 @@ export class SkillRegistry {
       readonly body: string;
       readonly reviewState?: SkillReviewState | undefined;
       readonly enabled?: boolean | undefined;
+      readonly isNew?: boolean | undefined;
     },
     reconcileOpts:
       | {
@@ -2056,8 +2059,10 @@ export class SkillRegistry {
     this.loadFromDb();
     const fm = parseSkillFrontmatter(input.body);
     const trimmedInputName = input.name.trim();
-    const rawName = (fm.name ?? trimmedInputName).trim();
-    if (!rawName) throw new Error('Skill name cannot be empty or whitespace-only.');
+    const wantedName = (fm.name ?? trimmedInputName).trim();
+    if (!wantedName) throw new Error('Skill name cannot be empty or whitespace-only.');
+    let rawName = wantedName;
+    for (let n = 2; input.isNew && this.skills.has(sanitizeSkillId(rawName, trimmedInputName)); n += 1) rawName = `${wantedName} ${n}`;
     const id = sanitizeSkillId(rawName, trimmedInputName);
     if (!id) throw new Error('Skill name must produce a non-empty identifier.');
     const existing = this.skills.get(id);
@@ -2077,7 +2082,7 @@ export class SkillRegistry {
         );
       }
     }
-    const name = fm.name ?? input.name.trim();
+    const name = rawName;
     const description = fm.description ?? input.description?.trim() ?? `Skill ${name}`;
     const enabled = input.enabled ?? true;
     const reviewState = input.reviewState ?? 'draft';

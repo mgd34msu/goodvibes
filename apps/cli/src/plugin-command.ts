@@ -1730,11 +1730,15 @@ export async function runPluginsSlashCommand(args: readonly string[], ctx: Slash
       ctx.write(`${targetId ? loadedPluginText(res, targetId).text : reloadedPluginsLine(summarizePluginsReloadResponse(res))}\n`);
       return;
     }
-    const res = await ctx.client.call<Record<string, unknown>>('plugins.unload', targetId && targetId !== '--all' ? { id: targetId } : {});
+    if (!targetId) {
+      ctx.write('Usage: /plugins unload <id> stops one plugin, and /plugins unload --all stops all of them.\n');
+      return;
+    }
+    const res = await ctx.client.call<Record<string, unknown>>('plugins.unload', targetId === '--all' ? {} : { id: targetId });
     const unloaded = Array.isArray(res['unloaded']) ? (res['unloaded'] as unknown[]).map((v) => sanitizeDisplayText(String(v))) : [];
     await ctx.onPluginsReloaded?.();
     ctx.write(`${stoppedPluginsLine(unloaded, targetId === '--all' ? undefined : targetId)}\n`);
     return;
   }
-  ctx.write('Usage: /plugins [status|reload [<id>]|unload <id>]\n');
+  ctx.write('Usage: /plugins [status|reload [<id>]|unload <id>|unload --all]\n');
 }

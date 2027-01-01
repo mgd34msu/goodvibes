@@ -113,6 +113,9 @@ import { EnteredLines, type EnteredLine } from './input-line-queue.ts';
 import { messageFileRows } from './file-rows.ts';
 import type { FileSearch } from './file-search.ts';
 import { failedReplyRows } from './failure-card.ts';
+import { guideOfChat } from './model-guide.ts';
+import type { CanAnswer } from '@goodvibes/client-runtime';
+import { NO_MODEL_YET } from '@goodvibes/contracts';
 import { bringNear, farReply, FarReply, hasProblem, placeReplies, SCREENS_AROUND, type FarLook } from './offscreen-replies.ts';
 import type { FoundInMessages } from './session-list.ts';
 import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts';
@@ -859,6 +862,8 @@ export interface TuiSessionState extends KeptChats {
   slashSelectionMoved: boolean;
   /** As the service last said it; empty until then. */
   decisionModel: DecisionModelState;
+  /** Whether GoodVibes' own agent has a model to answer with; undefined until the service has said it. */
+  canAnswer: CanAnswer | undefined;
   gitDirty: boolean;
   lastSlashQuery: string;
   turnStartedAt: number | null;
@@ -896,6 +901,8 @@ export interface TuiSessionState extends KeptChats {
     readonly armedAt: number;
     readonly expiresAt: number;
   } | null;
+  /** The card that is being denied with a reason: the line typed now is that. */
+  denialFor: string | undefined;
   /** The question that a typed line answers now, since when it can be read, and whether something else was being written when it came up. */
   asked: { readonly id: string; at: number; wasWriting: boolean } | undefined;
   /** The window that was drawn last, or its title. */
@@ -1207,6 +1214,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     slashCompletionIndex: 0,
     slashSelectionMoved: false,
     decisionModel: {},
+    canAnswer: undefined,
     gitDirty: false,
     lastSlashQuery: '',
     turnStartedAt: null,
@@ -1233,6 +1241,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     shownApprovalId: undefined,
     shownApprovalAt: 0,
     pendingApprovalScopeConfirm: null,
+    denialFor: undefined,
     asked: undefined,
     shownWindow: null,
     shownPluginQuestion: undefined,
@@ -1287,6 +1296,13 @@ export function openQuestionCard(s: TuiSessionState): ApprovalRecord | undefined
   return shown?.questions?.length ? shown : undefined;
 }
 
+/** The card that is being denied with a reason, which is typed now. */
+export function cardBeingDenied(s: TuiSessionState): ApprovalRecord | undefined {
+  if (s.denialFor === undefined) return undefined;
+  const shown = approvalsIn(s.client.getState().approvals, s.activeSessionId).find((a) => !s.resolvingApprovalIds.has(a.id));
+  return shown?.id === s.denialFor ? shown : undefined;
+}
+
 /** The questions of plugins, of which the first is answered now. None while an answer is on its way: the next one stands here after it. */
 export function pluginQuestions(s: TuiSessionState): readonly PluginQuestion[] {
   return s.isPluginAnswerOnTheWay ? [] : s.client.getState().pluginScreen?.questions ?? [];
@@ -1300,7 +1316,7 @@ export function showPluginQuestion(s: TuiSessionState): void {
 
 /** Whether what is typed now is an answer. It goes out as it is, also when it begins like a command. */
 export function isAnswering(s: TuiSessionState): boolean {
-  return pluginQuestions(s).length > 0 || openQuestionCard(s) !== undefined;
+  return pluginQuestions(s).length > 0 || openQuestionCard(s) !== undefined || cardBeingDenied(s) !== undefined;
 }
 
 /** To be called when another window may have come up. */
@@ -1320,8 +1336,12 @@ export function noteAsked(s: TuiSessionState): void {
     if (shown && s.asked?.id === shown.promptId && !s.asked.wasWriting) s.isAnswerLeft = true;
     showPluginQuestion(s);
   }
+  if (s.denialFor !== undefined && !cardBeingDenied(s)) {
+    s.denialFor = undefined;
+    s.isAnswerLeft = true;
+  }
   if (s.composer.isEmpty()) s.isAnswerLeft = false;
-  const id = pluginQuestions(s)[0]?.promptId ?? openQuestionCard(s)?.id;
+  const id = pluginQuestions(s)[0]?.promptId ?? openQuestionCard(s)?.id ?? cardBeingDenied(s)?.id;
   if (id !== s.asked?.id) s.asked = id === undefined ? undefined : { id, at: Infinity, wasWriting: !s.composer.isEmpty() };
   if (!s.asked) return;
   if (isCovered) s.asked.at = Infinity;
@@ -2287,7 +2307,11 @@ function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows:
   const focusKey = keyOfAction(s.keybindings, 'work-tree.focus', `${ALT_KEY}+Up`);
   const toBrowser = browserStepRows(s, offeredLook);
   const inBrowser = toBrowser.length > 0 ? lastInBrowser(s.transcriptBlocks) : undefined;
-  const wayOn = [...(inBrowser ? [] : toBrowser), ...waitRows(s, offeredLook, focusKey), ...browserRows(s, offeredLook, focusKey)];
+  const guide = guideOfChat(s, {
+    failed: failedReply === undefined ? undefined : activeMessages(s).find(({ id }) => id === failedReply),
+    isEmpty: s.transcriptBlocks.length === 0 && s.transcriptLines.length === 0,
+  }, offeredLook, focusKey);
+  const wayOn = [...(inBrowser ? [] : toBrowser), ...waitRows(s, offeredLook, focusKey), ...browserRows(s, offeredLook, focusKey), ...guide];
   const canSelect = (row: TranscriptRow): row is Line =>
     isLine(row) && (row[0]?.opens ?? row[0]?.folds ?? row[0]?.offers?.way ?? row[0]?.file ?? row[0]?.about) !== undefined;
   const mayHaveLinks = (row: TranscriptRow): boolean => (isRowGroup(row) ? row.links().length > 0 || row.hidesLinks() : canSelect(row));
@@ -2603,7 +2627,8 @@ function drawReplyEnd(s: TuiSessionState, { endOf, end: { usage, word, error } }
   return [
     ...(usage && s.showUsage ? [ansiWrap(theme.muted, `[usage: ${usage.inputTokens} in / ${usage.outputTokens} out${cost ? ` · ${cost}` : ''}]`)] : []),
     ...(word === 'cancelled' || word === 'cut off' ? [ansiWrap(theme.warning, word === 'cancelled' ? '[Stopped]' : '[Cut off]')] : []),
-    ...(word === 'failed' && error ? failedRows(error) : ['']),
+    // What can be done about that stands at the end of the chat.
+    ...(word === 'failed' && error === NO_MODEL_YET ? ['', `  ${ansiWrap(theme.muted, 'Nothing could answer this yet.')}`, ''] : word === 'failed' && error ? failedRows(error) : ['']),
   ];
 }
 

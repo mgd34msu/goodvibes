@@ -93,6 +93,7 @@ export interface SkillPromoterTarget {
     readonly body: string;
     readonly enabled?: boolean | undefined;
     readonly reviewState?: 'draft' | 'approved' | 'rejected' | undefined;
+    readonly isNew?: boolean | undefined;
   }): { readonly id: string; readonly name: string; readonly reviewState: string; readonly enabled: boolean };
   setGovernance(
     id: string,
@@ -353,6 +354,7 @@ export class SkillAutoCurator {
           body: finalBody,
           enabled: wantApproved,
           reviewState: wantApproved ? 'approved' : 'draft',
+          isNew: true,
         });
 
         this.db.query(
@@ -390,6 +392,7 @@ export class SkillAutoCurator {
       body: finalBody,
       enabled: wantApproved,
       reviewState: wantApproved ? 'approved' : 'draft',
+      isNew: true,
     });
 
     const updated: SkillProposalRecord = {

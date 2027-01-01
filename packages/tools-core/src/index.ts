@@ -1228,9 +1228,10 @@ export function createBuiltinCoreTools(options?: {
         };
       }
       if (res.exitCode !== 0 || res.timedOut) {
-        const netHint = containment.isolateNetwork
+        // Who asked for it only has to leave it out, unless the session has no network anyway.
+        const netHint = !containment.isolateNetwork ? '' : resolveToolContainment(ctx, {}).isolateNetwork
           ? ` [Network isolated: this command ran offline because network isolation is active. Ask the owner to approve once with network, or widen the session security posture to allow network persistently.]`
-          : '';
+          : ' [It ran without network, as you asked with isolateNetwork.]';
         return {
           ok: false,
           output: rendered,

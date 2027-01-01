@@ -241,8 +241,8 @@ export async function askWorkspaceTrust(input: {
   if (!parsed.quiet) {
     out(
       trusted
-        ? `GoodVibes trusts ${sanitizeDisplayText(folder)} now: its skills are on, and its Git hooks run when you commit.\n`
-        : `GoodVibes doesn't trust ${sanitizeDisplayText(folder)}: its skills stay off, and its Git hooks don't run.\n`,
+        ? `GoodVibes trusts ${sanitizeDisplayText(folder)} now: its AGENTS.md or CLAUDE.md is read, its skills are on, and its Git hooks run when you commit.\n`
+        : `GoodVibes doesn't trust ${sanitizeDisplayText(folder)}: its AGENTS.md or CLAUDE.md isn't read, its skills stay off, and its Git hooks don't run.\n`,
     );
   }
   return inputStream.readableEnded ? { exitCode: 0 } : { isRefused: !trusted };

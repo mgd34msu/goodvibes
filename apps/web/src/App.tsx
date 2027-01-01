@@ -945,8 +945,8 @@ export function App() {
       setWorkspaceTrustChanges((count) => count + 1);
       notify(
         trusted
-          ? `GoodVibes trusts ${path} now: its skills are on, and its Git hooks run when you commit`
-          : `GoodVibes doesn't trust ${path}: its skills stay off, and its Git hooks don't run`,
+          ? `GoodVibes trusts ${path} now: its AGENTS.md or CLAUDE.md is read, its skills are on, and its Git hooks run when you commit`
+          : `GoodVibes doesn't trust ${path}: its AGENTS.md or CLAUDE.md isn't read, its skills stay off, and its Git hooks don't run`,
         trusted ? 'success' : 'info',
       );
     } catch (err) {
@@ -1620,7 +1620,7 @@ export function App() {
             >
               <span>
                 <strong>Do you trust the folder {workspaceTrustPrompt.path}?</strong>{' '}
-                Until you do, its skills stay off and its Git hooks don't run.
+                Until you do, its AGENTS.md or CLAUDE.md isn't read, its skills stay off and its Git hooks don't run.
               </span>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                 <button

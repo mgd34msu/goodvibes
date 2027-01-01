@@ -228,13 +228,13 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
       {
         id: 'trust',
         name: 'trust [folder]',
-        does: 'Trust a folder: its skills are on then, and its Git hooks run when you commit',
+        does: 'Trust a folder: its AGENTS.md or CLAUDE.md is read then, its skills are on, and its Git hooks run when you commit',
         usage: ['goodvibes trust [folder]                    Without a folder, the one you are in'],
       },
       {
         id: 'untrust',
         name: 'untrust [folder]',
-        does: 'Trust a folder no more: its skills and its Git hooks stay off',
+        does: 'Trust a folder no more: its AGENTS.md or CLAUDE.md isn\'t read, and its skills and its Git hooks stay off',
         usage: ['goodvibes untrust [folder]                  Without a folder, the one you are in'],
       },
       {

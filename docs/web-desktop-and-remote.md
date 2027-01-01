@@ -95,7 +95,7 @@ For hearing live, GoodVibes sends `session.update` with `turn_detection` (`serve
 
 ### Packaged Desktop Install Images
 
-GitHub Releases ship signed-checksum packaged Tauri v2 desktop install images alongside the CLI/daemon `.tar.gz` archives:
+GitHub Releases ship packaged Tauri v2 desktop install images alongside the CLI/daemon `.tar.gz` archives. `SHA256SUMS.txt` has the SHA-256 checksum of each of them. Releases have no signature.
 
 | Platform | Release Asset(s) |
 | --- | --- |

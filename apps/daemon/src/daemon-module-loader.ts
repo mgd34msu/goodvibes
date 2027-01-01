@@ -25,6 +25,7 @@ import type { CardMaterialRedactor } from '@goodvibes/redaction';
 import type { RelayReachabilityController, RemoteAccessService } from '@goodvibes/mod-remote-access';
 import {
   notInManagedPolicy,
+  pluginsAllowedByManagedPolicy,
   stripCalibratedBands,
   type ExposureTracker,
   type ManagedPolicy,
@@ -109,7 +110,7 @@ import type { PreviewGates } from './preview-gates.ts';
 import { folderInWorktree } from './moved-project-folders.ts';
 import { PurchaseChats } from './purchase-chats.ts';
 import { createPurchaseHost } from './purchase-host.ts';
-import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
+import { isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
 import { registerAgentModelRpcs } from './rpc-agent-models.ts';
 import { registerAllowedOriginRpcs } from './rpc-allowed-origins.ts';
@@ -149,7 +150,7 @@ export function assertManagedPolicyAllowsOptInModule(
   }
   if (thirdPartyOptInIds.has(moduleId)) {
     if (!allowThirdPartyPlugins) throw new Error(notInManagedPolicy(managedPolicy, 'any plugins'));
-    const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
+    const allowedPlugins = pluginsAllowedByManagedPolicy(managedPolicy);
     if (!isPluginAllowedByAllowlist(moduleId, allowedPlugins)) {
       throw new Error(notInManagedPolicy(managedPolicy, `the plugin "${moduleId}"`));
     }
@@ -1579,7 +1580,7 @@ interface EnabledModulesDeps {
 /** The modules the user has enabled, without those an active OS-native ManagedPolicy prohibits. */
 function enabledOptInEntries(deps: EnabledModulesDeps): OptInModuleEntry[] {
   const { managedPolicy, allowThirdPartyPlugins, optInMap, thirdPartyOptInIds, getEnabledModules } = deps;
-  const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
+  const allowedPlugins = pluginsAllowedByManagedPolicy(managedPolicy);
   return getEnabledModules().flatMap((modId) => {
     if (modId === 'mod-browser' && managedPolicy?.limits?.allowLocalBrowser === false) return [];
     if (REMOTE_ACCESS_OPT_IN_MODULES.has(modId) && managedPolicy?.limits?.allowRemoteAccess === false) return [];

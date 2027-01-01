@@ -56,6 +56,7 @@ import {
   loadAllActiveCalibrationRecords,
   loadManagedPolicy,
   notInManagedPolicy,
+  pluginsAllowedByManagedPolicy,
   parseManagedPolicyObject,
   PolicyGate,
   stripCalibratedBands,
@@ -247,7 +248,6 @@ import { refusedByHook, refusedByPlugin } from './hook-refusal.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { LISTS_OF_SETTINGS } from './remote-origins.ts';
 import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
-import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
 import { carryHomeAssistantAddress } from './transactional-key-save.ts';
 import { keepLargeFiles, SMALL_FILE_CHARS } from './tool-output-files.ts';
@@ -1133,7 +1133,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       tell: (event) => auth.broadcastCustomEvent(event, { adminOnly: true }),
     });
-    const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
+    const allowedPlugins = pluginsAllowedByManagedPolicy(managedPolicy);
     const pluginHost = new DaemonPluginHost({
       dataDir,
       tools,

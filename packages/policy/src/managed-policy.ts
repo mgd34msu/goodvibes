@@ -55,6 +55,17 @@ export const ManagedPolicyLimitsSchema = z
   })
   .strict();
 
+/** What a policy can lock. Any other name makes the file invalid, as nothing would hold to it. */
+const ManagedPolicyLockedSettingsSchema = z
+  .object({
+    'plugins.allowed': z.array(z.string().trim().min(1)).optional(),
+    /** Another name for `plugins.allowed`. */
+    'plugins.allowlist': z.array(z.string().trim().min(1)).optional(),
+    'plugins.catalog.requireSigned': z.boolean().optional(),
+    'plugins.catalog.trustedPublisherFingerprints': z.array(z.string().trim().min(1)).optional(),
+  })
+  .strict();
+
 export const ManagedPolicySchema = z
   .object({
     schemaVersion: z.literal(1),
@@ -73,7 +84,7 @@ export const ManagedPolicySchema = z
       .optional(),
     allowedAcpAgents: z.array(z.string().trim().min(1)).optional(),
     limits: ManagedPolicyLimitsSchema.optional(),
-    lockedSettings: z.record(z.string(), z.unknown()).optional(),
+    lockedSettings: ManagedPolicyLockedSettingsSchema.optional(),
   })
   .strict();
 
@@ -524,6 +535,10 @@ export function parseManagedPolicyObject(raw: unknown, sourcePath?: string): Man
   if (!parsed.success) {
     const issues = parsed.error.issues
       .map((issue) => {
+        if (issue.code === 'unrecognized_keys' && issue.path[0] === 'lockedSettings') {
+          const names = (list: readonly string[]): string => list.map((name) => `"${name}"`).join(', ');
+          return `lockedSettings: ${names(issue.keys)} can't be locked, only ${names(Object.keys(ManagedPolicyLockedSettingsSchema.shape))}`;
+        }
         const path = issue.path.length > 0 ? issue.path.join('.') : '<root>';
         return `${path}: ${issue.message}`;
       })
@@ -703,6 +718,10 @@ export function applyManagedPolicyToAutonomyLevel(
 /** Why something isn't done where the managed policy rules it out, in the same words everywhere. */
 export const notInManagedPolicy = (policy: ManagedPolicy | null | undefined, what: string): string =>
   `The managed policy of this computer${policy ? ` (${policy.organization})` : ''} does not allow ${what}.`;
+
+/** The plugins it allows, each by its ID or as `kind:ID`. Undefined when it names none, so that every plugin is allowed. */
+export const pluginsAllowedByManagedPolicy = (policy: ManagedPolicy | null | undefined): readonly string[] | undefined =>
+  policy?.lockedSettings?.['plugins.allowed'] ?? policy?.lockedSettings?.['plugins.allowlist'];
 
 /** Check whether `driverId` is permitted by `policy.limits.allowedDrivers` (returns `true` if unrestricted). */
 export function isDriverAllowedByManagedPolicy(

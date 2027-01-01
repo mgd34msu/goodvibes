@@ -2,7 +2,7 @@ import { existsSync, lstatSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import { StoppedError, type ModuleContext } from '@goodvibes/contracts';
-import { notInManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
+import { notInManagedPolicy, pluginsAllowedByManagedPolicy } from '@goodvibes/policy';
 import { doInSteps } from '@goodvibes/sandbox';
 import {
   archivedSignatureInSteps,
@@ -56,35 +56,6 @@ function splitQualifiedPluginId(rawId: string): { readonly kind?: BundleKind | u
     }
   }
   return { bareId: trimmed };
-}
-
-/**
- * Extract enterprise managed-policy plugin allowlist from
- * `managedPolicy.lockedSettings['plugins.allowed']` (or alias `'plugins.allowlist'`).
- * Returns `undefined` when no allowlist is configured, or a normalized string array
- * (failing closed to `[]` if locked to a non-array value).
- */
-export function extractManagedAllowedPlugins(
-  managedPolicy: ManagedPolicy | null | undefined,
-): readonly string[] | undefined {
-  const locked = managedPolicy?.lockedSettings;
-  if (!locked) return undefined;
-  const raw = Object.hasOwn(locked, 'plugins.allowed')
-    ? locked['plugins.allowed']
-    : Object.hasOwn(locked, 'plugins.allowlist')
-      ? locked['plugins.allowlist']
-      : undefined;
-  if (raw === undefined) return undefined;
-  if (!Array.isArray(raw)) {
-    return [];
-  }
-  const normalized: string[] = [];
-  for (const item of raw) {
-    if (typeof item !== 'string') continue;
-    const trimmed = item.trim();
-    if (trimmed.length > 0) normalized.push(trimmed);
-  }
-  return normalized;
 }
 
 /**
@@ -170,30 +141,6 @@ export function sanitizeRenderedPanelForRpc(rendered: PluginPanelRenderResult, t
   };
 }
 
-function readLockedStringArraySetting(
-  managedPolicy: ManagedPolicy | null,
-  key: string,
-): readonly string[] | undefined {
-  const locked = managedPolicy?.lockedSettings;
-  if (!locked || !Object.hasOwn(locked, key)) return undefined;
-  const raw = locked[key];
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .filter((v): v is string => typeof v === 'string')
-    .map((v) => v.trim())
-    .filter((v) => v.length > 0);
-}
-
-function readLockedBooleanSetting(
-  managedPolicy: ManagedPolicy | null,
-  key: string,
-): boolean | undefined {
-  const locked = managedPolicy?.lockedSettings;
-  if (!locked || !Object.hasOwn(locked, key)) return undefined;
-  const raw = locked[key];
-  return typeof raw === 'boolean' ? raw : undefined;
-}
-
 function resolveInstalledBundleMatch(
   ecosystemDir: string,
   rawId: string,
@@ -235,7 +182,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
     }
     return new PluginTrustStore(join(daemon.dataDir, 'plugin-trust.json'));
   };
-  const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
+  const allowedPlugins = pluginsAllowedByManagedPolicy(managedPolicy);
 
   const assertThirdPartyPolicyAllows = (pluginId?: string, kind?: string): void => {
     if (!allowThirdPartyPlugins || managedPolicy?.limits?.allowThirdPartyPlugins === false) {
@@ -253,13 +200,10 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
     readonly requireSigned: boolean;
     readonly trustedPublisherFingerprints?: readonly string[] | undefined;
   } => {
-    const lockedRequireSigned = readLockedBooleanSetting(managedPolicy, 'plugins.catalog.requireSigned');
-    const requireSigned = lockedRequireSigned === true ? true : Boolean(opts?.requireSigned);
+    const locked = managedPolicy?.lockedSettings;
+    const requireSigned = locked?.['plugins.catalog.requireSigned'] === true || Boolean(opts?.requireSigned);
 
-    const lockedFingerprints = readLockedStringArraySetting(
-      managedPolicy,
-      'plugins.catalog.trustedPublisherFingerprints',
-    );
+    const lockedFingerprints = locked?.['plugins.catalog.trustedPublisherFingerprints'];
     if (lockedFingerprints !== undefined) {
       return { requireSigned, trustedPublisherFingerprints: lockedFingerprints };
     }

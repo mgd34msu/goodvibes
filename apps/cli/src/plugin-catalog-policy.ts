@@ -149,13 +149,7 @@ export function verifyCliMarketplaceCatalog(input: {
   const lockedRequireSigned = lockedSettings?.['plugins.catalog.requireSigned'] === true;
   const requireSigned = lockedRequireSigned ? true : requireSignedFlag.value;
 
-  const rawLockedFps = lockedSettings?.['plugins.catalog.trustedPublisherFingerprints'];
-  const lockedFingerprints = Array.isArray(rawLockedFps)
-    ? rawLockedFps
-        .filter((v): v is string => typeof v === 'string')
-        .map((v) => v.trim())
-        .filter((v) => v.length > 0)
-    : undefined;
+  const lockedFingerprints = lockedSettings?.['plugins.catalog.trustedPublisherFingerprints'];
   const cliFingerprints = readAllFlagValues(flagArgs, '--trusted-publisher', valueFlags);
   const trustedPublisherFingerprints =
     lockedFingerprints !== undefined

@@ -8,19 +8,22 @@ type Shown = Pick<TuiSessionActions, 'renderNow' | 'setTransientStatus'>;
 
 const ASKED_AGAIN_MS = 5_000;
 
-/** How long the answer of a key holds. The keys that deny have none. */
-const SCOPE_OF_KEY: Readonly<Partial<Record<string, ApprovalScope>>> = { y: 'once', a: 'session', w: 'workspace', A: 'always' };
+/** How long the answer of a key holds. The keys that deny have none. With `o` the command gets the network for this one run. */
+export const SCOPE_OF_KEY: Readonly<Partial<Record<string, ApprovalScope>>> = { y: 'once', o: 'once', a: 'session', w: 'workspace', A: 'always' };
 
-/** Whether a key answers this card. A message may begin with a capital: that is an answer only where the card offers it. */
+/** Whether a key answers this card. A message may begin with a capital or an `o`: that is an answer only where the card offers it. */
 export const answersCard = (card: ApprovalRecord, key: string): boolean =>
-  (key === 'A' ? approvalChoices(card).includes('always') : key === 'N' ? card.takesWhy !== undefined : key === 'n' || key in SCOPE_OF_KEY);
+  (key === 'A' ? approvalChoices(card).includes('always') : key === 'o' ? card.networkIsolated === true : key === 'N' ? card.takesWhy !== undefined : key === 'n' || Object.hasOwn(SCOPE_OF_KEY, key));
+
+/** Whether a line that was entered answers it. There is no answer with a reason in that way. */
+export const lineAnswersCard = (card: ApprovalRecord, line: string): boolean => line !== 'N' && answersCard(card, line);
 
 /** Sends the answer; false when it didn't arrive. */
 export async function sendCardAnswer(
   tui: TuiSessionState,
   { renderNow, setTransientStatus }: Shown,
   card: ApprovalRecord,
-  answer: { readonly approved: boolean; readonly scope?: ApprovalScope | undefined; readonly reason?: string | undefined },
+  answer: { readonly approved: boolean; readonly scope?: ApprovalScope | undefined; readonly isOnline?: boolean | undefined; readonly reason?: string | undefined },
 ): Promise<boolean> {
   const { hostGen } = tui;
   const isOfOther = card.id === tui.openedCardId;
@@ -30,9 +33,11 @@ export async function sendCardAnswer(
   tui.resolvingApprovalIds.add(card.id);
   renderNow();
   try {
-    const { approved, scope = 'once', reason } = answer;
-    const res = await tui.client.call<{ scope?: ApprovalScope }>('approval.resolve', { approvalId: card.id, approved, scope, ...(reason ? { reason } : {}) });
-    if (!isLeft()) setTransientStatus(approved ? approvedText(res?.scope, isOfOther) : reason ? 'Denied, and the agent reads why' : 'Denied');
+    const { approved, scope = 'once', isOnline = false, reason } = answer;
+    const res = await tui.client.call<{ scope?: ApprovalScope }>('approval.resolve', {
+      approvalId: card.id, approved, scope, ...(isOnline ? { allowNetworkOnce: true } : {}), ...(reason ? { reason } : {}),
+    });
+    if (!isLeft()) setTransientStatus(approved ? approvedText(res?.scope, isOfOther, isOnline) : reason ? 'Denied, and the agent reads why' : 'Denied');
     return true;
   } catch (err) {
     if (!isLeft()) setTransientStatus(whyNotDone("Your answer didn't arrive", err));
@@ -73,5 +78,5 @@ export function answerCard(tui: TuiSessionState, actions: Shown, card: ApprovalR
     actions.renderNow();
     return;
   }
-  void sendCardAnswer(tui, actions, card, { approved: key !== 'n', scope: wanted });
+  void sendCardAnswer(tui, actions, card, { approved: key !== 'n', scope: wanted, isOnline: key === 'o' });
 }

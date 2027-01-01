@@ -1245,7 +1245,7 @@ export function createBuiltinCoreTools(options?: {
       if (res.exitCode !== 0 || res.timedOut) {
         // Who asked for it only has to leave it out, unless the decision model keeps the command off the network anyway.
         const netHint = !containment.isolateNetwork ? '' : resolveToolContainment(ctx, {}).isolateNetwork
-          ? ' [It ran without the network, because the decision model was sure that it needs none. If that is why it failed, tell the user: it gets the network at the autonomy level High, or at any level with a saved rule that allows this command.]'
+          ? ' [It ran without the network, because the decision model was sure that it needs none. If that is why it failed, tell the user: it gets the network at the autonomy level High, at any level with a saved rule that allows this command, or when they approve it online on its card, if one comes.]'
           : ' [It ran without the network, as you asked with isolateNetwork.]';
         return {
           ok: false,

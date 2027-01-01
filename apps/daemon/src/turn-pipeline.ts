@@ -1369,7 +1369,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           ? `You are GoodVibes, an autonomous coding and operations assistant running on ${process.platform}/${process.arch}.`
           : `You work in GoodVibes, on ${process.platform}/${process.arch}.`,
         `Workspace root: ${cwd}`,
-        'Tool guidance: inspect files with `read` (use startLine/endLine for large files) or `grep`/`glob` before editing; prefer targeted `edit`/`multi_edit` over full rewrites; verify changes with `exec` tests/builds; use `delegate` + `delegate_wait` for parallel sub-tasks, `delegate_manage` to see how far they are, to tell them something or to stop them, and `delegate_bring` to bring in the work of one that has a copy of the project.',
+        'Tool guidance: inspect files with `read` (use startLine/endLine for large files) or `grep`/`glob` before editing; prefer targeted `edit`/`multi_edit` over full rewrites; verify changes with `exec` tests/builds; use `delegate` + `delegate_wait` for parallel sub-tasks, `delegate_manage` to see how far they are, to tell them something or to stop them, and `delegate_bring` to bring in the work of an agent that has a copy of the project.',
         'The user can write to you while you work. What you have running then, such as a command or the wait for an agent, goes on beside the conversation, and you get its result once it is there. '
           + 'So don\'t put off long work for the sake of the conversation, or the conversation for the sake of the work: say in a sentence what you begin, answer when the user writes, and tell them when something turns out that matters to them.',
         DELETE_BY_FULL_PATH,

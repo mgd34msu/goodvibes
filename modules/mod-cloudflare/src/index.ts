@@ -80,9 +80,10 @@ export class CloudflareService {
     return client;
   }
 
+  /** Cloudflare keeps the deleted ones, and lists them too unless it is told not to. */
   async listTunnels(accountId: string): Promise<CloudflareTunnelRecord[]> {
     const client = await this.getApiClient({ accountId });
-    return client.listTunnels(accountId);
+    return client.listTunnels(accountId, { isDeleted: false });
   }
 
   async createTunnel(input: { readonly accountId: string; readonly name: string }): Promise<CloudflareTunnelRecord> {

@@ -279,9 +279,16 @@ EOF
   trap 'exit 130' INT
   trap 'exit 143' TERM HUP
 
+  # In one folder the programs are the commands already.
+  SAME_FOLDER=0
+  if [ "$(CDPATH='' cd "$INSTALL_DIR" && pwd -P)" = "$(CDPATH='' cd "$BIN_DIR" && pwd -P)" ]; then
+    SAME_FOLDER=1
+  fi
   for bin_name in goodvibes goodvibes-agent goodvibes-daemon; do
     tmp_link="${BIN_DIR}/${bin_name}.link.$$"
-    if ! ln -sf "${INSTALL_DIR}/${bin_name}" "$tmp_link" || ! mv -f "$tmp_link" "${BIN_DIR}/${bin_name}"; then
+    if [ "$SAME_FOLDER" -eq 1 ]; then
+      :
+    elif ! ln -sf "${INSTALL_DIR}/${bin_name}" "$tmp_link" || ! mv -f "$tmp_link" "${BIN_DIR}/${bin_name}"; then
       echo "GoodVibes ${NEW_VERSION} is installed in ${INSTALL_DIR}, but its commands could not be put into ${BIN_DIR}, for the reason above. Once that is put right, run the installer again." >&2
       exit 1
     fi

@@ -1,6 +1,6 @@
 /** What GoodVibes is connected to, and from where it is reached: a page for each. */
 import { Suspense, useEffect, useState } from 'react';
-import { Blocks, Clock, Globe,KeyRound, MessageSquare, Plug, Power, Radio, Server, Smartphone } from 'lucide-react';
+import { Blocks, Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, Smartphone } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { useAskedTab } from '../lib/use-navigation-target.ts';
 import { lazy } from '../lib/lazy-part.ts';

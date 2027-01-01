@@ -658,7 +658,7 @@ function pluginSaid({ message, result }: Record<string, unknown>): string | unde
   return said === undefined ? undefined : sanitizeDisplayText(said.trim());
 }
 
-/** The text field that takes what is typed. */
+/** Changes the text field that takes what is typed, if it is one that is selected. */
 function changeText(actions: Pick<TuiSessionActions, 'renderNow'>, wm: PanelsModal, change: (text: string) => string): boolean {
   const name = selectedTextField(wm.renderedPanel, wm.selectedActionIndex);
   if (name === undefined) return false;

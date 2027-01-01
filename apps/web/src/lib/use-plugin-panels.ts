@@ -139,7 +139,7 @@ export function usePluginPanels(input: {
   const isThere = known.some((panel) => panelKeyOf(panel) === wantedKey);
   const first = inOrder[0];
   const openKey = isThere || !first ? wantedKey : panelKeyOf(first);
-  const inPlace =(key: string): string => panelInPlace(place, key);
+  const inPlace = (key: string): string => panelInPlace(place, key);
   const shown = inPlace(openKey);
 
   /** What is on the screen now. Every answer is held against it. */

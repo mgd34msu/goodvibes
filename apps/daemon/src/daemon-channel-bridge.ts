@@ -405,12 +405,6 @@ export function createDaemonChannelBridge(deps: {
     }
     const repo = `${target.owner}/${target.repo}`;
     const title = `CI failure: ${repo}@${target.ref}`;
-    let project: ProjectRecord | undefined;
-    try {
-      project = resolveTargetProject(target.projectId, `handle CI failure for ${repo}`);
-    } catch {
-      project = undefined;
-    }
     const checkDetails = checks.length > 0 ? (live.optInRuntimes.ciWatch?.formatFailingCheckSummary(checks) ?? '') : '';
     const rawSummary = checkDetails || [target.failingChecks.join(', ') || 'CI check failed', target.lastJobLogExcerpt].filter(Boolean).join('\n\n');
     const push = (body: string): boolean => {
@@ -435,6 +429,9 @@ export function createDaemonChannelBridge(deps: {
       const contract = target.contractId ? live.contractsEngine?.getContract(target.contractId) : undefined;
       // Null when it was deleted, and undefined when the contracts are switched off
       const isCalledOff = contract === null || contract?.status === 'cancelled';
+      const projectId = await capturedCiWatch?.projectOf(target.id, sink.listProjects());
+      if (live.daemonStopped || sink.isClosed()) return;
+      const project = projectId === undefined ? undefined : sink.getProject(projectId);
       // Screen every failing check name before handing it to `beginContinuation` so raw untrusted check names
       // are never interpolated outside the untrusted CI log fence.
       const failingChecks = project && !screenedSummary.held && !isCalledOff ? await screenCheckNames(target) : undefined;

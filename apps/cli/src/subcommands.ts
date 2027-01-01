@@ -15,7 +15,7 @@ import {
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import { agentsNow, isOnlyWatched, watchOutsideAgents } from '@goodvibes/client-runtime/agent-list';
-import { type AskingPause, askingPauseText, type WatchedCheck } from '@goodvibes/client-runtime/ci-check-text';
+import { type AskingPause, askingPauseText, whatFailureDoes, type WatchedCheck } from '@goodvibes/client-runtime/ci-check-text';
 import type { TailscaleState } from '@goodvibes/client-runtime/tailscale';
 import {
   aboutDeletingWorkflow,
@@ -1706,10 +1706,11 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1] || !subArgs[2] || !subArgs[3]) {
         return emitUsageError('Usage: goodvibes ci add <owner> <repo> <ref>', output, out, errOut);
       }
-      show(
-        await ensureModuleRpc<WatchedChecks>(client, 'mod-ci-watch', 'ci.watch.add', { owner: subArgs[1], repo: subArgs[2], ref: subArgs[3], from: { cwd } }),
-        (added) => watchedChecksLines([added]),
+      const added = await ensureModuleRpc<WatchedChecks & { readonly projectId?: string }>(
+        client, 'mod-ci-watch', 'ci.watch.add', { owner: subArgs[1], repo: subArgs[2], ref: subArgs[3], from: { cwd } },
       );
+      const rows = await withProjectNames(client, [added]);
+      show(added, () => `${watchedChecksLines(rows)}${sanitizeDisplayText(whatFailureDoes(rows[0]?.project ?? (added.projectId && 'its project')))}\n`);
       return 0;
     }
     if (act === 'check') {

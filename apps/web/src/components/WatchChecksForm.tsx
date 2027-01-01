@@ -1,5 +1,6 @@
 /** Has GoodVibes watch the checks of a branch on GitHub: the one of the open project, until another is typed. */
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { whatWatchDoes } from '@goodvibes/client-runtime/ci-check-text';
 import { takenOut, useKeptForm, useSending } from '../lib/form-draft.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useProjectRemotes } from '../lib/use-project-remotes.ts';
@@ -11,7 +12,7 @@ export function WatchChecksForm({ client, isConnected, hostId, cwd, from, isPart
   readonly isConnected: boolean;
   readonly hostId: string;
   readonly cwd: string;
-  /** Where repairs of a check that fails belong to. */
+  /** The open project. Failures are repaired there if it has the repository. */
   readonly from: Readonly<Record<string, unknown>>;
   /** It stands below what it belongs to, which names it and has the card. */
   readonly isPart?: boolean | undefined;
@@ -62,6 +63,7 @@ export function WatchChecksForm({ client, isConnected, hostId, cwd, from, isPart
       {elsewhere && <ForgeServerMismatch server={elsewhere.server} forge="GitHub" />}
       {field('repository', 'Repository on GitHub, as owner/name', 'owner/name', repository)}
       {field('branch', 'Branch or commit', 'Branch or commit', branch)}
+      <div className="gv-muted">{whatWatchDoes(onGitHub.some(({ name }) => name.toLowerCase() === `${owner}/${repo}`.toLowerCase()) ? 'the open project' : undefined)}</div>
       <button type="submit" className="gv-btn gv-btn-accent" disabled={!client || isSending || !isReady}>Watch</button>
     </form>
   );

@@ -37,6 +37,14 @@ const WATCH_ENDS: Readonly<Record<NonNullable<WatchEnd>, string>> = {
 
 export const watchEndText = (endedBy: WatchEnd): string => (endedBy ? WATCH_ENDS[endedBy] : 'Everything passed');
 
+/** What a watch is for, before it begins. `project` is the one that is known to have the repository. */
+export const whatWatchDoes = (project: string | undefined): string =>
+  `When a check fails, you are told${project ? `, and an agent repairs it in ${project}` : '. An agent repairs it if one of your projects has the repository'}. The watch ends a day after everything has passed.`;
+
+/** What a failure of a watched branch leads to. `project` is the one that the watch belongs to. */
+export const whatFailureDoes = (project: string | undefined): string =>
+  (project ? `When a check fails, you are told, and an agent repairs it in ${project}.` : 'When a check fails, you are only told, as none of your projects has this repository.');
+
 /** GitHub or another one was asked too often. `why` has no full stop. */
 export interface AskingPause {
   readonly why: string;

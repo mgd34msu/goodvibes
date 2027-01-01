@@ -1,5 +1,7 @@
+import { existsSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { type ForgeRepository, isBranchName } from '@goodvibes/contracts';
 import { walkShellCommand, type ShellWord } from '@goodvibes/policy';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
@@ -242,6 +244,29 @@ async function askGit(folder: string, args: readonly string[], c: VcsContainment
 /** The remote addresses of the repository in a folder; none when there is no repository. */
 export async function readRemoteUrls(folder: string): Promise<readonly string[]> {
   return (await listRemotes(resolve(folder)).catch(() => [])).flatMap(({ addresses }) => addresses);
+}
+
+export interface ProjectFolder {
+  readonly id: string;
+  readonly path: string;
+}
+
+/** Whether a folder is in this repository. */
+export const isFolderOf = async (folder: string, { owner, repo }: PushedRepository): Promise<boolean> =>
+  (await readRemoteUrls(folder)).some((url) => remoteLeadsTo(url, owner, repo));
+
+async function repositoriesRightBelow(folder: string): Promise<readonly string[]> {
+  const entries = await readdir(folder, { withFileTypes: true }).catch(() => []);
+  return entries.filter((entry) => entry.isDirectory()).map(({ name }) => join(folder, name)).filter((below) => existsSync(join(below, '.git')));
+}
+
+/** The first of these projects that holds a repository: its folder is in it, or else has it right below. */
+export async function findProjectWith(repository: PushedRepository, projects: readonly ProjectFolder[]): Promise<string | undefined> {
+  for (const { id, path } of projects) if (await isFolderOf(path, repository)) return id;
+  for (const { id, path } of projects) {
+    for (const below of await repositoriesRightBelow(path)) if (await isFolderOf(below, repository)) return id;
+  }
+  return undefined;
 }
 
 /**

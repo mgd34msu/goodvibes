@@ -1,7 +1,7 @@
 /** The branches on GitHub whose checks GoodVibes watches, as pages of the terminal app: watch one, look at it now, and stop that. */
 import { whyNotDone, whyNotLoaded, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import {
-  askingPauseText, WATCHED_BRANCH_WORDS, watchedCheckWords, watchEndText, type AskingPause, type WatchedCheck,
+  askingPauseText, WATCHED_BRANCH_WORDS, watchedCheckWords, watchEndText, whatWatchDoes, type AskingPause, type WatchedCheck,
 } from '@goodvibes/client-runtime/ci-check-text';
 import type { ProjectRemotes } from '@goodvibes/contracts';
 import type { WatchedChecks } from '../module-list-text.ts';
@@ -131,9 +131,10 @@ class WatchedChecksScreen extends PagesScreen<Page> {
   private newView(): View {
     const { repository, branch } = this.filledIn;
     const [, owner = '', repo = ''] = REPOSITORY.exec(repository) ?? [];
+    const isOpenProject = this.remotes?.repositories.some((one) => one.forge === 'github' && `${one.owner}/${one.repo}`.toLowerCase() === `${owner}/${repo}`.toLowerCase());
     return {
       title: 'Watch the checks of a branch',
-      lines: [{ text: 'GoodVibes looks at them on GitHub until a day after all have passed, as more can come.' }],
+      lines: [{ text: whatWatchDoes(isOpenProject ? 'the open project' : undefined) }],
       rows: [
         this.field({
           id: 'repository', label: 'Repository', value: repository, help: 'As owner/name.',

@@ -857,7 +857,7 @@ export function AutomationView(props: {
                           {ciStatusText(t.lastStatus, ciChecks[t.id])}
                         </span>
                       )}
-                      {(t.projectId || !t.retiredAt) && <ProjectTag projects={state.projects} projectId={t.projectId} otherwise="repairs open in the project used last" />}
+                      {(t.projectId || !t.retiredAt) && <ProjectTag projects={state.projects} projectId={t.projectId} otherwise="you are only told of failures" />}
                       <div className="gv-muted" style={{ fontSize: 11 }}>
                         {t.retiredAt ? `${watchEndText(t.endedBy)}, watch ended ${new Date(t.retiredAt).toLocaleString()}` : t.updatedAt ? `As of ${new Date(t.updatedAt).toLocaleString()}` : ''}
                       </div>

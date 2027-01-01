@@ -45,7 +45,7 @@ GoodVibes v4.7.1 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `goodvibes plugin\|plugins <status\|reload\|panel\|run\|unload\|bundles\|init\|build\|validate\|sign\|verify\|trust>` | Manage live plugins, panels, SHA-256 pinned capability bundles, Ed25519 signing/verification, and trust tiers (`untrusted\|limited\|trusted`) |
 | `goodvibes modules` | List or toggle the 38 opt-in modules |
 | `goodvibes secrets [list\|set <KEY> [--stdin]\|delete <KEY> [--yes]\|reset [--yes]]` | Manage AES-256-GCM encrypted secrets in `~/.goodvibes/v4/secrets.enc`. `reset`: when they can't be opened any more, start without them; the files with the old ones are kept |
-| `goodvibes config <get\|set> <name> [<value>]` | Read or update daemon settings. A name that doesn't exist is refused, with the one you probably meant |
+| `goodvibes config <get\|set> <name> [<value>]` | Read or update daemon settings. A name that doesn't exist is refused, with the one you probably meant, and a value the setting doesn't understand with what it expects. Switches take `on` and `off`, `yes` and `no`, or `true` and `false` |
 | `goodvibes work\|tasks [list\|show\|create]` | Manage workspaces and autonomous work contracts |
 | `goodvibes remote [discover\|pair]` / `goodvibes pair [--origin <url>]` | Discover remote daemons and generate single-use QR pairing codes, with an address the other device can open if there is one |
 | `goodvibes open goodvibes://...` | Handle validated `goodvibes://` deep links |

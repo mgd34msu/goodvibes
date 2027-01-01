@@ -1629,14 +1629,13 @@ describe('origin and transport security', () => {
       writeDiscoveryFile: false,
     });
     try {
-      // Non-boolean values rejected by settings.set
-      const strRes = await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'remote.trustProxy', value: 'false' });
+      const strRes = await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'remote.trustProxy', value: 'maybe' });
       expect(strRes.ok).toBe(false);
-      expect(strRes.message ?? '').toMatch(/boolean/i);
+      expect(strRes.message ?? '').toMatch(/true or false/i);
 
       const numRes = await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'remote.trustProxy', value: 1 });
       expect(numRes.ok).toBe(false);
-      expect(numRes.message ?? '').toMatch(/boolean/i);
+      expect(numRes.message ?? '').toMatch(/true or false/i);
 
       const plainRes = await fetch(`${daemon.url}/api/browser-session`, { method: 'POST', headers: { Authorization: `Bearer ${daemon.token}` } });
       expect(plainRes.status).toBe(200);

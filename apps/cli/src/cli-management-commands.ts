@@ -82,6 +82,7 @@ import { setForRun, takeBackFromRun, type RunOverrides } from './run-overrides.t
 import { inStartFolder, projectToStartIn } from './session-folder.ts';
 import { confirmDestructiveCliAction, deleteStoredKey, ensureModuleRpc, storeKeyCommand } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
+import { whyNoSuchName } from './tui/settings-toggles.ts';
 import { truncateDisplay } from './tui/width.ts';
 
 export interface DoctorDbDiagnostics {
@@ -883,6 +884,8 @@ export async function handleDaemonManagementCommand(input: {
     if (parsed.subArgs[0] === 'set' && parsed.subArgs[1] && parsed.subArgs[2] !== undefined) {
       let val: unknown = parsed.subArgs[2];
       try { val = JSON.parse(parsed.subArgs[2]); } catch { /* plain string */ }
+      const problem = whyNoSuchName(parsed.subArgs[1], val || null, dataDir);
+      if (problem) throw new Error(problem);
       await client.call('settings.set', { key: parsed.subArgs[1], value: val });
       out(parsed.output === 'json'
         ? `${JSON.stringify({ ok: true, key: parsed.subArgs[1] })}\n`

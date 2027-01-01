@@ -13,10 +13,14 @@ export function transpileCodemodeTypeScript(source: string): string {
   // `with { type: "macro" }` / `assert { type: "macro" }` imports directly in the host process.
   assertNoPluginImportMacros(wrapped, '.ts', 'codemode.ts', { forbidAllImportsAndExports: true });
   const transpiler = transpilerFor('ts');
-  const owned = ownAsyncFunctions(wrapped, '__codemode_main__');
-  const scanned = transpiler.scan(owned);
+  const scanned = transpiler.scan(wrapped);
   if (scanned.imports.length > 0 || scanned.exports.length > 0) {
     throw new Error('Codemode scripts cannot contain import or export declarations.');
   }
-  return transpiler.transformSync(owned);
+  try {
+    return transpiler.transformSync(ownAsyncFunctions(wrapped, '__codemode_main__'));
+  } catch {
+    // The script runs as it is, or the mistake is its own.
+    return transpiler.transformSync(wrapped);
+  }
 }

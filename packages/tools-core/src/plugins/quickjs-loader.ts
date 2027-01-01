@@ -1,9 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { firstChars, type RiskClass } from '@goodvibes/contracts';
+import { isLongNumber } from '@goodvibes/redaction';
 import { assertSafeServiceBaseUrl, isCloudMetadataHost } from '@goodvibes/sandbox';
 import type { QuickJSHandle } from 'quickjs-emscripten-core';
 import type { JsonSchemaObject } from '../json-schema.ts';
 import { createIsolatedQuickJsModule } from '../quickjs-module.ts';
+import { NotPassedOnError } from '../quickjs-values.ts';
 import { textOfValue } from '../script-texts.ts';
 import { bundleLimitedPluginSource } from './bundler.ts';
 import { createQuickJsVmSession } from './quickjs-bridge.ts';
@@ -35,6 +37,7 @@ import {
   VALID_HOOK_ACTIONS,
   bytesOfText,
   extractPluginToolMetadata,
+  hearsOfEvent,
   isInvalidPluginSelectorIdentifier,
   isPluginEventSubscriptionAllowed,
   normalizePanelRenderOutput,
@@ -42,6 +45,7 @@ import {
   normalizePluginCommandName,
   pluginIsEnding,
   timeLimit,
+  tooLargeForPlugin,
   validatePluginChannelWebhookPath,
   validatePluginProviderRegistration,
   validatePluginVirtualModelRegistration,
@@ -144,11 +148,8 @@ export async function loadLimitedPluginInSandbox(
 
   const dispatchLocalEvent = async (eventName: string, payload: unknown, inheritedDepth?: number): Promise<void> => {
     if (vm.isDisposed()) return;
-    const exact = eventListeners.get(eventName);
-    const wildcard = eventName !== '*' ? eventListeners.get('*') : undefined;
-    const listeners: QuickJSHandle[] = [];
-    if (exact) listeners.push(...exact);
-    if (wildcard) listeners.push(...wildcard);
+    const listening = [...eventListeners].filter(([wanted]) => hearsOfEvent(wanted, eventName)).map(([, its]) => its);
+    const listeners = listening.flatMap((its) => [...its]);
     if (listeners.length === 0) return;
     const currentDepth = localEventDepthStore.getStore() ?? 0;
     const nextDepth = inheritedDepth !== undefined
@@ -160,9 +161,7 @@ export async function loadLimitedPluginInSandbox(
     // None waits until another is done with it: that can take as long as a program or a request does
     const heard = await localEventDepthStore.run(nextDepth, () => Promise.allSettled(listeners.map(async (listener) => {
       if (vm.isDisposed() || !listener.alive) return;
-      const stillSubscribed =
-        eventListeners.get(eventName)?.has(listener) === true
-        || (eventName !== '*' && eventListeners.get('*')?.has(listener) === true);
+      const stillSubscribed = listening.some((its) => its.has(listener));
       if (stillSubscribed) await vm.callVmFunction(listener, [payload]);
     })));
     for (const one of heard) if (one.status === 'rejected') throw one.reason;
@@ -195,8 +194,16 @@ export async function loadLimitedPluginInSandbox(
   for (const [name, level] of CONSOLE_LEVELS) vm.attachFn(consoleObj, name, (...args) => giveLogLine(level, args));
   ctx.setProp(ctx.global, 'console', consoleObj);
   consoleObj.dispose();
-  vm.attachFn(ctx.global, 'atob', (textH) => vm.toQuickJsValueNoThrow(atob(textH ? String(vm.dumpVm(textH)) : '')));
-  vm.attachFn(ctx.global, 'btoa', (textH) => vm.toQuickJsValueNoThrow(btoa(textH ? String(vm.dumpVm(textH)) : '')));
+  for (const [name, recode] of [['atob', atob], ['btoa', btoa]] as const) {
+    vm.attachFn(ctx.global, name, (valueH) => {
+      const value = !valueH ? '' : ctx.typeof(valueH) === 'string' ? vm.takeText(valueH, `The text for ${name}`) : vm.takeVm(valueH);
+      try {
+        return vm.toQuickJsValue(recode(String(isLongNumber(value) ? value.rawJSON : value)));
+      } catch (err) {
+        throw err instanceof NotPassedOnError ? tooLargeForPlugin(`What ${name} makes of the text`) : err;
+      }
+    });
+  }
 
   // Build bridged PluginAPI object inside the VM
   apiObj = ctx.newObject();
@@ -505,7 +512,8 @@ export async function loadLimitedPluginInSandbox(
       }
       access = desc['access'] as 'public' | 'authenticated' | 'operator' | 'internal';
     }
-    let transport: ('internal' | 'http' | 'ws' | 'ipc')[] = ['internal'];
+    // Everybody that `access` lets in. Calls come in over HTTP or WebSocket.
+    let transport: ('internal' | 'http' | 'ws' | 'ipc')[] = ['internal', 'http', 'ws'];
     if (desc['transport'] !== undefined) {
       if (!Array.isArray(desc['transport'])) {
         return vm.returnSafeError('registerGatewayMethod descriptor.transport must be an array');
@@ -643,14 +651,14 @@ export async function loadLimitedPluginInSandbox(
       id,
       surface,
       webhookPath,
-      handleWebhook: async (body, headers) => {
+      handleWebhook: async (body, headers, query = {}) => {
         if (unregistered) {
           throw new Error(`Channel plugin "${id}" has been unregistered`);
         }
         if (Buffer.byteLength(body, 'utf8') > MAX_CHANNEL_WEBHOOK_BODY_BYTES) {
           throw new Error(`Channel webhook body exceeded ${MAX_CHANNEL_WEBHOOK_BODY_BYTES} byte limit`);
         }
-        return vm.callVmFunction(retained, [body, headers]);
+        return vm.callVmFunction(retained, [body, headers, query]);
       },
       ...(retainedSend
         ? {

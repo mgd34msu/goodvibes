@@ -60,6 +60,7 @@ import {
   authorizePrincipalSessionScope,
   buildDefaultExportRedactionContext,
   buildFleetReadFilterForPrincipal,
+  connectableHost,
   deleteSessionCeiling,
   getPrincipalAllowedSessionIds,
   isAdminPrincipal,
@@ -447,6 +448,8 @@ export function populateOptInCatalog(deps: {
   readonly activeClusterPowerIds: Map<string, string>;
   readonly activeSchedulePowerIds: Map<string, string>;
   readonly getBoundPort: () => number;
+  /** Where the service is reached on its own computer. */
+  readonly getLocalUrl: () => string;
   readonly isServerBound: () => boolean;
   readonly isDaemonIdle: () => boolean;
   readonly secretValuesProvider: () => readonly string[];
@@ -505,6 +508,7 @@ export function populateOptInCatalog(deps: {
     activeClusterPowerIds,
     activeSchedulePowerIds,
     getBoundPort,
+    getLocalUrl,
     isServerBound,
     isDaemonIdle,
     secretValuesProvider,
@@ -622,6 +626,7 @@ export function populateOptInCatalog(deps: {
       const parsed = PermissionModeSchema.safeParse(sink.getSetting<unknown>('permissions.mode', 'jev-decides'));
       return policy.clampPermissionMode(parsed.success ? parsed.data : 'ask');
     },
+    getLocalUrl,
     getExtraSecrets: () => secretValuesProvider(),
     getSecretsForLogs: () => secrets.withServersShown(secretValuesProvider()),
     getSecretsBesidesServers: () => secrets.withoutServers(secretValuesProvider()),
@@ -840,9 +845,7 @@ export function populateOptInCatalog(deps: {
       copiedHome.has('watchers', reg && watchersOf(reg));
     },
     onHooksReady: (eng) => { live.hooksEngine = eng; },
-    onHookWarning: (sessionId, warning) => {
-      if (!live.daemonStopped && !sink.isClosed() && sink.getSession(sessionId)) engine.addRuleNote(sessionId, warning);
-    },
+    onHookWarning: daemonCtx.showHookWarning,
     onHookRun: daemonCtx.runningHooks.watch,
     onRecordings: () => {
       if (live.daemonStopped) return;
@@ -935,15 +938,8 @@ export function populateOptInCatalog(deps: {
     },
     getClusterRoutes: () => {
       const boundPort = getBoundPort();
-      const connectableHost = host === '0.0.0.0'
-        ? '127.0.0.1'
-        : host === '::' || host === '[::]'
-          ? '[::1]'
-          : host.includes(':') && !host.startsWith('[')
-            ? `[${host}]`
-            : host;
-      const localUrl = `http://${connectableHost}:${boundPort}`;
-      const localWsUrl = `ws://${connectableHost}:${boundPort}/ws`;
+      const localUrl = `http://${connectableHost(host)}:${boundPort}`;
+      const localWsUrl = `ws://${connectableHost(host)}:${boundPort}/ws`;
       const clusterStatus = live.clusterService?.group.getStatus() ?? null;
       const powerStatus = live.powerManager ? live.powerManager.status() : null;
       const routes: Array<{

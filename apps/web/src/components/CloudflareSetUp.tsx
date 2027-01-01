@@ -2,7 +2,7 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { Cloud } from 'lucide-react';
 import {
-  DELETE_EVERYTHING, GOODVIBES_HERE, REMOTE_ACCESS_COMPONENTS, hasStores, isTunnelOpen, made, tunnelLine,
+  DELETE_EVERYTHING, REMOTE_ACCESS_COMPONENTS, hasStores, isTunnelOpen, made, tunnelLine,
   type CloudflarePart, type CloudflarePlaces, type CloudflareStatus, type DeployedThing, type Named, type Step,
 } from '../lib/cloudflare.ts';
 import { usePlaceState } from '../lib/page-state.ts';
@@ -54,7 +54,7 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
   const hasKey = configured.apiToken;
   const form = {
     hostname: typed.hostname ?? config.daemonHostname,
-    address: typed.address ?? (config.daemonBaseUrl || GOODVIBES_HERE),
+    address: typed.address ?? status.tunnelTarget,
     tunnel: typed.tunnel ?? config.tunnelName,
     emails: typed.emails ?? '',
   };
@@ -114,10 +114,10 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
         components: REMOTE_ACCESS_COMPONENTS,
         startConnector: true,
         persistConfig: true,
-      }) as { readonly ok: boolean; readonly steps: readonly Step[] };
+      }) as { readonly ok: boolean; readonly steps: readonly Step[]; readonly daemonHostname?: string };
       setSteps(toSay(done.steps));
-      if (!done.ok) throw new Error('Not everything could be set up. What is missing stands below.');
-      return `Set up. ${form.hostname.trim()} leads to GoodVibes as soon as the tunnel is open.`;
+      if (!done.ok || !done.daemonHostname) throw new Error('Not everything could be set up. What is missing stands below.');
+      return `Set up. ${done.daemonHostname} leads to GoodVibes as soon as the tunnel is open.`;
     }).then((isDone) => {
       if (isDone) setTyped((now) => (now === typed ? {} : now));
       onDone();
@@ -206,14 +206,14 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
           </Field>
           <Field
             label="Email addresses that get in"
-            help={`Several with a comma between them. Cloudflare sends a code there before it opens the page. ${configured.tunnel ? 'Left empty, nothing changes.' : 'Without an address nobody can open it in a browser.'}`}
+            help={`Several with a comma between them. Cloudflare sends a code there before it opens the page. ${configured.tunnel ? 'What you enter takes the place of the earlier ones. Left empty, those stay.' : 'Without an address nobody can open it in a browser.'}`}
           >
             <input {...AS_TYPED} className="gv-input" placeholder="me@example.com" value={form.emails} onChange={(event) => type({ emails: event.target.value })} />
           </Field>
           <Collapsible name="cloudflare.more" title="More">
             <div className="gv-dest-stack" style={{ gap: 10, marginTop: 8 }}>
               <Field label="Address of GoodVibes on its computer" help="The name on the internet leads there.">
-                <input {...AS_TYPED} className="gv-input" placeholder={GOODVIBES_HERE} value={form.address} onChange={(event) => type({ address: event.target.value })} />
+                <input {...AS_TYPED} className="gv-input" placeholder={status.tunnelTarget} value={form.address} onChange={(event) => type({ address: event.target.value })} />
               </Field>
               <Field label="Name of the tunnel">
                 <input {...AS_TYPED} className="gv-input" value={form.tunnel} onChange={(event) => type({ tunnel: event.target.value })} />

@@ -35,6 +35,7 @@ import {
   OWN_AGENT_SWITCHES,
   PROGRAM_SWITCHES,
   REASONING_CHOICES,
+  SANDBOX_FOR_COMMANDS,
   SCHEDULES_AND_WATCHERS,
   SPEECH_LANGUAGE_SETTING,
   speechLanguage,
@@ -107,7 +108,7 @@ import { usagePeriodOf } from '../usage-text.ts';
 import type { CommandView } from '../shell-command-runner.ts';
 import { answerSoon, failureText } from '../command-failure-text.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import { sendCardAnswer } from './approval-answer.ts';
+import { lineAnswersCard, sendCardAnswer } from './approval-answer.ts';
 import { approvalDetailLines, approvalKeysText, changeRowInColour } from './approval-details.ts';
 import {
   draftOfSent, FILES_NOT_KEPT, foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft,
@@ -1278,7 +1279,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       ] = await Promise.all([
         stored('context.autoCompactThreshold'),
         stored('agent.maxToolRounds'),
-        stored('safety.sandbox'),
+        stored(SANDBOX_FOR_COMMANDS.key),
         stored(SCHEDULES_AND_WATCHERS.key),
         stored('remote.cloudflareHostname'),
         stored(SIGN_IN_SETTING),
@@ -1325,7 +1326,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const maxToolRoundsChoices = baseMaxToolRoundsChoices.includes(maxToolRoundsVal)
         ? baseMaxToolRoundsChoices
         : [maxToolRoundsVal, ...baseMaxToolRoundsChoices];
-      const sandboxOn = sandboxRes?.value !== false;
+      const sandboxOn = isSwitchOn(SANDBOX_FOR_COMMANDS, sandboxRes?.value);
       const automationOn = isSwitchOn(SCHEDULES_AND_WATCHERS, automationRes?.value);
       const switchValue = (settingKey: string): 'on' | 'off' => (isModuleSwitchOn(settingKey, modRes?.modules) ? 'on' : 'off');
       const thinkingOn = showThinkingRes?.value !== undefined && showThinkingRes?.value !== null
@@ -1357,10 +1358,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         {
           id: 'toggle:sandbox',
           category: 'Autonomy',
-          label: 'Sandbox for Commands',
-          description: 'Run the commands of GoodVibes\' own agent in the OS sandbox. Off, they run like commands of your own. Plan sessions and read-only folders keep it.',
+          label: SANDBOX_FOR_COMMANDS.label,
+          description: SANDBOX_FOR_COMMANDS.description,
           kind: 'toggle',
-          settingKey: 'safety.sandbox',
+          settingKey: SANDBOX_FOR_COMMANDS.key,
           value: sandboxOn ? 'on' : 'off',
         },
         // 2. Models
@@ -2050,7 +2051,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       advancedCompactPct,
       advancedMaxToolRounds,
     ] = await Promise.all([
-      readBoolSetting('safety.sandbox', true),
+      readBoolSetting(SANDBOX_FOR_COMMANDS.key, SANDBOX_FOR_COMMANDS.isOnByDefault),
       readStringSetting('remote.cloudflareHostname', ''),
       readBoolSetting(SCHEDULES_AND_WATCHERS.key, SCHEDULES_AND_WATCHERS.isOnByDefault),
       ask('modules', tui.client.call<{ modules?: Array<{ id?: string; enabled: boolean }> }>('modules.list', {})),
@@ -2077,7 +2078,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       ],
       safety: [
         { id: 'autonomy', label: 'Autonomy Level', kind: 'text', description: 'How much GoodVibes does without asking you, from off to yolo. Space or Enter goes on to the next one.', value: getGeneralAutonomyLevel(tui) },
-        { id: 'safety.sandbox', label: 'Sandbox for Commands', kind: 'checklist', description: 'Run the commands of GoodVibes\' own agent in the OS sandbox', value: sandboxEnabled },
+        { id: SANDBOX_FOR_COMMANDS.key, label: SANDBOX_FOR_COMMANDS.label, kind: 'checklist', description: SANDBOX_FOR_COMMANDS.description, value: sandboxEnabled },
       ],
       memory: [
         { id: 'memory.enabled', label: 'Memory', kind: 'checklist', description: 'Remember by itself what matters beyond a chat, about you and your projects', value: isOn('memory.enabled') },
@@ -3096,7 +3097,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (isSent) followMessage(line, draft ?? foldDraft(trimmed));
     const kindOf = (): LineKind => {
       if (isShellCommand) return 'command';
-      const isAnswer = /^[yawAn]$/.test(trimmed) && shownCard(tui) !== undefined;
+      const card = shownCard(tui);
+      const isAnswer = card !== undefined && lineAnswersCard(card, trimmed);
       return isMessage && !isAnswer ? 'after-commands' : 'at-once';
     };
     renderNow();

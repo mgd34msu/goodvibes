@@ -126,6 +126,7 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     title: 'Something Waits for Your Answer',
     actions: [
       { id: 'approval.once', label: 'Approve once', defaultBindings: ['y'] },
+      { id: 'approval.online', label: 'Approve once, with the network', defaultBindings: ['o'] },
       { id: 'approval.session', label: 'Approve for this chat', defaultBindings: ['a'] },
       { id: 'approval.workspace', label: 'Approve for this project', defaultBindings: ['w'] },
       { id: 'approval.always', label: 'Approve always', defaultBindings: ['shift+a'] },

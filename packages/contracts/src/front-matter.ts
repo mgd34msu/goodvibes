@@ -1,5 +1,8 @@
 /** The head of a Markdown file: what stands between two lines of `---` at its beginning, one key on each line. */
 
+/** So long can the file of a skill be, in a folder for skills as in a pack. */
+export const LONGEST_SKILL_BYTES = 16 * 1024 * 1024;
+
 const BLOCK = /^[|>][-+0-9]*(?:\s+#.*)?$/;
 const IN_DOUBLE_QUOTES = /^"[^"\\]*(?:\\[\s\S][^"\\]*)*"$/;
 const IN_SINGLE_QUOTES = /^'[^']*(?:''[^']*)*'$/;

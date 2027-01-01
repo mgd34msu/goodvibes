@@ -113,11 +113,15 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
     handleCiFailure,
   } = daemon;
 
-  /** What a service sends proves where it is from. Only what doesn't counts, for each address and webhook apart. */
+  /**
+   * What a service sends proves where it is from. Only what doesn't counts, for each address and webhook apart. Where nobody
+   * names the address, the service can't be told from a stranger before its proof is read, so that is always read there.
+   */
   const unproven = new FailedTries({ max: 60, withinMs: 60_000, maxCallers: 10_000 });
   const unprovenAt = ({ resolveCaller, withCors }: HttpRequestHelpers, webhook: string): { readonly count: () => void; readonly refusal: Response | undefined } => {
-    const key = `${resolveCaller().key} ${webhook}`;
-    const seconds = unproven.secondsToWait(key, clockNow());
+    const caller = resolveCaller();
+    const key = `${caller.key} ${webhook}`;
+    const seconds = caller.isOne ? unproven.secondsToWait(key, clockNow()) : undefined;
     return {
       count: () => unproven.count(key, clockNow()),
       refusal: seconds === undefined ? undefined : withCors(Response.json(
@@ -551,6 +555,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       const rawHeaders: Record<string, string> = {};
       req.headers.forEach((v, k) => { rawHeaders[k] = v; });
       const headersObj = sanitizePluginChannelWebhookHeaders(rawHeaders);
+      const query = Object.fromEntries([...new Set(url.searchParams.keys())].map((name) => [name, url.searchParams.getAll(name).join(', ')]));
       let rawBody = '';
       if (req.method !== 'GET') {
         const cl = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
@@ -570,7 +575,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       }
       try {
         // A plugin that finds the sender unproven fails here.
-        const invoked = await pluginHost.invokeChannelWebhook(matchedPluginChannel.webhookPath, rawBody, headersObj).catch((err: unknown) => {
+        const invoked = await pluginHost.invokeChannelWebhook(matchedPluginChannel.webhookPath, rawBody, headersObj, query).catch((err: unknown) => {
           tries.count();
           throw err;
         });

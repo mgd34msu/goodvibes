@@ -59,6 +59,7 @@
 
 .gv-browser-who > :first-child { flex: 1 1 180px; min-width: 0; max-height: 30vh; overflow-y: auto; overflow-wrap: anywhere; }
 .gv-browser-who .gv-btn { white-space: nowrap; }
+.gv-browser-downloads { flex: none; max-height: 40vh; overflow-y: auto; }
 
 .gv-browser-stage {
   position: relative;

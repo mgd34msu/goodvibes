@@ -77,7 +77,7 @@ import { canBeStoredAs } from '@goodvibes/secrets';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
 import type { ForgeAddresses } from '@goodvibes/vcs-git';
-import { fromMailFile, mailPictureToShow, removeMailFiles } from './attachment-files.ts';
+import { browserDownloadsDir, fromMailFile, mailPictureToShow, removeMailFiles } from './attachment-files.ts';
 import { isAdminPrincipal, isHostAdminPrincipal, isPeerPrincipal, isRestrictedDevicePrincipal, requestPrincipalStorage } from './auth-principals.ts';
 import type { OptInModuleEntry } from './daemon-context.ts';
 import { afterKeys, fetchKeys, READ_AT_ONCE } from './key-prefetch.ts';
@@ -407,6 +407,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly sharedCardRedactor?: CardMaterialRedactor | undefined;
   readonly optInRuntimes?: DaemonOptInRuntimes | undefined;
   readonly getHostCeiling?: (() => PermissionMode) | undefined;
+  /** Where the service is reached on its own computer. */
+  readonly getLocalUrl?: (() => string) | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   /** The same for logs, traces and support bundles, where the names of the user's own servers can be read. */
   readonly getSecretsForLogs?: (() => readonly string[]) | undefined;
@@ -1077,7 +1079,7 @@ export function createDefaultOptInCatalog(deps: {
     entry('mod-browser', async () => {
       const { BrowserController, createBrowserModule } = await import('@goodvibes/mod-browser');
       const cardFieldGuard = await getSharedCardRedactor();
-      const { secretPort } = deps;
+      const { secretPort, dataDir } = deps;
       const savedTexts = secretPort && createSavedTexts({
         get: (key) => secretPort.get(key),
         names: listVaultKeys,
@@ -1092,7 +1094,11 @@ export function createDefaultOptInCatalog(deps: {
         startBrowserWhenNeeded: true,
         isNeverRun: deps.isProgramNeverRun,
         historyFolder,
-        filesFolder: deps.dataDir === undefined ? undefined : join(deps.dataDir, 'cache', 'browser-files'),
+        filesFolder: dataDir === undefined ? undefined : join(dataDir, 'cache', 'browser-files'),
+        downloadFolders: dataDir === undefined ? undefined : {
+          arriving: join(dataDir, 'cache', 'browser-downloads'),
+          of: (chat) => browserDownloadsDir(dataDir, chat),
+        },
       }), {
         device: () => passkeyHolder(requestPrincipalStorage.getStore()),
         onHandedBack: deps.onBrowserHandedBack,
@@ -1446,17 +1452,12 @@ export function createDefaultOptInCatalog(deps: {
       return createTailscaleModule();
     }),
     entry('mod-cloudflare', async () => {
-      const { CloudflareService, createCloudflareModule, discoverCloudflaredBinary } = await import('@goodvibes/mod-cloudflare');
+      const { CloudflareService, createCloudflareModule } = await import('@goodvibes/mod-cloudflare');
       const cfSvc = new CloudflareService(fetch, process.env, {
         db: deps.db,
         secretStore: asyncVaultSecretStore,
+        getLocalUrl: deps.getLocalUrl,
         getExtraSecrets: deps.getExtraSecrets,
-        connectorOptions: {
-          findBinary: () => {
-            const found = Bun.which('cloudflared', { PATH: process.env['PATH'] ?? '' });
-            return found ? discoverCloudflaredBinary(found) : null;
-          },
-        },
       });
       const inner = createCloudflareModule(cfSvc);
       return {

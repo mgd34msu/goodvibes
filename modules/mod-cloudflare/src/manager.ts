@@ -13,12 +13,15 @@ import {
   type CloudflareManagerRuntimeContext,
 } from './manager-token-ops.ts';
 import {
+  leadToOwnPort,
   startConnectorOperation,
   statusOperation,
+  switchOnAgain,
   verifyAccessJwtOperation,
   verifyOperation,
 } from './manager-verify.ts';
 import { OperationalTokenStore } from './operational-token-record.ts';
+import { nameOfThisComputer } from './own-tunnel.ts';
 import {
   keptPreviewNames,
   nameInUse,
@@ -66,6 +69,10 @@ export interface CloudflareManagerOptions {
   readonly allowEnvFallback?: boolean | undefined;
   readonly connectorOptions?: CloudflareTunnelConnectorOptions | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+  /** Where GoodVibes is reached on its computer. */
+  readonly getLocalUrl?: (() => string) | undefined;
+  /** What its computer is called. Missing: what the system says. */
+  readonly computer?: string | undefined;
   readonly nowFn?: (() => number) | undefined;
 }
 
@@ -76,6 +83,8 @@ export class CloudflareControlPlaneManager {
   readonly connector: CloudflareTunnelConnector;
 
   private readonly ctx: CloudflareManagerRuntimeContext;
+  /** Why the name still leads to a port that GoodVibes had before. */
+  private whyElsewhere: string | undefined;
   private writeChain: Promise<void> = Promise.resolve();
   private readonly over = new AbortController();
 
@@ -95,6 +104,9 @@ export class CloudflareControlPlaneManager {
     this.connector = new CloudflareTunnelConnector({
       baseEnv: env,
       ...options.connectorOptions,
+      onConnected: () => {
+        void this.enqueueWrite(async () => { this.whyElsewhere = await leadToOwnPort(this.ctx); }).catch(() => {});
+      },
     });
     this.ctx = {
       state: this.state,
@@ -109,6 +121,8 @@ export class CloudflareControlPlaneManager {
       baseUrl,
       allowEnvFallback: options.allowEnvFallback ?? true,
       getExtraSecrets: options.getExtraSecrets,
+      getLocalUrl: options.getLocalUrl,
+      computer: options.computer ?? nameOfThisComputer(),
       nowFn,
       isDisposed: () => this.over.signal.aborted,
       stop: this.over.signal,
@@ -159,7 +173,8 @@ export class CloudflareControlPlaneManager {
   }
 
   async status(): Promise<CloudflareControlPlaneStatus> {
-    return statusOperation(this.ctx);
+    const status = await statusOperation(this.ctx);
+    return this.whyElsewhere ? { ...status, warnings: [...status.warnings, this.whyElsewhere] } : status;
   }
 
   async validate(input?: CloudflareValidateInput): Promise<CloudflareValidateResult> {
@@ -223,6 +238,7 @@ export class CloudflareControlPlaneManager {
     return this.change(async () => {
       const done = await provisionOperation(this.ctx, input);
       if (input.persistConfig !== false) this.noteOpened(done.connector);
+      if (done.ok) this.whyElsewhere = undefined;
       return done;
     });
   }
@@ -281,7 +297,7 @@ export class CloudflareControlPlaneManager {
     return this.enqueueWrite(async () => {
       const status = await startConnectorOperation(this.ctx, input);
       // A tunnel or a key that is only given for this once is not saved for the next time.
-      if (!cleanString(input?.tunnelId) && !cleanString(input?.token)) this.noteOpened(status);
+      if (!cleanString(input?.tunnelId) && !cleanString(input?.token) && this.noteOpened(status)) await switchOnAgain(this.ctx);
       return status;
     });
   }
@@ -293,9 +309,11 @@ export class CloudflareControlPlaneManager {
     });
   }
 
-  private noteOpened(status: CloudflareTunnelConnectorStatus | undefined): void {
+  private noteOpened(status: CloudflareTunnelConnectorStatus | undefined): boolean {
     // After a failure it is tried again by itself, until it is closed.
-    if (status && ['starting', 'connected', 'failed'].includes(status.state)) this.state.noteTunnel(true);
+    const isOpened = status !== undefined && ['starting', 'connected', 'failed'].includes(status.state);
+    if (isOpened) this.state.noteTunnel(true);
+    return isOpened;
   }
 
   /** GoodVibes has started: opens the tunnel if it was open before, or if it `isAlways` to be open. */

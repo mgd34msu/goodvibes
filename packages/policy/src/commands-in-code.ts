@@ -19,19 +19,21 @@ const SETS_NAMES_RE = /\b(?:for|as|def|lambda|del|global|nonlocal|import|functio
 /** How much is gone through again for variables. What is not looked up then is not certain. */
 const MAX_CHARS_FOR_NAMES = 20_000_000;
 
-interface Reader {
+export interface Reader {
   readonly source: Source;
   readonly homeDir: string;
   readonly names: Map<string, string | undefined>;
   left: number;
 }
 
+export const readerOf = (code: string, language: Source['language'], homeDir: string): Reader =>
+  ({ source: withoutComments(readSource(code, language)), homeDir, names: new Map(), left: MAX_CHARS_FOR_NAMES });
+
 /** Each as a text for the shell. */
 export function commandsStartedBy(code: string, languageName: string, homeDir: string): readonly string[] {
   const language = languageName === 'typescript' ? 'javascript' : languageName;
   if (language !== 'python' && language !== 'javascript') return [];
-  const source = withoutComments(readSource(code, language));
-  const reader: Reader = { source, homeDir, names: new Map(), left: MAX_CHARS_FOR_NAMES };
+  const reader = readerOf(code, language, homeDir);
   try {
     return [...new Set(language === 'python' ? inPython(reader) : inJavaScript(reader))];
   } catch (err) {
@@ -150,7 +152,7 @@ function callsOf(source: Source, names: readonly string[]): Call[] {
 }
 
 /** What a text comes to. */
-function textOf(reader: Reader, expr: string | undefined, depth = 0): string | undefined {
+export function textOf(reader: Reader, expr: string | undefined, depth = 0): string | undefined {
   const text = expr?.trim() ?? '';
   if (text === '' || depth > 6) return undefined;
   if (HOME_RE.test(text)) return reader.homeDir;
@@ -190,7 +192,7 @@ function allOf(reader: Reader, exprs: readonly string[], depth = 0): readonly st
 }
 
 /** What a variable is set to in the code, if that happens at one place only. */
-function setTo(reader: Reader, name: string): string | undefined {
+export function setTo(reader: Reader, name: string): string | undefined {
   if (reader.names.has(name)) return reader.names.get(name);
   const { bare, code, brackets } = reader.source;
   reader.left -= bare.length;

@@ -36,7 +36,7 @@ import {
   type WalkProgramCallContext,
   type WalkState,
 } from './walk-types.ts';
-import { hereText } from './stdin-text.ts';
+import { hereText, readsAsWritten } from './stdin-text.ts';
 import { walkNetworkExecProgram } from './walk-network-exec.ts';
 import { BUN_VALUE_FLAGS, BUNX_BOOL_FLAGS, BUNX_SHORT_BOOL_CHARS, BUSYBOX_QUERY_FLAGS, expandParallelInputGroups, matchParallelOption, NPX_BOOL_FLAGS, NPX_SHORT_BOOL_CHARS, NPX_VALUE_FLAGS, SHELL_VALUE_FLAGS } from './walk-wrappers.ts';
 
@@ -1374,13 +1374,18 @@ export function handleShellInterpreter(
     if (scriptWord) {
       inspectScriptFile(scriptWord, subShellState, depth, false, optionsWalk?.pipedStdin === true || state.stdinRedirected || hasInputRedirect(redirects), true);
     } else {
-      if (optionsWalk?.pipedStdin || state.stdinRedirected) {
+      const givenCode = hereText(redirects) ?? state.stdinText?.text;
+      if (givenCode) ctx.visitor?.onStdinCode?.({ language: 'shell', code: givenCode });
+      const isAllGiven = Boolean(givenCode) && readsAsWritten(redirects, state.stdinRedirected ? undefined : state.stdinText);
+      if (isAllGiven && givenCode) {
+        // As with `-c`. A program in it that reads on gets the lines behind it, which are no commands then.
+        subShellState.stdinText = undefined;
+        walkText(givenCode, subShellState, depth + 1, givenCode.trim().includes('\n'));
+      } else if (optionsWalk?.pipedStdin || state.stdinRedirected) {
         noteUnread(runsFromElsewhere(prog));
       }
-      const givenCode = hereText(redirects) ?? state.stdinText;
-      if (givenCode) ctx.visitor?.onStdinCode?.({ language: 'shell', code: givenCode });
       // Check `<`, `<>`, `<&`, `<<`, `<<-`, `<<<` (with optional fd prefix `0<>`, `0<&`, `{fd}<`) redirections
-      for (const redir of redirects) {
+      for (const redir of isAllGiven ? [] : redirects) {
         const op = stripRedirectFdPrefix(redir.operator);
         if (op === '<' || op === '<>') {
           inspectScriptFile(redir.target, subShellState, depth, false, false, true);

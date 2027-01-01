@@ -91,7 +91,7 @@ export function deletionsInCode(code: string, languageName: string): CodeDeletio
   }
 }
 
-function goThrough(source: Source, chars: number): void {
+export function goThrough(source: Source, chars: number): void {
   source.left -= chars;
   if (source.left < 0) throw new TooMuch();
 }
@@ -429,7 +429,8 @@ function fromArgumentList(source: Source, deleterAt: number): CodeDeletion[] {
   return language === 'python' || language === 'javascript' ? [] : [{ command: shellQuoteArgv(written.flatMap((item) => item ?? [])) }];
 }
 
-function folderOf(source: Source): string | null | undefined {
+/** The folder the code changes to, or null when that isn't certain. */
+export function folderOf(source: Source): string | null | undefined {
   let folder: string | null | undefined;
   for (const match of source.bare.matchAll(/(?<!\w)f?chdir(?!\w)/g)) {
     const target = argumentsAt(source, match.index + match[0].length)?.[0];

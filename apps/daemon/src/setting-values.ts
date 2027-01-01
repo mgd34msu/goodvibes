@@ -50,14 +50,18 @@ export function numberOf(expects: string, { least = Number.MIN_VALUE, most = Num
   };
 }
 
-/** A single name is a list of one. */
-export const LIST: SettingKind = {
+/** A text is a list too, with commas between its entries. */
+export function listOf(others: SettingKind): SettingKind {
+  return {
+    ...others,
+    read: (value) => (typeof value === 'string' ? value.split(',').map((entry) => entry.trim()).filter(Boolean) : others.read(value)),
+  };
+}
+
+export const LIST: SettingKind = listOf({
   expects: 'a list, such as ["the first", "the second"]',
-  read: (value) => {
-    if (typeof value === 'string') return value.trim() ? [value.trim()] : [];
-    return Array.isArray(value) && value.every((entry) => typeof entry === 'string') ? value : undefined;
-  },
-};
+  read: (value) => (Array.isArray(value) && value.every((entry) => typeof entry === 'string') ? value : undefined),
+});
 
 export function shapedAs(schema: z.ZodType<unknown>, expects: string): SettingKind {
   return { expects, read: (value) => schema.safeParse(value).data };

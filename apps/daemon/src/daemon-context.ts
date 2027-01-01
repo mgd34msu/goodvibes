@@ -61,6 +61,7 @@ import type {
   ExposureTracker,
   ManagedPolicy,
   PolicyGate,
+  RuleWarning,
 } from '@goodvibes/policy';
 import type { PreviewRegistry } from '@goodvibes/preview';
 import type { PtyManager } from '@goodvibes/pty';
@@ -100,6 +101,7 @@ import type { LastingPlace } from './persistent-credentials.ts';
 import type { DriverStatuses } from './driver-statuses.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
 import type { DaemonHandoffV2Service } from './handoff-v2.ts';
+import type { TextsForNextMessage } from './hook-answers.ts';
 import type { ExternalProtocolsHandler } from './external-protocols.ts';
 import type { DaemonOidcAuthService } from './oidc-routes.ts';
 import type { DaemonExecutionRuntime } from './execution-runtime.ts';
@@ -612,6 +614,8 @@ export interface DaemonContext {
   readonly pty: PtyManager;
   readonly previewPipes: PreviewPipes;
   readonly runningHooks: RunningHooks;
+  /** Puts what a hook warns of into the chat, as long as that is there. */
+  readonly showHookWarning: (sessionId: string, warning: RuleWarning) => void;
   readonly copiedHome: CopiedHomeState;
   readonly exposure: ExposureTracker;
   /** What the pages of MCP tools want the agent to know. */
@@ -679,6 +683,7 @@ export interface DaemonContext {
   readonly sessionCwdCache: Map<string, string>;
   readonly pausedFleetSessions: Set<string>;
   readonly pendingContextEdits: ContextEdits;
+  readonly textsForNextMessage: TextsForNextMessage;
   readonly delegatedChildSessions: Set<string>;
   readonly delegationDepth: Map<string, number>;
   readonly triggerOriginSessions: Set<string>;
@@ -711,7 +716,11 @@ export interface DaemonContext {
   readonly refreshEmbeddingProvidersAsync: () => Promise<void>;
   readonly updatePromptCacheWarming: () => void;
   readonly updateTierModels: () => void;
-  /** Throws when a hook refuses the session, or with `stop`. What it gives back tells the user in the new session what hooks warned of. */
+  /**
+   * Throws when a hook refuses the session, or with `stop`. What it gives back shows what hooks warned of in the chat of the
+   * new session, and has its first message bring what they tell the agent. One that works on another machine gets the texts
+   * of the hooks there: here are `onlyWarnings` of it.
+   */
   readonly runPreSessionHooks: (input: {
     readonly projectId: string;
     readonly title: string;
@@ -719,7 +728,7 @@ export interface DaemonContext {
     readonly driverId?: string | undefined;
     readonly model?: string | undefined;
     readonly source?: string | undefined;
-  }, stop?: AbortSignal) => Promise<(sessionId: string) => void>;
+  }, stop?: AbortSignal) => Promise<(sessionId: string, onlyWarnings?: boolean) => void>;
   readonly runPreTurnHooksForSteer: (input: {
     readonly sessionId: string;
     readonly cwd?: string | undefined;

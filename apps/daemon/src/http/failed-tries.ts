@@ -6,6 +6,8 @@ import { hasRelayedHeader, isLoopbackAddress } from '../auth-principals.ts';
 export interface Caller {
   readonly key: string;
   readonly isRelayed: boolean;
+  /** Not when everybody who comes the same way counts as one, as behind a web server that names no address. */
+  readonly isOne: boolean;
 }
 
 /** Longer than any address. What somebody makes up is cut. */
@@ -34,12 +36,13 @@ export function callerOf(request: {
 }): Caller {
   const { headers, remoteAddress, cameThroughRelay, isDirectFromHere } = request;
   const relayCode = headers.get(RELAY_CODE_HEADER)?.trim() ?? '';
-  if (relayCode) return { key: `relay:${createHash('sha256').update(relayCode, 'utf8').digest('hex')}`, isRelayed: true };
-  if (cameThroughRelay || hasRelayedHeader(headers)) return { key: 'relay:anonymous', isRelayed: true };
+  if (relayCode) return { key: `relay:${createHash('sha256').update(relayCode, 'utf8').digest('hex')}`, isRelayed: true, isOne: true };
+  if (cameThroughRelay || hasRelayedHeader(headers)) return { key: 'relay:anonymous', isRelayed: true, isOne: false };
   const from = remoteAddress || 'unknown';
   const address = isDirectFromHere ? undefined : forwardedAddress(headers);
-  if (address) return { key: `${from} for ${address}`, isRelayed: false };
-  return { key: !isDirectFromHere && isLoopbackAddress(from) ? `${from} for somebody` : from, isRelayed: false };
+  if (address) return { key: `${from} for ${address}`, isRelayed: false, isOne: true };
+  const isOne = isDirectFromHere || !isLoopbackAddress(from);
+  return { key: isOne ? from : `${from} for somebody`, isRelayed: false, isOne };
 }
 
 /** Counts what failed, for each caller apart, and nothing that went well. So nobody is kept out by what others try. */

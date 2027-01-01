@@ -340,11 +340,12 @@ export function expandShellCommandCandidates(
   workspaceRoot?: string,
   rawInput?: Readonly<Record<string, unknown>>,
   scriptsInPlainForm = false,
+  leavesCodeOut = false,
 ): string[] {
   const { dirs, hasExplicitWorkingDir } = resolveCandidateWorkingDirs(workspaceRoot, rawInput);
   const readScripts = Boolean(workspaceRoot) || hasExplicitWorkingDir;
-  return [...remembered(`candidates ${JSON.stringify([dirs, readScripts, scriptsInPlainForm, isInHaste()])}`, command, () =>
-    candidatesIn(command, dirs, readScripts, scriptsInPlainForm))];
+  return [...remembered(`candidates ${JSON.stringify([dirs, readScripts, scriptsInPlainForm, leavesCodeOut, isInHaste()])}`, command, () =>
+    candidatesIn(command, dirs, readScripts, scriptsInPlainForm, leavesCodeOut))];
 }
 
 /** A script by the folder and its path there: where that leads, and what stands in it when it is a short one. Nothing where that is outside of the folder. */
@@ -359,7 +360,7 @@ const scriptInFolder = lookAtDisk('script in folder', (at): { readonly path: str
   }
 });
 
-function candidatesIn(command: string, candidateCwds: readonly string[], readScripts: boolean, scriptsInPlainForm: boolean): readonly string[] {
+function candidatesIn(command: string, candidateCwds: readonly string[], readScripts: boolean, scriptsInPlainForm: boolean, leavesCodeOut: boolean): readonly string[] {
   const candidates = new Set<string>();
   const inspectedScripts = new Set<string>();
   const queue: string[] = [command.trim()];
@@ -386,7 +387,7 @@ function candidatesIn(command: string, candidateCwds: readonly string[], readScr
         },
         onCode: (info) => {
           const trimmed = info.code.trim();
-          if (trimmed && !candidates.has(trimmed)) queue.push(trimmed);
+          if (trimmed && !leavesCodeOut && !candidates.has(trimmed)) queue.push(trimmed);
         },
       },
     );

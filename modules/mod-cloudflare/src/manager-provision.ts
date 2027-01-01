@@ -16,14 +16,17 @@ import {
   normalizeHostname,
   normalizeProvisionHostnames,
   shownHostname,
+  typedHostname,
 } from './hostnames.ts';
 import {
   ACCOUNT_SCOPED_CONFIG_RESET,
   buildTokenResolverContext,
   clearStaleAccountVaultSecrets,
   createClientWithSecrets,
+  tunnelTarget,
   type CloudflareManagerRuntimeContext,
 } from './manager-token-ops.ts';
+import { canLeadElsewhere, freeTunnelName, otherNames, sharedWith, takeNamesOut, wantedTunnelName } from './own-tunnel.ts';
 import { keptPreviewNames, removePreviewNames } from './preview-names.ts';
 import {
   configureTunnelIngress,
@@ -140,10 +143,12 @@ export async function provisionOperation(
       })
     : undefined;
 
+  const typedName = cleanString(input.daemonHostname);
   const { daemonHostname, workerHostname } = normalizeProvisionHostnames({
     zoneName: zone?.name ?? '',
     workerName: cleanString(input.workerName) || sameAccountConfig?.workerName || DEFAULT_CLOUDFLARE_CONFIG.workerName,
-    daemonHostname: cleanString(input.daemonHostname) || sameAccountConfig?.daemonHostname || '',
+    daemonHostname: typedName ? typedHostname(typedName) : sameAccountConfig?.daemonHostname || '',
+    isDaemonHostnameTyped: Boolean(typedName),
     workerHostname: cleanString(input.workerHostname) || sameAccountConfig?.workerHostname || '',
     needsDaemonHostname: Boolean(components.zeroTrustTunnel || components.zeroTrustAccess || components.dns),
     needsWorkerHostname: Boolean(components.workers && components.dns),
@@ -155,17 +160,8 @@ export async function provisionOperation(
     sameAccountConfig?.daemonHostname || sameAccountProvisioned?.tunnel?.hostname || '',
   );
   const prevDaemonHostname = shownHostname(prevNormalizedHostname);
-  const prevAccessHostname = normalizeHostname(
-    sameAccountProvisioned?.access?.hostname || sameAccountConfig?.daemonHostname || '',
-  );
   const hostnameChanged = Boolean(
     prevNormalizedHostname && normalizedDaemonHostname && prevNormalizedHostname !== normalizedDaemonHostname,
-  );
-  const reuseConfiguredAccessAppId = Boolean(
-    sameAccountConfig?.accessAppId
-      && prevAccessHostname
-      && normalizedDaemonHostname
-      && prevAccessHostname === normalizedDaemonHostname,
   );
   const explicitAccessAppId = cleanString(input.accessAppId);
   const configuredPrevAccessAppId = sameAccountProvisioned?.access?.appId || sameAccountConfig?.accessAppId || '';
@@ -247,7 +243,7 @@ export async function provisionOperation(
     }
   }
 
-  const rawConfigServiceUrl = cleanString(config.daemonBaseUrl);
+  const rawConfigServiceUrl = tunnelTarget(ctx);
   let validatedFallbackServiceUrl = '';
   if (components.zeroTrustTunnel && !validatedInputServiceUrl && rawConfigServiceUrl) {
     try {
@@ -285,11 +281,19 @@ export async function provisionOperation(
     | { readonly storeId: string; readonly storeName: string; readonly adopted?: boolean | undefined }
     | undefined;
   let tunnelOutcome: Awaited<ReturnType<typeof ensureTunnel>> | undefined;
+  /** What else leads through the tunnel used until now, when GoodVibes leaves that to another computer. */
+  let sharedTunnel: Awaited<ReturnType<typeof sharedWith>>;
+  const ownNames = new Set(
+    [normalizedDaemonHostname, prevNormalizedHostname, sameAccountProvisioned?.tunnel?.hostname, ...(sameAccountProvisioned?.dns ?? []).map(({ name }) => name)]
+      .map(normalizeHostname)
+      .filter(Boolean),
+  );
   let tunnelTokenRef: string | undefined;
   let tunnelRetiredHostnameConfirmed = false;
   let tunnelKeepsRetiredHostname = false;
   let abortedNewTunnel = false;
   let accessOutcome: Awaited<ReturnType<typeof ensureAccess>> | undefined;
+  let accessTeamFound = '';
   let connectorStarted = false;
   let transactionCommitted = false;
 
@@ -399,10 +403,34 @@ export async function provisionOperation(
       const inheritedTunnelTokenRef = switchingTunnelId
         ? undefined
         : (sameAccountConfig?.tunnelTokenRef || undefined);
+      const typedTunnelName = cleanString(input.tunnelName);
+      // The form on the page sends the name it shows also when nobody changed it.
+      const isOtherTunnelTyped = Boolean(typedTunnelName && config.tunnelName && typedTunnelName !== config.tunnelName);
+      const keptTunnelId = explicitInputTunnelId || isOtherTunnelTyped ? '' : cleanString(sameAccountConfig?.tunnelId);
+      if (keptTunnelId && persist && components.dns && zone && daemonHostname) {
+        sharedTunnel = await sharedWith(client, {
+          accountId,
+          tunnelId: keptTunnelId,
+          name: config.tunnelName,
+          isFound: sameAccountProvisioned?.tunnel?.adopted === true,
+          own: ownNames,
+        });
+        if (sharedTunnel && !await canLeadElsewhere(client, zone.id, daemonHostname)) {
+          sharedTunnel = undefined;
+          steps.push({
+            name: 'zero-trust-tunnel-shared',
+            status: 'warning',
+            message: `GoodVibes may share the tunnel ${config.tunnelName} with another computer, and then Cloudflare can bring your requests to that one. It can't have a tunnel of its own here, because it did not make the DNS record ${daemonHostname}. Delete that record at Cloudflare and set it up again.`,
+          });
+        }
+      }
+      const wanted = wantedTunnelName({ typed: typedTunnelName, kept: config.tunnelName, hasTunnel: Boolean(config.tunnelId), computer: ctx.computer });
       tunnelOutcome = await ensureTunnel(client, {
         accountId,
-        tunnelName: cleanString(input.tunnelName) || sameAccountConfig?.tunnelName || DEFAULT_CLOUDFLARE_CONFIG.tunnelName,
-        tunnelId: explicitInputTunnelId || sameAccountConfig?.tunnelId || undefined,
+        tunnelName: wanted.name,
+        ...(wanted.isChosen ? {} : { findFreeName: () => freeTunnelName(client, { accountId, name: wanted.name, own: ownNames, begun: rollbackTracker.begun }) }),
+        tunnelId: explicitInputTunnelId || undefined,
+        keptTunnelId: (sharedTunnel ? '' : keptTunnelId) || undefined,
         daemonHostname: daemonHostname || undefined,
         retireHostname: persist && hostnameChanged ? prevDaemonHostname : undefined,
         tunnelServiceUrl: resolvedTunnelServiceUrl || undefined,
@@ -442,11 +470,21 @@ export async function provisionOperation(
       ? undefined
       : (sameAccountConfig?.accessServiceTokenRef || undefined);
     if (components.zeroTrustAccess) {
+      // It is only for checking a sign-in, so a key that may not read it is good enough.
+      const findingTeam = persist && !teamDomain ? client.readAccessTeam(accountId).catch(() => '') : '';
       accessOutcome = await ensureAccess(client, {
         accountId,
         daemonHostname,
-        accessAppId: explicitAccessAppId || (reuseConfiguredAccessAppId ? sameAccountConfig?.accessAppId : undefined),
-        accessServiceTokenId: explicitInputServiceTokenId || sameAccountConfig?.accessServiceTokenId || undefined,
+        accessAppId: explicitAccessAppId || undefined,
+        keptApp: configuredPrevAccessAppId
+          ? {
+              id: configuredPrevAccessAppId,
+              isOwn: sameAccountProvisioned?.access?.appId === configuredPrevAccessAppId && !sameAccountProvisioned.access.appAdopted,
+            }
+          : undefined,
+        accessServiceTokenId: explicitInputServiceTokenId || sameAccountConfig?.accessServiceTokenId || sameAccountProvisioned?.access?.serviceTokenId || undefined,
+        isServiceTokenFound: !explicitInputServiceTokenId && sameAccountProvisioned?.access?.serviceTokenAdopted === true,
+        computer: ctx.computer,
         accessServiceTokenRef: explicitInputServiceTokenRef || inheritedServiceTokenRef,
         allowedEmails: input.accessAllowedEmails,
         allowedDomains: input.accessAllowedDomains,
@@ -465,6 +503,7 @@ export async function provisionOperation(
       accessServiceTokenRef = accessOutcome.serviceTokenRef;
       addDynamicSecret(accessOutcome.generatedClientSecret);
       addDynamicSecret(accessOutcome.credentials?.clientSecret);
+      accessTeamFound = await findingTeam;
     }
 
     const accessApplied = Boolean(accessOutcome?.appId);
@@ -891,8 +930,10 @@ export async function provisionOperation(
     const prevHostnameDnsRecords = (sameAccountProvisioned?.dns ?? []).filter(
       (r) => normalizeHostname(r.name) === prevNormalizedHostname,
     );
-    const prevTunnelIngressRetirementConfirmed = Boolean(
+    const isPrevTunnelGone = tunnelOutcome?.isKeptGone === true && sameAccountConfig?.tunnelId === prevTunnelId;
+    let prevTunnelIngressRetirementConfirmed = Boolean(
       !prevTunnelId
+        || isPrevTunnelGone
         || (components.zeroTrustTunnel
           && tunnelOutcome
           && tunnelOutcome.id === prevTunnelId
@@ -974,12 +1015,13 @@ export async function provisionOperation(
       const replacedOwnedPrevTunnelId =
         !hostnamePublicationBlocked
         && prevTunnelOwned
+        && !isPrevTunnelGone
         && prevTunnelId
         && effectiveTunnelToPersist
         && effectiveTunnelToPersist.id !== prevTunnelId
           ? prevTunnelId
           : '';
-      if (replacedOwnedPrevTunnelId) {
+      if (replacedOwnedPrevTunnelId && !sharedTunnel) {
         steps.push({
           name: 'zero-trust-tunnel-previous-retired',
           status: 'warning',
@@ -1179,7 +1221,10 @@ export async function provisionOperation(
           ...(daemonHostname && (!hostnamePublicationBlocked || !prevDaemonHostname) ? { daemonHostname } : {}),
           ...(workerHostname ? { workerHostname } : {}),
           ...(validatedInputServiceUrl && (!hostnamePublicationBlocked || !sameAccountConfig?.daemonBaseUrl)
-            ? { daemonBaseUrl: validatedInputServiceUrl }
+            // Where GoodVibes is isn't kept, as it can have another port the next time.
+            ? validatedInputServiceUrl.replace(/\/+$/, '') === ctx.getLocalUrl?.()
+              ? { daemonBaseUrl: '', isBaseUrlChosen: false }
+              : { daemonBaseUrl: validatedInputServiceUrl, isBaseUrlChosen: true }
             : {}),
           ...(queuesOutcome
             ? {
@@ -1216,6 +1261,7 @@ export async function provisionOperation(
           ...(teamDomain && (!hostnamePublicationBlocked || !sameAccountConfig?.accessTeamDomain)
             ? { accessTeamDomain: teamDomain }
             : {}),
+          ...(accessTeamFound ? { accessTeamFound } : {}),
           ...(!hostnamePublicationBlocked && effectiveServiceTokenId
             ? {
                 accessServiceTokenId: effectiveServiceTokenId,
@@ -1356,6 +1402,45 @@ export async function provisionOperation(
               message: `The earlier DNS records are deleted, but still stand in the list here: ${redactLocalText(mergeErr instanceof Error ? mergeErr.message : String(mergeErr), currentDynamicSecrets())}`,
             });
           }
+        }
+      }
+    }
+
+    // Only now that the name leads to another tunnel does it go out of the earlier one.
+    if (
+      persist && !hostnamePublicationBlocked && newDaemonDnsRecord && tunnelOutcome
+      && prevTunnelId && !isPrevTunnelGone && tunnelOutcome.id !== prevTunnelId
+    ) {
+      try {
+        const names = new Set([normalizedDaemonHostname, ...(prevNormalizedHostname ? [prevNormalizedHostname] : [])]);
+        const { others } = await takeNamesOut(client, { accountId, tunnelId: prevTunnelId, names });
+        prevTunnelIngressRetirementConfirmed = !others.some((rule) => normalizeHostname(rule.hostname) === prevNormalizedHostname);
+        const left = otherNames(others, new Set([...ownNames, ...(sharedTunnel?.ofGoodVibes ?? [])])).map(shownHostname);
+        if (sharedTunnel) {
+          steps.push({
+            name: 'zero-trust-tunnel-own',
+            status: 'ok',
+            message: `GoodVibes has the tunnel ${tunnelOutcome.id} for itself here now, and leaves ${prevTunnelId} to another computer.`,
+            resourceId: tunnelOutcome.id,
+          });
+        }
+        if (left.length > 0) {
+          steps.push({
+            name: 'zero-trust-tunnel-names-left',
+            status: 'warning',
+            message: `GoodVibes opens the tunnel ${tunnelOutcome.id} here now, and no longer ${prevTunnelId}. These names still lead through that one: ${left.join(', ')}. To reach them on this computer, add them to ${tunnelOutcome.id} under Tunnels, and have their DNS records lead to ${tunnelOutcome.cnameTarget}.`,
+            resourceId: prevTunnelId,
+          });
+        }
+      } catch (err) {
+        if (err instanceof CloudflareControlPlaneError && err.status === 404) prevTunnelIngressRetirementConfirmed = true;
+        else {
+          steps.push({
+            name: 'zero-trust-tunnel-names-left',
+            status: 'warning',
+            message: `${daemonHostname} could not be taken out of the earlier tunnel ${prevTunnelId}, and leads through the new one all the same: ${redactLocalText(err instanceof Error ? err.message : String(err), currentDynamicSecrets())}`,
+            resourceId: prevTunnelId,
+          });
         }
       }
     }

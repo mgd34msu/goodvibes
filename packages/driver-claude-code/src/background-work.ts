@@ -144,6 +144,10 @@ export class ClaudeBackgroundWork {
     this.onChange();
   }
 
+  hasEnded(id: string): boolean {
+    return this.known.get(id)?.hasEnded === true;
+  }
+
   /** Claude has a message of the user, and with it all that was to tell. */
   noteAsked(): void {
     this.hasStoppedNews = false;

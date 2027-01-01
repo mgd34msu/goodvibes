@@ -86,8 +86,8 @@ const KIND_WORDS: Readonly<Partial<Record<string, string>>> = {
 export const approvalKind = (record: Pick<ApprovalRecord, 'riskClass'>): string => KIND_WORDS[record.riskClass] ?? record.riskClass;
 
 /** What was applied, as `approval.resolve` reports it; an older daemon reports no scope. */
-export function approvedText(scope: ApprovalScope | undefined, isOfOther = false): string {
-  return scope ? `Approved ${scopeText(scope, isOfOther)}` : 'Approved';
+export function approvedText(scope: ApprovalScope | undefined, isOfOther = false, isOnline = false): string {
+  return `${scope ? `Approved ${scopeText(scope, isOfOther)}` : 'Approved'}${isOnline ? ', with the network' : ''}`;
 }
 
 /** How long an answer holds. `isOfOther`: the card comes from another chat than the one that is open. */

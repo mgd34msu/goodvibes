@@ -13,17 +13,18 @@ const STATE_KEY_OPERATIONAL_TOKEN = 'operational_token_record';
 
 /**
  * Deterministic signature of what an operational token's permissions cover:
- * account, optional zone, and sorted component flags.
+ * account, optional zone, sorted component flags, and the rights it has (`CloudflareTokenPermissionRequirement`).
  */
 export function operationalTokenSignature(
   accountId: string,
   zoneId: string | undefined,
   components: Readonly<Record<CloudflareComponent, boolean>>,
+  rights: readonly { readonly permission: string }[],
 ): string {
   const sorted = Object.fromEntries(
     Object.entries(components).sort(([a], [b]) => a.localeCompare(b)),
   );
-  return JSON.stringify({ accountId, zoneId: zoneId ?? null, components: sorted });
+  return JSON.stringify({ accountId, zoneId: zoneId ?? null, components: sorted, rights: rights.map(({ permission }) => permission).sort() });
 }
 
 function parseOperationalTokenRecord(raw: string): CloudflareOperationalTokenRecord | null {

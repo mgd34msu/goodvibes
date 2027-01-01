@@ -101,6 +101,7 @@ import { pruneOrphanManagedWorktrees } from '@goodvibes/vcs-git';
 import {
   bindDualStackLoopbackCallbackServer,
   buildDefaultExportRedactionContext,
+  connectableHost,
   createDaemonAuthManager,
   createSessionScopeLookup,
   createWorkspaceContainmentTools,
@@ -242,6 +243,7 @@ import { PreviewPipes } from './preview-pipes.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { mayKnowComputer } from './principal-isolation.ts';
 import { ProjectPlaces } from './moved-project-folders.ts';
+import { messageAfterHooks, TextsForNextMessage } from './hook-answers.ts';
 import { refusedByHook, refusedByPlugin } from './hook-refusal.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { LISTS_OF_SETTINGS } from './remote-origins.ts';
@@ -871,6 +873,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const activeSchedulePowerIds = new Map<string, string>();
     const activeClusterPowerIds = new Map<string, string>();
     const pendingContextEdits = storedContextEdits(sink);
+    const textsForNextMessage = new TextsForNextMessage(sink);
     const activeMcpToolCallStorage = new AsyncLocalStorage<ActiveMcpToolCallContext>();
     const turnVirtualModelOverridesStorage = new AsyncLocalStorage<{
       readonly fallbackModels?: readonly string[] | undefined;
@@ -965,6 +968,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 
     let daemonCtxRef: DaemonContext | undefined;
     const getBoundPort = (): number => cleanupRefs.servers[0]?.port ?? requestedPort;
+    let hasLocalAddress = false;
+    const getLocalUrl = (): string => `http://${hasLocalAddress ? '127.0.0.1' : connectableHost(host)}:${getBoundPort()}`;
     const tailscaleOrigins = managedPolicy?.limits?.allowRemoteAccess === false ? undefined : new TailscaleOrigins(() => new Set(
       // The desktop app has its page at `tauri.localhost`, where the service doesn't listen
       [...ownBrowserOrigins(getBoundPort(), host)].filter((one) => !one.endsWith('//tauri.localhost')),
@@ -1116,6 +1121,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       tell: (event) => auth.broadcastCustomEvent(event, { adminOnly: true }),
     });
+    const showHookWarning: DaemonContext['showHookWarning'] = (sessionId, warning) => {
+      if (!live.daemonStopped && !sink.isClosed() && sink.getSession(sessionId)) engine.addRuleNote(sessionId, warning);
+    };
     const allowedPlugins = pluginsAllowedByManagedPolicy(managedPolicy);
     const pluginHost = new DaemonPluginHost({
       dataDir,
@@ -1172,10 +1180,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       onPluginStatus: (plugin) => {
         auth.broadcastCustomEvent({ type: PLUGIN_STATUS, plugin, timestamp: clockNow() }, { adminOnly: true });
       },
-      onNewLogLine: (pluginId) => {
-        auth.broadcastCustomEvent({ type: PLUGIN_LOGGED, pluginId, timestamp: clockNow() }, { adminOnly: true });
+      onNewLogLine: (logName) => {
+        auth.broadcastCustomEvent({ type: PLUGIN_LOGGED, pluginId: logName, timestamp: clockNow() }, { adminOnly: true });
       },
       onHookRun: runningHooks.watch,
+      onHookWarning: showHookWarning,
       onScreenChange: (event) => {
         auth.broadcastCustomEvent({ ...event }, { adminOnly: true });
       },
@@ -1195,9 +1204,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       readonly driverId?: string | undefined;
       readonly model?: string | undefined;
       readonly source?: string | undefined;
-    }, stop?: AbortSignal): Promise<(sessionId: string) => void> => {
+    }, stop?: AbortSignal): Promise<(sessionId: string, onlyWarnings?: boolean) => void> => {
       const signal = stop ? AbortSignal.any([daemonShutdownAbort.signal, stop]) : daemonShutdownAbort.signal;
       let warnings: readonly string[] = [];
+      let forAgent: readonly string[] = [];
       const effectiveCwd = input.cwd ?? sink.getProject(input.projectId)?.path;
       const target = input.driverId ?? input.source ?? 'session';
       if (live.hooksEngine) {
@@ -1216,7 +1226,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         });
         stop?.throwIfAborted();
         if (!preSessionRes.allowed) throw refusedByHook(preSessionRes);
-        ({ warnings } = preSessionRes);
+        ({ warnings, additionalContext: forAgent = [] } = preSessionRes);
       }
       const pluginPreSession = await pluginHost.runHooks('pre-session', {
         target,
@@ -1229,8 +1239,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       }, signal);
       stop?.throwIfAborted();
       if (!pluginPreSession.allowed) throw refusedByPlugin(pluginPreSession);
-      return (sessionId) => {
+      return (sessionId, onlyWarnings = false) => {
         for (const [i, text] of warnings.entries()) engine.addRuleNote(sessionId, { id: `pre-session_${i}`, text });
+        for (const warning of pluginPreSession.warnings ?? []) engine.addRuleNote(sessionId, warning);
+        if (!onlyWarnings) textsForNextMessage.add(sessionId, [...forAgent, pluginPreSession.additionalContext]);
       };
     };
 
@@ -1258,11 +1270,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           reason: res.reason || `${res.deniedBy ? `The hook "${res.deniedBy}"` : 'A hook'} refused this without a reason.`,
         };
       }
+      const ownPrompt = messageAfterHooks(res, input.prompt);
       const pluginRes = await pluginHost.runHooks('pre-turn', {
         target: 'turn',
         ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
         sessionId: input.sessionId,
-        prompt: input.prompt,
+        prompt: ownPrompt,
       }, signal);
       if (!pluginRes.allowed) {
         return {
@@ -1271,13 +1284,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           reason: pluginRes.reason ?? 'A hook of a plugin refused this without a reason.',
         };
       }
-      let nextPrompt = input.prompt;
-      const mergedUpdated = res?.updatedInput || pluginRes.updatedInput
-        ? { ...(res?.updatedInput ?? {}), ...(pluginRes.updatedInput ?? {}) }
-        : undefined;
-      if (mergedUpdated && typeof mergedUpdated['prompt'] === 'string' && mergedUpdated['prompt'].trim()) {
-        nextPrompt = mergedUpdated['prompt'];
-      }
+      let nextPrompt = messageAfterHooks(pluginRes, ownPrompt);
       const extraParts: string[] = [];
       if (res?.additionalContext && res.additionalContext.length > 0) {
         extraParts.push(res.additionalContext.join('\n'));
@@ -1892,6 +1899,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       pty,
       previewPipes,
       runningHooks,
+      showHookWarning,
       copiedHome,
       exposure,
       pageContexts,
@@ -1984,6 +1992,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       sessionCwdCache,
       pausedFleetSessions,
       pendingContextEdits,
+      textsForNextMessage,
       delegatedChildSessions: provenance.delegatedChildSessions,
       delegationDepth: provenance.delegationDepth,
       triggerOriginSessions: provenance.triggerOriginSessions,
@@ -2151,6 +2160,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       activeClusterPowerIds,
       activeSchedulePowerIds,
       getBoundPort,
+      getLocalUrl,
       isServerBound: () => cleanupRefs.servers.length > 0,
       isDaemonIdle,
       secretValuesProvider,
@@ -2251,7 +2261,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const server = httpRouter.createBunServer(host, requestedPort);
     cleanupRefs.servers.push(server);
     const actualPort = server.port ?? requestedPort;
-    let hasLocalAddress = false;
     if (needsLocalAddress(host)) {
       try {
         // At the same port, which previews and their tunnels leave alone.
@@ -2328,23 +2337,15 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       }
     }
 
-    const connectableHost = host === '0.0.0.0'
-      ? '127.0.0.1'
-      : host === '::' || host === '[::]'
-        ? '[::1]'
-        : host.includes(':') && !host.startsWith('[')
-          ? `[${host}]`
-          : host;
-    const httpUrl = `http://${connectableHost}:${actualPort}`;
-    const localHost = hasLocalAddress ? '127.0.0.1' : connectableHost;
-    const localUrl = `http://${localHost}:${actualPort}`;
-    const wsUrl = `ws://${localHost}:${actualPort}/ws`;
+    const httpUrl = `http://${connectableHost(host)}:${actualPort}`;
+    const localUrl = getLocalUrl();
+    const wsUrl = `${localUrl.replace('http', 'ws')}/ws`;
     if (options.writeDiscoveryFile !== false && !options.checkStartOnly) {
       writeFileAtomic(
         discoveryPath,
         JSON.stringify({
           pid: process.pid,
-          host: hasLocalAddress ? localHost : host,
+          host: hasLocalAddress ? '127.0.0.1' : host,
           port: actualPort,
           url: localUrl,
           wsUrl,

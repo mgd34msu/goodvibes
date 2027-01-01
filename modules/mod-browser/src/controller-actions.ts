@@ -13,7 +13,7 @@ import {
   ORDER_SUBMIT_REFUSAL_FIX,
   placesOrder,
 } from './order-submission.ts';
-import { pasteAt, typeRichText } from './rich-text.ts';
+import { NO_KEY, pasteAt, typeRichText } from './rich-text.ts';
 import {
   buildControlSnapshot,
   CONTROLS_A_STEP,
@@ -1002,6 +1002,29 @@ export async function clickInternalImpl(
  * Fills a field anew, also one for rich text. With `isPasted` the page hears of it as of a paste: it can take the text itself,
  * such as a code of which each digit has a field of its own. In rich text what is pasted goes in where the cursor is.
  */
+interface LastKey {
+  readonly key: string;
+  readonly code?: string;
+  readonly keyCode: number;
+  readonly shiftKey?: boolean;
+  /** The number of the character it writes. */
+  readonly character?: number;
+  /** It is all of the text. */
+  readonly isAlone?: boolean;
+}
+
+/**
+ * The key that a text ends with, or the one that empties a field, for pages that answer to keys. The end of a line has none:
+ * a page can send a message with Enter.
+ */
+function lastKeyOf(text: string): LastKey {
+  const characters = Array.from(text);
+  const last = characters.at(-1);
+  if (last !== undefined && !/^[ -~]$/.test(last)) return { key: NO_KEY.key, keyCode: NO_KEY.windowsVirtualKeyCode };
+  const { key, code = '', windowsVirtualKeyCode: keyCode = 0, modifiers } = keyPressEvent(last ?? 'Backspace');
+  return { key, code, keyCode, shiftKey: modifiers !== 0, ...(last === undefined ? {} : { character: last.charCodeAt(0) }), isAlone: characters.length === 1 };
+}
+
 export async function typeImpl(
   host: BrowserControllerHost,
   pageId: string,
@@ -1045,7 +1068,24 @@ export async function typeImpl(
         el.value = before;
         return 'other_form ' + el.type;
       }
-      el.dispatchEvent(new Event('input', { bubbles: true }));
+      const key = ${isPasted ? 'undefined' : JSON.stringify(lastKeyOf(text))};
+      const hasKeys = key && (text || before) && !/^(?:date|month|week|time|datetime-local)$/.test(idlType);
+      const strike = (type, keyCode = key.keyCode) =>
+        el.dispatchEvent(new KeyboardEvent(type, { ...key, keyCode, charCode: type === 'keypress' ? keyCode : 0, bubbles: true, cancelable: true, composed: true }));
+      let isTaken = false;
+      if (hasKeys) {
+        // The page hears the last key while the field holds what comes before it, as from a person.
+        el.value = ${JSON.stringify(Array.from(text).slice(0, -1).join(''))} || before;
+        const goesOn = strike('keydown') && (!key.character || strike('keypress', key.character));
+        // A page can write a single character itself, such as one digit of a code.
+        isTaken = !goesOn && key.isAlone && el.value === text;
+      }
+      if (!isTaken) {
+        el.value = text;
+        try { el.setSelectionRange(text.length, text.length); } catch { /* A field for a number or an address has no cursor to set. */ }
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      if (hasKeys) strike('keyup');
       el.dispatchEvent(new Event('change', { bubbles: true }));
       return 'ok';
     })()`;

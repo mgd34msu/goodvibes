@@ -50,13 +50,16 @@ const lower = (text: string): string => `${text.charAt(0).toLowerCase()}${text.s
 
 const NO_REVIEW: { readonly verdict: Verdict; readonly text: string } = { verdict: 'COMMENT', text: '' };
 const NO_ISSUE: { readonly title: string; readonly description: string; readonly type?: string | undefined } = { title: '', description: '' };
+const NO_PULL_REQUEST: { readonly title: string; readonly description: string; readonly from?: string | undefined; readonly into?: string | undefined } = { title: '', description: '' };
 
 /** A repository that is looked at, with what was read of it and what is typed for it. */
 class Repository {
   lists: readonly Rows[] = [];
   checks: readonly ForgeCheck[] | undefined;
   checksFailure: Failure | undefined;
-  typed: { readonly title: string; readonly from: string; readonly into: string; readonly description: string };
+  typed = NO_PULL_REQUEST;
+  /** The branch that changes go into unless another one is typed. Missing until it is known. */
+  mainBranch: string | undefined;
   review = NO_REVIEW;
   issue = NO_ISSUE;
   /** What a new issue can be, once that was read. */
@@ -71,15 +74,20 @@ class Repository {
     readonly branch: string | undefined,
     /** Where it is, when a remote of the project leads to it. */
     readonly at: RemoteRepository | undefined,
-    private readonly from: string,
+    /** The branch with the changes until another one is typed, when they go into `mainBranch`. */
+    private readonly branchInto: (mainBranch: string) => string,
   ) {
-    this.typed = this.newPullRequest;
+    this.mainBranch = at?.mainBranch;
     this.signIn = this.newSignIn;
   }
 
-  /** What stands in the forms before somebody has typed there. */
-  get newPullRequest(): Repository['typed'] {
-    return { title: '', from: this.from, into: this.at?.mainBranch ?? 'main', description: '' };
+  /** The branch with the changes of a new pull request. */
+  get from(): string {
+    return this.typed.from ?? (this.mainBranch === undefined ? '' : this.branchInto(this.mainBranch));
+  }
+
+  get into(): string {
+    return this.typed.into ?? this.mainBranch ?? '';
   }
 
   get newSignIn(): Repository['signIn'] {
@@ -163,7 +171,7 @@ class ForgeScreen extends PagesScreen<Page> {
     const first = this.remotes?.repositories[0];
     const at = this.remotes?.repositories.find((one) => one.forge === forge.id && forge.writeRepository(one) === name);
     const branch = this.remotes?.branch;
-    const shown = new Repository(forge, name, at && at === first ? branch : undefined, at, branchFor(at, first, branch));
+    const shown = new Repository(forge, name, at && at === first ? branch : undefined, at, (mainBranch) => branchFor(at, first, branch, mainBranch));
     this.open({ at: 'repository', shown });
     if (!shown.isElsewhere) this.read(shown);
   }
@@ -191,6 +199,11 @@ class ForgeScreen extends PagesScreen<Page> {
       (checks) => this.keepingRows(() => { shown.checks = [...checks].sort((a, b) => rank(a) - rank(b)); }),
       (err: unknown) => this.keepingRows(() => { shown.checksFailure = failureOf(err); }),
     );
+  }
+
+  private readMainBranch(shown: Repository): void {
+    const { forge, name } = shown;
+    void forge.readMainBranch(this.callFor(forge), name).then((mainBranch) => this.keepingRows(() => { shown.mainBranch = mainBranch; }));
   }
 
   private readTypes(shown: Repository): void {
@@ -227,7 +240,7 @@ class ForgeScreen extends PagesScreen<Page> {
   }
 
   protected override drop(page: Page): void {
-    if (page.at === 'new') page.shown.typed = page.shown.newPullRequest;
+    if (page.at === 'new') page.shown.typed = NO_PULL_REQUEST;
     else if (page.at === 'newIssue') page.shown.issue = NO_ISSUE;
     else if (page.at === 'review') page.shown.review = NO_REVIEW;
     else if (page.at === 'signIn') page.shown.signIn = page.shown.newSignIn;
@@ -319,7 +332,14 @@ class ForgeScreen extends PagesScreen<Page> {
           run: () => this.open({ at: 'checks', shown }),
         }] : []),
         ...headed('Do', [
-          { id: 'new', label: `New ${forge.pullRequest}…`, run: () => this.open({ at: 'new', shown }) },
+          {
+            id: 'new',
+            label: `New ${forge.pullRequest}…`,
+            run: () => {
+              if (shown.mainBranch === undefined) this.readMainBranch(shown);
+              this.open({ at: 'new', shown });
+            },
+          },
           ...(issues ? [{
             id: 'newIssue',
             label: `New ${issues.noun}…`,
@@ -434,15 +454,16 @@ class ForgeScreen extends PagesScreen<Page> {
   }
 
   private newView(shown: Repository): View {
-    const { forge, name, typed } = shown;
+    const { forge, name, typed, from: source, into: target } = shown;
     const type = (part: Partial<Repository['typed']>): void => { shown.typed = { ...shown.typed, ...part }; };
+    const whenEmpty = shown.mainBranch === undefined ? '…' : 'missing';
     return {
       title: `New ${forge.pullRequest} in ${name}`,
       lines: [],
       rows: [
         this.field({ id: 'title', label: 'Title', value: typed.title }, (title) => type({ title })),
-        this.field({ id: 'from', label: 'Branch with the changes', value: typed.from }, (from) => type({ from })),
-        this.field({ id: 'into', label: 'Branch they go into', value: typed.into }, (into) => type({ into })),
+        this.field({ id: 'from', label: 'Branch with the changes', value: source, whenEmpty }, (from) => type({ from })),
+        this.field({ id: 'into', label: 'Branch they go into', value: target, whenEmpty }, (into) => type({ into })),
         this.field({ id: 'description', label: 'Description', value: typed.description, whenEmpty: 'if you like', isLong: true }, (description) => type({ description })),
         { id: 'create', label: 'Create it', decides: true, run: () => this.create(shown) },
       ],
@@ -452,7 +473,7 @@ class ForgeScreen extends PagesScreen<Page> {
   private create(shown: Repository): void {
     const { forge, name, typed } = shown;
     const pullRequest: NewPullRequest = {
-      title: typed.title.trim(), sourceBranch: typed.from.trim(), targetBranch: typed.into.trim(), description: typed.description.trim(),
+      title: typed.title.trim(), sourceBranch: shown.from.trim(), targetBranch: shown.into.trim(), description: typed.description.trim(),
     };
     if (!pullRequest.title || !pullRequest.sourceBranch || !pullRequest.targetBranch) {
       this.say(failedNotice('Fill in the title and both branches first.'));

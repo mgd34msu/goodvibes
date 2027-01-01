@@ -130,7 +130,7 @@ export interface PluginFetchInit {
    * `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade` and
    * `Content-Length`. The request goes out without these, and the plugin's log names each of them once.
    */
-  readonly headers?: Readonly<Record<string, string>> | undefined;
+  readonly headers?: Readonly<Record<string, string>> | ReadonlyArray<readonly [name: string, value: string]> | undefined;
   readonly body?: string | undefined;
   /** When the request is ended, its answer included. Without it, that happens when nothing at all has come or gone for a minute. */
   readonly timeoutMs?: number | undefined;
@@ -344,7 +344,9 @@ export interface PluginChannelPluginSpec {
   /** Must start with `/api/plugins/channels/`. */
   readonly webhookPath: string;
   /**
-   * Called for a `POST`, `PUT` or `GET` at `webhookPath`; what it returns goes back in `result` of a JSON answer.
+   * Called for a `POST`, `PUT` or `GET` at `webhookPath`; what it returns goes back in `result` of a JSON answer. From an object
+   * with a text in `plainText` only that text goes back, as `text/plain`: some services check an address by having their own word
+   * sent back.
    * - `headers`: with small letters, and without those that may hold a key of GoodVibes: `authorization`, `proxy-authorization`,
    *   `x-forwarded-authorization`, `x-api-key`, `x-auth-token`, `cookie`, `set-cookie`, `sec-websocket-protocol`, and all that
    *   begin with `x-goodvibes-` or `cf-access-`. Have the sender put its key in another header.

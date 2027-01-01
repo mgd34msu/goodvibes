@@ -116,7 +116,7 @@ describe('Offline SQLite safety, --ssh fallback pre-seeding, import-v3 lock rele
         toolName: 'exec',
         riskClass: 'exec',
         summary: 'Run forbidden sentinel',
-        command: 'echo forbidden-ssh-sentinel',
+        command: 'test -n forbidden-ssh-sentinel',
       });
       expect(dec.allowed).toBe(false);
       expect(dec.reason).toContain('block sentinel');

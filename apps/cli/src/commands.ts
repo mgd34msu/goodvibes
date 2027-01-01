@@ -297,6 +297,7 @@ export type WorkspaceModalKind =
   | 'chat-handover'
   | 'rooms'
   | 'tailscale'
+  | 'cloudflare'
   | 'measurements'
   | 'diagnostics'
   | 'outbox'

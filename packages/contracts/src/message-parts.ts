@@ -82,8 +82,8 @@ export function withProgress(call: ToolActivitySummary, progress?: string, since
 const RULE_NOTE = 'rule_';
 const MODEL_FAILURE_NOTE = 'decision_model_';
 
-/** The id of the note that says what a rule of a pack or a hook has to say in a turn: one for each rule and turn. */
-export const ruleNoteId = (turnId: string, ruleId: string): string => `${RULE_NOTE}${turnId}_${ruleId}`.slice(0, 128);
+/** The id of the note with something that a rule of a pack or a hook has to say in a turn. */
+export const ruleNoteId = (turnId: string, said: string): string => `${RULE_NOTE}${turnId}_${said}`.slice(0, 128);
 
 /** The id of the note after a message that says that the decision model fails, and what happens instead. With `*` it fits all of them. */
 export const modelFailureNoteId = (messageId: string): string => `${MODEL_FAILURE_NOTE}${messageId}`.slice(0, 128);

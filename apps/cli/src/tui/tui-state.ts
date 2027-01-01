@@ -735,6 +735,7 @@ export interface RpcModelCatalogItem {
   readonly maxOutputTokens?: number | undefined;
   readonly inputPerMTok?: number | undefined;
   readonly outputPerMTok?: number | undefined;
+  readonly longRequests?: ModelCatalogEntry['longRequests'];
   readonly capabilities?: {
     readonly toolCalling?: boolean | undefined;
     readonly reasoning?: boolean | undefined;
@@ -1081,6 +1082,7 @@ export function mapRpcModelToEntry(m: RpcModelCatalogItem, curModel: string | un
     ...(m.maxOutputTokens ? { maxOutputTokens: m.maxOutputTokens } : {}),
     ...(m.inputPerMTok !== undefined ? { inputPerMTok: m.inputPerMTok } : {}),
     ...(m.outputPerMTok !== undefined ? { outputPerMTok: m.outputPerMTok } : {}),
+    ...(m.longRequests ? { longRequests: m.longRequests } : {}),
     ...(m.capabilities ? { capabilities: m.capabilities } : {}),
     ...(m.source ? { source: m.source } : {}),
     ...(m.releaseDate ? { releaseDate: m.releaseDate } : {}),

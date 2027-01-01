@@ -349,7 +349,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.7.1',
     kind: 'forge',
     description: 'Merge requests, their checks, and issues at GitLab',
-    capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.pipelines.list', 'gitlab.issues.list', 'gitlab.issues.create'],
+    capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.mainBranch.get', 'gitlab.checks.get', 'gitlab.issues.list', 'gitlab.issues.create'],
   },
   'forge-forgejo': {
     id: 'forge-forgejo',
@@ -357,7 +357,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.7.1',
     kind: 'forge',
     description: 'Pull requests, their checks, and issues at Forgejo and Gitea',
-    capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.checks.get', 'forgejo.issues.list', 'forgejo.issues.create'],
+    capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.mainBranch.get', 'forgejo.checks.get', 'forgejo.issues.list', 'forgejo.issues.create'],
   },
   'forge-bitbucket': {
     id: 'forge-bitbucket',
@@ -365,7 +365,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.7.1',
     kind: 'forge',
     description: 'Pull requests and their checks at Bitbucket, in the cloud or on a server of your own',
-    capabilities: ['bitbucket.prs.list', 'bitbucket.prs.create', 'bitbucket.checks.get', 'bitbucket.issues.list', 'bitbucket.webhooks.verify', 'bitbucket.configure'],
+    capabilities: ['bitbucket.prs.list', 'bitbucket.prs.create', 'bitbucket.mainBranch.get', 'bitbucket.checks.get', 'bitbucket.issues.list', 'bitbucket.configure'],
   },
   'forge-azure-devops': {
     id: 'forge-azure-devops',
@@ -373,7 +373,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.7.1',
     kind: 'forge',
     description: 'Pull requests and work items at Azure DevOps',
-    capabilities: ['azdo.prs.list', 'azdo.prs.create', 'azdo.workItems.list', 'azdo.workItems.create', 'azdo.workItemTypes.list', 'azdo.webhooks.verify', 'azdo.configure'],
+    capabilities: ['azdo.prs.list', 'azdo.prs.create', 'azdo.mainBranch.get', 'azdo.workItems.list', 'azdo.workItems.create', 'azdo.workItemTypes.list', 'azdo.configure'],
   },
   'tracker-linear': {
     id: 'tracker-linear',
@@ -381,15 +381,15 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.7.1',
     kind: 'tool-pack',
     description: 'Your issues in Linear: finding, adding and changing them',
-    capabilities: ['linear.teams.list', 'linear.issues.list', 'linear.issues.create', 'linear.issues.update'],
+    capabilities: ['linear.teams.list', 'linear.issues.list', 'linear.issues.get', 'linear.issues.create', 'linear.issues.update'],
   },
   'tracker-jira': {
     id: 'tracker-jira',
     name: 'Jira',
     version: '4.7.1',
     kind: 'tool-pack',
-    description: 'Your issues in Jira: finding, adding and moving them on',
-    capabilities: ['jira.issues.search', 'jira.issueTypes.list', 'jira.issueFields.list', 'jira.issues.create', 'jira.issues.transition'],
+    description: 'Your issues in Jira: finding, adding and changing them',
+    capabilities: ['jira.issues.search', 'jira.issues.get', 'jira.issueTypes.list', 'jira.issueFields.list', 'jira.issues.create', 'jira.issues.transition'],
   },
   'secrets-1password': {
     id: 'secrets-1password',

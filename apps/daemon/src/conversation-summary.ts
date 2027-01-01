@@ -345,7 +345,7 @@ function changedSince(sink: EventSink, sessionId: string, messages: readonly Mes
  * Store the summary in the place of the messages it stands for, and keep those with it. The messages the model still has,
  * in whole or in part, stay as they are with all that belongs to them, and so does what the model never had of the chat from
  * there on, such as a reply that failed at once. `before` are those the chat showed when the summary was made, `state` is what
- * it was like then, and `source` what the model had.
+ * it was like then, and `source` what the model had. Gives the id of the message that is the summary.
  */
 export async function storeSummary(
   sink: EventSink,
@@ -355,7 +355,7 @@ export async function storeSummary(
   state: ChatState,
   { source, compacted }: { readonly source: readonly CompactableMessage[]; readonly compacted: readonly CompactableMessage[] },
   signal?: AbortSignal,
-): Promise<void> {
+): Promise<string | undefined> {
   const { sessionId, snapshotId: summaryId } = made;
   const now = Date.now();
   const byId = new Map(before.map((m) => [m.id, m]));
@@ -440,4 +440,5 @@ export async function storeSummary(
       stopLooking();
     }
   });
+  return summary[0]?.id;
 }

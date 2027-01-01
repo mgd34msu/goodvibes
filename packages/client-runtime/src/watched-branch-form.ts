@@ -21,12 +21,13 @@ export interface TypedBranchToWatch {
 export interface BranchToWatch {
   readonly forge: WatchedForge;
   readonly repository: string;
+  /** Empty stands for the main branch. */
   readonly branch: string;
   /** The repository is on this server of the forge, and another one is set up. */
   readonly otherServer?: string | undefined;
   readonly isOfOpenProject: boolean;
-  /** What `ci.watch.add` needs. Undefined until both are complete. */
-  readonly complete?: { readonly forge: WatchedForgeId; readonly owner: string; readonly repo: string; readonly ref: string } | undefined;
+  /** What `ci.watch.add` needs. Undefined until the repository is complete. */
+  readonly complete?: { readonly forge: WatchedForgeId; readonly owner: string; readonly repo: string; readonly ref?: string } | undefined;
 }
 
 /** A group at GitLab can be in another one. */
@@ -49,16 +50,18 @@ export function branchToWatch(remotes: ProjectRemotes | undefined, typed: TypedB
   const own = ofProject.find(({ forge, isSetUp }) => isSetUp && (!chosen || forge === chosen));
   const forge = chosen ?? ofProject.find((one) => isNamed(one) && one.isSetUp)?.forge ?? own?.forge ?? ofProject[0]?.forge ?? WATCHED_FORGES[0];
   const repository = typed.repository ?? own?.name ?? '';
-  const branch = typed.branch ?? (own ? remotes?.branch ?? own.mainBranch : undefined) ?? 'main';
   const elsewhere = own ? undefined : ofProject.find((one) => one.forge === forge && (repository === '' || isNamed(one)));
   const parts = partsOf(repository, forge);
+  const inProject = parts && ofProject.find((one) => one.forge === forge && one.name.toLowerCase() === `${parts.owner}/${parts.repo}`.toLowerCase());
+  // The branch of this folder says nothing about another repository.
+  const branch = typed.branch ?? (inProject?.isSetUp ? remotes?.branch ?? inProject.mainBranch : undefined) ?? '';
   const ref = branch.trim();
   return {
     forge,
     repository,
     branch,
     otherServer: elsewhere?.server,
-    isOfOpenProject: parts !== undefined && ofProject.some((one) => one.forge === forge && one.name.toLowerCase() === `${parts.owner}/${parts.repo}`.toLowerCase()),
-    complete: parts && ref !== '' ? { forge: forge.id, ...parts, ref } : undefined,
+    isOfOpenProject: inProject !== undefined,
+    complete: parts && { forge: forge.id, ...parts, ...(ref === '' ? {} : { ref }) },
   };
 }

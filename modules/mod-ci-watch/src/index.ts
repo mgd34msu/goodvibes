@@ -230,6 +230,8 @@ export interface CiWatchServiceOptions {
   readonly meaningOfFailure?: ((failure: ReportedFailure) => Promise<FailureVerdict>) | undefined;
   /** Asks the forge which commit a ref is at. */
   readonly newestCommit?: ((at: CiRef) => Promise<string | undefined>) | undefined;
+  /** Asks the forge for the main branch of a repository. */
+  readonly mainBranch?: ((at: PushedRepository) => Promise<string | undefined>) | undefined;
   /**
    * Asks GitHub for a mark of each of these branches at once. It is another one as soon as something about its checks
    * has changed, and undefined for a branch that isn't there; one that is missing has to be looked at by itself.
@@ -1015,6 +1017,14 @@ export class CiWatchService {
   }
 
   /** Watches a branch. One that is watched for the same project already stays the only one. */
+  /** The branch that is meant when none is named. */
+  async mainBranchOf(named: RepositoryPlace, forge: CiForgeKind = 'github'): Promise<string> {
+    const at: PushedRepository = { forge, owner: validateRepoSlug(named.owner, 'owner', forge === 'gitlab'), repo: validateRepoSlug(named.repo, 'repo') };
+    const branch = await this.ask(forge, async () => this.options?.mainBranch?.(at));
+    if (branch !== undefined) return branch;
+    throw new CiWatchValidationError(`No main branch is known for ${at.owner}/${at.repo}. Name the branch to watch.`);
+  }
+
   add(owner: string, repo: string, ref: string, opts?: AddCiWatchOptions): CiWatchTarget {
     if (this.disposed) {
       throw new Error(SWITCHED_OFF);
@@ -2243,7 +2253,8 @@ export function createCiWatchModule(
           from: StartedFromSchema.optional(),
           owner: z.string().min(1).max(256),
           repo: z.string().min(1).max(256),
-          ref: z.string().min(1).max(256),
+          /** The main branch without one. */
+          ref: z.string().min(1).max(256).optional(),
           contractId: z.string().min(1).max(256).optional(),
           prNumber: z.number().int().positive().optional(),
           autoRetire: z.boolean().optional(),
@@ -2256,7 +2267,8 @@ export function createCiWatchModule(
             : await projectWith(p, from);
           const folder = p.forge === undefined ? folderOf(from) : undefined;
           const forge = p.forge ?? (folder === undefined ? undefined : await assertActive().forgeOf(folder, p));
-          return assertActive().add(p.owner, p.repo, p.ref, { ...p, forge, projectId });
+          const ref = p.ref ?? await assertActive().mainBranchOf(p, forge);
+          return assertActive().add(p.owner, p.repo, ref, { ...p, forge, projectId });
         },
       });
       ctx.registerRpc({

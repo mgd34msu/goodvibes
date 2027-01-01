@@ -124,7 +124,7 @@ class WatchedChecksScreen extends PagesScreen<Page> {
 
   private newView(): View {
     const { forge, repository, branch, otherServer, isOfOpenProject, complete } = branchToWatch(this.remotes, this.typed);
-    const isWritten = (text: string): boolean => branchToWatch(undefined, { forge: forge.id, repository: text, branch: 'main' }).complete !== undefined;
+    const isWritten = (text: string): boolean => branchToWatch(undefined, { forge: forge.id, repository: text }).complete !== undefined;
     return {
       title: 'Watch the checks of a branch',
       lines: [
@@ -140,7 +140,7 @@ class WatchedChecksScreen extends PagesScreen<Page> {
           id: 'repository', label: 'Repository', value: repository, help: `As ${forge.writtenAs}.`,
           problemOf: (text) => (text.trim() === '' || isWritten(text) ? undefined : `It is written as ${forge.writtenAs}`),
         }, (text) => { this.typed = { ...this.typed, repository: text || undefined }; }),
-        this.field({ id: 'branch', label: 'Branch or commit', value: branch }, (text) => { this.typed = { ...this.typed, branch: text || undefined }; }),
+        this.field({ id: 'branch', label: 'Branch or commit', value: branch, whenEmpty: 'the main branch' }, (text) => { this.typed = { ...this.typed, branch: text || undefined }; }),
         ...(complete ? [{ id: 'watch', label: 'Watch', decides: true, run: () => this.watch(complete) }] : []),
       ],
     };

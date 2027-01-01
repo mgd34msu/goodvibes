@@ -46,6 +46,11 @@ export interface WebhookRouteHandlers {
   readonly handlePluginChannelWebhook: (req: Request, helpers: HttpRequestHelpers) => Response | Promise<Response> | null;
 }
 
+/** What a plugin wants to answer with nothing around it, as services want that check an address by having their own word sent back. */
+function plainTextOf(result: unknown): string | undefined {
+  return typeof result === 'object' && result !== null && 'plainText' in result && typeof result.plainText === 'string' ? result.plainText : undefined;
+}
+
 function extractPluginChannelInboundMessages(
   raw: unknown,
   surface: string,
@@ -589,6 +594,10 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
             ...(msg.sessionId ? { sessionId: msg.sessionId } : {}),
           });
           if (isRouted) routedInbound += 1;
+        }
+        const plainText = plainTextOf(invoked.result);
+        if (plainText !== undefined) {
+          return withCors(new Response(plainText, { status: 200, headers: { ...securityHeaders(), 'content-type': 'text/plain; charset=utf-8' } }));
         }
         return withCors(
           Response.json(

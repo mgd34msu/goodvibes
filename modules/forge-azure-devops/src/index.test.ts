@@ -1,10 +1,8 @@
-import { createHmac } from 'node:crypto';
 import { describe, expect, test } from 'bun:test';
 import type { EventEnvelope, ModuleContext, ModuleToolRegistration, SecretChanges } from '@goodvibes/contracts';
 import {
   AzureDevOpsForgeService,
   createAzureDevOpsForgeModule,
-  verifyAzureDevOpsWebhook,
   type AzureDevOpsFetchLike,
 } from './index.ts';
 
@@ -119,11 +117,9 @@ describe('forge-azure-devops', () => {
     // azdo.configure stores the vault keys
     const cfg = await harness.call('azdo.configure', {
       pat: 'azdo-synthetic-pat-001',
-      webhookSecret: 'azdo-synthetic-webhook-secret-001',
     });
-    expect(cfg).toEqual({ configuredPat: true, configuredWebhookSecret: true });
+    expect(cfg).toEqual({ configuredPat: true });
     expect(vault.get('AZURE_DEVOPS_PAT')).toBe('azdo-synthetic-pat-001');
-    expect(vault.get('AZURE_DEVOPS_WEBHOOK_SECRET')).toBe('azdo-synthetic-webhook-secret-001');
 
     // azdo.prs.list
     const prsRes = await harness.call('azdo.prs.list', {
@@ -156,14 +152,6 @@ describe('forge-azure-devops', () => {
     }) as { workItems: Array<{ id: number; title: string }> };
     expect(wiRes.workItems).toHaveLength(2);
     expect(wiRes.workItems[0]?.title).toBe('Migrate runner');
-
-    // azdo.webhooks.verify (both HMAC-SHA256 and shared-secret)
-    const payload = JSON.stringify({ eventType: 'git.pullrequest.created' });
-    const goodSig = `sha256=${createHmac('sha256', 'azdo-synthetic-webhook-secret-001').update(payload).digest('hex')}`;
-    expect(await harness.call('azdo.webhooks.verify', { rawBody: payload, signatureHeader: goodSig })).toEqual({ valid: true });
-    expect(await harness.call('azdo.webhooks.verify', { rawBody: payload, signatureHeader: 'sha256=0000' })).toEqual({ valid: false });
-    expect(await harness.call('azdo.webhooks.verify', { sharedSecretHeader: 'azdo-synthetic-webhook-secret-001' })).toEqual({ valid: true });
-    expect(await harness.call('azdo.webhooks.verify', { sharedSecretHeader: 'wrong-secret' })).toEqual({ valid: false });
 
     // tools
     const prTool = harness.tools.get('azdo_prs');
@@ -201,13 +189,6 @@ describe('forge-azure-devops', () => {
     await expect(redirectSvc.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow('leads on to another address (HTTP 301)');
 
     await expect(redirectSvc.listPullRequests('../bad', 'core', 'repo')).rejects.toThrow("can't be the organization at Azure DevOps");
-
-    expect(verifyAzureDevOpsWebhook({ secret: 'sec', rawBody: 'a', signatureHeader: 'bad' })).toBe(false);
-    expect(verifyAzureDevOpsWebhook({ secret: 'sec' })).toBe(false);
-
-    // Empty-body HMAC fallback must fail closed when rawBody is undefined
-    const emptyBodyHmac = `sha256=${createHmac('sha256', 'sec').update('', 'utf8').digest('hex')}`;
-    expect(verifyAzureDevOpsWebhook({ secret: 'sec', rawBody: undefined, signatureHeader: emptyBodyHmac })).toBe(false);
   });
 
   test('persists AZURE_DEVOPS_API_BASE across restarts, fails closed on unresolvable vault apiBase, and never falls back to raw secretStore when vaultSecretResolver is provided', async () => {

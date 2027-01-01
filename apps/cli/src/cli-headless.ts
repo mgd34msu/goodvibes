@@ -1274,6 +1274,10 @@ export async function executeHeadlessRun(
 
       if (env.event.type === 'turn.tool_call') {
         const callId = env.event.tool.callId;
+        // What the chat says about the run itself, for example that a choice no longer counts. JSON has it among its steps.
+        if (env.event.tool.toolName === 'sandbox_warning' && parsed.output === 'text') {
+          errOut(`${emittedTextDelta ? '\n' : ''}${sanitizeDisplayText(env.event.tool.label)}\n`);
+        }
         if (env.event.tool.status === 'running') {
           // If a prior wave already received at least one result and another call missed its `turn.tool_result`,
           // close out the stale wave so `--max-turns` can never be permanently disabled.

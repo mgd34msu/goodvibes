@@ -444,6 +444,8 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly resumeTitle?: string | undefined;
   /** The mode of its own the program was in before GoodVibes set another one in this conversation. */
   readonly resumeMode?: string | undefined;
+  /** GoodVibes has set a model in a reopened conversation, and the program goes on with it until it gets another one. */
+  readonly resumeHasModel?: boolean | undefined;
   /** What the attachments in a reopened conversation take of what the model accepts. */
   readonly resumeAttached?: DriverAttachedSize | undefined;
   /** Work that ended with the program that had the conversation before; the next prompt says so. */
@@ -464,6 +466,8 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly onOwnTurn?: ((turn: DriverOwnTurn) => void) | undefined;
   /** Whether the chat goes on after the reply that has just ended. GoodVibes' own agent keeps only such a one at its provider. */
   readonly isGoneOnWith?: (() => boolean) | undefined;
+  /** What the chat has cost before it was opened. GoodVibes' own agent counts on from there for the limit in dollars. */
+  readonly spentUsd?: number | undefined;
   /** What the program has used for work that is not shown in any turn. */
   readonly onUsageOutsideTurn?: ((usage: DriverTurnUsage) => void) | undefined;
   /** Told when a command has ended that the program or a helper of it ran, in a turn or after it. */
@@ -621,6 +625,8 @@ export interface DriverResumeState {
   readonly title?: string | undefined;
   /** Passed back as `resumeMode`. */
   readonly mode?: string | undefined;
+  /** Passed back as `resumeHasModel`. */
+  readonly hasModel?: boolean | undefined;
   /** Passed back as `resumeAttached`. */
   readonly attached?: DriverAttachedSize | undefined;
   /** Passed back as `resumeBackgroundWork`: what the program works on by itself, or was not yet told it lost. */

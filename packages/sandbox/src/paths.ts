@@ -1195,7 +1195,10 @@ export function ensurePrivateSafeTmpCwd(prefix: string): string {
  */
 export const HARNESS_PROFILES = '.cache/goodvibes-harness-profiles';
 
-/** For a program that is started in a sandbox: what belongs to it in `HARNESS_PROFILES`. The rest stays closed to it as well. */
+/**
+ * For a program that is started in a sandbox: what belongs to it in `HARNESS_PROFILES`, and the program of GoodVibes when it is
+ * to start that. The rest stays closed to it as well.
+ */
 export interface OwnProfile {
   readonly reads: readonly string[];
   readonly writes: readonly string[];

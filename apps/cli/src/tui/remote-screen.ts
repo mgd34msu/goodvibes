@@ -8,6 +8,7 @@ import {
   aboutTakingBack,
   addressForDevices,
   CODE_SHOWN_MS,
+  deviceOfCode,
   endRelayCode,
   isRefused,
   lentLine,
@@ -19,6 +20,7 @@ import {
   readPairedDevices,
   readRelay,
   RELAY_WORDS,
+  relayCodeLine,
   REMOTE_ACCESS_MODULE,
   removeDevice,
   renameDevice,
@@ -265,7 +267,7 @@ class RemoteScreen extends PagesScreen<Page> {
       });
       case 'endCode': return askFirst({
         title: 'End this code?',
-        about: aboutEndingCode(this.nameOf(page.code)),
+        about: aboutEndingCode(page.code, this.devices, this.relay?.codes ?? []),
         label: 'End it',
         back: () => this.back(),
         act: () => this.change('Ending it', () => endRelayCode(this.call, page.code.id), 1),
@@ -434,8 +436,6 @@ class RemoteScreen extends PagesScreen<Page> {
     );
   }
 
-  private readonly nameOf = ({ deviceId, name }: RelayCode): string => this.devices?.find(({ id }) => id === deviceId)?.name ?? name;
-
   private startView(): View {
     const { devices, devicesProblem, lent, lentProblem, relay, relayProblem, addresses, addressesProblem, passkeys, passkeysProblem, keys, keysProblem } = this;
     const { enabled: isOn = false, relayUrl = '', words } = relay?.status ?? {};
@@ -473,17 +473,18 @@ class RemoteScreen extends PagesScreen<Page> {
           { id: 'relay', label: 'Reach this computer through a relay', right: isOn ? 'on' : 'off', decides: true, run: () => this.turn(!isOn, relayUrl) },
           {
             id: 'relayUrl', label: 'Address of the relay', right: relayUrl || 'missing', run: () => this.typeRelay(relayUrl, (address) => {
-              this.change('Saving it', async () => {
-                await saveRelayAddress(this.call, address);
-                return 'Saved the address of the relay.';
-              });
+              this.change('Saving it', () => saveRelayAddress(this.call, address));
             }),
           },
           ...(isOn ? [{ id: 'relayNew', label: 'Connect a new device through it…', run: () => this.connectThroughRelay(relayUrl) }] : []),
           ...(isOn ? [{ id: 'relayIdentity', label: RELAY_WORDS.newIdentity, isDanger: true, run: () => this.open({ at: 'relayIdentity' }) }] : []),
         ]) : []),
         ...headed('Codes for the relay', (relay?.codes ?? []).map((code) => ({
-          id: `code:${code.id}`, label: `End the code of "${this.nameOf(code)}"`, isDanger: true, run: () => this.open({ at: 'endCode', code }),
+          id: `code:${code.id}`,
+          label: `End the code of "${deviceOfCode(code, devices)}"`,
+          detail: relayCodeLine(code, relayUrl),
+          isDanger: true,
+          run: () => this.open({ at: 'endCode', code }),
         }))),
         ...headed('Through your own web server', [
           { id: 'addresses', label: 'Its addresses…', right: countOf(addresses), run: () => this.open({ at: 'addresses' }) },
@@ -517,21 +518,21 @@ class RemoteScreen extends PagesScreen<Page> {
     }
     this.typeRelay('', (address) => {
       if (address) this.change('Changing it', async () => {
-        await saveRelayAddress(this.call, address);
-        return turnRelay(this.call, true);
+        const saved = await saveRelayAddress(this.call, address);
+        return `${saved} ${await turnRelay(this.call, true)}`;
       });
     });
   }
 
   private connectThroughRelay(relayUrl: string, device?: PairedDevice): void {
     this.change('Making the code', async () => {
-      const { text, ascii, pairingCode, said } = await makeRelayCode(this.call, relayUrl, device);
+      const { text, ascii, pairingCode, about, said, gone } = await makeRelayCode(this.call, relayUrl, device);
       this.showMade({
         text,
         picture: ascii,
-        about: `On that device, open GoodVibes in the browser, choose "Relay", and scan this or paste the text.${pairingCode ? ` The pairing code it asks for is ${pairingCode}` : ''}`,
+        about: `${about}${pairingCode ? ` The pairing code it asks for is ${pairingCode}` : ''}`,
         what: 'the code',
-      });
+      }, 'Code', gone);
       return said;
     });
   }

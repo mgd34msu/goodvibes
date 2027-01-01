@@ -17,6 +17,10 @@ export interface RelayCodeRecord {
   readonly createdAt: number;
   readonly lastSeenAt?: number | undefined;
   readonly revokedAt?: number | undefined;
+  /** Where the code leads. Unknown for one that was made before version 4.7.2. */
+  readonly relayUrl?: string | undefined;
+  /** The device got it without anybody asking for it, as each one does in a group of computers. */
+  readonly isByItself?: boolean | undefined;
 }
 
 const textEncoder = new TextEncoder();

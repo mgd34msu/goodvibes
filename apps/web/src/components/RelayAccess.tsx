@@ -2,7 +2,7 @@
 import { useState } from 'react';
 import { Radio } from 'lucide-react';
 import {
-  aboutEndingCode, endRelayCode, makeRelayCode, readRelay, RELAY_WORDS, renewRelayIdentity, saveRelayAddress, turnRelay,
+  aboutEndingCode, deviceOfCode, endRelayCode, makeRelayCode, readRelay, RELAY_WORDS, relayCodeLine, renewRelayIdentity, saveRelayAddress, turnRelay,
   type GoodVibesClient, type MadeRelayCode, type ProgramRpcCall, type RelayCode, type RelayStatus,
 } from '@goodvibes/client-runtime';
 import { usePlaceState } from '../lib/page-state.ts';
@@ -60,10 +60,11 @@ export function RelayAccess({ client, call, isConnected, changes, devices, onNot
   useReadingByItself(client, isConnected, changes, (why) => void read(why));
 
   const save = async (): Promise<string> => {
-    await saveRelayAddress(call, address);
+    const said = await saveRelayAddress(call, address);
     setTyped((now) => (now?.trim() === address ? undefined : now));
-    return 'Saved the address of the relay.';
+    return said;
   };
+  const saveTyped = async (): Promise<readonly string[]> => (address === status?.relayUrl ? [] : [await save()]);
   const change = (work: () => Promise<string>): Promise<boolean> => act(async () => {
     try {
       return await work();
@@ -72,15 +73,15 @@ export function RelayAccess({ client, call, isConnected, changes, devices, onNot
     }
   });
   const turn = (on: boolean): Promise<boolean> => change(async () => {
-    if (on) await save();
-    return turnRelay(call, on);
+    const saved = on ? await saveTyped() : [];
+    return [...saved, await turnRelay(call, on)].join(' ');
   });
   const make = (): Promise<boolean> => change(async () => {
     // A device with a code for another relay than the one this computer is at would never reach it
-    if (address !== status?.relayUrl) await save();
+    const saved = await saveTyped();
     const code = await makeRelayCode(call, address, devices.find(({ id }) => id === deviceId));
     setMade(code);
-    return code.said;
+    return [...saved, code.said].join(' ');
   });
 
   return (
@@ -124,7 +125,7 @@ export function RelayAccess({ client, call, isConnected, changes, devices, onNot
       {made && (
         <>
           <div style={SMALL}>
-            On that device, open GoodVibes in the browser, choose &quot;Relay&quot;, and scan this or paste the text.
+            {made.about}
             {made.pairingCode && <> The pairing code it asks for is <strong className="gv-mono">{made.pairingCode}</strong></>}
           </div>
           <OneTimeSecret text={made.text} picture={made.svg} onHide={() => setMade(undefined)} onNotify={onNotify} />
@@ -135,7 +136,7 @@ export function RelayAccess({ client, call, isConnected, changes, devices, onNot
           <div className="gv-section-label">Devices that have a code</div>
           {codes.map((code) => (
             <div key={code.id} className="gv-row-between" data-row={code.id} style={SMALL}>
-              <span>{devices.find(({ id }) => id === code.deviceId)?.name ?? code.name}</span>
+              <span>{deviceOfCode(code, devices)}<span className="gv-muted">, {relayCodeLine(code, status?.relayUrl ?? '')}</span></span>
               <button type="button" className="gv-btn" disabled={isOff} onClick={() => setEnding(code)}>End it</button>
             </div>
           ))}
@@ -144,7 +145,7 @@ export function RelayAccess({ client, call, isConnected, changes, devices, onNot
       <ConfirmDialog
         open={ending !== undefined}
         title="End This Code?"
-        message={aboutEndingCode(ending?.name ?? '')}
+        message={ending ? aboutEndingCode(ending, devices, codes) : ''}
         confirmLabel="End It"
         danger
         onCancel={() => setEnding(undefined)}

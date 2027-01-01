@@ -68,6 +68,8 @@ export interface CloudflareTunnelConnectorOptions {
     readonly setTimeout: typeof setTimeout;
     readonly clearTimeout: typeof clearTimeout;
   } | undefined;
+  /** Hears each time the tunnel has got its connection to Cloudflare. */
+  readonly onConnected?: (() => void) | undefined;
 }
 
 export interface TunnelConnectorStartInput {
@@ -933,6 +935,7 @@ export class CloudflareTunnelConnector {
             pid: proc.pid,
             detail: 'cloudflared registered a tunnel connection.',
           });
+          this.options.onConnected?.();
         }
         return;
       }

@@ -2029,7 +2029,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(resume?.stoppedOnFailure ? { resumeStoppedOnFailure: true } : {}),
               ...(resume?.openCalls ? { resumeOpenCalls: resume.openCalls } : {}),
               ...(driver.id === 'native'
-                ? {}
+                ? { spentUsd: usageHistory.spentIn(ctx.session.id) }
                 : {
                     promptSuggestions: wantsSuggestion === true,
                     // A daemon that ends in the middle of this reply goes on with it in the same conversation.

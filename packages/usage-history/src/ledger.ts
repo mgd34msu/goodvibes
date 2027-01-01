@@ -266,6 +266,11 @@ export class UsageLedger {
     return this.db.query<{ place: number | null }, []>('SELECT max(place) AS place FROM usage_ledger').get()?.place ?? 0;
   }
 
+  /** What a session has cost so far, as far as it is known. */
+  spentIn(sessionId: string): number {
+    return this.db.query<{ spent: number | null }, [string]>('SELECT sum(cost_usd) AS spent FROM usage_ledger WHERE session_id = ?').get(sessionId)?.spent ?? 0;
+  }
+
   /** The programs a session used, each with the conversations it had with them. */
   programsOf(sessionId: string): ReadonlyArray<{ readonly driverId: string; readonly agent: string | null; readonly conversation: string | null }> {
     return this.db.query<{ driverId: string; agent: string | null; conversation: string | null }, [string]>(

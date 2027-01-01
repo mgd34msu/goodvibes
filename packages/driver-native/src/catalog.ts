@@ -391,7 +391,9 @@ export function listedModels<E extends { readonly id: string; readonly provider:
   return (rawModel) => {
     const { provider, model } = splitModelKey(rawModel);
     if (provider && (LOCAL_UNPRICED_PROVIDERS.has(provider) || provider.startsWith('custom:') || provider.startsWith('local-endpoint-'))) return undefined;
-    const own = byId.get(`${provider === 'gemini' ? 'google' : provider}/${model}`.toLowerCase());
+    const id = `${provider === 'gemini' ? 'google' : provider}/${model}`.toLowerCase();
+    // Without its provider in front `openrouter/auto` is meant as well.
+    const own = byId.get(id) ?? byId.get(`${id.slice(0, id.indexOf('/'))}/${id}`);
     const entry = own ?? byMaker.get(bareModelName(model));
     return entry && { entry, isOfMaker: own === undefined };
   };

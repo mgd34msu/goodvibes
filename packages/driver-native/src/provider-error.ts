@@ -3,7 +3,7 @@ import { answeredWithError, endedTooSoon, leadsElsewhere, projectRefused, provid
 import { sentUnreadable } from '@goodvibes/contracts/connection-failure-text';
 import { redactKnownValues } from '@goodvibes/redaction';
 import { readBoundedTextStream } from '@goodvibes/sandbox';
-import { BrokenOffError, extractErrorCodeFromBody, parseRetryAfterMs, ProviderHttpError } from './retry.ts';
+import { BrokenOffError, extractErrorCodeFromBody, parseRetryAfterMs, ProviderHttpError, retryDelayIn } from './retry.ts';
 import type { NativeProviderEndpoint, NativeProviderKind } from './wire-shared.ts';
 
 /** More than any sentence and code take; the rest of an answer that never ends is not waited for. */
@@ -28,7 +28,7 @@ export async function refusedRequest(who: string, resp: Response, secrets: reado
   return new ProviderHttpError(providerRefusal(who, resp.status, readableErrorBody(body)), {
     statusCode: resp.status,
     body,
-    retryAfterMs: parseRetryAfterMs(resp.headers.get('retry-after')),
+    retryAfterMs: parseRetryAfterMs(resp.headers.get('retry-after')) ?? retryDelayIn(body),
     errorCode: extractErrorCodeFromBody(body),
   });
 }
@@ -50,7 +50,7 @@ export function saidError(
   const sentence = readableErrorBody(body);
   return new ProviderHttpError(
     status.statusCode >= 500 ? answeredWithError(who, sentence) : refusal(who, status.statusCode, sentence).message,
-    { ...status, body },
+    { ...status, body, retryAfterMs: retryDelayIn(body) },
   );
 }
 

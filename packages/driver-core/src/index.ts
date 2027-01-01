@@ -464,6 +464,8 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly onOwnTurn?: ((turn: DriverOwnTurn) => void) | undefined;
   /** Whether the chat goes on after the reply that has just ended. GoodVibes' own agent keeps only such a one at its provider. */
   readonly isGoneOnWith?: (() => boolean) | undefined;
+  /** What the chat has cost before it was opened. GoodVibes' own agent counts on from there for the limit in dollars. */
+  readonly spentUsd?: number | undefined;
   /** What the program has used for work that is not shown in any turn. */
   readonly onUsageOutsideTurn?: ((usage: DriverTurnUsage) => void) | undefined;
   /** Told when a command has ended that the program or a helper of it ran, in a turn or after it. */

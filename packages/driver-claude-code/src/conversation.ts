@@ -2164,7 +2164,11 @@ export class ClaudeConversation implements DriverSession {
     work.noteStopped(started.map(({ id }) => id));
     this.stoppedStarts = [...this.stoppedStarts, ...started];
     let isDone = false;
-    const ends = Promise.all(started.map(({ id }) => claude.query.stopTask(id))).then(() => { isDone = true; });
+    // Claude Code refuses to stop one that has just come to its end.
+    const end = ({ id }: DriverBackgroundWork): Promise<void> => claude.query.stopTask(id).catch((err: unknown) => {
+      if (!work.hasEnded(id)) throw err;
+    });
+    const ends = Promise.all(started.map(end)).then(() => { isDone = true; });
     await answeredWithin(STOP_WAIT_MS, ends);
     return isDone && this.running === running;
   }

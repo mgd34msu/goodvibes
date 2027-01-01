@@ -37,12 +37,31 @@ const TAKES_A_PLACE: ReadonlySet<string> = new Set([
   'lstat', 'makedirs', 'mkdir', 'open', 'opendir', 'path', 'read', 'readdir', 'readfile', 'readlines', 'readlink', 'require', 'rglob', 'save',
   'savetxt', 'scandir', 'stat', 'stream', 'symlink', 'touch', 'truncate', 'walk', 'write',
 ]);
-const HERE_RE = /^(?:(?:os\.)?getcwd\(\)|(?:pathlib\.)?Path(?:\.cwd)?\(\)|(?:process|Deno)\.cwd\(\)|Dir\.pwd)$/;
+/** A call that has only these words in its name writes a text, which can look like a place. */
+const WRITES_A_TEXT: ReadonlySet<string> = new Set(['append', 'bytes', 'contents', 'file', 'output', 'put', 'sync', 'text', 'write']);
+/** It only makes a path of a text. What uses the path counts by itself. */
+const MAKES_A_PATH_RE = /^(?:Pure)?(?:Posix|Windows)?Path(?:name)?$/;
+const HERE_RE =/^(?:(?:os\.)?getcwd\(\)|(?:pathlib\.)?Path(?:\.cwd)?\(\)|(?:process|Deno)\.cwd\(\)|Dir\.pwd)$/;
 const WHERE_THE_SCRIPT_IS_RE = /^(?:__dirname|__DIR__|__dir__|import\.meta\.dir(?:name)?|os\.path\.dirname\((?:os\.path\.(?:abspath|realpath)\(__file__\)|__file__)\)|(?:pathlib\.)?Path\(__file__\)(?:\.(?:resolve|absolute)\(\))?\.parent)$/;
 const PUTS_TOGETHER_RE = /^(?:new\s+)?(?:([\s\S]+)\.)?(?:join|resolve|joinpath|abspath|realpath|normpath|normalize|expanduser|fspath|str|\w*Path|Pathname)$/;
 const STAYS_THE_SAME_RE = /\.(?:resolve|absolute|expanduser|as_posix|toString)\(\)$/;
 /** A place is never written out in more than this. */
 const MAX_CHARS = 5_000;
+
+/** What a call is given, each with the name of its setting if it has one. */
+type Given = ReadonlyArray<{ readonly setting: string; readonly value: string }>;
+
+/** Which of it can be a place. `words` are those in the name of the call. */
+function placesAmong(words: readonly string[], receiver: string, given: Given): readonly string[] {
+  if (!words.some((word) => /^(?:append|output|put|write)$/.test(word)) || !words.every((word) => WRITES_A_TEXT.has(word))) return given.map(({ value }) => value);
+  const inOrder = given.filter(({ setting }) => !setting);
+  // `writeFile('a', text)` and `File.write('a', text)`, but not `file.write(text)`
+  const isPlaceFirst = words.includes('file') || (inOrder.length > 1 && !/std(?:out|err)$/i.test(receiver));
+  return [
+    ...(isPlaceFirst ? inOrder.slice(0, 1) : []),
+    ...given.filter(({ setting }) => /file|name|path/i.test(setting)),
+  ].map(({ value }) => value);
+}
 
 export function placesInCode({ language: languageName, code, path }: Code, startsIn: string, homeDir: string): PlacesInCode {
   const language = LANGUAGES[languageName];
@@ -121,18 +140,21 @@ export function placesInCode({ language: languageName, code, path }: Code, start
       const before = bare.slice(Math.max(0, index - 200), index);
       // A text has a `replace` as well.
       const isReplace = /(?<![\w$.])os\.$/.test(before) && name === 'replace';
-      if ((!isReplace && !words.some((word) => TAKES_A_PLACE.has(word))) || /\b(?:def|function|class|sub)\s+$/.test(before)) continue;
+      if ((!isReplace && !words.some((word) => TAKES_A_PLACE.has(word))) || MAKES_A_PATH_RE.test(name) || /\b(?:def|function|class|sub)\s+$/.test(before)) continue;
       const link = /(?:\?\.|\.|::|->)\s*$/.exec(before)?.[0];
       const receiver = link === undefined ? '' : receiverBefore(source, index - link.length);
       const takesAFolder = isReplace || words.some((word) => TAKES_A_FOLDER.has(word));
-      const args = (argumentsAt(source, index + name.length) ?? []).map((arg) => /^(\w+)\s*=(?![=>~])\s*([\s\S]+)$/.exec(arg) ?? ['', '', arg]);
+      const given = (argumentsAt(source, index + name.length) ?? []).map((arg) => {
+        const [, setting = '', value = arg] = /^(\w+)\s*=(?![=>~])\s*([\s\S]+)$/.exec(arg) ?? [];
+        return { setting, value };
+      });
       // `Path('data').read_text()` as well as `open('data')`
-      for (const value of [receiver, ...args.map(([, , given = '']) => given)]) add(named, placeOf(value));
+      for (const value of [receiver, ...placesAmong(words, receiver, given)]) add(named, placeOf(value));
       if (!takesAFolder) continue;
       const from = words.includes('archive')
-        ? args.find(([, setting]) => setting === 'root_dir') ?? args[2]
-        : args.length > 1 ? args[0] : undefined;
-      const place = placeOf(from?.[2] ?? receiver);
+        ? given.find(({ setting }) => setting === 'root_dir') ?? given[2]
+        : given.length > 1 ? given[0] : undefined;
+      const place = placeOf(from?.value ?? receiver);
       // Of `'data/' + name` only what has that name is taken.
       if (place?.isWhole) add(taken, place);
     }

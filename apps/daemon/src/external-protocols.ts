@@ -1169,6 +1169,7 @@ export class ExternalProtocolsHandler {
         object: 'chat.completion.chunk',
         created: createdSec,
         model: effectiveModel,
+        session_id: session.id,
         choices,
         ...(asksForUsage ? { usage } : {}),
       });

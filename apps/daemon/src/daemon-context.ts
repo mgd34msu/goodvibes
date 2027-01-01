@@ -61,6 +61,7 @@ import type {
   ExposureTracker,
   ManagedPolicy,
   PolicyGate,
+  RuleWarning,
 } from '@goodvibes/policy';
 import type { PreviewRegistry } from '@goodvibes/preview';
 import type { PtyManager } from '@goodvibes/pty';
@@ -608,6 +609,8 @@ export interface DaemonContext {
   readonly pty: PtyManager;
   readonly previewPipes: PreviewPipes;
   readonly runningHooks: RunningHooks;
+  /** Puts what a hook warns of into the chat, as long as that is there. */
+  readonly showHookWarning: (sessionId: string, warning: RuleWarning) => void;
   readonly copiedHome: CopiedHomeState;
   readonly exposure: ExposureTracker;
   /** What the pages of MCP tools want the agent to know. */

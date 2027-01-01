@@ -1040,7 +1040,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           return {
             allow: false,
             decision: 'ask',
-            ...(pluginRes.warnings ? { warnings: pluginRes.warnings } : {}),
             ...(res.reason ? { reason: res.reason } : {}),
             ...(mergedUpdatedInput ? { updatedInput: mergedUpdatedInput } : {}),
             ...(preToolContextParts.length > 0 ? { additionalContext: preToolContextParts.join('\n') } : {}),
@@ -1048,7 +1047,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         }
         return {
           allow: true,
-          ...(pluginRes.warnings ? { warnings: pluginRes.warnings } : {}),
           ...(res?.decision ? { decision: res.decision } : {}),
           ...(res?.reason ? { reason: res.reason } : {}),
           ...(mergedUpdatedInput ? { updatedInput: mergedUpdatedInput } : {}),

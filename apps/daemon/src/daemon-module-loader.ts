@@ -839,9 +839,7 @@ export function populateOptInCatalog(deps: {
       copiedHome.has('watchers', reg && watchersOf(reg));
     },
     onHooksReady: (eng) => { live.hooksEngine = eng; },
-    onHookWarning: (sessionId, warning) => {
-      if (!live.daemonStopped && !sink.isClosed() && sink.getSession(sessionId)) engine.addRuleNote(sessionId, warning);
-    },
+    onHookWarning: daemonCtx.showHookWarning,
     onHookRun: daemonCtx.runningHooks.watch,
     onRecordings: () => {
       if (live.daemonStopped) return;

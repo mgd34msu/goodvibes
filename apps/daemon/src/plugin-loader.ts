@@ -10,7 +10,7 @@ import {
 } from '@goodvibes/driver-native';
 import type { PluginValueStore } from '@goodvibes/kernel';
 import type { SkillRegistry } from '@goodvibes/mod-skills';
-import type { PolicyGate, PolicyPackRule } from '@goodvibes/policy';
+import type { PolicyGate, PolicyPackRule, RuleWarning } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import { writeFileAtomic } from '@goodvibes/sandbox';
 import {
@@ -324,6 +324,8 @@ export interface DaemonPluginHostOptions {
   /** A plugin wrote to its log for the first time since the log was read. */
   readonly onNewLogLine?: ((pluginId: string) => void) | undefined;
   readonly onHookRun?: HookRunWatcher | undefined;
+  /** What a hook warns of, for the chat it runs in. */
+  readonly onHookWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
   /** A plugin asks something, shows something, or doesn't any more. */
   readonly onScreenChange?: ((event: PluginScreenEvent) => void) | undefined;
   readonly onPluginEvent?: ((eventName: string, payload: unknown, sourcePluginId: string) => void) | undefined;
@@ -931,6 +933,7 @@ export class DaemonPluginHost {
         log: (pluginId, level, message, leftOut) => this.recordLog(pluginId, level, message, leftOut),
         attachedFoldersOf: options.attachedFoldersOf,
         onHookRun: options.onHookRun,
+        onHookWarning: options.onHookWarning,
         getConfig: (pluginId, key) => options.readSetting?.(`plugins.${pluginId}.${key}`),
         checkNeverRun: (command, cwd, stop) => this.getPolicyGate?.()?.checkNeverRunAside(command, cwd, stop),
         ...(options.storage

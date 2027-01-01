@@ -1142,6 +1142,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       tell: (event) => auth.broadcastCustomEvent(event, { adminOnly: true }),
     });
+    const showHookWarning: DaemonContext['showHookWarning'] = (sessionId, warning) => {
+      if (!live.daemonStopped && !sink.isClosed() && sink.getSession(sessionId)) engine.addRuleNote(sessionId, warning);
+    };
     const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
     const pluginHost = new DaemonPluginHost({
       dataDir,
@@ -1202,6 +1205,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         auth.broadcastCustomEvent({ type: PLUGIN_LOGGED, pluginId, timestamp: clockNow() }, { adminOnly: true });
       },
       onHookRun: runningHooks.watch,
+      onHookWarning: showHookWarning,
       onScreenChange: (event) => {
         auth.broadcastCustomEvent({ ...event }, { adminOnly: true });
       },
@@ -1257,6 +1261,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       if (!pluginPreSession.allowed) throw refusedByPlugin(pluginPreSession);
       return (sessionId) => {
         for (const [i, text] of warnings.entries()) engine.addRuleNote(sessionId, { id: `pre-session_${i}`, text });
+        for (const warning of pluginPreSession.warnings ?? []) engine.addRuleNote(sessionId, warning);
       };
     };
 
@@ -1913,6 +1918,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       pty,
       previewPipes,
       runningHooks,
+      showHookWarning,
       copiedHome,
       exposure,
       pageContexts,

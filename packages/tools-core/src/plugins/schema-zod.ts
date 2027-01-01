@@ -209,7 +209,7 @@ export interface PluginHookRunResult {
   readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
   readonly invoked: number;
   readonly results: readonly PluginHookRunEntry[];
-  /** What the `warn` rules of hook packs say about what goes on. */
+  /** What hooks warn of before there is a chat. In a chat, `onHookWarning` gets it. */
   readonly warnings?: readonly RuleWarning[] | undefined;
 }
 
@@ -371,6 +371,8 @@ export interface PluginRuntimeHostCallbacks extends BundleActivationCallbacks, P
   ) => Promise<string | boolean | undefined> | string | boolean | undefined) | undefined;
   /** Told of every hook that runs a command or a plugin's own code, so that the user sees it run and can end it. */
   readonly onHookRun?: HookRunWatcher | undefined;
+  /** What a hook warns of, for the chat it runs in. */
+  readonly onHookWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
   readonly runHookCommand?: ((request: PluginHookCommandRequest) => Promise<PluginHookCommandResult> | PluginHookCommandResult) | undefined;
   /** `stop` ends a check that takes long, and then the command isn't run. */
   readonly checkNeverRun?: ((command: string, cwd?: string, stop?: AbortSignal) => NeverRunAnswer | Promise<NeverRunAnswer>) | undefined;

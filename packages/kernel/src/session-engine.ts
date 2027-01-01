@@ -202,8 +202,6 @@ export interface PreHookOutcome {
   readonly reason?: string | undefined;
   readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
   readonly additionalContext?: string | undefined;
-  /** What the rules of hook packs say about a call that goes on. */
-  readonly warnings?: readonly RuleWarning[] | undefined;
 }
 
 export interface PostHookOutcome {
@@ -2496,7 +2494,6 @@ export class SessionEngine {
     let effectiveExactMatchFields = input.exactMatchFields;
     let effectiveStripQuotedFields = input.stripQuotedFields;
     let hookAdditionalContext: string | undefined;
-    let hookWarnings: readonly RuleWarning[] = [];
     const metaKey = SessionEngine.toolMetaKey(input.sessionId, input.turnId, input.callId);
     const recordToolExecMeta = (): void => {
       const prev = this.activeToolMeta.get(metaKey);
@@ -2587,7 +2584,6 @@ export class SessionEngine {
         if (hookRes.additionalContext) {
           hookAdditionalContext = hookRes.additionalContext;
         }
-        hookWarnings = hookRes.warnings ?? [];
         if (hookRes.decision === 'ask') {
           hookRequestedAsk = true;
           hookAskReason = hookRes.reason ?? ASKED_BY_HOOK;
@@ -2691,7 +2687,7 @@ export class SessionEngine {
       this.showModelFailure(input.sessionId, decision.modelUnavailableReason);
     }
     if (decision.action === 'deny') return { allowed: false, scope: 'once', reason: decision.reason, ...hookExtras };
-    for (const warning of [...hookWarnings, ...(decision.warnings ?? [])]) this.addRuleNote(input.sessionId, warning, input.turnId);
+    for (const warning of decision.warnings ?? []) this.addRuleNote(input.sessionId, warning, input.turnId);
     const meta = this.activeToolMeta.get(metaKey);
     if (decision.deletes && meta) {
       this.activeToolMeta.set(metaKey, { ...meta, deletes: decision.deletes });

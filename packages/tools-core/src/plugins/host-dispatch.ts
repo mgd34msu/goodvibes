@@ -364,11 +364,15 @@ export async function runPluginHooks(
   const warnings: RuleWarning[] = [];
   const sessionId = typeof payload['sessionId'] === 'string' ? payload['sessionId'] : undefined;
   const attachedFolders = (): readonly string[] => (sessionId ? ctx.callbacks.attachedFoldersOf?.(sessionId) ?? [] : []);
+  const warn = (warning: RuleWarning): void => {
+    if (sessionId !== undefined) ctx.callbacks.onHookWarning?.(sessionId, warning);
+    else warnings.push(warning);
+  };
   let mergedUpdatedInput: Record<string, unknown> | undefined;
   const change = (pluginId: string, made: Record<string, unknown>): void => {
     const input = payload['input'] && typeof payload['input'] === 'object' ? { ...payload['input'] } : undefined;
     const leftOut = takesNoChange && changeLeftOut(takesNoChange, { id: pluginId, name: `The plugin “${pluginId}”` }, input, made);
-    if (leftOut) warnings.push(leftOut);
+    if (leftOut) warn(leftOut);
     else mergedUpdatedInput = { ...mergedUpdatedInput, ...made };
   };
   let invoked = 0;
@@ -850,7 +854,7 @@ export async function runPluginHooks(
 
       if (entry.type === 'warn' && entry.message) {
         ctx.callbacks.log?.(pack.id, 'warn', entry.message);
-        warnings.push({ id: `${pack.id}_${entry.id}`, text: `${pack.id}: ${entry.message}` });
+        warn({ id: `${pack.id}_${entry.id}`, text: `${pack.id}: ${entry.message}` });
       }
       const entryResult = {
         id: entry.id,

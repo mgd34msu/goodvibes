@@ -38,7 +38,7 @@ import {
   userPrices,
   type ResolvePricingOptions,
 } from './catalog.ts';
-import { ModelCatalogService } from './model-catalog-service.ts';
+import { canonicalModelSlug, extractBareModelName, ModelCatalogService } from './model-catalog-service.ts';
 import {
   extractChatGptAccountId,
   GitHubCopilotSessionManager,
@@ -1392,17 +1392,18 @@ export class NativeAgentDriver implements AgentDriver {
             ...expandedFallbacks,
           ]),
         );
-        const judgeReadiness = candidateModels.length > 1 && resolveJudgmentPort() !== undefined;
-        const buildReadinessCandidate = (candModel: string): ModelReadinessCandidate => {
-          const bare = stripProviderPrefix(candModel, this.getCustomProviderIds());
-          const supportsReasoning = /^(?:o[134](?:-|$)|gpt-5|deepseek-reasoner|claude-(?:3-7|sonnet-4|opus-4|haiku-4)|gemini-2\.5|gemini-3|qwq|.*-r1\b)/i.test(bare);
-          return {
-            id: candModel,
-            contextWindow: this.contextWindows.resolve(candModel).tokens,
-            supportsTools: true,
-            supportsReasoning,
-          };
-        };
+        /** The same for a model at each of its providers. */
+        const nameOfModel = (candModel: string): string =>
+          canonicalModelSlug(extractBareModelName('', stripProviderPrefix(candModel, this.getCustomProviderIds())));
+        // Of one model alone there is nothing to choose.
+        const judgeReadiness = new Set(candidateModels.map(nameOfModel)).size > 1 && resolveJudgmentPort() !== undefined;
+        const capable = new Map<string, boolean>();
+        const buildReadinessCandidate = (candModel: string): ModelReadinessCandidate => ({
+          id: candModel,
+          contextWindow: this.contextWindows.resolve(candModel).tokens,
+          supportsTools: true,
+          supportsReasoning: this.modelCatalog.thinkingOf(candModel)?.canThink,
+        });
         let resolvedModel = activeModel;
         let endpoint: NativeProviderEndpoint | undefined;
         let firstReadyIncapable: { ep: NativeProviderEndpoint; model: string } | undefined;
@@ -1439,12 +1440,14 @@ export class NativeAgentDriver implements AgentDriver {
             const heldUnhealthy = this.providerHealth.getProviderStatus(provKey) !== undefined;
             if (!heldUnhealthy) {
               if (judgeReadiness) {
-                const readiness = await once(`ready ${cand}`, () => this.evaluateModelReadiness({
+                const name = nameOfModel(cand);
+                const isCapable = capable.get(name) ?? (await once(`ready ${name}`, () => this.evaluateModelReadiness({
                   candidateModel: buildReadinessCandidate(cand),
                   taskSummary: firstChars(prompt, 600),
                   signal: localAbort.signal,
-                }));
-                if (!readiness.capable) {
+                }))).capable;
+                capable.set(name, isCapable);
+                if (!isCapable) {
                   if (!firstReadyIncapable) firstReadyIncapable = { ep, model: cand };
                   continue;
                 }

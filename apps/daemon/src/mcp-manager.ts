@@ -931,7 +931,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     const running = activeMcpCallsByServer.get(serverId) ?? [];
     const from = activeMcpToolCallStorage.getStore();
     const isFromCall = from !== undefined && running.includes(from);
-    return { running, from, isFromCall, call: isFromCall ? from : resolveFallbackMcpCall(serverId) ?? from };
+    return { calls: isFromCall ? [from] : running, call: isFromCall ? from : resolveFallbackMcpCall(serverId) ?? from };
   };
 
   /** The chat of another program says it. GoodVibes' own agent reads from the server what became of its question. */
@@ -947,10 +947,10 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
 
   const createServerElicitationHandler = (serverId: string) =>
     async (req: ElicitationRequest, takenBack?: AbortSignal): Promise<ElicitationResponse> => {
-      const { running, from, isFromCall, call: first } = callAsking(serverId);
+      const { calls, call: first } = callAsking(serverId);
       let call = first;
       if (!call) return await answerElicitation(req) ?? { action: 'cancel' };
-      const question: OpenQuestion = { shownFor: call, calls: new Set(isFromCall ? [from] : running), end: new AbortController() };
+      const question: OpenQuestion = { shownFor: call, calls: new Set(calls), end: new AbortController() };
       openQuestions.add(question);
       const nobodyWaits = AbortSignal.any([question.end.signal, ...(takenBack ? [takenBack] : [])]);
       const over = new Set<string>();

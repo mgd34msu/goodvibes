@@ -623,7 +623,7 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
           stateLabel: 'populated+bundles+notice',
           build: (cols, rows) => buildPluginsManagerModal({
             plugins: [
-              { id: 'acme-plugin', name: 'Acme 日本語 🚀', version: '1.2.0', state: 'active', trustTier: 'limited', toolCount: 2, commandCount: 1, panelCount: 1, capabilities: ['register.tool', 'register.panel'] },
+              { id: 'acme-plugin', name: 'Acme 日本語 🚀', version: '1.2.0', state: 'active', trustTier: 'limited', toolCount: 2, commandCount: 1, panelCount: 1 },
               { id: 'quarantined-ext', name: 'Quarantined Ext', version: '0.1.0', state: 'quarantined', trustTier: 'untrusted', reason: 'Awaiting operator trust' },
             ],
             bundles: [
@@ -909,7 +909,6 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
           state: `active-${evil}`,
           trustTier: `limited-${evil}`,
           reason: `Reason ${evil}`,
-          capabilities: [`cap-${evil}`],
         },
       ],
       bundles: [

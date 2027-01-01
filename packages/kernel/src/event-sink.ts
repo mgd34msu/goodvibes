@@ -641,7 +641,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     const now = Date.now();
     // Prune any legacy completed outbox rows left from earlier daemon versions.
     this.db.query("DELETE FROM outbox WHERE status = 'done'").run();
-    treeDurable.suspendCodemodeRunsInDb(this.db);
+    treeDurable.cancelCodemodeRunsInDb(this.db, now);
     const eventsToCommit: Array<{ readonly event: SessionEvent; readonly sessionId?: string | undefined }> = [];
     /** Another machine is at work in this chat, and nothing of that was cut off here. */
     const elsewhere = this.hasSetting(ASSISTANT_ELSEWHERE) ? ASSISTANT_CHAT_ID : undefined;

@@ -133,7 +133,7 @@ class WatchedChecksScreen extends PagesScreen<Page> {
     const [, owner = '', repo = ''] = REPOSITORY.exec(repository) ?? [];
     return {
       title: 'Watch the checks of a branch',
-      lines: [{ text: 'GoodVibes looks at them on GitHub until all have passed.' }],
+      lines: [{ text: 'GoodVibes looks at them on GitHub until a day after all have passed, as more can come.' }],
       rows: [
         this.field({
           id: 'repository', label: 'Repository', value: repository, help: 'As owner/name.',

@@ -315,7 +315,7 @@ const WITHOUT_RESULT: ReadonlyMap<string, CiStatus> = new Map([['action_required
 const DEFAULT_MAX_REPAIRS = 3;
 const MAX_RETAINED_CONTINUATIONS = 500;
 const MAX_RETAINED_RETIRED_TARGETS = 200;
-/** A commit that has had no checks for so long gets none. */
+/** A commit that has had no checks for so long gets none, and one where all have passed for so long gets no more. */
 const WAITS_FOR_CHECKS_MS = 24 * 60 * 60_000;
 /** Where nothing changes, the forge is asked again after a quarter of the time that has gone by, or after this. */
 const LONGEST_BETWEEN_LOOKS_MS = 6 * 60 * 60_000;
@@ -566,6 +566,7 @@ interface TargetDbRow {
   readonly quiet_since: number | null;
   readonly quiet_seen: string | null;
   readonly untold_since: number | null;
+  readonly passed_commit: string | null;
 }
 
 interface ContinuationDbRow {
@@ -602,7 +603,9 @@ export class CiWatchService {
   private readonly newestCommits = new Map<string, string>();
   /** Per watch the commit that the last checks were of. */
   private readonly checkedCommits = new Map<string, string>();
-  /** Since when there have been no checks at all for the commit that a watch waits for. */
+  /** Per watch the commit where everything had passed, as long as nothing has failed since. */
+  private readonly passedCommits = new Map<string, string>();
+  /** Since when there have been no checks at all for the commit that a watch waits for, or since when all of them have passed. */
   private readonly waitsSince = new Map<string, number>();
   /** What the looks at a branch show again and again where nothing runs, and since when: the same failure, or no checks. */
   private readonly quiet = new Map<string, { readonly since: number; readonly seen: string }>();
@@ -675,6 +678,7 @@ export class CiWatchService {
     this.failedRuns,
     this.newestCommits,
     this.checkedCommits,
+    this.passedCommits,
     this.waitsSince,
     this.quiet,
     this.untoldSince,
@@ -788,6 +792,7 @@ export class CiWatchService {
       }
       this.newestPipelines.set(r.id, parseNewestPipelines(r.newest_pipelines_json));
       this.failedRuns.set(r.id, parseFailedRuns(r.failed_runs_json));
+      if (r.passed_commit !== null) this.passedCommits.set(r.id, r.passed_commit);
       if (r.waits_since !== null) this.waitsSince.set(r.id, r.waits_since);
       if (r.quiet_since !== null) this.quiet.set(r.id, { since: r.quiet_since, seen: r.quiet_seen ?? '' });
       if (r.was_there !== 0) this.wasThere.add(r.id);
@@ -858,8 +863,8 @@ export class CiWatchService {
     if (target.lastStatus !== 'failing' || target.retiredAt !== undefined) this.settleUntold(target.id);
     this.db?.query(`
       INSERT OR REPLACE INTO mod_ci_watch_targets
-      (id, forge, project_id, owner, repo, ref, last_status, failing_checks_json, last_job_log_excerpt, contract_id, pr_number, auto_retire, retired_at, policy_revision, policy_revoked_at, max_repairs, repair_attempts, failure_waits, updated_at, newest_pipelines_json, failed_runs_json, waits_since, was_there, ended_by, quiet_since, quiet_seen, untold_since)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (id, forge, project_id, owner, repo, ref, last_status, failing_checks_json, last_job_log_excerpt, contract_id, pr_number, auto_retire, retired_at, policy_revision, policy_revoked_at, max_repairs, repair_attempts, failure_waits, updated_at, newest_pipelines_json, failed_runs_json, waits_since, was_there, ended_by, quiet_since, quiet_seen, untold_since, passed_commit)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       target.id,
       target.forge,
@@ -888,6 +893,7 @@ export class CiWatchService {
       quiet?.since ?? null,
       quiet?.seen ?? null,
       this.untoldSince.get(target.id) ?? null,
+      this.passedCommits.get(target.id) ?? null,
     );
     if (target.retiredAt !== undefined) {
       this.pruneRetiredTargets();
@@ -1193,11 +1199,11 @@ export class CiWatchService {
     return seen;
   }
 
-  /** Ends a watch where not everything has passed. */
+  /** Ends a watch. Where everything had passed, such as before a merge that deletes the branch, that stays the reason. */
   private endFor(endedBy: 'gone' | 'no-checks', target: CiWatchTarget): CiWatchTarget {
     const now = Date.now();
     const { failureWaits: _nothingToRepair, ...rest } = target;
-    const ended: CiWatchTarget = { ...rest, endedBy, retiredAt: now, updatedAt: now };
+    const ended: CiWatchTarget = { ...rest, ...(target.lastStatus === 'passing' ? {} : { endedBy }), retiredAt: now, updatedAt: now };
     this.targets.set(target.id, ended);
     this.lastErrors.delete(target.id);
     this.persist(ended);
@@ -1648,6 +1654,7 @@ export class CiWatchService {
     if (latest.retiredAt !== undefined) {
       return { target: latest, newlyFailing: false, checks };
     }
+    const pipelinesBefore = this.newestPipelines.get(id);
     const taken = options?.pipeline
       ? [this.takeNewerPipeline(id, options.group ?? pipelinesOf(latest.ref), options.pipeline)]
       : checks.filter((check) => latest.forge === 'gitlab' && check.startedBy === undefined && pipelineNumber(check.name) !== undefined)
@@ -1658,6 +1665,7 @@ export class CiWatchService {
     const commitBefore = this.checkedCommits.get(id) ?? known.at(-1)?.commit;
     const isNextCommit = commit !== undefined && commitBefore !== undefined && commit !== commitBefore;
     if (commit !== undefined) this.checkedCommits.set(id, commit);
+    const isNewStart = isNextCommit || this.newestPipelines.get(id) !== pipelinesBefore;
     const isHistory = (name: string): boolean => isNextCommit || taken.some((replaces) => replaces(name));
     const stillFailing = latest.failingChecks.filter((name) => !isHistory(name));
     // The same check failing again in a newer pipeline is a new failure
@@ -1686,7 +1694,8 @@ export class CiWatchService {
       }
       this.stillRunning.set(id, running);
     }
-    const allPassing = isCompleteSnapshot && checks.length > 0 && checks.every(isPassedCheck);
+    // One more check that has passed changes nothing where all others had.
+    const allPassing = checks.length > 0 && checks.every(isPassedCheck) && (isCompleteSnapshot || (latest.lastStatus === 'passing' && !isNewStart));
     const lastStatus: CiWatchTarget['lastStatus'] = failing.length > 0
       ? 'failing'
       : allPassing
@@ -1695,18 +1704,29 @@ export class CiWatchService {
     const jobLogExcerpt = lastStatus === 'failing'
       ? (extractFailingJobLogExcerpt(checks) ?? (stillFailing.length > 0 ? latest.lastJobLogExcerpt : undefined))
       : undefined;
+    const commits = checks.flatMap((check) => check.commit ?? []);
+    const passedCommit = this.passedCommits.get(id);
+    const isOnTopOfPassed = passedCommit !== undefined && commits.length > 0 && !commits.includes(passedCommit);
+    // It gets all of its repairs, unless one of them has pushed it.
+    const startsAnew = isOnTopOfPassed && !this.repairAtWork(id);
+    if (startsAnew) this.countedElsewhere.delete(id);
+    if (lastStatus === 'failing' || isOnTopOfPassed) this.passedCommits.delete(id);
+    if (lastStatus === 'passing' && commits[0] !== undefined) this.passedCommits.set(id, commits[0]);
     const now = Date.now();
-    if (checks.length > 0) this.waitsSince.delete(id);
-    else if (isCompleteSnapshot && !this.waitsSince.has(id)) this.waitsSince.set(id, now);
+    // More workflows can begin after the first ones have passed, and another program can report its check later.
+    const waitsForMore = checks.length === 0 || lastStatus === 'passing';
+    if (!waitsForMore) this.waitsSince.delete(id);
+    else if (isCompleteSnapshot ? !this.waitsSince.has(id) || lastStatus !== latest.lastStatus || isNewStart : checks.length > 0) this.waitsSince.set(id, now);
     if (isCompleteSnapshot) this.noteQuiet(id, checks, lastStatus, now);
-    const getsNone = isCompleteSnapshot && checks.length === 0 && latest.autoRetire && this.hasWaitedLong(id, now);
-    const shouldRetire = getsNone || (lastStatus === 'passing' && latest.autoRetire);
+    const shouldRetire = isCompleteSnapshot && waitsForMore && latest.autoRetire && this.hasWaitedLong(id, now);
+    const getsNone = shouldRetire && checks.length === 0;
     const { lastJobLogExcerpt: _droppedExcerpt, failureWaits, ...baseTarget } = latest;
     const waits = lastStatus === 'failing' && (failureWaits === true || (newlyFailing && this.repairAtWork(id) !== undefined));
     const updated: CiWatchTarget = {
       ...baseTarget,
       lastStatus,
       failingChecks: failing,
+      ...(startsAnew ? { repairAttempts: 0 } : {}),
       ...(waits ? { failureWaits: true } : {}),
       ...(jobLogExcerpt !== undefined ? { lastJobLogExcerpt: jobLogExcerpt } : {}),
       ...(shouldRetire ? { retiredAt: now } : {}),

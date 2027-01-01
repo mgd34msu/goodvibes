@@ -9,6 +9,7 @@ import {
   createCiWatchModule,
   isCiWatchValidationError,
   selectLatestGitLabPipelineChecks,
+  type CiCheckRun,
 } from './index.ts';
 
 describe('mod-ci-watch', () => {
@@ -298,6 +299,36 @@ describe('mod-ci-watch', () => {
       expect(await ended()).toBeUndefined();
       expect(await ended()).toBe('gone');
       expect(svc.list()).toEqual([]);
+      svc.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('repairs count anew for a commit on top of one where everything had passed, but never for what a repair has pushed', async () => {
+    const db = new Database(':memory:');
+    try {
+      const atWork = new Set<string>();
+      let checks: CiCheckRun[] = [];
+      const svc = new CiWatchService(undefined, db, {
+        forgeCheckFetcher: async () => checks,
+        sessions: { ready: async () => {}, isAtWork: (id) => atWork.has(id) },
+      });
+      const { id } = svc.add('acme', 'app', 'main', { maxRepairs: 3 });
+      const attemptsAfter = async (commit: string, ...conclusions: readonly string[]): Promise<number> => {
+        checks = conclusions.map((conclusion, i) => ({ name: `job ${i}`, status: 'completed', conclusion, commit, run: { id: `${commit} ${i}` } }));
+        return (await svc.check(id)).target.repairAttempts;
+      };
+      await attemptsAfter('a', 'success', 'failure');
+      expect(svc.beginContinuation({ watchId: id, failingChecks: ['job 1'], sessionId: 'repair' }).allowed).toBe(true);
+      atWork.add('repair');
+      expect(await attemptsAfter('b', 'success')).toBe(1);
+      expect(await attemptsAfter('c', 'success')).toBe(1);
+      atWork.delete('repair');
+      expect(await attemptsAfter('c', 'success', 'failure')).toBe(1);
+      expect(await attemptsAfter('d', 'failure')).toBe(1);
+      expect(await attemptsAfter('d', 'success')).toBe(1);
+      expect(await attemptsAfter('e', 'failure')).toBe(0);
       svc.dispose();
     } finally {
       db.close();

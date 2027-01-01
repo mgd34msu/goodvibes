@@ -41,7 +41,7 @@ export interface Source {
   left: number;
 }
 
-const LANGUAGES: Readonly<Record<string, Language>> = {
+export const LANGUAGES: Readonly<Record<string, Language>> = {
   python: 'python', javascript: 'javascript', typescript: 'javascript', perl: 'perl', ruby: 'ruby', php: 'php',
 };
 const MAX_CHARS_AGAIN = 20_000_000;

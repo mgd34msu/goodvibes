@@ -674,7 +674,7 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
     expect(dec.action).toBe('deny');
   });
 
-  test('remembered and policy-pack deny rules normalize toolName case, canonicalize workspaceRoot, and catch embedded code / opaque eval', async () => {
+  test('remembered and policy-pack deny rules normalize toolName case, canonicalize workspaceRoot, and catch embedded code and their words in what can\'t be read', async () => {
     await withTempWorkspace('gv-d1-36-', async (ws) => {
       const gate = new PolicyGate();
       gate.remember({
@@ -709,17 +709,20 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
       });
       expect(embedded.action).toBe('deny');
 
-      // Opaque dynamic eval fails closed against deny commandPrefix rule
-      const opaque = await gate.evaluate({
-        sessionId: 's-d1-36',
-        workspaceRoot: ws,
-        toolName: 'exec',
-        riskClass: 'exec',
-        summary: 'eval dynamic',
-        command: 'eval "$CMD"',
-        mode: 'just-vibes',
-      });
-      expect(opaque.action).toBe('deny');
+      // What can't be read is refused when the words of the rule are in it, and the reason says so. For everything else there is no rule.
+      for (const [command, action] of [['CMD="git push"; eval "$CMD"', 'deny'], ['eval "$CMD"', 'ask']] as const) {
+        const unread = await gate.evaluate({
+          sessionId: 's-d1-36',
+          workspaceRoot: ws,
+          toolName: 'exec',
+          riskClass: 'exec',
+          summary: command,
+          command,
+          mode: 'just-vibes',
+        });
+        expect(unread.action).toBe(action);
+        if (action === 'deny') expect(unread.reason).toContain('can\'t be told whether it is the "git push" that you ruled out');
+      }
     });
   });
 

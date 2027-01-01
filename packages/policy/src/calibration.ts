@@ -196,6 +196,11 @@ function sameEndpoint(a: string, b: string): boolean {
   return normalizeEndpoint(a) === normalizeEndpoint(b);
 }
 
+/** Whether every one of these was measured, with the questions that are asked now and by a floor that isn't lower. */
+const measuresAll = (record: GateCalibrationRecord, decisions: readonly NamedDecision[]): boolean =>
+  decisions.length > 0 && decisions.every(({ name, version, accuracyFloor }) => record.decisions.some((measured) =>
+    measured.name === name && measured.version === version && measured.accuracyFloor >= accuracyFloor));
+
 function recordCoversDecisionsAtFloor(
   record: GateCalibrationRecord,
   decisions: readonly NamedDecision[],
@@ -510,18 +515,17 @@ function tightenYesNoBand(existing: YesNoBand | undefined, floor: YesNoBand): Ye
 
 /**
  * Extract validated runtime `PortCalibratedBands` from a `GateCalibrationRecord`.
- * Requires full coverage of `decisions` (default: `gateRegistry.list()`) at their current
- * `(name, version)` and `accuracyFloor`. Uses explicit `record.bands` when present, and
+ * Requires that all `decisions` (default: `gateRegistry.list()`) were measured at their current
+ * `(name, version)` and `accuracyFloor`. Uses explicit `record.bands` of a measurement that passed, and
  * unconditionally tightens any decision (and its item-level overrides) whose measured
- * `automaticAccuracy` fell below its `accuracyFloor`.
+ * `accuracy` or `automaticAccuracy` fell below its `accuracyFloor`.
  */
 export function extractCalibratedBandsFromRecord(
   record: GateCalibrationRecord | null | undefined,
   decisions: readonly NamedDecision[] = gateRegistry.list(),
 ): PortCalibratedBands | null {
-  if (!record || !record.passed || !isValidCalibrationRecordShape(record)) return null;
-  if (!recordCoversDecisionsAtFloor(record, decisions)) return null;
-  const normalized = validateAndNormalizeBands(record.bands);
+  if (!record || !isValidCalibrationRecordShape(record) || !measuresAll(record, decisions)) return null;
+  const normalized = record.passed ? validateAndNormalizeBands(record.bands) : {};
   if (normalized === null) return null;
 
   const knownDecisions = new Map<string, NamedDecision>();
@@ -531,18 +535,7 @@ export function extractCalibratedBandsFromRecord(
   const measuredByName = new Map<string, GateCalibrationRecord['decisions'][number]>();
   for (const dec of record.decisions) {
     const known = knownDecisions.get(dec.name);
-    if (known) {
-      if (
-        dec.version !== known.version
-        || !dec.passed
-        || dec.accuracy < known.accuracyFloor
-        || dec.accuracyFloor < known.accuracyFloor
-      ) {
-        continue;
-      }
-    } else if (!dec.passed || dec.accuracy < dec.accuracyFloor) {
-      continue;
-    }
+    if (known && (dec.version !== known.version || dec.accuracyFloor < known.accuracyFloor)) continue;
     measuredByName.set(dec.name, dec);
   }
 
@@ -567,7 +560,7 @@ export function extractCalibratedBandsFromRecord(
   for (const [name, dec] of measuredByName.entries()) {
     const known = knownDecisions.get(name);
     const effectiveFloor = known ? Math.max(dec.accuracyFloor, known.accuracyFloor) : dec.accuracyFloor;
-    if (dec.automaticAccuracy !== null && dec.automaticAccuracy < effectiveFloor) {
+    if (dec.accuracy < effectiveFloor || (dec.automaticAccuracy !== null && dec.automaticAccuracy < effectiveFloor)) {
       const tightenedFloor = tightenYesNoBand(normalized.default, TIGHTENED_FALLBACK_BAND);
       const tightenedDecisionBand = tightenYesNoBand(
         Object.hasOwn(byDecision, name) ? byDecision[name] : normalized.default,
@@ -591,24 +584,23 @@ export function extractCalibratedBandsFromRecord(
   };
 }
 
-/**
- * Load all valid, passed `GateCalibrationRecord` candidates from disk (in priority order:
- * `<dataDir>/gate-calibration.json`, `<dataDir>/calibration.json`, then shipped `GATE_CALIBRATION_RECORD`).
- */
+/** The valid measurements, those that come first counting first. */
+const storedRecords = (dataDir: string): readonly GateCalibrationRecord[] => [
+  ...loadGateCalibrationFileRecords(dataDir),
+  ...loadLocalCalibrationRecords(dataDir),
+  ...(GATE_CALIBRATION_RECORD ? [GATE_CALIBRATION_RECORD] : []),
+];
+
+/** The measurements that change how sure a decision model has to be, whether they passed or not. */
 export function loadAllActiveCalibrationRecords(
   dataDir: string,
   decisions: readonly NamedDecision[] = gateRegistry.list(),
 ): GateCalibrationRecord[] {
-  const candidates: GateCalibrationRecord[] = [
-    ...loadGateCalibrationFileRecords(dataDir),
-    ...loadLocalCalibrationRecords(dataDir),
-    ...(GATE_CALIBRATION_RECORD ? [GATE_CALIBRATION_RECORD] : []),
-  ];
-  return candidates.filter((record) => record.passed && extractCalibratedBandsFromRecord(record, decisions) !== null);
+  return storedRecords(dataDir).filter((record) => extractCalibratedBandsFromRecord(record, decisions) !== null);
 }
 
 /**
- * Select the highest-priority passed `GateCalibrationRecord` matching a specific `(endpoint, model)` target.
+ * Select the highest-priority `GateCalibrationRecord` matching a specific `(endpoint, model)` target.
  */
 export function selectCalibrationRecordForTarget(
   records: readonly GateCalibrationRecord[],
@@ -624,7 +616,7 @@ export function selectCalibrationRecordForTarget(
   if (enforceModelMatch && !targetModel) return null;
   const effectiveDecisions = target.decisions ?? gateRegistry.list();
   for (const record of records) {
-    if (!isValidCalibrationRecordShape(record) || !record.passed) continue;
+    if (!isValidCalibrationRecordShape(record)) continue;
     if (target.endpoint !== undefined) {
       const measuredEndpoint = record.endpoint!;
       if (!sameEndpoint(target.endpoint, measuredEndpoint)) continue;
@@ -706,9 +698,8 @@ export function applyCalibrationToStakesPorts(
   record: GateCalibrationRecord | null | undefined,
   options?: ApplyCalibrationOptions,
 ): JudgmentPort | StakesTieredPorts {
-  if (!record || !record.passed || !isValidCalibrationRecordShape(record)) return portOrTiers;
   const bands = extractCalibratedBandsFromRecord(record, options?.decisions);
-  if (!bands) return portOrTiers;
+  if (!record || !bands) return portOrTiers;
 
   const enforceModelMatch = options?.matchModel ?? true;
   const measuredEndpoint = record.endpoint!;
@@ -842,24 +833,15 @@ export function saveLocalCalibrationRecord(dataDir: string, record: GateCalibrat
   return filePath;
 }
 
+/** What is known of how well a model decides, whether it passed or not. Null when it wasn't measured with the questions that are asked now. */
 export function findLocalCalibrationRecord(
   dataDir: string,
-  targets: readonly DecisionTarget[],
+  { endpoint, model }: DecisionTarget,
   decisions: readonly NamedDecision[] = gateRegistry.list(),
 ): GateCalibrationRecord | null {
-  if (targets.length === 0) return null;
-  for (const record of loadGateCalibrationFileRecords(dataDir)) {
-    if (gateDecisionsCalibrated(targets, record, decisions)) {
-      return record;
-    }
-  }
-  for (const record of loadLocalCalibrationRecords(dataDir)) {
-    if (gateDecisionsCalibrated(targets, record, decisions)) {
-      return record;
-    }
-  }
-  if (GATE_CALIBRATION_RECORD && gateDecisionsCalibrated(targets, GATE_CALIBRATION_RECORD, decisions)) {
-    return GATE_CALIBRATION_RECORD;
-  }
-  return null;
+  return storedRecords(dataDir).find((record) =>
+    record.endpoint !== undefined
+    && sameEndpoint(endpoint, record.endpoint)
+    && (record.model === model || record.observedModels.includes(model))
+    && measuresAll(record, decisions)) ?? null;
 }

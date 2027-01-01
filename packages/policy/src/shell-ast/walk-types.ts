@@ -80,6 +80,8 @@ export interface CommandWalkVisitor {
   onUnread?(reason: string): void;
   /** Words that are like others for everything but a rule that names one of them. */
   onLeftOut?(reason: string): void;
+  /** A script that a shell carries out, also when it isn't read. */
+  onScript?(path: string): void;
   onScriptTooLarge?(path: string, bytes: number): void;
   onTooDeep?(reason: string): void;
 }

@@ -2,7 +2,6 @@ import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { JudgmentPort } from '@goodvibes/judgment';
 import { PolicyGate, reachesProductPastGate } from './index.ts';
 import { codeReachesProduct } from './product-reach-interpreters.ts';
 import {
@@ -16,11 +15,6 @@ import {
 import { extractArgPathCandidates } from './product-reach-rules.ts';
 import { detectRunByItselfMutation } from './autorun-mutation.ts';
 import { inspectShellSendRecipients, walkShellCommand } from './shell-ast/index.ts';
-import {
-  createClassicProtectedSourceOwner,
-  createProtectedSourceOwner,
-  type LocalSourceScreeningAuthority,
-} from './taint/index.ts';
 
 async function withTempWorkspace(prefix: string, fn: (ws: string, homeDir: string, gvHome: string) => Promise<void> | void): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), prefix));
@@ -39,7 +33,7 @@ async function withTempWorkspace(prefix: string, fn: (ws: string, homeDir: strin
   }
 }
 
-describe('product-reach, never-run, commandPrefix, non-owner & source-screening hardening', () => {
+describe('product-reach, never-run, commandPrefix & non-owner hardening', () => {
   test('extglob operators are treated as glob metacharacters in product-reach path checks', async () => {
     await withTempWorkspace('gv-extglob-', (ws, homeDir, gvHome) => {
       expect(SHELL_GLOB_ONLY_RE.test('/home/alice/.goodvibe@(s)')).toBe(true);
@@ -424,96 +418,6 @@ describe('product-reach, never-run, commandPrefix, non-owner & source-screening 
       });
       expect(ownerDec.action).toBe('ask');
     });
-  });
-
-  test('screenResearchReference catches semicolon-delimited query params and RFC 3986 path matrix params', async () => {
-    const controller = new AbortController();
-    const authority: LocalSourceScreeningAuthority = {
-      ownerId: 'owner-ref-hardening',
-      revision: 'rev-1',
-      retention: 'ephemeral-no-log',
-      signal: controller.signal,
-      assertCurrent: () => {},
-    };
-
-    const alwaysOrdinaryPort: JudgmentPort = {
-      model: 'stub-ordinary',
-      ask: async (req) => {
-        const answers: Record<string, unknown> = {};
-        for (const [k] of Object.entries(req.questions)) {
-          answers[k] = { type: 'noul', noul: 0.02 };
-        }
-        return {
-          model: 'stub-ordinary',
-          requestedModel: 'stub-ordinary',
-          answers: answers as never,
-          usage: { inputTokens: 10, outputTokens: 1 },
-          requestId: 'req-ref-hardening',
-          latencyMs: 1,
-        };
-      },
-    };
-
-    const semanticOwner = createProtectedSourceOwner({
-      authority,
-      port: alwaysOrdinaryPort,
-      env: {},
-    });
-    const classicOwner = createClassicProtectedSourceOwner({
-      authority,
-      env: {},
-    });
-
-    const sensitiveUrls = [
-      'https://docs.example.com/report?q=search;sid=99887766',
-      'https://docs.example.com/report?q=search;pat=abc123xyz',
-      'https://docs.example.com/report?q=search;code=oauth999',
-      'https://docs.example.com/report?q=search;hmac=deadbeef',
-      'https://docs.example.com/report?q=search;sid%3D99887766',
-      'https://docs.example.com/api;jsessionid=SECRET123/items',
-      'https://docs.example.com/api%3Bjsessionid=SECRET123/items',
-    ];
-
-    for (const url of sensitiveUrls) {
-      const semRef = semanticOwner.captureResearchReference(url);
-      const semRes = await semanticOwner.screenResearchReference(semRef);
-      expect(semRes.status, `semantic settled for ${url}`).toBe('settled');
-      if (semRes.status === 'settled') {
-        expect(semanticOwner.projectResearchReference(semRes.receipt), `semantic must omit ${url}`).toEqual({
-          status: 'omitted',
-        });
-      }
-
-      const clsRef = classicOwner.captureResearchReference(url);
-      const clsRes = await classicOwner.screenResearchReference(clsRef);
-      expect(clsRes.status, `classic settled for ${url}`).toBe('settled');
-      if (clsRes.status === 'settled') {
-        expect(classicOwner.projectResearchReference(clsRes.receipt), `classic must omit ${url}`).toEqual({
-          status: 'omitted',
-        });
-      }
-    }
-
-    // Benign query-free URL stays preserved in both modes
-    const cleanUrl = 'https://docs.example.com/guide/getting-started';
-    const cleanSem = semanticOwner.captureResearchReference(cleanUrl);
-    const cleanSemRes = await semanticOwner.screenResearchReference(cleanSem);
-    expect(cleanSemRes.status).toBe('settled');
-    if (cleanSemRes.status === 'settled') {
-      expect(semanticOwner.projectResearchReference(cleanSemRes.receipt)).toEqual({
-        status: 'preserved',
-        url: cleanUrl,
-      });
-    }
-    const cleanCls = classicOwner.captureResearchReference(cleanUrl);
-    const cleanClsRes = await classicOwner.screenResearchReference(cleanCls);
-    expect(cleanClsRes.status).toBe('settled');
-    if (cleanClsRes.status === 'settled') {
-      expect(classicOwner.projectResearchReference(cleanClsRes.receipt)).toEqual({
-        status: 'preserved',
-        url: cleanUrl,
-      });
-    }
   });
 
   test('curl and wget side-output flags writing run-by-itself targets require approval while stdout sentinel - is ignored', async () => {

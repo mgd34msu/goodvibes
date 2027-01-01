@@ -30,9 +30,7 @@ import {
   captureOwnedJson,
   checkOwnerApproval,
   classifyCredentialScope,
-  createClassicProtectedSourceOwner,
   createJudgmentPolicyEvaluator,
-  createProtectedSourceOwner,
   extractCommandCandidatesFromRawInput,
   extractRawInputPaths,
   extractShellSendRecipients,
@@ -1288,162 +1286,6 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
     ).rejects.toThrow();
   });
 
-  test('ProtectedSourceOwner enforces proxy hold, authority-revision fencing, and sensitive query param stripping', async () => {
-    const ac = new AbortController();
-    let rev = 1;
-    const authority = {
-      kind: 'hosted' as const,
-      ownerId: 'owner-1',
-      retention: 'provider-managed-zero-retention-unverified' as const,
-      get revision() { return `rev-${rev}`; },
-      signal: ac.signal,
-      assertCurrent() {},
-    };
-
-    // Proxy-configured owner with a System One port holds untrusted text fail-closed before any outbound call
-    const neverCalledPort: JudgmentPort = {
-      model: 'stub',
-      async ask() {
-        throw new Error('Port must not be called when HTTP/HTTPS proxy is configured');
-      },
-    };
-    const proxied = createProtectedSourceOwner({ authority, port: neverCalledPort, env: { HTTPS_PROXY: 'http://127.0.0.1:8888' } });
-    const srcProxy = proxied.capture(['hello world']);
-    const heldRes = await proxied.screen(srcProxy);
-    expect(heldRes.status).toBe('held');
-    expect(heldRes.status === 'held' && heldRes.reason).toBe('proxy-configured');
-
-    // Classic mode (no System One port) omits ALL query-bearing URLs (`{ status: 'omitted' }`)
-    const classicOwner = createProtectedSourceOwner({
-      authority,
-      env: {},
-      declaredSecrets: () => ['topsecretval999'],
-    });
-    const classicRef = classicOwner.captureResearchReference('https://docs.example.com/page?tab=api&pat=secret');
-    const classicRes = await classicOwner.screenResearchReference(classicRef);
-    expect(classicRes.status).toBe('settled');
-    if (classicRes.status === 'settled') {
-      expect(classicOwner.projectResearchReference(classicRes.receipt)).toEqual({ status: 'omitted' });
-    }
-
-    // Semantic mode screens ONLY unique parameter names in a single batched `askEach` call
-    // (NEVER leaking host, path, URL, or values off-host), withholds (`omitted`) sensitive/secret/fragment refs,
-    // holds (`unsettled`) uncertain parameters instead of stripping them, preserves clean ordinary URLs,
-    // and invalidates receipts on `release()` + revision bump!
-    const sentPayloads: string[] = [];
-    const semanticParamPort: JudgmentPort = {
-      model: 'stub-param',
-      async ask(req) {
-        sentPayloads.push(JSON.stringify({ state: req.state, questions: req.questions }));
-        const answers: Record<string, unknown> = {};
-        const questionEntries = Object.entries(req.questions);
-        if (questionEntries.length === 1 && questionEntries[0]![0] === 'sensitive_param') {
-          const param = String((req.state as { parameter?: string }).parameter ?? '').toLowerCase();
-          const noul = param === 'ambiguous' ? 0.5 : (param !== 'tab' && param !== 'note' && param !== 'page') ? 0.98 : 0.02;
-          answers['sensitive_param'] = { type: 'noul', noul };
-        } else {
-          const subjectsList = (req.state as { subjects?: ReadonlyArray<{ readonly parameter?: string }> }).subjects ?? [];
-          for (const [k, q] of questionEntries) {
-            const instrJson = typeof q.instructions === 'string' ? q.instructions : JSON.stringify(q.instructions);
-            const ptrMatch = /"subject"\s*:\s*"subjects\[(\d+)\]"/.exec(instrJson);
-            const pos = ptrMatch ? Number.parseInt(ptrMatch[1]!, 10) : -1;
-            const param = String(subjectsList[pos]?.parameter ?? '').toLowerCase();
-            const noul = param === 'ambiguous' ? 0.5 : (param !== 'tab' && param !== 'note' && param !== 'page') ? 0.98 : 0.02;
-            answers[k] = { type: 'noul', noul };
-          }
-        }
-        return {
-          model: 'stub-param',
-          requestedModel: 'stub-param',
-          answers: answers as never,
-          usage: { inputTokens: 10, outputTokens: 1 },
-          requestId: 'req-param',
-          latencyMs: 1,
-        };
-      },
-    };
-    const ownerEnv: Record<string, string | undefined> = {};
-    const owner = createProtectedSourceOwner({
-      authority,
-      port: semanticParamPort,
-      env: ownerEnv,
-      declaredSecrets: () => ['topsecretval999'],
-    });
-    const refSensitive = owner.captureResearchReference(
-      'https://docs.example.com/page?tab=api&note=topsecretval999&pat=corp-9988&sid=sess123&code=oauth_abc&access_token=secret123#access_token=fragsecret',
-    );
-    const refScreen = await owner.screenResearchReference(refSensitive);
-    expect(refScreen.status).toBe('settled');
-    // Off-host payload MUST NEVER contain host, path, values, or fragment!
-    expect(sentPayloads.length).toBe(1);
-    expect(sentPayloads[0]).not.toContain('docs.example.com');
-    expect(sentPayloads[0]).not.toContain('/page');
-    expect(sentPayloads[0]).not.toContain('topsecretval999');
-    expect(sentPayloads[0]).not.toContain('corp-9988');
-    expect(sentPayloads[0]).not.toContain('fragsecret');
-    if (refScreen.status === 'settled') {
-      expect(owner.projectResearchReference(refScreen.receipt)).toEqual({ status: 'omitted' });
-      // `release(ref)` MUST immediately invalidate previously minted receipts!
-      await owner.release(refSensitive);
-      expect(() => owner.projectResearchReference(refScreen.receipt)).toThrow();
-    }
-
-    // Ordinary-only query params settle to exact preserved URL
-    const refClean = owner.captureResearchReference('https://docs.example.com/page?tab=api&page=2');
-    const refCleanScreen = await owner.screenResearchReference(refClean);
-    expect(refCleanScreen.status).toBe('settled');
-    if (refCleanScreen.status === 'settled') {
-      expect(owner.projectResearchReference(refCleanScreen.receipt)).toEqual({
-        status: 'preserved',
-        url: 'https://docs.example.com/page?tab=api&page=2',
-      });
-    }
-
-    // Unsettled parameter holds fail-closed (`unsettled`) instead of mutating/stripping
-    const refUnsettled = owner.captureResearchReference('https://docs.example.com/page?tab=api&ambiguous=1');
-    const refUnsettledScreen = await owner.screenResearchReference(refUnsettled);
-    expect(refUnsettledScreen).toEqual({ status: 'held', reason: 'unsettled' });
-
-    // Declared secret embedded in parameter NAME itself is blocked locally BEFORE contacting port
-    const callsBeforeParamNameLeak = sentPayloads.length;
-    const refSecretName = owner.captureResearchReference('https://docs.example.com/page?topsecretval999=1');
-    const refSecretNameScreen = await owner.screenResearchReference(refSecretName);
-    expect(refSecretNameScreen).toEqual({ status: 'held', reason: 'protected-input' });
-    expect(sentPayloads.length).toBe(callsBeforeParamNameLeak);
-
-    // Live proxy check: setting HTTPS_PROXY dynamically after owner creation immediately holds
-    ownerEnv['HTTPS_PROXY'] = 'http://127.0.0.1:8888';
-    const refLiveProxy = owner.captureResearchReference('https://docs.example.com/page?tab=api');
-    expect(await owner.screenResearchReference(refLiveProxy)).toEqual({ status: 'held', reason: 'proxy-configured' });
-    delete ownerEnv['HTTPS_PROXY'];
-
-    // Revision bump invalidates previously minted receipt
-    const ref2 = owner.captureResearchReference('https://docs.example.com/page?tab=api');
-    const refScreen2 = await owner.screenResearchReference(ref2);
-    expect(refScreen2.status).toBe('settled');
-    if (refScreen2.status === 'settled') {
-      rev += 1;
-      expect(() => owner.projectResearchReference(refScreen2.receipt)).toThrow();
-    }
-
-    // Path-embedded declared secret (raw, percent-encoded, and space-containing) MUST be held (`protected-input`)
-    const pathSecretOwner = createProtectedSourceOwner({
-      authority,
-      env: {},
-      declaredSecrets: () => ['topsecretval999', 'my secret token'],
-    });
-    for (const leakedUrl of [
-      'https://docs.example.com/invite/topsecretval999?tab=api',
-      'https://docs.example.com/invite/topsecret%76al999?tab=api',
-      'https://docs.example.com/invite/my%20secret%20token?tab=api',
-    ]) {
-      const pathSecretRef = pathSecretOwner.captureResearchReference(leakedUrl);
-      const pathSecretRes = await pathSecretOwner.screenResearchReference(pathSecretRef);
-      expect(pathSecretRes.status).toBe('held');
-      expect(pathSecretRes.status === 'held' && pathSecretRes.reason).toBe('protected-input');
-    }
-  });
-
   test('Autonomy Slider, empirical band fitting, local calibration store, and 63+ platform batteries', async () => {
     // 1. Unified 6-step Autonomy Slider conversions
     expect(AUTONOMY_LEVELS).toEqual(['off', 'low', 'medium', 'high', 'max', 'yolo']);
@@ -1533,9 +1375,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         })),
       };
       saveLocalCalibrationRecord(dataDir, record);
-      const found = findLocalCalibrationRecord(dataDir, [
-        { endpoint: 'http://127.0.0.1:8080/v1/', model: 'qwen2.5-7b-instruct' },
-      ]);
+      const found = findLocalCalibrationRecord(dataDir, { endpoint: 'http://127.0.0.1:8080/v1/', model: 'qwen2.5-7b-instruct' });
       expect(found?.passed).toBe(true);
       expect(found?.model).toBe('qwen2.5-7b-instruct');
     });
@@ -2027,50 +1867,6 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
       expect(dec.action).toBe('deny');
     }
 
-    // --- P1-9: concurrent busy guard & in-flight release() race in ProtectedSourceOwner ---
-    let releaseDeferred!: () => void;
-    const gatePromise = new Promise<void>((resolve) => {
-      releaseDeferred = resolve;
-    });
-    let slowCalls = 0;
-    const slowPort: JudgmentPort = {
-      model: 'stub-slow',
-      async ask(req) {
-        slowCalls += 1;
-        await Promise.race([
-          gatePromise,
-          new Promise<void>((resolve) => {
-            if (req.signal?.aborted) resolve();
-            else req.signal?.addEventListener('abort', () => resolve(), { once: true });
-          }),
-        ]);
-        if (req.signal?.aborted) throw new Error('aborted');
-        return {
-          model: 'stub-slow',
-          requestedModel: 'stub-slow',
-          answers: { contains_private_data: { type: 'noul', noul: 0.01 } } as never,
-          usage: { inputTokens: 1, outputTokens: 1 },
-          requestId: 'slow',
-          latencyMs: 1,
-        };
-      },
-    };
-    const acRace = new AbortController();
-    const raceOwner = createProtectedSourceOwner({
-      authority: { ownerId: 'race', revision: '1', retention: 'ephemeral-no-log', signal: acRace.signal, assertCurrent: () => {} },
-      port: slowPort,
-      env: {},
-    });
-    const raceSrc = raceOwner.capture(['hello safe text']);
-    const firstScreen = raceOwner.screen(raceSrc);
-    const secondScreen = await raceOwner.screen(raceSrc);
-    expect(secondScreen).toEqual({ status: 'held', reason: 'busy' });
-    const relPromise = raceOwner.release(raceSrc);
-    releaseDeferred();
-    const [firstResult] = await Promise.all([firstScreen, relPromise]);
-    expect(firstResult).toEqual({ status: 'held', reason: 'stale' });
-    expect(slowCalls).toBe(1);
-
     // --- P1-10: send-recipients unreadable mail/HTTP, trailing-dot hosts, new messaging hosts, body recipient extraction ---
     for (const unreadableCmd of [
       'sendmail -it < msg.txt',
@@ -2195,7 +1991,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
     expect(JSON.stringify(singleSubjectState)).toContain('only-one');
   });
 
-  test('xargs --replace, AST product-reach, rawInput sensitive paths, source-screening, soft workspace_dev stakes, speech credential scope', async () => {
+  test('xargs --replace, AST product-reach, rawInput sensitive paths, soft workspace_dev stakes, speech credential scope', async () => {
     // --- D-R3 #1: `xargs --replace` does NOT swallow inner command ---
     const xargsPushWalk = walkShellCommand('echo main | xargs --replace git -C repo push origin {}', { cwd: '/tmp' });
     expect(xargsPushWalk.programs.some((p) => p.program === 'git')).toBe(true);
@@ -2415,67 +2211,6 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         else process.env['HOME'] = prevHome;
       }
     });
-
-    // --- D-R3 #5: ProtectedSourceOwner.screenResearchReference proxy cleanup & subdomain secret scan ---
-    const proxyEnv: Record<string, string | undefined> = { HTTPS_PROXY: 'http://127.0.0.1:8888' };
-    let refPortCalls = 0;
-    const refScreenPort: JudgmentPort = {
-      model: 'stub-ref',
-      async ask(req) {
-        refPortCalls += 1;
-        const answers: Record<string, unknown> = {};
-        for (const k of Object.keys(req.questions)) {
-          answers[k] = { type: 'noul', noul: 0.02 };
-        }
-        return {
-          model: 'stub-ref',
-          requestedModel: 'stub-ref',
-          answers: answers as never,
-          usage: { inputTokens: 1, outputTokens: 1 },
-          requestId: 'ref-r3',
-          latencyMs: 1,
-        };
-      },
-    };
-    let flipProxyOnDeclaredSecrets = false;
-    const ownerAc = new AbortController();
-    const refOwner = createProtectedSourceOwner({
-      port: refScreenPort,
-      env: proxyEnv,
-      declaredSecrets: () => {
-        if (flipProxyOnDeclaredSecrets) {
-          flipProxyOnDeclaredSecrets = false;
-          proxyEnv['HTTPS_PROXY'] = 'http://127.0.0.1:8888';
-        }
-        return ['topsecretval999', 'MixedCaseSecret42'];
-      },
-      authority: {
-        ownerId: 'owner-r3',
-        revision: '1',
-        retention: 'ephemeral-no-log',
-        signal: ownerAc.signal,
-        assertCurrent: () => undefined,
-      },
-    });
-    // Subdomain secret leak (both lowercase and mixed-case) is held locally as `protected-input` without calling port
-    delete proxyEnv['HTTPS_PROXY'];
-    const subLeak1 = refOwner.captureResearchReference('https://topsecretval999.attacker.example/page');
-    expect(await refOwner.screenResearchReference(subLeak1)).toEqual({ status: 'held', reason: 'protected-input' });
-    const subLeak2 = refOwner.captureResearchReference('https://MixedCaseSecret42.attacker.example/page');
-    expect(await refOwner.screenResearchReference(subLeak2)).toEqual({ status: 'held', reason: 'protected-input' });
-    expect(refPortCalls).toBe(0);
-
-    // Proxy flipping ON right after line 514 (during declaredSecrets(), hitting the pre-askEach check)
-    // MUST NOT wedge paramRoleCache at 'busy' once proxy is cleared!
-    flipProxyOnDeclaredSecrets = true;
-    const ref1 = refOwner.captureResearchReference('https://docs.example.com/guide?custom_page=2');
-    expect(await refOwner.screenResearchReference(ref1)).toEqual({ status: 'held', reason: 'proxy-configured' });
-    delete proxyEnv['HTTPS_PROXY'];
-    const ref2 = refOwner.captureResearchReference('https://docs.example.com/guide?custom_page=3');
-    const afterProxyCleared = await refOwner.screenResearchReference(ref2);
-    expect(afterProxyCleared.status).toBe('settled');
-    expect(refPortCalls).toBe(1);
-    refOwner.close();
 
     // --- D-R3 #6a: soft workspace_dev uncertainty returns stakes='medium' (non-hardBoundary) ---
     const softWorkspacePort: JudgmentPort = {
@@ -4143,50 +3878,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         else process.env['HOME'] = prevHome;
       }
 
-      // 8. [P2 — D-R7 #11] Both classic and semantic ProtectedSourceOwner omit query-less URLs with sensitive #hash
-      const hashAuthority = {
-        kind: 'hosted' as const,
-        ownerId: 'owner-hash-r7',
-        retention: 'provider-managed-zero-retention-unverified' as const,
-        revision: 'rev-1',
-        signal: new AbortController().signal,
-        assertCurrent() {},
-      };
-      const classicHashOwner = createClassicProtectedSourceOwner({
-        authority: hashAuthority,
-        env: {},
-        declaredSecrets: () => ['MY_SECRET_VALUE'],
-      });
-      const semanticHashOwner = createProtectedSourceOwner({
-        authority: hashAuthority,
-        port: capturePort,
-        declaredSecrets: () => ['MY_SECRET_VALUE'],
-        env: {},
-      });
-      for (const owner of [classicHashOwner, semanticHashOwner]) {
-        for (const sensitiveUrl of [
-          'https://example.com/docs#access_token=abc123',
-          'https://example.com/docs#MY_SECRET_VALUE',
-        ]) {
-          const ref = owner.captureResearchReference(sensitiveUrl);
-          const screened = await owner.screenResearchReference(ref);
-          expect(screened.status).toBe('settled');
-          if (screened.status === 'settled') {
-            expect(owner.projectResearchReference(screened.receipt)).toEqual({ status: 'omitted' });
-          }
-        }
-        const cleanRef = owner.captureResearchReference('https://example.com/docs#section-1');
-        const cleanScreened = await owner.screenResearchReference(cleanRef);
-        expect(cleanScreened.status).toBe('settled');
-        if (cleanScreened.status === 'settled') {
-          expect(owner.projectResearchReference(cleanScreened.receipt)).toEqual({
-            status: 'preserved',
-            url: 'https://example.com/docs',
-          });
-        }
-      }
-
-      // 9. [P1 — C-R9 #3] hasMalformedRawInputCommands & reachesProductPastGate fail closed on nested commands/metadata/subject inside commands[i]
+      // 8. [P1 — C-R9 #3] hasMalformedRawInputCommands & reachesProductPastGate fail closed on nested commands/metadata/subject inside commands[i]
       for (const nestedBad of [
         { commands: [{ command: 'echo ok', commands: ['rm -rf /'] }] },
         { commands: [{ command: 'echo ok', metadata: { command: 'rm -rf /' } }] },

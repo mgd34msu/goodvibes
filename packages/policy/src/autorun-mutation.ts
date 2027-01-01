@@ -4,7 +4,7 @@
  */
 
 import { homedir } from 'node:os';
-import { basename, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import type { RiskClass } from '@goodvibes/contracts';
 import {
   fileChangedBefore,
@@ -34,7 +34,7 @@ import {
   wasPathWrittenInCommand,
 } from './product-reach-paths.ts';
 import { analyzeSedScript, classifyBsdInPlaceSecondPositional } from './product-reach-interpreters.ts';
-import { parseSearchPath, writesRunByItself } from './autorun-files.ts';
+import { parseSearchPath, pathRunsByItself, writesRunByItself } from './autorun-files.ts';
 import { extractArchiveDirTreeWriteTargets } from './autorun-archive-writers.ts';
 import { namesFor } from './shell-ast/brace-values.ts';
 import { CONTAINER_BUILD_RUNTIMES, extractContainerBuildWriteTargets } from './shell-ast/container-build-flags.ts';
@@ -46,6 +46,8 @@ import {
   type ShellWord,
 } from './shell-ast/index.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
+import { isFolder } from './shell-ast/walk-paths.ts';
+import { ONLY_READ } from './git-hook-changes.ts';
 import type { PolicyRequest } from './policy-types.ts';
 import { inputWithPaths } from './tool-input.ts';
 import { collectCombinedShellAssignments } from './destructive-ops.ts';
@@ -140,7 +142,8 @@ const GIT_CONFIG_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
   '--bool-or-int', '--path', '--expiry-date', '--help',
 ]);
 
-const RUN_BY_ITSELF_WRITER_PROGS: ReadonlySet<string> = new Set([
+/** Programs whose targets are looked at here. */
+export const RUN_BY_ITSELF_WRITER_PROGS: ReadonlySet<string> = new Set([
   'tee', 'cp', 'mv', 'install', 'ln', 'touch', 'dd', 'sed', 'gsed', 'sort', 'sponge', 'curl', 'wget', 'rsync', 'patch', 'crontab',
   'tar', 'gtar', 'bsdtar', 'unzip', '7z', '7za', '7zz', 'cpio', 'git', 'ssh', 'slogin', 'autossh', 'socat', 'ncat', 'nc', 'netcat', 'docker', 'podman', 'nerdctl', 'finch',
 ]);
@@ -156,6 +159,18 @@ const INSTALL_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set(['g', 'm', 'o', '
 export type RunByItselfChange = string | { readonly why: string };
 
 const unsure = (why: string): RunByItselfChange => ({ why });
+
+/** A link that the command makes itself: what is written to it later in the command goes to what it leads to. */
+interface LinkMade {
+  readonly at: string;
+  readonly leadsTo: string;
+  readonly built: boolean;
+  /** The folder that `leadsTo` counts from. */
+  readonly from: string;
+}
+
+/** A folder on another computer, other than the home folder there. */
+const ELSEWHERE_RE = /^(?:rsync:\/\/[^/]+\/.*[^/]|(?!\/)[^/]*::?(?!~?(?:\.?\/)*$).+)/;
 
 export function detectRunByItselfMutation(
   req: PolicyRequest,
@@ -202,13 +217,23 @@ export function detectRunByItselfMutation(
           collectCombinedShellAssignments(walked.assignments, walked.programs),
           process.env,
         );
-        const checkWriteTarget = (rawTarget: string, built: boolean, cwd: string, isDirTree = false): RunByItselfChange | undefined => {
+        const linksMade: LinkMade[] = [];
+        const checkWriteTarget = (rawTarget: string, built: boolean, cwd: string, isDirTree = false, links: readonly LinkMade[] = linksMade): RunByItselfChange | undefined => {
           const trimmed = rawTarget.trim();
           if (!trimmed) return undefined;
           const exp = expandShellAssignedVars(trimmed, assignedMap, homeDir, cwd);
           const candidates = byAllNames([...new Set([trimmed, ...exp.values])], cwd);
           const hit = writesRunByItself(candidates, cwd, searchPath, homeDir, isDirTree, own);
           if (hit) return hit;
+          if (links.length > 0) {
+            for (const candidate of candidates) {
+              const at = normalizeCandidatePath(candidate, cwd, homeDir);
+              const link = at === null ? undefined : links.find((one) => at === one.at || at.startsWith(`${one.at}/`));
+              if (!link) continue;
+              const behind = checkWriteTarget(`${link.leadsTo}${at!.slice(link.at.length)}`, link.built, link.from, isDirTree, links.filter((one) => one !== link));
+              if (behind) return behind;
+            }
+          }
           if (
             built
             && (
@@ -225,6 +250,9 @@ export function detectRunByItselfMutation(
           return undefined;
         };
         const writeState = createSameCommandWriteState();
+        const foldersMade = new Set<string>();
+        /** By a program before, of which that isn't known here. */
+        let folderMayBeMade = false;
         for (const prog of walked.programs) {
           recordProgramWriteRedirects(prog, writeState, homeDir);
           const cwd = prog.cwd || startCwd;
@@ -239,10 +267,16 @@ export function detectRunByItselfMutation(
             }
           }
           if (!RUN_BY_ITSELF_WRITER_PROGS.has(prog.program)) {
+            if (prog.program === 'mkdir' && !prog.words.some(({ built }) => built)) {
+              for (const arg of prog.args) foldersMade.add(normalizeCandidatePath(arg, cwd, homeDir) ?? arg);
+            } else if (!ONLY_READ.has(prog.program)) {
+              folderMayBeMade = true;
+            }
             recordProgramWritesForScriptCheck(prog, writeState, homeDir);
             continue;
           }
           const p = prog.program;
+          const newLinks: LinkMade[] = [];
           const isDynamicOption = (rawArg: string, word: ShellWord | undefined, built: boolean): boolean => {
             if (word?.hasUnquotedGlob && canDynamicWordBeFlag(rawArg, false, word.raw)) return true;
             if (!canDynamicWordBeFlag(rawArg, built)) return false;
@@ -1428,6 +1462,9 @@ export function detectRunByItselfMutation(
             const supportsTargetDirFlag = p === 'cp' || p === 'mv' || p === 'install' || p === 'ln';
             let hasParents = false;
             let isRecursiveDirTree = false;
+            // What is copied or linked is only read. What is moved is gone afterward.
+            let areAllTargets = p !== 'cp' && p !== 'install' && p !== 'ln' && p !== 'rsync';
+            let links: 'symbolic' | 'hard' | undefined = p === 'ln' ? 'hard' : undefined;
             const explicitTargetDirs: Array<{ readonly value: string; readonly built: boolean }> = [];
             const positionals: Array<{ readonly value: string; readonly built: boolean }> = [];
             let afterDoubleDash = false;
@@ -1446,9 +1483,13 @@ export function detectRunByItselfMutation(
               }
               if (afterDoubleDash || !a.startsWith('-')) {
                 positionals.push({ value: a, built });
-                pushTarget(a, built);
                 continue;
               }
+              if (p === 'install' && /^(?:-[a-zA-Z]*d|--dir)/.test(a)) areAllTargets = true;
+              if (p === 'rsync' && a.startsWith('--remove-s')) areAllTargets = true;
+              if (p === 'cp' && /^(?:-[a-zA-Z]*s|--sy)/.test(a)) links = 'symbolic';
+              if (p === 'cp' && /^(?:-[a-zA-Z]*l|--li)/.test(a)) links = 'hard';
+              if (p === 'ln' && /^(?:-[a-zA-Z]*s|--sy)/.test(a)) links = 'symbolic';
               if (p === 'cp' && matchesBoolLongOpt(a, '--parents', 4)) { hasParents = true; continue; }
               if ((p === 'cp' || p === 'rsync') && (a === '--recursive' || a === '--archive' || a === '--relative' || (!a.startsWith('--') && /^-[^-]*[rRa]/.test(a)))) isRecursiveDirTree = true;
               const targetDirOpt = supportsTargetDirFlag ? matchLongOpt(a, '--target-directory', 3) : null;
@@ -1494,6 +1535,14 @@ export function detectRunByItselfMutation(
             const sources = explicitTargetDirs.length > 0 || (p === 'ln' && positionals.length === 1)
               ? positionals
               : positionals.slice(0, -1);
+            const last = explicitTargetDirs.length === 0 && positionals.length >= 2 ? positionals.at(-1) : undefined;
+            for (const { value, built } of areAllTargets ? positionals : last ? [last] : []) pushTarget(value, built);
+            /** Whether a file put there keeps the name it has, as in a folder. */
+            const canBeFolder = (path: string, built: boolean): boolean => {
+              if (last === undefined || positionals.length > 2 || built || folderMayBeMade || /[*?[{]|\/\.{0,2}$|^\.{1,2}$/.test(path)) return true;
+              const at = normalizeCandidatePath(path, cwd, homeDir);
+              return at === null || isFolder(at) || foldersMade.has(at);
+            };
             if (targetDirs.length > 0 && (p === 'cp' || p === 'mv' || p === 'ln' || p === 'install' || p === 'rsync')) {
               for (const targetDirEntry of targetDirs) {
                 const expandedDirs = targetDirEntry.built
@@ -1517,12 +1566,18 @@ export function detectRunByItselfMutation(
                       ) {
                         pushTarget(join(targetDir, isAbsolute(src) ? src.replace(/^\/+/, '') : src), targetDirEntry.built || srcEntry.built);
                       }
-                      if (p === 'rsync' && src.endsWith('/')) continue;
+                      if (p === 'rsync' && (src.endsWith('/') || ELSEWHERE_RE.test(targetDir))) continue;
                       const trimmedSrc = src.replace(/\/+$/, '');
                       if (!trimmedSrc) continue;
                       const srcBase = basename(trimmedSrc);
-                      if (srcBase && srcBase !== '.' && srcBase !== '..') {
+                      const isInFolder = canBeFolder(targetDir, targetDirEntry.built);
+                      if ((isInFolder || !pathRunsByItself(srcBase)) && srcBase && srcBase !== '.' && srcBase !== '..') {
                         pushTarget(join(targetDir, srcBase), targetDirEntry.built || srcEntry.built);
+                      }
+                      if (!links) continue;
+                      for (const path of isInFolder ? [join(targetDir, srcBase), targetDir] : [targetDir]) {
+                        const at = normalizeCandidatePath(path, cwd, homeDir);
+                        if (at !== null) newLinks.push({ at, leadsTo: trimmedSrc, built: srcEntry.built, from: links === 'hard' ? cwd : dirname(at) });
                       }
                     }
                   }
@@ -1534,6 +1589,8 @@ export function detectRunByItselfMutation(
             const hit = checkWriteTarget(wt.value, wt.built, cwd, wt.isDirTree);
             if (hit) return hit;
           }
+          linksMade.push(...newLinks);
+          if (p !== 'touch' && p !== 'tee') folderMayBeMade = true;
           recordProgramWritesForScriptCheck(prog, writeState, homeDir);
         }
       }

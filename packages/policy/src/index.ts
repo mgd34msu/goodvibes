@@ -160,6 +160,7 @@ export {
   loadManagedPolicy,
   loadManagedPolicyWithSource,
   notInManagedPolicy,
+  pluginsAllowedByManagedPolicy,
   parseManagedPolicyObject,
   parseXmlPlist,
   type LoadManagedPolicyOptions,

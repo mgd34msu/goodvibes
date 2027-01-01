@@ -33,25 +33,4 @@ export {
   stripQuotedFieldsForTool,
   type OutgoingTaintSpec,
 } from './outgoing-fields.ts';
-export {
-  assertScreeningOperation,
-  captureScreeningOperation,
-  createClassicProtectedSourceOwner,
-  createProtectedSourceOwner,
-  piecesToScreen,
-  SOURCE_SCREENING_LIMITS,
-  type CreateProtectedSourceOwnerOptions,
-  type HostedSourceScreeningAuthority,
-  type LocalSourceScreeningAuthority,
-  type ProtectedResearchReference,
-  type ProtectedSource,
-  type ProtectedSourceOwner,
-  type ResearchReferenceOperation,
-  type ResearchReferenceProjection,
-  type ResearchReferenceScreeningReceipt,
-  type ResearchReferenceScreeningResult,
-  type SourceScreeningAuthority,
-  type SourceScreeningHold,
-  type SourceScreeningReceipt,
-  type SourceScreeningResult,
-} from './source-screening.ts';
+export { isSurelyPrivate, type PrivateContentQuestion } from './private-content.ts';

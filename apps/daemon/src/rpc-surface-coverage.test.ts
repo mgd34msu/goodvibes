@@ -334,7 +334,7 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       expect(reloaded.result?.calibrationRecord?.endpoint).toBe(endpoint);
       expect(reloaded.result?.calibrationRecord?.passed).toBe(true);
 
-      // 4. Overwrite with a failed calibration record (passed: false) -> fail closed to uncalibrated
+      // 4. Overwrite with a failed calibration record (passed: false) -> it is shown, but doesn't count as calibrated
       saveGateCalibrationRecord(dataDir, makeCalibrationRecord(endpoint, model, false));
       const reloadedFailed = await callRpc<{
         readonly ok: boolean;
@@ -343,7 +343,7 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       }>(daemon.url, daemon.token, 'calibration.reload', {});
       expect(reloadedFailed.ok).toBe(true);
       expect(reloadedFailed.result?.calibrated).toBe(false);
-      expect(reloadedFailed.result?.calibrationRecord).toBeNull();
+      expect(reloadedFailed.result?.calibrationRecord?.passed).toBe(false);
 
       // 5. Auth boundary: non-admin device and peer are denied; admin device allowed
       const nonAdminDevice = await pairDevice(daemon.url, daemon.token, {

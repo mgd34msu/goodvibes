@@ -84,6 +84,11 @@ const isAboutThoughts = (refusal: unknown, hasLevel: boolean): boolean =>
   && (hasLevel ? /include_?thoughts/i : /include_?thoughts|thinking/i).test(`${refusal.message} ${refusal.body}`);
 
 const IS_GEMINI_3_OR_LATER_RE = /^gemini-(?:[3-9]|\d\d|[a-z-]+-latest$)/i;
+/**
+ * From Gemini 3 on, the first call of an answer carries a signature, and without one Google refuses the calls of the reply
+ * under way. This is what its documentation has for calls that another model made.
+ */
+const OF_ANOTHER_MODEL = 'skip_thought_signature_validator';
 
 const geminiPart = (part: WirePart): Record<string, unknown> => (part.type === 'text'
   ? { text: part.text }
@@ -118,13 +123,12 @@ export async function callGemini(
     if (m.role === 'assistant') {
       const parts: Array<Record<string, unknown>> = [];
       if (m.content) parts.push({ text: m.content });
-      for (const tc of m.toolCalls ?? []) {
+      const isOfAnotherModel = isGemini3OrLater && !m.toolCalls?.some((tc) => tc.thoughtSignature);
+      for (const [i, tc] of (m.toolCalls ?? []).entries()) {
         let args: Record<string, unknown> = {};
         try { args = asRecord(parseJsonExactly(tc.arguments || '{}')) ?? {}; } catch { /* ignore */ }
-        parts.push({
-          functionCall: { name: tc.name, args },
-          ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}),
-        });
+        const thoughtSignature = tc.thoughtSignature || (isOfAnotherModel && i === 0 ? OF_ANOTHER_MODEL : undefined);
+        parts.push({ functionCall: { name: tc.name, args }, ...(thoughtSignature ? { thoughtSignature } : {}) });
       }
       const prev = contents[contents.length - 1];
       if (prev && prev.role === 'model') {

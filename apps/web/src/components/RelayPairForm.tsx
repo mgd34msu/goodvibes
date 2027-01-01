@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Radio } from 'lucide-react';
 import { typedSecret } from '@goodvibes/contracts';
 import {
@@ -32,6 +32,8 @@ export interface RelayPairFormProps {
   readonly onChangeDeviceName: (value: string) => void;
   readonly token: string;
   readonly onChangeToken: (value: string) => void;
+  /** Reads the relay code from its picture. */
+  readonly scan: ReactNode;
   readonly busy: boolean;
   readonly onBusyChange: (busy: boolean) => void;
   readonly onStatus: (status: string) => void;
@@ -191,6 +193,7 @@ export function RelayPairForm(props: RelayPairFormProps) {
             aria-label="Pairing code"
             placeholder="Pairing code"
             value={props.pairCode}
+      {props.scan}
             onChange={(e) => props.onChangePairCode(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter') void handleSubmit();

@@ -121,8 +121,11 @@ describe('SessionEngine pre-tool rewrites and pause queue guard', () => {
       expect(q3.queued).toBe(true);
       const steered = engine.steerMessage(sess.id, 'steered-first');
       expect(steered.steered).toBe(true);
+      // A second one comes after the first, and still before what was queued.
+      engine.steerMessage(sess.id, 'steered-second');
       expect(sink.listQueued(sess.id).map((q) => q.content)).toEqual([
         'steered-first',
+        'steered-second',
         'queued-1',
         'queued-2',
         'queued-while-paused',
@@ -138,6 +141,7 @@ describe('SessionEngine pre-tool rewrites and pause queue guard', () => {
       expect(executedPrompts).toEqual([
         'turn-1',
         'steered-first',
+        'steered-second',
         'queued-1',
         'queued-2',
         'queued-while-paused',

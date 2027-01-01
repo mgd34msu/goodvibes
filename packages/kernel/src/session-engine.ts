@@ -391,6 +391,8 @@ export class SessionEngine {
   private readonly stops = new Map<string, number>();
   /** The turns that are being stopped for messages, with the ids of these messages. */
   private readonly steeredTurns = new Map<string, readonly string[]>();
+  /** The messages that were put before all others in the queue of a session, by their ids. */
+  private readonly instructions = new Map<string, readonly string[]>();
   /** The sessions in which no turn begins now: `whileNoTurnBegins`. */
   private readonly held = new Map<string, HeldSession>();
   private readonly pausedTurns: PausedTurns;
@@ -1284,24 +1286,32 @@ export class SessionEngine {
       return { messageId, steered: false };
     }
 
+    const before = this.waitingInstructions(sessionId, this.sink.listQueued(sessionId));
     const item: QueuedMessageRecord = {
       id: options?.messageId ?? randomUUID(),
       sessionId,
       content: trimmed,
       ...(attachments && attachments.length > 0 ? { attachments: [...attachments] } : {}),
       ...writtenWith(session),
-      position: 0,
+      position: (before.at(-1)?.position ?? -1) + 1,
       createdAt: Date.now(),
     };
-    // Event-sourced steer: queue.enqueued at position 0 shifts existing queued items atomically in EventSink
+    // The messages behind it move back in the same write.
     this.sink.enqueueQueuedMessage(item, attachments);
+    this.instructions.set(sessionId, [...before.map(({ id }) => id), item.id]);
     this.held.get(sessionId)?.sent.push(item.id);
     const pausedTurn = this.pausedTurns.get(sessionId);
-    if (pausedTurn) this.pausedTurns.set(sessionId, { ...pausedTurn, instructionId: item.id });
+    if (pausedTurn) this.pausedTurns.set(sessionId, { ...pausedTurn, instructionId: before[0]?.id ?? item.id });
     const { activeTurnId } = session;
     if (activeTurnId) this.steeredTurns.set(activeTurnId, [...this.steeredTurns.get(activeTurnId) ?? [], item.id]);
     this.interruptTurn(sessionId);
     return { messageId: item.id, steered: true };
+  }
+
+  /** The instructions that still wait, in the order they were sent. */
+  private waitingInstructions(sessionId: string, queued: readonly QueuedMessageRecord[]): readonly QueuedMessageRecord[] {
+    const ids = [...this.instructions.get(sessionId) ?? [], this.pausedTurns.get(sessionId)?.instructionId];
+    return queued.filter(({ id }) => ids.includes(id));
   }
 
   /** Without `attachments` it keeps those it has. */
@@ -2252,7 +2262,7 @@ export class SessionEngine {
     if (!session || session.status !== 'idle') return false;
     const queued = this.sink.listQueued(sessionId);
     const pausedTurn = this.pausedTurns.get(sessionId);
-    if (pausedTurn && (!pausedTurn.instructionId || queued[0]?.id !== pausedTurn.instructionId)) {
+    if (pausedTurn && (!pausedTurn.instructionId || !queued[0] || this.waitingInstructions(sessionId, queued)[0] !== queued[0])) {
       const { explicitOwnerTurn, beganByItself } = pausedTurn;
       this.startTurnInternal(
         session, GO_ON_AFTER_PAUSE, undefined, explicitOwnerTurn, undefined, { continuesReply: false, crashes: 0 }, undefined, undefined, beganByItself, undefined,

@@ -319,7 +319,9 @@ export interface PluginGatewayMethodDescriptor {
   readonly id?: string | undefined;
   readonly method?: string | undefined;
   readonly description?: string | undefined;
+  /** Who may call it. Without it `authenticated`: everybody who is signed in. */
   readonly access?: PluginGatewayAccess | undefined;
+  /** Which connections may call it. Without it all that `access` lets in. Calls come in over `http` and `ws`. */
   readonly transport?: readonly PluginGatewayTransport[] | undefined;
   readonly [key: string]: unknown;
 }

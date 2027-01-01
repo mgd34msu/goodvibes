@@ -1451,7 +1451,7 @@ export async function performPluginReload(
             const access = (descriptor['access'] as 'public' | 'authenticated' | 'operator' | 'internal') ?? 'authenticated';
             const transport = Array.isArray(descriptor['transport'])
               ? (descriptor['transport'] as ('internal' | 'http' | 'ws' | 'ipc')[])
-              : (['internal'] as const);
+              : (['internal', 'http', 'ws'] as const);
             const reg: PluginRuntimeGatewayMethodRegistration = {
               pluginId: manifest.id,
               id,

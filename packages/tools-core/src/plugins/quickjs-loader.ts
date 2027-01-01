@@ -516,7 +516,8 @@ export async function loadLimitedPluginInSandbox(
       }
       access = desc['access'] as 'public' | 'authenticated' | 'operator' | 'internal';
     }
-    let transport: ('internal' | 'http' | 'ws' | 'ipc')[] = ['internal'];
+    // Everybody that `access` lets in. Calls come in over HTTP or WebSocket.
+    let transport: ('internal' | 'http' | 'ws' | 'ipc')[] = ['internal', 'http', 'ws'];
     if (desc['transport'] !== undefined) {
       if (!Array.isArray(desc['transport'])) {
         return vm.returnSafeError('registerGatewayMethod descriptor.transport must be an array');

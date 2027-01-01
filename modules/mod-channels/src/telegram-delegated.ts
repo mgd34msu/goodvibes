@@ -37,7 +37,7 @@ export interface DelegatedReviewRecord extends Said {
 }
 
 /** Telegram keeps what nobody has fetched for a day. */
-const TELEGRAM_KEEPS_MS = 24 * 60 * 60_000;
+export const TELEGRAM_KEEPS_MS = 24 * 60 * 60_000;
 
 export class DurableChannelOffsetStore {
   constructor(private readonly db: Database) {

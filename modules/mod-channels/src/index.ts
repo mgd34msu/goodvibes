@@ -625,6 +625,8 @@ export class ChannelManager implements MessageTaker {
   private readonly updatedAt: number;
   /** When Telegram was asked last, if all that came since then has come here. */
   private telegramAskedAt = 0;
+  /** How much later it is by the clock of Telegram than here. */
+  private telegramAheadMs = 0;
   /** From when on a request may wait at Telegram again, by the clock of `performance`. */
   private telegramWaitsFrom = 0;
   /** The last request that waited there was cut off. */
@@ -964,6 +966,7 @@ export class ChannelManager implements MessageTaker {
       nextAccountCode ?? null,
       now,
     )!;
+    this.noteTurned(id);
     this.changed();
     if (enabled && this.isRunning) void this.listen(id);
     return {
@@ -1033,6 +1036,7 @@ export class ChannelManager implements MessageTaker {
     const was = before.get(id);
     const leadsElsewhere = was !== undefined && (was.kind !== channel.kind || was.target !== channel.target);
     if (leadsElsewhere) this.heard.forget(id);
+    this.noteTurned(id);
     if (leadsElsewhere || !this.isListenerWanted(id)) this.endListening(id);
     this.changed();
     if (this.isRunning) void this.listen(id);
@@ -1190,10 +1194,16 @@ export class ChannelManager implements MessageTaker {
     }
     try {
       this.db.query('UPDATE mod_channel_profiles SET listener_enabled = ? WHERE id = ?').run(enabled ? 1 : 0, channelId);
+      this.noteTurned(channelId);
       this.changed();
     } catch {
       // Ignore if profile was deleted or db is closing
     }
+  }
+
+  /** What is written in a chat while the user has it stopped is not for GoodVibes. Slack, Discord and ntfy begin anew after that. */
+  private noteTurned(channelId: string): void {
+    if (!this.disposed && this.readProfileRow(channelId)?.kind === 'telegram') this.heard.turned(channelId, !this.isListenerWanted(channelId));
   }
 
   private setTelegramBot(token: string): string {
@@ -2367,6 +2377,8 @@ export class ChannelManager implements MessageTaker {
       const { text, waitMs } = await refusalOf('Telegram', resp, TELEGRAM_STATUSES, LISTEN_SENTENCES);
       throw new TelegramPollHttpError(resp.status, shownError(text, pollErrorSecrets), waitMs);
     }
+    const there = Date.parse(resp.headers.get('date') ?? '');
+    this.telegramAheadMs = Number.isNaN(there) ? 0 : there - Date.now();
     let rawBody: unknown;
     try {
       rawBody = await readBoundedJsonStrict(resp, MAX_LIST_PAGE_BYTES, 'Telegram');
@@ -2413,6 +2425,8 @@ export class ChannelManager implements MessageTaker {
       isMissed?: boolean;
       message?: {
         message_id?: number;
+        /** The second in which it was written. */
+        date?: number;
         chat?: { id?: number | string; type?: string } | null;
         from?: { id?: number | string; is_bot?: boolean; username?: string; first_name?: string } | null;
       } | null;
@@ -2434,6 +2448,7 @@ export class ChannelManager implements MessageTaker {
     const place = `telegram:${botId}:${chatId}`;
     // The chat MUST explicitly match a non-HTTP target (never an HTTP URL or wildcard)
     const target = place === placeOf('telegram', polled.target, botId) ? polled : this.channelAt(place);
+    if (target && typeof msg.date === 'number' && this.heard.wasStoppedAt(target.id, msg.date, this.telegramAheadMs)) return true;
     const isGroupChat = msg.chat?.type === 'group' || msg.chat?.type === 'supergroup' || chatId.startsWith('-');
     // Payment approvals require a verified 1:1 private owner DM (fail-closed: explicit private chat + sender matches chat)
     const isPrivateOwnerDm = !isGroupChat

@@ -42,7 +42,7 @@ import {
 } from './policy-types.ts';
 import { isKeptAsWhole, sameThing, type KeptAnswer } from './approval-scope.ts';
 import { hasMalformedRawInputCommands } from './product-reach.ts';
-import { matchRulesFromList, validateAllowPathPrefix, workspaceRootsMatch, type FoundRule, type ReadOfRequest } from './remembered-rules.ts';
+import { countsInChat, matchRulesFromList,validateAllowPathPrefix, workspaceRootsMatch, type FoundRule, type ReadOfRequest } from './remembered-rules.ts';
 import { checkNeverRunAside, checkNeverRunWithPatterns, evaluatePolicyRequest } from './policy-gate-eval.ts';
 import { remembering } from './shell-ast/judgment-cache.ts';
 
@@ -661,7 +661,7 @@ export class PolicyGate {
       if (scope !== undefined && rule.scope !== scope) return false;
       const name = rule.toolName.trim().toLowerCase();
       if (name !== tool && name !== '*') return false;
-      if (rule.scope === 'session' && rule.sessionId !== req.sessionId && rule.sessionId !== req.userSessionId) return false;
+      if (!countsInChat(rule, req)) return false;
       if (rule.scope === 'workspace' && !workspaceRootsMatch(rule.workspaceRoot, req.workspaceRoot)) return false;
       if (action === 'deny') return true;
       // Up to 4.3.0 allowing one key file to be read for good was saved like this as well, but without `covers`.
@@ -691,7 +691,7 @@ export class PolicyGate {
       const rule = rules[i]!;
       if (!rule.matchKey || rule.action !== action || rule.toolName.trim().toLowerCase() !== tool) continue;
       if (isFromCard && rule.inAdvance) continue;
-      if (rule.scope === 'session' && rule.sessionId !== req.sessionId) continue;
+      if (!countsInChat(rule, req)) continue;
       if (rule.scope === 'workspace' && !workspaceRootsMatch(rule.workspaceRoot, req.workspaceRoot)) continue;
       same ??= [
         sameThing(req, deletes, needsUser),

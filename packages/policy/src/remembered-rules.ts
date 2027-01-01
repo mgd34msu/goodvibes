@@ -514,6 +514,12 @@ function fitsToolName(pattern: string, toolName: string): boolean {
   return from <= toolName.length - last.length;
 }
 
+/** A rule for one chat counts for the agents that this chat starts as well. Every other rule counts in all chats. */
+export const countsInChat = (
+  { scope, sessionId }: { readonly scope: ApprovalScope; readonly sessionId?: string | undefined },
+  req: PolicyRequest,
+): boolean => scope !== 'session' || (sessionId !== undefined && (sessionId === req.sessionId || sessionId === req.userSessionId));
+
 /** What is known of a request by the time a rule is looked for. */
 export interface ReadOfRequest {
   readonly cmdCandidates?: readonly string[] | undefined;
@@ -699,7 +705,7 @@ export function matchRulesFromList<
       && !(rule.packId !== undefined && rule.action !== 'allow' && fitsToolName(normRuleTool, normReqTool))
     ) continue;
     if (rule.scope === 'workspace' && !ruleMatchesRequestWorkspace(rule.workspaceRoot, rule.action)) continue;
-    if (rule.scope === 'session' && rule.sessionId !== req.sessionId) continue;
+    if (!countsInChat(rule, req)) continue;
     if (rule.action === 'allow') {
       if (req.rawCommandUnverifiable || hasMalformedRawInputCommands(req)) continue;
       if (rule.scope === 'workspace' && rule.workspaceRoot) {

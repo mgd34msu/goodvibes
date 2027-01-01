@@ -1015,6 +1015,7 @@ export class ModelCatalogService {
     const pid = providerId.toLowerCase();
     const { fetchedAt } = this.saveList(pid, { models: [...models], account }, this.nextProviderSeq(pid));
     this.lastReports.set(pid, { providerId: pid, count: models.length, source: 'live', added: 0, removed: 0, listedAt: fetchedAt });
+    this.announce();
   }
 
   /** The list of a connection, as long as it is the one of `account`. */
@@ -1034,6 +1035,7 @@ export class ModelCatalogService {
     if (path) {
       try { rmSync(path, { force: true }); } catch { /* non-fatal */ }
     }
+    this.announce();
   }
 
   /** Build the unified merged catalog synchronously from memory/disk caches + built-in defaults (instant, zero network). */

@@ -31,7 +31,7 @@ The stop counts for every chat that has none of its own. A chat has its own when
 
 ### What a card says, and your answer
 
-A card says why you are asked. You can deny it with a reason, in the web app with **Deny With a Reason…**, in the terminal app with `N`. The agent reads what you write and goes by it, so "Use the staging server" spares you the next message. GoodVibes' own agent, Claude Code and OpenCode get it together with the refusal. Codex, Muse, Antigravity and ACP agents only know allowed and denied, so it is sent to them as your next message.
+A card says why you are asked. You can deny it with a reason, in the web app with **Deny Because…**, in the terminal app with `N`. The agent reads what you write and goes by it, so "Use the staging server" spares you the next message. GoodVibes' own agent, Claude Code and OpenCode get it together with the refusal. Codex, Muse, Antigravity and ACP agents only know allowed and denied, so it is sent to them as your next message.
 
 ### Without a decision model
 

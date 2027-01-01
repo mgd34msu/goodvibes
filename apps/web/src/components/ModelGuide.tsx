@@ -3,6 +3,9 @@ import { useState } from 'react';
 import { findLocalModel, GUIDE_TITLE, guideText, programsToUse, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { DriverId, DriverStatusRecord } from '@goodvibes/contracts';
 
+/** As wide as the messages and the box they are written in. */
+const COLUMN = { width: '100%', maxWidth: 'var(--reading-width)' } as const;
+
 /** The parts of the provider settings that the guide opens. */
 export type GuideRow = 'openai-codex' | 'keys' | 'local';
 
@@ -32,7 +35,7 @@ export default function ModelGuide({ client, programs, isKept, onSendNow, onUse,
   };
   if (onSendNow) {
     return (
-      <div className="gv-card" role="status">
+      <div className="gv-card" role="status" style={{ ...COLUMN, margin: '0 auto' }}>
         <div className="gv-row-between">
           <span>Something can answer now.</span>
           <button type="button" className="gv-btn gv-btn-accent" onClick={onSendNow}>Send the Message</button>
@@ -41,7 +44,7 @@ export default function ModelGuide({ client, programs, isKept, onSendNow, onUse,
     );
   }
   return (
-    <div className="gv-card" role="status">
+    <div className="gv-card" role="status" style={{ ...COLUMN, margin: isKept ? '0 auto' : '14px auto 0' }}>
       <strong>{GUIDE_TITLE}</strong>
       <span className="gv-muted">{guideText({ isKept, mayChange: onSetUp !== undefined })}</span>
       <div className="gv-row-wrap">

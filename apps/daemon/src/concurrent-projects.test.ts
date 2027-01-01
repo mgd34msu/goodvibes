@@ -58,6 +58,7 @@ test('two projects at work at the same time each get their own MCP servers and s
   const client = new GoodVibesClient({ wsUrl: daemon.wsUrl, token: daemon.token, reconnect: false });
   try {
     await client.connect();
+    await client.call('autonomy.set', { level: 'max' });
     await client.call('modules.setEnabled', { moduleId: 'mod-skills', enabled: true });
     const sessions = await Promise.all(['one', 'two'].map(async (name) => {
       const path = join(root, name);

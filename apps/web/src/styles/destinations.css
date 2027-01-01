@@ -100,6 +100,8 @@
   gap: 10px;
 }
 
+.gv-card > .gv-btn { align-self: flex-start; }
+
 /* The card of an account */
 .gv-account-head {
   display: flex;

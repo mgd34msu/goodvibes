@@ -261,7 +261,7 @@ export function endWord(reply: Pick<MessageRecord, 'deliveryState' | 'isSteered'
 }
 
 /** How the reason of a call begins that was not allowed, in the words of GoodVibes and of the programs. */
-const DENIED = /^(?:You denied this\.|Denied\b|The user (?:denied|doesn't want to proceed))/;
+const DENIED = /^(?:You denied this[.:]|Denied\b|The user (?:denied|doesn't want to proceed))/;
 
 /** Whether a call never ran because it was not allowed. */
 export const wasDenied = ({ status, error }: Pick<ToolActivitySummary, 'status' | 'error'>): boolean =>

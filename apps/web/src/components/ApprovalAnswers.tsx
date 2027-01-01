@@ -2,6 +2,9 @@ import { approvalChoices } from '@goodvibes/client-runtime';
 import type { ApprovalRecord, ApprovalScope } from '@goodvibes/contracts';
 import { useState } from 'react';
 
+/** However long a card is, its answers stay in sight at the lower edge. */
+const IN_SIGHT = { position: 'sticky', bottom: 0, paddingBlock: 2, background: 'linear-gradient(var(--warn-soft), var(--warn-soft)), var(--canvas)' } as const;
+
 /** The answers a card offers, short enough to stand in one row beside each other. A screen reader hears each in full. */
 export function ApprovalAnswers({ approval, namesKeys = false, onAnswer }: {
   readonly approval: Pick<ApprovalRecord, 'scopes' | 'networkIsolated' | 'takesWhy'>;
@@ -28,6 +31,7 @@ export function ApprovalAnswers({ approval, namesKeys = false, onAnswer }: {
     return (
       <form
         className="gv-row"
+        style={IN_SIGHT}
         onSubmit={(event) => {
           event.preventDefault();
           if (why.trim()) onAnswer(false, undefined, undefined, undefined, why.trim());
@@ -53,16 +57,16 @@ export function ApprovalAnswers({ approval, namesKeys = false, onAnswer }: {
     );
   }
   return (
-    <div className="gv-row-wrap">
+    <div className="gv-row-wrap" style={IN_SIGHT}>
       {isOffline && (
         <button type="button" className="gv-btn gv-btn-accent" aria-label="Approve once, online" onClick={() => onAnswer(true, 'once', true)}>Approve Online</button>
       )}
       {isOffline ? answer('Offline', 'y', 'once', 'Approve once, offline') : answer('Approve Once', 'y', 'once', 'Approve Once')}
-      {answer('For This Chat', 'a', 'session', 'Approve for this chat')}
-      {answer('For This Project', 'w', 'workspace', 'Approve for this project')}
+      {answer('This Chat', 'a', 'session', 'Approve for this chat')}
+      {answer('This Project', 'w', 'workspace', 'Approve for this project')}
       {answer('Always', '', 'always', 'Approve always', 'Don\'t ask for this again, in any chat')}
       <button type="button" className="gv-btn gv-btn-danger" onClick={() => onAnswer(false)}>{namesKeys ? 'Deny (n)' : 'Deny'}</button>
-      {approval.takesWhy && <button type="button" className="gv-btn" onClick={() => setWhy('')}>Deny With a Reason…</button>}
+      {approval.takesWhy && <button type="button" className="gv-btn" aria-label="Deny with a reason" title="Deny it, and tell the agent why" onClick={() => setWhy('')}>Deny Because…</button>}
     </div>
   );
 }

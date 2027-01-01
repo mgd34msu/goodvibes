@@ -365,6 +365,9 @@ pre.gv-reply-note {
 .gv-markdown a { color: var(--info); }
 .gv-markdown p { margin: 0 0 12px; }
 .gv-markdown p:last-child { margin-bottom: 0; }
+/* What was typed keeps its lines */
+.user-wrap p { white-space: pre-line; }
+.user-wrap br { display: none; }
 .gv-markdown ul, .gv-markdown ol { margin: 0 0 12px; padding-left: 22px; }
 .gv-markdown h1, .gv-markdown h2, .gv-markdown h3 {
   margin: 18px 0 8px;
@@ -448,7 +451,7 @@ pre.gv-reply-note {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: min(36vh, 320px);
+  max-height: min(48vh, 420px);
   overflow-y: auto;
 }
 

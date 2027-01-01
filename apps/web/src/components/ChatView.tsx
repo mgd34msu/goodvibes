@@ -1994,9 +1994,13 @@ export function ChatView(props: {
                 )}
                 {app.detail && <pre className="gv-code">{app.detail}</pre>}
                 {app.folder && <div className="gv-muted" style={{ fontSize: 12 }}>Folder: {app.folder}</div>}
-                {app.reason && <div className="gv-muted" style={{ fontSize: 12 }}>Reason: {app.reason}</div>}
-                {app.needsDecisionModel && hasEverything && (
-                  <button type="button" className="gv-btn" style={{ alignSelf: 'flex-start' }} onClick={() => onOpenSettings('permissions', 'decision-model')}>Set Up a Decision Model</button>
+                {app.reason && (
+                  <div className="gv-row-wrap">
+                    <span className="gv-muted" style={{ fontSize: 12, flex: '1 1 260px' }}>Reason: {app.reason}</span>
+                    {app.needsDecisionModel && hasEverything && (
+                      <button type="button" className="gv-btn" onClick={() => onOpenSettings('permissions', 'decision-model')}>Set Up a Decision Model</button>
+                    )}
+                  </div>
                 )}
                 <ApprovalNetwork approval={app} />
                 {app.covers && (

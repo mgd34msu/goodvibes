@@ -99,6 +99,12 @@ function LiveCallCard({ store, sessionId, ...card }: ToolCallCardProps & { reado
   return <ToolCallCard {...card} sessionId={sessionId} agent={agent} isWaiting={isWaiting} />;
 }
 
+/** The word below a reply that is being written. */
+function LiveWord({ store, sessionId }: { readonly store: ClientStore; readonly sessionId: string }) {
+  const isWaiting = useClientStore(store, ({ approvals }) => approvals.some((asked) => asked.sessionId === sessionId));
+  return <span className="gv-pill">{isWaiting ? 'waits for you' : 'running'}</span>;
+}
+
 export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps) {
   const { tool, expanded, onToggle, client, sessionId, turnId, onNotify, isWaiting } = props;
   const openEnd = openStep(tool);
@@ -587,7 +593,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
               {!isGoingOn && <div className="gv-message-meta">
                 <span className="gv-row-wrap">
                   {program}
-                  {pill && <span className="gv-pill">{pill}</span>}
+                  {isStreaming && store ? <LiveWord store={store} sessionId={m.sessionId} /> : pill && <span className="gv-pill">{pill}</span>}
                 </span>
                 {actionButtons}
               </div>}

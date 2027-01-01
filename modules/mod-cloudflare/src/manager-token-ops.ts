@@ -264,7 +264,15 @@ export async function createOperationalTokenOperation(
       400,
     );
   }
-  const signature = operationalTokenSignature(accountId, zoneId, components);
+  const signatureWith = (rights: typeof requirements): string => operationalTokenSignature(accountId, zoneId, components, rights);
+  let rightsToGive: Promise<ReturnType<typeof resolvePermissionGroups>> | undefined;
+  const findRights = () => (rightsToGive ??= client.listPermissionGroups().then((groups) => resolvePermissionGroups(requirements, groups)));
+  /** Whether a key has all rights that Cloudflare has to give now. */
+  const hasAllRights = async (signature: string): Promise<boolean> => {
+    if (signature === signatureWith(requirements)) return true;
+    const { missing } = await findRights();
+    return missing.length > 0 && signature === signatureWith(requirements.filter((right) => !missing.includes(right)));
+  };
 
   const existingRecord = ctx.operationalTokens.readRecord();
   const existingExpired = isOperationalTokenExpired(existingRecord, ctx.nowFn());
@@ -282,8 +290,8 @@ export async function createOperationalTokenOperation(
     && input.storeApiToken !== false
     && existingRecord
     && !existingExpired
-    && existingRecord.signature === signature
     && expiresOnCompatible
+    && await hasAllRights(existingRecord.signature)
   ) {
     const existingSecret = await ctx.operationalTokens.readSecret();
     if (existingSecret) {
@@ -336,20 +344,19 @@ export async function createOperationalTokenOperation(
     }
   }
 
-  const [permissionGroups, keysBefore] = await Promise.all([
-    client.listPermissionGroups(),
+  const [{ resolved, missing }, keysBefore] = await Promise.all([
+    findRights(),
     client.readUserTokens().catch(() => undefined),
   ]);
-  const { resolved, missing } = resolvePermissionGroups(requirements, permissionGroups);
-  if (missing.length > 0) {
+  const unknown = missing.filter(({ isOptional }) => !isOptional);
+  if (unknown.length > 0) {
     throw new CloudflareControlPlaneError(
-      `Cloudflare doesn't know these rights: ${missing.map((m) => m.permission).join(', ')}.`,
+      `Cloudflare doesn't know these rights: ${unknown.map((m) => m.permission).join(', ')}.`,
       'CLOUDFLARE_PERMISSION_GROUPS_MISSING',
       400,
     );
   }
 
-  const policies = buildTokenPolicies(resolved, accountId, zoneId);
   const tokenName = cleanString(input.tokenName)
     || freeKeyName(`goodvibes-operational-${accountId.slice(0, 8)}`, (keysBefore ?? []).map((key) => key.name), ctx.nowFn());
   const begun = ctx.state.begunIn(accountId);
@@ -358,7 +365,7 @@ export async function createOperationalTokenOperation(
   const unclearKeys = keysBefore ? begun.unclear('key') : [];
   const others = (keysBefore ?? []).filter((key) => key.name === tokenName).map(({ id }) => id);
   // Without the list it isn't known which of this name are the user's own, so nothing is noted that would be deleted by its name.
-  const created = await noting(keysBefore && begun, { kind: 'key', name: tokenName, ...(others.length > 0 ? { others } : {}) }, () => makeKey({
+  const createWith = (policies: ReturnType<typeof buildTokenPolicies>) => noting(keysBefore && begun, { kind: 'key', name: tokenName, ...(others.length > 0 ? { others } : {}) }, () => makeKey({
     what: `key "${tokenName}"`,
     make: async () => {
       const made = await client.createUserToken({ name: tokenName, policies, expiresOn: input.expiresOn });
@@ -377,6 +384,29 @@ export async function createOperationalTokenOperation(
     },
     remove: (id) => client.revokeUserToken(id),
   }));
+  const optional = requirements.filter((right) => right.isOptional && !missing.includes(right));
+  /** A token may give none that it lacks itself, so what a key can do without is left out then: one of them, or all. */
+  const createWithout = async (
+    left: typeof requirements, ...next: readonly (typeof requirements)[]
+  ): Promise<{ readonly made: Awaited<ReturnType<typeof createWith>>; readonly given: ReturnType<typeof buildTokenPolicies>; readonly refused: typeof requirements }> => {
+    const given = buildTokenPolicies(resolved.filter(({ requirement }) => !left.includes(requirement)), accountId, zoneId);
+    try {
+      return { made: await createWith(given), given, refused: left };
+    } catch (err) {
+      const isRefused = err instanceof CloudflareControlPlaneError && [400, 401, 403].includes(err.status);
+      const [following, ...rest] = next;
+      if (!isRefused || !following) throw err;
+      return createWithout(following, ...rest);
+    }
+  };
+  const { made: created, given: policies, refused } = await createWithout(
+    [], ...(optional.length > 1 ? optional.map((right) => [right]) : []), ...(optional.length > 0 ? [optional] : []),
+  );
+  const lacking = [...missing, ...refused];
+  const rights = requirements.filter((right) => !lacking.includes(right));
+  if (lacking.length > 0) {
+    warnings.push(`Cloudflare gave it all rights but these: ${lacking.map(({ permission, reason }) => `${permission} (${reason})`).join(', ')}.`);
+  }
   mintedSecrets.push(created.value);
   const replaced = existingRecord && existingRecord.tokenId !== created.id ? existingRecord : undefined;
 
@@ -432,7 +462,7 @@ export async function createOperationalTokenOperation(
           tokenName: created.name,
           apiTokenRef,
           ...(zoneId ? { zoneId } : {}),
-          signature,
+          signature: signatureWith(rights),
           createdAt: ctx.nowFn(),
           ...(input.expiresOn ? { expiresOn: input.expiresOn } : {}),
         });

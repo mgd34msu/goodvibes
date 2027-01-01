@@ -310,6 +310,8 @@ export interface CloudflareTokenPermissionRequirement {
   readonly permission: string;
   readonly alternatives?: readonly string[] | undefined;
   readonly reason: string;
+  /** Only something is missing without it, so a key is made without it where it can't be had. */
+  readonly isOptional?: boolean | undefined;
 }
 
 export interface CloudflareTokenRequirementsInput {

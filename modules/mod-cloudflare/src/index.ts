@@ -7,6 +7,7 @@ import { type CloudflareDnsRecordInput, DNS_RECORD_TYPES, dnsContentKey, dnsReco
 import { assertValidDnsRecordName, cleanString, normalizeHostname, shownHostname } from './hostnames.ts';
 import { makeOnce, onlyNew } from './idempotent-create.ts';
 import { CloudflareControlPlaneManager, type CloudflareManagerOptions } from './manager.ts';
+import { WORKERS_READ } from './token-resolvers.ts';
 import {
   CloudflareControlPlaneError,
   cloudflareIsOver,
@@ -167,7 +168,16 @@ export class CloudflareService {
 
   async listWorkers(accountId: string): Promise<CloudflareWorkerRecord[]> {
     const client = await this.getApiClient({ accountId });
-    return client.listWorkers(accountId);
+    return client.listWorkers(accountId).catch(async (err: unknown) => {
+      const isRefused = err instanceof CloudflareControlPlaneError && (err.status === 401 || err.status === 403);
+      const isOnlyForThis = isRefused && await client.verifyToken().then(({ status }) => status === 'active', () => false);
+      if (!isOnlyForThis) throw err;
+      throw new CloudflareControlPlaneError(
+        `GoodVibes' key for Cloudflare may not list them. Make a new one under Key for Cloudflare: the token you enter there needs the right "${WORKERS_READ}".`,
+        'CLOUDFLARE_RIGHT_MISSING',
+        403,
+      );
+    });
   }
 
   async dispose(): Promise<void> {

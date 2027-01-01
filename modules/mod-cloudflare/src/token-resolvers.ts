@@ -427,6 +427,9 @@ export function resolveComponents(
   return result;
 }
 
+/** As Cloudflare calls the right to list Workers. */
+export const WORKERS_READ = 'Workers Scripts Read';
+
 export function buildTokenRequirements(
   components: Readonly<Record<CloudflareComponent, boolean>>,
   includeBootstrap: boolean,
@@ -538,6 +541,16 @@ export function buildTokenRequirements(
       permission: 'Workers R2 Storage Write',
       alternatives: ['Workers R2 Storage Edit', 'R2 Storage Write'],
       reason: 'to set up an R2 bucket',
+    });
+  }
+  if (!components.workers && !components.durableObjects) {
+    requirements.push({
+      component: 'workers',
+      scope: 'account',
+      permission: WORKERS_READ,
+      alternatives: ['Worker Scripts Read'],
+      reason: 'to list your Workers',
+      isOptional: true,
     });
   }
 

@@ -1359,14 +1359,17 @@ export function createBuiltinCoreTools(options?: {
         id: z.string().optional(),
         text: z.string().min(1),
         status: z.enum(['pending', 'in_progress', 'done']),
-      })).optional(),
+      })).optional().describe('The whole checklist, needed for action="set". An empty list empties it'),
     }),
     describeActivity(input) {
       return input.action === 'set' ? { label: 'Updating the plan', amongOthers: 'alone' } : { label: 'Reading the plan' };
     },
     async execute(input, ctx) {
       if (input.action === 'set') {
-        const items: TodoItem[] = (input.items ?? []).map((it, idx) => ({
+        if (input.items === undefined) {
+          return { ok: false, output: '', error: 'Nothing was changed: `items` is missing, which "set" needs. Pass the whole checklist, or an empty list to empty it.' };
+        }
+        const items: TodoItem[] = input.items.map((it, idx) => ({
           id: it.id?.trim() || `t_${idx + 1}`,
           text: it.text.trim(),
           status: it.status,
@@ -1386,7 +1389,7 @@ export function createBuiltinCoreTools(options?: {
     inputSchema: z.object({
       action: z.enum(['write', 'read', 'list']),
       name: z.string().optional().describe('Artifact filename (letters, numbers, ., _, -)'),
-      content: z.string().optional(),
+      content: z.string().optional().describe('The whole text, needed for action="write". An empty text makes the file empty'),
     }),
     describeActivity(input) {
       return { label: `Artifact ${input.action}${input.name ? ` ${input.name}` : ''}`, detail: input.name };
@@ -1442,6 +1445,9 @@ export function createBuiltinCoreTools(options?: {
         }
         return { ok: true, output: (await whole()).toString('utf8'), summary: safeName };
       }
+      if (input.content === undefined) {
+        return { ok: false, output: '', error: `Nothing was written to "${safeName}": \`content\` is missing, which "write" needs. Pass the whole text, or an empty one to make the file empty.` };
+      }
       try {
         resolveMultiWorkspaceTarget(ctx, artifactRel, { requireWritable: true, actionLabel: 'write' });
       } catch (err) {
@@ -1449,7 +1455,7 @@ export function createBuiltinCoreTools(options?: {
       }
       try {
         await putFile(ctx, artifactRel, {
-          bytes: Buffer.from(input.content ?? ''), label: safeName, action: 'overwrite', signal: ctx.signal, found: undefined, isAnyway: true,
+          bytes: Buffer.from(input.content), label: safeName, action: 'overwrite', signal: ctx.signal, found: undefined, isAnyway: true,
         });
       } catch (err) {
         if (!(err instanceof NotChanged)) throw err;

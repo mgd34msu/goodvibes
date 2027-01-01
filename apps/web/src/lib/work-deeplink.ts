@@ -1,4 +1,4 @@
-export type WorkSubTab = 'contracts' | 'automation' | 'approvals' | 'fleet' | 'usage';
+export type WorkSubTab = 'contracts' | 'automation' | 'approvals' | 'fleet' | 'usage' | 'plugins';
 
 /** The pages about ways to GoodVibes from elsewhere, which other parts lead to. */
 export type WayIn = 'tailscale' | 'cloudflare';

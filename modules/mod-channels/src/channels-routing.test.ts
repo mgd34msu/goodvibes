@@ -335,11 +335,11 @@ describe('mod-channels', () => {
     await expect(mgr.startNtfySubscriber(ntfyFail.id)).rejects.toThrow(/HTTP 401/i);
     await expect(publishNtfy({ topicUrl: 'http://169.254.169.254/latest/meta-data', message: 'x', fetchImpl: fakeFetch })).rejects.toThrow(/never connects/);
 
-    // P2-3 & P3: ingestWhatsAppWebhook handles malformed JSON cleanly & ingests valid signed webhook end-to-end
+    // P2-3 & P3: ingestWhatsAppWebhookAsync handles malformed JSON cleanly & ingests valid signed webhook end-to-end
     const waProf = mgr.upsertProfile({ id: 'ch_wa', kind: 'whatsapp', label: 'WA', target: '100:15551234567' });
     const badJson = '{broken';
     const badSig = `sha256=${createHmac('sha256', 'wa-secret').update(badJson).digest('hex')}`;
-    expect(() => mgr.ingestWhatsAppWebhook(waProf.id, badJson, badSig)).toThrow(/Invalid WhatsApp webhook JSON/i);
+    await expect(mgr.ingestWhatsAppWebhookAsync(waProf.id, badJson, badSig)).rejects.toThrow(/Invalid WhatsApp webhook JSON/i);
     const goodWa = JSON.stringify({
       entry: [{
         changes: [{
@@ -352,10 +352,10 @@ describe('mod-channels', () => {
       }],
     });
     const goodSig = `sha256=${createHmac('sha256', 'wa-secret').update(goodWa).digest('hex')}`;
-    const waIngested = mgr.ingestWhatsAppWebhook(waProf.id, goodWa, goodSig, 'sess-wa');
+    const waIngested = await mgr.ingestWhatsAppWebhookAsync(waProf.id, goodWa, goodSig, 'sess-wa');
     expect(waIngested.length).toBe(1);
     expect(waIngested[0]?.content).toBe('WA hello');
-    expect(mgr.ingestWhatsAppWebhook(waProf.id, goodWa, goodSig, 'sess-wa')).toEqual([]);
+    expect(await mgr.ingestWhatsAppWebhookAsync(waProf.id, goodWa, goodSig, 'sess-wa')).toEqual([]);
 
     mgr.dispose();
     db.close();
@@ -447,14 +447,14 @@ describe('mod-channels', () => {
       expect(haRequests[0]?.url).toBe('https://ha.example.test/api/services/notify/mobile_app');
       expect(haRequests[0]?.auth).toBe('Bearer ha-alias-tok');
 
-      // 3. ingestWhatsAppWebhook MUST fail on unknown or disabled channels instead of silently swallowing errors
+      // 3. ingestWhatsAppWebhookAsync MUST fail on unknown or disabled channels instead of silently swallowing errors
       const waPayload = JSON.stringify({
         entry: [{ changes: [{ value: { messages: [{ id: 'm1', from: '15551234', text: { body: 'hi' } }] } }] }],
       });
       const waSig = `sha256=${createHmac('sha256', secrets['WHATSAPP_APP_SECRET']!).update(waPayload).digest('hex')}`;
-      expect(() => mgr.ingestWhatsAppWebhook('ch_nonexistent', waPayload, waSig)).toThrow(/no longer exists/);
+      await expect(mgr.ingestWhatsAppWebhookAsync('ch_nonexistent', waPayload, waSig)).rejects.toThrow(/no longer exists/);
       const waDisabled = mgr.upsertProfile({ kind: 'whatsapp', label: 'Disabled WA', target: '12345:15559999', enabled: false });
-      expect(() => mgr.ingestWhatsAppWebhook(waDisabled.id, waPayload, waSig)).toThrow(/is switched off/);
+      await expect(mgr.ingestWhatsAppWebhookAsync(waDisabled.id, waPayload, waSig)).rejects.toThrow(/is switched off/);
 
       // 4. pollTelegramUpdates catches duplicate-message errors so durable offset still advances past duplicates
       const mgrTg = new ChannelManager(db, undefined, undefined, { secretResolver: (k) => secrets[k], fetchImpl: fakeFetch });
@@ -931,7 +931,7 @@ describe('mod-channels', () => {
   });
 
   test('(Findings 3, 9, 10): WhatsApp target scoping, HA onTurn dedup rollback, and Discord reconnectTimer cleanup', async () => {
-    // --- Finding 3 [P1]: ingestWhatsAppWebhook scopes strictly by profile.target (<phoneNumberId>:<recipientPhone>) ---
+    // --- Finding 3 [P1]: ingestWhatsAppWebhookAsync scopes strictly by profile.target (<phoneNumberId>:<recipientPhone>) ---
     const db = new Database(':memory:');
     try {
       const secret = 'wa-r16-secret';
@@ -952,24 +952,24 @@ describe('mod-channels', () => {
 
       const scopedProf = mgr.upsertProfile({ id: 'ch_wa_scoped', kind: 'whatsapp', label: 'Scoped WA', target: '100:+15551234567' });
       const wrongPhoneId = mkWaBody('999', 'wm-wrong-pid', '15551234567', 'wrong business number');
-      expect(mgr.ingestWhatsAppWebhook(scopedProf.id, wrongPhoneId, sign(wrongPhoneId))).toEqual([]);
+      expect(await mgr.ingestWhatsAppWebhookAsync(scopedProf.id, wrongPhoneId, sign(wrongPhoneId))).toEqual([]);
 
       const wrongSender = mkWaBody('100', 'wm-wrong-sender', '15559999999', 'stranger message');
-      expect(mgr.ingestWhatsAppWebhook(scopedProf.id, wrongSender, sign(wrongSender))).toEqual([]);
+      expect(await mgr.ingestWhatsAppWebhookAsync(scopedProf.id, wrongSender, sign(wrongSender))).toEqual([]);
 
       const matching = mkWaBody('100', 'wm-match', '15551234567', 'owner message');
-      const ingested = mgr.ingestWhatsAppWebhook(scopedProf.id, matching, sign(matching));
+      const ingested = await mgr.ingestWhatsAppWebhookAsync(scopedProf.id, matching, sign(matching));
       expect(ingested.length).toBe(1);
       expect(ingested[0]?.content).toBe('owner message');
 
       // `100:*` receives from any number on phoneNumberId 100, but passes on only the numbers added to it
       const wildProf = mgr.upsertProfile({ id: 'ch_wa_wild', kind: 'whatsapp', label: 'Wild WA', target: '100:*', allowedSenderIds: ['+1 555 888 8888'] });
       const wildNotAdded = mkWaBody('100', 'wm-wild-not-added', '15557777777', 'a number that is not added');
-      expect(mgr.ingestWhatsAppWebhook(wildProf.id, wildNotAdded, sign(wildNotAdded))).toEqual([]);
+      expect(await mgr.ingestWhatsAppWebhookAsync(wildProf.id, wildNotAdded, sign(wildNotAdded))).toEqual([]);
       const wildOk = mkWaBody('100', 'wm-wild-ok', '15558888888', 'my own number');
-      expect(mgr.ingestWhatsAppWebhook(wildProf.id, wildOk, sign(wildOk)).length).toBe(1);
+      expect(await mgr.ingestWhatsAppWebhookAsync(wildProf.id, wildOk, sign(wildOk))).toHaveLength(1);
       const wildBad = mkWaBody('200', 'wm-wild-bad', '15558888888', 'wrong phone id');
-      expect(mgr.ingestWhatsAppWebhook(wildProf.id, wildBad, sign(wildBad))).toEqual([]);
+      expect(await mgr.ingestWhatsAppWebhookAsync(wildProf.id, wildBad, sign(wildBad))).toEqual([]);
 
       mgr.dispose();
     } finally {
@@ -1211,7 +1211,7 @@ describe('mod-channels', () => {
     }
   });
 
-  test('(Finding 5): ingestWhatsAppWebhook fails closed on missing metadata.phone_number_id when target uses wildcard sender', () => {
+  test('(Finding 5): ingestWhatsAppWebhookAsync fails closed on missing metadata.phone_number_id when target uses wildcard sender', async () => {
     const db = new Database(':memory:');
     try {
       const appSecret = 'wa-r18-secret';
@@ -1235,11 +1235,11 @@ describe('mod-channels', () => {
         }],
       });
       // Wildcard target (100:*) MUST reject messages lacking metadata.phone_number_id (fail closed)
-      const wildcardMissing = mgr.ingestWhatsAppWebhook(wildcardChan.id, missingMetaBody, sign(missingMetaBody));
+      const wildcardMissing = await mgr.ingestWhatsAppWebhookAsync(wildcardChan.id, missingMetaBody, sign(missingMetaBody));
       expect(wildcardMissing).toEqual([]);
 
       // Exact pinned sender target (100:+15551234567) ALSO fails closed when metadata.phone_number_id is omitted
-      const pinnedMissing = mgr.ingestWhatsAppWebhook(pinnedChan.id, missingMetaBody, sign(missingMetaBody));
+      const pinnedMissing = await mgr.ingestWhatsAppWebhookAsync(pinnedChan.id, missingMetaBody, sign(missingMetaBody));
       expect(pinnedMissing).toEqual([]);
 
       // Wildcard target (100:*) accepts messages with matching metadata.phone_number_id and rejects mismatched ones
@@ -1261,7 +1261,7 @@ describe('mod-channels', () => {
           ],
         }],
       });
-      const wildcardMatched = mgr.ingestWhatsAppWebhook(wildcardChan.id, withMetaBody, sign(withMetaBody));
+      const wildcardMatched = await mgr.ingestWhatsAppWebhookAsync(wildcardChan.id, withMetaBody, sign(withMetaBody));
       expect(wildcardMatched.map((m) => m.content)).toEqual(['matching phone id']);
       mgr.dispose();
     } finally {
@@ -2540,11 +2540,8 @@ describe('mod-channels', () => {
       });
       const waSig = `sha256=${createHmac('sha256', 'wa-op-app-secret-01').update(rawWaPayload).digest('hex')}`;
 
-      // 1. Sync ingestWhatsAppWebhook fails closed on unresolved op:// ref (never computes HMAC against literal "op://...")
-      expect(() => mgr.ingestWhatsAppWebhook(waProf.id, rawWaPayload, waSig)).toThrow(/could not be read there/);
-
-      // 2. Sync ingestWhatsAppWebhook succeeds when caller passes pre-resolved resolvedAppSecret
-      const viaPreResolved = mgr.ingestWhatsAppWebhook(waProf.id, rawWaPayload, waSig, undefined, {
+      // 1. and 2. A caller may pass the app secret it has read already
+      const viaPreResolved = await mgr.ingestWhatsAppWebhookAsync(waProf.id, rawWaPayload, waSig, undefined, {
         resolvedAppSecret: 'wa-op-app-secret-01',
       });
       expect(viaPreResolved).toHaveLength(1);

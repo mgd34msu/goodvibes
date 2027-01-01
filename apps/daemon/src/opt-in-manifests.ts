@@ -163,10 +163,10 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     description: 'Speaking instead of typing, answers read aloud, and calls, with a speech service or a program on this computer',
     capabilities: [
       'voice.providers', 'voice.voices', 'voice.synthesize', 'voice.transcribe',
-      'voice.recordings.list', 'voice.recordings.add', 'voice.recordings.stop', 'voice.recordings.discard', 'voice.capture.backends',
-      'voice.capture.noiseSuppressionSupport', 'voice.capture.diagnoseFailure', 'voice.capture.start',
-      'voice.capture.stop', 'voice.capture.cancel', 'voice.capture.status', 'voice.spoken.stripMarkdown', 'voice.spoken.start',
-      'voice.spoken.push', 'voice.spoken.interrupt', 'voice.spoken.finish', 'voice.spoken.status',
+      'voice.recordings.list', 'voice.recordings.add', 'voice.recordings.stop', 'voice.recordings.discard',
+      'voice.capture.diagnoseFailure', 'voice.capture.start',
+      'voice.capture.stop', 'voice.capture.cancel', 'voice.capture.status', 'voice.spoken.start',
+      'voice.spoken.push', 'voice.spoken.interrupt', 'voice.spoken.finish',
       'voice.call.start', 'voice.call.sound', 'voice.call.say', 'voice.call.next', 'voice.call.end',
       'voice.servers', 'voice.server.save', 'voice.server.remove',
     ],
@@ -251,7 +251,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
       'channels.slack.stopSocket', 'channels.slack.verifyWebhook', 'channels.discord.startGateway',
       'channels.discord.stopGateway', 'channels.ntfy.startSubscriber', 'channels.ntfy.stopSubscriber',
       'channels.whatsapp.verifyChallenge', 'channels.whatsapp.ingestWebhook',
-      'channels.extended.configure', 'channels.teams.verifyWebhook', 'channels.mattermost.verifyWebhook',
+      'channels.extended.configure',
     ],
   },
   'mod-owner-profile': {

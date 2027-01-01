@@ -39,7 +39,6 @@ import {
 import { noiseSuppressionSupport } from './capture/noise-suppression.ts';
 import {
   PushToTalkSession,
-  discoverRecorderBackends,
   validateAudioCaptureDevice,
   type PushToTalkResult,
   type RecorderBackendKind,
@@ -84,9 +83,7 @@ import {
   MAX_SPOKEN_DELTA_CHARS,
   MAX_SPOKEN_SESSION_CHARS,
   StreamingVoiceSessionManager,
-  stripMarkdownForSpeech,
   VOICE_SWITCHED_OFF,
-  type SpokenTurnStatus,
 } from './reply-speech.ts';
 
 export * from './calls.ts';
@@ -1405,11 +1402,6 @@ export class VoiceService {
     return { active: true, backend, noiseSuppressionSupported, activeSessionId: activeId, startedAt };
   }
 
-  getSpokenStatus(sessionId?: string): SpokenTurnStatus {
-    this.assertNotDisposed();
-    return this.spokenSessions.getStatus(sessionId);
-  }
-
   /** With `keep` the sound stays here as a recording, which can be of any length. Without, it is in the answer. */
   async stopCapture(captureId: string, keep = false): Promise<StoppedCapture> {
     if (keep && !this.captures.has(captureId) && this.recordings.has(captureId)) {
@@ -1494,9 +1486,9 @@ export function createVoiceModule(
       capabilities: [
         'voice.providers', 'voice.voices', 'voice.synthesize', 'voice.transcribe',
         'voice.recordings.list', 'voice.recordings.add', 'voice.recordings.stop', 'voice.recordings.discard',
-        'voice.capture.backends', 'voice.capture.noiseSuppressionSupport', 'voice.capture.diagnoseFailure', 'voice.capture.status',
+        'voice.capture.diagnoseFailure', 'voice.capture.status',
         'voice.capture.start', 'voice.capture.stop', 'voice.capture.cancel',
-        'voice.spoken.stripMarkdown', 'voice.spoken.status', 'voice.spoken.start', 'voice.spoken.push', 'voice.spoken.interrupt', 'voice.spoken.finish',
+        'voice.spoken.start', 'voice.spoken.push', 'voice.spoken.interrupt', 'voice.spoken.finish',
         'voice.call.start', 'voice.call.sound', 'voice.call.say', 'voice.call.next', 'voice.call.end',
         'voice.servers', 'voice.server.save', 'voice.server.remove',
       ],
@@ -1642,26 +1634,6 @@ export function createVoiceModule(
         handler: async (p) => getService().getCaptureStatus(p?.captureId),
       });
       ctx.registerRpc({
-        method: 'voice.capture.backends',
-        riskClass: 'read',
-        description: 'Discover available host audio capture backends (pw-record, parecord, arecord, ffmpeg, sox)',
-        inputSchema: z.object({}).optional(),
-        handler: async () => {
-          getService();
-          return { backends: discoverRecorderBackends() };
-        },
-      });
-      ctx.registerRpc({
-        method: 'voice.capture.noiseSuppressionSupport',
-        riskClass: 'read',
-        description: 'Check embedded SpeexDSP 1.2.1 WASM noise-suppression support',
-        inputSchema: z.object({}).optional(),
-        handler: async () => {
-          getService();
-          return noiseSuppressionSupport();
-        },
-      });
-      ctx.registerRpc({
         method: 'voice.capture.diagnoseFailure',
         riskClass: 'read',
         description: 'Diagnose a local audio recorder stderr message',
@@ -1672,23 +1644,6 @@ export function createVoiceModule(
         },
       });
       ctx.registerRpc({
-        method: 'voice.spoken.stripMarkdown',
-        riskClass: 'read',
-        description: 'Convert markdown text into clean spoken-turn prose',
-        inputSchema: z.object({ text: z.string().max(MAX_SPOKEN_SESSION_CHARS) }),
-        handler: async (p) => {
-          getService();
-          return { spoken: stripMarkdownForSpeech(p.text) };
-        },
-      });
-      ctx.registerRpc({
-        method: 'voice.spoken.status',
-        riskClass: 'read',
-        description: 'Inspect active streaming spoken-turn synthesis state',
-        inputSchema: z.object({ sessionId: z.string().min(1).optional() }).optional(),
-        handler: async (p) => getService().getSpokenStatus(p?.sessionId),
-      });
-      ctx.registerRpc({
         method: 'voice.spoken.start',
         riskClass: 'write',
         description: 'Start a streaming spoken-turn TTS session. Without a provider the service, model and voice of the chat (chatId) or of the voice settings read, and the answer says how fast that is to be played.',
@@ -1696,7 +1651,6 @@ export function createVoiceModule(
           chatId: z.string().min(1).optional(),
           voice: z.string().trim().min(1).max(128).regex(SAFE_VOICE_NAME_RE, 'Invalid voice identifier').optional(),
           provider: readerOrAny.optional(),
-          turnId: z.string().trim().min(1).max(128).optional(),
           language: z.string().trim().max(64).optional(),
         }).optional(),
         handler: async (p) => ({
@@ -1705,7 +1659,6 @@ export function createVoiceModule(
             chatId: p?.chatId,
             ...(p?.voice ? { voice: p.voice } : {}),
             ...(p?.provider ? { provider: p.provider } : {}),
-            ...(p?.turnId ? { turnId: p.turnId } : {}),
           }),
           ...(p?.provider === undefined ? getService().speedOf(p?.chatId) : {}),
         }),

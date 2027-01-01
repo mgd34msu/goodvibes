@@ -2646,22 +2646,7 @@ export class ChannelManager implements MessageTaker {
     return true;
   }
 
-  /** Verify an inbound Slack Events webhook using `SLACK_SIGNING_SECRET` (or `slack.signingSecret`). */
-  verifySlackRequest(
-    timestampSec: string,
-    rawBody: string,
-    signatureHeader: string,
-    options?: { readonly resolvedSigningSecret?: string | undefined },
-  ): boolean {
-    const secret =
-      options?.resolvedSigningSecret?.trim()
-      || this.lookupSecret('SLACK_SIGNING_SECRET')
-      || this.lookupSecret('slack.signingSecret');
-    if (!secret || isUnresolvedSecretRef(secret)) return false;
-    return verifySlackWebhookSignature({ signingSecret: secret, timestampSec, rawBody, signatureHeader });
-  }
-
-  /** Async Slack Events webhook verification supporting external secret refs (`op://...`). */
+  /** Whether Slack sent this, by `SLACK_SIGNING_SECRET` (or `slack.signingSecret`), which may be kept in 1Password. */
   async verifySlackRequestAsync(
     timestampSec: string,
     rawBody: string,
@@ -2688,22 +2673,7 @@ export class ChannelManager implements MessageTaker {
     return verifySlackWebhookSignature({ signingSecret: secret, timestampSec, rawBody, signatureHeader });
   }
 
-  /** Verify an inbound WhatsApp Cloud API GET challenge using `WHATSAPP_VERIFY_TOKEN` (or `whatsapp.verifyToken`). */
-  verifyWhatsAppGetChallenge(
-    mode?: string,
-    token?: string,
-    challenge?: string,
-    options?: { readonly resolvedVerifyToken?: string | undefined },
-  ): string | null {
-    const expected =
-      options?.resolvedVerifyToken?.trim()
-      || this.lookupSecret('WHATSAPP_VERIFY_TOKEN')
-      || this.lookupSecret('whatsapp.verifyToken');
-    if (!expected || isUnresolvedSecretRef(expected)) return null;
-    return verifyWhatsAppChallenge({ mode, token, challenge, expectedVerifyToken: expected });
-  }
-
-  /** Async WhatsApp Cloud API GET challenge verification supporting external secret refs (`op://...`). */
+  /** What WhatsApp asks to hear back, when it knows `WHATSAPP_VERIFY_TOKEN` (or `whatsapp.verifyToken`), which may be kept in 1Password. */
   async verifyWhatsAppGetChallengeAsync(
     mode?: string,
     token?: string,
@@ -2993,37 +2963,7 @@ export class ChannelManager implements MessageTaker {
     return out;
   }
 
-  ingestWhatsAppWebhook(
-    channelId: string,
-    rawBody: string,
-    signatureHeader: string,
-    sessionId?: string,
-    options?: { readonly resolvedAppSecret?: string | undefined },
-  ): ChannelInboundMessage[] {
-    const profile = this.getRawProfile(channelId);
-    if (!profile || profile.kind !== 'whatsapp') throw new Error(CHANNEL_IS_GONE);
-    if (!profile.enabled) throw switchedOff(profile);
-    const appSecret =
-      options?.resolvedAppSecret?.trim()
-      || this.lookupSecret('WHATSAPP_APP_SECRET')
-      || this.lookupSecret('whatsapp.appSecret');
-    if (!appSecret) throw noAppSecret();
-    if (isUnresolvedSecretRef(appSecret)) throw this.notGiven('WHATSAPP_APP_SECRET');
-    const out: ChannelInboundMessage[] = [];
-    for (const { id, sender, content, files, sessionId: boundTo } of this.readWhatsAppPayload(profile, appSecret, rawBody, signatureHeader, sessionId)) {
-      try {
-        out.push(this.receiveInbound({ channelId, sender, content, files, sessionId: boundTo, externalMessageId: id }));
-      } catch (err) {
-        if (!isDroppedInbound(err)) throw err;
-      }
-    }
-    return out;
-  }
-
-  /**
-   * Async WhatsApp Cloud API webhook verifier & ingestor supporting external secret refs (`op://...`),
-   * `whatsapp.appSecret` fallback, and pre-resolved `options.resolvedAppSecret`.
-   */
+  /** Takes in what WhatsApp sent, which has to carry the signature made with `WHATSAPP_APP_SECRET` (or `whatsapp.appSecret`). */
   async ingestWhatsAppWebhookAsync(
     channelId: string,
     rawBody: string,
@@ -4080,7 +4020,7 @@ export function createChannelsModule(
         'channels.delegated.list', 'channels.delegated.resolve', 'channels.homeassistant.turn',
         'channels.slack.startSocket', 'channels.slack.stopSocket', 'channels.slack.verifyWebhook',
         'channels.discord.startGateway', 'channels.discord.stopGateway',
-        'channels.ntfy.startSubscriber', 'channels.ntfy.stopSubscriber', 'channels.whatsapp.verifyChallenge', 'channels.whatsapp.ingestWebhook', 'channels.extended.configure', 'channels.teams.verifyWebhook', 'channels.mattermost.verifyWebhook',
+        'channels.ntfy.startSubscriber', 'channels.ntfy.stopSubscriber', 'channels.whatsapp.verifyChallenge', 'channels.whatsapp.ingestWebhook', 'channels.extended.configure',
       ],
     },
     setup(ctx) {

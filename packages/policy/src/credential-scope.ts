@@ -181,9 +181,9 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'AZURE_DEVOPS_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon forge-azure-devops verifies inbound webhook signatures.' },
   { key: 'MATRIX_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels authenticates Matrix homeserver requests.' },
   { key: 'TEAMS_BOT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels authenticates Microsoft Teams Bot Framework requests.' },
-  { key: 'TEAMS_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon mod-channels verifies Microsoft Teams outgoing webhook HMAC signatures.' },
+  { key: 'TEAMS_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Could be saved up to 4.7.1, for messages from Microsoft Teams. Nothing reads it, and no program is given it.' },
   { key: 'MATTERMOST_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels authenticates Mattermost API requests.' },
-  { key: 'MATTERMOST_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon mod-channels verifies Mattermost webhook tokens/signatures.' },
+  { key: 'MATTERMOST_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Could be saved up to 4.7.1, for messages from Mattermost. Nothing reads it, and no program is given it.' },
   { key: 'IRC_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels authenticates IRC server/SASL connections.' },
 
   // Active namespaced prefixes

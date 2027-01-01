@@ -4,7 +4,7 @@
 
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { basename, relative } from 'node:path';
+import { relative } from 'node:path';
 import { notRunUnchecked, type ApprovalScope, type RiskClass } from '@goodvibes/contracts';
 import { hasSeveralNames, isPathAtOrInside, otherNamesIn } from '@goodvibes/sandbox';
 import { Aside, Kept, WasStopped } from './command-judging-thread.ts';
@@ -39,6 +39,7 @@ import {
   type RememberedRule,
   type RuleWarning,
 } from './policy-types.ts';
+import { findPattern } from './remembered-rules.ts';
 import { inputWithPaths } from './tool-input.ts';
 import { findDeletions, type Deletions } from './deletion-paths.ts';
 import { plainCommand, plainRequest, theOneCommand, withFoldersWrittenOut } from './command-normalization.ts';
@@ -63,7 +64,6 @@ import {
   OPAQUE_DYNAMIC_EXEC_RE,
   pathMatchesSensitivePattern,
   resolveCandidateWorkingDirs,
-  unquoteShellRuleWord,
 } from './command-expansion.ts';
 import { withoutHarmlessCode } from './harmless-code.ts';
 import { detectRunByItselfMutation } from './autorun-mutation.ts';
@@ -496,57 +496,11 @@ function checkOwnNeverRun(
   const { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, leftOut } = read;
   let { astUnread } = read;
   if (cmdCandidates.length === 0 && allPrograms.length === 0) return undefined;
-  for (const { re, pattern, label } of own) {
-    if (cmdCandidates.some((c) => re.test(c))) {
-      return `Blocked by ${label}.`;
-    }
-    // AST program + in-order argument subsequence matching (catches `git -C repo push`, `X=push; git "$X"`, `echo push | xargs git`)
-    const ruleTokens = pattern
-      .trim()
-      .split(/\s+/)
-      .map((tok) => unquoteShellRuleWord(tok).toLowerCase())
-      .filter(Boolean);
-    if (ruleTokens.length > 0) {
-      const ruleProg = basename(ruleTokens[0]!);
-      const ruleArgs = ruleTokens.slice(1);
-      for (const prog of allPrograms) {
-        if (prog.program.toLowerCase() !== ruleProg) continue;
-        if (ruleArgs.length === 0) {
-          return `Blocked by ${label}.`;
-        }
-        // In-order arg subsequence check (skips interleaved flags like `git -C repo push`)
-        let matchedIdx = 0;
-        for (const arg of prog.args) {
-          if (arg.toLowerCase() === ruleArgs[matchedIdx]) {
-            matchedIdx += 1;
-            if (matchedIdx === ruleArgs.length) {
-              return `Blocked by ${label}.`;
-            }
-          }
-        }
-        // Fail closed if the matching program receives any dynamically-built argument (`X=push; git "$X"`, `xargs git`)
-        if (prog.words.slice(1).some((w) => w.built)) {
-          return `Blocked by ${label}: what "${prog.program}" gets here is only known when it runs.`;
-        }
-      }
-      // Word-window matching inside non-shell embedded code snippets (e.g. `subprocess.run(["npm", "publish", "--access=public"])`)
-      for (const snippet of codeSnippets) {
-        const words = snippet
-          .split(/[^A-Za-z0-9_./+:=@-]+/)
-          .filter((word) => word.length > 0)
-          .map((word) => word.toLowerCase());
-        for (let wi = 0; wi < words.length; wi += 1) {
-          if (basename(words[wi]!) !== ruleProg) continue;
-          let need = 0;
-          for (let look = wi + 1; look < Math.min(words.length, wi + 1 + 12) && need < ruleArgs.length; look += 1) {
-            if (words[look] === ruleArgs[need]) need += 1;
-          }
-          if (need === ruleArgs.length) {
-            return `Blocked by ${label}: a script or code in this command does it.`;
-          }
-        }
-      }
-    }
+  for (const entry of own) {
+    const found = findPattern(entry, { commands: cmdCandidates, programs: allPrograms, codeSnippets });
+    if (found === 'written') return `Blocked by ${entry.label}.`;
+    if (found === 'code') return `Blocked by ${entry.label}: a script or code in this command does it.`;
+    if (found) return `Blocked by ${entry.label}: what "${found.program}" gets here is only known when it runs.`;
   }
   // Detect GNU sed/gsed shell execution (`e` / `s///e` / unreadable or same-command-modified `-f`) so piped/scripted sed cannot evade owner never-run rules.
   if (!astUnread) {

@@ -26,6 +26,7 @@ import { namesFor } from './shell-ast/brace-values.ts';
 import { walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
 import { realPathOf } from './shell-ast/walk-paths.ts';
 import type { PolicyRequest } from './policy-types.ts';
+import { checkInlineCodeAgainstCustomNeverRun, extractInlineCodeForTool } from './inline-code-inspection.ts';
 import { inputWithPaths } from './tool-input.ts';
 import {
   expandCommandPathsForSensitiveCheck,
@@ -246,6 +247,40 @@ export function snippetMatchesCommandPrefix(snippet: string, prefix: string): bo
     }
   }
   return false;
+}
+
+/** Finds a pattern of a never-run entry or a policy pack: plain text in any place, upper or lower case. */
+export function patternAnywhere(pattern: string): RegExp {
+  return new RegExp(pattern.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+}
+
+/**
+ * Where such a pattern is in the commands of a call: as written, also with something between its words as in
+ * `git -C repo push`, in code they run, or maybe, where what `program` gets is only known when it runs.
+ */
+export function findPattern(
+  { pattern, re }: { readonly pattern: string; readonly re: RegExp },
+  { commands, programs, codeSnippets }: { readonly commands: readonly string[]; readonly programs: readonly WalkedProgram[]; readonly codeSnippets: readonly string[] },
+): 'written' | 'code' | { readonly program: string } | undefined {
+  if (commands.some((command) => re.test(command))) return 'written';
+  const [first, ...args] = pattern
+    .trim()
+    .split(/\s+/)
+    .map((word) => unquoteShellRuleWord(word).toLowerCase())
+    .filter(Boolean);
+  if (first === undefined) return undefined;
+  const name = basename(first);
+  let open: string | undefined;
+  for (const prog of programs) {
+    if (prog.program.toLowerCase() !== name) continue;
+    let found = 0;
+    for (const arg of prog.args) if (arg.toLowerCase() === args[found]) found += 1;
+    if (found === args.length) return 'written';
+    // As in `X=push; git "$X"` and `xargs git`
+    if (prog.words.slice(1).some(({ built }) => built)) open ??= prog.program;
+  }
+  if (codeSnippets.some((snippet) => snippetMatchesCommandPrefix(snippet, pattern))) return 'code';
+  return open === undefined ? undefined : { program: open };
 }
 
 export function canonicalizeWorkspaceRoot(ws: string): { readonly lex: string; readonly real: string } {
@@ -511,6 +546,7 @@ export function matchRulesFromList<
     readonly workspaceRoot?: string | undefined;
     readonly toolName: string;
     readonly commandPrefix?: string | undefined;
+    readonly commandPattern?: string | undefined;
     readonly pathPrefix?: string | undefined;
     readonly matchKey?: string | undefined;
     /** Set for an answer the user kept. */
@@ -573,7 +609,9 @@ export function matchRulesFromList<
         .map((c) => c.trim())
         .filter(Boolean);
       const cwds = precomputed?.candidateCwds ?? resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput).dirs;
-      const prefixes = rules.flatMap(({ action, commandPrefix }) => (action !== 'allow' && commandPrefix ? [commandPrefix] : []));
+      const prefixes = rules.flatMap(({ action, commandPrefix, commandPattern }) => (
+        action === 'allow' ? [] : [commandPrefix, commandPattern].filter((text): text is string => Boolean(text))
+      ));
       const candidatesSet = new Set<string>(precomputed?.cmdCandidates ?? []);
       const programs: WalkedProgram[] = [];
       const codeSnippets: string[] = [];
@@ -763,6 +801,23 @@ export function matchRulesFromList<
           && !matchedEmbeddedCode
           && (Boolean(astUnread) || candidates.some((c) => OPAQUE_DYNAMIC_EXEC_RE.test(c)));
         if (!matchedCandidate && !matchedProgram && !matchedEmbeddedCode && !matchedOpaque) continue;
+      }
+    }
+    if (rule.commandPattern) {
+      const entry = { pattern: rule.commandPattern, re: patternAnywhere(rule.commandPattern) };
+      if (rule.action === 'allow') {
+        // What the whole command begins with is looked at above.
+        const commands = [...(req.command ? [req.command] : []), ...extractCommandCandidatesFromRawInput(req.rawInput, req.command)];
+        if (!rule.commandPrefix || !commands.every((command) => entry.re.test(command))) continue;
+      } else {
+        const { rawCmdsCount, candidates, programs, codeSnippets, astUnread } = getDenyCommandViews();
+        const code = extractInlineCodeForTool(req.toolName, req.rawInput);
+        if (rawCmdsCount === 0 && code.length === 0) continue;
+        const found = findPattern(entry, { commands: candidates, programs, codeSnippets })
+          ?? (code.some((text) => checkInlineCodeAgainstCustomNeverRun(text, [{ ...entry, id: '', label: '' }]) !== undefined) ? 'code' : undefined);
+        const canBe = typeof found === 'object'
+          || (!found && (Boolean(astUnread) || candidates.some((c) => OPAQUE_DYNAMIC_EXEC_RE.test(c))));
+        if (canBe ? rule.action === 'warn' : !found) continue;
       }
     }
     if (rule.pathPrefix) {

@@ -172,6 +172,8 @@ export interface PolicyPackRule {
   /** In a rule that doesn't allow, `*` stands for any part of the name. */
   readonly toolName: string;
   readonly commandPrefix?: string | undefined;
+  /** What is anywhere in a command, as plain text. A rule that allows also needs the prefix. */
+  readonly commandPattern?: string | undefined;
   readonly pathPrefix?: string | undefined;
   /** `warn` lets the call go on and tells the user the reason. */
   readonly action: 'allow' | 'deny' | 'ask' | 'warn';
@@ -197,6 +199,7 @@ export interface CompiledPolicyPackRule {
   readonly workspaceRoot?: string | undefined;
   readonly toolName: string;
   readonly commandPrefix?: string | undefined;
+  readonly commandPattern?: string | undefined;
   readonly pathPrefix?: string | undefined;
   readonly action: 'allow' | 'deny' | 'ask' | 'warn';
   readonly reason?: string | undefined;

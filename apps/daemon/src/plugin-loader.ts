@@ -10,7 +10,7 @@ import {
 } from '@goodvibes/driver-native';
 import type { PluginValueStore } from '@goodvibes/kernel';
 import type { SkillRegistry } from '@goodvibes/mod-skills';
-import type { PolicyGate, PolicyPackRule, RuleWarning } from '@goodvibes/policy';
+import { remarkOnRule, type PolicyGate, type PolicyPackRule, type RuleWarning } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import { writeFileAtomic } from '@goodvibes/sandbox';
 import {
@@ -345,10 +345,17 @@ export interface DaemonPluginHostOptions {
 const PACK_RULE_ACTIONS: ReadonlyMap<string, PolicyPackRule['action']> = new Map([
   ['deny', 'deny'],
   ['block', 'deny'],
+  ['never-run', 'deny'],
   ['ask', 'ask'],
   ['warn', 'warn'],
   ['allow', 'allow'],
 ]);
+
+/** What decides which calls a rule of a policy pack counts for, and what it only says. */
+const PACK_RULE_CONDITIONS: readonly string[] = [
+  'action', 'tool', 'toolName', 'toolPattern', 'pattern', 'commandPattern', 'commandPrefix', 'pathPrefix',
+];
+const PACK_RULE_NOTES: readonly string[] = ['reason', 'message', 'label', 'id', 'name', 'description'];
 
 const RESERVED_PROVIDER_IDS: ReadonlySet<string> = new Set([
   ...RESERVED_BUILTIN_PROVIDER_IDS,
@@ -1135,54 +1142,68 @@ export class DaemonPluginHost {
         }
       }
 
-      // 2. Per-rule directives (`pattern`/`commandPattern` never-run rules + `tool`/`toolName` rules)
-      let ruleSeq = 0;
-      for (const rule of bundle.rules) {
-        ruleSeq += 1;
-        const pattern = typeof rule['pattern'] === 'string' && rule['pattern'].trim()
-          ? rule['pattern'].trim()
-          : typeof rule['commandPattern'] === 'string' && rule['commandPattern'].trim()
-            ? rule['commandPattern'].trim()
-            : undefined;
-        const action = typeof rule['action'] === 'string' ? rule['action'].toLowerCase() : 'deny';
-        if (pattern && (action === 'deny' || action === 'never-run' || action === 'block')) {
-          const label = typeof rule['label'] === 'string' && rule['label'].trim()
-            ? rule['label'].trim()
-            : `Policy pack ${bundle.id}`;
-          pushNeverRun(pattern, label);
+      // 2. `policy.rules`
+      for (const [i, rule] of bundle.rules.entries()) {
+        const leaveOut = (why: string): void => this.recordLog(bundle.id, 'warn', `Rule ${i + 1} has no effect: ${why}`);
+        const unclear = PACK_RULE_CONDITIONS.find((key) => typeof (rule[key] ?? '') !== 'string');
+        if (unclear) {
+          leaveOut(`its "${unclear}" must be a text.`);
           continue;
+        }
+        const unread = Object.keys(rule).filter((key) => !PACK_RULE_CONDITIONS.includes(key) && !PACK_RULE_NOTES.includes(key));
+        if (unread.length > 0) {
+          this.recordLog(bundle.id, 'warn', `Rule ${i + 1} counts without ${unread.map((key) => `"${key}"`).join(', ')}, which rules do not have.`);
         }
         const text = (key: string): string | undefined => {
           const value = rule[key];
           return typeof value === 'string' && value.trim() ? value.trim() : undefined;
         };
+        const action = text('action')?.toLowerCase() ?? 'deny';
+        const meant = PACK_RULE_ACTIONS.get(action);
+        const commandPattern = text('pattern') ?? text('commandPattern');
         const commandPrefix = text('commandPrefix');
         const pathPrefix = text('pathPrefix');
         const reason = text('reason') ?? text('message');
         const namedTool = text('toolName') ?? text('tool');
-        const toolName = namedTool ?? text('toolPattern') ?? (commandPrefix || pathPrefix ? '*' : undefined);
-        const meant = PACK_RULE_ACTIONS.get(action);
-        if (!toolName || !meant) {
-          this.recordLog(bundle.id, 'warn', `Rule ${ruleSeq} of policy-pack "${bundle.id}" names no tool, command or path, or an unknown action, and has no effect.`);
+        const toolName = namedTool ?? text('toolPattern') ?? (commandPrefix || commandPattern || pathPrefix ? '*' : undefined);
+        if (!meant) {
+          leaveOut(`its action "${action}" is none of ${[...PACK_RULE_ACTIONS.keys()].join(', ')}.`);
+          continue;
+        }
+        if (action === 'never-run' && !commandPattern) {
+          leaveOut('with "never-run", it must name a "pattern".');
+          continue;
+        }
+        if (commandPattern && meant === 'deny') {
+          pushNeverRun(commandPattern, text('label') ?? `Policy pack ${bundle.id}${reason ? ` (${reason.replace(/\.$/, '')})` : ''}`);
+          continue;
+        }
+        if (!toolName) {
+          leaveOut('it names no tool, command or path.');
           continue;
         }
         if (meant === 'allow' && (trustTier !== 'trusted' || !namedTool)) {
-          this.recordLog(
-            bundle.id,
-            'warn',
-            `Refused "allow" rule for tool "${toolName}" in ${trustTier} policy-pack "${bundle.id}"; only restrictive rules are allowed.`,
-          );
+          leaveOut(trustTier === 'trusted' ? 'to allow something, it must name the tool.' : 'only a trusted pack can allow something.');
           continue;
         }
+        if (meant === 'allow' && commandPattern && !commandPrefix) {
+          leaveOut('to allow a command, it must name with "commandPrefix" what the command begins with.');
+          continue;
+        }
+        const about = { toolName, ...(commandPrefix ? { commandPrefix } : {}), ...(pathPrefix ? { pathPrefix } : {}) };
         packRules.push({
-          id: `ppack_${bundle.id}_${ruleSeq}`,
+          id: `ppack_${bundle.id}_${i + 1}`,
           scope: 'always',
-          toolName,
-          ...(commandPrefix ? { commandPrefix } : {}),
-          ...(pathPrefix ? { pathPrefix } : {}),
+          ...about,
+          ...(commandPattern ? { commandPattern } : {}),
           action: meant,
           ...(reason ? { reason } : {}),
         });
+        if (meant === 'allow') {
+          void remarkOnRule({ scope: 'always', ...about, action: 'allow' }, this.tools.get(toolName)?.riskClass).then((remark) => {
+            if (remark) this.recordLog(bundle.id, 'warn', `Rule ${i + 1}: ${remark}`);
+          }, () => {});
+        }
       }
 
       // Apply strictly into PolicyGate's volatile ephemeral policy-pack overlay (NEVER SQLite `permission_rules` or user `permissions.neverRun`!)

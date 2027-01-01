@@ -10,7 +10,6 @@ import {
   buildLandlockWrappedCommand,
   buildSanitizedEnv,
   buildSeatbeltProfile,
-  buildSystemdRunScopeArgv,
   chmodPrivateFile,
   ContainmentUnavailableError,
   createContainedKeychainRunner,
@@ -18,7 +17,6 @@ import {
   detectBubblewrapPath,
   detectContainmentCapabilities,
   detectLandlockBackend,
-  detectLinuxCgroupAvailability,
   discoverLocalOpenAiRuntimes,
   discoverOpenAiModels,
   ensurePrivateDir,
@@ -33,7 +31,6 @@ import {
   stopChildGracefully,
   stripDynamicLinkerEnv,
   wrapContainedCommand,
-  wrapWithLinuxCgroup,
   writeFileAtomic,
   type ContainedProcessOptions,
 } from './index.ts';
@@ -1022,77 +1019,6 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         seatbeltPath: null,
       }),
     ).toBe(false);
-  });
-
-  test('Linux cgroup v2 systemd-run --user --scope wrapper builds limits, degrades gracefully without user bus, and fails closed when requireResourceLimits=true', () => {
-    const argv = buildSystemdRunScopeArgv(
-      ['/usr/bin/bwrap', '--', 'echo', 'ok'],
-      { maxMemoryBytes: 1_073_741_824, maxCpuPercent: 50, maxProcesses: 64 },
-      '/usr/bin/systemd-run',
-    );
-    expect(argv).toEqual([
-      '/usr/bin/systemd-run',
-      '--user',
-      '--scope',
-      '--quiet',
-      '-p', 'MemoryMax=1073741824',
-      '-p', 'CPUQuota=50%',
-      '-p', 'TasksMax=64',
-      '--',
-      '/usr/bin/bwrap',
-      '--',
-      'echo',
-      'ok',
-    ]);
-
-    // Probe succeeds -> wraps command
-    const wrappedOk = wrapWithLinuxCgroup(
-      ['echo', 'hello'],
-      { maxMemoryBytes: 256 * 1024 * 1024, maxCpuPercent: 25, maxProcesses: 32 },
-      {
-        platform: 'linux',
-        which: (bin) => (bin === 'systemd-run' ? '/usr/bin/systemd-run' : null),
-        fileExists: (p) => p === '/usr/bin/systemd-run',
-        readFile: (p) => (p === '/sys/fs/cgroup/cgroup.controllers' ? 'cpu memory pids\n' : null),
-        runProbe: () => ({ exitCode: 0, stdout: new Uint8Array() }),
-      },
-    );
-    expect(wrappedOk.applied).toBe(true);
-    expect(wrappedOk.cmd.slice(0, 4)).toEqual(['/usr/bin/systemd-run', '--user', '--scope', '--quiet']);
-    expect(wrappedOk.cmd).toContain('MemoryMax=268435456');
-    expect(wrappedOk.cmd).toContain('CPUQuota=25%');
-    expect(wrappedOk.cmd).toContain('TasksMax=32');
-
-    // Container / CI without systemd user bus -> graceful degrade when requireResourceLimits is false
-    const unavailableOpts = {
-      platform: 'linux' as const,
-      which: (bin: string) => (bin === 'systemd-run' ? '/usr/bin/systemd-run' : null),
-      fileExists: (p: string) => p === '/usr/bin/systemd-run',
-      readFile: (p: string) => (p === '/sys/fs/cgroup/cgroup.controllers' ? 'cpu memory pids\n' : null),
-      runProbe: () => ({ exitCode: 1, stdout: new Uint8Array() }),
-    };
-    const capUnavailable = detectLinuxCgroupAvailability(unavailableOpts);
-    expect(capUnavailable.available).toBe(false);
-    expect(capUnavailable.cgroupV2Mounted).toBe(true);
-    expect(capUnavailable.userScopeDelegated).toBe(false);
-
-    const degraded = wrapWithLinuxCgroup(
-      ['echo', 'hello'],
-      { maxMemoryBytes: 256 * 1024 * 1024 },
-      unavailableOpts,
-    );
-    expect(degraded.applied).toBe(false);
-    expect(degraded.cmd).toEqual(['echo', 'hello']);
-    expect(degraded.reason).toContain('systemd-run');
-
-    // Same unavailable host with requireResourceLimits=true -> MUST throw ContainmentUnavailableError
-    expect(() =>
-      wrapWithLinuxCgroup(
-        ['echo', 'hello'],
-        { maxMemoryBytes: 256 * 1024 * 1024, requireResourceLimits: true },
-        unavailableOpts,
-      ),
-    ).toThrow(ContainmentUnavailableError);
   });
 
   test('resolveShellCommandArgv resolves POSIX sh cleanly', () => {

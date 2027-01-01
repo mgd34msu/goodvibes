@@ -188,25 +188,10 @@ export {
   hasNetworkIsolationBackend,
   hasOsContainmentBackend,
   type ContainmentCapabilities,
-  type ContainmentResourceLimits,
   type LandlockBackendInfo,
   type SandboxBackend,
 } from './backends.ts';
-export {
-  hasActiveResourceLimits,
-  normalizeContainmentResourceLimits,
-  type NormalizedContainmentResourceLimits,
-} from './resource-limits.ts';
-export {
-  buildSystemdRunScopeArgv,
-  detectLinuxCgroupAvailability,
-  formatSystemdCpuQuota,
-  wrapWithLinuxCgroup,
-  type DetectLinuxCgroupOptions,
-  type LinuxCgroupCapability,
-  type LinuxCgroupWrapResult,
-  type WrapWithLinuxCgroupOptions,
-} from './linux-cgroup.ts';
+export { detectLinuxCgroupAvailability } from './linux-cgroup.ts';
 export { discardFolder, removeOldSessionFolders, removeSessionFolder, sessionFolder, shareSessionFolder, temporaryFolderOf, temporaryPath } from './session-folder.ts';
 export {
   resolveShellCommandArgv,

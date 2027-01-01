@@ -7,7 +7,6 @@ import {
   assertSafeWorkspaceDir,
   assertWithinWorkspace,
   buildSanitizedEnv,
-  type ContainmentResourceLimits,
   hangUp,
   letFinish,
   realPath,
@@ -112,8 +111,6 @@ export interface PtyManagerOptions {
   readonly useBubblewrap?: boolean | undefined;
   /** Require OS network namespace / sandbox isolation for spawned PTY shells. */
   readonly isolateNetwork?: boolean | undefined;
-  /** Optional OS resource limits (Linux cgroup v2) applied to spawned PTYs. */
-  readonly resourceLimits?: ContainmentResourceLimits | undefined;
   /** What a contained terminal of the user has as `/tmp`, see `sessionFolder`. */
   readonly commandFolder?: ((sessionId?: string) => string | undefined) | undefined;
   /**
@@ -620,7 +617,6 @@ export class PtyManager {
       isolateNetwork,
       sessionFolder: useBubblewrap && !isNonAdminCaller ? this.options?.commandFolder?.(boundSessionId) : undefined,
       hasOwnTerminal,
-      resourceLimits: this.options?.resourceLimits,
     });
     let wrapped = wrap(!input.forcePipe);
     const isPlain = isUsers && wrapped.containmentStatus !== 'active';

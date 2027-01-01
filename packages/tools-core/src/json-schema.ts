@@ -55,11 +55,14 @@ function isOptionalSchema(schema: z.ZodTypeAny): boolean {
 function unwrapSchemaWithDescription(schema: z.ZodTypeAny): {
   readonly inner: z.ZodTypeAny;
   readonly description: string | undefined;
+  readonly isNullable: boolean;
 } {
   let cur = schema;
   let description = getDef(cur).description;
+  let isNullable = false;
   for (let i = 0; i < 16; i += 1) {
     const def = getDef(cur);
+    isNullable ||= def.typeName === 'ZodNullable';
     if (description === undefined && def.description !== undefined) {
       description = def.description;
     }
@@ -83,7 +86,28 @@ function unwrapSchemaWithDescription(schema: z.ZodTypeAny): {
     }
   }
   const finalDesc = description ?? getDef(cur).description;
-  return { inner: cur, description: finalDesc };
+  return { inner: cur, description: finalDesc, isNullable };
+}
+
+const isObject = (value: unknown): value is JsonSchemaObject => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+function orNull(schema: JsonSchemaObject): JsonSchemaObject {
+  if (Object.keys(schema).length === 0 || schema['type'] === 'null') return schema;
+  return { anyOf: [...(Array.isArray(schema['anyOf']) ? schema['anyOf'] : [schema]), { type: 'null' }] };
+}
+
+/** What a field takes that isn't null, for one that takes that and null. Of any other field, the schema as it is. */
+export function withoutNull(schema: JsonSchemaObject): JsonSchemaObject {
+  const { anyOf, type } = schema;
+  if (Array.isArray(type)) {
+    const [only, ...more] = type.filter((one) => one !== 'null');
+    return only === undefined || more.length > 0 ? schema : { ...schema, type: only };
+  }
+  if (!Array.isArray(anyOf)) return schema;
+  const [only, ...more] = anyOf.filter((form) => !isObject(form) || form['type'] !== 'null');
+  if (!isObject(only) || more.length > 0) return schema;
+  const { anyOf: _, ...own } = schema;
+  return { ...only, ...own };
 }
 
 /**
@@ -94,10 +118,12 @@ export function zodToJsonSchema(schema: z.ZodTypeAny, depth = 0): JsonSchemaObje
   if (depth > MAX_ZOD_SCHEMA_DEPTH) {
     return { type: 'object', additionalProperties: true };
   }
-  const { inner: unwrapped, description } = unwrapSchemaWithDescription(schema);
+  const { inner: unwrapped, description, isNullable } = unwrapSchemaWithDescription(schema);
   const def = getDef(unwrapped);
-  const withDesc = (obj: JsonSchemaObject): JsonSchemaObject =>
-    description ? { ...obj, description } : obj;
+  const withDesc = (obj: JsonSchemaObject): JsonSchemaObject => {
+    const whole = isNullable && depth > 0 ? orNull(obj) : obj;
+    return description ? { ...whole, description } : whole;
+  };
 
   switch (def.typeName) {
     case 'ZodObject': {

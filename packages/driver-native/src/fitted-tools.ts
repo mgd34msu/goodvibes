@@ -5,7 +5,7 @@
  * `call_tool`. So the beginning of a request never changes, and what its server has read of a chat stays good. The chat itself
  * holds the calls by the tools' own names: another model can go on with it, and the screens show the tool that ran.
  */
-import { getToolJsonSchema, nameForModels, toolForModels, type CoreToolDefinition, type JsonSchemaObject } from '@goodvibes/tools-core';
+import { getToolJsonSchema, nameForModels, toolForModels, withoutNull, type CoreToolDefinition, type JsonSchemaObject } from '@goodvibes/tools-core';
 import { z } from 'zod';
 import { estimateTextTokens } from './compaction.ts';
 import { FIND_TOOLS, finderFor, loadedNames, sentenceAbout } from './tools-on-demand.ts';
@@ -181,7 +181,10 @@ type Schema = Readonly<Record<string, unknown>>;
 const SIMPLE: Readonly<Record<string, unknown>> = { string: '…', number: 1, integer: 1, boolean: true };
 
 /** What goes there, in words. The schema itself stands there only where it has parts of its own. */
-function kindOf({ description: _, ...schema }: Schema): string {
+function kindOf(given: Schema): string {
+  const real = withoutNull(given);
+  if (real !== given) return `${kindOf(real)} or null`;
+  const { description: _, ...schema } = given;
   if (Array.isArray(schema['enum'])) return `one of ${schema['enum'].map((value) => JSON.stringify(value)).join(', ')}`;
   const type = String(schema['type']);
   if (type in SIMPLE) return type;
@@ -191,7 +194,8 @@ function kindOf({ description: _, ...schema }: Schema): string {
 }
 
 /** `undefined` when nothing in it is needed, so that no example could say what belongs there. */
-function sampleOf(schema: Schema): unknown {
+function sampleOf(given: Schema): unknown {
+  const schema = withoutNull(given);
   if (Array.isArray(schema['enum'])) return schema['enum'][0];
   if (schema['type'] === 'array') {
     const one = sampleOf(asRecord(schema['items']) ?? {});
@@ -283,7 +287,7 @@ type Call = ParsedLlmResponse['toolCalls'][number];
 function unwrapped(args: Record<string, unknown>, tool: CoreToolDefinition | undefined): Record<string, unknown> {
   const takes = tool && asRecord(getToolJsonSchema(tool)['properties']);
   return Object.fromEntries(Object.entries(args).map(([key, value]) => {
-    const type = asRecord(takes?.[key])?.['type'];
+    const type = withoutNull(asRecord(takes?.[key]) ?? {})['type'];
     const within = type !== undefined && type !== 'object' ? asRecord(value) : undefined;
     return [key, within && key in within ? within[key] : value];
   }));

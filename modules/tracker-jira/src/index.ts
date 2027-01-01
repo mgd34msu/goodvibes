@@ -498,7 +498,7 @@ export function createJiraTrackerModule(
     manifest: {
       id: 'tracker-jira',
       name: 'Jira Issue Tracker',
-      version: '4.7.0',
+      version: '4.7.1',
       kind: 'tool-pack',
       description: 'Search, create, and transition Jira issues via Jira REST API v3',
       capabilities: ['jira.issues.search', 'jira.issueTypes.list', 'jira.issueFields.list', 'jira.issues.create', 'jira.issues.transition'],

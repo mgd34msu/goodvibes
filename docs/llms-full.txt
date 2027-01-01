@@ -10,15 +10,15 @@ Generated from repository docs and live registries (`bun run llms:generate`).
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Website](https://img.shields.io/badge/goodvibes.sh-website-0a7ea4)](https://goodvibes.sh)
 
-GoodVibes v4.7.0 is an autonomous coding agent and personal assistant that runs on your own machine.
+GoodVibes v4.7.1 is an autonomous coding agent and personal assistant that runs on your own machine.
 
 Most AI coding tools live inside a single terminal tab: close the tab and work stops; try to let them run and you either drown in `Allow? [y/N]` prompts or turn safety off completely. GoodVibes is built around a persistent local daemon (`127.0.0.1:4878`), a single event-sourced WAL SQLite log, and a two-model architecture — your frontier model does the real work, while an optional fast decision model (**Jev** / System One) handles routine approvals and guardrails inside real OS sandboxing (`bubblewrap` / Landlock on Linux, Seatbelt on macOS).
 
-Start a task in the terminal, spin up parallel agents in isolated git worktrees, and keep moving. Open `http://localhost:4878/` in your local browser (with seamless loopback auto-connect) or launch the native Tauri v2 Desktop app to steer running sessions, inspect diffs, or use xterm terminals. Approve high-stakes calls from your phone with WebAuthn passkey step-up, connect across machines via E2EE Noise-NK relay, Tailscale, Cloudflare Zero Trust, Linked Computers, or Cluster Mesh, or check in from Telegram, Slack, Discord, WhatsApp, or Matrix.
+Start a task in the terminal, spin up parallel agents in isolated git worktrees, and keep moving. Open `http://localhost:4878/` in your local browser (with seamless loopback auto-connect) or launch the native Tauri v2 Desktop app to steer running sessions, inspect diffs, or use xterm terminals. Approve high-stakes calls from your phone with WebAuthn passkey step-up, connect across machines via E2EE Noise-NK relay, Tailscale, Cloudflare Zero Trust, Linked Computers, or Cluster Mesh, or check in from Telegram, Slack, Discord, WhatsApp, or ntfy.
 
 Bring your own models — **54 built-in providers** (Anthropic, OpenAI API or ChatGPT/Codex subscription, Gemini, OpenRouter, GitHub Copilot, AWS Bedrock, Vertex AI, and local servers like Ollama, LM Studio, llama.cpp, vLLM, and SGLang), your own proxies and model servers, automatic same-tier multi-provider failover (`multi/<slug>`), or the programs you already use (Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents), with your own settings and sign-in. A model on your own computer [gets the tools it has room for](docs/providers-and-models.md#tools-that-fit).
 
-See [CHANGELOG.md](CHANGELOG.md) for the complete v4.7.0 release notes.
+See [CHANGELOG.md](CHANGELOG.md) for the complete v4.7.1 release notes.
 
 ---
 
@@ -157,7 +157,7 @@ At every stop the `never-run` list, OS sandboxing (unless you switch it off in t
 ### Runs Everywhere You Work
 
 - **38 opt-in modules, MCP & QuickJS plugins:** Lazily loaded `ModuleContext` extensions with live enable/disable toggles (`/modules`), out-of-process MCP servers and unified MCP Gateway over stdio/HTTP/SSE with OAuth 2.1, SHA-256 tool schema pinning, and elicitation, plus Ed25519-signed capability bundles and virtual `@goodvibes/plugin-sdk` running inside QuickJS-WASM (`goodvibes plugin`).
-- **Chat, mobile & remote access:** Pair your phone via QR (`goodvibes pair`) with WebAuthn passkey step-up, let the agent ask it for a picture or its location, connect over LAN, Tailscale, Cloudflare Zero Trust, or zero-knowledge E2EE Noise-NK relay (`goodvibes relay serve`), or chat via Telegram, Slack, Discord, WhatsApp, and Matrix.
+- **Chat, mobile & remote access:** Pair your phone via QR (`goodvibes pair`) with WebAuthn passkey step-up, let the agent ask it for a picture or its location, connect over LAN, Tailscale, Cloudflare Zero Trust, or zero-knowledge E2EE Noise-NK relay (`goodvibes relay serve`), or chat via Telegram, Slack, Discord, WhatsApp, and ntfy. GoodVibes also sends messages to Matrix, Microsoft Teams, Mattermost, and IRC.
 - **Editors & scripts:** Run as an ACP agent in editors (`goodvibes acp`) or an MCP server (`goodvibes mcp serve`), or script headless runs with `goodvibes run "..." --output json` and deterministic [exit codes](docs/exit-codes.md).
 - **Multi-machine:** Attach over SSH (`goodvibes --ssh <target>`), manage multiple hosts concurrently (`MultiEnvironmentConnectionPool` / `/hosts`), or link daemons into a cryptographically authenticated Cluster Mesh.
 
@@ -170,7 +170,7 @@ At every stop the `never-run` list, OS sandboxing (unless you switch it off in t
 
 | Guide | What It Covers |
 | --- | --- |
-| [CHANGELOG.md](CHANGELOG.md) | GoodVibes v4.7.0 release notes and highlights |
+| [CHANGELOG.md](CHANGELOG.md) | GoodVibes v4.7.1 release notes and highlights |
 | [SECURITY.md](SECURITY.md) | Supported versions, vulnerability reporting SLA, and v4 security summary |
 | [docs/README.md](docs/README.md) | Complete documentation index |
 | [docs/installation.md](docs/installation.md) | Installing, upgrading, background service setup, Desktop builds, and uninstalling |
@@ -198,7 +198,7 @@ What else is built into GoodVibes, under which licenses and where its source is:
 <!-- source: docs/README.md -->
 # GoodVibes v4 Documentation
 
-Welcome to the GoodVibes v4.7.0 documentation. Every guide below reflects the live v4 architecture on `main`. See [CHANGELOG.md](../CHANGELOG.md) for the v4.7.0 release summary and [SECURITY.md](../SECURITY.md) for vulnerability reporting and supported versions.
+Welcome to the GoodVibes v4.7.1 documentation. Every guide below reflects the live v4 architecture on `main`. See [CHANGELOG.md](../CHANGELOG.md) for the v4.7.1 release summary and [SECURITY.md](../SECURITY.md) for vulnerability reporting and supported versions.
 
 ## Getting Started
 
@@ -225,7 +225,7 @@ Welcome to the GoodVibes v4.7.0 documentation. Every guide below reflects the li
 <!-- source: docs/installation.md -->
 # Installation & Setup
 
-GoodVibes v4.7.0 runs on **Linux** and **macOS** (`x64` and `arm64`, plus Windows via **WSL2**) and stores all runtime state under `~/.goodvibes/v4/` (or `$GOODVIBES_HOME`).
+GoodVibes v4.7.1 runs on **Linux** and **macOS** (`x64` and `arm64`, plus Windows via **WSL2**) and stores all runtime state under `~/.goodvibes/v4/` (or `$GOODVIBES_HOME`).
 
 ```text
 ~/.goodvibes/
@@ -584,6 +584,7 @@ On a Mac, `Alt` is the `Option` key, and the app names it so there. Terminal typ
 | `?` (empty message box) | Show the keys |
 | `y` / `a` / `w` / `A` / `n` (when you are asked for approval, empty message box) | Approve once / for this chat / for this project, which is this folder / always / deny |
 | `N` (when you are asked for approval, empty message box) | Deny with a reason, which the agent reads |
+| `Alt+D`, or a click on its row (when another chat asks for approval, empty message box) | Open the card of the other chat, with its name. The keys above answer it, and `Esc` puts it away again. It stays a row above the message box until then, so that what you type answers nothing by mistake. With `--accessible`, `Enter` on an empty line opens it |
 | `d` (when you are asked for approval, empty message box) | Show all that is asked: the whole command, and every path it deletes. The keys above answer there too |
 | A number or an answer, then `Enter` (while a question is open) | Answer it. An answer goes out as you typed it, also when it begins with `/`; `n` alone declines. `Esc` stops the reply, or `Ctrl+C` with `--inline` and `--accessible` |
 | `Ctrl+S` or click (while the agent asks for a secret) | Go to the hidden field for the secret, and back to your message. With `--inline` and `--accessible`, `Enter` on an empty line does this. With `--accessible` it does so too when another program asks a question whose answer is a secret; `--inline` shows dots for that answer |
@@ -625,7 +626,7 @@ What you type goes into the search, so every other action has a key with `Ctrl` 
 <!-- source: docs/providers-and-models.md -->
 # Providers, Models & Subscriptions
 
-GoodVibes v4.7.0 supports **54 built-in native providers**, custom user-defined providers (`~/.goodvibes/v4/providers.json`), live model catalog discovery, local loopback runtimes, **same-tier multi-provider synthetic failover pools**, native subscription OAuth, and **6 additional drivers** behind one unified `AgentDriver` interface (7 drivers total).
+GoodVibes v4.7.1 supports **54 built-in native providers**, custom user-defined providers (`~/.goodvibes/v4/providers.json`), live model catalog discovery, local loopback runtimes, **same-tier multi-provider synthetic failover pools**, native subscription OAuth, and **6 additional drivers** behind one unified `AgentDriver` interface (7 drivers total).
 
 ---
 
@@ -958,7 +959,7 @@ Each program is used with one account, and you can set how it is started. In the
 <!-- source: docs/autonomy-and-permissions.md -->
 # Autonomy Slider, Permissions & System One / Jev
 
-GoodVibes v4.7.0 governs every tool call, shell command, file edit, network request, browser action, MCP tool/elicitation call, payment action, and memory promotion of its own agent through a unified policy evaluator backed by a 6-stop **Autonomy Slider**, a bounded **Shell AST Walker & `ProductReachProbe`**, and a model-agnostic **System One / Jev** decision engine. Other agent programs (Claude Code, Codex, OpenCode, Muse, ACP agents, Antigravity) decide themselves what to ask, and their requests are shown to you.
+GoodVibes v4.7.1 governs every tool call, shell command, file edit, network request, browser action, MCP tool/elicitation call, payment action, and memory promotion of its own agent through a unified policy evaluator backed by a 6-stop **Autonomy Slider**, a bounded **Shell AST Walker & `ProductReachProbe`**, and a model-agnostic **System One / Jev** decision engine. Other agent programs (Claude Code, Codex, OpenCode, Muse, ACP agents, Antigravity) decide themselves what to ask, and their requests are shown to you.
 
 ---
 
@@ -990,6 +991,10 @@ The stop counts for every chat that has none of its own. A chat has its own when
 ### What a card says, and your answer
 
 A card says why you are asked. You can deny it with a reason, in the web app with **Deny Because…**, in the terminal app with `N`. The agent reads what you write and goes by it, so "Use the staging server" spares you the next message. GoodVibes' own agent, Claude Code and OpenCode get it together with the refusal. Codex, Muse, Antigravity and ACP agents only know allowed and denied, so it is sent to them as your next message.
+
+When the agent wants to change a file, the card shows the lines that go and those that come, in the web app and in the terminal app. Claude Code, Codex and the other programs show theirs as far as the program tells what it is about to change. An edit that can't work, because the text it is to replace isn't in the file for example, gets no card: the agent is told at once.
+
+You can answer the card of another chat from the chat you are in. In the terminal app `Alt+D` opens it, or a click on its row. The longer answers are for the chat that asks, and for its project.
 
 ### Without a decision model
 
@@ -1128,7 +1133,7 @@ Clear it with `/exposure clear` or `/permissions` → **Exposure** (`exposure.cl
 <!-- source: docs/web-desktop-and-remote.md -->
 # WebUI, Desktop App, Remote Access & Cluster Mesh
 
-GoodVibes v4.7.0 shares **one React WebUI** (`apps/web`) and **one WebSocket client runtime** (`@goodvibes/client-runtime`) across the browser, installable mobile PWA (which updates itself, notifies the phone, and lets the agent ask it for a photo or its location when you allow that), and the thin Tauri v2 Desktop shell (`apps/desktop`).
+GoodVibes v4.7.1 shares **one React WebUI** (`apps/web`) and **one WebSocket client runtime** (`@goodvibes/client-runtime`) across the browser, installable mobile PWA (which updates itself, notifies the phone, and lets the agent ask it for a photo or its location when you allow that), and the thin Tauri v2 Desktop shell (`apps/desktop`).
 
 ---
 
@@ -1163,7 +1168,7 @@ The keys here are those of Linux and Windows. On a Mac, press `Cmd` for `Ctrl` a
 
 - **Sidebar**: Your pinned chats, your projects, and the newest chats of all projects. A project is a folder: a click opens it and shows its chats, the `+` beside it begins a new one there, and the `+` beside **Projects** adds a project. Drag a chat onto a project to move it there; on a phone or with the keyboard, press the folder button of the chat. From then on the chat and the agents it started work in the folder of that project. A chat that is at work moves by itself once that is done. When it had a worktree of its own, that one is still there. The browser remembers which folders and parts are open.
 - **Your Assistant**: One lasting chat with an agent that also works between your messages. Its place is above the chats in the sidebar, and on a phone, once it is set up, also at the top of every page. It shows how the last message begins, how many you haven't seen, and when something needs you. The first click sets it up: its name and how it looks, the time of the daily briefing, what it looks at (your mail, your calendar, dates, GitHub checks, and what schedules and agents have done), and which channels it writes to. What isn't connected yet you connect right there. **Start** makes its chat. The chat opens at the first message you haven't seen, and what was on the screen counts as seen on all your devices. Above a message it wrote by itself stands what it is about, with a button that opens the mail, the event, the date, the checks or the agent. When you have a reply written again, or change a message and send it again, that begins a branch in this chat. What was there before is kept [beside the chat](#workspaces--100-webdesktop-parity), under **Branches**. At the top of the chat you open its list, pause it, and go to **Customize**. The list has what it keeps an eye on, and what needs you comes first: add something, change it, say that it is done, let it go, or bring it back. **Customize**, which is also in the settings, has its name, its figure or a picture of your own, how it talks, its voice, how it works in your own words, the briefing, what it looks at, what each channel gets, and, in a group of machines, the one it works on. Its chat and its list are on all of them. The chat of an agent is on the one it worked on when it started that agent, and **Open Agent** opens it on every other one too: you read there how it goes on, write to it, answer its questions, call it and stop it, as in any other chat. When the machine with that chat can't be reached, you read which one that is, and the chat goes on by itself as soon as it can be. Its files, and new chats made from its messages, are only on that machine. Paused, it only answers. A device without full rights doesn't have it.
-- **Chat**: Answers as they are written, code in color, and files you attach. A step of an answer opens with what it gave back, such as what a command put out or how a file was changed. The step that started an agent shows that the agent is at work, and for how long, until it is done. The message box grows with what you write. After an `@` you find every file of the project by any part of its path. Your message shows which of them went along with their text, and why one didn't. Pictures, PDFs and Office files go along as if you had attached them. The output of commands you typed with `!` in the terminal app opens below the message it went with. You can go on writing while the agent works: `Enter` sends your message into the reply, [the agent answers it, and its work goes on](providers-and-models.md#working-with-another-agent-program). `Ctrl+Enter` or **Send After** keeps it until the reply has ended. On the keyboard of a phone or tablet, `Enter` begins a new line and the arrow below the text sends; on a tablet with a keyboard and a trackpad or mouse, `Enter` sends. `Esc` in the message box stops the reply, also while it waits for your approval; with a list open above the box, the first `Esc` closes the list. Approvals and requests for a secret stand in the chat that asks, and the list marks a waiting chat. You choose the model with how long it thinks, see the files of the chat, compare branches and the answers of several attempts, and put back what was shortened. A card stands where a chat was shortened, and opens the summary the model reads. A reply that failed has buttons to try again, take another model, sign in, or open the settings it has to do with.
+- **Chat**: Answers as they are written, code in color, and files you attach. A step of an answer opens with what it gave back, such as what a command put out or how a file was changed. The step that started an agent shows that the agent is at work, and for how long, until it is done. The message box grows with what you write. After an `@` you find every file of the project by any part of its path. Your message shows which of them went along with their text, and why one didn't. Pictures, PDFs and Office files go along as if you had attached them. The output of commands you typed with `!` in the terminal app opens below the message it went with. You can go on writing while the agent works: `Enter` sends your message into the reply, [the agent answers it, and its work goes on](providers-and-models.md#working-with-another-agent-program). `Ctrl+Enter` or **Send After** keeps it until the reply has ended. On the keyboard of a phone or tablet, `Enter` begins a new line and the arrow below the text sends; on a tablet with a keyboard and a trackpad or mouse, `Enter` sends. `Esc` in the message box stops the reply, also while it waits for your approval; with a list open above the box, the first `Esc` closes the list. Approvals and requests for a secret stand in the chat that asks, and the list marks a waiting chat. The card of another chat can be answered from every chat. A card that is about a file shows which lines change. You choose the model with how long it thinks, see the files of the chat, compare branches and the answers of several attempts, and put back what was shortened. A card stands where a chat was shortened, and opens the summary the model reads. A reply that failed has buttons to try again, take another model, sign in, or open the settings it has to do with.
 - **Calls**: Press the phone beside the microphone of the message box, or at the top of the assistant's chat, and talk. The agent answers aloud, without another press ([more](#talking-with-goodvibes)).
 - **The Agent's Browser**: While an agent has a page open in the browser, the line above its chat and the last of its steps there show it to you, live beside the chat, or on the whole screen on a phone. With **Take Over** the page is yours: click, type, scroll, paste and choose files in it as in any other, for example to sign in, enter a code from your phone or solve a puzzle. From that moment on the agent does nothing there: its next step in the browser waits as long as that takes, and so does the rest of one that has begun. **Hand Back** lets it go on, and so does closing the view; the agent is told that you were there. When it can't go on without you, it says so in the chat, with a button that opens the page. An agent that works for a chat or for your assistant waits with its work until you are done: the chat that started it has the same button, and your devices are told. A device with limited rights can't show the browser; it reads what the agent asks for, and that the page opens on the computer or a device with full rights. In several windows you can look at once, and use the page in each. The pages of your assistant, its looks and its agents are there on every machine of your [group](#multi-machine-cluster-mesh--power-management), whichever one has them open. While that machine can't be reached, the chat names it ([more](#pages-on-a-machine-that-is-off)). While you use a page, a new version of the app doesn't load by itself.
 - **Beside a Chat (`Ctrl+J`, then Chat)**: Shorten what the model reads and undo it, leave a message out for the model or give it another text in its place (**Take it back** undoes that), branches, [moving the chat to another computer or saving it as a file](#moving-and-saving-a-chat), rooms, and links that open the chat without a sign-in. A link begins with the address shown there: for other devices, enter the one they reach this computer at. A page that a link opens while GoodVibes can't be reached opens the chat by itself as soon as it can.
@@ -1391,7 +1396,9 @@ Enable only the remote transport modules you need via `/modules` or **Settings �
 <!-- source: docs/modules-and-mcp.md -->
 # Opt-In Modules, MCP & Sandboxed Plugins
 
-GoodVibes v4.7.0 keeps its core spine small and fast by packaging **38 opt-in modules** under `modules/`, registered lazily via `defineModule(...)` on the canonical `ModuleContext` ABI and toggleable live (`modules.setEnabled`, `/modules`, or `goodvibes modules`), alongside full MCP client/server/gateway support and a capability-controlled plugin system.
+GoodVibes v4.7.1 keeps its core spine small and fast by packaging **38 opt-in modules** under `modules/`, registered lazily via `defineModule(...)` on the canonical `ModuleContext` ABI and toggleable live (`modules.setEnabled`, `/modules`, or `goodvibes modules`), alongside full MCP client/server/gateway support and a capability-controlled plugin system.
+
+After the installation all of them are off. What is off is not shown: it has no page, no row in a menu and no command. In the web app all modules stand under **Settings** → **Modules**, in the terminal app in `/modules`. The pages of a module come as soon as it is switched on, in every open app.
 
 When a module that is switched on does not start, GoodVibes runs without it, and the web and terminal apps show which module it is and why. The list of modules has the reason too. Switch the module off there, or off and on again to try once more.
 
@@ -1411,7 +1418,7 @@ When a module that is switched on does not start, GoodVibes runs without it, and
 | `tracker-jira` | `@goodvibes/tracker-jira` | Jira issues: a search with JQL, new ones of any type a project has with the fields it demands, issue transitions |
 | `mod-ci-watch` | `@goodvibes/mod-ci-watch` | Continuous CI workflow & check monitoring. A watch ends once everything has passed, when its branch is deleted, or when no check has shown up within a day; until then a branch that has failed or has no checks is looked at less and less often while nothing changes there, at least every six hours. Opening the list or a push from GoodVibes starts that anew. When GitHub, GitLab or Forgejo says that it was asked too often, it isn't asked again before the time that it names, and the list says until when. Webhooks count at once all the same |
 | `mod-contracts` | `@goodvibes/mod-contracts` | Verifiable task contracts & acceptance checks, and the board, where you and the agent keep what is to be done |
-| `mod-hooks` | `@goodvibes/mod-hooks` | Lifecycle hooks (`pre-session`, pre/post tool, custom actions) |
+| `mod-hooks` | `@goodvibes/mod-hooks` | Lifecycle hooks (`pre-session`, pre/post tool, custom actions). The list of hooks shows what each did the last times it ran: what it was about, whether it allowed or stopped that, and why. The agent can look that up too |
 | `mod-observe` | `@goodvibes/mod-observe` | Telemetry, spans and metrics (tier-3 redacted). The [usage history](providers-and-models.md#usage-history) works without it |
 | `mod-ssh` | `@goodvibes/mod-ssh` | Remote SSH hosts, remote tool execution, and `--ssh` workspaces |
 
@@ -1423,8 +1430,8 @@ The agent can open pull requests and issues too: in the repository of its projec
 
 | Module | Package | Capabilities |
 | --- | --- | --- |
-| `mod-memory` | `@goodvibes/mod-memory` | Persistent cross-session memories with provenance & a label on what came from outside. The agent can save, find, change and delete them, so you can say in a chat what is no longer true |
-| `mod-knowledge` | `@goodvibes/mod-knowledge` | Structured knowledge graphs, wiki notes, and semantic retrieval. A program or a script can have it keep a note about each site in the history of your browsers, with its most visited pages |
+| `mod-memory` | `@goodvibes/mod-memory` | Persistent cross-session memories with provenance & a label on what came from outside. The agent can save, find, change and delete them, so you can say in a chat what is no longer true. Those that are uncertain, or not confirmed for a long time, stand under **To Review**, where you keep or delete each |
+| `mod-knowledge` | `@goodvibes/mod-knowledge` | Structured knowledge graphs, wiki notes, and semantic retrieval. **Browser History** reads in the history of the browsers you choose and keeps a note about each site, with its most visited pages. You start it in the web app, in the terminal app, or by asking the agent |
 | `mod-skills` | `@goodvibes/mod-skills` | Workspace & user `SKILL.md` discovery and invocation |
 | `mod-templates` | `@goodvibes/mod-templates` | Reusable parameterized prompt templates (global and per-project) |
 | `mod-bookmarks` | `@goodvibes/mod-bookmarks` | Saved web links with notes and tags. The agent can save links too, and finds each of them by any words of its title, link, tags or note |
@@ -1447,7 +1454,7 @@ The agent can open pull requests and issues too: in the repository of its projec
 | `mod-assistant` | `@goodvibes/mod-assistant` | An assistant of your own: one lasting chat with an agent that also works between your messages. You choose its name, how it looks and talks, its voice, and how it works. It runs with the program, the model and the autonomy level its chat is set to |
 | `mod-calendar` | `@goodvibes/mod-calendar` | Your own events, and those of the Google, Outlook and CalDAV calendars and calendar feeds you connect. These are kept up to date by themselves: GoodVibes asks each one every 15 minutes whether something has changed, and right after you connect it. That changes nothing there. Of a Google or Outlook calendar this covers the present month, the one before and the year ahead. Any other month is fetched when you open it, or when the agent looks for something in it. An account can have several calendars: they are listed with it, each with a switch. A new Google account begins with those that Google shows, an Outlook one with all. For CalDAV, enter the address of the server, and GoodVibes finds your calendars there, or the address of one calendar to begin with only that one. A CalDAV server or a feed can also be in your own network or on this computer, there with `http://` too. The password goes to that server, and encrypted to another one of the same domain where it says your calendars are, but to no other. When you switch one off, its events go from your calendar here, and they come back when you switch it on. The calendar is under Personal in the web app and under Settings, Workspace in the terminal. In both you see your events month by month, add, change and delete them (of one that repeats only the date you chose, or the whole series), answer invitations, and import or save calendar files. An invitation is answered with the address of your connected calendar or the one under **About You**; when GoodVibes knows neither, it asks for yours. A saved file has every event of your calendars, also of months you never opened: a Google or Outlook calendar is read whole for it, which goes on when you close the calendar and can be stopped there. When a calendar or a feed can't be read, a month shows and the file has what is here of it, and both apps name it and say why. The agent is told too when it looks at your calendar. An event that came from a connected calendar can only be changed there |
 | `mod-email` | `@goodvibes/mod-email` | Email of your IMAP, Gmail and Outlook accounts: reading, drafting and sending (marks sessions externally exposed). Mail is under Personal in the web app and under Settings, Workspace in the terminal. Where your mail server uses another port than 993 for IMAP or 587 for SMTP, write it after the server's name, as in `smtp.example.com:465`. The newest mails are fetched by themselves, and older ones come from the mail server as you scroll down to them: all folders of a Gmail account, and the inbox of an IMAP or Outlook account. The search looks through every mail of a folder, the texts and the names of the files too, also those that are still only on the mail server, and so can the agent. A reply, yours or the agent's, stays in the conversation of the mail it answers and goes to where that mail wants its answers. Both apps write new mails and answers, and keep what isn't finished under Drafts, where you go on with it, send or delete it; the files of a draft from Gmail go along. A draft that you change in another window while it is being sent stays with what you changed. When a draft is open in two windows and you save both, there are two drafts afterwards, and one that was sent or deleted in the meantime is saved as a new draft. When the connection breaks before the mail service says whether it took a mail, the draft says that it may have gone out, and once GoodVibes finds it among the sent mails of the account, it moves to **Sent**. A mail that goes out over SMTP is also put into the folder for sent mails of its IMAP account, unless the mail server does that itself. **Add Files** in the web app, where you can also drop or paste them, and **Add a file…** in the terminal add files to a mail, as large as your mail service takes them. They stay with its draft, and one that you neither send nor save with a draft is deleted after 30 days. The agent can send files of the project and of the conversation, and pass on those of other mails. What you type into a mail stays until you send, save or discard it: in the web app in that browser, unless you sign out, and in the terminal on this computer, also when the terminal app is closed. When you leave a draft with changes in it, and it is sent or deleted elsewhere, your changes are saved in Drafts as a new one. A mail is shown with all its texts, and its pictures and files stand between them where they were put. When a mail in the terminal went to more people than there is room for above its text, **Show all addresses** lists them. Attached files stay in the mail account until you or the agent open or save one. A file you open from a mail in the terminal is kept with what you change in it, and opening it again shows your version; saving it puts the file as it was sent into your downloads, under a name that is still free. Under **Mail You Wait For**, below the accounts (in the terminal under **Mailboxes**), you name a mail that should come, by its sender or words in its subject; when it arrives, it says so there and your devices with notifications switched on are told. The pictures of a mail you open in the web app are fetched with it, HEIC, AVIF and TIFF ones too. A file that is only linked from OneDrive or SharePoint is a link |
-| `mod-channels` | `@goodvibes/mod-channels` | Messages with GoodVibes over Telegram, Slack, Discord, WhatsApp, Matrix, Microsoft Teams, Mattermost, IRC, ntfy and Home Assistant, and notices to a webhook. The agent can send a message to one of them: name the channel as you called it, or only its service |
+| `mod-channels` | `@goodvibes/mod-channels` | Chats with GoodVibes over Telegram, Slack, Discord, WhatsApp, ntfy and Home Assistant. To Matrix, Microsoft Teams, Mattermost, IRC and webhooks GoodVibes only sends. The agent can send a message to one of them: name the channel as you called it, or only its service |
 | `mod-checkins` | `@goodvibes/mod-checkins` | A journal of your days: you write a note and how you feel, and read what you wrote before, back to the first entry. It is under Personal in the web app and under Settings, Workspace in the terminal |
 | `mod-occasions` | `@goodvibes/mod-occasions` | Birthdays, anniversaries, holidays and other dates that come every year, which GoodVibes brings up some days before, with the gifts you noted for them, and your plans. They are under Personal in the web app and under Settings, Workspace in the terminal, where you add, change and delete them. A reminder stands at the top of every page of the web app and above the message box in the terminal until you choose **Got It**; the next one for the same date still comes. Your devices with notifications switched on are told at eight in the morning, or when the computer or GoodVibes is on again after that, unless you have already seen the reminder in an app |
 | `mod-voice` | `@goodvibes/mod-voice` | Writes down what you say, reads answers aloud, and [calls](web-desktop-and-remote.md#talking-with-goodvibes): you talk with the agent of a chat, and it answers aloud. **Set up** at a speech service, under **Voice** in the settings of the web app, takes its key, or the address of a Whisper or Piper you run yourself; the terminal does the same under **Speech Services**. A [speech server of your own](web-desktop-and-remote.md#your-own-speech-server) needs only its address. What listens, writes down, answers and speaks is chosen there part by part. The key for OpenAI is also used at another address you save for speech (`OPENAI_BASE_URL`), which can be a server in your own network or on this computer, there with `http://` too. The microphone and the wake word take the language of your browser, or the one you pick under **Language You Speak** in the settings (web and terminal). A dictation lasts until you click the microphone again, however long that is. What you say after the wake word, one sentence or several, is put into the message box until you fall silent; only the tab you look at listens for it. When the page of a dictation was closed or the speech service failed, GoodVibes keeps the recording: it stands above the message box until you put it into a message or discard it. Without a voice name in the settings, each text is read with a voice for its language, and in the language you speak when the text doesn't tell. When the service you chose has no voice for a language, another one that you have set up reads the text, or the voice of your browser; when none of them has one, the chat says so. When a service fails, the chat shows its reason and the browser's voice reads on |
@@ -1638,7 +1645,7 @@ goodvibes plugin build ./my-plugin --out ./my-plugin-dist --bundle-npm
 <!-- source: docs/architecture.md -->
 # GoodVibes v4 Architecture
 
-GoodVibes v4.7.0 is a strict layered workspace built on **Bun 1.3.14**, **strict TypeScript** (`exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`, zero `any` and zero production double-casts enforced via AST), **React**, and **Tauri v2 (Rust)**.
+GoodVibes v4.7.1 is a strict layered workspace built on **Bun 1.3.14**, **strict TypeScript** (`exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`, zero `any` and zero production double-casts enforced via AST), **React**, and **Tauri v2 (Rust)**.
 
 ---
 
@@ -1776,7 +1783,7 @@ Never run plain `bun test`; always use `bun run test` or `bun run validate` (`sc
 <!-- source: docs/cli-flags.md -->
 # GoodVibes v4 CLI Subcommands & Flags
 
-GoodVibes v4.7.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-daemon` and the `goodvibes-agent` compatibility shim for `goodvibes --agent`). Unknown flags, conflicting flags, or invalid arguments fail immediately with exit code `2` (and emit structured JSON errors when `--json` / `--output json|stream-json` is set). A command waits for its answer as long as GoodVibes works on it. After some seconds it says so on stderr. `Ctrl+C` ends the command at any moment and stops the work too, where it can be stopped; otherwise the command says that the work goes on. A second `Ctrl+C` waits for nothing.
+GoodVibes v4.7.1 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-daemon` and the `goodvibes-agent` compatibility shim for `goodvibes --agent`). Unknown flags, conflicting flags, or invalid arguments fail immediately with exit code `2` (and emit structured JSON errors when `--json` / `--output json|stream-json` is set). A command waits for its answer as long as GoodVibes works on it. After some seconds it says so on stderr. `Ctrl+C` ends the command at any moment and stops the work too, where it can be stopped; otherwise the command says that the work goes on. A second `Ctrl+C` waits for nothing.
 
 ---
 
@@ -1840,7 +1847,7 @@ GoodVibes v4.7.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 
 | Flag | Description |
 | --- | --- |
-| `--output`, `-o <text\|json\|stream-json>` | Output format (`json` and `stream-json` include `schemaVersion: 1` and `stopReason`). When the model's answer breaks off and begins anew, `text` has the whole new one below what came of the first, and the error output says so; `json` has only the new one, and in `stream-json` it follows another `turn.started` |
+| `--output`, `-o <text\|json\|stream-json>` | Output format (`json` and `stream-json` include `schemaVersion: 1` and `stopReason`). `json` also has `steps`, each thing the agent and the agents it started did, with its `status` (`done`, `failed`, `refused`, `cancelled` or `unfinished`) and, where it changed something, its `files` with the number of lines `added` and `removed`, and `changedFiles` with all of them. When the model's answer breaks off and begins anew, `text` has the whole new one below what came of the first, and the error output says so; `json` has only the new one, and in `stream-json` it follows another `turn.started` |
 | `--json` | Shorthand for `--output json` |
 | `--omit-accumulated` | Omit accumulated text field from `stream-json` delta frames (`goodvibes run` only) |
 | `-p`, `--prompt <text>` / `--print` | Run headless with the given prompt (cannot be combined with a positional prompt or `--prompt-file`) |
@@ -1941,7 +1948,7 @@ Every GoodVibes binary (`goodvibes`, `goodvibes-daemon`) uses one consistent exi
 | Exit Code | Meaning |
 | --- | --- |
 | `0` | Success (command or turn completed cleanly, with everything allowed that the agent asked for) |
-| `1` | Runtime, daemon, provider, or turn failure, a `goodvibes run` whose agent asked for something and was refused (also when the reply was written to its end; `refused` lists what, or the error output without `--json`), and a command of `goodvibes ssh exec` that failed (its own exit code is said at the end) |
+| `1` | Runtime, daemon, provider, or turn failure, a `goodvibes run` whose agent asked for something and was refused (also when the reply was written to its end; `refused` lists what, and `steps` shows where, or the error output without `--json`), and a command of `goodvibes ssh exec` that failed (its own exit code is said at the end) |
 | `2` | Invalid CLI usage, unknown flag, conflicting flags, bad duration/number, missing prompt, or unknown session |
 | `3` | Unsettled turn (daemon disconnected before final settlement), a connection lost while waiting for the end of something, a device removed while watching (`ps --watch` only says that a connection is lost, and goes on when it is back), `--max-budget-usd` spend budget exceeded, or `goodvibes service status` when GoodVibes is not running |
 | `124` | Turn or wait operation exceeded `--timeout <duration>` deadline |
@@ -1952,7 +1959,7 @@ When `--json` or `--output json` / `--output stream-json` is passed, usage and r
 <!-- source: docs/security.md -->
 # GoodVibes v4 Security Model
 
-GoodVibes v4.7.0 enforces defense in depth across its spine, drivers, tools, daemon, remote protocols, and all 38 opt-in modules.
+GoodVibes v4.7.1 enforces defense in depth across its spine, drivers, tools, daemon, remote protocols, and all 38 opt-in modules.
 
 ---
 
@@ -2145,17 +2152,18 @@ On a computer without bubblewrap, Landlock or Seatbelt, the agent's commands run
 
 ## The Screens
 
-### Parts that are switched off still have their page
+### What is switched off is not shown
 
-Work, Library, Personal and Places also show what is switched off, each with a button that switches it on.
+Mail, the calendar, memory, skills, schedules and 33 other parts of GoodVibes are off after the installation. What is off has no page, no row in a menu, no search result and no command. The page comes as soon as you switch the part on. You see all 38 parts, and switch them on and off, in the web app under **Settings** → **Modules** and in the terminal app with `/modules`.
 
 - **Why they are off**: What you don't use runs nothing and adds no tools to the requests.
-- **Why they are shown**: You find out what GoodVibes can do where you would use it, and switch it on there, without reading a manual first.
+- **Why they are not shown**: A page for something that is off only leads to a dead end. What you see is what works.
+- **What is left**: Your assistant is offered until you set it up for the first time, because setting it up is what switches it on. A command that you type although its part is off tells you where you switch it on.
 
 <!-- source: docs/migration-v3.md -->
 # Migrating from GoodVibes v3 to v4
 
-GoodVibes v4.7.0 stores all runtime state in a versioned directory (`~/.goodvibes/v4/` or `$GOODVIBES_HOME`), keeping major releases cleanly separated from v3 and reserving `~/.goodvibes/next/` exclusively for unreleased development branches:
+GoodVibes v4.7.1 stores all runtime state in a versioned directory (`~/.goodvibes/v4/` or `$GOODVIBES_HOME`), keeping major releases cleanly separated from v3 and reserving `~/.goodvibes/next/` exclusively for unreleased development branches:
 
 ```text
 ~/.goodvibes/
@@ -2255,7 +2263,7 @@ After importing:
 - `/mode <ask|jev-decides|plan|just-vibes|yolo>` — Choose what the agent does without asking you, by the name of the permission mode (permissions)
 - `/permissions [never-run list|never-run add <pattern>|never-run remove <id>]` — Rules that allow or deny, and commands that never run (permissions)
 - `/exposure [clear]` — What this chat has read from outside: see it or empty the list (permissions)
-- `/rules [list|add <allow|deny> <tool> [workspace|always]|revoke <id>]` — The rules that allow or deny: see, add or remove one (permissions)
+- `/rules [list|add <allow|deny> <tool> [workspace|always]|revoke <id>]` — The rules that allow or deny something to GoodVibes' own agent: see, add or remove one (permissions)
 - `/approve <id> [once|session|workspace|always]` — Approve what the agent asks for (permissions)
 - `/deny <id> [why]` — Deny what the agent asks for (permissions)
 - `/trust [path]` — Trust a folder, this one when you name none (permissions)

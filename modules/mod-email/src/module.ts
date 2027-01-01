@@ -80,7 +80,7 @@ export function createEmailModule(
     manifest: {
       id: 'mod-email',
       name: 'Email (IMAP/SMTP/Gmail)',
-      version: '4.7.0',
+      version: '4.7.1',
       kind: 'channel',
       description: 'Read, sync (IMAP/Gmail), and send (SMTP TLS/STARTTLS/Gmail) email with inbound exposure tainting',
       capabilities: [

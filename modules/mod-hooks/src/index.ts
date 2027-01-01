@@ -1442,7 +1442,7 @@ export function createHooksModule(
     manifest: {
       id: 'mod-hooks',
       name: 'Lifecycle Hooks',
-      version: '4.7.0',
+      version: '4.7.1',
       kind: 'tool-pack',
       description: 'Pre/post tool and turn hook rules supporting effect/event-path matchers, rich JSON decisions, bounded trace logs, and async post-hooks',
       capabilities: ['hooks.register', 'hooks.list', 'hooks.update', 'hooks.remove', 'hooks.dispatch', 'hooks.traces'],

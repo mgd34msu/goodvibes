@@ -1,6 +1,6 @@
 # Opt-In Modules, MCP & Sandboxed Plugins
 
-GoodVibes v4.7.0 keeps its core spine small and fast by packaging **38 opt-in modules** under `modules/`, registered lazily via `defineModule(...)` on the canonical `ModuleContext` ABI and toggleable live (`modules.setEnabled`, `/modules`, or `goodvibes modules`), alongside full MCP client/server/gateway support and a capability-controlled plugin system.
+GoodVibes v4.7.1 keeps its core spine small and fast by packaging **38 opt-in modules** under `modules/`, registered lazily via `defineModule(...)` on the canonical `ModuleContext` ABI and toggleable live (`modules.setEnabled`, `/modules`, or `goodvibes modules`), alongside full MCP client/server/gateway support and a capability-controlled plugin system.
 
 After the installation all of them are off. What is off is not shown: it has no page, no row in a menu and no command. In the web app all modules stand under **Settings** → **Modules**, in the terminal app in `/modules`. The pages of a module come as soon as it is switched on, in every open app.
 

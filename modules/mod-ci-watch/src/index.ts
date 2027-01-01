@@ -1987,7 +1987,7 @@ export function createCiWatchModule(
     manifest: {
       id: 'mod-ci-watch',
       name: 'CI Watch',
-      version: '4.7.0',
+      version: '4.7.1',
       kind: 'tool-pack',
       description: 'Persistent multi-forge (GitHub/GitLab/Forgejo) pull request and branch CI monitoring with webhook ingestion, job log excerpts, push auto-minting, hardened repair prompts, and bounded continuation ledgers',
       capabilities: [

@@ -2942,7 +2942,7 @@ export function createWorkflowsModule(
     manifest: {
       id: 'mod-workflows',
       name: 'DAG Workflows',
-      version: '4.7.0',
+      version: '4.7.1',
       kind: 'tool-pack',
       description: 'SQLite-persisted resumable parallel DAG workflows with prompt/tool/approval steps, step checkpoints, conditional branching, file-conflict serialization, and per-step retries',
       capabilities: [

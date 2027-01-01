@@ -350,7 +350,7 @@ export function createAssistantModule(db: Database, options: AssistantModuleOpti
     manifest: {
       id: ASSISTANT_MODULE,
       name: 'Assistant',
-      version: '4.7.0',
+      version: '4.7.1',
       kind: 'tool-pack',
       description: 'One lasting chat with an agent that also works between your messages: it looks at new mail, your calendar, dates, checks and schedules, keeps a list, writes a daily briefing and hands work to other agents',
       capabilities: Object.values(ASSISTANT_CALLS),

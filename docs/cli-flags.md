@@ -102,7 +102,7 @@ GoodVibes v4.7.1 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `--agent` | Open with the pane that shows your agents and what they do |
 | `--no-alt-screen`, `--inline` | Run interactive mode in an inline scrolling REPL instead of alternate-screen TUI |
 | `--accessible` | Run interactive mode in screen-reader / accessible TTY mode (implies `--inline` and `--no-color`) |
-| `--ssh <destination>` | Attach interactive TUI session tools to a remote SSH host (`native` driver only; remote-only isolation enforced) |
+| `--ssh <destination>` | Attach interactive TUI session tools to a remote SSH host, which needs Python 3.6 or later (`native` driver only; remote-only isolation enforced) |
 | `--theme <id>` | Terminal ANSI theme (14 bundled themes, `auto`, or `system`) |
 | `--no-color` | Disable ANSI colors |
 | `--hostname`, `--host <host>` | Bind host for `goodvibes daemon`, `goodvibes web`, or `goodvibes relay serve`. With an address in your network, the service listens at `127.0.0.1` as well, for the apps on this computer |

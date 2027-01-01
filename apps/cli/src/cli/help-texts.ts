@@ -30,7 +30,7 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
           '  --autonomy <off|low|medium|high|max|yolo>        How much runs without asking you',
           '  --trust                        Trust the folder',
           '  --cwd <folder>                 Work in this folder',
-          '  --ssh <user@host>              Work in a folder on another computer over SSH',
+          '  --ssh <user@host>              Work in a folder on another computer over SSH. It needs Python 3 there',
           '  --agent                        Show the agents at work beside the chat',
           '  --theme <name>, --no-color     The colors',
           '  --inline                       Line by line, below what stands in the terminal',

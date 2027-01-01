@@ -88,7 +88,7 @@ export function sanitizeRemoteEnv(
 
 /**
  * The program that reads, searches and changes files and runs commands on the other computer. It is sent over with
- * each connection, needs only Python 3 there and takes one JSON-RPC 2.0 call per line. Each call has a thread of its own.
+ * each connection, needs only Python 3.6 or later there and takes one JSON-RPC 2.0 call per line. Each call has a thread of its own.
  */
 export const PYTHON_SSH_TOOL_SHIM = `
 import base64, codecs, contextlib, errno, fcntl, json, math, os, re, select, shutil, signal, stat, subprocess, sys, tempfile, threading, time, unicodedata
@@ -306,12 +306,20 @@ export function sshToolProgram(): string {
   return `import base64, zlib; exec(zlib.decompress(base64.b64decode('${deflateSync(PYTHON_SSH_TOOL_SHIM).toString('base64')}')))`;
 }
 
+/** How far the start came on the other computer, which says so itself: what else stands on its standard error can be anything. */
+type StartedTo = 'reached' | 'no-folder' | 'no-python';
+
+/** Starts the program ($1), in a folder ($2) if there is one. Its own `sh` reads it, whatever shell the user has there. */
+const START_THERE = [
+  String.raw`say() { printf '{"jsonrpc":"2.0","method":"start","params":{"to":"%s"}}\n' "$1"; }`,
+  'say reached',
+  'if [ $# -gt 1 ]; then cd -- "$2" || { say no-folder; exit 1; }; fi',
+  'command -v python3 >/dev/null || { say no-python; exit 1; }',
+  'exec python3 -u -c "$1"',
+].join('; ');
+
 export function buildSshToolShimRemoteCommand(remoteCwd?: string): string {
-  const pyCmd = `python3 -u -c "${sshToolProgram()}"`;
-  if (remoteCwd) {
-    return `cd -- ${posixSingleQuote(remoteCwd)} && ${pyCmd}`;
-  }
-  return pyCmd;
+  return ['sh', '-c', posixSingleQuote(START_THERE), 'sh', `"${sshToolProgram()}"`, ...(remoteCwd ? [posixSingleQuote(remoteCwd)] : [])].join(' ');
 }
 
 export function buildSshSpawnArgv(target: ParsedSshTarget, connectTimeoutSec = 15): string[] {
@@ -352,6 +360,20 @@ function whyNoConnection({ destination, port }: ParsedSshTarget, said: string): 
   return `There is no connection to ${destination}${reason ? `: ${reason}` : '.'}`;
 }
 
+/** Why it could not start there. Without `startedTo` the other computer was not reached. */
+function whyNotStarted(target: ParsedSshTarget, startedTo: StartedTo | undefined, said: string): string {
+  const { destination, remoteCwd = '' } = target;
+  switch (startedTo) {
+    case undefined: return whyNoConnection(target, said);
+    case 'no-folder': return `There is no folder ${remoteCwd.startsWith('/') ? '' : '~/'}${remoteCwd} on ${destination} that you may open.`;
+    case 'no-python': return `${destination} can be reached, but has no python3. Install Python 3.6 or later there and start again.`;
+    case 'reached': {
+      const reason = reasonOf(said);
+      return `${destination} can be reached, but GoodVibes could not begin its work there, which needs Python 3.6 or later${reason ? `: ${reason}` : '.'}`;
+    }
+  }
+}
+
 export type SshLocalAuthorizer = (
   tool: string,
   params: Record<string, unknown>,
@@ -382,6 +404,7 @@ const TELLS_AFTER_BYTES = 256 * 1024;
 interface Line {
   readonly proc: ContainedProcessHandle;
   lastHeardAt: number;
+  startedTo?: StartedTo | undefined;
   /** What its program there is called, once it has answered. */
   run?: { readonly runId: string; readonly pid: number } | undefined;
   /** What became of the commands it was lost with. */
@@ -486,7 +509,7 @@ export class SshToolShimClient {
       if (runId !== undefined && pid !== undefined) line.run = { runId, pid };
     } catch (err) {
       await this.leave(line);
-      if (err instanceof LostLineError) throw new Error(whyNoConnection(this.target, this.stderrTail));
+      if (err instanceof LostLineError) throw new Error(whyNotStarted(this.target, line.startedTo, this.stderrTail));
       const reason = reasonOf(this.stderrTail);
       throw new Error(`${err instanceof Error ? err.message : String(err)}${reason ? ` (${reason})` : ''}`);
     }
@@ -555,7 +578,7 @@ export class SshToolShimClient {
         this.takePending(answer.answers)?.reject(new Error(`${tooLargeText(this.target.destination, answer)} Ask it for less at once.`));
       }
     });
-    const take = (message: unknown): void => this.take(message);
+    const take = (message: unknown): void => this.take(line, message);
     try {
       while (!this.closed && this.line === line) {
         const { value, done } = await reader.read();
@@ -589,7 +612,7 @@ export class SshToolShimClient {
   }
 
   /** Takes a message of the other computer. Other lines it writes, such as a greeting, are none. */
-  private take(message: unknown): void {
+  private take(line: Line, message: unknown): void {
     if (!message || typeof message !== 'object') return;
     const { id, method, params, result, error } = message as {
       readonly id?: unknown;
@@ -604,6 +627,8 @@ export class SshToolShimClient {
       else asked?.resolve(result);
     } else if (method === 'exec/chunk') {
       this.passOn(params as { readonly requestId: number; readonly stream: 0 | 1; readonly base64: string });
+    } else if (method === 'start') {
+      line.startedTo = (params as { readonly to: StartedTo }).to;
     } else if (method === 'file/unfinished') {
       this.notes.push(textOnChange(params as UnfinishedChange, this.target.destination));
     } else if (typeof method === 'string') {

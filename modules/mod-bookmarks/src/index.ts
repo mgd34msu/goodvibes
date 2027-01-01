@@ -302,7 +302,7 @@ export function createBookmarksModule(
     manifest: {
       id: 'mod-bookmarks',
       name: 'Bookmarks',
-      version: '4.6.0',
+      version: '4.6.1',
       kind: 'tool-pack',
       description: 'Tagged research & reference bookmarks',
       capabilities: ['bookmarks.save', 'bookmarks.update', 'bookmarks.list', 'bookmarks.search', 'bookmarks.delete'],

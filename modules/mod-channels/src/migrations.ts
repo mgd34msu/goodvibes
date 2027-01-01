@@ -202,4 +202,15 @@ export const MOD_CHANNELS_PROFILES_MIGRATIONS: readonly SchemaMigrationSpec[] = 
       db.exec('ALTER TABLE mod_channel_profiles ADD COLUMN chat_id TEXT');
     },
   },
+  {
+    version: 13,
+    name: 'mod_channels_profiles_v13_is_deaf',
+    checksumSource: 'ALTER TABLE mod_channel_health ADD COLUMN is_deaf INTEGER NOT NULL DEFAULT 0',
+    up(db: Database): void {
+      // A new home gets the table with this column.
+      const columns = db.query<{ name: string }, []>('PRAGMA table_info(mod_channel_health)').all();
+      if (columns.length === 0 || columns.some(({ name }) => name === 'is_deaf')) return;
+      db.exec('ALTER TABLE mod_channel_health ADD COLUMN is_deaf INTEGER NOT NULL DEFAULT 0');
+    },
+  },
 ];

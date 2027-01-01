@@ -2786,6 +2786,8 @@ export class ChannelManager implements MessageTaker {
       ? Math.max(1_000, Math.min(Math.floor(rawInterval), TELEGRAM_POLL_MAX_BACKOFF_MS))
       : TELEGRAM_POLL_MS;
     let consecutiveFailures = 0;
+    /** Before this, with another token or in an earlier run of GoodVibes, Telegram could not be asked. */
+    let wasDeaf = this.health.isDeaf(channelId);
     const pauseMs = (): number => {
       if (!this.options?.sharing?.countEarlier()) return baseIntervalMs;
       return this.isHandingOver || this.earlierFetches.isWatched() ? HURRIED_POLL_MS : Math.min(baseIntervalMs, BESIDE_EARLIER_POLL_MS);
@@ -2819,7 +2821,7 @@ export class ChannelManager implements MessageTaker {
             const isRefused = err instanceof TelegramPollHttpError
               ? err.status === 401 || err.status === 403
               : err instanceof Error && err.message === NOT_A_TELEGRAM_TOKEN;
-            this.noteFailure(this.named(channelId), safeMsg, { isForGood: isRefused, countsWithinMs: 2 * TELEGRAM_POLL_MAX_BACKOFF_MS });
+            this.noteFailure(this.named(channelId), safeMsg, { isForGood: isRefused, countsWithinMs: 2 * TELEGRAM_POLL_MAX_BACKOFF_MS, isOfListening: true });
             this.noteTrouble(channelId, safeMsg, !isRefused);
             if (isRefused) {
               // No more polls with this token, until another one is saved.
@@ -2852,8 +2854,9 @@ export class ChannelManager implements MessageTaker {
     this.telegramLoops.set(channelId, {
       worksAgain: () => {
         this.noteTrouble(channelId);
-        if (consecutiveFailures === 0) return;
+        if (consecutiveFailures === 0 && !wasDeaf) return;
         consecutiveFailures = 0;
+        wasDeaf = false;
         this.noteSuccess(this.named(channelId));
         moveNext(pauseMs());
       },

@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { shortTitle } from '@goodvibes/contracts';
-import { textsInHead } from '@goodvibes/contracts/front-matter';
+import { LONGEST_SKILL_BYTES, textsInHead } from '@goodvibes/contracts/front-matter';
 import { PLUGIN_HOOK_STAGES, type PluginHookStage } from '@goodvibes/plugin-sdk';
 import { doInSteps, realPath, safeRegexOrWhy, type SafeRegex } from '@goodvibes/sandbox';
 import {
@@ -34,6 +34,7 @@ import { ToldMap } from './observable-map.ts';
 import {
   checkMinRuntimeVersion,
   DEFAULT_PLUGIN_RUNTIME_VERSION,
+  fileTooLarge,
   hasSnapshotFile,
   MAX_MANIFEST_BYTES,
   PluginTierRefusalError,
@@ -84,7 +85,10 @@ const PROTECTED_HOOK_ENVELOPE_MATCH_KEYS = new Set([
   'bundleId',
   'hookId',
 ]);
-const MAX_BUNDLE_DOC_BYTES = 512 * 1024;
+const MAX_RULES_BYTES = 512 * 1024;
+const RULES_FILES: ReadonlySet<string> = new Set(['hooks.json', 'policy.json', 'rules.json']);
+/** How long a file of a pack can be: a list of rules, or the texts of skills. */
+const limitOf = (relPath: string): number => (RULES_FILES.has(relPath) ? MAX_RULES_BYTES : LONGEST_SKILL_BYTES);
 const ALLOWED_HOOK_PACK_TYPES = new Set(['rule', 'block', 'warn', 'log', 'command', 'prompt']);
 const ALLOWED_HOOK_PACK_ACTIONS = new Set(['allow', 'deny', 'warn', 'log']);
 
@@ -603,7 +607,8 @@ export interface ActivatedSkillEntry {
   readonly description: string;
   readonly content: string;
   readonly path: string;
-  readonly frontmatter?: Readonly<Record<string, unknown>> | undefined;
+  /** The head of its file as it is written, with the lines around it. */
+  readonly head?: string | undefined;
 }
 
 export interface ActivatedSkillBundle {
@@ -780,77 +785,28 @@ function readConfinedTextFile(rootReal: string, relPath: string): string {
   if (!finalStat.isFile()) {
     throw new Error(`Bundle path "${relPath}" is not a regular file.`);
   }
-  if (finalStat.size > MAX_BUNDLE_DOC_BYTES) {
-    throw new Error(`Bundle file "${relPath}" exceeds ${MAX_BUNDLE_DOC_BYTES} byte limit.`);
-  }
+  const limit = limitOf(relPath);
+  if (finalStat.size > limit) throw fileTooLarge(relPath, limit);
   const real = realPath(cur);
   if (escapesDir(rootReal, real)) {
     throw new Error(`Bundle file "${relPath}" escapes bundle directory.`);
   }
-  return readRegularFileNoFollow(real, MAX_BUNDLE_DOC_BYTES).toString('utf8');
+  return readRegularFileNoFollow(real, limit).toString('utf8');
 }
 
 function readVerifiedSnapshotText(snapshot: CapturedPluginDirectorySnapshot, relPath: string): string {
-  const bytes = readSnapshotFile(snapshot, relPath, MAX_BUNDLE_DOC_BYTES);
+  const bytes = readSnapshotFile(snapshot, relPath, limitOf(relPath));
   if (!bytes) throw new Error(`Bundle file "${relPath}" is missing from verified snapshot.`);
   return bytes.toString('utf8');
 }
 
-function parseMarkdownFrontmatter(raw: string): {
-  readonly frontmatter: Readonly<Record<string, unknown>>;
-  readonly body: string;
-} {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(raw);
-  if (!match) {
-    return { frontmatter: {}, body: raw.trim() };
-  }
-  const fmBlock = match[1]!;
-  const body = match[2]!.trim();
-  const frontmatter: Record<string, unknown> = {};
-  let currentListKey: string | undefined;
-
-  for (const rawLine of fmBlock.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    if (line.startsWith('- ') && currentListKey) {
-      const arr = Array.isArray(frontmatter[currentListKey])
-        ? (frontmatter[currentListKey] as string[])
-        : [];
-      arr.push(line.slice(2).trim().replace(/^["']|["']$/g, ''));
-      frontmatter[currentListKey] = arr;
-      continue;
-    }
-    currentListKey = undefined;
-    const colonIdx = line.indexOf(':');
-    if (colonIdx <= 0) continue;
-    const key = line.slice(0, colonIdx).trim();
-    if (!key || FORBIDDEN_JSON_KEYS.has(key)) continue;
-    const valRaw = line.slice(colonIdx + 1).trim();
-    if (!valRaw) {
-      frontmatter[key] = [];
-      currentListKey = key;
-      continue;
-    }
-    if (valRaw.startsWith('[') && valRaw.endsWith(']')) {
-      const inner = valRaw.slice(1, -1).trim();
-      frontmatter[key] = inner
-        ? inner.split(',').map((s) => s.trim().replace(/^["']|["']$/g, '')).filter(Boolean)
-        : [];
-      continue;
-    }
-    if (valRaw === 'true' || valRaw === 'false') {
-      frontmatter[key] = valRaw === 'true';
-      continue;
-    }
-    frontmatter[key] = valRaw.replace(/^["']|["']$/g, '');
-  }
-  const texts = textsInHead(fmBlock);
-  for (const key of ['name', 'description']) {
-    const text = texts.get(key);
-    if (text === undefined) delete frontmatter[key];
-    else frontmatter[key] = text;
-  }
-  return { frontmatter, body };
+/** The text of a skill without its head, and what the head calls it. */
+function splitSkill(raw: string): { readonly head?: string; readonly name?: string | undefined; readonly description?: string | undefined; readonly body: string } {
+  const text = raw.replace(/^\uFEFF/, '');
+  const match = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
+  if (!match) return { body: text.trim() };
+  const texts = textsInHead(match[1]!);
+  return { head: match[0], name: texts.get('name'), description: texts.get('description'), body: text.slice(match[0].length).trim() };
 }
 
 function collectMarkdownPaths(rootReal: string, subDirRel: string, out: string[]): void {
@@ -920,22 +876,15 @@ export function parseSkillBundleFromDir(
   }
 
   for (const relPath of skillTextsOf(mdPaths)) {
-    const raw = readDoc(relPath);
-    const { frontmatter, body } = parseMarkdownFrontmatter(raw);
-    const fmName = typeof frontmatter['name'] === 'string' && frontmatter['name'].trim()
-      ? frontmatter['name'].trim()
-      : relPath === 'SKILL.md'
-        ? manifest.name
-        : relPath.replace(/^skills\//, '').replace(/\/SKILL\.md$/i, '').replace(/\.md$/i, '');
-    const fmDesc = typeof frontmatter['description'] === 'string' && frontmatter['description'].trim()
-      ? frontmatter['description'].trim()
-      : manifest.description;
+    const { head, name, description, body } = splitSkill(readDoc(relPath));
     entries.push({
-      name: fmName,
-      description: fmDesc,
+      name: name ?? (relPath === 'SKILL.md'
+        ? manifest.name
+        : relPath.replace(/^skills\//, '').replace(/\/SKILL\.md$/i, '').replace(/\.md$/i, '')),
+      description: description ?? manifest.description,
       content: body,
       path: relPath,
-      ...(Object.keys(frontmatter).length > 0 ? { frontmatter } : {}),
+      head,
     });
   }
 
@@ -1222,7 +1171,7 @@ const MAIN_FILES: Readonly<Record<NonPluginBundleKind, string>> = { skill: 'SKIL
 /** Which files of a pack are read. Of the others only the digest is taken. */
 const isReadOf = (kind: NonPluginBundleKind) => (relPosix: string, size: number): boolean => {
   if (relPosix === 'goodvibes-bundle.json') return size <= MAX_MANIFEST_BYTES;
-  if (size > MAX_BUNDLE_DOC_BYTES) return false;
+  if (size > limitOf(relPosix)) return false;
   if (kind === 'skill') {
     return relPosix === 'SKILL.md' || relPosix === 'skills.json' || relPosix === 'skill.json'
       || (relPosix.startsWith('skills/') && extname(relPosix).toLowerCase() === '.md');

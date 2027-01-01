@@ -995,6 +995,7 @@ export class DaemonPluginHost {
       name: skill.name,
       description: skill.description,
       body: skill.content,
+      head: skill.head,
       reviewState: (autoApprove ? 'approved' : 'draft') as 'approved' | 'draft',
       enabled: autoApprove,
       folder: ownFolderOf(bundle.installDir, skill.path),

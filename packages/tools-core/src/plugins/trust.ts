@@ -148,7 +148,7 @@ export function checkMinRuntimeVersion(
   return { ok: true };
 }
 
-const fileTooLarge = (file: string, maxBytes: number): Error =>
+export const fileTooLarge = (file: string, maxBytes: number): Error =>
   new Error(`The file "${file}" is too large: at most ${fileSizeText(maxBytes)} are allowed.`);
 
 export function readRegularFileNoFollow(filePath: string, maxBytes?: number): Buffer {

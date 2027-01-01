@@ -67,7 +67,9 @@ function doing({ action, saved, text, value, key, deltaY, accept }: StepOnPage, 
   }
 }
 
-export function describeStep(step: StepOnPage, page: PageOfStep | undefined): StepInWords {
+export function describeStep(given: StepOnPage, page: PageOfStep | undefined): StepInWords {
+  const isTyping = given.action === 'type' || given.action === 'paste';
+  const step = isTyping && given.text === undefined ? { ...given, text: given.value } : given;
   const { pageId, action, ref, selector, text, saved, key, accept } = step;
   const control = page?.control;
   const handle = ref ?? selector ?? '';
@@ -77,7 +79,7 @@ export function describeStep(step: StepOnPage, page: PageOfStep | undefined): St
   const where = `${url?.host ? ` on ${url.host}` : ''}${control?.frame ? `, in the frame from ${control.frame}` : ''}`;
   const words = `${doing(step, it, page ?? {})}${where}`;
   const sends = control !== undefined && action !== 'answer' && isFormSubmittingAction(control, action, action === 'press' ? key ?? 'Enter' : undefined);
-  const isText = (action === 'type' || action === 'paste' || (action === 'answer' && accept)) && saved === undefined && Boolean(text);
+  const isText = (isTyping || (action === 'answer' && accept)) && saved === undefined && Boolean(text);
   return {
     label: !isText ? words : control?.sensitive ? `${words}. What is typed isn't shown here` : `${words}: ${typed(text!)}`,
     target: url && {

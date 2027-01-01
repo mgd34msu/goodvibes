@@ -249,9 +249,10 @@ export function keyPressEvent(spelling: string): Record<string, string | number>
   const parts = isPlus ? spelling.slice(0, -1).split('+') : spelling.split('+');
   const last = isPlus || spelling === '+' ? '+' : parts.pop() ?? spelling;
   const modifiers = parts.reduce((sum, name) => sum | (KEY_MODIFIERS[name.trim().toLowerCase()] ?? 0), 0);
+  const isShifted = (modifiers & KEY_MODIFIERS['shift']!) !== 0;
   const [key, code, keyCode] = NAMED_KEYS[last.toLowerCase()]
-    ?? [last, /^[a-z]$/i.test(last) ? `Key${last.toUpperCase()}` : '', last.length === 1 ? last.toUpperCase().charCodeAt(0) : 0];
-  const text = key === 'Enter' ? '\r' : key === ' ' ? ' ' : undefined;
+    ?? [isShifted && last.length === 1 ? last.toUpperCase() : last, /^[a-z]$/i.test(last) ? `Key${last.toUpperCase()}` : '', last.length === 1 ? last.toUpperCase().charCodeAt(0) : 0];
+  const text = key === 'Enter' ? '\r' : key.length === 1 ? key : undefined;
   return {
     key,
     ...(code ? { code } : {}),

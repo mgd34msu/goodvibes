@@ -669,9 +669,12 @@ export async function actRefInternalImpl(
         });
         return { ok: true, ref: input.ref, action: 'click', control: ctrl, notes };
       case 'type':
-      case 'paste':
-        await typeImpl(host, pageId, rawTargetSelector, input.text ?? '', frame, input.action === 'paste');
+      case 'paste': {
+        const text = input.text ?? input.value;
+        if (text === undefined) throw new Error('Nothing was typed: give the text. An empty text empties the field.');
+        await typeImpl(host, pageId, rawTargetSelector, text, frame, input.action === 'paste');
         return { ok: true, ref: input.ref, action: input.action, control: ctrl };
+      }
       case 'select': {
         const val = input.value ?? input.text ?? '';
         const expr = `(() => {
@@ -726,7 +729,13 @@ export async function actRefInternalImpl(
           if (_fsl !== ${JSON.stringify(expectedActivationState.formSubmitLabel ?? '')}) return 'toctou_form_submit_changed';
           if (_tsig !== ${JSON.stringify(expectedActivationState.targetSignature ?? '')}) return 'toctou_targets_changed';`
           : '';
-        const expr = `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(rawTargetSelector)}); if (!el) return false;${toctouPressGuard} el.focus(); if (el.getRootNode().activeElement === el) return 'focused'; el.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true })); el.dispatchEvent(new KeyboardEvent('keyup', { key: ${JSON.stringify(key)}, bubbles: true })); return true; })()`;
+        const expr = `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(rawTargetSelector)}); if (!el) return false;${toctouPressGuard}
+          const isIn = () => el.getRootNode().activeElement === el;
+          const wasIn = isIn();
+          el.focus();
+          // The cursor goes behind what is there already, unless it was in the field before.
+          if (!wasIn && isIn()) try { el.setSelectionRange(el.value.length, el.value.length); } catch { /* no field for text */ }
+          if (isIn()) return 'focused'; el.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true })); el.dispatchEvent(new KeyboardEvent('keyup', { key: ${JSON.stringify(key)}, bubbles: true })); return true; })()`;
         const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr, { ...frame, action: true });
         const rawPressVal = (res['result'] as { value?: unknown } | undefined)?.value;
         if (typeof rawPressVal === 'string' && rawPressVal.startsWith('toctou_')) {

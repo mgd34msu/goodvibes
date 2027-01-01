@@ -1,5 +1,3 @@
-import { lastChars } from '@goodvibes/contracts';
-
 interface VtScreenState {
   rows: string[][];
   row: number;
@@ -55,15 +53,6 @@ function takeLink(state: EscapeStripState): string {
   if (!isWeb && !state.isLinkOpen) return '';
   state.isLinkOpen = isWeb;
   return isWeb ? `\x1b]${read}\x1b\\` : '\x1b]8;;\x1b\\';
-}
-
-/** The last characters of what was sent on. A link whose sequence would be cut in two goes as a whole: the rest of it would stand there as text. */
-export function lastOutput(text: string, maxChars: number): string {
-  const kept = lastChars(text, maxChars);
-  const start = text.length - kept.length;
-  const link = start > 0 ? text.lastIndexOf(`\x1b]${LINK}`, start - 1) : -1;
-  const end = link < 0 ? -1 : text.indexOf('\x1b\\', link) + 2;
-  return end > start ? text.slice(end) : kept;
 }
 
 function isUnsafeStreamingCtrlCode(code: number): boolean {

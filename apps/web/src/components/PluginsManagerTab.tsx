@@ -1007,7 +1007,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         <strong>Trust{isRead(readings['trust']) ? ` (${trustRecords.length})` : ''}</strong>
         <div className="gv-muted" style={{ fontSize: 12 }}>
           It holds for the files as they were then. When one of them changes, the plugin stops until you decide again.
-          With the public key of the publisher, "Check It" and "Trusted" check the signature too.
+          With the public key of a publisher, "Check It" and "Trusted" check the signature too, and only what is signed with that key can be installed.
         </div>
         <Field label="Public key of the publisher (optional)">
           <textarea

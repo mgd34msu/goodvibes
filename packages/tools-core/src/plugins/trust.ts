@@ -698,6 +698,7 @@ interface SignatureOptions {
 }
 
 const NOT_SIGNED = 'there is no signature in it';
+export const WRONG_SIGNATURE = 'it is signed with another key, or its manifest.json has changed since';
 
 export const validatePluginSignature = (pluginDir: string, publicKeyPem: string, opts?: SignatureOptions): PluginSignatureVerificationResult =>
   doAtOnce(signatureInSteps(pluginDir, publicKeyPem, opts));
@@ -802,7 +803,7 @@ function* checkSignature(
     };
   }
   if (!verifiedSig) {
-    return { valid: false, reason: 'Invalid Ed25519 signature', codeVerified: false };
+    return { valid: false, reason: WRONG_SIGNATURE, codeVerified: false };
   }
 
   let snapshot: PluginDirectorySnapshot;

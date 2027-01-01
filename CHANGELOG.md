@@ -8,6 +8,62 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 
 ---
 
+## [4.7.0] - 2027-01-01
+
+GoodVibes' own agent works with models on your own computer now: it gives them the tools they have room for, and knows how much they take in. The Medium level asks you when no decision model answers, a card says why you are asked, and you can say why you deny it. Where nothing is set up yet, GoodVibes shows what can answer and sends your message once something can.
+
+### When you update
+
+- **Medium without a decision model asks you about everything but reading.** Before, it ran everything, like Max. Set up a decision model, or choose High or Max, to let the agent work without asking. High still acts like Max without one.
+- **Schedules, triggers, watchers and fixes of failed CI checks at Medium can only read while no decision model answers**, because nobody is there to be asked. The **Automation** page says so. With a decision model, or at High or Max, they do their work.
+- **Programs that use GoodVibes as an MCP server** follow Medium when you have never chosen a level. Before, they followed Low.
+
+### Added
+
+- **Tools that fit the model**: All 33 tools of the agent take 6,000 to 9,000 tokens, which is half of what many models on your own computer take in. Such a model now gets those for files and commands in full and the others in a short form, and with the error the explanations when it calls one wrongly. A model with very little room gets as many as fit, what you use most before what you never use, and looks up the rest by name. ([More](docs/providers-and-models.md#tools-that-fit))
+- **Models on your own computer**: GoodVibes asks Ollama, LM Studio and llama.cpp how much a model takes in, and shortens a chat in time. Ollama often sets only about 4,000 tokens aside and leaves out the beginning of a longer chat without a word, so GoodVibes has it use 32,768 and tells you. When a model is loaded with too little for an agent, the chat says so, and how to change it. ([More](docs/providers-and-models.md#models-on-your-own-computer))
+- **Context size in the terminal app**: **Context Size of This Model** under **Context** in `/settings` sets how much of a chat a model takes in at once. The web app had this already.
+- **A guide where nothing can answer yet**: An empty chat shows what you can use: Claude Code or another program on your computer, a ChatGPT subscription, an API key, or a model of your own. A message you have already written is kept and goes out as soon as something can answer. Before, you got an error.
+- **Why you are asked**: An approval card says what made it necessary. When the reason is that no decision model is set up, it has a button that leads to where you set one up.
+- **Deny with a reason**: **Deny Because…** in the web app, `N` in the terminal app, and `/deny <id> <why>`. The agent reads it and goes by it. ([More](docs/autonomy-and-permissions.md#what-a-card-says-and-your-answer))
+- **The list of the agent's tools** is in the docs, with what each kind of model gets of it, and why. ([More](docs/providers-and-models.md#the-tools-of-the-agent))
+
+### Changed
+
+- **A new chat is named after its first message.** Before, it stayed "New chat" or "Terminal session" until you gave it a name.
+- **GoodVibes' own agent knows the date, the time and the Git branch** with each message.
+- **`goodvibes setup`** lets you choose an autonomy level. Before, it offered permission modes by their internal names.
+- **The names of 760 files in the source** now say what is in them. Nothing else changes with that.
+
+### Fixed
+
+#### Chats
+
+- **A step that never ran** no longer says "Ran" or "Edited", for example after you denied it. A command that ran and failed still says so.
+- **Line breaks in your messages** stay as you typed them in the web app.
+- **The summary of a long chat** lists files that were changed in several places at once.
+- **Reading aloud in the web app** keeps the speed you chose, with every voice.
+- **The answers of an approval card** stay in sight on a phone, however long the card is.
+
+#### Command line and terminal app
+
+- **`goodvibes status`** tells you that the service doesn't run. Before, it started it. `goodvibes-daemon --help` shows its help and starts nothing.
+- **`goodvibes run` without a model** says what to set up and leaves no empty chat behind.
+- **A mistyped command** gets a suggestion: `/setings` asks whether you mean `/settings`.
+- **A short message in the bottom line** leaves the autonomy level and the approvals that wait in sight. Before, it covered them in a narrow window.
+- **The details of a question** (`d`) take the same keys for your answer as the question itself.
+- **The start screen** shows how many tools the agent of the chat has. Before, it also counted one that it only has while a device is lent to it.
+- **`/plugins unload`** without a name says what it needs. Before, it stopped every plugin.
+- **`/tree summarize`** with a branch that doesn't exist says so. Before, it took the last message.
+
+#### Plugins, skills and other programs
+
+- **Ollama frees the memory of a model again** when it has not been used for five minutes, or for the time you have set there. Before, GoodVibes told it to keep every model loaded until Ollama is restarted.
+- **Installing a plugin from a Git address** works without a branch.
+- **A skill that an agent suggests** gets a number when another one has its name. Before, it replaced that one.
+- **A chat that is used over the OpenAI-compatible address** answers with its own model, and says which one that is.
+- **The settings for the cache of Anthropic and OpenAI** (`promptCache.enabled`, `promptCache.extendedTtl`) count at once. Before, they waited for the next start of the service.
+
 ## [4.6.1] - 2026-12-31
 
 A release of fixes. Long chats with GoodVibes' own agent cost less, the agent follows the instructions a project keeps for agents, and undo, `goodvibes run` and several screens now do what they say.

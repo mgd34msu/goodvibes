@@ -253,6 +253,8 @@ interface Turn extends TokenCounts {
   running: Running | null;
   promptWritten: boolean;
   output: string;
+  /** Claude is in the middle of a message of its own. */
+  isWriting: boolean;
   sawStreamDelta: boolean;
   costUsd?: number | undefined;
   /** The requests Claude Code has not said the cost of, or not yet. */
@@ -1687,6 +1689,7 @@ export class ClaudeConversation implements DriverSession {
     if ((kind === 'message_start' || kind === 'message_stop') && !frame['parent_tool_use_id']) {
       const messageId = asPlainRecord(event?.['message'])?.['id'];
       turn.moves.isWriting(kind === 'message_start' && typeof messageId === 'string' ? messageId : undefined);
+      turn.isWriting = kind === 'message_start';
       if (kind === 'message_start') turn.isAnswered = false;
       return;
     }
@@ -1727,7 +1730,8 @@ export class ClaudeConversation implements DriverSession {
   }
 
   private applyToolResults(turn: Turn, frame: Frame): void {
-    turn.sawStreamDelta = false;
+    // A result can come while Claude still writes the message whose text is shown already.
+    if (!turn.isWriting) turn.sawStreamDelta = false;
     const content = asPlainRecord(frame['message'])?.['content'];
     const blocks: readonly unknown[] = Array.isArray(content) ? content : [];
     for (const entry of blocks) {
@@ -2021,6 +2025,7 @@ export class ClaudeConversation implements DriverSession {
         running: alreadyIn ?? null,
         promptWritten: isOwn,
         output: '',
+        isWriting: false,
         sawStreamDelta: false,
         withoutCost: [],
         seen: new SeenRequests(),

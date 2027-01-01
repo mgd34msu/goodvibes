@@ -348,6 +348,10 @@ export class BrowserController {
     readonly frameId?: string | undefined;
     readonly isolated: boolean;
   }> {
+    if (options?.action || options?.isStep || options?.reading) {
+      const [pageId] = [...this.cdpClients].find(([, each]) => each === cdp) ?? [];
+      if (pageId !== undefined) await this.views.isAtWork(pageId);
+    }
     const frameInfo = await this.getAuthoritativeFrameInfo(cdp, options?.cdpSessionId, options?.frameId);
     const frameId = frameInfo.frameId ?? options?.knownFrameId;
     const requireIsolation = frameInfo.hasFrameTree || this.cdpSupportsFrameTree.has(cdp);
@@ -998,6 +1002,7 @@ export class BrowserController {
   noteBankCheck(purchaseId: string, check?: BankCheckPages): void {
     if (check) this.bankChecks.set(purchaseId, check);
     else this.bankChecks.delete(purchaseId);
+    this.views.banksAt(new Set([...this.bankChecks.values()].flatMap(({ pages }) => pages)));
   }
 
   private checksAt(pageId: string): readonly BankCheckPages[] {

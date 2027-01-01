@@ -281,6 +281,32 @@ export class BrowserViews {
     return true;
   }
 
+  /**
+   * To be awaited before something is read or done on a page: from then on it goes on, until the turn of its chat is over.
+   * What the user does there themselves is no such work.
+   */
+  async isAtWork(pageId: string): Promise<void> {
+    const isUsers = !this.steps.getStore() && this.chats.get(this.host().pages.get(pageId)?.sessionId ?? '')?.taken !== undefined;
+    if (isUsers) return;
+    if (this.pageWindows.goOn(pageId, 'agent')) await this.pageWindows.untilDrawn(pageId);
+  }
+
+  /** The agent has ended its turn. Its pages stand still now, except the one on which the user is to do something. */
+  turnEnds(chat: string): void {
+    const asksAt = this.chats.get(chat)?.asks?.pageId;
+    for (const pageId of this.atWork(chat)) if (pageId !== asksAt) this.pageWindows.goOn(pageId, 'agent', false);
+  }
+
+  private atWork(chat: string): readonly string[] {
+    return this.pageWindows.goingFor('agent').filter((pageId) => (this.host().pages.get(pageId)?.sessionId ?? '') === chat);
+  }
+
+  /** The bank checks a payment on these pages, also after the turn. */
+  banksAt(pages: ReadonlySet<string>): void {
+    for (const pageId of this.pageWindows.goingFor('bank')) if (!pages.has(pageId)) this.pageWindows.goOn(pageId, 'bank', false);
+    for (const pageId of pages) this.pageWindows.goOn(pageId, 'bank');
+  }
+
   /** The agent is at this page now. */
   agentIsAt(chat: string, pageId: string): void {
     const use = this.use(chat);
@@ -355,8 +381,12 @@ export class BrowserViews {
   /* The pages */
 
   opened(page: BrowserPageSession): void {
-    if (page.backend === 'cdp') this.pageWindows.opened(page.pageId);
     const chat = page.sessionId ?? '';
+    if (page.backend === 'cdp') {
+      // A tab that a page opens while the agent is at work there is part of that work.
+      if (this.atWork(chat).length > 0) this.pageWindows.goOn(page.pageId, 'agent');
+      this.pageWindows.opened(page.pageId);
+    }
     const openedBy = this.host().pageTrails.get(page.pageId)?.origin().openedBy;
     // The user pressed something that opened it, such as a sign-in with an account of another site.
     for (const each of this.windowsOf(chat)) {
@@ -490,7 +520,7 @@ export class BrowserViews {
       watched = new WatchedPage(this.host, pageId, () => {
         this.readNames();
         for (const each of this.windows.values()) if (each.pageId === pageId) each.wake?.();
-      }, (density) => this.pageWindows.look(pageId, density));
+      }, (density) => this.pageWindows.look(pageId, density), (isUsed) => void this.pageWindows.goOn(pageId, 'user', isUsed));
       this.watched.set(pageId, watched);
       this.readNames();
     }

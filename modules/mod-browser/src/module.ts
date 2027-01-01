@@ -153,6 +153,7 @@ export function createBrowserModule(
       stopListening = ctx.subscribeEvents?.(({ event }) => {
         const { views } = activeCtrl;
         if (event.type === 'turn.started') views.asksNoMore(event.sessionId);
+        else if (event.type === 'turn.completed' || event.type === 'turn.failed' || event.type === 'turn.cancelled') views.turnEnds(event.sessionId);
         else if (event.type === 'message.upserted') {
           const { role, ownTurn, sessionId, createdAt } = event.message;
           if (role === 'user' && !ownTurn) views.written(sessionId, createdAt);
@@ -190,6 +191,7 @@ export function createBrowserModule(
           if (pageId === undefined) return ctrl.views.inStep(now, () => act(ctrl, sessionId));
           ctrl.assertPageOwnedBySession(pageId, sessionId);
           ctrl.views.agentIsAt(chat, pageId);
+          await ctrl.views.isAtWork(pageId);
           if (!isTheirs()) {
             const answer = await ctrl.views.inStep(now, () => act(ctrl, sessionId)).catch((err: unknown) => {
               if (err instanceof UserHasBrowserError && isActive()) return undefined;
@@ -476,6 +478,7 @@ export function createBrowserModule(
           const p = input as { url: string };
           const page = await ctrl.open(p.url, sessionId, toolCtx.signal);
           ctrl.views.agentIsAt(sessionId ?? '', page.pageId);
+          await ctrl.views.isAtWork(page.pageId);
           const readOnlyNote = page.backend === 'fetch'
             ? `\nThis page was read without a browser, so nothing on it can be clicked or typed into. ${ctrl.whyNoBrowser()}`
             : '';

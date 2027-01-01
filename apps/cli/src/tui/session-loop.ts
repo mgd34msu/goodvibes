@@ -269,6 +269,7 @@ import { openLinearScreen } from './linear-screen.ts';
 import { openLinkedScreen } from './linked-screen.ts';
 import { openMachineScreen } from './machine-screen.ts';
 import { openMailScreen, refreshMails } from './mail-screen.ts';
+import { openDiagnosticsScreen } from './diagnostics-screen.ts';
 import { openMeasurementScreen } from './measurement-screen.ts';
 import { openOutboxScreen } from './outbox-screen.ts';
 import { forgetAway, tellPages } from './pages.ts';
@@ -1317,6 +1318,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'rooms') { openRoomScreen(tui, actions); return; }
     if (kind === 'tailscale') { openTailscaleScreen(tui, actions); return; }
     if (kind === 'measurements') { openMeasurementScreen(tui, actions); return; }
+    if (kind === 'diagnostics') { openDiagnosticsScreen(tui, actions); return; }
     if (kind === 'outbox') { openOutboxScreen(tui, actions); return; }
     if (kind === 'copied-home') { openCopiedHomeScreen(tui, actions); return; }
     if (kind === 'queue') { openQueueScreen(tui, actions); return; }
@@ -2712,6 +2714,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:tailscale', label: 'Tailscale', category: 'Screen', detail: 'Open GoodVibes to the devices of your Tailscale network, see what is open to them, and close it' },
       { id: '__modal:linked', label: 'Linked Computers', category: 'Screen', detail: 'Other computers with GoodVibes that chats can move to: link one, enter its token, end a link' },
       { id: '__modal:measurements', label: 'Measurements', category: 'Screen', detail: 'Send how long replies and tools took to a program of yours, or save it as a file' },
+      { id: '__modal:diagnostics', label: 'Diagnostics', category: 'Screen', detail: 'How GoodVibes does: its version, its database, modules that did not start, and unexpected errors' },
       { id: '__modal:keys', label: 'Keys and Passwords', category: 'Screen', detail: 'What GoodVibes keeps encrypted: see the names, store one, replace or delete it' },
       { id: '__modal:speech', label: 'Speech Services', category: 'Screen', detail: 'What listens, writes down, answers and speaks: enter a key, add your own server, choose the models and the voice' },
       { id: '__modal:fleet', label: 'Fleet (/fleet)', category: 'Screen', detail: 'The agents at work: open the chat of one, pause or stop it, tell it something, start another one' },
@@ -2760,6 +2763,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:linked') { await openWorkspaceModal('linked'); return; }
     if (picked.id === '__modal:tailscale') { await openWorkspaceModal('tailscale'); return; }
     if (picked.id === '__modal:measurements') { await openWorkspaceModal('measurements'); return; }
+    if (picked.id === '__modal:diagnostics') { await openWorkspaceModal('diagnostics'); return; }
     if (picked.id === '__modal:outbox') { await openWorkspaceModal('outbox'); return; }
     if (picked.id === '__modal:copied-home') { await openWorkspaceModal('copied-home'); return; }
     if (picked.id === '__modal:speech') { await openWorkspaceModal('speech'); return; }

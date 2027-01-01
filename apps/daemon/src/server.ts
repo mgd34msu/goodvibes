@@ -64,7 +64,7 @@ import {
 } from '@goodvibes/policy';
 import { PreviewRegistry } from '@goodvibes/preview';
 import { PtyManager, type PtyAccessContext } from '@goodvibes/pty';
-import { CardMaterialRedactor, hideInLogs, redactLocalText } from '@goodvibes/redaction';
+import { CardMaterialRedactor, goOnAfterErrors, hideInLogs, redactLocalText } from '@goodvibes/redaction';
 import {
   chmodPrivateFile,
   createContainedKeychainRunner,
@@ -263,11 +263,12 @@ import { TellingMap } from './observable-map.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { clearUnfinishedWrites, noteWrittenFolders } from './stale-write-cleanup.ts';
 import { DraftsOfDeletedChats } from './draft-cleanup.ts';
+import { UnexpectedErrors } from './unexpected-errors.ts';
 import { Updates } from './updates.ts';
 import { DaemonUsageHistory } from './usage-history.ts';
 import { noteVersionOfData } from './data-version.ts';
 import { readPlan } from './checkout-integrity.ts';
-import { whyNoFolder, whyNotStarted } from './start-failure-reason.ts';
+import { isDatabaseLost, whyNoFolder, whyNotStarted } from './start-failure-reason.ts';
 import { projectFolderOf, projectOfFolder } from './folder-project-lookup.ts';
 import { SessionWaits } from './session-waits.ts';
 import { WorkflowCalls } from './workflow-calls.ts';
@@ -920,6 +921,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       const failedModules = failedBootModules.list((id) => optInMap.get(id)?.manifest.name ?? id);
       sink.setFailedModules(failedModules);
       auth.broadcastCustomEvent({ type: 'settings.failed_modules', failedModules }, { adminOnly: true });
+    });
+    const unexpectedErrors = new UnexpectedErrors(dataDir, DAEMON_VERSION, () => {
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'list.updated', list: 'diagnostics' }, { adminOnly: true });
     });
     /** What is switched off. A module that was to start and could not is among those that failed, and is shown with the reason. */
     const tellModulesOff = (): void => {
@@ -1985,6 +1989,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       workflowCalls,
       sessionWaits,
       failedBootModules,
+      unexpectedErrors,
       activePreviewTunnels,
       activeRemotePowerIds,
       activeTurnPowerReasons,
@@ -2476,11 +2481,19 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         }
         options.start?.end();
       }
+      unexpectedErrors.close();
       await rawStopDaemon();
+      endGoingOn();
       // The copy of the database is gone now, so there is no way back from it for a checkout either.
       if (hasShownItRuns) await checkout?.settle(dataDir).catch(() => {});
     };
     stopDaemonRef = stopDaemon;
+    // It runs now. From here on an error that nobody handles takes nothing from what else is at work.
+    const endGoingOn = options.checkStartOnly || options.isInCommand ? () => {} : goOnAfterErrors((err) => {
+      if (isDatabaseLost(err, dbPath)) return false;
+      unexpectedErrors.note(err);
+      return true;
+    });
 
     return {
       port: actualPort,

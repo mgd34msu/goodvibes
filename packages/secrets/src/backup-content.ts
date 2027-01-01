@@ -87,6 +87,7 @@ const LEFT_OUT_AT_THE_TOP: ReadonlyMap<string, string> = new Map([
   ['backups', 'a backup does not hold other ones'],
   ['plugin-logs', HOLDS_LOGS],
   ['logs', HOLDS_LOGS],
+  ['unexpected-errors.json', HOLDS_LOGS],
   ['temp', 'it only holds what conversations have in /tmp'],
   ['new-files', 'it only holds what commands make while they run'],
   ['git-work', IS_FOR_GIT],

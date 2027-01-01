@@ -1,14 +1,16 @@
 /** How the service does: what it runs with, who is connected, how fast it answers and which providers it leaves alone. */
 import { Suspense, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { Copy, Cpu, HeartPulse, Radio, RefreshCw, Server } from 'lucide-react';
+import { AlertTriangle, Copy, Cpu, HeartPulse, Radio, RefreshCw, Server } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import type { CopiedHome, SessionRecord } from '@goodvibes/contracts';
+import { UNEXPECTED_ERRORS, unexpectedErrorTimes, type UnexpectedError } from '@goodvibes/contracts/unexpected-errors';
 import { lazy } from '../lib/lazy-part.ts';
 import { usePlaceState } from '../lib/page-state.ts';
 import { useReadings } from '../lib/use-readings.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { CopiedHomeChoice } from './ClonedInstall.tsx';
+import { Collapsible } from './Collapsible.tsx';
 import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { Tab } from './Tab.tsx';
 
@@ -28,6 +30,7 @@ interface ServiceStatus {
   readonly vaultKeyStorage: { readonly storage: 'keychain' | 'file'; readonly backend?: string | undefined };
   readonly dbDiagnostics: { readonly integrityWarning: string | null };
   readonly failedBootModules?: Readonly<Record<string, string>> | undefined;
+  readonly unexpectedErrors: readonly UnexpectedError[];
 }
 
 interface TransportMetrics {
@@ -102,9 +105,11 @@ function Card({ icon, title, children }: { readonly icon: ReactNode; readonly ti
   );
 }
 
-function Overview({ client, connected, readAgain }: {
+function Overview({ client, connected, changes, readAgain }: {
   readonly client: GoodVibesClient | null;
   readonly connected: boolean;
+  /** Changes when there is something new to say about the service. */
+  readonly changes: number | undefined;
   /** Gets what reads all of this anew. */
   readonly readAgain: RefObject<() => Promise<unknown>>;
 }) {
@@ -136,6 +141,7 @@ function Overview({ client, connected, readAgain }: {
   useEffect(() => {
     if (client && connected) void refresh();
   }, [client, connected]);
+  useOnChange([changes], () => void readStatus());
 
   if (!connected && !status) {
     return <div className="gv-card gv-muted" style={SMALL}>Not connected. This is shown as soon as the connection is there.</div>;
@@ -170,6 +176,23 @@ function Overview({ client, connected, readAgain }: {
           </>
         )}
       </Card>
+
+      {status && (
+        <Card icon={<AlertTriangle size={14} />} title={UNEXPECTED_ERRORS.title}>
+          <div className="gv-muted">{status.unexpectedErrors.length === 0 ? UNEXPECTED_ERRORS.none : UNEXPECTED_ERRORS.about}</div>
+          {status.unexpectedErrors.map((error) => (
+            <div key={`${error.firstAt} ${error.message} ${error.trace}`} style={{ marginTop: 6 }}>
+              <div style={{ overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }}>{error.message}</div>
+              <div className="gv-muted">{unexpectedErrorTimes(error)}</div>
+              {error.trace && (
+                <Collapsible name={`unexpectedError.${error.firstAt}`} title={UNEXPECTED_ERRORS.trace}>
+                  <div className="gv-mono" style={{ overflowWrap: 'anywhere', whiteSpace: 'pre-wrap', fontSize: 11.5 }}>{error.trace}</div>
+                </Collapsible>
+              )}
+            </div>
+          ))}
+        </Card>
+      )}
 
       <Card icon={<Radio size={14} />} title="Connections">
         <LoadStatusLine reading={readings['transport']} what="The connections" onLoad={() => void readTransport()} />
@@ -303,7 +326,7 @@ export function DiagnosticsPanel({ client, connected, sessions, listChanges, cop
               <CopiedHomeChoice client={client} copiedHome={copiedHome} isConnected={connected} onNotify={onNotify} />
             </Card>
           )}
-          <Overview client={client} connected={connected} readAgain={readAgain} />
+          <Overview client={client} connected={connected} changes={listChanges?.diagnostics} readAgain={readAgain} />
         </Tab>
         <Tab id="observe" shown={part}><ObservabilityOperatorPanel client={client} connected={connected} sessions={sessions} onNotify={onNotify} /></Tab>
         <Tab id="ops" shown={part}><DaemonOpsPanel client={client} connected={connected} listChanges={listChanges} onNotify={onNotify} /></Tab>

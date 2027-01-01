@@ -254,6 +254,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     lentDevices,
     deviceRequests,
     failedBootModules,
+    unexpectedErrors,
     optInMap,
     moduleLifecycleLocks,
     sessionMutationLocks,
@@ -1666,9 +1667,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'daemon.status',
     riskClass: 'read',
-    description: 'Inspect daemon status, active managed policy summary, vault key storage status, DB diagnostics, and plugin posture',
+    description: 'Inspect daemon status, active managed policy summary, vault key storage status, DB diagnostics, plugin posture, and the unexpected errors GoodVibes went on after',
     inputSchema: z.object({}).optional(),
-    handler: async () => buildDaemonHealthPayload(),
+    handler: async () => ({ ...buildDaemonHealthPayload(), unexpectedErrors: unexpectedErrors.list() }),
   });
 
   ctx.registerRpc({

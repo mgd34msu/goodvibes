@@ -19,9 +19,6 @@ describe('Boot-order outbox draining & delayed crash-rollback stability window',
     const sink = new EventSink(':memory:');
     const engine = new SessionEngine(sink, undefined, { deferOutboxDrain: true });
     try {
-      engine.configureOutboxWorker({ maxConcurrentEffects: 4, retryBaseMs: 0, retryMaxMs: 0 });
-      expect(engine.isOutboxDrainDeferred()).toBe(true);
-
       const proj = engine.upsertProject({ name: 'boot-hold', path: '/tmp/boot-hold' });
       const sess = engine.createSession({ projectId: proj.id, title: 'Deferred Boot Session' });
 
@@ -75,7 +72,6 @@ describe('Boot-order outbox draining & delayed crash-rollback stability window',
 
       // Lift boot hold -> registered turn & channel effect execute, while disabled-module effect stays pending (NOT DLQ!)
       await engine.startOutboxDrain();
-      expect(engine.isOutboxDrainDeferred()).toBe(false);
       await turnDone;
       await channelDone;
       await engine.drainOutbox();

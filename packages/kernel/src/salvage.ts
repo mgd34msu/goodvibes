@@ -19,6 +19,7 @@ import {
   chmodPrivateFile,
   ensurePrivateDir,
   giveMessageIndexUp,
+  isStorageError,
   realPath,
   renewMessageIndex,
   runStatements,
@@ -27,6 +28,9 @@ import {
   writeAllSync,
 } from '@goodvibes/sandbox';
 import { deleteAside } from './bulk-message-writes.ts';
+import { putChatsTogether, type ChatsPutTogether } from './chats-after-damage.ts';
+import { mendPageLinks } from './damaged-page-links.ts';
+import { copyReadableRows, quoteIdent, type TableCopy } from './damaged-table-copy.ts';
 import { acquireHomeSingleWriterLock, type HeldHomeLock } from './home-lock.ts';
 import { CORE_MIGRATIONS, runSchemaMigrations } from './migrations.ts';
 
@@ -43,10 +47,8 @@ export interface SalvageOptions {
   readonly allowForeignKeyViolations?: boolean | undefined;
 }
 
-export interface SalvageTableReport {
+export interface SalvageTableReport extends TableCopy {
   readonly table: string;
-  readonly rowsCopied: number;
-  readonly rowsFailed: number;
 }
 
 export interface SalvageReport {
@@ -57,7 +59,10 @@ export interface SalvageReport {
   readonly preservedSidecars: readonly string[];
   readonly tables: readonly SalvageTableReport[];
   readonly totalRowsCopied: number;
+  /** The rows that are known to be lost. */
   readonly totalRowsFailed: number;
+  /** Whether those are all of them. */
+  readonly isLossKnown: boolean;
   readonly skippedVirtualOrShadowTables: readonly string[];
   readonly priorRuntimeEpoch: number;
   readonly newRuntimeEpoch: number;
@@ -70,6 +75,7 @@ export interface SalvageReport {
   readonly settledApprovals: number;
   readonly settledFleetNodes?: number | undefined;
   readonly rebuiltFtsTables: readonly string[];
+  readonly putTogether: ChatsPutTogether;
   readonly foreignKeyViolations: number;
   readonly integrityCheck: 'ok';
   readonly warnings: readonly string[];
@@ -84,41 +90,12 @@ interface SqliteMasterRow {
   readonly sql: string | null;
 }
 
-interface SqliteTableXInfoRow {
-  readonly cid: number;
-  readonly name: string;
-  readonly type: string;
-  readonly notnull: number;
-  readonly dflt_value: string | null;
-  readonly pk: number;
-  readonly hidden: number;
-}
-
 const VALID_DB_NAMES: ReadonlySet<string> = new Set<SalvageDatabaseName>(['goodvibes.db', 'decisions.db']);
 const SQLITE_SIDECAR_SUFFIXES: readonly string[] = ['-wal', '-shm', '-journal'];
 const VIRTUAL_OR_SHADOW_NAME_RE = /(?:_fts(?:_.*)?|_vec0(?:_.*)?)$/i;
 const VIRTUAL_TABLE_DDL_RE = /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i;
-const WITHOUT_ROWID_DDL_RE = /\bWITHOUT\s+ROWID\b/i;
 const COPY_CHUNK_BYTES = 256 * 1024;
-const ROWID_GAP_PROBE_CAP = 50_000;
 const OUTBOX_QUARANTINE_ERROR = 'It was held back when the database was repaired, so it is not known whether it went through.';
-
-function quoteIdent(name: string): string {
-  return `"${name.replace(/"/g, '""')}"`;
-}
-
-function toSqliteBindValue(value: unknown): SqliteBindValue {
-  if (value === null || value === undefined) return null;
-  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'bigint') {
-    return value;
-  }
-  if (typeof value === 'boolean') return value ? 1 : 0;
-  if (value instanceof Uint8Array) return value;
-  if (ArrayBuffer.isView(value)) {
-    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-  }
-  return String(value);
-}
 
 function assertRegularFileNoSymlink(filePath: string, required: boolean): boolean {
   let st: Stats;
@@ -201,6 +178,24 @@ const tooDamaged = (path: string, cause: unknown): Error => new Error(
   { cause },
 );
 
+/** Brings changes that are still in a file of their own into the copy, and mends the pages of it that only lead to others. */
+function mendStagedCopy(stagedSrcDb: string, hasSidecars: boolean): void {
+  try {
+    if (hasSidecars) {
+      const db = new Database(stagedSrcDb);
+      try {
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      } finally {
+        db.close();
+      }
+    }
+    const isWhole = ['-wal', '-journal'].every((suffix) => (lstatSync(`${stagedSrcDb}${suffix}`, { throwIfNoEntry: false })?.size ?? 0) === 0);
+    if (isWhole) mendPageLinks(stagedSrcDb);
+  } catch {
+    // What can be read without that is saved all the same.
+  }
+}
+
 function openStagedSourceDb(
   stagingDir: string,
   dbName: SalvageDatabaseName,
@@ -221,9 +216,8 @@ function openStagedSourceDb(
   try {
     return tryOpen(stagedSrcDb);
   } catch (err) {
-    const firstMsg = err instanceof Error ? err.message : String(err);
     if (!hasSidecars) throw tooDamaged(sourceBaseDbPath, err);
-    warnings.push(`Primary open with WAL/journal sidecars failed (${firstMsg}); retrying base database file without sidecars.`);
+    warnings.push(`The newest changes, which are in a file of their own, can't be read and are not among what is saved (${err instanceof Error ? err.message : String(err)}).`);
     const fallbackPath = join(stagingDir, `${dbName}.base-only`);
     copyRegularFileNoFollow(sourceBaseDbPath, fallbackPath);
     try {
@@ -232,189 +226,6 @@ function openStagedSourceDb(
       throw tooDamaged(sourceBaseDbPath, fallbackErr);
     }
   }
-}
-
-function copyTableResilient(
-  srcDb: Database,
-  targetDb: Database,
-  tableName: string,
-  tableSql: string,
-  warnings: string[],
-): SalvageTableReport {
-  const quotedTable = quoteIdent(tableName);
-  const cols = targetDb
-    .query<SqliteTableXInfoRow, []>(`PRAGMA table_xinfo(${quotedTable})`)
-    .all()
-    .filter((c) => c.hidden === 0);
-
-  if (cols.length === 0) {
-    return { table: tableName, rowsCopied: 0, rowsFailed: 0 };
-  }
-
-  const isWithoutRowid = WITHOUT_ROWID_DDL_RE.test(tableSql);
-  const pkCols = cols.filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk);
-  const hasIntegerPkAlias = pkCols.length === 1 && /^INTEGER$/i.test((pkCols[0]?.type ?? '').trim());
-  const hasExplicitRowidCol = cols.some((c) => {
-    const lower = c.name.toLowerCase();
-    return lower === 'rowid' || lower === '_rowid_' || lower === 'oid';
-  });
-  const includeImplicitRowid = !isWithoutRowid && !hasIntegerPkAlias && !hasExplicitRowidCol;
-
-  const colNames = cols.map((c) => c.name);
-  const selectCols = includeImplicitRowid ? ['rowid', ...colNames] : colNames;
-  const quotedSelectCols = selectCols.map((c) => (c === 'rowid' ? 'rowid' : quoteIdent(c))).join(', ');
-  const placeholders = selectCols.map(() => '?').join(', ');
-  const insertSql = `INSERT OR IGNORE INTO ${quotedTable} (${quotedSelectCols}) VALUES (${placeholders})`;
-  const insertStmt = targetDb.query(insertSql);
-
-  const selectAllSql = `SELECT ${quotedSelectCols} FROM ${quotedTable}`;
-  const rowidColIdx = includeImplicitRowid ? 0 : (hasIntegerPkAlias ? colNames.indexOf(pkCols[0]!.name) : -1);
-  let rowsCopied = 0;
-  let rowsFailed = 0;
-  const copiedRowids = new Set<number | bigint>();
-
-  const recordCopiedRowid = (vals: readonly SqliteBindValue[]): void => {
-    if (rowidColIdx < 0) return;
-    const rid = vals[rowidColIdx];
-    if (typeof rid === 'number' || typeof rid === 'bigint') {
-      copiedRowids.add(rid);
-    }
-  };
-
-  // Fast streaming path: iterate rows in bounded transaction chunks
-  let fastPathFailed = false;
-  let pendingBatch: SqliteBindValue[][] = [];
-  const flushBatch = targetDb.transaction((items: readonly (readonly SqliteBindValue[])[]) => {
-    for (const vals of items) {
-      insertStmt.run(...vals);
-    }
-  });
-  try {
-    const rows = srcDb.query<Record<string, unknown>, []>(selectAllSql);
-    const BATCH_SIZE = 500;
-
-    for (const row of rows.iterate()) {
-      const vals = selectCols.map((c) => toSqliteBindValue(row[c]));
-      pendingBatch.push(vals);
-      if (pendingBatch.length >= BATCH_SIZE) {
-        flushBatch(pendingBatch);
-        for (const item of pendingBatch) recordCopiedRowid(item);
-        rowsCopied += pendingBatch.length;
-        pendingBatch = [];
-      }
-    }
-    if (pendingBatch.length > 0) {
-      flushBatch(pendingBatch);
-      for (const item of pendingBatch) recordCopiedRowid(item);
-      rowsCopied += pendingBatch.length;
-      pendingBatch = [];
-    }
-  } catch (err) {
-    fastPathFailed = true;
-    // Best-effort commit of any already-read rows sitting in pendingBatch before the error,
-    // recording rowids into copiedRowids ONLY after each insert actually succeeds.
-    if (pendingBatch.length > 0) {
-      try {
-        flushBatch(pendingBatch);
-        for (const item of pendingBatch) recordCopiedRowid(item);
-        rowsCopied += pendingBatch.length;
-      } catch {
-        for (const vals of pendingBatch) {
-          try {
-            const res = insertStmt.run(...vals);
-            if (res.changes > 0) rowsCopied += 1;
-            recordCopiedRowid(vals);
-          } catch {
-            // Leave rowid unrecorded so the resilient salvage path can retry it
-          }
-        }
-      }
-      pendingBatch = [];
-    }
-    warnings.push(
-      `Table "${tableName}" encountered read error during linear scan (${err instanceof Error ? err.message : String(err)}); switching to resilient salvage.`,
-    );
-  }
-
-  if (!fastPathFailed) {
-    return { table: tableName, rowsCopied, rowsFailed };
-  }
-
-  // Resilient salvage path for partially corrupt tables
-  if (!isWithoutRowid) {
-    const candidateRowids = new Set<number>();
-    let maxAscRowid = 0;
-    let minDescRowid = Number.MAX_SAFE_INTEGER;
-
-    try {
-      for (const r of srcDb.query<{ rid: number }, []>(`SELECT rowid AS rid FROM ${quotedTable} ORDER BY rowid ASC`).iterate()) {
-        if (typeof r.rid === 'number' && Number.isSafeInteger(r.rid)) {
-          candidateRowids.add(r.rid);
-          if (r.rid > maxAscRowid) maxAscRowid = r.rid;
-        }
-      }
-    } catch {
-      rowsFailed += 1;
-    }
-
-    try {
-      for (const r of srcDb.query<{ rid: number }, []>(`SELECT rowid AS rid FROM ${quotedTable} ORDER BY rowid DESC`).iterate()) {
-        if (typeof r.rid === 'number' && Number.isSafeInteger(r.rid)) {
-          candidateRowids.add(r.rid);
-          if (r.rid < minDescRowid) minDescRowid = r.rid;
-        }
-      }
-    } catch {
-      rowsFailed += 1;
-    }
-
-    // Probe bounded gap between ASC failure point and DESC failure point to recover islands
-    if (maxAscRowid > 0 && minDescRowid < Number.MAX_SAFE_INTEGER && minDescRowid > maxAscRowid + 1) {
-      const gap = minDescRowid - maxAscRowid - 1;
-      if (gap <= ROWID_GAP_PROBE_CAP) {
-        for (let rid = maxAscRowid + 1; rid < minDescRowid; rid += 1) {
-          candidateRowids.add(rid);
-        }
-      }
-    }
-
-    const rowByIdStmt = srcDb.query<Record<string, unknown>, [number]>(
-      `SELECT ${quotedSelectCols} FROM ${quotedTable} WHERE rowid = ?`,
-    );
-    for (const rid of [...candidateRowids].sort((a, b) => a - b)) {
-      if (copiedRowids.has(rid)) continue;
-      try {
-        const row = rowByIdStmt.get(rid);
-        if (!row) continue;
-        const vals = selectCols.map((c) => toSqliteBindValue(row[c]));
-        const res = insertStmt.run(...vals);
-        if (res.changes > 0) {
-          rowsCopied += 1;
-        }
-        copiedRowids.add(rid);
-      } catch {
-        rowsFailed += 1;
-      }
-    }
-  } else if (pkCols.length > 0) {
-    // WITHOUT ROWID fallback: scan in reverse PK order to salvage tail rows past a corrupt page
-    const orderDesc = pkCols.map((c) => `${quoteIdent(c.name)} DESC`).join(', ');
-    try {
-      for (const row of srcDb.query<Record<string, unknown>, []>(`SELECT ${quotedSelectCols} FROM ${quotedTable} ORDER BY ${orderDesc}`).iterate()) {
-        try {
-          const vals = selectCols.map((c) => toSqliteBindValue(row[c]));
-          const res = insertStmt.run(...vals);
-          if (res.changes > 0) rowsCopied += 1;
-        } catch {
-          rowsFailed += 1;
-        }
-      }
-    } catch {
-      rowsFailed += 1;
-    }
-  }
-
-  return { table: tableName, rowsCopied, rowsFailed };
 }
 
 function tableExists(db: Database, tableName: string): boolean {
@@ -870,6 +681,8 @@ export async function salvageGoodVibesHomeDatabase(
       copyRegularFileNoFollow(`${dbPath}${suffix}`, `${stagedSrcDb}${suffix}`);
     }
 
+    mendStagedCopy(stagedSrcDb, presentSidecarSuffixes.length > 0);
+
     // Open staged copy with trusted_schema OFF & query_only ON
     srcDb = openStagedSourceDb(
       stagingDir,
@@ -934,7 +747,7 @@ export async function salvageGoodVibesHomeDatabase(
         warnings.push(`Skipped table "${tbl.name}": DDL failed (${err instanceof Error ? err.message : String(err)}).`);
         continue;
       }
-      const report = copyTableResilient(srcDb, targetDb, tbl.name, tbl.sql, warnings);
+      const report = { table: tbl.name, ...copyReadableRows(srcDb, targetDb, tbl.name, tbl.sql) };
       tableReports.push(report);
       totalRowsCopied += report.rowsCopied;
       totalRowsFailed += report.rowsFailed;
@@ -984,6 +797,7 @@ export async function salvageGoodVibesHomeDatabase(
     let settledApprovals = 0;
     let settledFleetNodes = 0;
     let rebuiltFtsTables: string[] = [];
+    let putTogether: ChatsPutTogether = { projectsBack: 0, projectsWithoutFolder: 0, chatsBack: 0, chatsInLastProject: 0, messagesJoined: 0 };
 
     if (dbName === 'goodvibes.db') {
       const inv = enforceGoodVibesDurabilityInvariants(srcDb, targetDb, sourceFtsDdlByName, now, warnings);
@@ -998,6 +812,13 @@ export async function salvageGoodVibesHomeDatabase(
       settledApprovals = inv.settledApprovals;
       settledFleetNodes = inv.settledFleetNodes;
       rebuiltFtsTables = inv.rebuiltFtsTables;
+      const isHit = (name: string): boolean => tableReports.some(({ table, rowsFailed, isLossKnown }) => table === name && (rowsFailed > 0 || !isLossKnown));
+      try {
+        putTogether = putChatsTogether(targetDb, canonicalDir, { projects: isHit('projects'), sessions: isHit('sessions'), messages: isHit('messages') });
+      } catch (err) {
+        if (isStorageError(err)) throw err;
+        warnings.push(`Some chats or messages that were saved may not be shown (${err instanceof Error ? err.message : String(err)}).`);
+      }
     }
 
     // Verify PRAGMA foreign_key_check & PRAGMA integrity_check === 'ok' BEFORE atomic swap
@@ -1005,15 +826,9 @@ export async function salvageGoodVibesHomeDatabase(
       .query<{ table: string; rowid: number | null; parent: string; fkid: number }, []>('PRAGMA foreign_key_check')
       .all();
     const foreignKeyViolations = fkRows.length;
-    if (foreignKeyViolations > 0) {
-      const detail = fkRows
-        .slice(0, 5)
-        .map((r) => `${r.table}(rowid=${String(r.rowid)}) -> ${r.parent}`)
-        .join(', ');
-      if (opts?.allowForeignKeyViolations !== true) {
-        throw new Error(`Salvaged database failed PRAGMA foreign_key_check (${foreignKeyViolations} violation(s): ${detail})`);
-      }
-      warnings.push(`PRAGMA foreign_key_check reported ${foreignKeyViolations} violation(s): ${detail}`);
+    if (foreignKeyViolations > 0 && opts?.allowForeignKeyViolations !== true) {
+      const where = [...new Set(fkRows.map(({ table, parent }) => `${table} (to ${parent})`))].join(', ');
+      throw new Error(`${dbName} was not repaired, and nothing was changed: ${foreignKeyViolations} of the entries that can be saved belong to lost ones, in ${where}. To repair it all the same and keep them: goodvibes db salvage${dbName === 'decisions.db' ? ' --db decisions' : ''} --allow-foreign-key-violations`);
     }
 
     const integrityRows = targetDb
@@ -1092,6 +907,7 @@ export async function salvageGoodVibesHomeDatabase(
       tables: tableReports,
       totalRowsCopied,
       totalRowsFailed,
+      isLossKnown: tableReports.every((table) => table.isLossKnown),
       skippedVirtualOrShadowTables,
       priorRuntimeEpoch,
       newRuntimeEpoch,
@@ -1104,6 +920,7 @@ export async function salvageGoodVibesHomeDatabase(
       settledApprovals,
       settledFleetNodes,
       rebuiltFtsTables,
+      putTogether,
       foreignKeyViolations,
       integrityCheck: 'ok',
       warnings,

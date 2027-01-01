@@ -86,8 +86,9 @@ export class KnownProjects {
       () => { svc.onMembers.delete(tell); },
       svc.rows.onTaken(PROJECTS_KIND, tell),
       this.daemon.sink.subscribe(({ event }) => {
-        if (event.type === 'project.upserted') this.described.delete(event.project.id);
-        if (event.type === 'project.upserted' || event.type === 'project.deleted') tell();
+        if (event.type !== 'project.upserted') return;
+        this.described.delete(event.project.id);
+        tell();
       }),
     );
     tell();

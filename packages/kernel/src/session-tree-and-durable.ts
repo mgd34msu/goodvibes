@@ -1106,11 +1106,6 @@ export function upsertAcpAgentInDb(
   };
 }
 
-export function getAcpAgentInDb(db: Database, id: string): AcpAgentRecord | undefined {
-  const row = db.query<RawAcpAgentRow, [string]>('SELECT * FROM acp_agents WHERE id = ?').get(id);
-  return row ? rowToAcpAgent(row) : undefined;
-}
-
 export function listAcpAgentsInDb(db: Database, enabledOnly = false): AcpAgentRecord[] {
   const sql = enabledOnly
     ? 'SELECT * FROM acp_agents WHERE enabled = 1 ORDER BY name ASC, id ASC'
@@ -1283,7 +1278,6 @@ export interface SessionTreeAndDurableBridge {
   readonly commitAtomic: (
     build: () => {
       readonly events: ReadonlyArray<{ readonly sessionId: string; readonly event: SessionEvent }>;
-      readonly afterProjections?: (() => void) | undefined;
     } | null,
   ) => void;
 }
@@ -1472,52 +1466,6 @@ export function recordTurnSignalWithBridge(
     };
   });
   return res!;
-}
-
-export function appendMessageWithBridge(
-  bridge: SessionTreeAndDurableBridge,
-  input: Omit<MessageRecord, 'createdAt' | 'updatedAt'> & { readonly createdAt?: number | undefined; readonly updatedAt?: number | undefined },
-): MessageRecord {
-  let message: MessageRecord | undefined;
-  bridge.commitAtomic(() => {
-    const now = Date.now();
-    const sess = bridge.getSession(input.sessionId);
-    if (sess?.status === 'closed') throw new Error(CHAT_IS_CLOSED);
-    const fallbackParentId = sess?.activeLeafId ?? newestMessagesInDb(bridge.db, input.sessionId).next().value?.id;
-    const parentId = input.parentId ?? fallbackParentId;
-    // As with `asNewestMessage`: the clock can have been set back since the one above.
-    const above = parentId === undefined ? undefined
-      : bridge.db.query<{ created_at: number }, [string, string]>('SELECT created_at FROM messages WHERE session_id = ? AND id = ?').get(input.sessionId, parentId);
-    const createdAt = input.createdAt ?? Math.max(now, above?.created_at ?? 0);
-    message = {
-      ...input,
-      ...(parentId ? { parentId } : {}),
-      createdAt,
-      updatedAt: input.updatedAt ?? Math.max(now, createdAt),
-    };
-    const events: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = [
-      { sessionId: message.sessionId, event: { type: 'message.upserted', message } },
-    ];
-    if (sess) {
-      events.push({
-        sessionId: message.sessionId,
-        event: {
-          type: 'session.updated',
-          session: { ...sess, activeLeafId: message.id, updatedAt: now },
-        },
-      });
-    }
-    return {
-      events,
-      afterProjections: !sess
-        ? () => {
-            bridge.db.query('UPDATE sessions SET active_leaf_id = ?, updated_at = ? WHERE id = ?')
-              .run(message!.id, now, message!.sessionId);
-          }
-        : undefined,
-    };
-  });
-  return message!;
 }
 
 export function switchSessionBranchWithBridge(

@@ -1243,17 +1243,17 @@ export function createBuiltinCoreTools(options?: {
         };
       }
       if (res.exitCode !== 0 || res.timedOut) {
-        // Who asked for it only has to leave it out, unless the session has no network anyway.
+        // Who asked for it only has to leave it out, unless the decision model keeps the command off the network anyway.
         const netHint = !containment.isolateNetwork ? '' : resolveToolContainment(ctx, {}).isolateNetwork
-          ? ` [Network isolated: this command ran offline because network isolation is active. Ask the owner to approve once with network, or widen the session security posture to allow network persistently.]`
-          : ' [It ran without network, as you asked with isolateNetwork.]';
+          ? ' [It ran without the network, because the decision model was sure that it needs none. If that is why it failed, tell the user: it gets the network at the autonomy level High, or at any level with a saved rule that allows this command.]'
+          : ' [It ran without the network, as you asked with isolateNetwork.]';
         return {
           ok: false,
           output: rendered,
           error: res.timedOut
             ? `It was ended because it took longer than timeoutMs (${input.timeoutMs}). Without timeoutMs it runs until it is done, and with \`bg_exec\` beside your other work.${netHint}`
             : `Exited with code ${res.exitCode}${res.outOfMemory ? `. ${OUT_OF_MEMORY}` : ''}${netHint}`,
-          summary: `exit ${res.exitCode}${containment.isolateNetwork ? ' (network isolated)' : ''}${containmentWarning ? ' (unconfined host)' : ''}`,
+          summary: `exit ${res.exitCode}${containment.isolateNetwork ? ' (without the network)' : ''}${containmentWarning ? ' (unconfined host)' : ''}`,
         };
       }
       return {

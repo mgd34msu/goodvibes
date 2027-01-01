@@ -55,15 +55,9 @@ export const approvalReasonText = ({ reason, needsDecisionModel }: Pick<Approval
   reason && `Reason: ${reason}${needsDecisionModel ? ' You can set one up in the settings, under Decision Model.' : ''}`;
 
 /** Whether the command will have the network. Nothing for a card where that is no question. */
-export function approvalNetworkText(
-  record: Pick<ApprovalRecord, 'networkIsolated' | 'networkIsolationUnavailable' | 'detectedDestinations'>,
-): string | undefined {
-  const text = record.networkIsolated
-    ? 'This command runs without the network.'
-    : record.networkIsolationUnavailable
-      ? "GoodVibes can't keep this command off the network."
-      : undefined;
-  return text && record.detectedDestinations?.length ? `${text} It names ${record.detectedDestinations.join(', ')}.` : text;
+export function approvalNetworkText(record: Pick<ApprovalRecord, 'networkIsolated' | 'networkIsolationUnavailable'>): string | undefined {
+  if (record.networkIsolated) return 'This command runs without the network.';
+  return record.networkIsolationUnavailable ? "GoodVibes can't keep this command off the network." : undefined;
 }
 
 /** Every path that is deleted, one to a line, and what stands above them. Nothing when the summary names them all. */

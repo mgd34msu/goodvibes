@@ -7,7 +7,6 @@ import { z } from 'zod';
 import { defineModule, WEBSOCKET_CHUNK_CHARS, type EventEnvelope, type WsServerFrame } from '@goodvibes/contracts';
 import {
   acquireHomeSingleWriterLock,
-  encodeWebSocketMessage,
   EventSink,
   HomeLockBusyError,
   HomeLockUnavailableError,
@@ -18,10 +17,13 @@ import {
   WebSocketMessageAssembler,
   WebSocketOutbox,
 } from './index.ts';
+import { framesOf } from './ws-transport.ts';
 
 function createTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
 }
+
+const inChunks = (message: string): string[] => Array.from(framesOf(message, () => WEBSOCKET_CHUNK_CHARS), ({ text }) => text);
 
 describe('Spine durability, outbox worker, home lock & WS transport', () => {
   test('PRAGMA busy_timeout is 5000 and streaming deltas broadcast per-token live while batching SQLite commits', () => {
@@ -190,7 +192,8 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
     const sink = new EventSink(':memory:');
     const engine = new SessionEngine(sink);
     try {
-      engine.configureOutboxWorker({ maxConcurrentEffects: 2, retryBaseMs: 0, retryMaxMs: 0 });
+      engine['maxConcurrentEffects'] = 2;
+      engine['outboxRetryBaseMs'] = 0;
       const proj = engine.upsertProject({ name: 'conc', path: '/tmp/conc' });
 
       // 1. Of the replies nobody typed a message for 2 run at a time; one to a person begins at once, whatever runs or waits
@@ -335,10 +338,10 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
     }
   });
 
-  test('encodeWebSocketMessage, WebSocketMessageAssembler, and WebSocketOutbox handle chunking and disk-spilled backpressure', async () => {
+  test('WebSocketMessageAssembler and WebSocketOutbox handle chunking and disk-spilled backpressure', async () => {
     const bigObj = { kind: 'event', payload: 'X'.repeat(WEBSOCKET_CHUNK_CHARS * 2 + 500) };
     const serialized = JSON.stringify(bigObj);
-    const chunks = [...encodeWebSocketMessage(serialized)];
+    const chunks = inChunks(serialized);
     expect(chunks.length).toBe(3);
 
     const assembler = new WebSocketMessageAssembler();
@@ -539,7 +542,7 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
         method: 'test.echoLen',
         params: { text: hugeText },
       });
-      const rpcChunks = [...encodeWebSocketMessage(rpcFrame)];
+      const rpcChunks = inChunks(rpcFrame);
       expect(rpcChunks.length).toBeGreaterThan(1);
       for (const ch of rpcChunks) {
         await h3.onMessage(ch);
@@ -759,7 +762,8 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
       expect(cancelledEv?.event.type === 'turn.cancelled' ? cancelledEv.event.partialContent : '').toContain('half an answer');
 
       // 7. A-R6 #2 Path A: a transient retry starts the answer over
-      engine.configureOutboxWorker({ maxConcurrentEffects: 2, retryBaseMs: 0, retryMaxMs: 0 });
+      engine['maxConcurrentEffects'] = 2;
+      engine['outboxRetryBaseMs'] = 0;
       const retrySess = engine.createSession({ projectId: proj.id, title: 'Retry', driverId: 'codex' });
       let retryAttempts = 0;
       let resolveRetryDone!: () => void;

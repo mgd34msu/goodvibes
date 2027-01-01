@@ -546,7 +546,7 @@ describe('mod-calendar', () => {
       expect((await rangeTool({ fromIso: '2026-05-01T00:00:00Z', toIso: '2026-05-02T00:00:00Z' }, {})).isError).toBe(true);
       callerSession = undefined;
       expect((await rangeTool({ fromIso: '2026-05-01T00:00:00Z', toIso: '2026-05-02T00:00:00Z' }, { sessionId: 'mcp_ephemeral' })).isError).toBe(true);
-      expect(exposure.hasAnyExposed()).toBe(false);
+      expect(exposure['bySession'].size).toBe(0);
       expect((await rangeTool({ fromIso: '2026-05-01T00:00:00Z', toIso: '2026-05-02T00:00:00Z' }, { sessionId: 'owner_sess' })).isError).toBeFalsy();
       expect(exposure.isExposed('owner_sess')).toBe(true);
       await mod.dispose?.();

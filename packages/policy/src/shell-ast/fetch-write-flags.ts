@@ -13,7 +13,7 @@ import {
   WGET_SHORT_VALUE_FLAGS,
   WGET_SIDE_OUTPUT_LONG_SPECS,
 } from './option-flag-specs.ts';
-import { SSH_VALUE_FLAG_CHARS } from './ssh-recipients.ts';
+import { SSH_VALUE_FLAG_CHARS } from './ssh-options.ts';
 
 export {
   CURL_LONG_VALUE_FLAGS,

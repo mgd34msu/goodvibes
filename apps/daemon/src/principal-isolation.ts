@@ -788,8 +788,6 @@ export function sanitizeEventEnvelopeForPrincipal(
   } else if (principal?.kind === 'user' && principal.workspaceIds !== undefined) {
     if (envelope.event.type === 'project.upserted') {
       if (!principal.workspaceIds.includes(envelope.event.project.id)) return null;
-    } else if (envelope.event.type === 'project.deleted') {
-      if (!principal.workspaceIds.includes(envelope.event.projectId)) return null;
     } else if (envelope.event.type === 'session.created' || envelope.event.type === 'session.updated') {
       if (!principal.workspaceIds.includes(envelope.event.session.projectId)) {
         const left = envelope.event.type === 'session.updated' ? envelope.event.leftProjectId : undefined;

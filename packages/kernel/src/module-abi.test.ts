@@ -284,19 +284,12 @@ describe('ModuleRegistry expanded ModuleContext ABI', () => {
         }),
       );
 
-      expect(registry.listOutboxKinds()).toEqual(['mod.email.send', 'mod.email.imap_poke', 'mod.email.default_class']);
-      expect(registry.getOutboxHandler('mod.email.send')?.replayClass).toBe('replay_safe');
-      expect(registry.getOutboxHandler('mod.email.send')?.moduleId).toBe('mod-email');
-      expect(registry.getOutboxHandler('mod.email.imap_poke')?.replayClass).toBe('process_bound');
-      expect(registry.getOutboxHandler('mod.email.default_class')?.replayClass).toBe('process_bound');
-      expect(bridged.has('mod.email.send')).toBe(true);
-      expect(bridged.get('mod.email.imap_poke')?.opts?.replayClass).toBe('process_bound');
-      expect(bridged.get('mod.email.default_class')?.opts?.replayClass).toBe('process_bound');
-
-      const dispatched = await registry.dispatchOutbox('mod.email.send', { to: 'alice@example.com' });
-      expect(dispatched).toBe(true);
+      expect(Array.from(bridged, ([kind, { opts }]) => [kind, opts?.replayClass])).toEqual([
+        ['mod.email.send', 'replay_safe'], ['mod.email.imap_poke', 'process_bound'], ['mod.email.default_class', 'process_bound'],
+      ]);
+      const sends = bridged.get('mod.email.send')!.handler;
+      await sends({ to: 'alice@example.com' });
       expect(handledPayloads).toEqual([{ to: 'alice@example.com' }]);
-      expect(await registry.dispatchOutbox('mod.unknown.kind', {})).toBe(false);
 
       // Duplicate kind from another module is rejected AND rolls back earlier handlers of that failing module
       await expect(
@@ -312,10 +305,9 @@ describe('ModuleRegistry expanded ModuleContext ABI', () => {
       ).rejects.toThrow('Duplicate outbox handler kind: mod.email.send');
 
       expect(registry.has('mod-email-dup')).toBe(false);
-      expect(registry.getOutboxHandler('mod.email.temp_before_dup')).toBeUndefined();
       expect(bridged.has('mod.email.temp_before_dup')).toBe(false);
       // Original owner's handler remains intact
-      expect(registry.getOutboxHandler('mod.email.send')?.moduleId).toBe('mod-email');
+      expect(bridged.get('mod.email.send')?.handler).toBe(sends);
 
       // Empty kind is rejected
       await expect(
@@ -329,10 +321,7 @@ describe('ModuleRegistry expanded ModuleContext ABI', () => {
         ),
       ).rejects.toThrow('Outbox handler kind must be non-empty');
 
-      // Unregister cleans up both internal registry and outboxBridge
       await registry.unregister('mod-email');
-      expect(registry.listOutboxKinds()).toEqual([]);
-      expect(registry.getOutboxHandler('mod.email.send')).toBeUndefined();
       expect(bridged.size).toBe(0);
     } finally {
       sink.close();
@@ -450,7 +439,7 @@ describe('ModuleRegistry expanded ModuleContext ABI', () => {
         }),
       );
 
-      expect(registry.listHttpRoutes()).toEqual([
+      expect([...bridgedRoutes.values()]).toMatchObject([
         {
           moduleId: 'mod-webhooks',
           method: 'POST',
@@ -474,7 +463,6 @@ describe('ModuleRegistry expanded ModuleContext ABI', () => {
           requiredScopes: ['session:write'],
         },
       ]);
-      expect(bridgedRoutes.size).toBe(3);
 
       // Static route matches with normalized trailing slash and query string stripped
       const staticMatch = registry.matchHttpRoute('post', '/api/mod-webhooks/github/?delivery=1');
@@ -532,7 +520,6 @@ describe('ModuleRegistry expanded ModuleContext ABI', () => {
 
       // Unregister cleans up all routes and bridge entries
       await registry.unregister('mod-webhooks');
-      expect(registry.listHttpRoutes()).toEqual([]);
       expect(registry.matchHttpRoute('POST', '/api/mod-webhooks/github')).toBeUndefined();
       expect(bridgedRoutes.size).toBe(0);
     } finally {
@@ -721,9 +708,7 @@ describe('ModuleRegistry expanded ModuleContext ABI', () => {
       expect(registry.has('mod-all-primitives')).toBe(false);
       expect(registry.listMethods()).toEqual([]);
       expect(tools.size).toBe(0);
-      expect(registry.listOutboxKinds()).toEqual([]);
       expect(outbox.size).toBe(0);
-      expect(registry.listHttpRoutes()).toEqual([]);
       expect(registry.matchHttpRoute('GET', '/api/all/status')).toBeUndefined();
       expect(routes.size).toBe(0);
 
@@ -800,8 +785,7 @@ describe('ModuleRegistry expanded ModuleContext ABI', () => {
 
       expect(mod2Disposed).toBe(true);
       expect(registry.listManifests()).toEqual([]);
-      expect(registry.listHttpRoutes()).toEqual([]);
-      expect(registry.listOutboxKinds()).toEqual([]);
+      expect(registry.matchHttpRoute('GET', '/api/one')).toBeUndefined();
 
       sink.commit([
         {

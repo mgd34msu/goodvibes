@@ -10,6 +10,7 @@ export {
   type EventSinkDiagnostics,
   type EventSinkOptions,
   type EventSubscriber,
+  type IfUndone,
   type ExternalProtocolRunKind,
   type ExternalProtocolRunRecord,
   type ExternalProtocolRunStatus,
@@ -184,4 +185,4 @@ export { clearWaiting, waitingFolder } from './disk-spill-queue.ts';
 export { TableReads, type ReadApart } from './background-table-reads.ts';
 export { searchedWords, type IndexedTexts } from './word-index.ts';
 export { WebSocketOutbox, type BackpressureSocketLike } from './ws-outbox.ts';
-export { encodeWebSocketMessage, sweepStaleWebSocketOutboxes, WebSocketMessageAssembler } from './ws-transport.ts';
+export { sweepStaleWebSocketOutboxes, WebSocketMessageAssembler } from './ws-transport.ts';

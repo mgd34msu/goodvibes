@@ -3,9 +3,16 @@ import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { AttachmentRecord } from '@goodvibes/contracts';
 import { attachedImages, type DriverAttachedSize } from '@goodvibes/driver-core';
 
+/** How many pages each attached PDF has. One that is missing goes only by its path. */
+export type PdfPageCounts = ReadonlyMap<AttachmentRecord, number>;
+
+/** Opens a PDF to count its pages. Fails when it cannot be opened. */
+export type CountPdfPages = (bytes: Uint8Array, signal?: AbortSignal) => Promise<number>;
+
 export interface ClaudePrompt {
   readonly text: string;
   readonly attachments?: readonly AttachmentRecord[] | undefined;
+  readonly pdfPages?: PdfPageCounts | undefined;
 }
 
 type PromptContent = SDKUserMessage['message']['content'];
@@ -83,12 +90,27 @@ export class ClaudeAttachmentBudget {
   }
 }
 
+/** The pages of the attached PDFs, to be known before `claudePromptContent` is asked. `signal`: the message goes nowhere any more. */
+export async function pdfPagesOf(attachments: readonly AttachmentRecord[] | undefined, count: CountPdfPages | undefined, signal: AbortSignal): Promise<PdfPageCounts> {
+  const pages = new Map<AttachmentRecord, number>();
+  for (const attachment of attachments ?? []) {
+    const { dataBase64, mimeType } = attachment;
+    if (!dataBase64 || mimeType.split(';', 1)[0]?.trim().toLowerCase() !== 'application/pdf') continue;
+    const bytes = Buffer.from(dataBase64, 'base64');
+    if (bytes.length > MAX_PDF_BYTES) continue;
+    const said = pdfPageCount(bytes);
+    const counted = said === 'packed' ? await count?.(bytes, signal).catch(() => undefined) : said;
+    if (counted !== undefined) pages.set(attachment, counted);
+  }
+  return pages;
+}
+
 export function claudePromptContent(prompt: ClaudePrompt, budget: ClaudeAttachmentBudget): PromptContent {
-  const { text, attachments = [] } = prompt;
+  const { text, attachments = [], pdfPages } = prompt;
   budget.addText(text);
   // Pictures first: Claude can read a document from its file, and a picture less well.
   const pictures = attachments.map((attachment) => pictureBlock(attachment, budget));
-  const blocks = attachments.flatMap((attachment, i) => pictures[i] ?? documentBlock(attachment, budget) ?? []);
+  const blocks = attachments.flatMap((attachment, i) => pictures[i] ?? documentBlock(attachment, pdfPages?.get(attachment), budget) ?? []);
   if (blocks.length === 0) return text;
   return [...blocks, ...(text ? [{ type: 'text' as const, text }] : [])];
 }
@@ -100,20 +122,16 @@ function pictureBlock(attachment: AttachmentRecord, budget: ClaudeAttachmentBudg
   return { type: 'image', source: { type: 'base64', media_type: type, data: picture.dataBase64 } };
 }
 
-function documentBlock(attachment: AttachmentRecord, budget: ClaudeAttachmentBudget): AttachedBlock | undefined {
-  const { dataBase64: data, mimeType } = attachment;
-  if (!data || mimeType.split(';', 1)[0]?.trim().toLowerCase() !== 'application/pdf') return undefined;
-  const bytes = Buffer.from(data, 'base64');
-  const pages = bytes.length <= MAX_PDF_BYTES ? pdfPageCount(bytes) : undefined;
-  if (pages === undefined || !budget.add(data.length, pages)) return undefined;
+function documentBlock({ dataBase64: data }: AttachmentRecord, pages: number | undefined, budget: ClaudeAttachmentBudget): AttachedBlock | undefined {
+  if (!data || pages === undefined || !budget.add(data.length, pages)) return undefined;
   return { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data } };
 }
 
 const MAX_PDF_WORD = 64;
 const PDF_SPACE: ReadonlySet<number> = new Set(Buffer.from('\0\t\n\f\r ', 'latin1'));
 const PDF_DELIMITER: ReadonlySet<number> = new Set(Buffer.from('()<>[]{}/%', 'latin1'));
-/** With one of these the pages cannot be counted without unpacking, decrypting or merging the file. */
-const PDF_NOT_PLAIN: ReadonlySet<string> = new Set(['/ObjStm', '/XRef', '/Encrypt', '/Prev']);
+/** With one of these the pages cannot be counted without unpacking or merging the file. */
+const PDF_PACKED: ReadonlySet<string> = new Set(['/ObjStm', '/XRef', '/Prev']);
 
 const OPEN = 0x28;
 const CLOSE = 0x29;
@@ -195,7 +213,7 @@ class PdfWords {
     if (this.at - start > MAX_PDF_WORD) return this.broken();
     const word = this.bytes.toString('latin1', start, this.at);
     // A name can spell each of its letters as a number.
-    if (word.startsWith('/') && word.includes('#')) return this.broken();
+    if (word.startsWith('/')) return word.replace(/#([0-9a-f]{2})/gi, (_, code: string) => String.fromCharCode(Number.parseInt(code, 16)));
     if (word === 'stream') {
       const end = this.bytes.indexOf('endstream', this.at, 'latin1');
       if (end < 0) return this.broken();
@@ -205,37 +223,48 @@ class PdfWords {
   }
 }
 
-/** How many pages a PDF has, when its page tree can be read as it stands. */
-export function pdfPageCount(bytes: Buffer): number | undefined {
+/**
+ * How many pages a PDF has, when its page tree can be read as it stands, and `packed` when it has to be opened for that.
+ * Undefined for a file that the service refuses, as it does every encrypted one: with it in the conversation, nothing else would get through either.
+ */
+export function pdfPageCount(bytes: Buffer): number | 'packed' | undefined {
   const end = bytes.lastIndexOf('%%EOF');
   if (bytes.toString('latin1', 0, 5) !== '%PDF-' || end < 0 || end < bytes.length - 1_024) return undefined;
   const words = new PdfWords(bytes);
   const kinds = new Set<string>();
   let pages = 0;
   let largestCount = 0;
+  let isPacked = false;
+  let isOdd = false;
   let word = words.next();
   while (word !== '') {
-    if (PDF_NOT_PLAIN.has(word)) return undefined;
+    if (word === '/Encrypt') return undefined;
+    isPacked ||= PDF_PACKED.has(word);
     if (word === '/Type') {
       word = words.next();
-      if (!word.startsWith('/')) return undefined;
+      isOdd ||= !word.startsWith('/');
       kinds.add(word);
       if (word === '/Page') pages += 1;
-      // The kind can be one of those that end the counting.
+      // The kind can be one that is packed.
       continue;
     }
-    if (word === '/Kids' && words.next() !== '[') return undefined;
+    if (word === '/Kids') {
+      word = words.next();
+      isOdd ||= word !== '[';
+      continue;
+    }
     if (word === '/Count') {
       const counted = words.next();
-      if (!/^[+-]?\d+$/u.test(counted)) return undefined;
-      largestCount = Math.max(largestCount, Number(counted));
+      isOdd ||= !/^[+-]?\d+$/u.test(counted);
+      largestCount = Math.max(largestCount, Number(counted) || 0);
       word = words.next();
       // Two numbers in a row refer to an object that holds the count.
-      if (/^\d+$/u.test(word)) return undefined;
+      isOdd ||= /^\d+$/u.test(word);
       continue;
     }
     word = words.next();
   }
-  const isWhole = !words.isBroken && kinds.has('/Catalog') && kinds.has('/Pages');
-  return isWhole && pages > 0 && pages === largestCount ? pages : undefined;
+  if (words.isBroken) return undefined;
+  if (isPacked) return 'packed';
+  return !isOdd && kinds.has('/Catalog') && kinds.has('/Pages') && pages > 0 && pages === largestCount ? pages : undefined;
 }

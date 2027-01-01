@@ -11,7 +11,7 @@ import { runSchemaMigrations } from '@goodvibes/kernel';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
-  assertSafeServiceBaseUrl, CloudAddressError, isAtHome, isCloudMetadataHost, MAX_LIST_PAGE_BYTES, pinnedHttpRequestAnyAddress, readBoundedJsonStrict, requestUntilSilent, resolveSafePublicDestination, resolveSafeServiceDestination, type DnsLookupFn, type ResolvedDestination,
+  assertSafeServiceBaseUrl, CloudAddressError, isAtHome, isCloudMetadataHost, isStorageError, MAX_LIST_PAGE_BYTES, NEXT_TRY_MS, pinnedHttpRequestAnyAddress, readBoundedJsonStrict, requestUntilSilent, resolveSafePublicDestination, resolveSafeServiceDestination, StoreWhenPossible, type DnsLookupFn, type ResolvedDestination,
 } from '@goodvibes/sandbox';
 import { registerChannelsAbiHandlers } from './abi-routes.ts';
 export { MOD_CHANNELS_OWNED_TABLES } from './abi-routes.ts';
@@ -609,6 +609,8 @@ export class ChannelManager implements MessageTaker {
   private disposed = false;
   /** Nothing is on its way any more, and nothing more is kept. */
   private isClosed = false;
+  /** Notes that hold up no message when they can't be stored. */
+  private readonly notes = new StoreWhenPossible('Noting what went through your channels', () => this.isClosed);
   private readonly slackSockets = new Map<string, SlackSocketModeClient>();
   private readonly discordGateways = new Map<string, DiscordGatewayClient>();
   private readonly ntfySubscribers = new Map<string, NtfySubscriber>();
@@ -750,6 +752,18 @@ export class ChannelManager implements MessageTaker {
     return this.lookupVaultSecret(key) ?? this.lookupEnvSecret(key);
   }
 
+  /** Does this, and again as long as nothing can be stored on this computer and `isWanted`. */
+  private async onceStored<T>(work: () => Promise<T>, isWanted: () => boolean): Promise<T> {
+    for (;;) {
+      try {
+        return await work();
+      } catch (err) {
+        if (!isStorageError(err) || this.disposed || !isWanted()) throw err;
+        await pause(NEXT_TRY_MS, [this.end.signal]);
+      }
+    }
+  }
+
   private async resolveExternalRefOrThrow(key: string, candidate: string): Promise<string> {
     const isUrlKey = URL_SECRET_KEYS.has(key);
     if (!isUnresolvedSecretRef(candidate, isUrlKey)) return candidate;
@@ -861,19 +875,28 @@ export class ChannelManager implements MessageTaker {
 
   /** A try to reach a channel has failed. When that lasts, the user is told in another one. */
   private noteFailure({ id, label }: Pick<ChannelProfile, 'id' | 'label'>, reason: string, how?: FailedTry): void {
-    const fault = this.health.recordFailure(id, reason, how);
-    if (!fault || this.telling.has(id)) return;
-    const { tries, lastError } = fault;
-    this.telling.add(id);
-    void this.tellElsewhere(id, `The channel "${label}" doesn't work${tries === 1 ? ':' : ` after ${tries} tries. The last time:`} ${asSentence(lastError)}`).then((isTold) => {
-      const now = isTold && !this.disposed ? this.health.get(id) : null;
-      if (now?.healthy === false) this.health.noteTold(id);
-      else if (now) this.tellWorksAgain(id, label);
-    }).catch(() => {}).finally(() => { this.telling.delete(id); });
+    const at = Date.now();
+    this.notes.keep(() => {
+      const fault = this.health.recordFailure(id, reason, how, at);
+      if (!fault || this.telling.has(id)) return;
+      const { tries, lastError } = fault;
+      this.telling.add(id);
+      void this.tellElsewhere(id, `The channel "${label}" doesn't work${tries === 1 ? ':' : ` after ${tries} tries. The last time:`} ${asSentence(lastError)}`).then((isTold) => {
+        if (!isTold) return;
+        this.notes.keep(() => {
+          const now = this.health.get(id);
+          if (now?.healthy === false) this.health.noteTold(id);
+          else if (now) this.tellWorksAgain(id, label);
+        });
+      }).catch(() => {}).finally(() => { this.telling.delete(id); });
+    });
   }
 
   private noteSuccess({ id, label }: Pick<ChannelProfile, 'id' | 'label'>): void {
-    if (this.health.recordSuccess(id)) this.tellWorksAgain(id, label);
+    const at = Date.now();
+    this.notes.keep(() => {
+      if (this.health.recordSuccess(id, at)) this.tellWorksAgain(id, label);
+    });
   }
 
   private tellWorksAgain(id: string, label: string): void {
@@ -1642,7 +1665,7 @@ export class ChannelManager implements MessageTaker {
       if (withPerson !== undefined) this.knowChat(withPerson, slackChannel);
     }
     const id = channelId ?? this.channelAt(place)?.id;
-    if (id !== undefined && event === 'message' && !this.heard.of(id).hearsAll) this.heard.keep(id, { hearsAll: true });
+    if (id !== undefined && event === 'message' && !this.heard.of(id).hearsAll) this.notes.keep(() => this.heard.keep(id, { hearsAll: true }));
     const pass = (): Promise<ChannelInboundMessage | boolean> => {
       const hand = (content: string): Promise<ChannelInboundMessage | boolean> => this.pass({ ...rest, content, place }, id);
       const said = this.slackNames.read(rest.content);
@@ -1679,7 +1702,7 @@ export class ChannelManager implements MessageTaker {
       seenUpTo: () => heard.of(id).seenUpTo,
       keepSeenUpTo: (seenUpTo) => heard.keep(id, { seenUpTo }),
       listenedUntil: () => heard.of(id).listenedUntil,
-      keepListenedUntil: (listenedUntil) => heard.keep(id, { listenedUntil }),
+      keepListenedUntil: (listenedUntil) => this.notes.keep(() => heard.keep(id, { listenedUntil })),
       repliesMissing: () => heard.of(id).repliesMissing,
       keepRepliesMissing: (repliesMissing) => heard.keep(id, { repliesMissing }),
       take: (message, position) => this.pass({ ...message, ...about(position), sessionId }, id),
@@ -1803,10 +1826,10 @@ export class ChannelManager implements MessageTaker {
   /** It stays among the waiting ones until its session has it; the rejection says that GoodVibes ends before that. */
   private handOver(waitingId: number, record: ChannelInboundMessage): void {
     const { onInboundMessage } = this.options ?? {};
-    void (async () => onInboundMessage?.(record))().then(() => {
-      this.waiting.remove(waitingId);
-      this.tellLeftOut(record.channelId);
-    }).catch(() => {});
+    void this.onceStored(async () => onInboundMessage?.(record), () => this.waiting.has(waitingId)).then(() => {
+      this.notes.keep(() => this.waiting.remove(waitingId));
+      this.notes.keep(() => this.tellLeftOut(record.channelId));
+    }, () => {});
   }
 
   /**
@@ -3256,15 +3279,17 @@ export class ChannelManager implements MessageTaker {
         if (arrived.has(ev.id) || (before.time === time && before.ids?.includes(ev.id))) return;
         arrived.add(ev.id);
         const cameAt = around(Date.now());
-        inOrder = inOrder.then(() => settle(ev, cameAt)).then(() => true, isDroppedInbound).then((isSettled) => {
+        inOrder = inOrder.then(() => this.onceStored(() => settle(ev, cameAt), isListening)).then(() => true, isDroppedInbound).then((isSettled) => {
           arrived.delete(ev.id);
           // What could not be taken before GoodVibes ended is fetched again at the next start, and what follows it too.
           isBehind ||= !isSettled || this.disposed;
           if (isBehind || !isListening()) return;
-          const last = heard.of(channelId);
-          if (last.time === undefined || last.time < time) heard.keep(channelId, { time, ids: [ev.id] });
-          else if (last.time === time) heard.keep(channelId, { time, ids: [...last.ids ?? [], ev.id] });
-          if (arrived.size === 0) this.tellLeftOut(channelId);
+          this.notes.keep(() => {
+            const last = heard.of(channelId);
+            if (last.time === undefined || last.time < time) heard.keep(channelId, { time, ids: [ev.id] });
+            else if (last.time === time) heard.keep(channelId, { time, ids: [...last.ids ?? [], ev.id] });
+          });
+          if (arrived.size === 0) this.notes.keep(() => this.tellLeftOut(channelId));
         });
       },
     };
@@ -3458,8 +3483,10 @@ export class ChannelManager implements MessageTaker {
   private noteSent({ id: channelId, kind, target }: ChannelProfile, messageId: string): void {
     const place = placeOf(kind, target, this.telegramBotId);
     // Also of a channel that isn't listened to, as none is when GoodVibes is ending: a message whose answer got lost is looked for among them.
-    if (place !== undefined || this.disposed) this.dedup.claim(`${channelId}:${messageId}`);
-    if (place !== undefined && !this.disposed) this.noteTaken({ place, id: messageId });
+    this.notes.keep(() => {
+      if (place !== undefined || this.disposed) this.dedup.claim(`${channelId}:${messageId}`);
+      if (place !== undefined && !this.disposed) this.noteTaken({ place, id: messageId });
+    });
   }
 
   private async sendText(channelId: string, text: string, opts: SendOptions): Promise<Delivery> {
@@ -3597,7 +3624,8 @@ export class ChannelManager implements MessageTaker {
               return sentOf(resp, TELEGRAM_STATUSES);
             }
             const sent = TelegramSentSchema.safeParse(await resp.json().catch(() => undefined)).data?.result;
-            if (sent?.chat) this.knowChat(profile.id, String(sent.chat.id));
+            const inChat = sent?.chat?.id;
+            if (inChat !== undefined) this.notes.keep(() => this.knowChat(profile.id, String(inChat)));
             const number = sent?.message_id;
             if (number === undefined) return withoutNumber(() => telegram.isThere(message, id, from));
             // It has arrived, whatever comes of the rest.
@@ -3628,7 +3656,7 @@ export class ChannelManager implements MessageTaker {
           if (!resp.ok) return sentOf(resp);
           const { ok, error, ts, channel: chat } = SlackSaidSchema.catch({}).parse(await readBoundedJsonStrict(resp, 64 * 1024, service));
           if (ok) {
-            if (chat !== undefined) this.knowChat(profile.id, chat, ts);
+            if (chat !== undefined) this.notes.keep(() => this.knowChat(profile.id, chat, ts));
             if (ts !== undefined) this.noteSent(this.readableProfile(profile.id) ?? profile, slackMessageId(chat ?? channel, { ts })!);
             return {};
           }

@@ -7,6 +7,7 @@ import {
   orAborted,
   ProgramRefusalError,
   StoredMessages,
+  titleByRequest,
   writtenAt,
   type AddedMessages,
   type StoredConversation,
@@ -112,7 +113,7 @@ function listed(session: Json): ProgramConversation | undefined {
   const lastUsedAt = time(session['lastActivityAt']) ?? time(session['updatedAt']);
   return {
     id,
-    title: titleOf(session) || titleFrom(words(session['firstUserPrompt']) ?? ''),
+    title: titleOf(session) || titleByRequest(words(session['firstUserPrompt']) ?? ''),
     cwd,
     ...(lastUsedAt === undefined ? {} : { lastUsedAt }),
   };

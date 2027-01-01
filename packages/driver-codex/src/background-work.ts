@@ -99,7 +99,7 @@ export class CodexRunningWork {
 
   list(): readonly DriverBackgroundWork[] {
     return [
-      ...[...this.commands].map(([id, { label }]): DriverBackgroundWork => ({ id, kind: 'shell', label })),
+      ...[...this.commands].map(([id, { label }]): DriverBackgroundWork => ({ id, kind: 'shell', label, command: this.shell.textOf(id) })),
       ...[...this.busyHelpers.keys()].map((id): DriverBackgroundWork => ({
         id,
         kind: 'subagent',

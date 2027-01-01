@@ -6,7 +6,7 @@ import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { onceAfterImport } from '@goodvibes/kernel';
 import { redactLocalText } from '@goodvibes/redaction';
-import { unrefTimer } from '@goodvibes/sandbox';
+import { isStorageError, NEXT_TRY_MS, regularJob, StoreWhenPossible, unrefTimer } from '@goodvibes/sandbox';
 import {
   DEFAULT_VAPID_SUBJECT, dispatchApnsNotification, dispatchFcmNotification, encryptWebPushPayload, isPushPlatform, isValidVapidSubject,
   signVapidJwt, validatePushEndpoint, type NativePushSecretStorePort,
@@ -97,6 +97,8 @@ const NO_MORE_THERE = 'This device takes no notifications any more. Switch them 
 
 const PLACES = 'SELECT id, device_id, endpoint, p256dh, auth, platform, device_token, topic, vapid_key FROM mod_push_subscriptions';
 
+const keyOf = ({ id, subscription_id: placeId }: WaitingRow): string => `${id}\0${placeId}`;
+
 /** A place that could not be told lately. */
 interface Holdup {
   /** How many tries in a row. */
@@ -114,6 +116,10 @@ export class PushNotifier {
   private readonly quietUntil = new Map<string, number>();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private isResumed = false;
+  /** What has become of notifications. */
+  private readonly later = new StoreWhenPossible('Storing what has become of a notification to your devices', () => this.ending.signal.aborted);
+  /** Notifications that wait only in memory so far. */
+  private readonly unstored = new Set<string>();
 
   constructor(private readonly db: Database, private readonly deps: PushNotifierDeps) {
     // Where the backup comes from, they may have been sent long ago.
@@ -130,11 +136,13 @@ export class PushNotifier {
   resume(): void {
     if (this.ending.signal.aborted) return;
     this.isResumed = true;
-    // One shows whether the others get through.
-    for (const { id } of this.db.query<{ id: string }, []>('SELECT DISTINCT subscription_id AS id FROM mod_waiting_pushes').all()) {
-      if (!this.holdups.has(id)) this.holdups.set(id, { count: 0, until: 0 });
-    }
-    this.tryDue();
+    this.later.keep(() => {
+      // One shows whether the others get through.
+      for (const { id } of this.db.query<{ id: string }, []>('SELECT DISTINCT subscription_id AS id FROM mod_waiting_pushes').all()) {
+        if (!this.holdups.has(id)) this.holdups.set(id, { count: 0, until: 0 });
+      }
+      this.tryDue();
+    });
   }
 
   /** One try at every place of the device. Throws when it reached none of them and one refused it. */
@@ -148,9 +156,9 @@ export class PushNotifier {
       return undefined;
     })));
     const reached = places.filter((_, at) => outcomes[at] === 'arrived');
-    if (reached.length > 0 && !this.ending.signal.aborted) {
-      for (const { id } of reached) this.goOnAt(id);
-      this.tryDue();
+    if (reached.length > 0) {
+      for (const { id } of reached) this.later.keep(() => this.goOnAt(id));
+      this.later.keep(() => this.tryDue());
     }
     if (reached.length === 0 && errors[0] !== undefined) throw new Error(errors[0]);
     return { sent: reached.length };
@@ -163,19 +171,36 @@ export class PushNotifier {
     if (places.length === 0) return 0;
     const id = randomUUID().replaceAll('-', '');
     const now = this.deps.now();
-    this.db.transaction(() => {
-      this.db.query('DELETE FROM mod_waiting_pushes WHERE device_id = ? AND about = ?').run(deviceId, about);
-      const insert = this.db.query(`INSERT INTO mod_waiting_pushes
-        (id, subscription_id, device_id, title, body, data_json, about, scopes_json, created_at, not_before) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-      for (const place of places) {
-        insert.run(id, place.id, deviceId, title.trim(), body, data ? JSON.stringify(data) : null, about, JSON.stringify(scopes), now, this.quietUntil.get(place.id) ?? 0);
-      }
-    })();
-    for (const place of places) {
-      const row = (this.quietUntil.get(place.id) ?? 0) > now ? undefined : this.rowOf(id, place.id);
-      if (row) void this.tryOne(row);
-    }
-    this.wakeLater();
+    const rows = places.map((place): WaitingRow => ({
+      id,
+      subscription_id: place.id,
+      device_id: deviceId,
+      title: title.trim(),
+      body,
+      data_json: data ? JSON.stringify(data) : null,
+      about,
+      scopes_json: JSON.stringify(scopes),
+      created_at: now,
+      not_before: this.quietUntil.get(place.id) ?? 0,
+      attempts: 0,
+      last_error: null,
+      is_told: 0,
+    }));
+    // The device is told also while nothing can be stored here.
+    this.unstored.add(id);
+    this.later.keep(() => {
+      this.db.transaction(() => {
+        this.db.query('DELETE FROM mod_waiting_pushes WHERE device_id = ? AND about = ?').run(deviceId, about);
+        const insert = this.db.query(`INSERT INTO mod_waiting_pushes
+          (id, subscription_id, device_id, title, body, data_json, about, scopes_json, created_at, not_before) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+        for (const row of rows) {
+          insert.run(id, row.subscription_id, deviceId, row.title, body, row.data_json, about, row.scopes_json, now, row.not_before);
+        }
+      })();
+      this.unstored.delete(id);
+    });
+    for (const row of rows) if (row.not_before <= now) void this.tryOne(row);
+    this.later.keep(() => this.wakeLater());
     return places.length;
   }
 
@@ -275,10 +300,12 @@ export class PushNotifier {
   }
 
   private forget({ id }: Place): 'gone' {
-    this.db.query('DELETE FROM mod_push_subscriptions WHERE id = ?').run(id);
-    this.holdups.delete(id);
-    this.quietUntil.delete(id);
-    this.deps.onPlacesChanged();
+    this.later.keep(() => {
+      this.db.query('DELETE FROM mod_push_subscriptions WHERE id = ?').run(id);
+      this.holdups.delete(id);
+      this.quietUntil.delete(id);
+      this.deps.onPlacesChanged();
+    });
     return 'gone';
   }
 
@@ -291,35 +318,49 @@ export class PushNotifier {
   }
 
   private async tryOne(row: WaitingRow): Promise<void> {
-    const { id, subscription_id: placeId, device_id: deviceId } = row;
-    const key = `${id}\0${placeId}`;
+    const key = keyOf(row);
     if (this.underWay.has(key)) return;
-    const place = this.db.query<Place, [string]>(`${PLACES} WHERE id = ?`).get(placeId);
-    if (!place) return this.drop(row);
     this.underWay.add(key);
+    this.settle(row, await this.bring(row));
+    this.later.keep(() => this.tryDue());
+  }
+
+  /** Stores what has become of one. Until that is done it counts as under way, so that the device isn't told the same once more. */
+  private settle(row: WaitingRow, steps: ReadonlyArray<() => void>): void {
+    const key = keyOf(row);
+    this.underWay.add(key);
+    for (const step of steps) this.later.keep(step);
+    this.later.keep(() => { this.underWay.delete(key); });
+  }
+
+  /** One try. Gives back what there is to store about how that went. */
+  private async bring(row: WaitingRow): Promise<ReadonlyArray<() => void>> {
+    const { id, subscription_id: placeId, device_id: deviceId } = row;
     try {
+      const place = this.db.query<Place, [string]>(`${PLACES} WHERE id = ?`).get(placeId);
+      if (!place) return [() => this.drop(row)];
       const outcome = await this.sendTo(place, { title: row.title, body: row.body, data: row.data_json ? JSON.parse(row.data_json) as PushMessage['data'] : undefined }, {
         id,
         lastsMs: row.created_at + PUSH_LASTS_MS - this.deps.now(),
-        isWanted: () => this.has(place) && this.rowOf(id, placeId) !== null,
+        isWanted: () => this.has(place) && (this.unstored.has(id) || this.rowOf(id, placeId) !== null),
       });
-      if (this.ending.signal.aborted) return;
-      this.drop(row);
       if (outcome === 'arrived') {
-        this.db.query('UPDATE mod_waiting_pushes SET is_told = 1 WHERE id = ? AND device_id = ?').run(id, deviceId);
-        this.goOnAt(placeId);
-        this.deps.onArrived?.({ about: row.about });
-      } else if (outcome === 'gone' && this.placesOf(deviceId).length === 0) {
-        this.giveUp(row, NO_MORE_THERE, row.attempts + 1);
+        return [
+          () => this.drop(row),
+          () => { this.db.query('UPDATE mod_waiting_pushes SET is_told = 1 WHERE id = ? AND device_id = ?').run(id, deviceId); },
+          () => this.goOnAt(placeId),
+          () => this.deps.onArrived?.({ about: row.about }),
+        ];
       }
+      return [
+        () => this.drop(row),
+        () => { if (outcome === 'gone' && this.placesOf(deviceId).length === 0) this.giveUp(row, NO_MORE_THERE, row.attempts + 1); },
+      ];
     } catch (err) {
-      if (this.ending.signal.aborted) return;
-      if (err instanceof PushLaterError) return this.holdUp(row, err);
-      this.drop(row);
-      this.giveUp(row, this.wordsOf(err), row.attempts + 1);
-    } finally {
-      this.underWay.delete(key);
-      this.tryDue();
+      const reason = this.wordsOf(err);
+      if (err instanceof PushLaterError) return [this.holdUp(row, err, reason)];
+      if (isStorageError(err)) return [this.holdUp(row, { isAway: false }, reason)];
+      return [() => this.drop(row), () => this.giveUp(row, reason, row.attempts + 1)];
     }
   }
 
@@ -330,8 +371,8 @@ export class PushNotifier {
     this.db.query('UPDATE mod_waiting_pushes SET not_before = 0 WHERE subscription_id = ?').run(placeId);
   }
 
-  /** The next try at a place that could not be told now. The others for it wait along. */
-  private holdUp(row: WaitingRow, err: PushLaterError): void {
+  /** The next try at a place that could not be told now. The others for it wait along. Gives back how that is stored. */
+  private holdUp(row: WaitingRow, err: Pick<PushLaterError, 'isAway' | 'waitMs'>, reason: string): () => void {
     const { id, subscription_id: placeId } = row;
     const now = this.deps.now();
     const before = this.holdups.get(placeId);
@@ -341,10 +382,10 @@ export class PushNotifier {
     const until = now + Math.max(err.waitMs ?? 0, err.isAway ? Math.min(pause, AWAY_PAUSE_MS) : pause);
     this.holdups.set(placeId, { count, until });
     if (err.waitMs !== undefined) this.quietUntil.set(placeId, until);
-    this.db.transaction(() => {
-      this.db.query('UPDATE mod_waiting_pushes SET not_before = ?, last_error = ? WHERE subscription_id = ?').run(until, this.wordsOf(err), placeId);
+    return this.db.transaction(() => {
+      this.db.query('UPDATE mod_waiting_pushes SET not_before = ?, last_error = ? WHERE subscription_id = ?').run(until, reason, placeId);
       this.db.query('UPDATE mod_waiting_pushes SET attempts = attempts + 1 WHERE id = ? AND subscription_id = ?').run(id, placeId);
-    })();
+    });
   }
 
   private giveUp(row: WaitingRow, reason: string, attempts: number): void {
@@ -365,24 +406,29 @@ export class PushNotifier {
 
   /** Tries what is due, one at a time where the last one did not get through. */
   private tryDue(): void {
-    if (!this.isResumed || this.ending.signal.aborted) return;
+    if (!this.isResumed || this.ending.signal.aborted || this.tryAllDue()) return;
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.tryDue(), NEXT_TRY_MS);
+    unrefTimer(this.timer);
+  }
+
+  private readonly tryAllDue = regularJob('Bringing notifications to your devices', () => {
     const now = this.deps.now();
     const due = this.db.query<WaitingRow, [number]>('SELECT * FROM mod_waiting_pushes WHERE not_before <= ? ORDER BY created_at, rowid').all(now);
     const isBusy = (placeId: string): boolean => [...this.underWay].some((key) => key.endsWith(`\0${placeId}`));
     for (const row of due) {
-      const { id, subscription_id: placeId } = row;
-      if (this.underWay.has(`${id}\0${placeId}`)) continue;
+      const { subscription_id: placeId, last_error: reason } = row;
+      if (this.underWay.has(keyOf(row))) continue;
       if (now - row.created_at >= PUSH_LASTS_MS) {
-        this.drop(row);
-        if (row.last_error !== null && !row.is_told) this.giveUp(row, row.last_error, row.attempts);
+        this.settle(row, [() => this.drop(row), () => { if (reason !== null && !row.is_told) this.giveUp(row, reason, row.attempts); }]);
         continue;
       }
       if (this.holdups.has(placeId) && isBusy(placeId)) continue;
       if (this.isWorthIt(row)) void this.tryOne(row);
-      else this.drop(row);
+      else this.settle(row, [() => this.drop(row)]);
     }
     this.wakeLater();
-  }
+  });
 
   /** What is due already waits for one that is under way, and goes on when that has ended. */
   private wakeLater(): void {

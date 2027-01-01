@@ -111,7 +111,7 @@ describe('mod-owner-profile', () => {
       const mockCtx: ModuleContext = {
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       };
       await mod.setup(mockCtx);
 
@@ -201,7 +201,7 @@ describe('mod-owner-profile', () => {
       await mod.setup({
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: (tool) => { tools.push(tool); },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       // Trusted owner session can update profile and add notes
@@ -355,7 +355,7 @@ describe('mod-owner-profile', () => {
       await mod.setup({
         registerRpc: (spec) => { risks.set(spec.method, spec.riskClass); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
       expect(risks.get('owner.anonymize')).toBe('admin');
       await mod.dispose?.();
@@ -441,7 +441,7 @@ describe('mod-owner-profile', () => {
         registerRpc: (spec) => {
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       await rpcs.get('owner.update')!({
@@ -515,7 +515,7 @@ describe('mod-owner-profile', () => {
       await mod.setup({
         registerRpc: (spec) => { risks.set(spec.method, spec.riskClass); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
       expect(risks.get('owner.notes.classify')).toBe('admin');
       for (const [method, riskClass] of risks.entries()) {

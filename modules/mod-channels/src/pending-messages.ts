@@ -29,6 +29,10 @@ export class WaitingMessages {
     return Number(lastInsertRowid);
   }
 
+  has(id: number): boolean {
+    return this.db.query('SELECT 1 FROM mod_channel_waiting_messages WHERE id = ?').get(id) !== null;
+  }
+
   remove(id: number): void {
     this.db.query('DELETE FROM mod_channel_waiting_messages WHERE id = ?').run(id);
   }

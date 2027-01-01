@@ -51,16 +51,32 @@ function detectRequestedOutput(
   return fallback;
 }
 
+/** With the damage, what tells how many there were can be gone too. */
+const lostCount = (rowsFailed: number, isLossKnown: boolean): string =>
+  isLossKnown ? String(rowsFailed) : rowsFailed > 0 ? `at least ${rowsFailed}` : 'an unknown number';
+
+function whatIsPutTogether({ projectsBack, projectsWithoutFolder, chatsBack, chatsInLastProject, messagesJoined }: SalvageReport['putTogether']): string[] {
+  return [
+    ...(projectsBack > 0 ? [`  Projects:       ${projectsBack} ${projectsBack === 1 ? 'was' : 'were'} gone from the list and ${projectsBack === 1 ? 'is' : 'are'} back`] : []),
+    ...(projectsWithoutFolder > 0 ? [`                  ${projectsWithoutFolder} of them as "Recovered project", as the name and the folder are lost`] : []),
+    ...(chatsBack > 0 ? [`  Chats:          ${chatsBack} ${chatsBack === 1 ? 'was' : 'were'} gone from the list and ${chatsBack === 1 ? 'is' : 'are'} back, maybe under another name`] : []),
+    ...(chatsInLastProject > 0 ? [`                  ${chatsInLastProject} of them in the project used last, as it is not known where they belong`] : []),
+    ...(messagesJoined > 0 ? [`  Messages:       ${messagesJoined} came after a lost one and now ${messagesJoined === 1 ? 'comes' : 'come'} after the one before it`] : []),
+  ];
+}
+
 function formatSalvageReportText(report: SalvageReport): string {
   const wasUnderWay = report.settledSessions + report.settledMessages + report.settledApprovals + report.outboxQuarantined > 0;
+  const withLoss = report.tables.filter(({ rowsFailed, isLossKnown }) => rowsFailed > 0 || !isLossKnown);
   return [
     `The database is repaired: ${sanitizeDisplayText(report.dbPath)}`,
     `  Check:          ${report.integrityCheck === 'ok' ? 'in order' : sanitizeDisplayText(report.integrityCheck)}`,
-    `  Entries:        ${report.totalRowsCopied} saved, ${report.totalRowsFailed} lost`,
-    ...report.tables.filter(({ rowsFailed }) => rowsFailed > 0)
-      .map(({ table, rowsFailed }) => `                  ${rowsFailed} of the lost ones in ${sanitizeDisplayText(table)}`),
+    `  Entries:        ${report.totalRowsCopied} saved, ${lostCount(report.totalRowsFailed, report.isLossKnown)} lost`,
+    ...withLoss.map(({ table, rowsFailed, isLossKnown }) => `                  ${lostCount(rowsFailed, isLossKnown)} of them in ${sanitizeDisplayText(table)}`),
     ...(report.foreignKeyViolations > 0 ? [`                  ${report.foreignKeyViolations} of the saved ones belong to a lost one`] : []),
+    ...whatIsPutTogether(report.putTogether),
     `  Damaged files:  kept as ${[report.corruptBackupPath, ...report.preservedSidecars].map(sanitizeDisplayText).join(', ')}`,
+    ...(withLoss.length > 0 ? ['                  What is lost may still be in them.'] : []),
     ...(wasUnderWay ? ['  What was at work or still to be sent does not go on by itself, and says so where you see it.'] : []),
     ...report.warnings.map((warning) => `  Warning:        ${sanitizeDisplayText(warning)}`),
     '',

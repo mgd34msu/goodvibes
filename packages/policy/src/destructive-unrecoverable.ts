@@ -12,7 +12,6 @@ import {
   SQL_SCRIPT_INCLUDE_RE,
   SQLITE_READ_DOT_RE,
   SQLITE_TWO_ARG_VALUE_FLAGS,
-  stripSqlCommentsBothModes,
   stripSqlCommentsVariants,
 } from './db-client-flags.ts';
 import { normalizeCandidatePath } from './product-reach.ts';
@@ -101,16 +100,6 @@ function normalizeDbArgTokenVariants(token: string): readonly string[] {
     return stripSqlCommentsVariants(val).map((v) => `${prefix}${v}`);
   }
   return stripSqlCommentsVariants(token);
-}
-
-export function normalizeSqlForUnrecoverableCheck(sql: string): string {
-  // Unwrap MySQL/MariaDB executable conditional comments (`/*!50000 ... */`, `/*M!100000 ... */`)
-  // and strip flat, backtick/bracket, and nested SQL comments cleanly.
-  const variants = stripSqlCommentsVariants(sql);
-  for (const variant of variants) {
-    if (UNRECOVERABLE_DB_RE.test(variant)) return variant;
-  }
-  return stripSqlCommentsBothModes(sql).flat;
 }
 
 export function splitGitSubcommandOptions(

@@ -132,6 +132,7 @@ import { folderInWorktree } from './project-places.ts';
 import { removeUnheldFiles } from './seen-files.ts';
 import type { SessionWaits } from './session-waits.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
+import { projectInstructions } from './project-instructions.ts';
 import { isSameFolder, projectFolderOf, projectOfFolder } from './work-project.ts';
 import { instructionsHash, knownPosition, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
 import { aboutOwnTools, isForOwnTool, labelOfOwnCall, type UseOwnTool } from './own-tools.ts';
@@ -1385,6 +1386,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         DELETE_BY_FULL_PATH,
       ].join('\n'),
     ])];
+    if (driverId === 'native' && !isNonOwner) {
+      const attached = sessionId ? daemon.execution?.getSessionWorkspaceContext(sessionId)?.additionalWorkspaceRoots ?? [] : [];
+      parts.push(await projectInstructions(sink, [cwd, ...attached], window));
+    }
     const disclosure = 'open';
     const profile = isNonOwner ? undefined : live.ownerProfileStore;
     // Never bulk-inject closed-tier identity/contact PII (displayName, email, phone) into turn system prompts.

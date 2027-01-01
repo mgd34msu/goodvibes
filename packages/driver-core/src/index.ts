@@ -49,7 +49,7 @@ export { displayPath } from './tool-display.ts';
 export { plannedChange, textOfFile, withPlainLineEnds, type PlannedEdit } from './planned-change.ts';
 export { usableChoice, type DriverChoice, type UsableChoice } from './model-choice.ts';
 export { chosenValue, findOption, offeredEffort, thinkingLevels, thinkingOption, type ModelOption, type OptionValue } from '@goodvibes/contracts';
-export { limitResetText, usedUpUntil } from './limit-reset-text.ts';
+export { limitReachedText, limitResetText, usedUpLimit } from './limit-reset-text.ts';
 export { AskedProgram, ProgramRefusalError } from './json-rpc-program.ts';
 export { describeTaskList, readTaskList, showTaskList } from './task-list.ts';
 export {

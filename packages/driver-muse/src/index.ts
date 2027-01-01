@@ -71,7 +71,7 @@ import { addedIn, hasGoneOn, newTurnId, recordOf } from './external-turns.ts';
 import {
   checkMuseStatus,
   isMuseUsageLimitFailure,
-  museUsageLimitResetAt,
+  museLimitError,
   museUsageToLimits,
   museModels,
   probeMuseModels,
@@ -99,8 +99,6 @@ export { buildMuseServeArgs } from './session-helpers.ts';
 export {
   checkMuseStatus,
   isMuseUsageLimitFailure,
-  MUSE_LATEST_DATE_MS,
-  museUsageLimitResetAt,
   museUsageToLimits,
   parseMuseVersion,
   probeMuseModels,
@@ -316,8 +314,7 @@ function museCardState(approvalId: string, params: Record<string, unknown>): str
  * - Sends the permission profile and approval mode of the session's level
  * - Supports `session/resume` with `sessionNotFound` fallback to `session/start`
  * - Answers the `approval/requested` notice with `approval/decide` and one of its `availableChoices`
- * - Tracks `session/tokenUsage`, `item/started`/`item/updated`/`item/completed` revisions, `usage/changed`,
- *   and 429 reset timestamps (`museUsageLimitResetAt`).
+ * - Tracks `session/tokenUsage`, `item/started`/`item/updated`/`item/completed` revisions and `usage/changed`
  */
 export class MuseAgentDriver implements AgentDriver {
   readonly id = 'muse' as const;
@@ -1578,11 +1575,7 @@ export class MuseAgentDriver implements AgentDriver {
         if (status === 'failed' || status === 'error') {
           const rawErr = params['error'] ?? turnObj['error'];
           const errObj = asRecord(rawErr);
-          const quotaObj = asRecord(errObj?.['quota']);
-          const rawQuotaResetMs = quotaObj?.['resetsAtMs'];
-          const quotaResetMs = typeof rawQuotaResetMs === 'number' && Number.isFinite(rawQuotaResetMs) && rawQuotaResetMs > 0
-            ? Math.min(rawQuotaResetMs < 1e12 ? rawQuotaResetMs * 1000 : rawQuotaResetMs, 8.64e15)
-            : undefined;
+          const quota = asRecord(errObj?.['quota']);
           const rawErrText = typeof rawErr === 'string'
             ? rawErr
             : typeof errObj?.['message'] === 'string'
@@ -1591,21 +1584,9 @@ export class MuseAgentDriver implements AgentDriver {
                 ? params['reason']
                 : 'Muse turn failed';
           const errText = sanitizeDriverErrorText(rawErrText);
-          if (isMuseUsageLimitFailure(rawErrText) || quotaResetMs !== undefined) {
-            const resetAt = quotaResetMs ?? museUsageLimitResetAt(this.lastUsage);
-            let resetIso: string | undefined;
-            if (typeof resetAt === 'number' && Number.isFinite(resetAt) && resetAt > 0 && resetAt <= 8.64e15) {
-              try {
-                resetIso = new Date(resetAt).toISOString();
-              } catch {
-                resetIso = undefined;
-              }
-            }
-            const resetHint = resetIso ? ` (resets at ${resetIso})` : '';
-            settle(() => { turn.reject(new Error(`Muse quota limit reached${resetHint}: ${errText}`)); });
-          } else {
-            settle(() => { turn.reject(new Error(errText)); });
-          }
+          const isLimit = isMuseUsageLimitFailure(rawErrText) || Number(quota?.['resetsAtMs']) > 0;
+          const error = isLimit ? museLimitError(errText, quota, this.lastUsage) : new Error(errText);
+          settle(() => { turn.reject(error); });
         } else {
           settle(() => {
             turn.resolve({

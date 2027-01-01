@@ -27,6 +27,7 @@ import {
   isListedModel,
   isRateLimitOrQuotaError,
   lastWordsRead,
+  limitReachedText,
   limitResetText,
   lostWorkNote,
   MAX_KEPT_TURNS,
@@ -43,6 +44,7 @@ import {
   SteerNotPossibleError,
   SteerNotSentError,
   STOPPED_ON_FAILURE_NOTE,
+  usedUpLimit,
   withAdded,
   type AddedMessages,
   type AddedTurn,
@@ -1879,11 +1881,11 @@ export class ClaudeConversation implements DriverSession {
     const reported = errors.length > 0 ? errors.map(String).join('; ') : text(said) ?? (isTypedLimit ? 'rate_limit' : 'Claude turn error');
     const reason = sanitizeDriverErrorText(reported);
     const isLimit = isTypedLimit || isRateLimitOrQuotaError(reported);
-    // Claude's own words can name the time already.
-    const reset = isLimit && !/\breset/iu.test(reason)
-      ? limitResetText([...this.reachedLimits.values()].filter((at) => at !== undefined).sort().at(-1))
-      : '';
-    this.settle(turn, new Error(`${isLimit ? 'Claude rate/quota limit reached: ' : ''}${reset ? `${reason.replace(/\.$/u, '')}.${reset}` : reason}`));
+    // Claude's own words can name the limit and the time already.
+    const limit = /\breset/iu.test(reason)
+      ? undefined
+      : usedUpLimit([...this.reachedLimits].map(([label, resetsAt]) => ({ label, usedPct: 100, resetsAt })));
+    this.settle(turn, new Error(isLimit ? `Claude rate/quota limit reached: ${limitReachedText(reason, limit)}` : reason));
   }
 
   private settle(turn: Turn, result: DriverTurnResult | Error): void {

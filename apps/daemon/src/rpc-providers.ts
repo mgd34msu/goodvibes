@@ -692,7 +692,7 @@ export function registerProviderRpcs(
       headers: z.record(z.string(), z.string()).optional(),
       env: z.record(z.string(), z.string()).optional(),
       key: z.object({
-        value: z.string().describe('The key, or a reference to one, such as op://…'),
+        value: z.string().optional().describe('The key, or a reference to one, such as op://…; without it the saved key is sent in the header named here'),
         header: z.string().optional().describe('The header it is sent in; without one it is sent as "Authorization: Bearer …"'),
       }).nullable().optional().describe('Key for an address; null removes it. The other headers stay'),
       variables: z.record(z.string(), z.object({

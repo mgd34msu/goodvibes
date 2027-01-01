@@ -167,7 +167,7 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
           'goodvibes mcp change <id> [options] [address | command...]',
           'Options stand before the command; everything after its first word belongs to it.',
           '  --key[=<key>]              Key for an address. Without the value you are asked for it. References such as op://… work too',
-          '  --header <name>            Header the key is sent in, instead of "Authorization: Bearer …"',
+          '  --header <name>            Header the key is sent in, instead of "Authorization: Bearer …". With `change` and without --key it is for the saved key',
           '  --no-key                   Remove the key',
           '  --secret <NAME[=value]>    Environment variable of a local program that is never shown again',
           '  --env <NAME=value>         Environment variable of a local program that is no secret',

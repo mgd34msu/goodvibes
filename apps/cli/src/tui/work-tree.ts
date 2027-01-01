@@ -21,7 +21,7 @@ import { paintToolBody, type PaintedBody, type ToolBody } from './code-rows.ts';
 import { isRowGroup, type RowGroup } from './row-group.ts';
 import type { SyntaxHighlighter } from './syntax-highlighter.ts';
 import { DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS, type TuiThemeTokens } from './themes.ts';
-import { countOf, formatCost, type ResultPart, type ToolGroup } from './tool-words.ts';
+import { countOf, formatCost, type ResultPart, type ToolGroup } from '@goodvibes/client-runtime/tool-words';
 import type { Place } from './transcript-rows.ts';
 import {
   drawColumnNames,

@@ -13,6 +13,8 @@ export interface ToolWords {
   readonly doing: string;
   /** Once it ended: "Read". */
   readonly done: string;
+  /** For one that waits for an answer, or was denied: "Write". */
+  readonly todo: string;
   readonly arg: string;
 }
 
@@ -26,63 +28,63 @@ export interface ResultPart {
 const MAX_RESULT_CHARS = 48;
 
 /** How a label begins, longest first, and the words for it. */
-const LABEL_WORDS: ReadonlyArray<readonly [prefix: string, doing: string, done: string]> = [
-  ['Starting background: ', 'Starting', 'Started'],
-  ['Searching web: ', 'Searching the web', 'Searched the web'],
-  ['Searching codebase: ', 'Searching', 'Searched'],
-  ['Undoing edit on ', 'Undoing edit', 'Undid edit'],
-  ['Generating image: ', 'Generating image', 'Generated image'],
-  ['Reading ', 'Reading', 'Read'],
-  ['Writing ', 'Writing', 'Wrote'],
-  ['Editing ', 'Editing', 'Edited'],
-  ['Undoing ', 'Undoing', 'Undid'],
-  ['Running ', 'Running', 'Ran'],
-  ['Finding ', 'Finding', 'Found'],
-  ['Searching ', 'Searching', 'Searched'],
-  ['Fetching ', 'Fetching', 'Fetched'],
-  ['Updating ', 'Updating', 'Updated'],
-  ['Building ', 'Building', 'Built'],
-  ['Checking ', 'Checking', 'Checked'],
-  ['Telling ', 'Telling', 'Told'],
-  ['Stopping ', 'Stopping', 'Stopped'],
-  ['Mapping ', 'Mapping', 'Mapped'],
-  ['Setting ', 'Setting', 'Set'],
-  ['Classifying ', 'Classifying', 'Classified'],
-  ['Opening ', 'Opening', 'Opened'],
-  ['Clicking ', 'Clicking', 'Clicked'],
-  ['Typing ', 'Typing', 'Typed'],
-  ['Asking you ', 'Asking you', 'Asked you'],
-  ['Codemode: ', 'Running code', 'Ran code'],
-  ['Python PTC: ', 'Running Python', 'Ran Python'],
-  ['REPL (javascript): ', 'Running JavaScript', 'Ran JavaScript'],
-  ['REPL (typescript): ', 'Running TypeScript', 'Ran TypeScript'],
-  ['REPL (python): ', 'Running Python', 'Ran Python'],
-  ['REPL (sql): ', 'Running SQL', 'Ran SQL'],
-  ['REPL (graphql): ', 'Checking GraphQL', 'Checked GraphQL'],
+const LABEL_WORDS: ReadonlyArray<readonly [prefix: string, doing: string, done: string, todo: string]> = [
+  ['Starting background: ', 'Starting', 'Started', 'Start'],
+  ['Searching web: ', 'Searching the web', 'Searched the web', 'Search the web'],
+  ['Searching codebase: ', 'Searching', 'Searched', 'Search'],
+  ['Undoing edit on ', 'Undoing edit', 'Undid edit', 'Undo edit'],
+  ['Generating image: ', 'Generating image', 'Generated image', 'Generate image'],
+  ['Reading ', 'Reading', 'Read', 'Read'],
+  ['Writing ', 'Writing', 'Wrote', 'Write'],
+  ['Editing ', 'Editing', 'Edited', 'Edit'],
+  ['Undoing ', 'Undoing', 'Undid', 'Undo'],
+  ['Running ', 'Running', 'Ran', 'Run'],
+  ['Finding ', 'Finding', 'Found', 'Find'],
+  ['Searching ', 'Searching', 'Searched', 'Search'],
+  ['Fetching ', 'Fetching', 'Fetched', 'Fetch'],
+  ['Updating ', 'Updating', 'Updated', 'Update'],
+  ['Building ', 'Building', 'Built', 'Build'],
+  ['Checking ', 'Checking', 'Checked', 'Check'],
+  ['Telling ', 'Telling', 'Told', 'Tell'],
+  ['Stopping ', 'Stopping', 'Stopped', 'Stop'],
+  ['Mapping ', 'Mapping', 'Mapped', 'Map'],
+  ['Setting ', 'Setting', 'Set', 'Set'],
+  ['Classifying ', 'Classifying', 'Classified', 'Classify'],
+  ['Opening ', 'Opening', 'Opened', 'Open'],
+  ['Clicking ', 'Clicking', 'Clicked', 'Click'],
+  ['Typing ', 'Typing', 'Typed', 'Type'],
+  ['Asking you ', 'Asking you', 'Asked you', 'Ask you'],
+  ['Codemode: ', 'Running code', 'Ran code', 'Run code'],
+  ['Python PTC: ', 'Running Python', 'Ran Python', 'Run Python'],
+  ['REPL (javascript): ', 'Running JavaScript', 'Ran JavaScript', 'Run JavaScript'],
+  ['REPL (typescript): ', 'Running TypeScript', 'Ran TypeScript', 'Run TypeScript'],
+  ['REPL (python): ', 'Running Python', 'Ran Python', 'Run Python'],
+  ['REPL (sql): ', 'Running SQL', 'Ran SQL', 'Run SQL'],
+  ['REPL (graphql): ', 'Checking GraphQL', 'Checked GraphQL', 'Check GraphQL'],
 ];
 
 /** Common tool names, spelled without `_`, `-` or capitals; the last word stands in when no argument is known. */
-const TOOL_WORDS: Readonly<Record<string, readonly [doing: string, done: string, what: string]>> = {
-  read: ['Reading', 'Read', 'a file'],
-  write: ['Writing', 'Wrote', 'a file'],
-  edit: ['Editing', 'Edited', 'a file'],
-  multiedit: ['Editing', 'Edited', 'a file'],
-  filechange: ['Editing', 'Edited', 'files'],
-  notebookedit: ['Editing', 'Edited', 'a notebook'],
-  bash: ['Running', 'Ran', 'a command'],
-  exec: ['Running', 'Ran', 'a command'],
-  execute: ['Running', 'Ran', 'a command'],
-  commandexecution: ['Running', 'Ran', 'a command'],
-  grep: ['Searching', 'Searched', 'the files'],
-  search: ['Searching', 'Searched', 'the files'],
-  glob: ['Finding', 'Found', 'files'],
-  fetch: ['Fetching', 'Fetched', 'a page'],
-  webfetch: ['Fetching', 'Fetched', 'a page'],
-  websearch: ['Searching', 'Searched', 'the web'],
-  task: ['Delegating', 'Delegated', 'a task'],
-  agent: ['Delegating', 'Delegated', 'a task'],
-  delegate: ['Delegating', 'Delegated', 'a task'],
-  todowrite: ['Updating', 'Updated', 'the plan'],
+const TOOL_WORDS: Readonly<Record<string, readonly [doing: string, done: string, todo: string, what: string]>> = {
+  read: ['Reading', 'Read', 'Read', 'a file'],
+  write: ['Writing', 'Wrote', 'Write', 'a file'],
+  edit: ['Editing', 'Edited', 'Edit', 'a file'],
+  multiedit: ['Editing', 'Edited', 'Edit', 'a file'],
+  filechange: ['Editing', 'Edited', 'Edit', 'files'],
+  notebookedit: ['Editing', 'Edited', 'Edit', 'a notebook'],
+  bash: ['Running', 'Ran', 'Run', 'a command'],
+  exec: ['Running', 'Ran', 'Run', 'a command'],
+  execute: ['Running', 'Ran', 'Run', 'a command'],
+  commandexecution: ['Running', 'Ran', 'Run', 'a command'],
+  grep: ['Searching', 'Searched', 'Search', 'the files'],
+  search: ['Searching', 'Searched', 'Search', 'the files'],
+  glob: ['Finding', 'Found', 'Find', 'files'],
+  fetch: ['Fetching', 'Fetched', 'Fetch', 'a page'],
+  webfetch: ['Fetching', 'Fetched', 'Fetch', 'a page'],
+  websearch: ['Searching', 'Searched', 'Search', 'the web'],
+  task: ['Delegating', 'Delegated', 'Delegate', 'a task'],
+  agent: ['Delegating', 'Delegated', 'Delegate', 'a task'],
+  delegate: ['Delegating', 'Delegated', 'Delegate', 'a task'],
+  todowrite: ['Updating', 'Updated', 'Update', 'the plan'],
 };
 
 const GROUPS: Readonly<Record<string, ToolGroup>> = {
@@ -105,15 +107,15 @@ export function toolGroup(toolName: string, label = ''): ToolGroup | undefined {
   return isBackgroundCheck(label) ? 'check' : GROUPS[toolKey(toolName)];
 }
 
-const WAITING = { doing: 'Waiting for', done: 'Waited for', arg: 'an agent' };
+const WAITING = { doing: 'Waiting for', done: 'Waited for', todo: 'Wait for', arg: 'an agent' };
 
 /** Labels that say what they do in a way of their own. */
 const WHOLE_LABELS: ReadonlyArray<readonly [label: RegExp, words: ToolWords]> = [
-  [/^Updating plan \(\d+ items\)$/, { doing: 'Updating', done: 'Updated', arg: 'the plan' }],
-  [/^Reading work plan$/, { doing: 'Reading', done: 'Read', arg: 'the plan' }],
-  [/^Background process: list$/, { doing: 'Listing', done: 'Listed', arg: 'background commands' }],
-  [/^Background process: output$/, { doing: 'Checking', done: 'Checked', arg: 'a background command' }],
-  [/^Background process: stop$/, { doing: 'Stopping', done: 'Stopped', arg: 'a background command' }],
+  [/^Updating plan \(\d+ items\)$/, { doing: 'Updating', done: 'Updated', todo: 'Update', arg: 'the plan' }],
+  [/^Reading work plan$/, { doing: 'Reading', done: 'Read', todo: 'Read', arg: 'the plan' }],
+  [/^Background process: list$/, { doing: 'Listing', done: 'Listed', todo: 'List', arg: 'background commands' }],
+  [/^Background process: output$/, { doing: 'Checking', done: 'Checked', todo: 'Check', arg: 'a background command' }],
+  [/^Background process: stop$/, { doing: 'Stopping', done: 'Stopped', todo: 'Stop', arg: 'a background command' }],
 ];
 
 export const startsInBackground = (label: string): boolean => label.trim().startsWith('Starting background: ');
@@ -123,16 +125,17 @@ export function describeTool(toolName: string, label: string): ToolWords {
   const whole = WHOLE_LABELS.find(([pattern]) => pattern.test(text));
   if (whole) return whole[1];
   if (isWaitForAgent(text)) return { ...WAITING, arg: agentNameIn(text) ?? WAITING.arg };
-  for (const [prefix, doing, done] of LABEL_WORDS) {
+  for (const [prefix, doing, done, todo] of LABEL_WORDS) {
     // The number of hunks is part of the result, not of what was edited.
-    if (text.startsWith(prefix)) return { doing, done, arg: text.slice(prefix.length).replace(/ \(\d+ hunks\)$/, '') };
+    if (text.startsWith(prefix)) return { doing, done, todo, arg: text.slice(prefix.length).replace(/ \(\d+ hunks\)$/, '') };
   }
+  const always = (says: string, arg: string): ToolWords => ({ doing: says, done: says, todo: says, arg });
   const mcp = /^MCP ([^:]+):(.+)$/.exec(text);
-  if (mcp) return { doing: spellOut(mcp[2]!), done: spellOut(mcp[2]!), arg: mcp[1]! };
+  if (mcp) return always(spellOut(mcp[2]!), mcp[1]!);
   const plugin = /^Plugin ([^:]+): (.+)$/.exec(text);
-  if (plugin) return { doing: spellOut(plugin[2]!), done: spellOut(plugin[2]!), arg: `Plugin ${plugin[1]!}` };
+  if (plugin) return always(spellOut(plugin[2]!), `Plugin ${plugin[1]!}`);
   // These labels are whole sentences already.
-  if (toolName === 'sandbox_warning' || toolName === 'wait' || /^(?:Invalid|Unknown|Blocked|Truncated) /.test(text)) return { doing: text, done: text, arg: '' };
+  if (toolName === 'sandbox_warning' || toolName === 'wait' || /^(?:Invalid|Unknown|Blocked|Truncated) /.test(text)) return always(text, '');
 
   // Some agents send no more than "Claude running Bash".
   const bare = /^(?:Claude running|OpenCode|Codex) (\S+)$/.exec(text)?.[1];
@@ -142,12 +145,20 @@ export function describeTool(toolName: string, label: string): ToolWords {
   if (!known) {
     const spelled = spellOut(name);
     const hasName = arg.toLowerCase().startsWith(`${spelled.toLowerCase()} `);
-    return { doing: spelled, done: spelled, arg: hasName ? arg.slice(spelled.length + 1) : arg };
+    return always(spelled, hasName ? arg.slice(spelled.length + 1) : arg);
   }
-  const [doing, done, what] = known;
+  const [doing, done, todo, what] = known;
   const lower = arg.toLowerCase();
   const said = [doing, done].find((w) => lower.startsWith(`${w.toLowerCase()} `));
-  return { doing, done, arg: said ? arg.slice(said.length + 1) : arg || what };
+  return { doing, done, todo, arg: said ? arg.slice(said.length + 1) : arg || what };
+}
+
+/** The row of a call as one line: its own words while it runs, then what it did, or would do for as long as it may not. */
+export function callLine(toolName: string, label: string, state: 'running' | 'over' | 'not begun'): string {
+  if (state === 'running') return label;
+  const { done, todo, arg } = describeTool(toolName, label);
+  const hunks = / \(\d+ hunks\)$/.exec(label)?.[0] ?? '';
+  return [state === 'over' ? done : todo, `${arg}${hunks}`].filter(Boolean).join(' ');
 }
 
 const group3 = (n: number): string => n.toLocaleString('en-US');
@@ -220,12 +231,12 @@ const COUNTED = /(?<![\d.,:/-])\d{4,}(?=(?: of \d+)? (?:bytes|chars|characters|c
 export function describeResult(
   toolName: string,
   arg: string,
-  status: 'done' | 'error' | 'cancelled' | 'cut off',
+  status: 'done' | 'error' | 'cancelled' | 'cut off' | 'denied',
   detail: string,
   error: string,
   output?: ToolOutputInfo,
 ): readonly ResultPart[] {
-  if (status === 'cancelled' || status === 'cut off') return [{ text: status, tone: 'plain' }];
+  if (status === 'cancelled' || status === 'cut off' || status === 'denied') return [{ text: status, tone: 'plain' }];
   // How an agent did is on its own row.
   if (status === 'done' && toolKey(toolName) === 'delegatewait') return [];
   // The id of a background command that was stopped says nothing.

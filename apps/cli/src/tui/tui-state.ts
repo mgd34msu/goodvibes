@@ -184,9 +184,9 @@ import { SyntaxHighlighter } from './syntax-highlighter.ts';
 import { isLongText, textGroups } from './text-pieces.ts';
 import { ansiWrap, getThemeTokens, type TuiThemePalette } from './themes.ts';
 import { linkBlock, selectTextRow, textRowBlock } from './tree-row.ts';
-import type { AgentWork, ReplyLook } from './reply-events.ts';
+import { waitingCall, type AgentWork, type ReplyLook } from './reply-events.ts';
 import type { TextOnItsWay } from './tool-outputs.ts';
-import { countOf } from './tool-words.ts';
+import { countOf } from '@goodvibes/client-runtime/tool-words';
 import { createTurnTree, forgetRows, paintTurnTree, updateTurnTree, type TurnTree, type TurnTreePaintContext } from './turn-tree.ts';
 import {
   detectLaneGlyphMode,
@@ -1843,6 +1843,7 @@ function refreshTrees(s: TuiSessionState): void {
       showThinking: s.showThinking,
       isPast: hasEnded(message) && i < lastAsked,
       programServers: st.programServers,
+      waiting: hasEnded(message) ? undefined : st.approvals.map(waitingCall).join(' '),
       workOf,
       agentsOf,
       ...(session.assistant ? { startedBy: s.assistant.name } : {}),

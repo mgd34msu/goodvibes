@@ -1,8 +1,8 @@
 import { formatElapsed, openAboutLabel } from '@goodvibes/client-runtime';
+import { countOf, type ResultPart, type ToolGroup } from '@goodvibes/client-runtime/tool-words';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import { createEmptyCell, mixHex, stringToLine, type Cell, type FoldedCode, type FullTable, type Line } from './cell-grid.ts';
 import type { TuiThemeTokens } from './themes.ts';
-import { countOf, type ResultPart, type ToolGroup } from './tool-words.ts';
 import { getDisplayWidth, truncateDisplay } from './width.ts';
 import type { LaneEvent, PaintedWorkTreeBlock } from './work-tree.ts';
 

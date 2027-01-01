@@ -76,7 +76,8 @@ export function codexItemOutcome(item: Record<string, unknown>): { readonly deta
 
 export function codexItemResult(item: Record<string, unknown>, cwd: string): DriverCallOutcome {
   const { status } = item;
-  return { status: status === 'failed' || status === 'declined' ? 'error' : 'done', ...codexItemOutcome(item), output: codexItemOutput(item, cwd) };
+  if (status === 'declined') return { status: 'cancelled', error: 'Denied.' };
+  return { status: status === 'failed' ? 'error' : 'done', ...codexItemOutcome(item), output: codexItemOutput(item, cwd) };
 }
 
 export const ENDED_WITH_CODEX = endedWithProgram('Codex');

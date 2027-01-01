@@ -97,6 +97,7 @@ export function updateTurnTree(tree: TurnTree, message: MessageRecord, look: Rep
   const last = tree.source;
   if (last && last.message === message && last.look.thinking === look.thinking && last.look.showThinking === look.showThinking
     && last.look.isPast === look.isPast && last.look.model === look.model && last.look.programServers === look.programServers && last.look.startedBy === look.startedBy
+    && last.look.waiting === look.waiting
     && (last.agentsBefore === undefined || last.agentsBefore === look.agentsOf?.(message.sessionId).length)
     && [...last.uses].every(([id, work]) => isSameWork(work, look.workOf(id)))) return;
   const { events, uses, missing, agentsBefore } = replyEvents(message, look, tree.cache);

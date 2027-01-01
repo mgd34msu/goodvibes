@@ -9,6 +9,7 @@ import {
   FolderInput,
   GitBranch,
   Globe,
+  CircleHelp,
   KeyRound,
   MessageSquare,
   PanelLeft,
@@ -181,6 +182,9 @@ function NameField({ text, takesFocus, onType, onSave, onLeave, onDrop }: {
 /** The longest two taps of a double tap are apart. */
 const DOUBLE_TAP_MS = 500;
 
+/** What the mark of a chat says in which a card is open. */
+const ANSWER_WANTED = 'Waits for your answer';
+
 const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionRowProps) {
   const {
     session: s,
@@ -253,7 +257,9 @@ const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionR
             <span className="gv-truncate">{s.title}</span>
             {isSecretWanted
               ? <span className="gv-session-waiting" title={SECRET_WANTED}><KeyRound size={11} role="img" aria-label={SECRET_WANTED} /></span>
-              : s.status === 'running' && <span className="gv-session-running-dot" title="Running" />}
+              : s.status === 'waiting_approval'
+                ? <span className="gv-session-waiting" title={ANSWER_WANTED}><CircleHelp size={11} role="img" aria-label={ANSWER_WANTED} /></span>
+                : s.status === 'running' && <span className="gv-session-running-dot" title="Running" />}
           </button>
           <div className="gv-session-hover-actions" role="group" aria-label={`Actions for ${s.title}`} onClickCapture={handleActionTap}>
             <button

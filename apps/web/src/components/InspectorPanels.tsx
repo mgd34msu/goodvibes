@@ -33,7 +33,7 @@ import {
 import { firstChars, isAtWork, isBranchName, mayCall, shortTitle, toBranchName, type DriverId, type FleetNodeRecord, type StageResult } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { resolveClientAuthToken } from '../lib/auth-token.ts';
-import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
+import { isPartlyStaged, listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
 import { closeDesktopPreviewWindow, followDesktopPreviewWindow, openDesktopPreviewWindow, openExternalUrl, revealInFileManager } from '../lib/desktop-actions.ts';
 import { isLoopbackHostName, isTauriDesktop, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import { useIsOnThisComputer } from '../lib/desktop-hosts.ts';
@@ -251,7 +251,8 @@ export function InspectorPanels(props: {
   const creatingWorktreeRef = useRef(false);
   const [newBranch, setNewBranch] = useTypedFor('typed.git.branch', activeCwd, '');
   const [commitMessage, setCommitMessage] = useTypedFor('typed.git.message', activeCwd, '');
-  const [stageAllOnCommit, setStageAllOnCommit] = usePlaceState('typed.git.all', true);
+  /** As the user has set it since the last commit. Until then it is on, unless some of the changes are staged and others not. */
+  const [chosenStageAll, setStageAllOnCommit] = usePlaceState<boolean | null>('typed.git.all', null);
   const [branchCompareOpen, setBranchCompareOpen] = usePlaceState('git.compare', false);
 
   // Multi-tab PTY terminal state
@@ -1161,7 +1162,7 @@ export function InspectorPanels(props: {
                   cwd={activeCwd}
                   message={commitMessage}
                   onMessage={setCommitMessage}
-                  stageAll={stageAllOnCommit}
+                  stageAll={chosenStageAll ?? !isPartlyStaged(gitStatus?.files ?? [])}
                   onStageAll={setStageAllOnCommit}
                   trustChanges={trustChanges}
                   onTrustFolder={isEverythingHere ? onTrustFolder : undefined}

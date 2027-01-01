@@ -39,6 +39,9 @@ const isConflicted = (s: GitFileState): boolean =>
 const isInIndex = (s: GitFileState): boolean => !isConflicted(s) && Boolean(s.indexStatus) && !/[ ?!]/.test(s.indexStatus!);
 const isInFolder = (s: GitFileState): boolean => isConflicted(s) || (Boolean(s.worktreeStatus) && s.worktreeStatus !== ' ');
 
+/** Whether some of the changes are staged and others are not. */
+export const isPartlyStaged = (files: readonly GitFileState[]): boolean => files.some(isInIndex) && files.some(isInFolder);
+
 function withoutLines(path: string, additions: number, deletions: number, text?: string): ParsedDiffFile {
   return { path, additions, deletions, lines: text ? [{ kind: 'meta', text }] : [], hunks: [] };
 }

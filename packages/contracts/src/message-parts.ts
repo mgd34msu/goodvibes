@@ -260,9 +260,18 @@ export function endWord(reply: Pick<MessageRecord, 'deliveryState' | 'isSteered'
   return isCutOff ? 'cut off' : 'cancelled';
 }
 
+/** How the reason of a call begins that was not allowed, in the words of GoodVibes and of the programs. */
+const DENIED = /^(?:You denied this\.|Denied\b|The user (?:denied|doesn't want to proceed))/;
+
+/** Whether a call never ran because it was not allowed. */
+export const wasDenied = ({ status, error }: Pick<ToolActivitySummary, 'status' | 'error'>): boolean =>
+  (status === 'cancelled' || status === 'error') && DENIED.test(error ?? '');
+
 /** The state of a call in the word beside it. Nobody has cancelled what was cut off, by itself or with its reply. */
-export const callWord = <S extends ToolActivitySummary['status']>(status: S, isCutOff: boolean | undefined): S | 'cut off' => (
-  status === 'cancelled' && isCutOff ? 'cut off' : status);
+export const callWord = <S extends ToolActivitySummary['status']>(
+  call: { readonly status: S; readonly error?: string | undefined },
+  isCutOff: boolean | undefined,
+): S | 'cut off' | 'denied' => (wasDenied(call) ? 'denied' : call.status === 'cancelled' && isCutOff ? 'cut off' : call.status);
 
 /** Up to 4.5.0 a look at an agent that was not done yet was kept as a failure, with this as its reason. */
 const NOT_DONE_YET = 'The agent still works.';

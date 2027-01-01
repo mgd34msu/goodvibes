@@ -26,6 +26,7 @@
     "./sandbox-html": "./src/sandbox-html.ts",
     "./speech-voices": "./src/speech-voices.ts",
     "./tailscale": "./src/tailscale.ts",
+    "./tool-words": "./src/tool-words.ts",
     "./turn-failure": "./src/turn-failure.ts",
     "./usage-activity": "./src/usage-activity.ts",
     "./usage-history": "./src/usage-history.ts",

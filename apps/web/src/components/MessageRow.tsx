@@ -14,10 +14,11 @@ import {
   Volume2,
 } from 'lucide-react';
 import { agentAtWork, beganAt, formatElapsed, progressText, workWord, type GoodVibesClient, type KnownAgent } from '@goodvibes/client-runtime';
+import { callLine } from '@goodvibes/client-runtime/tool-words';
 import { openStep, PROGRAM_NAMES, type AttachmentRecord, type FileInMessage, type MessageRecord, type OutputInMessage, type SessionNote, type ToolActivitySummary } from '@goodvibes/contracts';
 import { usesBrowser } from '@goodvibes/contracts/browser-view';
 import { sentParts } from '@goodvibes/contracts/message-files';
-import { agentNameIn, callIn, callWord, endWord, isWaitForAgent } from '@goodvibes/contracts/message-parts';
+import { agentNameIn, callIn, callWord, endWord, isWaitForAgent, wasDenied } from '@goodvibes/contracts/message-parts';
 import { useActiveClientStore, useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { safeCopyText } from '../lib/copy-text.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-kind.ts';
@@ -85,16 +86,21 @@ export interface ToolCallCardProps {
   readonly onNotify?: ((message: string, tone?: 'info' | 'success' | 'error') => void) | undefined;
   /** The agent it started or waited for, as long as that one is at work. */
   readonly agent?: KnownAgent | undefined;
+  /** The user has not answered yet whether it may run. */
+  readonly isWaiting?: boolean | undefined;
 }
 
-/** The row of a call that starts an agent or waits for one: it says how the agent is getting on. */
-function AgentCallCard({ store, sessionId, ...card }: ToolCallCardProps & { readonly store: ClientStore; readonly sessionId: string }) {
-  const agent = useClientStore(store, (state) => agentAtWork(state, sessionId, card.tool.label));
-  return <ToolCallCard {...card} sessionId={sessionId} agent={agent} />;
+/** The row of a call that runs, or that starts an agent or waits for one: it says what it waits for, and how the agent is getting on. */
+function LiveCallCard({ store, sessionId, ...card }: ToolCallCardProps & { readonly store: ClientStore; readonly sessionId: string }) {
+  const { callId, label, status } = card.tool;
+  const agent = useClientStore(store, (state) => (agentNameIn(label) === undefined ? undefined : agentAtWork(state, sessionId, label)));
+  const isWaiting = useClientStore(store, ({ approvals }) =>
+    status === 'running' && approvals.some((asked) => asked.callId === callId && asked.sessionId === sessionId));
+  return <ToolCallCard {...card} sessionId={sessionId} agent={agent} isWaiting={isWaiting} />;
 }
 
 export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps) {
-  const { tool, expanded, onToggle, client, sessionId, turnId, onNotify } = props;
+  const { tool, expanded, onToggle, client, sessionId, turnId, onNotify, isWaiting } = props;
   const openEnd = openStep(tool);
   // The row of a wait that was ended doesn't go on with its agent.
   const agent = openEnd ? undefined : props.agent;
@@ -137,13 +143,15 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
       >
         <span className="gv-tool-left">
           {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-          <span className={`gv-dot ${openEnd ? '' : status}`} />
-          <span className="gv-tool-label">{tool.label}</span>
+          <span className={`gv-dot ${openEnd || isWaiting ? '' : status}`} />
+          <span className="gv-tool-label">
+            {callLine(tool.toolName, tool.label, isWaiting || wasDenied(tool) ? 'not begun' : status === 'running' || openEnd ? 'running' : 'over')}
+          </span>
         </span>
         <span className="gv-tool-right">
           {durationMs !== null && <span>{formatElapsed(durationMs)}</span>}
-          {status === 'running' && <RunningTime client={client} since={agent ? beganAt(agent) : tool.startedAt} />}
-          <span className="gv-pill" title={awayOn && `It works on ${awayOn}, which can't be reached now`}>{work ?? openEnd ?? callWord(tool.status, tool.isCutOff ?? props.isCutOff)}</span>
+          {status === 'running' && !isWaiting && <RunningTime client={client} since={agent ? beganAt(agent) : tool.startedAt} />}
+          <span className="gv-pill" title={awayOn && `It works on ${awayOn}, which can't be reached now`}>{isWaiting ? 'waits for you' : work ?? openEnd ?? callWord(tool, tool.isCutOff ?? props.isCutOff)}</span>
         </span>
       </button>
       {tool.status === 'running' && tool.progress && <div className="gv-tool-progress">{progressText(tool)}</div>}
@@ -492,8 +500,8 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
           };
           return (
             <Fragment key={item.key}>
-              {store && agentNameIn(item.tool.label) !== undefined
-                ? <AgentCallCard {...card} store={store} />
+              {store && (item.tool.status === 'running' || item.tool.page || agentNameIn(item.tool.label) !== undefined)
+                ? <LiveCallCard {...card} store={store} />
                 : <ToolCallCard {...card} />}
               {item === lastInBrowser && <ShowBrowser message={m} />}
             </Fragment>

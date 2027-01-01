@@ -41,7 +41,7 @@ import {
 } from '../modals.ts';
 import { loadChangedFiles } from '../git-changes.ts';
 import { mcpFormAfter, mcpPlaceAfter, type McpForm } from '../mcp-form.ts';
-import { describeTool } from '../tool-words.ts';
+import { describeTool } from '@goodvibes/client-runtime/tool-words';
 import type { ListedWorkflow } from '../modals/inspectors.ts';
 import { dayOrTime, oneLine } from '../modals/mail.ts';
 import { failure, type doneNotice } from '../modals/notice.ts';

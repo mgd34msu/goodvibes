@@ -13,7 +13,7 @@ export function* chatAsMarkdown(
       : m.happened ? 'WHAT HAPPENED' : m.unasked ? 'THE ASSISTANT BY ITSELF' : m.role.toUpperCase()}`, '');
     if (m.thinking) lines.push('<details><summary>Thinking</summary>', '', yield* clean(m.thinking), '', '</details>', '');
     lines.push(yield* clean(m.content), '');
-    for (const t of m.tools ?? []) lines.push(`- **${yield* clean(t.toolName)}** (${callWord(callIn(m, t).status, t.isCutOff ?? m.isCutOff)}): ${yield* clean(t.label)}`);
+    for (const t of m.tools ?? []) lines.push(`- **${yield* clean(t.toolName)}** (${callWord(callIn(m, t), t.isCutOff ?? m.isCutOff)}): ${yield* clean(t.label)}`);
     if (m.tools?.length) lines.push('');
     yield;
   }

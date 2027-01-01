@@ -5,6 +5,7 @@ import {
   agentOfCall,
   callIn,
   callWord,
+  wasDenied,
   describeToolOutput,
   diffOutput,
   endWord,
@@ -42,7 +43,7 @@ import {
   startsInBackground,
   toolGroup,
   type ResultPart,
-} from './tool-words.ts';
+} from '@goodvibes/client-runtime/tool-words';
 import type { BeadStatus, LaneEvent, RowFacts } from './work-tree.ts';
 
 /**
@@ -82,12 +83,17 @@ export interface ReplyLook {
   readonly isPast: boolean;
   /** What came of the sign-ins that MCP servers of the programs need. */
   readonly programServers?: readonly ProgramServer[] | undefined;
+  /** The calls that wait for the user's answer, each with its session: `waitingCall`. */
+  readonly waiting?: string | undefined;
   readonly workOf: (sessionId: string) => AgentWork | undefined;
   /** The agents a session has started, first those at work and then the newest. */
   readonly agentsOf?: ((sessionId: string) => ReadonlyArray<{ readonly id: string; readonly title: string }>) | undefined;
   /** Who has started what no reply has, when that isn't the user: the assistant, whose agents can be on another machine. */
   readonly startedBy?: string | undefined;
 }
+
+/** How a call stands in `ReplyLook.waiting`. */
+export const waitingCall = ({ sessionId, callId }: { readonly sessionId: string; readonly callId: string }): string => `${sessionId}:${callId}`;
 
 export interface ReplyEvents {
   readonly events: readonly LaneEvent[];
@@ -157,6 +163,8 @@ export function toolBead(
   from?: { readonly sessionId: string; readonly turnId: string },
   /** So was the reply it belongs to. */
   isCutOff?: boolean,
+  /** The user has not answered yet whether it may run. */
+  isWaiting?: boolean,
 ): Bead {
   const detail = replaceInlineDataImages(tool.detail ?? '', tool.label);
   const error = replaceInlineDataImages(tool.error ?? '', tool.label);
@@ -180,10 +188,10 @@ export function toolBead(
     : group === 'read' && info.kind === 'code' ? info.lines : resultCount(group, detail);
   const openEnd = tool.status === 'done' && startsInBackground(tool.label) ? 'in the background' : openStep(tool);
   const changed = changeParts(info.added ?? 0, info.removed ?? 0);
-  const said = tool.status === 'running' ? (tool.progress ? [{ text: progressText(tool), tone: 'live' } as const] : undefined)
+  const said = isWaiting ? [{ text: 'waits for you', tone: 'live' } as const] : tool.status === 'running' ? (tool.progress ? [{ text: progressText(tool), tone: 'live' } as const] : undefined)
     : openEnd ? [{ text: openEnd, tone: 'plain' } as const]
       : tool.status === 'done' && changed.length > 0 ? changed
-        : describeResult(tool.toolName, words.arg, callWord(tool.status, tool.isCutOff ?? isCutOff), detail, error, tool.output);
+        : describeResult(tool.toolName, words.arg, callWord({ status: tool.status, error }, tool.isCutOff ?? isCutOff), detail, error, tool.output);
   const result = tool.page && ended
     ? [...said ?? [], { text: `${said?.length ? ' · ' : ''}has a page in the web app`, tone: 'plain' } as const]
     : said;
@@ -191,11 +199,11 @@ export function toolBead(
     kind: 'bead',
     id: `tool:${tool.callId}`,
     lane,
-    tool: words.done,
+    tool: isWaiting || wasDenied(tool) ? words.todo : words.done,
     doing: words.doing,
     ...(arg ? { arg } : {}),
     // A command that ran and said no is a warning; a call that could not be made is a failure.
-    status: openEnd === 'in the background' ? 'bg' : openEnd ? 'waiting' : failed && failedExit(detail) ? 'warn' : BEAD_STATUS[tool.status],
+    status: openEnd === 'in the background' ? 'bg' : openEnd || isWaiting ? 'waiting' : failed && failedExit(detail) ? 'warn' : BEAD_STATUS[tool.status],
     startedAt: tool.startedAt,
     ...(result ? { result } : {}),
     ...(group ? { group } : {}),
@@ -345,6 +353,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
     const tools = new Map((message.tools ?? []).map((t) => [t.callId, t]));
     const from = message.turnId ? { sessionId: message.sessionId, turnId: message.turnId } : undefined;
     const files = filesByCall(message, lane, cache);
+    const waiting = new Set(look.waiting?.split(' '));
     const writeFiles = (call: string): void => {
       out.push(...files.get(call) ?? []);
       files.delete(call);
@@ -434,7 +443,8 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
           out.push(cache.bead(tool, `${lane}:${JSON.stringify(known)}`, () => serverBead(tool, server, lane, known)));
           return;
         }
-        const bead = cache.bead(tool, `${lane}:${isOver}:${message.isCutOff}`, () => toolBead(callIn(message, tool), lane, from, message.isCutOff));
+        const isWaiting = tool.status === 'running' && !isOver && waiting.has(waitingCall({ sessionId: message.sessionId, callId: tool.callId }));
+        const bead = cache.bead(tool, `${lane}:${isOver}:${message.isCutOff}:${isWaiting}`, () => toolBead(callIn(message, tool), lane, from, message.isCutOff, isWaiting));
         out.push(bead);
         writeFiles(filesOfCall(tool.callId));
         if (tool.status !== 'done') return;

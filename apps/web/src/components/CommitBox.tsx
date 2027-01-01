@@ -12,7 +12,8 @@ export function CommitBox({ client, cwd, message, onMessage, stageAll, onStageAl
   readonly message: string;
   readonly onMessage: Dispatch<SetStateAction<string>>;
   readonly stageAll: boolean;
-  readonly onStageAll: (stageAll: boolean) => void;
+  /** Nothing leaves it to what is staged. */
+  readonly onStageAll: (stageAll: boolean | null) => void;
   /** Goes up when the user has decided about a folder. */
   readonly trustChanges: number;
   readonly onTrustFolder?: ((folder: string) => Promise<void>) | undefined;
@@ -54,6 +55,7 @@ export function CommitBox({ client, cwd, message, onMessage, stageAll, onStageAl
       return;
     }
     onMessage((now) => (now.trim() === text ? '' : now));
+    onStageAll(null);
     onNotify(commitDoneLine(ended.result), ended.result.afterwards ? 'info' : 'success');
   };
 

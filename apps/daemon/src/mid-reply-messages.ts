@@ -202,7 +202,8 @@ export class IntoReplies {
     const prompt = happened ? [...first, ready.text].join('\n\n') : withNotes(first, ready.text);
     let storedAs: string | undefined;
     const store = (): string => {
-      storedAs ??= this.store({ sessionId, messageId, goesOnWith, happened, content: written, attachments });
+      // The chat shows what the user wrote, as with a message of its own, and not what the hooks made of it.
+      storedAs ??= this.store({ sessionId, messageId, goesOnWith, happened, content, attachments });
       return storedAs;
     };
     const giveTo = async (agent: DriverSession): Promise<void> => {

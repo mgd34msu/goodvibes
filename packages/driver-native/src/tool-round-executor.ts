@@ -340,12 +340,13 @@ export async function executeToolCallRound(
       preparedCalls.push({ kind: 'ready', callId: call.id, tool, data: parsed.data, desc, startedAt, unknownParamHints: repaired.unknownParamHints });
     }
 
-    // Wave-planned parallel execution for read-only & non-overlapping write tool calls
+    // Wave-planned parallel execution for read-only calls, here or on the network, & non-overlapping write tool calls
     const lanes = preparedCalls.map((item) =>
       item.kind === 'error'
         ? toolCallLane({ argumentError: item.errMsg, cwd })
         : toolCallLane({
             riskClass: item.tool.riskClass,
+            isRepeatable: item.tool.isRepeatable,
             targetPaths: item.desc.targetPaths,
             cwd,
           }),
@@ -572,6 +573,7 @@ export async function executeToolCallRound(
                 }
                 effectiveLane = toolCallLane({
                   riskClass: tool.riskClass,
+                  isRepeatable: tool.isRepeatable,
                   targetPaths: effectiveDesc.targetPaths,
                   cwd,
                 });

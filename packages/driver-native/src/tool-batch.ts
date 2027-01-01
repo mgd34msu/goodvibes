@@ -10,22 +10,26 @@ export const DEFAULT_MAX_PARALLEL_TOOL_CALLS = 8;
 
 export type ToolLane =
   | { readonly kind: 'alone' }
+  /** It only reads what lies on other computers. */
+  | { readonly kind: 'elsewhere' }
   | { readonly kind: 'read'; readonly paths: readonly string[] | undefined }
   | { readonly kind: 'write'; readonly paths: readonly string[] };
 
 export interface ToolLaneInput {
   readonly riskClass?: RiskClass | undefined;
+  readonly isRepeatable?: boolean | undefined;
   readonly targetPaths?: readonly string[] | undefined;
   readonly argumentError?: string | undefined;
   readonly cwd: string;
 }
 
-/** Classify a tool call into `'read'`, `'write'`, or `'alone'` for safe wave scheduling. */
+/** Classify a tool call into `'read'`, `'elsewhere'`, `'write'`, or `'alone'` for safe wave scheduling. */
 export function toolCallLane(input: ToolLaneInput): ToolLane {
   if (input.argumentError !== undefined) {
     return { kind: 'read', paths: [] };
   }
   if (!input.riskClass) return { kind: 'alone' };
+  if (input.riskClass === 'network' && input.isRepeatable) return { kind: 'elsewhere' };
   if (input.riskClass === 'exec' || input.riskClass === 'network' || input.riskClass === 'admin') {
     return { kind: 'alone' };
   }
@@ -50,16 +54,9 @@ export function anyPathOverlap(a: readonly string[], b: readonly string[]): bool
 
 export function lanesConflict(a: ToolLane, b: ToolLane): boolean {
   if (a.kind === 'alone' || b.kind === 'alone') return true;
+  if (a.kind === 'elsewhere' || b.kind === 'elsewhere') return false;
   if (a.kind === 'read' && b.kind === 'read') return false;
-  if (a.kind === 'read' && b.kind === 'write') {
-    if (a.paths === undefined) return true;
-    return anyPathOverlap(a.paths, b.paths);
-  }
-  if (a.kind === 'write' && b.kind === 'read') {
-    if (b.paths === undefined) return true;
-    return anyPathOverlap(a.paths, b.paths);
-  }
-  return anyPathOverlap((a as { readonly paths: readonly string[] }).paths, (b as { readonly paths: readonly string[] }).paths);
+  return a.paths === undefined || b.paths === undefined || anyPathOverlap(a.paths, b.paths);
 }
 
 interface OpenWave {
@@ -98,6 +95,11 @@ export function planToolBatch(lanes: readonly ToolLane[]): number[][] {
         written: lane.kind === 'write' ? [...lane.paths] : [],
         readUnknown: lane.kind === 'read' && lane.paths === undefined,
       };
+      continue;
+    }
+
+    if (lane.kind === 'elsewhere') {
+      open.indices.push(i);
       continue;
     }
 

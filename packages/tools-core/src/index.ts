@@ -387,7 +387,10 @@ export type ToolExposure = 'direct' | 'codemode';
 export interface CoreToolDefinition<TInput = unknown> {
   readonly name: string;
   readonly riskClass: RiskClass;
-  /** A call that a restart cut off can simply be made again. Every tool of the class `read` counts as one. */
+  /**
+   * A call that a restart cut off can simply be made again. Every tool of the class `read` counts as one. One of the class
+   * `network` changes nothing then, and works beside other calls.
+   */
   readonly isRepeatable?: boolean | undefined;
   readonly description: string;
   readonly inputSchema: z.ZodType<TInput>;

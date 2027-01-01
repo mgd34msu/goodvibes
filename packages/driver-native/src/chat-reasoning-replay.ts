@@ -22,6 +22,8 @@ export interface KeptReasoning {
   readonly details?: readonly Item[] | undefined;
   /** `reasoning_opaque`, which only the service can read. */
   readonly opaque?: string | undefined;
+  /** The block of thinking that the answer itself began with. */
+  readonly inText?: string | undefined;
   /** What stood beside each call of the answer, such as the signature Google gives it. */
   readonly calls?: ReadonlyArray<Item | null> | undefined;
 }
@@ -63,9 +65,10 @@ export class ReasoningReader {
   }
 
   /** What to keep of a whole answer. `calls` is what stood beside each of them. In one that was cut off, the signature can be missing. */
-  kept({ baseUrl, model, calls, isCutOff }: {
+  kept({ baseUrl, model, inText, calls, isCutOff }: {
     readonly baseUrl: string;
     readonly model: string;
+    readonly inText: string;
     readonly calls: ReadonlyArray<Item | undefined>;
     readonly isCutOff: boolean;
   }): ThinkingBlockRecord[] {
@@ -78,15 +81,16 @@ export class ReasoningReader {
       ...(this.#text && !isSaidTwice ? { field: this.#field, text: this.#text } : {}),
       ...(details.length > 0 ? { details } : {}),
       ...(this.#opaque && !isCutOff ? { opaque: this.#opaque } : {}),
+      ...(inText ? { inText } : {}),
       ...(calls.some(Boolean) ? { calls: calls.map((beside) => beside ?? null) } : {}),
     };
-    return chat.text || chat.details || chat.opaque || chat.calls ? [{ thinking: '', chat }] : [];
+    return chat.text || chat.details || chat.opaque || chat.inText || chat.calls ? [{ thinking: '', chat }] : [];
   }
 }
 
 /** About how many tokens it takes in a request. */
-export const tokensOfReasoning = ({ text = '', details = [], opaque = '', calls = [] }: KeptReasoning): number =>
-  Math.ceil((text.length + details.reduce((sum, detail) => sum + wordsIn(detail).length, 0)) / 4)
+export const tokensOfReasoning = ({ text = '', details = [], opaque = '', inText = '', calls = [] }: KeptReasoning): number =>
+  Math.ceil((text.length + inText.length + details.reduce((sum, detail) => sum + wordsIn(detail).length, 0)) / 4)
   + [opaque, ...details.map((detail) => nonEmptyString(detail['data']) ?? ''), ...calls.map((beside) => (beside ? JSON.stringify(beside) : ''))]
     .reduce((sum, hidden) => sum + tokensOfHidden(hidden), 0);
 
@@ -133,9 +137,9 @@ export class SentReasoning {
     return at < this.#goesFrom ? undefined : message.thinkingBlocks?.find(({ chat }) => chat?.from === this.#from)?.chat;
   }
 
-  /** What goes with an answer of the conversation, and with each of its calls. */
-  with(message: WireMessage, at: number): { readonly fields: Item; readonly calls: ReadonlyArray<Item | null> } {
-    if (this.#way === 'left out') return { fields: {}, calls: [] };
+  /** What goes with an answer of the conversation, before its text, and with each of its calls. */
+  with(message: WireMessage, at: number): { readonly fields: Item; readonly inText: string; readonly calls: ReadonlyArray<Item | null> } {
+    if (this.#way === 'left out') return { fields: {}, inText: '', calls: [] };
     const kept = this.#keptOf(message, at);
     const isReadable = kept?.model === this.model;
     const fields = {
@@ -146,14 +150,15 @@ export class SentReasoning {
     return {
       // Without a word in it, some take it for missing.
       fields: Object.keys(fields).length === 0 && this.#way === 'with every answer' ? { reasoning_content: ' ' } : fields,
+      inText: isReadable ? kept.inText ?? '' : '',
       calls: isReadable && kept.calls?.length === message.toolCalls?.length ? kept.calls ?? [] : [],
     };
   }
 
   #goesAlong(): boolean {
     return this.#way !== 'left out' && this.messages.some((m, at) => {
-      const { fields, calls } = this.with(m, at);
-      return m.role === 'assistant' && (Object.keys(fields).length > 0 || calls.length > 0);
+      const { fields, inText, calls } = this.with(m, at);
+      return m.role === 'assistant' && (Object.keys(fields).length > 0 || inText !== '' || calls.length > 0);
     });
   }
 

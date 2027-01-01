@@ -12,6 +12,7 @@ import type { AskedLevel } from './thinking-capabilities.ts';
 import { LevelOfRequest } from './thinking-levels.ts';
 import { isAboutField, isWishRefused, SentSampling, shorter, wishFor, type WishedFields } from './sampling-options.ts';
 import { asOpenAiAnswer, ollamaBody, ollamaUrl } from './ollama-api.ts';
+import { ThinkingInText, type SplitText } from './thinking-in-text.ts';
 import {
   asRecord,
   classifyOpenAiErrorStatus,
@@ -152,7 +153,8 @@ function chatMessages(messages: readonly WireMessage[], providerId: string | und
     }
     flushToolVision();
     if (m.role === 'assistant') {
-      const { fields, calls } = reasoning.with(m, at);
+      const { fields, inText, calls } = reasoning.with(m, at);
+      const text = `${inText}${m.content}`;
       const made = m.toolCalls?.map((tc, i) => ({
         id: tc.id,
         type: 'function',
@@ -162,7 +164,7 @@ function chatMessages(messages: readonly WireMessage[], providerId: string | und
       wireMessages.push({
         role: 'assistant',
         ...fields,
-        content: made.length > 0 ? m.content || null : m.content,
+        content: made.length > 0 ? text || null : text,
         ...(made.length > 0 ? { tool_calls: made } : {}),
       });
       continue;
@@ -284,8 +286,10 @@ export async function callOpenAiCompatible(
     }
   };
   const canRetryAttempt = (): boolean => !deliveredAnyDelta && (retryOpts.canRetry ? retryOpts.canRetry() : true);
-  const keptThought = (thought: ReasoningReader, calls: ReadonlyArray<Record<string, unknown> | undefined>, finishReason: string | undefined): readonly ThinkingBlockRecord[] =>
-    thought.kept({ baseUrl: endpoint.baseUrl, model: strippedModel, calls, isCutOff: isTruncatedStopReason(finishReason) });
+  const keptThought = (
+    thought: ReasoningReader, { block }: ThinkingInText, calls: ReadonlyArray<Record<string, unknown> | undefined>, finishReason: string | undefined,
+  ): readonly ThinkingBlockRecord[] =>
+    thought.kept({ baseUrl: endpoint.baseUrl, model: strippedModel, inText: block, calls, isCutOff: isTruncatedStopReason(finishReason) });
 
   return withRetry(
     () => countedWhenBrokenOff(async (usesNow): Promise<ParsedLlmResponse> => {
@@ -358,9 +362,15 @@ export async function callOpenAiCompatible(
         const thought = new ReasoningReader();
         emitThinkingDelta(thought.take(msgRec));
         // A model can also say no in words of its own, which come in another place.
-        const text = nonEmptyString(msgRec?.['content']) ?? nonEmptyString(msgRec?.['refusal']) ?? '';
-        if (text) emitDelta(text);
+        const content = nonEmptyString(msgRec?.['content']) ?? nonEmptyString(msgRec?.['refusal']) ?? '';
+        const inText = new ThinkingInText();
+        const first = inText.take(content);
         const rawToolCalls = msgRec?.['tool_calls'];
+        const hasCalls = Array.isArray(rawToolCalls) && rawToolCalls.length > 0;
+        const rest = inText.rest({ isAll: !hasCalls && !isTruncatedStopReason(finishReason) });
+        emitThinkingDelta(first.thinking + rest.thinking);
+        const text = first.text + rest.text;
+        if (text) emitDelta(text);
         if (rawToolCalls !== undefined && rawToolCalls !== null && !Array.isArray(rawToolCalls)) {
           throw unreadableAnswer(providerName(endpoint), 'its tool calls are not a list');
         }
@@ -413,10 +423,10 @@ export async function callOpenAiCompatible(
               ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
             }
           : undefined;
-        usesNow(() => ({ said: usage, uncounted: text.length }));
+        usesNow(() => ({ said: usage, uncounted: content.length }));
         return endOfAnswer(endpoint, messages, {
           text,
-          thinkingBlocks: keptThought(thought, besideCalls, finishReason),
+          thinkingBlocks: keptThought(thought, inText, besideCalls, finishReason),
           toolCalls: deduplicateToolCallIds(toolCalls),
           ...(finishReason ? { finishReason } : {}),
           usage,
@@ -426,6 +436,13 @@ export async function callOpenAiCompatible(
       let text = '';
       const kept = new KeptInMemory(WHOLE_REPLY);
       const thought = new ReasoningReader();
+      const inText = new ThinkingInText();
+      const give = (said: SplitText): void => {
+        emitThinkingDelta(said.thinking);
+        if (!said.text) return;
+        text += said.text;
+        emitDelta(said.text);
+      };
       const pendingTools = new Map<number, { id: string; name: string; args: string; malformedArgs?: boolean | undefined; beside?: Record<string, unknown> | undefined }>();
       const indexSlotMap = new Map<number, number>();
       let usage: ParsedLlmResponse['usage'];
@@ -499,8 +516,7 @@ export async function callOpenAiCompatible(
         const deltaText = nonEmptyString(deltaRec?.['content']) ?? nonEmptyString(deltaRec?.['refusal']);
         if (deltaText) {
           kept.add(deltaText.length);
-          text += deltaText;
-          emitDelta(deltaText);
+          give(inText.take(deltaText));
         }
         const rawDeltaToolCalls = deltaRec?.['tool_calls'];
         if (Array.isArray(rawDeltaToolCalls)) {
@@ -553,6 +569,7 @@ export async function callOpenAiCompatible(
       if (!sawDone && finishReason === undefined && !await isWholeWithoutEnd(endpoint, { text, hasCalls: pendingTools.size > 0 })) {
         throw brokenOffAnswer(endpoint);
       }
+      give(inText.rest({ isAll: pendingTools.size === 0 && !isTruncatedStopReason(finishReason) }));
 
       const made = [...pendingTools.entries()].sort(([a], [b]) => a - b).filter(([, tc]) => tc.name.length > 0).map(([, tc]) => tc);
       const toolCalls = made.map((tc) => {
@@ -575,7 +592,7 @@ export async function callOpenAiCompatible(
         messages,
         {
           text,
-          thinkingBlocks: keptThought(thought, made.map(({ beside }) => beside), finishReason),
+          thinkingBlocks: keptThought(thought, inText, made.map(({ beside }) => beside), finishReason),
           toolCalls: deduplicateToolCallIds(toolCalls),
           usage,
           ...(finishReason ? { finishReason } : {}),

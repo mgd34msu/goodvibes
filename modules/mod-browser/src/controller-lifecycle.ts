@@ -23,6 +23,7 @@ import { FileInsteadError } from './page-downloads.ts';
 import { PageTrail } from './page-referrer.ts';
 import { OWN_WINDOW } from './page-windows.ts';
 import { pdfAsDownload } from './pdf-downloads.ts';
+import { isEmptyAnswer, NothingToShowError, whyUnreached } from './unreached-page.ts';
 import {
   evaluateCdpInterceptedRequest,
   MAX_REDIRECTS,
@@ -72,6 +73,8 @@ export async function tryOpenViaCdpImpl(
     let assignedPageId: string | null = null;
     let fatalSecurityError: Error | null = null;
     let blockedRequestReason: string | null = null;
+    /** The chat that the page belongs to now. A page of none can become one of a chat later. */
+    const chatNow = (): string | undefined => (assignedPageId === null ? undefined : host.pages.get(assignedPageId)?.sessionId) ?? sessionId;
     let unregisterPrimaryClaimCb: (() => void) | null = null;
     const claimPrimaryTarget = (id: string): void => {
       host.ownPrimaryTargetIds.add(id);
@@ -298,7 +301,7 @@ export async function tryOpenViaCdpImpl(
       }
       const rememberOwnedFrameId = (fid: string | undefined, isSure = true): void => {
         if (!fid) return;
-        host.downloads.belongs(fid, sessionId ?? '', isSure);
+        host.downloads.belongs(fid, chatNow() ?? '', isSure);
         if (ownedFrameIds.size >= 512) {
           const oldest = ownedFrameIds.values().next().value;
           if (oldest !== undefined && oldest !== targetId) ownedFrameIds.delete(oldest);
@@ -713,7 +716,8 @@ export async function tryOpenViaCdpImpl(
                 const isWholePage = params['resourceType'] === 'Document' && typeof params['frameId'] === 'string'
                   && params['frameId'] === (tab?.type === 'page' ? tab.targetId : targetId);
                 // The user sees it in the browser when they open it themselves.
-                const isAgents = sessionId !== undefined && !host.isTakenOver(sessionId);
+                const chat = chatNow();
+                const isAgents = chat !== undefined && !host.isTakenOver(chat);
                 const pdf = isBrowserSession && isWholePage && isAgents ? pdfAsDownload(params) : undefined;
                 return (pdf ? goOn(pdf).catch(() => goOn()) : goOn()).catch(() => {});
               }
@@ -922,7 +926,7 @@ export async function tryOpenViaCdpImpl(
           void (async () => {
             let page: BrowserPageSession | null = null;
             try {
-              page = await tryOpenViaCdpImpl(host, await host.resolveSafeUrl(tabUrl), sessionId, tabTargetId, undefined, tabTrail);
+              page = await tryOpenViaCdpImpl(host, await host.resolveSafeUrl(tabUrl), chatNow(), tabTargetId, undefined, tabTrail);
             } catch { /* reported below */ }
             if (page) {
               settle({ page });
@@ -930,7 +934,11 @@ export async function tryOpenViaCdpImpl(
             }
             await terminateChildTarget(tabSessionId, tabTargetId, 'page', tabUrl);
             const failedUrl = typeof frame.unreachableUrl === 'string' && frame.unreachableUrl ? frame.unreachableUrl : tabUrl;
-            settle({ failedUrl: host.scrubForPage(failedUrl, openerPageId, sessionId).slice(0, 300) });
+            const why = whyUnreached(failedUrl, documentRequests.endOf(tabTargetId), host.chromiumManager.whyUnreached(failedUrl));
+            settle({
+              failedUrl: host.scrubForPage(failedUrl, openerPageId, sessionId).slice(0, 300),
+              ...(why === undefined ? {} : { why: host.scrubForPage(why, openerPageId, sessionId) }),
+            });
           })();
         });
       };
@@ -1212,6 +1220,8 @@ export async function tryOpenViaCdpImpl(
           throw new FileInsteadError();
         }
         if (navError) {
+          const { status } = documentRequests.endOf() ?? {};
+          if (!blockedRequestReason && isEmptyAnswer({ status, error: navError })) throw new NothingToShowError(status);
           throw new Error(`CDP Page.navigate failed: ${navError}`);
         }
         targetFrameId = typeof navRes['frameId'] === 'string' ? navRes['frameId'] : undefined;
@@ -1352,6 +1362,7 @@ export async function tryOpenViaCdpImpl(
       host.pageTrails.set(pageId, trail);
       host.blockedConnections.set(pageId, blockedConnections);
       host.documentRequests.set(pageId, documentRequests);
+      host.pageFrames.set(pageId, ownedFrameIds);
       host.storePage(page);
       return page;
     } catch (err) {
@@ -1382,6 +1393,7 @@ export async function tryOpenViaCdpImpl(
         const isSecurityOrBlockError =
           err instanceof BlockedAddressError
           || err instanceof FileInsteadError
+          || err instanceof NothingToShowError
           || msg.includes('Blocked ')
           || msg.includes('Refused ')
           || msg.includes('ERR_BLOCKED_BY_CLIENT')
@@ -1539,6 +1551,7 @@ export function closePageImpl(
     host.blockedConnections.delete(pageId);
     host.documentRequests.get(pageId)?.clear();
     host.documentRequests.delete(pageId);
+    host.pageFrames.delete(pageId);
     const cleanupCb = host.pageCleanupCallbacks.get(pageId);
     host.pageCleanupCallbacks.delete(pageId);
     const cdp = host.cdpClients.get(pageId);

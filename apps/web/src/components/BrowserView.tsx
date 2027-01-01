@@ -19,7 +19,7 @@ import { BrowserQuestions } from './BrowserQuestions.tsx';
 import { BrowserStage } from './BrowserStage.tsx';
 import '../styles/browser.css';
 
-const CONTROL_GONE = 'The agent has the browser again, so nothing was done. Take over once more to go on.';
+const CONTROL_GONE = 'You don\'t have the browser any more, so nothing was done. Take over once more to go on.';
 /** The chat and the browser both need so much to stand beside each other. */
 const ROOM_FOR_BOTH_PX = 760;
 
@@ -171,7 +171,8 @@ export function BrowserView({ client, chat, name, away, first, isAlone = false, 
   const said = away ? away.text
     : isUsed ? (control?.isAgentWaiting ? `You have the browser. ${who} waits until you hand it back.` : 'You have the browser.')
     : control?.who === 'elsewhere' ? 'You have the browser in another window.'
-      : asks !== undefined ? `${who} asks you: ${asks}` : `${who} has the browser.`;
+      : asks !== undefined ? `${who} asks you: ${asks}`
+        : chat === undefined && !tabs.some(({ isAgents }) => isAgents) ? 'No agent uses this page right now.' : `${who} has the browser.`;
   const empty = isAway ? 'GoodVibes can\'t be reached at the moment. The page comes back by itself once it can.'
     : isUnknownMethod(problem) ? 'The browser that GoodVibes opens pages in is switched off.'
     : away ? undefined
@@ -222,7 +223,7 @@ export function BrowserView({ client, chat, name, away, first, isAlone = false, 
         <button
           type="button"
           className="gv-icon-btn"
-          title={isUsed ? 'Close. The agent has the browser again then' : 'Close'}
+          title={isUsed ? `Close. ${chat === undefined ? 'Agents can use the page' : 'The agent has the browser'} again then` : 'Close'}
           aria-label="Close the browser view"
           onClick={close}
         >

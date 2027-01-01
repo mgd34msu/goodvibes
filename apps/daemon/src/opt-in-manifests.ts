@@ -93,8 +93,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     capabilities: [
       'browser.launch', 'browser.status', 'browser.shutdown', 'browser.open', 'browser.snapshot',
       'browser.snapshotControls', 'browser.actRef', 'browser.click', 'browser.type', 'browser.screenshot',
-      'browser.evaluate', 'browser.cookies', 'browser.assessSafety',
-      'browser.remediateFailure', 'browser.history.profiles', 'browser.history.read', 'browser.list', 'browser.close',
+      'browser.evaluate', 'browser.cookies', 'browser.history.profiles', 'browser.history.read', 'browser.list', 'browser.close',
       'browser.view.chats', 'browser.view.next', 'browser.view.leave', 'browser.view.takeOver', 'browser.view.handBack',
       'browser.view.act', 'browser.view.addFile', 'browser.view.download', 'browser.view.dropDownload',
     ],

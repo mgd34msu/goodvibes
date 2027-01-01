@@ -5,6 +5,7 @@ import {
   deleteBookmark,
   listTemplates,
   loadBookmarks,
+  lostWithTemplate,
   NEW_BOOKMARK,
   readWholeList,
   saveBookmark,
@@ -397,9 +398,9 @@ export function LibraryView(props: {
       ({ rendered }) => onSendToChat(rendered),
     );
   });
-  const confirmDeleteTpl = useStableCallback(({ id, name }: SavedTemplate) => setConfirmAction({
+  const confirmDeleteTpl = useStableCallback(({ id, name, neededBy }: SavedTemplate) => setConfirmAction({
     title: 'Delete Template?',
-    message: `The template "${name}" is deleted for good.`,
+    message: `The template "${name}" is deleted for good. ${lostWithTemplate({ neededBy })}`.trim(),
     confirmLabel: 'Delete Template',
     danger: true,
     run: () => runGuardedMutation(

@@ -1,4 +1,4 @@
-import { commitDoneLine, commitRunLine, followCommit, limitedLine, splitCommitError, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
+import { commitDoneLine, commitRunLine, followCommit, limitedLine, lostWithTemplate, splitCommitError, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
 import { mayCall, splitCommandLine, type CommitOutcome, type CommitRun, type CommitState, type StageResult } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { commitAndKeep } from '../../pending-commits.ts';
@@ -1006,7 +1006,8 @@ export function handleInspectorModalKey(
     if (isModalInFlight(wm, opKey)) return;
     if (!checkOrArmModalConfirm(tui, wm, opKey)) {
       const what = `"${focused.label}"${wm.resourceKind === 'skills' ? ' with its history' : ''}`;
-      wm.statusNotice = `Press ${ev.name === 'delete' ? 'Delete' : 'Ctrl+D'} again within 5s to remove ${what} (Esc to keep it)`;
+      const lost = focused.template ? lostWithTemplate(focused.template) : '';
+      wm.statusNotice = `Press ${ev.name === 'delete' ? 'Delete' : 'Ctrl+D'} again within 5s to remove ${what} (Esc to keep it)${lost && `. ${lost}`}`;
       actions.renderNow();
       return;
     }

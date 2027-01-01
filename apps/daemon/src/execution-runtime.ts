@@ -94,6 +94,8 @@ export interface PreservedWorktreeInfo {
   readonly reason: string;
   /** What would be lost with it and its branch, a line for each kind. Empty when all of it is somewhere else as well. */
   readonly lost: readonly string[];
+  /** Why it stays when nothing in it would be lost, as a sentence. */
+  readonly why?: string | undefined;
 }
 
 export interface SessionWorktreeCleanupSummary {
@@ -574,6 +576,13 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
       return true;
     };
 
+    /** The repository of a worktree: that of the project, unless its chat was moved there from another one since. */
+    const repositoryOf = async (worktree: string, projectRepo: string): Promise<string> => {
+      const isIn = (all: readonly { readonly path: string }[]): boolean => all.some(({ path }) => canonicalizePathSafe(path) === worktree);
+      if (isIn(await listWorktrees(projectRepo, { requireOsContainment: requireOs }).catch(() => []))) return projectRepo;
+      const itsOwn = await listWorktrees(worktree, { requireOsContainment: requireOs }).catch(() => []);
+      return (isIn(itsOwn) ? itsOwn.find(({ isMain }) => isMain)?.path : undefined) ?? projectRepo;
+    };
     const targets: SessionManagedWorktreeTarget[] = [];
     const seenWt = new Set<string>();
     const addTarget = async (repoRootCandidate: string | undefined, wtPath: string | undefined, branchName?: string): Promise<void> => {
@@ -583,8 +592,9 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
       // Resolve the worktree's top-level root (handles subdirectory projects inside managed worktrees)
       // and the enclosing git repository root of the project.
       const resolvedWtRoot = (await resolveGitRepoRoot(wtPath, { requireOsContainment: requireOs })) ?? canonRawWt;
-      const resolvedRepoRoot = (await resolveGitRepoRoot(repoRootCandidate, { requireOsContainment: requireOs })) ?? repoRootCandidate;
       const canonWt = canonicalizePathSafe(resolvedWtRoot);
+      const projectRepo = (await resolveGitRepoRoot(repoRootCandidate, { requireOsContainment: requireOs })) ?? repoRootCandidate;
+      const resolvedRepoRoot = await repositoryOf(canonWt, projectRepo);
       if (seenWt.has(canonWt) || !isWorktreeSafeToRemove(canonWt)) return;
       seenWt.add(canonWt);
       targets.push({
@@ -657,6 +667,9 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
 
     const removedWorktreePaths: string[] = [];
     const preservedWorktrees: PreservedWorktreeInfo[] = [];
+    const stays = ({ worktreePath }: SessionManagedWorktreeTarget, why: string, branchName?: string): void => {
+      preservedWorktrees.push({ worktreePath, ...(branchName ? { branchName } : {}), dirtyFilesCount: 0, unmergedCommitsCount: 0, reason: why, lost: [], why });
+    };
 
     if (targets.length > 0) {
       const forceDelete = options?.forceDeleteWorktree === true;
@@ -685,6 +698,13 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
             });
             continue;
           }
+          const branchNow = target.branchName === undefined ? undefined
+            : (await listWorktrees(target.repoRoot, { requireOsContainment: requireOs }).catch(() => []))
+              .find(({ path }) => canonicalizePathSafe(path) === target.worktreePath)?.branch;
+          if (branchNow !== undefined && branchNow !== target.branchName) {
+            stays(target, `${branchNow === 'detached' ? 'No branch' : `The branch "${branchNow}"`} is checked out in it, and not "${target.branchName}", which was made for it.`, branchNow);
+            continue;
+          }
           removableTargets.push(target);
         }
       }
@@ -695,18 +715,17 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
           deleteBranches: true,
           force: true,
           requireOsContainment: requireOs,
-        }).catch((err: unknown) => {
-          if (forceDelete) throw err;
-          return undefined;
         });
-        if (cleanupRes) {
-          for (const r of cleanupRes.removed) {
-            removedWorktreePaths.push(r.removedWorktreePath);
-          }
-          if (forceDelete && cleanupRes.skipped.length > 0) {
-            const detail = cleanupRes.skipped.map((s) => `${s.worktreePath}: ${s.reason}`).join('; ');
-            throw new Error(`Failed to remove managed worktree(s): ${detail}`);
-          }
+        for (const r of cleanupRes.removed) {
+          removedWorktreePaths.push(r.removedWorktreePath);
+        }
+        if (forceDelete && cleanupRes.skipped.length > 0) {
+          const detail = cleanupRes.skipped.map((s) => `${s.worktreePath}: ${s.reason}`).join('; ');
+          throw new Error(`Failed to remove managed worktree(s): ${detail}`);
+        }
+        for (const { worktreePath, reason } of cleanupRes.skipped) {
+          const target = removableTargets.find((one) => one.worktreePath === worktreePath);
+          if (target && existsSync(worktreePath)) stays(target, reason.replace(/[^.!?]$/, '$&.'), target.branchName);
         }
       }
     }

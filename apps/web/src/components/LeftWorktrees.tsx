@@ -1,6 +1,6 @@
 /** After a chat was deleted: what is only in its worktrees that are still there, and whether they are to go too. */
 import type { RefObject } from 'react';
-import { removeLeftWorktrees, type LeftWorktree } from '@goodvibes/client-runtime';
+import { removeLeftWorktrees, staysText, type LeftWorktree } from '@goodvibes/client-runtime';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -58,7 +58,7 @@ export function LeftWorktrees({ left, call, hostEpochRef, onClose, onNotify }: {
     >
       {preservedWorktrees?.map((wt) => (
         <div key={wt.worktreePath} style={{ margin: '0 0 12px', fontSize: 13, overflowWrap: 'anywhere' }}>
-          {wt.lost?.length === 0
+          {wt.why ? staysText(wt.worktreePath, wt.why) : wt.lost?.length === 0
             ? `The worktree${wt.branchName ? ` on the branch "${wt.branchName}"` : ''} at ${wt.worktreePath} has ${wt.reason ?? 'unmerged commits'}, which are on another branch or a remote as well.`
             : `This is only in the worktree${wt.branchName ? ` on the branch "${wt.branchName}"` : ''} at ${wt.worktreePath}, and is lost for good:`}
           <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>

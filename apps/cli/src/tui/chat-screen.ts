@@ -8,6 +8,7 @@ import {
   placeChat,
   removeLeftWorktrees,
   stateWords,
+  staysText,
   waitText,
   whyNotDone,
   type ChatPlace,
@@ -253,7 +254,8 @@ class ChatScreen extends PagesScreen<Page> {
 
   private worktreesView(left: LeftWorktree[]): View {
     const one = left.length === 1;
-    const about = ({ worktreePath, branchName, reason, lost }: LeftWorktree): string => {
+    const about = ({ worktreePath, branchName, reason, lost, why }: LeftWorktree): string => {
+      if (why) return staysText(worktreePath, why);
       const which = `${branchName ? ` on the branch "${branchName}"` : ''} at ${worktreePath}`;
       if (lost?.length === 0) return `The worktree${which} has ${reason ?? 'unmerged commits'}, which are on another branch or a remote as well.`;
       const what = lost ?? (reason ? [reason] : []);

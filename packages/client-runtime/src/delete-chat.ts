@@ -8,7 +8,12 @@ export interface LeftWorktree {
   readonly reason?: string | undefined;
   /** What would be lost with it. A service up to 4.4.0 gives only the reason. */
   readonly lost?: readonly string[] | undefined;
+  /** Why it stays when nothing in it would be lost, as a sentence. */
+  readonly why?: string | undefined;
 }
+
+/** The same with the place of the worktree. */
+export const staysText = (worktreePath: string, why: string): string => `The worktree at ${worktreePath} has nothing that would be lost. ${why}`;
 
 /** Said before it is done. */
 export const deleteChatText = (title: string): string =>

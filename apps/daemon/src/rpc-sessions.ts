@@ -937,7 +937,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const extraNote = extraCount === 0 ? '' : extraCount === 1 ? ' Another worktree of the chat stays as well.' : ` ${extraCount} other worktrees of the chat stay as well.`;
         const branchNote = primary.branchName ? ` on the branch "${primary.branchName}"` : '';
         const why = primary.lost.length > 0 ? `this is only there: ${primary.lost.join('; ')}` : `it has ${primary.reason}`;
-        const warning = `The chat is deleted. Its worktree ${primary.worktreePath}${branchNote} stays, because ${why}.${extraNote}`;
+        const warning = `The chat is deleted. Its worktree ${primary.worktreePath}${primary.why ? ` stays. ${primary.why}` : `${branchNote} stays, because ${why}.`}${extraNote}`;
         return {
           ok: true,
           deleted: true,

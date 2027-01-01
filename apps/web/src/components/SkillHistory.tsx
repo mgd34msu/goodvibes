@@ -32,10 +32,14 @@ export function SkillHistory({ client, news, skillId, project, name, isDbBacked,
   readonly onNotify: Notify;
 }) {
   const [goingBackTo, setGoingBackTo] = useState<SkillChange>();
+  const [isFromPlugin, setIsFromPlugin] = useState(false);
   const { run } = useClientCalls(client, onNotify, () => setGoingBackTo(undefined));
   const { list: changes, reading, load } = useListReading<SkillChange & { readonly id: string }>(client, client !== null, news, async (call, { limit, offset }) => {
     // A service up to 4.4.0 gives no total
-    const { entries = [], total = entries.length } = await call('skills.ledger', { skillId, project, limit, offset }) as { entries?: readonly SkillChange[]; total?: number };
+    const { entries = [], total = entries.length, isFromPlugin: isPlugins = false } = await call('skills.ledger', { skillId, project, limit, offset }) as {
+      entries?: readonly SkillChange[]; total?: number; isFromPlugin?: boolean;
+    };
+    setIsFromPlugin(isPlugins);
     return { items: entries.map((entry) => ({ ...entry, id: entry.entryId })), total };
   }, true);
 
@@ -83,7 +87,7 @@ export function SkillHistory({ client, news, skillId, project, name, isDbBacked,
         title="Go Back to Before This Change?"
         message={goingBackTo ? (isDeleting
           ? `There was no skill "${name}" before change #${goingBackTo.seq} (${goingBackTo.action}). Going back deletes it for good, with its history.`
-          : `"${name}" gets the text it had before change #${goingBackTo.seq} (${goingBackTo.action}). It is a draft then, until you approve it.`) : ''}
+          : `"${name}" gets the text it had before change #${goingBackTo.seq} (${goingBackTo.action})${isFromPlugin ? ', until its plugin brings a new one' : ''}. It is a draft then, until you approve it.`) : ''}
         confirmLabel={isDeleting ? 'Delete Skill' : 'Go Back'}
         danger
         onCancel={() => setGoingBackTo(undefined)}

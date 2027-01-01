@@ -1327,7 +1327,11 @@ export class SkillRegistry {
   /** The folders of skills that came with a plugin, by their ID. They are told at every start. */
   private readonly pluginFolders = new Map<string, string>();
   /** The skills that plugins bring along, by ID: the plugin, and how it brings them. */
-  private readonly broughtAlong = new Map<string, { readonly plugin: string; readonly enabled: boolean; readonly reviewState: SkillReviewState }>();
+  private readonly broughtAlong = new Map<string, {
+    readonly plugin: string; readonly enabled: boolean; readonly reviewState: SkillReviewState;
+    /** Of its text. */
+    readonly sha256: string;
+  }>();
   private readonly trustedUserDataDirs = new Set<string>();
   private readonly preCheckerWorkspaceSkills = new Set<string>();
   private readonly db?: Database | undefined;
@@ -1910,7 +1914,7 @@ export class SkillRegistry {
     readonly project?: string | undefined;
     readonly limit?: number | undefined;
     readonly offset?: number | undefined;
-  }): { readonly entries: readonly SkillHistoryEntry[]; readonly total: number } {
+  }): { readonly entries: readonly SkillHistoryEntry[]; readonly total: number; readonly isFromPlugin?: boolean } {
     const { project, ...wanted } = opts ?? {};
     const id = wanted.skillId?.trim();
     if (project === undefined || !id) return { entries: this.ledger.list(wanted), total: this.ledger.count(id) };
@@ -1919,6 +1923,7 @@ export class SkillRegistry {
     const entries = this.historyOf(id, skill ? skill.project ?? '' : project);
     const { limit = 100, offset = 0 } = wanted;
     return {
+      isFromPlugin: skill?.sourceTier === 'db' && this.broughtAlong.has(id),
       entries: entries.slice(offset, offset + limit).map((entry) => {
         const goingBack = skill && this.goingBackTo(entry, skill);
         return goingBack ? { ...entry, goingBack } : entry;
@@ -1988,7 +1993,8 @@ export class SkillRegistry {
    *   pre-existing owner-approved DB skills not present in `previouslyOwnedIds`.
    * - Deletes any previously owned DB skill ID that is no longer present in `desiredSkills`
    *   (preventing orphaned approved skills after removals while `mod-skills` was disabled).
-   * - Leaves a skill as the user wants it: switched off or on, rejected or approved, and deleted when they deleted it.
+   * - Leaves a skill as the user wants it: switched off or on, rejected or approved, deleted when they deleted it, and with
+   *   the earlier text they went back to until the plugin brings another one than it did then.
    */
   reconcileOwnedSkills(
     previouslyOwnedIds: ReadonlySet<string>,
@@ -2027,11 +2033,23 @@ export class SkillRegistry {
           skippedIds.push(fallbackId);
           continue;
         }
-        const upserted = this.upsertSkillInternal({ ...input, enabled: choice?.enabled ?? enabled, reviewState: choice?.reviewState ?? reviewState }, {
+        const sha256 = sha256Hex(input.body);
+        const isNewText = choice?.earlier !== undefined && choice.earlier.insteadOf !== sha256;
+        // Going back made it a draft, and that was about the earlier text
+        const chosenState = isNewText && choice?.reviewState === 'draft' ? undefined : choice?.reviewState;
+        const upserted = this.upsertSkillInternal({
+          ...input,
+          ...(choice?.earlier && !isNewText ? { body: choice.earlier.body, head: input.head ?? input.body } : {}),
+          enabled: choice?.enabled ?? enabled,
+          reviewState: chosenState ?? reviewState,
+        }, {
           ownedIds: previouslyOwnedIds,
           skipUnchanged: true,
         });
-        this.broughtAlong.set(upserted.id, { plugin, enabled, reviewState });
+        this.broughtAlong.set(upserted.id, { plugin, enabled, reviewState, sha256 });
+        if (isNewText) {
+          this.db?.query('UPDATE mod_skill_choices SET earlier_body = NULL, instead_of = NULL, review_state = ? WHERE id = ?').run(chosenState ?? null, upserted.id);
+        }
         if (input.folder === undefined) this.pluginFolders.delete(upserted.id);
         else this.pluginFolders.set(upserted.id, input.folder);
         if (!registeredSet.has(upserted.id)) {
@@ -2060,26 +2078,38 @@ export class SkillRegistry {
   }
 
   /** What the user has decided about a skill that a plugin brings along, where that differs from how the plugin brings it. */
-  private choiceAbout(id: string): { readonly enabled?: boolean; readonly reviewState?: SkillReviewState; readonly isDeleted: boolean } | undefined {
-    const row = this.db?.query<{ enabled: number | null; review_state: string | null; is_deleted: number }, [string]>(
-      'SELECT enabled, review_state, is_deleted FROM mod_skill_choices WHERE id = ?',
-    ).get(id);
+  private choiceAbout(id: string): {
+    readonly enabled?: boolean;
+    readonly reviewState?: SkillReviewState;
+    readonly isDeleted: boolean;
+    /** The text they went back to, and the hash of the plugin's text at that time. */
+    readonly earlier?: { readonly body: string; readonly insteadOf: string };
+  } | undefined {
+    const row = this.db?.query<{
+      enabled: number | null; review_state: string | null; is_deleted: number; earlier_body: string | null; instead_of: string | null;
+    }, [string]>('SELECT enabled, review_state, is_deleted, earlier_body, instead_of FROM mod_skill_choices WHERE id = ?').get(id);
     return row ? {
       ...(row.enabled === null ? {} : { enabled: row.enabled !== 0 }),
       ...(row.review_state === null ? {} : { reviewState: row.review_state as SkillReviewState }),
       isDeleted: row.is_deleted !== 0,
+      ...(row.earlier_body === null || row.instead_of === null ? {} : { earlier: { body: row.earlier_body, insteadOf: row.instead_of } }),
     } : undefined;
   }
 
-  /** The plugin brings its skills at every start, and then this counts again. */
-  private keepChoice({ id, enabled, reviewState }: DiscoveredSkill, isDeleted = false): void {
+  /** The plugin brings its skills at every start, and then this counts again. An earlier text stays until the skill is deleted. */
+  private keepChoice({ id, enabled, reviewState }: DiscoveredSkill, more: { readonly isDeleted?: boolean; readonly earlierBody?: string } = {}): void {
     const brought = this.broughtAlong.get(id);
     if (!brought) return;
+    const { isDeleted = false, earlierBody } = more;
     this.db?.query(`
-      INSERT INTO mod_skill_choices (id, plugin, enabled, review_state, is_deleted) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET plugin = excluded.plugin, enabled = excluded.enabled, review_state = excluded.review_state, is_deleted = excluded.is_deleted
+      INSERT INTO mod_skill_choices (id, plugin, enabled, review_state, is_deleted, earlier_body, instead_of) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        plugin = excluded.plugin, enabled = excluded.enabled, review_state = excluded.review_state, is_deleted = excluded.is_deleted,
+        earlier_body = CASE WHEN excluded.is_deleted THEN NULL ELSE COALESCE(excluded.earlier_body, earlier_body) END,
+        instead_of = CASE WHEN excluded.is_deleted THEN NULL ELSE COALESCE(excluded.instead_of, instead_of) END
     `).run(
       id, brought.plugin, enabled === brought.enabled ? null : Number(enabled), reviewState === brought.reviewState ? null : reviewState, Number(isDeleted),
+      earlierBody ?? null, earlierBody === undefined ? null : brought.sha256,
     );
     if (isDeleted) this.broughtAlong.delete(id);
   }
@@ -2090,7 +2120,7 @@ export class SkillRegistry {
     const skill = this.find(id, project);
     const deleted = this.deleteSkill(id, project);
     if (deleted) this.ledger.forget(this.historyOf(id, skill?.project ?? ''));
-    if (deleted && skill?.sourceTier === 'db') this.keepChoice(skill, true);
+    if (deleted && skill?.sourceTier === 'db') this.keepChoice(skill, { isDeleted: true });
     return deleted;
   }
 
@@ -2314,8 +2344,10 @@ export class SkillRegistry {
     const priorContent = this.ledger.getBlob(entry.prevSha256);
     if (priorContent === null) throw new Error(`The text that skill "${entry.skillId}" had before this change isn't stored any more.`);
     const restoredFm = parseSkillFrontmatter(priorContent);
-    const restoredName = restoredFm.name ?? current?.name ?? entry.skillId;
-    const restoredDescription = restoredFm.description ?? current?.description ?? `Skill ${restoredName}`;
+    const name = restoredFm.name ?? current?.name ?? entry.skillId;
+    // The text of a plugin's skill is stored without the head of its file
+    const isFromPlugin = current !== undefined && this.broughtAlong.has(current.id);
+    const { triggers, tags, requiresEnv, requiresCommands } = isFromPlugin ? current : restoredFm;
 
     const currentContent = current?.inlineContent ?? null;
     const actor = opts?.actor?.trim() || 'admin';
@@ -2336,20 +2368,21 @@ export class SkillRegistry {
 
     const skill: DiscoveredSkill = {
       id: entry.skillId,
-      name: restoredName,
-      description: restoredDescription,
+      name,
+      description: restoredFm.description ?? current?.description ?? `Skill ${name}`,
       path: `db://mod_skills/${entry.skillId}`,
       rootDir: '',
       inlineContent: priorContent,
       enabled: current?.enabled ?? true,
       reviewState: 'draft',
-      triggers: restoredFm.triggers,
-      tags: restoredFm.tags,
-      requiresEnv: restoredFm.requiresEnv,
-      requiresCommands: restoredFm.requiresCommands,
+      triggers,
+      tags,
+      requiresEnv,
+      requiresCommands,
       sourceTier: 'db',
     };
     this.saveKept(skill, priorContent);
+    this.keepChoice(skill, { earlierBody: priorContent });
 
     const rollbackEntry = this.ledger.record({
       skillId: entry.skillId,

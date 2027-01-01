@@ -126,6 +126,12 @@ const MOD_SKILLS_V6_DELETED_SQL = `
   );
 `;
 
+/** An earlier text of a plugin's skill that the user went back to, and the hash of the plugin's text at that time. */
+const MOD_SKILLS_V7_EARLIER_SQL = `
+  ALTER TABLE mod_skill_choices ADD COLUMN earlier_body TEXT;
+  ALTER TABLE mod_skill_choices ADD COLUMN instead_of TEXT;
+`;
+
 export const MOD_SKILLS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -195,6 +201,14 @@ export const MOD_SKILLS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       if (!hasHistory(db)) return;
       db.exec(MOD_SKILLS_V6_DELETED_SQL);
       db.exec(FORGET_SKILL_TEXTS_SQL);
+    },
+  },
+  {
+    version: 7,
+    name: 'mod_skills_v7_earlier_texts',
+    checksumSource: MOD_SKILLS_V7_EARLIER_SQL,
+    up(db: Database): void {
+      runStatements(db, MOD_SKILLS_V7_EARLIER_SQL);
     },
   },
 ];

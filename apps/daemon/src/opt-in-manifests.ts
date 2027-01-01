@@ -242,7 +242,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     name: 'Channels',
     version: '4.7.0',
     kind: 'channel',
-    description: 'Chats with GoodVibes from Telegram, Slack, Discord, WhatsApp, Signal, Matrix and other messengers',
+    description: 'Chats with GoodVibes over Telegram, Slack, Discord, WhatsApp, ntfy and Home Assistant, and messages from it to Matrix, Teams, Mattermost, IRC and webhooks',
     capabilities: [
       'channels.upsertProfile', 'channels.listProfiles', 'channels.removeProfile', 'channels.createAccountCode',
       'channels.receiveInbound', 'channels.pollTelegram', 'channels.telegram.startPolling', 'channels.telegram.stopPolling', 'channels.send',

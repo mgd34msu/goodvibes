@@ -263,7 +263,7 @@ function Customize({ here, state, onClose, ...page }: CustomizeProps & { readonl
           ? <ChannelChoices channels={channels} chosen={settings.channels} onChange={(next) => change({ channels: next })} />
           : (
             <div className="gv-setting-row">
-              <span>No channel is set up<small>Such as Telegram, Slack or Matrix. What you write there comes into its chat.</small></span>
+              <span>No channel is set up<small>Such as Telegram, Slack or Discord. What you write there comes into its chat.</small></span>
               <button type="button" className="gv-btn" onClick={go(here.openChannels)}>Channels</button>
             </div>
           )}

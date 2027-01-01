@@ -85,20 +85,20 @@ export const CHANNEL_KINDS: Readonly<Record<string, ChannelKind>> = {
     name: 'Matrix',
     target: 'Server and room',
     example: 'https://server|!room',
-    help: 'Matrix shows the ID of a room in the settings of the room. All of it belongs here, such as !abc:example.com. It uses the sign-in for Matrix.',
+    help: 'GoodVibes only sends there, with the sign-in for Matrix. Matrix shows the ID of a room in the settings of the room. All of it belongs here, such as !abc:example.com.',
   },
-  teams: { name: 'Microsoft Teams', target: 'Address of the incoming webhook', example: 'https://…', help: 'Teams shows it where you add the webhook.' },
+  teams: { name: 'Microsoft Teams', target: 'Address of the incoming webhook', example: 'https://…', help: 'GoodVibes only sends there. Teams shows the address where you add the webhook.' },
   mattermost: {
     name: 'Mattermost',
     target: 'Server and channel ID',
     example: 'https://server|channel',
-    help: 'It uses the sign-in for Mattermost. With the address of an incoming webhook GoodVibes only sends.',
+    help: 'GoodVibes only sends there, with the sign-in for Mattermost. The address of an incoming webhook works too, without a sign-in.',
   },
   irc: {
     name: 'IRC',
     target: 'Server and channel',
     example: 'ircs://server:6697/#room',
-    help: 'Only with encryption, so the address begins with ircs://. A server that wants a password uses the sign-in for IRC.',
+    help: 'GoodVibes only sends there. It needs encryption, so the address begins with ircs://. A server that wants a password uses the sign-in for IRC.',
   },
 };
 
@@ -173,16 +173,12 @@ export const CHANNEL_SIGN_INS: readonly ChannelSignIn[] = [
     fields: [
       { key: 'teamsServiceUrl', label: 'Server that wants it', help: "Only for one that isn't Microsoft's." },
       { key: 'teamsBotToken', label: 'Bot token', isSecret: true },
-      { key: 'teamsWebhookSecret', label: 'Webhook secret', isSecret: true, help: 'Only when Teams sends webhooks to GoodVibes.' },
     ],
   },
   {
     kind: 'mattermost',
     name: 'Mattermost',
-    fields: [
-      { key: 'mattermostToken', label: 'Access token', isSecret: true },
-      { key: 'mattermostWebhookSecret', label: 'Webhook secret', isSecret: true, help: 'Only when Mattermost sends webhooks to GoodVibes.' },
-    ],
+    fields: [{ key: 'mattermostToken', label: 'Access token', isSecret: true }],
   },
   {
     kind: 'irc',

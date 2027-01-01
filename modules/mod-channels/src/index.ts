@@ -3910,7 +3910,7 @@ export function createChannelsModule(
       name: 'Messaging Channels',
       version: '4.7.0',
       kind: 'channel',
-      description: 'Telegram (durable offsets + delegated review + payment replies), Slack Socket Mode, Discord Gateway WS, WhatsApp, ntfy, Home Assistant chat, DLQ, and cross-channel health watcher',
+      description: 'Chats with GoodVibes over Telegram, Slack, Discord, WhatsApp, ntfy and Home Assistant, and messages from it to Matrix, Teams, Mattermost, IRC and webhooks',
       capabilities: [
         'channels.upsertProfile', 'channels.listProfiles', 'channels.removeProfile', 'channels.createAccountCode', 'channels.receiveInbound', 'channels.pollTelegram',
         'channels.telegram.startPolling', 'channels.telegram.stopPolling',

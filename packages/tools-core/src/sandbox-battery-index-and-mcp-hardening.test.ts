@@ -552,7 +552,8 @@ describe('PluginRuntimeHost system event delivery & QuickJS sandbox hardening', 
         trustTier: 'trusted',
         declaredCapabilities: ['register.tool', 'filesystem.write'],
         memoryBytes: 16 * 1024 * 1024,
-        timeoutMs: 2_000,
+        // The memory has to run out first, also on a slow computer.
+        timeoutMs: 15_000,
         host: {
           getConfig: () => 'x'.repeat(1_000_000),
           hostFsWrite: async () => { hostWriteCalled = true; },

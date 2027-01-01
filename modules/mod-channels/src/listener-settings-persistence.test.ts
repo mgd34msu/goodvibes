@@ -84,16 +84,16 @@ describe('mod-channels listener settings persistence across restart', () => {
         update_id: 501,
         message: {
           chat: { id: 998877, type: 'private' },
-          from: { id: 4242, is_bot: false },
-          text: 'Allowed owner msg',
+          from: { id: 9999, is_bot: false },
+          text: 'Unknown sender msg',
         },
       },
       {
         update_id: 502,
         message: {
           chat: { id: 998877, type: 'private' },
-          from: { id: 9999, is_bot: false },
-          text: 'Unknown sender msg',
+          from: { id: 4242, is_bot: false },
+          text: 'Allowed owner msg',
         },
       },
     ];
@@ -113,6 +113,7 @@ describe('mod-channels listener settings persistence across restart', () => {
     }) as typeof fetch;
 
     const inboundAfterRestart: ChannelInboundMessage[] = [];
+    const fromTelegram = Promise.withResolvers<ChannelInboundMessage>();
 
     const mgr1 = new ChannelManager(db, undefined, undefined, {
       secretStore,
@@ -164,7 +165,10 @@ describe('mod-channels listener settings persistence across restart', () => {
       fetchImpl: mockFetch,
       dnsLookupFn: async () => [{ address: '93.184.216.34' }],
       webSocketFactory: makeWsFactory(),
-      onInboundMessage: (m) => { inboundAfterRestart.push(m); },
+      onInboundMessage: (m) => {
+        inboundAfterRestart.push(m);
+        if (m.channelId === tg.id) fromTelegram.resolve(m);
+      },
     });
 
     try {
@@ -174,10 +178,9 @@ describe('mod-channels listener settings persistence across restart', () => {
       expect(restored.started).toContain(discord.id);
 
       // 1. Telegram polling honors restored allowedSenderIds + quarantineNonOwner
-      const tgIngested = await mgr2.pollTelegramUpdates(tg.id);
-      expect(tgIngested).toHaveLength(1);
-      expect(tgIngested[0]?.sender).toBe('tg:4242');
-      expect(tgIngested[0]?.content).toBe('Allowed owner msg');
+      // The restored listener asks by itself too, so it may be the one that gets them.
+      await mgr2.pollTelegramUpdates(tg.id);
+      expect(await fromTelegram.promise).toMatchObject({ sender: 'tg:4242', content: 'Allowed owner msg' });
       const quarantined = mgr2.listDelegatedReviews('pending');
       expect(quarantined).toHaveLength(1);
       expect(quarantined[0]?.sender).toBe('tg:9999');

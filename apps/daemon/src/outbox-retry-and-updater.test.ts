@@ -564,7 +564,7 @@ describe('regressions', () => {
       expect(pairRedeem.status).toBe(200);
       const deviceToken = ((await pairRedeem.json()) as { bearerToken: string }).bearerToken;
 
-      // 1. Issue owner browser session cookie & owner WS ticket BEFORE the flood
+      // 1. Issue owner browser session cookie BEFORE the flood
       const ownerCookieRes = await fetch(`${daemon.url}/api/browser-session`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${daemon.token}`, Origin: daemon.url },
@@ -572,14 +572,6 @@ describe('regressions', () => {
       expect(ownerCookieRes.status).toBe(200);
       const ownerCookie = extractSessionCookie(ownerCookieRes);
       expect(ownerCookie.startsWith('gv_session=')).toBe(true);
-
-      const ownerTicketRes = await fetch(`${daemon.url}/api/ws-ticket`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${daemon.token}`, Origin: 'tauri://localhost' },
-      });
-      expect(ownerTicketRes.status).toBe(200);
-      const ownerTicket = ((await ownerTicketRes.json()) as { ticket: string }).ticket;
-      expect(ownerTicket.length).toBeGreaterThan(16);
 
       // 2. Peer link floods 260 POST /api/browser-session requests (exceeding global cap 256)
       const peerCookies: string[] = [];
@@ -606,6 +598,14 @@ describe('regressions', () => {
       expect(peerEvictedBoundaryCookie.status).toBe(401);
 
       // 3. Peer link floods 520 POST /api/ws-ticket requests (exceeding global cap 512)
+      // A ticket is good for 15 seconds, so the owner gets theirs right before.
+      const ownerTicketRes = await fetch(`${daemon.url}/api/ws-ticket`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${daemon.token}`, Origin: 'tauri://localhost' },
+      });
+      expect(ownerTicketRes.status).toBe(200);
+      const ownerTicket = ((await ownerTicketRes.json()) as { ticket: string }).ticket;
+      expect(ownerTicket.length).toBeGreaterThan(16);
       const peerTickets: string[] = [];
       for (let i = 0; i < 520; i += 1) {
         const res = await fetch(`${daemon.url}/api/ws-ticket`, {

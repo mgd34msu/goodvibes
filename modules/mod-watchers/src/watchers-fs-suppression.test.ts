@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,20 +33,24 @@ function open(options?: WatcherRegistryOptions): WatcherRegistry {
   return reg;
 }
 
-/** One that tells by itself, and what it tells next about a path. */
-function openLive(): { readonly reg: WatcherRegistry; readonly told: readonly WatcherChange[]; readonly next: (path: string) => Promise<WatcherChange> } {
+/** One that tells by itself, and what it tells next about a path, or about a path with this text in it. */
+function openLive(): { readonly reg: WatcherRegistry; readonly told: readonly WatcherChange[]; readonly next: (path: string, text?: string) => Promise<WatcherChange> } {
   const told: WatcherChange[] = [];
-  const waiting = new Map<string, (change: WatcherChange) => void>();
+  const waiting = new Map<string, { readonly hash: string | undefined; readonly resolve: (change: WatcherChange) => void }>();
   const reg = open({
     onChanges: (changes) => {
       for (const change of changes) {
         told.push(change);
-        waiting.get(change.path)?.(change);
+        const { hash, resolve } = waiting.get(change.path) ?? {};
+        if (hash !== undefined && hash !== change.currentHash) continue;
         waiting.delete(change.path);
+        resolve?.(change);
       }
     },
   });
-  return { reg, told, next: (path) => new Promise((resolve) => { waiting.set(path, resolve); }) };
+  return { reg, told, next: (path, text) => new Promise((resolve) => {
+    waiting.set(path, { hash: text === undefined ? undefined : createHash('sha256').update(text).digest('hex'), resolve });
+  }) };
 }
 
 const inShort = (changes: readonly WatcherChange[]): string[] => changes.map(({ path, eventKind }) => `${eventKind} ${path}`).sort();
@@ -159,14 +164,11 @@ describe('watching files and folders', () => {
     reg.noteOwnWrite(target);
     expect(reg.poll()).toEqual([]);
 
-    let last: string | null = null;
     for (const text of ['{"v":3}\n', '{"v":4}\n', '{"v":5}\n']) {
-      const change = next('config.json');
+      // Both watchers tell of each change, and the second one may do so late.
+      const change = next('config.json', text);
       replace(target, text);
-      const { eventKind, currentHash } = await change;
-      expect(eventKind).toBe('modified');
-      expect(currentHash).not.toBe(last);
-      last = currentHash;
+      expect((await change).eventKind).toBe('modified');
     }
   });
 

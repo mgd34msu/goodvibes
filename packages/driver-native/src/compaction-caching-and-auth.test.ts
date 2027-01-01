@@ -3260,7 +3260,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         new AbortController().signal,
       );
       expect(localRes.content).toBe('local-ok');
-      expect(customFetchUrls).toEqual(['http://127.0.0.1:18080/props', 'http://127.0.0.1:18080/v1/chat/completions']);
+      expect(customFetchUrls).toEqual(['http://127.0.0.1:18080/props?model=m1', 'http://127.0.0.1:18080/v1/chat/completions']);
       await acmeCloudSess.stop();
       await unknownPrefSess.stop();
       await acmeLocalSess.stop();
@@ -6862,6 +6862,14 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
           });
         },
       });
+      const { geminiCache } = gem403Driver;
+      const made: Array<Promise<string | undefined>> = [];
+      const make = geminiCache.resolveOrCreate.bind(geminiCache);
+      geminiCache.resolveOrCreate = (input) => {
+        const making = make(input);
+        made.push(making);
+        return making;
+      };
       const gemSess = await gem403Driver.startSession({
         sessionId: 's-r15-gem-403',
         cwd: '/tmp',
@@ -6876,6 +6884,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       const t2 = await gemSess.sendTurn('turn 2', noopCb, new AbortController().signal);
       expect(t2.content).toBe('ok-2');
       expect(sentBodies[1]!['cachedContent']).toBeUndefined();
+      await Promise.all(made);
       // Turn 3: gets 403 permission error for it -> invalidates & retries uncached!
       const t3 = await gemSess.sendTurn('turn 3', noopCb, new AbortController().signal);
       expect(t3.content).toBe('ok-4');

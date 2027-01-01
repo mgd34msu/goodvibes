@@ -1,7 +1,6 @@
 /** The pages that are open in the browser GoodVibes uses, seeing and using them, and opening another one. */
 import { Suspense, useState } from 'react';
 import { Trash2 } from 'lucide-react';
-import { firstChars } from '@goodvibes/contracts';
 import type { BrowserDownload } from '@goodvibes/contracts/browser-view';
 import { renderInModalPortal, useModalPortalTarget } from '../lib/body-portal.ts';
 import { lazy } from '../lib/lazy-part.ts';
@@ -17,15 +16,12 @@ import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 const BrowserView = lazy(() => import('./BrowserView.tsx').then((m) => ({ default: m.BrowserView })));
 const BrowserDownloads = lazy(() => import('./BrowserDownloads.tsx').then((m) => ({ default: m.BrowserDownloads })));
 
-const EXCERPT_CHARS = 220;
-
 interface OpenPage {
   readonly pageId: string;
   /** The chat whose agent has opened it. */
   readonly sessionId?: string | undefined;
   readonly url: string;
   readonly title: string;
-  readonly textExcerpt: string;
 }
 
 interface BrowserList {
@@ -107,7 +103,6 @@ export function BrowserPages({ client, call, isConnected, changes, onNotify }: S
               </span>
             </div>
             <div className="gv-muted" style={{ fontSize: 11, overflowWrap: 'anywhere' }}>{page.url}</div>
-            <div style={{ fontSize: 12 }}>{firstChars(page.textExcerpt, EXCERPT_CHARS)}</div>
           </div>
         ))}
       </div>

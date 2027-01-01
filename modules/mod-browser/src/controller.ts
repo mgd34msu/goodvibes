@@ -1200,7 +1200,8 @@ export class BrowserController {
     return readHistoryImpl(this.getHost(), this.historyFolder, profileId, request);
   }
 
-  list(sessionId?: string): BrowserPageSession[] {
+  /** The open pages, without their texts. */
+  list(sessionId?: string): Omit<BrowserPageSession, 'textExcerpt'>[] {
     const normalizedSessionId = sessionId?.trim() || undefined;
     const pages = normalizedSessionId !== undefined
       ? [...this.pages.values()].filter((p) => p.sessionId === normalizedSessionId)
@@ -1208,16 +1209,11 @@ export class BrowserController {
     return pages.map((p) => {
       const safeUrl = this.scrubForPage(p.url, p.pageId, p.sessionId);
       const safeTitle = this.scrubForPage(p.title, p.pageId, p.sessionId);
-      const contained = this.hasActiveSecretContainment(p.pageId);
       if (normalizedSessionId) {
         this.recordUntrustedRead(p, normalizedSessionId, p.url, `${safeTitle}\n${safeUrl}`);
       }
-      return {
-        ...p,
-        url: safeUrl,
-        title: safeTitle,
-        textExcerpt: contained ? '[REDACTED_LIVE_SECRET_PAGE]' : '[OMITTED_USE_SNAPSHOT]',
-      };
+      const { textExcerpt: _text, ...page } = p;
+      return { ...page, url: safeUrl, title: safeTitle };
     });
   }
 

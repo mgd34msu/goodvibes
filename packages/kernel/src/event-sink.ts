@@ -839,6 +839,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       const unknown = this.db.query(
         "UPDATE outbox SET status = 'unknown', last_error = 'GoodVibes ended in the middle of it, so it is not known whether it went through.' WHERE status = 'running' AND replay_class != 'replay_safe' AND (owner_epoch IS NULL OR owner_epoch < ?)",
       ).run(this.runtimeEpoch).changes;
+      this.dropRepliesGoneOnFrom();
       return { requeued, unknown };
     })();
 
@@ -1542,6 +1543,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
             maxAttempts,
             now,
           );
+          if (eff.kind === 'run_turn' && effSessionId) this.dropRepliesGoneOnFrom(effSessionId);
         }
       }
 
@@ -1709,6 +1711,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'session.rewound':
         treeDurable.applySessionRewoundInDb(this.db, event.sessionId, event, now, (messageIds) => this.chatChanges.takeOut(event.sessionId, messageIds));
         this.transcript.forget();
+        this.dropRepliesGoneOnFrom(event.sessionId);
         break;
       case 'session.noted':
         this.transcript.addNote(event.note);
@@ -2097,6 +2100,21 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return this.db.query(
       `UPDATE outbox SET payload_json = json_remove(payload_json, '$.beganByItself') WHERE session_id = ? AND status = 'pending' AND ${OUTBOX_LINE_SQL} = 'work'`,
     ).run(sessionId).changes > 0;
+  }
+
+  /**
+   * A reply that failed or was cut off is done again only while its chat ends with it. Once the chat has gone on, it
+   * isn't among what wasn't done any more. For one chat, or for all.
+   */
+  private dropRepliesGoneOnFrom(sessionId?: string): void {
+    const rows = this.db.query<{ id: number; payload_json: string }, string[]>(
+      `SELECT id, payload_json FROM outbox WHERE kind = 'run_turn' AND status IN ('unknown', 'dead_letter')${sessionId === undefined ? '' : ' AND session_id = ?'}`,
+    ).all(...(sessionId === undefined ? [] : [sessionId])).filter(({ payload_json: payload }) => {
+      const turn = parseRunTurn(payload);
+      return turn !== undefined && !this.endsWithReply(turn);
+    });
+    for (const { id } of rows) this.db.query('DELETE FROM outbox WHERE id = ?').run(id);
+    if (rows.length > 0) this.undelivered.changed();
   }
 
   markOutboxDone(id: number): void {

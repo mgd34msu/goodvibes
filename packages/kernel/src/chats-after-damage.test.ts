@@ -22,7 +22,7 @@ test('every message that outlasts damage is shown: on both sides of a lost one, 
         event: {
           type: 'message.upserted' as const,
           message: {
-            id: `${sessionId}-${k}`, sessionId, role: k % 2 ? 'assistant' as const : 'user' as const, content: `${k} ${file}`, deliveryState: 'settled' as const,
+            id: `${sessionId}-${k}`, sessionId, role: k % 2 ? 'assistant' as const : 'user' as const, content: `${k} ${file}`, deliveryState: 'sent' as const,
             branchId: 'b', ...(k > 0 ? { parentId: `${sessionId}-${k - 1}` } : {}), createdAt: at + k, updatedAt: at + k,
           },
         },

@@ -221,7 +221,15 @@ function movedAppAddresses(app: RawAccessApp, domain: string): Record<string, un
   };
 }
 
-const NOT_FOUND_RULE: CloudflareTunnelIngressRule = { service: 'http_status:404' };
+/** All that Cloudflare asks for the sign-in of an app at. */
+function placesOfApp({ destinations, self_hosted_domains: older, domain }: RawAccessApp): readonly unknown[] {
+  if (Array.isArray(destinations) && destinations.length > 0) return destinations;
+  return (Array.isArray(older) && older.length > 0 ? older : [domain]).map((uri: unknown) => ({ type: 'public', uri }));
+}
+
+const nameOfPlace = (place: unknown): string => normalizeHostname(String((place as { uri?: unknown } | null)?.uri ?? ''));
+
+const NOT_FOUND_RULE: CloudflareTunnelIngressRule ={ service: 'http_status:404' };
 
 /** The rule for every request no other rule takes. Cloudflare wants one at the end of a tunnel's rules. */
 function isCatchAllRule(rule: CloudflareTunnelIngressRule): boolean {
@@ -1246,12 +1254,10 @@ export class CloudflareApiClient {
     const aId = assertCloudflareSlug(appId, 'appId');
     const name = assertValidHostname(hostname);
     const app = await this.readRawAccessApplication(accId, aId);
-    const { self_hosted_domains: older, ...settings } = writableAppFields(app);
-    const isName = (entry: unknown): boolean =>
-      normalizeHostname(String((entry as { uri?: unknown } | null)?.uri ?? '')) === name;
-    const places: readonly unknown[] = Array.isArray(app.destinations) && app.destinations.length > 0
-      ? app.destinations
-      : (Array.isArray(older) && older.length > 0 ? older : [app.domain]).map((uri: unknown) => ({ type: 'public', uri }));
+    const { self_hosted_domains: _older, ...settings } = writableAppFields(app);
+    void _older;
+    const isName = (entry: unknown): boolean => nameOfPlace(entry) === name;
+    const places = placesOfApp(app);
     const wasAsked = places.some(isName);
     const safe = { http_only_cookie_attribute: true, eager_redirect_cookie_setting: false };
     if (wasAsked === isAsked && (!isAsked || Object.entries(safe).every(([key, value]) => settings[key] === value))) return false;
@@ -1267,6 +1273,18 @@ export class CloudflareApiClient {
       throw new CloudflareControlPlaneError(`Cloudflare did not take ${shownHostname(name)} into its sign-in`, 'CLOUDFLARE_MALFORMED_RESPONSE', 502);
     }
     return wasAsked !== isAsked;
+  }
+
+  /** Whether Cloudflare asks for the sign-in of this app at the name. */
+  async isAskedAt(accountId: string, appId: string, hostname: string): Promise<boolean> {
+    const name = normalizeHostname(hostname);
+    try {
+      const app = await this.readRawAccessApplication(assertCloudflareSlug(accountId, 'accountId'), assertCloudflareSlug(appId, 'appId'));
+      return placesOfApp(app).map(nameOfPlace).some((place) => place === name || (place.startsWith('*.') && name.endsWith(place.slice(1))));
+    } catch (err) {
+      if (err instanceof CloudflareControlPlaneError && err.status === 404) return false;
+      throw err;
+    }
   }
 
   async createAccessApplication(accountId: string, input: CloudflareAccessAppInput): Promise<CloudflareAccessAppRecord> {

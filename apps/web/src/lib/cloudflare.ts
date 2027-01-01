@@ -86,9 +86,9 @@ export interface CloudflarePart {
   readonly changes: string;
 }
 
-export function tunnelLine({ config, tunnelConnector, configured }: CloudflareStatus): string {
+export function tunnelLine({ enabled, config, tunnelConnector, configured }: CloudflareStatus): string {
   switch (tunnelConnector?.state) {
-    case 'connected': return config.daemonHostname ? `GoodVibes can be reached at https://${config.daemonHostname}.` : 'The tunnel is open.';
+    case 'connected': return enabled && config.daemonHostname ? `GoodVibes can be reached at https://${config.daemonHostname}.` : 'The tunnel is open.';
     case 'starting': return 'The tunnel is being opened…';
     case 'failed': return `The tunnel is not open. ${tunnelConnector.detail}`;
     case 'not-installed': return 'The tunnel is not open, because the program cloudflared is not installed on the computer of GoodVibes.';

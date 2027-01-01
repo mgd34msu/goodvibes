@@ -15,6 +15,7 @@ import {
 import {
   startConnectorOperation,
   statusOperation,
+  switchOnAgain,
   verifyAccessJwtOperation,
   verifyOperation,
 } from './manager-verify.ts';
@@ -281,7 +282,7 @@ export class CloudflareControlPlaneManager {
     return this.enqueueWrite(async () => {
       const status = await startConnectorOperation(this.ctx, input);
       // A tunnel or a key that is only given for this once is not saved for the next time.
-      if (!cleanString(input?.tunnelId) && !cleanString(input?.token)) this.noteOpened(status);
+      if (!cleanString(input?.tunnelId) && !cleanString(input?.token) && this.noteOpened(status)) await switchOnAgain(this.ctx);
       return status;
     });
   }
@@ -293,9 +294,11 @@ export class CloudflareControlPlaneManager {
     });
   }
 
-  private noteOpened(status: CloudflareTunnelConnectorStatus | undefined): void {
+  private noteOpened(status: CloudflareTunnelConnectorStatus | undefined): boolean {
     // After a failure it is tried again by itself, until it is closed.
-    if (status && ['starting', 'connected', 'failed'].includes(status.state)) this.state.noteTunnel(true);
+    const isOpened = status !== undefined && ['starting', 'connected', 'failed'].includes(status.state);
+    if (isOpened) this.state.noteTunnel(true);
+    return isOpened;
   }
 
   /** GoodVibes has started: opens the tunnel if it was open before, or if it `isAlways` to be open. */

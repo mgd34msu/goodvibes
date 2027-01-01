@@ -24,7 +24,7 @@ import {
   type CloudflareVerifyInput,
   type CloudflareVerifyResult,
 } from './types.ts';
-import { buildTokenResolverContext, type CloudflareManagerRuntimeContext } from './manager-token-ops.ts';
+import { buildTokenResolverContext, createClientWithSecrets, type CloudflareManagerRuntimeContext } from './manager-token-ops.ts';
 
 export async function statusOperation(ctx: CloudflareManagerRuntimeContext): Promise<CloudflareControlPlaneStatus> {
   const config = ctx.state.readConfig();
@@ -80,6 +80,11 @@ export async function statusOperation(ctx: CloudflareManagerRuntimeContext): Pro
   }
   if (configured.tunnel && connectorStatus.state !== 'connected') {
     warnings.push(`The tunnel is not open. ${connectorStatus.detail}`);
+  }
+  if (!config.enabled && config.daemonHostname && connectorStatus.state === 'connected') {
+    warnings.push(
+      `GoodVibes answers nobody at ${shownHostname(config.daemonHostname)}, because it is switched off here, or Cloudflare no longer asks for a sign-in there. Set it up again.`,
+    );
   }
   const statusActiveHost = normalizeHostname(record?.tunnel?.hostname || config.daemonHostname || '');
   const statusAccessHost = normalizeHostname(record?.access?.hostname || '');
@@ -214,6 +219,22 @@ export async function verifyOperation(
     ...(accessJwtResult ? { accessJwt: accessJwtResult } : {}),
     tunnelConnector: connectorStatus,
   };
+}
+
+/** GoodVibes answers at its name again after it was switched off, unless the sign-in that stood in front of it is gone. */
+export async function switchOnAgain(ctx: CloudflareManagerRuntimeContext): Promise<void> {
+  const { enabled, accountId, daemonHostname, accessAppId } = ctx.state.readConfig();
+  if (enabled || !daemonHostname) return;
+  const provisioned = ctx.state.readProvisioned();
+  const appId = (provisioned?.accountId === accountId && provisioned.access?.appId) || accessAppId;
+  if (appId) {
+    // What Cloudflare can't be asked about is as it was left.
+    const isAsked = await createClientWithSecrets(ctx, { accountId })
+      .then(({ client }) => client.isAskedAt(accountId, appId, daemonHostname))
+      .catch(() => true);
+    if (!isAsked || ctx.isDisposed()) return;
+  }
+  ctx.state.updateConfig({ enabled: true });
 }
 
 export async function startConnectorOperation(

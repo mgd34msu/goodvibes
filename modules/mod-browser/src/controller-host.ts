@@ -2,8 +2,10 @@ import type { JudgmentPort } from '@goodvibes/judgment';
 import type { DnsLookupFn, ResolvedDestination } from '@goodvibes/sandbox';
 import type { CdpSessionClient } from './cdp-client.ts';
 import type { ManagedChromiumManager } from './chromium-launcher.ts';
+import type { DocumentRequests } from './document-requests.ts';
 import type { FrameTreeNode } from './frames.ts';
 import type { OpenedTabs } from './opened-tabs.ts';
+import type { PageDownloads } from './page-downloads.ts';
 import type { PageTrail } from './page-referrer.ts';
 import type { CardDataHider, CardFieldGuard, SecretFillBatchResult, SecretFillTarget } from './secret-fill.ts';
 import type { BrowserControlSnapshot, BrowserPageControlSnapshot } from './snapshot.ts';
@@ -92,6 +94,9 @@ export interface BrowserControllerHost {
   readonly openedTabs: Map<string, OpenedTabs>;
   /** For each page, the live connections (WebSockets) it may not have, by address, with the reason. */
   readonly blockedConnections: Map<string, ReadonlyMap<string, string>>;
+  /** For each page in the browser, what it has asked a site for and has no answer to yet. */
+  readonly documentRequests: Map<string, DocumentRequests>;
+  readonly downloads: PageDownloads;
   readonly inFlightCdpOpens: Set<CdpSessionClient>;
   readonly rebindingBlockedHosts: Set<string>;
   readonly controlSnapshots: Map<string, BrowserPageControlSnapshot>;

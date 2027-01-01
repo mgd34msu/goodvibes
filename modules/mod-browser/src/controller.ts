@@ -14,7 +14,7 @@ import {
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
-import { BrowserViews, UserHasBrowserError } from './browser-views.ts';
+import { BrowserViews, UserHasBrowserError, type StepCalls } from './browser-views.ts';
 import { ANSWER_LIMIT_MS, isMethodMissing, type CdpSessionClient } from './cdp-client.ts';
 import {
   ManagedChromiumManager,
@@ -35,15 +35,17 @@ import {
 import { bankStepImpl, type BankCheckPages, type BankStep, type BankStepResult } from './bank-step.ts';
 import { readCheckoutFrames, type CheckoutFrames } from './checkout-frames.ts';
 import type { BrowserControllerHost, CdpTargetEntry, FrameAddress, PageReading, PlacedFrame } from './controller-host.ts';
+import type { DocumentRequests } from './document-requests.ts';
 import { FilesForPages } from './page-uploads.ts';
 import { findFrameNode, framesWithCardFields, type FrameTreeNode } from './frames.ts';
 import { describeBlockedConnections } from './live-connections.ts';
 import { HELD_CHECK_MS, isHeld, PageHeldError, unlessHeld } from './page-hold-guard.ts';
-import type { ActionReport, OpenedTabs, OpenedTabsReport } from './opened-tabs.ts';
+import { MAX_FOLLOWS_MS, type ActionReport, type OpenedTabs, type OpenedTabsReport } from './opened-tabs.ts';
 import { PageBoxOpenError, type PageBox } from './page-dialog.ts';
+import { PageDownloads, type DownloadFolders } from './page-downloads.ts';
 import type { PageOrigin, PageTrail } from './page-referrer.ts';
 import { describePage, HIDDEN_TEXT, type PageInWords, type PageView } from './page-view.ts';
-import { PageWindows } from './page-windows.ts';
+import { PageWindows, untilDrawn } from './page-windows.ts';
 import type { PageOfStep, StepOnPage } from './step-words.ts';
 import {
   clearPagesImpl,
@@ -110,6 +112,7 @@ export class BrowserController {
   private readonly pageTexts = new Map<string, string>();
   private readonly openedTabs = new Map<string, OpenedTabs>();
   private readonly blockedConnections: BrowserControllerHost['blockedConnections'] = new Map();
+  private readonly documentRequests = new Map<string, DocumentRequests>();
   /** By the purchases that the buyer's bank checks. */
   private readonly bankChecks = new Map<string, BankCheckPages>();
   private readonly inFlightCdpOpens = new Set<CdpSessionClient>();
@@ -134,6 +137,7 @@ export class BrowserController {
   private browserStartFailure: { readonly reason: string; readonly at: number } | null = null;
   /** What the user sees of the pages, and does in them. */
   readonly views: BrowserViews;
+  readonly downloads: PageDownloads;
 
   constructor(
     private readonly exposure?: ExposureTracker,
@@ -153,9 +157,24 @@ export class BrowserController {
       readonly historyFolder?: string | undefined;
       /** For the files that the user gives to a page. Whatever is in it goes. */
       readonly filesFolder?: string | undefined;
+      /** For the files that pages download. */
+      readonly downloadFolders?: DownloadFolders | undefined;
     },
   ) {
     const host = (): BrowserControllerHost => this.getHost();
+    this.downloads = new PageDownloads(options?.downloadFolders, {
+      chatOf: (frameId) => {
+        const [pageId] = [...this.cdpTargetIds].find(([, { targetId }]) => targetId === frameId) ?? [];
+        return pageId === undefined ? undefined : this.pages.get(pageId)?.sessionId ?? '';
+      },
+      isUsers: (chat) => this.views.isTakenOver(chat),
+      onBegun: (chat, frameId, address, name) => {
+        for (const requests of this.documentRequests.values()) requests.isFile(frameId);
+        // What a page has made itself comes from its own site, which is known already.
+        if (chat && /^https?:/i.test(address)) this.recordBrowserExposure(chat, new URL(address).origin, `${name}\n${this.sanitizeUrlForTaint(new URL(address), chat)}`);
+      },
+      onChanged: (chat, isOnlyFurther) => this.views.downloadsChanged(chat, isOnlyFurther),
+    });
     this.views = new BrowserViews(host, new PageWindows(host), new FilesForPages(options?.filesFolder), (pageId) => this.close(pageId));
     this.startBrowserWhenNeeded = Boolean(options?.startBrowserWhenNeeded);
     this.historyFolder = options?.historyFolder;
@@ -726,6 +745,8 @@ export class BrowserController {
       pageTexts: this.pageTexts,
       openedTabs: this.openedTabs,
       blockedConnections: this.blockedConnections,
+      documentRequests: this.documentRequests,
+      downloads: this.downloads,
       inFlightCdpOpens: this.inFlightCdpOpens,
       rebindingBlockedHosts: this.rebindingBlockedHosts,
       controlSnapshots: this.controlSnapshots,
@@ -1027,14 +1048,29 @@ export class BrowserController {
     stop?: AbortSignal,
   ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined } & ActionReport> {
     if (input.action !== 'scroll') this.assertNotAtBank(pageId);
-    const result = await actRefInternalImpl(this.getHost(stop), pageId, input, undefined);
-    return { ...result, ...(await this.reportAction(pageId, stop)) };
+    return this.withReport(pageId, stop, () => actRefInternalImpl(this.getHost(stop), pageId, input, undefined));
   }
 
-  /** What an action brought up: new tabs and a box that waits for an answer. */
-  private async reportAction(pageId: string, stop: AbortSignal | undefined): Promise<ActionReport> {
+  /**
+   * Does something on a page, and adds what it brought up: new tabs and a box that waits for an answer. When it leads to
+   * another page or to a file, it waits for a few seconds until that is there.
+   */
+  private async withReport<T>(pageId: string, stop: AbortSignal | undefined, act: () => Promise<T>): Promise<T & ActionReport> {
+    const chat = this.pages.get(pageId)?.sessionId ?? '';
+    const requests = this.documentRequests.get(pageId);
+    const since = performance.now();
+    const result = await act();
+    const until = performance.now() + MAX_FOLLOWS_MS;
+    if (!this.openBox(pageId)) await requests?.orNext(untilDrawn(this.getHost(), pageId), since);
+    const tabs = await this.takeOpenedTabs(pageId, stop);
+    let isAnswered = true;
+    try {
+      isAnswered = await requests?.settled({ since, until, stop }) ?? true;
+      await this.downloads.settled(chat, { since, until, stop });
+    } catch { /* It was stopped. What comes still is told with the next step. */ }
+    const notes = isAnswered ? [] : ['The site has not answered yet. The next browser_snapshot waits for it, and shows what came.'];
     const box = this.openBox(pageId);
-    return { ...(await this.takeOpenedTabs(pageId, stop)), ...(box ? { box } : {}) };
+    return { ...result, ...tabs, ...(box ? { box } : {}), ...(notes.length > 0 ? { notes } : {}) };
   }
 
   /** The message or question box that is open on a page. Until it is answered nothing else on the page works. */
@@ -1048,8 +1084,22 @@ export class BrowserController {
     stop?: AbortSignal,
   ): Promise<ActionReport> {
     this.assertNotAtBank(pageId);
-    await answerPageBoxImpl(this.getHost(stop), pageId, answer);
-    return this.reportAction(pageId, stop);
+    return this.withReport(pageId, stop, async () => {
+      await answerPageBoxImpl(this.getHost(stop), pageId, answer);
+      return {};
+    });
+  }
+
+  /**
+   * To be awaited before a step on a page. When that has asked for another one in its place, it can only be read and used
+   * again once the site has answered, however long it takes for that.
+   */
+  async untilAnswered(pageId: string, { signal, onProgress }: StepCalls): Promise<void> {
+    const requests = this.documentRequests.get(pageId);
+    if (!requests?.isHeldBack) return;
+    onProgress?.('Waits for the site to answer', Date.now());
+    await requests.settled({ stop: signal }, true);
+    onProgress?.('');
   }
 
   /** The tabs this page opened since the last call. Each is a page of the same session, with the same checks. */
@@ -1092,14 +1142,12 @@ export class BrowserController {
     stop?: AbortSignal,
   ): Promise<{ readonly ok: boolean; readonly selector: string } & ActionReport> {
     this.assertNotAtBank(pageId);
-    const result = await clickInternalImpl(this.getHost(stop), pageId, selector);
-    return { ...result, ...(await this.reportAction(pageId, stop)) };
+    return this.withReport(pageId, stop, () => clickInternalImpl(this.getHost(stop), pageId, selector));
   }
 
   async type(pageId: string, selector: string, text: string, stop?: AbortSignal): Promise<{ readonly ok: boolean; readonly selector: string } & ActionReport> {
     this.assertNotAtBank(pageId);
-    const result = await typeImpl(this.getHost(stop), pageId, selector, text);
-    return { ...result, ...(await this.reportAction(pageId, stop)) };
+    return this.withReport(pageId, stop, () => typeImpl(this.getHost(stop), pageId, selector, text));
   }
 
   async fillSecretBatch(
@@ -1181,6 +1229,7 @@ export class BrowserController {
     for (const [pageId, page] of this.closedForMemory) if (page.sessionId === sessionId) this.closedForMemory.delete(pageId);
     const closed = closePagesForSessionImpl(this.getHost(), sessionId);
     this.views.forgetChat(sessionId);
+    this.downloads.forget(sessionId);
     return closed;
   }
 
@@ -1188,6 +1237,7 @@ export class BrowserController {
     this.closedForMemory.clear();
     const cleared = clearPagesImpl(this.getHost());
     this.views.clear();
+    this.downloads.clear();
     return cleared;
   }
 }

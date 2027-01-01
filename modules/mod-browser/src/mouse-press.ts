@@ -246,8 +246,11 @@ export async function pressControl(
     }
     if (!at) break;
     if (await host.untilAgents()) continue;
+    const since = performance.now();
     await strike(host, cdp, at);
-    const came = await after(READ_PRESS).catch(() => 'gone');
+    const read = after(READ_PRESS).catch(() => 'gone');
+    const requests = host.documentRequests.get(pageId);
+    const came = requests ? await requests.orNext(read, since, placed?.address.cdpSessionId) ?? 'gone' : await read;
     host.stop?.throwIfAborted();
     if (came !== 'silent' && came !== 'elsewhere' && came !== 'moved') {
       const isPressed = came === 'clicked' || came === 'down' || came === 'gone';

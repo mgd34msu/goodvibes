@@ -269,10 +269,11 @@ export async function snapshotControlsInternalImpl(
       ...shownFrames.filter((frame) => frame.text).map((frame) => `[Frame from ${frame.host}]\n${frame.text}`),
     ].join('\n\n');
     const leftOut = [leftOutOf(parsed), ...shownFrames.map((frame) => frame.leftOut)];
+    const emptyFrames = readFrames ? [...(parsed.waitingFrames ?? []), ...otherFrames.missing] : [];
     const missing = {
       textChars: leftOut.reduce((sum, each) => sum + each.textChars, 0),
       controls: leftOut.reduce((sum, each) => sum + each.controls, 0),
-      frames: readFrames ? [...(parsed.waitingFrames ?? []), ...otherFrames.missing] : [],
+      frames: host.documentRequests.get(pageId)?.stillToCome(emptyFrames) ?? emptyFrames,
       isArriving: parsed.arriving ?? false,
     };
 

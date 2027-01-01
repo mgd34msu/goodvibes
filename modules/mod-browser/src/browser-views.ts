@@ -213,6 +213,14 @@ export class BrowserViews {
     return use?.taken !== undefined || use?.asks !== undefined;
   }
 
+  hasPages(chat: string): boolean {
+    return this.pagesOf(chat).length > 0;
+  }
+
+  isTakenOver(chat: string): boolean {
+    return this.chats.get(chat)?.taken !== undefined;
+  }
+
   /* What the agent does */
 
   /**
@@ -403,6 +411,15 @@ export class BrowserViews {
     for (const each of this.windows.values()) if (each.pageId === pageId) each.wake?.();
   }
 
+  /**
+   * A file that a page of the chat downloads has come further. When it isn't only that, it is new, whole or gone. Those of
+   * no chat are shown in the list of the open pages.
+   */
+  downloadsChanged(chat: string, isOnlyFurther: boolean): void {
+    this.wakeChat(chat);
+    if (!isOnlyFurther || chat === '') this.changed();
+  }
+
   closed(page: BrowserPageSession, openedBy: string | undefined): void {
     const { pageId, sessionId: chat = '' } = page;
     this.pageWindows.closed(pageId);
@@ -579,6 +596,7 @@ export class BrowserViews {
     const who: BrowserControl['who'] = !use?.taken ? 'agent' : use.taken.by.has(viewId) ? 'here' : 'elsewhere';
     const isUsed = who === 'here';
     const notes = pageId === undefined ? [] : describeBlockedConnections(host, pageId);
+    const downloads = host.downloads.list(chat);
     return {
       tabs: this.pagesOf(chat).map((page) => ({
         pageId: page.pageId,
@@ -594,6 +612,7 @@ export class BrowserViews {
       control: { who, since: use?.taken?.since, ...(use && use.waiting.size > 0 ? { isAgentWaiting: true } : {}) },
       asks: use?.asks?.text,
       ...(notes.length > 0 ? { notes } : {}),
+      ...(downloads.length > 0 ? { downloads } : {}),
       box: watched?.box,
       choice: isUsed ? watched?.choice : undefined,
       files: isUsed ? watched?.files?.asked : undefined,

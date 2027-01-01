@@ -14,6 +14,7 @@ import { useTouch } from '../lib/touch-keyboard.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { usePress } from '../lib/use-press-action.ts';
 import { AS_TYPED } from './FormField.tsx';
+import { BrowserDownloads } from './BrowserDownloads.tsx';
 import { BrowserQuestions } from './BrowserQuestions.tsx';
 import { BrowserStage } from './BrowserStage.tsx';
 import '../styles/browser.css';
@@ -271,6 +272,7 @@ export function BrowserView({ client, chat, name, away, first, isAlone = false, 
           <div role="status">{state.notes.map((note) => <div key={note}>{note}</div>)}</div>
         </div>
       )}
+      {!away && state?.downloads && <BrowserDownloads client={client} chat={chat} downloads={state.downloads} isOnlyLast onNotify={onNotify} />}
       <BrowserStage look={look} state={onStage} typing={typing}>
         {(placed) => (away ? <div className="gv-browser-over" data-over /> : (
           <>

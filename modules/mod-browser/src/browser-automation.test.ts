@@ -1573,6 +1573,8 @@ exec tail -f /dev/null
       dispatchEvent: () => boolean;
     }
     interface FakeDoc {
+      /** Nothing is drawn here. */
+      hidden?: true;
       title: string;
       body: { innerText: string };
       querySelector: (sel: string) => FakeEl | null;
@@ -1623,6 +1625,7 @@ exec tail -f /dev/null
 
     let iframeMounted = true;
     const topDoc: FakeDoc = {
+      hidden: true,
       title: 'Account & Checkout',
       body: { innerText: 'Review account' },
       querySelector: (sel: string) => {

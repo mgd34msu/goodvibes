@@ -1,5 +1,6 @@
 /** What else an issue in Jira can hold besides its project, its type and its title, and what Jira needs there. */
 import { firstChars } from '@goodvibes/contracts';
+import { documentOfMarkdown, markupOfMarkdown } from './markdown.ts';
 
 type Entry = Readonly<Record<string, unknown>>;
 
@@ -106,12 +107,22 @@ export function fieldsOf(rows: readonly Entry[], isOwnServer: boolean): readonly
   });
 }
 
-/** A text as the Jira at Atlassian takes one with several lines. */
-export const documentOf = (text: string): Entry => ({
-  type: 'doc',
-  version: 1,
-  content: text.split(/\r?\n/).map((line) => (line === '' ? { type: 'paragraph' } : { type: 'paragraph', content: [{ type: 'text', text: line }] })),
-});
+/** How a text with several lines is written, and which Jira it is for. */
+export interface TextKind {
+  readonly isOwnServer: boolean;
+  /** Otherwise each sign in it stands for itself, or for what it means in the markup of a server of one's own. */
+  readonly isMarkdown: boolean;
+}
+
+/** A text with several lines as Jira takes it. */
+export function longText(text: string, { isOwnServer, isMarkdown }: TextKind): string | Entry {
+  if (isMarkdown) return isOwnServer ? markupOfMarkdown(text) : documentOfMarkdown(text);
+  return isOwnServer ? text : {
+    type: 'doc',
+    version: 1,
+    content: text.split(/\r?\n/).map((line) => (line === '' ? { type: 'paragraph' } : { type: 'paragraph', content: [{ type: 'text', text: line }] })),
+  };
+}
 
 const quoted = (text: string): string => `"${firstChars(text, 120)}"`;
 
@@ -133,7 +144,7 @@ function optionsNamed(text: string, options: NonNullable<JiraIssueField['options
 export async function valueOf(
   { name, kind, options = [], given, holds, system, isSprint }: KnownField,
   entered: string,
-  isOwnServer: boolean,
+  textKind: TextKind,
   { personCalled, sprintCalled }: Lookups,
 ): Promise<unknown> {
   const text = entered.trim();
@@ -166,7 +177,7 @@ export async function valueOf(
       if (Number.isNaN(at)) throw new Error(`"${name}" in Jira is a day with its time. Write it like 2026-12-31 14:30.`);
       return new Date(at).toISOString().replace('Z', '+0000');
     }
-    case 'long': return isOwnServer ? entered : documentOf(entered);
+    case 'long': return longText(entered, textKind);
     case 'text': {
       if (isSprint) return sprintCalled(text);
       if (system === 'parent') return { key: text.toUpperCase() };

@@ -35,7 +35,7 @@ import {
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
-import { documentOf, fieldsOf, isEpicName, valueOf, type JiraIssueField, type Lookups } from './issue-fields.ts';
+import { fieldsOf, isEpicName, longText, valueOf, type JiraIssueField, type Lookups } from './issue-fields.ts';
 import { issueTypesOf, presetOf, typeCalled, type JiraIssueType, type KnownTypes } from './issue-types.ts';
 
 export type { JiraFieldKind, JiraIssueField } from './issue-fields.ts';
@@ -380,7 +380,7 @@ export class JiraTrackerService {
   }
 
   /** What was entered for the fields, by their IDs, as Jira takes it. */
-  private async valuesOf(entered: Readonly<Record<string, string>>, projectKey: string, typeId: string): Promise<Record<string, unknown>> {
+  private async valuesOf(entered: Readonly<Record<string, string>>, projectKey: string, typeId: string, isMarkdown: boolean): Promise<Record<string, unknown>> {
     const filled = Object.entries(entered).filter(([, text]) => text.trim() !== '');
     if (filled.length === 0) return {};
     const isOwnServer = await this.isOwnServer();
@@ -392,7 +392,7 @@ export class JiraTrackerService {
     return Object.fromEntries(await Promise.all(filled.map(async ([id, text]) => {
       const field = known.get(id);
       if (!field) throw new Error(cantBe(id, 'name of a field for an issue of this type', 'Jira'));
-      return [id, await valueOf(field, text, isOwnServer, lookups)] as const;
+      return [id, await valueOf(field, text, { isOwnServer, isMarkdown }, lookups)] as const;
     })));
   }
 
@@ -415,7 +415,10 @@ export class JiraTrackerService {
     readonly parentKey?: string | undefined;
     /** What else it holds, as it was entered, by the IDs of the fields. The ID of what was chosen, and several with commas. */
     readonly fields?: Readonly<Record<string, string>> | undefined;
+    /** The description and each other long text is in Markdown. */
+    readonly isMarkdown?: boolean | undefined;
   }): Promise<JiraIssueRecord> {
+    const { isMarkdown = false } = input;
     const projectKey = keyOfProject(input.projectKey);
     const summary = input.summary.trim();
     if (!summary) throw new Error('An issue in Jira needs a title.');
@@ -423,12 +426,12 @@ export class JiraTrackerService {
     const typeId = input.issueTypeId?.trim() || await this.typeOfNew(projectKey, input.issueType?.trim(), parentKey !== undefined);
     const isOwnServer = await this.isOwnServer();
     const fields: Record<string, unknown> = {
-      ...await this.valuesOf(input.fields ?? {}, projectKey, typeId),
+      ...await this.valuesOf(input.fields ?? {}, projectKey, typeId, isMarkdown),
       project: { key: projectKey },
       summary,
       issuetype: { id: typeId },
       ...(parentKey ? { parent: { key: parentKey } } : {}),
-      ...(input.description === undefined ? {} : { description: isOwnServer ? input.description : documentOf(input.description) }),
+      ...(input.description === undefined ? {} : { description: longText(input.description, { isOwnServer, isMarkdown }) }),
     };
     const send = (more: Record<string, unknown> = {}): Promise<unknown> => this.request<unknown>(`/rest/api/${isOwnServer ? 2 : 3}/issue`, {
       method: 'POST',
@@ -569,12 +572,13 @@ export function createJiraTrackerModule(
       ctx.registerRpc({
         method: 'jira.issues.create',
         riskClass: 'network',
-        description: 'Create a Jira issue of a type its project has: issueTypeId, or its name as issueType, otherwise the preset one. A subtask needs the key of the issue it belongs to as parentKey. What else it holds is in fields, by the IDs that jira.issueFields.list gives: the ID or the name of an option, several with commas between them',
+        description: 'Create a Jira issue of a type its project has: issueTypeId, or its name as issueType, otherwise the preset one. A subtask needs the key of the issue it belongs to as parentKey. What else it holds is in fields, by the IDs that jira.issueFields.list gives: the ID or the name of an option, several with commas between them. With isMarkdown, the description and the long ones of fields are read as Markdown',
         inputSchema: z.object({
           projectKey: z.string().trim().min(1).max(MAX_NAME_CHARS),
           // Jira says itself when it is too long
           summary: z.string().trim().min(1).max(65_536),
           description: z.string().max(65_536).optional(),
+          isMarkdown: z.boolean().optional(),
           issueTypeId: z.string().trim().min(1).max(32).optional(),
           issueType: z.string().max(MAX_NAME_CHARS).optional(),
           parentKey: z.string().trim().min(1).max(MAX_NAME_CHARS).optional(),

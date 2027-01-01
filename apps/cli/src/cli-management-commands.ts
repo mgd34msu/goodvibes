@@ -45,6 +45,7 @@ import {
   programVersionLine,
   providerStandingLine,
   readListPage,
+  type DriverId,
   type ListedKeys,
   type MessageRecord,
   type PermissionMode,
@@ -56,7 +57,7 @@ import {
   type ShellSnapshot,
 } from '@goodvibes/contracts';
 import { acpConnectionParty, createAcpStdioHost } from '@goodvibes/driver-acp';
-import { discoverAcpPresets, resolveHarnessBinary, type DriverMcpServerSpec } from '@goodvibes/driver-core';
+import { assertDriverModelCompatible, discoverAcpPresets, resolveHarnessBinary, type DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import { homeHolder, quickCheck, whyItWaits } from '@goodvibes/kernel';
 import { loadManagedPolicy, PolicyGate, type ManagedPolicy } from '@goodvibes/policy';
@@ -570,6 +571,18 @@ export type DaemonManagementResult =
   | { readonly kind: 'resume-tui'; readonly resumeSessionId: string }
   | { readonly kind: 'unhandled' };
 
+/** Whether new chats of this program can have this model. An ACP agent's is chosen in the chat, and Antigravity's own name no other provider. */
+function canBeginWith(program: DriverId, model: string): boolean {
+  if (program === 'acp') return false;
+  if (program === 'antigravity') return !/[/:]/.test(model.replace(/^google\//, ''));
+  try {
+    if (model !== 'auto') assertDriverModelCompatible(program, model);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function handleDaemonManagementCommand(input: {
   readonly parsed: ParsedCliArgs;
   readonly cwd: string;
@@ -623,15 +636,20 @@ export async function handleDaemonManagementCommand(input: {
       return 0;
     }
     if (sub === 'use') {
-      if (!parsed.subArgs[1]) {
+      const model = parsed.subArgs[1];
+      if (!model) {
         return emitUsageError('Usage: goodvibes providers use <model>', parsed.output, out, errOut);
       }
-      const { defaultDriver } = snapshot;
-      if (defaultDriver === 'acp') throw new Error('New chats begin with an ACP agent, and its model is chosen in the chat.');
-      await client.call('settings.set', { key: modelSettingKey(defaultDriver), value: parsed.subArgs[1] });
+      const before = snapshot.defaultDriver;
+      const defaultDriver = canBeginWith(before, model) ? before : 'native';
+      await client.call('settings.set', { key: modelSettingKey(defaultDriver), value: model });
+      if (defaultDriver !== before) await client.call('settings.set', { key: 'drivers.default', value: defaultDriver });
+      const program = defaultDriver !== before
+        ? ` begin with GoodVibes itself, no longer with ${nameOfProgram(before)}, and`
+        : defaultDriver === 'native' ? '' : ` with ${nameOfProgram(defaultDriver)}`;
       out(parsed.output === 'json'
-        ? `${JSON.stringify({ ok: true, defaultModel: parsed.subArgs[1], defaultDriver })}\n`
-        : `New chats${defaultDriver === 'native' ? '' : ` with ${nameOfProgram(defaultDriver)}`} use ${sanitizeDisplayText(parsed.subArgs[1])} from now on.\n`);
+        ? `${JSON.stringify({ ok: true, defaultModel: model, defaultDriver })}\n`
+        : `New chats${program} use ${sanitizeDisplayText(model)} from now on.\n`);
       return 0;
     }
     if (sub === 'discover') {

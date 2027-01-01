@@ -1375,9 +1375,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         })),
       };
       saveLocalCalibrationRecord(dataDir, record);
-      const found = findLocalCalibrationRecord(dataDir, [
-        { endpoint: 'http://127.0.0.1:8080/v1/', model: 'qwen2.5-7b-instruct' },
-      ]);
+      const found = findLocalCalibrationRecord(dataDir, { endpoint: 'http://127.0.0.1:8080/v1/', model: 'qwen2.5-7b-instruct' });
       expect(found?.passed).toBe(true);
       expect(found?.model).toBe('qwen2.5-7b-instruct');
     });

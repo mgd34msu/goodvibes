@@ -127,7 +127,7 @@ GoodVibes asks it the same fixed questions each time, never in words of the mome
 - A confident no **denies**.
 - An unsure answer **asks you** at `medium`. At `high` the agent is told why and finds another way.
 - When the main model fails or hangs, the models in `decision.fallbacks` answer in its place, in order. One that hangs is left out for a while. When none answers, `medium` asks you and `high` acts like `max`, as described above.
-- Calibrate local decision models with `bun scripts/calibrate.ts`.
+- How often a local decision model is right can be measured. That needs a [Git checkout of GoodVibes](installation.md#option-2-install-from-a-git-checkout): there, `bun scripts/calibrate.ts --endpoint <address> --model <name> --save` asks the model the questions about actions, in cases whose answers are known, and with `--all` every other question too. The result is shown beside its last decisions in the settings. In the kinds of questions in which it was wrong too often, GoodVibes goes by it only when it is very sure. Without `--save`, the result is only printed.
 
 ---
 

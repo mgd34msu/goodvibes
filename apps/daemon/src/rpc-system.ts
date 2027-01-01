@@ -668,13 +668,11 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({}).optional(),
     handler: async () => {
       await reloadCalibrationIfDiskChanged().catch(() => false);
-      const record = live.currentDecisionTarget
-        ? findLocalCalibrationRecord(dataDir, [{ endpoint: live.currentDecisionTarget.endpoint, model: live.currentDecisionTarget.model }])
-        : null;
+      const record = live.currentDecisionTarget ? findLocalCalibrationRecord(dataDir, live.currentDecisionTarget) : null;
       return {
         configured: Boolean(live.currentDecisionTarget),
         target: live.currentDecisionTarget ?? null,
-        calibrated: Boolean(record),
+        calibrated: record?.passed === true,
         calibrationRecord: record,
         gateBatteryCount: gateRegistry.list().length,
         platformBatteryCount: platformDecisionRegistry.list().length,
@@ -689,14 +687,12 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({}).optional(),
     handler: async () => {
       await refreshJudgmentAndCalibration();
-      const record = live.currentDecisionTarget
-        ? findLocalCalibrationRecord(dataDir, [{ endpoint: live.currentDecisionTarget.endpoint, model: live.currentDecisionTarget.model }])
-        : null;
+      const record = live.currentDecisionTarget ? findLocalCalibrationRecord(dataDir, live.currentDecisionTarget) : null;
       return {
         ok: true,
         configured: Boolean(live.currentDecisionTarget),
         target: live.currentDecisionTarget ?? null,
-        calibrated: Boolean(record),
+        calibrated: record?.passed === true,
         calibrationRecord: record,
       };
     },

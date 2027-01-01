@@ -273,11 +273,10 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
       expect(stdout).toContain('"model": "local-cal-test"');
       expect(exitCode === 0 || exitCode === 1).toBe(true);
 
-      // Verify `findLocalCalibrationRecord` rejects failed record (`passed: false`) cleanly
-      const notPassed = findLocalCalibrationRecord(dataDir, [
-        { endpoint: `http://127.0.0.1:${oracle.port}`, model: 'local-cal-test' },
-      ]);
-      expect(notPassed).toBeNull();
+      // A measurement that failed is found as well, with the kinds in which the model was wrong too often
+      const notPassed = findLocalCalibrationRecord(dataDir, { endpoint: `http://127.0.0.1:${oracle.port}`, model: 'local-cal-test' });
+      expect(notPassed?.passed).toBe(false);
+      expect(notPassed?.decisions.some(({ passed }) => !passed)).toBe(true);
     } finally {
       oracle.stop(true);
       rmSync(dataDir, { recursive: true, force: true });

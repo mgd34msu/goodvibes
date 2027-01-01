@@ -425,7 +425,8 @@ CREATE TABLE IF NOT EXISTS daemon_channel_texts (
 
 /**
  * What was said last in the chats that several machines have, here and on the others. `node_id` is where it was said,
- * empty when it was read from the chat service, and `is_here` whether a session here has it.
+ * empty when it was read from the chat service, and `is_here` whether a session here has it. Later came `is_summed_up`: it
+ * has left its chat for a summary that stands for it there.
  */
 const DAEMON_SHARED_CHATS_DDL = `
 CREATE TABLE IF NOT EXISTS daemon_shared_chats (
@@ -494,7 +495,7 @@ CREATE TABLE IF NOT EXISTS daemon_passed_messages (
 );
 `;
 
-/** The messages that were deleted from a chat several machines have, with each machine that has not been told. */
+/** The messages that are gone from a chat several machines have, with each machine that has not been told. */
 const DAEMON_TAKEN_OUT_MESSAGES_DDL = `
 CREATE TABLE IF NOT EXISTS daemon_taken_out_messages (
   id TEXT NOT NULL,
@@ -1120,6 +1121,22 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: DAEMON_TAKEN_OUT_MESSAGES_DDL,
     up(db) {
       runStatements(db, DAEMON_TAKEN_OUT_MESSAGES_DDL);
+    },
+  },
+  {
+    version: 29,
+    name: 'daemon_shared_chats_as_shown_v29',
+    checksumSource: 'What was taken out of a chat is not given to the other machines, unless a summary stands for it.',
+    up(db) {
+      db.exec('ALTER TABLE daemon_shared_chats ADD COLUMN is_summed_up INTEGER NOT NULL DEFAULT 0');
+      const hasLeft = `
+        session_id <> '' AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.id = daemon_shared_chats.id AND messages.session_id = daemon_shared_chats.session_id)
+      `;
+      db.exec(`UPDATE daemon_shared_chats SET is_summed_up = 1 WHERE ${hasLeft} AND session_id IN (SELECT session_id FROM chat_summaries)`);
+      const gone = `is_summed_up = 0 AND ${hasLeft}`;
+      // The other machines are told after the start.
+      db.exec(`INSERT OR IGNORE INTO daemon_taken_out_messages (id, node_id) SELECT id, '' FROM daemon_shared_chats WHERE ${gone}`);
+      db.exec(`DELETE FROM daemon_shared_chats WHERE ${gone}`);
     },
   },
 ];

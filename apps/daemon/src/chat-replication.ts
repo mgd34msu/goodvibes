@@ -96,6 +96,7 @@ interface SaidRow {
   readonly text: string;
   readonly at: number;
   readonly read_from: string;
+  readonly is_summed_up: number;
 }
 
 /**
@@ -103,6 +104,20 @@ interface SaidRow {
  * is not taken for one that was given to the session to be answered.
  */
 const readAs = (id: string): string => `read_${id}`;
+
+/** Of what a chat shows, the messages that another machine would begin with. */
+const lastOf = (shown: readonly MessageRecord[]): readonly MessageRecord[] =>
+  shown.filter((m) => isInConversation(m) && m.content.trim() && m.deliveryState === 'sent' && !m.ownTurn && !m.happened).slice(-KEPT_MESSAGES);
+
+function asSaid(chat: Chat, { id, role, content, isSummary, createdAt: at }: MessageRecord): Pick<Said, 'id' | 'kind' | 'text' | 'at'> {
+  const line = chatLine(chat, '');
+  const isChat = content.startsWith(line);
+  return {
+    id, at,
+    kind: isSummary ? 'summary' : role === 'assistant' ? 'reply' : isChat ? 'chat' : 'app',
+    text: isChat ? content.slice(line.length) : content,
+  };
+}
 
 const saidOf = ({ node_id, read_from, ...row }: SaidRow): Said => SaidSchema.parse({ ...row, nodeId: node_id, readFrom: JSON.parse(read_from) });
 
@@ -354,16 +369,40 @@ export class SharedChats implements ChatSharer {
     if (event.type === 'turn.started') this.keepAsked(event);
     else if (event.type === 'turn.completed') this.keepReply(event);
     else if (event.type === 'session.deleted') this.takeOut(event.sessionId, () => true);
-    else if (event.type === 'message.upserted' && this.isIntoReply(event.message)) {
+    else if (event.type === 'session.rewound') this.keepShown(event.sessionId);
+    else if (event.type === 'session.updated' && event.branchSwitched) {
+      if (event.isShortened !== undefined) this.noteSummedUp(event.session.id);
+      if (!event.isShortened) this.keepShown(event.session.id, this.sharedChatOf(event.session.id));
+    } else if (event.type === 'message.upserted' && this.isIntoReply(event.message)) {
       const chat = this.sharedChatOf(event.message.sessionId);
       if (chat) this.keepWritten(chat, event.message);
     }
   }
 
+  /** What has left the chat for a summary is in it still. */
+  private noteSummedUp(sessionId: string): void {
+    this.port.sink.db.query(`
+      UPDATE daemon_shared_chats SET is_summed_up = id NOT IN (SELECT id FROM messages WHERE session_id = ?1) WHERE session_id = ?1
+    `).run(sessionId);
+  }
+
+  /** What the chat doesn't show any more goes. `chat` when it may show something again that had gone. */
+  private keepShown(sessionId: string, chat?: Chat & { readonly place: string }): void {
+    const { sink } = this.port;
+    if (!chat && !sink.db.query('SELECT 1 FROM daemon_shared_chats WHERE session_id = ? LIMIT 1').get(sessionId)) return;
+    const shown = sink.listMessages(sessionId);
+    const ids = new Set(shown.map(({ id }) => id));
+    const hasSummary = shown.some(({ isSummary }) => isSummary);
+    this.takeOut(sessionId, ({ id, is_summed_up }) => !ids.has(id) && !(hasSummary && is_summed_up));
+    if (!chat) return;
+    for (const message of lastOf(shown)) if (!message.isFromElsewhere) this.keep(chat, sessionId, asSaid(chat, message));
+  }
+
   /** So that no session begins with these messages of this one, here or on another machine. */
-  private takeOut(sessionId: string, isGone: (id: string) => boolean): void {
+  private takeOut(sessionId: string, isGone: (row: Pick<SaidRow, 'id' | 'is_summed_up'>) => boolean): void {
     const { db } = this.port.sink;
-    const ids = db.query<{ id: string }, [string]>('SELECT id FROM daemon_shared_chats WHERE session_id = ?').all(sessionId).flatMap(({ id }) => (isGone(id) ? [id] : []));
+    const rows = db.query<Pick<SaidRow, 'id' | 'is_summed_up'>, [string]>('SELECT id, is_summed_up FROM daemon_shared_chats WHERE session_id = ?').all(sessionId);
+    const ids = rows.filter(isGone).map(({ id }) => id);
     for (const id of ids) db.query('DELETE FROM daemon_shared_chats WHERE id = ?').run(id);
     this.takenOut.add(ids);
   }
@@ -394,6 +433,12 @@ export class SharedChats implements ChatSharer {
       case 'queue.edited':
         this.tellBegun();
         return;
+      case 'session.updated':
+        if (!event.branchSwitched) return;
+        this.tellTakenOut();
+        this.tellSaid();
+        return;
+      case 'session.rewound':
       case 'session.deleted':
         this.tellTakenOut();
     }
@@ -409,10 +454,7 @@ export class SharedChats implements ChatSharer {
   }
 
   private keepWritten(chat: Chat & { readonly place: string }, message: MessageRecord): void {
-    if (!isWrittenByUser(message)) return;
-    const { id, sessionId, content, createdAt: at } = message;
-    const line = chatLine(chat, '');
-    this.keep(chat, sessionId, content.startsWith(line) ? { id, kind: 'chat', text: content.slice(line.length), at } : { id, kind: 'app', text: content, at });
+    if (isWrittenByUser(message)) this.keep(chat, message.sessionId, asSaid(chat, message));
   }
 
   private keepReply({ sessionId, turnId, assistantMessageId: id, content: text }: Extract<SessionEvent, { type: 'turn.completed' }>): void {
@@ -431,7 +473,9 @@ export class SharedChats implements ChatSharer {
     if (!machines || !message.text.trim()) return;
     const readFrom = this.port.exposure.get(sessionId).map(({ surface, origin }) => ({ surface, origin }));
     const said: Said = { ...message, place: chat.place, sender: chat.sender, nodeId: machines.nodeId, readFrom };
-    if (this.insert(said, sessionId, true)) this.toTell.push(said);
+    if (!this.insert(said, sessionId, true)) return;
+    this.takenOut.isBack(said.id);
+    this.toTell.push(said);
   }
 
   private tellSaid(): void {
@@ -455,17 +499,9 @@ export class SharedChats implements ChatSharer {
       const session = sink.getSession(sessionId);
       if (senders.has(sender) || !session || session.status === 'closed' || session.assistant || engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other') continue;
       senders.add(sender);
-      const line = chatLine({ channelId, sender }, '');
       const readFrom = exposure.get(sessionId).map(({ surface, origin }) => ({ surface, origin }));
-      const messages = sink.listMessages(sessionId)
-        .filter((m) => isInConversation(m) && m.content.trim() && m.deliveryState === 'sent' && !m.ownTurn && !m.happened).slice(-KEPT_MESSAGES);
-      for (const { id, role, content, isSummary, createdAt: at } of messages) {
-        const isChat = content.startsWith(line);
-        this.insert({
-          id, place, sender, nodeId: machines.nodeId, at, readFrom,
-          kind: isSummary ? 'summary' : role === 'assistant' ? 'reply' : isChat ? 'chat' : 'app',
-          text: isChat ? content.slice(line.length) : content,
-        }, sessionId, true);
+      for (const message of lastOf(sink.listMessages(sessionId))) {
+        this.insert({ ...asSaid({ channelId, sender }, message), place, sender, nodeId: machines.nodeId, readFrom }, sessionId, true);
       }
     }
   }

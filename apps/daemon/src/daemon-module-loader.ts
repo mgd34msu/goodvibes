@@ -870,6 +870,11 @@ export function populateOptInCatalog(deps: {
       live.knowledgeStore = st;
       if (st) ensurePersistentTurnInjectionHistory();
     },
+    onFound: (sessionId, found) => {
+      const turnId = sink.getSession(sessionId)?.activeTurnId;
+      // It only says what stood behind a reply, so a search doesn't fail because of it
+      if (turnId) void daemonCtx.getTurnInjectionHistory().then((history) => history.addFound(sessionId, turnId, found)).catch(() => {});
+    },
     isIdle: isDaemonIdle,
     onObserveReady: (svc) => { live.observeService = svc; },
     noticeHooks: daemonCtx.deviceNotices,

@@ -1842,6 +1842,8 @@ export function createMemoryModule(
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
     readonly onUntrustedRead?: ((info: { readonly sessionId: string; readonly origin: string; readonly content: string }) => void) | undefined;
+    /** The agent of this chat has looked up these memories. */
+    readonly onFound?: ((sessionId: string, found: { readonly memories: readonly Pick<MemoryRecord, 'id' | 'title' | 'scope'>[] }) => void) | undefined;
     readonly embeddingProvider?: EmbeddingProvider | undefined;
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly onReady?: ((handle: MemoryModuleHandle | null) => void) | undefined;
@@ -2305,11 +2307,15 @@ export function createMemoryModule(
             if (!trimmedSessionId) return;
             options?.onUntrustedRead?.({ sessionId: trimmedSessionId, origin: `memory:${writer}`, content: `${record.title}: ${record.content}` });
           };
+          const tellFound = (records: readonly MemoryRecord[]): void => {
+            if (trimmedSessionId) options?.onFound?.(trimmedSessionId, { memories: records.map(({ id, title, scope }) => ({ id, title, scope })) });
+          };
           const offset = parsed.offset ?? 0;
           const id = parsed.id?.trim();
           if (id) {
             const record = activeStore.get(id);
             if (!record || !isVisible(record)) return { output: `There is no memory with the id ${id}.`, isError: true };
+            tellFound([record]);
             const writer = nonOwnerWriterOf(record);
             const room = Math.max(MAX_MEMORY_TOOL_ITEM_CONTENT_CHARS, MAX_MEMORY_SEARCH_TOOL_OUTPUT_CHARS - MEMORY_SEARCH_TOOL_FRAME_CHARS - record.title.length);
             if (!writer) return { output: `[${record.id} | ${record.cls}] ${record.title}\n${textPiece(record.content, offset, room)}`, detail: record.title };
@@ -2368,6 +2374,7 @@ export function createMemoryModule(
               if (!add(trustedLines, `- [${record.id} | ${record.cls} | ${retrievalMode}] ${title}: ${content}`)) break;
             }
           }
+          tellFound(hits.slice(0, shown).map(({ record }) => record));
           const next = offset + shown;
           const place = `Memories ${offset + 1}-${next} of ${total}, ${parsed.toReview ? 'most urgent' : 'best match'} first.`;
           const parts = [next < total ? `${place} The next ones: offset ${next}.` : place];

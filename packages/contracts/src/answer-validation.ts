@@ -28,6 +28,8 @@ export interface TypedAnswer {
   readonly above?: number | undefined;
   readonly below?: number | undefined;
   readonly multipleOf?: number | undefined;
+  /** A regular expression a text has to fit. The service checks it: one of a server could keep an app busy forever. */
+  readonly pattern?: string | undefined;
 }
 
 function isEmail(val: string): boolean {
@@ -128,7 +130,7 @@ export function isTypedAnswer(wanted: TypedAnswer, text: string): boolean {
 }
 
 /** What to type, as a sentence; nothing when any text will do. */
-export function typedAnswerText({ kind, least, most, above, below, multipleOf }: TypedAnswer): string | undefined {
+export function typedAnswerText({ kind, least, most, above, below, multipleOf, pattern }: TypedAnswer): string | undefined {
   const isNumber = kind === 'number' || kind === 'integer';
   const what = kind === 'integer' ? 'a whole number' : kind === 'number' ? 'a number' : kind && TEXT_FORMATS[kind];
   const limit = (words: string, bound: number | undefined): string[] => (bound === undefined ? [] : [`${words} ${bound}`]);
@@ -139,7 +141,10 @@ export function typedAnswerText({ kind, least, most, above, below, multipleOf }:
         isRange && least !== most ? `${what} from ${range[0]}` : [what, ...range].join(', '),
         ...limit('more than', above), ...limit('less than', below), ...limit('a multiple of', multipleOf),
       ]
-    : [...(what ? [what] : []), ...range.map((length) => `${length} ${(most ?? least) === 1 ? 'character' : 'characters'}`)];
+    : [
+        ...(what ? [what] : []), ...range.map((length) => `${length} ${(most ?? least) === 1 ? 'character' : 'characters'}`),
+        ...(pattern ? [`fitting the pattern "${pattern}"`] : []),
+      ];
   if (parts.length === 0) return undefined;
   const sentence = `${parts.join(', ')}.`;
   return `${sentence.charAt(0).toUpperCase()}${sentence.slice(1)}`;

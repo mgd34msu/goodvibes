@@ -1,11 +1,10 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ManagedPolicy } from '@goodvibes/policy';
-import { parseMarketplaceIndex, type GovernedMarketplaceIndex } from '@goodvibes/tools-core';
+import { catalogByRules, TRUSTED_PUBLISHERS_SETTING, type GovernedMarketplaceIndex } from '@goodvibes/tools-core';
 import { readRegularPrivateFile, writePrivateJsonAtomic } from './private-state-file.ts';
+import { savedSetting } from './saved-setting.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
-
-const CATALOG_SEQUENCES_FILENAME = 'catalog-sequences.json';
 
 /** Read a local regular file using `O_NONBLOCK` + `fstat` so FIFOs/pipes/directories never hang the CLI. */
 export function readRegularFileBounded(absPath: string, maxBytes: number): string {
@@ -68,28 +67,16 @@ function readAllFlagValues(
     .filter((v) => v.length > 0);
 }
 
-function readStoredCatalogSequencesCli(ecosystemDir: string): Record<string, number> {
-  const path = join(ecosystemDir, CATALOG_SEQUENCES_FILENAME);
-  const raw = readRegularPrivateFile(path);
+const seenCatalogsFile = (dataDir: string): string => join(dataDir, 'ecosystem', 'catalog-sequences.json');
+
+function seenCatalogs(dataDir: string): unknown {
+  const raw = readRegularPrivateFile(seenCatalogsFile(dataDir));
   if (raw === null) return {};
   try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const out: Record<string, number> = {};
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof v === 'number' && Number.isInteger(v) && v >= 1) {
-        out[k] = v;
-      }
-    }
-    return out;
+    return JSON.parse(raw) as unknown;
   } catch {
     return {};
   }
-}
-
-function writeStoredCatalogSequencesCli(ecosystemDir: string, sequences: Record<string, number>): void {
-  const path = join(ecosystemDir, CATALOG_SEQUENCES_FILENAME);
-  writePrivateJsonAtomic(path, `${JSON.stringify(sequences, null, 2)}\n`, 'catalog state');
 }
 
 export type VerifyCliMarketplaceCatalogResult =
@@ -97,14 +84,14 @@ export type VerifyCliMarketplaceCatalogResult =
   | { readonly ok: false; readonly error: string; readonly exitCode: number; readonly code: string };
 
 /**
- * Parse and verify a marketplace catalog index for CLI `plugin bundles browse` and `plugin validate --index`,
- * honoring managed policy (`plugins.catalog.requireSigned`, `plugins.catalog.trustedPublisherFingerprints`),
- * CLI `--require-signed` / `--trusted-publisher` / `--min-sequence` flags, and persisted sequence floors.
+ * Checks a catalog for `plugin bundles browse` and `plugin validate --index` by the rules that go for the service too:
+ * the managed policy, then the options `--require-signed`, `--trusted-publisher` and `--min-sequence`, then the
+ * publishers that are saved in the settings. An older catalog than one that was seen before is refused.
  */
 export function verifyCliMarketplaceCatalog(input: {
   readonly flagArgs: readonly string[];
   readonly rawParsed: unknown;
-  readonly ecosystemDir: string;
+  readonly dataDir: string;
   readonly managedPolicy: ManagedPolicy | null;
   readonly valueFlags: ReadonlySet<string>;
   readonly readFlag: (args: readonly string[], name: string, valueFlags: ReadonlySet<string>) => string | undefined;
@@ -115,78 +102,32 @@ export function verifyCliMarketplaceCatalog(input: {
   ) => { readonly value: boolean; readonly error?: string | undefined };
   readonly recordSequenceFloor: boolean;
 }): VerifyCliMarketplaceCatalogResult {
-  const {
-    flagArgs,
-    rawParsed,
-    ecosystemDir,
-    managedPolicy,
-    valueFlags,
-    readFlag,
-    readBooleanFlag,
-    recordSequenceFloor,
-  } = input;
+  const { flagArgs, rawParsed, dataDir, managedPolicy, valueFlags, readFlag, readBooleanFlag, recordSequenceFloor } = input;
 
   const requireSignedFlag = readBooleanFlag(flagArgs, ['--require-signed'], valueFlags);
   if (requireSignedFlag.error) {
     return { ok: false, error: requireSignedFlag.error, exitCode: 2, code: 'usage_error' };
   }
   const rawMinSeq = readFlag(flagArgs, '--min-sequence', valueFlags);
-  let callerMinSeq = 0;
-  if (rawMinSeq !== undefined) {
-    const parsedSeq = Number(rawMinSeq);
-    if (!/^\d+$/.test(rawMinSeq) || !Number.isSafeInteger(parsedSeq) || parsedSeq < 1) {
-      return {
-        ok: false,
-        error: `Invalid --min-sequence "${rawMinSeq}" (expected positive integer)`,
-        exitCode: 2,
-        code: 'usage_error',
-      };
-    }
-    callerMinSeq = parsedSeq;
+  const minSequence = rawMinSeq === undefined ? undefined : Number(rawMinSeq);
+  if (rawMinSeq !== undefined && (!/^\d+$/.test(rawMinSeq) || !Number.isSafeInteger(minSequence) || minSequence === 0)) {
+    return {
+      ok: false,
+      error: `Invalid --min-sequence "${rawMinSeq}" (expected positive integer)`,
+      exitCode: 2,
+      code: 'usage_error',
+    };
   }
+  const named = readAllFlagValues(flagArgs, '--trusted-publisher', valueFlags);
 
-  const lockedSettings = managedPolicy?.lockedSettings;
-  const lockedRequireSigned = lockedSettings?.['plugins.catalog.requireSigned'] === true;
-  const requireSigned = lockedRequireSigned ? true : requireSignedFlag.value;
-
-  const rawLockedFps = lockedSettings?.['plugins.catalog.trustedPublisherFingerprints'];
-  const lockedFingerprints = Array.isArray(rawLockedFps)
-    ? rawLockedFps
-        .filter((v): v is string => typeof v === 'string')
-        .map((v) => v.trim())
-        .filter((v) => v.length > 0)
-    : undefined;
-  const cliFingerprints = readAllFlagValues(flagArgs, '--trusted-publisher', valueFlags);
-  const trustedPublisherFingerprints =
-    lockedFingerprints !== undefined
-      ? lockedFingerprints
-      : cliFingerprints.length > 0
-        ? cliFingerprints
-        : undefined;
-
-  const storedSeqs = readStoredCatalogSequencesCli(ecosystemDir);
-  const peekCatalogId =
-    rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed)
-    && typeof (rawParsed as Record<string, unknown>)['catalogId'] === 'string'
-      ? ((rawParsed as Record<string, unknown>)['catalogId'] as string).trim()
-      : undefined;
-  const storedFloor = peekCatalogId ? (storedSeqs[peekCatalogId] ?? 0) : 0;
-  const effectiveMinSequence = Math.max(storedFloor, callerMinSeq);
-
-  const index = parseMarketplaceIndex(rawParsed, {
-    requireSigned,
-    ...(trustedPublisherFingerprints !== undefined ? { trustedPublisherFingerprints } : {}),
-    ...(effectiveMinSequence > 0 ? { minSequence: effectiveMinSequence } : {}),
+  const { index, seen } = catalogByRules(rawParsed, {
+    locked: managedPolicy?.lockedSettings,
+    requireSigned: requireSignedFlag.value,
+    trustedPublishers: named.length > 0 ? named : undefined,
+    minSequence,
+    savedPublishers: savedSetting(dataDir, TRUSTED_PUBLISHERS_SETTING),
+    seen: seenCatalogs(dataDir),
   });
-
-  if (recordSequenceFloor && index.version === 2) {
-    const prev = storedSeqs[index.catalogId] ?? 0;
-    if (index.sequence > prev) {
-      writeStoredCatalogSequencesCli(ecosystemDir, {
-        ...storedSeqs,
-        [index.catalogId]: index.sequence,
-      });
-    }
-  }
+  if (seen && recordSequenceFloor) writePrivateJsonAtomic(seenCatalogsFile(dataDir), `${JSON.stringify(seen, null, 2)}\n`, 'catalog state');
   return { ok: true, index };
 }

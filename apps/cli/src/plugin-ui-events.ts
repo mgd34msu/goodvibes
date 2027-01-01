@@ -10,6 +10,7 @@ import {
   type PluginScreen,
   type PluginScreenEvent,
 } from '@goodvibes/contracts';
+import { fitsPattern } from '@goodvibes/sandbox';
 import type { SlashCommandContext } from './commands.ts';
 import {
   extractPluginPanelsFromList,
@@ -141,7 +142,7 @@ function parseQuestionAnswer(
   const parts = question.multiSelect ? trimmed.split(',').map((p) => p.trim()) : [trimmed];
   const count = question.options.length;
   const fitting = (answer: ApprovalAnswer) => {
-    const problem = answerProblem(question, answer);
+    const problem = answerProblem(question, answer, fitsPattern);
     return problem ? { invalidReason: problem } : { answer };
   };
   if (parts.every((p) => /^\d+$/.test(p) && Number(p) >= 1 && Number(p) <= count)) {
@@ -206,11 +207,13 @@ export async function runPanelsSlashCommand(args: readonly string[], ctx: SlashC
     ctx.write(formatPluginPanelList(extractPluginPanelsFromList(res), '/panels'));
     return;
   }
+  const place = { sessionId: ctx.sessionId, workspaceRoot: ctx.cwd };
   if (!actionId) {
     const rendered = await ctx.client.call<RenderedPluginPanelData>('plugins.renderPanel', {
       panelId,
       width,
       height,
+      ...place,
     });
     ctx.write(formatRenderedPluginPanel(rendered, '/panels'));
     return;
@@ -227,6 +230,7 @@ export async function runPanelsSlashCommand(args: readonly string[], ctx: SlashC
   const invoked = await ctx.client.call<Record<string, unknown>>('plugins.invokePanelAction', {
     panelId,
     actionId,
+    ...place,
     ...(payload !== undefined ? { payload } : {}),
   });
   ctx.write(formatPluginPanelActionResult(panelId, actionId, invoked));
@@ -235,6 +239,7 @@ export async function runPanelsSlashCommand(args: readonly string[], ctx: SlashC
       panelId,
       width,
       height,
+      ...place,
     });
     ctx.write(formatRenderedPluginPanel(updated, '/panels'));
   } catch {

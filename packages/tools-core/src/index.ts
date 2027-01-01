@@ -157,6 +157,7 @@ export { readMcpToolResult, type McpToolResult } from './mcp/tool-result.ts';
 export * from './quickjs-module.ts';
 export * from './plugins/trust.ts';
 export * from './plugins/bundles.ts';
+export * from './plugins/catalog-rules.ts';
 export { removePluginFolders } from './plugins/plugin-folders.ts';
 export * from './plugins/sandbox-worker.ts';
 export * from './plugins/runtime-host.ts';

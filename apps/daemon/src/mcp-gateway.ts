@@ -35,7 +35,7 @@ import type { DaemonContext, McpClientEntry } from './daemon-context.ts';
 import { GatewayCalls, type GatewayCallContext } from './mcp-gateway-calls.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readRequestPieces, UnreadPieces, type HttpRequestHelpers } from './http/shared.ts';
-import { folderWithoutChat, toolNamed } from './mcp-pages.ts';
+import { folderWithoutChat, nameForPagesOf, toolNamed } from './mcp-pages.ts';
 import { ownServerName, ownToolShownAs, ownToolsFor } from './native-tool-server.ts';
 import { projectFolderOf } from './folder-project-lookup.ts';
 
@@ -751,7 +751,8 @@ export class McpUpstreamGateway {
           turnId: sess.activeTurnId ?? 'mcp_gateway',
           callId: `mcpgw_res_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`,
           workspaceRoot,
-          toolName: `mcp_${record.serverName}_read_resource`,
+          // As GoodVibes' own agent reads it.
+          toolName: this.daemon.mcpClients.get(record.serverName)?.resourceReader ?? toolOfServer(record.serverName, 'read_resource'),
           riskClass: 'read',
           summary: `MCP ${record.serverName}: read ${firstChars(uri, 120)}`,
           rawInput: { uri },
@@ -1113,7 +1114,7 @@ export class McpUpstreamGateway {
         turnId: targetSess.activeTurnId ?? 'mcp_apps',
         callId: `mcpapp_html_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`,
         workspaceRoot: wsRoot,
-        toolName: `mcp_${serverName}_apps_read`,
+        toolName: nameForPagesOf(serverName),
         riskClass: 'read',
         summary: `MCP ${serverName}: show ${firstChars(uri, 120)}`,
         rawInput: { uri },
@@ -1145,7 +1146,7 @@ export class McpUpstreamGateway {
       const decision = await this.daemon.policy.evaluate({
         sessionId,
         workspaceRoot: wsRoot,
-        toolName: `mcp_${serverName}_apps_read`,
+        toolName: nameForPagesOf(serverName),
         riskClass: 'read',
         summary: `MCP ${serverName}: show ${firstChars(uri, 120)}`,
         mode: effectiveMode,

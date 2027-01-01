@@ -3,7 +3,20 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, write
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { StoppedCallError, whyNotDone } from '@goodvibes/client-runtime';
-import { newerOnesDownLine, panelWithRows, pluginStateLabel, pluginStateSentence, type PanelRowsAnswer, type PanelTablePart } from '@goodvibes/contracts';
+import {
+  askedCapabilities,
+  asksForTrust,
+  newerOnesDownLine,
+  panelWithRows,
+  PLUGIN_SOURCE_KINDS,
+  pluginSourceKind,
+  pluginStateLabel,
+  pluginStateSentence,
+  runsOnce,
+  trustMeans,
+  type PanelRowsAnswer,
+  type PanelTablePart,
+} from '@goodvibes/contracts';
 import { acquireHomeSingleWriterLock } from '@goodvibes/kernel';
 import { loadManagedPolicy, notInManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
 import { realPath, type DnsLookupFn, type pinnedHttpRequestAnyAddress } from '@goodvibes/sandbox';
@@ -17,7 +30,6 @@ import {
   fetchAndVerifyBundle,
   fetchCatalog,
   installVerifiedBundle,
-  isAddressForSsh,
   leftOutLines,
   listInstalledBundles,
   MAX_MANIFEST_BYTES,
@@ -113,6 +125,12 @@ function shownArgument(value: string): string {
   return /^[\w./:@%+=,-]+$/.test(shown) ? shown : posixSingleQuote(shown);
 }
 
+/** What the command for installing a plugin of a catalog says beside its address. */
+function sourceOptions({ kind, location, ref }: PinnedBundleSource): string {
+  const branch = kind === 'git' ? ref?.trim() : undefined;
+  return `${kind === pluginSourceKind(location, branch) ? '' : ` --source ${kind}`}${branch ? ` --ref ${shownArgument(branch)}` : ''}`;
+}
+
 const readCatalogAt = (path: string): unknown => readCatalogFile(existsSync(path) ? realPath(path) : path);
 
 function readFlag(args: readonly string[], name: string, valueFlags: ReadonlySet<string> = VALUE_FLAGS): string | undefined {
@@ -198,6 +216,7 @@ function positionalArgs(args: readonly string[], valueFlags: ReadonlySet<string>
 
 const VALUE_FLAGS = new Set([
   '--sha256',
+  '--source',
   '--ref',
   '--id',
   '--kind',
@@ -213,6 +232,57 @@ const VALUE_FLAGS = new Set([
   '--width',
   '--height',
 ]);
+
+/** With which options each command goes, besides those for all of them. */
+const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
+  status: [],
+  reload: [],
+  unload: ['--all'],
+  panel: ['--width', '--height'],
+  'bundles list': [],
+  'bundles browse': ['--require-signed', '--trusted-publisher', '--min-sequence'],
+  'bundles install': ['--sha256', '--source', '--ref'],
+  'bundles uninstall': [],
+  init: ['--id', '--kind', '--out'],
+  build: ['--dir', '--out', '--bundle-npm'],
+  validate: ['--dir', '--manifest', '--index', '--require-signed', '--trusted-publisher', '--min-sequence'],
+  sign: ['--dir', '--key'],
+  verify: ['--dir', '--pubkey', '--require-code-digests'],
+  trust: ['--dir', '--pubkey', '--confirm-unsigned'],
+};
+const OPTIONS_FOR_ALL = ['--json', '--yes', '-y'];
+/** They are refused with a sentence of their own. */
+const REFUSED_OPTIONS: Readonly<Record<string, readonly string[]>> = {
+  'bundles browse': ['--allow-localhost'],
+  'bundles install': ['--allow-localhost', '--trust-tier'],
+};
+const OTHER_NAMES: Readonly<Record<string, string>> = { panels: 'panel', pack: 'build', 'bundles remove': 'bundles uninstall' };
+
+/** What is wrong with the options of a command. A misspelled one that was passed over would leave out what it asks for. */
+function optionProblem(subArgs: readonly string[]): string | undefined {
+  const words = subArgs[0]?.toLowerCase() === 'bundles' ? 2 : 1;
+  const typed = subArgs.slice(0, words).join(' ').toLowerCase();
+  const command = OTHER_NAMES[typed] ?? typed;
+  const own = COMMAND_OPTIONS[command];
+  // The words behind `plugin run` are for the plugin.
+  if (!own) return undefined;
+  const known = new Set([...own, ...OPTIONS_FOR_ALL, ...(REFUSED_OPTIONS[command] ?? [])]);
+  for (let i = words; i < subArgs.length; i += 1) {
+    const arg = subArgs[i]!;
+    if (arg === '--') return undefined;
+    if (!arg.startsWith('-')) continue;
+    const eq = arg.indexOf('=');
+    const name = eq < 0 ? arg : arg.slice(0, eq);
+    if (!known.has(name)) {
+      return `Unknown option "${name}" for \`goodvibes plugin ${command}\`. ${own.length === 0 ? 'It has no options of its own.' : `It has ${own.join(', ')}.`}`;
+    }
+    if (eq >= 0 || !VALUE_FLAGS.has(name)) continue;
+    const value = subArgs[i + 1];
+    if (value === undefined || value.startsWith('-')) return `The option ${name} needs a value behind it.`;
+    i += 1;
+  }
+  return undefined;
+}
 
 export interface PluginPanelListEntry {
   readonly pluginId: string;
@@ -253,6 +323,8 @@ export interface RenderedPluginPanelData {
   readonly hasActions?: boolean | undefined;
   readonly width?: number | undefined;
   readonly height?: number | undefined;
+  /** The project it was made for. */
+  readonly worksIn?: string | undefined;
 }
 
 export function extractPluginPanelsFromList(res: Record<string, unknown> | null | undefined): PluginPanelListEntry[] {
@@ -294,7 +366,7 @@ export function formatPluginPanelList(
 /** The panel with every row of its table. */
 async function renderWholePanel(
   rpc: <R>(method: string, params: Record<string, unknown>) => Promise<R>,
-  params: { readonly panelId: string; readonly width: number; readonly height: number },
+  params: { readonly panelId: string; readonly width: number; readonly height: number; readonly workspaceRoot: string },
 ): Promise<RenderedPluginPanelData> {
   for (;;) {
     const panel = await rpc<RenderedPluginPanelData>('plugins.renderPanel', params);
@@ -314,6 +386,7 @@ export function formatRenderedPluginPanel(
   const headerTitle = sanitizeDisplayText(panel.structured?.title || panel.title || panelKey || 'Plugin Panel');
   const lines: string[] = [];
   lines.push(panelKey ? `=== ${headerTitle} (${sanitizeDisplayText(panelKey)}) ===` : `=== ${headerTitle} ===`);
+  if (panel.worksIn) lines.push(`Works in ${sanitizeDisplayText(panel.worksIn)}`, '');
 
   const structured = panel.structured;
   const bodyParts: string[] = [];
@@ -583,7 +656,7 @@ export async function handlePluginSubcommand(input: {
   ) => verifyCliMarketplaceCatalog({
     flagArgs,
     rawParsed,
-    ecosystemDir,
+    dataDir,
     managedPolicy,
     valueFlags: VALUE_FLAGS,
     readFlag,
@@ -629,6 +702,9 @@ export async function handlePluginSubcommand(input: {
     out((await import('./cli/help-texts.ts')).helpForCommand('plugin') ?? '');
     return 0;
   }
+
+  const problem = optionProblem(subArgs);
+  if (problem) return emitError(problem, 2, 'usage_error');
 
   if (action === 'status') {
     if (!hasDaemonRpc) {
@@ -736,7 +812,7 @@ export async function handlePluginSubcommand(input: {
 
     if (!actionId) {
       try {
-        const rendered = await runDaemonSession((rpc) => renderWholePanel(rpc, { panelId, width, height }));
+        const rendered = await runDaemonSession((rpc) => renderWholePanel(rpc, { panelId, width, height, workspaceRoot: cwd }));
         emit({ ok: true, ...rendered }, formatRenderedPluginPanel(rendered, 'goodvibes plugin panel'));
         return 0;
       } catch (err) {
@@ -752,10 +828,11 @@ export async function handlePluginSubcommand(input: {
         const actionRes = await rpc<Record<string, unknown>>('plugins.invokePanelAction', {
           panelId,
           actionId,
+          workspaceRoot: cwd,
         });
         let panelRes: RenderedPluginPanelData | undefined;
         try {
-          panelRes = await renderWholePanel(rpc, { panelId, width, height });
+          panelRes = await renderWholePanel(rpc, { panelId, width, height, workspaceRoot: cwd });
         } catch {
           // Panel may have been unregistered or closed by the action itself
         }
@@ -809,12 +886,15 @@ export async function handlePluginSubcommand(input: {
       // The receipt holds the trust at the install, which is always "untrusted".
       const installed = listInstalledBundles(ecosystemDir).map((b) => {
         const { effectiveTier } = trustStore.tierFor(b.id, b.installDir, undefined, b.kind);
-        return { ...b, trustTier: effectiveTier, quarantined: effectiveTier === 'untrusted' };
+        const isHeldBack = effectiveTier === 'untrusted' || (effectiveTier === 'limited' && asksForTrust(askedCapabilities(b)) !== undefined);
+        return { ...b, trustTier: effectiveTier, quarantined: isHeldBack };
       });
+      const whyHeldBack = (b: (typeof installed)[number]): string =>
+        (b.trustTier === 'untrusted' ? runsOnce(askedCapabilities(b)) : trustMeans(b.trustTier, askedCapabilities(b)));
       const lines =
         installed.length === 0
           ? 'No bundle is installed.\n'
-          : `${installed.map((b) => `${sanitizeDisplayText(b.id)}@${sanitizeDisplayText(b.version)} (${sanitizeDisplayText(b.kind)}), ${b.trustTier}${b.quarantined ? ": it doesn't run until it is limited or trusted" : ''}, checksum ${sanitizeDisplayText(b.sha256.slice(0, 12))}…`).join('\n')}\n`;
+          : `${installed.map((b) => `${sanitizeDisplayText(b.id)}@${sanitizeDisplayText(b.version)} (${sanitizeDisplayText(b.kind)}), ${b.trustTier}, checksum ${sanitizeDisplayText(b.sha256.slice(0, 12))}…${b.quarantined ? ` ${whyHeldBack(b)}` : ''}`).join('\n')}\n`;
       emit({ ok: true, bundles: installed }, lines);
       return 0;
     }
@@ -868,7 +948,7 @@ export async function handlePluginSubcommand(input: {
             : `${index.bundles
                 .map(({ id, version, kind, capabilities, description, source }) => [
                   `${sanitizeDisplayText(id)}@${sanitizeDisplayText(version)} (${kind})${capabilities.highRisk ? ' [high risk]' : ''}: ${sanitizeDisplayText(description)}`,
-                  `    goodvibes plugin bundles install ${shownArgument(source.location)}${source.ref ? ` --ref ${shownArgument(source.ref)}` : ''} --sha256 ${source.sha256}`,
+                  `    goodvibes plugin bundles install ${shownArgument(source.location)}${sourceOptions(source)} --sha256 ${source.sha256}`,
                 ].join('\n'))
                 .join('\n')}\n`;
         emit({ ok: true, index }, lines);
@@ -905,15 +985,21 @@ export async function handlePluginSubcommand(input: {
       const gitRef = readFlag(subRest, '--ref')?.trim();
       const confirmYes = yesFlag.value || Boolean(input.yes);
       if (!refLoc) {
-        return emitError('Usage: goodvibes plugin bundles install <from> --sha256 <checksum> [--ref <branch or tag>] [--yes]', 2, 'usage_error');
+        return emitError('Usage: goodvibes plugin bundles install <from> --sha256 <checksum> [--source <git|url|file>] [--ref <branch or tag>] [--yes]', 2, 'usage_error');
       }
       // Fail-closed security invariant: newly installed bundles ALWAYS start at `untrusted`.
       const trustTier: PluginTrustTier = 'untrusted';
-      const source: PinnedBundleSource = gitRef || isAddressForSsh(refLoc)
-        ? { kind: 'git', location: refLoc, sha256, ref: gitRef }
-        : /^https?:\/\//i.test(refLoc)
-          ? { kind: 'url', location: refLoc, sha256 }
-          : { kind: 'file', location: resolve(cwd, refLoc), sha256 };
+      const named = readFlag(subRest, '--source')?.trim().toLowerCase();
+      const kind = named === undefined ? pluginSourceKind(refLoc, gitRef) : PLUGIN_SOURCE_KINDS.find((one) => one === named);
+      if (!kind) {
+        return emitError('--source takes git for a repository, url for an archive on the web, or file for a file of this computer.', 2, 'usage_error');
+      }
+      if (gitRef && kind !== 'git') {
+        return emitError('--ref names a branch or tag of a Git repository. It does not go with --source url or --source file.', 2, 'usage_error');
+      }
+      const source: PinnedBundleSource = kind === 'git'
+        ? { kind, location: refLoc, sha256, ref: gitRef }
+        : { kind, location: kind === 'file' ? resolve(cwd, refLoc) : refLoc, sha256 };
 
       let arrived: VerifiedBundle | undefined;
       try {
@@ -931,8 +1017,7 @@ export async function handlePluginSubcommand(input: {
             `${sanitizeDisplayText(plan.manifest.id)}@${sanitizeDisplayText(plan.manifest.version)} (${sanitizeDisplayText(plan.manifest.kind)}) is not installed yet.`,
             `  The checksum is right: ${sanitizeDisplayText(verified.sha256)}`,
             `  Asks for: ${wanted}`,
-            ...(plan.quarantine.required ? [`  ${sanitizeDisplayText(plan.quarantine.reason)}`] : []),
-            "  It doesn't run until you set its trust.",
+            `  ${runsOnce(plan.manifest.capabilities.runtime)}`,
             'To install it, run this again with --yes.',
             '',
           ].join('\n');
@@ -947,7 +1032,8 @@ export async function handlePluginSubcommand(input: {
           ecosystemDir,
           trustTier,
         });
-        const text = `"${sanitizeDisplayText(receipt.id)}@${sanitizeDisplayText(receipt.version)}" is installed in ${sanitizeDisplayText(receipt.installDir)}. It doesn't run until you set its trust: goodvibes plugin trust ${sanitizeDisplayText(receipt.id)} limited`;
+        const asked = unpacked.manifest.capabilities.runtime;
+        const text = `"${sanitizeDisplayText(receipt.id)}@${sanitizeDisplayText(receipt.version)}" is installed in ${sanitizeDisplayText(receipt.installDir)}. ${runsOnce(asked)} To set that: goodvibes plugin trust ${sanitizeDisplayText(receipt.id)} ${asksForTrust(asked) ? 'trusted' : 'limited'}`;
         await emitPluginChange(`${receipt.kind}:${receipt.id}`, { ok: true, installed: true, receipt }, text);
         return 0;
       } catch (err) {

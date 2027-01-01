@@ -23,6 +23,9 @@ const PAGE_IN_TEXT = /\bui:\/\/[A-Za-z0-9._~:/?#@!$&*+,;=%-]+/;
 /** Where the calls of a page are made that no chat has opened. GoodVibes' own folder is closed to every tool, and so is one around it to some. */
 export const folderWithoutChat = (): string => tmpdir();
 
+/** What rules and hooks call it when a page of a server is shown or loads something. */
+export const nameForPagesOf = (server: string): string => `mcp:${server}:show_page`;
+
 const RECORD = '#page';
 
 /** Under this name what is kept for the page lies beside the output of its call. */

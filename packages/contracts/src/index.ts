@@ -45,6 +45,7 @@ import { ReplyDivisionSchema, SessionNoteSchema, WorkflowRunViewSchema } from '.
 
 export * from './agent-models.ts';
 export * from './approval-questions.ts';
+export * from './asked-form.ts';
 export * from './assistant.ts';
 export * from './replicated-list.ts';
 export * from './autonomy.ts';
@@ -88,6 +89,8 @@ export * from './paged-list.ts';
 export * from './panel-table.ts';
 export * from './plugin-screen.ts';
 export * from './plugin-states.ts';
+export * from './plugin-source.ts';
+export * from './plugin-trust.ts';
 export * from './pasted-secret.ts';
 export * from './chunked-rpc.ts';
 export * from './tool-call-files.ts';

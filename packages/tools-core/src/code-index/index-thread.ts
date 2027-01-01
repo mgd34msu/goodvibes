@@ -47,7 +47,7 @@ export interface WorkInThread extends Pick<WorkForThread, 'workspaceRoot' | 'dbP
   readonly signal: AbortSignal;
 }
 
-type Answer = Extract<FromBuildThread, { readonly isOutdated: unknown } | { readonly report: unknown } | { readonly single: unknown }>;
+type Answer = Extract<FromBuildThread, { readonly isOutdated: unknown } | { readonly report: unknown } | { readonly singles: unknown }>;
 
 /** What a job needs from the service. */
 interface Needs {
@@ -85,10 +85,10 @@ class BuildThread {
     }
   }
 
-  /** `file`: only this one. */
-  bringUpToDate({ workspaceRoot, dbPath, vectors, signal }: WorkInThread, file?: WorkForThread['file'], said?: (files: number) => void): Promise<Answer> {
+  /** `files`: only these. */
+  bringUpToDate({ workspaceRoot, dbPath, vectors, signal }: WorkInThread, files?: WorkForThread['files'], said?: (files: number) => void): Promise<Answer> {
     const { vectorsOf, ...model } = vectors;
-    return this.do({ workspaceRoot, dbPath, model, places: projectPlacesNow(), file }, { vectorsOf, said, signal });
+    return this.do({ workspaceRoot, dbPath, model, places: projectPlacesNow(), files }, { vectorsOf, said, signal });
   }
 
   private start(): Worker {
@@ -150,8 +150,8 @@ export async function buildInThread(work: WorkInThread, said: (files: number) =>
   return answer.report;
 }
 
-export async function indexFileInThread(work: WorkInThread, path: string, isAnew: boolean): Promise<SingleFileResult> {
-  const answer = await builds.bringUpToDate(work, { path, isAnew });
-  if (!('single' in answer)) throw new Error('The thread of the code index gave another answer.');
-  return answer.single;
+export async function indexFilesInThread(work: WorkInThread, paths: readonly string[], isAnew: boolean): Promise<readonly SingleFileResult[]> {
+  const answer = await builds.bringUpToDate(work, { paths, isAnew });
+  if (!('singles' in answer)) throw new Error('The thread of the code index gave another answer.');
+  return answer.singles;
 }

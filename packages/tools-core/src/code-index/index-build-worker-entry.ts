@@ -4,7 +4,7 @@ import { dirname } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { takeProjectPlaces, type PlacesNow } from '@goodvibes/sandbox';
 import { HASHED_EMBEDDING_PROVIDER } from './embeddings.ts';
-import { buildIndex, errorText, indexFile, vectorsOfProvider, type CodeIndexBuildReport, type SingleFileResult, type VectorSource } from './index-build.ts';
+import { buildIndex, errorText, indexFiles, vectorsOfProvider, type CodeIndexBuildReport, type SingleFileResult, type VectorSource } from './index-build.ts';
 import { lossIn, type IndexLoss } from './index-search.ts';
 import { CODE_INDEX_SCHEMA_VERSION, IndexTables } from './index-tables.ts';
 
@@ -17,14 +17,14 @@ export interface OpeningForThread {
   readonly isDamaged: boolean;
 }
 
-/** Brings an index up to date, with a single file or with the whole project. */
+/** Brings an index up to date, with some files or with the whole project. */
 export interface WorkForThread {
   readonly workspaceRoot: string;
   readonly dbPath: string;
   /** What the vectors are to be like. Without `sentTo` this thread makes them itself. */
   readonly model: Omit<VectorSource, 'vectorsOf'>;
   readonly places: PlacesNow;
-  readonly file?: { readonly path: string; readonly isAnew: boolean } | undefined;
+  readonly files?: { readonly paths: readonly string[]; readonly isAnew: boolean } | undefined;
 }
 
 export type JobForThread = OpeningForThread | WorkForThread;
@@ -44,7 +44,7 @@ export type FromBuildThread =
   /** It is open. `isOutdated`: it was built before, and lacks what only a new build finds. */
   | { readonly job: number; readonly isOutdated: boolean }
   | { readonly job: number; readonly report: CodeIndexBuildReport }
-  | { readonly job: number; readonly single: SingleFileResult }
+  | { readonly job: number; readonly singles: readonly SingleFileResult[] }
   | { readonly job: number; readonly problem: string; readonly loss: IndexLoss | undefined };
 
 declare const self: {
@@ -127,7 +127,7 @@ function open({ dbPath, dims, isDamaged }: OpeningForThread): boolean {
   }
 }
 
-async function work(id: number, { workspaceRoot, dbPath, model, file }: WorkForThread, job: Job): Promise<FromBuildThread> {
+async function work(id: number, { workspaceRoot, dbPath, model, files }: WorkForThread, job: Job): Promise<FromBuildThread> {
   const { signal } = job.stop;
   const db = connect(dbPath, { readwrite: true });
   try {
@@ -135,12 +135,12 @@ async function work(id: number, { workspaceRoot, dbPath, model, file }: WorkForT
     db.run('PRAGMA synchronous = NORMAL');
     db.run(`PRAGMA wal_autocheckpoint = ${PAGES_IN_LOG}`);
     const index = { workspaceRoot, dbPath, tables: new IndexTables(db, model.dimensions), vectors: askedFor(id, job, model), signal };
-    if (file) return { job: id, single: await indexFile(index, file.path, file.isAnew) };
+    if (files) return { job: id, singles: await indexFiles(index, files.paths, files.isAnew) };
     let saidAt = -Infinity;
-    const report = await buildIndex(index, (files) => {
+    const report = await buildIndex(index, (count) => {
       if (performance.now() - saidAt < SAID_EVERY_MS) return;
       saidAt = performance.now();
-      self.postMessage({ job: id, files });
+      self.postMessage({ job: id, files: count });
     });
     try {
       db.query('PRAGMA wal_checkpoint(PASSIVE)').get();

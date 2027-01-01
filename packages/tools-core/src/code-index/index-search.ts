@@ -122,6 +122,8 @@ export interface PieceRow {
   readonly start_byte: number | null;
   readonly end_byte: number | null;
   readonly mtime: number;
+  /** What the file system said of its file when that was read last. Empty or missing when it has to be read again. */
+  readonly identity: string | null;
 }
 
 export interface IndexQuestion {
@@ -158,7 +160,11 @@ export function askIndex(db: Database, { words, vector, most }: IndexQuestion): 
     const isComparable = vector !== undefined && vector.space === space && vector.bytes.byteLength === dims * Float32Array.BYTES_PER_ELEMENT;
     const pieces = (found: readonly FoundRow[]): readonly FoundPiece[] => found.flatMap(({ rowid, score }) => {
       const piece = db
-        .query<PieceRow, [number]>('SELECT rowid, chunk_id, path, lang, symbol, kind, start_line, end_line, start_byte, end_byte, mtime FROM code_chunks WHERE rowid = ?')
+        .query<PieceRow, [number]>(`
+          SELECT rowid, chunk_id, path, lang, symbol, kind, start_line, end_line, start_byte, end_byte, mtime,
+            (SELECT identity FROM code_files WHERE code_files.path = code_chunks.path) AS identity
+          FROM code_chunks WHERE rowid = ?
+        `)
         .get(rowid);
       return piece ? [{ piece, score }] : [];
     });

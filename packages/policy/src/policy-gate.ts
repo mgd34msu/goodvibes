@@ -42,7 +42,7 @@ import {
 } from './policy-types.ts';
 import { isKeptAsWhole, sameThing, type KeptAnswer } from './approval-scope.ts';
 import { hasMalformedRawInputCommands } from './product-reach.ts';
-import { matchRulesFromList, validateAllowPathPrefix, workspaceRootsMatch, type FoundRule } from './remembered-rules.ts';
+import { matchRulesFromList, validateAllowPathPrefix, workspaceRootsMatch, type FoundRule, type ReadOfRequest } from './remembered-rules.ts';
 import { checkNeverRunAside, checkNeverRunWithPatterns, evaluatePolicyRequest } from './policy-gate-eval.ts';
 import { remembering } from './shell-ast/judgment-cache.ts';
 
@@ -628,11 +628,8 @@ export class PolicyGate {
   private matchMemory(
     req: PolicyRequest,
     filterAction?: 'allow' | 'deny',
-    precomputed?: {
-      readonly cmdCandidates?: readonly string[] | undefined;
-      readonly candidateCwds?: readonly string[] | undefined;
-    },
-  ): FoundRule<RememberedRule> | undefined {
+    precomputed?: ReadOfRequest,
+  ):FoundRule<RememberedRule> | undefined {
     return matchRulesFromList(this.rulesWhereItRuns(req), req, filterAction, precomputed);
   }
 
@@ -734,11 +731,8 @@ export class PolicyGate {
   private matchPolicyPackRules(
     req: PolicyRequest,
     action: 'allow' | 'deny' | 'ask',
-    precomputed?: {
-      readonly cmdCandidates?: readonly string[] | undefined;
-      readonly candidateCwds?: readonly string[] | undefined;
-    },
-  ): FoundRule<CompiledPolicyPackRule> | undefined {
+    precomputed?: ReadOfRequest,
+  ):FoundRule<CompiledPolicyPackRule> | undefined {
     if (this.policyPackRules.size === 0) return undefined;
     const rules = this.packRulesFor(req, action);
     return rules.length > 0 ? matchRulesFromList(rules, req, action, precomputed) : undefined;

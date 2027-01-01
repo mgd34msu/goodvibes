@@ -104,7 +104,7 @@ function unnamed({ value, word }: Operand): string | undefined {
 }
 
 /** Where the path really is. The last part stays as written, because deleting a link deletes the link. */
-function fullPath(cwd: string, value: string, homeDir: string): string {
+export function fullPath(cwd: string, value: string, homeDir: string): string {
   const path = value.replace(/^(?:~|\$HOME)(?=\/|$)/, () => homeDir);
   const last = basename(path);
   if (!last || last === '.' || last === '..') return resolvePathFollowSymlinks(cwd, path);

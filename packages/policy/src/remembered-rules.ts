@@ -38,6 +38,7 @@ import {
   SHELL_METACHAR_RE,
   unquoteShellRuleWord,
 } from './command-expansion.ts';
+import { isLeftOut, movedByInput, wholeFoldersIn, type WholeFolder } from './whole-folders.ts';
 
 /** Only in a path of Windows a backslash stands between two names. Elsewhere it is part of one. */
 const inSlashes = (path: string): string => (isWindowsStylePath(path) ? path.replaceAll('\\', '/') : withSlashes(path));
@@ -513,10 +514,21 @@ function fitsToolName(pattern: string, toolName: string): boolean {
   return from <= toolName.length - last.length;
 }
 
+/** What is known of a request by the time a rule is looked for. */
+export interface ReadOfRequest {
+  readonly cmdCandidates?: readonly string[] | undefined;
+  readonly candidateCwds?: readonly string[] | undefined;
+  /** The full paths it deletes. */
+  readonly deletes?: readonly string[] | undefined;
+}
+
 export interface FoundRule<T> {
   readonly rule: T;
-  /** A part of the command can't be read, and the words of the rule are in it. It may be what the rule is about, or not. */
-  readonly isUnsure: boolean;
+  /**
+   * `unsure`: a part of the command can't be read, and the words of the rule are in it. It may be what the rule is about, or not.
+   * `around`: it deletes, moves or copies a folder with the one of the rule in it.
+   */
+  readonly as: 'named' | 'unsure' | 'around';
 }
 
 export function matchRulesFromList<
@@ -538,14 +550,12 @@ export function matchRulesFromList<
   rules: readonly T[],
   req: PolicyRequest,
   filterAction?: 'allow' | 'deny' | 'ask' | 'warn',
-  precomputed?: {
-    readonly cmdCandidates?: readonly string[] | undefined;
-    readonly candidateCwds?: readonly string[] | undefined;
-  },
+  precomputed?: ReadOfRequest,
 ): FoundRule<T> | undefined {
   const homeDir = process.env['HOME']?.trim() || homedir();
   const normReqTool = req.toolName.trim().toLowerCase();
   let denyTargetPaths: readonly string[] | undefined;
+  let wholeFolders: readonly WholeFolder[] | undefined;
   let denyCmdViews: {
     readonly rawCmdsCount: number;
     readonly candidates: readonly string[];
@@ -580,6 +590,23 @@ export function matchRulesFromList<
       denyTargetPaths = [...new Set([...direct, ...cmdPaths])];
     }
     return denyTargetPaths;
+  };
+
+  const getWholeFolders = (): readonly WholeFolder[] => {
+    if (wholeFolders === undefined) {
+      const cwds = precomputed?.candidateCwds ?? resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput).dirs;
+      const commands = [...(req.command ? [req.command] : []), ...extractCommandCandidatesFromRawInput(req.rawInput, req.command)].filter((c) => c.trim());
+      const deleted = [
+        ...(precomputed?.deletes ?? []),
+        ...(req.riskClass === 'delete' ? expandTargetPathsWithRealpath(req.workspaceRoot, req.targetPaths, inputWithPaths(req)) : []),
+      ];
+      wholeFolders = [
+        ...deleted.filter((path) => isAbsolute(path)).map((path) => ({ path, leftOut: [] })),
+        ...movedByInput(req.rawInput, cwds[0] ?? req.workspaceRoot),
+        ...wholeFoldersIn(commands, cwds, rules.filter(({ action }) => action === 'deny').flatMap(pathsOfRule)),
+      ];
+    }
+    return wholeFolders;
   };
 
   const getDenyCommandViews = (): NonNullable<typeof denyCmdViews> => {
@@ -745,7 +772,7 @@ export function matchRulesFromList<
         continue;
       }
     }
-    let isUnsure = false;
+    let as: FoundRule<T>['as'] = 'named';
     if (rule.commandPrefix) {
       const prefix = rule.commandPrefix.trim();
       if (rule.action === 'allow') {
@@ -779,12 +806,12 @@ export function matchRulesFromList<
           !matchedCandidate
           && !matchedProgram
           && codeSnippets.some((snippet) => snippetMatchesCommandPrefix(snippet, prefix));
-        isUnsure = !matchedCandidate && !matchedProgram && !matchedEmbeddedCode;
-        if (
-          isUnsure
-          && !((isUnread || programs.some((prog) => canBeWhatTheRuleNames(prog, prefix)))
-            && namesIn(prefix).every((name) => names().has(name)))
-        ) continue;
+        if (!matchedCandidate && !matchedProgram && !matchedEmbeddedCode) {
+          const canBeMeant = (isUnread || programs.some((prog) => canBeWhatTheRuleNames(prog, prefix)))
+            && namesIn(prefix).every((name) => names().has(name));
+          if (!canBeMeant) continue;
+          as = 'unsure';
+        }
       }
     }
     if (rule.pathPrefix) {
@@ -837,9 +864,7 @@ export function matchRulesFromList<
           }
         }
         // For DENY rules, ANY touching path (from targetPaths OR rawInput, lexical OR realpath) triggers the deny
-        const expandedPaths = getDenyTargetPaths();
-        if (expandedPaths.length === 0) continue;
-        const anyTouching = expandedPaths.some((p) => {
+        const anyTouching = getDenyTargetPaths().some((p) => {
           const trimmedP = p.trim();
           const isWinCand = isWindowsStylePath(trimmedP);
           const abs = isAbsolute(trimmedP) || isWinCand ? trimmedP : resolve(req.workspaceRoot, trimmedP);
@@ -858,10 +883,17 @@ export function matchRulesFromList<
             || pathMatchesPrefix(real, normPrefix)
           );
         });
-        if (!anyTouching) continue;
+        // What deletes, moves or copies a folder around it does that to everything in there.
+        if (!anyTouching) {
+          if (
+            rule.action !== 'deny'
+            || !getWholeFolders().some((folder) => pathMatchesPrefix(normPrefix, folder.path) && !isLeftOut(normPrefix, folder))
+          ) continue;
+          as = 'around';
+        }
       }
     }
-    return { rule, isUnsure };
+    return { rule, as };
   }
   return undefined;
 }

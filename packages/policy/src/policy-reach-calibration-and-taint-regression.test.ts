@@ -721,7 +721,7 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
           mode: 'just-vibes',
         });
         expect(unread.action).toBe(action);
-        if (action === 'deny') expect(unread.reason).toContain('can\'t be told whether it is the "git push" you ruled out');
+        if (action === 'deny') expect(unread.reason).toContain('can\'t be told whether it is the "git push" that you ruled out');
       }
     });
   });

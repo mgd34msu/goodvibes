@@ -66,7 +66,7 @@ import {
   unquoteShellRuleWord,
 } from './command-expansion.ts';
 import { withoutHarmlessCode } from './harmless-code.ts';
-import type { FoundRule } from './remembered-rules.ts';
+import type { FoundRule, ReadOfRequest } from './remembered-rules.ts';
 import { detectRunByItselfMutation } from './autorun-mutation.ts';
 import {
   checkInlineCodeAgainstCustomNeverRun,
@@ -92,20 +92,14 @@ export interface PolicyGateEvalContext {
   readonly matchMemory: (
     req: PolicyRequest,
     filterAction?: 'allow' | 'deny',
-    precomputed?: {
-      readonly cmdCandidates?: readonly string[] | undefined;
-      readonly candidateCwds?: readonly string[] | undefined;
-    },
+    precomputed?: ReadOfRequest,
   ) => FoundRule<RememberedRule> | undefined;
   readonly matchTool: (req: PolicyRequest, action: 'allow' | 'deny', scope?: ApprovalScope) => RememberedRule | undefined;
   readonly matchKept: (req: PolicyRequest, deletes: readonly string[], action: 'allow' | 'deny') => RememberedRule | undefined;
   readonly matchPolicyPackRules: (
     req: PolicyRequest,
     action: 'allow' | 'deny' | 'ask',
-    precomputed?: {
-      readonly cmdCandidates?: readonly string[] | undefined;
-      readonly candidateCwds?: readonly string[] | undefined;
-    },
+    precomputed?: ReadOfRequest,
   ) => FoundRule<CompiledPolicyPackRule> | undefined;
   readonly policyPackWarnings: (req: PolicyRequest) => readonly RuleWarning[];
 }
@@ -942,18 +936,23 @@ const WHERE_YOU_SAID_SO: Readonly<Record<ApprovalScope, string>> = {
 
 const youSaid = (rule: RememberedRule): string => `You ${rule.action === 'deny' ? 'ruled this out' : 'allowed this'}${WHERE_YOU_SAID_SO[rule.scope]}.`;
 
-/** For a command that a rule can only be meant for, with what is said about the rule. */
-const cantTellIfMeant = (commandPrefix = '', said: string): string =>
-  `Part of this command can't be read, so it can't be told whether it is the "${commandPrefix}" ${said}.`;
+/** What a rule has to do with a request that doesn't name what the rule is about. `said` is who made it, and for what. */
+function whyItCounts({ rule, as }: FoundRule<RememberedRule | CompiledPolicyPackRule>, said: string): string | undefined {
+  if (as === 'around') return `What this deletes, moves or copies has "${rule.pathPrefix}" in it, which ${said}.`;
+  return as === 'unsure'
+    ? `Part of this command can't be read, so it can't be told whether it is the "${rule.commandPrefix}" that ${said}.`
+    : undefined;
+}
 
-const youRuledOut = ({ rule, isUnsure }: FoundRule<RememberedRule>): string =>
-  (isUnsure ? cantTellIfMeant(rule.commandPrefix, `you ruled out${WHERE_YOU_SAID_SO[rule.scope]}`) : youSaid(rule));
+const youRuledOut = (found: FoundRule<RememberedRule>): string =>
+  whyItCounts(found, `you ruled out${WHERE_YOU_SAID_SO[found.rule.scope]}`) ?? youSaid(found.rule);
 
-function packSays({ rule: { packId, commandPrefix, reason, action }, isUnsure }: FoundRule<CompiledPolicyPackRule>): string {
-  const does = action === 'deny' ? 'does not allow' : 'has you confirm';
-  return isUnsure
-    ? `${cantTellIfMeant(commandPrefix, `that the policy pack "${packId}" ${does}`)}${reason ? ` ${reason}` : ''}`
-    : reason || `The policy pack "${packId}" ${does} this.`;
+function packSays(found: FoundRule<CompiledPolicyPackRule>): string {
+  const { packId, reason, action } = found.rule;
+  const pack = `policy pack "${packId}" ${action === 'deny' ? 'does not allow' : 'has you confirm'}`;
+  const why = whyItCounts(found, `the ${pack}`);
+  if (why) return reason ? `${why} ${reason}` : why;
+  return reason || `The ${pack} this.`;
 }
 
 /** `what` is worded for the decision model. The person sees the command itself, and here which program in it does that. */
@@ -1229,9 +1228,9 @@ async function decideByRules(
   if (req.mode !== 'yolo') {
     const keptDeny = ctx.matchKept(req, deletions.paths, 'deny');
     if (keptDeny) return { action: 'deny', reason: youSaid(keptDeny), decidedBy: 'memory' };
-    const memDeny = ctx.matchMemory(req, 'deny', { cmdCandidates, candidateCwds });
+    const memDeny = ctx.matchMemory(req, 'deny', { cmdCandidates, candidateCwds, deletes: deletions.paths });
     if (memDeny) return { action: 'deny', reason: youRuledOut(memDeny), decidedBy: 'memory' };
-    const packDeny = ctx.matchPolicyPackRules(req, 'deny', { cmdCandidates, candidateCwds });
+    const packDeny = ctx.matchPolicyPackRules(req, 'deny', { cmdCandidates, candidateCwds, deletes: deletions.paths });
     if (packDeny) return { action: 'deny', reason: packSays(packDeny), decidedBy: 'rule' };
   }
 

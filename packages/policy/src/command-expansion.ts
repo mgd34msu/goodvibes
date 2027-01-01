@@ -58,6 +58,7 @@ import { inPlainForm, resolvePathFollowSymlinks, realPathOf } from './shell-ast/
 import { takenNames } from './shell-ast/output-destination.ts';
 import { WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import { collectCombinedShellAssignments } from './destructive-ops.ts';
+import { leftOutBy, meantByPattern } from './whole-folders.ts';
 
 
 const UNSAFE_REMEMBER_PREFIX_HEADS: ReadonlySet<string> = new Set([
@@ -819,8 +820,13 @@ export function expandCommandPathsForSensitiveCheck(
         ) {
           addPath(prog.rawProgram, cwd, assignedMap);
         }
-        for (const arg of prog.args) {
-          if (!arg || !isNew('argument', arg, cwd)) continue;
+        const leftOut = ofRules.length > 0 ? leftOutBy(prog) : undefined;
+        for (const [at, arg] of prog.args.entries()) {
+          if (!arg || leftOut?.has(at) || !isNew('argument', arg, cwd)) continue;
+          if (ofRules.length > 0 && prog.words[at + 1]?.hasUnquotedGlob) {
+            const pattern = normalizeCandidatePath(arg, cwd, homeDir);
+            for (const rule of ofRules) if (pattern && meantByPattern(pattern, rule) === rule) out.add(rule);
+          }
           const argCands = arg.includes('$')
             ? [...new Set([arg, ...expandShellAssignedVars(arg, assignedMap, homeDir, cwd).values])]
             : [arg];

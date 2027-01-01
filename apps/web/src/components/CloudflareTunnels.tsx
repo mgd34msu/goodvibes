@@ -90,38 +90,74 @@ export function CloudflareTunnels(part: InAccount) {
   );
 }
 
+interface NamedRule extends Rule {
+  readonly hostname: string;
+}
+
+/** A name can lead to several addresses, each for the paths it is for. */
+const shownName = ({ hostname, path }: NamedRule): string => (path ? `${hostname} ${path}` : hostname);
+
+const NOTHING_TYPED: NamedRule = { hostname: '', service: '' };
+
 function TunnelNames({ client, call, act, isOff, changes, accountId, tunnel }: InAccount & { readonly tunnel: Tunnel }) {
   const place = { accountId, tunnelId: tunnel.id };
   // The last rule has no name: it answers everything else.
   const list = useCloudflareRead({ client, changes }, 'cloudflare.tunnels.config.get', place, ({ ingress = [] }: { readonly ingress?: readonly Rule[] }) => (
     ingress.flatMap(({ hostname, path, service }) => (hostname ? [{ id: `${hostname}/${path ?? ''}`, hostname, path, service }] : []))
   ));
-  const [typed, setTyped] = usePlaceState(`typed.cloudflare.names ${tunnel.id}`, { hostname: '', service: '' });
+  const [typed, setTyped] = usePlaceState(`typed.cloudflare.names ${tunnel.id}`, NOTHING_TYPED);
+  const [leaving, setLeaving] = useState<NamedRule>();
   const save = (event: FormEvent): void => {
     event.preventDefault();
-    const rule = { hostname: typed.hostname.trim(), service: typed.service.trim() };
+    const rule = { hostname: typed.hostname.trim(), path: typed.path?.trim() || undefined, service: typed.service.trim() };
     void act(async () => {
       await call('cloudflare.tunnels.config.update', { ...place, rule });
-      return `${rule.hostname} leads to ${rule.service} now.`;
+      return `${shownName(rule)} leads to ${rule.service} now.`;
     }).then((isDone) => {
       if (!isDone) return;
-      setTyped((now) => (now === typed ? { hostname: '', service: '' } : now));
+      setTyped((now) => (now === typed ? NOTHING_TYPED : now));
       list.load({ isChanged: true });
+    });
+  };
+  const remove = (rule: NamedRule): void => {
+    setLeaving(undefined);
+    void act(async () => {
+      await call('cloudflare.tunnels.config.update', { ...place, remove: { hostname: rule.hostname, path: rule.path || undefined } });
+      return `${shownName(rule)} no longer leads through ${tunnel.name}.`;
+    }).then((isDone) => {
+      if (isDone) list.load({ isChanged: true });
     });
   };
   return (
     <div className="gv-dest-stack" style={{ gap: 6, paddingLeft: 12 }}>
-      <CloudflareList list={list} what="The names" none="No name leads through this tunnel." textOf={({ hostname, service }) => `${hostname} ${service}`}>
-        {({ hostname, path, service }) => (
+      <CloudflareList list={list} what="The names" none="No name leads through this tunnel." textOf={(rule) => `${shownName(rule)} ${rule.service}`}>
+        {(rule) => (
           <div className="gv-row-between" style={{ fontSize: 12 }}>
-            <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}><strong>{hostname}{path && ` ${path}`}</strong> leads to {service}</span>
-            {!path && <button type="button" className="gv-btn" aria-label={`Change where ${hostname} leads`} onClick={() => setTyped({ hostname, service })}>Change</button>}
+            <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}><strong>{shownName(rule)}</strong> leads to {rule.service}</span>
+            <span className="gv-row">
+              <button type="button" className="gv-btn" aria-label={`Change where ${shownName(rule)} leads`} onClick={() => setTyped(rule)}>Change</button>
+              <button type="button" className="gv-icon-btn" aria-label={`Take ${shownName(rule)} out of the tunnel`} title="Take it out" disabled={isOff} onClick={() => setLeaving(rule)}>
+                <Trash2 size={13} />
+              </button>
+            </span>
           </div>
         )}
       </CloudflareList>
+      <ConfirmDialog
+        open={leaving !== undefined}
+        title="Take this name out of the tunnel?"
+        message={leaving ? `${shownName(leaving)} no longer leads to ${leaving.service}.` : ''}
+        confirmLabel="Take it out"
+        danger
+        onConfirm={() => leaving && remove(leaving)}
+        onCancel={() => setLeaving(undefined)}
+      />
       <form className="gv-dest-stack" style={{ gap: 6 }} onSubmit={save}>
         <Field label="Name on the internet">
           <input {...AS_TYPED} className="gv-input" placeholder="app.example.com" value={typed.hostname} onChange={(event) => setTyped({ ...typed, hostname: event.target.value })} />
+        </Field>
+        <Field label="Only for this path (if you like)">
+          <input {...AS_TYPED} className="gv-input" placeholder="^/docs" value={typed.path ?? ''} onChange={(event) => setTyped({ ...typed, path: event.target.value })} />
         </Field>
         <Field label="Address on this computer it leads to">
           <input {...AS_TYPED} className="gv-input" placeholder="http://127.0.0.1:3000" value={typed.service} onChange={(event) => setTyped({ ...typed, service: event.target.value })} />

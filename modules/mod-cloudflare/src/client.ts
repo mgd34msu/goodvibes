@@ -230,7 +230,7 @@ function placesOfApp({ destinations, self_hosted_domains: older, domain }: RawAc
 
 const nameOfPlace = (place: unknown): string => normalizeHostname(String((place as { uri?: unknown } | null)?.uri ?? ''));
 
-const NOT_FOUND_RULE: CloudflareTunnelIngressRule ={ service: 'http_status:404' };
+const NOT_FOUND_RULE: CloudflareTunnelIngressRule = { service: 'http_status:404' };
 
 /** The rule for every request no other rule takes. Cloudflare wants one at the end of a tunnel's rules. */
 function isCatchAllRule(rule: CloudflareTunnelIngressRule): boolean {
@@ -992,6 +992,21 @@ export class CloudflareApiClient {
         service,
         ...(rule.originRequest !== undefined ? { originRequest: rule.originRequest } : {}),
       }),
+    });
+  }
+
+  /** Takes one hostname (with its path) out of a tunnel. Every other rule and setting goes back to Cloudflare as it came. */
+  async removeTunnelIngressRule(
+    accountId: string,
+    tunnelId: string,
+    { hostname, path }: { readonly hostname: string; readonly path?: string | undefined },
+  ): Promise<CloudflareTunnelConfig> {
+    const current = await this.readTunnelConfiguration(accountId, tunnelId);
+    const others = current.ingress.filter((r) => normalizeHostname(r.hostname) !== normalizeHostname(hostname) || (r.path || undefined) !== path);
+    if (others.length === current.ingress.length) return this.getTunnelConfiguration(accountId, tunnelId);
+    return this.putTunnelConfiguration(assertCloudflareSlug(accountId, 'accountId'), assertCloudflareSlug(tunnelId, 'tunnelId'), {
+      ...current,
+      ingress: withCatchAllRule(others),
     });
   }
 

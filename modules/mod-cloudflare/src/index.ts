@@ -127,6 +127,15 @@ export class CloudflareService {
     return client.setTunnelIngressRule(accountId, tunnelId, rule);
   }
 
+  async removeTunnelIngressRule(
+    accountId: string,
+    tunnelId: string,
+    rule: { readonly hostname: string; readonly path?: string | undefined },
+  ): Promise<CloudflareTunnelConfig> {
+    const client = await this.getApiClient({ accountId });
+    return client.removeTunnelIngressRule(accountId, tunnelId, rule);
+  }
+
   async listDnsRecords(zoneId: string): Promise<CloudflareDnsRecord[]> {
     const client = await this.getApiClient();
     return client.listDnsRecords(zoneId);
@@ -520,25 +529,27 @@ export function createCloudflareModule(
       ctx.registerRpc({
         method: 'cloudflare.tunnels.config.update',
         riskClass: 'admin',
-        description: 'Point one hostname of a Cloudflare Tunnel at a service (rule), or replace its whole list of ingress rules (ingress)',
+        description: 'Point one hostname of a Cloudflare Tunnel at a service (rule), take one out (remove), or replace its whole list of ingress rules (ingress)',
         inputSchema: z
           .object({
             accountId: z.string().min(1),
             tunnelId: z.string().min(1),
             rule: TunnelIngressRuleSchema.extend({ hostname: z.string().min(1) }).optional(),
+            remove: z.object({ hostname: z.string().min(1), path: z.string().min(1).optional() }).strict().optional(),
             ingress: z.array(TunnelIngressRuleSchema).min(1).optional(),
             warpRouting: z.object({ enabled: z.boolean() }).strict().optional(),
           })
           .strict()
-          .refine((p) => (p.rule !== undefined) !== (p.ingress !== undefined), 'Give either rule or ingress')
-          .refine((p) => p.rule === undefined || p.warpRouting === undefined, 'warpRouting goes with ingress, not with rule'),
-        handler: async (p) =>
-          p.rule
-            ? getService().setTunnelIngressRule(p.accountId, p.tunnelId, p.rule)
-            : getService().updateTunnelConfiguration(p.accountId, p.tunnelId, {
-                ingress: p.ingress ?? [],
-                ...(p.warpRouting ? { warpRouting: p.warpRouting } : {}),
-              }),
+          .refine((p) => [p.rule, p.remove, p.ingress].filter((given) => given !== undefined).length === 1, 'Give one of rule, remove and ingress')
+          .refine((p) => p.ingress !== undefined || p.warpRouting === undefined, 'warpRouting goes with ingress'),
+        handler: async (p) => {
+          if (p.rule) return getService().setTunnelIngressRule(p.accountId, p.tunnelId, p.rule);
+          if (p.remove) return getService().removeTunnelIngressRule(p.accountId, p.tunnelId, p.remove);
+          return getService().updateTunnelConfiguration(p.accountId, p.tunnelId, {
+            ingress: p.ingress ?? [],
+            ...(p.warpRouting ? { warpRouting: p.warpRouting } : {}),
+          });
+        },
       });
 
       // DNS & Workers RPCs

@@ -822,7 +822,7 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
     }]);
 
     // Add nested child subagent (depth 1) + grandchild subagent (depth 2)
-    const childSess = srcDaemon.engine.createSession({ projectId: srcProj.id, parentSessionId: rootSess.id, title: 'Child Subagent' });
+    const childSess = srcDaemon.engine.createSession({ projectId: srcProj.id, parentSessionId: rootSess.id, agent: true, title: 'Child Subagent' });
     srcDaemon.sink.commit([{
       sessionId: childSess.id,
       event: {
@@ -870,7 +870,7 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
     }]);
     srcDaemon.sink.addToolOutputs(rootSess.id, [{ turnId: 't_last', callId: 'c_kept', text: 'feature.ts\nREADME.md' }]);
     srcDaemon.engine.addNote({ sessionId: rootSess.id, id: 'n_1', text: 'Switched model', tone: 'plain' });
-    const grandChildSess = srcDaemon.engine.createSession({ projectId: srcProj.id, parentSessionId: childSess.id, title: 'Grandchild Subagent' });
+    const grandChildSess = srcDaemon.engine.createSession({ projectId: srcProj.id, parentSessionId: childSess.id, agent: true, title: 'Grandchild Subagent' });
     srcDaemon.sink.commit([{
       sessionId: grandChildSess.id,
       event: {

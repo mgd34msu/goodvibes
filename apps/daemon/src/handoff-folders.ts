@@ -220,11 +220,11 @@ export async function findSameProject(daemon: Pick<DaemonContext, 'sink' | 'poli
   return undefined;
 }
 
-/** The session and every one below it, each after the one it belongs to. */
+/** The session with its agents and theirs, each after the one that started it. A chat forked from one of them is a chat of its own. */
 export function handoffTree(sessions: readonly SessionRecord[], rootId: string, maxDepth = Infinity): SessionRecord[] {
   const startedBy = new Map<string, SessionRecord[]>();
   for (const s of sessions) {
-    if (s.parentSessionId === undefined || s.id === rootId) continue;
+    if (!s.agent || s.parentSessionId === undefined || s.id === rootId) continue;
     const others = startedBy.get(s.parentSessionId);
     if (others) others.push(s);
     else startedBy.set(s.parentSessionId, [s]);

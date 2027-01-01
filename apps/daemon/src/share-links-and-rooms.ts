@@ -987,8 +987,12 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         const defaultName = p.driverId === 'claude-code' ? 'claude' : p.driverId;
         const displayName = p.displayName ?? defaultName;
         const agentPrincipalId = `agent:${p.driverId}:${displayName.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')}`;
+        const there = loaded.participantsWithSessions.find((x) => x.principalId === agentPrincipalId);
+        const itsChat = p.sessionId === undefined && there?.sessionId ? daemon.sink.getSession(there.sessionId) : undefined;
         let backingSessionId = p.sessionId;
-        if (backingSessionId) {
+        if (itsChat && itsChat.status !== 'closed' && (p.model === undefined || p.model === itsChat.model)) {
+          backingSessionId = itsChat.id;
+        } else if (backingSessionId) {
           const existingSess = daemon.sink.getSession(backingSessionId);
           if (!existingSess) {
             throw noSuchChat();
@@ -1008,12 +1012,12 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           });
           backingSessionId = created.id;
         }
-        if (loaded.permissionCeiling) {
+        if (loaded.permissionCeiling && backingSessionId !== there?.sessionId) {
           daemon.narrowSessionCeiling(backingSessionId, undefined, { permissionMode: loaded.permissionCeiling });
         }
 
         const now = daemon.clockNow();
-        const participantId = `rp_${randomUUID().slice(0, 12)}`;
+        const participantId = there?.id ?? `rp_${randomUUID().slice(0, 12)}`;
         daemon.sink.db.query(`
           INSERT INTO room_participants (id, room_id, principal_id, kind, display_name, role, driver_id, session_id, joined_at, updated_at)
           VALUES (?, ?, ?, 'agent', ?, 'agent', ?, ?, ?, ?)
@@ -1033,7 +1037,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           displayName,
           role: 'agent',
           driverId: p.driverId,
-          joinedAt: now,
+          joinedAt: there?.joinedAt ?? now,
           updatedAt: now,
         };
         daemon.sink.commit([{

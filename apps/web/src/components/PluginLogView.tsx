@@ -16,10 +16,11 @@ function writtenAt(timestamp: number): string {
   return at.toDateString() === new Date().toDateString() ? at.toLocaleTimeString() : at.toLocaleString();
 }
 
-export function PluginLogView({ client, call, pluginId, name }: {
+export function PluginLogView({ client, call, pluginId, kind, name }: {
   readonly client: GoodVibesClient;
   readonly call: ProgramRpcCall;
   readonly pluginId: string;
+  readonly kind: string | undefined;
   readonly name: string;
 }) {
   const [log, setLog] = useState<PluginLog | null>(null);
@@ -45,6 +46,7 @@ export function PluginLogView({ client, call, pluginId, name }: {
       }
     }, {
       pluginId,
+      kind,
       onLog: (next) => {
         setLog(next);
         setReading(READ);
@@ -56,7 +58,7 @@ export function PluginLogView({ client, call, pluginId, name }: {
       isOver = true;
       end();
     };
-  }, [client, pluginId, asked]);
+  }, [client, pluginId, kind, asked]);
 
   // New lines are followed unless somebody has scrolled up to read older ones.
   useLayoutEffect(() => {

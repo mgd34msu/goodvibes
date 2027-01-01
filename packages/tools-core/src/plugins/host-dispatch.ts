@@ -1,14 +1,17 @@
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import {
+  firstChars,
   HOOK_ANSWER_TOO_LONG,
   hookContext,
   HookStoppedError,
   MAX_HOOK_ANSWER_BYTES,
   MAX_HOOK_VARIABLE_BYTES,
+  pluginLogName,
 } from '@goodvibes/contracts';
 import { changeLeftOut, type RuleWarning } from '@goodvibes/policy';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import { assertSafeWorkspaceDir, runContained } from '@goodvibes/sandbox';
+import { FORBIDDEN_DUMP_KEYS } from '../quickjs-values.ts';
 import {
   isPluginHookStage,
   matchesHookPackPredicate,
@@ -17,12 +20,10 @@ import {
   type BundleActivationLoader,
   type PluginHookStage,
 } from './bundle-activation.ts';
-import {
-  sanitizeHookUpdatedInput,
-} from './confinement.ts';
 import { runForPlugin } from './host-calls.ts';
-import { pluginFolders } from './plugin-folders.ts';
+import { pluginFolders, type CommandBundleKind } from './plugin-folders.ts';
 import {
+  hearsOfEvent,
   isPluginEventEmissionAllowed,
   isPluginEventSubscriptionAllowed,
   LIMITED_PLUGIN_MEMORY_BYTES,
@@ -38,7 +39,6 @@ import {
   type PluginHookCommandResult,
   type PluginHookRunEntry,
   type PluginHookRunResult,
-  type PluginHostEventListener,
   type PluginPanelActionResult,
   type PluginPanelInvokeContext,
   type PluginPanelRenderResult,
@@ -76,7 +76,6 @@ export interface PluginHostDispatchContext {
   readonly activePlugins: Map<string, ActivePluginRecord>;
   readonly bundleLoader: BundleActivationLoader;
   readonly callbacks: PluginRuntimeHostCallbacks;
-  readonly hostEventListeners: Map<string, Set<PluginHostEventListener>>;
   /** The hooks that run, each with the plugin or the hook pack it belongs to. */
   readonly hookRuns: Map<AbortController, HookOwner>;
   readonly eventDepthStore: AsyncLocalStorage<number>;
@@ -364,11 +363,32 @@ export async function runPluginHooks(
   const warnings: RuleWarning[] = [];
   const sessionId = typeof payload['sessionId'] === 'string' ? payload['sessionId'] : undefined;
   const attachedFolders = (): readonly string[] => (sessionId ? ctx.callbacks.attachedFoldersOf?.(sessionId) ?? [] : []);
+  const warn = (warning: RuleWarning): void => {
+    if (sessionId !== undefined) ctx.callbacks.onHookWarning?.(sessionId, warning);
+    else warnings.push(warning);
+  };
+  const note = (source: CommandBundleKind, ownerId: string, level: string, text: string): void =>
+    ctx.callbacks.log?.(pluginLogName(ownerId, source), level, text);
+  /** What a hook that lets things go on warns of or writes into the log. */
+  const say = (source: CommandBundleKind, ownerId: string, hookId: string, how: string | undefined, text: unknown): void => {
+    const said = typeof text === 'string' ? text.trim() : '';
+    if (how === 'warn') {
+      const warning = said || `Its hook "${hookId}" warns without saying why.`;
+      note(source, ownerId, 'warn', warning);
+      warn({ id: `${ownerId}_${hookId}`, text: `${ownerId}: ${warning}` });
+    } else if (how === 'log') {
+      note(source, ownerId, 'info', said || `Its hook "${hookId}" ran on ${stage}${target ? ` for ${target}` : ''}.`);
+    }
+  };
   let mergedUpdatedInput: Record<string, unknown> | undefined;
-  const change = (pluginId: string, made: Record<string, unknown>): void => {
+  const change = (source: CommandBundleKind, pluginId: string, hookId: string, updated: object): void => {
+    const notTaken = Object.keys(updated).filter((name) => FORBIDDEN_DUMP_KEYS.has(name));
+    if (notTaken.length > 0) note(source, pluginId, 'warn', `Its hook "${hookId}" can't change ${notTaken.join(', ')}: no argument can have that name.`);
+    const made: Record<string, unknown> = Object.fromEntries(Object.entries(updated).filter(([name]) => !FORBIDDEN_DUMP_KEYS.has(name)));
+    if (Object.keys(made).length === 0) return;
     const input = payload['input'] && typeof payload['input'] === 'object' ? { ...payload['input'] } : undefined;
     const leftOut = takesNoChange && changeLeftOut(takesNoChange, { id: pluginId, name: `The plugin “${pluginId}”` }, input, made);
-    if (leftOut) warnings.push(leftOut);
+    if (leftOut) warn(leftOut);
     else mergedUpdatedInput = { ...mergedUpdatedInput, ...made };
   };
   let invoked = 0;
@@ -393,9 +413,12 @@ export async function runPluginHooks(
     // Never allow plugin-supplied `updatedInput` to overwrite ANY top-level lifecycle,
     // routing, identity, or workspace envelope key (`stage`, `target`, `toolName`, `sessionId`,
     // `cwd`, `workspaceRoot`, `turnId`, `principal`, etc.). Only update the tool argument
-    // payload under `input`; downstream `matchesHookPackPredicate` and hooks inspect `input`.
+    // payload under `input`, which downstream `matchesHookPackPredicate` and hooks inspect,
+    // and the message a reply is for, which stands under `prompt`.
+    const { prompt } = mergedUpdatedInput;
     return {
       ...payload,
+      ...(typeof payload['prompt'] === 'string' && typeof prompt === 'string' && prompt.trim() ? { prompt } : {}),
       input: baseInput ? { ...baseInput, ...mergedUpdatedInput } : { ...mergedUpdatedInput },
     };
   };
@@ -449,6 +472,7 @@ export async function runPluginHooks(
         ...buildExtras(),
       };
     }
+    say(params.source, params.sourceId, params.hookId, params.action, params.message);
     return undefined;
   };
 
@@ -467,7 +491,7 @@ export async function runPluginHooks(
   }): Promise<PluginHookRunResult | undefined> => {
     if (!params.command) {
       const errMsg = `${params.source} "${params.sourceId}" command rule "${params.hookId}" is missing a command string.`;
-      ctx.callbacks.log?.(params.sourceId, 'error', errMsg);
+      note(params.source, params.sourceId, 'error', errMsg);
       results.push({
         pluginId: params.sourceId,
         pattern: params.pattern,
@@ -502,7 +526,7 @@ export async function runPluginHooks(
       hookWorkspaceRoot = assertSafeWorkspaceDir(rawWorkspaceRoot, 'hook workspace root');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      ctx.callbacks.log?.(params.sourceId, 'warn', msg);
+      note(params.source, params.sourceId, 'warn', msg);
       results.push({
         pluginId: params.sourceId,
         pattern: params.pattern,
@@ -524,7 +548,7 @@ export async function runPluginHooks(
           typeof nrCheck === 'string'
             ? nrCheck.trim()
             : (nrCheck?.reason?.trim() || `A hook of ${ofWhom(params.source, params.sourceId)} has a command that is never run.`);
-        ctx.callbacks.log?.(params.sourceId, 'warn', nrReason);
+        note(params.source, params.sourceId, 'warn', nrReason);
         results.push({
           pluginId: params.sourceId,
           pattern: params.pattern,
@@ -596,10 +620,7 @@ export async function runPluginHooks(
       } else if (!parsedOut && cmdRes.exitCode === 0 && trimmedStdout.length > 0) {
         additionalContextParts.push(hookContext(trimmedStdout));
       }
-      if (isPreStage && updated && typeof updated === 'object' && !Array.isArray(updated)) {
-        const sanitized = sanitizeHookUpdatedInput(updated as Record<string, unknown>);
-        if (Object.keys(sanitized).length > 0) change(params.sourceId, sanitized);
-      }
+      if (isPreStage && updated && typeof updated === 'object' && !Array.isArray(updated)) change(params.source, params.sourceId, params.hookId, updated);
       results.push({
         pluginId: params.sourceId,
         pattern: params.pattern,
@@ -618,19 +639,25 @@ export async function runPluginHooks(
         parsedOut && (parsedOut['allow'] === false || parsedOut['decision'] === 'deny' || parsedOut['blocked'] === true),
       );
       const exitDenied = cmdRes.exitCode === 2 || (cmdRes.exitCode !== 0 && params.action === 'deny');
+      const isRefusal = isPreStage && (jsonDenied || cmdRes.exitCode === 2);
+      if (!isRefusal && (cmdRes.timedOut || cmdRes.exitCode !== 0)) {
+        const how = cmdRes.timedOut ? 'It ran out of its time' : `It ended with ${cmdRes.exitCode}`;
+        const wrote = firstChars(cmdRes.stderr.trim(), 300);
+        note(params.source, params.sourceId, 'error', `Hook command "${params.hookId}" failed on ${stage}: ${how}${wrote ? `: ${wrote}` : '.'}`);
+      }
+      const ownReason = typeof parsedOut?.['reason'] === 'string' ? parsedOut['reason'].trim() : '';
       if (isPreStage && (jsonDenied || exitDenied)) {
         const reason =
-          (parsedOut && typeof parsedOut['reason'] === 'string' && parsedOut['reason'].trim()
-            ? parsedOut['reason'].trim()
-            : undefined)
+          ownReason
           || hookContext(cmdRes.stderr.trim())
           || params.message
           || (cmdRes.timedOut ? `A hook of ${ofWhom(params.source, params.sourceId)} took too long to answer.` : refusedWithoutReason(params.source, params.sourceId));
         return { stage, allowed: false, reason, invoked, results, ...buildExtras() };
       }
+      say(params.source, params.sourceId, params.hookId, parsedOut?.['decision'] === 'warn' ? 'warn' : params.action, ownReason || params.message);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      ctx.callbacks.log?.(params.sourceId, 'error', `Hook command "${params.hookId}" failed on ${stage}: ${msg}`);
+      note(params.source, params.sourceId, 'error', `Hook command "${params.hookId}" failed on ${stage}: ${msg}`);
       results.push({
         pluginId: params.sourceId,
         pattern: params.pattern,
@@ -751,8 +778,7 @@ export async function runPluginHooks(
           const updated = rec['updatedInput'];
           if (isPreStage && updated && typeof updated === 'object' && !Array.isArray(updated)) {
             if (active.trustTier === 'trusted') {
-              const sanitized = sanitizeHookUpdatedInput(updated as Record<string, unknown>);
-              if (Object.keys(sanitized).length > 0) change(active.id, sanitized);
+              change('plugin', active.id, `${hook.pattern}#${hookIdx}`, updated);
             } else {
               ctx.callbacks.log?.(
                 active.id,
@@ -768,6 +794,7 @@ export async function runPluginHooks(
                 : refusedWithoutReason('plugin', active.id);
             return { stage, allowed: false, reason, invoked, results, ...buildExtras() };
           }
+          if (rec['decision'] === 'warn') say('plugin', active.id, `${hook.pattern}#${hookIdx}`, 'warn', rec['reason']);
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -805,7 +832,7 @@ export async function runPluginHooks(
       if (entry.type === 'prompt') {
         if (pack.trustTier !== 'trusted') {
           const msg = `Prompt hook "${entry.id}" from hook-pack "${pack.id}" requires trusted tier.`;
-          ctx.callbacks.log?.(pack.id, 'warn', msg);
+          note('hook-pack', pack.id, 'warn', msg);
           results.push({ pluginId: pack.id, pattern: entry.pattern, source: 'hook-pack', error: msg });
           continue;
         }
@@ -825,7 +852,7 @@ export async function runPluginHooks(
       if (entry.type === 'command') {
         if (pack.trustTier !== 'trusted' || !pack.grantedCapabilities.runtime.includes('shell.exec')) {
           const msg = `Command hook "${entry.id}" from hook-pack "${pack.id}" requires trusted tier and granted "shell.exec" capability.`;
-          ctx.callbacks.log?.(pack.id, 'warn', msg);
+          note('hook-pack', pack.id, 'warn', msg);
           results.push({ pluginId: pack.id, pattern: entry.pattern, source: 'hook-pack', error: msg });
           continue;
         }
@@ -845,10 +872,6 @@ export async function runPluginHooks(
         continue;
       }
 
-      if (entry.type === 'warn' && entry.message) {
-        ctx.callbacks.log?.(pack.id, 'warn', entry.message);
-        warnings.push({ id: `${pack.id}_${entry.id}`, text: `${pack.id}: ${entry.message}` });
-      }
       const entryResult = {
         id: entry.id,
         type: entry.type,
@@ -871,6 +894,8 @@ export async function runPluginHooks(
           ...buildExtras(),
         };
       }
+      const warns = entry.type === 'warn' || entry.action === 'warn';
+      say('hook-pack', pack.id, entry.id, warns ? 'warn' : entry.type === 'log' ? 'log' : entry.action, entry.message);
     }
   }
 
@@ -1036,29 +1061,13 @@ export async function emitPluginEvent(
         }
       }
 
-      const hostTargets: PluginHostEventListener[] = [];
-      const exactHost = ctx.hostEventListeners.get(trimmed);
-      if (exactHost) hostTargets.push(...exactHost);
-      if (trimmed !== '*') {
-        const wildHost = ctx.hostEventListeners.get('*');
-        if (wildHost) hostTargets.push(...wildHost);
-      }
-      for (const listener of hostTargets) {
-        try {
-          await listener(payload, { eventName: trimmed, sourcePluginId });
-          delivered += 1;
-        } catch (err) {
-          errors.push(err instanceof Error ? err.message : String(err));
-        }
-      }
-
       const listening = [...ctx.activePlugins.values()].sort((a, b) => a.id.localeCompare(b.id)).filter((active) => {
         if (active.unloadState.unloaded || active.instance.disposed) return false;
         // Never re-deliver a plugin's own emitted event back into the emitting plugin
         if (!isSystemSource && active.id === sourcePluginId) return false;
         const grantedSet = new Set<string>(active.instance.grantedCapabilities);
         return isPluginEventSubscriptionAllowed(trimmed, active.trustTier, grantedSet).allowed
-          && active.eventSubscriptions.some((s) => s.eventName === trimmed || s.eventName === '*');
+          && active.eventSubscriptions.some((s) => hearsOfEvent(s.eventName, trimmed));
       });
       // All at the same time: what one of them does with it can take as long as it likes
       for (const problem of await Promise.all(listening.map(giveTo))) {

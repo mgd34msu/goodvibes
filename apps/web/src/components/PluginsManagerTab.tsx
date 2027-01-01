@@ -531,7 +531,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         manifestPubkeyFingerprint: params.manifestPubkeyFingerprint,
         ...(trimmedPem ? { publicKeyPem: trimmedPem } : {}),
       });
-      const { receipt } = await invokeAdminRpc<{ readonly receipt: InstalledBundleEntry }>('plugins.bundles.install', payload);
+      const { receipt, plugins } = await invokeAdminRpc<PluginStatusResponse & { readonly receipt: InstalledBundleEntry }>('plugins.bundles.install', payload);
       if (!isCurrentHost(reqClient, reqHostGen)) return;
       // One of the catalog leaves the form as it is.
       if (params.location === installSource) {
@@ -539,7 +539,8 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         setInstallSha256(emptied(installSha256));
         setInstallRef(emptied(installRef));
       }
-      onNotify(`Installed. ${runsOnce(askedCapabilities(receipt))}`, 'success');
+      const row = plugins?.find((entry) => pluginKeyOf(entry) === pluginKeyOf(receipt));
+      onNotify(`Installed. ${row?.reason ?? runsOnce(askedCapabilities(receipt))}`, 'success');
     });
   };
 
@@ -850,7 +851,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                   </div>
                   {p.reason && <div className="gv-muted" style={{ fontSize: 12 }}>{p.reason}</div>}
                   {isLogOpen && client && (
-                    <PluginLogView client={client} call={invokeAdminRpc} pluginId={p.id} name={p.displayName || p.name || p.id} />
+                    <PluginLogView client={client} call={invokeAdminRpc} pluginId={p.id} kind={p.kind} name={p.displayName || p.name || p.id} />
                   )}
                   {verification && (
                     <div
@@ -1006,7 +1007,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         <strong>Trust{isRead(readings['trust']) ? ` (${trustRecords.length})` : ''}</strong>
         <div className="gv-muted" style={{ fontSize: 12 }}>
           It holds for the files as they were then. When one of them changes, the plugin stops until you decide again.
-          With the public key of the publisher, "Check It" and "Trusted" check the signature too.
+          With the public key of a publisher, "Check It" and "Trusted" check the signature too, and only what is signed with that key can be installed.
         </div>
         <Field label="Public key of the publisher (optional)">
           <textarea

@@ -12,7 +12,6 @@
 
 export {
   BundleActivationLoader,
-  isPluginHookStage,
   matchesHookPackPredicate,
   matchesPluginHookPattern,
   parseHookPackBundleFromDir,
@@ -43,7 +42,6 @@ export {
   type PluginHookCommandResult,
   type PluginHookRunEntry,
   type PluginHookRunResult,
-  type PluginHostEventListener,
   type PluginPanelActionResult,
   type PluginPanelInvokeContext,
   type PluginPanelRenderResult,

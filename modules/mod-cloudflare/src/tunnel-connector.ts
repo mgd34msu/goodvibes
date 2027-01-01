@@ -1,4 +1,4 @@
-import { accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, type Stats } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
@@ -24,8 +24,14 @@ import { cleanString } from './hostnames.ts';
 import type { CloudflareTunnelConnectorState, CloudflareTunnelConnectorStatus } from './types.ts';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
-const CONNECTED_LINE_RE = /Registered tunnel connection/i;
+const CONNECTED_LINE_RE = /\bRegistered tunnel connection/i;
+/** cloudflared has several connections, each with a number, and says so when it loses one. */
+const LOST_LINE_RE = /\b(?:Unregistered tunnel connection|Connection terminated|Lost connection|Serve tunnel error|Retrying connection)\b/i;
 const ERROR_LINE_RE = /\b(ERR|error|failed)\b/i;
+/** Of the errors, those that keep it from connecting: others are only about what it would rather have. */
+const CONNECTION_ERROR_RE = /\bERR\b|\bconnIndex=/;
+/** The time and the level in front of what it says. */
+const LINE_START_RE = /^\d{4}-\d\d-\d\dT\S+\s+(?:[A-Z]{3}\s+)?/;
 const MAX_BACKOFF_MS = 60_000;
 const MAX_STDERR_LINE_CHARS = 16 * 1024;
 const INSTALL_URL = 'https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/';
@@ -258,67 +264,80 @@ const MAX_PROBE_OUTPUT_BYTES = 64 * 1024;
 
 class TokenInCommandError extends Error {}
 
-function isCustodialDir(dirPath: string, uid: number): boolean {
+/** The administrators of a Mac, who own the folders of Homebrew there and may do everything anyway. */
+const MAC_ADMINISTRATORS = 80;
+
+/** Many systems give each account a group of its own, which has its name and nobody else in it. */
+function isOwnGroup(gid: number, self: number): boolean {
   try {
-    const st = statSync(dirPath);
-    if (!st.isDirectory()) return false;
-    if (st.uid !== 0 && st.uid !== uid) return false;
-    if ((st.mode & 0o022) !== 0) return false;
-    return true;
+    const entriesOf = (file: string): readonly string[][] => readFileSync(file, 'utf8').split('\n').map((line) => line.split(':'));
+    const accounts = entriesOf('/etc/passwd');
+    const own = accounts.find(([, , uid]) => uid === String(self))?.[0];
+    const group = entriesOf('/etc/group').find(([, , id]) => id === String(gid));
+    if (!own || group?.[0] !== own) return false;
+    const added = (group[3] ?? '').split(',').map((name) => name.trim()).filter(Boolean);
+    const withIt = accounts.filter(([, , , main]) => main === String(gid)).map(([name]) => name);
+    return [...added, ...withIt].every((name) => name === own);
   } catch {
     return false;
   }
 }
 
-function isExecutableFile(candidate: string): boolean {
+const isTrustedGroup = (gid: number, self: number): boolean =>
+  gid === 0 || (process.platform === 'darwin' ? gid === MAC_ADMINISTRATORS : isOwnGroup(gid, self));
+
+/** Why a program or its folder isn't safe from the other accounts of the computer. */
+function whyUnsafe(path: string, { uid, gid, mode }: Pick<Stats, 'uid' | 'gid' | 'mode'>, self: number): string | undefined {
+  if (uid !== 0 && uid !== self) return `${path} belongs to another account there. Install it under your own`;
+  const who = (mode & 0o002) !== 0 ? 'every account' : (mode & 0o020) !== 0 && !isTrustedGroup(gid, self) ? 'a whole group of accounts' : undefined;
+  return who && `${who} there may change ${path} (its rights are ${(mode & 0o777).toString(8)}). Take that right away, or install it in another folder`;
+}
+
+export interface FoundCloudflared {
+  readonly file: string | null;
+  /** Why one that is there isn't used, and what helps. */
+  readonly whyNot?: string | undefined;
+}
+
+function lookAtProgram(candidate: string): FoundCloudflared {
   try {
     const abs = resolve(candidate);
     const realPath = realpathSync(abs);
     const st = statSync(realPath);
-    if (!st.isFile()) return false;
+    if (!st.isFile()) return { file: null };
     accessSync(realPath, fsConstants.X_OK);
     if (process.platform !== 'win32' && typeof process.getuid === 'function') {
-      const uid = process.getuid();
-      if (st.uid !== 0 && st.uid !== uid) return false;
-      if ((st.mode & 0o022) !== 0) return false;
+      const self = process.getuid();
       const lst = lstatSync(abs);
-      if (lst.isSymbolicLink() && lst.uid !== 0 && lst.uid !== uid) return false;
-      if (!isCustodialDir(dirname(abs), uid)) return false;
-      if (dirname(realPath) !== dirname(abs) && !isCustodialDir(dirname(realPath), uid)) return false;
+      const whyNot = whyUnsafe(realPath, st, self)
+        // Everybody may have all rights to a link, which count for nothing: only its owner and its folder do.
+        ?? (lst.isSymbolicLink() ? whyUnsafe(abs, { uid: lst.uid, gid: lst.gid, mode: 0 }, self) : undefined)
+        ?? whyUnsafe(dirname(abs), statSync(dirname(abs)), self)
+        ?? whyUnsafe(dirname(realPath), statSync(dirname(realPath)), self);
+      if (whyNot) return { file: null, whyNot };
     }
-    return true;
+    return { file: abs };
   } catch {
-    return false;
+    return { file: null };
   }
 }
 
-export function discoverCloudflaredBinary(
+export function findCloudflared(
   explicitPath?: string,
   baseEnv?: Readonly<Record<string, string | undefined>>,
-): string | null {
+): FoundCloudflared {
   const trimmed = cleanString(explicitPath);
-  if (trimmed) {
-    const abs = resolve(trimmed);
-    return isExecutableFile(abs) ? abs : null;
-  }
-  const pathEnv =
-    baseEnv !== undefined
-      ? (baseEnv['PATH'] ?? '')
-      : (process.env['PATH'] ?? '');
-  if (!pathEnv) return null;
-  const names = ['cloudflared'];
+  if (trimmed) return lookAtProgram(trimmed);
+  const pathEnv = (baseEnv ?? process.env)['PATH'] ?? '';
+  let whyNot: string | undefined;
   for (const rawEntry of pathEnv.split(delimiter)) {
     const dir = rawEntry.trim();
     if (!dir) continue;
-    const absDir = resolve(dir);
-    for (const name of names) {
-      const candidate = join(absDir, name);
-      if (isExecutableFile(candidate)) {
-        return candidate;
-      }
-    }
+    const found = lookAtProgram(join(resolve(dir), 'cloudflared'));
+    if (found.file) return found;
+    whyNot ??= found.whyNot;
   }
-  return null;
+  return { file: null, whyNot };
 }
 
 function collectBinaryRoBinds(binary: string, extraRoBinds?: readonly string[] | undefined): string[] {
@@ -698,6 +717,7 @@ export class CloudflareTunnelConnector {
       readonly tunnelId?: string | undefined;
       readonly pid?: number | undefined;
       readonly detail: string;
+      readonly isRetrying?: boolean | undefined;
       readonly restarts?: number | undefined;
       readonly next?: readonly string[] | undefined;
     },
@@ -707,6 +727,7 @@ export class CloudflareTunnelConnector {
       ...(next.tunnelId ? { tunnelId: next.tunnelId } : {}),
       ...(next.pid !== undefined ? { pid: next.pid } : {}),
       detail: next.detail,
+      ...(next.isRetrying ? { isRetrying: true } : {}),
       restarts: next.restarts ?? this.current.restarts,
       since: Date.now(),
       ...(next.next ? { next: next.next } : {}),
@@ -743,16 +764,18 @@ export class CloudflareTunnelConnector {
     this.stopping = false;
     this.failuresSinceConnected = 0;
 
-    const binary = this.options.findBinary
-      ? this.options.findBinary()
-      : discoverCloudflaredBinary(this.options.binary, this.options.baseEnv);
+    const { file: binary, whyNot }: FoundCloudflared = this.options.findBinary
+      ? { file: this.options.findBinary() }
+      : findCloudflared(this.options.binary, this.options.baseEnv);
 
     if (!binary) {
       this.setStatus({
         state: 'not-installed',
         tunnelId,
-        detail: 'Cloudflare\'s program for tunnels, cloudflared, is not installed on this computer.',
-        next: [`Install cloudflared (${INSTALL_URL}) and open the tunnel again.`],
+        detail: whyNot
+          ? `The program cloudflared is there on the computer of GoodVibes, but it is not used, because ${whyNot}, and open the tunnel again.`
+          : 'The program cloudflared is not installed on the computer of GoodVibes.',
+        next: whyNot ? [] : [`Install cloudflared (${INSTALL_URL}) and open the tunnel again.`],
       });
       return this.current;
     }
@@ -884,12 +907,25 @@ export class CloudflareTunnelConnector {
 
     let lastError = '';
     let lastLine = '';
+    let wasConnected = false;
+    const openConnections = new Set<string>();
+    const tellRetrying = (): void => {
+      const what = wasConnected ? 'The connection to Cloudflare is lost' : 'There is no connection to Cloudflare yet';
+      const detail = `${what}, and cloudflared goes on trying.${lastError ? ` It says: ${lastError}` : ''}`;
+      if (this.current.state === 'starting' && this.current.detail === detail) return;
+      this.setStatus({ state: 'starting', tunnelId: target.tunnelId, pid: proc.pid, detail, isRetrying: true });
+    };
     const processLine = (line: string): void => {
       if (proc !== this.child) return;
       const safeLine = redactLocalText(line, [target.token]);
-      lastLine = firstChars(safeLine, 300);
+      const said = firstChars(safeLine.replace(LINE_START_RE, ''), 300);
+      lastLine = said;
+      const connection = /\bconnIndex=(\d+)/.exec(safeLine)?.[1] ?? '';
       if (CONNECTED_LINE_RE.test(safeLine)) {
         this.failuresSinceConnected = 0;
+        openConnections.add(connection);
+        wasConnected = true;
+        lastError = '';
         if (this.current.state !== 'connected') {
           this.setStatus({
             state: 'connected',
@@ -898,9 +934,12 @@ export class CloudflareTunnelConnector {
             detail: 'cloudflared registered a tunnel connection.',
           });
         }
-      } else if (ERROR_LINE_RE.test(safeLine)) {
-        lastError = firstChars(safeLine, 300);
+        return;
       }
+      const isError = ERROR_LINE_RE.test(safeLine);
+      if (isError) lastError = said;
+      if (LOST_LINE_RE.test(safeLine)) openConnections.delete(connection);
+      if (openConnections.size === 0 && (wasConnected || (isError && CONNECTION_ERROR_RE.test(safeLine)))) tellRetrying();
     };
 
     const consumeStream = (stream: ReadableStream<Uint8Array> | undefined): void => {

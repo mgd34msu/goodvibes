@@ -5,11 +5,12 @@
  * A name must never lead here without that sign-in. So the sign-in comes first and goes last.
  */
 import { untilNameIsKnown } from '@goodvibes/sandbox';
-import { type CloudflareApiClient, withCatchAllRule } from './client.ts';
+import type { CloudflareApiClient } from './client.ts';
 import { DNS_RECORD_COMMENT } from './constants.ts';
 import { normalizeHostname, shownHostname } from './hostnames.ts';
 import { makeOnce, mayBeDone, saidBy } from './idempotent-create.ts';
 import { createClientWithSecrets, type CloudflareManagerRuntimeContext } from './manager-token-ops.ts';
+import { takeNamesOut } from './own-tunnel.ts';
 import { isOwnIngressRule } from './resources.ts';
 import { CloudflareControlPlaneError, type CloudflareDnsRecord, type CloudflareProvisionedResources } from './types.ts';
 
@@ -88,13 +89,6 @@ async function unlessMissing(work: Promise<unknown>): Promise<void> {
   });
 }
 
-async function removeRules(client: CloudflareApiClient, { accountId, tunnelId }: Place, names: ReadonlySet<string>): Promise<void> {
-  const current = await client.readTunnelConfiguration(accountId, tunnelId);
-  const others = current.ingress.filter((rule) => !isOwnIngressRule(rule, names));
-  if (others.length === current.ingress.length) return;
-  await client.updateTunnelConfiguration(accountId, tunnelId, { ...current, ingress: withCatchAllRule(others) }, others);
-}
-
 /** Says for each name that stays why. */
 export async function removePreviewNames(
   ctx: CloudflareManagerRuntimeContext, client: CloudflareApiClient, place: Place, names: readonly Kept[],
@@ -112,7 +106,7 @@ export async function removePreviewNames(
   }
   if (leadsNowhere.size === 0) return why;
   try {
-    if (place.tunnelId) await unlessMissing(removeRules(client, place, leadsNowhere));
+    if (place.tunnelId) await unlessMissing(takeNamesOut(client, { ...place, names: leadsNowhere }));
     if (place.appId) for (const name of leadsNowhere) await unlessMissing(client.setAccessForName(place.accountId, place.appId, name, false));
     keep(ctx, place.accountId, (name) => leadsNowhere.has(name));
   } catch (err) {
@@ -217,7 +211,7 @@ export async function preparePreviewName(
     if (isAskedNow) askNoLonger();
     const names = new Set([name]);
     if (!ingress.some((rule) => isOwnIngressRule(rule, names) && rule.service.replace(/\/$/, '') === service)) {
-      undo.unshift(() => removeRules(client, place, names));
+      undo.unshift(() => takeNamesOut(client, { ...place, names }));
       await client.setTunnelIngressRule(accountId, tunnel.id, { hostname: name, service });
     }
     let id = known?.id;

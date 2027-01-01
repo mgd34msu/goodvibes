@@ -6,7 +6,7 @@ import { CloudflareControlPlaneError, type CloudflareProvisionStep } from './typ
 
 const SLUG_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const HOSTNAME_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-const UNDERSCORE_DNS_LABEL_RE = /^_[a-z0-9](?:[a-z0-9_-]{0,60}[a-z0-9])?$/;
+const DNS_RECORD_LABEL_RE = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/;
 const NUMERIC_TLD_RE = /^\d+$/;
 const IP_LITERAL_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|\[?[0-9a-f]*:[0-9a-f:]+\]?)$/i;
 const PLACEHOLDER_TLDS = new Set(['example', 'invalid', 'test', 'localhost', 'local', 'internal', 'lan', 'home']);
@@ -83,15 +83,18 @@ export const shownAddress = (address: string): string => withHost(address, shown
  * A name in letters beyond those comes back as it goes over the internet (`normalizeHostname`).
  */
 export function assertValidHostname(raw: string): string {
+  if (cleanString(raw).includes('*')) {
+    throw noName(`"${redactLocalText(cleanString(raw))}" has a * in it. One name is needed here, such as goodvibes.example.com.`);
+  }
   return checkedName(raw, (part) => HOSTNAME_LABEL_RE.test(part));
 }
 
-function checkedName(raw: string, isLabel: (part: string) => boolean): string {
+function checkedName(raw: string, isLabel: (part: string, at: number) => boolean): string {
   const trimmed = cleanString(raw);
   if (!trimmed) throw noName('Enter a name on the internet, such as goodvibes.example.com.');
-  if (trimmed.includes('*')) throw noName(`"${redactLocalText(trimmed)}" has a * in it. One name is needed here, such as goodvibes.example.com.`);
   const normalized = normalizeHostname(trimmed);
-  if (IP_LITERAL_RE.test(normalized) || (normalized && isRestrictedHost(normalized))) {
+  // One with a port behind it is no name, whatever it stands for.
+  if (IP_LITERAL_RE.test(normalized) || (normalized && !normalized.includes(':') && isRestrictedHost(normalized))) {
     throw new CloudflareControlPlaneError(
       `Cloudflare can't lead to "${redactLocalText(trimmed)}": it is an address, or a name that only your own network knows.`,
       'CLOUDFLARE_RESTRICTED_HOSTNAME',
@@ -128,11 +131,31 @@ export function assertValidTunnelIngressHostname(raw: string): string {
 
 /**
  * Validate a DNS record name for general DNS upsert operations:
- * - rejects wildcards, schemes, ports, paths, spaces, traversal, IP literals, restricted hosts, and all-numeric TLDs
- * - permits RFC 8552 underscore-prefixed non-TLD labels (e.g. `_acme-challenge.example.com`, `_dmarc.example.com`)
+ * - rejects schemes, ports, paths, spaces, traversal, IP literals, restricted hosts, and all-numeric TLDs
+ * - permits a `*` as the first label, and labels with an underscore but the last (e.g. `_acme-challenge.example.com`, RFC 8552)
  */
 export function assertValidDnsRecordName(raw: string): string {
-  return checkedName(raw, (part) => (part.startsWith('_') ? UNDERSCORE_DNS_LABEL_RE : HOSTNAME_LABEL_RE).test(part));
+  return checkedName(raw, (part, at) => (part === '*' && at === 0) || DNS_RECORD_LABEL_RE.test(part));
+}
+
+/** `turn` is for the name alone. In a path behind it `A` and `a` are two things. */
+function withoutPath(address: string, turn: (name: string) => string): string {
+  const at = address.indexOf('/');
+  return at < 0 ? turn(address) : turn(address.slice(0, at)) + address.slice(at);
+}
+
+/** Where a sign-in stands, as two of them are compared. */
+export const normalizeAccessDomain = (domain: string): string => withoutPath(cleanString(domain), normalizeHostname);
+export const shownAccessDomain = (domain: string): string => withoutPath(domain, shownHostname);
+
+/** Cloudflare can ask for a sign-in at all names that fit, such as `*.example.com` or `test-*.example.com`, and only at a path, such as `app.example.com/admin`. */
+export function assertValidAccessDomain(raw: string): string {
+  const typed = cleanString(raw).replace(/^https?:\/\//i, '').replace(/^([^/]*)\/$/, '$1');
+  const at = typed.indexOf('/');
+  if (at >= 0 && /[\s?#\\\x00-\x1f\x7f]/.test(typed.slice(at))) {
+    throw noName(`Cloudflare can't ask for a sign-in at "${redactLocalText(typed)}". A path behind the name has no space, ? or # in it, as in app.example.com/admin.`);
+  }
+  return withoutPath(typed, (name) => checkedName(name, (part) => HOSTNAME_LABEL_RE.test(part.replace('*', 'x'))));
 }
 
 /**
@@ -186,6 +209,15 @@ export function assertValidAccessTeamDomain(raw: string): string {
   return normalized;
 }
 
+/** The name in what was typed or copied from a browser: of `https://chat.example.com:443/` that is `chat.example.com`. */
+export function typedHostname(text: string): string {
+  const [, behindScheme] = /^[a-z][a-z0-9+.-]*:\/\/([^/?#\\]*)/i.exec(text.trim()) ?? [];
+  const host = behindScheme === undefined
+    ? text.trim().replace(/[/?#\\][^]*$/, '')
+    : behindScheme.slice(behindScheme.lastIndexOf('@') + 1);
+  return assertValidHostname(host.replace(/:\d*$/, ''));
+}
+
 export function hostnameFromUrl(rawUrl: string | undefined | null): string {
   const trimmed = cleanString(rawUrl);
   if (!trimmed) return '';
@@ -236,6 +268,8 @@ export function normalizeProvisionHostnames(input: {
   readonly zoneName: string;
   readonly workerName: string;
   readonly daemonHostname: string;
+  /** A name that somebody typed is set up or refused. No other one takes its place. */
+  readonly isDaemonHostnameTyped?: boolean | undefined;
   readonly workerHostname: string;
   readonly needsDaemonHostname: boolean;
   readonly needsWorkerHostname: boolean;
@@ -254,8 +288,8 @@ export function normalizeProvisionHostnames(input: {
     const daemonBelongsToZone = hostnameBelongsToZone(daemonHostname, zoneName);
     const daemonSourceIsNotUsable =
       !daemonHostname
-      || isLocalHostname(daemonHostname)
-      || (isPlaceholderHostname(daemonHostname) && !daemonBelongsToZone);
+      || (!input.isDaemonHostnameTyped
+        && (isLocalHostname(daemonHostname) || (isPlaceholderHostname(daemonHostname) && !daemonBelongsToZone)));
     if (daemonSourceIsNotUsable) {
       if (daemonHostname && daemonHostname !== derivedDaemon) {
         input.steps.push({
@@ -272,6 +306,9 @@ export function normalizeProvisionHostnames(input: {
       }
       daemonHostname = derivedDaemon;
     } else if (!daemonBelongsToZone) {
+      if (input.isDaemonHostnameTyped) {
+        throw noName(`${daemonHostname} is not a name in ${zoneName}, so nothing was set up. Enter one that ends with .${zoneName}, or choose the domain it is in.`);
+      }
       input.steps.push({
         name: 'daemon-hostname',
         status: 'warning',

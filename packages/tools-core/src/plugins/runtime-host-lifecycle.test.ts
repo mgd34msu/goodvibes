@@ -160,7 +160,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
       expect(afterHook.invoked).toBe(0);
       expect(afterHook.results).toEqual([]);
 
-      host.dispose();
+      await host.dispose();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -238,7 +238,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
       // Unloading already-disabled plugin a second time MUST return false
       expect(await host.unloadPlugin('active-deact-plugin')).toBe(false);
 
-      host.dispose();
+      await host.dispose();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -434,7 +434,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
       expect(forceDeploy.allowed).toBe(false);
       expect(forceDeploy.reason).toBe('Force deploy denied by command hook');
 
-      host.dispose();
+      await host.dispose();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -565,7 +565,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
       expect(resFetchOk.result).toBe('fetched-ok');
       expect(hostFetchCalls).toBe(1);
 
-      host.dispose();
+      await host.dispose();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -657,7 +657,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
       expect(listed).toEqual(['notes.txt', '.env.example', 'src']);
       expect(fsCalls).toEqual(['read:notes.txt', 'write:out.txt', 'exists:notes.txt', 'list:.']);
 
-      host.dispose();
+      await host.dispose();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -781,7 +781,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
         requireOsContainment: true,
       });
 
-      host.dispose();
+      await host.dispose();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -902,9 +902,10 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
         'user-agent': `GoodVibes-Plugin/${GOODVIBES_VERSION}`,
         Accept: 'application/json',
         'X-Plugin-Trace': 'trace-1',
+        Authorization: 'Bearer raw-token',
       });
 
-      host.dispose();
+      await host.dispose();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -942,6 +943,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
     expect(normalizedGet.body).toBeUndefined();
     expect(normalizedGet.headers).toEqual({
       'user-agent': `GoodVibes-Plugin/${GOODVIBES_VERSION}`,
+      Authorization: 'Bearer tok',
       'X-Safe': 'yes',
     });
 

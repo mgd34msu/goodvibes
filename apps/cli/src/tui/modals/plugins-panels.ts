@@ -9,6 +9,7 @@ import {
   NEWER_ONE_DOWN,
   NOTHING_SHOWN,
   pluginLoadAction,
+  pluginLogName,
   PLUGINS_INTRODUCTION,
   pluginStateLabel,
   runsOnce,
@@ -342,7 +343,7 @@ export function buildPluginsManagerModal(input: {
       const asked = asksForTrust(askedBy({ pluginId: pl.id, pluginKind: pl.kind }, input.bundles) ?? []);
       // A limited one doesn't run for it, and its state says so.
       if (asked && pl.trustTier !== 'limited') lines.push({ text: `It asks to ${asked}.`, style: { fg: tokens.textMuted } });
-      const shown = textsOf(input.screen ?? NOTHING_SHOWN, pl.id).map(({ key, text }) => `${key}: ${firstChars(text, MAX_SHOWN_TEXT_CHARS)}`).join(' · ');
+      const shown = textsOf(input.screen ?? NOTHING_SHOWN, pluginLogName(pl.id, pl.kind)).map(({ key, text }) => `${key}: ${firstChars(text, MAX_SHOWN_TEXT_CHARS)}`).join(' · ');
       if (shown) {
         const isWhole = shown.length < MAX_SHOWN_TEXT_CHARS;
         lines.push({

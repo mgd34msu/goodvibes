@@ -36,7 +36,7 @@ import {
   type WalkProgramCallContext,
   type WalkState,
 } from './walk-types.ts';
-import { hereText } from './stdin-text.ts';
+import { hereText, readsAsWritten } from './stdin-text.ts';
 import { walkNetworkExecProgram } from './walk-network-exec.ts';
 import { BUN_VALUE_FLAGS, BUNX_BOOL_FLAGS, BUNX_SHORT_BOOL_CHARS, BUSYBOX_QUERY_FLAGS, expandParallelInputGroups, matchParallelOption, NPX_BOOL_FLAGS, NPX_SHORT_BOOL_CHARS, NPX_VALUE_FLAGS, SHELL_VALUE_FLAGS } from './walk-wrappers.ts';
 
@@ -1374,10 +1374,11 @@ export function handleShellInterpreter(
     if (scriptWord) {
       inspectScriptFile(scriptWord, subShellState, depth, false, optionsWalk?.pipedStdin === true || state.stdinRedirected || hasInputRedirect(redirects), true);
     } else {
+      const givenCode = hereText(redirects) ?? state.stdinText?.text;
+      const isGiven = Boolean(givenCode) && readsAsWritten(redirects, state.stdinRedirected ? undefined : state.stdinText);
       if (optionsWalk?.pipedStdin || state.stdinRedirected) {
-        noteUnread(runsFromElsewhere(prog));
+        noteUnread(runsFromElsewhere(prog), isGiven);
       }
-      const givenCode = hereText(redirects) ?? state.stdinText;
       if (givenCode) ctx.visitor?.onStdinCode?.({ language: 'shell', code: givenCode });
       // Check `<`, `<>`, `<&`, `<<`, `<<-`, `<<<` (with optional fd prefix `0<>`, `0<&`, `{fd}<`) redirections
       for (const redir of redirects) {
@@ -1392,7 +1393,7 @@ export function handleShellInterpreter(
             walkText(redir.target.value, subShellState, depth + 1);
           }
         } else if (op.startsWith('<<') || op === '<&') {
-          noteUnread(runsFromElsewhere(prog, redir.operator));
+          noteUnread(runsFromElsewhere(prog, redir.operator), isGiven);
         }
       }
     }

@@ -38,6 +38,7 @@ import {
   type PluginSignatureVerificationResult,
   type PluginStructuredPanelContent,
   type PluginTrustTier,
+  WRONG_SIGNATURE,
 } from '@goodvibes/tools-core';
 import type { DaemonContext } from './daemon-context.ts';
 import type { PanelTables } from './panel-tables.ts';
@@ -436,7 +437,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
           const sigCheck = await doInSteps(archivedSignatureInSteps(unpacked.files, p.publicKeyPem, { requireCodeDigests: true }));
           if (!sigCheck.valid) {
             throw new Error(
-              `Bundle "${unpacked.manifest.id}" failed Ed25519 manifest signature verification: ${sigCheck.reason ?? 'invalid signature'}.`,
+              `"${unpacked.manifest.id}" was not installed. It did not pass the check with the public key under "Trust": ${sigCheck.reason ?? WRONG_SIGNATURE}. Without a key there, it is installed unchecked.`,
             );
           }
           manifestSignatureVerified = true;
@@ -514,7 +515,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       if (removed && effectiveKind !== undefined) void removePluginFolders(daemon.dataDir, effectiveKind, targetId).catch(() => {});
       const plugins = await pluginHost.reload(removed ? [] : [key]);
       if (removed) {
-        if (!listInstalledBundles(ecosystemDir).some(({ id }) => id === targetId)) pluginHost.clearLog(targetId);
+        pluginHost.clearLog(targetId, effectiveKind);
         emitPluginChangedEvent(daemon, 'uninstall', targetId);
       }
 
@@ -609,7 +610,6 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       }
 
       let mainFile: string | undefined;
-      let manifestName: string | undefined;
       if (installed) {
         const manifestPath = join(installed.installDir, 'manifest.json');
         if (existsSync(manifestPath)) {
@@ -625,10 +625,9 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
           if (!validated.ok) {
             throw new Error(`Invalid manifest.json for "${installed.id}": ${validated.errors.join('; ')}`);
           }
-          manifestName = validated.manifest.name;
-          if (manifestName !== installed.id) {
+          if (validated.manifest.name !== installed.id) {
             throw new Error(
-              `Refused setting trust for "${installed.id}": manifest.json name "${manifestName}" does not match bundle id.`,
+              `Refused setting trust for "${installed.id}": manifest.json name "${validated.manifest.name}" does not match bundle id.`,
             );
           }
           mainFile = validated.manifest.main;
@@ -648,15 +647,10 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
           if (!installed) {
             throw new Error(`Cannot verify signature: bundle "${p.id}" is not installed.`);
           }
-          if (manifestName !== installed.id) {
-            throw new Error(
-              `Refused granting "trusted" to "${installed.id}": valid manifest.json with name "${installed.id}" is required for signed-manifest trust.`,
-            );
-          }
           const sigRes = await doInSteps(signatureInSteps(installed.installDir, p.publicKeyPem, { requireCodeDigests: true }));
           if (!sigRes.valid || !sigRes.aggregateDigest) {
             throw new Error(
-              `Refused granting "trusted" to "${installed.id}": Ed25519 signature verification failed (${sigRes.reason ?? 'invalid signature'}).`,
+              `The trust of "${installed.id}" was not changed. It did not pass the check with the public key under "Trust": ${sigRes.reason ?? WRONG_SIGNATURE}.`,
             );
           }
           signatureVerified = true;

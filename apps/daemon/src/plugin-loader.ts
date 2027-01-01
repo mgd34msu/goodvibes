@@ -10,7 +10,7 @@ import {
 } from '@goodvibes/driver-native';
 import type { PluginValueStore } from '@goodvibes/kernel';
 import type { SkillRegistry } from '@goodvibes/mod-skills';
-import type { PolicyGate, PolicyPackRule } from '@goodvibes/policy';
+import { remarkOnRule, type PolicyGate, type PolicyPackRule, type RuleWarning } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import { writeFileAtomic } from '@goodvibes/sandbox';
 import {
@@ -18,8 +18,9 @@ import {
   clampPluginToolRiskClass,
   containsSecretReference,
   getActivePluginWorkspaceRoot,
+  hearsOfEvent,
   isPluginEventSubscriptionAllowed,
-  isPluginHookStage,
+  listInstalledBundles,
   normalizePluginCommandName,
   normalizePluginWorkspaceRoot,
   panelNamed,
@@ -59,9 +60,9 @@ import {
   type PluginTrustTier,
   type ToolRegistry,
 } from '@goodvibes/tools-core';
-import { MAX_PLUGIN_TEXTS, notAllowed, pluginStateSentence, type PluginScreenEvent } from '@goodvibes/contracts';
+import { MAX_PLUGIN_TEXTS, notAllowed, pluginLogName, pluginStateSentence, type PluginScreenEvent } from '@goodvibes/contracts';
 import { PanelTables } from './panel-tables.ts';
-import { PluginLogs } from './plugin-logs.ts';
+import { keepLogsOfPacks, PluginLogs } from './plugin-logs.ts';
 import { PluginScreenKeeper } from './plugin-screen.ts';
 
 export interface DaemonPluginCommand {
@@ -321,9 +322,11 @@ export interface DaemonPluginHostOptions {
   readonly onPluginEnded?: ((pluginId: string) => void) | undefined;
   /** One is in another state than before, for example when it begins and when it is up. */
   readonly onPluginStatus?: ((status: PluginRuntimeStatus) => void) | undefined;
-  /** A plugin wrote to its log for the first time since the log was read. */
-  readonly onNewLogLine?: ((pluginId: string) => void) | undefined;
+  /** Something is new in this log, for the first time since it was read. */
+  readonly onNewLogLine?: ((logName: string) => void) | undefined;
   readonly onHookRun?: HookRunWatcher | undefined;
+  /** What a hook warns of, for the chat it runs in. */
+  readonly onHookWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
   /** A plugin asks something, shows something, or doesn't any more. */
   readonly onScreenChange?: ((event: PluginScreenEvent) => void) | undefined;
   readonly onPluginEvent?: ((eventName: string, payload: unknown, sourcePluginId: string) => void) | undefined;
@@ -343,10 +346,28 @@ export interface DaemonPluginHostOptions {
 const PACK_RULE_ACTIONS: ReadonlyMap<string, PolicyPackRule['action']> = new Map([
   ['deny', 'deny'],
   ['block', 'deny'],
+  ['never-run', 'deny'],
   ['ask', 'ask'],
   ['warn', 'warn'],
   ['allow', 'allow'],
 ]);
+
+/** What decides which calls a rule of a policy pack counts for, and what it only says. */
+const PACK_RULE_CONDITIONS: readonly string[] = [
+  'action', 'tool', 'toolName', 'toolPattern', 'pattern', 'commandPattern', 'commandPrefix', 'pathPrefix',
+];
+const PACK_RULE_NOTES: readonly string[] = ['reason', 'message', 'label', 'id', 'name', 'description'];
+
+const PLUGIN_PROVIDER_KINDS: readonly NativeProviderKind[] = ['openai', 'openai-responses', 'anthropic', 'google', 'openrouter', 'ollama', 'custom'];
+
+/** How a plugin's provider is spoken to: as its `kind` says, or else its `protocol`, and as OpenAI's when neither is a known one. */
+export function pluginProviderKind({ kind, protocol }: Readonly<Record<string, unknown>>): { readonly kind: NativeProviderKind; readonly unknown?: string } {
+  const given = typeof kind === 'string' ? kind : typeof protocol === 'string' ? protocol : 'openai';
+  const meant = given.trim().toLowerCase();
+  if (meant === 'gemini') return { kind: 'google' };
+  const known = PLUGIN_PROVIDER_KINDS.find((one) => one === meant);
+  return known ? { kind: known } : { kind: 'openai', ...(meant === 'openai-compatible' ? {} : { unknown: given }) };
+}
 
 const RESERVED_PROVIDER_IDS: ReadonlySet<string> = new Set([
   ...RESERVED_BUILTIN_PROVIDER_IDS,
@@ -478,6 +499,7 @@ export class DaemonPluginHost {
     this.getSkillsRegistry = options.getSkillsRegistry;
     this.getPolicyGate = options.getPolicyGate;
     this.secretResolver = options.secretResolver;
+    keepLogsOfPacks(options.dataDir, listInstalledBundles(join(options.dataDir, 'ecosystem')));
     this.logs = new PluginLogs(options.dataDir, (text) => redactLocalText(text, options.secretValuesProvider?.()), options.onNewLogLine);
     this.screen = new PluginScreenKeeper((event) => {
       if (!this.disposed) options.onScreenChange?.(event);
@@ -782,6 +804,14 @@ export class DaemonPluginHost {
             }
           }
           this.providers.set(`${provider.pluginId}:${provider.name}`, provider);
+          const { kind, unknown } = pluginProviderKind(provider.config);
+          if (unknown !== undefined) {
+            this.recordLog(
+              provider.pluginId,
+              'warn',
+              `Its provider "${provider.name}" is of the unknown kind "${unknown}", and is used like one of the kind "${kind}". The kinds are ${PLUGIN_PROVIDER_KINDS.join(', ')}.`,
+            );
+          }
         },
         unregisterProvider: (name, pluginId) => {
           this.providers.delete(`${pluginId}:${name}`);
@@ -921,16 +951,17 @@ export class DaemonPluginHost {
         onDeactivateSkillBundle: (bundleId) => this.handleDeactivateSkillBundle(bundleId),
         onActivateHookPackBundle: (bundle) => {
           this.activatedHookPackBundles.set(bundle.id, bundle);
-          this.recordLog(bundle.id, 'info', `Activated hook-pack bundle "${bundle.id}" (${bundle.hooks.length} rules)`);
+          this.recordLog(pluginLogName(bundle.id, 'hook-pack'), 'info', `Activated hook-pack bundle "${bundle.id}" (${bundle.hooks.length} rules)`);
         },
         onDeactivateHookPackBundle: (bundleId) => {
           this.activatedHookPackBundles.delete(bundleId);
         },
         onActivatePolicyPackBundle: (bundle) => this.handleActivatePolicyPackBundle(bundle),
         onDeactivatePolicyPackBundle: (bundleId) => this.handleDeactivatePolicyPackBundle(bundleId),
-        log: (pluginId, level, message, leftOut) => this.recordLog(pluginId, level, message, leftOut),
+        log: (logName, level, message, leftOut) => this.recordLog(logName, level, message, leftOut),
         attachedFoldersOf: options.attachedFoldersOf,
         onHookRun: options.onHookRun,
+        onHookWarning: options.onHookWarning,
         getConfig: (pluginId, key) => options.readSetting?.(`plugins.${pluginId}.${key}`),
         checkNeverRun: (command, cwd, stop) => this.getPolicyGate?.()?.checkNeverRunAside(command, cwd, stop),
         ...(options.storage
@@ -985,6 +1016,7 @@ export class DaemonPluginHost {
       name: skill.name,
       description: skill.description,
       body: skill.content,
+      head: skill.head,
       reviewState: (autoApprove ? 'approved' : 'draft') as 'approved' | 'draft',
       enabled: autoApprove,
       folder: ownFolderOf(bundle.installDir, skill.path),
@@ -1055,7 +1087,7 @@ export class DaemonPluginHost {
       }
       this.persistSkillBundleState();
     }
-    this.recordLog(bundle.id, 'info', `Activated skill bundle "${bundle.id}" (${bundle.skills.length} skills)`);
+    this.recordLog(pluginLogName(bundle.id, 'skill'), 'info', `Activated skill bundle "${bundle.id}" (${bundle.skills.length} skills)`);
   }
 
   private handleDeactivateSkillBundle(bundleId: string): void {
@@ -1099,6 +1131,7 @@ export class DaemonPluginHost {
   private handleActivatePolicyPackBundle(bundle: ActivatedPolicyPackBundle): void {
     this.handleDeactivatePolicyPackBundle(bundle.id);
     this.activatedPolicyPackBundles.set(bundle.id, bundle);
+    const logName = pluginLogName(bundle.id, 'policy-pack');
     const policyGate = this.getPolicyGate?.();
     if (policyGate) {
       const trustTier: 'trusted' | 'limited' = bundle.trustTier === 'trusted' ? 'trusted' : 'limited';
@@ -1132,54 +1165,68 @@ export class DaemonPluginHost {
         }
       }
 
-      // 2. Per-rule directives (`pattern`/`commandPattern` never-run rules + `tool`/`toolName` rules)
-      let ruleSeq = 0;
-      for (const rule of bundle.rules) {
-        ruleSeq += 1;
-        const pattern = typeof rule['pattern'] === 'string' && rule['pattern'].trim()
-          ? rule['pattern'].trim()
-          : typeof rule['commandPattern'] === 'string' && rule['commandPattern'].trim()
-            ? rule['commandPattern'].trim()
-            : undefined;
-        const action = typeof rule['action'] === 'string' ? rule['action'].toLowerCase() : 'deny';
-        if (pattern && (action === 'deny' || action === 'never-run' || action === 'block')) {
-          const label = typeof rule['label'] === 'string' && rule['label'].trim()
-            ? rule['label'].trim()
-            : `Policy pack ${bundle.id}`;
-          pushNeverRun(pattern, label);
+      // 2. `policy.rules`
+      for (const [i, rule] of bundle.rules.entries()) {
+        const leaveOut = (why: string): void => this.recordLog(logName, 'warn', `Rule ${i + 1} has no effect: ${why}`);
+        const unclear = PACK_RULE_CONDITIONS.find((key) => typeof (rule[key] ?? '') !== 'string');
+        if (unclear) {
+          leaveOut(`its "${unclear}" must be a text.`);
           continue;
+        }
+        const unread = Object.keys(rule).filter((key) => !PACK_RULE_CONDITIONS.includes(key) && !PACK_RULE_NOTES.includes(key));
+        if (unread.length > 0) {
+          this.recordLog(logName, 'warn', `Rule ${i + 1} counts without ${unread.map((key) => `"${key}"`).join(', ')}, which rules do not have.`);
         }
         const text = (key: string): string | undefined => {
           const value = rule[key];
           return typeof value === 'string' && value.trim() ? value.trim() : undefined;
         };
+        const action = text('action')?.toLowerCase() ?? 'deny';
+        const meant = PACK_RULE_ACTIONS.get(action);
+        const commandPattern = text('pattern') ?? text('commandPattern');
         const commandPrefix = text('commandPrefix');
         const pathPrefix = text('pathPrefix');
         const reason = text('reason') ?? text('message');
         const namedTool = text('toolName') ?? text('tool');
-        const toolName = namedTool ?? text('toolPattern') ?? (commandPrefix || pathPrefix ? '*' : undefined);
-        const meant = PACK_RULE_ACTIONS.get(action);
-        if (!toolName || !meant) {
-          this.recordLog(bundle.id, 'warn', `Rule ${ruleSeq} of policy-pack "${bundle.id}" names no tool, command or path, or an unknown action, and has no effect.`);
+        const toolName = namedTool ?? text('toolPattern') ?? (commandPrefix || commandPattern || pathPrefix ? '*' : undefined);
+        if (!meant) {
+          leaveOut(`its action "${action}" is none of ${[...PACK_RULE_ACTIONS.keys()].join(', ')}.`);
+          continue;
+        }
+        if (action === 'never-run' && !commandPattern) {
+          leaveOut('with "never-run", it must name a "pattern".');
+          continue;
+        }
+        if (commandPattern && meant === 'deny') {
+          pushNeverRun(commandPattern, text('label') ?? `Policy pack ${bundle.id}${reason ? ` (${reason.replace(/\.$/, '')})` : ''}`);
+          continue;
+        }
+        if (!toolName) {
+          leaveOut('it names no tool, command or path.');
           continue;
         }
         if (meant === 'allow' && (trustTier !== 'trusted' || !namedTool)) {
-          this.recordLog(
-            bundle.id,
-            'warn',
-            `Refused "allow" rule for tool "${toolName}" in ${trustTier} policy-pack "${bundle.id}"; only restrictive rules are allowed.`,
-          );
+          leaveOut(trustTier === 'trusted' ? 'to allow something, it must name the tool.' : 'only a trusted pack can allow something.');
           continue;
         }
+        if (meant === 'allow' && commandPattern && !commandPrefix) {
+          leaveOut('to allow a command, it must name with "commandPrefix" what the command begins with.');
+          continue;
+        }
+        const about = { toolName, ...(commandPrefix ? { commandPrefix } : {}), ...(pathPrefix ? { pathPrefix } : {}) };
         packRules.push({
-          id: `ppack_${bundle.id}_${ruleSeq}`,
+          id: `ppack_${bundle.id}_${i + 1}`,
           scope: 'always',
-          toolName,
-          ...(commandPrefix ? { commandPrefix } : {}),
-          ...(pathPrefix ? { pathPrefix } : {}),
+          ...about,
+          ...(commandPattern ? { commandPattern } : {}),
           action: meant,
           ...(reason ? { reason } : {}),
         });
+        if (meant === 'allow') {
+          void remarkOnRule({ scope: 'always', ...about, action: 'allow' }, this.tools.get(toolName)?.riskClass).then((remark) => {
+            if (remark) this.recordLog(logName, 'warn', `Rule ${i + 1}: ${remark}`);
+          }, () => {});
+        }
       }
 
       // Apply strictly into PolicyGate's volatile ephemeral policy-pack overlay (NEVER SQLite `permission_rules` or user `permissions.neverRun`!)
@@ -1193,7 +1240,7 @@ export class DaemonPluginHost {
         } catch (probeErr) {
           policyGate.clearPolicyPackRules(`${bundle.id}__probe`);
           this.recordLog(
-            bundle.id,
+            logName,
             'warn',
             `Rejected policy-pack neverRun pattern "${nr.label}": ${probeErr instanceof Error ? probeErr.message : String(probeErr)}`,
           );
@@ -1207,14 +1254,14 @@ export class DaemonPluginHost {
       } catch (err) {
         this.activatedPolicyPackBundles.delete(bundle.id);
         this.recordLog(
-          bundle.id,
+          logName,
           'warn',
           `Failed applying policy-pack "${bundle.id}": ${err instanceof Error ? err.message : String(err)}`,
         );
         throw err;
       }
     }
-    this.recordLog(bundle.id, 'info', `Activated policy-pack bundle "${bundle.id}" (${bundle.rules.length} rules)`);
+    this.recordLog(logName, 'info', `Activated policy-pack bundle "${bundle.id}" (${bundle.rules.length} rules)`);
   }
 
   private handleDeactivatePolicyPackBundle(bundleId: string): void {
@@ -1229,8 +1276,8 @@ export class DaemonPluginHost {
     }
   }
 
-  private recordLog(pluginId: string, level: string, message: string, leftOut?: number): void {
-    this.logs.add(pluginId, level, message, leftOut);
+  private recordLog(logName: string, level: string, message: string, leftOut?: number): void {
+    this.logs.add(logName, level, message, leftOut);
   }
 
   private handleRegisterTool(tool: PluginRuntimeToolRegistration): void {
@@ -1456,8 +1503,10 @@ export class DaemonPluginHost {
   }
 
   private logWhatDoesNotRun(statuses: readonly PluginRuntimeStatus[]): void {
-    for (const { id, state, reason, olderRuns } of statuses) {
-      if (state === 'quarantined' || state === 'error' || olderRuns) this.recordLog(id, 'warn', `Plugin ${pluginStateSentence(id, state, reason)}`);
+    for (const { id, kind, state, reason, olderRuns, hookTrouble } of statuses) {
+      const logName = pluginLogName(id, kind);
+      if (state === 'quarantined' || state === 'error' || olderRuns) this.recordLog(logName, 'warn', `Plugin ${pluginStateSentence(id, state, reason)}`);
+      else if (hookTrouble) this.recordLog(logName, 'warn', hookTrouble);
     }
   }
 
@@ -1672,24 +1721,7 @@ export class DaemonPluginHost {
     if (!matched) return undefined;
 
     const cfg = matched.config;
-    const rawProtocol = typeof cfg['kind'] === 'string'
-      ? cfg['kind'].trim().toLowerCase()
-      : typeof cfg['protocol'] === 'string'
-        ? cfg['protocol'].trim().toLowerCase()
-        : 'openai';
-    const normalizedKind = rawProtocol === 'gemini' ? 'google' : rawProtocol;
-    const validKinds: readonly NativeProviderKind[] = [
-      'openai',
-      'openai-responses',
-      'anthropic',
-      'google',
-      'openrouter',
-      'ollama',
-      'custom',
-    ];
-    const kind: NativeProviderKind = validKinds.includes(normalizedKind as NativeProviderKind)
-      ? (normalizedKind as NativeProviderKind)
-      : 'openai';
+    const { kind } = pluginProviderKind(cfg);
 
     const safeResolveSync = (ref: string): string | undefined => {
       try {
@@ -2183,11 +2215,12 @@ export class DaemonPluginHost {
     return undefined;
   }
 
-  /** Invoke a plugin channel's `handleWebhook(body, headers)` by channel id or webhookPath. */
+  /** Invoke a plugin channel's `handleWebhook(body, headers, query)` by channel id or webhookPath. */
   async invokeChannelWebhook(
     channelIdOrPath: string,
     body: string,
     headers: Record<string, string> = {},
+    query: Record<string, string> = {},
     ctx?: {
       readonly sessionId?: string | undefined;
       readonly projectId?: string | undefined;
@@ -2236,7 +2269,7 @@ export class DaemonPluginHost {
     }
     const safeHeaders = sanitizePluginChannelWebhookHeaders(headers);
     const scopedWorkspaceRoot = this.resolveWorkspaceRootFromTrustedHint(ctx);
-    const result = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () => found.handleWebhook(body, safeHeaders));
+    const result = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () => found.handleWebhook(body, safeHeaders, query));
     return {
       pluginId: found.pluginId,
       id: found.id,
@@ -2321,7 +2354,7 @@ export class DaemonPluginHost {
     for (const [pluginId, set] of this.eventSubscriptions.entries()) {
       const trustTier = this.getPluginTrustTier(pluginId);
       for (const sub of set) {
-        if (sub.eventName !== eventName && sub.eventName !== '*') continue;
+        if (!hearsOfEvent(sub.eventName, eventName)) continue;
         // Defense-in-depth: even if a subscription exists in `eventSubscriptions`, verify `isPluginEventSubscriptionAllowed`
         // (note: plugins with explicit `events:read` capability are verified authoritatively in `PluginRuntimeHost.emitEvent`)
         if (trustTier === 'trusted' || sub.eventName === '*' || isPluginEventSubscriptionAllowed(eventName, trustTier, new Set()).allowed) {
@@ -2416,12 +2449,14 @@ export class DaemonPluginHost {
     return this.commands.get(normalizedName.toLowerCase());
   }
 
-  logOf(pluginId: string): PluginLog {
-    return this.logs.of(pluginId);
+  /** Without a kind it is the plugin's log, and that of a pack when no plugin has this ID. */
+  logOf(id: string, kind?: string): PluginLog {
+    const kinds = kind === undefined ? this.getStatus().filter((one) => one.id === id).map((one) => one.kind ?? 'plugin') : [kind];
+    return this.logs.of(pluginLogName(id, kinds.includes('plugin') ? 'plugin' : kinds[0]));
   }
 
-  clearLog(pluginId: string): void {
-    this.logs.clear(pluginId);
+  clearLog(id: string, kind?: string): void {
+    this.logs.clear(pluginLogName(id, kind));
   }
 
   /** Whether a plugin has something to say at this stage, as far as they are loaded. */
@@ -2458,25 +2493,6 @@ export class DaemonPluginHost {
         ? payload
         : { ...payload, workspaceRoot: effectiveWorkspaceRoot };
     return runWithPluginWorkspaceRoot(effectiveWorkspaceRoot, () => this.host.runHooks(stage, effectivePayload, signal, takesNoChange));
-  }
-
-  /**
-   * Backwards-compatible wrapper over `runHooks(stage, { target, ...payload })`.
-   */
-  async dispatchHooks(
-    stage: string,
-    target: string,
-    payload: Readonly<Record<string, unknown>>,
-  ): Promise<{ readonly allowed: boolean; readonly reason?: string | undefined; readonly invoked: number }> {
-    if (this.disposed || !isPluginHookStage(stage)) {
-      return { allowed: true, invoked: 0 };
-    }
-    const res = await this.runHooks(stage, { target, ...payload });
-    return {
-      allowed: res.allowed,
-      ...(res.reason !== undefined ? { reason: res.reason } : {}),
-      invoked: res.invoked,
-    };
   }
 
   /** The names of the plugins that end and still save what they want to keep. */

@@ -10,7 +10,7 @@ import {
   valueOnlyWhenRun,
 } from '../command-reasons.ts';
 import { isThere } from './disk-lookups.ts';
-import { hereText } from './stdin-text.ts';
+import { hereText, readsAsWritten } from './stdin-text.ts';
 import { stripRedirectFdPrefix, type ShellWord } from './tokenizer.ts';
 import {
   cloneChildProcessState,
@@ -920,10 +920,11 @@ export function handleInlineInterpreter(
           ),
       );
     const inspectStdinCode = (label: string): void => {
-      const givenCode = hereText(redirects) ?? state.stdinText;
+      const givenCode = hereText(redirects) ?? state.stdinText?.text;
       if (givenCode) visitor?.onStdinCode?.({ language: inlineCodeSpec.lang, code: givenCode });
+      const isGiven = Boolean(givenCode) && readsAsWritten(redirects, state.stdinRedirected ? undefined : state.stdinText);
       if (isPipedOrInheritedStdin) {
-        noteUnread(runsFromElsewhere(label));
+        noteUnread(runsFromElsewhere(label), isGiven);
         return;
       }
       if (inputRedirects.length > 0) {
@@ -940,9 +941,9 @@ export function handleInlineInterpreter(
             if (redir.target.value.trim()) {
               visitor?.onCode?.({ language: inlineCodeSpec.lang, code: redir.target.value });
             }
-            noteUnread(runsFromElsewhere(label, redir.operator));
+            noteUnread(runsFromElsewhere(label, redir.operator), isGiven);
           } else {
-            noteUnread(runsFromElsewhere(label, redir.operator));
+            noteUnread(runsFromElsewhere(label, redir.operator), isGiven);
           }
         }
         return;

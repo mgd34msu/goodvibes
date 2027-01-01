@@ -21,13 +21,17 @@ import {
 import { type CloudflareDnsRecordInput, dnsRecordBody, dnsRecordOf, isProxiable, type RawDnsRecord } from './dns-content.ts';
 import {
   assertCloudflareSlug,
+  assertValidAccessDomain,
+  assertValidAccessTeamDomain,
   assertValidDnsRecordName,
   assertValidHostname,
   assertValidTunnelIngressHostname,
   assertValidWorkerName,
   cleanString,
   nameNeeded,
+  normalizeAccessDomain,
   normalizeHostname,
+  shownAccessDomain,
   shownAddress,
   shownHostname,
 } from './hostnames.ts';
@@ -204,7 +208,7 @@ function accessPolicyBody(input: CloudflareAccessPolicyInput): Record<string, un
 /** An app that moves to another address: its own address in the lists Cloudflare keeps beside `domain` moves with it. */
 function movedAppAddresses(app: RawAccessApp, domain: string): Record<string, unknown> {
   const isOld = (value: unknown): boolean =>
-    typeof value === 'string' && normalizeHostname(value) === normalizeHostname(app.domain);
+    typeof value === 'string' && normalizeAccessDomain(value) === normalizeAccessDomain(app.domain ?? '');
   return {
     ...(Array.isArray(app.self_hosted_domains)
       ? { self_hosted_domains: app.self_hosted_domains.map((entry: unknown) => (isOld(entry) ? domain : entry)) }
@@ -217,6 +221,14 @@ function movedAppAddresses(app: RawAccessApp, domain: string): Record<string, un
       : {}),
   };
 }
+
+/** All that Cloudflare asks for the sign-in of an app at. */
+function placesOfApp({ destinations, self_hosted_domains: older, domain }: RawAccessApp): readonly unknown[] {
+  if (Array.isArray(destinations) && destinations.length > 0) return destinations;
+  return (Array.isArray(older) && older.length > 0 ? older : [domain]).map((uri: unknown) => ({ type: 'public', uri }));
+}
+
+const nameOfPlace = (place: unknown): string => normalizeHostname(String((place as { uri?: unknown } | null)?.uri ?? ''));
 
 const NOT_FOUND_RULE: CloudflareTunnelIngressRule = { service: 'http_status:404' };
 
@@ -831,6 +843,13 @@ export class CloudflareApiClient {
     };
   }
 
+  /** The address of the account's team, where its sign-ins are made: `my-team.cloudflareaccess.com`. */
+  async readAccessTeam(accountId: string): Promise<string> {
+    const id = assertCloudflareSlug(accountId, 'accountId');
+    const team = await this.request<{ auth_domain?: string }>(`/accounts/${id}/access/organizations`);
+    return assertValidAccessTeamDomain(team.auth_domain ?? '');
+  }
+
   // -------------------------------------------------------------------------
   // Tunnels (`cfd_tunnel`) & Ingress Configurations
   // -------------------------------------------------------------------------
@@ -973,6 +992,21 @@ export class CloudflareApiClient {
         service,
         ...(rule.originRequest !== undefined ? { originRequest: rule.originRequest } : {}),
       }),
+    });
+  }
+
+  /** Takes one hostname (with its path) out of a tunnel. Every other rule and setting goes back to Cloudflare as it came. */
+  async removeTunnelIngressRule(
+    accountId: string,
+    tunnelId: string,
+    { hostname, path }: { readonly hostname: string; readonly path?: string | undefined },
+  ): Promise<CloudflareTunnelConfig> {
+    const current = await this.readTunnelConfiguration(accountId, tunnelId);
+    const others = current.ingress.filter((r) => normalizeHostname(r.hostname) !== normalizeHostname(hostname) || (r.path || undefined) !== path);
+    if (others.length === current.ingress.length) return this.getTunnelConfiguration(accountId, tunnelId);
+    return this.putTunnelConfiguration(assertCloudflareSlug(accountId, 'accountId'), assertCloudflareSlug(tunnelId, 'tunnelId'), {
+      ...current,
+      ingress: withCatchAllRule(others),
     });
   }
 
@@ -1124,8 +1158,7 @@ export class CloudflareApiClient {
     return {
       id: String(app.id ?? fallback?.id ?? ''),
       name: String(app.name ?? fallback?.name ?? ''),
-      // Behind the name there can be a path.
-      domain: String(app.domain ?? fallback?.domain ?? '').replace(/^[^/]+/, shownHostname),
+      domain: shownAccessDomain(String(app.domain ?? fallback?.domain ?? '')),
       ...(typeof app.aud === 'string' ? { aud: app.aud } : {}),
       ...(typeof app.type === 'string' ? { type: app.type } : {}),
       ...(typeof app.session_duration === 'string' ? { sessionDuration: app.session_duration } : {}),
@@ -1139,9 +1172,9 @@ export class CloudflareApiClient {
   async listAccessApplications(accountId: string, filter?: { readonly domain?: string | undefined }): Promise<CloudflareAccessAppRecord[]> {
     const id = assertCloudflareSlug(accountId, 'accountId');
     const query: Record<string, string> = {};
-    const domain = filter?.domain ? assertValidHostname(filter.domain) : undefined;
+    const domain = filter?.domain ? assertValidAccessDomain(filter.domain) : undefined;
     // An app has the spelling its maker gave it, `müller.example` or `xn--…`, so where there are two Cloudflare isn't asked for one.
-    const hasTwoSpellings = domain !== undefined && domain !== shownHostname(domain);
+    const hasTwoSpellings = domain !== undefined && domain !== shownAccessDomain(domain);
     if (domain && !hasTwoSpellings) query['domain'] = domain;
     const rows = await this.requestPaginated<{
       id?: string;
@@ -1157,7 +1190,7 @@ export class CloudflareApiClient {
       { query },
     );
     const apps = rows.map((app) => this.parseAccessAppRecord(app));
-    return hasTwoSpellings ? apps.filter((app) => normalizeHostname(app.domain) === domain) : apps;
+    return hasTwoSpellings ? apps.filter((app) => normalizeAccessDomain(app.domain) === domain) : apps;
   }
 
   async getAccessApplication(accountId: string, appId: string): Promise<CloudflareAccessAppRecord> {
@@ -1210,8 +1243,10 @@ export class CloudflareApiClient {
     if (name !== undefined && (!name || name.length > 128)) {
       throw nameNeeded('A sign-in at Cloudflare', 128, 'CLOUDFLARE_ACCESS_APP_INVALID');
     }
-    const domain = changes.domain !== undefined ? assertValidHostname(changes.domain) : undefined;
     const app = await this.readRawAccessApplication(accId, aId);
+    // Where it stands already needs no check: Cloudflare knows more places than can be typed here, such as an address in a private network.
+    const sent = changes.domain !== undefined ? normalizeAccessDomain(changes.domain) : undefined;
+    const domain = changes.domain !== undefined && sent !== normalizeAccessDomain(app.domain ?? '') ? assertValidAccessDomain(changes.domain) : sent;
     const updated = await this.request<RawAccessApp>(`/accounts/${accId}/access/apps/${aId}`, {
       method: 'PUT',
       body: {
@@ -1242,12 +1277,10 @@ export class CloudflareApiClient {
     const aId = assertCloudflareSlug(appId, 'appId');
     const name = assertValidHostname(hostname);
     const app = await this.readRawAccessApplication(accId, aId);
-    const { self_hosted_domains: older, ...settings } = writableAppFields(app);
-    const isName = (entry: unknown): boolean =>
-      normalizeHostname(String((entry as { uri?: unknown } | null)?.uri ?? '')) === name;
-    const places: readonly unknown[] = Array.isArray(app.destinations) && app.destinations.length > 0
-      ? app.destinations
-      : (Array.isArray(older) && older.length > 0 ? older : [app.domain]).map((uri: unknown) => ({ type: 'public', uri }));
+    const { self_hosted_domains: _older, ...settings } = writableAppFields(app);
+    void _older;
+    const isName = (entry: unknown): boolean => nameOfPlace(entry) === name;
+    const places = placesOfApp(app);
     const wasAsked = places.some(isName);
     const safe = { http_only_cookie_attribute: true, eager_redirect_cookie_setting: false };
     if (wasAsked === isAsked && (!isAsked || Object.entries(safe).every(([key, value]) => settings[key] === value))) return false;
@@ -1265,9 +1298,21 @@ export class CloudflareApiClient {
     return wasAsked !== isAsked;
   }
 
+  /** Whether Cloudflare asks for the sign-in of this app at the name. */
+  async isAskedAt(accountId: string, appId: string, hostname: string): Promise<boolean> {
+    const name = normalizeHostname(hostname);
+    try {
+      const app = await this.readRawAccessApplication(assertCloudflareSlug(accountId, 'accountId'), assertCloudflareSlug(appId, 'appId'));
+      return placesOfApp(app).map(nameOfPlace).some((place) => place === name || (place.startsWith('*.') && name.endsWith(place.slice(1))));
+    } catch (err) {
+      if (err instanceof CloudflareControlPlaneError && err.status === 404) return false;
+      throw err;
+    }
+  }
+
   async createAccessApplication(accountId: string, input: CloudflareAccessAppInput): Promise<CloudflareAccessAppRecord> {
     const accId = assertCloudflareSlug(accountId, 'accountId');
-    const domain = assertValidHostname(input.domain);
+    const domain = assertValidAccessDomain(input.domain);
     const name = cleanString(input.name);
     if (!name || name.length > 128) {
       throw nameNeeded('A sign-in at Cloudflare', 128, 'CLOUDFLARE_ACCESS_APP_INVALID');
@@ -1305,7 +1350,7 @@ export class CloudflareApiClient {
   ): Promise<CloudflareAccessAppRecord> {
     const accId = assertCloudflareSlug(accountId, 'accountId');
     const aId = assertCloudflareSlug(appId, 'appId');
-    const domain = assertValidHostname(input.domain);
+    const domain = assertValidAccessDomain(input.domain);
     const name = cleanString(input.name);
     if (!name || name.length > 128) {
       throw nameNeeded('A sign-in at Cloudflare', 128, 'CLOUDFLARE_ACCESS_APP_INVALID');
@@ -1400,6 +1445,22 @@ export class CloudflareApiClient {
       policies.push({ ...(reusable ? { precedence: p.precedence } : writableFields(p)), id: p.id });
     }
     await this.request(`/accounts/${accId}/access/apps/${aId}`, { method: 'PUT', body: { ...writableAppFields(app), policies } });
+  }
+
+  async isReusable(accountId: string, policy: Pick<CloudflareAccessPolicyRecord, 'id' | 'reusable'>): Promise<boolean> {
+    return this.isReusablePolicy(assertCloudflareSlug(accountId, 'accountId'), assertCloudflareSlug(policy.id, 'policyId'), policy);
+  }
+
+  /** Has an app use these reusable policies as well, each at its place among the others. */
+  async addReusablePolicies(
+    accountId: string,
+    appId: string,
+    added: readonly Pick<CloudflareAccessPolicyRecord, 'id' | 'precedence'>[],
+  ): Promise<void> {
+    await this.changePoliciesOfApp(assertCloudflareSlug(accountId, 'accountId'), assertCloudflareSlug(appId, 'appId'), (policies) => [
+      ...policies,
+      ...added.filter(({ id }) => !policies.some((p) => p.id === id)).map(({ id, precedence }) => ({ id, reusable: true, ...(precedence !== undefined ? { precedence } : {}) })),
+    ]);
   }
 
   /** One policy with all of its settings, unmasked: only for changing it and sending it back, never to show or log. */

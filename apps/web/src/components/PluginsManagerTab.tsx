@@ -531,7 +531,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         manifestPubkeyFingerprint: params.manifestPubkeyFingerprint,
         ...(trimmedPem ? { publicKeyPem: trimmedPem } : {}),
       });
-      const { receipt } = await invokeAdminRpc<{ readonly receipt: InstalledBundleEntry }>('plugins.bundles.install', payload);
+      const { receipt, plugins } = await invokeAdminRpc<PluginStatusResponse & { readonly receipt: InstalledBundleEntry }>('plugins.bundles.install', payload);
       if (!isCurrentHost(reqClient, reqHostGen)) return;
       // One of the catalog leaves the form as it is.
       if (params.location === installSource) {
@@ -539,7 +539,8 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         setInstallSha256(emptied(installSha256));
         setInstallRef(emptied(installRef));
       }
-      onNotify(`Installed. ${runsOnce(askedCapabilities(receipt))}`, 'success');
+      const row = plugins?.find((entry) => pluginKeyOf(entry) === pluginKeyOf(receipt));
+      onNotify(`Installed. ${row?.reason ?? runsOnce(askedCapabilities(receipt))}`, 'success');
     });
   };
 

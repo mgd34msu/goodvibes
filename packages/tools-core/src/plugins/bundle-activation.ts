@@ -1425,15 +1425,11 @@ export class BundleActivationLoader {
       const manifest = manifestRead.manifest;
 
       const runtimeCheck = checkMinRuntimeVersion(this.runtimeVersion, manifest.minRuntimeVersion);
-      if (!runtimeCheck.ok) {
-        await turnAway(runtimeCheck.reason, manifest);
-        continue;
-      }
-
       const resolvedTrust = trustStore.tierForSnapshot(id, snapshot, kind);
-      if (resolvedTrust.effectiveTier === 'untrusted') {
-        // When only the files on the disk are others, the one that runs is still the one that was trusted.
-        await turnAway(notTrusted(resolvedTrust, manifest), manifest, { keepsRights: resolvedTrust.unappliedTier !== undefined });
+      // When only the files on the disk are others, the one that runs is still the one that was trusted.
+      const isOlderTrusted = resolvedTrust.unappliedTier !== undefined;
+      if (resolvedTrust.effectiveTier === 'untrusted' && !(isOlderTrusted && !runtimeCheck.ok)) {
+        await turnAway(runtimeCheck.ok ? notTrusted(resolvedTrust, manifest) : runtimeCheck.reason, manifest, { keepsRights: isOlderTrusted });
         continue;
       }
 
@@ -1449,8 +1445,23 @@ export class BundleActivationLoader {
       const prior = this.activeBundles.get(key);
       // Since another one was installed over it, its files lie in the folder of the kept one.
       const last = kept && kept.bundle.installDir !== prior?.bundle.installDir ? kept : prior ?? this.ranLast.get(key);
-      if (plan.quarantine.required) {
-        await turnAway(plan.quarantine.reason, manifest, { keepsRights: last?.trustTier === effectiveTier, trustTier: effectiveTier });
+      /** Says why this one doesn't run. Where there is an older one that may, that one goes on, or runs again. */
+      const goBack = async (why: string, older: ActiveBundleRecord | undefined, state: 'error' | 'quarantined'): Promise<void> => {
+        const whyNotOlder = older && !this.disposed ? await this.goBackTo(key, older) : undefined;
+        if (this.disposed) return;
+        const running = this.activeBundles.get(key);
+        this.statuses.set(key, running
+          ? { ...rowOf(running), reason: oldOneRuns(why), olderRuns: true }
+          : {
+              id, name: id, displayName: manifest.name, kind, version: manifest.version, trustTier: effectiveTier,
+              state, reason: whyNotOlder === undefined ? why : noneRuns(why, whyNotOlder), hooks: [],
+            });
+      };
+      const cannotStart = !runtimeCheck.ok ? runtimeCheck.reason : plan.quarantine.required ? plan.quarantine.reason : undefined;
+      if (cannotStart !== undefined) {
+        const mayGoOn = last !== undefined && (isOlderTrusted || trustTierRank(effectiveTier) >= trustTierRank(last.trustTier));
+        if (!mayGoOn) await this.stop(kind, id, false);
+        await goBack(cannotStart, mayGoOn ? last : undefined, 'quarantined');
         continue;
       }
 
@@ -1478,16 +1489,7 @@ export class BundleActivationLoader {
         this.statuses.set(key, rowOf(next));
         noteRuns(this.places, kind, id, effectiveTier, snapshot.aggregateDigest);
       } catch (err) {
-        const why = messageOf(err);
-        const whyNotOlder = last && !downgraded && last.fingerprint !== fingerprint && !this.disposed ? await this.goBackTo(key, last) : undefined;
-        if (this.disposed) break;
-        const running = this.activeBundles.get(key);
-        this.statuses.set(key, running
-          ? { ...rowOf(running), reason: oldOneRuns(why), olderRuns: true }
-          : {
-              id, name: id, displayName: manifest.name, kind, version: manifest.version, trustTier: effectiveTier,
-              state: 'error', reason: whyNotOlder === undefined ? why : noneRuns(why, whyNotOlder), hooks: [],
-            });
+        await goBack(messageOf(err), downgraded || last?.fingerprint === fingerprint ? undefined : last, 'error');
       }
     }
 

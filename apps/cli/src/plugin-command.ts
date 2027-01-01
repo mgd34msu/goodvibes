@@ -1010,6 +1010,8 @@ export async function handlePluginSubcommand(input: {
         const allowlistRefusal = enforceThirdPartyPluginsAllowed(qualifiedBundleId);
         if (allowlistRefusal !== null) return allowlistRefusal;
         const plan = planBundleActivation(unpacked.manifest, { trustTier });
+        const runtime = checkMinRuntimeVersion(DEFAULT_PLUGIN_RUNTIME_VERSION, unpacked.manifest.minRuntimeVersion);
+        const itRuns = `${runtime.ok ? '' : `${sanitizeDisplayText(runtime.reason)} `}${runsOnce(unpacked.manifest.capabilities.runtime)}`;
 
         if (!confirmYes) {
           const wanted = plan.manifest.capabilities.runtime.map((c) => sanitizeDisplayText(c)).join(', ') || 'nothing';
@@ -1017,7 +1019,7 @@ export async function handlePluginSubcommand(input: {
             `${sanitizeDisplayText(plan.manifest.id)}@${sanitizeDisplayText(plan.manifest.version)} (${sanitizeDisplayText(plan.manifest.kind)}) is not installed yet.`,
             `  The checksum is right: ${sanitizeDisplayText(verified.sha256)}`,
             `  Asks for: ${wanted}`,
-            `  ${runsOnce(plan.manifest.capabilities.runtime)}`,
+            `  ${itRuns}`,
             'To install it, run this again with --yes.',
             '',
           ].join('\n');
@@ -1033,7 +1035,7 @@ export async function handlePluginSubcommand(input: {
           trustTier,
         });
         const asked = unpacked.manifest.capabilities.runtime;
-        const text = `"${sanitizeDisplayText(receipt.id)}@${sanitizeDisplayText(receipt.version)}" is installed in ${sanitizeDisplayText(receipt.installDir)}. ${runsOnce(asked)} To set that: goodvibes plugin trust ${sanitizeDisplayText(receipt.id)} ${asksForTrust(asked) ? 'trusted' : 'limited'}`;
+        const text = `"${sanitizeDisplayText(receipt.id)}@${sanitizeDisplayText(receipt.version)}" is installed in ${sanitizeDisplayText(receipt.installDir)}. ${itRuns} To set that: goodvibes plugin trust ${sanitizeDisplayText(receipt.id)} ${asksForTrust(asked) ? 'trusted' : 'limited'}`;
         await emitPluginChange(`${receipt.kind}:${receipt.id}`, { ok: true, installed: true, receipt }, text);
         return 0;
       } catch (err) {

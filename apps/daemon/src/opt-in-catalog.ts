@@ -918,6 +918,7 @@ export function createDefaultOptInCatalog(deps: {
         CiWatchService,
         createCiWatchModule,
         formatFailingCheckSummary,
+        gitLabPipelineName,
         mapForgejoStatusToCiCheck,
         mapGitLabStatusToCiCheck,
         runOfForgejoStatus,
@@ -947,7 +948,7 @@ export function createDefaultOptInCatalog(deps: {
           return pipelines.map((pl) => {
             const mapped = mapGitLabStatusToCiCheck(pl.status);
             return {
-              name: `gitlab-pipeline-${pl.id}`,
+              name: gitLabPipelineName(pl.id),
               status: mapped.status,
               conclusion: mapped.conclusion,
               run: runOfGitLabPipeline(pl.id, pl.failedAt),
@@ -966,7 +967,7 @@ export function createDefaultOptInCatalog(deps: {
           return Promise.all(checks.map(async (c) => {
             const mapped = mapForgejoStatusToCiCheck(c.status);
             const check = {
-              name: c.context || 'forgejo-status',
+              name: c.context || 'Check',
               status: mapped.status,
               conclusion: mapped.conclusion,
               run: runOfForgejoStatus(c.context, c.createdAt),
@@ -1003,9 +1004,8 @@ export function createDefaultOptInCatalog(deps: {
         return { means: await (await forgejoService()).meaningOfFailedJob(owner, repo, check.detailsUrl) };
       };
       const newestCommit = async ({ forge, owner, repo, ref, prNumber }: CiRef): Promise<string | undefined> => {
-        // GitLab names the commit with the pipelines that decide.
-        if (forge === 'gitlab') return undefined;
         await keysFor(forge);
+        if (forge === 'gitlab') return (await gitlabService()).newestCommit(`${owner}/${repo}`, ref);
         return (forge === 'github' ? githubForge : await forgejoService()).newestCommit(owner, repo, ref, prNumber);
       };
       const askerOf = async (forge: CiForgeKind): Promise<string> => {

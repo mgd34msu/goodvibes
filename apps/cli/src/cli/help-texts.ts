@@ -358,8 +358,13 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
       {
         id: 'ci',
         name: 'ci',
-        does: 'Wait for the checks of a branch on GitHub',
-        usage: ['goodvibes ci [list|add <owner> <repository> <branch>|check <id>]', LINES_OR_JSON],
+        does: 'The checks of your branches that GoodVibes watches',
+        usage: [
+          'goodvibes ci [list|check <id>]',
+          'goodvibes ci add <owner> <repository> <branch> [github|gitlab|forgejo]',
+          'Without the last one it is where the folder you are in has this repository, or else GitHub.',
+          LINES_OR_JSON,
+        ],
       },
       {
         id: 'browser',

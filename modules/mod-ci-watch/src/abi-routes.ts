@@ -65,6 +65,9 @@ function secondsOf(time: unknown): number | undefined {
   return Number.isNaN(at) ? undefined : at;
 }
 
+/** What a whole pipeline of GitLab is called among the checks, as its page there is titled. */
+export const gitLabPipelineName = (id: number): string => `Pipeline ${id}`;
+
 /** A pipeline that is started again keeps its number and gets a new end. */
 export function runOfGitLabPipeline(id: number, endedAt: unknown): RunOfCheck {
   return { id: `gitlab-pipeline-${id}`, attempt: secondsOf(endedAt) };
@@ -292,13 +295,13 @@ export function registerCiWatchAbiHandlers(
         const mapped = mapGitLabStatusToCiCheck(rawStatus, payload['build_allow_failure'] === true);
         const rawCheckName =
           (typeof payload['build_name'] === 'string' && payload['build_name'].trim())
-          || (typeof objAttrs?.['id'] === 'number' ? `gitlab-pipeline-${objAttrs['id']}` : 'gitlab-pipeline');
+          || (typeof objAttrs?.['id'] === 'number' ? gitLabPipelineName(objAttrs['id']) : 'Pipeline');
         let checkName = rawCheckName;
         if (opts.screenUntrustedContent) {
           const screenedName = await opts.screenUntrustedContent(`gitlab-webhook-name:${pathWithNs || 'unknown'}`, rawCheckName);
           if (screenedName.held) {
             excerptHeld = true;
-            checkName = 'gitlab-pipeline';
+            checkName = 'Pipeline';
           } else {
             checkName = screenedName.text;
           }

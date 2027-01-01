@@ -16,6 +16,7 @@ import {
 } from '@goodvibes/client-runtime';
 import { agentsNow, isOnlyWatched, watchOutsideAgents } from '@goodvibes/client-runtime/agent-list';
 import { type AskingPause, askingPauseText, whatFailureDoes, type WatchedCheck } from '@goodvibes/client-runtime/ci-check-text';
+import { WATCHED_FORGES } from '@goodvibes/client-runtime/watched-branch-form';
 import type { TailscaleState } from '@goodvibes/client-runtime/tailscale';
 import {
   aboutDeletingWorkflow,
@@ -1703,11 +1704,13 @@ export async function handleExtendedSubcommand(input: {
   if (command === 'ci') {
     const act = subArgs[0];
     if (act === 'add') {
-      if (!subArgs[1] || !subArgs[2] || !subArgs[3]) {
-        return emitUsageError('Usage: goodvibes ci add <owner> <repo> <ref>', output, out, errOut);
+      const [, owner, repo, ref, at] = subArgs;
+      const forge = WATCHED_FORGES.find(({ id }) => id === at?.toLowerCase())?.id;
+      if (!owner || !repo || !ref || (at !== undefined && forge === undefined)) {
+        return emitUsageError(`Usage: goodvibes ci add <owner> <repository> <branch> [${WATCHED_FORGES.map(({ id }) => id).join('|')}]`, output, out, errOut);
       }
       const added = await ensureModuleRpc<WatchedChecks & { readonly projectId?: string }>(
-        client, 'mod-ci-watch', 'ci.watch.add', { owner: subArgs[1], repo: subArgs[2], ref: subArgs[3], from: { cwd } },
+        client, 'mod-ci-watch', 'ci.watch.add', { ...(forge ? { forge } : {}), owner, repo, ref, from: { cwd } },
       );
       const rows = await withProjectNames(client, [added]);
       show(added, () => `${watchedChecksLines(rows)}${sanitizeDisplayText(whatFailureDoes(rows[0]?.project ?? (added.projectId && 'its project')))}\n`);
@@ -1726,7 +1729,7 @@ export async function handleExtendedSubcommand(input: {
       return 0;
     }
     if (act !== undefined && act !== 'list') {
-      return emitUsageError(`Unknown ci subcommand "${act}". Usage: goodvibes ci [list|add <owner> <repo> <ref>|check <id>]`, output, out, errOut);
+      return emitUsageError(`Unknown ci subcommand "${act}". Usage: goodvibes ci [list|add <owner> <repository> <branch>|check <id>]`, output, out, errOut);
     }
     const listed = await ensureModuleRpc<{ readonly targets: ReadonlyArray<WatchedChecks & { readonly projectId?: string }>; readonly pauses?: readonly AskingPause[] }>(
       client, 'mod-ci-watch', 'ci.watch.list', { isOpened: true }, { autoEnable: false },

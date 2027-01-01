@@ -73,6 +73,7 @@ describe('mod-ci-watch', () => {
     expect(svc.get(watchA.id)!.lastStatus).toBe('failing');
 
     const resolveTarget = async () => ({
+      forge: 'github' as const,
       owner: 'acme',
       repo: 'repo',
       ref: 'main',
@@ -137,8 +138,8 @@ describe('mod-ci-watch', () => {
           db,
           {
             forgeCheckFetcher: async () => [
-              { name: 'gitlab-pipeline-101', status: 'completed', conclusion: 'success', detailsUrl: 'https://gitlab.example/p/101' },
-              { name: 'gitlab-pipeline-100', status: 'completed', conclusion: 'failure', detailsUrl: 'https://gitlab.example/p/100' },
+              { name: 'Pipeline 101', status: 'completed', conclusion: 'success', detailsUrl: 'https://gitlab.example/p/101' },
+              { name: 'Pipeline 100', status: 'completed', conclusion: 'failure', detailsUrl: 'https://gitlab.example/p/100' },
             ],
           },
         ),
@@ -150,8 +151,8 @@ describe('mod-ci-watch', () => {
           db,
           {
             forgeCheckFetcher: async () => [
-              { name: 'gitlab-pipeline-101', status: 'completed', conclusion: 'success', detailsUrl: 'https://gitlab.example/p/101' },
-              { name: 'gitlab-pipeline-100', status: 'completed', conclusion: 'failure', detailsUrl: 'https://gitlab.example/p/100' },
+              { name: 'Pipeline 101', status: 'completed', conclusion: 'success', detailsUrl: 'https://gitlab.example/p/101' },
+              { name: 'Pipeline 100', status: 'completed', conclusion: 'failure', detailsUrl: 'https://gitlab.example/p/100' },
             ],
           },
         ),
@@ -173,10 +174,10 @@ describe('mod-ci-watch', () => {
 
       // H-5: GitLab latest pipeline selection prevents older failed pipeline #100 from poisoning passing #101
       const selected = selectLatestGitLabPipelineChecks([
-        { name: 'gitlab-pipeline-100', status: 'completed', conclusion: 'failure' },
-        { name: 'gitlab-pipeline-101', status: 'completed', conclusion: 'success' },
+        { name: 'Pipeline 100', status: 'completed', conclusion: 'failure' },
+        { name: 'Pipeline 101', status: 'completed', conclusion: 'success' },
       ]);
-      expect(selected.map((c) => c.name)).toEqual(['gitlab-pipeline-101']);
+      expect(selected.map((c) => c.name)).toEqual(['Pipeline 101']);
 
       const glWatch = svc.add('acme', 'app', 'main', { forge: 'gitlab', autoRetire: false });
       const glRes = await svc.check(glWatch.id);
@@ -227,7 +228,7 @@ describe('mod-ci-watch', () => {
         repo: 'app',
         ref: 'main',
         pipeline: { id, mergeRequest },
-        checks: [{ name: `gitlab-pipeline-${id}`, status, conclusion }],
+        checks: [{ name: `Pipeline ${id}`, status, conclusion }],
       });
       before.ingestWebhookCheckEvent(event(101, 'in_progress', null));
       before.ingestWebhookCheckEvent(event(102, 'in_progress', null, 7));

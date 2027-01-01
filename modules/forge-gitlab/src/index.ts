@@ -466,6 +466,11 @@ export class GitLabForgeService {
     return (await this.unlessMissing(() => this.request<unknown>(`${project}/repository/commits?per_page=1`))) !== undefined;
   }
 
+  /** The commit a branch of this project is at. */
+  newestCommit(projectPath: string, ref: string): Promise<string | undefined> {
+    return this.latestCommit(`/projects/${validateProjectPath(projectPath)}`, ref);
+  }
+
   /** The commit a branch or tag is at. */
   private async latestCommit(project: string, ref: string): Promise<string | undefined> {
     const commit = await this.unlessMissing(() => this.request<unknown>(`${project}/repository/commits/${encodeURIComponent(ref)}`));

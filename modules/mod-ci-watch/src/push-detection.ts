@@ -159,9 +159,9 @@ export class PushWatch<Options extends VcsContainmentOptions> {
   ): Promise<void> {
     const c: VcsContainmentOptions = { requireOsContainment: options.requireOsContainment };
     const setUp = this.forgeAddresses();
-    const leadsTo = async ({ owner, repo }: PushedRepository, from: string, remote: string): Promise<boolean> => {
+    const leadsTo = async ({ forge, owner, repo }: PushedRepository, from: string, remote: string): Promise<boolean> => {
       const there = await findPushedRepository(from, { remote }, c, setUp);
-      return there !== undefined && `${there.owner}/${there.repo}`.toLowerCase() === `${owner}/${repo}`.toLowerCase();
+      return there?.forge === forge && `${there.owner}/${there.repo}`.toLowerCase() === `${owner}/${repo}`.toLowerCase();
     };
     const isNoted = async (repository: PushedRepository, branch: string): Promise<boolean> => {
       for (const push of noted) if (push.branch === branch && await leadsTo(repository, push.folder, push.remote)) return true;

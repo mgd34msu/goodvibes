@@ -182,7 +182,7 @@ export function lookedAtParts(sources: AssistantSources | undefined): readonly L
     row('dates', 'Dates', 'mod-occasions', 'Dates are switched off.', {
       text: sources?.dates ? `${counted(sources.dates, 'birthday, holiday or other date', 'birthdays, holidays and other dates')}` : 'Birthdays, holidays and other dates',
     }),
-    row('checks', 'GitHub checks', 'mod-ci-watch', 'Checks are switched off.', sources?.watched === 0
+    row('checks', 'Checks of your code', 'mod-ci-watch', 'Checks are switched off.', sources?.watched === 0
       ? { text: 'None watched yet', connect: 'Watch Checks' }
       : { text: sources?.watched ? counted(sources.watched, 'watched branch', 'watched branches') : 'Whether they fail or pass again' }),
     { part: 'automation', name: 'Schedules and agents', text: 'What has run by itself' },

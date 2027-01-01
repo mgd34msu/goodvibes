@@ -10,6 +10,7 @@ import {
   lastChars,
   projectAskedOrFrom,
   RefusedError,
+  SignInNeededError,
   StartedFromSchema,
   unrefTimer,
   type GoodVibesModule,
@@ -23,6 +24,7 @@ import { GitHubForgeService, type GitHubCheckRun } from '@goodvibes/forge-github
 import type { ForgeAddresses, VcsContainmentOptions } from '@goodvibes/vcs-git';
 import {
   fillInPush,
+  findForge,
   findProjectWith,
   isFolderOf,
   readCommand,
@@ -32,12 +34,14 @@ import {
   type DetectedCiPush,
   type ProjectFolder,
   type PushedRepository,
+  type RepositoryPlace,
   type ResolvedGitPushTarget,
 } from './auto-watch.ts';
 import {
   mapForgejoStatusToCiCheck,
   mapGitLabStatusToCiCheck,
   MOD_CI_WATCH_OWNED_TABLES,
+  gitLabPipelineName,
   publishCiWatchFleetEvent,
   registerCiWatchAbiHandlers,
   runOfForgejoStatus,
@@ -56,6 +60,7 @@ export * from './auto-watch.ts';
 export * from './known-failures.ts';
 export * from './repair-prompt.ts';
 export {
+  gitLabPipelineName,
   mapForgejoStatusToCiCheck,
   mapGitLabStatusToCiCheck,
   MOD_CI_WATCH_OWNED_TABLES,
@@ -152,7 +157,7 @@ export interface CiWebhookCheckEvent {
    * false/omitted so a single fast passing job cannot prematurely auto-retire the watch.
    */
   readonly complete?: boolean | undefined;
-  /** The GitLab pipeline it is about. Without it, a check named `gitlab-pipeline-<id>` tells. */
+  /** The GitLab pipeline it is about. Without it, a check with the name of a pipeline tells. */
   readonly pipeline?: CiWebhookPipeline | undefined;
 }
 
@@ -449,10 +454,11 @@ function validateWatchRef(value: string): string {
   return trimmed;
 }
 
-const GITLAB_PIPELINE_CHECK_NAME_RE = /^gitlab-pipeline-(\d+)$/;
+/** See `gitLabPipelineName`. */
+const GITLAB_PIPELINE_CHECK_NAME_RE = /^Pipeline (\d+)$/;
 
 /**
- * When a GitLab check fetcher returns historical pipelines (`gitlab-pipeline-<id>`), reduce to only the latest one
+ * When a GitLab check fetcher returns historical pipelines, reduce to only the latest one
  * (highest numeric ID) of the branch and of each merge request, so older failed pipelines never permanently poison an
  * already-green branch into `'failing'`. The pipelines that such a one has started stay with it.
  */
@@ -722,6 +728,11 @@ export class CiWatchService {
 
   private forgeAddresses(): ForgeAddresses {
     return this.options?.forgeAddresses?.() ?? {};
+  }
+
+  /** Where a repository is that a remote of this folder leads to. */
+  forgeOf(folder: string, repository: RepositoryPlace): Promise<CiForgeKind | undefined> {
+    return findForge(folder, repository, this.forgeAddresses());
   }
 
   /** `now` as it is reported; `before` is the last that was known of the watch. */
@@ -1072,25 +1083,21 @@ export class CiWatchService {
     if (this.disposed) {
       return { minted: false, reason: SWITCHED_OFF };
     }
-    const targetForge: CiForgeKind = parseForgeKind(opts?.forge);
-    if (!opts?.resolveTarget && targetForge !== 'github') {
-      return {
-        minted: false,
-        reason: `Built-in git push target resolver only supports github remotes (requested forge: ${targetForge})`,
-      };
-    }
     const gen = this.stateGeneration;
     const resolved = opts?.resolveTarget
       ? await opts.resolveTarget(cwd, detected)
       : await resolveGitPushTarget(cwd, detected, opts, this.forgeAddresses());
+    if (!resolved || (opts?.forge !== undefined && resolved.forge !== opts.forge)) {
+      return { minted: false, reason: 'The push did not go to a branch whose checks can be watched' };
+    }
+    const { forge } = resolved;
+    const isSignedIn = forge === 'github' || await this.isSignedIn(forge);
     if (this.disposed || gen !== this.stateGeneration) {
       return { minted: false, reason: SWITCHED_OFF };
     }
-    if (!resolved) {
-      return { minted: false, reason: 'Could not resolve GitHub origin remote or branch for push' };
-    }
+    if (!isSignedIn) return { minted: false, reason: `There is no sign-in for ${forge} yet` };
     const requestedProjectId = opts?.projectId?.trim() || opts?.projectOf?.(resolved.repoDir) || undefined;
-    const branch = branchOf({ forge: targetForge, ...resolved });
+    const branch = branchOf(resolved);
     const existing = this.runningFor(branch, requestedProjectId);
     if (existing) {
       this.expectAnew(existing.id);
@@ -1117,6 +1124,7 @@ export class CiWatchService {
     }
     const target = this.add(resolved.owner, resolved.repo, resolved.ref, {
       ...opts,
+      forge,
       projectId: requestedProjectId,
       autoRetire: opts?.autoRetire ?? true,
     });
@@ -1187,6 +1195,16 @@ export class CiWatchService {
     this.quiet.clear();
   }
 
+  /** GitLab and Forgejo tell nothing without a sign-in, so what is pushed there isn't watched by itself before there is one. */
+  private async isSignedIn(forge: CiForgeKind): Promise<boolean> {
+    try {
+      await this.options?.askerOf?.(forge);
+      return true;
+    } catch (err) {
+      return !(err instanceof SignInNeededError);
+    }
+  }
+
   private async askerOf(forge: CiForgeKind): Promise<string> {
     // Without a usable token nothing is asked anyway, and the question itself says why.
     const asker = await this.options?.askerOf?.(forge).catch(() => undefined) ?? forge;
@@ -1219,11 +1237,12 @@ export class CiWatchService {
       .catch(() => new Map<string, string | undefined>());
   }
 
-  /** Whether a branch at GitHub is at this commit; without one, whether it is there. Undefined when GitHub doesn't tell. */
-  private async isAtForge({ owner, repo }: PushedRepository, ref: string, commit: string | undefined): Promise<boolean | undefined> {
-    const at: CiRef = { forge: 'github', owner, repo, ref };
-    const newest = await this.ask(at.forge, async () => this.options?.newestCommit?.(at), (answer) => answer !== undefined).catch(() => undefined);
+  /** Whether a branch is at this commit; without one, whether it is there. Undefined when the forge doesn't tell. */
+  private async isAtForge({ forge, owner, repo }: PushedRepository, ref: string, commit: string | undefined): Promise<boolean | undefined> {
+    const at: CiRef = { forge, owner, repo, ref };
+    const newest = await this.ask(forge, async () => this.options?.newestCommit?.(at), (answer) => answer !== undefined).catch(() => undefined);
     if (newest !== undefined) return commit === undefined || newest.startsWith(commit);
+    if (forge !== 'github') return undefined;
     const marks = await this.marksOf([at]);
     return marks.has(ref) && marks.get(ref) === undefined ? false : undefined;
   }
@@ -1882,7 +1901,8 @@ export class CiWatchService {
    */
   private async isOfNewestCommit(target: CiWatchTarget, commit: string, checks: readonly CiCheckRun[]): Promise<boolean> {
     const ask = this.options?.newestCommit;
-    if (!ask || commit === target.ref) return true;
+    // At GitLab the pipeline decides, which can be of a commit that only its merge request has.
+    if (!ask || commit === target.ref || target.forge === 'gitlab') return true;
     const { isNew } = noteFailures(this.failedRuns.get(target.id) ?? [], checks.filter(isFailingCheck), target.lastStatus === 'failing');
     if (!isNew && this.newestCommits.get(target.id) === commit) return true;
     const newest = await this.ask(target.forge, () => ask(target), (answer) => answer !== undefined).catch(() => undefined);
@@ -1971,7 +1991,7 @@ export class CiWatchService {
     if (!asTold() || !this.targets.has(id) || !this.options?.forgeCheckFetcher) return asTold();
     const seen = await this.check(id).catch(() => undefined);
     if (!seen) return asTold();
-    const now = seen.checks.find(({ name }) => name === (run?.id ?? `gitlab-pipeline-${pipeline.id}`));
+    const now = seen.checks.find((check) => (run ? check.run?.id === run.id : check.name === gitLabPipelineName(pipeline.id)));
     // While the pipeline still runs, a job of it that has failed counts already.
     const isJobOfRunning = (!run || run.job !== undefined) && now?.conclusion === null;
     if (now && (isFailingCheck(now) || isJobOfRunning)) return told;
@@ -2083,11 +2103,16 @@ export function createCiWatchModule(
     }
   };
   /** The project that holds a repository: the one where the user asks for it, or else another one. */
-  const projectWith = async (repository: PushedRepository, from: StartedFrom | undefined): Promise<string | undefined> => {
+  const projectWith = async (repository: RepositoryPlace, from: StartedFrom | undefined): Promise<string | undefined> => {
     const opened = from && projectOfPlace(from);
     if (opened !== undefined && from?.cwd !== undefined && await isFolderOf(from.cwd, repository)) return opened;
     const projects = options?.listProjects?.() ?? [];
     return findProjectWith(repository, [...projects.filter(({ id }) => id === opened), ...projects.filter(({ id }) => id !== opened)]);
+  };
+  /** The folder where the user asks for something. */
+  const folderOf = (from: StartedFrom | undefined): string | undefined => {
+    const opened = from?.cwd === undefined && from ? projectOfPlace(from) : undefined;
+    return from?.cwd ?? options?.listProjects?.().find(({ id }) => id === opened)?.path;
   };
   let service: CiWatchService | null = typeof serviceOrFactory === 'function' ? null : serviceOrFactory;
   const getService = (): CiWatchService => {
@@ -2197,7 +2222,9 @@ export function createCiWatchModule(
           const projectId = p.projectId
             ? projectAskedOrFrom(options?.resolveProject, p.projectId, undefined)
             : await projectWith(p, from);
-          return assertActive().add(p.owner, p.repo, p.ref, { ...p, projectId });
+          const folder = p.forge === undefined ? folderOf(from) : undefined;
+          const forge = p.forge ?? (folder === undefined ? undefined : await assertActive().forgeOf(folder, p));
+          return assertActive().add(p.owner, p.repo, p.ref, { ...p, forge, projectId });
         },
       });
       ctx.registerRpc({

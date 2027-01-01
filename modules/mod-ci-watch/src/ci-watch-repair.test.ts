@@ -78,6 +78,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
 
     const svc = new CiWatchService(fakeGithub, db);
     const resolveTarget = async () => ({
+      forge: 'github' as const,
       owner: 'acme',
       repo: 'app',
       ref: 'feat/h5',
@@ -484,10 +485,10 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       remoteUrl: 'https://github.com/ownerB/repoB',
     });
 
-    // 2. Non-GitHub URLs, local paths, and shell variables fail closed (null) and never fall back to origin
-    expect(detectCiPushInCommand('git push https://gitlab.com/org/proj.git main')).toBeNull();
-    expect(detectCiPushInCommand('git push --repo=https://gitlab.com/org/proj.git')).toBeNull();
-    expect(detectCiPushInCommand('git push --repo https://gitlab.com/org/proj.git')).toBeNull();
+    // 2. Servers whose checks nobody watches, local paths, and shell variables fail closed (null) and never fall back to origin
+    expect(detectCiPushInCommand('git push https://bitbucket.org/org/proj.git main')).toBeNull();
+    expect(detectCiPushInCommand('git push --repo=https://bitbucket.org/org/proj.git')).toBeNull();
+    expect(detectCiPushInCommand('git push --repo https://git.example.com/org/proj.git')).toBeNull();
     expect(detectCiPushInCommand('git push /tmp/bare.git main')).toBeNull();
     expect(detectCiPushInCommand('git push ./local.git main')).toBeNull();
     expect(detectCiPushInCommand('git push $REMOTE main')).toBeNull();
@@ -510,13 +511,10 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       expect(resolvedDirect!.repo).toBe('repoB');
       expect(resolvedDirect!.ref).toBe('main');
 
-      // Explicit non-GitHub remoteUrl in resolveGitPushTarget returns null without falling back to origin
-      const resolvedNonGh = await resolveGitPushTarget(repoDir, {
-        kind: 'push',
-        remoteUrl: 'https://gitlab.com/org/proj.git',
-        branch: 'main',
-      });
-      expect(resolvedNonGh).toBeNull();
+      // An address at GitLab is one there, with all its groups, and one elsewhere doesn't fall back to origin
+      const pushedTo = (remoteUrl: string) => resolveGitPushTarget(repoDir, { kind: 'push', remoteUrl, branch: 'main' });
+      expect(await pushedTo('https://gitlab.com/org/team/proj.git')).toMatchObject({ forge: 'gitlab', owner: 'org/team', repo: 'proj' });
+      expect(await pushedTo('https://bitbucket.org/org/proj.git')).toBeNull();
 
       // Plain `git push` still resolves origin ownerA/repoA as before
       const plainDetected = detectCiPushInCommand('git push origin main');
@@ -856,7 +854,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
         resolveTarget: async () => {
           enteredMint();
           await mintWait;
-          return { owner: 'acme', repo: 'app', ref: 'feat/r17-mint', kind: 'push', repoDir: '/tmp/repo' };
+          return { forge: 'github', owner: 'acme', repo: 'app', ref: 'feat/r17-mint', kind: 'push', repoDir: '/tmp/repo' };
         },
       });
 

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { projectPlace, stateWords, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { type AskingPause, askingPauseText, WATCHED_BRANCH_WORDS, watchedCheckWords, watchEndText, type WatchedCheck, type WatchEnd } from '@goodvibes/client-runtime/ci-check-text';
+import { watchedForgeName, type WatchedForgeId } from '@goodvibes/client-runtime/watched-branch-form';
 import { CI_WATCH_NODE_PREFIX, splitCommandLine } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import {
@@ -96,7 +97,7 @@ const WHEN_OFF: Record<AutomationSubTab, string> = {
   schedules: 'Schedules are switched off.',
   triggers: 'Triggers are switched off.',
   watchers: 'Watched files are switched off.',
-  ci: 'Watching GitHub checks is switched off.',
+  ci: 'Watching checks is switched off.',
   hooks: 'Your own hooks are switched off.',
   gitlab: 'GitLab is switched off.',
   forgejo: 'Forgejo is switched off.',
@@ -116,6 +117,7 @@ interface WatcherChangeView {
 interface CiTargetView {
   readonly id: string;
   readonly projectId?: string;
+  readonly forge: WatchedForgeId;
   readonly owner: string;
   readonly repo: string;
   readonly ref: string;
@@ -358,7 +360,7 @@ export function AutomationView(props: {
           ['schedules', 'Schedules', Clock],
           ['triggers', 'Triggers', Zap],
           ['watchers', 'Watchers', Eye],
-          ['ci', 'GitHub Checks', Activity],
+          ['ci', 'Checks', Activity],
           ['hooks', 'Hooks', Webhook],
           ['gitlab', 'GitLab', GitMerge],
           ['forgejo', 'Forgejo', GitPullRequest],
@@ -859,7 +861,8 @@ export function AutomationView(props: {
                       )}
                       {(t.projectId || !t.retiredAt) && <ProjectTag projects={state.projects} projectId={t.projectId} otherwise="you are only told of failures" />}
                       <div className="gv-muted" style={{ fontSize: 11 }}>
-                        {t.retiredAt ? `${watchEndText(t.endedBy)}, watch ended ${new Date(t.retiredAt).toLocaleString()}` : t.updatedAt ? `As of ${new Date(t.updatedAt).toLocaleString()}` : ''}
+                        {watchedForgeName(t.forge)}
+                        {t.retiredAt ? ` · ${watchEndText(t.endedBy)}, watch ended ${new Date(t.retiredAt).toLocaleString()}` : t.updatedAt ? ` · As of ${new Date(t.updatedAt).toLocaleString()}` : ''}
                       </div>
                       {t.lastError && <div style={{ fontSize: 12 }}>The last look failed: {t.lastError}</div>}
                       {ciChecks[t.id] ? (
@@ -899,7 +902,7 @@ export function AutomationView(props: {
                         aria-label={`Remove CI watch ${t.owner}/${t.repo}`}
                         onClick={() => setConfirmAction({
                           title: 'Stop Watching?',
-                          message: `Stop watching the GitHub checks of ${t.owner}/${t.repo} @ ${t.ref}?`,
+                          message: `Stop watching the checks of ${t.owner}/${t.repo} @ ${t.ref}?`,
                           confirmLabel: 'Stop Watching',
                           danger: true,
                           run: () => runGuardedMutation((c) => c.call('ci.watch.remove', { id: t.id }), () => loadTab()),

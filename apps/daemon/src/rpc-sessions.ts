@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { z } from 'zod';
 import {
+  acpModel,
   acpSelection,
   ApprovalAnswerSchema,
   ApprovalScopeSchema,
@@ -625,12 +626,17 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       // Another program or ACP agent has models of its own: it starts with the one last picked for it.
       const nextDriverId = p.driverId ?? existing.driverId;
-      const programChanges = nextDriverId !== existing.driverId || (nextDriverId === 'acp' && p.acpAgentId !== undefined);
       const before = modelChoices.programOf(existing);
-      const nextAgentId = p.acpAgentId ?? (programChanges ? undefined : before.acpAgentId);
-      const nextModel = programChanges && p.model === undefined
-        ? engine.rememberedModel(nextDriverId, p.acpAgentId ?? undefined) ?? null
-        : p.model;
+      // The name of an ACP agent's model can hold the agent, which then answers. Without one it is a model of the agent the chat has.
+      const named = nextDriverId === 'acp' && p.acpAgentId === undefined ? acpSelection(p.model ?? undefined) : {};
+      const programChanges = nextDriverId !== existing.driverId
+        || (nextDriverId === 'acp' && (p.acpAgentId !== undefined || (named.acpAgentId !== undefined && named.acpAgentId !== before.acpAgentId)));
+      const nextAgentId = p.acpAgentId ?? named.acpAgentId ?? (programChanges ? undefined : before.acpAgentId);
+      const nextModel = programChanges && (p.model === undefined || (named.acpAgentId !== undefined && !named.model))
+        ? engine.rememberedModel(nextDriverId, nextAgentId) ?? null
+        : p.model !== undefined && p.acpAgentId === undefined && nextDriverId === 'acp' && nextAgentId && !named.acpAgentId
+          ? acpModel(nextAgentId, p.model ?? undefined)
+          : p.model;
       const moved = programChanges || nextModel !== undefined
         ? modelChoices.move(existing, {
             driverId: nextDriverId,
@@ -651,7 +657,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         // One that does not run, or cannot be told, gets the title with its next start or message.
         void activeDriverSessions.get(p.sessionId)?.session.setTitle?.(updated.title).catch(() => {});
       }
-      const acpAgentId = p.acpAgentId === undefined && programChanges ? null : p.acpAgentId;
+      const acpAgentId = p.acpAgentId === undefined && (programChanges || named.acpAgentId !== undefined) ? null : p.acpAgentId;
       if (acpAgentId !== undefined) {
         const prevOv = engine.getSessionOverrides(p.sessionId) ?? {};
         const { acpAgentId: _prevAcp, ...restOv } = prevOv;

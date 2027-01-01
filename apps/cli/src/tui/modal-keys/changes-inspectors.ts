@@ -22,7 +22,7 @@ import {
   type ChangesViewScope,
   type ResourceInspectorItem,
 } from '../modals.ts';
-import { doneNotice, failedNotice, failure, listNotLoaded } from '../modals/notice.ts';
+import { doneNotice, failedNotice, failure, isListNotLoaded, listNotLoaded } from '../modals/notice.ts';
 import { getContextInspectorData } from '../render-frame.ts';
 import { addChannel, openChannel } from '../channel-screen.ts';
 import { askToDeleteContract, openContractChange, showContracts } from '../contract-change.ts';
@@ -59,7 +59,7 @@ import {
   clearModalConfirm,
   tellFailure,
 } from './loaders.ts';
-import { foundItems, isForItemBefore, reloadList, searchMemories, showItems, shownItems } from './inspector-items.ts';
+import { foundItems, isForItemBefore, reloadList, searchMemories, showItems, shownItems, type InspectorModal } from './inspector-items.ts';
 import { forgetShownLoss, removeWorktree } from './worktree-removal.ts';
 
 type ChangesModal = Extract<ActiveWorkspaceModal, { kind: 'changes' }>;
@@ -738,6 +738,12 @@ function handleOpenItemKey(
   return true;
 }
 
+/** What was asked or said about an entry goes when another search begins. Why the list isn't there stays. */
+function forgetQuestion(wm: InspectorModal): void {
+  clearModalConfirm(wm);
+  if (!isListNotLoaded(wm.statusNotice)) wm.statusNotice = undefined;
+}
+
 export function handleInspectorModalKey(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -780,7 +786,7 @@ export function handleInspectorModalKey(
     return;
   }
   if (ev.ctrl && ev.name === 'u') {
-    clearModalConfirm(wm);
+    forgetQuestion(wm);
     wm.query = '';
     wm.selectedIndex = 0;
     actions.renderNow();
@@ -852,6 +858,7 @@ export function handleInspectorModalKey(
         ? 'approved'
         : 'rejected';
     const hostGen = tui.hostGen;
+    const noticeBefore = wm.statusNotice;
     const ticket = (inspectorRefreshTicketMap.get(wm) ?? 0) + 1;
     inspectorRefreshTicketMap.set(wm, ticket);
     const spendAgain = tui.onePress.spend();
@@ -860,11 +867,11 @@ export function handleInspectorModalKey(
       .then(async () => {
         if (tui.closed || tui.hostGen !== hostGen) return;
         const fresh = await loadResourceInspector(tui, 'skills');
-        if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && inspectorRefreshTicketMap.get(wm) === ticket) {
-          showItems(wm, fresh);
-          wm.statusNotice = doneNotice(`${focused.label}: ${actionLabel}`);
-          actions.renderNow();
-        }
+        if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+        const isNewest = inspectorRefreshTicketMap.get(wm) === ticket;
+        if (isNewest) showItems(wm, fresh);
+        if (isNewest || wm.statusNotice === noticeBefore) wm.statusNotice = doneNotice(`${focused.label}: ${actionLabel}`);
+        actions.renderNow();
       })
       .catch((err) => {
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
@@ -1004,6 +1011,7 @@ export function handleInspectorModalKey(
       return;
     }
     const hostGen = tui.hostGen;
+    const question = wm.statusNotice;
     const ticket = (inspectorRefreshTicketMap.get(wm) ?? 0) + 1;
     inspectorRefreshTicketMap.set(wm, ticket);
     setModalInFlight(wm, opKey, true);
@@ -1018,11 +1026,11 @@ export function handleInspectorModalKey(
       else return;
       if (tui.closed || tui.hostGen !== hostGen) return;
       const fresh = await loadResourceInspector(tui, wm.resourceKind);
-      if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && inspectorRefreshTicketMap.get(wm) === ticket) {
-        showItems(wm, fresh.problem === undefined ? fresh : { ...wm, items: wm.items.filter((item) => item !== focused) });
-        wm.statusNotice = doneNotice(`Removed "${focused.label}"`);
-        actions.renderNow();
-      }
+      if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+      const isNewest = inspectorRefreshTicketMap.get(wm) === ticket;
+      if (isNewest) showItems(wm, fresh.problem === undefined ? fresh : { ...wm, items: wm.items.filter((item) => item !== focused) });
+      if (isNewest || wm.statusNotice === question) wm.statusNotice = doneNotice(`Removed "${focused.label}"`);
+      actions.renderNow();
     };
     void doDelete()
       .catch((err) => {
@@ -1035,12 +1043,12 @@ export function handleInspectorModalKey(
         setModalInFlight(wm, opKey, false);
       });
   } else if (ev.name === 'backspace') {
-    clearModalConfirm(wm);
+    forgetQuestion(wm);
     wm.query = deleteLastCodePoint(wm.query);
     wm.selectedIndex = 0;
     actions.renderNow();
   } else if (ev.char && !ev.ctrl && !ev.alt) {
-    clearModalConfirm(wm);
+    forgetQuestion(wm);
     wm.query += ev.char;
     wm.selectedIndex = 0;
     actions.renderNow();

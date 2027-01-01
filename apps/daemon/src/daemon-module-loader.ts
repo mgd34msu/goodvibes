@@ -1158,7 +1158,7 @@ export function populateOptInCatalog(deps: {
     onConsolidationReceipt: (_receipt, formatted) => {
       if (live.daemonStopped || sink.isClosed()) return;
       channelBridge.dispatchScopedPush({
-        title: 'Memories put in order',
+        title: 'Memories looked through',
         body: formatted,
         about: 'memories',
         requiredAnyScopes: ['admin'],

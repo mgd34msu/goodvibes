@@ -204,6 +204,12 @@ const MOD_MEMORY_V9_SUGGESTIONS_SQL = `
   END;
 `;
 
+/** A run never merged or archived a memory. What it counted as archived are those it marked as out of date. */
+const MOD_MEMORY_V10_RUNS_SQL = `
+  ALTER TABLE mod_memory_consolidation_runs DROP COLUMN merged;
+  ALTER TABLE mod_memory_consolidation_runs RENAME COLUMN archived TO out_of_date;
+`;
+
 export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -332,6 +338,14 @@ export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_MEMORY_V9_SUGGESTIONS_SQL,
     up(db: Database): void {
       runStatements(db, MOD_MEMORY_V9_SUGGESTIONS_SQL);
+    },
+  },
+  {
+    version: 10,
+    name: 'mod_memory_v10_runs_as_they_are',
+    checksumSource: MOD_MEMORY_V10_RUNS_SQL,
+    up(db: Database): void {
+      runStatements(db, MOD_MEMORY_V10_RUNS_SQL);
     },
   },
 ];

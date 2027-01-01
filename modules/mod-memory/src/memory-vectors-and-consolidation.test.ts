@@ -2226,8 +2226,8 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
 
       const syncDry1 = store.consolidate({ scope: 'project', dryRun: true, now: staleNow });
       const asyncDry1 = await store.consolidateAsync({ scope: 'project', dryRun: true, now: staleNow });
-      expect(syncDry1.receipt.archived).toBe(1);
-      expect(asyncDry1.receipt.archived).toBe(1);
+      expect(syncDry1.receipt.outOfDate).toBe(1);
+      expect(asyncDry1.receipt.outOfDate).toBe(1);
       expect(syncDry1.receipt.proposalsCreated).toBe(2); // 1 duplicate + 1 stale
       expect(asyncDry1.receipt.proposalsCreated).toBe(2);
       // Dry run must not mutate DB
@@ -2237,17 +2237,17 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
 
       // Live run produces identical counts and persists state
       const live1 = store.consolidate({ scope: 'project', dryRun: false, now: staleNow });
-      expect(live1.receipt.archived).toBe(syncDry1.receipt.archived);
+      expect(live1.receipt.outOfDate).toBe(syncDry1.receipt.outOfDate);
       expect(live1.receipt.proposalsCreated).toBe(syncDry1.receipt.proposalsCreated);
       expect(store.get(oldMem.id)!.reviewState).toBe('stale');
 
-      // Second dryRun with pending proposals MUST dedup to 0 proposals and 0 newly archived
+      // Second dryRun with pending proposals MUST dedup to 0 proposals and 0 newly marked
       const syncDryPending = store.consolidate({ scope: 'project', dryRun: true, now: staleNow });
       const asyncDryPending = await store.consolidateAsync({ scope: 'project', dryRun: true, now: staleNow });
-      expect(syncDryPending.receipt.archived).toBe(0);
+      expect(syncDryPending.receipt.outOfDate).toBe(0);
       expect(syncDryPending.receipt.proposalsCreated).toBe(0);
       expect(syncDryPending.proposals).toHaveLength(0);
-      expect(asyncDryPending.receipt.archived).toBe(0);
+      expect(asyncDryPending.receipt.outOfDate).toBe(0);
       expect(asyncDryPending.receipt.proposalsCreated).toBe(0);
       expect(asyncDryPending.proposals).toHaveLength(0);
 

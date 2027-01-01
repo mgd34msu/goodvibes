@@ -110,8 +110,8 @@ export interface MemoryConsolidationReceipt {
   readonly scope: string;
   /** How many memories there are. The titles and texts of all were compared. */
   readonly scanned: number;
-  readonly merged: number;
-  readonly archived: number;
+  /** How many it marked as out of date. They stay in the list. */
+  readonly outOfDate: number;
   readonly proposalsCreated: number;
   /** With a decision model: how many this run compared by meaning, how many are left for the next, and what went wrong. */
   readonly compared?: number | undefined;
@@ -1373,8 +1373,7 @@ export class MemoryStore {
       createdAt: now,
       scope: opts?.scope ?? 'all',
       scanned: orderById.size,
-      merged: 0,
-      archived: 0,
+      outOfDate: 0,
       proposalsCreated: proposals.length,
     };
 
@@ -1414,8 +1413,7 @@ export class MemoryStore {
           createdAt: now,
           scope: opts?.scope ?? 'all',
           scanned: 0,
-          merged: 0,
-          archived: 0,
+          outOfDate: 0,
           proposalsCreated: 0,
         },
         proposals: [],
@@ -1589,7 +1587,7 @@ export class MemoryStore {
       return {
         receipt: {
           ...receipt,
-          archived: receipt.archived + plan.staleTargets.length,
+          outOfDate: plan.staleTargets.length,
           proposalsCreated: plan.freshProposals.length,
         },
         proposals: plan.freshProposals,
@@ -1597,29 +1595,28 @@ export class MemoryStore {
     }
     const runTx = this.db.transaction(() => {
       const plan = this.computeConsolidationPlan(proposals, staleOptions);
-      let markedStale = receipt.archived;
+      let outOfDate = 0;
       for (const target of plan.staleTargets) {
         const res = this.db.query(
           "UPDATE mod_memories SET review_state = 'stale', stale_reason = ? WHERE id = ? AND review_state != 'stale'",
         ).run(target.reason, target.id);
-        if (res.changes > 0) markedStale += 1;
+        if (res.changes > 0) outOfDate += 1;
       }
 
       const freshProposals = plan.freshProposals;
       const persistedReceipt: MemoryConsolidationReceipt = {
         ...receipt,
-        archived: markedStale,
+        outOfDate,
         proposalsCreated: freshProposals.length,
       };
       this.db.query(
-        'INSERT INTO mod_memory_consolidation_runs (id, created_at, scope, scanned, merged, archived, proposals_created, compared, to_compare, problem) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO mod_memory_consolidation_runs (id, created_at, scope, scanned, out_of_date, proposals_created, compared, to_compare, problem) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       ).run(
         persistedReceipt.id,
         persistedReceipt.createdAt,
         persistedReceipt.scope,
         persistedReceipt.scanned,
-        persistedReceipt.merged,
-        persistedReceipt.archived,
+        persistedReceipt.outOfDate,
         persistedReceipt.proposalsCreated,
         persistedReceipt.compared ?? null,
         persistedReceipt.toCompare ?? null,
@@ -1657,7 +1654,7 @@ export class MemoryStore {
   } {
     const runRows = this.db.query<
       {
-        id: string; created_at: number; scope: string; scanned: number; merged: number; archived: number; proposals_created: number;
+        id: string; created_at: number; scope: string; scanned: number; out_of_date: number; proposals_created: number;
         compared: number | null; to_compare: number | null; problem: string | null;
       },
       [number, number]
@@ -1677,8 +1674,7 @@ export class MemoryStore {
         createdAt: r.created_at,
         scope: r.scope,
         scanned: r.scanned,
-        merged: r.merged,
-        archived: r.archived,
+        outOfDate: r.out_of_date,
         proposalsCreated: r.proposals_created,
         ...(r.compared === null ? {} : { compared: r.compared }),
         ...(r.to_compare === null ? {} : { toCompare: r.to_compare }),

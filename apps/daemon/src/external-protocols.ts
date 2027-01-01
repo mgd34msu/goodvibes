@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { CHAT_IS_CLOSED, firstChars, goingOn, MAY_ONLY, noSuchChat, unrefTimer, type AttachmentRecord, type DriverId, type Happened, type MessageRecord, type ProjectRecord, type SessionRecord, type TurnSuspensionRecord } from '@goodvibes/contracts';
 import type { AskedAnswer, ReplyWishes } from '@goodvibes/driver-native';
-import type { ExternalProtocolRunRecord } from '@goodvibes/kernel';
+import type { ExternalProtocolRunNext, ExternalProtocolRunRecord } from '@goodvibes/kernel';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
 import { redactExportText, TextCleaner, type ExportRedactionContext } from '@goodvibes/redaction';
 import { readJsonBytes } from '@goodvibes/sandbox';
@@ -78,10 +78,9 @@ interface TrackedExternalRun {
   updatedAt: number;
 }
 
-interface RunWait {
-  readonly prompt: string;
-  readonly signalName?: string | undefined;
-  readonly wakeAt?: number | undefined;
+type WaitAsked = NonNullable<ExternalProtocolRunNext['wait']>;
+
+interface RunWait extends WaitAsked {
   /** Set once the session itself waits; before that, the run waits for the session to be free. */
   suspensionId?: string | undefined;
 }
@@ -113,8 +112,15 @@ function chatUsage({ input, output, cached }: ReplyTokens): Record<string, unkno
 }
 
 /** A run as it is stored. While its message waits in the queue, the turn's place holds the id of that message. */
-function runFromRecord({ turnId, ...rest }: ExternalProtocolRunRecord): TrackedExternalRun {
+function runFromRecord({ turnId, next: _next, ...rest }: ExternalProtocolRunRecord): TrackedExternalRun {
   return { ...rest, ...(turnId !== undefined && rest.status !== 'queued' ? { turnId } : {}) };
+}
+
+/** What a run does next, as it is stored. A wait that has begun is stored with its session. */
+function nextOf({ wait }: TrackedExternalRun): ExternalProtocolRunNext | undefined {
+  if (!wait || wait.suspensionId !== undefined) return undefined;
+  const { prompt, signalName, wakeAt } = wait;
+  return { wait: { prompt, signalName, wakeAt } };
 }
 
 /** Which run a wait of a session belongs to: written into the wait itself, so that it is known after a restart too. */
@@ -159,6 +165,7 @@ export class ExternalProtocolsHandler {
     // A caller may give the id of an earlier task to a new one.
     if (current && current !== run) return;
     const turnId = run.status === 'queued' ? run.reply?.messageId : run.turnId;
+    const next = nextOf(run);
     this.daemon.sink.upsertExternalProtocolRun({
       id: run.id,
       kind: run.kind,
@@ -169,6 +176,7 @@ export class ExternalProtocolsHandler {
       status: run.status,
       ...(run.output !== undefined ? { output: run.output } : {}),
       ...(run.error !== undefined ? { error: run.error } : {}),
+      ...(next ? { next } : {}),
       createdAt: run.createdAt,
       updatedAt: run.updatedAt,
     });
@@ -202,8 +210,16 @@ export class ExternalProtocolsHandler {
       const session = this.daemon.sink.getSession(run.sessionId);
       if (!session || session.status === 'closed') this.endRun(run, 'canceled', 'The session was closed.');
       else if (run.status === 'suspended') this.goOnWaiting(run, activeRows);
+      else if (row.next?.wait) this.waitOnceFree(run, row.next.wait);
       else this.goOnWithReply(run, session, row.status === 'queued' ? row.turnId : undefined);
     }
+  }
+
+  private waitOnceFree(run: TrackedExternalRun, asked: WaitAsked): void {
+    const wait: RunWait = { ...asked };
+    this.runsById.set(run.id, run);
+    this.followWait(run, wait);
+    this.beginWait(run, wait);
   }
 
   private goOnWaiting(run: TrackedExternalRun, activeRows: readonly ExternalProtocolRunRecord[]): void {
@@ -339,7 +355,12 @@ export class ExternalProtocolsHandler {
   }
 
   private beginWait(run: TrackedExternalRun, wait: RunWait): void {
-    const { engine, sink, execution } = this.daemon;
+    const { cutOffWork, engine, sink, execution } = this.daemon;
+    // After a restart the reply that was cut off in this session goes on first.
+    if (!cutOffWork.hasStarted) {
+      void cutOffWork.whenStarted.then(() => this.beginWait(run, wait));
+      return;
+    }
     if (engine.isHeld(run.sessionId)) return engine.whenTurnsMayBegin(run.sessionId, () => this.beginWait(run, wait));
     if (run.wait !== wait || wait.suspensionId !== undefined || sink.isClosed() || !execution) return;
     if (sink.getSession(run.sessionId)?.status !== 'idle' || sink.listQueued(run.sessionId).length > 0) return;
@@ -1315,12 +1336,14 @@ export class ExternalProtocolsHandler {
         model: model ?? session.model,
         createdAt: now,
         status: 'queued',
+        ...(suspendUntil !== undefined || waitForSignal !== undefined
+          ? { wait: { prompt, signalName: waitForSignal, wakeAt: suspendUntil } } : {}),
         updatedAt: now,
       };
       this.trackRun(run);
 
-      if (suspendUntil !== undefined || waitForSignal !== undefined) {
-        const wait: RunWait = { prompt, signalName: waitForSignal, wakeAt: suspendUntil };
+      const { wait } = run;
+      if (wait) {
         this.followWait(run, wait);
         this.beginWait(run, wait);
         return helpers.withCors(

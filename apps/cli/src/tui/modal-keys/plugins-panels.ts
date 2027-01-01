@@ -212,7 +212,7 @@ export function renderSelectedPluginPanel(
   actions.renderNow();
   const isWanted = (): boolean => !tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.asked === asked;
   void tui.client
-    .call<RenderedPluginPanelData>('plugins.renderPanel', { panelId: panelKey, width, height })
+    .call<RenderedPluginPanelData>('plugins.renderPanel', { panelId: panelKey, width, height, sessionId: wm.sessionId, workspaceRoot: tui.cwd })
     .then(async (made) => {
       if (!isWanted()) return;
       const isMadeAgain = preserveFormValues && wm.renderedKey === panelKey;
@@ -316,6 +316,7 @@ export async function openPanelsWorkspaceModal(
   if (isStaleOpen()) return;
   const wm: Extract<ActiveWorkspaceModal, { kind: 'panels' }> = {
     kind: 'panels',
+    sessionId: tui.activeSessionId,
     panels,
     selectedPanelIndex: 0,
     renderedPanel: null,
@@ -685,7 +686,7 @@ function invokePanelActionAndRefresh(
   payload?: unknown,
 ): void {
   const hostGen = tui.hostGen;
-  const pressed = `${hostGen}:${panelKey}:${actionId}`;
+  const pressed = `${hostGen}:${wm.sessionId}:${panelKey}:${actionId}`;
   const pressedBefore = running.get(tui) ?? new Set();
   running.set(tui, pressedBefore);
   if (pressedBefore.has(pressed)) {
@@ -700,6 +701,8 @@ function invokePanelActionAndRefresh(
     .call<Record<string, unknown>>('plugins.invokePanelAction', {
       panelId: panelKey,
       actionId,
+      sessionId: wm.sessionId,
+      workspaceRoot: tui.cwd,
       ...(payload !== undefined ? { payload } : {}),
     })
     .then((res) => {

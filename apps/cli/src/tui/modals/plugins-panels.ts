@@ -549,6 +549,9 @@ function buildRenderedPanelContentLines(input: {
   for (const line of wrapLines(sanitizeDisplayText(s?.title || rendered.title || rendered.id || 'Page of a Plugin'), w)) {
     lines.push({ text: line, style: { fg: tokens.text, bold: true } });
   }
+  if (rendered.worksIn) {
+    for (const line of wrapLines(sanitizeDisplayText(`Works in ${rendered.worksIn}`), w)) lines.push({ text: line, style: { fg: tokens.textMuted } });
+  }
 
   const targets = extractPanelInteractiveTargets(rendered);
   const clampedTargetIdx = targets.length > 0 ? Math.max(0, Math.min(targets.length - 1, selectedActionIndex)) : -1;

@@ -82,6 +82,7 @@ import {
 import { pagesOf } from './mcp-pages.ts';
 import { mcpSignInKey, registerMcpSignInRpcs } from './mcp-sign-ins.ts';
 import { pinModels, pinnedModels, takeChosenModels, unpinModels } from './pinned-models.ts';
+import { PANEL_PLACE_FIELDS, placeOfPanel } from './plugin-panel-place.ts';
 import { askingDevice } from './rpc-program-sign-ins.ts';
 import {
   emitPluginChangedEvent,
@@ -1247,11 +1248,14 @@ export function registerProviderRpcs(
     method: 'plugins.renderPanel',
     riskClass: 'read',
     description: 'Render a sandboxed plugin-registered UI panel',
-    inputSchema: z.object({ panelId: z.string().trim().min(1), width: z.number().int().min(10).max(400).optional(), height: z.number().int().min(4).max(200).optional() }),
+    inputSchema: z.object({
+      panelId: z.string().trim().min(1), width: z.number().int().min(10).max(400).optional(), height: z.number().int().min(4).max(200).optional(), ...PANEL_PLACE_FIELDS,
+    }),
     handler: async (p, call) => {
       const caller = assertPluginSurfaceCaller();
-      const rendered = await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24, undefined, call?.signal);
-      return cleanRpcOutputForPrincipal(sanitizeRenderedPanelForRpc(rendered, pluginHost.panelTables), caller);
+      const { workspaceRoot, worksIn } = placeOfPanel(daemon, p, caller);
+      const rendered = await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24, { workspaceRoot }, call?.signal);
+      return cleanRpcOutputForPrincipal({ ...sanitizeRenderedPanelForRpc(rendered, pluginHost.panelTables), worksIn }, caller);
     },
   });
 
@@ -1274,10 +1278,12 @@ export function registerProviderRpcs(
     method: 'plugins.invokePanelAction',
     riskClass: 'write',
     description: 'Invoke an interactive action on a sandboxed plugin-registered UI panel',
-    inputSchema: z.object({ panelId: z.string().trim().min(1), actionId: z.string().trim().min(1), payload: z.unknown().optional() }),
+    inputSchema: z.object({ panelId: z.string().trim().min(1), actionId: z.string().trim().min(1), payload: z.unknown().optional(), ...PANEL_PLACE_FIELDS }),
     handler: async (p, call) => {
-      assertPluginSurfaceCaller();
-      const invoked = await pluginHost.invokePanelAction(p.panelId, p.actionId, p.payload, undefined, call?.signal);
+      const caller = assertPluginSurfaceCaller();
+      const isPlaceNamed = (p.sessionId ?? p.projectId ?? p.workspaceRoot) !== undefined;
+      const place = isPlaceNamed ? { workspaceRoot: placeOfPanel(daemon, p, caller).workspaceRoot } : undefined;
+      const invoked = await pluginHost.invokePanelAction(p.panelId, p.actionId, p.payload, place, call?.signal);
       const raw = invoked.result;
       const msg = typeof raw === 'string'
         ? raw

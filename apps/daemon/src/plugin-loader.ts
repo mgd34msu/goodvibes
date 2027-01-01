@@ -443,8 +443,8 @@ export class DaemonPluginHost {
   private readonly gatewayMethods = new Map<string, PluginRuntimeGatewayMethodRegistration>();
   private readonly channelPlugins = new Map<string, PluginRuntimeChannelRegistration>();
   private readonly panels = new Map<string, PluginRuntimePanelRegistration>();
-  /** Pages of panels that were made and not fetched yet. */
-  private readonly madePages = new Map<string, PanelPage>();
+  /** Pages of panels that were made and not fetched yet, each with the folder it was made for. */
+  private readonly madePages = new Map<string, { readonly page: PanelPage; readonly workspaceRoot: string }>();
   /** By plugin, of those whose panels have made a page. */
   private readonly styleSheets = new Map<string, string>();
   readonly panelTables = new PanelTables();
@@ -2098,27 +2098,34 @@ export class DaemonPluginHost {
     ));
     const key = `${rendered.pluginId}:${rendered.id.trim().toLowerCase()}`;
     const page = pageOf(rendered);
-    if (page) this.madePages.set(key, page);
+    if (page) this.madePages.set(key, { page, workspaceRoot: scopedWorkspaceRoot ?? this.workspaceRootNow() });
     else this.madePages.delete(key);
     if (page?.styleSheet !== undefined) this.styleSheets.set(rendered.pluginId, page.styleSheet);
     return rendered;
   }
 
   /**
-   * The page of its own that a panel has, or `null` when there is no such panel. A client asks for the panel first, so
-   * the page made then is the one it gets.
+   * The page of its own that a panel has in this folder, or `null` when there is no such panel. A client asks for the panel
+   * first, so the page made then is the one it gets, unless another window had it made for another folder in between.
    */
-  async panelPage(pluginId: string, panelId: string): Promise<PanelPage | null | undefined> {
+  async panelPage(pluginId: string, panelId: string, workspaceRoot: string): Promise<PanelPage | null | undefined> {
     const key = `${pluginId}:${panelId.trim().toLowerCase()}`;
-    let made = this.madePages.get(key);
-    if (!made) {
-      const panel = `${pluginId}:${panelId}`;
-      if (!this.findRegisteredPanel(panel)) await this.whenLoaded(['register.panel']);
-      if (!this.findRegisteredPanel(panel)) return null;
-      made = pageOf(await this.renderPanel(panel));
+    const made = this.madePages.get(key);
+    if (made?.workspaceRoot === workspaceRoot) {
+      this.madePages.delete(key);
+      return made.page;
     }
+    const panel = `${pluginId}:${panelId}`;
+    if (!this.findRegisteredPanel(panel)) await this.whenLoaded(['register.panel']);
+    if (!this.findRegisteredPanel(panel)) return null;
+    const page = pageOf(await this.renderPanel(panel, undefined, undefined, { workspaceRoot }));
     this.madePages.delete(key);
-    return made;
+    return page;
+  }
+
+  /** The folder a plugin works in when nothing says which one is meant. */
+  workspaceRootNow(): string {
+    return this.resolveActiveWorkspaceRoot();
   }
 
   /** The style sheet of a plugin that has made a page. */

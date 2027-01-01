@@ -253,6 +253,8 @@ export interface RenderedPluginPanelData {
   readonly hasActions?: boolean | undefined;
   readonly width?: number | undefined;
   readonly height?: number | undefined;
+  /** The project it was made for. */
+  readonly worksIn?: string | undefined;
 }
 
 export function extractPluginPanelsFromList(res: Record<string, unknown> | null | undefined): PluginPanelListEntry[] {
@@ -294,7 +296,7 @@ export function formatPluginPanelList(
 /** The panel with every row of its table. */
 async function renderWholePanel(
   rpc: <R>(method: string, params: Record<string, unknown>) => Promise<R>,
-  params: { readonly panelId: string; readonly width: number; readonly height: number },
+  params: { readonly panelId: string; readonly width: number; readonly height: number; readonly workspaceRoot: string },
 ): Promise<RenderedPluginPanelData> {
   for (;;) {
     const panel = await rpc<RenderedPluginPanelData>('plugins.renderPanel', params);
@@ -314,6 +316,7 @@ export function formatRenderedPluginPanel(
   const headerTitle = sanitizeDisplayText(panel.structured?.title || panel.title || panelKey || 'Plugin Panel');
   const lines: string[] = [];
   lines.push(panelKey ? `=== ${headerTitle} (${sanitizeDisplayText(panelKey)}) ===` : `=== ${headerTitle} ===`);
+  if (panel.worksIn) lines.push(`Works in ${sanitizeDisplayText(panel.worksIn)}`, '');
 
   const structured = panel.structured;
   const bodyParts: string[] = [];
@@ -736,7 +739,7 @@ export async function handlePluginSubcommand(input: {
 
     if (!actionId) {
       try {
-        const rendered = await runDaemonSession((rpc) => renderWholePanel(rpc, { panelId, width, height }));
+        const rendered = await runDaemonSession((rpc) => renderWholePanel(rpc, { panelId, width, height, workspaceRoot: cwd }));
         emit({ ok: true, ...rendered }, formatRenderedPluginPanel(rendered, 'goodvibes plugin panel'));
         return 0;
       } catch (err) {
@@ -752,10 +755,11 @@ export async function handlePluginSubcommand(input: {
         const actionRes = await rpc<Record<string, unknown>>('plugins.invokePanelAction', {
           panelId,
           actionId,
+          workspaceRoot: cwd,
         });
         let panelRes: RenderedPluginPanelData | undefined;
         try {
-          panelRes = await renderWholePanel(rpc, { panelId, width, height });
+          panelRes = await renderWholePanel(rpc, { panelId, width, height, workspaceRoot: cwd });
         } catch {
           // Panel may have been unregistered or closed by the action itself
         }

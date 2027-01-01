@@ -447,6 +447,8 @@ export type ActiveWorkspaceModal =
     }
   | {
       readonly kind: 'panels';
+      /** The chat it was opened over. The pages work in its folder. */
+      readonly sessionId: string;
       panels: PluginPanelModalEntry[];
       selectedPanelIndex: number;
       renderedPanel: RenderedPluginPanelData | null;

@@ -206,11 +206,13 @@ export async function runPanelsSlashCommand(args: readonly string[], ctx: SlashC
     ctx.write(formatPluginPanelList(extractPluginPanelsFromList(res), '/panels'));
     return;
   }
+  const place = { sessionId: ctx.sessionId, workspaceRoot: ctx.cwd };
   if (!actionId) {
     const rendered = await ctx.client.call<RenderedPluginPanelData>('plugins.renderPanel', {
       panelId,
       width,
       height,
+      ...place,
     });
     ctx.write(formatRenderedPluginPanel(rendered, '/panels'));
     return;
@@ -227,6 +229,7 @@ export async function runPanelsSlashCommand(args: readonly string[], ctx: SlashC
   const invoked = await ctx.client.call<Record<string, unknown>>('plugins.invokePanelAction', {
     panelId,
     actionId,
+    ...place,
     ...(payload !== undefined ? { payload } : {}),
   });
   ctx.write(formatPluginPanelActionResult(panelId, actionId, invoked));
@@ -235,6 +238,7 @@ export async function runPanelsSlashCommand(args: readonly string[], ctx: SlashC
       panelId,
       width,
       height,
+      ...place,
     });
     ctx.write(formatRenderedPluginPanel(updated, '/panels'));
   } catch {

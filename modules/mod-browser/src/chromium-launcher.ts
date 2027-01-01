@@ -11,7 +11,7 @@ import {
   statSync,
 } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
-import { connect as netConnect, createServer as createNetServer, isIP, type Socket } from 'node:net';
+import { connect as netConnect, createServer as createNetServer, isIP, type Server as NetServer, type Socket } from 'node:net';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
@@ -30,6 +30,7 @@ import {
 } from '@goodvibes/sandbox';
 import { browserLaunchCauseBattery, browserProvisionFailureBattery } from './batteries.ts';
 import { endBrowser, endLeftBrowser, endLeftBrowsers, starterArgument } from './orphan-browser-cleanup.ts';
+import { createTunnelServer } from './proxy-tunnels.ts';
 import { SessionFiles } from './session-files.ts';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
@@ -620,129 +621,17 @@ async function startPinningBrowserProxy(dnsLookupFn?: DnsLookupFn): Promise<Pinn
     });
   });
 
-  server.on('connect', (req: IncomingMessage, clientSocket: Socket, head: Buffer) => {
-    let upstream: Socket | null = null;
-    let clientClosed = false;
-    let established = false;
-    openSockets.add(clientSocket);
-
-    const cleanupTunnel = (): void => {
-      clientClosed = true;
-      openSockets.delete(clientSocket);
-      if (upstream && !upstream.destroyed) {
-        try { upstream.destroy(); } catch { /* ignore */ }
-      }
-    };
-    const endClientWithStatus = (statusLine: string): void => {
-      if (clientClosed || clientSocket.destroyed) return;
-      try {
-        clientSocket.end(`${statusLine}\r\n\r\n`);
-      } catch {
-        try { clientSocket.destroy(); } catch { /* ignore */ }
-      }
-    };
-
-    // Register error & close listeners IMMEDIATELY before any await or socket write so aborted CONNECT sockets
-    // during DNS resolution or error replies can never crash the daemon or leave a tunnel open.
-    clientSocket.on('error', () => {
-      cleanupTunnel();
-      if (!clientSocket.destroyed) {
-        try { clientSocket.destroy(); } catch { /* ignore */ }
-      }
-    });
-    clientSocket.once('close', cleanupTunnel);
-
-    void (async () => {
-      try {
-        const authority = (req.url ?? '').trim();
-        const lastColon = authority.lastIndexOf(':');
-        if (lastColon <= 0) {
-          endClientWithStatus('HTTP/1.1 400 Bad Request');
-          return;
-        }
-        const rawHost = authority.slice(0, lastColon);
-        const portNum = Number.parseInt(authority.slice(lastColon + 1), 10);
-        if (!rawHost || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-          endClientWithStatus('HTTP/1.1 400 Bad Request');
-          return;
-        }
-        let dest: Awaited<ReturnType<typeof resolveSafePublicDestination>>;
-        try {
-          dest = await resolveSafePublicDestination(`https://${rawHost}:${portNum}/`, dnsLookupFn);
-        } catch {
-          endClientWithStatus('HTTP/1.1 403 Forbidden');
-          return;
-        }
-        if (clientClosed || clientSocket.destroyed) return;
-        if (dest.addresses.length === 0) {
-          endClientWithStatus('HTTP/1.1 403 Forbidden');
-          return;
-        }
-        let connected: { readonly socket: Socket; readonly address: string; readonly family: 4 | 6 };
-        try {
-          connected = await connectPinnedAnyAddress(dest.addresses, portNum, {
-            connectTimeoutMs: PROXY_CONNECT_TIMEOUT_MS,
-            isAborted: () => clientClosed || clientSocket.destroyed,
-            openSockets,
-          });
-        } catch {
-          endClientWithStatus('HTTP/1.1 502 Bad Gateway');
-          return;
-        }
-        if (clientClosed || clientSocket.destroyed) {
-          try { connected.socket.destroy(); } catch { /* ignore */ }
-          return;
-        }
-        const nextUpstream = connected.socket;
-        upstream = nextUpstream;
-        nextUpstream.once('close', () => {
-          openSockets.delete(nextUpstream);
-          if (!clientSocket.destroyed) {
-            try { clientSocket.destroy(); } catch { /* ignore */ }
-          }
-        });
-        nextUpstream.on('error', () => {
-          openSockets.delete(nextUpstream);
-          if (!established) {
-            endClientWithStatus('HTTP/1.1 502 Bad Gateway');
-          }
-          if (!clientSocket.destroyed) {
-            try { clientSocket.destroy(); } catch { /* ignore */ }
-          }
-        });
-        established = true;
-        try {
-          clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-          if (head.length > 0) nextUpstream.write(head);
-          nextUpstream.pipe(clientSocket);
-          clientSocket.pipe(nextUpstream);
-        } catch {
-          try { nextUpstream.destroy(); } catch { /* ignore */ }
-          try { clientSocket.destroy(); } catch { /* ignore */ }
-        }
-      } catch {
-        if (!established) {
-          endClientWithStatus('HTTP/1.1 502 Bad Gateway');
-        }
-        cleanupTunnel();
-        if (!clientSocket.destroyed) {
-          try { clientSocket.destroy(); } catch { /* ignore */ }
-        }
-      }
-    })();
-  });
-
-  const boundPort = await new Promise<number>((resolvePort, rejectPort) => {
+  const portOf = (listener: NetServer): Promise<number> => new Promise((resolvePort, rejectPort) => {
     const onListenError = (err: Error): void => {
       rejectPort(err);
     };
-    server.once('error', onListenError);
-    server.listen(0, '127.0.0.1', () => {
-      server.off('error', onListenError);
-      server.on('error', () => {
+    listener.once('error', onListenError);
+    listener.listen(0, '127.0.0.1', () => {
+      listener.off('error', onListenError);
+      listener.on('error', () => {
         /* swallow post-listen socket/server errors to prevent daemon crash */
       });
-      const addr = server.address();
+      const addr = listener.address();
       if (!addr || typeof addr === 'string') {
         rejectPort(new Error('Failed to bind local loopback browser pinning proxy'));
         return;
@@ -751,10 +640,22 @@ async function startPinningBrowserProxy(dnsLookupFn?: DnsLookupFn): Promise<Pinn
     });
   });
 
+  const tunnels = createTunnelServer({
+    httpPort: await portOf(server),
+    openSockets,
+    open: async (host, port, isAborted) => {
+      const dest = await resolveSafePublicDestination(`https://${host}:${port}/`, dnsLookupFn).catch(() => undefined);
+      if (!dest || dest.addresses.length === 0) return '403 Forbidden';
+      return (await connectPinnedAnyAddress(dest.addresses, port, { connectTimeoutMs: PROXY_CONNECT_TIMEOUT_MS, isAborted, openSockets })).socket;
+    },
+  });
+  const boundPort = await portOf(tunnels);
+
   return {
     proxyUrl: `http://127.0.0.1:${boundPort}`,
     port: boundPort,
     close: async () => {
+      tunnels.close();
       for (const sock of [...openSockets]) {
         try { sock.destroy(); } catch { /* ignore */ }
       }

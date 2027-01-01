@@ -2188,6 +2188,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         if (isSyntheticSystemId || matchesStoredSystem || live?.role === 'system') {
           throw notAllowed('The instructions of GoodVibes itself can\'t be left out or changed.');
         }
+        if (!live && !storedMessages.some((m) => m.id === trimmedTargetId)) throw noSuchMessage();
       }
       const hydratedNonSystemMessages = storedMessages.filter(
         (m) =>

@@ -248,24 +248,64 @@ const NAMED_KEYS: Readonly<Record<string, readonly [key: string, code: string, k
   arrowright: ['ArrowRight', 'ArrowRight', 39],
 };
 
-const KEY_MODIFIERS: Readonly<Record<string, number>> = { alt: 1, control: 2, ctrl: 2, meta: 4, cmd: 4, command: 4, shift: 8 };
+const SHIFT = 8;
+const KEY_MODIFIERS: Readonly<Record<string, number>> = { alt: 1, control: 2, ctrl: 2, meta: 4, cmd: 4, command: 4, shift: SHIFT };
+
+/** The keys that write something other than a letter, as on a US keyboard. */
+const SIGN_KEYS: ReadonlyArray<readonly [alone: string, withShift: string, code: string, keyCode: number]> = [
+  ...[...')!@#$%^&*('].map((sign, digit) => [String(digit), sign, `Digit${digit}`, 48 + digit] as const),
+  [';', ':', 'Semicolon', 186],
+  ['=', '+', 'Equal', 187],
+  [',', '<', 'Comma', 188],
+  ['-', '_', 'Minus', 189],
+  ['.', '>', 'Period', 190],
+  ['/', '?', 'Slash', 191],
+  ['`', '~', 'Backquote', 192],
+  ['[', '{', 'BracketLeft', 219],
+  ['\\', '|', 'Backslash', 220],
+  [']', '}', 'BracketRight', 221],
+  ['\'', '"', 'Quote', 222],
+];
+
+/** The key for one character. One that a US keyboard doesn't have has no number: with a wrong one Chromium takes it for another key. */
+function keyOf(character: string, isShifted: boolean): readonly [key: string, code: string, keyCode: number] {
+  if (/^[a-z]$/i.test(character)) {
+    const upper = character.toUpperCase();
+    return [isShifted ? upper : character, `Key${upper}`, upper.charCodeAt(0)];
+  }
+  const found = SIGN_KEYS.find(([alone, withShift]) => alone === character || withShift === character);
+  if (!found) return [isShifted ? character.toUpperCase() : character, '', 0];
+  const [, withShift, code, keyCode] = found;
+  return [isShifted ? withShift : character, code, keyCode];
+}
+
+interface KeyPress {
+  readonly key: string;
+  readonly code?: string;
+  readonly windowsVirtualKeyCode?: number;
+  readonly modifiers: number;
+  readonly text?: string;
+  readonly unmodifiedText?: string;
+}
 
 /** What Chromium needs to press this key as a person would, e.g. `Enter`, `a` or `Control+Enter`. */
-export function keyPressEvent(spelling: string): Record<string, string | number> {
+export function keyPressEvent(spelling: string): KeyPress {
   const isPlus = spelling.length > 1 && spelling.endsWith('+');
   const parts = isPlus ? spelling.slice(0, -1).split('+') : spelling.split('+');
   const last = isPlus || spelling === '+' ? '+' : parts.pop() ?? spelling;
-  const modifiers = parts.reduce((sum, name) => sum | (KEY_MODIFIERS[name.trim().toLowerCase()] ?? 0), 0);
-  const isShifted = (modifiers & KEY_MODIFIERS['shift']!) !== 0;
+  const named = parts.reduce((sum, name) => sum | (KEY_MODIFIERS[name.trim().toLowerCase()] ?? 0), 0);
+  const functionKey = /^f([1-9]|1[0-2])$/i.exec(last)?.[1];
   const [key, code, keyCode] = NAMED_KEYS[last.toLowerCase()]
-    ?? [isShifted && last.length === 1 ? last.toUpperCase() : last, /^[a-z]$/i.test(last) ? `Key${last.toUpperCase()}` : '', last.length === 1 ? last.toUpperCase().charCodeAt(0) : 0];
+    ?? (functionKey ? [`F${functionKey}`, `F${functionKey}`, 111 + Number(functionKey)] : last.length === 1 ? keyOf(last, (named & SHIFT) !== 0) : [last, '', 0]);
+  // A capital letter, and a sign such as "%", are written with Shift held.
+  const modifiers = named === 0 && (/^[A-Z]$/.test(key) || SIGN_KEYS.some(([, withShift]) => withShift === key)) ? SHIFT : named;
   const text = key === 'Enter' ? '\r' : key.length === 1 ? key : undefined;
   return {
     key,
     ...(code ? { code } : {}),
     ...(keyCode ? { windowsVirtualKeyCode: keyCode } : {}),
     modifiers,
-    ...(text !== undefined && (modifiers & ~8) === 0 ? { text, unmodifiedText: text } : {}),
+    ...(text !== undefined && (modifiers & ~SHIFT) === 0 ? { text, unmodifiedText: text } : {}),
   };
 }
 

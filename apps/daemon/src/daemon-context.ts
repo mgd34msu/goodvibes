@@ -215,6 +215,8 @@ export interface RunningDaemon {
   readonly url: string;
   /** For the browser and the apps on this computer. The same as `url`, unless it listens at an address in the network. */
   readonly localUrl: string;
+  /** Whether a browser on this computer needs neither a code nor the token. */
+  readonly signsInByItself: boolean;
   readonly wsUrl: string;
   readonly token: string;
   readonly dataDir: string;

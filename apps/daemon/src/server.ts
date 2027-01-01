@@ -193,7 +193,7 @@ import { FailedModules, whyMissing } from './module-start-failures.ts';
 import { FinishedTurns } from './conversation-completion.ts';
 import { forgeAddresses } from './forge-addresses.ts';
 import { goBack, leaveEntryToVersionBefore } from './update-rollback.ts';
-import { getReadyForPages } from './http/loopback-uid.ts';
+import { getReadyForPages, isSignInByItselfOn } from './http/loopback-uid.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
 import { CheckpointLists } from './checkpoint-lists.ts';
 import { CutOffWork } from './interrupted-work-resume.ts';
@@ -2487,6 +2487,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       host,
       url: httpUrl,
       localUrl,
+      signsInByItself: isSignInByItselfOn(daemonCtx),
       wsUrl,
       token,
       dataDir,
@@ -2552,7 +2553,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 export { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD } from './boot-rollback.ts';
 export { NewerDataError, untilDataMayBeReadable } from './newer-version-data.ts';
 export { KEEPS_COPY } from './startup-status.ts';
-export { setUpAsInTerminal } from './daemon-cli.ts';
+export { howToSignIn, setUpAsInTerminal } from './daemon-cli.ts';
 export { dropConnection, isOwnName, storeConnection } from './connections.ts';
 export type { LastingPlace } from './persistent-credentials.ts';
 export { withMentionedFiles } from './file-mentions.ts';

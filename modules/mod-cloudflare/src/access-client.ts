@@ -17,12 +17,15 @@ import {
 import type { CloudflareApiClient } from './client.ts';
 import {
   assertCloudflareSlug,
+  assertValidAccessDomain,
   assertValidAccessTeamDomain,
   assertValidHostname,
   cleanString,
   nameNeeded,
+  normalizeAccessDomain,
   normalizeAddress,
   normalizeHostname,
+  shownAccessDomain,
   shownHostname,
 } from './hostnames.ts';
 import { makeOnce, onlyNew, saidBy } from './idempotent-create.ts';
@@ -367,13 +370,13 @@ const makeAccessApp = async (
   input: CloudflareAccessAppInput,
   before: readonly CloudflareAccessAppRecord[],
 ): Promise<CloudflareAccessAppRecord> => {
-  const domain = assertValidHostname(input.domain);
+  const domain = assertValidAccessDomain(input.domain);
   return makeOnce({
-    what: `Access application for ${shownHostname(domain)}`,
+    what: `Access application for ${shownAccessDomain(domain)}`,
     make: () => client.createAccessApplication(accountId, input),
     find: async () => {
       const apps = await client.listAccessApplications(accountId, { domain });
-      return onlyNew(apps.filter((app) => normalizeHostname(app.domain) === domain), before, cleanString(input.name));
+      return onlyNew(apps.filter((app) => normalizeAccessDomain(app.domain) === domain), before, cleanString(input.name));
     },
   });
 };

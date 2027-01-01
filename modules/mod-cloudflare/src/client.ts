@@ -21,13 +21,16 @@ import {
 import { type CloudflareDnsRecordInput, dnsRecordBody, dnsRecordOf, isProxiable, type RawDnsRecord } from './dns-content.ts';
 import {
   assertCloudflareSlug,
+  assertValidAccessDomain,
   assertValidDnsRecordName,
   assertValidHostname,
   assertValidTunnelIngressHostname,
   assertValidWorkerName,
   cleanString,
   nameNeeded,
+  normalizeAccessDomain,
   normalizeHostname,
+  shownAccessDomain,
   shownAddress,
   shownHostname,
 } from './hostnames.ts';
@@ -204,7 +207,7 @@ function accessPolicyBody(input: CloudflareAccessPolicyInput): Record<string, un
 /** An app that moves to another address: its own address in the lists Cloudflare keeps beside `domain` moves with it. */
 function movedAppAddresses(app: RawAccessApp, domain: string): Record<string, unknown> {
   const isOld = (value: unknown): boolean =>
-    typeof value === 'string' && normalizeHostname(value) === normalizeHostname(app.domain);
+    typeof value === 'string' && normalizeAccessDomain(value) === normalizeAccessDomain(app.domain ?? '');
   return {
     ...(Array.isArray(app.self_hosted_domains)
       ? { self_hosted_domains: app.self_hosted_domains.map((entry: unknown) => (isOld(entry) ? domain : entry)) }
@@ -1124,8 +1127,7 @@ export class CloudflareApiClient {
     return {
       id: String(app.id ?? fallback?.id ?? ''),
       name: String(app.name ?? fallback?.name ?? ''),
-      // Behind the name there can be a path.
-      domain: String(app.domain ?? fallback?.domain ?? '').replace(/^[^/]+/, shownHostname),
+      domain: shownAccessDomain(String(app.domain ?? fallback?.domain ?? '')),
       ...(typeof app.aud === 'string' ? { aud: app.aud } : {}),
       ...(typeof app.type === 'string' ? { type: app.type } : {}),
       ...(typeof app.session_duration === 'string' ? { sessionDuration: app.session_duration } : {}),
@@ -1139,9 +1141,9 @@ export class CloudflareApiClient {
   async listAccessApplications(accountId: string, filter?: { readonly domain?: string | undefined }): Promise<CloudflareAccessAppRecord[]> {
     const id = assertCloudflareSlug(accountId, 'accountId');
     const query: Record<string, string> = {};
-    const domain = filter?.domain ? assertValidHostname(filter.domain) : undefined;
+    const domain = filter?.domain ? assertValidAccessDomain(filter.domain) : undefined;
     // An app has the spelling its maker gave it, `müller.example` or `xn--…`, so where there are two Cloudflare isn't asked for one.
-    const hasTwoSpellings = domain !== undefined && domain !== shownHostname(domain);
+    const hasTwoSpellings = domain !== undefined && domain !== shownAccessDomain(domain);
     if (domain && !hasTwoSpellings) query['domain'] = domain;
     const rows = await this.requestPaginated<{
       id?: string;
@@ -1157,7 +1159,7 @@ export class CloudflareApiClient {
       { query },
     );
     const apps = rows.map((app) => this.parseAccessAppRecord(app));
-    return hasTwoSpellings ? apps.filter((app) => normalizeHostname(app.domain) === domain) : apps;
+    return hasTwoSpellings ? apps.filter((app) => normalizeAccessDomain(app.domain) === domain) : apps;
   }
 
   async getAccessApplication(accountId: string, appId: string): Promise<CloudflareAccessAppRecord> {
@@ -1210,8 +1212,10 @@ export class CloudflareApiClient {
     if (name !== undefined && (!name || name.length > 128)) {
       throw nameNeeded('A sign-in at Cloudflare', 128, 'CLOUDFLARE_ACCESS_APP_INVALID');
     }
-    const domain = changes.domain !== undefined ? assertValidHostname(changes.domain) : undefined;
     const app = await this.readRawAccessApplication(accId, aId);
+    // Where it stands already needs no check: Cloudflare knows more places than can be typed here, such as an address in a private network.
+    const sent = changes.domain !== undefined ? normalizeAccessDomain(changes.domain) : undefined;
+    const domain = changes.domain !== undefined && sent !== normalizeAccessDomain(app.domain ?? '') ? assertValidAccessDomain(changes.domain) : sent;
     const updated = await this.request<RawAccessApp>(`/accounts/${accId}/access/apps/${aId}`, {
       method: 'PUT',
       body: {
@@ -1267,7 +1271,7 @@ export class CloudflareApiClient {
 
   async createAccessApplication(accountId: string, input: CloudflareAccessAppInput): Promise<CloudflareAccessAppRecord> {
     const accId = assertCloudflareSlug(accountId, 'accountId');
-    const domain = assertValidHostname(input.domain);
+    const domain = assertValidAccessDomain(input.domain);
     const name = cleanString(input.name);
     if (!name || name.length > 128) {
       throw nameNeeded('A sign-in at Cloudflare', 128, 'CLOUDFLARE_ACCESS_APP_INVALID');
@@ -1305,7 +1309,7 @@ export class CloudflareApiClient {
   ): Promise<CloudflareAccessAppRecord> {
     const accId = assertCloudflareSlug(accountId, 'accountId');
     const aId = assertCloudflareSlug(appId, 'appId');
-    const domain = assertValidHostname(input.domain);
+    const domain = assertValidAccessDomain(input.domain);
     const name = cleanString(input.name);
     if (!name || name.length > 128) {
       throw nameNeeded('A sign-in at Cloudflare', 128, 'CLOUDFLARE_ACCESS_APP_INVALID');

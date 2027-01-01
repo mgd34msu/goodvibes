@@ -97,7 +97,7 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
         id: 'open',
         name: 'open <link>',
         does: 'Open a goodvibes:// link',
-        usage: ['goodvibes open goodvibes://<chat|work|library|personal|places|settings|session/<id>>'],
+        usage: ['goodvibes open goodvibes://<chat|work|library|personal|places|plugins|assistant|profile|settings|session/<id>>'],
       },
     ],
   },

@@ -3,9 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { GoodVibesClient } from '@goodvibes/client-runtime';
-import { createSystemOnePort } from '@goodvibes/judgment';
-import { BrowserController } from '@goodvibes/mod-browser';
-import { ExposureTracker, findLocalCalibrationRecord, gateRegistry, platformDecisionRegistry, UntrustedContentLedger } from '@goodvibes/policy';
+import { findLocalCalibrationRecord, gateRegistry, platformDecisionRegistry } from '@goodvibes/policy';
 import { composedDeliverableReviewBattery } from '@goodvibes/mod-contracts';
 import { startDaemon } from './server.ts';
 
@@ -27,13 +25,11 @@ function startMockSystemOneServer() {
       for (const [key, q] of Object.entries(body.questions)) {
         if (q.type === 'choice' && q.criteria && !Array.isArray(q.criteria)) {
           const opts = Object.keys(q.criteria);
-          const chosen = opts.includes('ready')
-            ? 'ready'
-            : opts.includes('workspace')
-              ? 'workspace'
-              : opts.includes('project')
-                ? 'project'
-                : opts[0]!;
+          const chosen = opts.includes('workspace')
+            ? 'workspace'
+            : opts.includes('project')
+              ? 'project'
+              : opts[0]!;
           const probs: Record<string, number> = {};
           const rest = opts.length > 1 ? 0.05 / (opts.length - 1) : 0;
           for (const o of opts) probs[o] = o === chosen ? 0.95 : rest;
@@ -50,7 +46,6 @@ function startMockSystemOneServer() {
         } else if (
           key.endsWith('is_recurring')
           || key.endsWith('contains_secret')
-          || key.endsWith('contains_injection')
           || key.endsWith('catastrophic')
           || key.endsWith('cardDetails')
           || key.endsWith('secrets')
@@ -110,7 +105,6 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
       'engine.knowledge.content-rank',
       'engine.contracts.deliverable-judge',
       'engine.contracts.group-judge',
-      'engine.browser.page-content',
       'engine.browser.control-identity',
     ]) {
       expect(names.has(required)).toBe(true);
@@ -126,36 +120,12 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
     try {
       await client.connect();
 
-      // Configure loopback System One endpoint & enable domain modules (including mod-browser)
+      // Configure loopback System One endpoint & enable domain modules
       await client.call('settings.set', { key: 'decision.baseUrl', value: `http://127.0.0.1:${sys1.server.port}` });
       await client.call('settings.set', { key: 'decision.model', value: 'local-sys1' });
-      for (const modId of ['mod-payments', 'mod-contracts', 'mod-memory', 'mod-knowledge', 'mod-browser']) {
+      for (const modId of ['mod-payments', 'mod-contracts', 'mod-memory', 'mod-knowledge']) {
         await client.call('modules.setEnabled', { moduleId: modId, enabled: true });
       }
-
-      // Live BrowserController.assessPageSafety + taintLedger recording wired to loopback System One port
-      const browserExposure = new ExposureTracker();
-      const browserLedger = new UntrustedContentLedger();
-      const sys1Port = createSystemOnePort({
-        endpoint: { kind: 'local', baseURL: `http://127.0.0.1:${sys1.server.port}`, apiKey: '', authentication: 'none' },
-        model: 'local-sys1',
-        timeoutMs: 5_000,
-        retry: {},
-      });
-      const browserCtrl = new BrowserController(
-        browserExposure,
-        async () => new Response('<html><head><title>API Docs</title></head><body>GET /v1/models lists models.</body></html>', { status: 200 }),
-        { taintLedger: browserLedger, judgmentPort: () => sys1Port },
-      );
-      const openedPage = await browserCtrl.open('https://docs.example.com/api', 's_browser_test');
-      expect(browserExposure.isExposed('s_browser_test')).toBe(true);
-      const [readPage] = browserLedger.getSources('s_browser_test');
-      expect(readPage?.surface).toBe('browser');
-      expect(readPage?.origin).toContain('https://docs.example.com');
-      const safety = await browserCtrl.assessPageSafety(openedPage.pageId);
-      expect(safety.evaluatedBy).toBe('system-one');
-      expect(safety.containsInjection).toBe(false);
-      expect(safety.pageState).toBe('ready');
 
       // Live System One domain RPCs (proving domain batteries are wired into live runtime paths!)
       const judged = await client.call<{ evaluatedBy: string; satisfied: boolean }>('contracts.judgeDeliverable', {

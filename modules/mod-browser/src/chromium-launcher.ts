@@ -818,11 +818,6 @@ export class ManagedChromiumManager {
     return this.statusState.running ? this.internalCdpBaseUrl : undefined;
   }
 
-  /** Internal-only loopback pinning proxy port for BrowserController; never exposed over public RPCs. */
-  getInternalPinningProxyPort(): number | undefined {
-    return this.statusState.running ? this.pinningProxy?.port : undefined;
-  }
-
   /** Internal-only CDP endpoints for internal callers; never exposed over public RPCs. */
   getInternalEndpoints(): {
     readonly cdpBaseUrl?: string | undefined;

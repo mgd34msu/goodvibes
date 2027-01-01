@@ -418,12 +418,6 @@ export interface BrowserRefActionInput {
   readonly deltaY?: number | undefined;
 }
 
-export interface BrowserFailureRemediationResult {
-  readonly evaluatedBy: 'system-one' | 'heuristic';
-  readonly remediation: 'wait_and_resnapshot' | 'scroll_into_view' | 'ask_owner' | 'abort';
-  readonly reason: string;
-}
-
 export const MAX_REDIRECTS = 5;
 
 export interface BrowserTaintLedgerPort {

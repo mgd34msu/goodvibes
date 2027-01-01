@@ -24,10 +24,8 @@ import {
 import {
   actRefInternalImpl,
   answerPageBoxImpl,
-  assessPageSafetyImpl,
   clickInternalImpl,
   openPageBoxImpl,
-  remediateFailureImpl,
   snapshotControlsInternalImpl,
   typeImpl,
   type OrderPress,
@@ -74,7 +72,6 @@ import {
 import type { SavedTexts } from './saved-credentials.ts';
 import type { BrowserControlSnapshot, BrowserPageControlSnapshot } from './snapshot.ts';
 import type {
-  BrowserFailureRemediationResult,
   BrowserFetchLike,
   BrowserPageSession,
   BrowserRefActionInput,
@@ -1118,20 +1115,6 @@ export class BrowserController {
   /** What the agent is told of the page besides its content, as sentences. */
   notesOf(pageId: string, readerSessionId?: string): readonly string[] {
     return describeBlockedConnections(this.getHost(), pageId, readerSessionId);
-  }
-
-  async remediateFailure(
-    pageId: string,
-    errorMessage: string,
-  ): Promise<BrowserFailureRemediationResult> {
-    return remediateFailureImpl(this.getHost(), pageId, errorMessage);
-  }
-
-  async assessPageSafety(
-    pageId: string,
-    signal?: AbortSignal,
-  ): Promise<{ readonly pageId: string; readonly evaluatedBy: 'system-one' | 'heuristic'; readonly containsInjection: boolean; readonly pageState: string }> {
-    return assessPageSafetyImpl(this.getHost(), pageId, signal);
   }
 
   private requireCdp(pageId: string): { page: BrowserPageSession; cdp: CdpSessionClient } {

@@ -4765,8 +4765,6 @@ describe('origin and transport security', () => {
         ['payments.checkSpendCap', { profileId: 'pay_1', amountUsd: 10 }],
         ['browser.open', { url: 'https://example.test' }],
         ['browser.snapshotControls', { pageId: 'page_1' }],
-        ['browser.assessSafety', { pageId: 'page_1' }],
-        ['browser.remediateFailure', { pageId: 'page_1', errorMessage: 'timeout' }],
         ['browser.list', {}],
         ['browser.close', { pageId: 'page_1' }],
         ['email.diagnoseRefusal', { responseLine: '550 5.7.1 Relaying denied' }],

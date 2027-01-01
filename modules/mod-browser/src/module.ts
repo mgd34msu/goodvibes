@@ -106,7 +106,7 @@ export function createBrowserModule(
       name: 'Browser Automation',
       version: '4.7.1',
       kind: 'tool-pack',
-      description: 'Managed Chromium, CDP/ref DOM control engine, CardFieldGuard secret containment, failure remediation, and browser history readers',
+      description: 'Managed Chromium, CDP/ref DOM control engine, CardFieldGuard secret containment, and browser history readers',
       capabilities: [
         'browser.launch',
         'browser.status',
@@ -120,8 +120,6 @@ export function createBrowserModule(
         'browser.screenshot',
         'browser.evaluate',
         'browser.cookies',
-        'browser.assessSafety',
-        'browser.remediateFailure',
         'browser.history.profiles',
         'browser.history.read',
         'browser.list',
@@ -397,30 +395,6 @@ export function createBrowserModule(
           const sid = chats.ofCall(p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.cookies(p.pageId, sid);
-        },
-      });
-      ctx.registerRpc({
-        method: 'browser.assessSafety',
-        riskClass: 'admin',
-        description: 'Assess an open browser page for prompt injection and login/CAPTCHA walls',
-        inputSchema: z.object({ pageId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
-        handler: async (p) => {
-          const ctrl = assertActive();
-          const sid = chats.ofCall(p.sessionId);
-          if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
-          return ctrl.assessPageSafety(p.pageId);
-        },
-      });
-      ctx.registerRpc({
-        method: 'browser.remediateFailure',
-        riskClass: 'admin',
-        description: 'Classify a browser DOM/navigation failure into a concrete recovery strategy',
-        inputSchema: z.object({ pageId: z.string().min(1), errorMessage: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
-        handler: async (p) => {
-          const ctrl = assertActive();
-          const sid = chats.ofCall(p.sessionId);
-          if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
-          return ctrl.remediateFailure(p.pageId, p.errorMessage);
         },
       });
       ctx.registerRpc({

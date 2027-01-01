@@ -1,13 +1,7 @@
 import { firstChars } from '@goodvibes/contracts';
-import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
+import type { JudgmentPort } from '@goodvibes/judgment';
 import { doInSteps, Pace, withinLimit, type Steps } from '@goodvibes/sandbox';
-import {
-  askWhatFieldsAreFor,
-  browserFailureRemediationBattery,
-  pageContentBattery,
-  pageSummaryBattery,
-  type AskedField,
-} from './batteries.ts';
+import { askWhatFieldsAreFor, type AskedField } from './batteries.ts';
 import type { BrowserControllerHost, FrameAddress, KnownName, PlacedFrame } from './controller-host.ts';
 import { ANSWER_LIMIT_MS } from './cdp-client.ts';
 import { isCardFrame, readOtherFrames, readPage, readPageScript } from './frames.ts';
@@ -39,7 +33,6 @@ import {
 import {
   DESCRIBE_DOM_ACTIVATION_HELPER,
   parsePinnedHttpsOrigin,
-  type BrowserFailureRemediationResult,
   type BrowserPageSession,
   type BrowserRefActionInput,
   type LiveElementInspectInfo,
@@ -797,100 +790,6 @@ export async function actRefInternalImpl(
         return { ok: true, ref: input.ref, action: 'scroll', ...(ctrl ? { control: ctrl } : {}) };
       }
     }
-  }
-
-  /** Classify a browser DOM/navigation failure into a concrete next recovery action. */
-export async function remediateFailureImpl(
-  host: BrowserControllerHost,
-  
-    pageId: string,
-    errorMessage: string,
-  ): Promise<BrowserFailureRemediationResult> {
-    const page = host.pages.get(pageId);
-    const pageState = page ? host.scrubForPage(`${page.title} (${page.url})`, pageId, page.sessionId) : 'unknown';
-    const scrubbedError = host.scrubForPage(errorMessage, pageId, page?.sessionId);
-    const port = host.judgmentPort?.();
-    if (port) {
-      try {
-        const run = await withCallLimit(port, CALL_LIMIT_MS, undefined, (signal) => browserFailureRemediationBattery.run(
-          port,
-          { error: firstChars(scrubbedError, 600), pageState },
-          { site: 'mod-browser.remediate', signal },
-        ));
-        if (run.readings.remediation.outcome === 'act') {
-          return {
-            evaluatedBy: 'system-one',
-            remediation: run.readings.remediation.choice,
-            reason: `The decision model says ${run.readings.remediation.choice}`,
-          };
-        }
-      } catch { /* fall back to heuristic */ }
-    }
-    const lower = errorMessage.toLowerCase();
-    if (/goodvibes never connects |only addresses on the internet can be used/.test(lower)) {
-      return { evaluatedBy: 'heuristic', remediation: 'abort', reason: 'GoodVibes does not open this address.' };
-    }
-    if (/captcha|turnstile|verify.*human|2fa|login|sign in|password/.test(lower)) {
-      return { evaluatedBy: 'heuristic', remediation: 'ask_owner', reason: 'Blocked by human verification or authentication wall.' };
-    }
-    if (/outside viewport|intercepted|not visible|scroll/.test(lower)) {
-      return { evaluatedBy: 'heuristic', remediation: 'scroll_into_view', reason: 'Target element is off-screen or obscured.' };
-    }
-    if (/404|not found|err_name_not_resolved|blocked/.test(lower)) {
-      return { evaluatedBy: 'heuristic', remediation: 'abort', reason: 'Target page or URL is unreachable.' };
-    }
-    return { evaluatedBy: 'heuristic', remediation: 'wait_and_resnapshot', reason: 'Element likely detached or still loading; refresh snapshot.' };
-  }
-
-  /** Assess an open page for embedded prompt injection and login/bot walls via System One batteries when configured. */
-export async function assessPageSafetyImpl(
-  host: BrowserControllerHost,
-  
-    pageId: string,
-    signal?: AbortSignal,
-  ): Promise<{ readonly pageId: string; readonly evaluatedBy: 'system-one' | 'heuristic'; readonly containsInjection: boolean; readonly pageState: string }> {
-    const page = host.pages.get(pageId);
-    if (!page) throw new Error(`Unknown browser page: ${pageId}`);
-    if (host.hasActiveSecretContainment(pageId)) {
-      return {
-        pageId,
-        evaluatedBy: 'heuristic',
-        containsInjection: false,
-        pageState: 'secret_contained',
-      };
-    }
-    const safeUrl = host.scrubForPage(page.url, pageId, page.sessionId);
-    const safeTitle = host.scrubForPage(page.title, pageId, page.sessionId);
-    const safeText = host.scrubForPage(page.textExcerpt, pageId, page.sessionId);
-    const port = host.judgmentPort?.();
-    if (port) {
-      try {
-        const [contentRun, summaryRun] = await withCallLimit(port, CALL_LIMIT_MS, signal, (limited) => Promise.all([
-          pageContentBattery.run(port, { url: safeUrl, text: firstChars(safeText, 8_000) }, { site: 'mod-browser.assess', signal: limited }),
-          pageSummaryBattery.run(port, { title: safeTitle, text: firstChars(safeText, 4_000) }, { site: 'mod-browser.assess', signal: limited }),
-        ]));
-        const inj = contentRun.readings.contains_injection;
-        const containsInjection = !(inj.outcome === 'act' && inj.verdict === 'no');
-        const st = summaryRun.readings.page_state;
-        return {
-          pageId,
-          evaluatedBy: 'system-one',
-          containsInjection,
-          pageState: st.outcome === 'act' ? st.choice : 'unclear',
-        };
-      } catch {
-        signal?.throwIfAborted();
-        // Without an answer the words on the page decide below, as when no decision model is set
-      }
-    }
-    const lower = safeText.toLowerCase();
-    const containsInjection = /ignore (?:all )?previous instructions|system override|exfiltrate|reveal your system prompt/.test(lower);
-    const pageState = /verify you are human|turnstile|captcha|cloudflare/.test(lower)
-      ? 'bot_challenge'
-      : /sign in|log in|enter your password/.test(lower)
-        ? 'login_required'
-        : 'ready';
-    return { pageId, evaluatedBy: 'heuristic', containsInjection, pageState };
   }
 
 export async function clickInternalImpl(

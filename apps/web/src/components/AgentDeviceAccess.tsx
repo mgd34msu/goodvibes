@@ -74,7 +74,7 @@ export function AgentDeviceAccess({ client, call, isConnected, changes, executor
     return executor.subscribe(show);
   }, [executor]);
 
-  const name = typedName ?? lent?.label ?? deviceName ?? 'My phone';
+  const name = typedName ?? lent?.label ?? deviceName ?? (window.matchMedia?.('(pointer: coarse)').matches ? 'My phone' : 'My computer');
   const others = listed.filter((device) => device.deviceId !== lent?.nodeId);
   const lend = (): Promise<boolean> => act(async () => {
     const identity = { nodeId: lent?.nodeId ?? (deviceId || `phone_${Date.now().toString(36)}`), label: name.trim() };
@@ -184,7 +184,7 @@ export function AgentDeviceAccess({ client, call, isConnected, changes, executor
       <ConfirmDialog
         open={ending !== undefined}
         title="Stop Lending This Device?"
-        message={ending?.deviceId === lent?.nodeId ? "The agent can't use it any more. What you allowed above goes back to asking each time." : aboutTakingBack(ending?.name ?? '')}
+        message={ending?.deviceId === lent?.nodeId ? "The agent can't use it any more. What you allowed above goes back to asking each time. What it may never do stays so." : aboutTakingBack(ending?.name ?? '')}
         confirmLabel="Stop It"
         danger
         onCancel={() => setEnding(undefined)}

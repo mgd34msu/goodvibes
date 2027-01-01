@@ -25,6 +25,8 @@ export interface ExternalProgramOptions {
   } | undefined;
   readonly extraRoBinds?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
+  /** It is to start GoodVibes' own program as Bun, such as for an MCP server. That can lie in a folder that is closed otherwise. */
+  readonly startsOwnProgram?: boolean | undefined;
   readonly stdin?: 'pipe' | 'ignore' | undefined;
   /** GoodVibes' data: where running programs are recorded, so that the next daemon start can stop ones left behind. */
   readonly stateDir?: string | undefined;
@@ -123,7 +125,10 @@ export function spawnExternalProgram(
       ...(roots?.primaryReadOnly ? { readOnlyCwd: true } : {}),
       extraRoBinds: [...new Set([...reads.filter(isOther), ...(roots?.roRoots ?? [])])],
       extraRwBinds: [...new Set([...writes.filter(isOther), ...(roots?.rwRoots ?? [])])],
-      ownProfile: { reads: reads.filter(isInHarnessProfile), writes: writes.filter(isInHarnessProfile) },
+      ownProfile: {
+        reads: [...reads.filter(isInHarnessProfile), ...(options.startsOwnProgram ? [process.execPath] : [])],
+        writes: writes.filter(isInHarnessProfile),
+      },
     });
   } else {
     handle = spawnContained(argv, {

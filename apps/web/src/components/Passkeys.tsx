@@ -93,7 +93,7 @@ export function Passkeys({ client, call, isConnected, changes, isPaired, mayChoo
     setLabel(emptied(label));
     show((all) => [made, ...all.filter(({ credentialId }) => credentialId !== made.credentialId)]);
     if (shownOwn.current === own && made.deviceId === undefined) setMayAsk(true);
-    return `The passkey "${made.label}" is made.`;
+    return `The passkey "${made.label}" is made.${mayChoose && when === 'off' && isRead(readings['when']) ? ' It isn\'t asked for until you choose when under "Ask for it".' : ''}`;
   });
   const remove = (passkey: Passkey): Promise<boolean> => act(async () => {
     const { said } = await own.change(() => removePasskey(call, passkey), ({ wasThere }): { passkeys?: number } => (wasThere ? { passkeys: 1 } : {}));
@@ -104,7 +104,11 @@ export function Passkeys({ client, call, isConnected, changes, isPaired, mayChoo
   return (
     <div className="gv-card" data-testid="passkeys">
       <strong className="gv-row"><Fingerprint size={13} /> Passkeys</strong>
-      <div className="gv-muted" style={SMALL}>{PASSKEY_WORDS.about}</div>
+      <div className="gv-muted" style={SMALL}>
+        {when === 'off'
+          ? PASSKEY_WORDS.about
+          : `${when === 'relay' ? 'A device that is connected through the relay' : 'Another device'} can only change something here after you have confirmed it with your finger, your face or the PIN of that device.`}
+      </div>
       {mayChoose && (
         <Field label="Ask for it">
           <select

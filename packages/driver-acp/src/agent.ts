@@ -15,7 +15,7 @@ import {
   PERMISSION_OPTIONS,
   type AcpPermissionOption,
 } from './protocol.ts';
-import { firstChars, unrefTimer } from '@goodvibes/contracts';
+import { firstChars } from '@goodvibes/contracts';
 
 /**
  * Full bidirectional ACP Agent / Server host (`goodvibes acp`):
@@ -24,14 +24,17 @@ import { firstChars, unrefTimer } from '@goodvibes/contracts';
  * - Enforces single-flight prompt per session & tracks `submitting` cancel race cleanly
  * - Streams `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, and `tool_call_update`
  * - Supports bidirectional server -> client `session/request_permission` requests correlated by JSON-RPC `id`
- *   with timeout/disconnect fail-closed to `{ approved: false, scope: 'once' }`
+ *   that wait until they are answered, taken back or the client is gone
  * - Maps prompt outcomes honestly (`completed` -> `end_turn`, `cancelled` -> `cancelled`, `failed` -> JSON-RPC error).
  */
+
+/** What a tool does, in the words of the protocol. */
+export type AcpToolKind = 'read' | 'edit' | 'delete' | 'move' | 'search' | 'execute' | 'think' | 'fetch' | 'other';
 
 export interface AcpHostToolUpdate {
   readonly callId: string;
   readonly title: string;
-  readonly kind?: string | undefined;
+  readonly kind?: AcpToolKind | undefined;
   readonly status: 'pending' | 'in_progress' | 'completed' | 'failed';
   readonly error?: string | undefined;
   readonly isStart?: boolean | undefined;
@@ -53,13 +56,13 @@ export interface AcpHostPermissionRequest {
   readonly sessionId: string;
   readonly toolCallId: string;
   readonly title: string;
-  readonly kind?: string | undefined;
+  readonly kind?: AcpToolKind | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
   readonly changes?: readonly AcpHostFileChange[] | undefined;
   readonly options?: readonly AcpPermissionOption[] | undefined;
   /** The answers that work for this card; only those are offered to the editor. */
   readonly scopes?: readonly ApprovalScope[] | undefined;
-  readonly timeoutMs?: number | undefined;
+  /** Takes the question back from the editor. Without it, the question waits for as long as the reply does. */
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -69,6 +72,9 @@ export interface AcpHostPermissionAnswer {
   /** The option the editor picked. */
   readonly optionId?: string | undefined;
 }
+
+/** Nothing when nobody answered: the question was taken back, the editor is gone, or it can't show the question. */
+type AskEditor = (req: AcpHostPermissionRequest) => Promise<AcpHostPermissionAnswer | undefined>;
 
 export type AcpPromptOutcome =
   | void
@@ -94,7 +100,7 @@ export interface AcpHostTurnHandler {
     onToolUpdate?: (update: AcpHostToolUpdate) => void,
     extra?: {
       readonly onThinkingDelta?: ((text: string) => void) | undefined;
-      readonly requestPermission?: ((req: AcpHostPermissionRequest) => Promise<AcpHostPermissionAnswer>) | undefined;
+      readonly requestPermission?: AskEditor | undefined;
       readonly signal?: AbortSignal | undefined;
     },
   ): Promise<AcpPromptOutcome>;
@@ -102,14 +108,13 @@ export interface AcpHostTurnHandler {
 
 export interface AcpStdioHostHandle {
   handleLine(raw: string): Promise<void>;
-  requestPermission(req: AcpHostPermissionRequest): Promise<AcpHostPermissionAnswer>;
+  readonly requestPermission: AskEditor;
   dispose(): Promise<void>;
 }
 
 interface PendingClientResponse {
   readonly resolve: (result: unknown) => void;
   readonly reject: (err: Error) => void;
-  readonly timer?: ReturnType<typeof setTimeout> | undefined;
 }
 
 interface ActivePromptState {
@@ -336,10 +341,7 @@ function parseSessionMcpServers(
 
 export function createAcpStdioHost(
   handler: AcpHostTurnHandler,
-  io: {
-    readonly writeLine: (line: string) => void;
-    readonly permissionTimeoutMs?: number | undefined;
-  },
+  io: { readonly writeLine: (line: string) => void },
 ): AcpStdioHostHandle {
   const send = (obj: Record<string, unknown>): void => {
     if (disposed) return;
@@ -352,12 +354,10 @@ export function createAcpStdioHost(
   const pendingClientResponses = new Map<string, PendingClientResponse>();
   const activePrompts = new Map<string, ActivePromptState>();
   const knownSessions = new Set<string>();
-  const defaultPermissionTimeoutMs = Math.max(1_000, io.permissionTimeoutMs ?? 120_000);
 
   const requestClient = (
     method: string,
     params: Record<string, unknown>,
-    timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<unknown> => {
     if (disposed) {
@@ -371,18 +371,12 @@ export function createAcpStdioHost(
       const cleanup = (): void => {
         signal?.removeEventListener('abort', onAbort);
       };
-      const timer = setTimeout(() => {
-        if (pendingClientResponses.delete(id)) {
-          cleanup();
-          reject(new Error(`ACP client request "${method}" timed out after ${timeoutMs}ms`));
-        }
-      }, timeoutMs);
-      unrefTimer(timer);
       const onAbort = (): void => {
         if (pendingClientResponses.delete(id)) {
-          clearTimeout(timer);
           cleanup();
           reject(new Error(`ACP client request "${method}" aborted`));
+          // An editor that knows this takes the question off its screen. The others leave a notice with "$/" aside.
+          try { send({ jsonrpc: '2.0', method: '$/cancel_request', params: { requestId: id } }); } catch { /* it is gone */ }
         }
       };
       signal?.addEventListener('abort', onAbort, { once: true });
@@ -395,13 +389,11 @@ export function createAcpStdioHost(
           cleanup();
           reject(err);
         },
-        timer,
       });
       try {
         send({ jsonrpc: '2.0', id, method, params });
       } catch (err) {
         if (pendingClientResponses.delete(id)) {
-          clearTimeout(timer);
           cleanup();
           reject(err instanceof Error ? err : new Error(String(err)));
         }
@@ -409,9 +401,7 @@ export function createAcpStdioHost(
     });
   };
 
-  const requestPermission = async (
-    req: AcpHostPermissionRequest,
-  ): Promise<AcpHostPermissionAnswer> => {
+  const requestPermission: AskEditor = async (req) => {
     const offered = req.scopes;
     // The editor knows one lasting answer: it stands for the widest one kept for this session.
     const lasting = offered?.find((s) => s !== 'once');
@@ -436,7 +426,6 @@ export function createAcpStdioHost(
           },
           options,
         },
-        req.timeoutMs ?? defaultPermissionTimeoutMs,
         req.signal,
       );
       const answer = mapPermissionOutcome(result, options);
@@ -448,8 +437,7 @@ export function createAcpStdioHost(
         ...(optionId !== undefined ? { optionId } : {}),
       };
     } catch {
-      // Fail closed on timeout, cancel, or client disconnect
-      return { approved: false, scope: 'once' };
+      return undefined;
     }
   };
 
@@ -479,7 +467,6 @@ export function createAcpStdioHost(
         const pending = pendingClientResponses.get(key);
         if (pending) {
           pendingClientResponses.delete(key);
-          if (pending.timer) clearTimeout(pending.timer);
           const errObj = asRecord(msg['error']);
           if (errObj) {
             pending.reject(new Error(String(errObj['message'] ?? 'ACP client returned error')));
@@ -792,10 +779,7 @@ export function createAcpStdioHost(
     async dispose(): Promise<void> {
       if (disposed) return;
       disposed = true;
-      for (const pending of pendingClientResponses.values()) {
-        if (pending.timer) clearTimeout(pending.timer);
-        pending.reject(new Error('ACP host disposed'));
-      }
+      for (const pending of pendingClientResponses.values()) pending.reject(new Error('ACP host disposed'));
       pendingClientResponses.clear();
 
       for (const [sid, active] of activePrompts.entries()) {

@@ -87,6 +87,7 @@ export class BroughtServers {
     const attached = this.list.generation === 'v2' ? await this.attached.open(specs, signal) : [];
     signal.throwIfAborted();
     this.attachedNames = [...this.attachedNames, ...attached];
+    for (const name of attached) this.list.failures?.delete(name);
     this.noteMissing(specs, attached);
     if (this.attachedNames.length > 0) {
       this.problem = undefined;
@@ -114,7 +115,7 @@ export class BroughtServers {
     await this.reach(gateway, signal);
     if (this.problem !== undefined) return;
     const states = await listServers(this.list, signal);
-    const gone = [...there].filter(([name, { port }]) => port !== gateway.port || (states.get(name) ?? 'failed') === 'failed');
+    const gone = [...there].filter(([name, { port }]) => port !== gateway.port || (states.get(name)?.status ?? 'failed') === 'failed');
     signal.throwIfAborted();
     if (gone.length > 0) await this.give(gateway, gone.map(([name]) => name));
   }

@@ -16,9 +16,13 @@ import { Passkeys } from './Passkeys.tsx';
 import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 import { ThisDevice } from './ThisDevice.tsx';
 
-/** Which of the paired devices this browser is. The one it was paired as counts also where the list can't be read. */
-export function deviceOfBrowser({ devices, reading }: Pick<PairedDeviceList, 'devices' | 'reading'>, savedId: string): string {
-  return !isRead(reading) || devices.some(({ id }) => id === savedId) ? savedId : devices[0]?.id ?? '';
+/**
+ * Which of the paired devices this browser is, or empty. The one it was paired as counts also where the list can't be read.
+ * A browser that signed in without pairing, as on the computer itself, is none of them until the person says so.
+ */
+export function deviceOfBrowser({ devices, isOnlyOwn, reading }: Pick<PairedDeviceList, 'devices' | 'isOnlyOwn' | 'reading'>, savedId: string): string {
+  if (!isRead(reading)) return savedId;
+  return devices.find(({ id }) => isOnlyOwn || id === savedId)?.id ?? '';
 }
 
 export function PhoneNodeView({ client, call, isConnected, changes, passkeyChanges, executor, isPrimaryHost, onNotify }: ScreenPart & {

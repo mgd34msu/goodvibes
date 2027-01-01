@@ -26,6 +26,10 @@ function normalizePushScopeString(raw: string): string | null {
   return trimmed.toLowerCase();
 }
 
+/** The scope a computer has behind a relay, which is what `resolvePushHostScope` says of a client that is connected through it. */
+export const relayScope = (relay: { readonly relayUrl: string; readonly rendezvousId: string }): string =>
+  `relay:${relay.relayUrl}:${relay.rendezvousId}`.toLowerCase();
+
 /**
  * Derive a stable storage scope key for a daemon host/origin (or relay route) so push device IDs
  * and last-registered endpoints never collide across cluster peers. Returns `null` when no route

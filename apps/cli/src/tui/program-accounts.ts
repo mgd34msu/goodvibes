@@ -4,6 +4,7 @@
  */
 import {
   ACCOUNT_RESET_NOTE,
+  AGENT_REMOVE_NOTE,
   accountSavedLine,
   addPublicAgent,
   addTypedAgent,
@@ -12,6 +13,7 @@ import {
   followProgramSetup,
   followProgramSignIn,
   lastProgramModels,
+  loadAddedAgents,
   loadProgramAccount,
   loadProgramAccounts,
   loadProgramSetups,
@@ -105,6 +107,8 @@ export interface ProgramAccountsScreen extends Pages<AccountPage, AccountsVisit>
   /** The ids of those whose end is waited for. */
   readonly signIns: Set<string>;
   agents?: readonly PublicAgent[] | undefined;
+  /** The ids of the ACP agents that can be removed. */
+  added?: ReadonlySet<string> | undefined;
   /** The program that is selected as soon as the list is there. */
   wanted?: string | undefined;
 }
@@ -230,6 +234,12 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
   /** What a page shows besides the settings of the programs. */
   private readPage(page: AccountPage): void {
     if (page.at === 'account') {
+      if (page.account.acpAgentId) {
+        this.load(loadAddedAgents(this.call).then((added) => {
+          this.screen.added = added;
+          if (!this.isOver()) this.renderNow();
+        }));
+      }
       if (this.accounts.find((account) => sameProgram(account, page.account))?.isOn) {
         void this.readStatus(page.account).catch(() => {});
         void this.readLimits(page.account).catch(() => {});
@@ -357,6 +367,15 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
       this.say(doneNotice('Added. Sign in next, or change its settings first.'));
     });
   }
+
+  removeAgent({ name }: ProgramAccountSettings, id: string): void {
+    const back = this.backFromHere();
+    this.attempt(async () => {
+      await this.call('acp.agents.remove', { id });
+      await this.read();
+      back();
+    }, `Removed ${name}.`);
+  }
 }
 
 // --- What each page shows ----------------------------------------------------------------------------
@@ -420,6 +439,7 @@ function fieldEditor(account: ProgramAccountSettings, field: AccountField, befor
 
 function accountView(tui: TuiSessionState, screen: ProgramAccountsScreen, account: ProgramAccountSettings): View {
   const key = keyOf(account);
+  const { acpAgentId } = account;
   const status = screen.statuses.get(key);
   const limits = screen.limits.get(key) ?? [];
   const { projectId } = getActiveSession(tui);
@@ -484,6 +504,16 @@ function accountView(tui: TuiSessionState, screen: ProgramAccountsScreen, accoun
       { id: 'variables', label: 'Environment variables…', right: String(account.variables.length), run: (visit) => visit.open({ at: 'variables', account }) },
       ...(account.isOn ? [{ id: 'models', label: 'Models…', run: (visit: AccountsVisit) => visit.open({ at: 'models', account }) }] : []),
       { id: 'reset', label: 'Reset to defaults…', isDanger: true, run: (visit) => visit.open({ at: 'reset', account }) },
+      ...(acpAgentId && screen.added?.has(acpAgentId)
+        ? [{
+            id: 'remove',
+            label: 'Remove',
+            detail: AGENT_REMOVE_NOTE,
+            isDanger: true,
+            decides: true,
+            run: (visit: AccountsVisit) => visit.removeAgent(account, acpAgentId),
+          }]
+        : []),
     ],
   };
 }

@@ -41,6 +41,15 @@ export async function loadPublicAgents(call: ProgramRpcCall): Promise<readonly P
   return agents;
 }
 
+/** The ids of the agents that were added here. Those GoodVibes brings along can't be removed. */
+export async function loadAddedAgents(call: ProgramRpcCall): Promise<ReadonlySet<string>> {
+  const { agents } = await call('acp.agents.list', {}) as { agents: ReadonlyArray<{ readonly id: string; readonly source: string }> };
+  return new Set(agents.filter(({ source }) => source !== 'first-party').map(({ id }) => id));
+}
+
+/** Stands with the button that removes an added agent. */
+export const AGENT_REMOVE_NOTE = 'Its settings and stored keys go too';
+
 /** Returns the id the agent is added under. */
 export async function addPublicAgent(call: ProgramRpcCall, id: string): Promise<string> {
   await call('acp.agents.install', { registryUrl: PUBLIC_AGENTS_URL, agentId: id });

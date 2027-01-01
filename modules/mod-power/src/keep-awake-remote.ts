@@ -53,7 +53,11 @@ export function keepAwakeUnsupportedNote(platform: string): string {
   return `GoodVibes can't keep this computer awake (${platform}), so it can still go to sleep.`;
 }
 
-/** Note when keep-awake toggle applied in memory but failed to persist. */
+/** Note when it is set to stay awake, or was kept awake for a while, in the mode that never does it. */
+export const KEEP_AWAKE_NEVER_CHOSEN =
+  'It can still go to sleep, because "Never" is chosen for when GoodVibes keeps it awake.';
+
+/** Note when a change counts now but could not be stored. */
 export const KEEP_AWAKE_NOT_SAVED =
   'This could not be saved. When GoodVibes starts again, it is as it was before.';
 
@@ -63,7 +67,7 @@ export const KEEP_AWAKE_REQUEST_NOT_APPLIED =
 
 /** Note when sleep inhibition is paused due to battery power policy. */
 export const BATTERY_POLICY_BLOCK_NOTE =
-  'Paused while this computer runs on battery.';
+  'It runs on battery, so it can still go to sleep. On mains power it is kept awake.';
 
 /** Derive canonical keep-awake condition from view state. */
 export function keepAwakeCondition(
@@ -315,6 +319,8 @@ export interface KeepAwakePolicyEvaluationInput {
   readonly workReasons: readonly string[];
   readonly leases: readonly KeepAwakeLease[];
   readonly ownerKeepAwakeEnabled: boolean;
+  /** Whether another device can open GoodVibes here right now. */
+  readonly isRemoteAccessOn?: boolean | undefined;
 }
 
 export interface KeepAwakePolicyEvaluation {
@@ -335,8 +341,8 @@ export interface KeepAwakePolicyEvaluation {
  * - `'off'`: Disables all OS sleep inhibition (both automatic work & keep-awake).
  * - `'while-active'`: Inhibits while work signals are active (`inhibitWhileWorking`),
  *   or while any manual/remote lease or owner keep-awake toggle is active.
- * - `'always-while-remote-enabled'`: Inhibits whenever `remoteEnabled` is true
- *   (keeping the host reachable remotely even when idle), plus active work/leases.
+ * - `'always-while-remote-enabled'`: Inhibits as long as remote access is on, or `remoteEnabled`
+ *   says so (keeping the host reachable remotely even when idle), plus active work/leases.
  * - `'manual'`: Ignores automatic work signals; inhibits ONLY for explicit manual
  *   leases or the owner keep-awake toggle.
  *
@@ -372,7 +378,7 @@ export function evaluateKeepAwakeDemand(
   if (ownerKeepAwakeEnabled) {
     keepAwakeReasons.push('it is set to stay awake');
   }
-  if (mode === 'always-while-remote-enabled' && policy.remoteEnabled) {
+  if (mode === 'always-while-remote-enabled' && (policy.remoteEnabled || input.isRemoteAccessOn === true)) {
     keepAwakeReasons.push('remote access is on');
   }
   for (const lease of leases) {

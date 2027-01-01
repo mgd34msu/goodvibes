@@ -12,6 +12,7 @@ import type { Notify } from '../lib/use-client-calls.ts';
 import { PageUpdateNotice } from './PageUpdateNotice.tsx';
 import { ToastSpacer } from './ToastSpacer.tsx';
 import { RejectedEntries } from './RejectedEntries.tsx';
+import { loadSignIn } from './RelayPairForm.tsx';
 import { UnsavedTextWarning } from './UnsavedTextWarning.tsx';
 
 /** What takes long, each with a control that ends it. Without a connection the page says so by itself. */
@@ -66,6 +67,7 @@ export function DeferredStartup({ client, computer, store, isConnected, onNotify
   useBegunCommits(client, computer, onNotify);
   useEffect(() => {
     void loadAhead(loadRelayParts);
+    void loadAhead(loadSignIn);
     // What is typed right after /new is meant for the new chat, so that can't wait for its code
     void loadAhead(() => import('../app/commands-and-palette.ts'));
   }, []);

@@ -509,10 +509,12 @@ const SENSITIVE_FILES: readonly string[] = [
 ];
 const NAME_ENDS = '(?:$|[\\s"\';|&><)`*?[\\]{}])';
 const SENSITIVE_PATH_RE = new RegExp(
-  `(?:^|[\\s/"'=<>(\`;|&:])(?:(?:${SENSITIVE_FOLDERS.join('|')})(?:/|${NAME_ENDS})|(?:${SENSITIVE_FILES.join('|')})${NAME_ENDS}|\\.git/hooks/)`
+  `(?:^|[\\s/"'=<>(\`;|&:])(?:(?:${SENSITIVE_FOLDERS.join('|')})(?:/|${NAME_ENDS})|(?:${SENSITIVE_FILES.join('|')})${NAME_ENDS})`
   + `|\\.(?:pem|key|p12|pfx|gvbackup)${NAME_ENDS}`,
   'i',
 );
+/** What is in there holds no passwords, but Git runs it by itself. */
+const IN_GIT_HOOKS_RE = /(?:^|[\s/"'=<>(`;|&:])\.git[\\/]hooks[\\/]/i;
 
 const SAFE_READ_ONLY_CMD_RE = /^(?:git\s+(?:status|diff|log|show|rev-parse)(?=$|\s)|git\s+branch(?:\s+(?:--list|--show-current|-a|--all|-r|--remotes|-v|-vv))?$|(?:ls|pwd|cat|head|tail|wc|rg|grep|find|which|uname|echo)(?=$|\s))/;
 // Block shell chaining, redirection, subshells, command substitution, escaping, NUL, AND globbing (*, ?, [, ], {, })
@@ -610,7 +612,6 @@ const SENSITIVE_GLOB_SINGLE_SEGMENTS: readonly string[] = [
 ];
 const SENSITIVE_WITHOUT_DOT = SENSITIVE_GLOB_SINGLE_SEGMENTS.filter((name) => !name.startsWith('.'));
 const SENSITIVE_GLOB_SEGMENT_PAIRS: readonly (readonly string[])[] = [
-  ['.git', 'hooks'],
   ['.git', 'config'],
   ['.config', 'git', 'config'],
   ['.config', 'gh'],
@@ -718,6 +719,22 @@ function namesSensitive(asWritten: string): boolean {
     }
   }
   return false;
+}
+
+/** Whether a path or a command names something in `.git/hooks`, also as a pattern. */
+export function namesGitHook(asWritten: string): boolean {
+  const text = inPlainLetters(asWritten);
+  if (IN_GIT_HOOKS_RE.test(text)) return true;
+  if (!/[*?[{]|[@+!]\(/.test(text)) return false;
+  return withBracesWrittenOut(text).some((variant) => {
+    if (IN_GIT_HOOKS_RE.test(variant)) return true;
+    const names = variant.split(/[\\/]+/).filter((name) => name.length > 0 && name !== '.');
+    const isMeant = (pattern: string, name: string): boolean => extglobSegmentToConservativeGlobs(pattern).some((glob) => posixGlobMatchesSensitiveSegment(glob, name));
+    return names.some((name, at) => {
+      const next = names[at + 1];
+      return next !== undefined && !(isOnlyWildcards(name) && isOnlyWildcards(next)) && isMeant(name, '.git') && isMeant(next, 'hooks');
+    });
+  });
 }
 
 export function expandTargetPathsWithRealpath(

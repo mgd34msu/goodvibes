@@ -60,6 +60,7 @@ import {
   findOpaqueCwdRelativeReason,
   inspectSedProgramsForShellExec,
   isSafeReadOnlyShellCommand,
+  namesGitHook,
   OPAQUE_DYNAMIC_EXEC_RE,
   pathMatchesSensitivePattern,
   resolveCandidateWorkingDirs,
@@ -67,7 +68,8 @@ import {
 } from './command-expansion.ts';
 import { withoutHarmlessCode } from './harmless-code.ts';
 import type { FoundRule, ReadOfRequest } from './remembered-rules.ts';
-import { detectRunByItselfMutation } from './autorun-mutation.ts';
+import { detectRunByItselfMutation, RUN_BY_ITSELF_WRITER_PROGS } from './autorun-mutation.ts';
+import { mayChangeGitHook } from './git-hook-changes.ts';
 import {
   checkInlineCodeAgainstCustomNeverRun,
   extractInlineCodeForTool,
@@ -1388,7 +1390,9 @@ async function decideByRules(
       allCommandsReadOnly,
       knownFolders,
       otherNames,
-    );
+    ) ?? (usedPaths.some(namesGitHook) || plainCandidates.some(namesGitHook) || asOtherName(otherNames, namesGitHook, req.workspaceRoot) !== undefined
+      ? mayChangeGitHook(plainCommands, candidateCwds, RUN_BY_ITSELF_WRITER_PROGS, knownFolders)
+      : undefined);
     if (byItself) {
       const [does, why] = typeof byItself === 'string'
         ? [`it changes "${byItself}", which runs by itself later`, '']

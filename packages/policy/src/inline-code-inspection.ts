@@ -1,6 +1,6 @@
 /**
  * Linear-time inspection of inline code fields (`python_ptc.code`, `repl.expression`)
- * for MODEL_NEVER calls, built-in/owner never-run shell commands, direct catastrophic
+ * for MODEL_NEVER calls, the shell commands it runs, direct catastrophic
  * filesystem/raw-device operations, and product-reach binding checks.
  */
 
@@ -12,8 +12,7 @@ import {
   matchesModelNeverName,
   shellQuoteArgv,
 } from './product-reach-paths.ts';
-import { neverRunAtAll, type CompiledNeverRunPattern } from './policy-types.ts';
-import { unquoteShellRuleWord } from './command-expansion.ts';
+import { neverRunAtAll } from './policy-types.ts';
 
 const INLINE_CODE_TOOLS: ReadonlySet<string> = new Set(['python_ptc', 'repl']);
 
@@ -782,52 +781,4 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
     directNeverRunReasons: [...directNeverRunReasons],
     modelNeverCalls: [...modelNeverCalls],
   };
-}
-
-/**
- * Match owner & policy-pack never-run rules directly against inline code snippets
- * (both regex match and ordered program+arg token-window match).
- */
-export function checkInlineCodeAgainstCustomNeverRun(
-  code: string,
-  activeCustomNeverRun: readonly CompiledNeverRunPattern[],
-): string | undefined {
-  if (activeCustomNeverRun.length === 0) return undefined;
-  const decoded = decodeInlineCodeEscapes(code);
-  const forms = decoded !== code ? [code, decoded] : [code];
-
-  for (const { re, pattern, label } of activeCustomNeverRun) {
-    for (const text of forms) {
-      if (re.test(text)) {
-        return `Blocked by ${label}: this code does it.`;
-      }
-      const ruleTokens = pattern
-        .trim()
-        .split(/\s+/)
-        .map((tok) => unquoteShellRuleWord(tok).toLowerCase())
-        .filter(Boolean);
-      if (ruleTokens.length > 0) {
-        const ruleProg = basename(ruleTokens[0]!);
-        const ruleArgs = ruleTokens.slice(1);
-        const words = text
-          .split(/[^A-Za-z0-9_./+:=@-]+/)
-          .filter((word) => word.length > 0)
-          .map((word) => word.toLowerCase());
-        for (let wi = 0; wi < words.length; wi += 1) {
-          if (basename(words[wi]!) !== ruleProg) continue;
-          if (ruleArgs.length === 0) {
-            return `Blocked by ${label}: this code does it.`;
-          }
-          let need = 0;
-          for (let look = wi + 1; look < Math.min(words.length, wi + 1 + 12) && need < ruleArgs.length; look += 1) {
-            if (words[look] === ruleArgs[need]) need += 1;
-          }
-          if (need === ruleArgs.length) {
-            return `Blocked by ${label}: this code does it.`;
-          }
-        }
-      }
-    }
-  }
-  return undefined;
 }

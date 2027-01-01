@@ -70,11 +70,8 @@ import { withoutHarmlessCode } from './harmless-code.ts';
 import type { FoundRule, ReadOfRequest } from './remembered-rules.ts';
 import { detectRunByItselfMutation, RUN_BY_ITSELF_WRITER_PROGS } from './autorun-mutation.ts';
 import { mayChangeGitHook } from './git-hook-changes.ts';
-import {
-  checkInlineCodeAgainstCustomNeverRun,
-  extractInlineCodeForTool,
-  inspectInlineCode,
-} from './inline-code-inspection.ts';
+import { extractInlineCodeForTool, inspectInlineCode } from './inline-code-inspection.ts';
+import { hasWordsOf, namesNeverRun, withoutShownTexts } from './never-run-in-code.ts';
 
 export interface SemanticAllowCacheEntry {
   readonly decision: Extract<PolicyDecision, { action: 'allow' }>;
@@ -205,7 +202,7 @@ function readForNeverRun(
 ) {
   const { dirs: candidateCwds, hasExplicitWorkingDir } = resolveCandidateWorkingDirs(workspaceRoot, rawInput);
   const readScripts = Boolean(workspaceRoot) || hasExplicitWorkingDir;
-  const codeSnippets: string[] = [];
+  const codeSnippets: Array<{ readonly code: string; readonly language: string }> = [];
   const allPrograms: WalkedProgram[] = [];
   let astUnread: string | undefined;
   /** Of a very long list only those are there that say what all the others do as well. */
@@ -224,7 +221,7 @@ function readForNeverRun(
       },
       {
         onCode: (info) => {
-          if (info.code.trim()) codeSnippets.push(info.code);
+          if (info.code.trim() && !codeSnippets.some(({ code }) => code === info.code)) codeSnippets.push(info);
         },
         onUnread: (reason) => {
           astUnread ??= reason;
@@ -493,6 +490,7 @@ function checkOwnNeverRun(
   const { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, leftOut } = read;
   let { astUnread } = read;
   if (cmdCandidates.length === 0 && allPrograms.length === 0) return undefined;
+  const codeTexts = own.length === 0 ? [] : codeSnippets.map(({ code, language }) => withoutShownTexts(code, language));
   for (const { re, pattern, label } of own) {
     if (cmdCandidates.some((c) => re.test(c))) {
       return `Blocked by ${label}.`;
@@ -526,23 +524,8 @@ function checkOwnNeverRun(
           return `Blocked by ${label}: what "${prog.program}" gets here is only known when it runs.`;
         }
       }
-      // Word-window matching inside non-shell embedded code snippets (e.g. `subprocess.run(["npm", "publish", "--access=public"])`)
-      for (const snippet of codeSnippets) {
-        const words = snippet
-          .split(/[^A-Za-z0-9_./+:=@-]+/)
-          .filter((word) => word.length > 0)
-          .map((word) => word.toLowerCase());
-        for (let wi = 0; wi < words.length; wi += 1) {
-          if (basename(words[wi]!) !== ruleProg) continue;
-          let need = 0;
-          for (let look = wi + 1; look < Math.min(words.length, wi + 1 + 12) && need < ruleArgs.length; look += 1) {
-            if (words[look] === ruleArgs[need]) need += 1;
-          }
-          if (need === ruleArgs.length) {
-            return `Blocked by ${label}: a script or code in this command does it.`;
-          }
-        }
-      }
+      // Code for another language: `subprocess.run(["npm", "publish", "--access=public"])`
+      if (codeTexts.some((text) => hasWordsOf(pattern, text))) return `Blocked by ${label}: a script or code in this command names it.`;
     }
   }
   // Detect GNU sed/gsed shell execution (`e` / `s///e` / unreadable or same-command-modified `-f`) so piped/scripted sed cannot evade owner never-run rules.
@@ -996,10 +979,14 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
   }
 }
 
+function codeLanguageOf({ toolName, rawInput }: PolicyRequest): string {
+  const runtime = rawInput?.['runtime'];
+  return /python/i.test(toolName) ? 'python' : typeof runtime === 'string' ? runtime : 'javascript';
+}
+
 function findRequestedDeletions(req: PolicyRequest): Deletions {
   const { dirs } = resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput);
-  const runtime = req.rawInput?.['runtime'];
-  const language = /python/i.test(req.toolName) ? 'python' : typeof runtime === 'string' ? runtime : 'javascript';
+  const language = codeLanguageOf(req);
   return findDeletions({
     commands: [...(req.command ? [req.command] : []), ...extractCommandCandidatesFromRawInput(req.rawInput, req.command)],
     inlineCode: extractInlineCodeForTool(req.toolName, req.rawInput).map((code) => ({ language, code })),
@@ -1138,7 +1125,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
         await noteCandidates(extractedCmd);
       }
       if (activeCustomNeverRun.length > 0) {
-        const customHit = checkInlineCodeAgainstCustomNeverRun(code, activeCustomNeverRun);
+        const customHit = namesNeverRun(code, codeLanguageOf(req), activeCustomNeverRun);
         if (customHit) {
           return { action: 'deny', reason: customHit, decidedBy: 'rule' };
         }

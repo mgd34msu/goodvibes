@@ -84,9 +84,7 @@ import { redactExportInSteps } from '@goodvibes/redaction';
 import { assertWithinWorkspace, doInSteps, resolveSafeServiceDestination, rest } from '@goodvibes/sandbox';
 import { toolTextForPeople } from '@goodvibes/tools-core';
 import {
-  inspectWorktreeSafety,
   resolveCheckpointFolders,
-  resolveGitRepoRoot,
   resolveSessionGitFolders,
   restoreHiddenCheckpoint,
   restoreMultiRepoCheckpointGroup,
@@ -134,6 +132,7 @@ import { checkpointAfter } from './driver-reopen.ts';
 import type { TurnFilesBack } from './execution-runtime.ts';
 import { findCleanedChats } from './redacted-chat-search.ts';
 import { goneChats } from './deleted-chat-lookup.ts';
+import { handoffTree } from './handoff-folders.ts';
 import { applyArrivedSecurity } from './handoff-security.ts';
 import { withMentionedFiles, type MentionedFilesOptions, type MessageToSend } from './file-mentions.ts';
 import { isEditInSummary, storedConversation, withFileTexts } from './model-conversation.ts';
@@ -152,6 +151,7 @@ import { withoutHeld, withoutHeldTexts } from './text-delta-dedup.ts';
 import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 import { turnOutcome } from './turn-outcome.ts';
 import { bookUsage } from './usage-booking.ts';
+import { workLeftInWorktrees, type WorkLeft } from './work-left-in-worktrees.ts';
 import { copyWorkingCopies, removeWorkingCopies } from './working-copies.ts';
 
 /** Up to here nobody has to look for the model that would be chosen. */
@@ -2328,45 +2328,30 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         return live.peerLinksStore.placeOf({ linkId: resolvedLinkId, signal });
       };
 
-      /** What there is in the worktree of the session that nothing else has, when it stayed here. */
-      const workLeftHere = async (): Promise<{ readonly dirtyFilesCount?: number; readonly unmergedCommitsCount?: number } | undefined> => {
-        const session = sink.getSession(p.sessionId);
-        if (!session?.worktreePath || !existsSync(session.worktreePath)) return undefined;
-        const c = { requireOsContainment: (): boolean => policy.requiresOsContainment() };
-        try {
-          const top = (await resolveGitRepoRoot(session.worktreePath, c)) ?? session.worktreePath;
-          const projectPath = sink.getProject(session.projectId)?.path;
-          const repoRoot = projectPath && ((await resolveGitRepoRoot(projectPath, c)) ?? projectPath);
-          const { safeToDelete, dirtyFilesCount, unmergedCommitsCount } = await inspectWorktreeSafety(repoRoot ?? top, top, session.branchName, c);
-          return safeToDelete ? undefined : { dirtyFilesCount, unmergedCommitsCount };
-        } catch {
-          return {};
-        }
-      };
-      const lockdownSourceSession = async (keepsWorktree: boolean): Promise<void> => {
-        if (p.markReadOnly === false || live.daemonStopped || sink.isClosed()) return;
-        const latestSession = sink.getSession(p.sessionId);
-        if (latestSession) {
-          if (latestSession.status === 'running' || latestSession.status === 'waiting_approval' || latestSession.activeTurnId) {
-            engine.cancelTurn(p.sessionId);
-          }
-          const afterCancel = sink.getSession(p.sessionId);
-          // The worktree of a closed session may be cleared away. One with work that is nowhere else is only locked.
-          if (afterCancel && afterCancel.status !== 'closed' && !keepsWorktree) {
+      /** The chat and its agents go on there, so they can only be read here. A worktree with work that is nowhere else stays. */
+      const close = async (sessions: readonly SessionRecord[]): Promise<void> => {
+        if (p.markReadOnly === false) return;
+        for (const { id, status, activeTurnId } of sessions) {
+          if (status === 'running' || status === 'waiting_approval' || activeTurnId) engine.cancelTurn(id);
+          const session = sink.getSession(id);
+          if (!session) continue;
+          if (session.status !== 'closed') {
             sink.commit([{
-              sessionId: p.sessionId,
-              event: { type: 'session.updated', session: { ...afterCancel, activeTurnId: null, status: 'closed', updatedAt: Date.now() } },
+              sessionId: id,
+              event: { type: 'session.updated', session: { ...session, activeTurnId: null, status: 'closed', updatedAt: Date.now() } },
             }]);
           }
-          daemon.narrowSessionCeiling(p.sessionId, undefined, { permissionMode: 'plan' });
+          daemon.narrowSessionCeiling(id, undefined, { permissionMode: 'plan' });
         }
-        daemon.execution?.mcpGateway.revokeBySession(p.sessionId);
-        await daemon.execution?.pythonPtc.teardownSession(p.sessionId, { why: 'moved' }).catch(() => {});
-        await evictCachedDriver(p.sessionId);
+        for (const { id } of sessions) {
+          daemon.execution?.mcpGateway.revokeBySession(id);
+          await daemon.execution?.pythonPtc.teardownSession(id, { why: 'moved' }).catch(() => {});
+          await evictCachedDriver(id);
+        }
       };
 
       const { url } = await find(call?.signal);
-      let leftHere: Awaited<ReturnType<typeof workLeftHere>>;
+      let left: WorkLeft[] = [];
       const { waits, moved } = moves.move({
         sessionId: p.sessionId,
         to: peerLabel ?? url.host,
@@ -2374,9 +2359,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         token: resolvedToken,
         targetProjectId: p.targetProjectId,
         includeGit: p.includeGit ?? p.includeDiff !== false,
-        afterwards: async ({ filesWent }) => {
-          leftHere = filesWent ? undefined : await workLeftHere();
-          await lockdownSourceSession(leftHere !== undefined);
+        afterwards: async ({ worktreesWent }) => {
+          if (live.daemonStopped || sink.isClosed()) return [];
+          const sessions = handoffTree(sink.listSessions(), p.sessionId);
+          await close(sessions);
+          left = await workLeftInWorktrees(daemon, sessions, worktreesWent);
+          return left.map(({ said }) => said);
         },
       }, call);
       if (waits) {
@@ -2384,14 +2372,15 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         moved.catch(() => {});
         return { ok: true, sourceSessionId: p.sessionId, handedOff: false, waiting: true };
       }
-      const { filesWent: _went, warnings, ...result } = await moved;
+      const { worktreesWent: _went, warnings, ...result } = await moved;
+      const own = left.find(({ sessionId }) => sessionId === p.sessionId);
       return {
         ok: true,
         sourceSessionId: p.sessionId,
         ...(resolvedLinkId ? { peerId: resolvedLinkId } : {}),
         handedOff: true,
         readOnly: p.markReadOnly !== false,
-        ...(leftHere ? { worktreePreserved: true, ...leftHere } : {}),
+        ...(own ? { worktreePreserved: true, dirtyFilesCount: own.dirtyFilesCount, unmergedCommitsCount: own.unmergedCommitsCount } : {}),
         ...result,
         ...(warnings.length > 0 ? { warnings } : {}),
       };

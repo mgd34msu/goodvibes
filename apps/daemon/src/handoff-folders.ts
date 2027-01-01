@@ -128,7 +128,7 @@ export const PreparedSchema = z.object({
 });
 export type Prepared = z.infer<typeof PreparedSchema>;
 
-const real = (path: string): string => {
+export const real = (path: string): string => {
   try { return realPath(path); } catch { return resolve(path); }
 };
 
@@ -254,6 +254,12 @@ export interface DescribedFolders {
   /** Empty when files don't go along. */
   readonly repositories: readonly RepositoryHere[];
   readonly warnings: readonly string[];
+}
+
+/** The tops of the worktrees that were packed. */
+export function topsOfPacked({ repositories }: DescribedFolders, packed: ReadonlyMap<string, PackedHandoffRepository>): string[] {
+  const ids = new Set([...packed.values()].flatMap(({ worktrees }) => worktrees.map(({ id }) => id)));
+  return repositories.flatMap(({ worktrees }) => worktrees.filter(({ id }) => ids.has(id)).map(({ worktree }) => worktree));
 }
 
 /** Without the checkpoints that don't travel. */

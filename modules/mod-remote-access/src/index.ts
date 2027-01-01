@@ -36,7 +36,7 @@ import {
 } from './pairing-authority.ts';
 import { PushNotifier, type Notice, type NoticeHooks, type PushDispatcherFn, type PushMessage } from './push-notifier.ts';
 import type { PushRequestOptions } from './push-service.ts';
-import { RelayCodeStore, type RelayCodeRecord } from './relay-codes.ts';
+import { markOfSignIn, RelayCodeStore, type RelayCodeRecord } from './relay-codes.ts';
 import { base64UrlDecode, RelayIdentityStore, type RelaySecretStorePort } from './relay-crypto.ts';
 import { encodeRelayPairingPayload, validateRelayUrl, type RelayPairingPayload } from './relay-protocol.ts';
 import {
@@ -2057,12 +2057,14 @@ export function createRemoteAccessModule(
             svc.revokeExpiredPairingRelayCodes();
             svc.assertRelayCodeTargetValid(p.deviceId, callerDeviceId);
             const minted = svc.relayCodes.mint({ deviceId: p.deviceId, name: p.name, relayUrl });
+            const signIn = db.query<{ token_hash: string }, [string]>('SELECT token_hash FROM mod_paired_devices WHERE id = ?').get(p.deviceId);
             const payload = encodeNamedPairing({
               p: 1,
               u: relayUrl,
               r: identity.rendezvousId,
               k: identity.publicKeyBase64Url,
               c: minted.code,
+              ...(signIn ? { h: markOfSignIn(signIn.token_hash) } : {}),
             }, p.label);
             const qr = generatePairingQr(payload);
             return { record: minted.record, payload, qr };

@@ -29,6 +29,13 @@ export function hashRelayCode(rawCode: string): string {
   return bytesToHex(sha256Bytes(rawCode));
 }
 
+/**
+ * Says which sign-in a relay code goes with, so that a browser that keeps several finds the one for this computer.
+ * Nobody can sign in with it, or find the sign-in by it.
+ */
+export const markOfSignIn = (tokenHash: string): string =>
+  base64UrlEncode(sha256Bytes(`goodvibes-relay-sign-in:${tokenHash}`).slice(0, 12));
+
 export function constantTimeEqualHex(a: string, b: string): boolean {
   return constantTimeEqualBytes(textEncoder.encode(a), textEncoder.encode(b));
 }

@@ -17,6 +17,7 @@
     "./chunked-file-transfer": "./src/chunked-file-transfer.ts",
     "./mail-files": "./src/mail-files.ts",
     "./measurements": "./src/measurements.ts",
+    "./relay-code-sign-in": "./src/relay-code-sign-in.ts",
     "./remote-service-call": "./src/remote-service-call.ts",
     "./outbox": "./src/outbox.ts",
     "./reverse-proxy-addresses": "./src/reverse-proxy-addresses.ts",

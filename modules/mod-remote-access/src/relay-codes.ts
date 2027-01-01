@@ -19,6 +19,7 @@ export {
   generateRelayCode,
   hashRelayCode,
   isValidRelayCodeFormat,
+  markOfSignIn,
   type RelayCodeRecord,
 } from '@goodvibes/relay-protocol';
 

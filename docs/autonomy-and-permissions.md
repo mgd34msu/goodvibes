@@ -117,7 +117,7 @@ The other computers of your group take over the decision model, its fallbacks an
 
 GoodVibes asks it the same fixed questions each time, never in words of the moment:
 
-- **About an action of the agent**: What it is for, what it changes, whether that reaches outside your computer or can't be undone, what access it needs, and whether it fits what you asked for.
+- **About an action of the agent**: What it is for, what it changes, whether that reaches outside your computer or can't be undone, what access it needs, and whether it fits what you asked for. For a step on a web page it reads what the button or field is called, what is done with it and the address of the page.
 - **About texts and addresses**: Whether something in an outgoing message comes from a web page or a mail, whether a link leads where it says, whether a field or a text is about a payment card, and whether an export, or a pull request or an issue put on the board, holds something private.
 - **About replies and chats**: What a message from a chat channel means and what it answers, whether a reply is finished, what has to stay when a long chat is shortened, and which place in a file or in the code is meant.
 - **In the modules**: What a web page and its controls are for and why the browser failed, what a shop's page says after an order and what you answered about a purchase, whether an attempt fulfills a contract, which memories and entries belong together, what your notes say about people and dates, and whether your assistant looks at something new at once, in the next briefing or not at all.

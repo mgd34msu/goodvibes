@@ -138,6 +138,16 @@ Agents can have other models than the chat that starts them, of other providers 
 - **Chats with Claude Code, Codex and other programs** start agents of GoodVibes in the same way, with every model you have, and not only their own.
 - **On all your computers**: In a group the list is the same everywhere. A model that a computer has no key or no program for says so there.
 
+### Backup Models and Models by Difficulty
+
+Besides the model of a chat, GoodVibes' own agent can use others. You choose them under **Settings → Programs** in the web app, or under **Models** in `/settings` of the terminal app. In a group they are the same on every computer, and one that a computer can't use is left out there.
+
+- **Backup models**: When the model of a chat gives no answer, because its provider is down, has reached a limit or refuses the key, the agent goes on with the first of these that does, in the order you give them. With a [decision model](autonomy-and-permissions.md#without-a-decision-model), it also takes one when that is sure that the chat's model is not up to a message.
+- **Models by difficulty**: You choose a model for easy, ordinary and hard messages, or for some of them only. The decision model judges each message before the agent begins with it, and the model you chose for that answers, also in a chat with another model. For a kind without one, the chat's model answers. When the chosen model gives no answer, the chat's model and then the backup models do.
+- **Without a decision model** no message is judged, so the chat's model answers all of them. While the decision model doesn't answer, every message counts as ordinary, and the settings say so.
+
+In a script, `goodvibes config set model.fallbackChain '["<model>", "<model>"]'` sets the backup models, and `goodvibes config set routing.tierModels '{"fast": "<model>", "standard": "<model>", "deep": "<model>"}'` those for easy, ordinary and hard messages. `null` clears either of them.
+
 ---
 
 ## What Keeps Long Chats Cheap
@@ -156,7 +166,7 @@ A model reads the whole chat anew with every request: its tools, its instruction
 
 GoodVibes stops as soon as going on would cost more than your next message saves. A chat you don't return to costs no more than reading it once more at the full price. Providers that keep a chat for hours by themselves, such as DeepSeek, those that don't say how long they keep it, and models on your own computer get no such requests.
 
-To switch this off, use **Keep chats ready at the provider while you pause** under **Settings → Programs → Pauses in a Chat** in the web app, or under **Models** in `/settings` of the terminal app. `goodvibes config set` changes the rest: `promptCache.warming.intervalMinutes` has it done more often, `promptCache.warming.maxIdleWindowMinutes` ends it that many minutes after the agent last asked the model, and `promptCache.warming.budgetAlertUsd` ends it once the chat has cost that many dollars.
+To switch this off, use **Keep chats ready at the provider while you pause** under **Settings → Programs → Chats Kept at the Provider** in the web app, or under **Models** in `/settings` of the terminal app. Two more switches stand there, for Claude. **Have Claude keep what it has read of a chat** is on: each step then pays about a tenth of the price for what Claude has read before. **Have Claude keep the instructions and tools for an hour** is off: switched on, they are still there after a pause of up to an hour, and storing them costs twice their price instead of a quarter more than it. `goodvibes config set` changes the rest: `promptCache.warming.intervalMinutes` has it done more often, `promptCache.warming.maxIdleWindowMinutes` ends it that many minutes after the agent last asked the model, and `promptCache.warming.budgetAlertUsd` ends it once the chat has cost that many dollars.
 
 ---
 

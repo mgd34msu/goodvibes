@@ -71,6 +71,7 @@ export * from './restricted-connection.ts';
 export type * from './pinned-models.ts';
 export * from './plugin-log.ts';
 export * from './programs.ts';
+export * from './provider-cache.ts';
 export * from './provider-settings.ts';
 export * from './schedules.ts';
 export * from './server-address.ts';

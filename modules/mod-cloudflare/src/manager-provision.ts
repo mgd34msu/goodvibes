@@ -16,6 +16,7 @@ import {
   normalizeHostname,
   normalizeProvisionHostnames,
   shownHostname,
+  typedHostname,
 } from './hostnames.ts';
 import {
   ACCOUNT_SCOPED_CONFIG_RESET,
@@ -140,10 +141,12 @@ export async function provisionOperation(
       })
     : undefined;
 
+  const typedName = cleanString(input.daemonHostname);
   const { daemonHostname, workerHostname } = normalizeProvisionHostnames({
     zoneName: zone?.name ?? '',
     workerName: cleanString(input.workerName) || sameAccountConfig?.workerName || DEFAULT_CLOUDFLARE_CONFIG.workerName,
-    daemonHostname: cleanString(input.daemonHostname) || sameAccountConfig?.daemonHostname || '',
+    daemonHostname: typedName ? typedHostname(typedName) : sameAccountConfig?.daemonHostname || '',
+    isDaemonHostnameTyped: Boolean(typedName),
     workerHostname: cleanString(input.workerHostname) || sameAccountConfig?.workerHostname || '',
     needsDaemonHostname: Boolean(components.zeroTrustTunnel || components.zeroTrustAccess || components.dns),
     needsWorkerHostname: Boolean(components.workers && components.dns),

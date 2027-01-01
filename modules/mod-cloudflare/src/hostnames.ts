@@ -186,6 +186,15 @@ export function assertValidAccessTeamDomain(raw: string): string {
   return normalized;
 }
 
+/** The name in what was typed or copied from a browser: of `https://chat.example.com:443/` that is `chat.example.com`. */
+export function typedHostname(text: string): string {
+  const [, behindScheme] = /^[a-z][a-z0-9+.-]*:\/\/([^/?#\\]*)/i.exec(text.trim()) ?? [];
+  const host = behindScheme === undefined
+    ? text.trim().replace(/[/?#\\][^]*$/, '')
+    : behindScheme.slice(behindScheme.lastIndexOf('@') + 1);
+  return assertValidHostname(host.replace(/:\d*$/, ''));
+}
+
 export function hostnameFromUrl(rawUrl: string | undefined | null): string {
   const trimmed = cleanString(rawUrl);
   if (!trimmed) return '';
@@ -236,6 +245,8 @@ export function normalizeProvisionHostnames(input: {
   readonly zoneName: string;
   readonly workerName: string;
   readonly daemonHostname: string;
+  /** A name that somebody typed is set up or refused. No other one takes its place. */
+  readonly isDaemonHostnameTyped?: boolean | undefined;
   readonly workerHostname: string;
   readonly needsDaemonHostname: boolean;
   readonly needsWorkerHostname: boolean;
@@ -254,8 +265,8 @@ export function normalizeProvisionHostnames(input: {
     const daemonBelongsToZone = hostnameBelongsToZone(daemonHostname, zoneName);
     const daemonSourceIsNotUsable =
       !daemonHostname
-      || isLocalHostname(daemonHostname)
-      || (isPlaceholderHostname(daemonHostname) && !daemonBelongsToZone);
+      || (!input.isDaemonHostnameTyped
+        && (isLocalHostname(daemonHostname) || (isPlaceholderHostname(daemonHostname) && !daemonBelongsToZone)));
     if (daemonSourceIsNotUsable) {
       if (daemonHostname && daemonHostname !== derivedDaemon) {
         input.steps.push({
@@ -272,6 +283,9 @@ export function normalizeProvisionHostnames(input: {
       }
       daemonHostname = derivedDaemon;
     } else if (!daemonBelongsToZone) {
+      if (input.isDaemonHostnameTyped) {
+        throw noName(`${daemonHostname} is not a name in ${zoneName}, so nothing was set up. Enter one that ends with .${zoneName}, or choose the domain it is in.`);
+      }
       input.steps.push({
         name: 'daemon-hostname',
         status: 'warning',

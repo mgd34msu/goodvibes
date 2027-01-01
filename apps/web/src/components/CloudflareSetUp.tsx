@@ -114,10 +114,10 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
         components: REMOTE_ACCESS_COMPONENTS,
         startConnector: true,
         persistConfig: true,
-      }) as { readonly ok: boolean; readonly steps: readonly Step[] };
+      }) as { readonly ok: boolean; readonly steps: readonly Step[]; readonly daemonHostname?: string };
       setSteps(toSay(done.steps));
-      if (!done.ok) throw new Error('Not everything could be set up. What is missing stands below.');
-      return `Set up. ${form.hostname.trim()} leads to GoodVibes as soon as the tunnel is open.`;
+      if (!done.ok || !done.daemonHostname) throw new Error('Not everything could be set up. What is missing stands below.');
+      return `Set up. ${done.daemonHostname} leads to GoodVibes as soon as the tunnel is open.`;
     }).then((isDone) => {
       if (isDone) setTyped((now) => (now === typed ? {} : now));
       onDone();

@@ -103,14 +103,10 @@ export function registerChannelsAbiHandlers(ctx: ModuleContext, opts: ChannelsAb
             ?? (eventId ? `slack_ev_${eventId}` : undefined);
           const activeChannels = opts.getActiveManager();
           if (!activeChannels) return NOT_TAKEN_NOW;
-          const profiles = activeChannels
-            .listProfiles()
-            .filter((p) => p.kind === 'slack' && p.enabled && !/^https?:\/\//i.test(p.target.trim()));
-          const matched = profiles.find((p) => p.target.trim() === slackChannel);
           try {
             const isTaken = await activeChannels.receiveFromSlack({
               slackChannel, sender, ...said, event: evType, id: stableExternalId, writtenAt: eventTs || undefined,
-            }, matched?.id);
+            }, activeChannels.slackChannelAt(slackChannel));
             if (isTaken) accepted += 1;
           } catch (err) {
             if (!isDroppedInbound(err)) throw err;

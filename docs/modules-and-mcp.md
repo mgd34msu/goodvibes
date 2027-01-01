@@ -106,6 +106,8 @@ After you restore a backup, the same goes for what was written since the backup 
 
 A message that had arrived and had no answer yet when the backup was made is not answered by itself. It waits in **Places** → **Channels**, and on the channel's page in the terminal app, until you have it answered or remove it. A reply that was still to be sent is there too, among the messages that did not arrive.
 
+A Slack channel can be given by its name, such as `#general`, and a public Telegram group by `@my_group`. What is written there carries only the ID of the chat, so GoodVibes has to learn that first. In Telegram that happens with the first message you write in the group. In Slack it happens with the first one GoodVibes sends there, or at once when the Slack app has the permission `channels:read`. Until then the channel says that GoodVibes only sends there.
+
 GoodVibes gets a message from Slack as you see it there, with its links, and sends a text so that it shows up as it was written. For the names of the people a message mentions, the Slack app needs the permission `users:read`. Without it GoodVibes gets their Slack IDs. A text from GoodVibes never calls everybody with `@channel`, `@here`, or `@everyone`, in Slack and in Discord.
 
 Pictures, voice messages, and other files from Telegram, Slack, Discord, WhatsApp, and ntfy are attached to your message in the session. What you say in a voice message is also written down there when a speech service is set up under **Voice**. For files, the Slack app needs the permission `files:read`. Telegram gives bots no files over 20 MB. When a file can't be fetched, the chat says which one and why.

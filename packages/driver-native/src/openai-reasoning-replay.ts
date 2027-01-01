@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import type { ProviderHttpError } from './retry.ts';
+import { callIdFor, OPENAI_RESPONSES_IDS } from './tool-call-ids.ts';
 import { asRecord, nonEmptyString, type ParsedLlmResponse, type ThinkingBlockRecord, type WireMessage } from './wire-shared.ts';
 
 type Item = Record<string, unknown>;
@@ -96,7 +97,7 @@ export function answerAsGiven(message: WireMessage, from: string): Item[] | unde
       }];
     }
     const { id: callId, name, arguments: args } = calls[call++]!;
-    return [{ type: 'function_call', ...id, call_id: callId, name, arguments: item.written !== undefined && isSame(item.written, args) ? item.written : args, status: 'completed' }];
+    return [{ type: 'function_call', ...id, call_id: callIdFor(OPENAI_RESPONSES_IDS, callId), name, arguments: item.written !== undefined && isSame(item.written, args) ? item.written : args, status: 'completed' }];
   });
 }
 
@@ -106,10 +107,9 @@ export const isKeptRefused = ({ statusCode, message, body }: ProviderHttpError, 
   && /invalid_encrypted_content|encrypted content|required '?reasoning'? item|required following item|item with id/i.test(`${message} ${body}`)
   && messages.some((m) => m.thinkingBlocks?.some(({ output }) => output));
 
-/** About how many tokens it takes in a request; of what can't be read, as OpenAI's own program counts it. */
-export function tokensOfOutput({ items }: KeptOutput): number {
-  return items.reduce((sum, item) => {
-    const hidden = item.type === 'reasoning' ? nonEmptyString(item.item['encrypted_content'])?.length ?? 0 : 0;
-    return sum + Math.ceil(Math.max(0, hidden * 0.75 - 650) / 4);
-  }, 0);
-}
+/** About how many tokens something takes in a request that only the service can read, as OpenAI's own program counts it. */
+export const tokensOfHidden = (hidden: string): number => Math.ceil(Math.max(0, hidden.length * 0.75 - 650) / 4);
+
+/** About how many tokens it takes in a request. */
+export const tokensOfOutput = ({ items }: KeptOutput): number =>
+  items.reduce((sum, item) => sum + (item.type === 'reasoning' ? tokensOfHidden(nonEmptyString(item.item['encrypted_content']) ?? '') : 0), 0);

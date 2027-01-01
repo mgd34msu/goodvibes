@@ -12,6 +12,10 @@
       "types": "./src/remote-agent-status.ts",
       "default": "./src/remote-agent-status.ts"
     },
+    "./command-sandbox": {
+      "types": "./src/command-sandbox.ts",
+      "default": "./src/command-sandbox.ts"
+    },
     "./agent-models": {
       "types": "./src/agent-models.ts",
       "default": "./src/agent-models.ts"
@@ -19,6 +23,10 @@
     "./call-notes": {
       "types": "./src/call-notes.ts",
       "default": "./src/call-notes.ts"
+    },
+    "./message-notes": {
+      "types": "./src/message-notes.ts",
+      "default": "./src/message-notes.ts"
     },
     "./assistant-calls": {
       "types": "./src/assistant-calls.ts",
@@ -171,6 +179,10 @@
     "./programs": {
       "types": "./src/programs.ts",
       "default": "./src/programs.ts"
+    },
+    "./provider-cache": {
+      "types": "./src/provider-cache.ts",
+      "default": "./src/provider-cache.ts"
     },
     "./provider-settings": {
       "types": "./src/provider-settings.ts",

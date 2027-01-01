@@ -227,7 +227,7 @@ export { JOINING } from './git-merges.ts';
 export { boxGit, canGitWriteInSandbox, hasGitBox, type BoxedGit, type ForGit, type GitReach } from './git-sandbox.ts';
 export { ownTransfers } from './git-lfs.ts';
 export { betweenFolders, thatStays } from './git-relay.ts';
-export { LEAVING_BUN_ARGS, OWN_BUN_ARGS } from './bun-runtime.ts';
+export { LEAVING_BUN_ARGS, OWN_BUN_ARGS, throughOwnBun } from './bun-runtime.ts';
 export { inDataFolder, isInWorkFolder, isOwnPlace, makeWorkFolder, PrivateFolder } from './private-folder.ts';
 export { isMacKeychainUnlocked } from './mac-keychain.ts';
 export { findTailscale, TAILSCALE_ENV, TAILSCALE_IN_MAC_APP } from './tailscale-program.ts';
@@ -280,7 +280,7 @@ export { hangUp } from './terminal-hangup.ts';
 export { carriedWith, hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './process-ownership.ts';
 export { forgetOpenFile } from './mac-process-marker.ts';
 export {
-  canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, numbersBelow, processorTime, readProcesses, readUntold, readWithHolders, saysItHelps,
+  argumentsOf, canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, numbersBelow, processorTime, readProcesses, readUntold, readWithHolders, saysItHelps,
   signalProcesses, stillRunning, withChildren, type SeenProcess,
 } from './processes.ts';
 export {

@@ -12,7 +12,7 @@ import {
 import { CloudflareApiClient } from './client.ts';
 import {
   ACCESS_APP_NAME,
-  ACCESS_SERVICE_TOKEN_NAME,
+  SHARED_SERVICE_TOKEN_NAME,
   CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY,
   CLOUDFLARE_TUNNEL_TOKEN_KEY,
 } from './constants.ts';
@@ -148,6 +148,8 @@ describe('Cloudflare tunnel retirement, post-commit isolation, Access app/policy
     expect(apiOps).not.toContain('DELETE /accounts/acc_ret/access/apps/app_main');
     expect(apiOps).not.toContain('DELETE /accounts/acc_ret/access/apps/app_old');
     expect(mgr.state.readProvisioned()?.tunnel?.retiredTunnelIds).toEqual(['tun_retired']);
+    // Its DNS record is deleted, and the earlier tunnel is still known to have that name
+    expect(mgr.state.readProvisioned()?.dns).toBeUndefined();
 
     // 2. With targetTunnelId now empty and deleteTunnel: false, retiredTunnelIds STILL blocks Access deletion!
     apiOps.length = 0;
@@ -585,7 +587,7 @@ describe('Cloudflare tunnel retirement, post-commit isolation, Access app/policy
         if (method === 'GET' && path === '/accounts/acc_20/access/service_tokens') {
           return Response.json({
             success: true,
-            result: [{ id: 'st_old_exp', name: ACCESS_SERVICE_TOKEN_NAME, expires_at: '2020-01-01T00:00:00Z' }],
+            result: [{ id: 'st_old_exp', name: SHARED_SERVICE_TOKEN_NAME, expires_at: '2020-01-01T00:00:00Z' }],
           });
         }
         if (method === 'POST' && path === '/accounts/acc_20/access/service_tokens') {
@@ -593,7 +595,7 @@ describe('Cloudflare tunnel retirement, post-commit isolation, Access app/policy
             success: true,
             result: {
               id: 'st_new_orphan',
-              name: `${ACCESS_SERVICE_TOKEN_NAME} (2026-06-01)`,
+              name: `${SHARED_SERVICE_TOKEN_NAME} (2026-06-01)`,
               client_id: 'cid_new_20',
               client_secret: ['csec', 'new', '20', '9999'].join('_'),
               expires_at: '2027-06-01T00:00:00Z',
@@ -1005,7 +1007,7 @@ describe('Cloudflare tunnel retirement, post-commit isolation, Access app/policy
           return Response.json({
             success: true,
             result: [
-              { id: 'st_owned_1', name: ACCESS_SERVICE_TOKEN_NAME, client_id: 'cid-old-1', expires_at: '2099-01-01T00:00:00Z' },
+              { id: 'st_owned_1', name: SHARED_SERVICE_TOKEN_NAME, client_id: 'cid-old-1', expires_at: '2099-01-01T00:00:00Z' },
               { id: 'st_existing_2', name: 'Operator Custom Token', client_id: 'cid-existing-2', expires_at: '2099-01-01T00:00:00Z' },
             ],
           });
@@ -1070,103 +1072,6 @@ describe('Cloudflare tunnel retirement, post-commit isolation, Access app/policy
     const disRes = await mgr.disable({ deleteAccess: true });
     expect(disRes.ok).toBe(true);
     expect(deletedTokenIds).toEqual(['st_owned_1']);
-
-    await mgr.dispose();
-    db.close();
-  });
-
-  test('expired owned Access service token falling back to existing named token retires expired token and clears stale accessServiceTokenRef', async () => {
-    const db = new Database(':memory:');
-    const vault = createInMemoryVault();
-    const oldTokenRef = formatVaultSecretRef(CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY);
-    await vault.set(CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY, JSON.stringify({
-      clientId: 'cid-exp-1',
-      clientSecret: 'csec-exp-1',
-    }));
-
-    const mgr = new CloudflareControlPlaneManager({
-      db,
-      secretStore: vault,
-      nowFn: () => Date.parse('2026-06-01T00:00:00Z'),
-      env: { CLOUDFLARE_API_TOKEN: ['cf', 'm45exp', 'tok', '1111'].join('_') },
-      fetchImpl: async (input, init) => {
-        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
-        const method = (init?.method ?? 'GET').toUpperCase();
-        const path = url.pathname.replace('/client/v4', '');
-
-        if (method === 'GET' && path === '/zones') {
-          return Response.json({
-            success: true,
-            result: [{ id: 'z_exp', name: 'example.com', status: 'active', account: { id: 'acc_exp' } }],
-          });
-        }
-        if (method === 'GET' && path === '/zones/z_exp') {
-          return Response.json({
-            success: true,
-            result: { id: 'z_exp', name: 'example.com', status: 'active', account: { id: 'acc_exp' } },
-          });
-        }
-        if (method === 'GET' && path === '/accounts/acc_exp/access/organizations') {
-          return Response.json({ success: true, result: { auth_domain: 'acme.cloudflareaccess.com' } });
-        }
-        if (method === 'GET' && path === '/accounts/acc_exp/access/apps/app_exp') {
-          return Response.json({
-            success: true,
-            result: { id: 'app_exp', name: ACCESS_APP_NAME, domain: 'gv.example.com', aud: 'aud_exp' },
-          });
-        }
-        if (method === 'GET' && path === '/accounts/acc_exp/access/apps/app_exp/policies') {
-          return Response.json({ success: true, result: [] });
-        }
-        if (method === 'POST' && path === '/accounts/acc_exp/access/apps/app_exp/policies') {
-          return Response.json({ success: true, result: { id: 'pol_exp', name: 'GoodVibes Service Token', decision: 'non_identity', include: [] } });
-        }
-        if (method === 'GET' && path === '/accounts/acc_exp/access/service_tokens') {
-          return Response.json({
-            success: true,
-            result: [
-              { id: 'st_expired_owned', name: ACCESS_SERVICE_TOKEN_NAME, client_id: 'cid-exp-1', expires_at: '2025-01-01T00:00:00Z' },
-              { id: 'st_named_fallback', name: `${ACCESS_SERVICE_TOKEN_NAME} (2026-01-01)`, client_id: 'cid-fallback-2', expires_at: '2099-01-01T00:00:00Z' },
-            ],
-          });
-        }
-        return Response.json({ success: true, result: [] });
-      },
-    });
-
-    mgr.state.updateConfig({
-      enabled: true,
-      accountId: 'acc_exp',
-      zoneId: 'z_exp',
-      zoneName: 'example.com',
-      daemonHostname: 'gv.example.com',
-      accessAppId: 'app_exp',
-      accessAppAud: 'aud_exp',
-      accessServiceTokenId: 'st_expired_owned',
-      accessServiceTokenRef: oldTokenRef,
-    });
-    mgr.state.mergeProvisioned({
-      accountId: 'acc_exp',
-      access: {
-        appId: 'app_exp',
-        hostname: 'gv.example.com',
-        aud: 'aud_exp',
-        serviceTokenId: 'st_expired_owned',
-      },
-    });
-
-    // Re-provision without explicit accessServiceTokenId -> expired token falls back to st_named_fallback
-    const provRes = await mgr.provision({
-      accountId: 'acc_exp',
-      zoneName: 'example.com',
-      daemonHostname: 'gv.example.com',
-      components: { zeroTrustAccess: true, zeroTrustTunnel: false, dns: false },
-    });
-    expect(provRes.ok).toBe(true);
-    expect(mgr.state.readProvisioned()?.access?.serviceTokenId).toBe('st_named_fallback');
-    expect(mgr.state.readProvisioned()?.access?.retiredServiceTokenIds).toEqual(['st_expired_owned']);
-    expect(mgr.state.readConfig().accessServiceTokenId).toBe('st_named_fallback');
-    expect(mgr.state.readConfig().accessServiceTokenRef).toBe('');
 
     await mgr.dispose();
     db.close();
@@ -1339,7 +1244,7 @@ describe('Cloudflare tunnel retirement, post-commit isolation, Access app/policy
           return Response.json({
             success: true,
             result: [
-              { id: 'st_old_exp', name: ACCESS_SERVICE_TOKEN_NAME, client_id: 'cid-old', expires_at: '2025-01-01T00:00:00Z' },
+              { id: 'st_old_exp', name: SHARED_SERVICE_TOKEN_NAME, client_id: 'cid-old', expires_at: '2025-01-01T00:00:00Z' },
             ],
           });
         }
@@ -1348,7 +1253,7 @@ describe('Cloudflare tunnel retirement, post-commit isolation, Access app/policy
             success: true,
             result: {
               id: 'st_new_created',
-              name: `${ACCESS_SERVICE_TOKEN_NAME} (2026-06-01)`,
+              name: `${SHARED_SERVICE_TOKEN_NAME} (2026-06-01)`,
               client_id: 'cid-new-created',
               client_secret: ['csec', 'new', 'created', '9999'].join('_'),
               expires_at: '2027-06-01T00:00:00Z',

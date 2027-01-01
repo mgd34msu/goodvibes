@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { runStatements } from '@goodvibes/kernel';
+import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import {
   MAX_RELAY_CODES,
   RELAY_CODE_ID_PREFIX,
@@ -19,6 +19,7 @@ export {
   generateRelayCode,
   hashRelayCode,
   isValidRelayCodeFormat,
+  markOfSignIn,
   type RelayCodeRecord,
 } from '@goodvibes/relay-protocol';
 
@@ -28,8 +29,35 @@ export {
  * tracks `lastSeenAt`, and supports cascade revocation when the parent paired device is revoked.
  */
 
+const WHERE_A_CODE_LEADS_DDL = `
+  ALTER TABLE mod_relay_codes ADD COLUMN relay_url TEXT;
+  ALTER TABLE mod_relay_codes ADD COLUMN is_by_itself INTEGER NOT NULL DEFAULT 0;
+`;
+
+const RELAY_CODES_MIGRATIONS: readonly SchemaMigrationSpec[] = [
+  {
+    version: 1,
+    name: 'where_a_relay_code_leads_v1',
+    checksumSource: WHERE_A_CODE_LEADS_DDL,
+    up(db: Database): void {
+      runStatements(db, WHERE_A_CODE_LEADS_DDL);
+    },
+  },
+];
+
 export interface RelayCodeStoreOptions {
   readonly beforeQuery?: ((now: number) => void) | undefined;
+}
+
+interface RelayCodeRow {
+  readonly id: string;
+  readonly device_id: string;
+  readonly name: string;
+  readonly created_at: number;
+  readonly last_seen_at: number | null;
+  readonly revoked_at: number | null;
+  readonly relay_url: string | null;
+  readonly is_by_itself: number;
 }
 
 export class RelayCodeStore {
@@ -55,27 +83,41 @@ export class RelayCodeStore {
       );
       CREATE INDEX IF NOT EXISTS idx_relay_codes_device ON mod_relay_codes(device_id);
     `);
+    runSchemaMigrations(this.db, 'mod-remote-access-relay-codes', RELAY_CODES_MIGRATIONS);
     this.changes = new ToldRows(this.db, 'mod_relay_codes');
   }
 
-  mint(input: { readonly deviceId: string; readonly name: string }): { readonly record: RelayCodeRecord; readonly code: string } {
+  /**
+   * An earlier code of the device that was never used ends with it. One that the device got by itself counts apart from
+   * those that were asked for: it keeps the first, and may not have used it so far.
+   */
+  mint({ deviceId, relayUrl, isByItself = false, ...input }: {
+    readonly deviceId: string;
+    readonly name: string;
+    readonly relayUrl?: string | undefined;
+    readonly isByItself?: boolean | undefined;
+  }): { readonly record: RelayCodeRecord; readonly code: string } {
     const now = this.nowFn();
     this.beforeQuery?.(now);
-    const activeCount = this.db.query<{ c: number }, []>(
-      'SELECT COUNT(*) AS c FROM mod_relay_codes WHERE revoked_at IS NULL',
-    ).get()?.c ?? 0;
-    if (activeCount >= MAX_RELAY_CODES) {
-      throw new Error(`Maximum active relay codes reached (${MAX_RELAY_CODES}); revoke an unused code first.`);
-    }
     const id = `${RELAY_CODE_ID_PREFIX}${randomUUID().slice(0, 10)}`;
     const name = input.name.trim() || 'Remote Device';
     const code = generateRelayCode();
-    this.db.query(
-      'INSERT INTO mod_relay_codes (id, device_id, name, code_hash, created_at) VALUES (?, ?, ?, ?, ?)',
-    ).run(id, input.deviceId, name, hashRelayCode(code), now);
+    this.db.transaction(() => {
+      this.db.query('UPDATE mod_relay_codes SET revoked_at = ? WHERE device_id = ? AND is_by_itself = ? AND last_seen_at IS NULL AND revoked_at IS NULL')
+        .run(now, deviceId, isByItself ? 1 : 0);
+      const activeCount = this.db.query<{ c: number }, []>(
+        'SELECT COUNT(*) AS c FROM mod_relay_codes WHERE revoked_at IS NULL',
+      ).get()?.c ?? 0;
+      if (activeCount >= MAX_RELAY_CODES) {
+        throw new Error(`There can't be more than ${MAX_RELAY_CODES} codes for the relay. End one that isn't used any more under Remote Access.`);
+      }
+      this.db.query(
+        'INSERT INTO mod_relay_codes (id, device_id, name, code_hash, created_at, relay_url, is_by_itself) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run(id, deviceId, name, hashRelayCode(code), now, relayUrl ?? null, isByItself ? 1 : 0);
+    })();
     this.changes.look();
     return {
-      record: { id, deviceId: input.deviceId, name, createdAt: now },
+      record: { id, deviceId, name, createdAt: now, ...(relayUrl === undefined ? {} : { relayUrl }), ...(isByItself ? { isByItself } : {}) },
       code,
     };
   }
@@ -154,12 +196,10 @@ export class RelayCodeStore {
 
   list(includeRevoked = false): RelayCodeRecord[] {
     this.beforeQuery?.(this.nowFn());
-    const rows = this.db.query<
-      { id: string; device_id: string; name: string; created_at: number; last_seen_at: number | null; revoked_at: number | null },
-      []
-    >(includeRevoked
-      ? 'SELECT id, device_id, name, created_at, last_seen_at, revoked_at FROM mod_relay_codes ORDER BY created_at DESC'
-      : 'SELECT id, device_id, name, created_at, last_seen_at, revoked_at FROM mod_relay_codes WHERE revoked_at IS NULL ORDER BY created_at DESC').all();
+    const COLUMNS = 'id, device_id, name, created_at, last_seen_at, revoked_at, relay_url, is_by_itself';
+    const rows = this.db.query<RelayCodeRow, []>(
+      `SELECT ${COLUMNS} FROM mod_relay_codes ${includeRevoked ? '' : 'WHERE revoked_at IS NULL'} ORDER BY created_at DESC`,
+    ).all();
     return rows.map((r) => ({
       id: r.id,
       deviceId: r.device_id,
@@ -167,6 +207,8 @@ export class RelayCodeStore {
       createdAt: r.created_at,
       ...(r.last_seen_at !== null ? { lastSeenAt: r.last_seen_at } : {}),
       ...(r.revoked_at !== null ? { revokedAt: r.revoked_at } : {}),
+      ...(r.relay_url !== null ? { relayUrl: r.relay_url } : {}),
+      ...(r.is_by_itself === 1 ? { isByItself: true } : {}),
     }));
   }
 

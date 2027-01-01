@@ -3,9 +3,8 @@ import { join } from 'node:path';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 import {
   BundleActivationLoader,
+  textsNobodyReads,
   unusableConditions,
-  type ActivatedHookPackBundle,
-  type ActivatedPolicyPackBundle,
   type ActivatedSkillBundle,
   type PluginHookStage,
 } from './bundle-activation.ts';
@@ -39,22 +38,16 @@ import type {
   PluginCommandInvokeResult,
   PluginEventEmitResult,
   PluginHookRunResult,
-  PluginHostEventListener,
   PluginPanelActionResult,
   PluginPanelInvokeContext,
   PluginPanelRenderResult,
-  PluginRuntimeChannelRegistration,
-  PluginRuntimeCommandRegistration,
   PluginRuntimeGatewayMethodRegistration,
-  PluginRuntimeHookRegistration,
   PluginRuntimeHostCallbacks,
   PluginRuntimeHostOptions,
   PluginRuntimePanelRegistration,
-  PluginRuntimeProviderRegistration,
   PluginRuntimeState,
   PluginRuntimeStatus,
   PluginRuntimeToolRegistration,
-  PluginRuntimeVirtualModelRegistration,
 } from './schema-zod.ts';
 import {
   buildInactivePluginStatus,
@@ -111,7 +104,6 @@ export class PluginRuntimeHost {
   private readonly saving = new Map<ActivePluginRecord, Promise<void>>();
   private readonly ranLast: PluginHostLifecycleContext['ranLast'] = new Map();
   private readonly valuesInMemory = new ValuesInMemory();
-  private readonly hostEventListeners = new Map<string, Set<PluginHostEventListener>>();
   private readonly eventDepthStore = new AsyncLocalStorage<number>();
   private hotReloadWatcher: DevPluginHotReloadWatcher | null = null;
   private disposed = false;
@@ -179,7 +171,6 @@ export class PluginRuntimeHost {
       replacing: this.replacing,
       saving: this.saving,
       ranLast: this.ranLast,
-      hostEventListeners: this.hostEventListeners,
       hookRuns: new Map(),
       eventDepthStore: this.eventDepthStore,
       isDisposed: () => this.disposed,
@@ -213,7 +204,8 @@ export class PluginRuntimeHost {
         ...(this.devHotReloadDebounceMs !== undefined ? { debounceMs: this.devHotReloadDebounceMs } : {}),
         onTriggerReload: async (changedPluginIds) => {
           if (this.disposed) return;
-          const statuses = await this.reload(changedPluginIds);
+          // What you stopped stays so, whatever changes in its files.
+          const statuses = await this.reload([], undefined, changedPluginIds);
           if (this.disposed) return;
           try {
             this.callbacks.onHotReloaded?.(changedPluginIds, statuses);
@@ -531,7 +523,7 @@ export class PluginRuntimeHost {
     const why = this.callbacks.runHookCommand || !withHooks.some(({ hasCommand }) => hasCommand) ? undefined : whyHookCommandsDoNotRun();
     const troubles = new Map<string, string>();
     for (const { key, hooks, hasCommand } of withHooks) {
-      const said = [...(why !== undefined && hasCommand ? [why] : []), ...unusableConditions(hooks)];
+      const said = [...(why !== undefined && hasCommand ? [why] : []), ...unusableConditions(hooks), ...textsNobodyReads(hooks)];
       if (said.length > 0) troubles.set(key, said.join(' '));
     }
     return troubles;
@@ -545,50 +537,10 @@ export class PluginRuntimeHost {
     return out;
   }
 
-  listCommands(): readonly PluginRuntimeCommandRegistration[] {
-    const out: PluginRuntimeCommandRegistration[] = [];
-    for (const active of this.activePlugins.values()) {
-      if (isLiveActive(active)) out.push(...active.commands);
-    }
-    return out;
-  }
-
-  listHooks(): readonly PluginRuntimeHookRegistration[] {
-    const out: PluginRuntimeHookRegistration[] = [];
-    for (const active of this.activePlugins.values()) {
-      if (isLiveActive(active)) out.push(...active.hooks);
-    }
-    return out;
-  }
-
-  listProviders(): readonly PluginRuntimeProviderRegistration[] {
-    const out: PluginRuntimeProviderRegistration[] = [];
-    for (const active of this.activePlugins.values()) {
-      if (isLiveActive(active)) out.push(...active.providers);
-    }
-    return out;
-  }
-
-  listVirtualModels(): readonly PluginRuntimeVirtualModelRegistration[] {
-    const out: PluginRuntimeVirtualModelRegistration[] = [];
-    for (const active of this.activePlugins.values()) {
-      if (isLiveActive(active)) out.push(...active.virtualModels);
-    }
-    return out;
-  }
-
   listGatewayMethods(): readonly PluginRuntimeGatewayMethodRegistration[] {
     const out: PluginRuntimeGatewayMethodRegistration[] = [];
     for (const active of this.activePlugins.values()) {
       if (isLiveActive(active)) out.push(...active.gatewayMethods);
-    }
-    return out;
-  }
-
-  listChannelPlugins(): readonly PluginRuntimeChannelRegistration[] {
-    const out: PluginRuntimeChannelRegistration[] = [];
-    for (const active of this.activePlugins.values()) {
-      if (isLiveActive(active)) out.push(...active.channels);
     }
     return out;
   }
@@ -631,14 +583,6 @@ export class PluginRuntimeHost {
     return this.bundleLoader.listSkillBundles();
   }
 
-  listHookPackBundles(): readonly ActivatedHookPackBundle[] {
-    return this.bundleLoader.listHookPackBundles();
-  }
-
-  listPolicyPackBundles(): readonly ActivatedPolicyPackBundle[] {
-    return this.bundleLoader.listPolicyPackBundles();
-  }
-
   /**
    * Invoke a registered plugin slash command directly through `PluginRuntimeHost`.
    */
@@ -679,30 +623,8 @@ export class PluginRuntimeHost {
   }
 
   /**
-   * Subscribe a host-side listener to plugin runtime events.
-   */
-  onEvent(eventName: string, listener: PluginHostEventListener): () => void {
-    const trimmed = eventName.trim();
-    if (!trimmed) {
-      throw new Error('Event name must be non-empty.');
-    }
-    let set = this.hostEventListeners.get(trimmed);
-    if (!set) {
-      set = new Set();
-      this.hostEventListeners.set(trimmed, set);
-    }
-    set.add(listener);
-    return () => {
-      set?.delete(listener);
-      if (set && set.size === 0) {
-        this.hostEventListeners.delete(trimmed);
-      }
-    };
-  }
-
-  /**
-   * Emit an event across the bounded plugin event bus (host callback, host listeners,
-   * and all subscribed active QuickJS plugins at the same time) with a bound on the recursion depth.
+   * Emit an event across the bounded plugin event bus (host callback and all subscribed active
+   * QuickJS plugins at the same time) with a bound on the recursion depth.
    */
   async emitEvent(
     eventName: string,
@@ -740,7 +662,6 @@ export class PluginRuntimeHost {
     for (const load of this.beingLoaded.values()) load.abort();
     for (const active of [...this.activePlugins.values()]) void endPlugin(this.internalCtx, active);
     this.statuses.clear();
-    this.hostEventListeners.clear();
     this.bundleLoader.dispose();
   }
 }

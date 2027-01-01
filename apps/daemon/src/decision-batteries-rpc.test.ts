@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { GoodVibesClient } from '@goodvibes/client-runtime';
 import { createSystemOnePort } from '@goodvibes/judgment';
 import { BrowserController } from '@goodvibes/mod-browser';
-import { ExposureTracker, findLocalCalibrationRecord, platformDecisionRegistry, UntrustedContentLedger } from '@goodvibes/policy';
+import { ExposureTracker, findLocalCalibrationRecord, gateRegistry, platformDecisionRegistry, UntrustedContentLedger } from '@goodvibes/policy';
 import { composedDeliverableReviewBattery } from '@goodvibes/mod-contracts';
 import { startDaemon } from './server.ts';
 
@@ -94,9 +94,8 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
       'engine.gate.side-effect',
       'engine.gate.boundary',
       'engine.gate.autonomous-disposition',
-      'engine.security.content-derivation',
+      'engine.security.link-host',
       'engine.redaction.export-privacy',
-      'engine.daemon.approval-reply',
       'engine.tools.edit-target',
       'engine.llm.decision-router',
       'engine.llm.model-readiness',
@@ -150,7 +149,9 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
       );
       const openedPage = await browserCtrl.open('https://docs.example.com/api', 's_browser_test');
       expect(browserExposure.isExposed('s_browser_test')).toBe(true);
-      expect(browserLedger.hasOrigin('s_browser_test', 'browser', 'https://docs.example.com')).toBe(true);
+      const [readPage] = browserLedger.getSources('s_browser_test');
+      expect(readPage?.surface).toBe('browser');
+      expect(readPage?.origin).toContain('https://docs.example.com');
       const safety = await browserCtrl.assessPageSafety(openedPage.pageId);
       expect(safety.evaluatedBy).toBe('system-one');
       expect(safety.containsInjection).toBe(false);
@@ -201,7 +202,7 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
 
       // Decision calibration RPC
       const cal = await client.call<{ gateBatteryCount: number; platformBatteryCount: number }>('decision.calibration', {});
-      expect(cal.gateBatteryCount).toBeGreaterThanOrEqual(10);
+      expect(cal.gateBatteryCount).toBe(gateRegistry.list().length);
       expect(cal.platformBatteryCount).toBeGreaterThan(cal.gateBatteryCount);
     } finally {
       client.disconnect();

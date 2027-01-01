@@ -35,6 +35,7 @@ import {
   OWN_AGENT_SWITCHES,
   PROGRAM_SWITCHES,
   REASONING_CHOICES,
+  SANDBOX_FOR_COMMANDS,
   SCHEDULES_AND_WATCHERS,
   SPEECH_LANGUAGE_SETTING,
   speechLanguage,
@@ -81,6 +82,8 @@ import {
   loadPrograms,
   AGENT_MODELS_ENTRY,
   AUTOMATIC_MODEL_ENTRY,
+  BACKUP_MODELS_ENTRY,
+  DIFFICULTY_MODELS_ENTRY,
   NEW_MODEL_ENTRY,
   newChatsBeginWith,
   OPTIONS_ITEM,
@@ -97,6 +100,7 @@ import {
   SIGN_IN_ITEM,
 } from '../program-models.ts';
 import { agentModelName, readAgentModels } from '@goodvibes/client-runtime/agent-list';
+import { readBackupModels } from '@goodvibes/client-runtime/backup-models';
 import { Closing } from '../shutdown-sequence.ts';
 import { COPIED_HOME_ABOUT, COPIED_HOME_ENTRY } from '../cloned-install.ts';
 import { withMentionedFiles } from '../file-mentions.ts';
@@ -107,11 +111,12 @@ import { usagePeriodOf } from '../usage-text.ts';
 import type { CommandView } from '../shell-command-runner.ts';
 import { answerSoon, failureText } from '../command-failure-text.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import { sendCardAnswer } from './approval-answer.ts';
+import { lineAnswersCard, sendCardAnswer } from './approval-answer.ts';
 import { approvalDetailLines, approvalKeysText, changeRowInColour } from './approval-details.ts';
 import {
   draftOfSent, FILES_NOT_KEPT, foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft,
 } from './composer.ts';
+import { backupModelEntries } from './backup-models-screen.ts';
 import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
 import { doByItself } from './screen-auto-refresh.ts';
 import { refreshChannels } from './channel-screen.ts';
@@ -282,6 +287,7 @@ import { openRoomScreen } from './room-screen.ts';
 import { openSavedLinksScreen } from './saved-links-screen.ts';
 import { openKeysScreen } from './keys-screen.ts';
 import { openSpeechScreen } from './speech-screen.ts';
+import { openCloudflareScreen } from './cloudflare-screen.ts';
 import { openTailscaleScreen } from './tailscale-screen.ts';
 import { askAgainForAgents, loadWantedOutputs } from './tool-outputs.ts';
 import { followUsageMachines, openUsageScreen, refreshUsage } from './usage-screen.ts';
@@ -1237,6 +1243,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'chat-handover') { openHandoverScreen(tui, actions); return; }
     if (kind === 'rooms') { openRoomScreen(tui, actions); return; }
     if (kind === 'tailscale') { openTailscaleScreen(tui, actions); return; }
+    if (kind === 'cloudflare') { openCloudflareScreen(tui, actions); return; }
     if (kind === 'measurements') { openMeasurementScreen(tui, actions); return; }
     if (kind === 'diagnostics') { openDiagnosticsScreen(tui, actions); return; }
     if (kind === 'outbox') { openOutboxScreen(tui, actions); return; }
@@ -1254,6 +1261,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       /** Otherwise only rows are shown that need none of this. */
       const isEverythingHere = rights === undefined;
       const stored = (key: string): ReturnType<typeof read> => (isEverythingHere ? read(key) : Promise.resolve(undefined));
+      const readingBackups = isEverythingHere ? readBackupModels((method, params) => tui.client.call(method, params)) : undefined;
       const newChatsDriver = isEverythingHere ? programOfNewChats(tui.client) : undefined;
       const [
         compactRes,
@@ -1275,10 +1283,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         agentModels,
         newModelRes,
         contextSize,
+        backupModels,
       ] = await Promise.all([
         stored('context.autoCompactThreshold'),
         stored('agent.maxToolRounds'),
-        stored('safety.sandbox'),
+        stored(SANDBOX_FOR_COMMANDS.key),
         stored(SCHEDULES_AND_WATCHERS.key),
         stored('remote.cloudflareHostname'),
         stored(SIGN_IN_SETTING),
@@ -1295,6 +1304,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           description: option.description,
           kind: 'toggle',
           settingKey: option.key,
+          values: option.values,
           value: isSwitchOn(option, (await stored(option.key))?.value) ? 'on' : 'off',
         }))),
         stored(HISTORY_AS_TEXT.key),
@@ -1303,6 +1313,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         isEverythingHere ? ask(AGENT_MODELS_ENTRY, readAgentModels((method, params) => tui.client.call(method, params))) : undefined,
         newChatsDriver === undefined ? undefined : ask(NEW_MODEL_ENTRY, tui.client.call<{ value?: unknown }>('settings.get', { key: modelSettingKey(newChatsDriver) })),
         isEverythingHere && cur.driverId === 'native' && cur.model ? loadContextSize((method, params) => tui.client.call(method, params), cur.model).catch(() => undefined) : undefined,
+        readingBackups && ask(BACKUP_MODELS_ENTRY, readingBackups),
+        readingBackups && ask(DIFFICULTY_MODELS_ENTRY, readingBackups),
       ]);
       if (isStaleOpen()) return;
       const signInProvider = signInProviderIn(signInRes);
@@ -1325,7 +1337,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const maxToolRoundsChoices = baseMaxToolRoundsChoices.includes(maxToolRoundsVal)
         ? baseMaxToolRoundsChoices
         : [maxToolRoundsVal, ...baseMaxToolRoundsChoices];
-      const sandboxOn = sandboxRes?.value !== false;
+      const sandboxOn = isSwitchOn(SANDBOX_FOR_COMMANDS, sandboxRes?.value);
       const automationOn = isSwitchOn(SCHEDULES_AND_WATCHERS, automationRes?.value);
       const switchValue = (settingKey: string): 'on' | 'off' => (isModuleSwitchOn(settingKey, modRes?.modules) ? 'on' : 'off');
       const thinkingOn = showThinkingRes?.value !== undefined && showThinkingRes?.value !== null
@@ -1357,10 +1369,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         {
           id: 'toggle:sandbox',
           category: 'Autonomy',
-          label: 'Sandbox for Commands',
-          description: 'Run the commands of GoodVibes\' own agent in the OS sandbox. Off, they run like commands of your own. Plan sessions and read-only folders keep it.',
+          label: SANDBOX_FOR_COMMANDS.label,
+          description: SANDBOX_FOR_COMMANDS.description,
           kind: 'toggle',
-          settingKey: 'safety.sandbox',
+          settingKey: SANDBOX_FOR_COMMANDS.key,
           value: sandboxOn ? 'on' : 'off',
         },
         // 2. Models
@@ -1405,7 +1417,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           description: 'Agents can have other models than the chat that starts them. The chat chooses among these.',
           kind: 'action' as const,
           value: agentModels === undefined ? '' : agentModels.length === 0 ? 'like new chats' : agentModels.map(agentModelName).join(', '),
-        }] : []),
+        }, ...backupModelEntries(backupModels)] : []),
         {
           id: LEVEL_ROW,
           category: 'Models',
@@ -2050,7 +2062,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       advancedCompactPct,
       advancedMaxToolRounds,
     ] = await Promise.all([
-      readBoolSetting('safety.sandbox', true),
+      readBoolSetting(SANDBOX_FOR_COMMANDS.key, SANDBOX_FOR_COMMANDS.isOnByDefault),
       readStringSetting('remote.cloudflareHostname', ''),
       readBoolSetting(SCHEDULES_AND_WATCHERS.key, SCHEDULES_AND_WATCHERS.isOnByDefault),
       ask('modules', tui.client.call<{ modules?: Array<{ id?: string; enabled: boolean }> }>('modules.list', {})),
@@ -2077,7 +2089,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       ],
       safety: [
         { id: 'autonomy', label: 'Autonomy Level', kind: 'text', description: 'How much GoodVibes does without asking you, from off to yolo. Space or Enter goes on to the next one.', value: getGeneralAutonomyLevel(tui) },
-        { id: 'safety.sandbox', label: 'Sandbox for Commands', kind: 'checklist', description: 'Run the commands of GoodVibes\' own agent in the OS sandbox', value: sandboxEnabled },
+        { id: SANDBOX_FOR_COMMANDS.key, label: SANDBOX_FOR_COMMANDS.label, kind: 'checklist', description: SANDBOX_FOR_COMMANDS.description, value: sandboxEnabled },
       ],
       memory: [
         { id: 'memory.enabled', label: 'Memory', kind: 'checklist', description: 'Remember by itself what matters beyond a chat, about you and your projects', value: isOn('memory.enabled') },
@@ -2604,7 +2616,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:blocks', label: 'Copy, Save or Bookmark', category: 'Screen', detail: 'Any reply or piece of code of this chat' },
       { id: '__modal:bookmarks', label: 'Bookmarks (/bookmarks)', category: 'Screen', detail: 'The replies and pieces of code you saved' },
       { id: '__modal:forges', label: 'Pull Requests and Issues', category: 'Screen', detail: 'At GitHub, GitLab, Forgejo, Bitbucket and Azure DevOps: read, review and open them' },
-      { id: '__modal:watched-checks', label: 'Watched Checks', category: 'Screen', detail: 'Branches on GitHub whose checks GoodVibes watches: add one, look now, stop watching' },
+      { id: '__modal:watched-checks', label: 'Watched Checks', category: 'Screen', detail: 'Branches whose checks GoodVibes watches: add one, look now, stop watching' },
       { id: '__modal:jira', label: 'Issues on Jira', category: 'Screen', detail: 'Your open issues, a search through all of them, and new ones of any type' },
       { id: '__modal:linear', label: 'Issues on Linear', category: 'Screen', detail: 'The issues of all teams or of one, and new ones' },
       { id: '__modal:board', label: 'Board', category: 'Screen', detail: 'What is to be done, being done and finished: put work on it, move it, sort in new things' },
@@ -2632,6 +2644,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:cluster', label: 'Your Machines (/cluster)', category: 'Screen', detail: 'A group of your machines that work together: let one in, connect it, take it out' },
       { id: '__modal:remote', label: 'Remote Access', category: 'Screen', detail: 'Use this computer from a phone or another one: pair it, go through a relay, see passkeys and access keys' },
       { id: '__modal:tailscale', label: 'Tailscale', category: 'Screen', detail: 'Open GoodVibes to the devices of your Tailscale network, see what is open to them, and close it' },
+      { id: '__modal:cloudflare', label: 'Cloudflare', category: 'Screen', detail: 'Reach GoodVibes under a name of your own domain: set it up, open and close the tunnel, and switch it off' },
       { id: '__modal:linked', label: 'Linked Computers', category: 'Screen', detail: 'Other computers with GoodVibes that chats can move to: link one, enter its token, end a link' },
       { id: '__modal:measurements', label: 'Measurements', category: 'Screen', detail: 'Send how long replies and tools took to a program of yours, or save it as a file' },
       { id: '__modal:diagnostics', label: 'Diagnostics', category: 'Screen', detail: 'How GoodVibes does: its version, its database, modules that did not start, and unexpected errors' },
@@ -2682,6 +2695,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:remote') { await openWorkspaceModal('remote'); return; }
     if (picked.id === '__modal:linked') { await openWorkspaceModal('linked'); return; }
     if (picked.id === '__modal:tailscale') { await openWorkspaceModal('tailscale'); return; }
+    if (picked.id === '__modal:cloudflare') { await openWorkspaceModal('cloudflare'); return; }
     if (picked.id === '__modal:measurements') { await openWorkspaceModal('measurements'); return; }
     if (picked.id === '__modal:diagnostics') { await openWorkspaceModal('diagnostics'); return; }
     if (picked.id === '__modal:outbox') { await openWorkspaceModal('outbox'); return; }
@@ -3096,7 +3110,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (isSent) followMessage(line, draft ?? foldDraft(trimmed));
     const kindOf = (): LineKind => {
       if (isShellCommand) return 'command';
-      const isAnswer = /^[yawAn]$/.test(trimmed) && shownCard(tui) !== undefined;
+      const card = shownCard(tui);
+      const isAnswer = card !== undefined && lineAnswersCard(card, trimmed);
       return isMessage && !isAnswer ? 'after-commands' : 'at-once';
     };
     renderNow();

@@ -4,7 +4,7 @@
  * stays with `agy`.
  */
 import { basename, dirname, join } from 'node:path';
-import type { SignInMethod } from '@goodvibes/contracts';
+import { ANTIGRAVITY_METHOD_LABELS, type SignInMethod } from '@goodvibes/contracts';
 import { readStoredModels, type DriverModelInfo } from '@goodvibes/driver-core';
 import { writeWholeIn, type HeldFolder } from '@goodvibes/sandbox';
 import { AntigravityError } from './error.ts';
@@ -14,10 +14,10 @@ import type { AntigravityProfilePaths } from './profile.ts';
 export const ANTIGRAVITY_AUTH_METHODS = ['oauth-personal', 'oauth-business', 'gemini-api-key', 'agent-platform'] as const;
 export type AntigravityAuthMethod = (typeof ANTIGRAVITY_AUTH_METHODS)[number];
 export const ANTIGRAVITY_SIGN_IN_METHODS: readonly (SignInMethod & { readonly id: AntigravityAuthMethod })[] = [
-  { id: 'oauth-personal', label: 'Google account' },
-  { id: 'gemini-api-key', label: 'Gemini API key', description: 'The one stored in GoodVibes' },
-  { id: 'oauth-business', label: 'Gemini Enterprise' },
-  { id: 'agent-platform', label: 'Agent Platform' },
+  { id: 'oauth-personal', label: ANTIGRAVITY_METHOD_LABELS['oauth-personal'] },
+  { id: 'gemini-api-key', label: ANTIGRAVITY_METHOD_LABELS['gemini-api-key'], description: 'The one stored in GoodVibes' },
+  { id: 'oauth-business', label: ANTIGRAVITY_METHOD_LABELS['oauth-business'] },
+  { id: 'agent-platform', label: ANTIGRAVITY_METHOD_LABELS['agent-platform'] },
 ];
 
 export type AntigravityKeyName = 'GEMINI_API_KEY' | 'GOOGLE_API_KEY';
@@ -81,7 +81,7 @@ export async function resolveAntigravityAuth(
     throw new AntigravityError('No Gemini API key is stored. Enter one in the settings of this account, or sign in another way.');
   }
   if (apiKey || place) return { method, ...(apiKey ? { apiKey } : {}), ...place };
-  throw new AntigravityError('Google\'s agent platform needs a key, or a Google Cloud project and its location. In the settings of this account choose that sign-in method and enter them.');
+  throw new AntigravityError('Agent Platform (Google Cloud) needs a key, or a Google Cloud project and its location. In the settings of this account choose that sign-in method and enter them.');
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {

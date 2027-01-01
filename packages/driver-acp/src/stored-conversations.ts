@@ -3,7 +3,7 @@
  * said in it comes once more as reports, without times.
  */
 import { basename, isAbsolute } from 'node:path';
-import { MAX_ADDITIONAL_FOLDERS, titleFrom, unrefTimer, type ProgramConversation } from '@goodvibes/contracts';
+import { MAX_ADDITIONAL_FOLDERS, unrefTimer, type ProgramConversation } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   AskedProgram,
@@ -15,6 +15,7 @@ import {
   readTaskList,
   storedAttachment,
   StoredMessages,
+  titleByRequest,
   type SentFile,
   type StoredConversation,
   type StoredConversationPage,
@@ -95,7 +96,7 @@ export async function openAcpConversations({ program, name, signal }: AskedAcpAg
     if (Number.isFinite(lastUsedAt)) lastUsed.set(id, lastUsedAt);
     return {
       id,
-      title: titleFrom(words(session?.['title']) ?? ''),
+      title: titleByRequest(words(session?.['title']) ?? ''),
       cwd,
       ...(additionalFolders.length > 0 ? { additionalFolders } : {}),
       ...(Number.isFinite(lastUsedAt) ? { lastUsedAt } : {}),
@@ -205,7 +206,7 @@ export class Replay {
 
   finish(model: string | undefined): StoredConversation {
     this.endRequest();
-    return this.said.finish({ title: titleFrom(this.title ?? ''), model });
+    return this.said.finish({ title: titleByRequest(this.title ?? ''), model });
   }
 
   /** A message of the user comes in pieces, or `isWhole` in place of the pieces before it. */

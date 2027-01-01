@@ -2621,7 +2621,7 @@ describe('mod-remote-access', () => {
           offers: ['relay'],
           relayUrl: 'wss://relay.example.test/ws',
           attemptId: 'atomic-rollback-att',
-        })).rejects.toThrow(/Maximum active relay codes/i);
+        })).rejects.toThrow(/more than 64 codes/i);
         const pairCountAfterFail = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_pairing_codes').get()!.c;
         expect(pairCountAfterFail).toBe(pairCountBeforeCap);
       } finally {

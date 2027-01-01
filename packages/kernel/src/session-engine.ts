@@ -1,5 +1,5 @@
 import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -54,16 +54,12 @@ import {
   waitRowId,
 } from '@goodvibes/contracts';
 import {
-  checkOwnerApproval,
-  extractOutgoingTaintSpecForTool,
-  grantOwnerApproval,
   keptAnswerFor,
   modelFailureText,
   pastModelFailure,
   PolicyGate,
   runsOnAnotherMachine,
   type KeptAnswer,
-  type OwnerApproval,
   type RequestContext,
   type RuleWarning,
   type TurnInputParty,
@@ -201,8 +197,6 @@ export interface PreHookOutcome {
   readonly reason?: string | undefined;
   readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
   readonly additionalContext?: string | undefined;
-  /** What the rules of hook packs say about a call that goes on. */
-  readonly warnings?: readonly RuleWarning[] | undefined;
 }
 
 export interface PostHookOutcome {
@@ -323,7 +317,6 @@ interface OwnerOutcome {
   /** What the user said with the refusal. */
   readonly deniedWhy?: string | undefined;
   readonly scope: ApprovalScope;
-  readonly ownerApproval?: OwnerApproval | undefined;
   readonly allowNetworkOnce?: boolean | undefined;
   readonly answers?: readonly ApprovalAnswer[] | undefined;
 }
@@ -341,8 +334,6 @@ interface PendingApprovalFields {
   readonly keep?: KeptAnswer | undefined;
   readonly scopes: readonly ApprovalScope[];
   readonly decisionId?: string | undefined;
-  readonly hasTaintFindings?: boolean | undefined;
-  readonly outgoingFields?: Readonly<Record<string, string>> | undefined;
   /** The program still waits after its reply: the card stays when the turn completes. */
   readonly outlivesTurn?: boolean | undefined;
 }
@@ -545,6 +536,13 @@ export class SessionEngine {
     else for (const sessionId of this.activeAbortControllers.keys()) this.showModelFailure(sessionId, 'targets-slow');
   }
 
+  /** A question got no answer, because of the decision model's server. Every session at work shows it once, whatever was asked. */
+  noteModelFails(reason: string): void {
+    if (this.disposed || this.sink.isClosed()) return;
+    this.policy.noteModelFails(reason);
+    for (const sessionId of this.activeAbortControllers.keys()) this.showModelFailure(sessionId, reason);
+  }
+
   /** The decision model answered a question, whatever that was about. */
   noteModelAnswered(): void {
     if (!this.policy.isModelFailing()) return;
@@ -569,20 +567,6 @@ export class SessionEngine {
   /** Dynamically wire or clear the predicate indicating whether a session is terminated (e.g. via `fleet.kill` / `fleet.interrupt` / `fleet.stop`). */
   setSessionTerminatedPredicate(fn: ((sessionId: string) => boolean) | undefined): void {
     this.isSessionTerminated = fn;
-  }
-
-  /**
-   * Grant and register a single-use, payload-bound `OwnerApproval` on the engine's `PolicyGate`
-   * for one tool call matching `(sessionId, action, fields)`.
-   */
-  grantOwnerApproval(input: {
-    readonly action: string;
-    readonly sessionId: string;
-    readonly fields: Readonly<Record<string, string>>;
-    readonly ttlMs?: number | undefined;
-    readonly nowMs?: number | undefined;
-  }): OwnerApproval {
-    return this.policy.grantOwnerApproval(input);
   }
 
   getOutboxWorkerStats(): {
@@ -1055,7 +1039,6 @@ export class SessionEngine {
     this.sink.deleteSetting(`session.overrides.${sessionId}`);
     this.policy.exposure.clear(sessionId);
     this.policy.taintLedger.clear(sessionId);
-    this.policy.clearOwnerApprovals(sessionId);
     for (const rule of this.policy.listRules()) {
       if (rule.scope === 'session' && rule.sessionId === sessionId && rule.id) {
         this.policy.revokeRule(rule.id);
@@ -2390,12 +2373,6 @@ export class SessionEngine {
     readonly interactiveOwnerPresent?: boolean | undefined;
     /** The user asked for it and not the agent: it goes on when the turn is over. */
     readonly outlivesTurn?: boolean | undefined;
-    readonly outgoingFields?: Readonly<Record<string, string | undefined>> | undefined;
-    readonly exactMatchFields?: readonly string[] | undefined;
-    readonly replyToEnvelopeSenders?: readonly string[] | undefined;
-    readonly stripQuotedFields?: readonly string[] | undefined;
-    readonly ownerAddresses?: readonly string[] | undefined;
-    readonly ownerApproval?: OwnerApproval | undefined;
     readonly signal?: AbortSignal | undefined;
     /**
      * For calls that are judged side by side but get their cards one after the other: called before a card is shown, and over
@@ -2417,7 +2394,6 @@ export class SessionEngine {
     readonly additionalContext?: string | undefined;
     readonly isolateNetwork?: boolean | undefined;
     readonly allowNetworkOnce?: boolean | undefined;
-    readonly ownerApproval?: OwnerApproval | undefined;
     /** Not run only because nobody could be asked here. */
     readonly needsApproval?: boolean | undefined;
     /** The call itself can't work, so nobody was asked; `reason` says why. */
@@ -2444,11 +2420,7 @@ export class SessionEngine {
     let effectiveTargetPaths = input.targetPaths;
     let { placesThere, temporaryFolders, lookAhead } = input;
     let isCallOnCard = true;
-    let effectiveOutgoingFields = input.outgoingFields;
-    let effectiveExactMatchFields = input.exactMatchFields;
-    let effectiveStripQuotedFields = input.stripQuotedFields;
     let hookAdditionalContext: string | undefined;
-    let hookWarnings: readonly RuleWarning[] = [];
     const metaKey = SessionEngine.toolMetaKey(input.sessionId, input.turnId, input.callId);
     const recordToolExecMeta = (): void => {
       const prev = this.activeToolMeta.get(metaKey);
@@ -2522,24 +2494,10 @@ export class SessionEngine {
           if (rewrittenPaths.length > 0) {
             effectiveTargetPaths = [...new Set([...(effectiveTargetPaths ?? []), ...rewrittenPaths])];
           }
-          // Re-extract the outgoing fields from the post-hook mutated input so they describe
-          // the call as it runs, with recipients/URLs/bodies a pre-tool hook rewrote.
-          const updatedTaintSpec = extractOutgoingTaintSpecForTool(input.toolName, effectiveRawInput);
-          const hasUpdatedOutgoing = Object.keys(updatedTaintSpec.outgoingFields).length > 0;
-          if (input.rawInput !== undefined) {
-            effectiveOutgoingFields = hasUpdatedOutgoing ? updatedTaintSpec.outgoingFields : undefined;
-            effectiveExactMatchFields = updatedTaintSpec.exactMatchFields.length > 0 ? updatedTaintSpec.exactMatchFields : undefined;
-            effectiveStripQuotedFields = updatedTaintSpec.stripQuotedFields.length > 0 ? updatedTaintSpec.stripQuotedFields : undefined;
-          } else if (hasUpdatedOutgoing) {
-            effectiveOutgoingFields = { ...(effectiveOutgoingFields ?? {}), ...updatedTaintSpec.outgoingFields };
-            effectiveExactMatchFields = [...new Set([...(effectiveExactMatchFields ?? []), ...updatedTaintSpec.exactMatchFields])];
-            effectiveStripQuotedFields = [...new Set([...(effectiveStripQuotedFields ?? []), ...updatedTaintSpec.stripQuotedFields])];
-          }
         }
         if (hookRes.additionalContext) {
           hookAdditionalContext = hookRes.additionalContext;
         }
-        hookWarnings = hookRes.warnings ?? [];
         if (hookRes.decision === 'ask') {
           hookRequestedAsk = true;
           hookAskReason = hookRes.reason ?? ASKED_BY_HOOK;
@@ -2594,12 +2552,6 @@ export class SessionEngine {
       turnInputParty: effectiveParty,
       goodvibesHomes: input.goodvibesHomes,
       ...(input.sandboxed !== undefined ? { sandboxed: input.sandboxed } : {}),
-      ...(effectiveOutgoingFields ? { outgoingFields: effectiveOutgoingFields } : {}),
-      ...(effectiveExactMatchFields ? { exactMatchFields: effectiveExactMatchFields } : {}),
-      ...(input.replyToEnvelopeSenders ? { replyToEnvelopeSenders: input.replyToEnvelopeSenders } : {}),
-      ...(effectiveStripQuotedFields ? { stripQuotedFields: effectiveStripQuotedFields } : {}),
-      ...(input.ownerAddresses ? { ownerAddresses: input.ownerAddresses } : {}),
-      ...(input.ownerApproval ? { ownerApproval: input.ownerApproval } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     };
     const hookExtras = {
@@ -2643,7 +2595,7 @@ export class SessionEngine {
       this.showModelFailure(input.sessionId, decision.modelUnavailableReason);
     }
     if (decision.action === 'deny') return { allowed: false, scope: 'once', reason: decision.reason, ...hookExtras };
-    for (const warning of [...hookWarnings, ...(decision.warnings ?? [])]) this.addRuleNote(input.sessionId, warning, input.turnId);
+    for (const warning of decision.warnings ?? []) this.addRuleNote(input.sessionId, warning, input.turnId);
     const meta = this.activeToolMeta.get(metaKey);
     if (decision.deletes && meta) {
       this.activeToolMeta.set(metaKey, { ...meta, deletes: decision.deletes });
@@ -2712,19 +2664,6 @@ export class SessionEngine {
       deletes: decision.deletes ?? [],
       needsUser: this.policy.needsUser(policyReq),
     }, this.policy.hostOf(policyReq));
-    const hasTaintFindings = Boolean(decision.taintFindings && decision.taintFindings.length > 0);
-    const concreteOutgoingFields = (() => {
-      if (!effectiveOutgoingFields) return undefined;
-      const out: Record<string, string> = {};
-      let count = 0;
-      for (const [k, v] of Object.entries(effectiveOutgoingFields)) {
-        if (typeof v === 'string') {
-          out[k] = v;
-          count += 1;
-        }
-      }
-      return count > 0 ? out : undefined;
-    })();
     const fields: PendingApprovalFields = {
       sessionId: input.sessionId,
       turnId: input.turnId,
@@ -2733,8 +2672,6 @@ export class SessionEngine {
       keep,
       scopes: APPROVAL_SCOPES,
       decisionId: decision.decisionId,
-      ...(hasTaintFindings ? { hasTaintFindings: true } : {}),
-      ...(concreteOutgoingFields ? { outgoingFields: concreteOutgoingFields } : {}),
       outlivesTurn: input.outlivesTurn,
     };
     const approval: ApprovalRecord = {
@@ -2748,7 +2685,6 @@ export class SessionEngine {
       ...(effectiveCommand ? { detail: effectiveCommand } : {}),
       ...(isNetworkIsolatedCommand ? { networkIsolated: true } : {}),
       ...(isNetworkIsolationUnavailable ? { networkIsolationUnavailable: true } : {}),
-      ...(decision.detectedDestinations?.length ? { detectedDestinations: [...decision.detectedDestinations] } : {}),
       ...(decision.deletes && decision.deletes.length > MAX_PATHS_NAMED ? { deletes: [...decision.deletes] } : {}),
       ...(ahead?.change ? { change: changeOnCard(ahead.change) } : {}),
       covers: keep.covers,
@@ -2789,7 +2725,6 @@ export class SessionEngine {
         : outcome.approved
           ? networkFor(decision.isolateNetwork)
           : {}),
-      ...(outcome.ownerApproval !== undefined ? { ownerApproval: outcome.ownerApproval } : {}),
     };
   }
 
@@ -2976,20 +2911,6 @@ export class SessionEngine {
         action: effectiveApproved ? 'allow' : 'deny',
       });
     };
-    let ownerApproval: OwnerApproval | undefined;
-    if (pending && effectiveApproved && pending.hasTaintFindings && pending.outgoingFields) {
-      ownerApproval = grantOwnerApproval({
-        action: pending.toolName,
-        sessionId: pending.sessionId,
-        fields: pending.outgoingFields,
-      });
-      checkOwnerApproval(ownerApproval, {
-        action: pending.toolName,
-        sessionId: pending.sessionId,
-        fields: pending.outgoingFields,
-        consume: true,
-      });
-    }
     const decisionReason = sessionClosed ? (options?.reason ?? sessionUnavailableReason) : options?.reason;
     const resolved: ApprovalRecord = {
       ...existing,
@@ -3032,7 +2953,6 @@ export class SessionEngine {
       ...(options?.inAdvance && !effectiveApproved ? { whyRefused: options.reason ?? 'Nobody was asked about this.' } : {}),
       ...(!options?.inAdvance && !effectiveApproved && !sessionClosed ? { deniedWhy: options?.reason?.trim() || undefined } : {}),
       scope: effectiveScope,
-      ...(ownerApproval !== undefined ? { ownerApproval } : {}),
       ...(allowNetworkOnce ? { allowNetworkOnce: true } : {}),
       ...(answers ? { answers } : {}),
     });
@@ -3146,9 +3066,10 @@ export class SessionEngine {
     });
   }
 
-  /** Tell the user what a rule or a hook has to say in a session: once for a turn, however many calls it is about, or once for the chat. */
+  /** Tell the user what a rule or a hook has to say in a session: the same words once for a turn, however many calls they are about, or once for the chat. */
   addRuleNote(sessionId: string, { id, text, isForChat }: RuleWarning, turnId = this.sink.getSession(sessionId)?.activeTurnId ?? randomUUID()): void {
-    this.addNote({ sessionId: this.userSessionOf(sessionId), id: ruleNoteId(isForChat ? 'chat' : turnId, id), text, tone: 'plain' });
+    const said = isForChat ? id : createHash('sha256').update(`${id}\n${text}`, 'utf8').digest('hex');
+    this.addNote({ sessionId: this.userSessionOf(sessionId), id: ruleNoteId(isForChat ? 'chat' : turnId, said), text, tone: 'plain' });
   }
 
   // -------------------------------------------------------------------------

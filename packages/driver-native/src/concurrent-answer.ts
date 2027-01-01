@@ -24,6 +24,8 @@ export interface TalkDuringStep {
   readonly write: (text: string) => void;
   /** The whole answer, before anything else of the step is shown. */
   readonly onAnswered: (text: string) => void;
+  /** The answer broke off after this text. */
+  readonly onBrokenOff: (text: string, error: unknown) => void;
 }
 
 interface AnswerUnderWay {
@@ -34,7 +36,7 @@ interface AnswerUnderWay {
 
 /** What a step came to; without an answer when it was given up, or cut off for a message. */
 export async function stepWithTalk(
-  { beside, signal, ask, onRead, write, onAnswered }: TalkDuringStep,
+  { beside, signal, ask, onRead, write, onAnswered, onBrokenOff }: TalkDuringStep,
   shown: ModelCallbacks,
   step: (callbacks: ModelCallbacks, signal: AbortSignal) => Promise<ParsedLlmResponse>,
 ): Promise<ParsedLlmResponse | undefined> {
@@ -71,17 +73,20 @@ export async function stepWithTalk(
       said += text;
       write(text);
     };
+    let failure: { readonly error: unknown } | undefined;
     try {
-      await ask(beside.conversation(NOTE),(delta) => { speak(keeper.pass(delta)); }, AbortSignal.any([signal, now.dropped.signal]));
+      await ask(beside.conversation(NOTE), (delta) => { speak(keeper.pass(delta)); }, AbortSignal.any([signal, now.dropped.signal]));
       speak(keeper.rest());
-    } catch {
-      // The next step reads the message.
+    } catch (error) {
+      if (!signal.aborted && !keeper.end) failure = { error };
     }
-    if (said) {
+    if (said && !failure) {
       beside.answer(messages, said);
       onAnswered(said);
     } else if (!now.dropped.signal.aborted) {
+      // The next step reads the message.
       for (const { id } of messages) left.add(id);
+      if (said && failure) onBrokenOff(said, failure.error);
     }
     if (keeper.end) cut.abort();
   };

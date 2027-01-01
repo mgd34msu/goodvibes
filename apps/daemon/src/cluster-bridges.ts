@@ -854,7 +854,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       createdAt: now,
       updatedAt: now,
     }));
-    tellWarnings(child.id);
+    tellWarnings(child.id, true);
     if (req.parentSessionId) {
       daemon.exposure.inherit(req.parentSessionId, child.id);
       daemon.policy.taintLedger.inherit(req.parentSessionId, child.id);
@@ -1296,7 +1296,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         source: isTool ? 'workflow-tool' : 'workflow',
       });
       // The step has no session here.
-      if (context.callerSessionId) tellWarnings(context.callerSessionId);
+      if (context.callerSessionId) tellWarnings(context.callerSessionId, true);
       if (signal?.aborted) throw new Error('Workflow cancelled');
       const lease = leases.claimJob({
         jobId: stepJobId({ runId, stepId: step.id, fencingToken }, token),

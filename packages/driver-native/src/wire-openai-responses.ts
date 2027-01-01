@@ -9,6 +9,7 @@ import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './pr
 import { ProviderHttpError, withRetry } from './retry.ts';
 import type { AskedLevel } from './thinking-capabilities.ts';
 import { LevelOfRequest } from './thinking-levels.ts';
+import { callIdFor, OPENAI_RESPONSES_IDS } from './tool-call-ids.ts';
 import { loadedIn, noteRefusalOfTools, splitTools, withoutFinder } from './tools-on-demand.ts';
 import { isWishRefused, SentSampling, shorter, wishFor } from './sampling-options.ts';
 import { requestInit, setCopilotHeaders, type OpenAiOptions } from './wire-openai-chat.ts';
@@ -45,10 +46,6 @@ function responsesPart(part: WirePart): Record<string, unknown> {
 }
 
 export interface ResponsesOptions extends OpenAiOptions {
-  /** Leaves out what was kept of the thinking in all the messages. */
-  readonly isWithoutThinking?: boolean | undefined;
-  /** The provider refused it. Without it the same request is taken. */
-  readonly onThinkingRefused?: (() => void) | undefined;
   /** The model is only to read the request, so that its provider goes on keeping it, and writes no answer. */
   readonly isOnlyRead?: boolean | undefined;
 }
@@ -82,7 +79,7 @@ function inputOf(messages: readonly WireMessage[], from: string, isWithoutThinki
   for (const [at, m] of messages.entries()) {
     if (m.role === 'system') continue;
     if (m.role === 'tool') {
-      inputItems.push({ type: 'function_call_output', call_id: m.toolCallId ?? 'call', output: m.content });
+      inputItems.push({ type: 'function_call_output', call_id: callIdFor(OPENAI_RESPONSES_IDS, m.toolCallId ?? 'call'), output: m.content });
       pendingTools.push(...loaded.get(m) ?? []);
       if (m.parts?.length) {
         pendingRespVision.push({ type: 'input_text', text: `[Visual content from ${m.toolName ?? 'tool'}]` }, ...m.parts.map(responsesPart));
@@ -96,7 +93,7 @@ function inputOf(messages: readonly WireMessage[], from: string, isWithoutThinki
     } else if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
       if (m.content) inputItems.push({ role: 'assistant', content: m.content });
       for (const tc of m.toolCalls) {
-        inputItems.push({ type: 'function_call', call_id: tc.id, name: tc.name, arguments: tc.arguments });
+        inputItems.push({ type: 'function_call', call_id: callIdFor(OPENAI_RESPONSES_IDS, tc.id), name: tc.name, arguments: tc.arguments });
       }
     } else if (m.role === 'user' && m.parts?.length) {
       inputItems.push({ role: 'user', content: [...(m.content ? [{ type: 'input_text', text: m.content }] : []), ...m.parts.map(responsesPart)] });

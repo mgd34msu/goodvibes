@@ -16,11 +16,12 @@ import {
   SpeechServerSchema,
   USAGE_SWITCHES,
   VOICE_SETTINGS,
+  type ProgramSwitch,
 } from '@goodvibes/contracts';
 import { JUDGMENT_ADAPTER_KINDS } from '@goodvibes/judgment';
 import { EVENT_RETENTION_SETTING_KEYS } from './daemon-storage.ts';
 import { ALLOWED_ORIGINS_SETTING, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
-import { LANGUAGE, LIST, numberOf, oneOf, shapedAs, SWITCH, TEXT, type SettingKind } from './setting-values.ts';
+import { LANGUAGE, LIST, listOf, numberOf, oneOf, shapedAs, SWITCH, TEXT, type SettingKind } from './setting-values.ts';
 
 /** `settings.set` itself says what these can hold. */
 const SAID_WHERE_IT_IS_SET = [
@@ -49,7 +50,7 @@ const KNOWN: ReadonlyMap<string, SettingKind | undefined> = new Map<string, Sett
   ...SAID_WHERE_IT_IS_SET.map((name) => [name, undefined] as const),
   ...[
     ...PROGRAM_SWITCHES, ...OWN_AGENT_SWITCHES, ...USAGE_SWITCHES, SCHEDULES_AND_WATCHERS,
-  ].map(({ key }) => [key, SWITCH] as const),
+  ].map(({ key, values }: ProgramSwitch) => [key, values ? oneOf([values.off, values.on]) : SWITCH] as const),
   ['auth.defaultProvider', TEXT],
   ['cloudflare.accessAppAud', TEXT],
   ['cloudflare.accessOwnerEmails', LIST],
@@ -77,16 +78,14 @@ const KNOWN: ReadonlyMap<string, SettingKind | undefined> = new Map<string, Sett
   ['power.inhibitWhileWorking', SWITCH],
   ['power.keepAwake', SWITCH],
   ['power.remoteEnabled', SWITCH],
-  ['promptCache.enabled', SWITCH],
   ['promptCache.extended1hTtl', SWITCH],
-  ['promptCache.extendedTtl', oneOf(['5m', '1h'])],
   ['promptCache.warming.budgetAlertUsd', numberOf('a number of dollars above 0, such as 5')],
   ['promptCache.warming.intervalMinutes', numberOf(MINUTES)],
   ['promptCache.warming.maxIdleWindowMinutes', numberOf(MINUTES)],
-  ['providers.localEndpoints', shapedAs(
+  ['providers.localEndpoints', listOf(shapedAs(
     z.array(z.union([z.string().trim().min(1), z.object({ baseUrl: z.string().trim().min(1) }).passthrough()])),
     'a list of addresses, such as ["http://192.168.1.5:8000/v1"]',
-  )],
+  ))],
   ['remote.relayEnabled', SWITCH],
   ['remote.relayLabel', TEXT],
   ['remote.relayUrl', TEXT],
@@ -142,6 +141,15 @@ export function settingValue(key: string, given: unknown): unknown {
   const value = kind.read(given);
   if (value === undefined) throw new Error(`${key} must be ${kind.expects}.`);
   return value;
+}
+
+/**
+ * What is stored already, or comes from another machine, as `settingValue` would keep it. Up to 4.7.1 a word such as "off"
+ * was stored as it was typed, and counted for nothing. What the setting doesn't understand stays as it is.
+ */
+export function valueInItsKind(key: string, stored: unknown): unknown {
+  const value = stored === null ? undefined : KNOWN.get(key)?.read(stored);
+  return value === undefined ? stored : value;
 }
 
 /** Why there is no such setting, with the name that was probably meant; undefined when there is one. */

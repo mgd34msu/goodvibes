@@ -38,7 +38,7 @@ import {
   userPrices,
   type ResolvePricingOptions,
 } from './catalog.ts';
-import { ModelCatalogService } from './model-catalog-service.ts';
+import { canonicalModelSlug, extractBareModelName, ModelCatalogService } from './model-catalog-service.ts';
 import {
   extractChatGptAccountId,
   GitHubCopilotSessionManager,
@@ -53,7 +53,6 @@ import {
   extractCumulativeTrackedFiles,
   MessageTooLargeError,
   neededMessages,
-  NothingToCompactError,
   routeCompactionStrategy,
   shortenResults,
   shouldAutoCompact,
@@ -289,6 +288,13 @@ interface FromSession {
   readonly contextEdits: readonly ContextEditEntry[];
   readonly lastAnswering: string | undefined;
   readonly answeredFor: { readonly chosen: string | undefined; readonly models: ReadonlySet<string> };
+  readonly notShortened: NotShortened | undefined;
+}
+
+/** The chat was not shortened although it is long. That is tried again when it has this many tokens, or for a model with another window. */
+interface NotShortened {
+  readonly window: number;
+  readonly againFrom: number;
 }
 
 export interface Shortened {
@@ -368,6 +374,8 @@ export interface NativeDriverOptions extends KeySources {
 }
 
 export const DEFAULT_MAX_TOOL_ROUNDS = 200;
+
+const NOT_SHORTENED = 'This chat is long enough to be shortened, but the decision model isn\'t sure that the summary keeps all that counts. So it goes on whole, and GoodVibes tries again when it has grown.';
 
 /** How many further answers to one message a provider is asked for at a time. */
 const ANSWERS_AT_ONCE = 8;
@@ -1084,7 +1092,8 @@ export class NativeAgentDriver implements AgentDriver {
     let turnOneCompleted = from?.turnOneCompleted ?? false;
     let pinnedWireTools: CoreToolDefinition[] | undefined = from?.pinnedWireTools && [...from.pinnedWireTools];
     let lastToolNames: string[] = [...from?.lastToolNames ?? []];
-    let sessionSpendUsd = 0;
+    let sessionSpendUsd = sessionOpts.spentUsd ?? 0;
+    let notShortened = from?.notShortened;
     const compactionManager = new CompactionManager({
       sessionId: sessionOpts.sessionId,
       contextWindow: () => this.contextWindows.resolve(currentResolvedModel).tokens,
@@ -1145,6 +1154,7 @@ export class NativeAgentDriver implements AgentDriver {
         }
         return callOpenAi(ep, mdl, sent, tools, cbs, signal, fetchImpl, reasoningEffort, retries, {
           noCacheWrite,
+          cacheConfig: this.options.cacheConfig,
           isOnlyRead,
           sessionId: sessionOpts.sessionId,
           providerId: normalizeHealthProviderKey(provId),
@@ -1303,6 +1313,7 @@ export class NativeAgentDriver implements AgentDriver {
         };
         const afterCompaction = (summary?: CompactionSnapshot): void => {
           shortened = { summary };
+          notShortened = undefined;
           fits.forget();
           if (preservePrefixCache && turnOneCompleted) {
             const postCompactTools = listDirectWireTools();
@@ -1346,7 +1357,7 @@ export class NativeAgentDriver implements AgentDriver {
             const backends = await this.modelCatalog.resolveSyntheticBackendsAsync(modelRef);
             if (backends.length > 0) return backends;
           }
-          return [modelRef];
+          return [this.modelCatalog.wholeId(modelRef)];
         };
         let tierPreferredModel: string | undefined;
         const hasConfiguredTierModels = Boolean(
@@ -1381,17 +1392,18 @@ export class NativeAgentDriver implements AgentDriver {
             ...expandedFallbacks,
           ]),
         );
-        const judgeReadiness = candidateModels.length > 1 && resolveJudgmentPort() !== undefined;
-        const buildReadinessCandidate = (candModel: string): ModelReadinessCandidate => {
-          const bare = stripProviderPrefix(candModel, this.getCustomProviderIds());
-          const supportsReasoning = /^(?:o[134](?:-|$)|gpt-5|deepseek-reasoner|claude-(?:3-7|sonnet-4|opus-4|haiku-4)|gemini-2\.5|gemini-3|qwq|.*-r1\b)/i.test(bare);
-          return {
-            id: candModel,
-            contextWindow: this.contextWindows.resolve(candModel).tokens,
-            supportsTools: true,
-            supportsReasoning,
-          };
-        };
+        /** The same for a model at each of its providers. */
+        const nameOfModel = (candModel: string): string =>
+          canonicalModelSlug(extractBareModelName('', stripProviderPrefix(candModel, this.getCustomProviderIds())));
+        // Of one model alone there is nothing to choose.
+        const judgeReadiness = new Set(candidateModels.map(nameOfModel)).size > 1 && resolveJudgmentPort() !== undefined;
+        const capable = new Map<string, boolean>();
+        const buildReadinessCandidate = (candModel: string): ModelReadinessCandidate => ({
+          id: candModel,
+          contextWindow: this.contextWindows.resolve(candModel).tokens,
+          supportsTools: true,
+          supportsReasoning: this.modelCatalog.thinkingOf(candModel)?.canThink,
+        });
         let resolvedModel = activeModel;
         let endpoint: NativeProviderEndpoint | undefined;
         let firstReadyIncapable: { ep: NativeProviderEndpoint; model: string } | undefined;
@@ -1428,12 +1440,14 @@ export class NativeAgentDriver implements AgentDriver {
             const heldUnhealthy = this.providerHealth.getProviderStatus(provKey) !== undefined;
             if (!heldUnhealthy) {
               if (judgeReadiness) {
-                const readiness = await once(`ready ${cand}`, () => this.evaluateModelReadiness({
+                const name = nameOfModel(cand);
+                const isCapable = capable.get(name) ?? (await once(`ready ${name}`, () => this.evaluateModelReadiness({
                   candidateModel: buildReadinessCandidate(cand),
                   taskSummary: firstChars(prompt, 600),
                   signal: localAbort.signal,
-                }));
-                if (!readiness.capable) {
+                }))).capable;
+                capable.set(name, isCapable);
+                if (!isCapable) {
                   if (!firstReadyIncapable) firstReadyIncapable = { ep, model: cand };
                   continue;
                 }
@@ -1467,7 +1481,7 @@ export class NativeAgentDriver implements AgentDriver {
         }
         if (!endpoint) {
           if (firstEndpointError instanceof Error) throw firstEndpointError;
-          throw new Error(noProviderFor(activeModel));
+          throw new Error(this.modelCatalog.whyNoPool(activeModel) ?? noProviderFor(activeModel));
         }
         currentResolvedModel = resolvedModel;
         /** Takes the key and the address that count now. False when they are the same as before, or cannot be read. */
@@ -1485,7 +1499,10 @@ export class NativeAgentDriver implements AgentDriver {
         };
         /** What came of a request, unless a key was changed in the meantime: then it was sent with the former one. */
         const noteOutcome = (provider: string, err?: unknown): void => {
-          if (this.providerHealth.changes === keysSeen) this.providerHealth.recordCallOutcome(provider, err);
+          if (this.providerHealth.changes !== keysSeen) return;
+          this.providerHealth.recordCallOutcome(provider, err);
+          const held = err === undefined ? undefined : this.providerHealth.getProviderStatus(provider);
+          if (held) this.rateLimitTracker.refusedUntil(held.provider, held.until);
         };
 
         let turnUsage: DriverTurnUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
@@ -1585,6 +1602,12 @@ export class NativeAgentDriver implements AgentDriver {
           callbacks.onSpoken?.();
           await beside.untilNews();
         };
+        /** The reason stands below what was said, and the reply goes on below that. */
+        const sayUnanswered = (err: unknown): void => {
+          const before = turnAssistantMessageId;
+          turnAssistantMessageId = callbacks.onUnanswered?.(err) ?? before;
+          if (turnAssistantMessageId !== before) endOfShown = '';
+        };
         /**
          * A request failed for good. That ends the reply only when nothing goes on beside it and nothing waits for the model.
          * Else the reason is said where the answer would stand, and with the next result or message the model is asked again.
@@ -1605,9 +1628,7 @@ export class NativeAgentDriver implements AgentDriver {
           failedToolRounds = 0;
           failedModelsThisTurn.clear();
           lastRound = Math.max(lastRound, round + 2);
-          const before = turnAssistantMessageId;
-          turnAssistantMessageId = callbacks.onUnanswered?.(err) ?? before;
-          if (turnAssistantMessageId !== before) endOfShown = '';
+          sayUnanswered(err);
           await beside.untilNews();
           return true;
         };
@@ -1957,6 +1978,7 @@ export class NativeAgentDriver implements AgentDriver {
               && !isLeftToProvider
               && turnProactiveCompactionCount < MAX_PROACTIVE_COMPACTIONS_PER_TURN
               && (autoDecision.shouldCompact || charBudgetExceeded)
+              && !(notShortened?.window === resolvedWindow && currentEstimatedTokens < notShortened.againFrom)
             ) {
               const conversation = projectedForCharCheck.filter((m) => m.role !== 'system');
               const routed = routeCompactionStrategy({
@@ -1997,6 +2019,7 @@ export class NativeAgentDriver implements AgentDriver {
                 } else {
                   const messagesBefore = history.length;
                   const preCompactContextEdits = compactionManager.getContextEdits();
+                  let hasAskedForSummary = false;
                   try {
                     const outcome = await compactionManager.run({
                       messages: withoutStopped(history, resolvedModel) as readonly CompactableMessage[],
@@ -2010,6 +2033,7 @@ export class NativeAgentDriver implements AgentDriver {
                       maxTokens: limitFor(resolvedModel),
                       callDistiller: this.options.preferDistillerCompaction
                         ? async (distillReq) => {
+                            hasAskedForSummary = true;
                             const dRes = await invokeWithEndpoint(
                               endpoint!,
                               resolvedModel,
@@ -2117,10 +2141,14 @@ export class NativeAgentDriver implements AgentDriver {
                           };
                         }
                       }
-                    } else if (compactErr instanceof NothingToCompactError || compactErr instanceof CompactionQualityError) {
-                      proactiveCompactionSuppressedThisTurn = true;
                     } else {
                       proactiveCompactionSuppressedThisTurn = true;
+                      const isNotGoodEnough = compactErr instanceof CompactionQualityError;
+                      if (isNotGoodEnough && !notShortened) sayNote(NOT_SHORTENED);
+                      // The same would come of it with every message, and each time at the cost of another summary.
+                      if (isNotGoodEnough || hasAskedForSummary) {
+                        notShortened = { window: resolvedWindow, againFrom: (currentEstimatedTokens + resolvedWindow) / 2 };
+                      }
                     }
                   }
                 }
@@ -2208,6 +2236,13 @@ export class NativeAgentDriver implements AgentDriver {
                 needsSemanticRepairSeparator = true;
                 emittedSemanticSepThisRound = false;
                 callbacks.onSpoken?.();
+              },
+              onBrokenOff: (text, err) => {
+                needsSemanticRepairSeparator = true;
+                appendFullText(text);
+                needsSemanticRepairSeparator = true;
+                emittedSemanticSepThisRound = false;
+                sayUnanswered(err);
               },
             };
             try {
@@ -3043,7 +3078,7 @@ export class NativeAgentDriver implements AgentDriver {
           const answer = new AnswerAhead(({ costUsd = 0 }) => { sessionSpendUsd += costUsd; }, aboutNow());
           const twin = this.openSession({ ...sessionOpts, model: activeModel, reasoningEffort, history }, {
             ahead: answer, isModelChosen, automaticModel, isThinkingRefused, countedPerEstimated, answerOfProvider, turnOneCompleted,
-            pinnedWireTools, fits, lastToolNames, contextEdits: compactionManager.getContextEdits(), lastAnswering, answeredFor,
+            pinnedWireTools, fits, lastToolNames, contextEdits: compactionManager.getContextEdits(), lastAnswering, answeredFor, notShortened,
           });
           answer.run((signal, onUsage) => twin.sendTurn(prompt, {
             ...about,

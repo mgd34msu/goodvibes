@@ -1,6 +1,7 @@
 /** What stands behind some of the switches in Settings and Setup. */
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { isSwitchedOn } from '@goodvibes/contracts/module-start-failures';
+import { canSignInTo } from '../program-login.ts';
 import { getAllTuiThemes } from './themes.ts';
 import type { TuiSessionState } from './tui-state.ts';
 
@@ -76,12 +77,20 @@ export const SIGN_IN_PROVIDERS = [
   NO_SIGN_IN_PROVIDER, 'openai-codex', 'github-copilot', 'claude-code', 'codex', 'antigravity', 'openai', 'anthropic', 'google', 'openrouter', 'ollama',
 ] as const;
 
+export function whyNoTheme(name: string, dataDir: string | undefined): string | undefined {
+  const names = ['auto', 'system', ...getAllTuiThemes(dataDir).map(({ id }) => id)];
+  return names.includes(name) ? undefined : `There is no theme "${name}". There are: ${names.join(', ')}`;
+}
+
 /** Why a theme or a provider can't be chosen by this name; undefined when there is one, and for every other setting. */
-export function whyNoSuchName(key: string, value: unknown, dataDir: string | undefined): string | undefined {
-  if ((key !== THEME_SETTING && key !== SIGN_IN_SETTING) || value === null) return undefined;
-  const names: readonly string[] = key === THEME_SETTING ? ['auto', 'system', ...getAllTuiThemes(dataDir).map(({ id }) => id)] : SIGN_IN_PROVIDERS;
-  const name = String(value).trim();
-  return names.includes(name) ? undefined : `There is no ${key === THEME_SETTING ? 'theme' : 'provider'} "${name}". There are: ${names.join(', ')}`;
+export async function whyNoSuchName(
+  client: Pick<GoodVibesClient, 'call'>, key: string, value: unknown, dataDir: string | undefined,
+): Promise<string | undefined> {
+  const name = value === null ? '' : String(value).trim();
+  if (!name) return undefined;
+  if (key === THEME_SETTING) return whyNoTheme(name, dataDir);
+  if (key !== SIGN_IN_SETTING || SIGN_IN_PROVIDERS.some((usual) => usual === name) || await canSignInTo(client, name)) return undefined;
+  return `There is no provider or program "${name}". The usual ones are: ${SIGN_IN_PROVIDERS.join(', ')}`;
 }
 
 /** The provider picked in Settings, or undefined when there is none. */

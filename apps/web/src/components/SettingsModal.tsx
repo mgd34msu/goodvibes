@@ -25,9 +25,11 @@ import {
   type PermissionMode,
   type ReasoningChoice,
 } from '@goodvibes/contracts';
+import { SANDBOX_FOR_COMMANDS } from '@goodvibes/contracts/command-sandbox';
 import { clockFormat } from '@goodvibes/contracts/date-language';
 import { isSwitchedOn, START_AGAIN } from '@goodvibes/contracts/module-start-failures';
-import { OWN_AGENT_SWITCHES, PROGRAM_SWITCHES, programOfKey } from '@goodvibes/contracts/programs';
+import { PROGRAM_SWITCHES, programOfKey } from '@goodvibes/contracts/programs';
+import { OWN_AGENT_SWITCHES } from '@goodvibes/contracts/provider-cache';
 import { savedAccess } from '@goodvibes/contracts/provider-settings';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { getDesktopInfo, type DesktopInfo } from '../lib/desktop-actions.ts';
@@ -63,6 +65,7 @@ import { PairDevice } from './PairDevice.tsx';
 import { ProgramSetupLine, useProgramSetups } from './ProgramSetup.tsx';
 import { ProgramAccounts } from './ProgramAccounts.tsx';
 import { AgentModels } from './AgentModels.tsx';
+import { BackupModels } from './BackupModels.tsx';
 import { DefaultModel } from './DefaultModel.tsx';
 import { ProgramChoice } from './ProgramChoice.tsx';
 import { HistorySize, ProgramSwitches } from './ProgramSwitches.tsx';
@@ -121,6 +124,7 @@ const exposuresOf = (sessionId: string): string => `exposures:${sessionId}`;
 // Kept, because a long list is drawn anew for every key typed in the settings
 const READ_AT = clockFormat({ dateStyle: 'medium', timeStyle: 'short' });
 /** A command or an address without a blank wraps, so that what stands beside it stays in the row. */
+const SANDBOX_SWITCHES = [SANDBOX_FOR_COMMANDS];
 const LONG_TEXT = { minWidth: 0, overflowWrap: 'anywhere' } as const;
 const PROVIDERS_WITH_A_PROGRAM = [['openai', 'OpenAI'], ['anthropic', 'Anthropic'], ['meta', 'Meta'], ['google', 'Google']] as const;
 
@@ -477,7 +481,7 @@ export function SettingsModal(props: {
   const storedSettings = {
     client,
     isConnected: state.connection === 'connected',
-    onSet: (key: string, value: boolean | number) => callWithStepUp('settings.set', { key, value }),
+    onSet: (key: string, value: boolean | number | string) => callWithStepUp('settings.set', { key, value }),
     onError: notifyRpcErr,
   };
 
@@ -710,6 +714,14 @@ export function SettingsModal(props: {
                   onError={notifyRpcErr}
                 />
 
+                <BackupModels
+                  client={client}
+                  isConnected={state.connection === 'connected'}
+                  reasoningEffort={reasoningEffort}
+                  call={callWithStepUp}
+                  onError={notifyRpcErr}
+                />
+
                 <div className="gv-card">
                   <strong>Programs by provider</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
@@ -742,7 +754,7 @@ export function SettingsModal(props: {
                 </ProgramSwitches>
                 <ProgramSwitches title="Usage History" switches={USAGE_SWITCHES} {...storedSettings} />
 
-                <ProgramSwitches title="Pauses in a Chat" switches={OWN_AGENT_SWITCHES} {...storedSettings} />
+                <ProgramSwitches title="Chats Kept at the Provider" switches={OWN_AGENT_SWITCHES} {...storedSettings} />
 
                 <div className="gv-card">
                   <strong>Tool rounds in a reply</strong>
@@ -970,6 +982,7 @@ export function SettingsModal(props: {
                   )}
                 </div>
                 <div data-row="decision-model"><DecisionModel {...decisionModel} /></div>
+                <ProgramSwitches title="Sandbox" switches={SANDBOX_SWITCHES} {...storedSettings} />
 
                 <div className="gv-card">
                   <strong>Rules{isRead(readings['rules']) ? ` (${rules.length})` : ''}</strong>

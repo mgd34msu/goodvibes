@@ -1,10 +1,8 @@
-import { createHmac } from 'node:crypto';
 import { describe, expect, test } from 'bun:test';
 import type { EventEnvelope, ModuleContext, ModuleToolRegistration, SecretChanges } from '@goodvibes/contracts';
 import {
   BitbucketForgeService,
   createBitbucketForgeModule,
-  verifyBitbucketWebhookSignature,
   type BitbucketFetchLike,
 } from './index.ts';
 
@@ -109,11 +107,9 @@ describe('forge-bitbucket', () => {
     // bitbucket.configure writes the vault keys
     const cfg = await harness.call('bitbucket.configure', {
       token: 'bb-synthetic-token-001',
-      webhookSecret: 'bb-synthetic-webhook-secret-001',
     });
-    expect(cfg).toEqual({ configuredToken: true, configuredWebhookSecret: true });
+    expect(cfg).toEqual({ configuredToken: true });
     expect(vault.get('BITBUCKET_TOKEN')).toBe('bb-synthetic-token-001');
-    expect(vault.get('BITBUCKET_WEBHOOK_SECRET')).toBe('bb-synthetic-webhook-secret-001');
 
     // bitbucket.prs.list
     const prsRes = await harness.call('bitbucket.prs.list', {
@@ -143,13 +139,6 @@ describe('forge-bitbucket', () => {
     }) as { issues: Array<{ id: number; title: string }> };
     expect(issuesRes.issues).toHaveLength(1);
     expect(issuesRes.issues[0]?.title).toBe('Crash on empty config');
-
-    // bitbucket.webhooks.verify
-    const payload = JSON.stringify({ event: 'pullrequest:created' });
-    const goodSig = `sha256=${createHmac('sha256', 'bb-synthetic-webhook-secret-001').update(payload).digest('hex')}`;
-    expect(await harness.call('bitbucket.webhooks.verify', { rawBody: payload, signatureHeader: goodSig })).toEqual({ valid: true });
-    expect(await harness.call('bitbucket.webhooks.verify', { rawBody: payload, signatureHeader: 'sha256=deadbeef' })).toEqual({ valid: false });
-    expect(await harness.call('bitbucket.webhooks.verify', { rawBody: `${payload}tampered`, signatureHeader: goodSig })).toEqual({ valid: false });
 
     // tools
     const prTool = harness.tools.get('bitbucket_prs');
@@ -188,10 +177,6 @@ describe('forge-bitbucket', () => {
 
     // Path traversal in workspace/repoSlug rejected
     await expect(redirectSvc.listPullRequests('..', 'app')).rejects.toThrow("can't be the workspace at Bitbucket");
-
-    // Direct helper signature edge cases
-    expect(verifyBitbucketWebhookSignature('secret', 'body', 'sha1=abc')).toBe(false);
-    expect(verifyBitbucketWebhookSignature('', 'body', 'sha256=00')).toBe(false);
   });
 
   test('persists BITBUCKET_API_BASE across restarts, fails closed on unresolvable vault apiBase, and never falls back to raw secretStore when vaultSecretResolver is provided', async () => {

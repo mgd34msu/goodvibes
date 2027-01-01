@@ -117,6 +117,7 @@ async function openAtJira(call: ProgramRpcCall, { title, description, project, t
     ...(description?.trim() ? { description } : {}),
     ...(parent?.trim() ? { parentKey: parent.trim() } : {}),
     ...(Object.keys(values).length > 0 ? { fields: values } : {}),
+    isMarkdown: true,
   }) as JiraIssue;
   return `Opened ${key} "${title}" at Jira${url ? `: ${url}` : '.'}`;
 }
@@ -180,8 +181,9 @@ export function createForgeTools({ invoke, chats: known }: ForgeToolsHost): read
     }),
     execute: ({ title, description, branch, into, service, repository }, ctx) => inChat(ctx, async () => {
       const { forge, repository: place, at, remotes } = await targetOf(call, ctx.workspaceRoot, service, repository);
-      const sourceBranch = branch ?? branchFor(at, remotes.repositories[0], remotes.branch);
-      const targetBranch = into ?? at?.mainBranch ?? 'main';
+      const mainBranch = at?.mainBranch ?? (branch !== undefined && into !== undefined ? into : await forge.readMainBranch(call, place));
+      const sourceBranch = branch ?? branchFor(at, remotes.repositories[0], remotes.branch, mainBranch);
+      const targetBranch = into ?? mainBranch;
       if (!sourceBranch) {
         throw new Error(remotes.branch === undefined
           ? 'No branch is checked out here. Name the one with the changes.'
@@ -208,7 +210,7 @@ export function createForgeTools({ invoke, chats: known }: ForgeToolsHost): read
       project: z.string().trim().min(1).max(255).optional().describe('At Jira the key of the project, at Linear the key or the name of the team'),
       type: z.string().trim().min(1).max(128).optional().describe('At Jira and Azure DevOps, such as Bug or Task. Without it, the usual one of the project'),
       parent: z.string().trim().min(1).max(255).optional().describe('At Jira the key of the issue that a subtask belongs to'),
-      fields: z.record(z.string().min(1).max(255), z.string().max(MAX_TEXT)).optional().describe('At Jira what else it holds, by the names of the fields; several choices with commas between them'),
+      fields: z.record(z.string().min(1).max(255), z.string().max(MAX_TEXT)).optional().describe('At Jira what else it holds, by the names of the fields; several choices with commas between them, long texts in Markdown'),
     }),
     describeActivity: ({ title, repository, service, project }) => {
       const tracker = service === 'jira' ? ' at Jira' : service === 'linear' ? ' at Linear' : '';

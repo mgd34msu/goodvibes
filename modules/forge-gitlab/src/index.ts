@@ -74,6 +74,15 @@ export interface GitLabWatchedPipeline extends GitLabPipelineCheck {
   readonly isLeftOver?: true | undefined;
 }
 
+/** A pipeline as it is shown for a branch. */
+export interface GitLabCheck {
+  readonly id: number;
+  readonly status: string;
+  readonly webUrl: string;
+  /** What it ran for when that isn't the branch itself: a merge request such as `!7`, or a tag. */
+  readonly of?: string | undefined;
+}
+
 export interface GitLabIssue {
   readonly iid: number;
   readonly title: string;
@@ -336,18 +345,32 @@ export class GitLabForgeService {
     };
   }
 
-  /** One page of the pipelines of a branch or tag, or of all; the newest come first. */
-  async pageOfPipelines(projectPath: string, ref?: string, cursor = ''): Promise<ListPage<GitLabPipelineCheck>> {
-    return this.pageOfList(`/projects/${validateProjectPath(projectPath)}/pipelines`, ref ? { ref } : {}, cursor, pipelineOf, ({ id }) => id);
+  /** The branch that changes go into unless another one is named. Undefined when nothing was pushed yet. */
+  async mainBranch(projectPath: string): Promise<string | undefined> {
+    const project = await this.request<unknown>(`/projects/${validateProjectPath(projectPath)}`);
+    return (isRecord(project) && typeof project['default_branch'] === 'string' && project['default_branch']) || undefined;
   }
 
-  /** The newest pipeline of a branch or tag, or of a merge request, whatever commit it ran for. */
-  async newestPipeline(projectPath: string, of: { readonly ref: string } | { readonly mergeRequest: number }): Promise<GitLabWatchedPipeline | undefined> {
-    const newestOfRef = async (ref: string): Promise<GitLabPipelineCheck[]> => {
-      const query = new URLSearchParams({ ref, per_page: '1', order_by: 'id', sort: 'desc' });
+  /**
+   * What to show of a branch, or of the main one when none is named: the pipelines that decide on it. When none does on
+   * the main branch, it is the newest one of the project, such as that of a tag.
+   */
+  async checksOf(projectPath: string, branch?: string): Promise<readonly GitLabCheck[]> {
+    const ref = branch ?? await this.mainBranch(projectPath);
+    const deciding = ref === undefined ? [] : await this.decidingPipelines(projectPath, { ref });
+    const newest = branch === undefined && deciding.length === 0 ? await this.newestPipeline(projectPath) : undefined;
+    return (newest ? [newest] : deciding).map(({ id, status, webUrl, ref: ranFor, mergeRequest = mergeRequestOfRef(ranFor) }) => ({
+      id, status, webUrl, of: mergeRequest !== undefined ? `!${mergeRequest}` : ranFor === ref ? undefined : ranFor,
+    }));
+  }
+
+  /** The newest pipeline of a branch or tag, or of a merge request, whatever commit it ran for. Or of all. */
+  async newestPipeline(projectPath: string, of?: { readonly ref: string } | { readonly mergeRequest: number }): Promise<GitLabWatchedPipeline | undefined> {
+    const newestOfRef = async (ref: string | undefined): Promise<GitLabPipelineCheck[]> => {
+      const query = new URLSearchParams({ ...(ref === undefined ? {} : { ref }), per_page: '1', order_by: 'id', sort: 'desc' });
       return rowsOf(await this.request<unknown>(`/projects/${validateProjectPath(projectPath)}/pipelines?${query}`)).map(pipelineOf);
     };
-    if ('ref' in of) return newestOf(await newestOfRef(of.ref));
+    if (!of || 'ref' in of) return newestOf(await newestOfRef(of?.ref));
     const found = await Promise.all(MERGE_REQUEST_REFS.map((name) => newestOfRef(`refs/merge-requests/${of.mergeRequest}/${name}`)));
     const newest = newestOf(found.flat());
     return newest && { ...newest, mergeRequest: of.mergeRequest };
@@ -466,6 +489,11 @@ export class GitLabForgeService {
     return (await this.unlessMissing(() => this.request<unknown>(`${project}/repository/commits?per_page=1`))) !== undefined;
   }
 
+  /** The commit a branch of this project is at. */
+  newestCommit(projectPath: string, ref: string): Promise<string | undefined> {
+    return this.latestCommit(`/projects/${validateProjectPath(projectPath)}`, ref);
+  }
+
   /** The commit a branch or tag is at. */
   private async latestCommit(project: string, ref: string): Promise<string | undefined> {
     const commit = await this.unlessMissing(() => this.request<unknown>(`${project}/repository/commits/${encodeURIComponent(ref)}`));
@@ -574,7 +602,7 @@ export function createGitLabForgeModule(
       version: '4.7.1',
       kind: 'forge',
       description: 'GitLab merge requests, pipeline status checks, and issues via GitLab REST API v4',
-      capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.pipelines.list', 'gitlab.issues.list', 'gitlab.issues.create'],
+      capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.mainBranch.get', 'gitlab.checks.get', 'gitlab.issues.list', 'gitlab.issues.create'],
     },
     setup(ctx) {
       const chats = chatsOf(options, 'your GitLab account');
@@ -625,25 +653,32 @@ export function createGitLabForgeModule(
         },
       });
       ctx.registerRpc({
-        method: 'gitlab.pipelines.list',
+        method: 'gitlab.mainBranch.get',
         riskClass: 'network',
-        description: 'List the GitLab pipelines of a project/ref, the newest first, page by page: nextCursor is the cursor of the next page',
+        description: 'Read which branch of a GitLab project changes go into unless another one is named',
+        inputSchema: z.object({ projectPath: z.string().min(3).max(256) }),
+        handler: async (p, call) => {
+          chats.ofCall();
+          return { mainBranch: await service.until(call?.signal).mainBranch(p.projectPath) };
+        },
+      });
+      ctx.registerRpc({
+        method: 'gitlab.checks.get',
+        riskClass: 'network',
+        description: 'Read the pipelines that decide on a branch of a GitLab project and on its merge request; without ref on its main branch',
         inputSchema: z.object({
           projectPath: z.string().min(3).max(256),
-          ref: z.string().max(256).optional(),
-          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
+          ref: z.string().trim().min(1).max(256).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p, call) => {
           const sid = chats.ofCall(p.sessionId);
-          const { items: pipelines, nextCursor } = await service.until(call?.signal).pageOfPipelines(p.projectPath, p.ref, p.cursor);
-          if (pipelines.length > 0) {
-            const summary = pipelines
-              .map((pl) => `#${pl.id} [${pl.status}] ${pl.ref} ${pl.webUrl}`)
-              .join('\n');
+          const checks = await service.until(call?.signal).checksOf(p.projectPath, p.ref);
+          if (checks.length > 0) {
+            const summary = checks.map((one) => `#${one.id} [${one.status}] ${one.of ?? ''} ${one.webUrl}`).join('\n');
             recordRead(sid, `gitlab:pipelines:${p.projectPath.trim()}`, summary);
           }
-          return { pipelines, nextCursor };
+          return { checks };
         },
       });
       ctx.registerRpc({

@@ -1,5 +1,7 @@
-/** Has GoodVibes watch the checks of a branch on GitHub: the one of the open project, until another is typed. */
+/** Has GoodVibes watch the checks of a branch: the one of the open project, until another is typed. */
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { whatWatchDoes } from '@goodvibes/client-runtime/ci-check-text';
+import { branchToWatch, WATCHED_FORGES } from '@goodvibes/client-runtime/watched-branch-form';
 import { takenOut, useKeptForm, useSending } from '../lib/form-draft.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useProjectRemotes } from '../lib/use-project-remotes.ts';
@@ -11,7 +13,7 @@ export function WatchChecksForm({ client, isConnected, hostId, cwd, from, isPart
   readonly isConnected: boolean;
   readonly hostId: string;
   readonly cwd: string;
-  /** Where repairs of a check that fails belong to. */
+  /** The open project. Failures are repaired there if it has the repository. */
   readonly from: Readonly<Record<string, unknown>>;
   /** It stands below what it belongs to, which names it and has the card. */
   readonly isPart?: boolean | undefined;
@@ -21,22 +23,15 @@ export function WatchChecksForm({ client, isConnected, hostId, cwd, from, isPart
   const { remotes } = useProjectRemotes(client, isConnected, cwd);
   const [typed, type] = useKeptForm(hostId, `checks:${cwd}`);
   const [isSending, send] = useSending(`${hostId}:checks:${cwd}`, onNotify);
-  const onGitHub = remotes?.repositories.flatMap((one) => (one.forge === 'github' ? [{ ...one, name: `${one.owner}/${one.repo}` }] : [])) ?? [];
-  const own = onGitHub.find(({ isSetUp }) => isSetUp);
-  const repository = typed['repository'] ?? own?.name ?? '';
-  // It isn't filled in: the checks would be looked for on the server that is set up.
-  const elsewhere = own ? undefined : onGitHub.find(({ name }) => repository === '' || repository.trim() === name);
-  const branch = typed['branch'] ?? (own ? remotes?.branch ?? own.mainBranch : undefined) ?? 'main';
-  const [owner = '', repo = '', ...rest] = repository.split('/').map((part) => part.trim());
-  const isReady = owner !== '' && repo !== '' && rest.length === 0 && branch.trim() !== '';
+  const { forge, repository, branch, otherServer, isOfOpenProject, complete } = branchToWatch(remotes, typed);
   const watch = (): void => {
-    if (!client || !isReady) return;
-    const isOut = takenOut({ repository: typed['repository'], branch: typed['branch'] });
+    if (!client || !complete) return;
+    const isOut = takenOut({ forge: typed['forge'], repository: typed['repository'], branch: typed['branch'] });
     void send(async () => {
-      await client.call('ci.watch.add', { ...from, owner, repo, ref: branch.trim() });
+      await client.call('ci.watch.add', { ...from, ...complete });
       type(isOut);
       onAdded();
-      return `Watching the checks of ${owner}/${repo} now.`;
+      return `Watching the checks of ${complete.owner}/${complete.repo} now.`;
     });
   };
   const field = (name: 'repository' | 'branch', label: string, placeholder: string, value: string) => (
@@ -58,11 +53,15 @@ export function WatchChecksForm({ client, isConnected, hostId, cwd, from, isPart
         watch();
       }}
     >
-      {!isPart && <strong>Watch GitHub Checks</strong>}
-      {elsewhere && <ForgeServerMismatch server={elsewhere.server} forge="GitHub" />}
-      {field('repository', 'Repository on GitHub, as owner/name', 'owner/name', repository)}
-      {field('branch', 'Branch or commit', 'Branch or commit', branch)}
-      <button type="submit" className="gv-btn gv-btn-accent" disabled={!client || isSending || !isReady}>Watch</button>
+      {!isPart && <strong>Watch the Checks of a Branch</strong>}
+      {otherServer !== undefined && <ForgeServerMismatch server={otherServer} forge={forge.name} />}
+      <select className="gv-select" aria-label="Where the repository is" value={forge.id} onChange={(event) => type(() => ({ forge: event.target.value }))}>
+        {WATCHED_FORGES.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+      </select>
+      {field('repository', `Repository at ${forge.name}, as ${forge.writtenAs}`, forge.writtenAs, repository)}
+      {field('branch', 'Branch or commit', 'Branch or commit, or else the main branch', branch)}
+      <div className="gv-muted">{whatWatchDoes(isOfOpenProject ? 'the open project' : undefined)}</div>
+      <button type="submit" className="gv-btn gv-btn-accent" disabled={!client || isSending || !complete}>Watch</button>
     </form>
   );
 }

@@ -3,7 +3,6 @@ import { MCP_APPS_OPAQUE_CSP } from '@goodvibes/client-runtime/sandbox-html';
 import { firstChars, noSuchChat, whyNotIdle, type PermissionMode, type RiskClass, type ToolActivitySummary } from '@goodvibes/contracts';
 import { pageMadeSafe } from '@goodvibes/documents/safe-pages';
 import { orAborted, type DriverMcpServerSpec } from '@goodvibes/driver-core';
-import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import { readJsonBytes } from '@goodvibes/sandbox';
 import {
@@ -674,8 +673,6 @@ export class McpUpstreamGateway {
       let effectiveArgs = argsObj;
       let isolateNetwork = false;
       if (channelParty) {
-        const taintSpec = extractOutgoingTaintSpecForTool(tool.name, argsObj);
-        const ownerEmail = this.daemon.live.ownerProfileStore?.get()?.email?.trim();
         const gate = await this.daemon.engine.gateToolAction({
           sessionId: record.sessionId,
           turnId: sess.activeTurnId ?? 'mcp_gateway',
@@ -685,10 +682,6 @@ export class McpUpstreamGateway {
           riskClass,
           summary: `MCP ${record.serverName}:${requestedName}`,
           rawInput: argsObj,
-          ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
-          ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
-          ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
-          ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
           turnInputParty: channelParty,
           goodvibesHomes: [this.daemon.dataDir],
           sandboxed: await this.daemon.hasOsContainment(),

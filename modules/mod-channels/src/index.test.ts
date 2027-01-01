@@ -52,7 +52,7 @@ describe('mod-channels', () => {
     }
   });
 
-  test('unscoped delegated.list and unverified receiveInbound do not permanently latch ExposureTracker.hasAnyExposed()', () => {
+  test('unscoped delegated.list and unverified receiveInbound record nothing as read from outside', () => {
     const db = new Database(':memory:');
     try {
       const exposure = new ExposureTracker();
@@ -65,11 +65,11 @@ describe('mod-channels', () => {
 
       // Unscoped CLI/UI read must NOT write a synthetic session ID into persistent ExposureTracker
       expect(mgr.listDelegatedReviews('pending')).toHaveLength(1);
-      expect(exposure.hasAnyExposed()).toBe(false);
+      expect(exposure['bySession'].size).toBe(0);
 
       // Unverified sessionId on receiveInbound must NOT pollute ExposureTracker
       mgr.receiveInbound({ channelId: ch.id, sender: 'stranger', content: 'hello', sessionId: 'phantom_mcp_sess' });
-      expect(exposure.hasAnyExposed()).toBe(false);
+      expect(exposure['bySession'].size).toBe(0);
 
       // Verified sessionId records exposure cleanly
       mgr.listDelegatedReviews('pending', 'real_sess');

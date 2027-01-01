@@ -910,7 +910,7 @@ describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame ca
     expect(executor.getExecutedCount()).toBe(200);
   });
 
-  test('resetGrants and clearPhoneNodeIdentity clear persisted allow grants on unbind', () => {
+  test('ending the lending of a device takes back what was allowed there and keeps what never is', () => {
     const storage = new MemoryStorage();
     (globalThis as { window?: unknown }).window = { localStorage: storage };
     const scope = 'https://host-unbind.example';
@@ -918,26 +918,15 @@ describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame ca
     const executor = new PhoneNodeExecutor(undefined, {}, () => {}, [], scope);
     executor.setGrant('camera', 'allow');
     executor.setGrant('clipboard', 'allow');
+    executor.setGrant('location', 'deny');
     expect(executor.getGrants().camera).toBe('allow');
     expect(loadDeviceGrants(scope).camera).toBe('allow');
 
-    // Unbinding resets both in-memory grants and scoped localStorage grants back to 'ask'
-    executor.resetGrants();
     clearPhoneNodeIdentity(scope);
-    expect(executor.getGrants()).toEqual({
-      camera: 'ask',
-      screen: 'ask',
-      location: 'ask',
-      clipboard: 'ask',
-      notify: 'ask',
-    });
-    expect(loadDeviceGrants(scope)).toEqual({
-      camera: 'ask',
-      screen: 'ask',
-      location: 'ask',
-      clipboard: 'ask',
-      notify: 'ask',
-    });
+    executor.endAllowing();
+    const after = { camera: 'ask', screen: 'ask', location: 'deny', clipboard: 'ask', notify: 'ask' } as const;
+    expect(executor.getGrants()).toEqual(after);
+    expect(loadDeviceGrants(scope)).toEqual(after);
   });
 
   test('dispatchRawCommand aborts without invoking hardware bindings or recording workId if detached while confirmAsk is pending', async () => {

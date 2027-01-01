@@ -184,6 +184,16 @@ export function parseRetryAfterMs(rawHeader: string | null | undefined, now = Da
   return undefined;
 }
 
+/** How long Google asks to wait. It says so in the details of a refusal and not with a header; a gateway can hand them on as text. */
+export function retryDelayIn(body: string): number | undefined {
+  const seconds = Number(/"retryDelay\\*"\s*:\s*\\*"(\d+(?:\.\d+)?)s/.exec(body)?.[1]);
+  return Number.isFinite(seconds) ? Math.ceil(seconds * 1000) : undefined;
+}
+
+/** Google says of every limit that the "current quota" is used up, of one for a minute as well. */
+const isGooglesLimit = (body: string): boolean => body.includes('RESOURCE_EXHAUSTED');
+const isLimitOfDay = (body: string): boolean => /"quotaId\\*"\s*:\s*\\*"[^"\\]*PerDay/.test(body);
+
 export function extractErrorCodeFromBody(body: string): string | undefined {
   try {
     const raw: unknown = JSON.parse(body);
@@ -224,6 +234,10 @@ export function classifyProviderFailure(err: unknown): ClassifiedProviderFailure
   }
   if (statusCode === 402) {
     return { category: 'billing', statusCode, retryable: false, message };
+  }
+  if (statusCode === 429 && isGooglesLimit(fullBody)) {
+    const isLong = isLimitOfDay(fullBody) || (retryAfterMs === undefined && /exceeded your current quota/i.test(fullBody));
+    return { category: 'rate_limit', statusCode, retryAfterMs, retryable: !isLong, message };
   }
   const billingHaystack = `${message}\n${errorCode}\n${fullBody}`;
   if (
@@ -450,9 +464,11 @@ export class ProviderHealthTracker {
     } else if (failure.category === 'billing') {
       next = { provider: key, status: 'unavailable', until: now + RECHECK_HOLD_MS, reason: 'billing', updatedAt: now };
     } else if (failure.category === 'rate_limit') {
-      const holdMs = failure.retryAfterMs !== undefined
-        ? Math.min(RECHECK_HOLD_MS, Math.max(1_000, failure.retryAfterMs))
-        : TRANSIENT_HOLD_MS;
+      const holdMs = !failure.retryable
+        ? RECHECK_HOLD_MS
+        : failure.retryAfterMs !== undefined
+          ? Math.min(RECHECK_HOLD_MS, Math.max(1_000, failure.retryAfterMs))
+          : TRANSIENT_HOLD_MS;
       next = { provider: key, status: 'rate_limited', until: now + holdMs, reason: safeReason, updatedAt: now };
     } else if (failure.category === 'network' || failure.category === 'timeout' || failure.category === 'service') {
       next = { provider: key, status: 'unavailable', until: now + TRANSIENT_HOLD_MS, reason: safeReason, updatedAt: now };

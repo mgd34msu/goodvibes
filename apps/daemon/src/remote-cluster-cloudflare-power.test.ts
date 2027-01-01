@@ -2970,14 +2970,8 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         name: 'r6-mcp-1',
         relayUrl: 'wss://relay.example.test/ws',
       });
-      const mint2 = await callRpc<{ record: { id: string }; payload: string }>(daemon.url, daemon.token, 'relay.pairing.mint', {
-        deviceId: paired.result!.device.id,
-        name: 'r6-mcp-2',
-        relayUrl: 'wss://relay.example.test/ws',
-      });
       const code1Id = mint1.result!.record.id;
       const code1Secret = decodeRelayPairingPayload(mint1.result!.payload).c;
-      const code2Secret = decodeRelayPairingPayload(mint2.result!.payload).c;
 
       // 1. GET /mcp/sse with X-GoodVibes-Relay-Code -> immediately closed on relay.codes.revoke
       const sse1 = await fetch(`${daemon.url}/mcp/sse`, {
@@ -2995,6 +2989,12 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       const eof1 = readUntilEof(reader1);
       expect((await callRpc(daemon.url, daemon.token, 'relay.codes.revoke', { id: code1Id })).ok).toBe(true);
       await eof1;
+      const mint2 = await callRpc<{ payload: string }>(daemon.url, daemon.token, 'relay.pairing.mint', {
+        deviceId: paired.result!.device.id,
+        name: 'r6-mcp-2',
+        relayUrl: 'wss://relay.example.test/ws',
+      });
+      const code2Secret = decodeRelayPairingPayload(mint2.result!.payload).c;
 
       // 2. GET /mcp/sse with gv_session cookie -> immediately closed on POST /api/logout
       const bs1 = await fetch(`${daemon.url}/api/browser-session`, {

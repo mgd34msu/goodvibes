@@ -44,10 +44,10 @@ function highestSeen(raw: unknown, seen: SeenCatalogs): number {
   if (!raw || typeof raw !== 'object') return 0;
   const { version, catalogId, publisherKeyFingerprint } = raw as Readonly<Record<string, unknown>>;
   if (typeof catalogId !== 'string') return 0;
-  const name = `:${catalogId.trim()}`;
-  if (version === 2) return typeof publisherKeyFingerprint === 'string' ? seen[`${publisherKeyFingerprint.trim().toLowerCase()}${name}`] ?? 0 : 0;
-  // A catalog that came with a signature before doesn't come without one.
-  return Object.keys(seen).some((key) => key.endsWith(name)) ? 1 : 0;
+  const name = catalogId.trim();
+  if (version === 2) return typeof publisherKeyFingerprint === 'string' ? seen[`${publisherKeyFingerprint.trim().toLowerCase()}:${name}`] ?? 0 : 0;
+  // A catalog that came with a signature before doesn't come without one. Up to 4.7.1 the number was kept under its name alone.
+  return Object.keys(seen).some((key) => key === name || key.slice(key.indexOf(':') + 1) === name) ? 1 : 0;
 }
 
 /** Reads a catalog by these rules, or throws why it is refused. `seen` is to be kept for the next time, when it is there. */

@@ -177,7 +177,8 @@ export interface ModelReadinessCandidate {
   readonly id: string;
   readonly contextWindow: number;
   readonly supportsTools: boolean;
-  readonly supportsReasoning: boolean;
+  /** Left out when no list knows it. */
+  readonly supportsReasoning?: boolean | undefined;
 }
 
 export interface ModelReadinessEvaluation {
@@ -217,7 +218,7 @@ export async function evaluateModelReadiness(input: {
           id: input.candidateModel.id,
           contextWindow: input.candidateModel.contextWindow,
           supportsTools: input.candidateModel.supportsTools,
-          supportsReasoning: input.candidateModel.supportsReasoning,
+          ...(input.candidateModel.supportsReasoning === undefined ? {} : { supportsReasoning: input.candidateModel.supportsReasoning }),
         },
         taskSummary: clipText(input.taskSummary, MAX_BATTERY_SUMMARY_CHARS),
       },

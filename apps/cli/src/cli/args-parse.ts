@@ -239,6 +239,9 @@ const MCP_SERVER_FLAGS = {
   '--sse': 'switch', '--all-projects': 'switch', '--this-project': 'switch',
 } as const;
 
+/** Options that go with every command, also with those that read the others themselves. */
+const OPTIONS_OF_ALL: ReadonlySet<string> = new Set(['--no-color', '--quiet', '-q', '--verbose', '--working-dir', '--cd', '-C']);
+
 /** Options that only one command knows and reads itself. */
 const OWN_FLAGS: Readonly<Record<string, Readonly<Record<string, 'value' | 'switch'>>>> = {
   pair: { '--origin': 'value' },
@@ -393,6 +396,7 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
       && !raw.startsWith('-o=')
       && raw !== '--cwd'
       && !raw.startsWith('--cwd=')
+      && (isPluginInvoke || !OPTIONS_OF_ALL.has(raw.split('=', 1)[0] ?? raw))
       && (isDbOrBackupCommand || (raw !== '--standalone' && !raw.startsWith('--standalone=')))
     ) {
       positional.push(raw);
@@ -795,8 +799,8 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
     return fail('--ssh is only valid with the terminal app');
   }
   if (waitFlag) {
-    if (command !== 'workflows') {
-      return fail('Flag "--wait" is only valid with `goodvibes workflows run`');
+    if (command !== 'workflows' && command !== 'ci') {
+      return fail('Flag "--wait" is only valid with `goodvibes workflows run`, `goodvibes ci add` and `goodvibes ci check`');
     }
     if (!positional.includes('--wait')) {
       positional.push('--wait');

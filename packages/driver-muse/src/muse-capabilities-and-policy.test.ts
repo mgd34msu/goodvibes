@@ -4,8 +4,6 @@ import { thinkingOption } from '@goodvibes/driver-core';
 import {
   checkMuseStatus,
   isMuseUsageLimitFailure,
-  MUSE_LATEST_DATE_MS,
-  museUsageLimitResetAt,
   museUsageToLimits,
   normalizeMuseModelId,
   parseMuseVersion,
@@ -48,7 +46,7 @@ function makeStubMuse(onMsg: (msg: Record<string, unknown>, send: (obj: Record<s
 }
 
 describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Policy Invariants', () => {
-  test('parseMuseVersion, checkMuseStatus incomplete install detection, museUsageToLimits & 429 reset clamping', async () => {
+  test('parseMuseVersion, checkMuseStatus incomplete install detection, and museUsageToLimits', async () => {
     expect(parseMuseVersion('muse 0.4.2-R12.1 (linux)')).toBe('0.4.2-R12.1');
     expect(parseMuseVersion('muse 1.2.0')).toBe('1.2.0');
 
@@ -78,12 +76,6 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
       ['weekly', 22, undefined],
     ]);
     expect(isMuseUsageLimitFailure(new Error('HTTP 429 usage limit exceeded'))).toBe(true);
-    expect(museUsageLimitResetAt(limits, Date.parse('2026-12-11T00:00:00.000Z'))).toBe(Date.parse(futureIso));
-    expect(museUsageLimitResetAt({
-      driverId: 'muse',
-      available: true,
-      windows: [{ label: 'session', usedPct: 100, resetsAt: new Date(MUSE_LATEST_DATE_MS).toISOString() }],
-    }, 0)).toBe(MUSE_LATEST_DATE_MS);
   });
 
   test('probeMuseModels filters strictly to providerId=meta and MuseAgentDriver enforces :ask-me + promptUnmatched', async () => {

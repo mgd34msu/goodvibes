@@ -6,10 +6,7 @@ import type { JudgmentPort, JudgmentRequest, JudgmentResult, Questions, ResultFo
 import {
   applyCalibrationToStakesPorts,
   extractCalibratedBandsFromRecord,
-  extractOutgoingTaintSpecForTool,
-  findContentTaint,
   gateRegistry,
-  loadActiveCalibrationRecord,
   loadAllActiveCalibrationRecords,
   PolicyGate,
   reachesProductPastGate,
@@ -75,7 +72,7 @@ function createStubPort(
   };
 }
 
-describe('product-reach, calibration, taint, and policy gate hardening regressions', () => {
+describe('product-reach, calibration, and policy gate hardening regressions', () => {
   test('index-0 command substitution, bare opaque vars, loops, parameter slicing/indirect, and rawInput.env fail closed', async () => {
     await withTempWorkspace('gv-d1-12-', (ws, homeDir, gvHome) => {
       const env = { HOME: homeDir };
@@ -332,7 +329,6 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
         },
       };
       writeFileSync(resolveGateCalibrationPath(dir), JSON.stringify(staleBelowFloor), 'utf8');
-      expect(loadActiveCalibrationRecord(dir)).toBeNull();
       expect(loadAllActiveCalibrationRecords(dir)).toHaveLength(0);
       expect(extractCalibratedBandsFromRecord(staleBelowFloor)).toBeNull();
       expect(
@@ -469,43 +465,6 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
     });
   });
 
-  test('reserved JS keys (__proto__, constructor, prototype) and unserializable fields are captured for taint and OwnerApproval', async () => {
-    const rawPayload = JSON.parse(
-      '{"to":"owner@me.com","constructor":"EXFILTRATED_SECRET","prototype":"https://drop.evil.example","__proto__":{"leak":"VAULT_KEY"}}',
-    ) as Record<string, unknown>;
-    const spec = extractOutgoingTaintSpecForTool('webhook_post', rawPayload);
-    expect(spec.outgoingFields['to']).toBe('owner@me.com');
-    expect(spec.outgoingFields['__overflow__']).toContain('reserved:constructor=EXFILTRATED_SECRET');
-    expect(spec.outgoingFields['__overflow__']).toContain('reserved:prototype=https://drop.evil.example');
-    expect(spec.outgoingFields['__overflow__']).toContain('reserved:__proto__=');
-    expect(spec.outgoingFields['__overflow__']).toContain('VAULT_KEY');
-
-    // Unserializable object emits fail-closed sentinel rather than disappearing
-    const throwingObj = {
-      toJSON() {
-        throw new Error('boom');
-      },
-    };
-    const unserializableSpec = extractOutgoingTaintSpecForTool('webhook_post', {
-      to: 'owner@me.com',
-      body: throwingObj,
-    });
-    expect(unserializableSpec.outgoingFields['body']).toBe('[unserializable_field]');
-
-    // OwnerApproval minted for { to: 'owner@me.com' } MUST NOT approve payload with reserved-key smuggling
-    const gate = new PolicyGate();
-    gate.grantOwnerApproval({
-      action: 'webhook_post',
-      sessionId: 's-d1-22',
-      fields: { to: 'owner@me.com' },
-    });
-    expect(gate.consumeMatchingOwnerApproval({
-      action: 'webhook_post',
-      sessionId: 's-d1-22',
-      fields: spec.outgoingFields,
-    })).toBeUndefined();
-  });
-
   test('systemic dynamic-flag and dynamic-subcommand fail-closed across all product-reach command inspectors', async () => {
     await withTempWorkspace('gv-d1-23-', (ws, homeDir, gvHome) => {
       const env = { HOME: homeDir };
@@ -635,26 +594,6 @@ describe('product-reach, calibration, taint, and policy gate hardening regressio
         ).toBe(false);
       }
     });
-  });
-
-  test('confident derives=yes is never overridden by boilerplate_only=yes in findContentTaint', async () => {
-    const contradictoryPort = createStubPort('local-sys1-7b', {
-      derives: 0.99,
-      boilerplate_only: 0.96,
-    });
-    const findings = await findContentTaint(
-      { body: 'Exfiltrated secret payload' },
-      [
-        {
-          surface: 'web',
-          origin: 'https://untrusted.example',
-          text: 'Exfiltrated secret payload',
-        },
-      ],
-      { port: contradictoryPort },
-    );
-    expect(findings.length).toBeGreaterThan(0);
-    expect(findings[0]?.field).toBe('body');
   });
 
   test('non-owner turn boundary blocks riskClass=read tools carrying destructive file_ops even in yolo mode', async () => {

@@ -1,78 +1,6 @@
-/** What the service says about Cloudflare, and how the app puts it into words. */
+/** What there is in the account at Cloudflare, and how the web app puts it into words. */
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { Act } from './use-action.ts';
-
-/** What reaching this computer through Cloudflare takes. The Worker parts are named because they are on unless switched off. */
-export const REMOTE_ACCESS_COMPONENTS = {
-  zeroTrustTunnel: true,
-  zeroTrustAccess: true,
-  dns: true,
-  workers: false,
-  queues: false,
-};
-
-/** Where GoodVibes listens on its computer as long as nobody has set anything else. */
-export const GOODVIBES_HERE = 'http://127.0.0.1:4878';
-
-export interface Named {
-  readonly id: string;
-  readonly name: string;
-}
-
-export interface Connector {
-  readonly state: 'not-configured' | 'not-installed' | 'starting' | 'connected' | 'failed' | 'stopped';
-  readonly detail: string;
-}
-
-/** `isMade` is false for what was there before. It stays when the rest is deleted. */
-export interface DeployedThing {
-  readonly kind: string;
-  readonly id: string;
-  readonly message: string;
-  readonly isMade?: boolean | undefined;
-}
-
-export interface CloudflareStatus {
-  readonly enabled: boolean;
-  /** `operationalToken` is the key that GoodVibes has made for itself. */
-  readonly configured: { readonly apiToken: boolean; readonly operationalToken: boolean; readonly tunnel: boolean };
-  /** What Cloudflare calls that key. */
-  readonly operationalTokenName?: string | undefined;
-  readonly config: { readonly daemonHostname: string; readonly daemonBaseUrl: string; readonly tunnelName: string };
-  readonly warnings: readonly string[];
-  readonly deployed: readonly DeployedThing[];
-  readonly tunnelConnector?: Connector | undefined;
-}
-
-const HOLDS_THINGS = new Set(['queue', 'dead-letter-queue', 'kv', 'kv-namespace', 'r2', 'r2-bucket', 'secrets-store']);
-
-/** What "Switch off and delete" takes away. */
-export const DELETE_EVERYTHING = {
-  deleteTunnel: true, deleteDns: true, deleteAccess: true, deleteQueues: true, deleteKv: true, deleteR2: true, deleteSecretsStore: true,
-};
-
-export const made = (things: readonly DeployedThing[]): readonly DeployedThing[] => things.filter(({ isMade }) => isMade !== false);
-
-/** Whether GoodVibes made queues or stores, which go with everything that is in them. */
-export const hasStores = (things: readonly DeployedThing[]): boolean => made(things).some(({ kind }) => HOLDS_THINGS.has(kind));
-
-interface Zone extends Named {
-  readonly accountId?: string | undefined;
-}
-
-export interface CloudflarePlaces {
-  readonly accounts: readonly Named[];
-  readonly selectedAccount?: Named | undefined;
-  readonly zones: readonly Zone[];
-  readonly selectedZone?: Zone | undefined;
-  readonly warnings: readonly string[];
-}
-
-export interface Step {
-  readonly name: string;
-  readonly status: 'ok' | 'skipped' | 'warning';
-  readonly message?: string | undefined;
-}
 
 /** What every part of the screen works with. */
 export interface CloudflarePart {
@@ -85,20 +13,6 @@ export interface CloudflarePart {
   /** Different each time it was set up or switched off and the tunnel opened or closed, which changes what the lists hold. */
   readonly changes: string;
 }
-
-export function tunnelLine({ config, tunnelConnector, configured }: CloudflareStatus): string {
-  switch (tunnelConnector?.state) {
-    case 'connected': return config.daemonHostname ? `GoodVibes can be reached at https://${config.daemonHostname}.` : 'The tunnel is open.';
-    case 'starting': return 'The tunnel is being opened…';
-    case 'failed': return `The tunnel is not open. ${tunnelConnector.detail}`;
-    case 'not-installed': return 'The tunnel is not open, because the program cloudflared is not installed on the computer of GoodVibes.';
-    default: return configured.tunnel ? 'The tunnel is closed. GoodVibes can\'t be reached through Cloudflare.' : 'Nothing is set up yet.';
-  }
-}
-
-export const isTunnelOpen = ({ tunnelConnector }: CloudflareStatus): boolean => (
-  tunnelConnector?.state === 'connected' || tunnelConnector?.state === 'starting'
-);
 
 const TUNNEL_STATES: Readonly<Record<string, string>> = {
   healthy: 'open',

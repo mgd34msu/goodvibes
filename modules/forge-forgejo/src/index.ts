@@ -280,7 +280,17 @@ export class ForgejoService {
     };
   }
 
-  async getCommitChecks(owner: string, repo: string, ref: string): Promise<ForgejoCommitCheck[]> {
+  /** The branch that changes go into unless another one is named. Undefined when nothing was pushed yet. */
+  async mainBranch(owner: string, repo: string): Promise<string | undefined> {
+    const repository = await this.request<unknown>(`/api/v1/repos/${assertSlug(owner, 'owner')}/${assertSlug(repo, 'repository')}`);
+    if (!isRecord(repository) || repository['empty'] === true) return undefined;
+    return typeof repository['default_branch'] === 'string' && repository['default_branch'] ? repository['default_branch'] : undefined;
+  }
+
+  /** What has checked the newest commit of a branch, or of the main one when none is named. */
+  async getCommitChecks(owner: string, repo: string, branch?: string): Promise<ForgejoCommitCheck[]> {
+    const ref = branch ?? await this.mainBranch(owner, repo);
+    if (ref === undefined) return [];
     const o = assertSlug(owner, 'owner');
     const r = assertSlug(repo, 'repository');
     const safeRef = assertRef(ref);
@@ -334,27 +344,34 @@ export class ForgejoService {
   }
 
   /**
-   * What a failed job means, asked by the address its commit status leads to. Only Gitea (since 1.27) has jobs that are
-   * allowed to fail; at Forgejo, and for the status of another program, a failure is one.
+   * What a failed job means, asked by the address its commit status leads to. Both programs report a canceled one as
+   * failed. Only Gitea (since 1.27) has jobs that are allowed to fail; the status of another program means what it says.
    */
   async meaningOfFailedJob(owner: string, repo: string, statusUrl: string | undefined): Promise<FailedJobMeans> {
-    const [, runUrl, runId] = /^(.*\/actions\/runs\/(\d+))\/jobs\/\d+\/?$/.exec(statusUrl ?? '') ?? [];
-    if (!runUrl || !runId) return 'failure';
+    const [, runUrl, number] = /^(.*\/actions\/runs\/(\d+))\/jobs\/\d+\/?$/.exec(statusUrl ?? '') ?? [];
+    if (!runUrl || !number) return 'failure';
     const repository = `/api/v1/repos/${assertSlug(owner, 'owner')}/${assertSlug(repo, 'repository')}`;
-    let run: unknown;
-    try {
-      run = await this.request<unknown>(`${repository}/actions/runs/${runId}`);
-    } catch (err) {
-      if (isNotReadable(err)) return 'failure';
-      throw err;
+    const read = async (path: string): Promise<Record<string, unknown>> => {
+      try {
+        const found = await this.request<unknown>(`${repository}/${path}`);
+        return isRecord(found) ? found : {};
+      } catch (err) {
+        if (isNotReadable(err)) return {};
+        throw err;
+      }
+    };
+    const isCanceled = (run: Record<string, unknown>): boolean => run['status'] === 'cancelled' || run['conclusion'] === 'cancelled';
+    const run = await read(`actions/runs/${number}`);
+    const { path, head_sha: commit } = run;
+    if (typeof path !== 'string' || !isSamePage(run['html_url'], runUrl)) {
+      // Forgejo counts the runs in its addresses in another way than in its API, which can look one up by that number.
+      const { workflow_runs: runs } = await read(`actions/runs?run_number=${number}`);
+      return Array.isArray(runs) && runs.filter(isRecord).some((one) => isSamePage(one['html_url'], runUrl) && isCanceled(one)) ? 'canceled' : 'failure';
     }
-    // Forgejo counts the runs in its addresses in another way than in its API, and names no workflow file here.
-    if (!isRecord(run) || typeof run['path'] !== 'string' || !isSamePage(run['html_url'], runUrl)) return 'failure';
-    const file = run['path'].split('@')[0] ?? '';
-    const commit = run['head_sha'];
+    if (isCanceled(run)) return 'canceled';
     return meaningOfFailedJob({
       ...(run['status'] === 'completed' ? { passed: run['conclusion'] === 'success' } : {}),
-      workflow: async () => (typeof commit === 'string' ? this.workflowText(repository, file, commit) : undefined),
+      workflow: async () => (typeof commit === 'string' ? this.workflowText(repository, path.split('@')[0] ?? '', commit) : undefined),
     });
   }
 
@@ -422,7 +439,7 @@ export function createForgejoModule(
       version: '4.7.1',
       kind: 'forge',
       description: 'Forgejo and Gitea pull requests, commit status checks, and issues via REST API v1',
-      capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.checks.get', 'forgejo.issues.list', 'forgejo.issues.create'],
+      capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.mainBranch.get', 'forgejo.checks.get', 'forgejo.issues.list', 'forgejo.issues.create'],
     },
     setup(ctx) {
       const chats = chatsOf(options, 'your Forgejo account');
@@ -475,13 +492,23 @@ export function createForgejoModule(
         },
       });
       ctx.registerRpc({
+        method: 'forgejo.mainBranch.get',
+        riskClass: 'network',
+        description: 'Read which branch of a Forgejo repository changes go into unless another one is named',
+        inputSchema: z.object({ owner: z.string().min(1).max(100), repo: z.string().min(1).max(100) }),
+        handler: async (p, call) => {
+          chats.ofCall();
+          return { mainBranch: await service.until(call?.signal).mainBranch(p.owner, p.repo) };
+        },
+      });
+      ctx.registerRpc({
         method: 'forgejo.checks.get',
         riskClass: 'network',
-        description: 'Fetch Forgejo commit status checks',
+        description: 'What has checked the newest commit of a branch at Forgejo, or without ref of the main branch',
         inputSchema: z.object({
           owner: z.string().min(1).max(100),
           repo: z.string().min(1).max(100),
-          ref: z.string().min(1).max(200),
+          ref: z.string().min(1).max(200).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p, call) => {

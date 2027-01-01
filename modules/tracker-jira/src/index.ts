@@ -35,7 +35,7 @@ import {
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
-import { documentOf, fieldsOf, isEpicName, valueOf, type JiraIssueField, type Lookups } from './issue-fields.ts';
+import { fieldsOf, isEpicName, longText, valueOf, type JiraIssueField, type KnownField, type Lookups, type TextKind } from './issue-fields.ts';
 import { issueTypesOf, presetOf, typeCalled, type JiraIssueType, type KnownTypes } from './issue-types.ts';
 
 export type { JiraFieldKind, JiraIssueField } from './issue-fields.ts';
@@ -48,6 +48,29 @@ export interface JiraIssueRecord {
   readonly status: string;
   /** Its page in a browser. */
   readonly url?: string | undefined;
+}
+
+/** A step in the workflow of an issue. */
+export interface JiraIssueStep {
+  /** Its number there. */
+  readonly id: string;
+  readonly name: string;
+  /** The status it leads to. */
+  readonly status: string;
+  /** What Jira needs to be filled in on the way. */
+  readonly fields: readonly JiraIssueField[];
+}
+
+interface KnownStep extends JiraIssueStep {
+  /** All that can be filled in on the way. */
+  readonly fields: readonly KnownField[];
+}
+
+export interface JiraIssueDetail extends JiraIssueRecord {
+  /** In the markup of Jira. */
+  readonly description: string;
+  /** Where it can go now. */
+  readonly steps: readonly JiraIssueStep[];
 }
 
 /** What a search finds. */
@@ -98,6 +121,51 @@ function pageOf({ self, key }: Record<string, unknown>): Pick<JiraIssueRecord, '
   // Tokens for a part of Jira go through an address for all sites, where no page is.
   if (site === undefined || site.startsWith('https://api.atlassian.com/') || !ISSUE_KEY_RE.test(String(key))) return {};
   return { url: `${site}/browse/${String(key)}` };
+}
+
+function recordOf(issue: Record<string, unknown>): JiraIssueRecord {
+  const fields = isRecord(issue['fields']) ? issue['fields'] : {};
+  return {
+    id: String(issue['id'] ?? ''),
+    key: String(issue['key'] ?? ''),
+    summary: String(fields['summary'] ?? ''),
+    status: isRecord(fields['status']) ? String(fields['status']['name'] ?? '') : '',
+    ...pageOf(issue),
+  };
+}
+
+/** The same at Atlassian and on a server of one's own. Texts are in the markup of Jira there. */
+const pathOfIssue = (key: string): string => `/rest/api/2/issue/${encodeURIComponent(key)}`;
+
+/** Fields that Jira lists by their IDs. */
+const rowsByField = (fields: unknown): readonly Record<string, unknown>[] =>
+  Object.entries(isRecord(fields) ? fields : {}).map(([fieldId, field]) => ({ ...(isRecord(field) ? field : {}), fieldId }));
+
+const shownField = ({ id, name, kind, isRequired, options }: KnownField): JiraIssueField => ({ id, name, kind, isRequired, ...(options ? { options } : {}) });
+
+/** What is filled in of what was entered, if anything is. */
+function filledOf(entered: Readonly<Record<string, string>> = {}): Readonly<Record<string, string>> | undefined {
+  const filled = Object.entries(entered).filter(([, text]) => text.trim() !== '');
+  return filled.length > 0 ? Object.fromEntries(filled) : undefined;
+}
+
+const NAMED_OPTIONS = 30;
+/** A field and what goes into it. */
+function fieldText({ name, kind, options = [] }: JiraIssueField): string {
+  const named = options.slice(0, NAMED_OPTIONS).map((option) => option.name).join(', ');
+  return `"${name}" (${named ? `${kind === 'choices' ? 'some' : 'one'} of ${named}${options.length > NAMED_OPTIONS ? ' and more' : ''}` : kind})`;
+}
+
+function wholeIssue({ key, status, summary, url, steps, description }: JiraIssueDetail): string {
+  const stepText = ({ name, status: to, fields }: JiraIssueStep): string =>
+    `${to}${name.toLowerCase() === to.toLowerCase() ? '' : ` (${name})`}${fields.length > 0 ? `, which needs ${fields.map(fieldText).join(' and ')}` : ''}`;
+  return [
+    `${key} [${status}]: ${summary}`,
+    ...(url ? [url] : []),
+    `Its status can become: ${steps.map(stepText).join('; ') || 'nothing else now'}`,
+    '',
+    description || '(no description)',
+  ].join('\n');
 }
 
 function validateJiraBaseUrl(raw: string): string {
@@ -228,7 +296,7 @@ export class JiraTrackerService {
       return await read(resp, MAX_JIRA_RESPONSE_BYTES, 'Jira') as T;
     } catch (err) {
       if (err instanceof RefusedError) throw err;
-      throw new Error(redactKnownValues(whyServiceFailed(err, init?.method === 'POST' && !init.onlyReads), secrets));
+      throw new Error(redactKnownValues(whyServiceFailed(err, init?.method !== undefined && !init.onlyReads), secrets));
     }
   }
 
@@ -264,17 +332,7 @@ export class JiraTrackerService {
       const issues = Array.isArray(answer['issues']) ? answer['issues'].filter(isRecord) : [];
       const next = startAt + issues.length;
       return {
-        items: issues.map((issue) => {
-          const fields = isRecord(issue['fields']) ? issue['fields'] : {};
-          const status = isRecord(fields['status']) ? fields['status'] : {};
-          return {
-            id: String(issue['id'] ?? ''),
-            key: String(issue['key'] ?? ''),
-            summary: String(fields['summary'] ?? ''),
-            status: String(status['name'] ?? ''),
-            ...pageOf(issue),
-          };
-        }),
+        items: issues.map(recordOf),
         nextCursor: isOwnServer
           ? (issues.length > 0 && next < Number(answer['total']) ? String(next) : undefined)
           : answer['isLast'] !== true && typeof answer['nextPageToken'] === 'string' ? answer['nextPageToken'] : undefined,
@@ -318,8 +376,7 @@ export class JiraTrackerService {
     const answer = await this.request<unknown>(`${path}?projectKeys=${projectKey}${type ? `&issuetypeIds=${type}&expand=projects.issuetypes.fields` : ''}`);
     const types = recordsIn(recordsIn(isRecord(answer) ? answer['projects'] : undefined)[0]?.['issuetypes']);
     if (!type) return types;
-    const fields = types[0]?.['fields'];
-    return Object.entries(isRecord(fields) ? fields : {}).map(([fieldId, field]) => ({ ...(isRecord(field) ? field : {}), fieldId }));
+    return rowsByField(types[0]?.['fields']);
   }
 
   private async knownTypes(projectKey: string): Promise<KnownTypes> {
@@ -339,7 +396,7 @@ export class JiraTrackerService {
   /** What else an issue of one type can hold, with what can be chosen and whether Jira needs it. */
   async listIssueFields(project: string, typeId: string): Promise<{ readonly fields: readonly JiraIssueField[] }> {
     const known = fieldsOf(await this.listForNew(keyOfProject(project), typeId.trim()), await this.isOwnServer());
-    return { fields: known.map(({ id, name, kind, isRequired, options }) => ({ id, name, kind, isRequired, ...(options ? { options } : {}) })) };
+    return { fields: known.map(shownField) };
   }
 
   /** Whom Jira knows by this name or email address, as it wants to be told. */
@@ -379,20 +436,16 @@ export class JiraTrackerService {
     throw new Error(`No sprint of this project in Jira that runs or is to come is called "${firstChars(asked, 120)}".${names.length > 0 ? ` There are: ${firstChars([...new Set(names)].join('; '), 1_000)}.` : ''}`);
   }
 
-  /** What was entered for the fields, by their IDs, as Jira takes it. */
-  private async valuesOf(entered: Readonly<Record<string, string>>, projectKey: string, typeId: string): Promise<Record<string, unknown>> {
-    const filled = Object.entries(entered).filter(([, text]) => text.trim() !== '');
-    if (filled.length === 0) return {};
-    const isOwnServer = await this.isOwnServer();
-    const known = new Map(fieldsOf(await this.listForNew(projectKey, typeId), isOwnServer).map((field) => [field.id, field]));
+  /** What was entered for the fields, by their IDs or their names, as Jira takes it. */
+  private async valuesOf(entered: Readonly<Record<string, string>>, known: readonly KnownField[], projectKey: string, textKind: TextKind): Promise<Record<string, unknown>> {
     const lookups: Lookups = {
       personCalled: (asked) => this.personCalled(asked),
       sprintCalled: (asked) => this.sprintCalled(projectKey, asked),
     };
-    return Object.fromEntries(await Promise.all(filled.map(async ([id, text]) => {
-      const field = known.get(id);
-      if (!field) throw new Error(cantBe(id, 'name of a field for an issue of this type', 'Jira'));
-      return [id, await valueOf(field, text, isOwnServer, lookups)] as const;
+    return Object.fromEntries(await Promise.all(Object.entries(entered).map(async ([asked, text]) => {
+      const field = known.find(({ id }) => id === asked) ?? known.find(({ name }) => name.toLowerCase() === asked.trim().toLowerCase());
+      if (!field) throw new Error(`Jira takes no field "${firstChars(asked, 120)}" here. It takes: ${firstChars(known.map(({ name }) => name).join(', '), 1_000) || 'none'}.`);
+      return [field.id, await valueOf(field, text, textKind, lookups)] as const;
     })));
   }
 
@@ -415,6 +468,8 @@ export class JiraTrackerService {
     readonly parentKey?: string | undefined;
     /** What else it holds, as it was entered, by the IDs of the fields. The ID of what was chosen, and several with commas. */
     readonly fields?: Readonly<Record<string, string>> | undefined;
+    /** The description and each other long text is in Markdown. */
+    readonly isMarkdown?: boolean | undefined;
   }): Promise<JiraIssueRecord> {
     const projectKey = keyOfProject(input.projectKey);
     const summary = input.summary.trim();
@@ -422,13 +477,15 @@ export class JiraTrackerService {
     const parentKey = input.parentKey?.trim() ? keyOfIssue(input.parentKey) : undefined;
     const typeId = input.issueTypeId?.trim() || await this.typeOfNew(projectKey, input.issueType?.trim(), parentKey !== undefined);
     const isOwnServer = await this.isOwnServer();
+    const textKind: TextKind = { takesMarkup: isOwnServer, isMarkdown: input.isMarkdown === true };
+    const entered = filledOf(input.fields);
     const fields: Record<string, unknown> = {
-      ...await this.valuesOf(input.fields ?? {}, projectKey, typeId),
+      ...(entered ? await this.valuesOf(entered, fieldsOf(await this.listForNew(projectKey, typeId), isOwnServer), projectKey, textKind) : {}),
       project: { key: projectKey },
       summary,
       issuetype: { id: typeId },
       ...(parentKey ? { parent: { key: parentKey } } : {}),
-      ...(input.description === undefined ? {} : { description: isOwnServer ? input.description : documentOf(input.description) }),
+      ...(input.description === undefined ? {} : { description: longText(input.description, textKind) }),
     };
     const send = (more: Record<string, unknown> = {}): Promise<unknown> => this.request<unknown>(`/rest/api/${isOwnServer ? 2 : 3}/issue`, {
       method: 'POST',
@@ -451,32 +508,80 @@ export class JiraTrackerService {
     };
   }
 
-  /** The number of the step that is called like this or leads to a status called like this. */
-  private async transitionTo(path: string, asked: string): Promise<string> {
-    const answer = await this.request<unknown>(path);
-    const steps = (isRecord(answer) && Array.isArray(answer['transitions']) ? answer['transitions'].filter(isRecord) : []).map((step) => ({
-      id: String(step['id'] ?? ''),
-      names: [step['name'], isRecord(step['to']) ? step['to']['name'] : undefined].map((name) => String(name ?? '').trim()),
-    }));
-    const wanted = asked.trim().toLowerCase();
-    const step = steps.find(({ names }) => names.some((name) => name.toLowerCase() === wanted));
-    if (step) return step.id;
-    const there = [...new Set(steps.map(({ names: [name, status] }) => status || name))].join(', ');
-    throw new Error(`This issue can't go to "${firstChars(asked.trim(), 120)}" at Jira now. It can go to: ${there || 'nothing'}.`);
+  /** Where the issue can go now. */
+  private async stepsFrom(issueKey: string): Promise<readonly KnownStep[]> {
+    const isOwnServer = await this.isOwnServer();
+    const answer = await this.request<unknown>(`${pathOfIssue(issueKey)}/transitions?expand=transitions.fields`);
+    return recordsIn(isRecord(answer) ? answer['transitions'] : undefined).map((step) => {
+      const name = String(step['name'] ?? '').trim();
+      const status = isRecord(step['to']) ? String(step['to']['name'] ?? '').trim() : '';
+      return { id: String(step['id'] ?? ''), name: name || status, status: status || name, fields: fieldsOf(rowsByField(step['fields']), isOwnServer) };
+    });
+  }
+
+  /** One issue with its text and where it can go now. */
+  async readIssue(key: string): Promise<JiraIssueDetail> {
+    const issueKey = keyOfIssue(key);
+    const [answer, steps] = await Promise.all([
+      this.request<unknown>(`${pathOfIssue(issueKey)}?fields=summary,status,description`),
+      this.stepsFrom(issueKey),
+    ]);
+    const issue = isRecord(answer) ? answer : {};
+    return {
+      ...recordOf(issue),
+      description: isRecord(issue['fields']) ? String(issue['fields']['description'] ?? '') : '',
+      steps: steps.map(({ id, name, status, fields }) => ({ id, name, status, fields: fields.filter(({ isRequired }) => isRequired).map(shownField) })),
+    };
+  }
+
+  /** `description` takes the place of the whole old one, in the markup of Jira, so that what Markdown doesn't know stays in it. */
+  async updateIssue(input: { readonly issueKey: string; readonly summary?: string | undefined; readonly description?: string | undefined }): Promise<void> {
+    const { issueKey, summary, description } = input;
+    await this.request(pathOfIssue(keyOfIssue(issueKey)), {
+      method: 'PUT',
+      body: { fields: { ...(summary === undefined ? {} : { summary: summary.trim() }), ...(description === undefined ? {} : { description }) } },
+      mayBeEmpty: true,
+    });
   }
 
   /** `transitionId` is the number of a step in the issue's workflow, and `to` the name of it or of the status it leads to. */
-  async transitionIssue(input: { readonly issueKey: string; readonly transitionId?: string | undefined; readonly to?: string | undefined }): Promise<{ readonly transitioned: boolean; readonly issueKey: string }> {
+  async transitionIssue(input: {
+    readonly issueKey: string;
+    readonly transitionId?: string | undefined;
+    readonly to?: string | undefined;
+    /** What is filled in on the way, by the IDs or the names of the fields. Long texts are in the markup of Jira. */
+    readonly fields?: Readonly<Record<string, string>> | undefined;
+  }): Promise<{ readonly transitioned: boolean; readonly issueKey: string; readonly status?: string | undefined }> {
     const issueKey = keyOfIssue(input.issueKey);
-    const path = `/rest/api/${await this.isOwnServer() ? 2 : 3}/issue/${encodeURIComponent(issueKey)}/transitions`;
-    const transitionId = input.transitionId?.trim() ?? await this.transitionTo(path, input.to ?? '');
-    if (!TRANSITION_ID_RE.test(transitionId)) throw new Error(cantBe(transitionId, 'number of a step', 'Jira'));
-    await this.request(path, {
-      method: 'POST',
-      body: { transition: { id: transitionId } },
-      mayBeEmpty: true,
-    });
-    return { transitioned: true, issueKey };
+    const asked = input.transitionId?.trim();
+    if (asked !== undefined && !TRANSITION_ID_RE.test(asked)) throw new Error(cantBe(asked, 'number of a step', 'Jira'));
+    const entered = filledOf(input.fields);
+    const move = async (id: string, fields?: Record<string, unknown>): Promise<void> => {
+      await this.request(`${pathOfIssue(issueKey)}/transitions`, {
+        method: 'POST',
+        body: { transition: { id }, ...(fields && Object.keys(fields).length > 0 ? { fields } : {}) },
+        mayBeEmpty: true,
+      });
+    };
+    if (asked !== undefined && !entered) {
+      await move(asked);
+      return { transitioned: true, issueKey };
+    }
+    const steps = await this.stepsFrom(issueKey);
+    const wanted = (input.to ?? '').trim();
+    const isWanted = (name: string): boolean => name.toLowerCase() === wanted.toLowerCase();
+    const step = asked === undefined
+      ? steps.find(({ status }) => isWanted(status)) ?? steps.find(({ name }) => isWanted(name))
+      : steps.find(({ id }) => id === asked);
+    if (!step) {
+      const there = [...new Set(steps.map(({ status }) => status))].join(', ');
+      throw new Error(`This issue can't go to "${firstChars(asked ?? wanted, 120)}" at Jira now. It can go to: ${there || 'nothing'}.`);
+    }
+    const values: Record<string, unknown> = entered ? await this.valuesOf(entered, step.fields, issueKey.replace(/-\d+$/, ''), { takesMarkup: true, isMarkdown: false }) : {};
+    const missing = step.fields.filter(({ id, isRequired }) => isRequired && values[id] === undefined);
+    if (missing.length > 0) throw new Error(`To go to "${step.status}", this issue also needs these fields at Jira: ${missing.map(fieldText).join('; ')}.`);
+    await move(step.id, values);
+    return { transitioned: true, issueKey, status: step.status };
   }
 }
 
@@ -501,7 +606,7 @@ export function createJiraTrackerModule(
       version: '4.7.1',
       kind: 'tool-pack',
       description: 'Search, create, and transition Jira issues via Jira REST API v3',
-      capabilities: ['jira.issues.search', 'jira.issueTypes.list', 'jira.issueFields.list', 'jira.issues.create', 'jira.issues.transition'],
+      capabilities: ['jira.issues.search', 'jira.issues.get', 'jira.issueTypes.list', 'jira.issueFields.list', 'jira.issues.create', 'jira.issues.transition'],
     },
     setup(ctx) {
       const chats = chatsOf(options, 'your Jira account');
@@ -533,6 +638,21 @@ export function createJiraTrackerModule(
             recordRead(sid, `jira:${firstChars(p.jql.trim(), 80)}`, summary);
           }
           return { issues, nextCursor, refusal };
+        },
+      });
+      ctx.registerRpc({
+        method: 'jira.issues.get',
+        riskClass: 'network',
+        description: 'Read one Jira issue by its key, with its description in the markup of Jira and the steps it can go now: what they are called, the status each leads to, and what Jira needs to be filled in for it',
+        inputSchema: z.object({
+          issueKey: z.string().trim().min(1).max(32),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
+        handler: async (p, call) => {
+          const sid = chats.ofCall(p.sessionId);
+          const issue = await service.until(call?.signal).readIssue(p.issueKey);
+          recordRead(sid, `jira:${issue.key}`, wholeIssue(issue));
+          return issue;
         },
       });
       ctx.registerRpc({
@@ -569,12 +689,13 @@ export function createJiraTrackerModule(
       ctx.registerRpc({
         method: 'jira.issues.create',
         riskClass: 'network',
-        description: 'Create a Jira issue of a type its project has: issueTypeId, or its name as issueType, otherwise the preset one. A subtask needs the key of the issue it belongs to as parentKey. What else it holds is in fields, by the IDs that jira.issueFields.list gives: the ID or the name of an option, several with commas between them',
+        description: 'Create a Jira issue of a type its project has: issueTypeId, or its name as issueType, otherwise the preset one. A subtask needs the key of the issue it belongs to as parentKey. What else it holds is in fields, by the IDs that jira.issueFields.list gives: the ID or the name of an option, several with commas between them. With isMarkdown, the description and the long ones of fields are read as Markdown',
         inputSchema: z.object({
           projectKey: z.string().trim().min(1).max(MAX_NAME_CHARS),
           // Jira says itself when it is too long
           summary: z.string().trim().min(1).max(65_536),
           description: z.string().max(65_536).optional(),
+          isMarkdown: z.boolean().optional(),
           issueTypeId: z.string().trim().min(1).max(32).optional(),
           issueType: z.string().max(MAX_NAME_CHARS).optional(),
           parentKey: z.string().trim().min(1).max(MAX_NAME_CHARS).optional(),
@@ -589,11 +710,12 @@ export function createJiraTrackerModule(
       ctx.registerRpc({
         method: 'jira.issues.transition',
         riskClass: 'network',
-        description: 'Transition a Jira issue to a new workflow state: transitionId, or the name of the step or the status as to',
+        description: 'Transition a Jira issue to a new workflow state: transitionId, or the name of the step or the status as to. What Jira needs on the way is in fields, by the IDs or the names of the fields, with the ID or the name of an option',
         inputSchema: z.object({
           issueKey: z.string().trim().min(1).max(32),
           transitionId: z.string().trim().min(1).max(10).optional(),
           to: z.string().trim().min(1).max(255).optional(),
+          fields: z.record(z.string().min(1).max(MAX_NAME_CHARS), z.string().max(65_536)).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }).refine(({ transitionId, to }) => (transitionId ?? to) !== undefined, 'Name the status the issue goes to.'),
         handler: async (p) => {
@@ -604,10 +726,11 @@ export function createJiraTrackerModule(
       ctx.registerTool?.({
         name: 'jira_issues',
         isRepeatable: true,
-        description: 'Search Jira issues using a JQL query, maxResults (default 20) at a time.',
+        description: 'Search Jira issues using a JQL query, maxResults (default 20) at a time. With issue instead of jql, that one whole: its description, in the markup of Jira, and what its status can become.',
         riskClass: 'network',
         inputSchema: z.object({
-          jql: z.string().min(1).max(4_096),
+          jql: z.string().min(1).max(4_096).optional(),
+          issue: z.string().trim().min(1).max(32).optional().describe('Its key, such as ENG-12'),
           maxResults: z.number().int().min(1).max(50).optional(),
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
         }),
@@ -615,12 +738,52 @@ export function createJiraTrackerModule(
         execute: async (i, toolCtx) => {
           const chat = chats.ofTool(toolCtx.sessionId);
           if (chat.refusal !== undefined) return { output: chat.refusal, isError: true };
-          const p = i as { jql: string; maxResults?: number; cursor?: string };
-          const page = await service.until(toolCtx.signal).pageOfIssues({ ...p, maxResults: p.maxResults ?? 20 });
+          const { jql, issue: key, maxResults = 20, cursor } = i as { jql?: string; issue?: string; maxResults?: number; cursor?: string };
+          if (key) {
+            const issue = await service.until(toolCtx.signal).readIssue(key);
+            const output = wholeIssue(issue);
+            recordRead(chat.sessionId, `jira:${issue.key}`, output);
+            return { output, detail: issue.key };
+          }
+          if (jql === undefined) return { output: 'Name what to search for with jql, or one issue with issue.', isError: true };
+          const page = await service.until(toolCtx.signal).pageOfIssues({ jql, maxResults, cursor });
           const issues = page.items;
           const output = (issues.map((x) => `- ${x.key} [${x.status}]: ${x.summary}`).join('\n') || '(no issues)') + sayMorePages(page);
-          recordRead(chat.sessionId, `jira:${firstChars(p.jql.trim(), 80)}`, output);
+          recordRead(chat.sessionId, `jira:${firstChars(jql.trim(), 80)}`, output);
           return { output, detail: `${issues.length} issues` };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'jira_issue_change',
+        description: 'Change the title, the description or the status of an issue at Jira. A description takes the place of the whole old one, so read that first: jira_issues with issue.',
+        riskClass: 'network',
+        inputSchema: z.object({
+          issue: z.string().trim().min(1).max(32).describe('Its key, such as ENG-12'),
+          title: z.string().trim().min(1).max(65_536).optional(),
+          description: z.string().max(65_536).optional().describe('In the markup of Jira as jira_issues shows it, not in Markdown: h2. Title, *bold*, {{code}}, [text|https://example.com]'),
+          status: z.string().trim().min(1).max(MAX_NAME_CHARS).optional().describe('The name of it or of the step to it, such as Done'),
+          fields: z.record(z.string().min(1).max(MAX_NAME_CHARS), z.string().max(65_536)).optional().describe('What Jira needs for the new status, by the names of the fields, such as Resolution'),
+        }),
+        activityLabel: (i) => `Changing ${(i as { issue: string }).issue} at Jira`,
+        execute: async (i, toolCtx) => {
+          const chat = chats.ofTool(toolCtx.sessionId);
+          if (chat.refusal !== undefined) return { output: chat.refusal, isError: true };
+          const { issue: issueKey, title: summary, description, status: to, fields } = i as {
+            issue: string; title?: string; description?: string; status?: string; fields?: Record<string, string>;
+          };
+          const texts = [...(summary === undefined ? [] : ['title']), ...(description === undefined ? [] : ['description'])].join(' and the ');
+          if (!texts && to === undefined) {
+            return { output: 'Say what to change: the title, the description or the status. What is in fields goes with a status.', isError: true };
+          }
+          const jira = service.until(toolCtx.signal);
+          if (texts) await jira.updateIssue({ issueKey, summary, description });
+          const key = issueKey.toUpperCase();
+          if (to === undefined) return { output: `Changed the ${texts} of ${key} at Jira.`, detail: key };
+          const moved = await jira.transitionIssue({ issueKey, to, fields }).catch((err: unknown) => {
+            if (!texts) throw err;
+            throw new Error(`The ${texts} of ${key} changed at Jira, but its status did not. ${err instanceof Error ? err.message : String(err)}`);
+          });
+          return { output: `${key} is now in "${moved.status ?? to}" at Jira.${texts ? ` The ${texts} changed too.` : ''}`, detail: key };
         },
       });
     },

@@ -2,7 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import {
+  CACHE_AT_CLAUDE,
   CHAT_IS_CLOSED,
+  HOUR_AT_CLAUDE,
   METHOD_FIELD,
   noSuchChat,
   unrefTimer,
@@ -11,6 +13,7 @@ import {
   type PermissionMode,
 } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
+import { countPdfPages } from '@goodvibes/documents/pdf';
 import {
   AcpAccounts,
   AcpAgentDriver,
@@ -715,9 +718,10 @@ export function createDaemonDrivers(deps: {
       aboutNow: (folder, isOwner) => dateAndBranch(folder, isOwner ? live.ownerProfileStore?.get()?.timezone : undefined),
       // Read with each request, so that a change counts at once.
       cacheConfig: {
-        get enabled() { return sink.getSetting<boolean>('promptCache.enabled', true) !== false; },
+        get enabled() { return isSwitchOn(CACHE_AT_CLAUDE, sink.getSetting<unknown>(CACHE_AT_CLAUDE.key, undefined)); },
         get stableTtl() {
-          return sink.getSetting<unknown>('promptCache.extendedTtl', null) === '1h' || sink.getSetting<boolean>('promptCache.extended1hTtl', false) === true ? '1h' : '5m';
+          const kept = sink.getSetting<unknown>(HOUR_AT_CLAUDE.key, undefined) ?? sink.getSetting<unknown>('promptCache.extended1hTtl', undefined);
+          return isSwitchOn(HOUR_AT_CLAUDE, kept) ? '1h' : '5m';
         },
       },
       cacheKeepalive,
@@ -827,6 +831,7 @@ export function createDaemonDrivers(deps: {
       stateDir: dataDir,
       requireOsContainment: requireOsContainmentFn,
       onAuthChanged: () => harnessProviderService.accountChanged('claude-code', {}),
+      countPdfPages,
     });
     // Built per session, so the permission mode is clamped live and a session started from a channel gets a read-only ceiling.
     const baseAcpDriver = new AcpAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn });

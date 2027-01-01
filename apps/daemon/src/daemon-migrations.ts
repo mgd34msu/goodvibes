@@ -6,6 +6,7 @@ import { assertDriverModelCompatible, inferProviderFamily } from '@goodvibes/dri
 import { runStatements, type EventSink, type SchemaMigrationResult, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import { namedAccountFolders, PROGRAMS_WITH_NAMED_ACCOUNT } from './legacy-named-accounts.ts';
 import type { StoredAccount } from './program-accounts.ts';
+import { valueInItsKind } from './setting-names.ts';
 import { takeOverUnanswered } from './legacy-pending-messages.ts';
 
 export const DAEMON_MIGRATIONS_NAMESPACE = 'daemon';
@@ -215,6 +216,16 @@ export function settingValue(db: Database, key: string): unknown {
     return row ? JSON.parse(row.value_json) : undefined;
   } catch {
     return undefined;
+  }
+}
+
+function keepSettingsInTheirKind(db: Database): void {
+  const change = db.query('UPDATE settings SET value_json = ? WHERE key = ?');
+  for (const { key } of db.query<{ key: string }, []>('SELECT key FROM settings').all()) {
+    const stored = settingValue(db, key);
+    if (stored === undefined) continue;
+    const value = JSON.stringify(valueInItsKind(key, stored));
+    if (value !== JSON.stringify(stored)) change.run(value, key);
   }
 }
 
@@ -1111,21 +1122,27 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   },
   {
     version: 27,
-    name: 'daemon_rooms_at_general_level_v27',
+    name: 'daemon_settings_in_their_kind_v27',
+    checksumSource: 'What was typed for a setting, such as "off", is kept as the setting understands it.',
+    up: keepSettingsInTheirKind,
+  },
+  {
+    version: 28,
+    name: 'daemon_rooms_at_general_level_v28',
     checksumSource: 'Rooms that nobody gave a limit, and the chats that were made for their agents, follow the general level.',
     up: freeRoomsOfLevel,
   },
   {
-    version: 28,
-    name: 'daemon_taken_out_messages_v28',
+    version: 29,
+    name: 'daemon_taken_out_messages_v29',
     checksumSource: DAEMON_TAKEN_OUT_MESSAGES_DDL,
     up(db) {
       runStatements(db, DAEMON_TAKEN_OUT_MESSAGES_DDL);
     },
   },
   {
-    version: 29,
-    name: 'daemon_shared_chats_as_shown_v29',
+    version: 30,
+    name: 'daemon_shared_chats_as_shown_v30',
     checksumSource: 'What was taken out of a chat is not given to the other machines, unless a summary stands for it.',
     up(db) {
       db.exec('ALTER TABLE daemon_shared_chats ADD COLUMN is_summed_up INTEGER NOT NULL DEFAULT 0');

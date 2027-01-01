@@ -3,10 +3,8 @@
  */
 
 import type { ApprovalScope, AutonomyLevel, CallTarget, LookAhead, PermissionMode, RiskClass } from '@goodvibes/contracts';
-import type { GateCalibrationRecord } from './gate-calibration-record.ts';
 import type { TurnInputParty } from './product-reach.ts';
 import type { TemporaryFolders } from './shell-ast/temporary-folder.ts';
-import type { OwnerApproval, TaintFinding } from './taint/index.ts';
 
 export const neverRunAtAll = (what: string): string => `This is never run, at any permission level: ${what}.`;
 
@@ -67,18 +65,6 @@ export interface PolicyRequest {
   readonly ruleConcern?: string | undefined;
   readonly battery?: PolicyBatteryKind | undefined;
   readonly signal?: AbortSignal | undefined;
-  /** Outgoing payload fields, which a single-use owner approval is bound to. */
-  readonly outgoingFields?: Readonly<Record<string, string | undefined>> | undefined;
-  /** Field names checked first by exact recipient/URL containment (e.g. `to`, `cc`, `bcc`, `url`). */
-  readonly exactMatchFields?: readonly string[] | undefined;
-  /** Delivery-envelope sender addresses permitted on auto-replies (NEVER from `From:` headers). */
-  readonly replyToEnvelopeSenders?: readonly string[] | undefined;
-  /** Reply fields whose quoted parent message is context rather than derivation. */
-  readonly stripQuotedFields?: readonly string[] | undefined;
-  /** Owner-owned addresses exempt from recipient taint when every recipient is owned. */
-  readonly ownerAddresses?: readonly string[] | undefined;
-  /** Single-use payload-bound owner approval grant overriding taint for exact approved fields. */
-  readonly ownerApproval?: OwnerApproval | undefined;
 }
 
 export type PolicyDecision =
@@ -103,7 +89,6 @@ export type PolicyDecision =
       readonly decidedBy: 'rule' | 'memory' | 'jev';
       readonly reachesProduct?: boolean | undefined;
       readonly decisionId?: string | undefined;
-      readonly taintFindings?: readonly TaintFinding[] | undefined;
     }
   | {
       readonly action: 'ask';
@@ -112,10 +97,8 @@ export type PolicyDecision =
       readonly reachesProduct?: boolean | undefined;
       readonly hardBoundary?: boolean | undefined;
       readonly decisionId?: string | undefined;
-      readonly taintFindings?: readonly TaintFinding[] | undefined;
       readonly modelUnavailableReason?: string | undefined;
       readonly isolateNetwork?: boolean | undefined;
-      readonly detectedDestinations?: readonly string[] | undefined;
       /** Full paths it deletes. */
       readonly deletes?: readonly string[] | undefined;
       /** What the `warn` rules of policy packs say about it. */
@@ -172,6 +155,8 @@ export interface PolicyPackRule {
   /** In a rule that doesn't allow, `*` stands for any part of the name. */
   readonly toolName: string;
   readonly commandPrefix?: string | undefined;
+  /** What is anywhere in a command, as plain text. A rule that allows also needs the prefix. */
+  readonly commandPattern?: string | undefined;
   readonly pathPrefix?: string | undefined;
   /** `warn` lets the call go on and tells the user the reason. */
   readonly action: 'allow' | 'deny' | 'ask' | 'warn';
@@ -180,14 +165,12 @@ export interface PolicyPackRule {
 
 /** What a rule has to say about a call that goes on. */
 export interface RuleWarning {
-  /** Tells the rule from others, so that one is shown once for a turn. */
+  /** Tells the rule from others. The same words of one are shown once for a turn. */
   readonly id: string;
   readonly text: string;
   /** Shown once in the whole chat. */
   readonly isForChat?: true | undefined;
 }
-
-export type PermissionRule = PolicyPackRule;
 
 export interface CompiledPolicyPackRule {
   readonly id: string;
@@ -197,6 +180,7 @@ export interface CompiledPolicyPackRule {
   readonly workspaceRoot?: string | undefined;
   readonly toolName: string;
   readonly commandPrefix?: string | undefined;
+  readonly commandPattern?: string | undefined;
   readonly pathPrefix?: string | undefined;
   readonly action: 'allow' | 'deny' | 'ask' | 'warn';
   readonly reason?: string | undefined;
@@ -217,11 +201,3 @@ export interface PolicyRuleStore {
 
 export const SEMANTIC_CACHE_MAX = 256;
 export const SEMANTIC_CACHE_TTL_MS = 5 * 60_000;
-export const MAX_OWNER_APPROVALS_PER_SESSION = 64;
-
-export interface PolicyCalibrationUpdate {
-  readonly record?: GateCalibrationRecord | null | undefined;
-  readonly records?: readonly GateCalibrationRecord[] | undefined;
-  readonly endpoint?: string | undefined;
-  readonly reloadFromDisk?: boolean | undefined;
-}

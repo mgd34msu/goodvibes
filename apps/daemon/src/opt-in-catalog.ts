@@ -77,7 +77,7 @@ import { canBeStoredAs } from '@goodvibes/secrets';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
 import type { ForgeAddresses } from '@goodvibes/vcs-git';
-import { fromMailFile, mailPictureToShow, removeMailFiles } from './attachment-files.ts';
+import { browserDownloadsDir, fromMailFile, mailPictureToShow, removeMailFiles } from './attachment-files.ts';
 import { isAdminPrincipal, isHostAdminPrincipal, isPeerPrincipal, isRestrictedDevicePrincipal, requestPrincipalStorage } from './auth-principals.ts';
 import type { OptInModuleEntry } from './daemon-context.ts';
 import { afterKeys, fetchKeys, READ_AT_ONCE } from './key-prefetch.ts';
@@ -407,6 +407,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly sharedCardRedactor?: CardMaterialRedactor | undefined;
   readonly optInRuntimes?: DaemonOptInRuntimes | undefined;
   readonly getHostCeiling?: (() => PermissionMode) | undefined;
+  /** Where the service is reached on its own computer. */
+  readonly getLocalUrl?: (() => string) | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   /** The same for logs, traces and support bundles, where the names of the user's own servers can be read. */
   readonly getSecretsForLogs?: (() => readonly string[]) | undefined;
@@ -501,6 +503,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly onPowerBeforeSleep?: ((event: PowerSleepEdgeEvent) => void | Promise<void>) | undefined;
   readonly onPowerWake?: ((event: PowerSleepEdgeEvent) => void | Promise<void>) | undefined;
   readonly powerManagerOptions?: PowerManagerOptions | undefined;
+  readonly isRemoteAccessOn?: (() => Promise<boolean>) | undefined;
   readonly readSetting?: ((key: string) => unknown) | undefined;
   readonly writeSetting?: ((key: string, value: unknown) => void) | undefined;
   /** Takes back what was chosen, wherever it counts, because it is gone. `isElsewhere`: it was removed on another machine. */
@@ -917,6 +920,7 @@ export function createDefaultOptInCatalog(deps: {
         CiWatchService,
         createCiWatchModule,
         formatFailingCheckSummary,
+        gitLabPipelineName,
         mapForgejoStatusToCiCheck,
         mapGitLabStatusToCiCheck,
         runOfForgejoStatus,
@@ -946,7 +950,7 @@ export function createDefaultOptInCatalog(deps: {
           return pipelines.map((pl) => {
             const mapped = mapGitLabStatusToCiCheck(pl.status);
             return {
-              name: `gitlab-pipeline-${pl.id}`,
+              name: gitLabPipelineName(pl.id),
               status: mapped.status,
               conclusion: mapped.conclusion,
               run: runOfGitLabPipeline(pl.id, pl.failedAt),
@@ -965,7 +969,7 @@ export function createDefaultOptInCatalog(deps: {
           return Promise.all(checks.map(async (c) => {
             const mapped = mapForgejoStatusToCiCheck(c.status);
             const check = {
-              name: c.context || 'forgejo-status',
+              name: c.context || 'Check',
               status: mapped.status,
               conclusion: mapped.conclusion,
               run: runOfForgejoStatus(c.context, c.createdAt),
@@ -1002,10 +1006,14 @@ export function createDefaultOptInCatalog(deps: {
         return { means: await (await forgejoService()).meaningOfFailedJob(owner, repo, check.detailsUrl) };
       };
       const newestCommit = async ({ forge, owner, repo, ref, prNumber }: CiRef): Promise<string | undefined> => {
-        // GitLab names the commit with the pipelines that decide.
-        if (forge === 'gitlab') return undefined;
         await keysFor(forge);
+        if (forge === 'gitlab') return (await gitlabService()).newestCommit(`${owner}/${repo}`, ref);
         return (forge === 'github' ? githubForge : await forgejoService()).newestCommit(owner, repo, ref, prNumber);
+      };
+      const mainBranch = async ({ forge, owner, repo }: Pick<CiRef, 'forge' | 'owner' | 'repo'>): Promise<string | undefined> => {
+        await keysFor(forge);
+        if (forge === 'gitlab') return (await gitlabService()).mainBranch(`${owner}/${repo}`);
+        return (forge === 'github' ? githubForge : await forgejoService()).mainBranch(owner, repo);
       };
       const askerOf = async (forge: CiForgeKind): Promise<string> => {
         await keysFor(forge);
@@ -1019,6 +1027,7 @@ export function createDefaultOptInCatalog(deps: {
             forgeCheckFetcher: multiForgeFetcher,
             meaningOfFailure,
             newestCommit,
+            mainBranch,
             marksOfBranches: async (owner, repo, branches) => {
               await keysFor('github');
               return githubForge.marksOfBranches(owner, repo, branches);
@@ -1071,7 +1080,7 @@ export function createDefaultOptInCatalog(deps: {
     entry('mod-browser', async () => {
       const { BrowserController, createBrowserModule } = await import('@goodvibes/mod-browser');
       const cardFieldGuard = await getSharedCardRedactor();
-      const { secretPort } = deps;
+      const { secretPort, dataDir } = deps;
       const savedTexts = secretPort && createSavedTexts({
         get: (key) => secretPort.get(key),
         names: listVaultKeys,
@@ -1086,7 +1095,11 @@ export function createDefaultOptInCatalog(deps: {
         startBrowserWhenNeeded: true,
         isNeverRun: deps.isProgramNeverRun,
         historyFolder,
-        filesFolder: deps.dataDir === undefined ? undefined : join(deps.dataDir, 'cache', 'browser-files'),
+        filesFolder: dataDir === undefined ? undefined : join(dataDir, 'cache', 'browser-files'),
+        downloadFolders: dataDir === undefined ? undefined : {
+          arriving: join(dataDir, 'cache', 'browser-downloads'),
+          of: (chat) => browserDownloadsDir(dataDir, chat),
+        },
       }), {
         device: () => passkeyHolder(requestPrincipalStorage.getStore()),
         onHandedBack: deps.onBrowserHandedBack,
@@ -1440,17 +1453,12 @@ export function createDefaultOptInCatalog(deps: {
       return createTailscaleModule();
     }),
     entry('mod-cloudflare', async () => {
-      const { CloudflareService, createCloudflareModule, discoverCloudflaredBinary } = await import('@goodvibes/mod-cloudflare');
+      const { CloudflareService, createCloudflareModule } = await import('@goodvibes/mod-cloudflare');
       const cfSvc = new CloudflareService(fetch, process.env, {
         db: deps.db,
         secretStore: asyncVaultSecretStore,
+        getLocalUrl: deps.getLocalUrl,
         getExtraSecrets: deps.getExtraSecrets,
-        connectorOptions: {
-          findBinary: () => {
-            const found = Bun.which('cloudflared', { PATH: process.env['PATH'] ?? '' });
-            return found ? discoverCloudflaredBinary(found) : null;
-          },
-        },
       });
       const inner = createCloudflareModule(cfSvc);
       return {
@@ -1966,6 +1974,7 @@ export function createDefaultOptInCatalog(deps: {
       const { createPowerModule } = await import('@goodvibes/mod-power');
       return createPowerModule(undefined, deps.onPowerReady, {
         managerOptions: {
+          isRemoteAccessOn: deps.isRemoteAccessOn,
           ...(deps.powerManagerOptions ?? {}),
           ...(deps.readSetting ? { readConfig: (key) => deps.readSetting!(key) } : {}),
           ...(deps.writeSetting ? { writeConfig: (key, value) => deps.writeSetting!(key, value) } : {}),

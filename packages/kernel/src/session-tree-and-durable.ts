@@ -700,6 +700,13 @@ export function cancelCodemodeRunsInDb(db: Database, now: number): void {
   })();
 }
 
+/** The scripts of this session that began in this time and were cut off after they had made calls, as long as the agent wasn't told how it goes on with them. */
+export function cutOffCodemodeRunsInDb(db: Database, sessionId: string, from: number, to: number): readonly CutOffCodemodeRun[] {
+  return db.query<CutOffCodemodeRun, [string, number, number]>(
+    `SELECT id, code FROM codemode_runs WHERE session_id = ? AND status = 'cancelled' AND created_at BETWEEN ? AND ? AND code IS NOT NULL AND ${HAS_CALLS} ORDER BY created_at`,
+  ).all(sessionId, from, to);
+}
+
 /**
  * The scripts of this session that were cut off since then after they had made calls, each once: from now on they are
  * `suspended`, as all are that the agent was told how to go on with.

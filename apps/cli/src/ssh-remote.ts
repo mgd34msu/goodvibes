@@ -88,7 +88,7 @@ export function sanitizeRemoteEnv(
 
 /**
  * The program that reads, searches and changes files and runs commands on the other computer. It is sent over with
- * each connection, needs only Python 3 there and takes one JSON-RPC 2.0 call per line. Each call has a thread of its own.
+ * each connection, needs only Python 3.6 or later there and takes one JSON-RPC 2.0 call per line. Each call has a thread of its own.
  */
 export const PYTHON_SSH_TOOL_SHIM = `
 import base64, codecs, contextlib, errno, fcntl, json, math, os, re, select, shutil, signal, stat, subprocess, sys, tempfile, threading, time, unicodedata
@@ -306,12 +306,20 @@ export function sshToolProgram(): string {
   return `import base64, zlib; exec(zlib.decompress(base64.b64decode('${deflateSync(PYTHON_SSH_TOOL_SHIM).toString('base64')}')))`;
 }
 
+/** How far the start came on the other computer, which says so itself: what else stands on its standard error can be anything. */
+type StartedTo = 'reached' | 'no-folder' | 'no-python';
+
+/** Starts the program ($1), in a folder ($2) if there is one. Its own `sh` reads it, whatever shell the user has there. */
+const START_THERE = [
+  String.raw`say() { printf '{"jsonrpc":"2.0","method":"start","params":{"to":"%s"}}\n' "$1"; }`,
+  'say reached',
+  'if [ $# -gt 1 ]; then cd -- "$2" || { say no-folder; exit 1; }; fi',
+  'command -v python3 >/dev/null || { say no-python; exit 1; }',
+  'exec python3 -u -c "$1"',
+].join('; ');
+
 export function buildSshToolShimRemoteCommand(remoteCwd?: string): string {
-  const pyCmd = `python3 -u -c "${sshToolProgram()}"`;
-  if (remoteCwd) {
-    return `cd -- ${posixSingleQuote(remoteCwd)} && ${pyCmd}`;
-  }
-  return pyCmd;
+  return ['sh', '-c', posixSingleQuote(START_THERE), 'sh', `"${sshToolProgram()}"`, ...(remoteCwd ? [posixSingleQuote(remoteCwd)] : [])].join(' ');
 }
 
 export function buildSshSpawnArgv(target: ParsedSshTarget, connectTimeoutSec = 15): string[] {
@@ -352,6 +360,20 @@ function whyNoConnection({ destination, port }: ParsedSshTarget, said: string): 
   return `There is no connection to ${destination}${reason ? `: ${reason}` : '.'}`;
 }
 
+/** Why it could not start there. Without `startedTo` the other computer was not reached. */
+function whyNotStarted(target: ParsedSshTarget, startedTo: StartedTo | undefined, said: string): string {
+  const { destination, remoteCwd = '' } = target;
+  switch (startedTo) {
+    case undefined: return whyNoConnection(target, said);
+    case 'no-folder': return `There is no folder ${remoteCwd.startsWith('/') ? '' : '~/'}${remoteCwd} on ${destination} that you may open.`;
+    case 'no-python': return `${destination} can be reached, but has no python3. Install Python 3.6 or later there and start again.`;
+    case 'reached': {
+      const reason = reasonOf(said);
+      return `${destination} can be reached, but GoodVibes could not begin its work there, which needs Python 3.6 or later${reason ? `: ${reason}` : '.'}`;
+    }
+  }
+}
+
 export type SshLocalAuthorizer = (
   tool: string,
   params: Record<string, unknown>,
@@ -374,6 +396,7 @@ export type SshToolMethod =
 
 /** So long the connection may say nothing after a stop. Then the command is ended over another one. */
 const ANSWERS_A_STOP_WITHIN_MS = 10_000;
+const STOPPED = 'Stopped.';
 
 /** After so much of an output has been taken, the program there is told. It sends no more than 2 MB ahead of that. */
 const TELLS_AFTER_BYTES = 256 * 1024;
@@ -382,6 +405,7 @@ const TELLS_AFTER_BYTES = 256 * 1024;
 interface Line {
   readonly proc: ContainedProcessHandle;
   lastHeardAt: number;
+  startedTo?: StartedTo | undefined;
   /** What its program there is called, once it has answered. */
   run?: { readonly runId: string; readonly pid: number } | undefined;
   /** What became of the commands it was lost with. */
@@ -486,7 +510,7 @@ export class SshToolShimClient {
       if (runId !== undefined && pid !== undefined) line.run = { runId, pid };
     } catch (err) {
       await this.leave(line);
-      if (err instanceof LostLineError) throw new Error(whyNoConnection(this.target, this.stderrTail));
+      if (err instanceof LostLineError) throw new Error(whyNotStarted(this.target, line.startedTo, this.stderrTail));
       const reason = reasonOf(this.stderrTail);
       throw new Error(`${err instanceof Error ? err.message : String(err)}${reason ? ` (${reason})` : ''}`);
     }
@@ -555,7 +579,7 @@ export class SshToolShimClient {
         this.takePending(answer.answers)?.reject(new Error(`${tooLargeText(this.target.destination, answer)} Ask it for less at once.`));
       }
     });
-    const take = (message: unknown): void => this.take(message);
+    const take = (message: unknown): void => this.take(line, message);
     try {
       while (!this.closed && this.line === line) {
         const { value, done } = await reader.read();
@@ -589,7 +613,7 @@ export class SshToolShimClient {
   }
 
   /** Takes a message of the other computer. Other lines it writes, such as a greeting, are none. */
-  private take(message: unknown): void {
+  private take(line: Line, message: unknown): void {
     if (!message || typeof message !== 'object') return;
     const { id, method, params, result, error } = message as {
       readonly id?: unknown;
@@ -604,6 +628,8 @@ export class SshToolShimClient {
       else asked?.resolve(result);
     } else if (method === 'exec/chunk') {
       this.passOn(params as { readonly requestId: number; readonly stream: 0 | 1; readonly base64: string });
+    } else if (method === 'start') {
+      line.startedTo = (params as { readonly to: StartedTo }).to;
     } else if (method === 'file/unfinished') {
       this.notes.push(textOnChange(params as UnfinishedChange, this.target.destination));
     } else if (typeof method === 'string') {
@@ -674,23 +700,21 @@ export class SshToolShimClient {
     timeoutMs?: number,
     signal?: AbortSignal,
   ): Promise<unknown> {
-    if (signal?.aborted) {
-      throw new Error(`SSH remote "${method}" aborted`);
-    }
+    if (signal?.aborted) throw new Error(STOPPED);
     const { id, answer } = this.send(method, params);
     const giveUp = (why: string): void => {
-      this.pending.get(id)?.reject(new Error(`SSH remote "${method}" ${why}`));
+      this.pending.get(id)?.reject(new Error(why));
       this.pending.delete(id);
     };
     const onAbort = (): void => {
-      giveUp('aborted');
+      giveUp(STOPPED);
       if (!['read', 'find', 'grep'].includes(method)) return;
       // It goes on there for a while with large files, or many of them.
       try {
         this.send('cancel', { requestId: id }).answer.catch(() => {});
       } catch { /* the connection is gone, and with it the reading */ }
     };
-    const timer = timeoutMs === undefined ? undefined : setTimeout(() => giveUp(`timed out after ${timeoutMs}ms`), timeoutMs);
+    const timer = timeoutMs === undefined ? undefined : setTimeout(() => giveUp(`There is no answer from ${this.target.destination}.`), timeoutMs);
     unrefTimer(timer);
     signal?.addEventListener('abort', onAbort, { once: true });
     try {
@@ -740,7 +764,7 @@ export class SshToolShimClient {
           : 'It could not be found out whether it still runs there.',
         ...(unsure.length > 0 ? [unsureWords(unsure, host)] : []),
       ].join(' ');
-      throw new RemoteCommandError(hasEnded && signal?.aborted ? 'Stopped.' : `${what} to ${host} was lost while the command ran. ${now}`, hasEnded);
+      throw new RemoteCommandError(hasEnded && signal?.aborted ? STOPPED : `${what} to ${host} was lost while the command ran. ${now}`, hasEnded);
     } finally {
       clearInterval(silence);
       signal?.removeEventListener('abort', stop);
@@ -758,9 +782,7 @@ export class SshToolShimClient {
     signal?: AbortSignal,
     onOutput?: RemoteOutputListener,
   ): Promise<unknown> {
-    if (signal?.aborted) {
-      throw new Error(`Remote SSH tool "${tool}" aborted`);
-    }
+    if (signal?.aborted) throw new Error(STOPPED);
     if (tool === 'exec' && params['timeoutMs'] !== undefined) {
       const t = Number(params['timeoutMs']);
       if (!Number.isFinite(t) || t <= 0) {
@@ -777,9 +799,7 @@ export class SshToolShimClient {
         : tool === 'find' || tool === 'grep' ? readySearch(tool, params)
           : tool === 'write' || tool === 'edit' || tool === 'multi_edit' ? readyChange(params) : params;
     await this.connect();
-    if (signal?.aborted) {
-      throw new Error(`Remote SSH tool "${tool}" aborted`);
-    }
+    if (signal?.aborted) throw new Error(STOPPED);
     if (tool === 'exec') return await this.runCommand(safeParams, signal, onOutput);
     return await this.callRaw(tool, safeParams, undefined, signal);
   }

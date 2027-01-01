@@ -72,6 +72,10 @@ export class ShellCommands {
     if (this.running.has(id)) this.note(id, { isBackground: true });
   }
 
+  textOf(id: string): string | undefined {
+    return this.running.get(id)?.text;
+  }
+
   isLeft(id: string): boolean {
     return this.running.get(id)?.isBackground === true;
   }

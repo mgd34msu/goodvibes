@@ -470,7 +470,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
                   <button
                     key={key}
                     type="button"
-                    className={`gv-pill ${isOpen ? 'gv-pill-ok' : ''}`}
+                    className={`gv-pill gv-attach-chip ${isOpen ? 'gv-pill-ok' : ''}`}
                     style={{ cursor: 'pointer' }}
                     onClick={() => setOpenDocument(isOpen ? null : { key, kind: docKind, name })}
                   >
@@ -479,9 +479,9 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
                 );
               }
               if (docKind) {
-                return <span key={key} className="gv-pill gv-pill-ok"><Paperclip size={11} /> {docKind.toUpperCase()} · {name}</span>;
+                return <span key={key} className="gv-pill gv-attach-chip gv-pill-ok"><Paperclip size={11} /> {docKind.toUpperCase()} · {name}</span>;
               }
-              return <span key={key} className="gv-pill"><Paperclip size={11} /> {name}</span>;
+              return <span key={key} className="gv-pill gv-attach-chip"><Paperclip size={11} /> {name}</span>;
             })}
           </div>
           {openDocument && documentShown && (

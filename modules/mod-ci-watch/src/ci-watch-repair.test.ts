@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, setSystemTime, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -78,6 +78,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
 
     const svc = new CiWatchService(fakeGithub, db);
     const resolveTarget = async () => ({
+      forge: 'github' as const,
       owner: 'acme',
       repo: 'app',
       ref: 'feat/h5',
@@ -146,16 +147,31 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
     expect(rearmed.minted).toBe(false);
     expect(rearmed.target?.lastStatus).toBe('pending');
 
-    // When CI turns passing, watch auto-retires and resolves open running continuations
-    checkRuns = [
-      { name: 'ci/test', status: 'completed', conclusion: 'success', detailsUrl: 'https://github.com/acme/app/runs/2' },
-    ];
+    // When CI turns passing, open running continuations are resolved and the watch goes on for what is still to come
+    const passed = { name: 'ci/test', status: 'completed', conclusion: 'success', detailsUrl: 'https://github.com/acme/app/runs/2' };
+    checkRuns = [passed];
     const checked = await svc.check(watchId);
     expect(checked.target.lastStatus).toBe('passing');
-    expect(checked.target.retiredAt).toBeDefined();
+    expect(checked.target.retiredAt).toBeUndefined();
+    expect(svc.listContinuations(watchId).find((c) => c.id === c2.continuation!.id)!.status).toBe('resolved');
+    checkRuns = [passed, { name: 'ci/deploy', status: 'completed', conclusion: 'failure', detailsUrl: 'https://github.com/acme/app/runs/3' }];
+    const later = await svc.check(watchId);
+    expect(later.newlyFailing).toBe(true);
+    expect(later.target.repairAttempts).toBe(2);
+
+    // It ends when nothing more has come for a day
+    checkRuns = [passed];
+    expect((await svc.check(watchId)).target.retiredAt).toBeUndefined();
+    setSystemTime(Date.now() + 25 * 60 * 60_000);
+    try {
+      const ended = await svc.check(watchId);
+      expect(ended.target.retiredAt).toBeDefined();
+      expect(ended.target.endedBy).toBeUndefined();
+    } finally {
+      setSystemTime();
+    }
     expect(svc.list(false)).toHaveLength(0);
     expect(svc.list(true)).toHaveLength(1);
-    expect(svc.listContinuations(watchId).find((c) => c.id === c2.continuation!.id)!.status).toBe('resolved');
     db.close();
   });
 
@@ -292,7 +308,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       expect(svc.get(liveTarget.id)!.policyRevision).toBe('rev-2');
       expect(svc.get(liveTarget.id)!.repairAttempts).toBe(1);
 
-      // 2c. Watch retired during an in-flight check() must NOT be un-retired or overwritten
+      // 2c. A watch that passed or was stopped during an in-flight check() must NOT be overwritten
       const retiringTarget = svc.add('acme', 'app', 'feat/retire-race', { autoRetire: true });
       let pendingRuns = 0;
       const dualGithub = {
@@ -307,9 +323,10 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       } as unknown as GitHubForgeService;
       const dualSvc = new CiWatchService(dualGithub, db);
       const firstSlowFail = dualSvc.check(retiringTarget.id);
-      const fastPass = await dualSvc.check(retiringTarget.id);
-      expect(fastPass.target.retiredAt).toBeDefined();
-      const retiredAt = fastPass.target.retiredAt!;
+      await dualSvc.check(retiringTarget.id);
+      dualSvc.stop(retiringTarget.id);
+      const { retiredAt } = dualSvc.get(retiringTarget.id)!;
+      expect(retiredAt).toBeDefined();
       releaseCheck!();
       const slowRes = await firstSlowFail;
       expect(slowRes.target.retiredAt).toBe(retiredAt);
@@ -468,10 +485,10 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       remoteUrl: 'https://github.com/ownerB/repoB',
     });
 
-    // 2. Non-GitHub URLs, local paths, and shell variables fail closed (null) and never fall back to origin
-    expect(detectCiPushInCommand('git push https://gitlab.com/org/proj.git main')).toBeNull();
-    expect(detectCiPushInCommand('git push --repo=https://gitlab.com/org/proj.git')).toBeNull();
-    expect(detectCiPushInCommand('git push --repo https://gitlab.com/org/proj.git')).toBeNull();
+    // 2. Servers whose checks nobody watches, local paths, and shell variables fail closed (null) and never fall back to origin
+    expect(detectCiPushInCommand('git push https://bitbucket.org/org/proj.git main')).toBeNull();
+    expect(detectCiPushInCommand('git push --repo=https://bitbucket.org/org/proj.git')).toBeNull();
+    expect(detectCiPushInCommand('git push --repo https://git.example.com/org/proj.git')).toBeNull();
     expect(detectCiPushInCommand('git push /tmp/bare.git main')).toBeNull();
     expect(detectCiPushInCommand('git push ./local.git main')).toBeNull();
     expect(detectCiPushInCommand('git push $REMOTE main')).toBeNull();
@@ -494,13 +511,10 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       expect(resolvedDirect!.repo).toBe('repoB');
       expect(resolvedDirect!.ref).toBe('main');
 
-      // Explicit non-GitHub remoteUrl in resolveGitPushTarget returns null without falling back to origin
-      const resolvedNonGh = await resolveGitPushTarget(repoDir, {
-        kind: 'push',
-        remoteUrl: 'https://gitlab.com/org/proj.git',
-        branch: 'main',
-      });
-      expect(resolvedNonGh).toBeNull();
+      // An address at GitLab is one there, with all its groups, and one elsewhere doesn't fall back to origin
+      const pushedTo = (remoteUrl: string) => resolveGitPushTarget(repoDir, { kind: 'push', remoteUrl, branch: 'main' });
+      expect(await pushedTo('https://gitlab.com/org/team/proj.git')).toMatchObject({ forge: 'gitlab', owner: 'org/team', repo: 'proj' });
+      expect(await pushedTo('https://bitbucket.org/org/proj.git')).toBeNull();
 
       // Plain `git push` still resolves origin ownerA/repoA as before
       const plainDetected = detectCiPushInCommand('git push origin main');
@@ -753,7 +767,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
     });
   });
 
-  test('regression: allowlist CI verdict parity (stale/unrecognized fail, completed+null stays pending) and post-dispose async mutation guards', async () => {
+  test('regression: allowlist CI verdict parity (unrecognized fails, canceled is no failure, completed+null stays pending) and post-dispose async mutation guards', async () => {
     const db = new Database(':memory:');
     try {
       let currentChecks: GitHubCheckRun[] = [];
@@ -773,17 +787,20 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       const cont = svc.beginContinuation({ watchId: target.id, failingChecks: ['initial'] });
       expect(cont.allowed).toBe(true);
 
-      // 1. 'stale' conclusion MUST fail, appear in summary, and NEVER auto-retire or resolve continuations
-      currentChecks = [
-        { name: 'ci/ok', status: 'completed', conclusion: 'success' },
-        { name: 'ci/stale-job', status: 'completed', conclusion: 'stale' },
-      ];
-      const staleRes = await svc.check(target.id);
-      expect(staleRes.target.lastStatus).toBe('failing');
-      expect(staleRes.target.failingChecks).toEqual(['ci/stale-job']);
-      expect(staleRes.target.retiredAt).toBeUndefined();
-      expect(svc.listContinuations(target.id)[0]!.status).toBe('running');
-      expect(formatFailingCheckSummary(currentChecks)).toContain('ci/stale-job: stale');
+      // 1. A run that was canceled, was given up or waits for the user is neither a failure nor a pass
+      for (const [conclusion, lastStatus] of [['stale', 'unfinished'], ['cancelled', 'canceled'], ['action_required', 'waiting']] as const) {
+        currentChecks = [
+          { name: 'ci/ok', status: 'completed', conclusion: 'success' },
+          { name: 'ci/other', status: 'completed', conclusion },
+        ];
+        const res = await svc.check(target.id);
+        expect(res.newlyFailing).toBe(false);
+        expect(res.target.lastStatus).toBe(lastStatus);
+        expect(res.target.failingChecks).toEqual([]);
+        expect(res.target.retiredAt).toBeUndefined();
+        expect(svc.listContinuations(target.id)[0]!.status).toBe('running');
+        expect(formatFailingCheckSummary(currentChecks)).toBe('');
+      }
 
       // 2. Unrecognized completed conclusion MUST also fail (allowlist semantics)
       currentChecks = [
@@ -808,7 +825,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       expect(svc.listContinuations(target.id)[0]!.status).toBe('running');
       expect(formatFailingCheckSummary(currentChecks)).toBe('');
 
-      // 4. Allowlisted passing conclusions ('success', 'skipped', 'neutral') transition to 'passing', auto-retire, and resolve continuations
+      // 4. Allowlisted passing conclusions ('success', 'skipped', 'neutral') transition to 'passing' and resolve continuations
       currentChecks = [
         { name: 'ci/a', status: 'completed', conclusion: 'success' },
         { name: 'ci/b', status: 'completed', conclusion: 'skipped' },
@@ -816,7 +833,6 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       ];
       const passRes = await svc.check(target.id);
       expect(passRes.target.lastStatus).toBe('passing');
-      expect(passRes.target.retiredAt).toBeDefined();
       expect(svc.listContinuations(target.id)[0]!.status).toBe('resolved');
 
       // 5. Post-dispose async guards on CiWatchService.check() and autoMintFromCommand() prevent DB/Map writes
@@ -838,7 +854,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
         resolveTarget: async () => {
           enteredMint();
           await mintWait;
-          return { owner: 'acme', repo: 'app', ref: 'feat/r17-mint', kind: 'push', repoDir: '/tmp/repo' };
+          return { forge: 'github', owner: 'acme', repo: 'app', ref: 'feat/r17-mint', kind: 'push', repoDir: '/tmp/repo' };
         },
       });
 
@@ -1041,10 +1057,8 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       expect(cont.repairPrompt).toContain('FAIL src/auth.test.ts: expected 200 got 500');
       expect(cont.repairPrompt).toContain('ghp_');
 
-      // Forgejo passing check auto-retires target
       const fjRes = await svc.check(fjTarget.id);
       expect(fjRes.target.lastStatus).toBe('passing');
-      expect(fjRes.target.retiredAt).toBeDefined();
 
       // 2. Webhook ingestion updates GitHub watch target without polling and fires onFailure
       const hookFail = svc.ingestWebhookCheckEvent({
@@ -1075,7 +1089,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       expect(reloadedGl.projectId).toBe('proj_gitlab');
       expect(reloadedGl.lastJobLogExcerpt).toContain('FAIL src/auth.test.ts');
 
-      // 3. Module RPC ci.watch.ingestWebhook resolves open continuation & retires target on passing webhook
+      // 3. Module RPC ci.watch.ingestWebhook takes a part of the checks as such, and all of them as the whole
       const modFailures: string[] = [];
       const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
       const mod = createCiWatchModule(reopened, {
@@ -1086,7 +1100,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
         publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
       });
 
-      // Partial single-check passing webhook must NOT prematurely auto-retire the watch
+      // A single check that has passed doesn't stand for all of them
       const hookPartialPass = (await rpcs.get('ci.watch.ingestWebhook')!({
         forge: 'github',
         owner: 'acme',
@@ -1098,7 +1112,6 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       expect(hookPartialPass.matched[0]!.retiredAt).toBeUndefined();
       expect(modFailures).toEqual([]);
 
-      // Complete snapshot passing webhook DOES resolve open continuation & auto-retire target
       const hookPass = (await rpcs.get('ci.watch.ingestWebhook')!({
         forge: 'github',
         owner: 'acme',
@@ -1108,7 +1121,6 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
         checks: [{ name: 'typecheck', status: 'completed', conclusion: 'success' }],
       })) as { matched: Array<{ lastStatus: string; retiredAt?: number }> };
       expect(hookPass.matched[0]!.lastStatus).toBe('passing');
-      expect(hookPass.matched[0]!.retiredAt).toBeDefined();
       expect(modFailures).toEqual([]);
 
       mod.dispose?.();

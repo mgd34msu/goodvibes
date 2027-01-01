@@ -1,5 +1,5 @@
 /** Drawing a plugin's log: its last lines beside the list of plugins, and all of it on a page of its own, after what the plugin shows. */
-import { DATE_LANGUAGE, type PluginLog, type PluginLogLine, type PluginScreen, type PluginText } from '@goodvibes/contracts';
+import { DATE_LANGUAGE, pluginLogName, type PluginLog, type PluginLogLine, type PluginScreen, type PluginText } from '@goodvibes/contracts';
 import { sanitizeDisplayText, stripAllAnsi, withLinesAsTheyEnded } from '../ansi-sanitize.ts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
@@ -18,6 +18,8 @@ import { wrapAnsiLine } from '../width.ts';
 
 export interface PluginLogView {
   readonly pluginId: string;
+  /** Without it, it is a plugin's. A plugin and a pack may have the same ID. */
+  readonly kind?: string | undefined;
   /** Missing until it has been read. */
   log?: PluginLog | undefined;
   problem?: string | undefined;
@@ -44,8 +46,8 @@ function writtenAt(timestamp: number): string {
 }
 
 /** Changes with everything of a log that is drawn. */
-export function pluginLogKey({ pluginId, isOpen, scrollBack, problem, log }: PluginLogView): string {
-  return `${pluginId}:${isOpen}:${scrollBack}:${problem ?? ''}:${log ? `${log.dropped}:${log.lines.length}:${log.lines.at(-1)?.timestamp ?? ''}` : ''}`;
+export function pluginLogKey({ pluginId, kind, isOpen, scrollBack, problem, log }: PluginLogView): string {
+  return `${pluginLogName(pluginId, kind)}:${isOpen}:${scrollBack}:${problem ?? ''}:${log ? `${log.dropped}:${log.lines.length}:${log.lines.at(-1)?.timestamp ?? ''}` : ''}`;
 }
 
 export function logRowsOf(lines: readonly PluginLogLine[], width: number): LogRow[] {
@@ -78,25 +80,25 @@ function rowsOf({ log, problem }: PluginLogView, width: number): readonly LogRow
 }
 
 /** The lines and widgets of a plugin, wrapped, as they were drawn last. */
-let drawnTexts: { readonly screen: PluginScreen; readonly pluginId: string; readonly width: number; readonly rows: readonly LogRow[] } | undefined;
+let drawnTexts: { readonly screen: PluginScreen; readonly name: string; readonly width: number; readonly rows: readonly LogRow[] } | undefined;
 
-/** All lines and widgets the plugin shows under the chat, whole. */
-export function textsOf({ lines, widgets }: PluginScreen, id: string): readonly PluginText[] {
-  return [...lines, ...widgets].filter(({ pluginId }) => pluginId === id);
+/** All lines and widgets the plugin with this log shows under the chat, whole. A pack shows none. */
+export function textsOf({ lines, widgets }: PluginScreen, logName: string): readonly PluginText[] {
+  return [...lines, ...widgets].filter(({ pluginId }) => pluginId === logName);
 }
 
 /** Everything on the page: what the plugin shows, and then its log. */
 function pageRowsOf(view: PluginLogView, screen: PluginScreen, width: number): readonly LogRow[] {
-  const { pluginId } = view;
-  if (drawnTexts?.screen !== screen || drawnTexts.pluginId !== pluginId || drawnTexts.width !== width) {
-    const rows = textsOf(screen, pluginId).flatMap(({ key, text }) =>
+  const name = pluginLogName(view.pluginId, view.kind);
+  if (drawnTexts?.screen !== screen || drawnTexts.name !== name || drawnTexts.width !== width) {
+    const rows = textsOf(screen, name).flatMap(({ key, text }) =>
       stripAllAnsi(`${key}: ${withLinesAsTheyEnded(text)}`)
         .split('\n')
         .flatMap((line) => wrapAnsiLine(line, width))
         .map((row) => ({ text: row, level: 'info' })));
     drawnTexts = {
       screen,
-      pluginId,
+      name,
       width,
       rows: rows.length === 0 ? [] : [{ text: 'It shows', level: TITLE }, ...rows, { text: '', level: NOTE }, { text: 'Log', level: TITLE }],
     };

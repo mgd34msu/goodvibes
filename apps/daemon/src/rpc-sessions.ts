@@ -31,6 +31,7 @@ import {
   PermissionModeSchema,
   holdsEveryTerm,
   permissionModeToAutonomyLevel,
+  programKey,
   ReasoningEffortSchema,
   RefusedError,
   ReplyMarksSchema,
@@ -1124,9 +1125,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
 
   /** The outside program that answers the session and its commands; `undefined` for GoodVibes' own agent. */
   const outsideProgram = async (session: SessionRecord): Promise<{
+    readonly driverId: DriverId;
+    readonly acpAgentId: string | undefined;
     readonly program: string;
     readonly commands: readonly DriverCommand[] | undefined;
-    /** Only an ACP agent may be without a way to shorten its conversation. */
+    /** Only an ACP agent or Antigravity may be without a way to shorten its conversation, or not known to have one. */
     readonly canCompact: boolean;
   } | undefined> => {
     const cwd = resolveSessionCwd(session.id) ?? process.cwd();
@@ -1143,6 +1146,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       : undefined;
     const commands = idleDriverSessions.commandsOf(session.id, cwd, driver.id, acpAgentId);
     return {
+      driverId: driver.id,
+      acpAgentId,
       program: programAsking(driver.id),
       commands,
       canCompact: commands?.some(({ name }) => name === COMPACT_COMMAND.name) ?? (driver.id !== 'acp' && driver.id !== 'antigravity'),
@@ -2060,9 +2065,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           throw new Error('GoodVibes is stopping.');
         }
         stop?.throwIfAborted();
-        await storeSummary(sink, dataDir, made, stored, stateBefore, { source: sourceMsgs, compacted }, stop);
+        const summaryId = await storeSummary(sink, dataDir, made, stored, stateBefore, { source: sourceMsgs, compacted }, stop);
         call?.goesThrough();
-        await evictCachedDriver(p.sessionId);
+        const gone = evictCachedDriver(p.sessionId);
+        // Opened again, the program's own conversation would be as long as before. The next one begins with the summary.
+        if (outside && summaryId) {
+          idleDriverSessions.conversations.shortenedWithout(p.sessionId, programKey(outside.driverId, outside.acpAgentId), summaryId);
+        }
+        await gone;
         if (live.hooksEngine) {
           await live.hooksEngine.dispatchAsync('post-compact', 'manual', {
             cwd,

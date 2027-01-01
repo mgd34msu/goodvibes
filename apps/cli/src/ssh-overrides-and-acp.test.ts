@@ -408,7 +408,7 @@ describe('ssh overrides and acp', () => {
         { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'What is there?' } },
         { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'A folder.' } },
         { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'I look.' } },
-        { sessionUpdate: 'tool_call', toolCallId: 't1:call_1', title: 'ls', kind: 'exec', status: 'completed' },
+        { sessionUpdate: 'tool_call', toolCallId: 't1:call_1', title: 'ls', kind: 'execute', status: 'completed' },
         { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Two files.' } },
       ]);
 

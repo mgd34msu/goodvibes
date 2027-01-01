@@ -17,12 +17,15 @@ import {
 import type { CloudflareApiClient } from './client.ts';
 import {
   assertCloudflareSlug,
+  assertValidAccessDomain,
   assertValidAccessTeamDomain,
   assertValidHostname,
   cleanString,
   nameNeeded,
+  normalizeAccessDomain,
   normalizeAddress,
   normalizeHostname,
+  shownAccessDomain,
   shownHostname,
 } from './hostnames.ts';
 import { makeOnce, onlyNew, saidBy } from './idempotent-create.ts';
@@ -32,7 +35,6 @@ import {
   type CloudflareAccessAppChanges,
   type CloudflareAccessAppInput,
   type CloudflareAccessAppRecord,
-  type CloudflareAccessCredentials,
   type CloudflareAccessIdentity,
   type CloudflareAccessJwtVerifyOptions,
   type CloudflareAccessJwtVerifyResult,
@@ -45,162 +47,11 @@ import {
 
 export { parseAccessCredentials } from './token-resolvers.ts';
 
-const ACCESS_REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
-const MAX_ACCESS_REDIRECT_HOPS = 10;
-const CROSS_ORIGIN_SAFE_HEADERS: ReadonlySet<string> = new Set([
-  'accept',
-  'accept-encoding',
-  'accept-language',
-  'cache-control',
-  'content-length',
-  'content-type',
-  'if-modified-since',
-  'if-none-match',
-  'pragma',
-  'range',
-  'user-agent',
-]);
-
 /** Letters of any language stand before the `@`; what is after it comes as it goes over the internet. */
 const EMAIL_RE = /^[\p{L}\p{M}\p{N}.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/iu;
 const MAX_JWT_CHARS = 16 * 1024;
 const MAX_JWKS_CACHE_ENTRIES = 64;
 const ALLOWED_JWT_ALGS: ReadonlySet<string> = new Set(['RS256', 'ES256']);
-
-function parseProtectedHttpsUrl(input: string | URL | Request, host: string): URL | null {
-  try {
-    const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-    const parsed = new URL(raw);
-    if (parsed.protocol !== 'https:') return null;
-    if (parsed.port !== '') return null;
-    if (parsed.username !== '' || parsed.password !== '') return null;
-    if (normalizeHostname(parsed.hostname) !== host) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Wrap a `fetch` implementation so requests targeting `protectedHostname` over HTTPS
- * present `CF-Access-Client-Id` / `CF-Access-Client-Secret`. Redirects are handled
- * manually so a cross-origin or HTTP-downgrade redirect can NEVER leak Access headers.
- */
-export function withCloudflareAccess(
-  base: CloudflareFetchLike,
-  protectedHostname: string,
-  credentials: CloudflareAccessCredentials,
-): CloudflareFetchLike {
-  const host = assertValidHostname(protectedHostname);
-  const clientId = cleanString(credentials.clientId);
-  const clientSecret = cleanString(credentials.clientSecret);
-  if (!clientId || !clientSecret) {
-    throw new CloudflareControlPlaneError('Access service token credentials are empty', 'CLOUDFLARE_ACCESS_CREDENTIALS_INVALID', 400);
-  }
-
-  return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const initialUrl = parseProtectedHttpsUrl(input, host);
-    if (!initialUrl) return base(input, init);
-
-    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-    headers.set('CF-Access-Client-Id', clientId);
-    headers.set('CF-Access-Client-Secret', clientSecret);
-
-    const callerRedirect = init?.redirect ?? (input instanceof Request ? input.redirect : undefined);
-    if (callerRedirect === 'manual' || callerRedirect === 'error') {
-      return base(input, { ...init, headers });
-    }
-
-    const {
-      body: initBody,
-      headers: _ignoredHeaders,
-      method: initMethod,
-      redirect: _ignoredRedirect,
-      signal: initSignal,
-      ...restInit
-    } = init ?? {};
-    void _ignoredHeaders;
-    void _ignoredRedirect;
-
-    const signal = initSignal ?? (input instanceof Request ? input.signal : undefined);
-    let currentUrl = initialUrl;
-    let currentMethod = (initMethod ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
-    let currentBody = initBody ?? (input instanceof Request ? input.body : undefined);
-    let currentHeaders = headers;
-
-    let response = await base(input, { ...init, headers: currentHeaders, redirect: 'manual' });
-    for (let hop = 0; hop < MAX_ACCESS_REDIRECT_HOPS; hop += 1) {
-      if (!ACCESS_REDIRECT_STATUSES.has(response.status)) return response;
-      const location = response.headers.get('location');
-      if (!location) return response;
-
-      let nextUrl: URL;
-      try {
-        nextUrl = new URL(location, currentUrl);
-      } catch {
-        return response;
-      }
-      if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
-        await response.body?.cancel().catch(() => {});
-        throw new TypeError(`Cloudflare Access refused redirect to unsupported protocol: ${nextUrl.protocol}`);
-      }
-      await response.body?.cancel().catch(() => {});
-
-      const nextHeaders = new Headers(currentHeaders);
-      const downgradeToGet =
-        (response.status === 303 && currentMethod !== 'GET' && currentMethod !== 'HEAD')
-        || ((response.status === 301 || response.status === 302) && currentMethod === 'POST');
-      if (downgradeToGet) {
-        currentMethod = 'GET';
-        currentBody = undefined;
-        nextHeaders.delete('content-type');
-        nextHeaders.delete('content-length');
-      }
-
-      const sameProtectedHttpsOrigin =
-        nextUrl.protocol === 'https:'
-        && nextUrl.port === ''
-        && nextUrl.username === ''
-        && nextUrl.password === ''
-        && normalizeHostname(nextUrl.hostname) === host
-        && nextUrl.origin === initialUrl.origin;
-
-      if (!sameProtectedHttpsOrigin) {
-        const safeHeaders = new Headers();
-        nextHeaders.forEach((value, name) => {
-          if (CROSS_ORIGIN_SAFE_HEADERS.has(name.toLowerCase())) {
-            safeHeaders.set(name, value);
-          }
-        });
-        return base(nextUrl.href, {
-          ...restInit,
-          method: currentMethod,
-          headers: safeHeaders,
-          redirect: callerRedirect ?? 'follow',
-          ...(signal ? { signal } : {}),
-          ...(currentBody !== undefined && currentBody !== null ? { body: currentBody } : {}),
-        });
-      }
-
-      currentUrl = nextUrl;
-      currentHeaders = nextHeaders;
-      response = await base(nextUrl.href, {
-        ...restInit,
-        method: currentMethod,
-        headers: currentHeaders,
-        redirect: 'manual',
-        ...(signal ? { signal } : {}),
-        ...(currentBody !== undefined && currentBody !== null ? { body: currentBody } : {}),
-      });
-    }
-
-    if (ACCESS_REDIRECT_STATUSES.has(response.status) && response.headers.get('location')) {
-      await response.body?.cancel().catch(() => {});
-      throw new TypeError('Cloudflare Access redirect limit exceeded');
-    }
-    return response;
-  };
-}
 
 // ---------------------------------------------------------------------------
 // Strict Access Policy Validation & CRUD Manager
@@ -367,13 +218,13 @@ const makeAccessApp = async (
   input: CloudflareAccessAppInput,
   before: readonly CloudflareAccessAppRecord[],
 ): Promise<CloudflareAccessAppRecord> => {
-  const domain = assertValidHostname(input.domain);
+  const domain = assertValidAccessDomain(input.domain);
   return makeOnce({
-    what: `Access application for ${shownHostname(domain)}`,
+    what: `Access application for ${shownAccessDomain(domain)}`,
     make: () => client.createAccessApplication(accountId, input),
     find: async () => {
       const apps = await client.listAccessApplications(accountId, { domain });
-      return onlyNew(apps.filter((app) => normalizeHostname(app.domain) === domain), before, cleanString(input.name));
+      return onlyNew(apps.filter((app) => normalizeAccessDomain(app.domain) === domain), before, cleanString(input.name));
     },
   });
 };
@@ -391,6 +242,32 @@ const makeAccessPolicy = async (
     make: () => client.createAccessPolicy(accountId, appId, input),
     find: async () => onlyNew(await client.listAccessPolicies(accountId, appId), before, input.name),
   });
+
+export interface CloudflareEarlierAccessApp {
+  readonly app: CloudflareAccessAppRecord;
+  /** With all of their settings (`readAccessPolicies`). */
+  readonly policies: readonly CloudflareAccessPolicyRecord[];
+}
+
+/**
+ * `wanted` and the policies of the app before it, in the order those had: whom an earlier one keeps out, a later one must
+ * not let in. One of `wanted` counts in place of an earlier one of its name.
+ */
+function withEarlierPolicies(
+  wanted: readonly CloudflareAccessPolicyInput[],
+  earlier: readonly CloudflareAccessPolicyRecord[],
+  isDropped: (policy: CloudflareAccessPolicyRecord) => boolean,
+): readonly (CloudflareAccessPolicyInput | CloudflareAccessPolicyRecord)[] {
+  const nameOf = ({ name }: CloudflareAccessPolicyInput): string => name.trim().toLowerCase();
+  const names = new Set(wanted.map(nameOf));
+  const inOrder = new Set<CloudflareAccessPolicyInput | CloudflareAccessPolicyRecord>();
+  for (const policy of [...earlier].sort((a, b) => (a.precedence ?? 0) - (b.precedence ?? 0))) {
+    const instead = names.has(nameOf(policy)) ? wanted.find((one) => nameOf(one) === nameOf(policy)) : policy;
+    if (instead && !(instead === policy && isDropped(policy))) inOrder.add(instead);
+  }
+  for (const policy of wanted) inOrder.add(policy);
+  return [...inOrder].map((policy, at) => ({ ...policy, precedence: at + 1 }));
+}
 
 export class CloudflareAccessManager {
   constructor(private readonly client: CloudflareApiClient) {}
@@ -477,6 +354,8 @@ export class CloudflareAccessManager {
       /** Whether one of GoodVibes' own policies that `policies` doesn't name anymore goes. */
       readonly dropsPolicy?: ((policy: CloudflareAccessPolicyRecord) => boolean) | undefined;
       readonly prefetchedApp?: CloudflareAccessAppRecord | null | undefined;
+      /** The app that this one takes the place of. Who got in there gets in here too, as far as `policies` and `dropsPolicy` say nothing else. */
+      readonly earlier?: CloudflareEarlierAccessApp | undefined;
       /** Told as soon as the app is there. It deletes the app when something fails afterwards. */
       readonly onAppCreated?: ((app: CloudflareAccessAppRecord) => void) | undefined;
     },
@@ -570,7 +449,8 @@ export class CloudflareAccessManager {
           appMutated = true;
         }
       } else {
-        app = await makeAccessApp(this.client, accountId, { name: appName, domain }, []);
+        const { sessionDuration, allowedIdps, autoRedirectToIdentity } = input.earlier?.app ?? {};
+        app = await makeAccessApp(this.client, accountId, { name: appName, domain, sessionDuration, allowedIdps, autoRedirectToIdentity }, []);
         created = true;
         input.onAppCreated?.(app);
       }
@@ -578,51 +458,69 @@ export class CloudflareAccessManager {
 
     const existingPolicies = previousPolicies ?? [];
     const changedIds = new Set<string>();
+    const ownIds = new Set(input.ownPolicyIds ?? []);
+    const isOwn = (p: CloudflareAccessPolicyRecord): boolean => ownIds.has(p.id) || GOODVIBES_POLICY_NAMES.has(p.name);
+    const { earlier } = input;
+    const wantedPolicies = earlier
+      ? withEarlierPolicies(validatedPolicies, earlier.policies, (p) => isOwn(p) && input.dropsPolicy?.(p) === true)
+      : validatedPolicies;
     const before: CloudflareAccessPoliciesBefore = {
       policies: existingPolicies,
       changedIds,
-      madeNames: new Set(validatedPolicies.map((p) => p.name)),
+      madeNames: new Set(wantedPolicies.map((p) => p.name)),
     };
     try {
-      const ownIds = new Set(input.ownPolicyIds ?? []);
-      const isOwn = (p: CloudflareAccessPolicyRecord): boolean => ownIds.has(p.id) || GOODVIBES_POLICY_NAMES.has(p.name);
       const ensuredPolicies: CloudflareAccessPolicyRecord[] = [];
+      const madePolicies: CloudflareAccessPolicyRecord[] = [];
+      const shared: CloudflareAccessPolicyRecord[] = [];
       const places = new Set(existingPolicies.map((p) => p.precedence));
-      for (const desired of validatedPolicies) {
-        const matchPolicy = existingPolicies.find((p) => isOwn(p) && !changedIds.has(p.id) && p.name === desired.name);
+      for (const desired of wantedPolicies) {
+        const fromEarlier = 'id' in desired ? desired : undefined;
+        const isUsersOwn = fromEarlier !== undefined && !isOwn(fromEarlier);
+        if (isUsersOwn && existingPolicies.some((p) => p.id === fromEarlier.id || (!isOwn(p) && p.name === fromEarlier.name))) continue;
+        const matchPolicy = isUsersOwn
+          ? undefined
+          : existingPolicies.find((p) => isOwn(p) && !changedIds.has(p.id) && p.name === desired.name);
         // Every policy of an app has a place of its own, so one that is taken is left to the policy that has it.
-        const { precedence, ...settings } = desired;
+        const { precedence, ...settings } = fromEarlier ? policyInputOf(fromEarlier) : desired;
         const wanted = matchPolicy && GOODVIBES_POLICY_NAMES.has(desired.name) ? undefined : precedence;
         const isFree = wanted !== undefined && (!places.has(wanted) || matchPolicy?.precedence === wanted);
-        if (matchPolicy) {
+        const place = wanted === undefined || isFree ? wanted : Math.max(...[...places].map((p) => p ?? 0)) + 1;
+        if (fromEarlier && await this.client.isReusable(accountId, fromEarlier)) {
+          const sharedPolicy = { ...fromEarlier, precedence: place ?? matchPolicy?.precedence };
+          shared.push(sharedPolicy);
+          if (!isUsersOwn) ensuredPolicies.push(sharedPolicy);
+          places.add(place);
+        } else if (matchPolicy) {
           changedIds.add(matchPolicy.id);
           ensuredPolicies.push(
             await this.client.updateAccessPolicy(
               accountId,
               app.id,
               matchPolicy.id,
-              { ...policyInputOf(matchPolicy), ...settings, ...(isFree ? { precedence: wanted } : {}) },
+              { ...(fromEarlier ? { precedence: matchPolicy.precedence } : policyInputOf(matchPolicy)), ...settings, ...(isFree ? { precedence: wanted } : {}) },
               matchPolicy,
             ),
           );
           if (isFree) places.add(wanted);
         } else {
-          const place = wanted === undefined || isFree ? wanted : Math.max(...[...places].map((p) => p ?? 0)) + 1;
-          ensuredPolicies.push(
-            await makeAccessPolicy(
-              this.client,
-              accountId,
-              app.id,
-              { ...settings, ...(place !== undefined ? { precedence: place } : {}) },
-              [...existingPolicies, ...ensuredPolicies],
-            ),
+          const made = await makeAccessPolicy(
+            this.client,
+            accountId,
+            app.id,
+            { ...settings, ...(place !== undefined ? { precedence: place } : {}) },
+            [...existingPolicies, ...madePolicies],
           );
+          madePolicies.push(made);
+          if (!isUsersOwn) ensuredPolicies.push(made);
           places.add(place);
         }
       }
+      if (shared.length > 0) await this.client.addReusablePolicies(accountId, app.id, shared);
       for (const other of existingPolicies) {
-        if (!other.id || changedIds.has(other.id) || !isOwn(other)) continue;
-        if (!input.dropsPolicy?.(other)) {
+        if (!other.id || changedIds.has(other.id) || !isOwn(other) || ensuredPolicies.some(({ id }) => id === other.id)) continue;
+        // Who got in at this name once, and no longer at the earlier one, doesn't get in again.
+        if (!earlier && !input.dropsPolicy?.(other)) {
           ensuredPolicies.push(other);
           continue;
         }
@@ -1169,41 +1067,4 @@ export class CloudflareAccessJwtVerifier {
 
     return { valid: true, identity };
   }
-}
-
-/** Extract `Cf-Access-Jwt-Assertion` from HTTP headers (optionally falling back to `CF_Authorization` cookie). */
-export function extractAccessJwtFromHeaders(
-  headers: Headers | Readonly<Record<string, string | undefined>>,
-  options?: { readonly allowCookieFallback?: boolean | undefined },
-): string | null {
-  const readHeader = (name: string): string | null => {
-    if (headers instanceof Headers) {
-      const val = headers.get(name)?.trim() ?? '';
-      return val || null;
-    }
-    const lower = name.toLowerCase();
-    for (const [k, v] of Object.entries(headers)) {
-      if (k.toLowerCase() === lower && typeof v === 'string' && v.trim()) return v.trim();
-    }
-    return null;
-  };
-
-  const assertion = readHeader('cf-access-jwt-assertion');
-  if (assertion) return assertion;
-
-  if (options?.allowCookieFallback) {
-    const cookie = readHeader('cookie');
-    if (cookie) {
-      for (const part of cookie.split(';')) {
-        const eq = part.indexOf('=');
-        if (eq <= 0) continue;
-        const name = part.slice(0, eq).trim();
-        if (name === 'CF_Authorization') {
-          const val = part.slice(eq + 1).trim();
-          if (val) return val;
-        }
-      }
-    }
-  }
-  return null;
 }

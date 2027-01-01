@@ -56,12 +56,19 @@ interface Taken {
   readonly by: Map<string, string>;
 }
 
+/** What the agent asked the user to do, and where. A step that waits for it hears with `over` what came of it. */
+interface Asked {
+  readonly pageId: string;
+  readonly text: string;
+  readonly at: number;
+  readonly over?: ((told: string) => void) | undefined;
+}
+
 interface ChatUse {
   /** The page the agent used last. */
   agentPage?: string | undefined;
   taken?: Taken | undefined;
-  /** What the agent asked the user to do, and where. A step that waits for it hears with `over` what came of it. */
-  asks?: { readonly pageId: string; readonly text: string; readonly at: number; readonly over?: ((told: string) => void) | undefined } | undefined;
+  asks?: Asked | undefined;
   /** The user was there since the agent's last step, and whether they did something. */
   was?: 'there' | 'busy' | undefined;
   /** The steps of the agent that wait. */
@@ -100,7 +107,11 @@ export const WAS_BUSY = `${WAS_THERE} They did something in it, so this step was
 /** What came of it when the agent waited for the user. */
 const WRITTEN_INSTEAD = 'Something was written to you in this chat meanwhile, so this waits no longer, and the user is not asked any more. If you haven\'t read it yet, it comes once your reply has ended.';
 const WRITTEN_MEANWHILE = 'Something was written to you in this chat while the user has the browser. If you haven\'t read it yet, it comes once your reply has ended. The next step in the browser waits until they hand it back.';
-const PAGE_CLOSED = 'The page was closed, so the user can\'t do it there any more. Open it again if it is still to be done.';
+const NO_BROWSER = 'The browser was closed, so the user can\'t do it there any more.';
+/** Often it is done by then: some pages say themselves that they can be closed. */
+const pageClosed = (asked: string, wasThere: boolean): string =>
+  `You had asked the user: "${asked}" The page for it was closed${wasThere ? ' after they had taken the browser over, so it may be done' : ', and they had not taken the browser over before'}. `
+  + 'To see how it stands, open its address again with browser_open, and go on from there.';
 
 /** What the agent is told of the user before its step. */
 export interface UserWas {
@@ -213,6 +224,14 @@ export class BrowserViews {
     return use?.taken !== undefined || use?.asks !== undefined;
   }
 
+  hasPages(chat: string): boolean {
+    return this.pagesOf(chat).length > 0;
+  }
+
+  isTakenOver(chat: string): boolean {
+    return this.chats.get(chat)?.taken !== undefined;
+  }
+
   /* What the agent does */
 
   /**
@@ -288,7 +307,8 @@ export class BrowserViews {
   async isAtWork(pageId: string): Promise<void> {
     const isUsers = !this.steps.getStore() && this.chats.get(this.host().pages.get(pageId)?.sessionId ?? '')?.taken !== undefined;
     if (isUsers) return;
-    if (this.pageWindows.goOn(pageId, 'agent')) await this.pageWindows.untilDrawn(pageId);
+    const stoodStill = this.pageWindows.goOn(pageId, 'agent');
+    await this.pageWindows.untilAwake(pageId, stoodStill);
   }
 
   /** The agent has ended its turn. Its pages stand still now, except the one on which the user is to do something. */
@@ -382,12 +402,12 @@ export class BrowserViews {
 
   opened(page: BrowserPageSession): void {
     const chat = page.sessionId ?? '';
+    const openedBy = this.host().pageTrails.get(page.pageId)?.origin().openedBy;
     if (page.backend === 'cdp') {
       // A tab that a page opens while the agent is at work there is part of that work.
       if (this.atWork(chat).length > 0) this.pageWindows.goOn(page.pageId, 'agent');
-      this.pageWindows.opened(page.pageId);
+      this.pageWindows.opened(page.pageId, openedBy);
     }
-    const openedBy = this.host().pageTrails.get(page.pageId)?.origin().openedBy;
     // The user pressed something that opened it, such as a sign-in with an account of another site.
     for (const each of this.windowsOf(chat)) {
       if (openedBy !== undefined && each.pageId === openedBy && this.chats.get(chat)?.taken?.by.has(each.viewId)) each.pinned = page.pageId;
@@ -402,6 +422,15 @@ export class BrowserViews {
     for (const each of this.windows.values()) if (each.pageId === pageId) each.wake?.();
   }
 
+  /**
+   * A file that a page of the chat downloads has come further. When it isn't only that, it is new, whole or gone. Those of
+   * no chat are shown in the list of the open pages.
+   */
+  downloadsChanged(chat: string, isOnlyFurther: boolean): void {
+    this.wakeChat(chat);
+    if (!isOnlyFurther || chat === '') this.changed();
+  }
+
   closed(page: BrowserPageSession, openedBy: string | undefined): void {
     const { pageId, sessionId: chat = '' } = page;
     this.pageWindows.closed(pageId);
@@ -411,32 +440,44 @@ export class BrowserViews {
     this.files.forget(pageId);
     for (const each of this.windowsOf(chat)) if (each.pinned === pageId) each.pinned = openedBy !== undefined && this.host().pages.has(openedBy) ? openedBy : undefined;
     const use = this.chats.get(chat);
-    if (use && this.pagesOf(chat).length === 0) {
-      use.asks?.over?.(PAGE_CLOSED);
-      use.asks = undefined;
+    const isLast = this.pagesOf(chat).length === 0;
+    // Who has taken the browser over goes on in its other pages, and hands it back from there.
+    const asks = use && (isLast || (use.asks?.pageId === pageId && !use.taken)) ? use.asks : undefined;
+    const isAwaited = use !== undefined && use.waiting.size > 0;
+    if (use && asks) use.asks = undefined;
+    if (use && isLast) {
       use.agentPage = undefined;
       this.release(chat);
     }
     this.placeWindowsOf(chat);
+    if (use && asks) this.tellWhatCame(chat, asks, isAwaited, pageClosed(asks.text, use.was !== undefined));
     this.changed();
   }
 
   /** The pages that stay when memory is short. */
   inUse(): readonly string[] {
-    return [...this.watched.keys()].filter((pageId) => {
+    const asked = [...this.chats.values()].flatMap(({ asks }) => (asks ? [asks.pageId] : []));
+    return [...asked, ...[...this.watched.keys()].filter((pageId) => {
       const page = this.host().pages.get(pageId);
       return page !== undefined && (this.chats.get(page.sessionId ?? '')?.taken !== undefined || [...this.windows.values()].some((each) => each.isLooking && each.pageId === pageId));
-    });
+    })];
   }
 
   densityOf(pageId: string): number {
     return this.watched.get(pageId)?.pictures.density ?? 1;
   }
 
+  /** To be called before its pages are closed, so that nothing goes on in it because of that. */
   forgetChat(chat: string): void {
     this.release(chat);
-    this.chats.get(chat)?.asks?.over?.(PAGE_CLOSED);
+    const asks = this.chats.get(chat)?.asks;
     this.chats.delete(chat);
+    asks?.over?.(NO_BROWSER);
+  }
+
+  /** To be called before all pages are closed, as when GoodVibes stops. */
+  forgetChats(): void {
+    for (const chat of [...this.chats.keys()]) this.forgetChat(chat);
   }
 
   /** What the pages are called. The browser tells it of all at once. */
@@ -578,6 +619,7 @@ export class BrowserViews {
     const who: BrowserControl['who'] = !use?.taken ? 'agent' : use.taken.by.has(viewId) ? 'here' : 'elsewhere';
     const isUsed = who === 'here';
     const notes = pageId === undefined ? [] : describeBlockedConnections(host, pageId);
+    const downloads = host.downloads.list(chat);
     return {
       tabs: this.pagesOf(chat).map((page) => ({
         pageId: page.pageId,
@@ -593,6 +635,7 @@ export class BrowserViews {
       control: { who, since: use?.taken?.since, ...(use && use.waiting.size > 0 ? { isAgentWaiting: true } : {}) },
       asks: use?.asks?.text,
       ...(notes.length > 0 ? { notes } : {}),
+      ...(downloads.length > 0 ? { downloads } : {}),
       box: watched?.box,
       choice: isUsed ? watched?.choice : undefined,
       files: isUsed ? watched?.files?.asked : undefined,
@@ -743,14 +786,19 @@ export class BrowserViews {
     }
     this.release(chat);
     this.placeWindowsOf(chat);
-    if (asks && (!isAwaited || asks.over)) {
-      const told = `The user has handed the browser back${was === 'busy' ? '' : ', without doing anything on the page'}. You had asked them: "${asks.text}" `
-        + `Look at page ${this.agentPageOf(chat) ?? asks.pageId} again with browser_snapshot, and go on from there.`;
-      if (asks.over) asks.over(told);
-      else this.options.onDone?.(chat, told);
+    if (asks) {
+      const isClosed = !this.host().pages.has(asks.pageId);
+      this.tellWhatCame(chat, asks, isAwaited, `The user has handed the browser back${was === 'busy' ? '' : ', without doing anything on the page'}. You had asked them: "${asks.text}" `
+        + `${isClosed ? 'The page for it was closed meanwhile. ' : ''}Look at page ${this.agentPageOf(chat) ?? asks.pageId}${isClosed ? '' : ' again'} with browser_snapshot, and go on from there.`);
     }
     // By then the chat goes on, so nobody takes it to be at rest.
     this.changed();
+  }
+
+  /** What came of something that the user was asked to do. An agent whose step waits for the browser goes on with that step. */
+  private tellWhatCame(chat: string, asks: Asked, isAwaited: boolean, told: string): void {
+    if (asks.over) asks.over(told);
+    else if (!isAwaited) this.options.onDone?.(chat, told);
   }
 
   /** Lets the agent's steps go on that wait. */
@@ -818,7 +866,7 @@ export class BrowserViews {
   clear(): void {
     for (const watched of this.watched.values()) watched.end();
     this.watched.clear();
-    for (const chat of [...this.chats.keys()]) this.forgetChat(chat);
+    this.forgetChats();
     for (const timer of this.leaving.values()) clearTimeout(timer);
     this.leaving.clear();
     clearTimeout(this.namesTimer);

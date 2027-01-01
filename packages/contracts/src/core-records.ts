@@ -450,7 +450,6 @@ export const ApprovalRecordSchema = z.object({
   detail: z.string().optional(),
   networkIsolated: z.boolean().optional(),
   networkIsolationUnavailable: z.boolean().optional(),
-  detectedDestinations: z.array(z.string()).optional(),
   /** Every path it deletes, when they are too many for the summary. */
   deletes: z.array(z.string()).optional(),
   /** What an answer for the session, the workspace or always covers, in a few words. */

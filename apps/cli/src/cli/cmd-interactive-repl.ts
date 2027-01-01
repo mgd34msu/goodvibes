@@ -124,6 +124,7 @@ import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
 import type { TakenBackMessages } from '../undone-messages.ts';
 import { otherMessagesText } from '../tree-and-checkpoints.ts';
 import { InlineViewportRenderer, sanitizeTerminalPlainText } from '../tui/accessible.ts';
+import { lineAnswersCard, SCOPE_OF_KEY } from '../tui/approval-answer.ts';
 import { plainLines, sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
 import { createPasteBurstGuard, trackPasteFloodGuard } from '../tui/composer.ts';
 import { describeChangesError, listChangedFiles } from '../tui/git-changes.ts';
@@ -1046,7 +1047,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     onCardOver = (card) => {
       const begun = (longLines?.begun ?? rl.line).trim();
       if (!isTyped || begun === '') return;
-      const isForCard = card.questions?.length ? asked?.id === `${card.id}:${nextQuestionIndex(card)}` && !asked.wasWriting : /^[yawAn]$/.test(begun);
+      const isForCard = card.questions?.length ? asked?.id === `${card.id}:${nextQuestionIndex(card)}` && !asked.wasWriting : lineAnswersCard(card, begun);
       isAnswerLeft ||= isForCard;
       isSecretLeft ||= isForCard && !inlineAccessible && nextQuestion(card)?.secret === true;
     };
@@ -2179,7 +2180,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
      * an earlier message, and Ctrl+K deletes what stands behind the cursor.
      */
     let beforeKey: { readonly line: string; readonly cursor: number; readonly historyIndex: number | undefined } | undefined;
-    // Live keypress shortcuts on interactive TTY (case-sensitive grace-windowed y/a/w/n approval, d for all it says, Shift+Tab w/ 2-step yolo confirm, Ctrl+K/Ctrl+P palette, Ctrl+R history, Ctrl+O/F2 fleet)
+    // Live keypress shortcuts on interactive TTY (case-sensitive grace-windowed y/o/a/w/n approval, d for all it says, Shift+Tab w/ 2-step yolo confirm, Ctrl+K/Ctrl+P palette, Ctrl+R history, Ctrl+O/F2 fleet)
     const onKeypress = (ch: string, key?: { name?: string; shift?: boolean; ctrl?: boolean; meta?: boolean }): void => {
       if (rlClosed || modalActive || lineAsked || pastes?.isComing || !key) return;
       inlineKeypressSeq += 1;
@@ -2199,7 +2200,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       /** Several of them can have come at once from a key that is held down. */
       const isOnlyThisLetter = (): boolean => rl.line === exactCh.repeat(rl.line.length);
-      const isLetterAlone = /^[yawAnd]$/.test(exactCh) && !key.ctrl && !key.meta && (!key.shift || exactCh === 'A')
+      const isLetterAlone = /^[yoawAnd]$/.test(exactCh) && !key.ctrl && !key.meta && (!key.shift || exactCh === 'A')
         && (rl.line.length < 2 || onePress.isSpent(exactCh)) && isOnlyThisLetter();
       /** Whether the letter answers the approval that waits. */
       const answer = (isLater = false): boolean => {
@@ -2212,8 +2213,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           || !pasteRes.dispatch
           || pluginQuestion() !== undefined
           || pendingApproval.questions?.length
-          // A capital A is an answer only where the card offers always; otherwise it is text.
-          || (exactCh === 'A' && !approvalChoices(pendingApproval).includes('always'))
+          // A capital A or an o is an answer only where the card offers it; otherwise it is text.
+          || (exactCh !== 'd' && !lineAnswersCard(pendingApproval, exactCh))
         ) return false;
         // Defer resolution to a microtask so synchronous multi-character paste chunks starting with
         // `y`/`a`/`w`/`A`/`n`/`d` advance `inlineKeypressSeq` / `rl.line` / `inlineKeyPasteGuard` and cancel it.
@@ -2238,7 +2239,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             safePrompt();
             return;
           }
-          const wanted = exactCh === 'y' ? 'once' : exactCh === 'a' ? 'session' : exactCh === 'w' ? 'workspace' : exactCh === 'A' ? 'always' : undefined;
+          const wanted = SCOPE_OF_KEY[exactCh];
+          const isOnline = exactCh === 'o';
           if (wanted && !approvalChoices(candidateApproval).includes(wanted)) {
             rl.write(null, { ctrl: true, name: 'u' });
             writeInline(`\n${unofferedApprovalText(candidateApproval, wanted)}\n`);
@@ -2275,8 +2277,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             approvalId: candidateApproval.id,
             approved: exactCh !== 'n',
             scope: wanted ?? 'once',
+            ...(isOnline ? { allowNetworkOnce: true } : {}),
           })).then((res) => {
-            writeInline(`\n${exactCh === 'n' ? 'Denied' : approvedText(res?.scope, isOfOther)}: ${sanitizeDisplayText(candidateApproval.toolName)}\n`);
+            writeInline(`\n${exactCh === 'n' ? 'Denied' : approvedText(res?.scope, isOfOther, isOnline)}: ${sanitizeDisplayText(candidateApproval.toolName)}\n`);
             safePrompt();
           }).catch((err) => {
             writeInlineErr(`\n${failedLine("Your answer didn't arrive", err)}`);
@@ -2620,7 +2623,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (pluginQuestion()) return isPluginAnswer(line);
       return openQuestionCard() !== undefined
         || (text === '' && wantedSecret() !== undefined)
-        || (/^[yawAn]$/.test(text) && openCards().length > 0);
+        || openCards().some((card) => lineAnswersCard(card, text));
     };
     /** Takes a line after those that were entered before it, also when a command still runs. */
     const queueLine = (line: string, askedThen: string | null | undefined): void => {

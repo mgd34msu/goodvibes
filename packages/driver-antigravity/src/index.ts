@@ -292,6 +292,7 @@ export class AntigravityAgentDriver implements AgentDriver {
     const { paths } = this;
     return {
       readsFilesThroughUs: true,
+      takesHttpServers: true,
       decidesOnModels: true,
       onlyResumes: true,
       countsCachedApart: true,

@@ -37,6 +37,7 @@ import {
 import { isChoice, type OwnChoices } from './machine-local-settings.ts';
 import { bringAgentModels } from './agent-models.ts';
 import { bringPinnedModels } from './pinned-models.ts';
+import { valueInItsKind } from './setting-names.ts';
 
 type SharedConfigEntry = ReturnType<ClusterService['group']['getConfigReplica']>['entries'][string];
 
@@ -794,9 +795,10 @@ export function createDaemonAuthoritySync(deps: {
           }
         } else {
           const current = sink.getSetting<unknown>(entry.path, undefined);
-          if (JSON.stringify(current) !== JSON.stringify(entry.value)) {
-            sink.setSetting(entry.path, entry.value);
-            notifySettingChanged(entry.path, entry.value);
+          const value = valueInItsKind(entry.path, entry.value);
+          if (JSON.stringify(current) !== JSON.stringify(value)) {
+            sink.setSetting(entry.path, value);
+            notifySettingChanged(entry.path, value);
             changed = true;
           }
         }

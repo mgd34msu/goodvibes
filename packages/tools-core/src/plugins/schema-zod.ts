@@ -209,7 +209,7 @@ export interface PluginHookRunResult {
   readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
   readonly invoked: number;
   readonly results: readonly PluginHookRunEntry[];
-  /** What the `warn` rules of hook packs say about what goes on. */
+  /** What hooks warn of before there is a chat. In a chat, `onHookWarning` gets it. */
   readonly warnings?: readonly RuleWarning[] | undefined;
 }
 
@@ -271,7 +271,7 @@ export interface PluginRuntimeChannelRegistration {
   readonly id: string;
   readonly surface: string;
   readonly webhookPath: string;
-  handleWebhook(body: string, headers: Record<string, string>): Promise<unknown>;
+  handleWebhook(body: string, headers: Record<string, string>, query?: Record<string, string>): Promise<unknown>;
   send?(message: unknown): Promise<unknown>;
 }
 
@@ -323,11 +323,6 @@ export interface PluginEventEmitResult {
   readonly errors: readonly string[];
 }
 
-export type PluginHostEventListener = (
-  payload: unknown,
-  meta: { readonly eventName: string; readonly sourcePluginId: string },
-) => Promise<void> | void;
-
 export interface PluginRuntimeUiNotification {
   readonly pluginId: string;
   readonly kind: 'notify' | 'status' | 'widget';
@@ -371,10 +366,13 @@ export interface PluginRuntimeHostCallbacks extends BundleActivationCallbacks, P
   ) => Promise<string | boolean | undefined> | string | boolean | undefined) | undefined;
   /** Told of every hook that runs a command or a plugin's own code, so that the user sees it run and can end it. */
   readonly onHookRun?: HookRunWatcher | undefined;
+  /** What a hook warns of, for the chat it runs in. */
+  readonly onHookWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
   readonly runHookCommand?: ((request: PluginHookCommandRequest) => Promise<PluginHookCommandResult> | PluginHookCommandResult) | undefined;
   /** `stop` ends a check that takes long, and then the command isn't run. */
   readonly checkNeverRun?: ((command: string, cwd?: string, stop?: AbortSignal) => NeverRunAnswer | Promise<NeverRunAnswer>) | undefined;
-  readonly log?: ((pluginId: string, level: string, message: string, leftOut?: number) => void) | undefined;
+  /** With what `pluginLogName` gives for the plugin or pack. */
+  readonly log?: ((logName: string, level: string, message: string, leftOut?: number) => void) | undefined;
   /** The folders attached to a session besides its own. */
   readonly attachedFoldersOf?: ((sessionId: string) => readonly string[]) | undefined;
   readonly getConfig?: ((pluginId: string, key: string) => unknown) | undefined;

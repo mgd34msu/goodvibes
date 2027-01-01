@@ -8,6 +8,7 @@ import {
   type MessageRecord,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { withNotes } from '@goodvibes/contracts/message-notes';
 import { programCommand, SteerNotPossibleError, type DriverSession } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import { withAttachedFiles, withAttachedTexts } from './attachment-files.ts';
@@ -198,10 +199,11 @@ export class IntoReplies {
       return message?.unasked ? [message] : [];
     });
     const first = [...own.map((message) => asHistory(message, turnId).content), ...(ofCall ? [ofCall] : [])];
-    const prompt = first.length > 0 ? `${first.join('\n\n')}\n\n${happened ? '' : '[User Request]\n'}${ready.text}` : ready.text;
+    const prompt = happened ? [...first, ready.text].join('\n\n') : withNotes(first, ready.text);
     let storedAs: string | undefined;
     const store = (): string => {
-      storedAs ??= this.store({ sessionId, messageId, goesOnWith, happened, content: written, attachments });
+      // The chat shows what the user wrote, as with a message of its own, and not what the hooks made of it.
+      storedAs ??= this.store({ sessionId, messageId, goesOnWith, happened, content, attachments });
       return storedAs;
     };
     const giveTo = async (agent: DriverSession): Promise<void> => {

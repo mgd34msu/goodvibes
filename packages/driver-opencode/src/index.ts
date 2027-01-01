@@ -75,12 +75,13 @@ import {
 import { hasGoneOn, readAddedLater, readAddedV1, readNewestMessageV1 } from './external-messages.ts';
 import { listOpenCodeCommands, openCodeCommandOf, openCodeLastModel } from './commands.ts';
 import { openedOrAborted, QUIET_LIMIT_MS, readData, type OpenCodeEvent } from './event-stream.ts';
-import { joinGivenServer, missingServersNote, type GivenServerConversation } from './user-server-mcp.ts';
+import { joinGivenServer, missingServerNote, missingServersNote, type GivenServerConversation } from './user-server-mcp.ts';
 import { checkGivenServer, givenServerBase, openCodeAuthorization, type GivenOpenCodeServer } from './user-server.ts';
 import { leftBy, OpenCodeLeftCalls } from './background-calls.ts';
 import { openCodeMessage, positionOf, type OpenCodeMessage } from './message-pages.ts';
 import { cutReplyError, isCutShort, MISSED_MESSAGES, readMessagesFrom, readOpenRequests, silentError } from './missed-events.ts';
-import { OpenCodeChoices, readAgentOption, readOpenCodeOffer } from './model-options.ts';
+import { openCodeDefaultModel } from './default-model.ts';
+import { NO_DEFAULT_NOTE, OpenCodeChoices, readAgentOption, readOpenCodeOffer } from './model-options.ts';
 import { changeIn, filesGiven, finishedCall, openCodeToolOutput } from './tool-display.ts';
 import { OpenCodeHelperSessions, openCodeSessionReader } from './helper-sessions.ts';
 import { isHelperReport, isMarked, isOfCompaction, TypedMessages } from './message-ownership.ts';
@@ -128,6 +129,7 @@ import {
 import { StartedServers, withoutPlace } from './session-servers.ts';
 import {
   createOpenCodeV2Session,
+  openCodeV2DefaultModel,
   listOpenCodeV2Models,
   openCodeV2Rules,
   openCodeV2Session,
@@ -164,6 +166,8 @@ export interface OpenCodeDriverOptions {
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
 }
 
+/** In place of a server's name, when OpenCode has none of them. */
+const EVERY_SERVER = '*';
 /** Every program of this computer can reach a server GoodVibes starts. */
 const MIN_PASSWORD_CHARS = 16;
 /** A forced stop kills the server right after asking it to end. */
@@ -274,8 +278,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
   readonly signInHelp = 'Sign in to the model providers of OpenCode in a terminal: opencode auth login';
 
   private lastUsageLimits: DriverUsageLimits | undefined;
-  /** The conversations that know that their MCP servers are missing. */
-  private readonly saidMissingServers = new Set<string>();
+  /** The MCP servers that a conversation knows to be missing, by their names, or `EVERY_SERVER`. */
+  private readonly saidMissingServers = new Map<string, ReadonlySet<string>>();
 
   constructor(private readonly options: OpenCodeDriverOptions = {}) {}
 
@@ -316,12 +320,14 @@ export class OpenCodeAgentDriver implements AgentDriver {
     const bin = this.options.binaryPath ?? 'opencode';
     const isElsewhere = Boolean(this.options.server ?? this.options.baseUrl);
     const found = isElsewhere ? bin : resolveHarnessBinary(bin, { env: this.options.env });
+    // It works with keys of the environment or of its settings, and with its free models, without that file.
     const hasLocalAuth = isElsewhere || existsSync(join(openCodeDirs(this.env).data, 'auth.json'));
     return {
       id: 'opencode',
       displayName: this.displayName,
       installed: Boolean(found),
       authenticated: Boolean(found) && hasLocalAuth,
+      ...(found && !hasLocalAuth ? { signInUnknown: true } : {}),
       ...(found ? { binaryPath: found } : {}),
       models: [],
       capabilities: this.capabilities,
@@ -503,6 +509,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
     let inGiven: GivenServerConversation | undefined;
     /** The servers in one that GoodVibes started. */
     let inStarted: StartedServers | undefined;
+    /** Why OpenCode does not have some of the MCP servers, by their names there. */
+    const failedServers = new Map<string, string>();
     const rules = (): readonly OpenCodePermissionRule[] => inGiven?.v1Rules() ?? permPolicy.permission;
     const v2Rules = (): readonly OpenCodeV2Rule[] => inGiven?.v2Rules() ?? openCodeV2Rules(permPolicy);
     try {
@@ -565,7 +573,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       }
       const servers = permPolicy.isNonOwner ? [] : sanitizeMcpServers(sessionOpts.mcpServers);
       const joinGiven = async (rulesBefore?: unknown): Promise<GivenServerConversation | undefined> => given && joinGivenServer({
-        list: { server, generation, directory: sessionOpts.cwd },
+        list: { server, generation, directory: sessionOpts.cwd, failures: failedServers },
         conversationId: sessionOpts.sessionId,
         policy: permPolicy,
         stateDir: this.options.stateDir,
@@ -574,7 +582,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         signal: startSignal,
       });
       if (!given && servers.length > 0) {
-        inStarted = new StartedServers({ server, generation, directory: sessionOpts.cwd }, servers);
+        inStarted = new StartedServers({ server, generation, directory: sessionOpts.cwd, failures: failedServers }, servers);
         addingServers = inStarted.give(startSignal);
         // A start that fails before it is waited for says why itself.
         addingServers.catch(() => {});
@@ -679,25 +687,41 @@ export class OpenCodeAgentDriver implements AgentDriver {
 
     /** Goes on when the message that waits for it is stopped, and the next one waits for the same. */
     let givingServers: Promise<void> | undefined;
+    const sayMissingServers = (callbacks: DriverTurnCallbacks): void => {
+      const problem = inGiven?.problem;
+      const notes: ReadonlyArray<readonly [string, string]> = problem === undefined
+        ? [...failedServers].map(([listed, reason]) => {
+            const name = withoutPlace(listed);
+            return [name, missingServerNote(name, reason)];
+          })
+        : [[EVERY_SERVER, missingServersNote(baseClean, problem)]];
+      const { sessionId } = sessionOpts;
+      const said = this.saidMissingServers.get(sessionId);
+      if (notes.length > 0) this.saidMissingServers.set(sessionId, new Set(notes.map(([name]) => name)));
+      else this.saidMissingServers.delete(sessionId);
+      for (const [name, note] of notes) {
+        if (said?.has(name)) continue;
+        try { callbacks.onNote?.(note); } catch { /* isolate observer callback error */ }
+      }
+    };
     /** Before each message: OpenCode has the servers, or the conversation says once why it does not. */
-    const readyServers = async (callbacks: DriverTurnCallbacks): Promise<void> => {
+    const readyServers = async (callbacks: DriverTurnCallbacks, over: AbortSignal): Promise<void> => {
       givingServers ??= (inGiven ?? inStarted)?.ensure().finally(() => { givingServers = undefined; });
       await givingServers;
-      const problem = inGiven?.problem;
-      const { sessionId } = sessionOpts;
-      if (problem === undefined) {
-        this.saidMissingServers.delete(sessionId);
-      } else if (!this.saidMissingServers.has(sessionId)) {
-        this.saidMissingServers.add(sessionId);
-        try { callbacks.onNote?.(missingServersNote(baseClean, problem)); } catch { /* isolate observer callback error */ }
-      }
+      sayMissingServers(callbacks);
+      // OpenCode 2 is not waited for: it can still be connecting when the message goes out.
+      void inStarted?.tried.then(() => { if (!over.aborted) sayMissingServers(callbacks); });
     };
 
     const choices = new OpenCodeChoices(sessionOpts, {
       models: () => (generation === 'v2' ? listOpenCodeV2Models(server, sessionOpts.cwd) : listOpenCodeModels(server)),
       agents: () => (generation === 'v2' ? Promise.resolve([]) : readAgentOption(server)),
+      defaultModel: (agent) => (generation === 'v2' ? openCodeV2DefaultModel(server, sessionOpts.cwd) : openCodeDefaultModel(server, agent)),
     });
     let activeModel = sessionOpts.model;
+    /** GoodVibes has set a model in the conversation. OpenCode goes on with it until it gets another one. */
+    let hadModel = activeModel !== undefined || (reopened && sessionOpts.resumeHasModel === true);
+    let isDefaultMissed = false;
     let completedTurns = 0;
     const helpers = new OpenCodeHelperSessions(
       () => remoteSessionId,
@@ -1802,7 +1826,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       sessionId: sessionOpts.sessionId,
       isAlive: () => !closed && !hasExited,
       commands: () => commands,
-      resumeState: () => ({ sessionId: remoteSessionId, turns: rewindPoints, known, openCalls: left.openCalls() }),
+      resumeState: () => ({ sessionId: remoteSessionId, turns: rewindPoints, hasModel: hadModel, known, openCalls: left.openCalls() }),
       readAdded: async (signal) => {
         if (closed || turnInFlight || ownReplies.hasReply || childExitAbort.signal.aborted) return undefined;
         if (inGiven && hasHadTurn) {
@@ -2181,7 +2205,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           const isCompaction = isCompactCommand(prompt);
           const preparing = Promise.all([
             isCompaction ? undefined : openCodeCommandOf(prompt, loadCommands),
-            choices.of(activeModel),
+            choices.of(activeModel, { hadModel, isReadOnly: permPolicy.isReadOnly }),
           ]);
           await doneOrAborted(preparing, combinedSignal);
           if (combinedSignal.aborted) {
@@ -2193,7 +2217,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
             turnFailedAbort.signal.throwIfAborted();
             return { content: streamedFromEventBus, cancelled: true };
           }
-          const [command, { variant, agent, refused }] = await preparing;
+          const [command, { model, variant, agent, refused, isDefaultUnknown }] = await preparing;
+          hadModel ||= model !== undefined;
           if (startedAnew) {
             startedAnew = false;
             try { callbacks.onStartedAnew?.(); } catch { /* isolate observer callback error */ }
@@ -2203,11 +2228,14 @@ export class OpenCodeAgentDriver implements AgentDriver {
           if (refused.length > 0) {
             try { callbacks.onOptionsRefused?.(refused); } catch { /* isolate observer callback error */ }
           }
+          if (isDefaultUnknown && !isDefaultMissed) {
+            try { callbacks.onNote?.(NO_DEFAULT_NOTE); } catch { /* isolate observer callback error */ }
+          }
+          isDefaultMissed = isDefaultUnknown;
           const promptedWith = {
             system: appendSystem,
-            // Off is always the plan agent, whichever the user picked.
-            ...(permPolicy.isReadOnly ? { agent: 'plan' } : agent ? { agent } : {}),
-            ...(activeModel ? { model: splitOpenCodeModel(activeModel) } : {}),
+            ...(agent ? { agent } : {}),
+            ...(model ? { model: splitOpenCodeModel(model) } : {}),
             ...(variant ? { variant } : {}),
           };
           state.promptedWith = promptedWith;
@@ -2224,8 +2252,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
             timeout: false,
             body: JSON.stringify(isCompaction
               ? {
-                  ...(activeModel
-                    ? splitOpenCodeModel(activeModel)
+                  ...(model
+                    ? splitOpenCodeModel(model)
                     : await openCodeLastModel(server, encodedRemoteSessionId, combinedSignal).catch(() => undefined)),
                   auto: false,
                 }
@@ -2234,7 +2262,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
                     ...promptedWith,
                     command: command.name,
                     arguments: command.rest,
-                    ...(activeModel ? { model: activeModel } : {}),
+                    ...(model ? { model } : {}),
                     parts: openCodeParts('', callbacks.attachments, sessionOpts.sessionId).slice(1),
                   }
                 : {
@@ -2470,7 +2498,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
     return {
       ...session,
       sendTurn: async (prompt, callbacks, signal) => {
-        if (inGiven || inStarted) await doneOrAborted(readyServers(callbacks), AbortSignal.any([signal, sessionAbort.signal]));
+        const stopped = AbortSignal.any([signal, sessionAbort.signal]);
+        if (inGiven || inStarted) await doneOrAborted(readyServers(callbacks, stopped), stopped);
         await ownReplies.ready(AbortSignal.any([signal, sessionAbort.signal, childExitAbort.signal]));
         if (!ownReplies.hasReply || turnInFlight) return session.sendTurn(prompt, callbacks, signal);
         // The message waits until OpenCode has done what it began by itself, and shows that first.

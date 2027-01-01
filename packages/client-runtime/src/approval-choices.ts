@@ -55,15 +55,9 @@ export const approvalReasonText = ({ reason, needsDecisionModel }: Pick<Approval
   reason && `Reason: ${reason}${needsDecisionModel ? ' You can set one up in the settings, under Decision Model.' : ''}`;
 
 /** Whether the command will have the network. Nothing for a card where that is no question. */
-export function approvalNetworkText(
-  record: Pick<ApprovalRecord, 'networkIsolated' | 'networkIsolationUnavailable' | 'detectedDestinations'>,
-): string | undefined {
-  const text = record.networkIsolated
-    ? 'This command runs without the network.'
-    : record.networkIsolationUnavailable
-      ? "GoodVibes can't keep this command off the network."
-      : undefined;
-  return text && record.detectedDestinations?.length ? `${text} It names ${record.detectedDestinations.join(', ')}.` : text;
+export function approvalNetworkText(record: Pick<ApprovalRecord, 'networkIsolated' | 'networkIsolationUnavailable'>): string | undefined {
+  if (record.networkIsolated) return 'This command runs without the network.';
+  return record.networkIsolationUnavailable ? "GoodVibes can't keep this command off the network." : undefined;
 }
 
 /** Every path that is deleted, one to a line, and what stands above them. Nothing when the summary names them all. */
@@ -92,8 +86,8 @@ const KIND_WORDS: Readonly<Partial<Record<string, string>>> = {
 export const approvalKind = (record: Pick<ApprovalRecord, 'riskClass'>): string => KIND_WORDS[record.riskClass] ?? record.riskClass;
 
 /** What was applied, as `approval.resolve` reports it; an older daemon reports no scope. */
-export function approvedText(scope: ApprovalScope | undefined, isOfOther = false): string {
-  return scope ? `Approved ${scopeText(scope, isOfOther)}` : 'Approved';
+export function approvedText(scope: ApprovalScope | undefined, isOfOther = false, isOnline = false): string {
+  return `${scope ? `Approved ${scopeText(scope, isOfOther)}` : 'Approved'}${isOnline ? ', with the network' : ''}`;
 }
 
 /** How long an answer holds. `isOfOther`: the card comes from another chat than the one that is open. */

@@ -28,17 +28,19 @@ export function CloudflareAccess(part: InAccount) {
   const { appId } = typed;
   const name = typed.name.trim();
   const domain = typed.domain.trim();
+  // Some stand at no name at all.
+  const isMoved = !appId || domain !== (list.items.find(({ id }) => id === appId)?.domain ?? '');
 
   const save = (event: FormEvent): void => {
     event.preventDefault();
     void act(async () => {
       if (appId) {
-        await call('cloudflare.access.apps.update', { accountId, appId, name, domain });
+        await call('cloudflare.access.apps.update', { accountId, appId, name, ...(isMoved ? { domain } : {}) });
         return `Saved ${name}.`;
       }
       const { app } = await call('cloudflare.access.apps.create', { accountId, name, domain, type: 'self_hosted' }) as { readonly app: AccessApp };
       setOpen(app.id);
-      return `Cloudflare asks for a sign-in at ${domain} now. Nobody gets in until you say who.`;
+      return `Cloudflare asks for a sign-in at ${app.domain} now. Nobody gets in until you say who.`;
     }).then((isDone) => {
       if (!isDone) return;
       setTyped((now) => (now === typed ? NO_APP : now));
@@ -85,11 +87,11 @@ export function CloudflareAccess(part: InAccount) {
         <Field label="What it is called">
           <input {...AS_TYPED} className="gv-input" value={typed.name} onChange={(event) => setTyped({ ...typed, name: event.target.value })} />
         </Field>
-        <Field label="Name on the internet">
+        <Field label="Name on the internet" help="Also with a path, such as app.example.com/admin, or with a * for all names that fit.">
           <input {...AS_TYPED} className="gv-input" placeholder="app.example.com" value={typed.domain} onChange={(event) => setTyped({ ...typed, domain: event.target.value })} />
         </Field>
         <div className="gv-row-wrap">
-          <button type="submit" className="gv-btn" disabled={isOff || !name || !domain}>{appId ? 'Save' : 'Protect it'}</button>
+          <button type="submit" className="gv-btn" disabled={isOff || !name || (isMoved && !domain)}>{appId ? 'Save' : 'Protect it'}</button>
           {appId && <button type="button" className="gv-btn" onClick={() => setTyped(NO_APP)}>Cancel</button>}
         </div>
       </form>

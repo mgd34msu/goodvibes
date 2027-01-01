@@ -24,8 +24,7 @@ import {
   type SessionWorkspaceRoot,
   firstChars,
 } from '@goodvibes/contracts';
-import { discoverAcpPresets, resolveHarnessBinary } from '@goodvibes/driver-core';
-import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
+import { accountEnv, discoverAcpPresets, resolveHarnessBinary } from '@goodvibes/driver-core';
 import { redactExportInSteps } from '@goodvibes/redaction';
 import { assertWithinWorkspace, doInSteps } from '@goodvibes/sandbox';
 import { validateMcpResourceUri } from '@goodvibes/tools-core';
@@ -453,11 +452,12 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
   // Dynamic ACP Registry (`acp.agents.*`)
   // =========================================================================
 
-  /** Says whether the program of an agent is on this computer. */
-  const withInstalled = <A extends { readonly binary: string }>(agent: A): A & { readonly installed: boolean } => ({
-    ...agent,
-    installed: resolveHarnessBinary(agent.binary) !== null,
-  });
+  /** Says whether the program of an agent is on this computer, looked for where its chats look. */
+  const withInstalled = <A extends { readonly id: string; readonly binary: string }>(agent: A): A & { readonly installed: boolean } => {
+    const set = daemon.programAccounts.startNow({ driverId: 'acp', acpAgentId: agent.id });
+    const env = accountEnv(process.env, set?.variables ?? {});
+    return { ...agent, installed: resolveHarnessBinary(set?.path ?? agent.binary, { env }) !== null };
+  };
 
   ctx.registerRpc({
     method: 'acp.agents.list',
@@ -801,8 +801,6 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       }
 
       const argsObj = p.args ?? {};
-      const taintSpec = extractOutgoingTaintSpecForTool(tool.name, argsObj);
-      const ownerEmail = daemon.live.ownerProfileStore?.get()?.email?.trim();
       const ov = daemon.engine.getSessionOverrides(sessionId);
 
       let effectiveArgs: Record<string, unknown> = argsObj;
@@ -835,10 +833,6 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
             riskClass,
             summary: `MCP ${p.serverName}:${p.toolName}`,
             rawInput: argsObj,
-            ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
-            ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
-            ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
-            ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
             ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
             goodvibesHomes: [daemon.dataDir],
             sandboxed: await daemon.hasOsContainment(),
@@ -870,10 +864,6 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           riskClass,
           summary: `MCP ${p.serverName}:${p.toolName}`,
           mode: effectiveMode,
-          ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
-          ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
-          ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
-          ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
           ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
           rawInput: argsObj,
           goodvibesHomes: [daemon.dataDir],

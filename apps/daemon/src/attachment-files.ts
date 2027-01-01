@@ -28,7 +28,7 @@ import { workingCopy } from './working-copies.ts';
 const SHORT_TEXT_BYTES = 16_000;
 /** The most pixels a side of a picture in the chat has: enough for a whole screen, and little to send. */
 const SHOWN_SIDE = 2048;
-/** What the models of outside programs take of a file that did not come in the message itself; they have its path too. */
+/** What the models of outside programs take of a picture that is drawn anew; they have the path of the file too. */
 const SMALLER_PICTURE: PictureLimits = { maxSide: 8_000, maxBytes: 3.75 * 1024 * 1024 };
 const MODEL_PDF_BYTES = 20 * 1024 * 1024;
 /** Reading a picture takes about this many times the size of its file. */
@@ -49,6 +49,10 @@ function fileSafe(text: string): string {
 }
 
 const filesPath = (dataDir: string, sessionId: string): string => join(dataDir, 'attachments', `s-${fileSafe(sessionId)}`);
+
+/** Where the pages in the browser download to, for a session or, without one, for the pages that none has opened. It goes with the session. */
+export const browserDownloadsDir = (dataDir: string, sessionId: string): string =>
+  join(sessionId === '' ? join(dataDir, 'attachments') : filesPath(dataDir, sessionId), 'browser');
 
 /** The folder a session's attachments are kept in, made if it is not there. */
 export function attachmentFilesDir(dataDir: string, sessionId: string): string {
@@ -245,7 +249,8 @@ async function savedFile(dataDir: string, sessionId: string, given: AttachmentRe
   const isCommon = COMMON_PICTURES.has(picture);
   if (bytes && isCommon && orientationOf(picture, bytes) === 1) return { files: [{ ...file, mimeType: picture }] };
   try {
-    const pages = await (bytes ? pictureFiles(path, bytes) : smallerPictures(path, attachment.sizeBytes));
+    // Drawn anew, a picture can become larger than it was.
+    const pages = await (bytes ? pictureFiles(path, bytes, SMALLER_PICTURE) : smallerPictures(path, attachment.sizeBytes));
     return {
       files: pages.flatMap((page, i) => (isLost(page) ? [] : [{
         ...file,
@@ -447,7 +452,7 @@ export async function pictureToShow(dataDir: string, sessionId: string, given: A
   const file = await withContent(dataDir, sessionId, given);
   if (file.dataBase64 === undefined) return pageToShow(await neededFile(dataDir, sessionId, file), undefined, page, SMALLER_PICTURE);
   const bytes = Buffer.from(file.dataBase64, 'base64');
-  return pageToShow(keptPath(dataDir, sessionId, file.name, hashOf(bytes)), bytes, page);
+  return pageToShow(keptPath(dataDir, sessionId, file.name, hashOf(bytes)), bytes, page, SMALLER_PICTURE);
 }
 
 export const mailPictureToShow = (dataDir: string, id: string, fetchFile: () => Promise<Uint8Array>, page: number): Promise<ShownPicture> =>

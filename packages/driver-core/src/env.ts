@@ -2,6 +2,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync,
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { DriverId } from '@goodvibes/contracts';
+import { READ_ONLY_FOLDERS } from '@goodvibes/contracts/message-notes';
 import type { TurnInputParty } from '@goodvibes/policy';
 import {
   assertSafeWorkspaceDir,
@@ -770,7 +771,7 @@ export function resolveHarnessSandboxBinds(
 export function readOnlyFoldersNote(roots: readonly string[] | undefined): string | undefined {
   const folders = (roots ?? []).map((root) => root.trim()).filter(Boolean);
   return folders.length > 0
-    ? `The user marked these folders read-only; do not change files in them: ${folders.join(', ')}`
+    ? `${READ_ONLY_FOLDERS}${folders.join(', ')}`
     : undefined;
 }
 

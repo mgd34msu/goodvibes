@@ -1,6 +1,7 @@
 /** What a person reads of the lists of the modules: on the command line, and in a chat that runs line by line. */
 import { clockOffText, stateWords, type WorkingMachine } from '@goodvibes/client-runtime';
 import { WATCHED_BRANCH_WORDS, watchedCheckWords, watchEndText, type WatchedCheck, type WatchEnd } from '@goodvibes/client-runtime/ci-check-text';
+import { watchedForgeName, type WatchedForgeId } from '@goodvibes/client-runtime/watched-branch-form';
 import { tailscaleText, type TailscaleState } from '@goodvibes/client-runtime/tailscale';
 import { compareNames, firstChars, hookText, SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedHook, type ScheduleList } from '@goodvibes/contracts';
 import { sshSignInText } from '@goodvibes/contracts/ssh-runs';
@@ -37,14 +38,17 @@ type ListedAcpAgent = Pick<DiscoveredAcpPreset, 'id' | 'displayName' | 'installe
 
 /** What `acp.agents.list` gives. */
 export interface AcpAgentsAnswer {
+  /** Those a chat can have. */
   readonly agents?: readonly ListedAcpAgent[] | undefined;
-  /** Missing on a connection that may not set them up. */
+  /** Known ones, which can be added. Missing on a connection that may not set them up. */
   readonly presets?: readonly ListedAcpAgent[] | undefined;
 }
 
-/** Null: a service that doesn't know the call. It has the agents this version knows, on this computer. */
-export const shownAcpAgents = (answer: AcpAgentsAnswer | null): readonly ListedAcpAgent[] =>
-  answer?.presets ?? answer?.agents ?? discoverAcpPresets();
+/** Those that are set up, then the others. Null: a service that doesn't know the call. It has the agents this version knows, on this computer. */
+export function shownAcpAgents(answer: AcpAgentsAnswer | null): readonly ListedAcpAgent[] {
+  const { agents = [], presets = [] } = answer ?? { presets: discoverAcpPresets() };
+  return [...agents, ...presets.filter(({ id }) => !agents.some((agent) => agent.id === id))];
+}
 
 export const acpAgentLines = (answer: AcpAgentsAnswer | null): string[] =>
   shownAcpAgents(answer).map(({ id, displayName, installed, binary, args = [] }) => {
@@ -205,6 +209,7 @@ export const pageLines = (pages: readonly OpenPage[]): string =>
 
 export interface WatchedChecks extends InProject {
   readonly id: string;
+  readonly forge: WatchedForgeId;
   readonly owner: string;
   readonly repo: string;
   readonly ref: string;
@@ -216,9 +221,9 @@ export interface WatchedChecks extends InProject {
 }
 
 export const watchedChecksLines = (watched: readonly WatchedChecks[]): string =>
-  linesOf(watched, 'Nothing is watched yet.', ({ id, owner, repo, ref, lastStatus, endedBy, failingChecks = [], lastError, project }) => [
+  linesOf(watched, 'Nothing is watched yet.', ({ id, forge, owner, repo, ref, lastStatus, endedBy, failingChecks = [], lastError, project }) => [
     id,
-    `${owner}/${repo} ${ref}: ${endedBy
+    `${owner}/${repo} ${ref} at ${watchedForgeName(forge)}: ${endedBy
       ? `${watchEndText(endedBy)}, so the watch has ended`
       : `${WATCHED_BRANCH_WORDS[lastStatus]}${lastStatus === 'failing' && failingChecks.length > 0 ? ` (${failingChecks.join(', ')})` : ''}`}`,
     inProject(project),

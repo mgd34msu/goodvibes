@@ -39,6 +39,14 @@ export const KEY_FIELD = 'apiKey';
 export const PROJECT_FIELD = 'project';
 export const LOCATION_FIELD = 'location';
 
+/** The ways to sign in to Antigravity, by its own names for them, and what each is called in every list. */
+export const ANTIGRAVITY_METHOD_LABELS = {
+  'oauth-personal': 'Google account',
+  'oauth-business': 'Google account for work (Gemini Enterprise)',
+  'gemini-api-key': 'Gemini API key',
+  'agent-platform': 'Agent Platform (Google Cloud)',
+} as const;
+
 function pathField(command: string, or = ''): AccountField {
   return {
     id: PATH_FIELD,
@@ -111,10 +119,7 @@ const FIELDS: Readonly<Partial<Record<DriverId, readonly AccountField[]>>> = {
       label: 'Sign-in method',
       choices: [
         { value: '', label: 'The one last used to sign in' },
-        { value: 'oauth-personal', label: 'Google account' },
-        { value: 'oauth-business', label: 'Google account for work' },
-        { value: 'gemini-api-key', label: 'Gemini API key' },
-        { value: 'agent-platform', label: 'Agent platform (Google Cloud)' },
+        ...Object.entries(ANTIGRAVITY_METHOD_LABELS).map(([value, label]) => ({ value, label })),
       ],
     },
     {
@@ -216,22 +221,78 @@ const CLAUDE_TAKEN_FLAGS = new Set([
 ]);
 const CLAUDE_MODES = new Set(['default', 'manual', 'plan', 'acceptEdits', 'auto', 'bypassPermissions']);
 
-/** Claude Code takes the arguments as pairs of a name and a value, so only the long form can be passed on. */
-function claudeArgumentsProblem(words: readonly string[]): string | undefined {
-  const wrong = words.find((word, at) => (at === 0 && !/^--[^-=]/.test(word)) || /^-[A-Za-z]$/.test(word));
-  if (wrong !== undefined) return `Write options in their long form, like --add-dir, instead of ${wrong}.`;
-  for (const [at, word] of words.entries()) {
-    if (!word.startsWith('--')) continue;
-    const [name = '', value] = word.slice(2).split(/=(.*)/s);
-    if (CLAUDE_TAKEN_FLAGS.has(name)) return `GoodVibes sets --${name} itself. Take it out.`;
-    const mode = value ?? words[at + 1] ?? '';
-    if (name === 'permission-mode' && !CLAUDE_MODES.has(mode)) return `--permission-mode takes one of ${[...CLAUDE_MODES].join(', ')}.`;
-  }
-  return undefined;
+/** Several values can follow these. */
+const CLAUDE_LISTS = new Set([
+  'allowedTools',
+  'allowed-tools',
+  'disallowedTools',
+  'disallowed-tools',
+  'tools',
+  'betas',
+  'setting-sources',
+  'add-dir',
+  'mcp-config',
+  'file',
+  'channels',
+  'dangerously-load-development-channels',
+]);
+/** What follows is always their value, also when it begins with a dash. */
+const CLAUDE_WITH_VALUE = new Set(['append-system-prompt', 'append-system-prompt-file', 'settings', 'plugin-dir', 'permission-mode', 'thinking-display']);
+/** No value follows these. */
+const CLAUDE_SWITCHES = new Set([
+  'allow-dangerously-skip-permissions',
+  'chrome',
+  'dangerously-skip-permissions',
+  'disable-slash-commands',
+  'ide',
+  'no-chrome',
+  'no-session-persistence',
+  'strict-mcp-config',
+  'verbose',
+]);
+
+export interface ClaudeOption {
+  readonly name: string;
+  readonly values: readonly string[];
 }
 
-/** Why a field cannot be saved like this. */
-export function fieldProblem(driverId: DriverId, field: AccountField, value: string): string | undefined {
+/** The options of a line for `claude` in the order in which they were written, and the words that belong to none of them. */
+export function claudeOptions(words: readonly string[]): { readonly options: readonly ClaudeOption[]; readonly stray: readonly string[] } {
+  const options: { name: string; values: string[] }[] = [];
+  const stray: string[] = [];
+  let takesMore = false;
+  for (const word of words) {
+    const last = options.at(-1);
+    const waits = last !== undefined && last.values.length === 0;
+    if (word.startsWith('--') && word.length > 2 && !(waits && CLAUDE_WITH_VALUE.has(last.name))) {
+      const at = word.indexOf('=');
+      const name = word.slice(2, at < 0 ? undefined : at);
+      options.push({ name, values: at < 0 ? [] : [word.slice(at + 1)] });
+      takesMore = at < 0 && !CLAUDE_SWITCHES.has(name);
+    } else if (last && takesMore && (waits || CLAUDE_LISTS.has(last.name))) {
+      last.values.push(word);
+    } else {
+      stray.push(word);
+    }
+  }
+  return { options, stray };
+}
+
+/** Claude Code takes the arguments as pairs of a name and a value, so only the long form can be passed on. */
+function claudeArgumentsProblem(words: readonly string[], isSaved: boolean): string | undefined {
+  const wrong = words.find((word, at) => (at === 0 && !/^--[^-=]/.test(word)) || /^-[A-Za-z]$/.test(word));
+  if (wrong !== undefined) return `Write options in their long form, like --add-dir, instead of ${wrong}.`;
+  const { options, stray } = claudeOptions(words);
+  for (const { name, values } of options) {
+    if (CLAUDE_TAKEN_FLAGS.has(name)) return `GoodVibes sets --${name} itself. Take it out.`;
+    if (name === 'permission-mode' && !CLAUDE_MODES.has(values[0] ?? '')) return `--permission-mode takes one of ${[...CLAUDE_MODES].join(', ')}.`;
+  }
+  const [word] = stray;
+  return word === undefined || isSaved ? undefined : `"${word}" belongs to no option. Take it out, or write its option in front of it again.`;
+}
+
+/** Why a field cannot be saved like this. `isSaved`: it is already, and the account goes on with all that can be used of it. */
+export function fieldProblem(driverId: DriverId, field: AccountField, value: string, isSaved = false): string | undefined {
   const text = value.trim();
   if (!text) return undefined;
   if (value.length > MAX_ACCOUNT_VALUE_CHARS) return 'That is too long.';
@@ -242,7 +303,7 @@ export function fieldProblem(driverId: DriverId, field: AccountField, value: str
   }
   if (field.id === ARGUMENTS_FIELD && driverId !== 'acp') {
     const { arguments: words, problem } = splitArguments(value);
-    return problem ?? (driverId === 'claude-code' ? claudeArgumentsProblem(words) : undefined);
+    return problem ?? (driverId === 'claude-code' ? claudeArgumentsProblem(words, isSaved) : undefined);
   }
   if (field.id === COMPACT_FIELD) {
     const tokens = Number(text);

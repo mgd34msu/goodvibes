@@ -628,7 +628,7 @@ describe('mod-cloudflare', () => {
           if (method === 'GET' && path === '/user/tokens/permission_groups') {
             return Response.json({
               success: true,
-              result: [{ id: 'pg_tun', name: 'Cloudflare Tunnel Write', scopes: ['com.cloudflare.api.account'] }],
+              result: ['Cloudflare Tunnel Write', 'Workers Scripts Read'].map((name) => ({ id: name, name, scopes: ['com.cloudflare.api.account'] })),
             });
           }
           if (method === 'POST' && path === '/user/tokens') {

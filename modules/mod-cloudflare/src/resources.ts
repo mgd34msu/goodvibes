@@ -2,12 +2,12 @@ import { assertSafeServiceBaseUrlResolved, type DnsLookupFn } from '@goodvibes/s
 import {
   ACCESS_APP_NAME,
   ACCESS_OPERATORS_POLICY_NAME,
-  ACCESS_SERVICE_TOKEN_NAME,
   ACCESS_SERVICE_TOKEN_POLICY_NAME,
   CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY,
   CLOUDFLARE_TUNNEL_TOKEN_KEY,
   DNS_RECORD_COMMENT,
   GOODVIBES_POLICY_NAMES,
+  SHARED_SERVICE_TOKEN_NAME,
   TUNNEL_TARGET,
 } from './constants.ts';
 import {
@@ -590,6 +590,8 @@ export interface EnsureTunnelOutcome {
   readonly created: boolean;
   /** Made just now, so no name leads through it yet. */
   readonly isNew: boolean;
+  /** The one that was used until now is deleted at Cloudflare. */
+  readonly isKeptGone: boolean;
   readonly ingressUpdated: boolean;
   readonly ingressBlocked?: boolean | undefined;
   readonly retiredHostnameConfirmed: boolean;
@@ -606,8 +608,14 @@ export async function ensureTunnel(
   client: CloudflareApiClient,
   input: {
     readonly accountId: string;
+    /** The one of this name is taken, whatever it is used for, or made. */
     readonly tunnelName: string;
+    /** A name to take instead when GoodVibes gives the tunnel its name itself. */
+    readonly findFreeName?: (() => Promise<string>) | undefined;
+    /** The one that was asked for. */
     readonly tunnelId?: string | undefined;
+    /** The one that was used until now. When it is gone at Cloudflare there is a new one. */
+    readonly keptTunnelId?: string | undefined;
     readonly daemonHostname?: string | undefined;
     readonly retireHostname?: string | undefined;
     readonly tunnelServiceUrl?: string | undefined;
@@ -644,9 +652,14 @@ export async function ensureTunnel(
   let tunnel: CloudflareTunnelRecord;
   let created = false;
   let isNew = false;
+  let name = input.tunnelName;
 
-  if (cleanString(input.tunnelId)) {
-    tunnel = await client.getTunnel(input.accountId, cleanString(input.tunnelId));
+  const typedId = cleanString(input.tunnelId);
+  const keptId = typedId ? '' : cleanString(input.keptTunnelId);
+  const kept = keptId ? await nullIfGone(client.getTunnel(input.accountId, keptId)) : null;
+  const known = typedId ? await client.getTunnel(input.accountId, typedId) : kept?.deletedAt ? null : kept;
+  if (known) {
+    tunnel = known;
     if (tunnel.deletedAt) {
       throw new CloudflareControlPlaneError(
         `The chosen tunnel ${tunnel.name || tunnel.id} is deleted at Cloudflare. Leave its ID empty for a new one, or enter one that is still there.`,
@@ -657,33 +670,33 @@ export async function ensureTunnel(
     input.steps.push({
       name: 'zero-trust-tunnel',
       status: 'ok',
-      message: `Using configured Zero Trust Tunnel ${tunnel.name || input.tunnelName}.`,
+      message: `Using configured Zero Trust Tunnel ${tunnel.name || name}.`,
       resourceId: tunnel.id,
     });
   } else {
+    if (input.findFreeName) name = await input.findFreeName();
     ({ made: tunnel, created, isNew } = await takeOrMake({
       kind: 'tunnel',
-      name: input.tunnelName,
+      name,
       begun: input.rollback?.begun,
-      find: async () => (await client.listTunnels(input.accountId, { name: input.tunnelName, isDeleted: false }))
-        .find((t) => t.name === input.tunnelName && !t.deletedAt),
-      make: () => client.createTunnel({ accountId: input.accountId, name: input.tunnelName }),
+      find: async () => (await client.listTunnels(input.accountId, { name, isDeleted: false })).find((t) => t.name === name && !t.deletedAt),
+      make: () => client.createTunnel({ accountId: input.accountId, name }),
     }));
     if (created) {
       if (input.rollback && tunnel.id) {
-        input.rollback.createdTunnel = { accountId: input.accountId, tunnelId: tunnel.id, name: input.tunnelName };
+        input.rollback.createdTunnel = { accountId: input.accountId, tunnelId: tunnel.id, name };
       }
       input.steps.push({
         name: 'zero-trust-tunnel',
         status: 'ok',
-        message: `Created Zero Trust Tunnel ${input.tunnelName}.`,
+        message: `Created Zero Trust Tunnel ${name}.`,
         resourceId: tunnel.id,
       });
     } else {
       input.steps.push({
         name: 'zero-trust-tunnel',
         status: 'ok',
-        message: `Using existing Zero Trust Tunnel ${input.tunnelName}.`,
+        message: `Using existing Zero Trust Tunnel ${name}.`,
         resourceId: tunnel.id,
       });
     }
@@ -691,7 +704,7 @@ export async function ensureTunnel(
 
   if (!tunnel.id) {
     throw new CloudflareControlPlaneError(
-      `Zero Trust Tunnel "${input.tunnelName}" did not include an id.`,
+      `Zero Trust Tunnel "${name}" did not include an id.`,
       'CLOUDFLARE_TUNNEL_ID_MISSING',
       502,
     );
@@ -733,10 +746,11 @@ export async function ensureTunnel(
 
   return {
     id: tunnel.id,
-    name: tunnel.name || input.tunnelName,
+    name: tunnel.name || name,
     cnameTarget: `${tunnel.id}.cfargotunnel.com`,
     created,
     isNew,
+    isKeptGone: Boolean(keptId) && !known,
     ingressUpdated: ingressOutcome.updated,
     ...(ingressOutcome.ingressBlocked ? { ingressBlocked: true } : {}),
     retiredHostnameConfirmed: ingressOutcome.retiredHostnameConfirmed,
@@ -929,6 +943,18 @@ export function isAccessServiceTokenExpired(
   return Number.isFinite(expiresMs) && expiresMs <= nowMs;
 }
 
+/** One that every GoodVibes up to 4.7.1 in this account took, whichever computer it is on. */
+const isSharedServiceToken = ({ name }: CloudflareAccessServiceTokenRecord): boolean =>
+  name === SHARED_SERVICE_TOKEN_NAME || name.startsWith(`${SHARED_SERVICE_TOKEN_NAME} (`);
+
+/** What is read of something at Cloudflare, or null if that is gone. */
+async function nullIfGone<T>(reading: Promise<T>): Promise<T | null> {
+  return reading.catch((err: unknown) => {
+    if (err instanceof CloudflareControlPlaneError && err.status === 404) return null;
+    throw err;
+  });
+}
+
 export async function ensureAccess(
   client: CloudflareApiClient,
   input: {
@@ -936,12 +962,18 @@ export async function ensureAccess(
     readonly daemonHostname: string;
     readonly accessAppId?: string | undefined;
     readonly accessServiceTokenId?: string | undefined;
+    /** That one was there before GoodVibes was set up here, and nobody chose it. */
+    readonly isServiceTokenFound?: boolean | undefined;
     readonly accessServiceTokenRef?: string | undefined;
+    /** What this computer is called. Its service token has a name of its own. */
+    readonly computer: string;
     readonly allowedEmails?: readonly string[] | undefined;
     readonly allowedDomains?: readonly string[] | undefined;
     readonly policies?: readonly CloudflareAccessPolicyInput[] | undefined;
     /** The policies GoodVibes made for its app earlier. */
     readonly ownPolicyIds?: readonly string[] | undefined;
+    /** The app that stood in front of GoodVibes until now. One that GoodVibes made `isOwn`, whatever it is called by now. */
+    readonly keptApp?: { readonly id: string; readonly isOwn: boolean } | undefined;
     readonly zone?: CloudflareZoneRecord | undefined;
     readonly skipVaultTokenWrite?: boolean | undefined;
     readonly persist: boolean;
@@ -1046,11 +1078,15 @@ export async function ensureAccess(
   }
 
   // Pre-check target Access app BEFORE creating any remote service token
-  const explicitAppId = cleanString(input.accessAppId);
+  const typedAppId = cleanString(input.accessAppId);
+  const { accountId, keptApp } = input;
+  const kept = keptApp && !typedAppId ? await nullIfGone(client.getAccessApplication(accountId, keptApp.id)) : undefined;
+  const isKeptHere = Boolean(kept) && normalizeHostname(kept?.domain) === normalizedDomain;
+  const isOwnHere = isKeptHere && keptApp?.isOwn === true;
   let prefetchedApp: CloudflareAccessAppRecord | null = null;
-  if (explicitAppId) {
-    const existingApp = await client.getAccessApplication(input.accountId, explicitAppId);
-    if (existingApp.name !== ACCESS_APP_NAME) {
+  if (typedAppId || isKeptHere) {
+    const existingApp = kept ?? await client.getAccessApplication(accountId, typedAppId);
+    if (existingApp.name !== ACCESS_APP_NAME && !isOwnHere) {
       input.steps.push({
         name: 'zero-trust-access-app',
         status: 'warning',
@@ -1092,9 +1128,18 @@ export async function ensureAccess(
     }
     prefetchedApp = match ?? null;
   }
+  const earlierPolicies = kept && !isKeptHere ? await nullIfGone(client.readAccessPolicies(accountId, kept.id)) : undefined;
+  const earlier = kept && earlierPolicies ? { app: kept, policies: earlierPolicies } : undefined;
+  if ((kept === null || earlierPolicies === null) && !prefetchedApp && identityRules.length === 0 && !input.policies?.length) {
+    input.steps.push({
+      name: 'zero-trust-access-app',
+      status: 'warning',
+      message: `Nobody gets in at ${daemonHostname} yet, because the sign-in there was until now is gone at Cloudflare. Enter who gets in and set it up again.`,
+    });
+  }
 
   // 2. Ensure service token (only after hostname, policies, and target Access app checks succeeded).
-  //    Always inspect listed service tokens so expired (or deleted) tokens are never silently reused.
+  //    The listed ones tell whether the one in use has run out or is deleted. Any other can belong to another computer.
   const nowMs = input.nowMs ?? Date.now();
   const configuredServiceTokenId = cleanString(input.accessServiceTokenId);
   const begun = input.rollback?.begun;
@@ -1102,48 +1147,24 @@ export async function ensureAccess(
   // The value of one that an earlier time made and did not save is lost, so it is of no use.
   const lostTokens = listedServiceTokens.filter((st) => st.id !== configuredServiceTokenId && begun?.isLost('service-token', st));
   const unclearTokens = begun?.unclear('service-token') ?? [];
-  const expiredTokenIds = new Set<string>();
   let serviceToken: CloudflareAccessServiceTokenRecord | undefined;
 
-  if (configuredServiceTokenId) {
-    const matchedById = listedServiceTokens.find((st) => st.id === configuredServiceTokenId);
-    if (matchedById) {
-      if (isAccessServiceTokenExpired(matchedById, nowMs)) {
-        expiredTokenIds.add(matchedById.id);
-        input.steps.push({
-          name: 'zero-trust-access-service-token-expired',
-          status: 'warning',
-          message: `The service token ${matchedById.id} ran out on ${matchedById.expiresAt}, so another one is used now.`,
-          resourceId: matchedById.id,
-        });
-      } else {
-        serviceToken = matchedById;
-      }
-    }
-  }
-
-  if (!serviceToken) {
-    const namedTokens = listedServiceTokens.filter(
-      (st) => !lostTokens.includes(st) && (st.name === ACCESS_SERVICE_TOKEN_NAME || st.name.startsWith(`${ACCESS_SERVICE_TOKEN_NAME} (`)),
-    );
-    for (const st of namedTokens) {
-      if (isAccessServiceTokenExpired(st, nowMs) && !expiredTokenIds.has(st.id)) {
-        expiredTokenIds.add(st.id);
-        input.steps.push({
-          name: 'zero-trust-access-service-token-expired',
-          status: 'warning',
-          message: `The service token "${st.name}" ran out on ${st.expiresAt} and is not used.`,
-          resourceId: st.id,
-        });
-      }
-    }
-    serviceToken = namedTokens.find((st) => !isAccessServiceTokenExpired(st, nowMs));
+  const matchedById = configuredServiceTokenId ? listedServiceTokens.find((st) => st.id === configuredServiceTokenId) : undefined;
+  if (matchedById && isAccessServiceTokenExpired(matchedById, nowMs)) {
+    input.steps.push({
+      name: 'zero-trust-access-service-token-expired',
+      status: 'warning',
+      message: `The service token ${matchedById.id} ran out on ${matchedById.expiresAt}, so another one is used now.`,
+      resourceId: matchedById.id,
+    });
+  } else if (matchedById && !(input.isServiceTokenFound && isSharedServiceToken(matchedById))) {
+    serviceToken = matchedById;
   }
 
   let credentials: CloudflareAccessCredentials | undefined;
   let serviceTokenCreated = false;
   if (!serviceToken) {
-    const desiredName = freeKeyName(ACCESS_SERVICE_TOKEN_NAME, listedServiceTokens.map((st) => st.name), nowMs);
+    const desiredName = freeKeyName(`GoodVibes on ${input.computer}`, listedServiceTokens.map((st) => st.name), nowMs);
     const createdSt = await noting(begun, { kind: 'service-token', name: desiredName }, () => makeKey({
       what: `service token ${desiredName}`,
       make: () => client.createAccessServiceToken(input.accountId, { name: desiredName, duration: '8760h' }),
@@ -1223,8 +1244,8 @@ export async function ensureAccess(
   const isNewNote = !prefetchedApp && begun?.add({ kind: 'access-app', name: normalizedDomain }) === true;
   const ensured = await accessMgr.ensureManagedApp(input.accountId, {
     domain: daemonHostname,
-    appId: explicitAppId || undefined,
-    appName: ACCESS_APP_NAME,
+    appId: typedAppId || (isKeptHere ? kept?.id : undefined),
+    appName: (isOwnHere && kept?.name) || ACCESS_APP_NAME,
     policies: desiredPolicies,
     ownPolicyIds: input.ownPolicyIds,
     // What this call says nothing about stays. An empty list says: nobody anymore.
@@ -1233,6 +1254,7 @@ export async function ensureAccess(
         ? input.allowedEmails !== undefined || input.allowedDomains !== undefined
         : input.policies !== undefined,
     prefetchedApp,
+    earlier,
     ...(rollback
       ? {
           onAppCreated: (app: CloudflareAccessAppRecord) => {

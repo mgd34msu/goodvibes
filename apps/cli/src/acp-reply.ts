@@ -3,7 +3,8 @@ import { resolve } from 'node:path';
 import { parseDiffLines, type ApprovalChange, type ApprovalRecord, type EventEnvelope, type SessionEvent } from '@goodvibes/contracts';
 import { ANSWER_BEGINS_ANEW, GivenText, type GivenPiece } from '@goodvibes/contracts/partial-answer-text';
 import type { TurnOutcome } from '@goodvibes/contracts/chunked-rpc';
-import type { AcpHostFileChange, AcpHostTurnHandler, AcpPromptOutcome } from '@goodvibes/driver-acp';
+import { PERMISSION_OPTIONS, type AcpHostFileChange, type AcpHostTurnHandler, type AcpPromptOutcome } from '@goodvibes/driver-acp';
+import { acpToolKind } from './acp-tool-kinds.ts';
 import { folderOfSession } from './session-folder.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
 
@@ -17,11 +18,21 @@ export interface AcpEditor {
   readonly extra?: RunPrompt[4];
 }
 
+const ONCE_ONLINE = 'allow-once-online';
+/** The answers for a command that runs without the network. The first one is what an editor takes that answers by itself. */
+const OFFLINE_OPTIONS = PERMISSION_OPTIONS.flatMap((option) => (option.kind !== 'allow_once' ? [option] : [
+  { ...option, name: 'Allow once, without the network' },
+  { optionId: ONCE_ONLINE, name: 'Allow once, with the network', kind: option.kind },
+]));
+
 /** How long the reply has to end by itself once GoodVibes was told to stop it. */
 const STOPS_WITHIN_MS = 1500;
 const LOST = 'The connection to GoodVibes was lost during this reply.';
 const WAITS_FOR_CONNECTION = '\n\nThere is no connection to GoodVibes. This goes on once it is back.\n\n';
 const CUT_OFF = 'GoodVibes was restarted during this reply, and the reply does not go on by itself. Send a message and the agent goes on.';
+
+const notShownText = (question: string): string =>
+  `\n\nYour editor could not show this question: ${question}\nAnswer it in the web app or the terminal app, and the agent goes on.\n\n`;
 
 /** What a change takes out and puts in, place by place, as an editor shows it. */
 function changedTexts({ text, path }: ApprovalChange, cwd: string): AcpHostFileChange[] {
@@ -68,7 +79,8 @@ export class AcpReply {
   private isCancelled = false;
   /** The queued message or the turn that GoodVibes was told to stop. */
   private stopped: string | undefined;
-  private readonly cardsAsked = new Set<string>();
+  /** By card, what takes the question about it back from the editor. */
+  private readonly cardsAsked = new Map<string, AbortController>();
   private cards: readonly ApprovalRecord[] = [];
   private isAway = false;
   /** The tool calls the editor shows as running, with their titles. */
@@ -144,6 +156,7 @@ export class AcpReply {
 
   private answer(outcome: Outcome): void {
     this.isAnswered = true;
+    this.takeQuestionsBack();
     this.answered.resolve(outcome);
   }
 
@@ -163,6 +176,7 @@ export class AcpReply {
 
   private fail(err: unknown): void {
     this.isAnswered = true;
+    this.takeQuestionsBack();
     this.answered.reject(isNotReached(err) ? new Error(LOST, { cause: err }) : err);
     this.close();
   }
@@ -213,6 +227,8 @@ export class AcpReply {
       // The answer comes once the connection is back, and whatever happened until then is in it.
       this.ask();
     }
+    // Answered elsewhere, or over with what asked.
+    if (!this.isAway) this.takeQuestionsBack(approvals);
     if (approvals === this.cards) return;
     this.cards = approvals;
     this.askOpenCards();
@@ -308,7 +324,7 @@ export class AcpReply {
       case 'turn.tool_call':
         if (this.isAnswered) return;
         this.running.set(event.tool.callId, event.tool.label);
-        editor.onToolUpdate?.({ callId: event.tool.callId, title: event.tool.label, kind: event.tool.toolName, status: 'in_progress', isStart: true });
+        editor.onToolUpdate?.({ callId: event.tool.callId, title: event.tool.label, kind: acpToolKind(event.tool.toolName), status: 'in_progress', isStart: true });
         return;
       case 'turn.tool_result':
         if (this.isAnswered) return;
@@ -367,14 +383,31 @@ export class AcpReply {
     if (this.held || this.isQueued || this.turnId === undefined || this.isAnswered) return;
     for (const card of this.cards) {
       if (card.status !== 'pending' || this.cardsAsked.has(card.id) || !this.isOwn(card)) continue;
-      this.cardsAsked.add(card.id);
-      void this.askEditor(card).catch(() => {});
+      const takenBack = new AbortController();
+      this.cardsAsked.set(card.id, takenBack);
+      void this.askEditor(card, takenBack.signal).catch((err: unknown) => {
+        // The answer didn't get through. A card that is still open once the connection is back is asked about again.
+        if (isNotReached(err)) this.cardsAsked.delete(card.id);
+      });
     }
   }
 
-  private async askEditor(card: ApprovalRecord): Promise<void> {
+  /** The editor needs no answer any more to the questions about cards that are not in `open`. */
+  private takeQuestionsBack(open: readonly ApprovalRecord[] = []): void {
+    for (const [cardId, takenBack] of this.cardsAsked) {
+      if (open.some(({ id }) => id === cardId)) continue;
+      this.cardsAsked.delete(cardId);
+      takenBack.abort();
+    }
+  }
+
+  /** The card stays open when nobody answers it in the editor: until it is answered elsewhere, or the reply is stopped. */
+  private async askEditor(card: ApprovalRecord, signal: AbortSignal): Promise<void> {
     const requestPermission = this.editor.extra?.requestPermission;
-    const asked = { sessionId: this.sessionId, toolCallId: card.callId, title: card.summary };
+    const asked = { sessionId: this.sessionId, toolCallId: card.callId, title: card.summary, signal };
+    const tellNotShown = (): void => {
+      if (!signal.aborted) this.editor.extra?.onThinkingDelta?.(notShownText(card.summary));
+    };
     if (card.questions?.length) {
       // An editor can only offer one choice out of a list: a single question without typed text.
       const question = card.questions.length === 1 ? card.questions[0] : undefined;
@@ -386,6 +419,10 @@ export class AcpReply {
             options: choices.map(({ label }, i) => ({ optionId: `choice-${i}`, name: label, kind: 'allow_once' })),
           })
         : undefined;
+      if (choices.length > 0 && !picked) {
+        tellNotShown();
+        return;
+      }
       const position = choices.findIndex((_, i) => picked?.optionId === `choice-${i}`);
       await this.client.call('approval.resolve', {
         approvalId: card.id,
@@ -395,22 +432,27 @@ export class AcpReply {
       });
       return;
     }
-    const kind = card.riskClass === 'exec' || card.riskClass === 'admin'
-      ? 'execute'
-      : card.riskClass === 'write' ? 'edit' : card.riskClass === 'network' ? 'fetch' : 'read';
+    const isRun = card.riskClass === 'exec' || card.riskClass === 'admin';
+    const known = acpToolKind(card.toolName);
     // Only a command goes out as one; a card GoodVibes judges names no kind.
-    const isCommand = card.detailKind === 'command' || (!card.detailKind && kind === 'execute');
+    const isCommand = card.detailKind === 'command' || (!card.detailKind && isRun);
     const decision = await requestPermission?.({
       ...asked,
-      kind,
+      kind: known !== 'other' ? known : isRun ? 'execute' : card.riskClass === 'write' ? 'edit' : card.riskClass === 'network' ? 'fetch' : 'read',
       ...(card.detail ? { rawInput: isCommand ? { command: card.detail } : { detail: card.detail } } : {}),
       ...(card.change ? { changes: changedTexts(card.change, folderOfSession(this.client, card.sessionId, process.cwd())) } : {}),
       scopes: approvalChoices(card),
-    }) ?? { approved: false, scope: 'once' as const };
+      ...(card.networkIsolated ? { options: OFFLINE_OPTIONS } : {}),
+    });
+    if (!decision) {
+      tellNotShown();
+      return;
+    }
     await this.client.call('approval.resolve', {
       approvalId: card.id,
       approved: decision.approved,
       scope: decision.scope,
+      ...(decision.approved && decision.optionId === ONCE_ONLINE ? { allowNetworkOnce: true } : {}),
       ...(decision.approved ? { reason: 'Approved via ACP client' } : {}),
     });
   }

@@ -74,6 +74,13 @@ function lettersBetween(a: string, b: string): number {
   return row[b.length]!;
 }
 
+/** The only setting with a word like the last one of this name, such as `autonomy.level` for `permissions.autonmy`. */
+function withWordLike(typed: string): string | undefined {
+  const word = typed.slice(typed.lastIndexOf('.') + 1);
+  const names = [...KNOWN].filter((name) => name.toLowerCase().split('.').some((other) => lettersBetween(word, other) <= word.length / 4));
+  return names.length === 1 ? names[0] : undefined;
+}
+
 /** Why there is no such setting, with the name that was probably meant; undefined when there is one. */
 export function whyUnknownSetting(key: string): string | undefined {
   if (KNOWN.has(key) || (ITS_OWN.test(key) && !key.startsWith('plugins.catalog.'))) return undefined;
@@ -81,6 +88,7 @@ export function whyUnknownSetting(key: string): string | undefined {
   const [nearest] = [...KNOWN]
     .map((name) => ({ name, letters: lettersBetween(typed, name.toLowerCase()) }))
     .sort((a, b) => a.letters - b.letters);
-  const isMeant = nearest && nearest.letters <= Math.max(2, Math.floor(typed.length / 3));
-  return `GoodVibes has no setting named "${key}".${isMeant ? ` Did you mean "${nearest.name}"?` : ''}`;
+  const isNear = nearest && nearest.letters <= Math.max(2, Math.floor(typed.length / 3));
+  const meant = withWordLike(typed) ?? (isNear ? nearest.name : undefined);
+  return `GoodVibes has no setting named "${key}".${meant ? ` Did you mean "${meant}"?` : ''}`;
 }

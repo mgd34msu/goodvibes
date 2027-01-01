@@ -638,7 +638,6 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       }
 
       let mainFile: string | undefined;
-      let manifestName: string | undefined;
       if (installed) {
         const manifestPath = join(installed.installDir, 'manifest.json');
         if (existsSync(manifestPath)) {
@@ -654,10 +653,9 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
           if (!validated.ok) {
             throw new Error(`Invalid manifest.json for "${installed.id}": ${validated.errors.join('; ')}`);
           }
-          manifestName = validated.manifest.name;
-          if (manifestName !== installed.id) {
+          if (validated.manifest.name !== installed.id) {
             throw new Error(
-              `Refused setting trust for "${installed.id}": manifest.json name "${manifestName}" does not match bundle id.`,
+              `Refused setting trust for "${installed.id}": manifest.json name "${validated.manifest.name}" does not match bundle id.`,
             );
           }
           mainFile = validated.manifest.main;
@@ -676,11 +674,6 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
         if (p.publicKeyPem) {
           if (!installed) {
             throw new Error(`Cannot verify signature: bundle "${p.id}" is not installed.`);
-          }
-          if (manifestName !== installed.id) {
-            throw new Error(
-              `Refused granting "trusted" to "${installed.id}": valid manifest.json with name "${installed.id}" is required for signed-manifest trust.`,
-            );
           }
           const sigRes = await doInSteps(signatureInSteps(installed.installDir, p.publicKeyPem, { requireCodeDigests: true }));
           if (!sigRes.valid || !sigRes.aggregateDigest) {

@@ -36,6 +36,7 @@ import {
   type PinnedBundleSource,
   planBundleActivation,
   pluginLogFile,
+  type PluginManifest,
   PLUGIN_NAME_RE,
   PluginTrustStore,
   type PluginTrustTier,
@@ -1392,6 +1393,7 @@ export async function handlePluginSubcommand(input: {
           const checks: Record<string, unknown> = {};
           const errors: string[] = [];
           let foundAny = false;
+          let isPack = false;
 
           if (existsSync(bundleFile)) {
             foundAny = true;
@@ -1401,6 +1403,7 @@ export async function handlePluginSubcommand(input: {
               errors.push(...bRes.errors.map((e) => `goodvibes-bundle.json: ${e}`));
             } else {
               checks['bundleManifest'] = bRes.manifest;
+              isPack = bRes.manifest.kind !== 'plugin';
             }
           }
           if (existsSync(pluginFile)) {
@@ -1413,9 +1416,10 @@ export async function handlePluginSubcommand(input: {
               checks['pluginManifest'] = pRes.manifest;
               const mainEntry = pRes.manifest.main ?? 'index.js';
               const entryAbs = resolve(absTarget, mainEntry);
-              if (!existsSync(entryAbs)) {
+              // The manifest.json of a pack only holds its signature.
+              if (!isPack && !existsSync(entryAbs)) {
                 errors.push(`manifest.json: entrypoint "${mainEntry}" does not exist`);
-              } else {
+              } else if (!isPack) {
                 const dryRun = await validatePluginDirectoryBundleAndLimits(absTarget, mainEntry);
                 checks['snapshot'] = {
                   fileCount: Object.keys(dryRun.snapshot.files).length,
@@ -1490,19 +1494,35 @@ export async function handlePluginSubcommand(input: {
     try {
       const absDir = resolve(cwd, dir);
       const manifestPath = join(absDir, 'manifest.json');
+      const bundlePath = join(absDir, 'goodvibes-bundle.json');
+      let own: PluginManifest | undefined;
       if (existsSync(manifestPath)) {
         const rawPlugin = JSON.parse(readRegularFileBounded(manifestPath, MAX_MANIFEST_BYTES)) as Record<string, unknown>;
         const pRes = validatePluginManifest(rawPlugin);
         if (!pRes.ok) {
           return emitError(`Signing refused: invalid manifest.json (${pRes.errors.join('; ')})`, 1, 'sign_failed');
         }
-        await validatePluginDirectoryBundleAndLimits(absDir, pRes.manifest.main ?? 'index.js');
+        own = pRes.manifest;
       }
+      let bundle: BundleManifestV1 | undefined;
+      if (existsSync(bundlePath)) {
+        const bRes = validateBundleManifest(JSON.parse(readRegularFileBounded(bundlePath, MAX_MANIFEST_BYTES)));
+        if (bRes.ok) bundle = bRes.manifest;
+        else if (!own) return emitError(`Signing refused: invalid goodvibes-bundle.json (${bRes.errors.join('; ')})`, 1, 'sign_failed');
+      }
+      const isPack = bundle !== undefined && bundle.kind !== 'plugin';
+      if (!own && !isPack) {
+        return emitError(`Nothing was signed. There is no manifest.json in ${absDir}.`, 1, 'not_found');
+      }
+      if (own && !isPack) await validatePluginDirectoryBundleAndLimits(absDir, own.main ?? 'index.js');
       const privateKeyPem = readRegularFileBounded(resolve(cwd, keyPath), MAX_KEY_FILE_BYTES);
-      const res = signPluginManifest(absDir, privateKeyPem);
+      // The signature stands in manifest.json. Packs have none of their own, so theirs follows goodvibes-bundle.json.
+      const res = bundle && isPack
+        ? signPluginManifest(absDir, privateKeyPem, { description: bundle.description, ...own, name: bundle.id, version: bundle.version })
+        : signPluginManifest(absDir, privateKeyPem);
       emit(
         { ok: true, name: res.manifest.name, aggregateDigest: res.aggregateDigest, codeDigestCount: Object.keys(res.manifest.codeDigests ?? {}).length },
-        `Signed plugin "${sanitizeDisplayText(res.manifest.name)}" (${Object.keys(res.manifest.codeDigests ?? {}).length} files hashed, digest=${sanitizeDisplayText(res.aggregateDigest.slice(0, 19))}).\n`,
+        `Signed ${bundle?.kind ?? 'plugin'} "${sanitizeDisplayText(res.manifest.name)}" (${Object.keys(res.manifest.codeDigests ?? {}).length} files hashed, digest=${sanitizeDisplayText(res.aggregateDigest.slice(0, 19))}).\n`,
       );
       return 0;
     } catch (err) {
@@ -1727,13 +1747,6 @@ export async function handlePluginSubcommand(input: {
       if (pubKeyFlag) {
         if (!pluginDir) {
           return emitError('With --pubkey, give the folder of the plugin too: --dir <folder>', 2, 'usage_error');
-        }
-        if (manifestName !== bareId) {
-          return emitError(
-            `${notSet} For its signature to count, ${pluginDir} has to hold a manifest.json with the name "${bareId}".`,
-            1,
-            'manifest_name_mismatch',
-          );
         }
         try {
           const pubPem = readRegularFileBounded(resolve(cwd, pubKeyFlag), MAX_KEY_FILE_BYTES);

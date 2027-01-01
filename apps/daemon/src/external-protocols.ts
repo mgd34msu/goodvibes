@@ -1423,6 +1423,17 @@ export class ExternalProtocolsHandler {
   // A2A `GET /.well-known/agent.json` & `POST /a2a`
   // -------------------------------------------------------------------------
 
+  /** The newest messages of a chat, as many as a program asks for, or none at all when it doesn't. */
+  private historyOf(sessionId: string, asked: unknown): readonly MessageRecord[] | undefined {
+    if (typeof asked !== 'number' || !(asked >= 0)) return undefined;
+    // Also of those with the role of the user, some are by GoodVibes or an outside program.
+    const isSaid = ({ role, content, deliveryState, happened, ownTurn, isSummary }: MessageRecord): boolean =>
+      role !== 'system' && !happened && !ownTurn && !isSummary && deliveryState !== 'streaming' && content.trim() !== '';
+    let left = Math.floor(asked);
+    if (left === 0) return [];
+    return this.daemon.sink.newestMessages(sessionId, (message) => isSaid(message) && (left -= 1) === 0).filter(isSaid);
+  }
+
   handleAgentCard(
     req: Request,
     _httpCtx: HttpRequestContext,
@@ -1444,7 +1455,8 @@ export class ExternalProtocolsHandler {
       capabilities: {
         streaming: true,
         pushNotifications: false,
-        stateTransitionHistory: true,
+        // A task has the messages of its chat, and no list of the states it was in.
+        stateTransitionHistory: false,
       },
       authentication: {
         schemes: ['bearer'],
@@ -1526,6 +1538,7 @@ export class ExternalProtocolsHandler {
       const safeOut = status === 'completed' || status === 'failed' || status === 'canceled'
         ? this.taskText({ status, content: output ?? '', error }, livePrincipal)
         : undefined;
+      const history = this.historyOf(task.sessionId, params['historyLength']);
       return helpers.withCors(
         Response.json(
           {
@@ -1541,6 +1554,13 @@ export class ExternalProtocolsHandler {
                   ? { message: { role: 'agent', parts: [{ type: 'text', text: safeOut }] } }
                   : {}),
               },
+              ...(safeOut !== undefined ? { artifacts: [{ parts: [{ type: 'text', text: safeOut }] }] } : {}),
+              ...(history ? {
+                history: history.map(({ role, content }) => ({
+                  role: role === 'user' ? 'user' : 'agent',
+                  parts: [{ type: 'text', text: this.textFor(livePrincipal, content) }],
+                })),
+              } : {}),
             },
           },
           { status: 200, headers: { 'cache-control': 'no-store' } },

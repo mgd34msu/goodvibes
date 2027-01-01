@@ -314,6 +314,7 @@ export class GitFolderCopy {
     return `if [ "$gv_common" -ef ${quoted(this.real)} ]; then
   gv_copy=${quoted(this.folder)}
   gv_settings=${quoted(settings)}
+  gv_to_place=${quoted(this.toPlace())}
 ${steps}${this.files ? `  gv_files=${quoted(folderOfGitFolder(this.real) ?? '')}
   gv_bare=${/^(?:true|yes|on|1)$/i.test(coreSetting(this.real, 'bare') ?? '') ? '1' : ''}
   gv_is_change "$@" || {
@@ -323,6 +324,13 @@ ${steps}${this.files ? `  gv_files=${quoted(folderOfGitFolder(this.real) ?? '')}
 ` : ''}${this.told.map(([key, value]) => `  gv_tell ${quoted(key)} ${quoted(value)}\n`).join('')}${this.hooksPath === null ? '' : `  # Not where the command or another worktree says that they are elsewhere.
   ! gv_says ${[this.real, join(this.real, 'config'), this.hooksPath, hasSeparateSettings(this.real) ? '1' : ''].map(quoted).join(' ')} || gv_tell core.hooksPath ${quoted(this.hooks)}
 `}fi`;
+  }
+
+  /** For `sed`: Git takes the folder it works in for the place of the main worktree, and this names the real one (see `SAY_PLACE`). */
+  private toPlace(): string {
+    const place = inPlace(basename(this.real) === '.git' ? dirname(this.real) : this.real);
+    const folder = inPattern(existsSync(this.folder) ? realpathSync(this.folder) : this.folder);
+    return `s/${folder}\\/${inPattern(LINKED)}/${place}/g;s/${folder}\\([^0-9/]\\)/${place}\\1/g`;
   }
 
   /** Calls the repository's own hook as Git would without us. */
@@ -510,7 +518,7 @@ const AS_CALLED = `exec \${${BY_VARIABLE}:+"$${BY_VARIABLE}"} "$gv_git" "$@"`;
 
 /**
  * With a second folder, Git names that one as the place of the main worktree. So what lists where branches are checked out runs as it
- * was called, and so does what wants to check out the branch of the main worktree (`REFUSED_TWICE`): Git says where it is then.
+ * was called, and so does what wants to check out the branch of the main worktree (`refusedTwice`): Git says where it is then.
  */
 const NAMES_PLACES = "*' -vv '* | *' -avv '* | *' -vva '* | *' -v -v '* | *worktreepath*";
 
@@ -596,21 +604,59 @@ const MAY_SET = `    case $gv_name in
         ;;
     esac`;
 
-/** A branch that is checked out in the main worktree can't be checked out in another one. */
-const REFUSED_TWICE = `case $gv_name in
-  checkout | switch | worktree)
+/**
+ * A branch that is checked out in the main worktree can't be checked out, fetched or deleted in another one. Git says where it is
+ * then. `asIs` has it look in the real folder, where it stops for the same reason. What it does with several branches at once goes on
+ * in the second one, and `SAY_PLACE` corrects what it says.
+ */
+const refusedTwice = (asIs: string): string => `gv_places=
+case $gv_name in
+  checkout | switch | worktree | rebase | fetch | branch)
+    gv_head=
     if [ ! "$gv_own" -ef "$gv_common" ] || [ "$gv_name" = worktree ]; then
-      gv_head=
       { IFS= read -r gv_head < "$gv_common/HEAD"; } 2>/dev/null
-      # Without the options of Git itself, of which -C and -c are something else.
-      gv_said=" $* "
-      case " \${gv_said#* $gv_name }" in
-        *' -'[bBcCdt]*| *' --track'* | *' --orphan'* | *' --detach'* | *' --create'* | *' --force-create'*) ;;
-        *" \${gv_head#ref: refs/heads/} "*) ${AS_CALLED} ;;
-      esac
     fi
+    case $gv_head in
+      'ref: refs/heads/'?*)
+        gv_head=\${gv_head#ref: refs/heads/}
+        # Without the options of Git itself, of which -C and -c are something else.
+        gv_said=" $* "
+        gv_said=" \${gv_said#* $gv_name }"
+        gv_before=
+        case $gv_said in *" $gv_head ") gv_before="\${gv_said%"$gv_head "}" ;; esac
+        case $gv_name:$gv_said in
+          branch:*" $gv_head "*) gv_places=1 ;;
+          fetch:*' -u '* | fetch:*' --update-head-ok '*) ;;
+          fetch:*":$gv_head "* | fetch:*":refs/heads/$gv_head "*) ${asIs} ;;
+        esac
+        case $gv_name:$gv_before in
+          *:) ;;
+          worktree:*' -'[bBdf]* | worktree:*' --orphan'* | worktree:*' --detach'* | worktree:*' --force'*) ;;
+          worktree:' add '*) ${asIs} ;;
+          # Only with one that is to be checked out before.
+          rebase:' -'* | rebase:' ' | rebase:' '*' '*' '*) ;;
+          rebase:*) ${asIs} ;;
+          # With any other word before or behind it, it isn't what is to be checked out.
+          checkout:*' '[!-]* | switch:*' '[!-]* | checkout:*' -- '*) ;;
+          *:*' -'[bcdtp]* | *:*' --create'* | *:*' --detach'* | *:*' --track'* | *:*' --orphan'* | *:*' --patch'* | *:*' --ignore-other'*) ;;
+          checkout:* | switch:*) ${asIs} ;;
+        esac
+        ;;
+    esac
     ;;
 esac`;
+
+/** For a path in a pattern of `sed`, and for one that takes the place of something. */
+const inPattern = (path: string): string => path.replace(/[\\.*[\]^$/]/g, '\\$&');
+const inPlace = (path: string): string => path.replace(/[\\&/]/g, '\\$&');
+
+/** What `git branch` says is wrong with the branch of the main worktree names where that one is, and not the second folder. */
+const SAY_PLACE = `if [ -n "$gv_places" ] && command -v sed >/dev/null 2>&1; then
+  exec 4>&1 5>&2
+  gv_code=$({ { ${AS_CALLED.slice('exec '.length)} 2>&1 >&4 3>&- 4>&- 5>&-; echo "$?" >&3; } | sed "$gv_to_place" >&5 3>&- 4>&-; } 3>&1)
+  exit "$gv_code"
+fi
+`;
 
 /** These change nothing in the folder of a repository, except for objects. */
 const READS = [
@@ -664,6 +710,7 @@ case $gv_name in
   worktree) case " $* " in *' add '*) gv_how=common ;; *) gv_how=real ;; esac ;;
   remote) case " $* " in *' update '* | *' prune '*) ;; *) gv_how=reads ;; esac ;;
   stash) case " $* " in *' stash list '* | *' stash show '*) gv_how=reads ;; esac ;;
+  branch) case " $* " in ${NAMES_PLACES}) gv_how=reads ;; esac ;;
   reflog) case " $* " in *' --all '*) gv_how=real ;; *' expire '* | *' delete '* | *' drop '*) ;; *) gv_how=reads ;; esac ;;
   maintenance) case " $* " in *' run '*) gv_how=real ;; *) ${AS_CALLED} ;; esac ;;
 esac`;
@@ -989,7 +1036,7 @@ if [ -f "$gv_own/commondir" ]; then
     *) gv_common=$gv_own/$gv_common ;;
   esac
 fi
-${isAlone ? `\n${IS_CHANGE}` : REFUSED_TWICE}
+${isAlone ? `${refusedTwice('gv_how=reads')}\n${IS_CHANGE}` : refusedTwice(AS_CALLED)}
 gv_copy=
 ${copies.map((copy, i) => copy.toShell(settings[i] ?? person, steps?.toShell(copy.real) ?? '')).join('\n')}
 ${later === undefined ? '' : askForLater(own, dir, later, vars, isAlone)}[ -n "$gv_copy" ] || ${AS_CALLED}
@@ -998,7 +1045,7 @@ case \${GIT_CONFIG_GLOBAL-} in ${quoted(person)} | ${quoted(join(own, WITH_HOOKS
 ${isAlone ? `# GoodVibes has to know about each one that changes something.
 [ "$gv_how" = reads ] || export ${assigned(vars)}
 ${runAlone(join(own, OUTSIDE))}` : NAME_COMMON}
-${AS_CALLED}
+${SAY_PLACE}${AS_CALLED}
 `;
 }
 

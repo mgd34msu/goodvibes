@@ -144,6 +144,15 @@ export function settingValue(key: string, given: unknown): unknown {
   return value;
 }
 
+/**
+ * What is stored already, or comes from another machine, as `settingValue` would keep it. Up to 4.7.1 a word such as "off"
+ * was stored as it was typed, and counted for nothing. What the setting doesn't understand stays as it is.
+ */
+export function valueInItsKind(key: string, stored: unknown): unknown {
+  const value = stored === null ? undefined : KNOWN.get(key)?.read(stored);
+  return value === undefined ? stored : value;
+}
+
 /** Why there is no such setting, with the name that was probably meant; undefined when there is one. */
 export function whyUnknownSetting(key: string): string | undefined {
   if (KNOWN.has(key) || (ITS_OWN.test(key) && !key.startsWith('plugins.catalog.'))) return undefined;

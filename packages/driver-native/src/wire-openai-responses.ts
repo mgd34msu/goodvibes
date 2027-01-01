@@ -9,6 +9,7 @@ import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './pr
 import { ProviderHttpError, withRetry } from './retry.ts';
 import type { AskedLevel } from './listed-thinking.ts';
 import { LevelOfRequest } from './thinking-levels.ts';
+import { loadedIn, noteRefusalOfTools, splitTools, withoutFinder } from './tools-on-demand.ts';
 import { isWishRefused, SentSampling, shorter, wishFor } from './wished-fields.ts';
 import { requestInit, setCopilotHeaders, type OpenAiOptions } from './wire-openai-chat.ts';
 import {
@@ -52,12 +53,27 @@ export interface ResponsesOptions extends OpenAiOptions {
   readonly isOnlyRead?: boolean | undefined;
 }
 
-/** The conversation as `/responses` takes it, without the instructions. */
-function inputOf(messages: readonly WireMessage[], from: string, isWithoutThinking: boolean): Array<Record<string, unknown>> {
+const responsesTool = (tool: CoreToolDefinition): Record<string, unknown> => ({
+  type: 'function',
+  name: tool.name,
+  description: tool.description,
+  parameters: getToolJsonSchema(tool),
+  // Left out, this API makes every optional field required and the model invents values for them.
+  strict: false,
+});
+
+/** The conversation as `/responses` takes it, without the instructions. The tools of `onDemand` stand where they were loaded. */
+function inputOf(messages: readonly WireMessage[], from: string, isWithoutThinking: boolean, onDemand: readonly CoreToolDefinition[]): Array<Record<string, unknown>> {
+  const loaded = loadedIn(messages, onDemand);
   const refusedUpTo = isWithoutThinking ? messages.length : messages.findLastIndex((m) => m.isEarlierThinkingRefused);
   const inputItems: Array<Record<string, unknown>> = [];
   let pendingRespVision: Array<Record<string, unknown>> = [];
+  let pendingTools: CoreToolDefinition[] = [];
   const flushRespVision = (): void => {
+    if (pendingTools.length > 0) {
+      inputItems.push({ type: 'additional_tools', role: 'developer', tools: pendingTools.map(responsesTool) });
+      pendingTools = [];
+    }
     if (pendingRespVision.length > 0) {
       inputItems.push({ role: 'user', content: pendingRespVision });
       pendingRespVision = [];
@@ -67,6 +83,7 @@ function inputOf(messages: readonly WireMessage[], from: string, isWithoutThinki
     if (m.role === 'system') continue;
     if (m.role === 'tool') {
       inputItems.push({ type: 'function_call_output', call_id: m.toolCallId ?? 'call', output: m.content });
+      pendingTools.push(...loaded.get(m) ?? []);
       if (m.parts?.length) {
         pendingRespVision.push({ type: 'input_text', text: `[Visual content from ${m.toolName ?? 'tool'}]` }, ...m.parts.map(responsesPart));
       }
@@ -129,13 +146,15 @@ export async function callOpenAiResponses(
   const instructions = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n').trim();
   const cacheKey = isSubscription ? options.sessionId : instructions && computeStablePromptCacheKey(options.providerId ?? endpoint.kind, bareModel, instructions);
   const from = serviceMark(endpoint.baseUrl);
+  let offered = splitTools(tools);
+  const toolsField = (): { readonly tools?: unknown[] } => (offered.atOnce.length > 0 ? { tools: offered.atOnce.map(responsesTool) } : {});
   /**
    * The instructions go in front of the conversation. In the field of their own OpenAI's newer models read them after it,
    * and they cost their full price with each request.
    */
   const inputWith = (isWithoutThinking: boolean): unknown[] => [
     ...(instructions ? [{ role: hasHeaderCaseInsensitive(headers, 'editor-version') ? 'system' : 'developer', content: instructions }] : []),
-    ...inputOf(messages, from, isWithoutThinking),
+    ...inputOf(messages, from, isWithoutThinking, offered.onDemand),
   ];
   let isWithoutThinking = options.isWithoutThinking === true;
   const bodyObj: Record<string, unknown> = {
@@ -147,18 +166,7 @@ export async function callOpenAiResponses(
     parallel_tool_calls: true,
     ...(!options.noCacheWrite && cacheKey ? { prompt_cache_key: cacheKey } : {}),
     ...(options.isOnlyRead ? { prompt_cache_options: { prewarm: true } } : {}),
-    ...(tools.length > 0
-      ? {
-          tools: tools.map((t) => ({
-            type: 'function',
-            name: t.name,
-            description: t.description,
-            parameters: getToolJsonSchema(t),
-            // Left out, this API makes every optional field required and the model invents values for them.
-            strict: false,
-          })),
-        }
-      : {}),
+    ...toolsField(),
   };
 
   const allSecrets = collectEndpointSecrets(endpoint, secretValues);
@@ -178,7 +186,7 @@ export async function callOpenAiResponses(
   };
   const putInstructions = (): void => {
     bodyObj['instructions'] = instructions || 'You are a helpful assistant.';
-    bodyObj['input'] = inputOf(messages, from, isWithoutThinking);
+    bodyObj['input'] = inputOf(messages, from, isWithoutThinking, offered.onDemand);
   };
   putLevel();
   if (isRefused('without instructions')) putInstructions();
@@ -192,12 +200,20 @@ export async function callOpenAiResponses(
       REFUSED.add(`${asked} ${part}`);
       return true;
     };
+    const putInput = (): true => {
+      if (bodyObj['instructions'] === undefined) bodyObj['input'] = inputWith(isWithoutThinking);
+      else putInstructions();
+      return true;
+    };
+    if (offered.onDemand.length > 0 && noteRefusalOfTools(refusal, endpoint.baseUrl, model)) {
+      offered = splitTools(withoutFinder(tools));
+      Object.assign(bodyObj, toolsField());
+      return putInput();
+    }
     if (!isWithoutThinking && isKeptRefused(refusal, messages)) {
       options.onThinkingRefused?.();
       isWithoutThinking = true;
-      if (bodyObj['instructions'] === undefined) bodyObj['input'] = inputWith(true);
-      else putInstructions();
-      return true;
+      return putInput();
     }
     if (isWishRefused(refusal, asked, 'max_output_tokens', wishedLongest)) {
       wishedLongest = undefined;

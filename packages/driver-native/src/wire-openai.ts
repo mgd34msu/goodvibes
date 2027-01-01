@@ -6,6 +6,7 @@ import { ProviderHttpError } from './retry.ts';
 import { forgetTakenLevels, levelFor, noteOnLevel } from './thinking-levels.ts';
 import { callOpenAiCompatible, forgetStreamOptions } from './wire-openai-chat.ts';
 import { callOpenAiResponses, forgetRefusedParts, type ResponsesOptions } from './wire-openai-responses.ts';
+import { forgetRefusalsOfTools, withoutFinder } from './tools-on-demand.ts';
 import { stripProviderPrefix, type ParsedLlmResponse } from './wire-shared.ts';
 import { forgetRefusedWishes } from './wished-fields.ts';
 
@@ -33,6 +34,7 @@ export function forgetRefusals(): void {
   forgetStreamOptions();
   forgetRefusedParts();
   forgetRefusedWishes();
+  forgetRefusalsOfTools();
 }
 
 const HAS_NO_SUCH_ADDRESS: ReadonlySet<number> = new Set([403, 404, 405, 410, 501]);
@@ -66,7 +68,7 @@ export async function callOpenAi(
     };
     const all = { ...options, isLevelUnsure: !thinking, onTaken, isAskedElsewhere: (refusal: unknown): boolean => !isOnlyWay && isSentTo(otherWay(way), refusal) };
     return (way === 'responses' ? callOpenAiResponses : callOpenAiCompatible)(
-      endpoint, model, messages, tools, callbacks, signal, fetchImpl, first, retryOpts, all, secretValues,
+      endpoint, model, messages, way === 'responses' ? tools : withoutFinder(tools), callbacks, signal, fetchImpl, first, retryOpts, all, secretValues,
     );
   };
   // Only there a request can be read without an answer.

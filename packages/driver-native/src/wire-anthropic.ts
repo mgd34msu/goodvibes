@@ -21,6 +21,7 @@ import { endOfAnswer } from './answer-end.ts';
 import { budgetFor, isLevelRefused, nearestLevel, NO_THINKING, type AskedLevel, type ListedThinking, type ThinkingLevel } from './listed-thinking.ts';
 import { brokenOffAnswer, providerName, refusedInProject, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
+import { loadedIn, noteRefusalOfTools, splitTools, withoutFinder } from './tools-on-demand.ts';
 import { SentSampling, shorter, type WishedFields } from './wished-fields.ts';
 import {
   asRecord,
@@ -362,10 +363,14 @@ function anthropicPart(part: WirePart): Record<string, unknown> {
     : { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: part.dataBase64 } };
 }
 
-/** The conversation in Anthropic's form, without the `leftOut` oldest blocks of thinking. `thinking` has the others, in their order. */
+/**
+ * The conversation in Anthropic's form, without the `leftOut` oldest blocks of thinking. `thinking` has the others, in their order.
+ * `loaded` has the tools that come into it with an answer of `find_tools`.
+ */
 function anthropicTurns(
   messages: readonly WireMessage[],
   leftOut: number,
+  loaded: ReadonlyMap<WireMessage, readonly CoreToolDefinition[]>,
 ): { readonly wireMessages: AnthropicTurn[]; readonly thinking: ReadonlyMap<object, ThinkingBlockRecord> } {
   const wireMessages: AnthropicTurn[] = [];
   const thinking = new Map<object, ThinkingBlockRecord>();
@@ -374,9 +379,10 @@ function anthropicTurns(
     if (m.role === 'system') continue;
     if (m.role === 'tool') {
       const toolContent: string | Array<Record<string, unknown>> =
-        m.parts?.length
+        loaded.get(m)?.map(({ name }) => ({ type: 'tool_reference', tool_name: name }))
+        ?? (m.parts?.length
           ? [...(m.content ? [{ type: 'text', text: m.content }] : []), ...m.parts.map(anthropicPart)]
-          : m.content;
+          : m.content);
       const block: Record<string, unknown> = {
         type: 'tool_result',
         tool_use_id: m.toolCallId ?? 'call',
@@ -476,12 +482,14 @@ function mostOutputSaid(error: unknown): number | undefined {
 
 /**
  * Sends a request. When it is refused because of the thinking in it, it goes out once more without any; when the model
- * takes no thinking level or only a shorter answer than the list says, once more without the level or with that length.
+ * takes no thinking level or only a shorter answer than the list says, once more without the level or with that length. Where
+ * tools can't be loaded on the way, all of them are in it from the beginning.
  */
 export async function callAnthropic(...request: Parameters<typeof askAnthropic>): Promise<ParsedLlmResponse> {
   const [endpoint, model, messages, tools, callbacks, signal, fetchImpl, effort, retryOpts, options, secrets] = request;
   const name = `${endpoint.baseUrl} ${stripProviderPrefix(model, options?.customProviderIds)}`;
   let isWithoutThinking = options?.isWithoutThinking;
+  let offered = tools;
   const { wished } = options ?? {};
   // Claude knows no temperature above 1.
   const sampling = new SentSampling(name, { ...wished, temperature: wished?.temperature && Math.min(1, wished.temperature) }, { temperature: 'temperature', topP: 'top_p' });
@@ -489,12 +497,14 @@ export async function callAnthropic(...request: Parameters<typeof askAnthropic>)
     const maxOutputTokens = Math.min(options?.maxOutputTokens ?? UNLISTED_MAX_OUTPUT, MOST_OUTPUT.get(name) ?? Number.POSITIVE_INFINITY);
     const thinking = WITHOUT_LEVEL.has(name) ? NO_THINKING : options?.thinking;
     try {
-      return await askAnthropic(endpoint, model, messages, tools, callbacks, signal, fetchImpl, effort, retryOpts,
+      return await askAnthropic(endpoint, model, messages, offered, callbacks, signal, fetchImpl, effort, retryOpts,
         { ...options, isWithoutThinking, maxOutputTokens, thinking, sampling: sampling.fields() }, secrets);
     } catch (error) {
       const most = mostOutputSaid(error);
       if (sampling.isRefused(error)) {
         // The next one goes without.
+      } else if (splitTools(offered).onDemand.length > 0 && noteRefusalOfTools(error, endpoint.baseUrl, model)) {
+        offered = withoutFinder(tools);
       } else if (isThinkingRefused(error) && !isWithoutThinking && signedBlocks(messages) > 0) {
         isWithoutThinking = true;
         options?.onThinkingRefused?.();
@@ -541,20 +551,27 @@ async function askAnthropic(
   secretValues?: readonly string[] | undefined,
 ): Promise<ParsedLlmResponse> {
   const systemText = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
-  const toolPayload: AnthropicToolWire[] = tools.map((t) => ({
+  const { atOnce, onDemand } = splitTools(tools);
+  const wireTool = (t: CoreToolDefinition): AnthropicToolWire => ({
     name: t.name,
     description: t.description,
     input_schema: getToolJsonSchema(t),
-  }));
+  });
+  const toolsAtOnce = atOnce.map(wireTool);
+  const waiting = onDemand.map((t): AnthropicToolWire => ({ ...wireTool(t), defer_loading: true }));
+  const toolPayload = [...toolsAtOnce, ...waiting];
+  const loaded = loadedIn(messages, onDemand);
+  const definitions = new Map(waiting.map((t) => [t.name, t]));
+  const readWhole = () => readRequest(systemText, toolsAtOnce, wireMessages, thinking, definitions);
   const isBound = bindsThinking(model, cacheOpts?.customProviderIds);
   let leftOut = signedBlocks(cacheOpts?.isWithoutThinking ? messages : messages.slice(0, Math.max(0, messages.findLastIndex((m) => m.isEarlierThinkingRefused))));
-  let { wireMessages, thinking } = anthropicTurns(messages, leftOut);
-  let whole = isBound && thinking.size > 0 ? readRequest(systemText, toolPayload, wireMessages, thinking) : undefined;
+  let { wireMessages, thinking } = anthropicTurns(messages, leftOut, loaded);
+  let whole = isBound && thinking.size > 0 ? readWhole() : undefined;
   while (whole && whole.stale > 0) {
     // An answer that was nothing but thinking goes with it, so what is left is read again.
     leftOut += whole.stale;
-    ({ wireMessages, thinking } = anthropicTurns(messages, leftOut));
-    whole = readRequest(systemText, toolPayload, wireMessages, thinking);
+    ({ wireMessages, thinking } = anthropicTurns(messages, leftOut, loaded));
+    whole = readWhole();
   }
 
   const modelName = stripProviderPrefix(model, cacheOpts?.customProviderIds);
@@ -589,7 +606,7 @@ async function askAnthropic(
     {
       provider: anthropicProvider,
       systemPromptTokens: Math.ceil(systemText.length / 4),
-      toolTokens: Math.ceil(JSON.stringify(toolPayload).length / 4),
+      toolTokens: Math.ceil(JSON.stringify(toolsAtOnce).length / 4),
       conversationTokens: Math.ceil(JSON.stringify(wireMessages).length / 4),
       noCacheWrite: cacheOpts?.noCacheWrite,
     },
@@ -1164,7 +1181,7 @@ async function askAnthropic(
       if (isOnlyRead) return { text: '', toolCalls: [], usage: usage() };
 
       const bound = (): ThinkingBlockRecord[] => bindThinking(
-        (whole ?? readRequest(systemText, toolPayload, wireMessages, thinking)).prefix,
+        (whole ?? readWhole()).prefix,
         [...thinking.values()].at(-1),
         text,
         toolCalls.map(({ id, name, args }) => ({ id, name, input: args })),

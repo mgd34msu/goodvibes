@@ -80,6 +80,8 @@ export function boundToolImages(
 export interface ExecuteToolCallRoundInput {
   readonly toolCalls: ParsedLlmResponse['toolCalls'];
   readonly tools: ToolRegistry;
+  /** `find_tools`, which belongs to the conversation and not to the tools. */
+  readonly finder?: CoreToolDefinition | undefined;
   readonly pinnedWireTools: readonly CoreToolDefinition[] | undefined;
   readonly sessionId: string;
   readonly cwd: string;
@@ -133,6 +135,7 @@ export async function executeToolCallRound(
   const {
     toolCalls,
     tools,
+    finder,
     pinnedWireTools,
     sessionId,
     cwd,
@@ -156,6 +159,7 @@ export async function executeToolCallRound(
     beside,
   } = input;
 
+  const toolNamed = (name: string): CoreToolDefinition | undefined => (name === finder?.name ? finder : tools.get(name, sessionId));
   const preparedCalls: PreparedCall[] = [];
   const toolResultsByIndex = new Array<ConversationMessage | undefined>(toolCalls.length);
   const toolOkByIndex = new Array<boolean>(toolCalls.length).fill(false);
@@ -247,8 +251,8 @@ export async function executeToolCallRound(
 
   // Another computer or a model may have to be asked for one, so all are prepared at the same time.
   const preparations = toolCalls.map(async (call) => {
-    const tool = call.malformedArgs ? undefined : tools.get(call.name, sessionId);
-    if (!tool || tool.exposure === 'codemode') return { args: call.args, repairs: [], warnings: [], unknownParamHints: [] };
+    const tool = call.malformedArgs ? undefined : toolNamed(call.name);
+    if (!tool || tool === finder || tool.exposure === 'codemode') return { args: call.args, repairs: [], warnings: [], unknownParamHints: [] };
     return tools.prepareArguments(call.name, call.args, { judgmentPort: typeof judgmentPort === 'function' ? judgmentPort() : judgmentPort, signal, sessionId });
   });
   for (const preparation of preparations) preparation.catch(() => { /* said at its call */ });
@@ -262,7 +266,7 @@ export async function executeToolCallRound(
         preparedCalls.push({ kind: 'error', callId: call.id, toolName: call.name, errMsg });
         continue;
       }
-      const tool = tools.get(call.name, sessionId);
+      const tool = toolNamed(call.name);
       if (!tool) {
         const wasPinned = pinnedWireTools?.some((t) => t.name === call.name) ?? false;
         const errMsg = wasPinned
@@ -417,6 +421,8 @@ export async function executeToolCallRound(
               const judge = async (
                 input: unknown, { label, command, targetPaths, placesThere, temporaryFolders, whyNot }: CallDescription, describe?: DescribeCall,
               ): Promise<ApprovalOutcome> => {
+                // It does nothing outside of the conversation.
+                if (tool === finder) return { approved: true };
                 const isAboutOwnCall = beside !== undefined && tool.isAboutOwnCall?.(input, beside) === true;
                 const rawInput = (input && typeof input === 'object' && !Array.isArray(input)) ? (input as Record<string, unknown>) : undefined;
                 const approvalReq = {

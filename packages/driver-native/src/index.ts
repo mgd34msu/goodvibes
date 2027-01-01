@@ -106,6 +106,7 @@ import { ModelFiles, type FileTarget } from './model-files.ts';
 import { askLocalServer, type ModelInputs } from './model-inputs.ts';
 import { askedLevel } from './listed-thinking.ts';
 import { callWithModelNames } from './model-tool-names.ts';
+import { FIND_TOOLS, finderFor, refusesToolsOnDemand, takesToolsOnDemand, toolsInContext, withFinder, withoutFinder } from './tools-on-demand.ts';
 import { stepWithTalk, type TalkDuringStep } from './answer-beside.ts';
 import { executeToolCallRound } from './tool-round-executor.ts';
 import { WorkBeside } from './work-beside.ts';
@@ -519,9 +520,17 @@ export class NativeAgentDriver implements AgentDriver {
     return this.options.tools.list(sessionId).filter((t) => t.exposure !== 'codemode');
   }
 
-  /** What the descriptions of a session's tools take in every request. */
-  private toolTokens(sessionId: string): number {
-    return tokensOfTools(this.directTools(sessionId));
+  /** Whether a model gets most tools only when it asks for them. */
+  private isOnDemand(model: string, endpoint?: NativeProviderEndpoint): boolean {
+    const provider = parseProviderModel(model, this.getCustomProviderIds()).provider ?? endpoint?.kind ?? '';
+    return takesToolsOnDemand(normalizeHealthProviderKey(provider), model)
+      && !(endpoint && (endpoint.isConnection || refusesToolsOnDemand(endpoint.baseUrl, model)));
+  }
+
+  /** What the descriptions of a session's tools take in a request with this conversation. */
+  private toolTokens(sessionId: string, model: string, conversation: readonly ConversationMessage[]): number {
+    const tools = this.directTools(sessionId);
+    return tokensOfTools(toolsInContext(withFinder(tools, () => tools), conversation, this.isOnDemand(model)));
   }
 
   /** A model of a provider the user is signed in to, for a session without one; `current` while it still will do. */
@@ -538,11 +547,12 @@ export class NativeAgentDriver implements AgentDriver {
     const isPool = session.model?.toLowerCase().startsWith('multi/') === true;
     const model = (isPool ? open?.model ?? (await this.modelCatalog.resolveSyntheticBackendsAsync(session.model!))[0] : undefined)
       ?? session.model ?? await this.automaticModel(open?.model) ?? open?.model;
-    const toolTokens = this.toolTokens(session.id);
+    const conversation = open ? [] : await stored();
+    const toolTokens = open?.toolTokens ?? this.toolTokens(session.id, model ?? DEFAULT_MODEL, conversation);
     return {
       ...(model === undefined ? {} : { model }),
       contextWindow: this.contextWindows.resolve(model ?? DEFAULT_MODEL).tokens,
-      usedTokens: open?.usedTokens ?? toolTokens + estimateConversationTokens(await stored() as readonly CompactableMessage[]),
+      usedTokens: open?.usedTokens ?? toolTokens + estimateConversationTokens(conversation as readonly CompactableMessage[]),
       toolTokens,
     };
   }
@@ -1002,6 +1012,7 @@ export class NativeAgentDriver implements AgentDriver {
     let reasoningEffort = askedLevel(sessionOpts.reasoningEffort);
     const nextMessageId = (): string => `msg_${randomUUID().slice(0, 12)}`;
     const listDirectWireTools = (): CoreToolDefinition[] => this.directTools(sessionOpts.sessionId);
+    const finder = finderFor([], listDirectWireTools);
     const history: ConversationMessage[] = [];
     if (sessionOpts.systemPrompt) {
       history.push({ id: 'sys_0', role: 'system', content: sessionOpts.systemPrompt });
@@ -1016,14 +1027,14 @@ export class NativeAgentDriver implements AgentDriver {
     const systemTokens = (): number =>
       estimateConversationTokens(history.filter((m) => m.role === 'system') as readonly CompactableMessage[]);
     /** What the instructions and the conversation can take beside the tools and an answer. */
-    const besideTools = (tokens: number): number =>
-      tokens - this.toolTokens(sessionOpts.sessionId) - shortestAnswerRoom(tokens);
+    const besideTools = (tokens: number, mdl: string): number =>
+      tokens - this.toolTokens(sessionOpts.sessionId, mdl, history) - shortestAnswerRoom(tokens);
     /** For each model, how many tokens its provider counted in the last request for one that was estimated here. */
     const countedPerEstimated = new Map<string, number>(from?.countedPerEstimated);
     /** For each model whose provider makes room for a longest answer when a request names none: how long that is. */
     const answerOfProvider = new Map<string, number>(from?.answerOfProvider);
     const fileTarget = (mdl: string, ep: NativeProviderEndpoint, fileSignal: AbortSignal): FileTarget =>
-      this.fileTarget(mdl, ep, () => Math.max(1_000, besideTools(this.contextWindows.resolve(mdl).tokens) - systemTokens()), fileSignal);
+      this.fileTarget(mdl, ep, () => Math.max(1_000, besideTools(this.contextWindows.resolve(mdl).tokens, mdl) - systemTokens()), fileSignal);
     let currentAbort: AbortController | null = null;
     /** What the reply that runs takes in. */
     let openReply: WorkBeside | undefined;
@@ -1053,7 +1064,7 @@ export class NativeAgentDriver implements AgentDriver {
       ep: NativeProviderEndpoint,
       mdl: string,
       messages: readonly WireMessage[],
-      tools: readonly CoreToolDefinition[],
+      allTools: readonly CoreToolDefinition[],
       cbs: ModelCallbacks,
       signal: AbortSignal,
       retries: { readonly maxRetries: number; readonly baseDelayMs: number; readonly canRetry?: (() => boolean) | undefined },
@@ -1070,6 +1081,7 @@ export class NativeAgentDriver implements AgentDriver {
       const provId = parseProviderModel(mdl, customProviderIds).provider ?? ep.kind;
       const secrets = this.getEffectiveSecretValues();
       const thinking = this.modelCatalog.thinkingOf(mdl);
+      const tools = this.isOnDemand(mdl, ep) ? allTools : withoutFinder(allTools);
       if (ep.kind === 'anthropic') {
         return callAnthropic(ep, mdl, messages, tools, cbs, signal, fetchImpl, reasoningEffort, retries, {
           config: this.options.cacheConfig,
@@ -1244,7 +1256,7 @@ export class NativeAgentDriver implements AgentDriver {
           shortened = { summary };
           if (preservePrefixCache && turnOneCompleted) {
             const postCompactTools = listDirectWireTools();
-            pinnedWireTools = [...postCompactTools];
+            pinnedWireTools = withFinder(postCompactTools, listDirectWireTools);
             lastToolNames = postCompactTools.map((t) => t.name);
           }
         };
@@ -1649,7 +1661,7 @@ export class NativeAgentDriver implements AgentDriver {
           const liveTools = listDirectWireTools();
           lastRoundLiveTools = liveTools;
           if (!preservePrefixCache || !turnOneCompleted || !pinnedWireTools) {
-            return liveTools;
+            return withFinder(liveTools, listDirectWireTools);
           }
           const liveNames = liveTools.map((t) => t.name);
           const delta = computeToolLoadoutDelta(lastToolNames, liveNames);
@@ -1665,7 +1677,7 @@ export class NativeAgentDriver implements AgentDriver {
               id: nextMessageId(),
               role: 'user',
               written: '',
-              content: formatToolLoadoutDeltaNotice(delta, liveTools),
+              content: formatToolLoadoutDeltaNotice(delta, liveTools, pinnedNames.has(FIND_TOOLS) && this.isOnDemand(resolvedModel)),
             });
             lastToolNames = liveNames;
             try {
@@ -1754,7 +1766,8 @@ export class NativeAgentDriver implements AgentDriver {
            * Anthropic format wants one named; in the others it is named only for a provider or a program that does so.
            */
           const usualAnswer = ep.kind === 'anthropic' ? Infinity : answerOfProvider.get(mdl) ?? wished?.longest;
-          const estimate = (): number => estimateConversationTokens(messages as readonly CompactableMessage[]) + tokensOfTools(toolList);
+          const estimate = (): number => estimateConversationTokens(messages as readonly CompactableMessage[])
+            + tokensOfTools(toolsInContext(toolList, messages, this.isOnDemand(mdl, ep)));
           const estimatedTokens = usualAnswer === undefined ? 0 : estimate();
           // A provider counts a little differently from one message to the next.
           const roomLeft = Math.floor(window.tokens - estimatedTokens * (countedPerEstimated.get(mdl) ?? 1) * 1.02);
@@ -1814,7 +1827,7 @@ export class NativeAgentDriver implements AgentDriver {
         /** What the instructions and the conversation can take; `undefined` when that is not known. */
         const limitFor = (mdl: string): number | undefined => {
           const { tokens, provenance } = this.contextWindows.resolve(mdl);
-          return provenance === 'fallback' || provenance === 'accepted_floor' ? undefined : besideTools(tokens);
+          return provenance === 'fallback' || provenance === 'accepted_floor' ? undefined : besideTools(tokens, mdl);
         };
         /** What the conversation can take of that. */
         const roomFor = (mdl: string): number | undefined => {
@@ -2510,7 +2523,7 @@ export class NativeAgentDriver implements AgentDriver {
                       : Object.assign(new Error('Request aborted'), { name: 'AbortError' }));
                   }
                   const messageTokens = isContextLimitFailure ? newestMessageTokens(needed) : 0;
-                  if (messageTokens > (refusedTokens + this.toolTokens(sessionOpts.sessionId)) / 2) {
+                  if (messageTokens > (refusedTokens + this.toolTokens(sessionOpts.sessionId, currentResolvedModel, history)) / 2) {
                     const tooLarge = new MessageTooLargeError(currentResolvedModel, messageTokens, roomFor(currentResolvedModel));
                     if (fallbackErrors.length > 0) tooLarge.message += ` (fallbacks failed: ${fallbackErrors.join('; ')})`;
                     throw tooLarge;
@@ -2880,7 +2893,7 @@ export class NativeAgentDriver implements AgentDriver {
               || isNonOwnerTurn(sessionOpts.turnInputParty, this.options.env)
               || isNonOwnerTurn(sessionOpts.turnInputParty, process.env);
             const toolRoundOutcome = await executeToolCallRound({
-              toolCalls: roundToolCalls, tools: this.options.tools, pinnedWireTools,
+              toolCalls: roundToolCalls, tools: this.options.tools, finder, pinnedWireTools,
               sessionId: sessionOpts.sessionId, cwd: sessionOpts.cwd,
               additionalWorkspaceRoots: sessionOpts.additionalWorkspaceRoots,
               readOnlyWorkspaceRoots: sessionOpts.readOnlyWorkspaceRoots,
@@ -2915,7 +2928,7 @@ export class NativeAgentDriver implements AgentDriver {
           if (preservePrefixCache && !turnOneCompleted && assistantCommitted && !localAbort.signal.aborted) {
             turnOneCompleted = true;
             const baselineTools = lastRoundLiveTools ?? listDirectWireTools();
-            pinnedWireTools = [...baselineTools];
+            pinnedWireTools = withFinder(baselineTools, listDirectWireTools);
             lastToolNames = baselineTools.map((t) => t.name);
           }
           if (callbacks.asked && answer && lastRequest) {
@@ -3047,9 +3060,11 @@ export class NativeAgentDriver implements AgentDriver {
       },
       contextUse: () => {
         const { tokens, source } = compactionManager.getEffectiveTokens(history as readonly CompactableMessage[]);
+        const toolTokens = this.toolTokens(sessionOpts.sessionId, currentResolvedModel, history);
         return {
           ...(isModelChosen || currentResolvedModel !== DEFAULT_MODEL ? { model: currentResolvedModel } : {}),
-          usedTokens: source === 'reported' ? tokens : tokens + this.toolTokens(sessionOpts.sessionId),
+          usedTokens: source === 'reported' ? tokens : tokens + toolTokens,
+          toolTokens,
         };
       },
       getHistoryMessageIds(): readonly { readonly index: number; readonly id: string; readonly role: ConversationMessage['role']; readonly turnMessageId?: string | undefined }[] {

@@ -83,13 +83,17 @@ export class RequestPrefix {
   readonly #hash: Hash;
   #role = '';
 
-  constructor(system: string, tools: readonly unknown[]) {
+  /** `waiting` are the tools that count only where the conversation refers to them, by their names. */
+  constructor(system: string, tools: readonly unknown[], private readonly waiting: ReadonlyMap<string, unknown> = new Map()) {
     this.#hash = createHash('sha256').update(JSON.stringify([system, inOrder(tools)]));
   }
 
   add(role: string, block: Block): void {
     // JSON has no line breaks of its own.
     this.#hash.update(`\n${role === this.#role ? '' : `${role}\n`}${JSON.stringify(inOrder(block))}`);
+    for (const part of Array.isArray(block['content']) ? block['content'] as Block[] : []) {
+      if (part['type'] === 'tool_reference') this.#hash.update(JSON.stringify(inOrder(this.waiting.get(String(part['tool_name'])))));
+    }
     this.#role = role;
   }
 
@@ -104,8 +108,9 @@ export function readRequest(
   tools: readonly unknown[],
   turns: readonly AnthropicTurn[],
   thinking: ReadonlyMap<object, ThinkingBlockRecord>,
+  waiting?: ReadonlyMap<string, unknown>,
 ): { readonly prefix: RequestPrefix; readonly stale: number } {
-  const prefix = new RequestPrefix(system, tools);
+  const prefix = new RequestPrefix(system, tools, waiting);
   const found: Array<{ readonly record: ThinkingBlockRecord; readonly fits: boolean }> = [];
   for (const { role, content } of turns) {
     for (const block of typeof content === 'string' ? [{ type: 'text', text: content }] : content) {

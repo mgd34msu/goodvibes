@@ -353,6 +353,8 @@ export interface AnthropicToolWire {
   name: string;
   description: string;
   input_schema: unknown;
+  /** Claude reads it only once something in the conversation refers to it. */
+  defer_loading?: true | undefined;
   cache_control?: { type: 'ephemeral'; ttl?: '1h' } | undefined;
 }
 
@@ -496,7 +498,7 @@ export function applyAnthropicCacheBreakpoints(
       needsExtendedTtlBeta ||= ttl === '1h';
     }
   };
-  mark('system_and_tools', () => [cloned.system?.findLast(({ text }) => text.trim().length > 0) ?? cloned.tools?.at(-1)]);
+  mark('system_and_tools', () => [cloned.system?.findLast(({ text }) => text.trim().length > 0) ?? cloned.tools?.findLast((tool) => !tool.defer_loading)]);
   mark('conversation', () => {
     const { messages } = cloned;
     const before = messages.slice(0, Math.max(0, messages.findLastIndex(({ role }) => role === 'assistant'))).findLast(({ role }) => role === 'user');
@@ -905,6 +907,7 @@ export function computeToolLoadoutDelta(
 export function formatToolLoadoutDeltaNotice(
   delta: Pick<ToolLoadoutDelta, 'toolsAdded' | 'toolsRemoved'>,
   addedToolSummaries?: ReadonlyArray<{ readonly name: string; readonly description: string }>,
+  isOnDemand = false,
 ): string {
   const lines: string[] = ['[Tool Loadout Update]'];
   if (delta.toolsAdded.length > 0) {
@@ -922,6 +925,8 @@ export function formatToolLoadoutDeltaNotice(
   if (delta.toolsRemoved.length > 0) {
     lines.push(`Tools removed: ${delta.toolsRemoved.map(nameForModels).join(', ')}`);
   }
-  lines.push('Active callable tool availability has been updated accordingly.');
+  lines.push(isOnDemand && delta.toolsAdded.length > 0
+    ? 'Load an added tool with find_tools before you first call it.'
+    : 'Active callable tool availability has been updated accordingly.');
   return lines.join('\n');
 }

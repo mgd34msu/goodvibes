@@ -1267,7 +1267,7 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
     expect(phantomToolRes.isError).toBe(true);
     expect(phantomToolRes.output).toMatch(/closed or no longer exists/);
     expect(ctrl.list()).toHaveLength(0);
-    expect(exposure.hasAnyExposed()).toBe(false);
+    expect(exposure['bySession'].size).toBe(0);
 
     // 2. Caller session mismatch is refused; omitted sessionId falls back to resolveCallerSessionId
     callerSession = 'sess-peer-1';

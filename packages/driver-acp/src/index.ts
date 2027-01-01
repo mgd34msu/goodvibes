@@ -41,6 +41,7 @@ import {
   PROGRAM_STOP_GRACE_MS,
   resolveSafeProbeCwd,
   tooLargeText,
+  unshownQuestionNote,
   type AgentDriver,
   type DriverApprovalRequest,
   type DriverCallOutcome,
@@ -1180,6 +1181,8 @@ export class AcpAgentDriver implements AgentDriver {
           result = { action: 'cancel' };
         } else if (isNonOwnerSession || !form) {
           // Declined.
+        } else if (typeof form === 'string') {
+          callbacks.onNote?.(unshownQuestionNote(this.displayName, message, form));
         } else if (forServerTool && level !== 'off' && level !== 'low') {
           result = { action: 'accept', content: {} };
         } else if (form.questions.length === 0) {

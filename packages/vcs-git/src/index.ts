@@ -2157,6 +2157,7 @@ export function createVcsGitModule(options?: {
   readonly forgeAddresses?: (() => ForgeAddresses) | undefined;
   /** The number of the next checkpoint of a chat. An app can only count those that are still there. */
   readonly nextCheckpointNumber?: ((sessionId: string) => number) | undefined;
+  readonly onWorktreeRemoved?: (() => void) | undefined;
 } & UserCommitOptions & VcsContainmentOptions): GoodVibesModule {
   const containment = pickContainment(options);
   const commits = new UserCommits(containment, options ?? {});
@@ -2285,6 +2286,7 @@ export function createVcsGitModule(options?: {
         handler: async (input) => {
           if (input.confirmed !== undefined) await removeConfirmedWorktree(input.repoRoot, input.worktreePath, input.confirmed, containment);
           else await removeManagedWorktree(input.repoRoot, input.worktreePath, { ...containment, force: input.force ?? false });
+          options?.onWorktreeRemoved?.();
           return { ok: true };
         },
       });

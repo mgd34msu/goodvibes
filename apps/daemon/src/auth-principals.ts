@@ -446,10 +446,14 @@ export function hasRelayedHeader(headers: Headers): boolean {
     || hasTruthyRelayToken(headers.get('x-goodvibes-relayed'));
 }
 
-export function isRelayedHttpRequest(headers: Headers, transport: RequestTransportKind): boolean {
-  return requestRelayedStorage.getStore() === true
-    || hasRelayedHeader(headers)
-    || transport === 'remote-unpaired';
+/** Whether it came through the relay. Tailscale, a tunnel and a web server of one's own are other ways in. */
+export function isRelayedHttpRequest(headers: Headers): boolean {
+  return requestRelayedStorage.getStore() === true || hasRelayedHeader(headers);
+}
+
+/** Whether it came through the relay, or brings the owner's own key from another computer. */
+export function isRemoteAccess(isRelayed: boolean, transport: RequestTransportKind | undefined): boolean {
+  return isRelayed || transport === 'remote-unpaired';
 }
 
 export type DeviceAuthKind = 'device' | 'peer';
@@ -487,7 +491,8 @@ export interface WsData {
   cookieId?: string | undefined;
   cookieCloser?: (() => void) | undefined;
   deviceWsEntry?: { readonly deviceId: string; readonly authKind: DeviceAuthKind; readonly principalKey?: string | undefined; readonly close: () => void } | undefined;
-  remotePowerSignalId?: string | undefined;
+  /** It no longer counts as a device that is connected from elsewhere. */
+  endCount?: (() => void) | undefined;
   liveWsClient?: ActiveLiveWsClient | undefined;
   /** It has asked for events, and has got what the plugins show. */
   hasSubscribed?: boolean | undefined;
@@ -529,6 +534,8 @@ export interface CallLogin extends Pick<ResolvedRequestAuth, 'principal' | 'auth
   readonly rawToken?: string | undefined;
   readonly relayCode?: string | undefined;
   readonly isRelayed: boolean;
+  /** As `isRemoteAccess` says. */
+  readonly isRemoteAccess: boolean;
 }
 export const requestLoginStorage = new AsyncLocalStorage<CallLogin>();
 

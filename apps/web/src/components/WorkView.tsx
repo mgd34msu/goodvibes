@@ -22,6 +22,7 @@ import { saveFile } from '../lib/save-file.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useIsShown, useIsThere, useOnNew } from '../lib/use-on-change.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
+import { panelPlaceOf, usePluginPanelsOf } from '../lib/use-plugin-panels.ts';
 import { useWayToCard } from '../lib/scroll-to-card.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
 import {
@@ -47,6 +48,7 @@ import { Tab } from './Tab.tsx';
 const EcosystemOpsPanel = lazy(() =>
   import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
 );
+const PluginPanelsTab = lazy(() => import('./PluginPanelsOnPage.tsx'));
 const UsagePage = lazy(() => import('./UsagePage.tsx'));
 
 export { parseWorkApprovalParams, type PendingApprovalDeepLink, type WorkSubTab };
@@ -59,9 +61,9 @@ interface ContractRow extends ChangeableContract {
 
 type AttemptRow = ContractAttemptView;
 
-const SUB_TABS: readonly WorkSubTab[] = ['contracts', 'automation', 'approvals', 'fleet', 'usage'];
+const SUB_TABS: readonly WorkSubTab[] = ['contracts', 'automation', 'approvals', 'fleet', 'usage', 'plugins'];
 const SUB_TAB_CALLS: PageCalls<WorkSubTab> = {
-  contracts: 'contracts.list', automation: 'triggers.list', approvals: 'approval.resolve', fleet: 'all', usage: 'usage.history',
+  contracts: 'contracts.list', automation: 'triggers.list', approvals: 'approval.resolve', fleet: 'all', usage: 'usage.history', plugins: 'plugins.listPanels',
 };
 
 /**
@@ -113,8 +115,12 @@ export function WorkView(props: {
   const [wantedSubTab, setSubTab] = usePlaceState<WorkSubTab>('work', () => requestedTab ?? (focusApprovalId ? 'approvals' : 'contracts'));
   const { pageRef, wanted } = useAskedTab('work', () => setSubTab('automation'));
   const isEverythingHere = mayDoEverything(state.rights);
-  const subTabs = SUB_TABS.filter(pagesFor<WorkSubTab>(state, SUB_TAB_CALLS, WORK_MODULES));
-  const subTab = pageFor<WorkSubTab>(state, SUB_TAB_CALLS, wantedSubTab, WORK_MODULES);
+  const isPage = pagesFor<WorkSubTab>(state, SUB_TAB_CALLS, WORK_MODULES);
+  const plugins = usePluginPanelsOf('work', {
+    client, isShown: state.connection === 'connected' && isPage('plugins'), isOpen: wantedSubTab === 'plugins', place: panelPlaceOf(state, { projectId: activeProjectId }), onNotify,
+  });
+  const subTabs = SUB_TABS.filter((tab) => isPage(tab) && (tab !== 'plugins' || plugins.isThere));
+  const subTab = pageFor<WorkSubTab>(state, SUB_TAB_CALLS, wantedSubTab === 'plugins' && !plugins.isThere ? 'contracts' : wantedSubTab, WORK_MODULES);
   const otherMachines = useOtherMachines(
     client, state.connection === 'connected', state.listChanges?.machines, subTab === 'fleet' && state.fleet.some(({ hostNodeId }) => hostNodeId),
   );
@@ -504,7 +510,9 @@ export function WorkView(props: {
                     ? `Approvals (${state.approvals.length})`
                     : t === 'fleet'
                       ? 'Agents & Chats'
-                      : 'Usage & Support'}
+                      : t === 'plugins'
+                        ? 'Plugins'
+                        : 'Usage & Support'}
             </button>
           ))}
         </div>
@@ -934,6 +942,12 @@ export function WorkView(props: {
             </div>
           )}
         </>
+      )}</Tab>
+
+      <Tab id="plugins" shown={subTab}>{subTab === 'plugins' && (
+        <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
+          <PluginPanelsTab plugins={plugins} client={client} isConnected={state.connection === 'connected'} onSelect={plugins.select} />
+        </Suspense>
       )}</Tab>
       <StepUpVerificationModal
         open={pendingPrompt !== null}

@@ -43,7 +43,6 @@ import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
   createHttpEmbeddingProvider,
   HASHED_EMBEDDING_PROVIDER,
-  type CodeIndexStore,
   type EmbeddingProvider,
   type ToolRegistry,
 } from '@goodvibes/tools-core';
@@ -61,6 +60,8 @@ import type { ProgramActivities } from './program-activity.ts';
 import { DaemonAutoUpdater } from './auto-updater.ts';
 import type { BootRollbackCoordinator } from './boot-rollback.ts';
 import { createDaemonClusterBridges } from './cluster-bridges.ts';
+import type { CodeIndexes } from './code-indexes.ts';
+import { savedEndpoints } from './connections.ts';
 import { dateAndBranch } from './date-and-branch.ts';
 import type {
   ActiveSubscriptionFlow,
@@ -238,9 +239,9 @@ export function createDaemonEmbeddingController(deps: {
   readonly sink: EventSink;
   readonly secrets: EncryptedSecretsStore;
   readonly live: DaemonLiveServices;
-  readonly codeIndexStores: Map<string, CodeIndexStore>;
+  readonly codeIndexes: CodeIndexes;
 }): DaemonEmbeddingController {
-  const { sink, secrets, live, codeIndexStores } = deps;
+  const { sink, secrets, live, codeIndexes } = deps;
 
   const resolveEffectiveEmbeddingConfig = (): {
     readonly providerId: 'openai' | 'openai-compatible' | 'gemini' | 'mistral' | 'ollama';
@@ -360,9 +361,7 @@ export function createDaemonEmbeddingController(deps: {
   const applyEmbeddingProvider = (next: EmbeddingProvider): void => {
     try { live.memoryHandle?.store.setEmbeddingProvider(next); } catch { /* ignore */ }
     try { live.knowledgeStore?.setEmbeddingProvider(next); } catch { /* ignore */ }
-    for (const store of codeIndexStores.values()) {
-      try { store.embeddings.register(next, true); } catch { /* ignore */ }
-    }
+    try { codeIndexes.setEmbeddingProvider(next); } catch { /* ignore */ }
   };
 
   return {
@@ -709,6 +708,7 @@ export function createDaemonDrivers(deps: {
       isSandboxOff: () => sink.getSetting<unknown>('safety.sandbox', true) === false,
       permissionModeOf,
       customProvidersPath: join(dataDir, 'providers.json'),
+      savedEndpoints: () => savedEndpoints(sink),
       contextWindowOverridesPath: dbPath !== ':memory:' ? join(dataDir, 'context-window-overrides.json') : undefined,
       modelCatalogCacheDir: dbPath !== ':memory:' ? join(dataDir, 'cache') : undefined,
       ownPrices: () => ownPrices(sink),

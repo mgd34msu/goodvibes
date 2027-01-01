@@ -13,6 +13,7 @@ import {
   mcpPromptRequest,
   questionRequest,
   resolveEffectiveHarnessRiskClass,
+  unshownPromptNote,
   type DriverApprovalOutcome,
   type DriverApprovalRequest,
   type DriverTurnCallbacks,
@@ -171,7 +172,11 @@ async function answerServerPrompt(params: Fields, turn: CodexAskingTurn | undefi
   };
   // A server can take a refusal for the user's lasting answer, so a prompt nobody saw is called off instead.
   const calledOff = { action: 'cancel' };
-  if (!turn || !canShowMcpPrompt(prompt)) return calledOff;
+  if (!turn) return calledOff;
+  if (!canShowMcpPrompt(prompt)) {
+    turn.callbacks.onNote?.(unshownPromptNote(prompt));
+    return calledOff;
+  }
   const request = mcpPromptRequest(prompt, randomUUID(), `Codex · ${mcpPromptAppName(prompt)}`);
   // No level knows the answer to a question.
   if (isFullAccessLevel(turn.level) && !request.questions) return { ...mcpPromptAnswer(prompt, 'once') };

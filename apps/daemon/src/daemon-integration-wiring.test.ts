@@ -982,7 +982,7 @@ describe('Daemon integration wiring regressions', () => {
         persist: false,
       });
       expect(mcpUnresolved.ok).toBe(false);
-      expect(mcpUnresolved.message ?? '').toMatch(/from a stored key that isn't there/);
+      expect(mcpUnresolved.message ?? '').toMatch(/"authorization" comes from 1Password/);
 
       // 5. WhatsApp webhook with op:// stored under `whatsapp.appSecret` works via ingestWhatsAppWebhookAsync
       daemon.secrets.registerExternalRefResolver('op', async (ref) =>

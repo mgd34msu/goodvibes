@@ -169,7 +169,7 @@ export function AppTopbar(props: AppTopbarProps) {
               className="gv-icon-btn"
               title="Open new window"
               aria-label="Open new window"
-              onClick={() => void openNewDesktopWindow(`#/${destination}`)}
+              onClick={() => { openNewDesktopWindow(`#/${destination}`).catch((err: unknown) => onNotify(errMsg(err), 'error')); }}
             >
               <SquarePlus size={15} />
             </button>

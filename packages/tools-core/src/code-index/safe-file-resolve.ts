@@ -1,5 +1,5 @@
 /** Finds a file of a project for the code index, but only where it really is, with no link on the way. */
-import { lstatSync } from 'node:fs';
+import { lstatSync, type Stats } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { assertWithinWorkspace, realPath, withSlashes } from '@goodvibes/sandbox';
 
@@ -39,7 +39,7 @@ export function resolveSafeNonSymlinkFile(
   workspaceRoot: string,
   relPathRaw: string,
 ):
-  | { readonly kind: 'ok'; readonly fullPath: string; readonly relPath: string; readonly stat: ReturnType<typeof lstatSync> }
+  | { readonly kind: 'ok'; readonly fullPath: string; readonly relPath: string; readonly stat: Stats }
   | { readonly kind: 'missing' }
   | { readonly kind: 'rejected' } {
   const root = resolve(workspaceRoot);
@@ -55,7 +55,7 @@ export function resolveSafeNonSymlinkFile(
   const walkParts = relCandidate.split('/').filter((s) => s.length > 0 && s !== '.');
   if (walkParts.length === 0) return { kind: 'rejected' };
   let cur = rootReal;
-  let lastStat: ReturnType<typeof lstatSync> | undefined;
+  let lastStat: Stats | undefined;
   for (const part of walkParts) {
     if (part === '..') {
       // Never traverse `..` from a non-directory component (e.g. `file.ts/..`)
@@ -73,7 +73,7 @@ export function resolveSafeNonSymlinkFile(
       continue;
     }
     cur = join(cur, part);
-    let st: ReturnType<typeof lstatSync>;
+    let st: Stats;
     try {
       st = lstatSync(cur);
     } catch (err) {

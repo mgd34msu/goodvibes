@@ -35,6 +35,8 @@ export interface PairingCode {
   readonly svg: string;
   /** The picture made of characters, for a terminal. */
   readonly ascii: string;
+  /** Why the link opens nothing in a browser. */
+  readonly warning?: string | undefined;
 }
 
 export interface RelayStatus {

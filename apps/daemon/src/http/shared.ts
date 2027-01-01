@@ -25,6 +25,7 @@ import {
 import type { DaemonContext } from '../daemon-context.ts';
 import { needsPasskey, PASSKEY_NOT_CHECKED, passkeyHolder, PASSKEYS_ARE_OFF, RELAY_KEY_IS_NEW } from '../passkey-gate.ts';
 import { isPreviewOrigin } from '../preview-addresses.ts';
+import { callerOf, type Caller } from './failed-tries.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 
 /** What a service may send in one webhook: GitHub up to 25 MB, WhatsApp up to 3 MB. */
@@ -231,7 +232,7 @@ export interface HttpRequestHelpers {
   readonly isCookieForHttps: boolean;
   readonly originCheckOpts: OriginCheckOptions;
   readonly withCors: (resp: Response) => Response;
-  readonly resolveClientIp: () => string;
+  readonly resolveCaller: () => Caller;
   readonly isAllowedForRequest: (authViaCookie: boolean, allowSameOriginGet?: boolean) => boolean;
   readonly classifyRequestTransport: (authRes: { readonly principal: AuthPrincipal; readonly viaCookie: boolean }) => RequestTransportKind;
   readonly shouldRequireStepUp: (isRelayed: boolean) => boolean;
@@ -263,47 +264,6 @@ export const NOT_ITS_ADDRESS = "GoodVibes doesn't answer pages at this address y
 /** For whoever has tried too often, beside the `retry-after` header that programs read. */
 export function tryAgainIn(seconds: number): string {
   return `Try again in ${seconds} ${seconds === 1 ? 'second' : 'seconds'}.`;
-}
-
-/**
- * Bounded LRU sliding-window per-IP rate limiter for unauthenticated webhook routes.
- */
-export function createBoundedPerIpRateLimiter(
-  maxRequests: number,
-  windowMs: number,
-  maxTrackedIps: number,
-): {
-  consume(clientIp: string, nowMs: number): { readonly allowed: boolean; readonly retryAfterSec: number };
-} {
-  const timestampsByIp = new Map<string, number[]>();
-  return {
-    consume(clientIp: string, nowMs: number): { readonly allowed: boolean; readonly retryAfterSec: number } {
-      const existing = timestampsByIp.get(clientIp);
-      if (existing) {
-        // Refresh LRU insertion order
-        timestampsByIp.delete(clientIp);
-      } else if (timestampsByIp.size >= maxTrackedIps) {
-        for (const [k, list] of timestampsByIp.entries()) {
-          if (list.every((ts) => nowMs - ts >= windowMs)) timestampsByIp.delete(k);
-          if (timestampsByIp.size < maxTrackedIps) break;
-        }
-        if (timestampsByIp.size >= maxTrackedIps) {
-          const oldestKey = timestampsByIp.keys().next().value;
-          if (oldestKey !== undefined) timestampsByIp.delete(oldestKey);
-        }
-      }
-      const recent = (existing ?? []).filter((ts) => nowMs - ts < windowMs);
-      if (recent.length >= maxRequests) {
-        timestampsByIp.set(clientIp, recent);
-        const oldestActive = recent[0] ?? nowMs;
-        const retryAfterMs = Math.max(1_000, windowMs - (nowMs - oldestActive));
-        return { allowed: false, retryAfterSec: Math.ceil(retryAfterMs / 1_000) };
-      }
-      recent.push(nowMs);
-      timestampsByIp.set(clientIp, recent);
-      return { allowed: true, retryAfterSec: 0 };
-    },
-  };
 }
 
 export function createHttpRequestHelpers(
@@ -358,20 +318,12 @@ export function createHttpRequestHelpers(
     return resp;
   };
 
-  const resolveClientIp = (): string => {
-    const rawIp = httpCtx.remoteAddress || 'unknown';
-    // E2EE-relayed requests are dispatched internally with decrypted client headers and remoteAddress='127.0.0.1'.
-    // Never trust X-Forwarded-For on relayed requests even when `remote.trustProxy === true`.
-    if (isRelayedContext) {
-      return rawIp;
-    }
-    // When behind a trusted reverse proxy, use the RIGHTMOST X-Forwarded-For entry (appended by the proxy, not spoofable by the client)
-    const xffParts = trustProxy
-      ? (req.headers.get('x-forwarded-for') ?? '').split(',').map((s) => s.trim()).filter(Boolean)
-      : [];
-    const forwardedFor = xffParts.length > 0 ? xffParts[xffParts.length - 1] : undefined;
-    return forwardedFor || rawIp;
-  };
+  const resolveCaller = (): Caller => callerOf({
+    headers: req.headers,
+    remoteAddress: httpCtx.remoteAddress,
+    cameThroughRelay: isRelayedContext,
+    isDirectFromHere: isDirectLoopback,
+  });
 
   const isAllowedForRequest = (authViaCookie: boolean, allowSameOriginGet = false): boolean => {
     const origin = req.headers.get('origin');
@@ -699,7 +651,7 @@ export function createHttpRequestHelpers(
     isCookieForHttps,
     originCheckOpts,
     withCors,
-    resolveClientIp,
+    resolveCaller,
     isAllowedForRequest,
     classifyRequestTransport,
     shouldRequireStepUp,

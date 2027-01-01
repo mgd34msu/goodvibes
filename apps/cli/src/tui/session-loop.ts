@@ -269,6 +269,7 @@ import { openLinearScreen } from './linear-screen.ts';
 import { openLinkedScreen } from './linked-screen.ts';
 import { openMachineScreen } from './machine-screen.ts';
 import { openMailScreen, refreshMails } from './mail-screen.ts';
+import { openDiagnosticsScreen } from './diagnostics-screen.ts';
 import { openMeasurementScreen } from './measurement-screen.ts';
 import { openOutboxScreen } from './outbox-screen.ts';
 import { forgetAway, tellPages } from './pages.ts';
@@ -707,63 +708,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     return models;
   };
 
-  const discoverModelsViaLegacyRpcs = async (curModel: string | undefined): Promise<{ models: ModelCatalogEntry[]; discoveredCount: number }> => {
-    const provRes = await tui.client.call<{
-      providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; localOnly?: boolean; defaultModels?: string[] }>;
-    }>('providers.list', {}).catch(() => ({ providers: [] }));
-    const configuredProviders = provRes.providers.filter((p) => p.configured);
-    const discoveredByProv = new Map<string, string[]>();
-    let discoveredCount = 0;
-    await Promise.all([
-      ...configuredProviders.map(async (p) => {
-        const res = await tui.client.call<{ models?: string[] }>('providers.discoverModels', { providerId: p.id }).catch(() => null);
-        if (res && Array.isArray(res.models) && res.models.length > 0) {
-          discoveredByProv.set(p.id, res.models);
-          discoveredCount += 1;
-        }
-      }),
-      tui.client.call<{ runtimes?: Array<{ id: string; reachable: boolean; models: string[] }> }>('providers.discoverLocal', { timeoutMs: 1200 })
-        .then((loc) => {
-          for (const rt of loc?.runtimes ?? []) {
-            if (rt.reachable && Array.isArray(rt.models) && rt.models.length > 0) {
-              discoveredByProv.set(rt.id, rt.models);
-              discoveredCount += 1;
-            }
-          }
-        })
-        .catch(() => {}),
-    ]);
-    const models: ModelCatalogEntry[] = [];
-    const seen = new Set<string>();
-    for (const p of provRes.providers) {
-      const liveIds = discoveredByProv.get(p.id) ?? [];
-      // Its own list says exactly which models there are.
-      const combined = [...new Set(liveIds.length > 0 ? liveIds : p.defaultModels ?? [])];
-      for (const raw of combined) {
-        const qualified = raw.toLowerCase().startsWith(`${p.id.toLowerCase()}/`) ? raw : `${p.id}/${raw}`;
-        const key = qualified.toLowerCase();
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const isLive = liveIds.includes(raw) || liveIds.includes(qualified);
-        models.push({
-          id: qualified,
-          provider: p.id,
-          family: qualified.split(/[-/]/)[1] ?? p.id,
-          pricingTier:
-            p.id === 'openai-codex' || p.id === 'github-copilot' || p.id === 'qwen-token-plan' || p.id === 'xiaomi-token-plan' || p.id === 'zai-coding' || p.id === 'kimi-code' || p.id === 'opencode-go'
-              ? 'subscription'
-              : p.localOnly || p.id === 'ollama' || p.id === 'lm-studio' || p.id === 'lmstudio' || p.id === 'llama-cpp' || p.id === 'sglang' || p.id === 'vllm'
-                ? 'free'
-                : 'paid',
-          source: isLive ? 'live' : 'builtin',
-          available: p.configured || isLive,
-          ...(qualified === curModel ? { isCurrent: true } : {}),
-        });
-      }
-    }
-    return { models, discoveredCount };
-  };
-
   const triggerModelWorkspaceRefresh = (
     wm: Extract<ActiveWorkspaceModal, { kind: 'model' }>,
     force: boolean,
@@ -781,7 +725,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     wm.statusNotice = force ? '⟳ Asking the providers for their models…' : undefined;
     renderNow();
     void tui.client.call<RpcModelCatalogResponse>('models.refresh', { force })
-      .then(async (res) => {
+      .then((res) => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
         const curModel = chosenIn(wm);
         if (res && Array.isArray(res.models) && res.models.length > 0) {
@@ -799,33 +743,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           }
           return;
         }
-        // Running daemon may predate `models.refresh` — fall back to `providers.discoverModels` directly
-        const fallback = await discoverModelsViaLegacyRpcs(curModel);
-        if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
-        if (fallback.models.length > 0) {
-          showModels(wm, { models: fallback.models });
-          wm.lists = { fetchedAt: Date.now() };
-        }
-        if (force) {
-          wm.statusNotice = fallback.discoveredCount > 0
-            ? doneNotice(`${fallback.models.length} models`)
-            : failedNotice('No provider gave its models.');
-        }
+        if (force) wm.statusNotice = failedNotice('No provider gave its models.');
       })
-      .catch(async (err) => {
+      .catch((err: unknown) => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
-        if (isUnknownMethod(err)) {
-          const fallback = await discoverModelsViaLegacyRpcs(chosenIn(wm));
-          if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
-          if (fallback.models.length > 0) {
-            showModels(wm, { models: fallback.models });
-            wm.lists = { fetchedAt: Date.now() };
-          }
-          wm.statusNotice = fallback.discoveredCount > 0
-            ? doneNotice(`${fallback.models.length} models. ${OLDER_SERVICE}`)
-            : failedNotice(OLDER_SERVICE);
-          return;
-        }
         const isEmpty = wm.models.every((m) => m.isUnlisted);
         if (force || isEmpty) wm.statusNotice = failure(whyNotLoaded(err), `The models could not be ${isEmpty ? 'loaded' : 'refreshed'}`);
       })
@@ -1317,6 +1238,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'rooms') { openRoomScreen(tui, actions); return; }
     if (kind === 'tailscale') { openTailscaleScreen(tui, actions); return; }
     if (kind === 'measurements') { openMeasurementScreen(tui, actions); return; }
+    if (kind === 'diagnostics') { openDiagnosticsScreen(tui, actions); return; }
     if (kind === 'outbox') { openOutboxScreen(tui, actions); return; }
     if (kind === 'copied-home') { openCopiedHomeScreen(tui, actions); return; }
     if (kind === 'queue') { openQueueScreen(tui, actions); return; }
@@ -2712,6 +2634,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:tailscale', label: 'Tailscale', category: 'Screen', detail: 'Open GoodVibes to the devices of your Tailscale network, see what is open to them, and close it' },
       { id: '__modal:linked', label: 'Linked Computers', category: 'Screen', detail: 'Other computers with GoodVibes that chats can move to: link one, enter its token, end a link' },
       { id: '__modal:measurements', label: 'Measurements', category: 'Screen', detail: 'Send how long replies and tools took to a program of yours, or save it as a file' },
+      { id: '__modal:diagnostics', label: 'Diagnostics', category: 'Screen', detail: 'How GoodVibes does: its version, its database, modules that did not start, and unexpected errors' },
       { id: '__modal:keys', label: 'Keys and Passwords', category: 'Screen', detail: 'What GoodVibes keeps encrypted: see the names, store one, replace or delete it' },
       { id: '__modal:speech', label: 'Speech Services', category: 'Screen', detail: 'What listens, writes down, answers and speaks: enter a key, add your own server, choose the models and the voice' },
       { id: '__modal:fleet', label: 'Fleet (/fleet)', category: 'Screen', detail: 'The agents at work: open the chat of one, pause or stop it, tell it something, start another one' },
@@ -2760,6 +2683,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:linked') { await openWorkspaceModal('linked'); return; }
     if (picked.id === '__modal:tailscale') { await openWorkspaceModal('tailscale'); return; }
     if (picked.id === '__modal:measurements') { await openWorkspaceModal('measurements'); return; }
+    if (picked.id === '__modal:diagnostics') { await openWorkspaceModal('diagnostics'); return; }
     if (picked.id === '__modal:outbox') { await openWorkspaceModal('outbox'); return; }
     if (picked.id === '__modal:copied-home') { await openWorkspaceModal('copied-home'); return; }
     if (picked.id === '__modal:speech') { await openWorkspaceModal('speech'); return; }

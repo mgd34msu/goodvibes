@@ -1,8 +1,9 @@
-import { isMultipleOf, isTextFormat, matchesFormat, type PermissionMode } from '@goodvibes/contracts';
+import { isMultipleOf, isTextFormat, matchesFormat, readAskedForm, type AskedForm, type PermissionMode } from '@goodvibes/contracts';
 import { roundLongNumbers } from '@goodvibes/redaction';
+import { fitsPattern } from '@goodvibes/sandbox';
 
 /**
- * MCP Elicitation (`elicitation/create`) strict JSON-Schema content validator and 3-tier
+ * MCP Elicitation (`elicitation/create`) JSON-Schema content validator and 3-tier
  * autonomous / person / decline resolver.
  */
 
@@ -10,7 +11,9 @@ export interface ElicitationRequest {
   readonly requestId: string | number;
   readonly serverName: string;
   readonly message: string;
+  /** As `readAskedForm` gives it. */
   readonly requestedSchema: Record<string, unknown>;
+  readonly mayBeNull?: AskedForm['mayBeNull'] | undefined;
   readonly rawParams: Record<string, unknown>;
 }
 
@@ -23,37 +26,9 @@ export interface ElicitationResponse {
 /** `takenBack`: ends when the server no longer waits for the answer. */
 export type ElicitationHandler = (req: ElicitationRequest, takenBack?: AbortSignal) => Promise<ElicitationResponse>;
 
-const ALLOWED_ROOT_KEYS = new Set(['type', 'properties', 'required', 'additionalProperties', 'title', 'description', '$schema']);
-const ALLOWED_FIELD_KEYS = new Set([
-  'type',
-  'title',
-  'description',
-  'enum',
-  'enumNames',
-  'const',
-  'oneOf',
-  'anyOf',
-  'format',
-  'minLength',
-  'maxLength',
-  'minimum',
-  'maximum',
-  'exclusiveMinimum',
-  'exclusiveMaximum',
-  'multipleOf',
-  'minItems',
-  'maxItems',
-  'uniqueItems',
-  'items',
-  'default',
-]);
 const ALLOWED_FIELD_TYPES = new Set(['string', 'number', 'integer', 'boolean', 'array']);
 /** The two ways to list choices with a title of their own: for one choice, and for several inside of `items`. */
 const CHOICE_LISTS = ['oneOf', 'anyOf'] as const;
-const ALLOWED_CHOICE_KEYS = new Set(['const', 'title', 'description']);
-const STRING_ONLY_KEYS = ['minLength', 'maxLength', 'format'] as const;
-const NUMERIC_ONLY_KEYS = ['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf'] as const;
-const ARRAY_ONLY_KEYS = ['minItems', 'maxItems', 'uniqueItems', 'items'] as const;
 
 /**
  * Canonical policy-gate tool name for MCP elicitation prompts, kept strictly outside
@@ -68,15 +43,11 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+/** What is wrong in the description of a field. A keyword that isn't known here, or that says nothing about this type, is passed over. */
 function validateFieldSchemaDefinition(key: string, schema: unknown, depth = 0): string | undefined {
   if (depth > 8) return `Field "${key}" schema exceeds maximum nesting depth.`;
   if (!isPlainObject(schema)) {
     return `Field "${key}" schema must be a JSON object.`;
-  }
-  for (const sk of Object.keys(schema)) {
-    if (!ALLOWED_FIELD_KEYS.has(sk)) {
-      return `Field "${key}" uses disallowed schema keyword "${sk}".`;
-    }
   }
   const hasType = Object.hasOwn(schema, 'type');
   const hasConstraintOnly = ['const', 'enum', ...CHOICE_LISTS].some((sk) => Object.hasOwn(schema, sk));
@@ -101,26 +72,6 @@ function validateFieldSchemaDefinition(key: string, schema: unknown, depth = 0):
       if (!isPlainObject(entry) || !Object.hasOwn(entry, 'const')) {
         return `Field "${key}" ${list} must consist exclusively of const entries.`;
       }
-      for (const ek of Object.keys(entry)) {
-        if (!ALLOWED_CHOICE_KEYS.has(ek)) {
-          return `Field "${key}" ${list} entry uses disallowed keyword "${ek}".`;
-        }
-      }
-    }
-  }
-  for (const sk of STRING_ONLY_KEYS) {
-    if (Object.hasOwn(schema, sk) && fieldType !== 'string') {
-      return `Field "${key}" uses string-only constraint "${sk}" without type="string".`;
-    }
-  }
-  for (const nk of NUMERIC_ONLY_KEYS) {
-    if (Object.hasOwn(schema, nk) && fieldType !== 'number' && fieldType !== 'integer') {
-      return `Field "${key}" uses numeric-only constraint "${nk}" without numeric type.`;
-    }
-  }
-  for (const ak of ARRAY_ONLY_KEYS) {
-    if (Object.hasOwn(schema, ak) && fieldType !== 'array') {
-      return `Field "${key}" uses array-only constraint "${ak}" without type="array".`;
     }
   }
   for (const intKey of ['minLength', 'maxLength', 'minItems', 'maxItems'] as const) {
@@ -142,11 +93,6 @@ function validateFieldSchemaDefinition(key: string, schema: unknown, depth = 0):
   if (Object.hasOwn(schema, 'uniqueItems') && typeof schema['uniqueItems'] !== 'boolean') {
     return `Field "${key}" uniqueItems must be a boolean.`;
   }
-  if (Object.hasOwn(schema, 'format')) {
-    if (!isTextFormat(schema['format'])) {
-      return `Field "${key}" uses unsupported format "${String(schema['format'])}".`;
-    }
-  }
   if (Object.hasOwn(schema, 'multipleOf')) {
     const m = schema['multipleOf'];
     if (typeof m !== 'number' || !Number.isFinite(m) || m <= 0) {
@@ -167,13 +113,9 @@ function validateRequestedSchemaStructure(requestedSchema: Record<string, unknow
   if (requestedSchema['type'] !== 'object') {
     return 'elicitation/create requestedSchema must have type="object".';
   }
-  if (Object.hasOwn(requestedSchema, 'additionalProperties') && typeof requestedSchema['additionalProperties'] !== 'boolean') {
-    return 'elicitation/create requestedSchema "additionalProperties" must be a boolean.';
-  }
-  for (const key of Object.keys(requestedSchema)) {
-    if (!ALLOWED_ROOT_KEYS.has(key)) {
-      return `Disallowed root keyword "${key}" in elicitation requestedSchema.`;
-    }
+  const others = requestedSchema['additionalProperties'];
+  if (others !== undefined && typeof others !== 'boolean' && !isPlainObject(others)) {
+    return 'elicitation/create requestedSchema "additionalProperties" must be a boolean or a schema.';
   }
   const props = requestedSchema['properties'];
   if (!isPlainObject(props)) {
@@ -221,13 +163,14 @@ export function parseElicitationParams(
   if (!isPlainObject(requestedSchema) || requestedSchema['type'] !== 'object' || !isPlainObject(requestedSchema['properties'])) {
     return { ok: false, error: 'elicitation/create requestedSchema must be an object schema with properties.' };
   }
-  const schemaErr = validateRequestedSchemaStructure(requestedSchema);
-  if (schemaErr) {
-    return { ok: false, error: schemaErr };
+  const form = readAskedForm(requestedSchema);
+  const schemaErr = validateRequestedSchemaStructure(form?.schema ?? requestedSchema);
+  if (!form || schemaErr) {
+    return { ok: false, error: schemaErr ?? 'elicitation/create requestedSchema must be an object schema with properties.' };
   }
   return {
     ok: true,
-    request: { requestId, serverName, message, requestedSchema, rawParams },
+    request: { requestId, serverName, message, requestedSchema: form.schema, mayBeNull: form.mayBeNull, rawParams },
   };
 }
 
@@ -274,6 +217,9 @@ function validateFieldValue(key: string, given: unknown, schema: Record<string, 
     }
     if (isTextFormat(schema['format']) && !matchesFormat(val, schema['format'])) {
       return `Field "${key}" does not match format "${schema['format']}".`;
+    }
+    if (typeof schema['pattern'] === 'string' && !fitsPattern(schema['pattern'], val)) {
+      return `Field "${key}" does not match pattern "${schema['pattern']}".`;
     }
     return undefined;
   }

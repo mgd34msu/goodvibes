@@ -124,12 +124,18 @@ function keyed(
   };
 }
 
+/** Brave writes signs as in HTML, and may mark the words that were searched for. Any other `<` belongs to the text. */
+const wordsOfBrave = (text: string): string => wordsIn(text.replace(/<(?!\/?strong>)/g, '&lt;'));
+
 function brave(key: string, query: string, limit: number): SearchService {
   const name = 'Brave Search';
   return keyed(
-    name, key, `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${limit}`,
+    name, key, `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${limit}&text_decorations=false`,
     { headers: { 'X-Subscription-Token': key } },
-    (answer) => listed(hitsIn(rowsIn(name, answer, rowsAt(at(answer, 'web'), 'results')), limit, (row) => textAt(row, 'description'))),
+    (answer) => listed(
+      hitsIn(rowsIn(name, answer, rowsAt(at(answer, 'web'), 'results')), limit, (row) => wordsOfBrave(textAt(row, 'description')))
+        .map((hit) => ({ ...hit, title: wordsOfBrave(hit.title) })),
+    ),
   );
 }
 

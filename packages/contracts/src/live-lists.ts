@@ -67,6 +67,8 @@ export const CHANGING_LISTS = [
   'modules',
   /** Whether the decision model that is set answers, and so how Medium and High act. */
   'decisionModel',
+  /** What Diagnostics shows of the service: an error came that it was not ready for. */
+  'diagnostics',
 ] as const;
 
 export const ChangingListSchema = z.enum(CHANGING_LISTS);

@@ -12,6 +12,7 @@ import {
   mcpPromptRequest,
   offersSessionAnswer,
   questionRequest,
+  unshownPromptNote,
   type DriverApprovalOutcome,
   type DriverApprovalRequest,
   type DriverTurnCallbacks,
@@ -260,7 +261,11 @@ export function claudeRequestHandlers(context: ClaudeRequestContext): ClaudeRequ
       requestedSchema: request.requestedSchema,
       codex: false,
     };
-    if (isNonOwnerSession || !canShowMcpPrompt(prompt)) return { action: 'cancel' };
+    if (isNonOwnerSession) return { action: 'cancel' };
+    if (!canShowMcpPrompt(prompt)) {
+      (await context.open(withdrawn, false)).callbacks?.onNote?.(unshownPromptNote(prompt));
+      return { action: 'cancel' };
+    }
     const offersSession = offersSessionAnswer(prompt);
     if (offersSession && sessionAnswers.has(answerKey(prompt))) return elicitationResult(mcpPromptAnswer(prompt, 'session'));
     const asker = await context.open(withdrawn, false);

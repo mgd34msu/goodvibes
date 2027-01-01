@@ -6,7 +6,6 @@ import {
   bubblewrapTrials,
   type ContainmentCapabilities,
   ContainmentUnavailableError,
-  type ContainmentResourceLimits,
   detectBubblewrapPath,
   detectContainmentCapabilities,
   detectLandlockBackend,
@@ -109,14 +108,14 @@ export function untilSandboxIsKnown(): Promise<void> | undefined {
 /** For those who can't wait: asking for the sandbox now would hold up everything until the trials are over. */
 export const isSandboxBeingTried = (): boolean => runningTrials !== undefined;
 
-/** All that programs are confined and limited with here. The tries run at the same time. */
+/** What programs are confined with here, and whether they can be ended by a group of their own. The tries run at the same time. */
 export async function detectWhatConfines(): Promise<ContainmentCapabilities & { readonly linuxCgroup: boolean }> {
   const systemdRun = process.platform === 'linux' ? Bun.which('systemd-run') : null;
   const scope = systemdRun === null ? undefined : Bun.spawn(scopeTry(systemdRun), { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
   await untilSandboxIsKnown();
   const capabilities = detectContainmentCapabilities();
   const exitCode = await scope?.exited;
-  const { available } = detectLinuxCgroupAvailability(exitCode === undefined ? undefined : { runProbe: () => ({ exitCode, stdout: new Uint8Array() }) });
+  const { available } = detectLinuxCgroupAvailability(exitCode === undefined ? undefined : exitCode === 0);
   return { ...capabilities, linuxCgroup: available };
 }
 
@@ -219,7 +218,6 @@ export interface ContainedRunOptions {
   readonly boundary?: 'required' | 'host-allowed' | undefined;
   readonly isolateNetwork?: boolean | undefined;
   readonly useBubblewrap?: boolean | undefined;
-  readonly resourceLimits?: ContainmentResourceLimits | undefined;
   /** Then `startExpendable` is not for it. */
   readonly typedByUser?: boolean | undefined;
   readonly forGit?: ForGit | undefined;
@@ -530,7 +528,6 @@ export async function runContained(
       noOtherPrograms: options.noOtherPrograms,
       forGit: options.forGit,
       isDetached: true,
-      resourceLimits: options.resourceLimits,
       id: options.id,
     });
     const wrapped = wantsSandbox ? await afterAskingGit(wrap, options.signal) : wrap();
@@ -761,7 +758,6 @@ export interface ContainedProcessOptions {
   readonly around?: readonly string[] | undefined;
   /** Only with `sandboxPolicy: 'contain'`: what the command leaves running goes on in every sandbox, see `wrapContainedCommand`. */
   readonly thoseLeft?: Pick<PrivateFolder, 'forThoseLeft' | 'isLater'> | undefined;
-  readonly resourceLimits?: ContainmentResourceLimits | undefined;
   /**
    * Only with `sandboxPolicy: 'host'`: a command that is given `argv` behind its own arguments and in the
    * end replaces itself with it, so the process keeps its number. It leads a process group, and finds as
@@ -896,7 +892,6 @@ export function spawnContainedProcess(
           noOtherPrograms: options.noOtherPrograms,
           forGit: options.forGit,
           isDetached: true,
-          resourceLimits: options.resourceLimits,
           thoseLeft: options.thoseLeft?.forThoseLeft(),
           id: options.id,
         })
@@ -906,7 +901,6 @@ export function spawnContainedProcess(
           boundary: 'host-allowed',
           isolateNetwork: false,
           readOnlyCwd: options.readOnlyCwd,
-          resourceLimits: options.resourceLimits,
         });
     release = wrapped.release;
     if (wrapped.sandboxedWithBwrap && !options.sessionFolder) useTmpOfSandbox(cleanEnv);

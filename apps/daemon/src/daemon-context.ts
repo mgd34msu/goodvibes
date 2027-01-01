@@ -68,9 +68,6 @@ import type { EncryptedSecretsStore, MasterKeyStorageMode } from '@goodvibes/sec
 import type {
   AuthorizationServerMetadata,
   BearerChallenge,
-  CodeIndexReindexScheduler,
-  CodeIndexStore,
-  EmbeddingProvider,
   McpHttpClient,
   McpOAuthClientRegistration,
   McpStdioPluginClient,
@@ -97,6 +94,7 @@ import type { McpKeyChange, McpVariableChange } from './mcp-keys.ts';
 import type { PageContexts } from './mcp-pages.ts';
 import type { Connections } from './connections.ts';
 import type { CopiedHomeState } from './cloned-install.ts';
+import type { CodeIndexes } from './code-indexes.ts';
 import type { DaemonBootTiming, DaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import type { LastingPlace } from './persistent-credentials.ts';
 import type { DriverStatuses } from './driver-statuses.ts';
@@ -139,6 +137,7 @@ import type { SharedChats } from './chat-replication.ts';
 import type { SharedLists } from './list-replication.ts';
 import type { WaysToMachines } from './machine-addresses.ts';
 import type { TailscaleOrigins } from './tailscale-origins.ts';
+import type { UnexpectedErrors } from './unexpected-errors.ts';
 import type { Updates } from './updates.ts';
 import type { DaemonUsageHistory } from './usage-history.ts';
 import type { SessionWaits } from './session-waits.ts';
@@ -154,6 +153,8 @@ export interface OptInModuleEntry {
 export interface DaemonOptions {
   /** What the program has begun before it loaded the service. */
   readonly start?: ServiceStart | undefined;
+  /** The program does something else and has its own service for that. An error that nobody handles ends the program then. */
+  readonly isInCommand?: boolean | undefined;
   readonly port?: number | undefined;
   readonly host?: string | undefined;
   readonly dataDir?: string | undefined;
@@ -215,6 +216,8 @@ export interface RunningDaemon {
   readonly url: string;
   /** For the browser and the apps on this computer. The same as `url`, unless it listens at an address in the network. */
   readonly localUrl: string;
+  /** Whether a browser on this computer needs neither a code nor the token. */
+  readonly signsInByItself: boolean;
   readonly wsUrl: string;
   readonly token: string;
   readonly dataDir: string;
@@ -660,6 +663,7 @@ export interface DaemonContext {
   readonly workflowCalls: WorkflowCalls;
   readonly sessionWaits: SessionWaits;
   readonly failedBootModules: Map<string, string>;
+  readonly unexpectedErrors: UnexpectedErrors;
   readonly activePreviewTunnels: Set<PreviewTunnelSession>;
   readonly activeRemotePowerIds: Map<string, string>;
   readonly activeTurnPowerReasons: Map<string, string>;
@@ -674,8 +678,7 @@ export interface DaemonContext {
   readonly delegatedChildSessions: Set<string>;
   readonly delegationDepth: Map<string, number>;
   readonly triggerOriginSessions: Set<string>;
-  readonly codeIndexStores: Map<string, CodeIndexStore>;
-  readonly codeIndexSchedulers: Map<string, CodeIndexReindexScheduler>;
+  readonly codeIndexes: CodeIndexes;
   readonly optInMap: Map<string, OptInModuleEntry>;
   readonly moduleLifecycleLocks: Map<string, Promise<void>>;
   readonly sessionMutationLocks: Map<string, Promise<void>>;
@@ -700,7 +703,6 @@ export interface DaemonContext {
   readonly reloadCalibrationIfDiskChanged: () => Promise<boolean>;
   readonly getProtectedContractWorktreePaths: () => Set<string>;
   readonly computeDecisionDrift: (limit?: number) => DecisionDriftSummary;
-  readonly resolveEmbeddingProvider: () => EmbeddingProvider;
   readonly refreshEmbeddingProviders: () => void;
   readonly refreshEmbeddingProvidersAsync: () => Promise<void>;
   readonly updatePromptCacheWarming: () => void;

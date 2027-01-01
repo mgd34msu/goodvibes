@@ -1,6 +1,10 @@
 /** What the agent's tools for changing files make of the bytes of one, wherever it is. */
 import { diffOutput, diffText, MAX_ATTACHMENT_BYTES, type ToolOutput } from '@goodvibes/contracts';
-import { aboutFit, computeSingleEdit, exactPlaces, resolveEditText, type EditHints, type EditMatchMode, type EditOccurrence, type EditSite, type Fit, type SiteDecision } from './edit-match.ts';
+import { withPlainBreaks } from './edit-line-breaks.ts';
+import {
+  aboutFit, computeSingleEdit, exactPlaces, resolveEditText, type ComputeEditResult, type EditHints, type EditMatchMode, type EditMatchSpan, type EditOccurrence, type EditSite,
+  type EditSpec, type Fit, type SiteDecision,
+} from './edit-match.ts';
 import { decodeFileText, encodeFileText, encodingName, shownFileText, type FileEncoding, type FileText } from './file-text.ts';
 import { notebookIn, type Notebook, type NotebookCell } from './notebook-cells.ts';
 import { commonEnds, commonEndsOfTexts, keptChange, takeBack, type ChangeToTakeBack, type KeptChange, type PlaceOfChange } from './edit-undo.ts';
@@ -147,59 +151,151 @@ interface EditedCells {
   readonly summary: string;
 }
 
+const specOf = ({ path, target, find_base64, replacement, replace_base64, hints, mode, caseSensitive, whitespaceSensitive, multiline }: EditInput): EditSpec => ({
+  path,
+  find: target,
+  find_base64,
+  replace: replacement,
+  replace_base64,
+  hints,
+  match: { mode, case_sensitive: caseSensitive, whitespace_sensitive: whitespaceSensitive, multiline },
+});
+
+/** What was found in a cell. */
+interface CellMatch {
+  readonly index: number;
+  readonly places: readonly EditMatchSpan[];
+  /** With the new text at every one of the places. */
+  readonly result: ComputeEditResult;
+  /** Those that are about this cell, or `elsewhere` when no place in it can be meant. */
+  readonly hints: EditHints | 'elsewhere';
+}
+
+/** What was looked for as it was meant comes before what was only found in another way. */
+const WAYS: readonly ComputeEditResult['usedFallback'][] = [undefined, 'exact_from_ast', 'whitespace', 'fuzzy_line'];
+
+const named = (indexes: readonly number[]): string =>
+  indexes.length === 1 ? `cell ${indexes[0]}` : `cells ${indexes.slice(0, -1).join(', ')} and ${indexes.at(-1)}`;
+
+/** The cells as one file, one after the other: what is behind a place in one of them is also in all that follow. */
+async function findInCells(cells: readonly NotebookCell[], input: EditInput): Promise<readonly CellMatch[]> {
+  const spec = specOf(input);
+  const { after, before } = spec.hints ?? {};
+  const firstWith = (hint: string | undefined): number => {
+    const text = hint && withPlainBreaks(hint);
+    return text ? cells.findIndex(({ source }) => withPlainBreaks(source).includes(text)) : -1;
+  };
+  const [from, to] = [firstWith(after), firstWith(before)];
+  const found: CellMatch[] = [];
+  for (const [index, { source }] of cells.entries()) {
+    if (input.cellIndex !== undefined && index !== input.cellIndex) continue;
+    const isElsewhere = (from >= 0 && index < from) || (to >= 0 && index > to);
+    const hints = isElsewhere ? 'elsewhere' : {
+      ...spec.hints,
+      // The line is one of the file, and not of the cell.
+      near_line: undefined,
+      after: from >= 0 && index > from ? undefined : after,
+      before: to >= 0 && index < to ? undefined : before,
+    };
+    let places: readonly EditMatchSpan[] = [];
+    const result = await computeSingleEdit(source, { ...spec, hints: hints === 'elsewhere' ? undefined : hints, occurrence: (all) => (places = all) });
+    found.push({ index, places, result, hints });
+  }
+  return found;
+}
+
+function notFound(found: readonly CellMatch[], { path, cellIndex }: EditInput, problems: readonly string[]): string {
+  const where = cellIndex === undefined ? `notebook ${path} cells` : `notebook cell ${cellIndex}`;
+  // Without the closest places, it was found and the hints were not right.
+  const excluded = found.filter(({ result }) => result.status === 'applied' || !result.nearestWindows);
+  const closest = found
+    .flatMap(({ index, result }) => (result.nearestWindows ?? []).map((window) => ({ index, ...window })))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 3)
+    .map(({ index, startLine, score, preview }) => `cell ${index}, line ${startLine} (${Math.round(score * 100)}% alike): ${preview.split('\n', 1)[0]}`);
+  const reason = excluded.length > 0
+    ? `Target matched in ${named(excluded.map(({ index }) => index))} of notebook ${path}, but no place satisfied the provided hints.`
+    : `Target not found in ${where}.${closest.length > 0 ? ` Closest windows:\n${closest.join('\n')}` : ''}`;
+  return [reason, ...new Set([...found.flatMap(({ result }) => result.warnings), ...problems])].join('\n');
+}
+
 /** Changes the cells, or says why nothing was done. */
-function editCells({ cells }: Notebook, input: EditInput): EditedCells | string {
-  const { path, cellIndex, target, find_base64 } = input;
+async function editCells(notebook: Notebook, input: EditInput, isIntended: IsIntended): Promise<EditedCells | string> {
+  const { cells } = notebook;
+  const { path, cellIndex, target, find_base64, hints } = input;
   const cell = cellIndex === undefined ? undefined : cells[cellIndex];
   if (cellIndex !== undefined && !cell) return `Notebook cell ${cellIndex} out of range (0..${cells.length - 1})`;
-  const isWholeCell = cell !== undefined && target === undefined && find_base64 === undefined;
   if (!cell && !target && !find_base64) return 'target, find_base64, or cellIndex is required for notebook edits';
-  const texts = textsOf(isWholeCell ? { ...input, target: 'all of it' } : input);
-  if (!texts.ok) return texts.error;
   const inCell = { output: `Updated notebook ${path} cell ${cellIndex}`, summary: `${path}[${cellIndex}]` };
-  if (isWholeCell) return { sources: new Map([[cell, texts.replace]]), ...inCell };
-  const all = (cell ? [cell] : cells).flatMap((one) => {
-    const { places, put } = exactPlaces(one.source, texts);
-    return places.map((place) => ({ cell: one, place, put }));
-  });
-  if (all.length === 0) return cell ? `Target not found in notebook cell ${cellIndex}` : `Target not found in notebook ${path} cells.`;
+  if (cell && target === undefined && find_base64 === undefined) {
+    const texts = textsOf({ ...input, target: 'all of it' });
+    return texts.ok ? { sources: new Map([[cell, texts.replace]]), ...inCell } : texts.error;
+  }
+  const edited = (done: readonly { readonly index: number; readonly result: ComputeEditResult }[]): EditedCells => {
+    const count = done.reduce((sum, { result }) => sum + result.replacements, 0);
+    const warnings = listed(done.flatMap(({ index, result }) => result.warnings.map((warning) => `Cell ${index}: ${warning}`)));
+    return {
+      sources: new Map(done.map(({ index, result }) => [cells[index]!, result.updatedContent ?? cells[index]!.source])),
+      ...(cell ? inCell : { summary: path }),
+      output: `${cell ? inCell.output : `Updated notebook ${path} (${named(done.map(({ index }) => index))}, ${count} replacement${count === 1 ? '' : 's'})`}${warnings}`,
+    };
+  };
+
+  const found = await findInCells(cells, input);
+  const failed = found.find(({ result }) => result.status === 'failed')?.result.error;
+  if (failed) return failed;
+  const meant = found.filter(({ result, hints: own }) => result.status === 'applied' && own !== 'elsewhere');
+  const way = WAYS.find((one) => meant.some(({ result }) => result.usedFallback === one));
+  let all = meant.filter(({ result }) => result.usedFallback === way).flatMap((match) => match.places.map((place) => ({ match, place })));
+  const nearLine = hints?.near_line;
+  if (nearLine !== undefined && all.length > 1) {
+    const distances = all.map(({ match, place }) => Math.abs(notebook.lineInFile(match.index, place.start) - nearLine));
+    const shortest = distances.reduce((one, other) => Math.min(one, other));
+    all = all.filter((_, i) => distances[i] === shortest);
+  }
+  if (all.length === 0) {
+    const problems: string[] = [];
+    const [best, second] = found.every(({ result }) => result.nearestWindows) ? found.toSorted((a, b) => scoreOf(b) - scoreOf(a)) : [];
+    if (isIntended && input.mode === 'fuzzy' && best && best.hints !== 'elsewhere' && scoreOf(best) > (second ? scoreOf(second) : 0)) {
+      const result = await computeSingleEdit(cells[best.index]!.source, { ...specOf(input), hints: best.hints }, {
+        isIntended: (site) => isIntended({ ...site, file: `${path}, cell ${best.index}` }),
+      });
+      if (result.status === 'applied') return edited([{ index: best.index, result }]);
+      problems.push(...result.warnings);
+    }
+    return notFound(found, input, problems);
+  }
   const places = chosen(all, input);
   if (typeof places === 'string') return places;
-  const sources = new Map<NotebookCell, string>();
-  const warnings: string[] = [];
-  for (const [one, put] of new Map(places.map((found) => [found.cell, found.put]))) {
-    const done = put(places.filter((found) => found.cell === one).map(({ place }) => place));
-    warnings.push(...aboutFit(done.fit).map((warning) => `Cell ${cells.indexOf(one)}: ${warning}`));
-    sources.set(one, done.text);
+  const done: { readonly index: number; readonly result: ComputeEditResult }[] = [];
+  for (const match of new Set(places.map((one) => one.match))) {
+    const { index, result } = match;
+    const starts = new Set(places.filter((one) => one.match === match).map(({ place }) => place.start));
+    done.push({
+      index,
+      result: starts.size === match.places.length
+        ? result
+        : await computeSingleEdit(cells[index]!.source, { ...specOf(input), hints: undefined, occurrence: (ones) => ones.filter(({ start }) => starts.has(start)) }),
+    });
   }
-  if (cell) return { sources, ...inCell, output: `${inCell.output}${listed(warnings)}` };
-  const count = `${places.length} replacement${places.length === 1 ? '' : 's'}`;
-  return { sources, output: `Updated notebook ${path} (cell ${places[0] ? cells.indexOf(places[0].cell) : 0}, ${count})${listed(warnings)}`, summary: path };
+  return edited(done);
 }
+
+const scoreOf = ({ result }: CellMatch): number => result.nearestWindows?.[0]?.score ?? 0;
 
 async function edit(input: EditInput, { text, encoding }: FileText, isIntended: IsIntended): Promise<ChangedText | string> {
   const { path } = input;
   const notebook = notebookIn(path, text);
   if (notebook) {
-    const done = editCells(notebook, input);
+    const done = await editCells(notebook, input, isIntended);
     return typeof done === 'string' ? done : { text: notebook.with(done.sources), encoding, output: () => done.output, summary: done.summary };
   }
   if (!input.target && !input.find_base64) return 'target or find_base64 is required for non-notebook edits';
-  const { status, updatedContent, error, replacements, warnings } = await computeSingleEdit(text, {
-    path,
-    find: input.target,
-    find_base64: input.find_base64,
-    replace: input.replacement,
-    replace_base64: input.replace_base64,
-    occurrence: input.occurrence ?? (input.replaceAll ? 'all' : undefined),
-    hints: input.hints,
-    match: {
-      mode: input.mode,
-      case_sensitive: input.caseSensitive,
-      whitespace_sensitive: input.whitespaceSensitive,
-      multiline: input.multiline,
-    },
-  }, { isIntended });
+  const { status, updatedContent, error, replacements, warnings } = await computeSingleEdit(
+    text,
+    { ...specOf(input), occurrence: input.occurrence ?? (input.replaceAll ? 'all' : undefined) },
+    { isIntended },
+  );
   if (status !== 'applied' || updatedContent === undefined) return [error ?? `Edit failed (${status}) in ${path}`, ...warnings].join('\n');
   return { text: updatedContent, encoding, output: () => `Updated ${path} (${replacements} replacement${replacements === 1 ? '' : 's'})${listed(warnings)}`, summary: path };
 }

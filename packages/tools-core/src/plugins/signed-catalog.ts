@@ -360,7 +360,7 @@ export function verifyMarketplaceIndexV2(
     if (!trusted.has(actualFp)) {
       return {
         valid: false,
-        reason: `Untrusted catalog publisher key fingerprint "${actualFp}".`,
+        reason: `Its publisher is none of those you trust. The fingerprint of their key is ${actualFp}.`,
       };
     }
   }
@@ -373,7 +373,7 @@ export function verifyMarketplaceIndexV2(
   if (nowMs >= expires.ms) {
     return {
       valid: false,
-      reason: `Catalog "${catalogId}" expired at ${expires.iso}.`,
+      reason: `It expired at ${expires.iso}. Its publisher has to offer a newer one.`,
     };
   }
 
@@ -385,7 +385,7 @@ export function verifyMarketplaceIndexV2(
     if (sequence < opts.minSequence) {
       return {
         valid: false,
-        reason: `Catalog "${catalogId}" rollback refused: sequence ${sequence} < minSequence ${opts.minSequence}.`,
+        reason: `It is an older one: its number is ${sequence}, and the newest known is ${opts.minSequence}.`,
       };
     }
   }
@@ -402,7 +402,7 @@ export function verifyMarketplaceIndexV2(
     };
   }
   if (!verifiedSig) {
-    return { valid: false, reason: 'Invalid Ed25519 catalog signature (payload may have been tampered).' };
+    return { valid: false, reason: 'Its signature is not right. It was changed after its publisher signed it.' };
   }
 
   return {
@@ -442,7 +442,7 @@ export function parseMarketplaceIndex(
       || opts?.trustedPublisherFingerprints !== undefined
       || (opts?.minSequence !== undefined && opts.minSequence > 0)
     ) {
-      throw new Error('Unsigned marketplace index v1 refused: signed v2 catalog is required.');
+      throw new Error("This catalog is refused. It isn't signed, and only signed ones are accepted.");
     }
     const bundles = parseMarketplaceBundleEntries(rec['bundles'] as unknown[]);
     return { version: 1, bundles };
@@ -452,7 +452,7 @@ export function parseMarketplaceIndex(
   const bundles = parseMarketplaceBundleEntries(rec['bundles'] as unknown[]);
   const verified = verifyMarketplaceIndexV2(rec, opts);
   if (!verified.valid) {
-    throw new Error(`Marketplace catalog v2 verification failed: ${verified.reason ?? 'unknown error'}`);
+    throw new Error(`This catalog is refused. ${verified.reason ?? ''}`.trimEnd());
   }
   return {
     version: 2,

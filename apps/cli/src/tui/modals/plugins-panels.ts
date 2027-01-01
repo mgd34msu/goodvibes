@@ -1,5 +1,6 @@
 import { whyNotDone } from '@goodvibes/client-runtime';
 import {
+  asksForTrust,
   codeFence,
   codeOf,
   endsCode,
@@ -8,7 +9,10 @@ import {
   NEWER_ONE_DOWN,
   NOTHING_SHOWN,
   pluginLoadAction,
+  PLUGINS_INTRODUCTION,
   pluginStateLabel,
+  runsOnce,
+  trustMeans,
   type CodeFence,
   type PluginScreen,
 } from '@goodvibes/contracts';
@@ -60,11 +64,10 @@ export interface PluginModalEntry {
   readonly hookCount?: number | undefined;
   readonly providerCount?: number | undefined;
   readonly channelCount?: number | undefined;
-  readonly capabilities?: readonly string[] | undefined;
 }
 
 /** One as the service tells of it. */
-export interface PluginStatusRow extends Pick<PluginModalEntry, 'id' | 'kind' | 'name' | 'version' | 'state' | 'trustTier' | 'reason' | 'olderRuns' | 'capabilities'> {
+export interface PluginStatusRow extends Pick<PluginModalEntry, 'id' | 'kind' | 'name' | 'version' | 'state' | 'trustTier' | 'reason' | 'olderRuns'> {
   readonly tools?: readonly string[] | undefined;
   readonly commands?: readonly string[] | undefined;
   readonly panels?: readonly string[] | undefined;
@@ -82,18 +85,21 @@ export interface PluginBundleSummaryEntry {
   /** Why it doesn't run. */
   readonly reason?: string | undefined;
   readonly description?: string | undefined;
+  /** What it asks for. */
+  readonly capabilities?: readonly string[] | undefined;
 }
 
 export type PluginManagerListItem =
   | { readonly entryKind: 'plugin'; readonly plugin: PluginModalEntry }
   | { readonly entryKind: 'bundle'; readonly bundle: PluginBundleSummaryEntry };
 
-/** What a plugin or a bundle of each tier may do. */
-export const TRUST_TIERS: ReadonlyArray<{ readonly tier: PluginTrustTier; readonly means: string }> = [
-  { tier: 'untrusted', means: "It doesn't run." },
-  { tier: 'limited', means: "It can't write files, go online or run programs." },
-  { tier: 'trusted', means: 'It can do everything it asks for.' },
-];
+export const TRUST_TIERS: readonly PluginTrustTier[] = ['untrusted', 'limited', 'trusted'];
+
+/** What one asks for, by what is noted at its installation. */
+const askedBy = (
+  { pluginId, pluginKind = 'plugin' }: { readonly pluginId: string; readonly pluginKind?: string | undefined },
+  bundles: readonly PluginBundleSummaryEntry[],
+): readonly string[] | undefined => bundles.find(({ id, kind }) => id === pluginId && kind === pluginKind)?.capabilities;
 
 export interface PluginTrustChoice {
   readonly kind: 'trust';
@@ -108,13 +114,13 @@ export type PluginConfirmAction =
   | { readonly kind: 'unload'; readonly pluginId: string; readonly pluginKind?: string | undefined }
   | PluginTrustChoice;
 
-function trustChoiceRows({ pluginId, currentTier, selectedTier }: PluginTrustChoice, isNarrow: boolean, tokens: TuiThemeTokens): KitRow[] {
+function trustChoiceRows({ pluginId, currentTier, selectedTier }: PluginTrustChoice, asked: readonly string[] | undefined, isNarrow: boolean, tokens: TuiThemeTokens): KitRow[] {
   return [
     { header: `Trust of "${sanitizeDisplayText(pluginId)}"`, headerAsWritten: true },
-    ...TRUST_TIERS.map(({ tier, means }): KitRow => ({
+    ...TRUST_TIERS.map((tier): KitRow => ({
       label: tier,
       // Beside the list there is no room for it on the row; it stands below the rows there.
-      desc: isNarrow ? means : undefined,
+      desc: isNarrow ? trustMeans(tier, asked) : undefined,
       selected: tier === selectedTier,
       hitId: `trust:${tier}`,
       ...(tier === currentTier ? { mark: '●', markFg: trustTierColor(tier, tokens) } : {}),
@@ -294,9 +300,10 @@ export function buildPluginsManagerModal(input: {
     let linesTop = p.top;
 
     if (trustChoice) {
-      const rows = trustChoiceRows(trustChoice, false, tokens);
+      const asked = askedBy(trustChoice, input.bundles);
+      const rows = trustChoiceRows(trustChoice, asked, false, tokens);
       linesTop += drawList(frame.canvas, { rows, top: p.top, bottom: p.bottom, x0: p.l + MODAL_MARK_INSET, x1: p.r - MODAL_MARK_INSET }).rendered;
-      lines.push({ text: TRUST_TIERS.find(({ tier }) => tier === trustChoice.selectedTier)?.means ?? '', style: { fg: tokens.textMuted } });
+      lines.push({ text: trustMeans(trustChoice.selectedTier, asked), style: { fg: tokens.textMuted } });
       lines.push({ text: '' });
     } else if (input.confirmAction) {
       const targetId = sanitizeDisplayText(input.confirmAction.pluginId);
@@ -332,12 +339,9 @@ export function buildPluginsManagerModal(input: {
       if (counts.length > 0) {
         lines.push({ text: `It adds: ${counts.join(', ')}`, style: { fg: tokens.textMuted } });
       }
-      if (pl.capabilities && pl.capabilities.length > 0) {
-        lines.push({
-          text: `It asks for: ${pl.capabilities.map((c) => sanitizeDisplayText(c)).join(', ')}`,
-          style: { fg: tokens.textFaint },
-        });
-      }
+      const asked = asksForTrust(askedBy({ pluginId: pl.id, pluginKind: pl.kind }, input.bundles) ?? []);
+      // A limited one doesn't run for it, and its state says so.
+      if (asked && pl.trustTier !== 'limited') lines.push({ text: `It asks to ${asked}.`, style: { fg: tokens.textMuted } });
       const shown = textsOf(input.screen ?? NOTHING_SHOWN, pl.id).map(({ key, text }) => `${key}: ${firstChars(text, MAX_SHOWN_TEXT_CHARS)}`).join(' · ');
       if (shown) {
         const isWhole = shown.length < MAX_SHOWN_TEXT_CHARS;
@@ -357,16 +361,18 @@ export function buildPluginsManagerModal(input: {
       lines.push({ text: `${safeId}@${sanitizeDisplayText(b.version)}`, style: { fg: tokens.text, bold: true } });
       lines.push({ text: `${safeKind} · ${safeTier}`, style: { fg: trustTierColor(safeTier, tokens) } });
       if (b.quarantined) {
-        lines.push({ text: sanitizeDisplayText(b.reason ?? 'It runs once its trust is limited or trusted.'), style: { fg: tokens.warning } });
+        lines.push({ text: sanitizeDisplayText(b.reason ?? runsOnce(b.capabilities ?? [])), style: { fg: tokens.warning } });
       }
       if (b.description) {
         lines.push({ text: '' });
         lines.push({ text: sanitizeDisplayText(b.description), style: { fg: tokens.textMuted } });
       }
+      const asked = asksForTrust(b.capabilities ?? []);
+      if (asked && b.trustTier !== 'limited') lines.push({ text: `It asks to ${asked}.`, style: { fg: tokens.textMuted } });
       lines.push({ text: '' });
       lines.push({ text: 'Enter: log · Ctrl+T: trust · Ctrl+R: load all again', style: { fg: tokens.textFaint } });
     } else {
-      lines.push({ text: 'A plugin adds tools, commands or pages to GoodVibes. It runs shut off from your files and the network until you trust it.', style: { fg: tokens.textMuted } });
+      lines.push({ text: PLUGINS_INTRODUCTION, style: { fg: tokens.textMuted } });
     }
     const next = insetLines(frame.canvas, p, p.l, linesTop, lines);
     if (input.log) drawLogEnd(frame.canvas, p, next + 1, input.log);
@@ -381,7 +387,7 @@ export function buildPluginsManagerModal(input: {
         ? noticeLine(input.statusNotice, tokens)
         : undefined;
     if (trustChoice) {
-      curTop += drawList(frame.canvas, { rows: trustChoiceRows(trustChoice, true, tokens), top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r }).rendered + 1;
+      curTop += drawList(frame.canvas, { rows: trustChoiceRows(trustChoice, askedBy(trustChoice, input.bundles), true, tokens), top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r }).rendered + 1;
     } else if (banner) {
       curTop = putNarrowNotice(frame, curTop, banner);
     }
@@ -445,6 +451,15 @@ export function extractPanelInteractiveTargets(rendered: RenderedPluginPanelData
     }
   }
   return out;
+}
+
+/** The name of the field that what is typed goes into. */
+export function selectedTextField(rendered: RenderedPluginPanelData | null, selectedActionIndex: number): string | undefined {
+  const targets = extractPanelInteractiveTargets(rendered);
+  const target = targets[Math.max(0, Math.min(targets.length - 1, selectedActionIndex))];
+  if (target?.kind !== 'form-field' || target.fieldIndex === undefined) return undefined;
+  const field = rendered?.structured?.form?.fields[target.fieldIndex];
+  return field && field.kind !== 'toggle' && field.kind !== 'select' ? target.id : undefined;
 }
 
 /** A text with the lines and columns it has. */
@@ -548,6 +563,9 @@ function buildRenderedPanelContentLines(input: {
   const s = rendered.structured;
   for (const line of wrapLines(sanitizeDisplayText(s?.title || rendered.title || rendered.id || 'Page of a Plugin'), w)) {
     lines.push({ text: line, style: { fg: tokens.text, bold: true } });
+  }
+  if (rendered.worksIn) {
+    for (const line of wrapLines(sanitizeDisplayText(`Works in ${rendered.worksIn}`), w)) lines.push({ text: line, style: { fg: tokens.textMuted } });
   }
 
   const targets = extractPanelInteractiveTargets(rendered);
@@ -792,6 +810,8 @@ export function buildPanelsModal(input: {
   readonly formEditing?: boolean | undefined;
   readonly formValues?: Readonly<Record<string, string | boolean>> | undefined;
   readonly cursorOf?: CursorOf | undefined;
+  /** The button that the plugin calls dangerous, while it is asked whether it is meant. */
+  readonly pressedDanger?: string | undefined;
   readonly statusNotice?: string | undefined;
   readonly cols: number;
   readonly rows: number;
@@ -805,12 +825,17 @@ export function buildPanelsModal(input: {
   const activePanel = input.panels[clampedPanelIdx];
   const formEditing = Boolean(input.formEditing);
 
-  const hints: KitHint[] = formEditing
-    ? [['⏎/esc', 'done']]
+  // In a text a number is typed.
+  const buttons = selectedTextField(input.renderedPanel, input.selectedActionIndex) === undefined
+    ? input.renderedPanel?.structured?.actions?.length ?? 0
+    : 0;
+  const hints: KitHint[] = input.pressedDanger !== undefined ? [['y/⏎', 'press it'], ['n/esc', 'leave it']]
+    : formEditing ? [['⏎/esc', 'done']]
     : [
         ['↑↓', 'page'],
         ['tab', 'button or field'],
         ['⏎', 'press'],
+        ...(buttons === 0 ? [] : [[buttons === 1 ? '1' : `1-${Math.min(9, buttons)}`, 'press a button'] as const]),
         ['pgup/dn', 'scroll'],
         ['ctrl+r', 'refresh'],
         ['esc', 'close'],
@@ -832,6 +857,10 @@ export function buildPanelsModal(input: {
 
   const noneText = isFailure(input.statusNotice) ? 'No pages to show.' : 'No plugin has a page.';
   const noticeLines = (width: number): PanelLine[] => {
+    if (input.pressedDanger !== undefined) {
+      const question = `${sanitizeDisplayText(input.pressedDanger)}? The plugin says that this can delete or change something for good. (y/⏎ press it · n/esc leave it)`;
+      return wrapLines(question, width).map((line) => ({ text: line, style: { fg: tokens.warning, bold: true } }));
+    }
     if (!input.statusNotice) return [];
     const { text, style } = noticeLine(input.statusNotice, tokens);
     return wrapLines(text, width).map((line) => ({ text: line, style }));
@@ -858,25 +887,24 @@ export function buildPanelsModal(input: {
     const detailH = Math.max(4, frame.bottom - bodyTop + 1);
     const p = inset(frame.canvas, detailX, bodyTop, detailW, detailH);
     const contentW = Math.max(6, p.r - p.l + 1);
-    const allLines: PanelLine[] = [
-      ...noticeLines(contentW),
-      ...(input.statusNotice ? [{ text: '' }] : []),
-      ...input.panels.length === 0 ? [] : buildRenderedPanelContentLines({
-        rendered: input.renderedPanel,
-        loading: input.loading,
-        error: input.error,
-        maxWidth: contentW,
-        selectedActionIndex: input.selectedActionIndex,
-        activeTabId: input.activeTabId,
-        formEditing,
-        formValues: input.formValues ?? {},
-        cursorOf: input.cursorOf,
-        tokens,
-      }),
-    ];
+    // It stays in sight, however far down the page somebody is.
+    const notice = noticeLines(contentW);
+    const top = notice.length === 0 ? p.top : insetLines(frame.canvas, p, p.l, p.top, notice) + 1;
+    const allLines = input.panels.length === 0 ? [] : buildRenderedPanelContentLines({
+      rendered: input.renderedPanel,
+      loading: input.loading,
+      error: input.error,
+      maxWidth: contentW,
+      selectedActionIndex: input.selectedActionIndex,
+      activeTabId: input.activeTabId,
+      formEditing,
+      formValues: input.formValues ?? {},
+      cursorOf: input.cursorOf,
+      tokens,
+    });
 
-    const { shown, countText, reach } = shownPart(allLines, Math.max(1, p.bottom - p.top + 1), input.scrollOffset);
-    insetLines(frame.canvas, p, p.l, p.top, shown);
+    const { shown, countText, reach } = shownPart(allLines, Math.max(1, p.bottom - top + 1), input.scrollOffset);
+    insetLines(frame.canvas, p, p.l, top, shown);
     frame.hintRight = countText;
     input.onReach?.(reach);
   } else {

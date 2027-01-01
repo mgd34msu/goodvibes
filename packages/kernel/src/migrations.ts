@@ -1277,6 +1277,14 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       ensureColumn(db, 'checkpoints', 'message_id', 'TEXT');
     },
   },
+  {
+    version: 38,
+    name: 'core_v4_scripts_that_go_on',
+    checksumSource: '-- additive:codemode_runs(code)',
+    up(db) {
+      ensureColumn(db, 'codemode_runs', 'code', 'TEXT');
+    },
+  },
 ];
 
 /**

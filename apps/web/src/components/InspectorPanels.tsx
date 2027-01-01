@@ -66,7 +66,7 @@ import { useNearPreview } from '../lib/use-local-preview.ts';
 import { useIsShown, useIsThere, useOnChange } from '../lib/use-on-change.ts';
 import { useTypedFor } from '../lib/use-keyed-draft.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
-import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
+import { panelKeyOf, panelPlaceOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
 import type { WayIn } from '../lib/work-deeplink.ts';
 import { AgentModelChoice } from './AgentModelChoice.tsx';
 import { CommitBox } from './CommitBox.tsx';
@@ -404,7 +404,7 @@ export function InspectorPanels(props: {
 
   useEffect(() => {
     setConfirmPluginAction(null);
-  }, [selectedPluginPanelKey]);
+  }, [activeCwd, selectedPluginPanelKey]);
 
   const readGit = async (mode: 'head' | 'unstaged' | 'staged', isByItself: boolean): Promise<void> => {
     if (!isShown.current) return;
@@ -512,6 +512,7 @@ export function InspectorPanels(props: {
   const pluginPanels = usePluginPanels({
     client,
     isShown: activeTab === 'plugins' && state.connection === 'connected' && !hostChangedSinceEffect,
+    place: panelPlaceOf(state, { sessionId: activeSessionId, projectId: activeProjectId }),
     wantedKey: selectedPluginPanelKey,
     width: 80,
     height: 24,

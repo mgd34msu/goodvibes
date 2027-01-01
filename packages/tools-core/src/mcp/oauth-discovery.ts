@@ -1100,9 +1100,14 @@ export async function refreshMcpOAuthTokens(
         // Decouple shared refresh request from single caller abort signal
         signal: undefined,
       });
-      if (status !== 200) {
+      // Some services answer a refusal with HTTP 200.
+      const code = json['error'];
+      const isRefusedWith200 = status === 200 && typeof code === 'string';
+      if (status !== 200 || isRefusedWith200) {
         const said = `HTTP ${status}, ${formatSafeOAuthError(json)}`;
-        const isRefused = status >= 400 && status < 500 && status !== 408 && status !== 429;
+        const isRefused = isRefusedWith200
+          ? code !== 'temporarily_unavailable' && code !== 'server_error' && code !== 'slow_down'
+          : status >= 400 && status < 500 && status !== 408 && status !== 429;
         throw isRefused
           ? new McpSignInOverError(`${SIGN_IN_OVER} The server does not renew it (${said}).`)
           : new Error(`The sign-in to the MCP server could not be renewed (${said}).`);

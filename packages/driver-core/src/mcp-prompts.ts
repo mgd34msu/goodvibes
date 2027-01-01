@@ -3,8 +3,8 @@
  * A form that wants a yes is answered with the choices that mean what the button says. One that wants to
  * know something is asked field by field.
  */
-import type { ApprovalAnswer } from '@goodvibes/contracts';
-import { formAsQuestions, type ElicitationForm } from './elicitation-form.ts';
+import { readAskedForm, withNulls, type ApprovalAnswer } from '@goodvibes/contracts';
+import { formAsQuestions, unshownQuestionNote, type ElicitationForm } from './elicitation-form.ts';
 import type { DriverApprovalRequest } from './index.ts';
 import { questionRequest } from './questions.ts';
 
@@ -109,10 +109,9 @@ function optionsOf(schema: Fields): FieldOption[] {
 
 /** Undefined when there is no form, or none that can be read. */
 function readForm(schema: unknown): readonly FormField[] | undefined {
-  const form = asFields(schema);
+  const form = readAskedForm(schema)?.schema;
   if (!form) return undefined;
-  const properties = asFields(form['properties'] ?? {});
-  if (!properties) return undefined;
+  const properties = asFields(form['properties']) ?? {};
   const required: readonly unknown[] = Array.isArray(form['required']) ? form['required'] : [];
   const fields: FormField[] = [];
   for (const [name, value] of Object.entries(properties)) {
@@ -147,7 +146,8 @@ function questionsOf(prompt: McpPrompt): ElicitationForm | undefined {
   if (prompt.mode === 'url' || !readForm(prompt.requestedSchema)?.length) return undefined;
   const { action, content = {} } = answerOfButton(prompt, 'once');
   const isAnswered = action === 'accept' && (prompt.codex || Object.keys(content).length > 0);
-  return isAnswered ? undefined : formAsQuestions(prompt.requestedSchema, prompt.message.replace(/\s+/g, ' ').trim());
+  const form = isAnswered ? undefined : formAsQuestions(prompt.requestedSchema, prompt.message.replace(/\s+/g, ' ').trim());
+  return typeof form === 'string' ? undefined : form;
 }
 
 /** What the server gets back. `answers` are those to the questions of `mcpPromptRequest`, when it has any. */
@@ -171,12 +171,19 @@ function answerOfButton(prompt: McpPrompt, choice: Exclude<McpPromptChoice, 'no'
     if (value !== undefined) filled.push([field.name, value]);
     else if (field.isRequired) return { action: 'cancel' };
   }
-  return { action: 'accept', content: Object.fromEntries(filled), ...kept };
+  return { action: 'accept', content: withNulls(readAskedForm(prompt.requestedSchema) ?? { mayBeNull: [] }, Object.fromEntries(filled)), ...kept };
 }
 
 /** Whether the user can settle it on a card. */
 export function canShowMcpPrompt(prompt: McpPrompt): boolean {
   return questionsOf(prompt) !== undefined || answerOfButton(prompt, 'once').action === 'accept';
+}
+
+/** What the chat says about one that the user can't settle on a card. */
+export function unshownPromptNote(prompt: McpPrompt): string {
+  const form = prompt.mode === 'url' ? 'It wants a page opened in the browser for it.' : formAsQuestions(prompt.requestedSchema, prompt.message);
+  const why = typeof form === 'string' ? form : 'It came without a form for the answer.';
+  return unshownQuestionNote(`The MCP server "${prompt.serverName}"`, prompt.message, why);
 }
 
 function isOffered(prompt: McpPrompt, choice: LastingChoice): boolean {

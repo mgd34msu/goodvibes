@@ -429,6 +429,7 @@ const CHANGES = {
   triggers: ({ listChanges }: ClientRuntimeState) => listChanges?.['triggers'],
   workflowRuns: ({ listChanges }: ClientRuntimeState) => listChanges?.['workflowRuns'],
   undelivered: ({ listChanges }: ClientRuntimeState) => listChanges?.['undelivered'],
+  diagnostics: ({ listChanges }: ClientRuntimeState) => listChanges?.['diagnostics'],
   checkins: ({ listChanges }: ClientRuntimeState) => listChanges?.['checkins'],
   assistant: ({ listChanges }: ClientRuntimeState) => listChanges?.['assistant'],
   bookmarks: ({ listChanges }: ClientRuntimeState) => listChanges?.['bookmarks'],

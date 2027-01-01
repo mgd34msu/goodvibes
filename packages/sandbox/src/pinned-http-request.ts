@@ -4,6 +4,7 @@ import { connect as connectTls, TLSSocket } from 'node:tls';
 import { createBrotliDecompress, createGunzip, createInflate, createZstdDecompress } from 'node:zlib';
 import { makePausable } from './connection-checks.ts';
 import { lookUpForSocket } from './dns-lookup.ts';
+import { isNamedIn } from './no-proxy-list.ts';
 import { NoAnswerError } from './ssrf.ts';
 
 export interface HeldRequestInit {
@@ -254,9 +255,7 @@ async function openThrough(proxy: URL, url: URL, init: ConnectionInit, onOpen: (
 /** The proxy of the environment. `fetch` takes it by itself, web sockets and connections of one's own don't. */
 export function proxyTo(host: string): string | undefined {
   const { env } = process;
-  const isDirect = (env['no_proxy'] || env['NO_PROXY'] || '').split(',').map((entry) => entry.trim().replace(/^\*?\./, ''))
-    .some((entry) => entry === '*' || (entry !== '' && (host === entry || host.endsWith(`.${entry}`))));
-  return isDirect ? undefined : env['https_proxy'] || env['HTTPS_PROXY'] || undefined;
+  return isNamedIn(env['no_proxy'] || env['NO_PROXY'] || '', host) ? undefined : env['https_proxy'] || env['HTTPS_PROXY'] || undefined;
 }
 
 /**

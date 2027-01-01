@@ -1602,7 +1602,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
                   ? [opts.initialQuery]
                   : [];
           await cmd.run(fallbackArgs, { ...buildCmdContext(), openWorkspaceModal: undefined });
-        }
+        } else writeInline('There is a screen for this, but not with --inline.\n');
       }
     };
 

@@ -45,9 +45,9 @@ import {
 } from './auth-principals.ts';
 import { changeLevelOf } from './chat-autonomy-level.ts';
 import type { DaemonContext } from './daemon-context.ts';
+import { FailedTries } from './http/failed-tries.ts';
 import {
   BodyTooLargeError,
-  createBoundedPerIpRateLimiter,
   NOT_ITS_ADDRESS,
   readBoundedRequestBytes,
   tryAgainIn,
@@ -126,7 +126,7 @@ export interface DaemonShareAndRoomsService {
   readonly forgetShareSignIn: (cookie: string) => void;
 }
 
-const hashOf = (cookie: string): string => createHash('sha256').update(cookie).digest('hex');
+const hashOf = (secret: string): string => createHash('sha256').update(secret).digest('hex');
 
 function parseJsonStringArray(raw: string | null): string[] | undefined {
   if (!raw) return undefined;
@@ -220,7 +220,9 @@ function callerToParticipantIdentity(caller: AuthPrincipal | undefined): {
 export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonShareAndRoomsService {
   let shareStore: ShareLinkStore | null = null;
   const revokedShareIds = new Set<string>();
-  const shareRedeemLimiter = createBoundedPerIpRateLimiter(15, 60_000, 1024);
+  const failedOpenings = new FailedTries({ max: 15, withinMs: 60_000, maxCallers: 1024 });
+  /** For each link, as an address can be made up where a web server hands on what it got. */
+  const wrongPasscodes = new FailedTries({ max: 100, withinMs: 60_000, maxCallers: 1024 });
 
   // Lazy ShareLinkStore creation keeps default daemon boot free of eager `mod_share_links` DDL
   // (required by `module-abi:check` lazy-DDL boot proof) and static `mod-remote-access` imports.
@@ -430,7 +432,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
     );
 
   const handleShareRedeem: DaemonShareAndRoomsService['handleShareRedeem'] = async (req, helpers) => {
-    const { url, originCheckOpts, isCookieForHttps, withCors, resolveClientIp } = helpers;
+    const { url, originCheckOpts, isCookieForHttps, withCors, resolveCaller } = helpers;
     if (req.method !== 'POST') {
       return withCors(
         new Response('Method Not Allowed', {
@@ -458,17 +460,6 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
     const ct = (req.headers.get('content-type') ?? '').toLowerCase();
     if (!ct.startsWith('application/json')) {
       return withCors(Response.json({ ok: false, code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type must be application/json' }, { status: 415 }));
-    }
-    const nowMs = daemon.clockNow();
-    const clientIp = resolveClientIp();
-    const rateCheck = shareRedeemLimiter.consume(clientIp, nowMs);
-    if (!rateCheck.allowed) {
-      return withCors(
-        Response.json(
-          { ok: false, code: 'RATE_LIMITED', message: `Too many tries to open a shared session. ${tryAgainIn(rateCheck.retryAfterSec)}` },
-          { status: 429, headers: { 'retry-after': String(rateCheck.retryAfterSec), 'cache-control': 'no-store', ...securityHeaders() } },
-        ),
-      );
     }
 
     let rawBytes: Buffer;
@@ -500,8 +491,24 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
     const mode = bodyObj['mode'] === 'ticket' ? 'ticket' : 'cookie';
     const includeTicket = bodyObj['includeTicket'] === true;
 
-    const redeemed = (await getShareStore()).redeemShareLink({ token, passcode, openingId });
+    const store = await getShareStore();
+    const nowMs = daemon.clockNow();
+    const { key: caller } = resolveCaller();
+    const linkHash = hashOf(token);
+    const seconds = failedOpenings.secondsToWait(caller, nowMs) ?? (passcode ? wrongPasscodes.secondsToWait(linkHash, nowMs) : undefined);
+    if (seconds !== undefined) {
+      return withCors(
+        Response.json(
+          { ok: false, code: 'RATE_LIMITED', message: `Too many tries to open a shared chat have failed. ${tryAgainIn(seconds)}` },
+          { status: 429, headers: { 'retry-after': String(seconds), 'cache-control': 'no-store', ...securityHeaders() } },
+        ),
+      );
+    }
+    const redeemed = store.redeemShareLink({ token, passcode, openingId });
     if (!redeemed.ok) {
+      // Without a passcode nothing was guessed. The page asks for it then.
+      if (redeemed.reason !== 'passcode_required') failedOpenings.count(caller, nowMs);
+      if (redeemed.reason === 'invalid_passcode') wrongPasscodes.count(linkHash, nowMs);
       const status =
         redeemed.reason === 'passcode_required' || redeemed.reason === 'invalid_passcode'
           ? 403

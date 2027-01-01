@@ -10,6 +10,7 @@ import { contentAt } from '../file-content.ts';
 import { readableFileText } from '../file-text.ts';
 import { IGNORE_LISTS } from '../ignored-files.ts';
 import type { CoreToolDefinition } from '../index.ts';
+import { resolveWorkspaceRoots } from '../multi-workspace.ts';
 import { isSensitiveByOtherName, isSensitiveWorkspaceFilePath } from '../sensitive-files.ts';
 import {
   breakText,
@@ -22,10 +23,11 @@ import {
 import { resolveSafeNonSymlinkFile } from './safe-file-resolve.ts';
 import { WHOLE_FILE_BYTES } from './file-chunks.ts';
 import { askedAbout, hitOf, inDecidedOrder, MAX_EMBED_QUERY_CHARS, type FoundText } from './search-hits.ts';
-import { buildIndex, errorText, indexFile, someFiles, vectorsOfProvider, type CodeIndexBuildReport, type VectorSource } from './index-build.ts';
+import { buildIndex, errorText, identityOf, indexFiles, someFiles, vectorsOfProvider, type CodeIndexBuildReport, type SingleFileResult, type VectorSource } from './index-build.ts';
 import { askIndex, countsOf, stateOf, wordsToFind, type FoundFiles, type FoundPiece, type IndexAnswer, type IndexQuestion, type IndexState, type PieceRow } from './index-search.ts';
+import type { OpenedIndex } from './index-build-worker-entry.ts';
 import { CODE_INDEX_SCHEMA_VERSION, IndexTables } from './index-tables.ts';
-import { askIndexInThread, buildInThread, countsInThread, IndexLostError, indexFileInThread, openIndexInThread, stateInThread } from './index-thread.ts';
+import { askIndexInThread, buildInThread, countsInThread, IndexLostError, indexFilesInThread, openIndexInThread, stateInThread } from './index-thread.ts';
 import { encodeEmbeddingBlob, type VectorBackend } from './sqlite-vec-loader.ts';
 import {
   buildCodebaseForContext,
@@ -98,6 +100,25 @@ export interface CodeIndexStatus {
   readonly lastBuild?: CodeIndexBuildReport | undefined;
 }
 
+interface HowToTakeFiles {
+  readonly forceReembed?: boolean | undefined;
+  readonly signal?: AbortSignal | undefined;
+  /** A search waits for them, so it fails when the embedding provider wants a long break. */
+  readonly isAwaited?: boolean | undefined;
+}
+
+/** What is there of a file now: what the index has of it, something else, so much else that only a build reads it, or nothing. */
+type Stand = 'same' | 'changed' | 'changed and large' | 'gone';
+
+/** What the index finds, as far as it is still there. */
+interface CurrentAnswer {
+  readonly found: IndexAnswer;
+  readonly pieces: readonly (FoundPiece & { readonly isChanged: boolean })[];
+  readonly files: FoundFiles;
+  /** What of it has changed since the index was made, in a sentence. */
+  readonly told: string | undefined;
+}
+
 interface Build {
   readonly done: Promise<CodeIndexBuildReport>;
   readonly stop: AbortController;
@@ -139,13 +160,14 @@ export class CodeIndexStore {
   private lastBuild?: CodeIndexBuildReport | undefined;
   /** Known here before the index says it, which it can't when the disk is full. */
   private lacks: string | undefined;
-  private keepCurrentFlag: boolean;
+  /** Whether what a tool writes is taken in at once. Until the index is open it is only known when somebody has chosen it here. */
+  private keepsCurrent: boolean | undefined;
 
   constructor(opts: CodeIndexStoreOptions) {
     this.workspaceRoot = resolve(opts.workspaceRoot);
     this.dbPath = opts.dbPath === ':memory:' ? ':memory:' : resolve(opts.dbPath);
     this.embeddings = opts.embeddings ?? new EmbeddingProviderRegistry(HASHED_EMBEDDING_PROVIDER);
-    this.keepCurrentFlag = opts.keepCurrent ?? false;
+    this.keepsCurrent = opts.keepCurrent;
     if (this.dbPath === ':memory:') {
       const db = new Database(this.dbPath);
       this.memory = { db, tables: new IndexTables(db, this.embeddings.getActive().dimensions) };
@@ -163,15 +185,22 @@ export class CodeIndexStore {
     const { isDamaged } = this;
     // What a build has written until now goes with the damaged index.
     if (isDamaged) this.build?.again.abort();
-    let isOutdated: boolean;
+    let opened: OpenedIndex;
     try {
-      isOutdated = await openIndexInThread({ dbPath: this.dbPath, dims: this.embeddings.getActive().dimensions, isDamaged });
+      opened = await this.openInThread(isDamaged);
     } catch (err) {
       this.opening = undefined;
       throw err;
     }
     this.isDamaged = false;
-    if (isOutdated && !this.isClosed) void this.takePart().catch(() => {});
+    this.keepsCurrent ??= opened.isKeptCurrent;
+    if (opened.isOutdated && !this.isClosed) void this.takePart().catch(() => {});
+  }
+
+  /** What was chosen here is also kept when the index is made anew. */
+  private openInThread(isDamaged: boolean): Promise<OpenedIndex> {
+    const { dbPath, workspaceRoot: folder, keepsCurrent: keepCurrent } = this;
+    return openIndexInThread({ dbPath, dims: this.embeddings.getActive().dimensions, isDamaged, folder, keepCurrent });
   }
 
   /**
@@ -205,12 +234,21 @@ export class CodeIndexStore {
     return this.memory ? askIndex(this.memory.db, question) : askIndexInThread(this.dbPath, state, question);
   }
 
-  setKeepCurrent(enabled: boolean): void {
-    this.keepCurrentFlag = enabled;
+  /** Kept in the index, so that it holds after a restart too. When it can't be kept there, it stays as it was. */
+  async setKeepCurrent(enabled: boolean): Promise<void> {
+    const before = this.keepsCurrent;
+    this.keepsCurrent = enabled;
+    try {
+      if (!this.memory) await this.withIndex(() => this.openInThread(false));
+    } catch (err) {
+      this.keepsCurrent = before;
+      throw err;
+    }
   }
 
-  isKeepCurrent(): boolean {
-    return this.keepCurrentFlag;
+  async isKeptCurrent(): Promise<boolean> {
+    await this.open();
+    return this.keepsCurrent ?? false;
   }
 
   /** True once `buildFull()` has completed at least once (or for pre-existing populated DBs). */
@@ -244,7 +282,7 @@ export class CodeIndexStore {
       semanticReady: provider.semanticRetrievalAvailable && storedSpace === activeSpace && chunks > 0,
       fileCount: files,
       chunkCount: chunks,
-      keepCurrent: this.keepCurrentFlag,
+      keepCurrent: this.keepsCurrent ?? false,
       ...(lacks === undefined ? {} : { lacks }),
       ...(this.lastBuild ? { lastBuild: this.lastBuild } : {}),
     };
@@ -268,28 +306,34 @@ export class CodeIndexStore {
   /**
    * Re-index a single workspace-relative file (with concurrent-edit verification).
    */
-  indexSingleFile(relPathRaw: string, options?: { readonly forceReembed?: boolean | undefined; readonly signal?: AbortSignal | undefined }): Promise<'indexed' | 'unchanged' | 'removed' | 'skipped'> {
-    const run = this.singles.then(() => this.runSingleFile(relPathRaw, options));
+  async indexSingleFile(relPathRaw: string, options?: HowToTakeFiles): Promise<'indexed' | 'unchanged' | 'removed' | 'skipped'> {
+    const [done] = await this.takeFiles([relPathRaw], options);
+    if (!done) return 'skipped';
+    if (done.outcome === 'changed') throw new CodeSourceChangedError(done.path);
+    return done.outcome;
+  }
+
+  /** Without a result while a build runs, which takes them in. */
+  private takeFiles(paths: readonly string[], options: HowToTakeFiles | undefined): Promise<readonly SingleFileResult[]> {
+    const run = this.singles.then(() => this.takeFilesNow(paths, options));
     this.singles = run.catch(() => undefined);
     return run;
   }
 
-  private async runSingleFile(relPathRaw: string, options: Parameters<CodeIndexStore['indexSingleFile']>[1]): Promise<'indexed' | 'unchanged' | 'removed' | 'skipped'> {
+  private async takeFilesNow(paths: readonly string[], options: HowToTakeFiles | undefined): Promise<readonly SingleFileResult[]> {
     const isAnew = options?.forceReembed === true;
-    const done = await this.withIndex(async () => {
-      if (this.build) return undefined;
+    const results = await this.withIndex(async () => {
+      if (this.build) return [];
       const stop = this.single = new AbortController();
       const signal = AbortSignal.any([stop.signal, ...(options?.signal ? [options.signal] : [])]);
-      const work = { workspaceRoot: this.workspaceRoot, dbPath: this.dbPath, vectors: this.chosenVectors(signal, stop), signal };
+      const work = { workspaceRoot: this.workspaceRoot, dbPath: this.dbPath, vectors: this.chosenVectors(signal, stop, options?.isAwaited ? 'no break' : undefined), signal };
       return this.memory
-        ? indexFile({ ...work, tables: this.memory.tables }, relPathRaw, isAnew)
-        : indexFileInThread(work, relPathRaw, isAnew);
+        ? indexFiles({ ...work, tables: this.memory.tables }, paths, isAnew)
+        : indexFilesInThread(work, paths, isAnew);
     });
-    if (!done || this.isClosed) return 'skipped';
-    const { outcome, path, lacks } = done;
-    this.lacks ??= lacks;
-    if (outcome === 'changed') throw new CodeSourceChangedError(path);
-    return outcome;
+    if (this.isClosed) return [];
+    for (const { lacks } of results) this.lacks ??= lacks;
+    return results;
   }
 
   /**
@@ -386,16 +430,17 @@ export class CodeIndexStore {
 
   /**
    * Made by the provider that is chosen when they are needed: one with another key is asked at once, also when the one before
-   * wanted a break. An index holds only vectors of one model, so for another one `otherModel` ends what is done.
+   * wanted a break. An index holds only vectors of one model, so for another one `otherModel` ends what is done. With `no break`
+   * it fails when the provider wants a long one.
    */
-  private chosenVectors(signal: AbortSignal, otherModel: AbortController, onBreak: () => void = () => undefined): VectorSource {
+  private chosenVectors(signal: AbortSignal, otherModel: AbortController, onBreak: (() => void) | 'no break' = () => undefined): VectorSource {
     const vectors = vectorsOfProvider(this.embeddings.getActive(), signal);
     return {
       ...vectors,
       vectorsOf: async (texts, dims) => {
         for (;;) {
           const { inUse } = this.embeddings;
-          const asked = vectorsOfProvider(this.embeddings.getActive(), AbortSignal.any([signal, inUse]), (pause) => {
+          const asked = vectorsOfProvider(this.embeddings.getActive(), AbortSignal.any([signal, inUse]), onBreak === 'no break' ? undefined : (pause) => {
             this.pause = pause;
             onBreak();
           });
@@ -453,8 +498,8 @@ export class CodeIndexStore {
     const provider = this.embeddings.getActive();
     const activeSpace = embeddingSpaceKey(provider);
     const byWordsOnly = (): ReturnType<CodeIndexStore['searchLexical']> => this.searchLexical(state, query, forModel ? Math.max(limit, askedAbout(limit)) : limit, signal);
-    const result = ({ files, ...found }: Omit<FoundCode, 'reason'>, reason?: string): FoundCode => {
-      const reasons = [reason, this.whatIsMissing(state)].filter((one) => one !== undefined);
+    const result = ({ files, reason: told, ...found }: FoundCode, reason?: string): FoundCode => {
+      const reasons = [reason, told, this.whatIsMissing(state)].filter((one) => one !== undefined);
       return {
         ...found,
         ...(files && files.total > 0 ? { files } : {}),
@@ -485,26 +530,83 @@ export class CodeIndexStore {
       return result(await byWordsOnly(), `Only the words were searched, because the embedding provider failed: ${problem}.`);
     }
 
-    const found = await this.ask(state, {
+    const knowsMeaning = provider.semanticRetrievalAvailable;
+    const { found, pieces: best, files, told } = await this.askForNow(state, {
       words: wordsToFind(query),
       ...(queryVec ? { vector: { bytes: encodeEmbeddingBlob(queryVec, state.dims), space: activeSpace } } : {}),
       most: limit,
-    });
-    this.expectOpen(signal);
+    }, { best: (all) => bestOf(all, limit, knowsMeaning), makesVectors: true, signal });
     // A build for another model may have begun meanwhile.
     if (embeddingSpaceKey(this.embeddings.getActive()) !== activeSpace || (queryVec && !found.byVector)) {
       return result(await byWordsOnly(), 'Embedding space or index dimensions changed during search; degraded to lexical search.');
     }
-    const knowsMeaning = provider.semanticRetrievalAvailable;
     const byMeaning = new Set(knowsMeaning ? found.byVector?.map(({ piece }) => piece.rowid) : []);
     const pieces: FoundText[] = [];
     const askedAt = performance.now();
-    for (const { piece, score } of bestOf(found, limit, knowsMeaning)) {
-      const text = await this.textOf(piece, askedAt);
+    for (const { piece, score, isChanged } of best) {
+      const text = await this.textOf(piece, askedAt, isChanged);
       this.expectOpen();
       pieces.push({ piece, text, score, retrieval: byMeaning.has(piece.rowid) ? 'semantic' : 'lexical' });
     }
-    return result({ pieces, byWordsOnly: false, retrieval: knowsMeaning ? 'semantic' : 'lexical', files: found.files });
+    return result({ pieces, byWordsOnly: false, retrieval: knowsMeaning ? 'semantic' : 'lexical', files, reason: told });
+  }
+
+  /** `piece`: what the index has of it. Without, only whether it is there is looked at. */
+  private standOf(path: string, piece: PieceRow | undefined): Stand {
+    const checked = resolveSafeNonSymlinkFile(this.workspaceRoot, path);
+    if (checked.kind !== 'ok') return 'gone';
+    const { stat } = checked;
+    if (!piece || identityOf(stat) === piece.identity || (!piece.identity && Math.abs(Math.floor(stat.mtimeMs) - piece.mtime) <= STALE_MTIME_TOLERANCE_MS)) return 'same';
+    return stat.size > WHOLE_FILE_BYTES ? 'changed and large' : 'changed';
+  }
+
+  /**
+   * Asks the index, and again after the files in the answer that have changed since it was made were read anew: what is found is
+   * where it is now. Each file is read once at most. `best`: what is taken of an answer. `makesVectors`: the embedding provider
+   * works, without which only files that are gone can be put right.
+   */
+  private async askForNow(
+    state: IndexState,
+    question: IndexQuestion,
+    { best, makesVectors, signal }: { readonly best: (found: IndexAnswer) => readonly FoundPiece[]; readonly makesVectors: boolean; readonly signal: AbortSignal | undefined },
+  ): Promise<CurrentAnswer> {
+    const tried = new Set<string>();
+    /** Only the time of their last change is another one. */
+    const same = new Set<string>();
+    let problem: string | undefined;
+    for (;;) {
+      const found = await this.ask(state, question);
+      this.expectOpen(signal);
+      const pieces = best(found);
+      const stands = new Map<string, Stand>(found.files.paths.map((path) => [path, this.standOf(path, undefined)]));
+      for (const { piece } of new Map(pieces.map((one) => [one.piece.path, one])).values()) {
+        stands.set(piece.path, same.has(piece.path) ? 'same' : this.standOf(piece.path, piece));
+      }
+      const wrong = [...stands].filter(([path, stand]) => !tried.has(path) && (stand === 'gone' || (stand === 'changed' && makesVectors))).map(([path]) => path);
+      if (wrong.length > 0) {
+        for (const path of wrong) tried.add(path);
+        try {
+          for (const { outcome, path } of await this.takeFiles(wrong, { signal, isAwaited: true })) {
+            if (outcome === 'unchanged') same.add(path);
+            if (outcome !== 'changed' && outcome !== 'skipped') this.behind.delete(path);
+          }
+        } catch (err) {
+          problem = errorText(err);
+        }
+        this.expectOpen(signal);
+        continue;
+      }
+      const isThere = (path: string): boolean => stands.get(path) !== 'gone';
+      const there = pieces.filter(({ piece }) => isThere(piece.path)).map((one) => ({ ...one, isChanged: stands.get(one.piece.path) !== 'same' }));
+      const paths = found.files.paths.filter(isThere);
+      const left = new Set(there.filter(({ isChanged }) => isChanged).map(({ piece }) => piece.path));
+      return {
+        found,
+        pieces: there,
+        files: { total: found.files.total - (found.files.paths.length - paths.length), paths },
+        told: changesText([...tried].filter((path) => !same.has(path) && !left.has(path)).length, left.size, problem),
+      };
+    }
   }
 
   private expectOpen(signal?: AbortSignal): void {
@@ -512,11 +614,12 @@ export class CodeIndexStore {
     if (this.isClosed) throw new Error('CodeIndexStore was closed during search.');
   }
 
-  /** What stands in a piece now. `isAsRead`: only when its file hasn't changed since it was read. */
-  private async textOf(piece: PieceRow, askedAt: number, isAsRead = false): Promise<string | undefined> {
+  /** What stands in a piece. Nothing when its file has changed since it was read, as its lines may be other ones now. */
+  private async textOf(piece: PieceRow, askedAt: number, isChanged: boolean): Promise<string | undefined> {
     if (isSensitiveWorkspaceFilePath(piece.path)) {
       return '';
     }
+    if (isChanged) return undefined;
     const checked = resolveSafeNonSymlinkFile(this.workspaceRoot, piece.path);
     if (checked.kind !== 'ok') {
       return undefined;
@@ -530,12 +633,11 @@ export class CodeIndexStore {
       const st = fstatSync(fd);
       if (!st.isFile()) return undefined;
       if (await isSensitiveByOtherName(this.workspaceRoot, checked.fullPath, st, askedAt)) return '';
-      const isChanged = Math.abs(Math.floor(st.mtimeMs) - piece.mtime) > STALE_MTIME_TOLERANCE_MS;
       if (piece.start_byte !== null && piece.end_byte !== null) {
-        // Its place in a large file is known in bytes, which only holds for the file as it was.
-        return isChanged ? undefined : readableFileText(await contentAt(fd)(piece.start_byte, piece.end_byte - piece.start_byte));
+        // Its place in a large file is known in bytes.
+        return readableFileText(await contentAt(fd)(piece.start_byte, piece.end_byte - piece.start_byte));
       }
-      if ((isAsRead && isChanged) || st.size > WHOLE_FILE_BYTES) return undefined;
+      if (st.size > WHOLE_FILE_BYTES) return undefined;
       return readableFileText(readFileSync(fd)).split('\n').slice(Math.max(0, piece.start_line - 1), piece.end_line).join('\n');
     } catch {
       return undefined;
@@ -546,19 +648,31 @@ export class CodeIndexStore {
     }
   }
 
-  private async searchLexical(state: IndexState, query: string, most: number, signal: AbortSignal | undefined): Promise<Omit<FoundCode, 'reason'>> {
+  private async searchLexical(state: IndexState, query: string, most: number, signal: AbortSignal | undefined): Promise<FoundCode> {
     this.expectOpen(signal);
-    const { byWords, files } = await this.ask(state, { words: wordsToFind(query), most });
-    this.expectOpen(signal);
+    const { pieces: best, files, told } = await this.askForNow(state, { words: wordsToFind(query), most }, { best: ({ byWords }) => byWords, makesVectors: false, signal });
     const pieces: FoundText[] = [];
     const askedAt = performance.now();
-    for (const { piece, score } of byWords) {
-      const text = await this.textOf(piece, askedAt, true) ?? `${piece.path}:${piece.symbol}`;
+    for (const { piece, score, isChanged } of best) {
+      const text = await this.textOf(piece, askedAt, isChanged);
       this.expectOpen(signal);
       pieces.push({ piece, text, score, retrieval: 'lexical' });
     }
-    return { pieces, byWordsOnly: true, retrieval: 'lexical', files };
+    return { pieces, byWordsOnly: true, retrieval: 'lexical', files, reason: told };
   }
+}
+
+/** `readAnew`: so many files were. `left`: so many are found as they were before. */
+function changesText(readAnew: number, left: number, problem: string | undefined): string | undefined {
+  const told: string[] = [];
+  const some = (count: number): string => `${count} of the files found`;
+  if (readAnew > 0) {
+    told.push(`${some(readAnew)} had changed or ${readAnew === 1 ? 'was' : 'were'} gone since the index was made, and ${readAnew === 1 ? 'was' : 'were'} looked at again. Others may have changed too: \`codebase_build\` looks at all of them.`);
+  }
+  if (left > 0) {
+    told.push(`${some(left)} ${left === 1 ? 'has' : 'have'} changed since the index read ${left === 1 ? 'it' : 'them'}. What was found there may be on other lines now, so its text is left out${problem ? `: ${problem}` : ''}. \`codebase_build\` reads ${left === 1 ? 'it' : 'them'} again.`);
+  }
+  return told.length > 0 ? told.join(' ') : undefined;
 }
 
 /**
@@ -646,12 +760,14 @@ export class CodeIndexReindexScheduler {
 
   /** Only an index that has been built once is kept current. */
   private keepCurrent(bringUpToDate: () => Promise<unknown>): void {
-    if (!this.store.isKeepCurrent()) return;
-    void this.store.hasCompletedBuild().then((isBuilt) => (isBuilt ? bringUpToDate() : undefined)).catch(() => {});
+    const { store } = this;
+    const bring = async (): Promise<void> => {
+      if (await store.isKeptCurrent() && await store.hasCompletedBuild()) await bringUpToDate();
+    };
+    void bring().catch(() => {});
   }
 
   notifyToolWrite(toolInput: unknown): void {
-    if (!this.store.isKeepCurrent()) return;
     const { workspaceRoot } = this.store;
     // The index has a file only under its own path, which one that goes through a link stands for.
     const paths = extractReindexPaths(toolInput).map((path) => placeBehindLinks({ workspaceRoot }, path) ?? path);
@@ -731,13 +847,13 @@ export function createCodebaseTools(
   const keepCurrentTool: CoreToolDefinition<{ enabled: boolean }> = {
     name: 'codebase_keep_current',
     riskClass: 'write',
-    description: 'Enable or disable automatic incremental semantic code re-indexing on file writes/edits.',
+    description: 'Enable or disable automatic incremental semantic code re-indexing on file writes/edits, for every folder of the project. It stays so until it is changed.',
     inputSchema: z.object({ enabled: z.boolean() }),
     describeActivity: (input) => ({ label: `Setting codebase keep-current=${input.enabled}` }),
-    async execute(input, ctx) {
-      const st = resolveStore(ctx.workspaceRoot);
-      st.setKeepCurrent(input.enabled);
-      return { ok: true, output: JSON.stringify({ keepCurrent: st.isKeepCurrent() }) };
+    async execute({ enabled }, ctx) {
+      const roots = typeof storeOrResolver === 'function' ? resolveWorkspaceRoots(ctx).allRoots : [ctx.workspaceRoot];
+      await Promise.all(roots.map((root) => resolveStore(root).setKeepCurrent(enabled)));
+      return { ok: true, output: JSON.stringify({ keepCurrent: enabled, ...(roots.length > 1 ? { roots } : {}) }) };
     },
   };
 

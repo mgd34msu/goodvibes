@@ -1,7 +1,10 @@
 /**
  * Each page the service opens has a window of its own, so that pages of several chats can be looked at at once. Chromium
- * draws the page in front of each window that isn't put away. Awake are the page that was opened last, as before, and those
- * somebody looks at. The others cost nothing while they wait.
+ * draws the page in front of each window that isn't put away. In front are the page that was opened last and those somebody
+ * looks at. The windows of the others are put away.
+ *
+ * A page whose window is put away stands still: no fades, no lists that load as they come into sight, and slow timers. So each
+ * page that an agent is at work on in a turn goes on as if it was in front (`goOn`). The others cost nothing while they wait.
  *
  * The browser has no window that a person could see, and can be given screens. One with the density of the user's makes it
  * draw the page as sharp as they see it.
@@ -16,6 +19,7 @@ const DENSITIES = [1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4] as const;
 /** Far from each other, and larger than any window. */
 const SCREENS_APART = 20_000;
 const SCREEN_SIDE = 6_000;
+const DRAWN_WITHIN_MS = 500;
 
 export const screenDensity = (needed: number): number => DENSITIES.find((each) => each >= needed - 0.02) ?? DENSITIES.at(-1)!;
 
@@ -31,6 +35,9 @@ interface ScreenInfo {
   readonly isPrimary: boolean;
 }
 
+/** An agent at work on it, the user who has it, or the bank that checks a payment on it. */
+export type GoesOnFor = 'agent' | 'user' | 'bank';
+
 export class PageWindows {
   /** In the order they were opened. */
   private readonly pages: string[] = [];
@@ -39,8 +46,49 @@ export class PageWindows {
   private readonly away = new Set<string>();
   /** The windows on another screen, by where they were before. */
   private readonly moved = new Map<number, Readonly<Record<string, unknown>>>();
+  /** The pages that go on wherever their window is, and for whom. */
+  private readonly going = new Map<string, ReadonlySet<GoesOnFor>>();
 
   constructor(private readonly host: () => BrowserControllerHost) {}
+
+  /** Has a page go on with what it shows as if it was in front, also with the cursor in its fields. True when it did not before. */
+  goOn(pageId: string, forWhom: GoesOnFor, isOn = true): boolean {
+    const before = this.going.get(pageId);
+    if ((before?.has(forWhom) ?? false) === isOn) return false;
+    const now = new Set(before);
+    if (isOn) now.add(forWhom);
+    else now.delete(forWhom);
+    if (now.size > 0) this.going.set(pageId, now);
+    else this.going.delete(pageId);
+    if ((before !== undefined) === now.size > 0) return false;
+    void this.host().cdpClients.get(pageId)?.send('Emulation.setFocusEmulationEnabled', { enabled: isOn }).catch(() => {});
+    return isOn;
+  }
+
+  /** The pages that go on for somebody. */
+  goingFor(forWhom: GoesOnFor): readonly string[] {
+    return [...this.going].flatMap(([pageId, whom]) => (whom.has(forWhom) ? [pageId] : []));
+  }
+
+  /** Until a page that stood still has drawn what it was waiting to show. One that isn't drawn at all is not waited for. */
+  async untilDrawn(pageId: string): Promise<void> {
+    if (pageId === this.newest || this.lookedAt.has(pageId)) return;
+    const host = this.host();
+    const cdp = host.cdpClients.get(pageId);
+    const frameId = host.cdpTargetIds.get(pageId)?.targetId;
+    if (!cdp || !frameId) return;
+    try {
+      const { executionContextId: contextId } = await cdp.send('Page.createIsolatedWorld', { frameId, worldName: '__gv_trusted_dom' });
+      await cdp.send('Runtime.evaluate', {
+        expression: `document.hidden ? 0 : new Promise((resolve) => {
+          requestAnimationFrame(() => requestAnimationFrame(resolve));
+          setTimeout(resolve, ${DRAWN_WITHIN_MS});
+        })`,
+        contextId,
+        awaitPromise: true,
+      });
+    } catch { /* A box is open, or the page is another one by now. */ }
+  }
 
   private get newest(): string | undefined {
     return this.pages.at(-1);
@@ -53,6 +101,7 @@ export class PageWindows {
   }
 
   closed(pageId: string): void {
+    this.going.delete(pageId);
     const at = this.pages.indexOf(pageId);
     if (at < 0) return;
     const wasNewest = this.newest === pageId;
@@ -68,6 +117,7 @@ export class PageWindows {
     this.lookedAt.clear();
     this.away.clear();
     this.moved.clear();
+    this.going.clear();
   }
 
   /** Has the page drawn. False when the browser has no screen with this density, which is then to be set for the page. */

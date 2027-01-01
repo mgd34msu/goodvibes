@@ -69,8 +69,9 @@ export async function tellOfApproval({ id, sessionId, summary }: ApprovalRecord,
 /**
  * Tells that the user's bank checks a payment, or that an agent needs them in the browser, unless they have that chat in
  * front of them. The window they are in says it itself.
+ * @param eventId what all windows have heard it by
  */
-export async function tellOfNeed(asks: BankAsksNote | BrowserAsksNote, scope: string | null, sayHere: (text: string) => void): Promise<void> {
+export async function tellOfNeed(asks: BankAsksNote | BrowserAsksNote, eventId: string, scope: string | null, sayHere: (text: string) => void): Promise<void> {
   const { sessionId, text } = asks;
   const isBank = 'windowId' in asks;
   const seen = (await shownInWindows()).filter((shown) => shown.hasFocus && shown.scope === scope);
@@ -81,7 +82,7 @@ export async function tellOfNeed(asks: BankAsksNote | BrowserAsksNote, scope: st
       title: isBank ? BANK_ASKS_TITLE : BROWSER_ASKS_TITLE,
       body: text,
       // The desktop app shows each only once.
-      tag: !isTauriDesktop() ? `needs-input-${sessionId}` : isBank ? `bank-${asks.windowId}` : `browser-${sessionId}-${Date.now()}`,
+      tag: !isTauriDesktop() ? `needs-input-${sessionId}` : isBank ? `bank-${asks.windowId}` : `browser-${eventId}`,
       sessionId,
       route: `#/session/${encodeURIComponent(sessionId)}`,
       data: { kind: 'needs-input' },

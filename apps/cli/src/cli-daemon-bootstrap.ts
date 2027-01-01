@@ -15,6 +15,7 @@ import {
   type RiskClass,
 } from '@goodvibes/contracts';
 import {
+  howToSignIn,
   isDaemonSupervised,
   isStartCheck,
   KEEPS_COPY,
@@ -111,10 +112,6 @@ function isLoopbackHttpUrl(rawUrl: string): boolean {
     return false;
   }
 }
-
-/** For an address that other devices open too. */
-const howToSignIn = (dataDir: string): string =>
-  `Another device connects with a code: goodvibes pair. Or enter the token that stands in ${join(dataDir, 'daemon.json')} there.\n`;
 
 function isDaemonPidAliveAndOwned(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -867,7 +864,7 @@ export async function handleDaemonOrWebCommand(input: {
         out('It keeps this address. To use the one you named, end GoodVibes first, then run this again.\n');
       }
       out(`The web app: ${webUiUrl(existing.url)}\n`);
-      if (isEveryAddress(listensAt) || !isLoopbackHttpUrl(at.origin)) out(howToSignIn(dataDir));
+      if (isEveryAddress(listensAt) || !isLoopbackHttpUrl(at.origin)) out(`${howToSignIn(dataDir)}\n`);
       if (parsed.openBrowser) {
         openCleanWebUrl(existing.url);
       }
@@ -967,7 +964,7 @@ export async function handleDaemonOrWebCommand(input: {
       // or pass `?token=...` in browser launcher argv (`/proc/<pid>/cmdline`).
       // Local loopback browsers bootstrap an HttpOnly session automatically via POST /api/local-session.
       out(`The web app: ${webUiUrl(activeRunning.localUrl)}\n`);
-      if (parsed.command === 'web' && (isAtEveryAddress || !isLoopbackHttpUrl(cleanRunningUrl))) out(howToSignIn(effectiveDataDir));
+      if (parsed.command === 'web' && !activeRunning.signsInByItself) out(`${howToSignIn(effectiveDataDir)}\n`);
       if (parsed.command === 'web' && parsed.openBrowser) {
         openCleanWebUrl(activeRunning.localUrl);
       }
@@ -1574,6 +1571,7 @@ export async function bootstrapDaemonConnection(input: {
         try { chmodSync(ephemeralDbPath, 0o600); } catch { /* ignore */ }
       }
       embeddedDaemon = await startDaemon({
+        isInCommand: true,
         port: 0,
         writeDiscoveryFile: false,
         ...standaloneDaemonOptions,
@@ -1592,6 +1590,7 @@ export async function bootstrapDaemonConnection(input: {
     if (!standaloneDaemonOptions?.dataDir) ephemeralStandaloneDir = newPassingFolder(dataDir, 'standalone');
     try {
       embeddedDaemon = await startDaemon({
+        isInCommand: true,
         port: 0,
         writeDiscoveryFile: false,
         ...(ephemeralStandaloneDir ? { dataDir: ephemeralStandaloneDir } : {}),
@@ -1636,6 +1635,7 @@ export async function bootstrapDaemonConnection(input: {
       while (!service && !embeddedDaemon) {
         try {
           embeddedDaemon = await startDaemonFn({
+            isInCommand: true,
             port: 0,
             dataDir: effectiveDataDir,
             writeDiscoveryFile: true,

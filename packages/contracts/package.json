@@ -148,6 +148,14 @@
       "types": "./src/plugin-states.ts",
       "default": "./src/plugin-states.ts"
     },
+    "./plugin-source": {
+      "types": "./src/plugin-source.ts",
+      "default": "./src/plugin-source.ts"
+    },
+    "./plugin-trust": {
+      "types": "./src/plugin-trust.ts",
+      "default": "./src/plugin-trust.ts"
+    },
     "./model-options": {
       "types": "./src/model-options.ts",
       "default": "./src/model-options.ts"
@@ -235,6 +243,10 @@
     "./triggers": {
       "types": "./src/triggers.ts",
       "default": "./src/triggers.ts"
+    },
+    "./unexpected-errors": {
+      "types": "./src/unexpected-errors.ts",
+      "default": "./src/unexpected-errors.ts"
     },
     "./usage": {
       "types": "./src/usage.ts",

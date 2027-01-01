@@ -1,5 +1,6 @@
 import { whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
 import {
+  askedCapabilities,
   loadedRowsOf,
   PANEL_TABLE_ROWS,
   panelsNow,
@@ -27,6 +28,7 @@ import {
   extractPanelInteractiveTargets,
   filterPluginManagerItems,
   getPanelKey,
+  selectedTextField,
   TRUST_TIERS,
   type PluginBundleSummaryEntry,
   type PluginManagerListItem,
@@ -42,6 +44,7 @@ import {
   type TuiSessionActions,
   type TuiSessionState,
 } from '../tui-state.ts';
+import { PRESS_AGAIN_MS } from '../keypress-guard.ts';
 import { pressedInLine, typedInLine } from '../text-input-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import { SAID_ELSEWHERE_MS, sayBelowChat } from '../status-notice.ts';
@@ -72,6 +75,8 @@ async function loadBundleSummaries(tui: TuiSessionState): Promise<PluginBundleSu
         readonly effectiveTrustTier: string;
         readonly runtimeState?: string;
         readonly runtimeReason?: string;
+        readonly grantedCapabilities?: { readonly runtime?: readonly string[] };
+        readonly revokedCapabilities?: readonly string[];
       }>;
     }>('plugins.bundles.list', {});
   return (Array.isArray(res?.bundles) ? res.bundles : []).map((b) => ({
@@ -81,6 +86,7 @@ async function loadBundleSummaries(tui: TuiSessionState): Promise<PluginBundleSu
     trustTier: b.effectiveTrustTier,
     quarantined: b.runtimeState !== undefined ? b.runtimeState === 'quarantined' : b.effectiveTrustTier === 'untrusted',
     reason: b.runtimeReason,
+    capabilities: askedCapabilities(b),
   }));
 }
 
@@ -212,7 +218,7 @@ export function renderSelectedPluginPanel(
   actions.renderNow();
   const isWanted = (): boolean => !tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.asked === asked;
   void tui.client
-    .call<RenderedPluginPanelData>('plugins.renderPanel', { panelId: panelKey, width, height })
+    .call<RenderedPluginPanelData>('plugins.renderPanel', { panelId: panelKey, width, height, sessionId: wm.sessionId, workspaceRoot: tui.cwd })
     .then(async (made) => {
       if (!isWanted()) return;
       const isMadeAgain = preserveFormValues && wm.renderedKey === panelKey;
@@ -316,6 +322,7 @@ export async function openPanelsWorkspaceModal(
   if (isStaleOpen()) return;
   const wm: Extract<ActiveWorkspaceModal, { kind: 'panels' }> = {
     kind: 'panels',
+    sessionId: tui.activeSessionId,
     panels,
     selectedPanelIndex: 0,
     renderedPanel: null,
@@ -440,9 +447,9 @@ function handleTrustChoiceKey(
   }
   const step = nav === 'move-up' || ev.name === 'up' ? -1 : nav === 'move-down' || ev.name === 'down' ? 1 : 0;
   if (step === 0) return;
-  const at = TRUST_TIERS.findIndex(({ tier }) => tier === choice.selectedTier);
+  const at = TRUST_TIERS.indexOf(choice.selectedTier);
   const next = TRUST_TIERS[(at + step + TRUST_TIERS.length) % TRUST_TIERS.length];
-  if (next) wm.confirmAction = { ...choice, selectedTier: next.tier };
+  if (next) wm.confirmAction = { ...choice, selectedTier: next };
   actions.renderNow();
 }
 
@@ -614,7 +621,7 @@ function handlePluginListKey(
   if (ev.ctrl && ev.name === 't') {
     if (focused) {
       const target = focused.entryKind === 'plugin' ? focused.plugin : focused.bundle;
-      const currentTier = TRUST_TIERS.find(({ tier }) => tier === target.trustTier)?.tier ?? 'untrusted';
+      const currentTier = TRUST_TIERS.find((tier) => tier === target.trustTier) ?? 'untrusted';
       wm.confirmAction = {
         kind: 'trust',
         pluginId: target.id,
@@ -651,17 +658,9 @@ function pluginSaid({ message, result }: Record<string, unknown>): string | unde
   return said === undefined ? undefined : sanitizeDisplayText(said.trim());
 }
 
-/** The text field that takes what is typed. */
-function selectedText(wm: PanelsModal): string | undefined {
-  const targets = extractPanelInteractiveTargets(wm.renderedPanel);
-  const target = targets[Math.max(0, Math.min(targets.length - 1, wm.selectedActionIndex))];
-  if (target?.kind !== 'form-field' || target.fieldIndex === undefined) return undefined;
-  const field = wm.renderedPanel?.structured?.form?.fields[target.fieldIndex];
-  return field && field.kind !== 'toggle' && field.kind !== 'select' ? target.id : undefined;
-}
-
+/** Changes the text field that takes what is typed, if it is one that is selected. */
 function changeText(actions: Pick<TuiSessionActions, 'renderNow'>, wm: PanelsModal, change: (text: string) => string): boolean {
-  const name = selectedText(wm);
+  const name = selectedTextField(wm.renderedPanel, wm.selectedActionIndex);
   if (name === undefined) return false;
   const before = wm.formValues[name];
   wm.formEditing = true;
@@ -685,7 +684,7 @@ function invokePanelActionAndRefresh(
   payload?: unknown,
 ): void {
   const hostGen = tui.hostGen;
-  const pressed = `${hostGen}:${panelKey}:${actionId}`;
+  const pressed = `${hostGen}:${wm.sessionId}:${panelKey}:${actionId}`;
   const pressedBefore = running.get(tui) ?? new Set();
   running.set(tui, pressedBefore);
   if (pressedBefore.has(pressed)) {
@@ -700,6 +699,8 @@ function invokePanelActionAndRefresh(
     .call<Record<string, unknown>>('plugins.invokePanelAction', {
       panelId: panelKey,
       actionId,
+      sessionId: wm.sessionId,
+      workspaceRoot: tui.cwd,
       ...(payload !== undefined ? { payload } : {}),
     })
     .then((res) => {
@@ -720,6 +721,37 @@ function invokePanelActionAndRefresh(
     .finally(() => pressedBefore.delete(pressed));
 }
 
+/** Presses a button of the page. One that the plugin calls dangerous is asked about first, as in the web app. */
+function pressPanelButton(tui: TuiSessionState, actions: TuiSessionActions, wm: PanelsModal, panelKey: string, actionId: string): void {
+  const button = wm.renderedPanel?.structured?.actions?.find(({ id }) => id === actionId);
+  if (button?.style !== 'danger') {
+    invokePanelActionAndRefresh(tui, actions, wm, panelKey, actionId);
+    return;
+  }
+  wm.pressedDanger = { panelKey, actionId, label: button.label };
+  // The next press of the same key answers the question, a key that is held down doesn't.
+  tui.onePress.spend(PRESS_AGAIN_MS);
+  actions.renderNow();
+}
+
+function answerDanger(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  wm: PanelsModal,
+  { panelKey, actionId }: NonNullable<PanelsModal['pressedDanger']>,
+  ev: ModalKeyEvent,
+): void {
+  const letter = ev.ctrl || ev.alt ? undefined : ev.char?.toLowerCase();
+  if (ev.name === 'return' || ev.name === 'enter' || letter === 'y') {
+    wm.pressedDanger = undefined;
+    tui.onePress.spend();
+    invokePanelActionAndRefresh(tui, actions, wm, panelKey, actionId);
+  } else if (letter === 'n') {
+    wm.pressedDanger = undefined;
+    actions.renderNow();
+  }
+}
+
 export function handlePanelsModalKey(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -727,6 +759,10 @@ export function handlePanelsModalKey(
   ev: ModalKeyEvent,
   nav: ModalNav,
 ): void {
+  if (wm.pressedDanger) {
+    answerDanger(tui, actions, wm, wm.pressedDanger, ev);
+    return;
+  }
   const targets = extractPanelInteractiveTargets(wm.renderedPanel);
   const clampedTargetIdx = targets.length > 0
     ? Math.max(0, Math.min(targets.length - 1, wm.selectedActionIndex))
@@ -848,18 +884,14 @@ export function handlePanelsModalKey(
       invokePanelActionAndRefresh(tui, actions, wm, panelKey, focusedTarget.id, { ...wm.formValues });
       return;
     }
-    if (focusedTarget.kind === 'action') {
-      invokePanelActionAndRefresh(tui, actions, wm, panelKey, focusedTarget.id);
-    }
+    if (focusedTarget.kind === 'action') pressPanelButton(tui, actions, wm, panelKey, focusedTarget.id);
     return;
   }
 
   if (!ev.ctrl && !ev.alt && ev.char && /^[1-9]$/.test(ev.char) && panelKey) {
     const idx = Number.parseInt(ev.char, 10) - 1;
     const action = wm.renderedPanel?.structured?.actions?.[idx];
-    if (action) {
-      invokePanelActionAndRefresh(tui, actions, wm, panelKey, action.id);
-    }
+    if (action) pressPanelButton(tui, actions, wm, panelKey, action.id);
   }
 }
 
@@ -870,8 +902,8 @@ export function handlePluginsPanelsMouseHit(
 ): boolean {
   if (hitId.startsWith('trust:') && tui.activeWorkspaceModal?.kind === 'plugins') {
     const choice = tui.activeWorkspaceModal.confirmAction;
-    const clicked = TRUST_TIERS.find(({ tier }) => hitId === `trust:${tier}`);
-    if (clicked && choice?.kind === 'trust') setTrust(tui, actions, tui.activeWorkspaceModal, { ...choice, selectedTier: clicked.tier });
+    const clicked = TRUST_TIERS.find((tier) => hitId === `trust:${tier}`);
+    if (clicked && choice?.kind === 'trust') setTrust(tui, actions, tui.activeWorkspaceModal, { ...choice, selectedTier: clicked });
     return true;
   }
   if (hitId.startsWith('plugin:') && tui.activeWorkspaceModal?.kind === 'plugins') {
@@ -888,6 +920,7 @@ export function handlePluginsPanelsMouseHit(
     const idx = Number.parseInt(hitId.slice('panel:'.length), 10);
     if (Number.isFinite(idx) && idx >= 0 && idx < tui.activeWorkspaceModal.panels.length) {
       tui.activeWorkspaceModal.selectedPanelIndex = idx;
+      tui.activeWorkspaceModal.pressedDanger = undefined;
       renderSelectedPluginPanel(tui, actions, tui.activeWorkspaceModal);
     }
     return true;

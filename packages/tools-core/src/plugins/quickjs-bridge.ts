@@ -31,7 +31,7 @@ import {
   type LoadLimitedPluginOptions,
 } from './validators.ts';
 
-interface SafeDumpVmOptions extends Pick<QuickJsReadOptions, 'intrinsics' | 'maxStringChars' | 'maxTotalChars' | 'onShortened'> {
+interface SafeDumpVmOptions extends Pick<QuickJsReadOptions, 'intrinsics' | 'maxStringChars' | 'maxTotalChars' | 'onShortened' | 'onLeftOut'> {
   readonly checkInterrupted?: (() => boolean) | undefined;
 }
 
@@ -267,10 +267,18 @@ export async function createQuickJsVmSession(
     const value = safeDumpVm(ctx, handle, { ...options, intrinsics, checkInterrupted: isInterrupted });
     return isLongNumber(value) ? value.rawJSON : value;
   };
+  const saidLeftOut = new Set<string>();
+  /** In the log of the plugin, once for each name. */
+  const sayLeftOut = (what: string) => (name: string): void => {
+    if (saidLeftOut.has(name)) return;
+    saidLeftOut.add(name);
+    options.host?.log?.('warn', `${what} has an entry named "${name}", which was left out because of its name. The same is done each time, and only said once.`);
+  };
   const dumpVm = (handle: QuickJSHandle): unknown => dump(handle, {});
-  const dumpForLog = (handle: QuickJSHandle, onShortened: (leftOut: number) => void): unknown => dump(handle, { onShortened });
+  const dumpForLog = (handle: QuickJSHandle, onShortened: (leftOut: number) => void): unknown => (
+    dump(handle, { onShortened, onLeftOut: sayLeftOut('What the plugin logs') }));
   const { maxStringChars, maxTotalChars } = WHOLE_PLUGIN_VALUE;
-  const dumpShown = (handle: QuickJSHandle): unknown => dump(handle, { maxStringChars, maxTotalChars });
+  const dumpShown = (handle: QuickJSHandle): unknown => dump(handle, { maxStringChars, maxTotalChars, onLeftOut: sayLeftOut(PRINTED) });
 
   const checkRunning = (): void => {
     if (isInterrupted()) throw new Error('Plugin execution timed out');
@@ -285,6 +293,7 @@ export async function createQuickJsVmSession(
       onMissing: (part, why) => {
         if (why !== undefined || !goesOn) missing ??= { part, why };
       },
+      onLeftOut: sayLeftOut(what),
     });
     checkRunning();
     if (missing?.why === 'size' && isAnySize) throw tooLargeForPlugin(what);

@@ -21,6 +21,22 @@ function cleanLine(args: readonly unknown[]): string {
   return redactLogText(formatWithOptions({ colors: false }, ...args), { secretValues: values });
 }
 
+/** A text as it may stand in the log, for what is kept of it elsewhere. */
+export const cleanForLog = (text: string): string => cleanLine([text]);
+
+/** Gets an error that nobody has handled, and says whether the program can go on. Without one, no program does. */
+let goesOnAfter: ((err: unknown) => boolean) | undefined;
+
+/**
+ * For a service once it runs: an error that nobody has handled no longer ends it, with all that is at work in it. `note` gets
+ * each such error and writes it down. Where it gives false, the service can't work any more, and ends as without it. What this
+ * returns takes that back.
+ */
+export function goOnAfterErrors(note: (err: unknown) => boolean): () => void {
+  goesOnAfter = note;
+  return () => { if (goesOnAfter === note) goesOnAfter = undefined; };
+}
+
 /**
  * Hides passwords, keys, tokens and card numbers in everything this process logs from here on, errors that end it
  * included. For the start of a program only, because it changes `console` for all of it. `endProgram` is what ends it.
@@ -32,10 +48,15 @@ export function cleanLogOutput(endProgram: (code: number) => void): void {
     const write = console[method].bind(console);
     console[method] = (...args: unknown[]) => write(cleanLine(args));
   }
-  const endWith = (err: unknown): void => {
+  const onError = (err: unknown): void => {
+    try {
+      if (goesOnAfter?.(err)) return;
+    } catch {
+      // What can't even be written down ends it.
+    }
     console.error(err);
     endProgram(1);
   };
-  process.on('uncaughtException', endWith);
-  process.on('unhandledRejection', endWith);
+  process.on('uncaughtException', onError);
+  process.on('unhandledRejection', onError);
 }

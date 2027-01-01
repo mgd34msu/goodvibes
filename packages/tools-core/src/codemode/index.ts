@@ -137,6 +137,10 @@ export interface CodemodeSandboxResult extends CodemodeExecutionResult {
 
 const FAILED = { ok: false, images: [], storeUpdates: {} } as const;
 
+/** What the agent is told of a run that was cut off. */
+export const goOnWithRun = (runId: string): string => (
+  `To go on with that script, run the same code again with replay_run_id "${runId}". The calls that were over are not made again, but one that was cut off is.`);
+
 /**
  * Run transpiled JS in an isolated Worker thread backed by `SharedArrayBuffer` Atomics interrupt
  * (falling back cleanly to current-thread QuickJS-WASM when running inside compiled `/$bunfs/` binaries).
@@ -171,6 +175,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
       exposure: options.exposure,
       taintLedger: options.taintLedger,
       liveCallTool: options.callTool,
+      signal,
     });
   }
   const effectiveCallTool: CodemodeToolCaller = replayController ? replayController.callTool : options.callTool;
@@ -192,7 +197,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
     }
     const finalStatus = rawResult.ok
       ? 'completed'
-      : rawResult.aborted
+      : rawResult.aborted || rawResult.timedOut
         ? 'cancelled'
         : 'failed';
     await replayController.complete(finalStatus);
@@ -553,12 +558,12 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
   }> = {
     name: 'codemode',
     riskClass: 'exec',
-    description: 'Execute TypeScript/JavaScript orchestration code inside an isolated QuickJS-WASM sandbox with access to workspace tools, BM25 searchTools, and branch-scoped KV store. Of the tools called at once (Promise.all), those that only read and changes of different files run side by side. Commands and all others run one after the other, in the order of the calls.',
+    description: 'Execute TypeScript/JavaScript orchestration code inside an isolated QuickJS-WASM sandbox with access to workspace tools, BM25 searchTools, and branch-scoped KV store. Of the tools called at once (Promise.all), those that only read and changes of different files run side by side. Commands and all others run one after the other, in the order of the calls. An answer that is JSON comes as an object, every other one as text; tools.NAME.text(args) always gives the text, as in `await tools.exec.text({ command })`.',
     inputSchema: z.object({
       code: z.string().min(1).describe('TypeScript/JavaScript body executed inside async QuickJS sandbox (no imports/exports). Whole numbers above 2^53 from tools are BigInts; pass them the same way (123n)'),
       timeout_ms: z.number().int().positive().optional().describe('Execution timeout in ms, not counting the time while a tool it called works or waits for approval (clamped to [1000, settings.timeoutMs])'),
       max_output_tokens: z.number().int().positive().optional().describe('Output token budget (clamped to [500, settings.maxOutputTokens])'),
-      replay_run_id: z.string().optional().describe('Only to replay an earlier run: its run ID (cm_...). Omit for a new run.'),
+      replay_run_id: z.string().optional().describe('Only to go on with a run that was cut off, with the same code: its run ID (cm_...), which you were told then. The calls that were over give the same answers and are not made again, but one that was cut off is. Omit for a new run.'),
     }),
     describeActivity(input) {
       const firstLine = firstChars(input.code.trim().split('\n', 1)[0] ?? 'script', 60);
@@ -643,6 +648,10 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       }
 
       const notes = (result.missingOutput ?? []).map((what) => `[Not all of the output is here: ${what}.]`);
+      notes.push(...(result.leftOut ?? []).map((what) => `[${what}]`));
+      const { said: failures, count: failed } = result.unnoticed ?? { said: [], count: 0 };
+      notes.push(...failures.map((what) => `[This failed without the script noticing, as nothing awaited it: ${what}]`));
+      if (failed > failures.length) notes.push(`[${failed - failures.length} more failed in the same way.]`);
       if (result.ok) {
         try {
           for (const key of storedValues.add(ctx.sessionId, result.storeUpdates)) notes.push(`[store("${key}") was not kept: the store is full.]`);
@@ -665,19 +674,32 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         ...(files.length > 0 ? { files } : {}),
       };
 
+      const hasCalls = (result.replayedSteps ?? 0) + (result.liveSteps ?? 0) > 0;
+      const goesOnWith = !result.timedOut && !result.aborted ? undefined : hasCalls ? result.runId : replayRunId;
+      // Of two runs, the newer one has the answers of both. One that the script didn't fit is still there for the right one.
+      const ended = new Set([result.runId, result.diverged ? undefined : replayRunId]);
+      try {
+        for (const runId of ended) if (runId && runId !== goesOnWith) await host.journal?.deleteCodemodeRun(runId, ctx.sessionId);
+      } catch {
+        // They are deleted at the next start of GoodVibes.
+      }
+
       if (!result.ok) {
+        const error = await host.registry.answerForModel(result.error ?? 'codemode execution failed', maxChars, ctx.sessionId);
+        const howToGoOn = goesOnWith && goOnWithRun(goesOnWith);
         return {
           ok: false,
           output,
-          error: await host.registry.answerForModel(result.error ?? 'codemode execution failed', maxChars, ctx.sessionId),
+          error: howToGoOn ? `${error}. ${howToGoOn}` : error,
           ...given,
+          ...(howToGoOn ? { howToGoOn } : {}),
         };
       }
       return {
         ok: true,
         output: output || '(no output)',
         ...given,
-        summary: 'codemode ok',
+        summary: failed > 0 ? `codemode ok, but it missed ${failed === 1 ? 'a failure' : `${failed} failures`}` : 'codemode ok',
       };
     },
   };

@@ -28,10 +28,13 @@ import { firstChars, unrefTimer } from '@goodvibes/contracts';
  * - Maps prompt outcomes honestly (`completed` -> `end_turn`, `cancelled` -> `cancelled`, `failed` -> JSON-RPC error).
  */
 
+/** What a tool does, in the words of the protocol. */
+export type AcpToolKind = 'read' | 'edit' | 'delete' | 'move' | 'search' | 'execute' | 'think' | 'fetch' | 'other';
+
 export interface AcpHostToolUpdate {
   readonly callId: string;
   readonly title: string;
-  readonly kind?: string | undefined;
+  readonly kind?: AcpToolKind | undefined;
   readonly status: 'pending' | 'in_progress' | 'completed' | 'failed';
   readonly error?: string | undefined;
   readonly isStart?: boolean | undefined;
@@ -53,7 +56,7 @@ export interface AcpHostPermissionRequest {
   readonly sessionId: string;
   readonly toolCallId: string;
   readonly title: string;
-  readonly kind?: string | undefined;
+  readonly kind?: AcpToolKind | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
   readonly changes?: readonly AcpHostFileChange[] | undefined;
   readonly options?: readonly AcpPermissionOption[] | undefined;

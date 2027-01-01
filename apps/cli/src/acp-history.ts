@@ -2,6 +2,7 @@ import type { MessageRecord } from '@goodvibes/contracts';
 import { isInConversation, shownMessage } from '@goodvibes/contracts/message-files';
 import { callIn, partsOf, partTexts, partThinking } from '@goodvibes/contracts/message-parts';
 import type { AcpHostHistoryPart } from '@goodvibes/driver-acp';
+import { acpToolKind } from './acp-tool-kinds.ts';
 
 /** What a message has in it for an editor, in the order it happened. */
 function* partsFor(message: MessageRecord): Generator<AcpHostHistoryPart> {
@@ -25,7 +26,7 @@ function* partsFor(message: MessageRecord): Generator<AcpHostHistoryPart> {
         // Each turn counts its calls by itself.
         callId: `${message.turnId ?? message.id}:${call.callId}`,
         title: call.label,
-        kind: call.toolName,
+        kind: acpToolKind(call.toolName),
         status: call.status === 'done' ? 'completed' : call.status === 'running' ? 'in_progress' : 'failed',
         ...(call.error ? { error: call.error } : {}),
       };

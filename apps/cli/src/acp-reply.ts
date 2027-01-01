@@ -4,6 +4,7 @@ import { parseDiffLines, type ApprovalChange, type ApprovalRecord, type EventEnv
 import { ANSWER_BEGINS_ANEW, GivenText, type GivenPiece } from '@goodvibes/contracts/partial-answer-text';
 import type { TurnOutcome } from '@goodvibes/contracts/chunked-rpc';
 import type { AcpHostFileChange, AcpHostTurnHandler, AcpPromptOutcome } from '@goodvibes/driver-acp';
+import { acpToolKind } from './acp-tool-kinds.ts';
 import { folderOfSession } from './session-folder.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
 
@@ -308,7 +309,7 @@ export class AcpReply {
       case 'turn.tool_call':
         if (this.isAnswered) return;
         this.running.set(event.tool.callId, event.tool.label);
-        editor.onToolUpdate?.({ callId: event.tool.callId, title: event.tool.label, kind: event.tool.toolName, status: 'in_progress', isStart: true });
+        editor.onToolUpdate?.({ callId: event.tool.callId, title: event.tool.label, kind: acpToolKind(event.tool.toolName), status: 'in_progress', isStart: true });
         return;
       case 'turn.tool_result':
         if (this.isAnswered) return;
@@ -395,14 +396,13 @@ export class AcpReply {
       });
       return;
     }
-    const kind = card.riskClass === 'exec' || card.riskClass === 'admin'
-      ? 'execute'
-      : card.riskClass === 'write' ? 'edit' : card.riskClass === 'network' ? 'fetch' : 'read';
+    const isRun = card.riskClass === 'exec' || card.riskClass === 'admin';
+    const known = acpToolKind(card.toolName);
     // Only a command goes out as one; a card GoodVibes judges names no kind.
-    const isCommand = card.detailKind === 'command' || (!card.detailKind && kind === 'execute');
+    const isCommand = card.detailKind === 'command' || (!card.detailKind && isRun);
     const decision = await requestPermission?.({
       ...asked,
-      kind,
+      kind: known !== 'other' ? known : isRun ? 'execute' : card.riskClass === 'write' ? 'edit' : card.riskClass === 'network' ? 'fetch' : 'read',
       ...(card.detail ? { rawInput: isCommand ? { command: card.detail } : { detail: card.detail } } : {}),
       ...(card.change ? { changes: changedTexts(card.change, folderOfSession(this.client, card.sessionId, process.cwd())) } : {}),
       scopes: approvalChoices(card),

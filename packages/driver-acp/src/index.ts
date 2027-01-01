@@ -179,6 +179,7 @@ export {
   type AcpHostTurnHandler,
   type AcpPromptOutcome,
   type AcpStdioHostHandle,
+  type AcpToolKind,
 } from './agent.ts';
 export {
   ACP_HOST_ERROR_STAGES,

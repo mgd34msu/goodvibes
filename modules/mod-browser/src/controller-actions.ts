@@ -493,44 +493,43 @@ export async function actRefInternalImpl(
       targets
         .map((t) => `${t.submits ? '1' : '0'}:${t.inForm ? '1' : '0'}:${String(t.label ?? '').trim()}:${String(t.formSubmitLabel ?? '').trim()}`)
         .join('|');
-    {
-      // An order and what leads on from a page that holds a card belong to the payment flow
-      const submits = isFormSubmittingAction(ctrl, input.action, effectiveKey);
-      const isSubmitOrClickAction =
-        input.action === 'click'
-        || (input.action === 'press' && effectiveKey !== undefined && keyCanSubmit(effectiveKey, true));
-      const snapFormSubmitControls = input.action === 'press' && submits && !ctrl.submits && ctrl.inForm
-        ? snap.controls.filter((c) => c.submits && Boolean(c.name.trim()) && frameOf(c.ref) === frame)
-        : [];
-      const snapFormOrderSubmit = snapFormSubmitControls.find((c) => placesOrder({ name: c.name, role: c.role }))?.name;
-      const snapDefaultFormSubmit = snapFormSubmitControls[0]?.name;
-      if (isSubmitOrClickAction) {
-        assertNotBlockedOrderOrContainedSubmitImpl(host, page, {
-          action: input.action,
-          label: ctrl.name,
-          role: ctrl.role,
-          selector: ctrl.selector,
-          submits,
-          formSubmitLabel: snapFormOrderSubmit ?? snapDefaultFormSubmit,
-          paymentActionToken,
-        });
-      }
+    // An order and what leads on from a page that holds a card belong to the payment flow
+    const submits = isFormSubmittingAction(ctrl, input.action, effectiveKey);
+    const isSubmitOrClickAction =
+      input.action === 'click'
+      || (input.action === 'press' && effectiveKey !== undefined && keyCanSubmit(effectiveKey, true));
+    const snapFormSubmitControls = input.action === 'press' && submits && !ctrl.submits && ctrl.inForm
+      ? snap.controls.filter((c) => c.submits && Boolean(c.name.trim()) && frameOf(c.ref) === frame)
+      : [];
+    const snapFormOrderSubmit = snapFormSubmitControls.find((c) => placesOrder({ name: c.name, role: c.role }))?.name;
+    const snapDefaultFormSubmit = snapFormSubmitControls[0]?.name;
+    if (isSubmitOrClickAction) {
+      assertNotBlockedOrderOrContainedSubmitImpl(host, page, {
+        action: input.action,
+        label: ctrl.name,
+        role: ctrl.role,
+        selector: ctrl.selector,
+        submits,
+        formSubmitLabel: snapFormOrderSubmit ?? snapDefaultFormSubmit,
+        paymentActionToken,
+      });
+    }
 
-      // Re-verify live DOM identity (tag must still match snapshot) and live submission/order state
-      // inside a fresh isolated V8 world so main-world script tampering cannot spoof attributes/JSON/location.
-      const originCheckPrefix = pinnedOrigin !== undefined
-        ? `
+    // Re-verify live DOM identity (tag must still match snapshot) and live submission/order state
+    // inside a fresh isolated V8 world so main-world script tampering cannot spoof attributes/JSON/location.
+    const originCheckPrefix = pinnedOrigin !== undefined
+      ? `
         if (typeof location === 'undefined' || !location || location.protocol !== 'https:') return JSON.stringify({ originError: 'protocol' });
         if (!(() => { try { const u = new URL(location.href); return u.protocol === 'https:' && !u.username && !u.password; } catch { return false; } })()) return JSON.stringify({ originError: 'userinfo' });
         if ((location.origin || '') !== ${JSON.stringify(pinnedOrigin)}) return JSON.stringify({ originError: 'mismatch' });`
-        : '';
-      const ownerDocOriginCheck = pinnedOrigin !== undefined
-        ? `
+      : '';
+    const ownerDocOriginCheck = pinnedOrigin !== undefined
+      ? `
         if (!el.ownerDocument || !el.ownerDocument.location) return JSON.stringify({ originError: 'doc_mismatch' });
         if (el.ownerDocument.location.origin !== ${JSON.stringify(pinnedOrigin)}) return JSON.stringify({ originError: 'doc_mismatch' });
         if (el.ownerDocument.location.href && !(() => { try { const u = new URL(el.ownerDocument.location.href); return u.protocol === 'https:' && !u.username && !u.password; } catch { return false; } })()) return JSON.stringify({ originError: 'userinfo' });`
-        : '';
-      const verifyExpr = `(() => {
+      : '';
+    const verifyExpr = `(() => {
         ${FIND_ELEMENT_DEEP_HELPER}
         ${NAME_NOW_HELPER}
         ${SWITCHED_OFF_HELPER}
@@ -557,104 +556,103 @@ export async function actRefInternalImpl(
           targets: targetInfos,
         });
       })()`;
-      const { evalRes: verifyRes, frameUrl: authoritativeVerifyUrl } = await host.evaluateInIsolatedWorld(cdp, verifyExpr, frame);
-      if (verifyRes['exceptionDetails']) {
-        throw new Error(`Refused browser ${input.action} on "${input.ref}": live control safety inspection failed.`);
+    const { evalRes: verifyRes, frameUrl: authoritativeVerifyUrl } = await host.evaluateInIsolatedWorld(cdp, verifyExpr, frame);
+    if (verifyRes['exceptionDetails']) {
+      throw new Error(`Refused browser ${input.action} on "${input.ref}": live control safety inspection failed.`);
+    }
+    if (pinnedOrigin !== undefined && authoritativeVerifyUrl !== undefined) {
+      const authOrigin = parsePinnedHttpsOrigin(authoritativeVerifyUrl);
+      if (!authOrigin) {
+        throw new Error('Refused checkout submit: live page must use https: without URL userinfo.');
       }
-      if (pinnedOrigin !== undefined && authoritativeVerifyUrl !== undefined) {
-        const authOrigin = parsePinnedHttpsOrigin(authoritativeVerifyUrl);
-        if (!authOrigin) {
-          throw new Error('Refused checkout submit: live page must use https: without URL userinfo.');
-        }
-        if (authOrigin !== pinnedOrigin) {
-          throw new Error(`Refused checkout submit: live page origin drifted from pinned origin "${pinnedOrigin}".`);
-        }
-      }
-      const rawVerify = (verifyRes['result'] as { value?: unknown } | undefined)?.value;
-      let liveInfo: LiveElementInspectInfo | null = null;
-      let hadStructuredLiveInfo = false;
-      if (typeof rawVerify === 'string') {
-        if (rawVerify.startsWith('{')) {
-          try {
-            liveInfo = JSON.parse(rawVerify) as LiveElementInspectInfo;
-            hadStructuredLiveInfo = true;
-          } catch {
-            liveInfo = { tag: rawVerify };
-          }
-        } else {
-          liveInfo = { tag: rawVerify };
-        }
-      } else if (rawVerify && typeof rawVerify === 'object') {
-        liveInfo = rawVerify as LiveElementInspectInfo;
-        hadStructuredLiveInfo = true;
-      }
-      if (pinnedOrigin !== undefined && liveInfo?.originError) {
-        if (liveInfo.originError === 'protocol' || liveInfo.originError === 'userinfo') {
-          throw new Error('Refused checkout submit: live page must use https: without URL userinfo.');
-        }
+      if (authOrigin !== pinnedOrigin) {
         throw new Error(`Refused checkout submit: live page origin drifted from pinned origin "${pinnedOrigin}".`);
       }
-      const liveTag = liveInfo?.tag;
-      if (liveTag !== ctrl.tag) {
-        throw nothingDone(`Stale ref "${ctrl.ref}": expected <${ctrl.tag}> but found ${String(liveTag ?? 'missing')}; refresh snapshot.`);
+    }
+    const rawVerify = (verifyRes['result'] as { value?: unknown } | undefined)?.value;
+    let liveInfo: LiveElementInspectInfo | null = null;
+    let hadStructuredLiveInfo = false;
+    if (typeof rawVerify === 'string') {
+      if (rawVerify.startsWith('{')) {
+        try {
+          liveInfo = JSON.parse(rawVerify) as LiveElementInspectInfo;
+          hadStructuredLiveInfo = true;
+        } catch {
+          liveInfo = { tag: rawVerify };
+        }
+      } else {
+        liveInfo = { tag: rawVerify };
       }
-      const newName = noteNewName(host, page, ctrl.ref, liveInfo?.name);
-      if (newName !== undefined) throw nothingDone(newName);
-      if (liveInfo?.isOff) throw nothingDone(sayOff(ctrl.ref));
-      if (input.action === 'click' && liveInfo?.isMarkedOff) notes.push(MARKED_OFF);
+    } else if (rawVerify && typeof rawVerify === 'object') {
+      liveInfo = rawVerify as LiveElementInspectInfo;
+      hadStructuredLiveInfo = true;
+    }
+    if (pinnedOrigin !== undefined && liveInfo?.originError) {
+      if (liveInfo.originError === 'protocol' || liveInfo.originError === 'userinfo') {
+        throw new Error('Refused checkout submit: live page must use https: without URL userinfo.');
+      }
+      throw new Error(`Refused checkout submit: live page origin drifted from pinned origin "${pinnedOrigin}".`);
+    }
+    const liveTag = liveInfo?.tag;
+    if (liveTag !== ctrl.tag) {
+      throw nothingDone(`Stale ref "${ctrl.ref}": expected <${ctrl.tag}> but found ${String(liveTag ?? 'missing')}; refresh snapshot.`);
+    }
+    const newName = noteNewName(host, page, ctrl.ref, liveInfo?.name);
+    if (newName !== undefined) throw nothingDone(newName);
+    if (liveInfo?.isOff) throw nothingDone(sayOff(ctrl.ref));
+    if (input.action === 'click' && liveInfo?.isMarkedOff) notes.push(MARKED_OFF);
 
-      if (isSubmitOrClickAction) {
-        const liveTargets = Array.isArray(liveInfo?.targets) ? liveInfo.targets : [];
-        const liveInForm = Boolean(liveInfo?.inForm) || liveTargets.some((t) => Boolean(t.inForm));
-        const liveSubmits = Boolean(liveInfo?.submits) || liveTargets.some((t) => Boolean(t.submits));
-        const rawLiveLabel = String(liveInfo?.label ?? '').trim();
-        const liveRole = typeof liveInfo?.role === 'string' && liveInfo.role ? liveInfo.role : ctrl.role;
-        const liveSubmittingPress = input.action === 'press' && effectiveKey !== undefined && (
-          (liveInForm && keyCanSubmit(effectiveKey, false))
-          || (liveSubmits && keyCanSubmit(effectiveKey, true))
-        );
-        const effectiveLiveSubmits = input.action === 'click'
-          ? (liveSubmits || submits)
-          : (liveSubmittingPress || submits);
+    if (isSubmitOrClickAction) {
+      const liveTargets = Array.isArray(liveInfo?.targets) ? liveInfo.targets : [];
+      const liveInForm = Boolean(liveInfo?.inForm) || liveTargets.some((t) => Boolean(t.inForm));
+      const liveSubmits = Boolean(liveInfo?.submits) || liveTargets.some((t) => Boolean(t.submits));
+      const rawLiveLabel = String(liveInfo?.label ?? '').trim();
+      const liveRole = typeof liveInfo?.role === 'string' && liveInfo.role ? liveInfo.role : ctrl.role;
+      const liveSubmittingPress = input.action === 'press' && effectiveKey !== undefined && (
+        (liveInForm && keyCanSubmit(effectiveKey, false))
+        || (liveSubmits && keyCanSubmit(effectiveKey, true))
+      );
+      const effectiveLiveSubmits = input.action === 'click'
+        ? (liveSubmits || submits)
+        : (liveSubmittingPress || submits);
+      assertNotBlockedOrderOrContainedSubmitImpl(host, page, {
+        action: input.action,
+        label: rawLiveLabel || ctrl.name,
+        role: liveRole,
+        selector: ctrl.selector,
+        submits: effectiveLiveSubmits,
+        formSubmitLabel: typeof liveInfo?.formSubmitLabel === 'string' ? liveInfo.formSubmitLabel : undefined,
+        paymentActionToken,
+      });
+      for (const t of liveTargets) {
+        const tSubmits = input.action === 'click'
+          ? (Boolean(t.submits) || effectiveLiveSubmits)
+          : (effectiveLiveSubmits
+            || (input.action === 'press' && effectiveKey !== undefined && (
+              (Boolean(t.inForm) && keyCanSubmit(effectiveKey, false))
+              || (Boolean(t.submits) && keyCanSubmit(effectiveKey, true))
+            )));
         assertNotBlockedOrderOrContainedSubmitImpl(host, page, {
           action: input.action,
-          label: rawLiveLabel || ctrl.name,
-          role: liveRole,
+          label: String(t.label ?? '').trim(),
+          role: typeof t.role === 'string' && t.role ? t.role : undefined,
           selector: ctrl.selector,
-          submits: effectiveLiveSubmits,
-          formSubmitLabel: typeof liveInfo?.formSubmitLabel === 'string' ? liveInfo.formSubmitLabel : undefined,
+          submits: tSubmits,
+          formSubmitLabel: typeof t.formSubmitLabel === 'string' && t.formSubmitLabel
+            ? t.formSubmitLabel
+            : (typeof liveInfo?.formSubmitLabel === 'string' ? liveInfo.formSubmitLabel : undefined),
           paymentActionToken,
         });
-        for (const t of liveTargets) {
-          const tSubmits = input.action === 'click'
-            ? (Boolean(t.submits) || effectiveLiveSubmits)
-            : (effectiveLiveSubmits
-              || (input.action === 'press' && effectiveKey !== undefined && (
-                (Boolean(t.inForm) && keyCanSubmit(effectiveKey, false))
-                || (Boolean(t.submits) && keyCanSubmit(effectiveKey, true))
-              )));
-          assertNotBlockedOrderOrContainedSubmitImpl(host, page, {
-            action: input.action,
-            label: String(t.label ?? '').trim(),
-            role: typeof t.role === 'string' && t.role ? t.role : undefined,
-            selector: ctrl.selector,
-            submits: tSubmits,
-            formSubmitLabel: typeof t.formSubmitLabel === 'string' && t.formSubmitLabel
-              ? t.formSubmitLabel
-              : (typeof liveInfo?.formSubmitLabel === 'string' ? liveInfo.formSubmitLabel : undefined),
-            paymentActionToken,
-          });
-        }
-        if (hadStructuredLiveInfo) {
-          expectedActivationState = {
-            tag: ctrl.tag,
-            submits: liveSubmits,
-            inForm: liveInForm,
-            label: rawLiveLabel,
-            formSubmitLabel: typeof liveInfo?.formSubmitLabel === 'string' ? liveInfo.formSubmitLabel : '',
-            targetSignature: computeTargetSignature(liveTargets),
-          };
-        }
+      }
+      if (hadStructuredLiveInfo) {
+        expectedActivationState = {
+          tag: ctrl.tag,
+          submits: liveSubmits,
+          inForm: liveInForm,
+          label: rawLiveLabel,
+          formSubmitLabel: typeof liveInfo?.formSubmitLabel === 'string' ? liveInfo.formSubmitLabel : '',
+          targetSignature: computeTargetSignature(liveTargets),
+        };
       }
     }
 
@@ -998,10 +996,6 @@ export async function clickInternalImpl(
     return { ok: true, selector: publicSelector, notes };
   }
 
-/**
- * Fills a field anew, also one for rich text. With `isPasted` the page hears of it as of a paste: it can take the text itself,
- * such as a code of which each digit has a field of its own. In rich text what is pasted goes in where the cursor is.
- */
 interface LastKey {
   readonly key: string;
   readonly code?: string;
@@ -1025,6 +1019,10 @@ function lastKeyOf(text: string): LastKey {
   return { key, code, keyCode, shiftKey: modifiers !== 0, ...(last === undefined ? {} : { character: last.charCodeAt(0) }), isAlone: characters.length === 1 };
 }
 
+/**
+ * Fills a field anew, also one for rich text. With `isPasted` the page hears of it as of a paste: it can take the text itself,
+ * such as a code of which each digit has a field of its own. In rich text what is pasted goes in where the cursor is.
+ */
 export async function typeImpl(
   host: BrowserControllerHost,
   pageId: string,

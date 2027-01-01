@@ -112,7 +112,6 @@ describe('regressions', () => {
         { type: 'string', properties: { name: { type: 'string' } } },
         { type: 'array', properties: { name: { type: 'string' } } },
         { properties: { name: { type: 'string' } } },
-        { type: 'object', properties: { name: { type: 'string' } }, additionalProperties: { type: 'string' } },
         { type: 'object', properties: { name: { type: 'string' } }, additionalProperties: 'false' },
         { type: 'object', properties: { name: { type: 'string' } }, additionalProperties: 1 },
       ];

@@ -1,11 +1,15 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { firstChars, isAtServerOf, StoppedError, unrefTimer, type DriverId, type McpNotKept, type PermissionMode } from '@goodvibes/contracts';
 import {
   canShowMcpPrompt,
+  formAsQuestions,
   mcpPromptAnswer,
   mcpPromptRequest,
   orAborted,
+  unshownPromptNote,
+  unshownQuestionNote,
   type DriverMcpServerSpec,
   type McpPrompt,
   type NotEnded,
@@ -890,7 +894,10 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       codex: false,
     };
     // A prompt that a card cannot answer is cancelled: the server may keep a decline.
-    if (!canShowMcpPrompt(prompt)) return { action: 'cancel', wasHandedBackToAgent: true };
+    if (!canShowMcpPrompt(prompt)) {
+      engine.addNote({ sessionId: call.sessionId, id: `unshown_${randomUUID()}`, text: unshownPromptNote(prompt), tone: 'plain' });
+      return { action: 'cancel', wasHandedBackToAgent: true };
+    }
     const callId = `elicit_${req.serverName}_${String(req.requestId)}_${Date.now().toString(36)}`;
     const askedBy = `${programAsking(driverId)} · ${req.serverName}`;
     const { summary, questions } = mcpPromptRequest(prompt, callId, askedBy);
@@ -910,12 +917,29 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     return mcpPromptAnswer(prompt, asked.allowed ? 'once' : 'no', asked.answers);
   };
 
+  /** The call a server asks for. */
+  const callAsking = (serverId: string) => {
+    const running = activeMcpCallsByServer.get(serverId) ?? [];
+    const from = activeMcpToolCallStorage.getStore();
+    const isFromCall = from !== undefined && running.includes(from);
+    return { running, from, isFromCall, call: isFromCall ? from : resolveFallbackMcpCall(serverId) ?? from };
+  };
+
+  /** The chat of another program says it. GoodVibes' own agent reads from the server what became of its question. */
+  const sayUnreadableQuestion = (serverId: string): NonNullable<McpServerConfig['onUnreadableQuestion']> =>
+    ({ message, requestedSchema }, error) => {
+      const { call } = callAsking(serverId);
+      if (!call || live.daemonStopped || sink.isClosed() || !sink.getSession(call.sessionId) || !outsideProgramIn(call.sessionId)) return;
+      const form = formAsQuestions(requestedSchema, message);
+      const why = typeof form === 'string' ? form : `The form it sent isn't right: ${error}`;
+      const text = unshownQuestionNote(`The MCP server "${serverId}"`, message, why);
+      engine.addNote({ sessionId: call.sessionId, id: `unshown_${randomUUID()}`, text, tone: 'plain' });
+    };
+
   const createServerElicitationHandler = (serverId: string) =>
     async (req: ElicitationRequest, takenBack?: AbortSignal): Promise<ElicitationResponse> => {
-      const running = activeMcpCallsByServer.get(serverId) ?? [];
-      const from = activeMcpToolCallStorage.getStore();
-      const isFromCall = from !== undefined && running.includes(from);
-      let call = isFromCall ? from : resolveFallbackMcpCall(serverId) ?? from;
+      const { running, from, isFromCall, call: first } = callAsking(serverId);
+      let call = first;
       if (!call) return await answerElicitation(req) ?? { action: 'cancel' };
       const question: OpenQuestion = { shownFor: call, calls: new Set(isFromCall ? [from] : running), end: new AbortController() };
       openQuestions.add(question);
@@ -1230,6 +1254,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             expectedToolsDigest,
             pinStore: mcpPinStore,
             onElicitation: serverElicitationHandler,
+            onUnreadableQuestion: sayUnreadableQuestion(cfg.id),
             onToolsChanged: () => readToolsAgain(cfg.id, client),
             onEnded: (why) => serverEnded(cfg.id, client, why),
             onUnauthorized: (why) => {
@@ -1265,6 +1290,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             expectedToolsDigest,
             pinStore: mcpPinStore,
             onElicitation: serverElicitationHandler,
+            onUnreadableQuestion: sayUnreadableQuestion(cfg.id),
             onToolsChanged: () => readToolsAgain(cfg.id, client),
             onEnded: (why) => serverEnded(cfg.id, client, why),
             onLeft: (left) => programIsLeft(cfg.id, left),

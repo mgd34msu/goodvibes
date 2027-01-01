@@ -69,7 +69,7 @@ import {
   type RuleWarning,
   type TurnInputParty,
 } from '@goodvibes/policy';
-import { isDiskFull, rest, withReason } from '@goodvibes/sandbox';
+import { fitsPattern, isDiskFull, rest, withReason } from '@goodvibes/sandbox';
 import { readTurnContinuation, type CommitEntry, type CutOffTurn, type EventSink, type OutboxLine, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
 import { branchLeftOf } from './orphaned-branches.ts';
 import { copyContextEdits, copyTurns, keysOfTurns, withNewName, type Renamed } from './model-conversation.ts';
@@ -123,7 +123,7 @@ function answeredQuestions(
     const options = question.multiSelect ? chosen : chosen.slice(0, 1);
     const text = question.allowText || question.options.length === 0 ? answer?.text : undefined;
     const taken = { options, ...(text?.trim() ? { text } : {}) };
-    const problem = answerProblem(question, taken);
+    const problem = answerProblem(question, taken, fitsPattern);
     if (problem) throw new RefusedError('ANSWERS_WRONG', problem);
     return taken;
   });

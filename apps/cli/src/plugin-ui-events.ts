@@ -10,6 +10,7 @@ import {
   type PluginScreen,
   type PluginScreenEvent,
 } from '@goodvibes/contracts';
+import { fitsPattern } from '@goodvibes/sandbox';
 import type { SlashCommandContext } from './commands.ts';
 import {
   extractPluginPanelsFromList,
@@ -141,7 +142,7 @@ function parseQuestionAnswer(
   const parts = question.multiSelect ? trimmed.split(',').map((p) => p.trim()) : [trimmed];
   const count = question.options.length;
   const fitting = (answer: ApprovalAnswer) => {
-    const problem = answerProblem(question, answer);
+    const problem = answerProblem(question, answer, fitsPattern);
     return problem ? { invalidReason: problem } : { answer };
   };
   if (parts.every((p) => /^\d+$/.test(p) && Number(p) >= 1 && Number(p) <= count)) {

@@ -94,13 +94,14 @@ export { type DriverOwnTurn, type DriverOwnTurnContent, type DriverTypedMessage 
 export { SILENCE_LIMIT_MS, watchReply, type WatchedReply } from './reply-liveness.ts';
 export { folderAfter, ShellCommands, type DriverShellCommand, type RanCommand } from './shell-commands.ts';
 export { answerValues, askQuestions, questionRequest } from './questions.ts';
-export { formAsQuestions, type ElicitationForm } from './elicitation-form.ts';
+export { formAsQuestions, unshownQuestionNote, type ElicitationForm } from './elicitation-form.ts';
 export {
   canShowMcpPrompt,
   mcpPromptAnswer,
   mcpPromptAppName,
   mcpPromptRequest,
   offersSessionAnswer,
+  unshownPromptNote,
   type McpPrompt,
   type McpPromptChoice,
   type McpPromptReply,

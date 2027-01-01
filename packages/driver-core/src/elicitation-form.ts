@@ -2,7 +2,7 @@
  * An agent or an MCP server can send a form (`elicitation/create`). GoodVibes has no form screen: every property of
  * the form's schema becomes one question on the card, and the answers go back as the form's content.
  */
-import { isTextFormat, typedValue, type ApprovalAnswer, type ApprovalQuestion, type TypedAnswer } from '@goodvibes/contracts';
+import { firstChars, isTextFormat, readAskedForm, typedValue, withNulls, type ApprovalAnswer, type ApprovalQuestion, type TypedAnswer } from '@goodvibes/contracts';
 
 export interface ElicitationForm {
   /** What the agent or the server says to all of it. */
@@ -20,7 +20,7 @@ const asRecord = (value: unknown): Schema | undefined =>
 
 /** How one property is asked, and what an answer to it means. */
 interface Control {
-  readonly look: Pick<ApprovalQuestion, 'options' | 'multiSelect' | 'minSelections' | 'maxSelections' | 'allowText' | 'typed'>;
+  readonly look: Pick<ApprovalQuestion, 'options' | 'multiSelect' | 'minSelections' | 'maxSelections' | 'allowText' | 'typed' | 'secret'>;
   readonly read: (answer: ApprovalAnswer) => unknown;
   readonly kind?: 'list' | 'text';
   /** Picking nothing is an answer too. */
@@ -39,10 +39,10 @@ function words(value: unknown): string | undefined {
   return trimmed || undefined;
 }
 
-/** The entries of a list to pick from: bare strings, whose names can stand in a list beside them, or objects with a `const` and how to show it. */
+/** The entries of a list to pick from: bare values, whose names can stand in a list beside them, or objects with a `const` and how to show it. */
 class PickList {
   private constructor(
-    readonly values: readonly string[],
+    readonly values: readonly (string | number | boolean)[],
     readonly options: ApprovalQuestion['options'],
   ) {}
 
@@ -62,7 +62,9 @@ class PickList {
       };
     });
     const values = rows.map((row) => row.value);
-    return values.every((value) => typeof value === 'string') ? new PickList(values, rows.map((row) => row.option)) : undefined;
+    return values.every((value) => typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean')
+      ? new PickList(values, rows.map((row) => row.option))
+      : undefined;
   }
 
   pickOne(): Control {
@@ -99,7 +101,7 @@ const yesOrNo: Control = {
 
 /** A text or a number. What the form says about it is checked where it is typed. */
 function typedText(schema: Schema): Control {
-  const { type, format, minLength } = schema;
+  const { type, format, minLength, pattern } = schema;
   const isText = type === 'string';
   const limit = (name: Exclude<keyof TypedAnswer, 'kind'>, value: unknown): Omit<TypedAnswer, 'kind'> => (typeof value === 'number' ? { [name]: value } : {});
   const typed: TypedAnswer = isText
@@ -108,6 +110,7 @@ function typedText(schema: Schema): Control {
         // What is typed has one character anyway.
         ...limit('least', minLength === 0 || minLength === 1 ? undefined : minLength),
         ...limit('most', schema['maxLength']),
+        ...(typeof pattern === 'string' && pattern ? { pattern } : {}),
       }
     : {
         kind: type === 'integer' ? 'integer' : 'number',
@@ -119,7 +122,12 @@ function typedText(schema: Schema): Control {
       };
   return {
     ...(isText ? { kind: 'text' as const } : {}),
-    look: { options: [], allowText: true, ...(Object.keys(typed).length > 0 ? { typed } : {}) },
+    look: {
+      options: [],
+      allowText: true,
+      ...(Object.keys(typed).length > 0 ? { typed } : {}),
+      ...(isText && format === 'password' ? { secret: true } : {}),
+    },
     read: ({ text }) => (text === undefined ? undefined : typedValue(typed, text)),
   };
 }
@@ -127,11 +135,12 @@ function typedText(schema: Schema): Control {
 function controlOf(schema: Schema): Control | undefined {
   const { type } = schema;
   if (type === 'boolean') return yesOrNo;
-  if (type === 'number' || type === 'integer') return typedText(schema);
   const entries = schema['oneOf'] ?? schema['anyOf'] ?? schema['enum'] ?? (schema['const'] === undefined ? undefined : [schema['const']]);
-  // The values say by themselves that it is a text.
-  if (type === undefined && entries !== undefined) return PickList.from(entries, schema['enumNames'])?.pickOne();
-  if (type === 'string') return entries === undefined ? typedText(schema) : PickList.from(entries, schema['enumNames'])?.pickOne();
+  // The values say by themselves what they are.
+  if (type === undefined && entries === undefined) return undefined;
+  if (type === undefined || type === 'string' || type === 'number' || type === 'integer') {
+    return entries === undefined ? typedText(schema) : PickList.from(entries, schema['enumNames'])?.pickOne();
+  }
   if (type !== 'array') return undefined;
   const { oneOf, anyOf = oneOf, enum: plain, enumNames } = asRecord(schema['items']) ?? {};
   const { minItems: least, maxItems: most } = schema;
@@ -139,6 +148,12 @@ function controlOf(schema: Schema): Control | undefined {
     typeof least === 'number' ? least : 0,
     typeof most === 'number' ? most : Number.POSITIVE_INFINITY,
   );
+}
+
+/** What the chat says about a form that can't be asked, which the program gets no answer to. */
+export function unshownQuestionNote(asker: string, message: string, why: string): string {
+  const asked = firstChars(message.replace(/\s+/g, ' ').trim(), 300);
+  return `${asker} asked you something that can't be shown as a question here${asked ? `: "${asked}"` : '.'} ${why} It was told that no answer comes.`;
 }
 
 /** Antigravity numbers its questions (`q1`, `q2`, ...); the schema does not keep them in that order. */
@@ -158,15 +173,16 @@ function ownWordsOf(row: Row, rows: ReadonlyMap<string, Row>): Row | undefined {
   return isAntigravitys || isOptionalPair ? partner : undefined;
 }
 
-/** Nothing when the form has a property that cannot be asked as a question, or demands one it doesn't describe. */
-export function formAsQuestions(requestedSchema: unknown, message: string): ElicitationForm | undefined {
-  const { properties, required: listed } = asRecord(requestedSchema) ?? {};
+/** In a sentence why not, when the form has a property that cannot be asked as a question, or demands one it doesn't describe. */
+export function formAsQuestions(requestedSchema: unknown, message: string): ElicitationForm | string {
+  const read = readAskedForm(requestedSchema) ?? { schema: {}, mayBeNull: [] };
+  const { properties, required: listed } = read.schema;
   const required: readonly unknown[] = Array.isArray(listed) ? listed : [];
   const rows = new Map<string, Row>();
   for (const [name, property] of Object.entries(asRecord(properties) ?? {})) {
     const schema = asRecord(property) ?? {};
     const control = controlOf(schema);
-    if (!control) return undefined;
+    if (!control) return `What it wants for "${words(schema['title']) ?? name}" is neither a text, a number, a yes or no, nor a choice.`;
     rows.set(name, {
       ...control,
       name,
@@ -175,7 +191,8 @@ export function formAsQuestions(requestedSchema: unknown, message: string): Elic
       isDemanded: required.includes(name),
     });
   }
-  if (required.some((name) => typeof name === 'string' && !rows.has(name))) return undefined;
+  const unknown = required.find((name) => typeof name === 'string' && !rows.has(name));
+  if (unknown !== undefined) return `It wants "${String(unknown)}" without saying what that is.`;
 
   const ownWords = new Map([...rows.values()].flatMap((row) => {
     const partner = ownWordsOf(row, rows);
@@ -206,7 +223,7 @@ export function formAsQuestions(requestedSchema: unknown, message: string): Elic
         const partner = ownWords.get(row);
         if (partner && answer.text && (value === undefined || row.look.multiSelect)) filledIn.set(partner.name, answer.text);
       }
-      return Object.fromEntries(filledIn);
+      return withNulls(read, Object.fromEntries(filledIn));
     },
   };
 }

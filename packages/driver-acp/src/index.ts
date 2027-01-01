@@ -2217,6 +2217,8 @@ export class AcpAgentDriver implements AgentDriver {
           /** True when the prompt was written and waits for its answer. */
           const sendPrompt = (text: string, attachments: readonly AttachmentRecord[] | undefined, isFirst: boolean): boolean => {
             let sentId: number | undefined;
+            // This throws for a message that can't be sent. The reply that runs is to go on as if there had been none.
+            const blocks = acpPromptBlocks(text, attachments, promptCaps, this.id === 'antigravity');
             const promptNumber = ++lastPrompt;
             quietSince = Date.now();
             reports?.promptSent();
@@ -2224,7 +2226,7 @@ export class AcpAgentDriver implements AgentDriver {
             openTurn?.promptSending();
             request(
               'session/prompt',
-              { sessionId: acpSessionId, prompt: acpPromptBlocks(text, attachments, promptCaps, this.id === 'antigravity') },
+              { sessionId: acpSessionId, prompt: blocks },
               undefined,
               () => {
                 if (sentId !== undefined) openPrompts.delete(sentId);

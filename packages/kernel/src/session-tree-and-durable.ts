@@ -506,7 +506,15 @@ export interface CreateCodemodeRunInput {
   readonly sessionId: string;
   readonly turnId?: string | undefined;
   readonly scriptHash: string;
+  /** The script, which the agent has lost after a restart. */
+  readonly code?: string | undefined;
   readonly createdAt?: number | undefined;
+}
+
+export interface CutOffCodemodeRun {
+  readonly id: string;
+  /** Not kept before 4.7.2. */
+  readonly code: string | null;
 }
 
 export interface AppendCodemodeJournalEntryInput {
@@ -532,6 +540,8 @@ export interface CodemodeJournalStore {
     completedAt?: number,
     sessionId?: string,
   ): CodemodeRunRecord | undefined;
+  /** With what its calls answered. */
+  deleteCodemodeRun(runId: string, sessionId: string): void;
 }
 
 interface RawCodemodeRunRow {
@@ -565,9 +575,9 @@ export function createCodemodeRunInDb(db: Database, input: CreateCodemodeRunInpu
   const id = input.id?.trim() || `cm_${randomUUID().slice(0, 12)}`;
   const createdAt = input.createdAt ?? Date.now();
   db.query(`
-    INSERT INTO codemode_runs (id, session_id, turn_id, script_hash, status, created_at, completed_at)
-    VALUES (?, ?, ?, ?, 'running', ?, NULL)
-  `).run(id, input.sessionId, input.turnId ?? null, input.scriptHash, createdAt);
+    INSERT INTO codemode_runs (id, session_id, turn_id, script_hash, status, created_at, completed_at, code)
+    VALUES (?, ?, ?, ?, 'running', ?, NULL, ?)
+  `).run(id, input.sessionId, input.turnId ?? null, input.scriptHash, createdAt, input.code ?? null);
   return {
     id,
     sessionId: input.sessionId,
@@ -660,6 +670,31 @@ export function completeCodemodeRunInDb(
     status,
     completedAt,
   };
+}
+
+/** What its calls answered can be many megabytes. It is only of use to go on with a script that was cut off. */
+export function deleteCodemodeRunInDb(db: Database, runId: string, sessionId: string): void {
+  db.transaction(() => {
+    const { changes } = db.query('DELETE FROM codemode_runs WHERE id = ? AND session_id = ?').run(runId, sessionId);
+    if (changes > 0) db.query('DELETE FROM codemode_journal WHERE run_id = ?').run(runId);
+  })();
+}
+
+/** Those that are over, which a version before 4.7.2 kept. */
+export function deleteEndedCodemodeRunsInDb(db: Database): void {
+  db.transaction(() => {
+    db.query("DELETE FROM codemode_journal WHERE run_id IN (SELECT id FROM codemode_runs WHERE status IN ('completed', 'failed'))").run();
+    db.query("DELETE FROM codemode_runs WHERE status IN ('completed', 'failed')").run();
+  })();
+}
+
+/** The scripts of this session that the end of GoodVibes cut off after they had made calls. Each is given once. */
+export function takeCutOffCodemodeRunsInDb(db: Database, sessionId: string): readonly CutOffCodemodeRun[] {
+  const runs = db.query<CutOffCodemodeRun, [string]>(
+    "SELECT id, code FROM codemode_runs WHERE session_id = ? AND status = 'running' AND EXISTS (SELECT 1 FROM codemode_journal WHERE run_id = codemode_runs.id) ORDER BY created_at",
+  ).all(sessionId);
+  for (const { id } of runs) completeCodemodeRunInDb(db, id, 'cancelled');
+  return runs;
 }
 
 // ---------------------------------------------------------------------------

@@ -641,6 +641,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     const now = Date.now();
     // Prune any legacy completed outbox rows left from earlier daemon versions.
     this.db.query("DELETE FROM outbox WHERE status = 'done'").run();
+    treeDurable.deleteEndedCodemodeRunsInDb(this.db);
     const eventsToCommit: Array<{ readonly event: SessionEvent; readonly sessionId?: string | undefined }> = [];
     /** Another machine is at work in this chat, and nothing of that was cut off here. */
     const elsewhere = this.hasSetting(ASSISTANT_ELSEWHERE) ? ASSISTANT_CHAT_ID : undefined;
@@ -3304,6 +3305,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   appendCodemodeJournalEntry(input: treeDurable.AppendCodemodeJournalEntryInput): CodemodeJournalEntry { return treeDurable.appendCodemodeJournalEntryInDb(this.db, input); }
   listCodemodeJournalEntries(runId: string): CodemodeJournalEntry[] { return treeDurable.listCodemodeJournalEntriesInDb(this.db, runId); }
   completeCodemodeRun(runId: string, status?: Exclude<CodemodeRunStatus, 'running'>, completedAt?: number, sessionId?: string): CodemodeRunRecord | undefined { return treeDurable.completeCodemodeRunInDb(this.db, runId, status, completedAt, sessionId); }
+  deleteCodemodeRun(runId: string, sessionId: string): void { treeDurable.deleteCodemodeRunInDb(this.db, runId, sessionId); }
+  takeCutOffCodemodeRuns(sessionId: string): readonly treeDurable.CutOffCodemodeRun[] { return treeDurable.takeCutOffCodemodeRunsInDb(this.db, sessionId); }
   appendMessage(input: Omit<MessageRecord, 'createdAt' | 'updatedAt'> & { readonly createdAt?: number | undefined; readonly updatedAt?: number | undefined }): MessageRecord { return treeDurable.appendMessageWithBridge(this.treeDurableBridge, input); }
   getSessionTree(sessionId: string, previewChars?: number): treeDurable.SessionMessageTree { this.flushStreamingDeltas([sessionId]); return treeDurable.getSessionTreeInDb(this.db, sessionId, previewChars); }
   switchSessionBranch(sessionId: string, targetLeafId: string): treeDurable.SwitchSessionBranchResult { return treeDurable.switchSessionBranchWithBridge(this.treeDurableBridge, sessionId, targetLeafId); }

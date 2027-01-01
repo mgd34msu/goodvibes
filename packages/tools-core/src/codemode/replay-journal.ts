@@ -17,6 +17,7 @@ export interface CreateCodemodeRunInput {
   readonly sessionId: string;
   readonly turnId?: string | undefined;
   readonly scriptHash: string;
+  readonly code?: string | undefined;
   readonly createdAt?: number | undefined;
 }
 
@@ -49,6 +50,8 @@ export interface CodemodeJournalPort {
     completedAt?: number,
     sessionId?: string,
   ): CodemodeRunRecord | undefined | Promise<CodemodeRunRecord | undefined>;
+  /** With what its calls answered. */
+  deleteCodemodeRun(runId: string, sessionId: string): void | Promise<void>;
 }
 
 export type CodemodeReplayDivergenceKind =
@@ -314,6 +317,7 @@ export async function createCodemodeReplayController(
       sessionId: options.sessionId,
       ...(options.turnId ? { turnId: options.turnId } : {}),
       scriptHash,
+      code: options.code,
     });
     runId = created.id;
   }
@@ -344,6 +348,7 @@ export async function createCodemodeReplayController(
       sessionId: options.sessionId,
       ...(options.turnId ? { turnId: options.turnId } : {}),
       scriptHash,
+      code: options.code,
     });
     childRunForked = true;
     activeWriteRunId = child.id;
@@ -603,5 +608,11 @@ export class InMemoryCodemodeJournal implements CodemodeJournalPort {
     };
     this.runs.set(runId, updated);
     return updated;
+  }
+
+  deleteCodemodeRun(runId: string, sessionId: string): void {
+    if (this.runs.get(runId)?.sessionId !== sessionId) return;
+    this.runs.delete(runId);
+    this.entriesByRun.delete(runId);
   }
 }

@@ -137,6 +137,10 @@ export interface CodemodeSandboxResult extends CodemodeExecutionResult {
 
 const FAILED = { ok: false, images: [], storeUpdates: {} } as const;
 
+/** What the agent is told of a run that was cut off. */
+export const goOnWithRun = (runId: string): string => (
+  `To go on with that script, run the same code again with replay_run_id "${runId}": the calls that were over are not made again.`);
+
 /**
  * Run transpiled JS in an isolated Worker thread backed by `SharedArrayBuffer` Atomics interrupt
  * (falling back cleanly to current-thread QuickJS-WASM when running inside compiled `/$bunfs/` binaries).
@@ -192,7 +196,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
     }
     const finalStatus = rawResult.ok
       ? 'completed'
-      : rawResult.aborted
+      : rawResult.aborted || rawResult.timedOut
         ? 'cancelled'
         : 'failed';
     await replayController.complete(finalStatus);
@@ -558,7 +562,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       code: z.string().min(1).describe('TypeScript/JavaScript body executed inside async QuickJS sandbox (no imports/exports). Whole numbers above 2^53 from tools are BigInts; pass them the same way (123n)'),
       timeout_ms: z.number().int().positive().optional().describe('Execution timeout in ms, not counting the time while a tool it called works or waits for approval (clamped to [1000, settings.timeoutMs])'),
       max_output_tokens: z.number().int().positive().optional().describe('Output token budget (clamped to [500, settings.maxOutputTokens])'),
-      replay_run_id: z.string().optional().describe('Only to replay an earlier run: its run ID (cm_...). Omit for a new run.'),
+      replay_run_id: z.string().optional().describe('Only to go on with a run that was cut off, with the same code: its run ID (cm_...), which you were told then. The calls that were over give the same answers and are not made again. Omit for a new run.'),
     }),
     describeActivity(input) {
       const firstLine = firstChars(input.code.trim().split('\n', 1)[0] ?? 'script', 60);
@@ -668,11 +672,22 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         ...(files.length > 0 ? { files } : {}),
       };
 
+      const callsOver = (result.replayedSteps ?? 0) + (result.liveSteps ?? 0);
+      const isCutOff = (result.timedOut || result.aborted) === true && callsOver > 0;
+      try {
+        if (result.runId && !isCutOff) await host.journal?.deleteCodemodeRun(result.runId, ctx.sessionId);
+        // One that was gone on with is no longer needed: the new run has the answers of its calls too.
+        if (replayRunId && replayRunId !== result.runId && !result.diverged) await host.journal?.deleteCodemodeRun(replayRunId, ctx.sessionId);
+      } catch {
+        // They are deleted at the next start of GoodVibes.
+      }
+
       if (!result.ok) {
+        const error = await host.registry.answerForModel(result.error ?? 'codemode execution failed', maxChars, ctx.sessionId);
         return {
           ok: false,
           output,
-          error: await host.registry.answerForModel(result.error ?? 'codemode execution failed', maxChars, ctx.sessionId),
+          error: isCutOff && result.runId ? `${error}. ${goOnWithRun(result.runId)}` : error,
           ...given,
         };
       }

@@ -184,7 +184,7 @@ export function AgentDeviceAccess({ client, call, isConnected, changes, executor
       <ConfirmDialog
         open={ending !== undefined}
         title="Stop Lending This Device?"
-        message={ending?.deviceId === lent?.nodeId ? "The agent can't use it any more. What you allowed above goes back to asking each time." : aboutTakingBack(ending?.name ?? '')}
+        message={ending?.deviceId === lent?.nodeId ? "The agent can't use it any more. What you allowed above goes back to asking each time. What it may never do stays so." : aboutTakingBack(ending?.name ?? '')}
         confirmLabel="Stop It"
         danger
         onCancel={() => setEnding(undefined)}

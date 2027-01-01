@@ -55,6 +55,7 @@ export * from './live-lists.ts';
 export * from './chat-state.ts';
 export * from './code-fence.ts';
 export * from './command-line.ts';
+export * from './command-sandbox.ts';
 export * from './connections.ts';
 export * from './cloned-install.ts';
 export * from './decision-model.ts';

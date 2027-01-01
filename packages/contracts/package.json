@@ -12,6 +12,10 @@
       "types": "./src/remote-agent-status.ts",
       "default": "./src/remote-agent-status.ts"
     },
+    "./command-sandbox": {
+      "types": "./src/command-sandbox.ts",
+      "default": "./src/command-sandbox.ts"
+    },
     "./agent-models": {
       "types": "./src/agent-models.ts",
       "default": "./src/agent-models.ts"

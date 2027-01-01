@@ -19,6 +19,7 @@ import {
   chmodPrivateFile,
   ensurePrivateDir,
   giveMessageIndexUp,
+  isStorageError,
   realPath,
   renewMessageIndex,
   runStatements,
@@ -27,6 +28,7 @@ import {
   writeAllSync,
 } from '@goodvibes/sandbox';
 import { deleteAside } from './bulk-message-writes.ts';
+import { putChatsTogether, type ChatsPutTogether } from './chats-after-damage.ts';
 import { mendPageLinks } from './damaged-page-links.ts';
 import { copyReadableRows, quoteIdent, type TableCopy } from './damaged-table-copy.ts';
 import { acquireHomeSingleWriterLock, type HeldHomeLock } from './home-lock.ts';
@@ -73,6 +75,7 @@ export interface SalvageReport {
   readonly settledApprovals: number;
   readonly settledFleetNodes?: number | undefined;
   readonly rebuiltFtsTables: readonly string[];
+  readonly putTogether: ChatsPutTogether;
   readonly foreignKeyViolations: number;
   readonly integrityCheck: 'ok';
   readonly warnings: readonly string[];
@@ -794,6 +797,7 @@ export async function salvageGoodVibesHomeDatabase(
     let settledApprovals = 0;
     let settledFleetNodes = 0;
     let rebuiltFtsTables: string[] = [];
+    let putTogether: ChatsPutTogether = { projectsBack: 0, projectsWithoutFolder: 0, chatsBack: 0, chatsInLastProject: 0, messagesJoined: 0 };
 
     if (dbName === 'goodvibes.db') {
       const inv = enforceGoodVibesDurabilityInvariants(srcDb, targetDb, sourceFtsDdlByName, now, warnings);
@@ -808,6 +812,13 @@ export async function salvageGoodVibesHomeDatabase(
       settledApprovals = inv.settledApprovals;
       settledFleetNodes = inv.settledFleetNodes;
       rebuiltFtsTables = inv.rebuiltFtsTables;
+      const isHit = (name: string): boolean => tableReports.some(({ table, rowsFailed, isLossKnown }) => table === name && (rowsFailed > 0 || !isLossKnown));
+      try {
+        putTogether = putChatsTogether(targetDb, canonicalDir, { projects: isHit('projects'), sessions: isHit('sessions'), messages: isHit('messages') });
+      } catch (err) {
+        if (isStorageError(err)) throw err;
+        warnings.push(`Some chats or messages that were saved may not be shown (${err instanceof Error ? err.message : String(err)}).`);
+      }
     }
 
     // Verify PRAGMA foreign_key_check & PRAGMA integrity_check === 'ok' BEFORE atomic swap
@@ -815,15 +826,9 @@ export async function salvageGoodVibesHomeDatabase(
       .query<{ table: string; rowid: number | null; parent: string; fkid: number }, []>('PRAGMA foreign_key_check')
       .all();
     const foreignKeyViolations = fkRows.length;
-    if (foreignKeyViolations > 0) {
-      const detail = fkRows
-        .slice(0, 5)
-        .map((r) => `${r.table}(rowid=${String(r.rowid)}) -> ${r.parent}`)
-        .join(', ');
-      if (opts?.allowForeignKeyViolations !== true) {
-        throw new Error(`Salvaged database failed PRAGMA foreign_key_check (${foreignKeyViolations} violation(s): ${detail})`);
-      }
-      warnings.push(`PRAGMA foreign_key_check reported ${foreignKeyViolations} violation(s): ${detail}`);
+    if (foreignKeyViolations > 0 && opts?.allowForeignKeyViolations !== true) {
+      const where = [...new Set(fkRows.map(({ table, parent }) => `${table} (to ${parent})`))].join(', ');
+      throw new Error(`${dbName} was not repaired, and nothing was changed: ${foreignKeyViolations} of the entries that can be saved belong to lost ones, in ${where}. To repair it all the same and keep them: goodvibes db salvage${dbName === 'decisions.db' ? ' --db decisions' : ''} --allow-foreign-key-violations`);
     }
 
     const integrityRows = targetDb
@@ -915,6 +920,7 @@ export async function salvageGoodVibesHomeDatabase(
       settledApprovals,
       settledFleetNodes,
       rebuiltFtsTables,
+      putTogether,
       foreignKeyViolations,
       integrityCheck: 'ok',
       warnings,

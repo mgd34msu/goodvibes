@@ -16,6 +16,7 @@ const DOC_PARTS = [
   'docs/cli-flags.md',
   'docs/exit-codes.md',
   'docs/security.md',
+  'docs/design-choices.md',
   'docs/migration-v3.md',
 ];
 

@@ -1,0 +1,95 @@
+# Design Choices and Their Reasons
+
+Some things in GoodVibes look unusual at first and are meant that way. This page names them, says why they are so, and what you can set when you want it otherwise.
+
+---
+
+## How Much the Agent Does by Itself
+
+### `medium` and `high` act like `max` without a decision model
+
+At these two levels the decision model is what decides. While none is set, or the one you set doesn't answer, the agent's actions run without a card, as at `max`. The `never-run` list and your own deny rules still refuse.
+
+- **Why**: GoodVibes has to work on the day you install it, and go on working when a model fails. Asking you about everything instead would be `low` under another name, and stopping would make a decision model a requirement.
+- **How you notice**: The level below the message box of the web app says so when you point at it. When a model you have set fails, the level reads `Auto: Med → Max`, and a red line in the chat says why.
+- **What you can set**: `low` asks you before each action. A decision model is set in the settings, under **Autonomy**. See [Without a decision model](autonomy-and-permissions.md#without-a-decision-model).
+
+### One level for all chats
+
+The autonomy level you pick in a chat counts for every chat that has none of its own, and for the agents those chats start.
+
+- **Why**: The level says how far you trust the agent on this installation. With one level per chat you would have to remember which chat has which, and a new chat or an agent could do more or less than you expect.
+- **What you can set**: A chat started with `--autonomy` or `--mode` keeps its own level, and what you pick in it counts for that chat only. See [6-Stop Autonomy Slider](autonomy-and-permissions.md#6-stop-autonomy-slider).
+
+### One key answers a card
+
+In the terminal app, `y` approves once and `n` denies, without `Enter`.
+
+- **Why**: The agent waits for the answer, and your hands are on the keyboard. An answer you give many times a day should take one key.
+- **What keeps it from happening by accident**: The keys count only while the message box is empty, and only once the card has been on the screen for 0.6 seconds. What allows more than this one action (`a`, `w`, `A`) needs a second press. `Enter` alone never approves. A message that begins with `y` or `n` does count as an answer while a card is open and the box is empty, so answer the card first.
+
+### `Enter` trusts a folder you open
+
+The question "Do you trust the folder …?" has Yes as its answer when you press `Enter`.
+
+- **Why**: You opened the folder yourself, and nearly always it is your own project. Before you answer, GoodVibes runs nothing that lies in the folder and takes no settings from its `bunfig.toml`, `.env`, `tsconfig.json` or `package.json`.
+- **What it does**: In a folder you trust, its skills are on and its Git hooks run when you commit.
+- **What you can set**: Answer `n` in a folder you don't know. `goodvibes untrust <folder>` takes the trust back at any time.
+
+---
+
+## What the Model Gets
+
+### Passwords in files and command output stay readable
+
+The agent reads a password, key or card number in a file, a page or the output of a command as it is. Only logs, telemetry and support bundles are cleaned.
+
+- **Why**: A password that is replaced by `[REDACTED]` can't be used for what you asked, and a file the agent writes back would hold the replacement instead of the password.
+- **What to know**: The chat and its exports hold the same text, so treat an export as you treat the chat itself. The keys you store in GoodVibes are never handed to the agent. See [Passwords & Keys](security.md#passwords--keys-readable-in-your-work-hidden-in-logs-goodvibesredaction).
+
+### Every request names all tools
+
+GoodVibes' own agent has about 30 tools after the installation and about 100 with every optional module switched on. Each request to the model carries the descriptions of all that are on.
+
+- **Why**: The providers want the list with each request, and a model can only use a tool it has been told about. Looking up tools first would cost another step each time one is needed.
+- **Why it costs little**: The list stands at the very beginning of each request and stays the same for the whole chat. Providers with a cache recognize it and charge a small part of the normal price for it. A tool that comes later is added at the end of the list, so that what stands before it is still recognized.
+- **What you can set**: Switch off the modules you don't use, and their tools are no longer in the request. `/context` shows how many tokens each part takes.
+
+---
+
+## Where Things Run
+
+### GoodVibes' own agent runs inside the service
+
+All chats with GoodVibes' own agent share one process, the service. Its commands run in processes of their own, in the sandbox.
+
+- **Why**: A chat starts at once and takes little memory, and it reads your memories, skills and history directly. See [Single-Daemon In-Process Execution Model](architecture.md#single-daemon-in-process-execution-model).
+
+### Commands also run where there is no sandbox
+
+On a computer without bubblewrap, Landlock or Seatbelt, the agent's commands run without a sandbox.
+
+- **Why**: GoodVibes is to be of use on every computer, also one on which you can't install anything.
+- **How you notice**: The output of each such command begins with a warning that says so.
+- **What you can set**: A [managed policy](autonomy-and-permissions.md#managed-policy--remembered-permission-rules) can require the sandbox. Then a command that can't have one is refused. What may only run without network access is always refused there.
+
+### Claude Code, Codex and the others run without GoodVibes' sandbox
+
+- **Why**: They are to work in GoodVibes exactly as they do in your terminal: with your settings, your sign-in, and their own sandbox and questions. A second sandbox around them would break what works there.
+- **What you can set**: A managed policy that requires containment puts them into GoodVibes' sandbox. See [OS Process Containment](security.md#os-process-containment-goodvibessandbox).
+
+### A signed plugin catalog can be signed by anybody until you name publishers
+
+- **Why**: There is no office that knows all publishers of plugins. The signature proves that nobody changed the catalog after it was signed, and GoodVibes shows the fingerprint of the key, so that you can compare it with the one the publisher names.
+- **What you can set**: Enter the fingerprints you trust in the field **Fingerprints of the keys you trust** before you load a catalog in the web app, or keep them in the setting `plugins.catalog.trustedPublisherFingerprints`. Every other publisher is refused then.
+
+---
+
+## The Screens
+
+### Parts that are switched off still have their page
+
+Work, Library, Personal and Places also show what is switched off, each with a button that switches it on.
+
+- **Why they are off**: What you don't use runs nothing and adds no tools to the requests.
+- **Why they are shown**: You find out what GoodVibes can do where you would use it, and switch it on there, without reading a manual first.

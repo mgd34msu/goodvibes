@@ -344,7 +344,9 @@ export interface PluginChannelPluginSpec {
   /** Must start with `/api/plugins/channels/`. */
   readonly webhookPath: string;
   /**
-   * Called for a `POST`, `PUT` or `GET` at `webhookPath`; what it returns goes back in `result` of a JSON answer.
+   * Called for a `POST`, `PUT` or `GET` at `webhookPath`; what it returns goes back in `result` of a JSON answer. From an object
+   * with a text in `plainText` only that text goes back, as `text/plain`: some services check an address by having their own word
+   * sent back.
    * - `headers`: with small letters, and without those that may hold a key of GoodVibes: `authorization`, `proxy-authorization`,
    *   `x-forwarded-authorization`, `x-api-key`, `x-auth-token`, `cookie`, `set-cookie`, `sec-websocket-protocol`, and all that
    *   begin with `x-goodvibes-` or `cf-access-`. Have the sender put its key in another header.

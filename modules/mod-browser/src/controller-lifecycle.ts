@@ -40,6 +40,13 @@ interface PageDocument {
 }
 
 /**
+ * In GoodVibes' own browser everything goes through its proxy, which looks at the address of each request and at where that
+ * leads. These kinds are looked at here as well. What scripts ask for is left to the proxy: the browser puts all that is sent
+ * into what it tells here, and with a large file it would stand still for that, or lose the connection.
+ */
+const CHECKED_BESIDES_PROXY = ['Document', 'Stylesheet', 'Image', 'Media', 'Font', 'Script', 'Ping', 'CSPViolationReport', 'Other'];
+
+/**
  * `openTabId` is a tab that a page has opened and that already shows `safeUrl`: it becomes a page instead of a new tab.
  * `trail` has what is known by then of how it was reached.
  */
@@ -747,7 +754,8 @@ export async function tryOpenViaCdpImpl(
           guards.push(sent);
           if (!isNewTab) await sent;
         };
-        await guard(activeCdp.send('Network.enable', {}, targetSessionId));
+        // What a page sends is not needed here, and with a large file the browser would stand still to tell of it. Zero stands for all of it.
+        await guard(activeCdp.send('Network.enable', { maxPostDataSize: 1 }, targetSessionId));
         if (isDocTarget) {
           if (!isPrimary && targetSessionId) {
             await guard(activeCdp.send('Page.enable', {}, targetSessionId));
@@ -799,10 +807,9 @@ export async function tryOpenViaCdpImpl(
         const addressCheck = activeCdp.send(
           'Fetch.enable',
           {
-            patterns: [
-              { urlPattern: '*', requestStage: 'Request' },
-              { urlPattern: '*', requestStage: 'Response' },
-            ],
+            patterns: (['Request', 'Response'] as const).flatMap((requestStage) => (activePinningProxyPort === undefined
+              ? [{ urlPattern: '*', requestStage }]
+              : CHECKED_BESIDES_PROXY.map((resourceType) => ({ urlPattern: '*', requestStage, resourceType })))),
           },
           targetSessionId,
         ).catch((err: unknown) => {

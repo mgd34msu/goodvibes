@@ -90,6 +90,16 @@ const MOD_SKILLS_V4_TABLE_SQL = `
 
 const MOD_SKILLS_V4_COPY_SQL = `INSERT INTO mod_skills_by_project (${V4_COLS}) SELECT ${V4_COLS} FROM mod_skills;`;
 
+const MOD_SKILLS_V5_CHOICES_SQL = `
+  CREATE TABLE IF NOT EXISTS mod_skill_choices (
+    id TEXT PRIMARY KEY,
+    plugin TEXT NOT NULL,
+    enabled INTEGER,
+    review_state TEXT,
+    is_deleted INTEGER NOT NULL DEFAULT 0
+  );
+`;
+
 export const MOD_SKILLS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -141,6 +151,14 @@ export const MOD_SKILLS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
         : [];
       const give = db.query<unknown, [string, string]>('UPDATE mod_skills SET project = ? WHERE id = ?');
       for (const row of rows) give.run(projectOfSkillsFolder(row.root_dir, projects) ?? '', row.id);
+    },
+  },
+  {
+    version: 5,
+    name: 'mod_skills_v5_choices',
+    checksumSource: MOD_SKILLS_V5_CHOICES_SQL,
+    up(db: Database): void {
+      runStatements(db, MOD_SKILLS_V5_CHOICES_SQL);
     },
   },
 ];

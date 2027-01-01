@@ -636,6 +636,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       if (removed && (effectiveKind === undefined || effectiveKind === 'plugin')) {
         await pluginHost.clearPluginStorage(targetId);
       }
+      if (removed) (await import('@goodvibes/mod-skills')).forgetSkillChoices(daemon.sink.db, targetId);
       // A plugin that is installed again starts without them, also while they are still being deleted.
       if (removed && effectiveKind !== undefined) void removePluginFolders(daemon.dataDir, effectiveKind, targetId).catch(() => {});
       const plugins = await pluginHost.reload(removed ? [] : [key]);

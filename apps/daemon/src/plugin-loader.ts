@@ -993,7 +993,7 @@ export class DaemonPluginHost {
     // Atomically reconcile owned DB skills: user-installed enabled bundles ('trusted' and 'limited')
     // are approved & enabled immediately while quarantined 'untrusted' bundles stay 'draft'/disabled,
     // updates bodies in place, deletes removed bundle skills, and never claims owner-authored DB skills.
-    const { registeredIds, deletedIds } = skillsReg.reconcileOwnedSkills(previouslyOwnedIds, desiredSkills);
+    const { registeredIds, deletedIds } = skillsReg.reconcileOwnedSkills(previouslyOwnedIds, desiredSkills, bundle.id);
     for (const id of registeredIds) {
       this.pendingDeletedSkillIds.delete(id);
     }

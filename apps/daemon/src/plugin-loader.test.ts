@@ -565,6 +565,22 @@ describe('DaemonPluginHost multi-project workspace scoping & skill bundle auto-a
 
       const untrustedSkill = skills.find((s) => s.name === 'untrusted-quarantined-helper');
       expect(untrustedSkill).toBeUndefined();
+
+      // What the user decides about it counts when the plugin is loaded again.
+      const { id } = limitedSkill!;
+      const afterReload = async (): Promise<{ readonly enabled: boolean; readonly reviewState: string } | undefined> => {
+        await daemon.pluginHost.reload();
+        const again = await callDaemonRpc<{ readonly skills: readonly { readonly id: string; readonly enabled: boolean; readonly reviewState: string }[] }>(
+          daemon.url, daemon.token, 'skills.list', {},
+        );
+        return again.result?.skills.find((skill) => skill.id === id);
+      };
+      await callDaemonRpc(daemon.url, daemon.token, 'skills.governance', { id, enabled: false, reviewState: 'rejected' });
+      expect(await afterReload()).toMatchObject({ enabled: false, reviewState: 'rejected' });
+      await callDaemonRpc(daemon.url, daemon.token, 'skills.governance', { id, enabled: true, reviewState: 'approved' });
+      expect(await afterReload()).toMatchObject({ enabled: true, reviewState: 'approved' });
+      await callDaemonRpc(daemon.url, daemon.token, 'skills.delete', { id });
+      expect(await afterReload()).toBeUndefined();
     } finally {
       await daemon.stop();
     }

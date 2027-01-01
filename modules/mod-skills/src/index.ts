@@ -45,6 +45,12 @@ export class SkillNotRewritableError extends Error {
 
 export type SkillReviewState = 'draft' | 'approved' | 'rejected';
 
+/** The plugin is gone. When it is installed again its skills are there as it brings them, also while this module is switched off. */
+export function forgetSkillChoices(db: Database, plugin: string): void {
+  if (!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mod_skill_choices'").get()) return;
+  db.query('DELETE FROM mod_skill_choices WHERE plugin = ?').run(plugin);
+}
+
 export interface DiscoveredSkill {
   readonly id: string;
   /** The folder of the only project that has it; absent for a skill of every project. */
@@ -1288,6 +1294,8 @@ export class SkillRegistry {
   private readonly leftOut = new Map<string, { readonly project: string | undefined; readonly entries: readonly LeftOutSkill[] }>();
   /** The folders of skills that came with a plugin, by their ID. They are told at every start. */
   private readonly pluginFolders = new Map<string, string>();
+  /** The skills that plugins bring along, by ID: the plugin, and how it brings them. */
+  private readonly broughtAlong = new Map<string, { readonly plugin: string; readonly enabled: boolean; readonly reviewState: SkillReviewState }>();
   private readonly trustedUserDataDirs = new Set<string>();
   private readonly preCheckerWorkspaceSkills = new Set<string>();
   private readonly db?: Database | undefined;
@@ -1927,6 +1935,7 @@ export class SkillRegistry {
    *   pre-existing owner-approved DB skills not present in `previouslyOwnedIds`.
    * - Deletes any previously owned DB skill ID that is no longer present in `desiredSkills`
    *   (preventing orphaned approved skills after removals while `mod-skills` was disabled).
+   * - Leaves a skill as the user wants it: switched off or on, rejected or approved, and deleted when they deleted it.
    */
   reconcileOwnedSkills(
     previouslyOwnedIds: ReadonlySet<string>,
@@ -1939,6 +1948,7 @@ export class SkillRegistry {
       /** Where its files are, if it has any. */
       readonly folder?: string | undefined;
     }>,
+    plugin = '',
   ): {
     readonly registeredIds: readonly string[];
     readonly deletedIds: readonly string[];
@@ -1948,16 +1958,25 @@ export class SkillRegistry {
     const registeredIds: string[] = [];
     const registeredSet = new Set<string>();
     const skippedIds: string[] = [];
+    const deletedByUser = new Set<string>();
 
     for (const input of desiredSkills) {
       let fallbackId = sanitizeSkillId(input.name, input.name);
       try {
         const fm = parseSkillFrontmatter(input.body);
         fallbackId = sanitizeSkillId(fm.name ?? input.name, input.name);
-        const upserted = this.upsertSkillInternal(input, {
+        const { enabled = true, reviewState = 'draft' } = input;
+        const choice = this.choiceAbout(fallbackId);
+        if (choice?.isDeleted) {
+          deletedByUser.add(fallbackId);
+          skippedIds.push(fallbackId);
+          continue;
+        }
+        const upserted = this.upsertSkillInternal({ ...input, enabled: choice?.enabled ?? enabled, reviewState: choice?.reviewState ?? reviewState }, {
           ownedIds: previouslyOwnedIds,
           skipUnchanged: true,
         });
+        this.broughtAlong.set(upserted.id, { plugin, enabled, reviewState });
         if (input.folder === undefined) this.pluginFolders.delete(upserted.id);
         else this.pluginFolders.set(upserted.id, input.folder);
         if (!registeredSet.has(upserted.id)) {
@@ -1971,7 +1990,8 @@ export class SkillRegistry {
 
     const deletedIds: string[] = [];
     for (const oldId of previouslyOwnedIds) {
-      if (registeredSet.has(oldId)) continue;
+      // One with that name that is there again is the user's own.
+      if (registeredSet.has(oldId) || deletedByUser.has(oldId)) continue;
       try {
         if (this.deleteSkill(oldId)) {
           deletedIds.push(oldId);
@@ -1982,6 +2002,40 @@ export class SkillRegistry {
     }
 
     return { registeredIds, deletedIds, skippedIds };
+  }
+
+  /** What the user has decided about a skill that a plugin brings along, where that differs from how the plugin brings it. */
+  private choiceAbout(id: string): { readonly enabled?: boolean; readonly reviewState?: SkillReviewState; readonly isDeleted: boolean } | undefined {
+    const row = this.db?.query<{ enabled: number | null; review_state: string | null; is_deleted: number }, [string]>(
+      'SELECT enabled, review_state, is_deleted FROM mod_skill_choices WHERE id = ?',
+    ).get(id);
+    return row ? {
+      ...(row.enabled === null ? {} : { enabled: row.enabled !== 0 }),
+      ...(row.review_state === null ? {} : { reviewState: row.review_state as SkillReviewState }),
+      isDeleted: row.is_deleted !== 0,
+    } : undefined;
+  }
+
+  /** The plugin brings its skills at every start, and then this counts again. */
+  private keepChoice({ id, enabled, reviewState }: DiscoveredSkill, isDeleted = false): void {
+    const brought = this.broughtAlong.get(id);
+    if (!brought) return;
+    this.db?.query(`
+      INSERT INTO mod_skill_choices (id, plugin, enabled, review_state, is_deleted) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET plugin = excluded.plugin, enabled = excluded.enabled, review_state = excluded.review_state, is_deleted = excluded.is_deleted
+    `).run(
+      id, brought.plugin, enabled === brought.enabled ? null : Number(enabled), reviewState === brought.reviewState ? null : reviewState, Number(isDeleted),
+    );
+    if (isDeleted) this.broughtAlong.delete(id);
+  }
+
+  /** Deletes a skill for the user. One of a plugin stays deleted when the plugin is loaded again. */
+  deleteForUser(id: string, project?: string): boolean {
+    this.loadFromDb();
+    const skill = this.find(id, project);
+    const deleted = this.deleteSkill(id, project);
+    if (deleted && skill?.sourceTier === 'db') this.keepChoice(skill, true);
+    return deleted;
   }
 
   private upsertSkillInternal(
@@ -2124,6 +2178,7 @@ export class SkillRegistry {
     this.skills.set(skillKey(id, existing.project), updated);
     this.db?.query('UPDATE mod_skills SET enabled = ?, review_state = ?, updated_at = ? WHERE project = ? AND id = ?')
       .run(updated.enabled ? 1 : 0, updated.reviewState, Date.now(), existing.project ?? '', id);
+    if (updated.sourceTier === 'db') this.keepChoice(updated);
     this.onListChanged?.();
     return this.stripInlineContent(updated);
   }
@@ -2680,7 +2735,7 @@ export function createSkillsModule(
         riskClass: 'admin',
         description: 'Delete a DB-backed skill, or one whose file is gone, by ID',
         inputSchema: z.object({ id: z.string().min(1), project: SkillProjectSchema }),
-        handler: async (p) => { const deleted = reg.deleteSkill(p.id, projectFor(p.project)); if (deleted) emitCatalog('delete'); return { deleted }; },
+        handler: async (p) => { const deleted = reg.deleteForUser(p.id, projectFor(p.project)); if (deleted) emitCatalog('delete'); return { deleted }; },
       });
       ctx.registerRpc({
         method: 'skills.ledger',

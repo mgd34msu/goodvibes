@@ -308,7 +308,7 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents run on your compu
 
 Each program is used with one account, and you can set how it is started. In the web app, also on a phone, the programs are under **Settings → Providers**; in the terminal app under **Accounts of Other Programs** in `/settings`, or with `a` in `/drivers`. They run on the computer GoodVibes runs on, whose name is shown there.
 
-- **Adding an ACP agent**: **Add an ACP agent** offers the public list of ACP agents, or takes the command of any other. The sign-in follows. An agent the list only offers as a download has to be installed first and added by its command. A conversation whose agent was removed says so above the message box, and the settings opened from it offer to add the agent again.
+- **Adding an ACP agent**: **Add an ACP agent** offers the public list of ACP agents, or takes the command of any other. The sign-in follows. An agent the list only offers as a download has to be installed first and added by its command. **Remove** takes an agent you have added away again, with its settings and stored keys: on its page in the terminal app, in the web app in its row under **ACP agents**. A conversation whose agent was removed says so above the message box, and the settings opened from it offer to add the agent again.
 - **Another account**: Sign in again with it, and it takes the place of the one before.
 - **Settings**: Name, sign-in, limits, path of the program, launch arguments and environment variables, and what else the program has:
   - **Claude Code**: its folder (`CLAUDE_CONFIG_DIR`), and at how many tokens it shortens a conversation. Empty leaves that to Claude Code's own settings.

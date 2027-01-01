@@ -911,7 +911,7 @@ export function createBuiltinCoreTools(options?: {
       path: z.string().min(1).describe('File path inside workspace'),
       target: z.string().min(1).optional().describe('Existing text/pattern to find (optional when find_base64 or cellIndex is provided)'),
       find_base64: z.string().optional().describe('Base64-encoded find text (wins over target; refused if both are given and disagree)'),
-      replacement: z.string().optional().describe('Replacement text (defaults to empty string to delete match)'),
+      replacement: z.string().optional().describe('Replacement text (defaults to empty string to delete match). In regex mode `$1` is what the first group matched, `$0` the whole match, and `$$` a dollar sign'),
       replace_base64: z.string().optional().describe('Base64-encoded replacement text'),
       replaceAll: z.boolean().optional().describe('Set true to replace all occurrences when target appears multiple times'),
       occurrence: z.union([z.enum(['first', 'last', 'all']), z.number().int().positive()]).optional().describe('Target occurrence selector'),

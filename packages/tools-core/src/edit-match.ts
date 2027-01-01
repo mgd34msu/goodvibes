@@ -1357,11 +1357,18 @@ function cssDeclarations(root: AstGrepNodeLike, find: string): AstGrepNodeLike[]
   }
 }
 
+/**
+ * With what the pattern has matched: `$1` is its first group, `$0` all of it, and `$$` a dollar sign. A number that no group has stays
+ * as it is written, so that `$5`, `$0.50` and the variables of a shell script come through.
+ */
 function substituteRegexCaptures(match: readonly (string | undefined)[], replaceTemplate: string): string {
-  return replaceTemplate.replace(/\$(\$|\d+)/g, (_m, token: string) => {
+  const groups = match.length - 1;
+  return replaceTemplate.replace(/\$(\$|0(?!\.?\d)|0[1-9]|[1-9]\d?)/g, (written, token: string) => {
     if (token === '$') return '$';
-    const idx = Number.parseInt(token, 10);
-    return match[idx] ?? '';
+    if (Number(token) <= groups) return match[Number(token)] ?? '';
+    // As everywhere, `$12` is the first group and a 2 where there is no twelfth one.
+    const [first = '', second] = token;
+    return second !== undefined && first !== '0' && Number(first) <= groups ? `${match[Number(first)] ?? ''}${second}` : written;
   });
 }
 

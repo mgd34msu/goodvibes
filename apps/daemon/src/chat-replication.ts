@@ -10,10 +10,12 @@ import { z } from 'zod';
 import { chatLine, type ChannelReplies, type Chat } from './channel-replies.ts';
 import { digestOf, type ChatSharer } from './cluster-messages.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
+import { TakenOutMessages } from './taken-out-messages.ts';
 
 const SAID_KIND = 'message.said';
 const HEARD_KIND = 'message.heard';
 const FORGET_KIND = 'message.forget';
+const FORGOTTEN_KIND = 'message.forgotten';
 const BEGUN_KIND = 'message.begun';
 const TOLD_KIND = 'message.told';
 export const BEGUN_SETTING = 'cluster.begunReplies';
@@ -56,6 +58,8 @@ const AllBegunSchema = z.record(z.string(), BegunSchema);
 export interface ChatMachines {
   readonly nodeId: string;
   nameOf(nodeId: string): string;
+  /** All of them, there or not. */
+  nodeIds(): readonly string[];
   /** The machines that have this chat too, there or not. */
   othersWith(place: string): readonly string[];
   /** The chats that machine has. */
@@ -117,10 +121,12 @@ export class SharedChats implements ChatSharer {
   private readonly beingTold = new Map<string, ReadonlySet<string>>();
   /** What was said here and the other machines don't have yet. */
   private readonly toTell: Said[] = [];
+  private readonly takenOut: TakenOutMessages;
   private hasStarted = false;
   private isAboutToTell = false;
 
   constructor(private readonly port: SharedChatsPort) {
+    this.takenOut = new TakenOutMessages(port.sink, () => port.machines()?.nodeIds());
     port.sink.keepWithEvents((event, ifUndone) => {
       const { length } = this.toTell;
       try {
@@ -143,6 +149,8 @@ export class SharedChats implements ChatSharer {
   /** Every channel is there now, and so are the messages from before a restart. */
   start(): void {
     this.hasStarted = true;
+    this.takenOut.start();
+    this.tellTakenOut();
     for (const nodeId of [...this.begun().keys()]) void (this.port.machines()?.hasEarlierVersion(nodeId) ? this.isBackAsBefore(nodeId) : this.gone(nodeId));
   }
 
@@ -150,6 +158,8 @@ export class SharedChats implements ChatSharer {
   met(nodeId: string): void {
     const machines = this.port.machines();
     if (!machines) return;
+    // First of all, so that it doesn't tell this machine of them anew.
+    this.tellTakenOut(nodeId);
     const theirs = machines.placesOf(nodeId);
     for (const { channelId, place } of this.chatsHere()) {
       if (!theirs.includes(place)) continue;
@@ -219,6 +229,9 @@ export class SharedChats implements ChatSharer {
         const said = SaidSchema.safeParse(about).data;
         // What was said here and is gone was deleted by the user.
         if (!said || said.nodeId === machines.nodeId || !this.chatsHere().some(({ place }) => place === said.place)) return;
+        // Only the machine it was said on knows that it is back in the chat. Another one may not have heard yet that it was gone.
+        if (said.nodeId === nodeId) this.takenOut.isBack(said.id);
+        else if (this.takenOut.has(said.id)) return;
         this.insert(said, '', this.isKnown(said));
         return;
       }
@@ -233,9 +246,21 @@ export class SharedChats implements ChatSharer {
         return;
       }
       case FORGET_KIND: {
-        for (const id of IdsSchema.safeParse(about).data ?? []) db.query('DELETE FROM daemon_shared_chats WHERE id = ? AND node_id = ?').run(id, nodeId);
+        const ids = IdsSchema.safeParse(about).data;
+        if (!ids) return;
+        // What was said here goes only when it is taken out here.
+        const drop = db.query('DELETE FROM daemon_shared_chats WHERE id = ? AND node_id <> ?');
+        db.transaction(() => {
+          this.takenOut.isTold(nodeId, ids);
+          this.takenOut.add(ids.filter((id) => drop.run(id, machines.nodeId).changes > 0), nodeId);
+        })();
+        machines.tellMachine(nodeId, FORGOTTEN_KIND, ids);
+        this.tellTakenOut();
         return;
       }
+      case FORGOTTEN_KIND:
+        this.takenOut.isTold(nodeId, IdsSchema.safeParse(about).data ?? []);
+        return;
       case BEGUN_KIND: {
         const begun = BegunSchema.safeParse(about).data;
         if (!begun) return;
@@ -328,9 +353,27 @@ export class SharedChats implements ChatSharer {
   private keepSaid(event: SessionEvent): void {
     if (event.type === 'turn.started') this.keepAsked(event);
     else if (event.type === 'turn.completed') this.keepReply(event);
+    else if (event.type === 'session.deleted') this.takeOut(event.sessionId, () => true);
     else if (event.type === 'message.upserted' && this.isIntoReply(event.message)) {
       const chat = this.sharedChatOf(event.message.sessionId);
       if (chat) this.keepWritten(chat, event.message);
+    }
+  }
+
+  /** So that no session begins with these messages of this one, here or on another machine. */
+  private takeOut(sessionId: string, isGone: (id: string) => boolean): void {
+    const { db } = this.port.sink;
+    const ids = db.query<{ id: string }, [string]>('SELECT id FROM daemon_shared_chats WHERE session_id = ?').all(sessionId).flatMap(({ id }) => (isGone(id) ? [id] : []));
+    for (const id of ids) db.query('DELETE FROM daemon_shared_chats WHERE id = ?').run(id);
+    this.takenOut.add(ids);
+  }
+
+  /** Tells this machine what was taken out, or all that are there, as far as each doesn't know it. */
+  private tellTakenOut(nodeId?: string): void {
+    const machines = this.port.machines();
+    for (const other of nodeId === undefined ? machines?.nodeIds() ?? [] : [nodeId]) {
+      const ids = machines?.canReach(other) ? this.takenOut.toTell(other) : [];
+      if (ids.length > 0) machines?.tellMachine(other, FORGET_KIND, ids);
     }
   }
 
@@ -352,7 +395,7 @@ export class SharedChats implements ChatSharer {
         this.tellBegun();
         return;
       case 'session.deleted':
-        this.forget(event.sessionId);
+        this.tellTakenOut();
     }
   }
 
@@ -456,14 +499,6 @@ export class SharedChats implements ChatSharer {
   private isInSession(id: string): boolean {
     const { sink } = this.port;
     return sink.getMessage(id) !== undefined || sink.getMessage(readAs(id)) !== undefined;
-  }
-
-  /** The user has deleted the session, so the other machines don't begin with it either. */
-  private forget(sessionId: string): void {
-    const ids = this.port.sink.db.query<{ id: string }, [string]>('DELETE FROM daemon_shared_chats WHERE session_id = ? RETURNING id').all(sessionId).map(({ id }) => id);
-    const machines = ids.length > 0 ? this.port.machines() : undefined;
-    const others = new Set(this.chatsHere().flatMap(({ place }) => machines?.othersWith(place) ?? []));
-    for (const nodeId of others) if (machines?.canReach(nodeId)) machines.tellMachine(nodeId, FORGET_KIND, ids);
   }
 
   /** The replies begun here that a chat waits for. */

@@ -494,6 +494,15 @@ CREATE TABLE IF NOT EXISTS daemon_passed_messages (
 );
 `;
 
+/** The messages that were deleted from a chat several machines have, with each machine that has not been told. */
+const DAEMON_TAKEN_OUT_MESSAGES_DDL = `
+CREATE TABLE IF NOT EXISTS daemon_taken_out_messages (
+  id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  PRIMARY KEY (id, node_id)
+);
+`;
+
 /**
  * What agents of this machine have worked on elsewhere, and their replies that are shown here, each with its turn there.
  * A copy of a chat has other messages, and the same turns.
@@ -1104,6 +1113,14 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'daemon_rooms_at_general_level_v27',
     checksumSource: 'Rooms that nobody gave a limit, and the chats that were made for their agents, follow the general level.',
     up: freeRoomsOfLevel,
+  },
+  {
+    version: 28,
+    name: 'daemon_taken_out_messages_v28',
+    checksumSource: DAEMON_TAKEN_OUT_MESSAGES_DDL,
+    up(db) {
+      runStatements(db, DAEMON_TAKEN_OUT_MESSAGES_DDL);
+    },
   },
 ];
 

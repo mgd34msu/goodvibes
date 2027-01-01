@@ -1680,17 +1680,14 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     readonly teamDomain: string;
     readonly expectedAud: string;
     readonly ownerEmails: readonly string[];
+    /** Everybody else whom Cloudflare lets in signs in to GoodVibes too. */
+    readonly isForOwnersOnly: boolean;
   } | null => {
     const cfSvc = deps.getCloudflareService?.();
     if (!cfSvc) return null;
     const cfCfg = cfSvc.manager.state.readConfig();
     const settingTeamDomain = deps.sink.getSetting<unknown>('cloudflare.accessTeamDomain', null);
     const settingAud = deps.sink.getSetting<unknown>('cloudflare.accessAppAud', null);
-    const teamDomain = (typeof settingTeamDomain === 'string' && settingTeamDomain.trim())
-      || cfCfg.accessTeamDomain.trim();
-    const expectedAud = (typeof settingAud === 'string' && settingAud.trim())
-      || cfCfg.accessAppAud.trim();
-    if (!teamDomain || !expectedAud) return null;
     const rawOwnerEmails = deps.sink.getSetting<unknown>('cloudflare.accessOwnerEmails', []);
     const ownerEmails = Array.isArray(rawOwnerEmails)
       ? rawOwnerEmails
@@ -1698,7 +1695,14 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
           .map((e) => e.trim().toLowerCase())
           .filter(Boolean)
       : [];
-    return { teamDomain, expectedAud, ownerEmails };
+    const givenTeam = (typeof settingTeamDomain === 'string' && settingTeamDomain.trim())
+      || cfCfg.accessTeamDomain.trim();
+    // That GoodVibes found the team by itself doesn't make the sign-in of Cloudflare enough. Only the addresses in the setting do.
+    const teamDomain = givenTeam || (ownerEmails.length > 0 ? cfCfg.accessTeamFound : '');
+    const expectedAud = (typeof settingAud === 'string' && settingAud.trim())
+      || cfCfg.accessAppAud.trim();
+    if (!teamDomain || !expectedAud) return null;
+    return { teamDomain, expectedAud, ownerEmails, isForOwnersOnly: !givenTeam };
   };
 
   const revalidateStoredPrincipal = (entry: {
@@ -1763,6 +1767,8 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
         if (!principal.cfEmail || !cfConfig.ownerEmails.includes(principal.cfEmail)) {
           return null;
         }
+      } else if (cfConfig.isForOwnersOnly) {
+        return null;
       } else if (
         principal.kind === 'user'
         && deps.isUserPrincipalActive
@@ -2001,6 +2007,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
         return null;
       }
       const isOwnerEmail = Boolean(email && cfConfig.ownerEmails.includes(email));
+      if (!isOwnerEmail && cfConfig.isForOwnersOnly) return null;
       const cfUserId = email || verified.identity.sub;
       if (!isOwnerEmail && deps.isUserPrincipalActive && !deps.isUserPrincipalActive(cfUserId, undefined, { authSource: 'cloudflare-jwt' })) {
         return null;

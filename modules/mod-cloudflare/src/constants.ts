@@ -122,6 +122,7 @@ export const DEFAULT_CLOUDFLARE_CONFIG: CloudflareControlPlaneConfig = {
   accessAppId: '',
   accessAppAud: '',
   accessTeamDomain: '',
+  accessTeamFound: '',
   accessServiceTokenId: '',
   accessServiceTokenRef: '',
   kvNamespaceName: 'goodvibes-batch-state',

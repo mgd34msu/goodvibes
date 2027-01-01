@@ -1214,7 +1214,7 @@ async function disableInAccount(
         ...(sameAccountConfig && secretsStoreDeleted ? { secretsStoreId: '' } : {}),
         ...(sameAccountConfig && input.deleteAccess && accessAppDeleted ? { accessAppId: '', accessAppAud: '' } : {}),
         ...(sameAccountConfig && input.deleteAccess && accessServiceTokenDeleted ? { accessServiceTokenId: '', accessServiceTokenRef: '' } : {}),
-        ...(sameAccountConfig && accessFullyCleared ? { accessTeamDomain: '' } : {}),
+        ...(sameAccountConfig && accessFullyCleared ? { accessTeamDomain: '', accessTeamFound: '' } : {}),
       });
       if (sameAccountProvisioned !== null) {
         ctx.state.replaceProvisionedIn(accountId, nextProvisioned);

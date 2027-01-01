@@ -487,6 +487,13 @@ export function buildTokenRequirements(
         alternatives: ['Access Service Tokens Write', 'Zero Trust Service Tokens Write'],
         reason: 'so that GoodVibes itself gets in',
       },
+      {
+        component: 'zeroTrustAccess',
+        scope: 'account',
+        permission: 'Access: Organizations, Identity Providers, and Groups Read',
+        reason: 'to know the name of your team',
+        isOptional: true,
+      },
     );
   }
   if (components.dns) {

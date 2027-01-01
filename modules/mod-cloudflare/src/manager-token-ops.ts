@@ -54,6 +54,7 @@ export const ACCOUNT_SCOPED_CONFIG_RESET: Partial<CloudflareControlPlaneConfig> 
   accessAppId: '',
   accessAppAud: '',
   accessTeamDomain: '',
+  accessTeamFound: '',
   accessServiceTokenId: '',
   accessServiceTokenRef: '',
   kvNamespaceId: '',

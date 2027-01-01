@@ -284,6 +284,7 @@ export async function provisionOperation(
   let tunnelKeepsRetiredHostname = false;
   let abortedNewTunnel = false;
   let accessOutcome: Awaited<ReturnType<typeof ensureAccess>> | undefined;
+  let accessTeamFound = '';
   let connectorStarted = false;
   let transactionCommitted = false;
 
@@ -437,6 +438,8 @@ export async function provisionOperation(
       ? undefined
       : (sameAccountConfig?.accessServiceTokenRef || undefined);
     if (components.zeroTrustAccess) {
+      // It is only for checking a sign-in, so a key that may not read it is good enough.
+      const findingTeam = persist && !teamDomain ? client.readAccessTeam(accountId).catch(() => '') : '';
       accessOutcome = await ensureAccess(client, {
         accountId,
         daemonHostname,
@@ -466,6 +469,7 @@ export async function provisionOperation(
       accessServiceTokenRef = accessOutcome.serviceTokenRef;
       addDynamicSecret(accessOutcome.generatedClientSecret);
       addDynamicSecret(accessOutcome.credentials?.clientSecret);
+      accessTeamFound = await findingTeam;
     }
 
     const accessApplied = Boolean(accessOutcome?.appId);
@@ -1220,6 +1224,7 @@ export async function provisionOperation(
           ...(teamDomain && (!hostnamePublicationBlocked || !sameAccountConfig?.accessTeamDomain)
             ? { accessTeamDomain: teamDomain }
             : {}),
+          ...(accessTeamFound ? { accessTeamFound } : {}),
           ...(!hostnamePublicationBlocked && effectiveServiceTokenId
             ? {
                 accessServiceTokenId: effectiveServiceTokenId,

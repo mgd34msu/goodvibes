@@ -22,6 +22,7 @@ import { type CloudflareDnsRecordInput, dnsRecordBody, dnsRecordOf, isProxiable,
 import {
   assertCloudflareSlug,
   assertValidAccessDomain,
+  assertValidAccessTeamDomain,
   assertValidDnsRecordName,
   assertValidHostname,
   assertValidTunnelIngressHostname,
@@ -840,6 +841,13 @@ export class CloudflareApiClient {
       ...(typeof z.status === 'string' ? { status: z.status } : {}),
       ...(typeof z.account?.id === 'string' ? { accountId: z.account.id } : {}),
     };
+  }
+
+  /** The address of the account's team, where its sign-ins are made: `my-team.cloudflareaccess.com`. */
+  async readAccessTeam(accountId: string): Promise<string> {
+    const id = assertCloudflareSlug(accountId, 'accountId');
+    const team = await this.request<{ auth_domain?: string }>(`/accounts/${id}/access/organizations`);
+    return assertValidAccessTeamDomain(team.auth_domain ?? '');
   }
 
   // -------------------------------------------------------------------------

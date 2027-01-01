@@ -113,6 +113,19 @@ export async function statusOperation(ctx: CloudflareManagerRuntimeContext): Pro
   };
 }
 
+/** The team that the sign-ins are made by. Its name can be changed at Cloudflare, so the one found earlier only counts where Cloudflare doesn't tell. */
+async function findAccessTeam(ctx: CloudflareManagerRuntimeContext): Promise<string> {
+  const { accountId, accessTeamDomain, accessTeamFound } = ctx.state.readConfig();
+  if (accessTeamDomain || !accountId) return accessTeamDomain || accessTeamFound;
+  const team = await createClientWithSecrets(ctx, { accountId })
+    .then(({ client }) => client.readAccessTeam(accountId))
+    .catch(() => accessTeamFound);
+  if (team !== accessTeamFound && !ctx.isDisposed() && ctx.state.readConfig().accountId === accountId) {
+    ctx.state.updateConfig({ accessTeamFound: team });
+  }
+  return team;
+}
+
 export async function verifyAccessJwtOperation(
   ctx: CloudflareManagerRuntimeContext,
   jwt: string,
@@ -124,7 +137,7 @@ export async function verifyAccessJwtOperation(
   },
 ): Promise<CloudflareAccessJwtVerifyResult> {
   const config = ctx.state.readConfig();
-  const teamDomain = cleanString(options?.teamDomain) || config.accessTeamDomain;
+  const teamDomain = cleanString(options?.teamDomain) || await findAccessTeam(ctx);
   const expectedAud = cleanString(options?.expectedAud) || config.accessAppAud;
   return ctx.jwtVerifier.verifyJwt(jwt, {
     teamDomain,

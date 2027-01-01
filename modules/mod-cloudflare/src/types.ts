@@ -94,7 +94,10 @@ export interface CloudflareControlPlaneConfig {
   readonly tunnelTokenRef: string;
   readonly accessAppId: string;
   readonly accessAppAud: string;
+  /** The team as it was given by hand. */
   readonly accessTeamDomain: string;
+  /** The team as Cloudflare says it itself. */
+  readonly accessTeamFound: string;
   readonly accessServiceTokenId: string;
   readonly accessServiceTokenRef: string;
   readonly kvNamespaceName: string;

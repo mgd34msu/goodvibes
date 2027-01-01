@@ -9,6 +9,7 @@ import {
   createCiWatchModule,
   isCiWatchValidationError,
   selectLatestGitLabPipelineChecks,
+  type CiCheckRun,
 } from './index.ts';
 
 describe('mod-ci-watch', () => {
@@ -72,6 +73,7 @@ describe('mod-ci-watch', () => {
     expect(svc.get(watchA.id)!.lastStatus).toBe('failing');
 
     const resolveTarget = async () => ({
+      forge: 'github' as const,
       owner: 'acme',
       repo: 'repo',
       ref: 'main',
@@ -136,8 +138,8 @@ describe('mod-ci-watch', () => {
           db,
           {
             forgeCheckFetcher: async () => [
-              { name: 'gitlab-pipeline-101', status: 'completed', conclusion: 'success', detailsUrl: 'https://gitlab.example/p/101' },
-              { name: 'gitlab-pipeline-100', status: 'completed', conclusion: 'failure', detailsUrl: 'https://gitlab.example/p/100' },
+              { name: 'Pipeline 101', status: 'completed', conclusion: 'success', detailsUrl: 'https://gitlab.example/p/101' },
+              { name: 'Pipeline 100', status: 'completed', conclusion: 'failure', detailsUrl: 'https://gitlab.example/p/100' },
             ],
           },
         ),
@@ -149,8 +151,8 @@ describe('mod-ci-watch', () => {
           db,
           {
             forgeCheckFetcher: async () => [
-              { name: 'gitlab-pipeline-101', status: 'completed', conclusion: 'success', detailsUrl: 'https://gitlab.example/p/101' },
-              { name: 'gitlab-pipeline-100', status: 'completed', conclusion: 'failure', detailsUrl: 'https://gitlab.example/p/100' },
+              { name: 'Pipeline 101', status: 'completed', conclusion: 'success', detailsUrl: 'https://gitlab.example/p/101' },
+              { name: 'Pipeline 100', status: 'completed', conclusion: 'failure', detailsUrl: 'https://gitlab.example/p/100' },
             ],
           },
         ),
@@ -172,10 +174,10 @@ describe('mod-ci-watch', () => {
 
       // H-5: GitLab latest pipeline selection prevents older failed pipeline #100 from poisoning passing #101
       const selected = selectLatestGitLabPipelineChecks([
-        { name: 'gitlab-pipeline-100', status: 'completed', conclusion: 'failure' },
-        { name: 'gitlab-pipeline-101', status: 'completed', conclusion: 'success' },
+        { name: 'Pipeline 100', status: 'completed', conclusion: 'failure' },
+        { name: 'Pipeline 101', status: 'completed', conclusion: 'success' },
       ]);
-      expect(selected.map((c) => c.name)).toEqual(['gitlab-pipeline-101']);
+      expect(selected.map((c) => c.name)).toEqual(['Pipeline 101']);
 
       const glWatch = svc.add('acme', 'app', 'main', { forge: 'gitlab', autoRetire: false });
       const glRes = await svc.check(glWatch.id);
@@ -226,7 +228,7 @@ describe('mod-ci-watch', () => {
         repo: 'app',
         ref: 'main',
         pipeline: { id, mergeRequest },
-        checks: [{ name: `gitlab-pipeline-${id}`, status, conclusion }],
+        checks: [{ name: `Pipeline ${id}`, status, conclusion }],
       });
       before.ingestWebhookCheckEvent(event(101, 'in_progress', null));
       before.ingestWebhookCheckEvent(event(102, 'in_progress', null, 7));
@@ -298,6 +300,36 @@ describe('mod-ci-watch', () => {
       expect(await ended()).toBeUndefined();
       expect(await ended()).toBe('gone');
       expect(svc.list()).toEqual([]);
+      svc.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('repairs count anew for a commit on top of one where everything had passed, but never for what a repair has pushed', async () => {
+    const db = new Database(':memory:');
+    try {
+      const atWork = new Set<string>();
+      let checks: CiCheckRun[] = [];
+      const svc = new CiWatchService(undefined, db, {
+        forgeCheckFetcher: async () => checks,
+        sessions: { ready: async () => {}, isAtWork: (id) => atWork.has(id) },
+      });
+      const { id } = svc.add('acme', 'app', 'main', { maxRepairs: 3 });
+      const attemptsAfter = async (commit: string, ...conclusions: readonly string[]): Promise<number> => {
+        checks = conclusions.map((conclusion, i) => ({ name: `job ${i}`, status: 'completed', conclusion, commit, run: { id: `${commit} ${i}` } }));
+        return (await svc.check(id)).target.repairAttempts;
+      };
+      await attemptsAfter('a', 'success', 'failure');
+      expect(svc.beginContinuation({ watchId: id, failingChecks: ['job 1'], sessionId: 'repair' }).allowed).toBe(true);
+      atWork.add('repair');
+      expect(await attemptsAfter('b', 'success')).toBe(1);
+      expect(await attemptsAfter('c', 'success')).toBe(1);
+      atWork.delete('repair');
+      expect(await attemptsAfter('c', 'success', 'failure')).toBe(1);
+      expect(await attemptsAfter('d', 'failure')).toBe(1);
+      expect(await attemptsAfter('d', 'success')).toBe(1);
+      expect(await attemptsAfter('e', 'failure')).toBe(0);
       svc.dispose();
     } finally {
       db.close();

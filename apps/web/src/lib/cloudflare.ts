@@ -11,9 +11,6 @@ export const REMOTE_ACCESS_COMPONENTS = {
   queues: false,
 };
 
-/** Where GoodVibes listens on its computer as long as nobody has set anything else. */
-export const GOODVIBES_HERE = 'http://127.0.0.1:4878';
-
 export interface Named {
   readonly id: string;
   readonly name: string;
@@ -22,6 +19,8 @@ export interface Named {
 export interface Connector {
   readonly state: 'not-configured' | 'not-installed' | 'starting' | 'connected' | 'failed' | 'stopped';
   readonly detail: string;
+  /** While it starts: there is no connection to Cloudflare yet, or no longer, and it is tried again. */
+  readonly isRetrying?: boolean | undefined;
 }
 
 /** `isMade` is false for what was there before. It stays when the rest is deleted. */
@@ -38,7 +37,9 @@ export interface CloudflareStatus {
   readonly configured: { readonly apiToken: boolean; readonly operationalToken: boolean; readonly tunnel: boolean };
   /** What Cloudflare calls that key. */
   readonly operationalTokenName?: string | undefined;
-  readonly config: { readonly daemonHostname: string; readonly daemonBaseUrl: string; readonly tunnelName: string };
+  readonly config: { readonly daemonHostname: string; readonly tunnelName: string };
+  /** The address on the computer of GoodVibes that the tunnel leads to, or will. */
+  readonly tunnelTarget: string;
   readonly warnings: readonly string[];
   readonly deployed: readonly DeployedThing[];
   readonly tunnelConnector?: Connector | undefined;
@@ -86,12 +87,12 @@ export interface CloudflarePart {
   readonly changes: string;
 }
 
-export function tunnelLine({ config, tunnelConnector, configured }: CloudflareStatus): string {
+export function tunnelLine({ enabled, config, tunnelConnector, configured }: CloudflareStatus): string {
   switch (tunnelConnector?.state) {
-    case 'connected': return config.daemonHostname ? `GoodVibes can be reached at https://${config.daemonHostname}.` : 'The tunnel is open.';
-    case 'starting': return 'The tunnel is being opened…';
-    case 'failed': return `The tunnel is not open. ${tunnelConnector.detail}`;
-    case 'not-installed': return 'The tunnel is not open, because the program cloudflared is not installed on the computer of GoodVibes.';
+    case 'connected': return enabled && config.daemonHostname ? `GoodVibes can be reached at https://${config.daemonHostname}.` : 'The tunnel is open.';
+    case 'starting': return tunnelConnector.isRetrying ? `GoodVibes can't be reached through Cloudflare now. ${tunnelConnector.detail}` : 'The tunnel is being opened…';
+    case 'failed':
+    case 'not-installed': return `The tunnel is not open. ${tunnelConnector.detail}`;
     default: return configured.tunnel ? 'The tunnel is closed. GoodVibes can\'t be reached through Cloudflare.' : 'Nothing is set up yet.';
   }
 }

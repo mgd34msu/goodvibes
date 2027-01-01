@@ -197,6 +197,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       ) {
         const payload = event.payload;
         let ref: string | undefined;
+        let otherRefs: readonly string[] | undefined;
         let prNumber: number | undefined = event.number;
         let suiteId: number | undefined;
         let endedAt: string | undefined;
@@ -272,11 +273,11 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
           // Which run a suite is of only GitHub Actions knows; another app also tells of its checks one by one.
           if (app?.['slug'] === GITHUB_ACTIONS_APP && typeof cs['id'] === 'number') suiteId = cs['id'];
         } else if (event.event === 'status') {
-          const branches = Array.isArray(payload['branches']) ? payload['branches'] : [];
-          const firstBranch = branches[0] && typeof branches[0] === 'object' ? (branches[0] as Record<string, unknown>) : undefined;
-          ref = (typeof firstBranch?.['name'] === 'string' && firstBranch['name'])
-            || (typeof payload['sha'] === 'string' && payload['sha'])
-            || undefined;
+          const branches: readonly unknown[] = Array.isArray(payload['branches']) ? payload['branches'] : [];
+          const [first, ...others] = branches.flatMap((branch) =>
+            (typeof branch === 'object' && branch !== null && 'name' in branch && typeof branch.name === 'string' && branch.name ? [branch.name] : []));
+          ref = first ?? ((typeof payload['sha'] === 'string' && payload['sha']) || undefined);
+          otherRefs = others;
           const state = typeof payload['state'] === 'string' ? payload['state'] : 'pending';
           const context = typeof payload['context'] === 'string' && payload['context'].trim() ? payload['context'].trim() : 'status';
           checks.push({
@@ -299,6 +300,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
             owner: repo.owner,
             repo: repo.name,
             ref,
+            otherRefs,
             commit: checks[0]?.commit,
             ...(prNumber !== undefined ? { prNumber } : {}),
             checks,

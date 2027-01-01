@@ -795,8 +795,8 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
     return fail('--ssh is only valid with the terminal app');
   }
   if (waitFlag) {
-    if (command !== 'workflows') {
-      return fail('Flag "--wait" is only valid with `goodvibes workflows run`');
+    if (command !== 'workflows' && command !== 'ci') {
+      return fail('Flag "--wait" is only valid with `goodvibes workflows run`, `goodvibes ci add` and `goodvibes ci check`');
     }
     if (!positional.includes('--wait')) {
       positional.push('--wait');

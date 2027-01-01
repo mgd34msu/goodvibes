@@ -739,7 +739,8 @@ describe('mod-cloudflare', () => {
     expect(assertValidDnsRecordName('_443._tcp.example.com')).toBe('_443._tcp.example.com');
 
     expect(() => assertValidDnsRecordName('1.2')).toThrow(/is not a name on the internet/);
-    expect(() => assertValidDnsRecordName('*.example.com')).toThrow(/has a \* in it/);
+    expect(assertValidDnsRecordName('*.example.com')).toBe('*.example.com');
+    expect(() => assertValidDnsRecordName('a.*.example.com')).toThrow(/is not a name on the internet/);
     expect(() => assertValidDnsRecordName('foo._bar')).toThrow(/is not a name on the internet/);
   });
 });

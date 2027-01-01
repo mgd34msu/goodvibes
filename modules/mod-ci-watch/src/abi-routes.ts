@@ -60,6 +60,9 @@ function secondsOf(time: unknown): number | undefined {
   return Number.isNaN(at) ? undefined : at;
 }
 
+/** What a whole pipeline of GitLab is called among the checks, as its page there is titled. */
+export const gitLabPipelineName = (id: number): string => `Pipeline ${id}`;
+
 /** A pipeline that is started again keeps its number and gets a new end. */
 export function runOfGitLabPipeline(id: number, endedAt: unknown): RunOfCheck {
   return { id: `gitlab-pipeline-${id}`, attempt: secondsOf(endedAt) };
@@ -69,6 +72,21 @@ export function runOfGitLabPipeline(id: number, endedAt: unknown): RunOfCheck {
 export function runOfForgejoStatus(context: string, createdAt: unknown): RunOfCheck | undefined {
   const at = secondsOf(createdAt);
   return at === undefined ? undefined : { id: `status ${context}`, attempt: at };
+}
+
+/**
+ * What an event of Forgejo or Gitea about a run is about, without `ref` as long as the run goes on. Forgejo has
+ * everything in `run`, and names a pull request like a branch there, as `#7`. Gitea has it in `workflow_run` or `workflow_job`.
+ */
+function forgejoRunOf(payload: Record<string, unknown>): { readonly repository: unknown; readonly ref?: string | undefined; readonly commit?: string | undefined } | undefined {
+  const run = [payload['run'], payload['workflow_run'], payload['workflow_job']].find(isRecord);
+  if (!run) return undefined;
+  const textIn = (...fields: readonly string[]): string | undefined =>
+    fields.map((field) => run[field]).find((value): value is string => typeof value === 'string' && value.trim() !== '')?.trim();
+  const commit = textIn('commit_sha', 'head_sha');
+  const branch = [textIn('head_branch'), textIn('prettyref')].find((name) => name !== undefined && !/^#\d+$/.test(name));
+  const isOver = !['queued', 'waiting', 'blocked', 'running', 'in_progress', 'pending', 'requested'].includes(textIn('status')?.toLowerCase() ?? '');
+  return { repository: run['repository'], ...(isOver ? { ref: branch ?? commit, commit } : {}) };
 }
 
 /** The pipeline that a pipeline or job event of GitLab is about. */
@@ -273,7 +291,7 @@ export function registerCiWatchAbiHandlers(
         const mapped = mapGitLabStatusToCiCheck(rawStatus, payload['build_allow_failure'] === true);
         const checkName =
           (typeof payload['build_name'] === 'string' && payload['build_name'].trim())
-          || (typeof objAttrs?.['id'] === 'number' ? `gitlab-pipeline-${objAttrs['id']}` : 'gitlab-pipeline');
+          || (typeof objAttrs?.['id'] === 'number' ? gitLabPipelineName(objAttrs['id']) : 'Pipeline');
         const isPipelineEvent = payload['object_kind'] === 'pipeline';
         const pipelineIsOver = isPipelineEvent && mapped.status === 'completed';
         const pipeline = gitLabPipelineOf(payload, pathWithNs);
@@ -359,7 +377,8 @@ export function registerCiWatchAbiHandlers(
           body: { ok: false, code: 'INVALID_WEBHOOK', message: 'Expected JSON object payload' },
         };
       }
-      const repoObj = isRecord(payload['repository']) ? payload['repository'] : undefined;
+      const ended = forgejoRunOf(payload);
+      const repoObj = [payload['repository'], ended?.repository].find(isRecord);
       const ownerObj = repoObj && isRecord(repoObj['owner']) ? repoObj['owner'] : undefined;
       const fullName = typeof repoObj?.['full_name'] === 'string' ? repoObj['full_name'].trim() : '';
       const [fullOwner, fullRepo] = fullName.includes('/') ? fullName.split('/', 2) : ['', ''];
@@ -381,11 +400,26 @@ export function registerCiWatchAbiHandlers(
       let matchedCount = 0;
       let newlyFailingCount = 0;
       const svc = opts.getActiveService();
-      if (svc && owner && repo && ref) {
+      if (svc && owner && repo && ended) {
+        try {
+          const matched = ended.ref === undefined ? [] : await svc.lookAfterWebhook(
+            { forge: 'forgejo', owner, repo, ref: ended.ref, commit: ended.commit },
+            (target, checks, newlyFailing) => {
+              if (!opts.isActive()) return;
+              publishCiWatchFleetEvent(ctx, target);
+              if (newlyFailing) dispatchFailure(target, checks);
+            },
+          );
+          matchedCount = matched.length;
+        } catch (err) {
+          if (opts.isValidationError(err)) return { status: 400, body: { ok: false, code: 'INVALID_WEBHOOK', message: err.message } };
+          throw err;
+        }
+      } else if (svc && owner && repo && ref) {
         const mapped = mapForgejoStatusToCiCheck(rawState);
         const checkName =
           (typeof payload['context'] === 'string' && payload['context'].trim())
-          || 'forgejo-status';
+          || 'Check';
         const commit = typeof payload['sha'] === 'string' && payload['sha'].trim() ? payload['sha'].trim() : undefined;
         let ingested: ReturnType<CiWatchService['ingestWebhookCheckEvent']>;
         try {

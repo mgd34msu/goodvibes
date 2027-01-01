@@ -350,8 +350,9 @@ export class RipgrepReader {
       const entry = entries.subarray(from, end).toString('latin1');
       from = end + 1;
       const [head = '', line, column, at] = ENTRY.exec(entry) ?? [];
-      const text = entry.slice(head.length);
-      this.found.keep(file, { line: Number(line), at: Number(at), before: Number(column) - 1, found: text === LONGER ? undefined : text.replace(/\r$/, '') });
+      // For a pattern every entry ends with a carriage return, LONGER too.
+      const text = entry.slice(head.length).replace(/\r$/, '');
+      this.found.keep(file, { line: Number(line), at: Number(at), before: Number(column) - 1, found: text === LONGER ? undefined : text });
     }
   }
 }

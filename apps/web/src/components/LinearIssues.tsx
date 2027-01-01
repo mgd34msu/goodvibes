@@ -1,7 +1,16 @@
 /** Issues on Linear, of all teams or of one, those with the words that are looked for, and a new one. */
 import { useRef, useState } from 'react';
-import { createLinearIssue, LINEAR_SIGN_IN, linearTeamOf, readLinearIssues, type GoodVibesClient, type LinearIssue, type LinearTeam } from '@goodvibes/client-runtime';
-import { openExternalUrl } from '../lib/desktop-actions.ts';
+import {
+  changeLinearStatus,
+  createLinearIssue,
+  LINEAR_SIGN_IN,
+  linearTeamOf,
+  readLinearIssues,
+  readLinearStatuses,
+  type GoodVibesClient,
+  type LinearIssue,
+  type LinearTeam,
+} from '@goodvibes/client-runtime';
 import { takenOut, useKeptForm, useSending } from '../lib/form-draft.ts';
 import { usePlaceState } from '../lib/page-state.ts';
 import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
@@ -10,6 +19,7 @@ import { useForgeList } from '../lib/use-forge-list.ts';
 import { useReturns } from '../lib/use-project-remotes.ts';
 import { AS_TYPED } from './FormField.tsx';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
+import { IssueRow } from './IssueRow.tsx';
 import { LoadStatusLine } from './LoadStatusLine.tsx';
 import { SignInDetails } from './SignInDetails.tsx';
 import { ModuleOffNotice } from './ModuleOffNotice.tsx';
@@ -114,11 +124,19 @@ export function LinearIssues({ client, isConnected, hostId, onNotify }: {
         {/* What helps without a sign-in is the form for it, which is open then. */}
         {issues.reading && <LoadStatusLine reading={issues.reading} what="The issues" onLoad={isSignInNeeded ? undefined : issues.goOn} />}
         <ForgeListRows list={{ ...issues, reading: undefined }} noun="issues" none={words === '' ? 'There are no issues.' : 'No issue fits.'}>
-          {({ identifier, title: name, state, url }) => (
-            <button type="button" className="gv-nav-item" onClick={() => void openExternalUrl(url)}>
-              <span style={{ overflowWrap: 'anywhere' }}><strong>{identifier}</strong> {name}</span>
-              <span className="gv-pill">{state}</span>
-            </button>
+          {(issue) => (
+            <IssueRow
+              client={client}
+              hostId={hostId}
+              name={issue.identifier}
+              title={issue.title}
+              status={issue.state}
+              url={issue.url}
+              readStatuses={(call) => readLinearStatuses(call, issue)}
+              changeStatus={(call, choice) => changeLinearStatus(call, issue, choice)}
+              onChanged={(state) => issues.replace({ ...issue, state })}
+              onNotify={onNotify}
+            />
           )}
         </ForgeListRows>
       </div>

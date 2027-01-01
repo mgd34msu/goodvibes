@@ -1,31 +1,38 @@
 /** Issues on Linear as pages of the terminal app: those of all teams or of one, those the user looks for, and a new one. */
 import {
+  changeLinearStatus,
   createLinearIssue,
   filledIn,
   LINEAR_SIGN_IN,
   linearTeamOf,
   loadsByItself,
   readLinearIssues,
+  readLinearStatuses,
   readLinearTeams,
   readNamesInEnvironment,
   refusalOf,
   storeKeys,
   whyNotDone,
+  type IssueStatusChoice,
   type LinearIssue,
   type LinearTeam,
   type NewLinearIssue,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import { firstChars } from '@goodvibes/contracts';
+import { IssueStatuses } from './issue-statuses.ts';
 import { withModule } from './modal-keys/loaders.ts';
 import { failedNotice } from './modals/notice.ts';
-import { headed, issuePage, ROW_CHARS, signInRows } from './page-components.ts';
+import { AFTER_STATUS, headed, issuePage, ROW_CHARS, signInRows } from './page-components.ts';
 import { READ_AHEAD } from './paged-list.ts';
 import { PagesScreen, type ChangeKind, type Row, type View } from './pages.ts';
 import { failureOf, ServiceList, warned, type Failure } from './service-list.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
-type Page = { readonly at: 'start' | 'whose' | 'new' | 'team' | 'signIn' } | { readonly at: 'item'; readonly item: LinearIssue };
+type Page =
+  | { readonly at: 'start' | 'whose' | 'new' | 'team' | 'signIn' }
+  | { readonly at: 'item'; readonly item: LinearIssue }
+  | { readonly at: 'status'; readonly item: LinearIssue; readonly statuses: IssueStatuses };
 type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
 
 const MODULE = 'tracker-linear';
@@ -101,6 +108,7 @@ class LinearScreen extends PagesScreen<Page> {
     if (kind !== undefined) return;
     if (loadsByItself(this.list.failure?.problem ?? '')) this.list.goOn();
     if (loadsByItself(this.teams.failure?.problem ?? '')) this.readTeams();
+    if (this.page.at === 'status') this.page.statuses.onServiceBack();
   }
 
   protected override selected(page: Page, index: number): void {
@@ -121,9 +129,13 @@ class LinearScreen extends PagesScreen<Page> {
       case 'start': return this.startView();
       case 'whose': return this.whoseView();
       case 'item': {
-        const { identifier: key, title, state, url } = page.item;
-        return issuePage(this.tui, { key, title, state, url }, (notice) => this.say(notice));
+        const item = this.list.items.find(({ id }) => id === page.item.id) ?? page.item;
+        const { identifier: key, title, state, url } = item;
+        return issuePage(this.tui, { key, title, state, url }, (notice) => this.say(notice), () => this.open({
+          at: 'status', item, statuses: new IssueStatuses(key, () => readLinearStatuses(this.ask, item), (change) => this.keepingRows(change)),
+        }));
       }
+      case 'status': return page.statuses.view((choice) => this.changeStatus(page.item, choice));
       case 'new': return this.newView();
       case 'team': return this.teamView();
       case 'signIn': return this.signInView();
@@ -153,7 +165,7 @@ class LinearScreen extends PagesScreen<Page> {
           id: `issue:${item.id}`,
           label: `${item.identifier} ${firstChars(item.title, ROW_CHARS)}`,
           right: item.state,
-          run: () => this.open({ at: 'item', item }),
+          run: () => this.open({ at: 'item', item }, AFTER_STATUS),
         }))),
       ],
     };
@@ -185,6 +197,17 @@ class LinearScreen extends PagesScreen<Page> {
       },
     });
     return { title: 'Whose issues', lines: [], rows: [undefined, ...this.teams.known ?? []].map(choose) };
+  }
+
+  private changeStatus(item: LinearIssue, choice: IssueStatusChoice): void {
+    const { list } = this;
+    const back = this.backFromHere();
+    this.work('Changing the status', async () => {
+      await changeLinearStatus(this.ask, item, choice);
+      list.replace({ ...item, state: choice.status });
+      back();
+      return `The status of ${item.identifier} is now ${choice.status}`;
+    });
   }
 
   private openNew(): void {

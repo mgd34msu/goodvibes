@@ -1,5 +1,6 @@
-/** Issues on Linear, as the apps list them and make new ones. */
+/** Issues on Linear, as the apps list them, change their status and make new ones. */
 import type { ListPage } from '@goodvibes/contracts/paged-list';
+import type { IssueStatusChoice } from './jira.ts';
 import type { ProgramRpcCall } from './program-models.ts';
 import type { AccessField } from './sign-in-fields.ts';
 
@@ -46,6 +47,17 @@ export async function readLinearIssues(call: ProgramRpcCall, { teamKey, words }:
   }) as { readonly issues: readonly LinearIssue[]; readonly nextCursor?: string };
   return { items, nextCursor };
 }
+
+/** What the status of an issue can be changed to, without the one it has. */
+export async function readLinearStatuses(call: ProgramRpcCall, { id }: LinearIssue): Promise<readonly IssueStatusChoice[]> {
+  const { stateId, states } = await call('linear.issues.get', { id }) as {
+    readonly stateId: string; readonly states: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+  };
+  return states.filter((state) => state.id !== stateId).map((state) => ({ id: state.id, label: state.name, status: state.name, fields: [] }));
+}
+
+export const changeLinearStatus = (call: ProgramRpcCall, { id }: LinearIssue, { id: stateId }: IssueStatusChoice): Promise<unknown> =>
+  call('linear.issues.update', { id, stateId });
 
 /** The team a new issue is for: the chosen one, or the only one there is. */
 export const linearTeamOf = (teams: readonly LinearTeam[], chosen: string | undefined): LinearTeam | undefined =>

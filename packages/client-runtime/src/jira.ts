@@ -1,4 +1,4 @@
-/** Issues on Jira, as the apps look for them, show them and make new ones. */
+/** Issues on Jira, as the apps look for them, show them, change their status and make new ones. */
 import type { ListPage } from '@goodvibes/contracts/paged-list';
 import type { ProgramRpcCall } from './program-models.ts';
 import { filledIn, type AccessField } from './sign-in-fields.ts';
@@ -42,6 +42,19 @@ export interface JiraIssueField {
 export interface JiraIssueFields {
   readonly fields: readonly JiraIssueField[];
 }
+
+/** What the status of an issue can be changed to, on Jira or on Linear. */
+export interface IssueStatusChoice {
+  readonly id: string;
+  readonly label: string;
+  /** The status it has then. */
+  readonly status: string;
+  /** What has to be filled in for it. */
+  readonly fields: readonly JiraIssueField[];
+}
+
+/** When there is no choice. The services don't say which of the two it is. */
+export const NO_OTHER_STATUS = 'It has no other status to go to now, or your account may not change it.';
 
 /** What was entered for the fields, by their IDs. An option stands there with its ID, and several with commas between them. */
 export type JiraFieldValues = Readonly<Record<string, string | undefined>>;
@@ -192,6 +205,26 @@ function sentAs(field: JiraIssueField, entered: string | undefined): string {
   return Number.isNaN(at) ? value : new Date(at).toISOString();
 }
 
+/** What is filled in of these fields, as the service is given it. */
+function sentFields(fields: readonly JiraIssueField[], values: JiraFieldValues): { readonly fields?: Readonly<Record<string, string>> } {
+  const filled = fields.map((field) => [field.id, sentAs(field, values[field.id])] as const).filter(([, value]) => value !== '');
+  return filled.length > 0 ? { fields: Object.fromEntries(filled) } : {};
+}
+
+/** Where Jira lets an issue go from its status. Several ways can lead to the same one. */
+export async function readJiraStatuses(call: ProgramRpcCall, { key: issueKey }: JiraIssue): Promise<readonly IssueStatusChoice[]> {
+  const { steps } = await call('jira.issues.get', { issueKey }) as {
+    readonly steps: ReadonlyArray<{ readonly id: string; readonly name: string; readonly status: string; readonly fields: readonly JiraIssueField[] }>;
+  };
+  return steps.map(({ id, name, status, fields }) => (
+    { id, label: name.toLowerCase() === status.toLowerCase() ? status : `${status} (${name})`, status, fields }
+  ));
+}
+
+export const changeJiraStatus = (
+  call: ProgramRpcCall, { key: issueKey }: JiraIssue, { id: transitionId, fields }: IssueStatusChoice, values: JiraFieldValues = {},
+): Promise<unknown> => call('jira.issues.transition', { issueKey, transitionId, ...sentFields(fields, values) });
+
 /**
  * `types` are those of the project; while they are missing, the service takes the preset one if none was chosen. Of what
  * is filled in, only what stands in `fields` belongs to this type.
@@ -205,12 +238,11 @@ export function createJiraIssue(
   const type = types && jiraTypeOf(types, chosen);
   const issueTypeId = type?.id ?? chosen;
   const parentKey = type?.isSubtask === false ? undefined : parent?.trim();
-  const filled = fields.map((field) => [field.id, sentAs(field, values[field.id])] as const).filter(([, value]) => value !== '');
   return call('jira.issues.create', {
     projectKey: project.trim(),
     summary: title.trim(),
     ...(issueTypeId ? { issueTypeId } : {}),
     ...(parentKey ? { parentKey } : {}),
-    ...(filled.length > 0 ? { fields: Object.fromEntries(filled) } : {}),
+    ...sentFields(fields, values),
   }) as Promise<JiraIssue>;
 }

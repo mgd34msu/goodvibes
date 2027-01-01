@@ -20,7 +20,7 @@ export interface JiraIssueField {
   readonly options?: ReadonlyArray<{ readonly id: string; readonly name: string }> | undefined;
 }
 
-interface KnownField extends JiraIssueField {
+export interface KnownField extends JiraIssueField {
   /** What Jira is given for an option, by its ID. */
   readonly given: ReadonlyMap<string, Entry>;
   /** What the field holds, or each of several, in the words of Jira. */
@@ -107,17 +107,18 @@ export function fieldsOf(rows: readonly Entry[], isOwnServer: boolean): readonly
   });
 }
 
-/** How a text with several lines is written, and which Jira it is for. */
+/** How a text with several lines is written, and how Jira takes it. */
 export interface TextKind {
-  readonly isOwnServer: boolean;
-  /** Otherwise each sign in it stands for itself, or for what it means in the markup of a server of one's own. */
+  /** Version 2 of Jira's calls takes its own markup, and version 3, which only Atlassian has, a document. */
+  readonly takesMarkup: boolean;
+  /** Otherwise each sign in it stands for itself, or for what it means in the markup of Jira. */
   readonly isMarkdown: boolean;
 }
 
 /** A text with several lines as Jira takes it. */
-export function longText(text: string, { isOwnServer, isMarkdown }: TextKind): string | Entry {
-  if (isMarkdown) return isOwnServer ? markupOfMarkdown(text) : documentOfMarkdown(text);
-  return isOwnServer ? text : {
+export function longText(text: string, { takesMarkup, isMarkdown }: TextKind): string | Entry {
+  if (isMarkdown) return takesMarkup ? markupOfMarkdown(text) : documentOfMarkdown(text);
+  return takesMarkup ? text : {
     type: 'doc',
     version: 1,
     content: text.split(/\r?\n/).map((line) => (line === '' ? { type: 'paragraph' } : { type: 'paragraph', content: [{ type: 'text', text: line }] })),

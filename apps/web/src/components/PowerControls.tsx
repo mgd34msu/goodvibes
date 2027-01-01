@@ -31,6 +31,10 @@ const WORK = [
 type Work = (typeof WORK)[number][0];
 
 interface PowerStatus {
+  /** Only while the mode goes by it. */
+  readonly isRemoteAccessOn?: boolean | undefined;
+  /** What was changed last could not be stored. */
+  readonly isUnsaved?: boolean | undefined;
   readonly platform: string;
   readonly powerSource: 'ac' | 'battery' | 'ups' | 'unknown';
   readonly policy: { readonly mode: Mode; readonly allowOnBattery: boolean };
@@ -52,8 +56,11 @@ const SMALL = { fontSize: 12 } as const;
 
 const at = (time: number): string => new Date(time).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 
-function stateLine({ keepAwake, work, powerSource }: PowerStatus): string {
-  const isAwake = work.held || keepAwake.state === 'held' || keepAwake.state === 'held-partial';
+const isHeld = ({ keepAwake }: PowerStatus): boolean => keepAwake.state === 'held' || keepAwake.state === 'held-partial';
+
+function stateLine(status: PowerStatus): string {
+  const { work, powerSource } = status;
+  const isAwake = work.held || isHeld(status);
   const source = POWER[powerSource];
   return `${isAwake ? 'It is kept awake' : 'It may go to sleep'}${source ? `, ${source}` : ''}.`;
 }
@@ -93,10 +100,15 @@ export function PowerControls({ client, call, isConnected, changes, onNotify }: 
     if (isConnected) readAll();
   }, [client, isConnected, switchings, changes]);
 
-  const change = (method: string, params: Record<string, unknown>, said: string): void => {
+  /** `isToStayAwake`: it is meant to be awake after that, and when it isn't, the reason is said instead. */
+  const change = (method: string, params: Record<string, unknown>, said: string, isToStayAwake = false): void => {
     void act(async () => {
-      await call(method, params);
-      return said;
+      const answer = await call(method, params) as PowerStatus | { readonly status: PowerStatus };
+      const now = 'status' in answer ? answer.status : answer;
+      const { state, note } = now.keepAwake;
+      if (!note || (!now.isUnsaved && !(isToStayAwake && !isHeld(now)))) return said;
+      // It waits for mains power, as it was told to
+      return { said: note, isPartly: now.isUnsaved === true || state !== 'paused' };
     }).finally(readAll);
   };
 
@@ -116,6 +128,11 @@ export function PowerControls({ client, call, isConnected, changes, onNotify }: 
         <>
           <div role="status">{stateLine(status)}</div>
           {status.keepAwake.note && <div className="gv-banner-warn" style={SMALL}>{status.keepAwake.note}</div>}
+          {status.isRemoteAccessOn !== undefined && (
+            <div className="gv-muted" style={SMALL}>
+              {status.isRemoteAccessOn ? 'Remote access is on.' : 'Remote access is off now, so only work and what you set here keep it awake.'}
+            </div>
+          )}
           {reasons.map((reason, index) => <div key={index} className="gv-muted" style={SMALL}>{reason}</div>)}
           {status.leases.map(({ id, reason, expiresAt }) => (
             <div key={id} className="gv-row-between" style={SMALL}>
@@ -136,7 +153,7 @@ export function PowerControls({ client, call, isConnected, changes, onNotify }: 
               type="button"
               className="gv-btn gv-btn-accent"
               disabled={isOff}
-              onClick={() => change('power.keepAwake.acquire', { reason: 'Kept awake from the app', source: 'webui' }, 'This computer is kept awake for a while.')}
+              onClick={() => change('power.keepAwake.acquire', { reason: 'Kept awake from the app', source: 'webui' }, 'This computer is kept awake for a while.', true)}
             >
               <Plus size={12} /> Keep it awake for a while
             </button>
@@ -150,7 +167,7 @@ export function PowerControls({ client, call, isConnected, changes, onNotify }: 
               label="Keep it awake until I switch this off"
               isOn={isAlways === true}
               disabled={isOff || !isRead(readings['always'])}
-              onChange={(isOn) => change('power.keepAwake.set', { enabled: isOn }, isOn ? 'This computer stays awake until you switch this off.' : 'Switched off.')}
+              onChange={(isOn) => change('power.keepAwake.set', { enabled: isOn }, isOn ? 'This computer stays awake until you switch this off.' : 'Switched off.', isOn)}
             />
           </div>
           <label className="gv-row-between" style={{ flexWrap: 'wrap' }}>

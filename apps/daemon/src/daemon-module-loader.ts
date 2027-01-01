@@ -113,6 +113,7 @@ import type { PreviewGates } from './preview-gates.ts';
 import { folderInWorktree } from './moved-project-folders.ts';
 import { PurchaseChats } from './purchase-chats.ts';
 import { createPurchaseHost } from './purchase-host.ts';
+import { isRemoteAccessOn } from './remote-access-state.ts';
 import { isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
 import { registerAgentModelRpcs } from './rpc-agent-models.ts';
@@ -1143,6 +1144,7 @@ export function populateOptInCatalog(deps: {
         void live.relayReachabilityController.onPowerWake().catch(() => {});
       }
     },
+    isRemoteAccessOn: () => isRemoteAccessOn(daemonCtx),
     ...(options.powerManagerOptions ? { powerManagerOptions: options.powerManagerOptions } : {}),
     onCiFailure: channelBridge.handleCiFailure,
     ciRepairSessions: {

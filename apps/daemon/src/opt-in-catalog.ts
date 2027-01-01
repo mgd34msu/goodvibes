@@ -503,6 +503,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly onPowerBeforeSleep?: ((event: PowerSleepEdgeEvent) => void | Promise<void>) | undefined;
   readonly onPowerWake?: ((event: PowerSleepEdgeEvent) => void | Promise<void>) | undefined;
   readonly powerManagerOptions?: PowerManagerOptions | undefined;
+  readonly isRemoteAccessOn?: (() => Promise<boolean>) | undefined;
   readonly readSetting?: ((key: string) => unknown) | undefined;
   readonly writeSetting?: ((key: string, value: unknown) => void) | undefined;
   /** Takes back what was chosen, wherever it counts, because it is gone. `isElsewhere`: it was removed on another machine. */
@@ -1967,6 +1968,7 @@ export function createDefaultOptInCatalog(deps: {
       const { createPowerModule } = await import('@goodvibes/mod-power');
       return createPowerModule(undefined, deps.onPowerReady, {
         managerOptions: {
+          isRemoteAccessOn: deps.isRemoteAccessOn,
           ...(deps.powerManagerOptions ?? {}),
           ...(deps.readSetting ? { readConfig: (key) => deps.readSetting!(key) } : {}),
           ...(deps.writeSetting ? { writeConfig: (key, value) => deps.writeSetting!(key, value) } : {}),

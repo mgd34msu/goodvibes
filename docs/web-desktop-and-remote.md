@@ -55,6 +55,12 @@ The keys here are those of Linux and Windows. On a Mac, press `Cmd` for `Ctrl` a
 
 The Tauri v2 Desktop shell (`apps/desktop/src-tauri`) wraps `apps/web` with strict loopback discovery, hardened CSP (`tauri.conf.json`), validated `goodvibes://` deep links, and zero duplicated UI logic.
 
+### Agents With a Copy of the Project
+
+An agent works in the folder of the chat that starts it. Only while another agent is at work in that same folder does it get a copy of the project, so that the two don't change the same files at once. Agents in other projects don't count, and neither does the one that starts it. The copy is a Git worktree on a branch of its own. It begins with the files as they are at that moment, also those that are changed or new and in no commit. What Git ignores isn't in it, such as installed packages. Without a Git repository, or before its first commit, all agents work in the folder itself.
+
+What such an agent does comes into the project once it is brought in. The agent that has started it can do that (`delegate_bring`), and you can with **Bring Into the Project** at its row under **Fleet**, where those that are done stand once you choose **Ended**, or beside its chat under **Folders**. In the terminal app it is on the agent's page in `/fleet`, and for scripts it is `goodvibes ps bring <id>`. The changes come in as changes that are not committed, and what was changed in the project meanwhile stays. Where both have changed the same place, nothing comes in, the files are named, and you choose whether the project's or the agent's count for these. A checkpoint in the chat has the files as they were before. It can be done again when the agent has gone on.
+
 ### Talking With GoodVibes
 
 **Call** in any chat begins a call: you talk, and the agent answers aloud. The panel above the message box says what goes on: that it listens, hears you, thinks, speaks or works. It notices when you have finished a thought, sends it, and begins to speak with the first finished sentence while the rest is still being written. When you speak meanwhile, it falls silent at once and listens to you. When you go on before there is an answer, or in the moment it begins, you have only paused: both halves become one message. **Stop Speaking** silences it, and what you say next is a message of its own. **Mute** keeps your microphone out of the call, and **End** ends it.

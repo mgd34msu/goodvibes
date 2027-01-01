@@ -690,11 +690,20 @@ export interface DelegateWaitResponse {
 
 export interface DelegateManageRequest {
   readonly parentSessionId: string;
-  readonly action: 'list' | 'look' | 'tell' | 'stop';
+  readonly action: 'list' | 'look' | 'tell' | 'stop' | 'bring';
   /** For all but `list`. */
   readonly childSessionId?: string | undefined;
   /** What the agent is told. */
   readonly message?: string | undefined;
+  /** For `bring`. */
+  readonly conflicts?: DelegateBringRequest['conflicts'];
+}
+
+export interface DelegateBringRequest {
+  readonly parentSessionId: string;
+  readonly childSessionId: string;
+  /** Whose files count where the project and the agent have both changed the same place. */
+  readonly conflicts?: 'project' | 'agent' | undefined;
 }
 
 export interface EndedCommand {
@@ -724,6 +733,8 @@ export function createBuiltinCoreTools(options?: {
   readonly onDelegateWait?: ((req: DelegateWaitRequest) => Promise<DelegateWaitResponse>) | undefined;
   /** Gives what the model reads. Without it there is no tool for it. */
   readonly onDelegateManage?: ((req: DelegateManageRequest) => Promise<string>) | undefined;
+  /** The same for the work of an agent that has a copy of the project. */
+  readonly onDelegateBring?: ((req: DelegateBringRequest) => Promise<string>) | undefined;
   readonly titleOfAgent?: ((sessionId: string) => string | undefined) | undefined;
   readonly readAttachment?: ((sessionId: string, idAndName: string, signal: AbortSignal | undefined) => Promise<AttachedFile | undefined>) | undefined;
   readonly sessionState?: CoreToolSessionState | undefined;
@@ -1711,7 +1722,8 @@ export function createBuiltinCoreTools(options?: {
     model: z.string().optional().describe('The model of the subagent, which can be of another provider than yours; `agent_models` lists those there are. '
       + 'Without it: the first of those the user has chosen for agents, or else the default model of the computer it runs on'),
   };
-  const DELEGATES = 'Spawn an isolated child subagent session in the Fleet tree to run a parallel or specialized task (with optional remote cluster placement).';
+  const DELEGATES = 'Spawn an isolated child subagent session in the Fleet tree to run a parallel or specialized task (with optional remote cluster placement). '
+    + 'It works in the same folder as you. While another agent is at work there, it gets a copy of the project with the files as they are now, and the answer says so: what it does comes into the project with `delegate_bring`.';
   /** With the models the user has chosen for agents, as they are when it is read. */
   const withModels = (about: string): string => [about, options?.modelsForAgents?.()].filter(Boolean).join('\n');
   const delegateTool: CoreToolDefinition<{
@@ -1841,6 +1853,22 @@ export function createBuiltinCoreTools(options?: {
     execute: async (input, ctx) => ({ ok: true, output: await manage({ ...input, parentSessionId: ctx.sessionId }) }),
   });
 
+  const delegateBringTool = (bring: (req: DelegateBringRequest) => Promise<string>): CoreToolDefinition<Omit<DelegateBringRequest, 'parentSessionId'>> => ({
+    name: 'delegate_bring',
+    riskClass: 'write',
+    description: 'Bring what an agent has changed in its copy of the project into the project\'s folder, as changes that are not committed. Only for agents that `delegate` says have a copy. '
+      + 'What was changed in the project meanwhile stays. When both have changed the same place, nothing is brought in and the files are named.',
+    inputSchema: z.object({
+      childSessionId: z.string().trim().min(1).describe('Session ID returned by the delegate tool'),
+      conflicts: z.enum(['project', 'agent']).optional().describe('Whose files count where both have changed the same place. Only after the files were named and you have looked at them'),
+    }),
+    describeActivity: ({ childSessionId, conflicts }) => ({
+      label: managesAgentLabel('bring', options?.titleOfAgent?.(childSessionId)),
+      ...(conflicts === undefined ? {} : { detail: conflicts === 'project' ? 'The files of the project count where both have changed the same' : 'The files of the agent count where both have changed the same' }),
+    }),
+    execute: async (input, ctx) => ({ ok: true, output: await bring({ ...input, parentSessionId: ctx.sessionId }) }),
+  });
+
   const plainReplTool = createReplTool(sessionState.replHistory, sessionState.folderOf);
   const replTool: typeof plainReplTool = {
     ...plainReplTool,
@@ -1873,6 +1901,7 @@ export function createBuiltinCoreTools(options?: {
     delegateTool as CoreToolDefinition,
     delegateWaitTool as CoreToolDefinition,
     ...(options?.onDelegateManage ? [delegateManageTool(options.onDelegateManage) as CoreToolDefinition] : []),
+    ...(options?.onDelegateBring ? [delegateBringTool(options.onDelegateBring) as CoreToolDefinition] : []),
   ];
   if (options?.secretPrompts) {
     coreTools.push(createRequestUserSecretTool(options.secretPrompts) as CoreToolDefinition);

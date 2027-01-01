@@ -27,6 +27,7 @@ import {
   type ProgramRpcCall,
   type RestoreAnswer,
 } from '@goodvibes/client-runtime';
+import { agentWithCopy, BRING_IN } from '@goodvibes/client-runtime/agent-copies';
 import {
   aboutAgent, agentsInOrder, controlAgent, endedAgents, isOnlyWatched, isPlaced, listedAgents, modelOfNewAgent, startAgent, tellAgent, type NewAgent,
 } from '@goodvibes/client-runtime/agent-list';
@@ -69,6 +70,7 @@ import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { panelKeyOf, panelPlaceOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
 import type { WayIn } from '../lib/work-deeplink.ts';
 import { AgentModelChoice } from './AgentModelChoice.tsx';
+import { BringIn } from './BringIn.tsx';
 import { CommitBox } from './CommitBox.tsx';
 import { DiffFileCard, type BegunComment } from './DiffFileCard.tsx';
 import { ForgeCards } from './ForgeCards.tsx';
@@ -951,6 +953,16 @@ export function InspectorPanels(props: {
                             Stop
                           </button>
                         </>
+                      )}
+                      {mayCall(rights, BRING_IN) && agentWithCopy(state.sessions, node) && (
+                        <BringIn
+                          client={client}
+                          call={callOf(client)}
+                          sessionId={node.sessionId!}
+                          title={node.label}
+                          isConnected={state.connection === 'connected'}
+                          onNotify={onNotify}
+                        />
                       )}
                     </div>
                     {node.status === 'running' && (node.sessionId || node.hostNodeId) && (

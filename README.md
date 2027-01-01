@@ -125,7 +125,7 @@ One lasting chat above all others, with an agent that also works between your me
 
 ### Observable Autonomy & Process Control
 
-Agents run in parallel — in isolated git worktrees when needed — with hidden-ref checkpoints, rewind, and review loops before code lands. Up to 8 of the replies that begin by themselves (of schedules, triggers, workflow steps and agents of an agent) are at work at a time, and further ones wait for a free place. One that waits for your answer, for an agent or for a workflow takes no place. A message you write, here or in a chat channel, never waits for them. Every agent, hosted harness, contract, watcher, and schedule is tracked by the daemon and controllable with `goodvibes ps`:
+Agents run in parallel, with hidden-ref checkpoints, rewind, and review loops before code lands. One that begins while another agent is at work in the same folder gets [a copy of the project](docs/web-desktop-and-remote.md#agents-with-a-copy-of-the-project) as it is at that moment, and its work is brought into the project when it is done. Up to 8 of the replies that begin by themselves (of schedules, triggers, workflow steps and agents of an agent) are at work at a time, and further ones wait for a free place. One that waits for your answer, for an agent or for a workflow takes no place. A message you write, here or in a chat channel, never waits for them. Every agent, hosted harness, contract, watcher, and schedule is tracked by the daemon and controllable with `goodvibes ps`:
 
 ```sh
 goodvibes ps                    # live tree of running agents, schedules, watchers & hosts

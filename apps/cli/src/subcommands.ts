@@ -14,6 +14,7 @@ import {
   type GoodVibesClient,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
+import { bringIn } from '@goodvibes/client-runtime/agent-copies';
 import { agentsNow, isOnlyWatched, watchOutsideAgents } from '@goodvibes/client-runtime/agent-list';
 import { type AskingPause, askingPauseText, type WatchedCheck } from '@goodvibes/client-runtime/ci-check-text';
 import type { TailscaleState } from '@goodvibes/client-runtime/tailscale';
@@ -1001,6 +1002,22 @@ export async function handleExtendedSubcommand(input: {
       out(output === 'json' ? `${JSON.stringify(res)}\n` : `"${sanitizeDisplayText(found.label)}" is stopped.\n`);
       return 0;
     }
+    if (action === 'bring') {
+      const [, id, whose] = subArgs;
+      if (!id || (whose !== undefined && whose !== 'project' && whose !== 'agent')) {
+        return emitUsageError('Usage: goodvibes fleet bring <nodeId> [project|agent]', output, out, errOut);
+      }
+      const found = await findAgent(id);
+      if ('problem' in found) return emitUsageError(found.problem, output, out, errOut);
+      if (found.sessionId === undefined) {
+        errOut(`"${sanitizeDisplayText(found.label)}" has no copy of the project.\n`);
+        return 1;
+      }
+      const brought = await bringIn((method, params) => client.call(method, params), found.sessionId, whose);
+      if (output === 'json') out(`${JSON.stringify(brought)}\n`);
+      else (brought.ok ? out : errOut)(`${sanitizeDisplayText(brought.text)}\n${brought.conflicts.length > 0 ? `\`goodvibes fleet bring ${found.id} project\` takes the project's files for these, \`goodvibes fleet bring ${found.id} agent\` the agent's.\n` : ''}`);
+      return brought.ok ? 0 : 1;
+    }
     if (action === 'clean') {
       const res = await client.call<{ cleaned: number }>('fleet.clean', {});
       out(output === 'json' ? `${JSON.stringify(res)}\n` : `Finished agents taken off the list: ${res.cleaned}\n`);
@@ -1090,7 +1107,7 @@ export async function handleExtendedSubcommand(input: {
       }
     }
     if (action !== 'list') {
-      return emitUsageError(`Unknown fleet subcommand "${action}". Usage: goodvibes fleet [list|inspect <id>|stop <id>|wait <id>|clean]`, output, out, errOut);
+      return emitUsageError(`Unknown fleet subcommand "${action}". Usage: goodvibes fleet [list|inspect <id>|stop <id>|wait <id>|bring <id>|clean]`, output, out, errOut);
     }
     const includeBackground = Boolean(showAll) || subArgs.includes('--all') || subArgs.includes('-a');
     // A file or another program gets no colors.

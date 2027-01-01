@@ -291,6 +291,8 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
           'goodvibes ps inspect <id>',
           'goodvibes ps stop <id> [--yes]',
           'goodvibes ps wait <id> [--timeout <time>]',
+          'goodvibes ps bring <id> [project|agent]     Bring what it has done in its copy of the project into the project.',
+          '                                            Where both have changed the same, those files count',
           'goodvibes ps clean                          Take the finished ones off the list',
           'The beginning of an ID is enough.',
         ],

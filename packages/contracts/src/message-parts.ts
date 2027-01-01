@@ -295,13 +295,14 @@ export const waitsForAgentLabel = (name: string | undefined): string =>
   (name ? `Waiting for the agent "${firstChars(name, MAX_AGENT_NAME)}"` : 'Waiting for an agent');
 
 /** The same for a call that looks after the agents that were started before. */
-export function managesAgentLabel(action: 'list' | 'look' | 'tell' | 'stop', name: string | undefined): string {
+export function managesAgentLabel(action: 'list' | 'look' | 'tell' | 'stop' | 'bring', name: string | undefined): string {
   const agent = name ? `the agent "${firstChars(name, MAX_AGENT_NAME)}"` : 'an agent';
   switch (action) {
     case 'list': return 'Checking the agents';
     case 'look': return `Checking ${agent}`;
     case 'tell': return `Telling ${agent} something`;
     case 'stop': return `Stopping ${agent}`;
+    case 'bring': return `Bringing in the work of ${agent}`;
   }
 }
 

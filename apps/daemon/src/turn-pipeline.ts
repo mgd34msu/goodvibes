@@ -5,6 +5,7 @@ import {
   addCosts,
   agentRowId,
   autonomyLevelToPermissionMode,
+  COPY_BRANCH,
   DriverIdSchema,
   effortSettingKey,
   firstChars,
@@ -72,6 +73,7 @@ import {
   readToolInput,
   toolAttachments,
   toolFailureText,
+  type DelegateManageRequest,
   type EndedCommand,
   type ScriptCall,
   type ToolExecutionContext,
@@ -82,7 +84,7 @@ import {
   untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
 import {
-  createWorktree,
+  createWorktreeCopy,
   findGitRepoRoot,
   hasFirstCommit,
   NEEDS_FIRST_COMMIT,
@@ -101,6 +103,7 @@ import {
 import { GO_ON_AFTER_RESTART, lastReplyText, leftOff, WORK_GOES_ON } from './resume-message-text.ts';
 import { waitForAgent } from './agent-wait.ts';
 import { manageAgents } from './agent-control.ts';
+import { aboutCopy, isAgentAtWorkIn } from './agent-copies.ts';
 import { keepToolFile } from './file-upload-chunks.ts';
 import { replyAsAsked } from './v1-reply-constraints.ts';
 import { MAX_IN_A_ROW } from './interrupted-work-resume.ts';
@@ -498,8 +501,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
   };
 
-  // In-flight delegation slot reservations (prevents concurrency-cap TOCTOU across async worktree/hook awaits)
-  const pendingDelegateReservations = new Set<string>();
+  /** The folders in which agents begin that are not at work yet, by a key for each. */
+  const beginningIn = new Map<string, string>();
   const coreToolState = new CoreToolSessionState({ memory: sink.toolMemory, folderOf: (sessionId) => sessionFolder(sessionId, dataDir) });
   const activeTurnSignalsByTurnId = new Map<string, AbortSignal>();
   const activeTurnSignalsBySessionId = new Map<string, { readonly turnId: string; readonly signal: AbortSignal }>();
@@ -544,11 +547,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       throw new Error(`Delegation depth limit (${MAX_DELEGATE_DEPTH}) reached; cannot spawn nested subagent`);
     }
     // A chat in which the assistant looks at something changes no project, and is no agent the user or another agent has started.
-    const isLook = (sessionId: string): boolean => live.assistant?.isLook(sessionId) === true;
-    const isForLook = req.session !== undefined && isLook(req.session.id);
-    const hasConcurrentSubagent = pendingDelegateReservations.size > 0 || [...delegatedChildSessions].some((id) => !isLook(id));
-    const reservationId = `pending_${randomUUID()}`;
-    if (!isForLook) pendingDelegateReservations.add(reservationId);
+    const isForLook = req.session !== undefined && live.assistant?.isLook(req.session.id) === true;
+    const beginning = randomUUID();
     try {
       const elsewhere = req.targetNodeId || req.placement ? await daemon.clusterBridges?.trySpawnRemoteDelegatedSession(req) : undefined;
       if (elsewhere && 'sessionId' in elsewhere) return elsewhere;
@@ -581,10 +581,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       let provisionedWorktreeRoot: string | undefined;
       let folderInRepository: string | undefined;
       let worktreeWarning: string | undefined;
+      // Both at once, or two that are started together would each find the folder free.
+      const isFolderTaken = isAgentAtWorkIn(daemon, startFolder, parent?.id) || [...beginningIn.values()].some((folder) => isSameFolder(folder, startFolder));
+      if (!isForLook && !effectiveWorktreePath) beginningIn.set(beginning, startFolder);
       const wantsWorktree =
         !callerIsPeer
         && !effectiveWorktreePath
-        && (req.worktree === true || (req.worktree !== false && hasConcurrentSubagent));
+        && (req.worktree === true || (req.worktree !== false && isFolderTaken));
       if (wantsWorktree) {
         let whyNoWorktree = `"${startFolder}" is not inside a git repository.`;
         const resolvedRepoRoot = await findGitRepoRoot(startFolder, {
@@ -610,17 +613,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             && relSubdir !== '.'
             && !escapesRelative(relSubdir);
           const slug = `${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
-          const branch = `gv/subagent-${slug}`;
+          const branch = `${COPY_BRANCH}${slug}`;
           const targetPath = join(dataDir, 'worktrees', `subagent-${slug}`);
           try {
-            // It begins with the last commit of the checkout it is started from.
-            const wt = await createWorktree({
+            const wt = await createWorktreeCopy({
               repoRoot: resolvedRepoRoot,
               branchName: branch,
               worktreePath: targetPath,
               ownership: 'subagent',
               requireOsContainment: () => policy.requiresOsContainment(),
             });
+            beginningIn.delete(beginning);
             provisionedRepoRoot = resolvedRepoRoot;
             provisionedWorktreeRoot = wt.path;
             effectiveWorktreePath = wt.path;
@@ -735,7 +738,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         throw err;
       }
     } finally {
-      pendingDelegateReservations.delete(reservationId);
+      beginningIn.delete(beginning);
     }
   };
 
@@ -1284,6 +1287,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       },
       attached: (sessionId, idAndName) => fileOfConversation(sink, dataDir, sessionId, idAndName),
     };
+    const lookAfterAgents = (req: DelegateManageRequest): Promise<string> => live.assistantAgents?.manage(req) ?? manageAgents(daemon, req);
     // Register built-in core tools with live secretResolver (+ async op:// warming for web_search) + bounded `delegate` & `delegate_wait` subagent tools
     const builtinCoreTools = createBuiltinCoreTools({
       secretResolver: (k) => secrets.resolveRef(k),
@@ -1306,7 +1310,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       },
       // Those of the assistant can be on any machine.
       onDelegateWait: (req) => live.assistantAgents?.wait(req) ?? waitForAgent(daemon, req),
-      onDelegateManage: (req) => live.assistantAgents?.manage(req) ?? manageAgents(daemon, req),
+      onDelegateManage: lookAfterAgents,
+      onDelegateBring: (req) => lookAfterAgents({ ...req, action: 'bring' }),
     });
     tools.registerAll(
       builtinCoreTools.map((tool) =>
@@ -1359,12 +1364,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           ? `You are GoodVibes, an autonomous coding and operations assistant running on ${process.platform}/${process.arch}.`
           : `You work in GoodVibes, on ${process.platform}/${process.arch}.`,
         `Workspace root: ${cwd}`,
-        'Tool guidance: inspect files with `read` (use startLine/endLine for large files) or `grep`/`glob` before editing; prefer targeted `edit`/`multi_edit` over full rewrites; verify changes with `exec` tests/builds; use `delegate` + `delegate_wait` for parallel sub-tasks, and `delegate_manage` to see how far they are, to tell them something or to stop them.',
+        'Tool guidance: inspect files with `read` (use startLine/endLine for large files) or `grep`/`glob` before editing; prefer targeted `edit`/`multi_edit` over full rewrites; verify changes with `exec` tests/builds; use `delegate` + `delegate_wait` for parallel sub-tasks, `delegate_manage` to see how far they are, to tell them something or to stop them, and `delegate_bring` to bring in the work of one that has a copy of the project.',
         'The user can write to you while you work. What you have running then, such as a command or the wait for an agent, goes on beside the conversation, and you get its result once it is there. '
           + 'So don\'t put off long work for the sake of the conversation, or the conversation for the sake of the work: say in a sentence what you begin, answer when the user writes, and tell them when something turns out that matters to them.',
         DELETE_BY_FULL_PATH,
       ].join('\n'),
     ])];
+    const session = sessionId === undefined ? undefined : sink.getSession(sessionId);
+    if (session) parts.push(aboutCopy(session));
     if (driverId === 'native' && !isNonOwner) {
       const attached = sessionId ? daemon.execution?.getSessionWorkspaceContext(sessionId)?.additionalWorkspaceRoots ?? [] : [];
       parts.push(await projectInstructions(sink, [cwd, ...attached], window));

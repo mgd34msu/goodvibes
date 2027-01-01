@@ -53,6 +53,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'acp.agents.list': 'ui',
   'acp.agents.public': 'ui',
   'acp.agents.remove': 'ui',
+  'agents.bringIn': 'ui',
   'agents.changeModels': 'ui',
   'agents.models': 'ui',
   'approval.resolve': 'ui',

@@ -9,6 +9,13 @@ export interface CiBranch {
   readonly ref: string;
 }
 
+export const branchOf = ({ forge, owner, repo, ref }: { readonly forge: CiForgeKind; readonly owner: string; readonly repo: string; readonly ref: string }): CiBranch =>
+  ({ forge, repo: `${owner}/${repo}`, ref });
+
+/** Repositories are found whether their names are in capitals or not, and branches are not. */
+export const isSameBranch = (one: CiBranch, other: CiBranch): boolean =>
+  one.forge === other.forge && one.ref === other.ref && one.repo.toLowerCase() === other.repo.toLowerCase();
+
 export interface CiFailure extends CiBranch {
   /** The addresses of the runs that failed: two machines that saw one of them mean the same failure. */
   readonly runs: readonly string[];

@@ -42,7 +42,7 @@ import {
   verifyForgejoWebhookSignature,
   type CiUntrustedContentScreener,
 } from './abi-routes.ts';
-import { KnownCiFailures, runAddress, type CiBranch, type CiFailure } from './known-failures.ts';
+import { branchOf, isSameBranch, KnownCiFailures, runAddress, type CiBranch, type CiFailure } from './known-failures.ts';
 import { LookRounds } from './poll-scheduler.ts';
 import { CiPauses, type CiPause } from './rate-limit-pauses.ts';
 import { PushWatch } from './push-detection.ts';
@@ -663,7 +663,7 @@ export class CiWatchService {
   onEnded: (() => void) | undefined;
   /** Is told of a new watch, of one that waits for the checks of another push, and when the user has stopped one or started it again. */
   onTurned: ((target: CiWatchTarget) => void) | undefined;
-  /** The repairs that count here as attempts and were made by other machines, by watch, since the start. */
+  /** The repairs that count here as attempts and were made by other machines or for another project, by watch, since the start. */
   private readonly countedElsewhere = new Map<string, number>();
   /** Why the last look at the forge failed, by watch. */
   private readonly lastErrors = new Map<string, string>();
@@ -952,6 +952,49 @@ export class CiWatchService {
     }
   }
 
+  /** The running watch of this branch for the project, or one without a project, which then is for this one. */
+  private runningFor(branch: CiBranch, projectId: string | undefined): CiWatchTarget | undefined {
+    const running = this.list().filter((t) => isSameBranch(branchOf(t), branch)
+      && (projectId === undefined || t.projectId === undefined || t.projectId === projectId));
+    const found = running.find((t) => t.projectId === projectId) ?? running.find((t) => t.projectId === undefined) ?? running[0];
+    return found && projectId !== undefined && found.projectId === undefined ? this.giveProject(found, projectId) : found;
+  }
+
+  /** The branch is looked at again at once, and the time for its checks to come begins anew. What a look under way finds is of before. */
+  private expectAnew(id: string): void {
+    this.bumpTargetMutationRev(id);
+    this.waitsSince.set(id, Date.now());
+    this.lookedAt.delete(id);
+  }
+
+  /** The user asks for a branch that is watched already. A failure that no agent is at work on is told and repaired like that of a new watch. */
+  private takeUpAgain(watched: CiWatchTarget, asked: AddCiWatchOptions | undefined): CiWatchTarget {
+    const { id } = watched;
+    this.expectAnew(id);
+    if (asked?.policyRevision !== undefined && asked.policyRevision.trim() !== watched.policyRevision) {
+      this.revokeContinuationsForPolicyChange(id, asked.policyRevision);
+    }
+    const isLeft = watched.lastStatus === 'failing' && !this.repairAtWork(id);
+    if (isLeft) for (const kept of [this.failedRuns, this.countedElsewhere]) kept.delete(id);
+    const { lastJobLogExcerpt, failureWaits, ...rest } = this.targets.get(id) ?? watched;
+    const target: CiWatchTarget = {
+      ...rest,
+      ...(isLeft
+        ? { lastStatus: 'pending', failingChecks: [], repairAttempts: 0 }
+        : { ...(lastJobLogExcerpt !== undefined ? { lastJobLogExcerpt } : {}), ...(failureWaits ? { failureWaits } : {}) }),
+      ...(asked?.contractId?.trim() ? { contractId: asked.contractId.trim() } : {}),
+      ...(asked?.prNumber !== undefined ? { prNumber: asked.prNumber } : {}),
+      ...(asked?.autoRetire !== undefined ? { autoRetire: asked.autoRetire } : {}),
+      ...(asked?.maxRepairs !== undefined ? { maxRepairs: sanitizeMaxRepairs(asked.maxRepairs, true) } : {}),
+      updatedAt: Date.now(),
+    };
+    this.targets.set(id, target);
+    this.persist(target);
+    this.onTurned?.(target);
+    return target;
+  }
+
+  /** Watches a branch. One that is watched for the same project already stays the only one. */
   add(owner: string, repo: string, ref: string, opts?: AddCiWatchOptions): CiWatchTarget {
     if (this.disposed) {
       throw new Error(SWITCHED_OFF);
@@ -976,6 +1019,8 @@ export class CiWatchService {
     if (opts?.prNumber !== undefined && (!Number.isInteger(opts.prNumber) || opts.prNumber <= 0)) {
       throw new Error('Invalid prNumber: must be a positive integer');
     }
+    const watched = this.runningFor({ forge, repo: `${safeOwner}/${safeRepo}`, ref: safeRef }, projectId);
+    if (watched) return this.takeUpAgain(watched, opts);
     const id = `ci_${randomUUID().slice(0, 10)}`;
     const target: CiWatchTarget = {
       id,
@@ -1035,26 +1080,10 @@ export class CiWatchService {
       return { minted: false, reason: 'Could not resolve GitHub origin remote or branch for push' };
     }
     const requestedProjectId = opts?.projectId?.trim() || opts?.projectOf?.(resolved.repoDir) || undefined;
-    const matchingActive = [...this.targets.values()].filter(
-      (t) =>
-        t.retiredAt === undefined
-        && t.forge === targetForge
-        && t.owner === resolved.owner
-        && t.repo === resolved.repo
-        && t.ref === resolved.ref
-        && (requestedProjectId === undefined || t.projectId === undefined || t.projectId === requestedProjectId),
-    );
-    const matched = matchingActive.find((t) => t.projectId === requestedProjectId)
-      ?? matchingActive.find((t) => t.projectId === undefined)
-      ?? matchingActive[0];
-    const existing = matched && requestedProjectId !== undefined && matched.projectId === undefined
-      ? this.giveProject(matched, requestedProjectId)
-      : matched;
+    const branch = branchOf({ forge: targetForge, ...resolved });
+    const existing = this.runningFor(branch, requestedProjectId);
     if (existing) {
-      // Invalidate any in-flight pre-push check(id) so stale pre-push results never overwrite/auto-retire the new push
-      this.bumpTargetMutationRev(existing.id);
-      this.waitsSince.set(existing.id, Date.now());
-      this.lookedAt.delete(existing.id);
+      this.expectAnew(existing.id);
       // Re-arm status to 'pending' on a new push so a follow-up failure on repair fix #1 fires attempt #2
       // Also clear any stale lastJobLogExcerpt from a prior failing commit.
       if (existing.lastStatus !== 'pending' || existing.lastJobLogExcerpt !== undefined) {
@@ -1073,8 +1102,7 @@ export class CiWatchService {
       this.persist(existing);
       return { minted: false, target: existing, reason: 'Active watch already exists for this ref' };
     }
-    const elsewhere = opts?.watchedElsewhere;
-    if (elsewhere?.forge === targetForge && elsewhere.repo === `${resolved.owner}/${resolved.repo}` && elsewhere.ref === resolved.ref) {
+    if (opts?.watchedElsewhere && isSameBranch(opts.watchedElsewhere, branch)) {
       return { minted: false, reason: 'Another machine watches this ref' };
     }
     const target = this.add(resolved.owner, resolved.repo, resolved.ref, {
@@ -1227,7 +1255,7 @@ export class CiWatchService {
     const target = this.targets.get(id);
     if (this.disposed || target?.endedBy !== 'stopped') return;
     const { endedBy: _stopped, retiredAt: _since, ...rest } = target;
-    if (this.list().some((t) => t.forge === rest.forge && t.owner === rest.owner && t.repo === rest.repo && t.ref === rest.ref && t.projectId === rest.projectId)) {
+    if (this.list().some((t) => isSameBranch(branchOf(t), branchOf(rest)) && t.projectId === rest.projectId)) {
       this.remove(id);
       return;
     }
@@ -1284,12 +1312,17 @@ export class CiWatchService {
 
   remove(id: string): boolean {
     if (this.disposed) return false;
+    const target = this.targets.get(id);
+    // Another watch of the branch waits for the end of a repair that began for this one.
+    const isLastOfBranch = !target || this.othersOf(target).length === 0;
     const delMem = this.targets.delete(id);
     for (const kept of this.keptPerWatch) kept.delete(id);
-    for (const [cid, cont] of [...this.continuations.entries()]) {
-      if (cont.watchId === id) this.continuations.delete(cid);
+    if (isLastOfBranch) {
+      for (const [cid, cont] of [...this.continuations.entries()]) {
+        if (cont.watchId === id) this.continuations.delete(cid);
+      }
+      this.db?.query('DELETE FROM mod_ci_continuations WHERE watch_id = ?').run(id);
     }
-    this.db?.query('DELETE FROM mod_ci_continuations WHERE watch_id = ?').run(id);
     const delDb = this.db ? this.db.query('DELETE FROM mod_ci_watch_targets WHERE id = ?').run(id).changes > 0 : false;
     this.onEnded?.();
     return delMem || delDb;
@@ -1330,9 +1363,13 @@ export class CiWatchService {
   }
 
   /** Whether a repair of this branch is at work. */
-  isRepairing({ forge, repo, ref }: CiBranch): boolean {
-    return [...this.continuations.values()].some((c) =>
-      c.repo === repo && c.ref === ref && (this.targets.get(c.watchId)?.forge ?? forge) === forge && this.isAtWork(c));
+  isRepairing(branch: CiBranch): boolean {
+    return this.repairOf(branch) !== undefined;
+  }
+
+  private repairOf(branch: CiBranch): CiContinuationRecord | undefined {
+    return [...this.continuations.values()].find((c) =>
+      isSameBranch({ forge: this.targets.get(c.watchId)?.forge ?? branch.forge, repo: c.repo, ref: c.ref }, branch) && this.isAtWork(c));
   }
 
   /** The agent of a repair may go on after it: the checks passed meanwhile, or the user writes to it. */
@@ -1340,8 +1377,15 @@ export class CiWatchService {
     return status === 'running' || (status !== 'revoked' && sessionId !== undefined && this.options?.sessions?.isAtWork(sessionId) === true);
   }
 
+  /** The repair of its branch that is at work, also one that began for the watch of another project. */
   private repairAtWork(watchId: string): CiContinuationRecord | undefined {
-    return [...this.continuations.values()].find((c) => c.watchId === watchId && this.isAtWork(c));
+    const target = this.targets.get(watchId);
+    return target && this.repairOf(branchOf(target));
+  }
+
+  /** The other running watches of the same branch, for other projects. */
+  private othersOf(target: CiWatchTarget): CiWatchTarget[] {
+    return this.list().filter((t) => t.id !== target.id && isSameBranch(branchOf(t), branchOf(target)));
   }
 
   /**
@@ -1418,6 +1462,10 @@ export class CiWatchService {
       const target = this.targets.get(cont.watchId);
       // The watch here hears nothing of what was pushed on another machine.
       if (isElsewhere || target?.failureWaits || (wasRunning && target?.lastStatus === 'failing')) this.lookAfterRepair(cont.watchId);
+      for (const other of this.list()) {
+        const isOfBranch = isSameBranch(branchOf(other), { forge: target?.forge ?? other.forge, repo: cont.repo, ref: cont.ref });
+        if (isOfBranch && other.failureWaits) this.lookAfterRepair(other.id);
+      }
     }
   }
 
@@ -1484,15 +1532,23 @@ export class CiWatchService {
   countRepairElsewhere(watchId: string): void {
     const target = this.targets.get(watchId);
     if (!target || this.whyNoRepair(watchId, target.policyRevision)) return;
+    this.countForOther(target);
+  }
+
+  private countForOther(target: CiWatchTarget): void {
     this.countRepair(target, 1);
-    this.countedElsewhere.set(watchId, (this.countedElsewhere.get(watchId) ?? 0) + 1);
+    this.countedElsewhere.set(target.id, (this.countedElsewhere.get(target.id) ?? 0) + 1);
   }
 
   /** The user has stopped a repair on the machine that began it, so it does not count here either. */
-  repairStoppedElsewhere({ forge, repo, ref }: CiBranch): void {
-    for (const target of [...this.targets.values()]) {
+  repairStoppedElsewhere(branch: CiBranch): void {
+    this.uncountForOthers([...this.targets.values()].filter((target) => isSameBranch(branchOf(target), branch)));
+  }
+
+  private uncountForOthers(targets: readonly CiWatchTarget[]): void {
+    for (const target of targets) {
       const counted = this.countedElsewhere.get(target.id) ?? 0;
-      if (counted === 0 || target.forge !== forge || `${target.owner}/${target.repo}` !== repo || target.ref !== ref) continue;
+      if (counted === 0) continue;
       this.countedElsewhere.set(target.id, counted - 1);
       this.countRepair(target, -1);
     }
@@ -1529,6 +1585,7 @@ export class CiWatchService {
     })();
     this.targets.set(target.id, target);
     this.continuations.set(cont.id, cont);
+    for (const other of this.othersOf(target)) this.storeInHand(() => this.countForOther(other));
 
     const effectiveLogs = input.logs && input.logs.trim().length > 0
       ? input.logs
@@ -1566,6 +1623,7 @@ export class CiWatchService {
     const target = this.targets.get(existing.watchId);
     if (status === 'stopped' && target) {
       this.countRepair(target, -1);
+      this.uncountForOthers(this.othersOf(target));
       this.options?.sessions?.onStopped?.({ forge: target.forge, repo: existing.repo, ref: existing.ref });
     }
     return updated;
@@ -1761,13 +1819,12 @@ export class CiWatchService {
     if (event.projectId !== undefined && !eventProjectId) {
       throw new CiWatchValidationError('Invalid webhook projectId: must be non-empty when provided');
     }
-    return [...this.targets.values()].filter((candidate) => {
+    const at = { forge, owner: safeOwner, repo: safeRepo };
+    return this.list().filter((candidate) => {
       if (event.watches && !event.watches.includes(candidate.id)) return false;
-      if (candidate.retiredAt !== undefined || candidate.forge !== forge) return false;
-      if (candidate.owner !== safeOwner || candidate.repo !== safeRepo) return false;
-      const refMatches = candidate.ref === safeRef
-        || (event.prNumber !== undefined && candidate.prNumber !== undefined && candidate.prNumber === event.prNumber);
-      if (!refMatches) return false;
+      const isMeant = isSameBranch(branchOf(candidate), branchOf({ ...at, ref: safeRef }))
+        || (event.prNumber !== undefined && candidate.prNumber === event.prNumber && isSameBranch(branchOf(candidate), branchOf({ ...at, ref: candidate.ref })));
+      if (!isMeant) return false;
       return eventProjectId !== undefined
         ? candidate.projectId === eventProjectId
         : event.strictProjectScope !== true || candidate.projectId === undefined;

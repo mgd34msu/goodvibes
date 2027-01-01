@@ -887,14 +887,11 @@ export class DaemonPluginHost {
           if (set.size === 0) this.eventSubscriptions.delete(pluginId);
         },
         emitEvent: (eventName, payload, sourcePluginId) => {
-          const isDaemonSystem = sourcePluginId === DAEMON_SYSTEM_EVENT_SOURCE;
-          this.recordLog(isDaemonSystem ? 'daemon' : sourcePluginId, 'info', `Plugin event emitted: ${eventName}`);
-          if (!isDaemonSystem) {
-            try {
-              this.onPluginEvent?.(eventName, payload, sourcePluginId);
-            } catch {
-              // Never let event observer break plugin execution
-            }
+          if (sourcePluginId === DAEMON_SYSTEM_EVENT_SOURCE) return;
+          try {
+            this.onPluginEvent?.(eventName, payload, sourcePluginId);
+          } catch {
+            // Never let event observer break plugin execution
           }
         },
         uiNotify: (notification) => {

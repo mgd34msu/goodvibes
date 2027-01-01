@@ -144,7 +144,7 @@ Besides the model of a chat, GoodVibes' own agent can use others. You choose the
 
 - **Backup models**: When the model of a chat gives no answer, because its provider is down, has reached a limit or refuses the key, the agent goes on with the first of these that does, in the order you give them. With a [decision model](autonomy-and-permissions.md#without-a-decision-model), it also takes one when that is sure that the chat's model is not up to a message.
 - **Models by difficulty**: You choose a model for easy, ordinary and hard messages, or for some of them only. The decision model judges each message before the agent begins with it, and the model you chose for that answers, also in a chat with another model. For a kind without one, the chat's model answers. When the chosen model gives no answer, the chat's model and then the backup models do.
-- **Without a decision model** no message is judged, so the chat's model answers all of them. While the decision model doesn't answer, every message counts as ordinary, and the settings say so.
+- **Without a decision model** no message is judged, so the chat's model answers all of them. While the one you set doesn't answer, no message counts as easy or hard, and the chat and the settings say so.
 
 In a script, `goodvibes config set model.fallbackChain '["<model>", "<model>"]'` sets the backup models, and `goodvibes config set routing.tierModels '{"fast": "<model>", "standard": "<model>", "deep": "<model>"}'` those for easy, ordinary and hard messages. `null` clears either of them.
 

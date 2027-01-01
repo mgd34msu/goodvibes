@@ -43,6 +43,8 @@ export interface DaemonJudgmentDeps {
   readonly onAnswering: (answers: boolean) => void;
   /** Told each time it has answered a question. */
   readonly onAnswered: () => void;
+  /** Told each time a question got no answer because of its server, and what that failed with. */
+  readonly onServerFailure: (reason: string) => void;
 }
 
 export interface DaemonJudgmentTools {
@@ -190,6 +192,8 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
         runningSince: deps.runningSince,
         onAnswering: deps.onAnswering,
         onAnswered: deps.onAnswered,
+        // A late answer of the one that was set before says nothing about this one.
+        onServerFailure: (reason) => { if (live.currentJudgmentPort === highPort) deps.onServerFailure(reason); },
         watches,
       };
       const rawHighPort = withDecisionLog(createSystemOnePort(cfg), decisionLog);

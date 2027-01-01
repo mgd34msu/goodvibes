@@ -350,6 +350,8 @@ interface PendingApprovalFields {
 
 interface PendingApproval extends PendingApprovalFields {
   readonly resolve: (outcome: OwnerOutcome) => void;
+  /** Ends the wait when the reply is stopped. */
+  readonly attachAbort: () => void;
   readonly detachAbort: () => void;
 }
 
@@ -2141,63 +2143,30 @@ export class SessionEngine {
       && !(turnCompleted && this.pendingApprovals.get(card.id)?.outlivesTurn), reason);
   }
 
+  /** Nobody waits for the answer to this card any more, so it closes, as soon as that can be stored. */
+  private closeCard(approvalId: string, decisionReason: string): void {
+    const resolvedAt = Date.now();
+    void this.untilStored(() => {
+      const card = this.sink.getApproval(approvalId);
+      if (card?.status !== 'pending') return;
+      this.sink.commit([{ event: { type: 'approval.resolved', approval: { ...card, status: 'denied', decisionReason, resolvedAt } }, sessionId: card.sessionId }]);
+    });
+  }
+
   /** Nobody waits any more for the answers to these cards. */
   private endApprovals(isIts: (card: Pick<ApprovalRecord, 'id' | 'sessionId' | 'turnId'>) => boolean, reason: string): void {
-    const now = Date.now();
     for (const [approvalId, pending] of [...this.pendingApprovals.entries()]) {
-      const { sessionId } = pending;
-      if (!isIts({ id: approvalId, sessionId, turnId: pending.turnId })) continue;
+      if (!isIts({ id: approvalId, sessionId: pending.sessionId, turnId: pending.turnId })) continue;
       this.pendingApprovals.delete(approvalId);
       pending.detachAbort();
-      if (!this.disposed && !this.sink.isClosed()) {
-        try {
-          const existing = this.sink.getApproval(approvalId);
-          if (existing && existing.status === 'pending') {
-            this.sink.commit([{
-              event: {
-                type: 'approval.resolved',
-                approval: {
-                  ...existing,
-                  status: 'denied',
-                  decisionReason: reason,
-                  resolvedAt: now,
-                },
-              },
-              sessionId,
-            }]);
-          }
-        } catch {
-          // ignore commit errors during teardown
-        }
-      }
       try {
         pending.resolve({ approved: false, scope: 'once' });
       } catch {
         // ignore resolver errors
       }
     }
-    if (!this.disposed && !this.sink.isClosed()) {
-      try {
-        for (const existing of this.sink.listApprovals(true)) {
-          const { sessionId } = existing;
-          if (!isIts(existing)) continue;
-          this.sink.commit([{
-            event: {
-              type: 'approval.resolved',
-              approval: {
-                ...existing,
-                status: 'denied',
-                decisionReason: reason,
-                resolvedAt: now,
-              },
-            },
-            sessionId,
-          }]);
-        }
-      } catch {
-        // ignore commit errors during teardown
-      }
-    }
+    if (this.disposed || this.sink.isClosed()) return;
+    for (const { id } of this.sink.listApprovals(true).filter(isIts)) this.closeCard(id, reason);
   }
 
   private buildSessionFleetUpsertEvent(
@@ -2937,26 +2906,12 @@ export class SessionEngine {
         const onAbort = (): void => {
           if (!this.pendingApprovals.has(approval.id)) return;
           this.pendingApprovals.delete(approval.id);
-          try {
-            if (!this.disposed && !this.sink.isClosed() && this.sink.getApproval(approval.id)?.status === 'pending') {
-              this.sink.commit([{
-                event: {
-                  type: 'approval.resolved',
-                  approval: {
-                    ...approval,
-                    status: 'denied',
-                    decisionReason: STOPPED_BEFORE_ANSWER,
-                    resolvedAt: Date.now(),
-                  },
-                },
-                sessionId: approval.sessionId,
-              }]);
-            }
-          } catch {
-            // Ignore teardown/closed-sink commit errors so the waiting call always settles.
-          } finally {
-            resolve({ approved: false, scope: 'once' });
-          }
+          this.closeCard(approval.id, STOPPED_BEFORE_ANSWER);
+          resolve({ approved: false, scope: 'once' });
+        };
+        const attachAbort = (): void => {
+          if (signal?.aborted) onAbort();
+          else signal?.addEventListener('abort', onAbort, { once: true });
         };
         // Register pending approval BEFORE emitting `approval.requested` so synchronous EventSink subscribers
         // can resolve immediately without racing the promise listener.
@@ -2966,6 +2921,7 @@ export class SessionEngine {
             signal?.removeEventListener('abort', onAbort);
             resolve(val);
           },
+          attachAbort,
           detachAbort: () => {
             signal?.removeEventListener('abort', onAbort);
           },
@@ -2981,11 +2937,8 @@ export class SessionEngine {
         if (!this.pendingApprovals.has(approval.id)) {
           return;
         }
-        if (signal?.aborted) {
-          onAbort();
-          return;
-        }
-        signal?.addEventListener('abort', onAbort, { once: true });
+        attachAbort();
+        if (signal?.aborted) return;
         parkedEffectId = this.leavePlaceToWait(approval.sessionId, approval.turnId, 'answer');
       });
     } finally {
@@ -3022,18 +2975,14 @@ export class SessionEngine {
     const answers = effectiveApproved && existing.questions
       ? answeredQuestions(existing.questions, options?.answers ?? [])
       : undefined;
-    // Detach abort listener and remove from pendingApprovals BEFORE persisting policy rules or
-    // committing `approval.resolved` so a synchronous subscriber cancelling/deleting the session
-    // cannot re-entrantly fire `onAbort` and overwrite the resolved approval record.
-    if (pending) {
-      this.pendingApprovals.delete(approvalId);
-      pending.detachAbort();
-    }
     const effectiveScope: ApprovalScope = offered.includes(requestedScope) ? requestedScope : 'once';
-    if (pending?.keep && effectiveScope !== 'once') {
+    const ruleId = `rule_${randomUUID()}`;
+    const keepRule = (): void => {
+      if (!pending?.keep || effectiveScope === 'once') return;
       const { covers, listedAs, ...rule } = pending.keep;
       this.policy.remember({
         ...rule,
+        id: ruleId,
         covers: withUnseenNamed(listedAs ?? covers),
         scope: effectiveScope,
         sessionId: pending.sessionId,
@@ -3042,7 +2991,7 @@ export class SessionEngine {
         ...(options?.inAdvance ? { inAdvance: true } : {}),
         action: effectiveApproved ? 'allow' : 'deny',
       });
-    }
+    };
     let ownerApproval: OwnerApproval | undefined;
     if (pending && effectiveApproved && pending.hasTaintFindings && pending.outgoingFields) {
       ownerApproval = grantOwnerApproval({
@@ -3065,7 +3014,22 @@ export class SessionEngine {
       ...(decisionReason ? { decisionReason } : {}),
       resolvedAt: Date.now(),
     };
-    this.sink.commit([{ event: { type: 'approval.resolved', approval: resolved }, sessionId: existing.sessionId }]);
+    // Nobody waits for the answer while it is stored: what hears of it then may stop the reply, and that is no second answer.
+    if (pending) {
+      this.pendingApprovals.delete(approvalId);
+      pending.detachAbort();
+    }
+    try {
+      this.sink.commit([{ event: { type: 'approval.resolved', approval: resolved }, sessionId: existing.sessionId }], [], keepRule);
+    } catch (err) {
+      // The card stays open for the next answer, or for a stop.
+      try { this.policy.revokeRule(ruleId); } catch { /* it isn't stored either */ }
+      if (pending && !this.disposed && !this.sink.isClosed()) {
+        this.pendingApprovals.set(approvalId, pending);
+        pending.attachAbort();
+      }
+      throw err;
+    }
     // An answer that was there before the card says nothing about this call.
     if (pending?.keep && !options?.inAdvance) {
       try {

@@ -515,20 +515,17 @@ export const HOST_ENV = 'host:';
 /** In the desktop app's window: the host it is on by choice, so that it is there again after the page was loaded anew. Empty for a connection outside the list. */
 export const HOST_OF_WINDOW = 'gv_host';
 
-/** @param route such as `#/chat`. The new window shows it on the same computer as this one. */
-export async function openNewDesktopWindow(route?: string): Promise<boolean> {
+/**
+ * Throws the app's reason, a sentence for the user, when no window opens.
+ * @param route such as `#/chat`. The new window shows it on the same computer as this one.
+ */
+export async function openNewDesktopWindow(route: string): Promise<void> {
   if (!isTauriDesktop()) {
-    window.open(route ?? window.location.href, '_blank', 'noopener,noreferrer');
-    return true;
+    window.open(route, '_blank', 'noopener,noreferrer');
+    return;
   }
   const hostId = safeGetSessionStorage(HOST_OF_WINDOW);
-  const there = hostId ? `#/host/${hostId}${route?.replace(/^#/, '') ?? ''}` : route;
-  try {
-    const res = await invokeTauri<string>('open_new_window', there ? { route: there } : {});
-    return Boolean(res);
-  } catch {
-    return false;
-  }
+  await invokeTauri('open_new_window', { route: hostId ? `#/host/${hostId}${route.slice(1)}` : route });
 }
 
 /** The desktop app tells its pages of something with an event of the window. */

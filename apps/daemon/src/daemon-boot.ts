@@ -6,6 +6,8 @@ import {
   METHOD_FIELD,
   noSuchChat,
   unrefTimer,
+  isSwitchOn,
+  KEEP_AT_PROVIDER,
   type PermissionMode,
 } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
@@ -31,6 +33,7 @@ import {
 import {
   NativeAgentDriver,
   type DecisionRouterTier,
+  type KeepaliveSettings,
 } from '@goodvibes/driver-native';
 import { FleetCoordinator, takesNoMessages, type FleetProcessNode, type FleetRemoteControlHandler } from '@goodvibes/fleet';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
@@ -655,26 +658,16 @@ export function createDaemonDrivers(deps: {
       return Reflect.getOwnPropertyDescriptor(target, prop);
     },
   });
-  const readPromptCacheWarmingSettings = (): { enabled: boolean; maxIdleWindowMinutes: number; intervalMinutes: number } => {
-    const warmingEnabled = sink.getSetting<boolean>('promptCache.warming.enabled', false) === true;
-    const warmingMaxIdle = sink.getSetting<number>('promptCache.warming.maxIdleWindowMinutes', 15);
-    const warmingInterval = sink.getSetting<number>('promptCache.warming.intervalMinutes', 4);
-    return {
-      enabled: warmingEnabled,
-      maxIdleWindowMinutes: Number.isFinite(warmingMaxIdle) ? warmingMaxIdle : 15,
-      intervalMinutes: Number.isFinite(warmingInterval) ? warmingInterval : 4,
-    };
+  const positiveSetting = (key: string): number | undefined => {
+    const stored = sink.getSetting<unknown>(key, undefined);
+    return typeof stored === 'number' && Number.isFinite(stored) && stored > 0 ? stored : undefined;
   };
-  const livePromptCacheWarming: {
-    enabled: boolean;
-    maxIdleWindowMinutes: number;
-    intervalMinutes: number;
-  } = readPromptCacheWarmingSettings();
-  const rawBudgetAlertUsd = sink.getSetting<unknown>('promptCache.warming.budgetAlertUsd', null);
-  const promptCacheWarmingBudgetAlertUsd =
-    typeof rawBudgetAlertUsd === 'number' && Number.isFinite(rawBudgetAlertUsd) && rawBudgetAlertUsd > 0
-      ? rawBudgetAlertUsd
-      : undefined;
+  const cacheKeepalive = (): KeepaliveSettings => ({
+    isOn: isSwitchOn(KEEP_AT_PROVIDER, sink.getSetting<unknown>(KEEP_AT_PROVIDER.key, undefined)),
+    everyMinutes: positiveSetting('promptCache.warming.intervalMinutes'),
+    atMostMinutes: positiveSetting('promptCache.warming.maxIdleWindowMinutes'),
+    budgetUsd: positiveSetting('promptCache.warming.budgetAlertUsd'),
+  });
 
   let nativeDriver: NativeAgentDriver | undefined;
   let claudeDriver: ClaudeCodeAgentDriver | undefined;
@@ -723,8 +716,7 @@ export function createDaemonDrivers(deps: {
       modelCatalogCacheDir: dbPath !== ':memory:' ? join(dataDir, 'cache') : undefined,
       ownPrices: () => ownPrices(sink),
       cacheConfig: { enabled: cacheEnabled, stableTtl },
-      promptCacheWarming: livePromptCacheWarming,
-      ...(promptCacheWarmingBudgetAlertUsd !== undefined ? { promptCacheWarmingBudgetAlertUsd } : {}),
+      cacheKeepalive,
       tierModels: effectiveTierModelsProxy,
       preferDistillerCompaction: true,
       autoCompactThresholdPercent: () => {
@@ -974,23 +966,7 @@ export function createDaemonDrivers(deps: {
     drivers.register(antigravity(accountDeps));
   }
 
-  const updatePromptCacheWarming = (): void => {
-    const next = readPromptCacheWarmingSettings();
-    const rawBudget = sink.getSetting<unknown>('promptCache.warming.budgetAlertUsd', null);
-    const budgetAlertUsd =
-      typeof rawBudget === 'number' && Number.isFinite(rawBudget) && rawBudget > 0
-        ? rawBudget
-        : undefined;
-    livePromptCacheWarming.enabled = next.enabled;
-    livePromptCacheWarming.maxIdleWindowMinutes = next.maxIdleWindowMinutes;
-    livePromptCacheWarming.intervalMinutes = next.intervalMinutes;
-    nativeDriver?.updatePromptCacheSettings({
-      enabled: next.enabled,
-      maxIdleWindowMinutes: next.maxIdleWindowMinutes,
-      intervalMinutes: next.intervalMinutes,
-      budgetAlertUsd,
-    });
-  };
+  const updatePromptCacheWarming = (): void => { nativeDriver?.keepaliveChanged(); };
 
   const updateTierModels = (): void => {
     const next = readTierModelsFromSettings();

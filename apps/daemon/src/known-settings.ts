@@ -4,6 +4,7 @@ import {
   effortSettingKey,
   HISTORY_AS_TEXT,
   modelSettingKey,
+  OWN_AGENT_SWITCHES,
   PROGRAM_SWITCHES,
   PURCHASE_WAIT,
   SCHEDULES_AND_WATCHERS,
@@ -36,7 +37,7 @@ const KNOWN: ReadonlySet<string> = new Set([
   'power.allowOnBattery', 'power.defaultLeaseTtlMs', 'power.inhibitMode', 'power.inhibitWhileWorking', 'power.keepAwake',
   'power.maxLeaseTtlMs', 'power.mode', 'power.remoteEnabled', 'power.workInhibitMaxMinutes',
   'promptCache.enabled', 'promptCache.extended1hTtl', 'promptCache.extendedTtl',
-  'promptCache.warming.budgetAlertUsd', 'promptCache.warming.enabled', 'promptCache.warming.intervalMinutes', 'promptCache.warming.maxIdleWindowMinutes',
+  'promptCache.warming.budgetAlertUsd', 'promptCache.warming.intervalMinutes', 'promptCache.warming.maxIdleWindowMinutes',
   'providers.localEndpoints',
   'remote.relayEnabled', 'remote.relayLabel', 'remote.relayUrl', 'remote.requireStepUpForMutations', 'remote.stepUpRpId', 'remote.stepUpScope',
   'remote.trustProxy',
@@ -53,7 +54,7 @@ const KNOWN: ReadonlySet<string> = new Set([
   SPEECH_SERVERS_SETTING,
   ...Object.values(VOICE_SETTINGS),
   ...Object.values(EVENT_RETENTION_SETTING_KEYS),
-  ...[...PROGRAM_SWITCHES, ...USAGE_SWITCHES, SCHEDULES_AND_WATCHERS].map(({ key }) => key),
+  ...[...PROGRAM_SWITCHES, ...OWN_AGENT_SWITCHES, ...USAGE_SWITCHES, SCHEDULES_AND_WATCHERS].map(({ key }) => key),
   ...DRIVER_IDS.flatMap((id) => [modelSettingKey(id), effortSettingKey(id)]),
 ]);
 

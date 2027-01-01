@@ -306,23 +306,23 @@ describe('driver-native compaction, retry classification, wire SSE/tool assembly
     expect(judgeCalls).toBe(1);
   });
 
-  test('concurrent NativeAgentDriver.startSession calls for the same sessionId leak zero PromptCacheWarmers', async () => {
+  test('concurrent NativeAgentDriver.startSession calls for the same sessionId leave one keepalive', async () => {
     const driver = new NativeAgentDriver({
       tools: new ToolRegistry(),
       resolveEndpoint: () => ({ kind: 'anthropic', baseUrl: 'https://api.anthropic.com', apiKey: 'test-key' }),
       dnsLookupFn: publicDns,
     });
-    const warmers = (driver as unknown as { readonly activeWarmers: Set<unknown> }).activeWarmers;
+    const { keepalives } = driver as unknown as { readonly keepalives: Set<unknown> };
     const sessions = await Promise.all([
       driver.startSession({ sessionId: 'same-id', cwd: '/tmp/ws', model: 'anthropic/claude-sonnet-4-6' }),
       driver.startSession({ sessionId: 'same-id', cwd: '/tmp/ws', model: 'anthropic/claude-sonnet-4-6' }),
       driver.startSession({ sessionId: 'same-id', cwd: '/tmp/ws', model: 'anthropic/claude-sonnet-4-6' }),
     ]);
-    expect(warmers.size).toBe(1);
+    expect(keepalives.size).toBe(1);
     for (const s of sessions) {
       await s.stop();
     }
-    expect(warmers.size).toBe(0);
+    expect(keepalives.size).toBe(0);
     driver.dispose();
   });
 

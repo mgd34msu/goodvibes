@@ -521,8 +521,9 @@ async function askAnthropic(
   retryOpts: { readonly maxRetries: number; readonly baseDelayMs: number; readonly canRetry?: (() => boolean) | undefined } = { maxRetries: 2, baseDelayMs: 250 },
   cacheOpts?: {
     readonly config?: CacheStrategyConfig | undefined;
-    readonly recentCacheHitRate?: number | undefined;
     readonly noCacheWrite?: boolean | undefined;
+    /** Claude is only to read the request, so that it goes on keeping it, and writes no answer. */
+    readonly isOnlyRead?: boolean | undefined;
     readonly providerId?: string | undefined;
     readonly maxTokensOverride?: number | undefined;
     readonly customProviderIds?: ReadonlySet<string> | undefined;
@@ -589,9 +590,7 @@ async function askAnthropic(
       provider: anthropicProvider,
       systemPromptTokens: Math.ceil(systemText.length / 4),
       toolTokens: Math.ceil(JSON.stringify(toolPayload).length / 4),
-      conversationTurns: wireMessages.filter((m) => m.role === 'user').length,
       conversationTokens: Math.ceil(JSON.stringify(wireMessages).length / 4),
-      recentCacheHitRate: cacheOpts?.recentCacheHitRate,
       noCacheWrite: cacheOpts?.noCacheWrite,
     },
     cacheOpts?.config,
@@ -611,10 +610,13 @@ async function askAnthropic(
     mergeAnthropicBetaHeader(headers, 'interleaved-thinking-2025-05-14');
   }
 
+  const isOnlyRead = cacheOpts?.isOnlyRead === true;
+  // With a budget for its thinking Claude can't be asked for no answer. It is left as soon as it has read the request.
+  const isWithoutAnswer = isOnlyRead && thinkingBudget === 0;
   const bodyObj: Record<string, unknown> = {
     model: modelName,
-    max_tokens: maxTokens,
-    stream: true,
+    max_tokens: isWithoutAnswer ? 0 : maxTokens,
+    ...(isWithoutAnswer ? {} : { stream: true }),
     ...(placement.body.system ? { system: placement.body.system } : {}),
     messages: placement.body.messages,
     ...(placement.body.tools && placement.body.tools.length > 0 ? { tools: placement.body.tools } : {}),
@@ -881,6 +883,7 @@ async function askAnthropic(
         refusedFor = nonEmptyString(asRecord(details)?.['category']) ?? refusedFor;
       };
       let sawMessageStop = false;
+      let isRead = false;
       const usage = (): NonNullable<ParsedLlmResponse['usage']> => ({
         inputTokens: inputTokens + cacheReadTokens + cacheWriteTokens,
         outputTokens,
@@ -948,6 +951,7 @@ async function askAnthropic(
         const deltaRec = asRecord(ev.delta);
         if (ev.type === 'message_start' && msgRec) {
           applyAnthropicUsage(msgRec['usage'], false);
+          isRead = true;
         } else if (ev.type === 'message_delta') {
           applyAnthropicUsage(ev.usage, true);
           const stopReason = nonEmptyString(deltaRec?.['stop_reason']);
@@ -1068,7 +1072,8 @@ async function askAnthropic(
       const isWhole = (): boolean => finishReason !== undefined && !callsTools();
       const classified = await classifyResponseStream(resp);
       if (classified.kind === 'sse' && classified.stream) {
-        await readSseLines(classified.stream, handleAnthropicEvent, { isFinished: () => sawMessageStop, isWhole });
+        await readSseLines(classified.stream, handleAnthropicEvent, { isFinished: () => sawMessageStop || (isOnlyRead && isRead), isWhole });
+        if (isOnlyRead && isRead) return { text: '', toolCalls: [], usage: usage() };
         if (!sawMessageStop && finishReason === undefined && !await isWholeWithoutEnd(endpoint, { text, hasCalls: callsTools() })) throw brokenOffAnswer(endpoint);
         for (const remaining of activeBlocks.values()) finalizeBlock(remaining);
         activeBlocks.clear();
@@ -1156,6 +1161,7 @@ async function askAnthropic(
         }
         if (json.usage) applyAnthropicUsage(json.usage, false);
       }
+      if (isOnlyRead) return { text: '', toolCalls: [], usage: usage() };
 
       const bound = (): ThinkingBlockRecord[] => bindThinking(
         (whole ?? readRequest(systemText, toolPayload, wireMessages, thinking)).prefix,

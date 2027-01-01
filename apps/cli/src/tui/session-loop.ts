@@ -32,6 +32,7 @@ import {
   modelSettingKey,
   PERMISSION_MODES,
   permissionModeToAutonomyLevel,
+  OWN_AGENT_SWITCHES,
   PROGRAM_SWITCHES,
   REASONING_CHOICES,
   SCHEDULES_AND_WATCHERS,
@@ -1350,7 +1351,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         tui.client.call<DecisionModelState>('autonomy.get', {}).catch(() => null),
         tui.client.call<{ providers?: Array<{ id: string; configured: boolean }> }>('providers.list', { waitForPlugins: false }).catch(() => null),
         mayCall(rights, 'mcp.servers.list') ? ask('open:mcp', tui.client.call<{ servers?: Array<unknown> }>('mcp.servers.list', {})) : undefined,
-        Promise.all([...PROGRAM_SWITCHES, ...USAGE_SWITCHES].map(async (option): Promise<SettingsModalEntry> => ({
+        Promise.all([...PROGRAM_SWITCHES, ...OWN_AGENT_SWITCHES, ...USAGE_SWITCHES].map(async (option): Promise<SettingsModalEntry> => ({
           id: `toggle:${option.key}`,
           category: 'Models',
           label: USAGE_SWITCHES.includes(option) ? `Usage History: ${option.label}` : option.label,

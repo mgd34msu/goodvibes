@@ -23,7 +23,6 @@ import {
   computeStablePromptCacheKey,
   computeUsageCostUsd as costBy,
   ContextWindowRegistry as Registry,
-  DEFAULT_PROMPT_CACHE_WARMING_SETTINGS,
   defaultResolveEndpoint,
   distillConversation,
   encodeSafePathSegment,
@@ -41,14 +40,12 @@ import {
   NativeAgentDriver as Driver,
   normalizeGitHubDomain,
   normalizeHealthProviderKey,
-  normalizePromptCacheWarmingSettings,
   NothingToCompactError,
   OpenAiCodexAuthManager,
   parseProviderModel,
   parseRetryAfterMs,
   planToolBatch,
   pollCopilotDeviceAuth,
-  PromptCacheWarmer,
   ProviderHealthTracker,
   ProviderHttpError,
   qualifyDiscoveredModelId,
@@ -307,23 +304,19 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     }
   });
 
-  test('Prompt caching strategy, Anthropic BP1/BP2/BP3 (skipping thinking blocks), Gemini explicit cache & EV warmer', async () => {
+  test('Prompt caching strategy, marks for Claude (never on thinking) and Gemini explicit cache', async () => {
     const strat = resolveCacheStrategy(
       {
         provider: 'anthropic',
         systemPromptTokens: 2_000,
         toolTokens: 1_500,
-        conversationTurns: 4,
         conversationTokens: 4_000,
-        recentCacheHitRate: 0.2,
       },
       { stableTtl: '1h' },
     );
     expect(strat.breakpoints.map((b) => b.target)).toEqual([
       'system_and_tools',
-      'conversation_prefix',
-      'last_tool_result',
-      'dynamic',
+      'conversation',
     ]);
     expect(strat.breakpoints[0]?.ttl).toBe('1h');
 
@@ -338,33 +331,27 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       messages: [
         { role: 'user', content: [{ type: 'tool_result', content: 'R'.repeat(800) }] },
         { role: 'assistant', content: [{ type: 'text', text: 'turn 1' }] },
-        { role: 'user', content: 'turn 2' },
         {
-          role: 'assistant',
+          role: 'user',
           content: [
-            { type: 'text', text: 'visible answer' },
+            { type: 'text', text: 'turn 2' },
             { type: 'thinking', thinking: 'internal thoughts' },
           ],
         },
+        { role: 'assistant', content: [{ type: 'text', text: 'visible answer' }] },
         { role: 'user', content: 'turn 3' },
       ],
     };
     const placed = applyAnthropicCacheBreakpoints(body, strat);
     expect(placed.needsExtendedTtlBeta).toBe(true);
-    expect(placed.appliedBreakpoints).toBe(4);
+    expect(placed.appliedBreakpoints).toBe(3);
     // Input body must NOT be mutated in place
     expect(body.system[0]?.cache_control).toBeUndefined();
     expect(placed.body.system?.[0]?.cache_control).toEqual({ type: 'ephemeral', ttl: '1h' });
-    // BP2 attached to text block, NEVER to thinking block!
-    const asstBlocks = placed.body.messages[3]!.content as Array<{ type: string; cache_control?: unknown }>;
-    expect(asstBlocks[0]?.cache_control).toEqual({ type: 'ephemeral' });
-    expect(asstBlocks[1]?.cache_control).toBeUndefined();
-    // BP3 attached to large tool_result at distance > 2 from BP2
-    const toolResBlock = (placed.body.messages[0]!.content as Array<{ cache_control?: unknown }>)[0];
-    expect(toolResBlock?.cache_control).toEqual({ type: 'ephemeral' });
-    // BP4 ('dynamic') attached to uncached midpoint message when hit rate < 30%
-    const midBlocks = placed.body.messages[1]!.content as Array<{ cache_control?: unknown }>;
-    expect(midBlocks[0]?.cache_control).toEqual({ type: 'ephemeral' });
+    // Where this request ends, and where the one before it ended; never on thinking
+    const marks = placed.body.messages.flatMap(({ content }, at) => (typeof content === 'string' ? [] : content.map((block) => [at, block.type, block.cache_control] as const)))
+      .filter(([, , mark]) => mark !== undefined);
+    expect(marks).toEqual([[2, 'text', { type: 'ephemeral' }], [4, 'text', { type: 'ephemeral' }]]);
 
     // Stable OpenAI key & CacheHitTracker
     expect(computeStablePromptCacheKey('openai', 'gpt-5', 'sys')).toBe(computeStablePromptCacheKey('OPENAI', 'gpt-5', 'sys'));
@@ -392,40 +379,11 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     await geminiMgr.dispose('https://generativelanguage.googleapis.com/v1beta', 'k', geminiFetch);
     expect(deleted.length).toBe(1);
 
-    // PromptCacheWarmer EV, budget, miss-streak & idle guards
-    let now = 1_700_000_000_000;
-    let savings = 0.02;
-    let spend = 0;
-    let hitNext = false;
-    const warmer = new PromptCacheWarmer({
-      settings: { enabled: true, maxIdleWindowMinutes: 10, intervalMinutes: 4 },
-      budgetAlertUsd: 1.0,
-      getEstimatedPingCostUsd: () => 0.005,
-      getEstimatedSavingsUsd: () => savings,
-      getSessionSpendUsd: () => spend,
-      ping: async () => ({ cacheHit: hitNext }),
-      now: () => now,
-    });
-    // Negative EV blocked
-    savings = 0.001;
-    expect(await warmer.tick()).toEqual({ warmed: false, reason: 'negative-ev' });
-    // Budget exceeded blocked
-    savings = 0.05;
-    spend = 0.998;
-    expect(await warmer.tick()).toEqual({ warmed: false, reason: 'budget-exceeded' });
-    // Two misses trip miss-streak-disabled
-    spend = 0;
-    expect(await warmer.tick()).toEqual({ warmed: true, cacheHit: false });
-    expect(await warmer.tick()).toEqual({ warmed: true, cacheHit: false });
-    expect(await warmer.tick()).toEqual({ warmed: false, reason: 'miss-streak-disabled' });
-    // touch() resets miss streak; idle window expiry blocks
-    warmer.touch();
-    hitNext = true;
-    expect(await warmer.tick()).toEqual({ warmed: true, cacheHit: true });
-    now += 11 * 60_000;
-    expect(await warmer.tick()).toEqual({ warmed: false, reason: 'idle-window-expired' });
-    warmer.dispose();
-    expect(await warmer.tick()).toEqual({ warmed: false, reason: 'disposed' });
+    // Gemini 4 takes none that is made by hand
+    for (let i = 0; i < 2; i += 1) {
+      expect(await geminiMgr.resolveOrCreate({ baseUrl: 'https://generativelanguage.googleapis.com/v1beta', apiKey: 'k', model: 'gemini-4-pro', systemPrompt: bigSystem, fetchImpl: geminiFetch })).toBeUndefined();
+    }
+    expect(createCalls).toBe(1);
   });
 
   test('Cloud & subscription auth: AWS SigV4 + Bedrock listing, Google ADC/Vertex, Codex OAuth auto-refresh & Copilot multi-domain', async () => {
@@ -1744,37 +1702,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     expect(await create5).toBeUndefined();
     expect(deletedResources).toEqual(['cachedContents/res_1', 'cachedContents/res_5']);
     expect(cancelledDeleteBodies).toBe(2);
-
-    // 5. P3-1: PromptCacheWarmer pause() / updateSettings({ enabled: false }) / dispose() during in-flight ping
-    let releasePausePing!: () => void;
-    const pausePingGate = new Promise<void>((r) => { releasePausePing = r; });
-    const warmer1 = new PromptCacheWarmer({
-      settings: { enabled: true },
-      ping: async () => {
-        await pausePingGate;
-        return { cacheHit: true };
-      },
-    });
-    const tickPause = warmer1.tick();
-    warmer1.pause();
-    releasePausePing();
-    expect(await tickPause).toEqual({ warmed: false, reason: 'paused' });
-    warmer1.dispose();
-
-    let releaseDisablePing!: () => void;
-    const disablePingGate = new Promise<void>((r) => { releaseDisablePing = r; });
-    const warmer2 = new PromptCacheWarmer({
-      settings: { enabled: true },
-      ping: async () => {
-        await disablePingGate;
-        return { cacheHit: true };
-      },
-    });
-    const tickDisable = warmer2.tick();
-    warmer2.updateSettings({ enabled: false });
-    releaseDisablePing();
-    expect(await tickDisable).toEqual({ warmed: false, reason: 'disabled' });
-    warmer2.dispose();
   });
 
   test('Round-2 proofs: Bedrock EventStream binary frames + anthropic_beta body, redacted SSE/JSON errors, post-compaction completion & turn-loop invariants', async () => {
@@ -2746,48 +2673,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     expect(bigToolOut.tokensAfter).toBeLessThan(bigToolOut.tokensBefore);
     const assistantAfter = bigToolOut.messages.find((m) => m.role === 'assistant');
     expect(assistantAfter?.toolCalls?.[0]?.arguments).toBe('{}');
-
-    // 8d. P3: cacheWarmer?.touch() is guarded by !localAbort.signal.aborted after semantic completion review catch
-    const abortAc = new AbortController();
-    const abortingJudgment = {
-      ask: async () => {
-        abortAc.abort();
-        const e = new Error('The operation was aborted.');
-        e.name = 'AbortError';
-        throw e;
-      },
-    } as unknown as JudgmentPort;
-    const warmGuardDriver = new NativeAgentDriver({
-      tools: new ToolRegistry(),
-      maxRetries: 0,
-      dnsLookupFn: publicDns,
-      judgmentPort: abortingJudgment,
-      promptCacheWarming: { enabled: true, intervalMinutes: 4, maxIdleWindowMinutes: 15 },
-      resolveEndpoint: () => ({ kind: 'anthropic', baseUrl: 'https://api.anthropic.com', apiKey: 'ant-warm' }),
-      fetchImpl: async () => Response.json({
-        stop_reason: 'end_turn',
-        content: [{ type: 'text', text: 'streamed reply' }],
-        usage: { input_tokens: 2000, output_tokens: 10 },
-      }),
-    });
-    const warmGuardSess = await warmGuardDriver.startSession({
-      sessionId: 's-warm-abort',
-      cwd: '/tmp',
-      model: 'anthropic/claude-sonnet-4',
-      systemPrompt: 'S'.repeat(6000),
-    });
-    const warmGuardRes = await warmGuardSess.sendTurn(
-      'finish task',
-      { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
-      abortAc.signal,
-    );
-    expect(warmGuardRes.cancelled).toBe(true);
-    const activeWarmers = [...(warmGuardDriver as unknown as { activeWarmers: Set<PromptCacheWarmer> }).activeWarmers];
-    expect(activeWarmers.length).toBe(1);
-    // Because sendTurn paused the warmer on entry and MUST NOT call touch() after abort, tick() reports 'paused'!
-    expect(await activeWarmers[0]!.tick()).toEqual({ warmed: false, reason: 'paused' });
-    await warmGuardSess.stop();
-    warmGuardDriver.dispose();
   });
 
   test('Round-4 proofs: reactive target window, colon/Bedrock routing, compaction bookmark safety, custom resolveEndpoint isolation, Vertex/Codex auth, output caps, adapter parity & health/domain', async () => {
@@ -6906,195 +6791,10 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       await reactiveOkSess.stop();
       reactiveOkDriver.dispose();
     }
-
-    // ---------------------------------------------------------------------
-    // 6. [P3-2] normalizePromptCacheWarmingSettings Number.isFinite guard
-    // ---------------------------------------------------------------------
-    {
-      const fromNaN = normalizePromptCacheWarmingSettings({
-        enabled: true,
-        maxIdleWindowMinutes: Number.NaN,
-        intervalMinutes: Number.NaN,
-      });
-      expect(fromNaN).toEqual({
-        enabled: true,
-        maxIdleWindowMinutes: DEFAULT_PROMPT_CACHE_WARMING_SETTINGS.maxIdleWindowMinutes,
-        intervalMinutes: DEFAULT_PROMPT_CACHE_WARMING_SETTINGS.intervalMinutes,
-      });
-
-      const fromPosInf = normalizePromptCacheWarmingSettings({
-        enabled: true,
-        maxIdleWindowMinutes: Number.POSITIVE_INFINITY,
-        intervalMinutes: Number.POSITIVE_INFINITY,
-      });
-      expect(fromPosInf).toEqual({
-        enabled: true,
-        maxIdleWindowMinutes: DEFAULT_PROMPT_CACHE_WARMING_SETTINGS.maxIdleWindowMinutes,
-        intervalMinutes: DEFAULT_PROMPT_CACHE_WARMING_SETTINGS.intervalMinutes,
-      });
-
-      const fromNegInf = normalizePromptCacheWarmingSettings({
-        enabled: false,
-        maxIdleWindowMinutes: Number.NEGATIVE_INFINITY,
-        intervalMinutes: Number.NEGATIVE_INFINITY,
-      });
-      expect(fromNegInf).toEqual({
-        enabled: false,
-        maxIdleWindowMinutes: DEFAULT_PROMPT_CACHE_WARMING_SETTINGS.maxIdleWindowMinutes,
-        intervalMinutes: DEFAULT_PROMPT_CACHE_WARMING_SETTINGS.intervalMinutes,
-      });
-
-      // Valid finite bounds still clamp properly (ceiling 30, floor 1, interval <= maxIdle)
-      expect(normalizePromptCacheWarmingSettings({ enabled: true, maxIdleWindowMinutes: 999, intervalMinutes: 25 })).toEqual({
-        enabled: true,
-        maxIdleWindowMinutes: 30,
-        intervalMinutes: 15,
-      });
-      expect(normalizePromptCacheWarmingSettings({ enabled: true, maxIdleWindowMinutes: 3, intervalMinutes: 10 })).toEqual({
-        enabled: true,
-        maxIdleWindowMinutes: 3,
-        intervalMinutes: 3,
-      });
-
-      // Sibling PromptCacheWarmer constructor guard with NaN/Infinity options: idle ceiling still enforced at default 15 min
-      let fakeNow = 1_700_000_000_000;
-      const warmer = new PromptCacheWarmer({
-        settings: { enabled: true, maxIdleWindowMinutes: Number.NaN, intervalMinutes: Number.POSITIVE_INFINITY },
-        maxMissStreak: Number.NaN,
-        minExpectedValueRatio: Number.POSITIVE_INFINITY,
-        minCacheableTokens: Number.NEGATIVE_INFINITY,
-        getCacheableTokens: () => 2_048,
-        getEstimatedPingCostUsd: () => 0.005,
-        getEstimatedSavingsUsd: () => 0.02,
-        now: () => fakeNow,
-        ping: async () => ({ cacheHit: true }),
-      });
-      fakeNow += 5 * 60_000;
-      expect(await warmer.tick()).toEqual({ warmed: true, cacheHit: true });
-      fakeNow += 11 * 60_000; // 16 min total > 15 min default maxIdleWindowMinutes
-      expect(await warmer.tick()).toEqual({ warmed: false, reason: 'idle-window-expired' });
-      warmer.dispose();
-    }
   });
 
-  test('warmer post-await race, Gemini cache scoping + 403 retry, Anthropic delta zero-clobber, ADC env HOME, and unauthenticated Copilot discovery', async () => {
+  test('Gemini cache scoping + 403 retry, Anthropic delta zero-clobber, ADC env HOME, and unauthenticated Copilot discovery', async () => {
     const publicDns = async () => [{ address: '93.184.216.34' }];
-
-    // ---------------------------------------------------------------------
-    // Finding 1 [P1]: PromptCacheWarmer.ping post-await race & null-deref
-    // ---------------------------------------------------------------------
-    {
-      let dnsCalls = 0;
-      let releaseWarmDns!: () => void;
-      let warmDnsStarted!: () => void;
-      const warmDnsGate = new Promise<void>((r) => { releaseWarmDns = r; });
-      const warmDnsStartedPromise = new Promise<void>((r) => { warmDnsStarted = r; });
-      let fetchCalls = 0;
-
-      const raceDriver = new NativeAgentDriver({
-        tools: new ToolRegistry(),
-        maxRetries: 0,
-        dnsLookupFn: async () => {
-          dnsCalls += 1;
-          if (dnsCalls === 2) {
-            warmDnsStarted();
-            await warmDnsGate;
-            throw new Error('transient dns failure during warm');
-          }
-          return [{ address: '93.184.216.34' }];
-        },
-        promptCacheWarming: { enabled: true, intervalMinutes: 4, maxIdleWindowMinutes: 15 },
-        resolveEndpoint: () => ({ kind: 'anthropic', baseUrl: 'https://api.anthropic.com', apiKey: 'ant-warm-r15' }),
-        fetchImpl: async () => {
-          fetchCalls += 1;
-          return Response.json({
-            stop_reason: 'end_turn',
-            content: [{ type: 'text', text: 'turn-1-ok' }],
-            usage: { input_tokens: 2_000, output_tokens: 10 },
-          });
-        },
-      });
-      const sess = await raceDriver.startSession({
-        sessionId: 's-r15-warm-race',
-        cwd: '/tmp',
-        model: 'anthropic/claude-sonnet-4',
-        systemPrompt: 'S'.repeat(6_000),
-      });
-      await sess.sendTurn(
-        'hello',
-        { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
-        new AbortController().signal,
-      );
-      expect(fetchCalls).toBe(1);
-      const warmers = [...(raceDriver as unknown as { activeWarmers: Set<PromptCacheWarmer> }).activeWarmers];
-      expect(warmers.length).toBe(1);
-
-      // Start warming tick -> pauses inside resolveLiveEndpoint() DNS lookup (call #2)
-      const tickPromise = warmers[0]!.tick();
-      await warmDnsStartedPromise;
-      // Switch model while resolveLiveEndpoint is awaited -> sets lastWarmEndpoint = null!
-      await sess.setModel!('anthropic/claude-opus-4');
-      releaseWarmDns();
-
-      // Must NOT throw TypeError on null lastWarmEndpoint, and must NOT send an Anthropic ping fetch!
-      const tickRes = await tickPromise;
-      expect(tickRes).toEqual({ warmed: false, reason: 'paused' });
-      expect(fetchCalls).toBe(1);
-
-      // Race B: session closes / turn starts during resolveLiveEndpoint while resolveLiveEndpoint succeeds
-      let dnsCallsB = 0;
-      let releaseWarmDnsB!: () => void;
-      let warmDnsStartedB!: () => void;
-      const warmDnsGateB = new Promise<void>((r) => { releaseWarmDnsB = r; });
-      const warmDnsStartedPromiseB = new Promise<void>((r) => { warmDnsStartedB = r; });
-      let fetchCallsB = 0;
-
-      const raceDriverB = new NativeAgentDriver({
-        tools: new ToolRegistry(),
-        maxRetries: 0,
-        dnsLookupFn: async () => {
-          dnsCallsB += 1;
-          if (dnsCallsB === 2) {
-            warmDnsStartedB();
-            await warmDnsGateB;
-          }
-          return [{ address: '93.184.216.34' }];
-        },
-        promptCacheWarming: { enabled: true, intervalMinutes: 4, maxIdleWindowMinutes: 15 },
-        resolveEndpoint: () => ({ kind: 'anthropic', baseUrl: 'https://api.anthropic.com', apiKey: 'ant-warm-r15-b' }),
-        fetchImpl: async () => {
-          fetchCallsB += 1;
-          return Response.json({
-            stop_reason: 'end_turn',
-            content: [{ type: 'text', text: 'turn-b-ok' }],
-            usage: { input_tokens: 2_000, output_tokens: 10 },
-          });
-        },
-      });
-      const sessB = await raceDriverB.startSession({
-        sessionId: 's-r15-warm-race-b',
-        cwd: '/tmp',
-        model: 'anthropic/claude-sonnet-4',
-        systemPrompt: 'S'.repeat(6_000),
-      });
-      await sessB.sendTurn(
-        'hello b',
-        { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
-        new AbortController().signal,
-      );
-      expect(fetchCallsB).toBe(1);
-      const warmersB = [...(raceDriverB as unknown as { activeWarmers: Set<PromptCacheWarmer> }).activeWarmers];
-      const tickPromiseB = warmersB[0]!.tick();
-      await warmDnsStartedPromiseB;
-      await sessB.stop();
-      releaseWarmDnsB();
-      await tickPromiseB;
-      expect(fetchCallsB).toBe(1);
-
-      await sess.stop();
-      raceDriver.dispose();
-      raceDriverB.dispose();
-    }
 
     // ---------------------------------------------------------------------
     // Finding 2 [P1]: GeminiExplicitCacheManager baseUrl+apiKey scoping AND callGemini HTTP 403 invalidation/retry

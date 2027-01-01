@@ -48,6 +48,8 @@ export interface ResponsesOptions extends OpenAiOptions {
   readonly isWithoutThinking?: boolean | undefined;
   /** The provider refused it. Without it the same request is taken. */
   readonly onThinkingRefused?: (() => void) | undefined;
+  /** The model is only to read the request, so that its provider goes on keeping it, and writes no answer. */
+  readonly isOnlyRead?: boolean | undefined;
 }
 
 /** The conversation as `/responses` takes it, without the instructions. */
@@ -90,7 +92,7 @@ function inputOf(messages: readonly WireMessage[], from: string, isWithoutThinki
 }
 
 /** What a request does without where a server doesn't know it. */
-const OPTIONAL_FIELDS = ['include', 'parallel_tool_calls', 'prompt_cache_key'] as const;
+const OPTIONAL_FIELDS = ['include', 'parallel_tool_calls', 'prompt_cache_key', 'prompt_cache_options'] as const;
 /** What a model of an address didn't take, so that the next request leaves it out at once. */
 const REFUSED = new Set<string>();
 
@@ -144,6 +146,7 @@ export async function callOpenAiResponses(
     include: ['reasoning.encrypted_content'],
     parallel_tool_calls: true,
     ...(!options.noCacheWrite && cacheKey ? { prompt_cache_key: cacheKey } : {}),
+    ...(options.isOnlyRead ? { prompt_cache_options: { prewarm: true } } : {}),
     ...(tools.length > 0
       ? {
           tools: tools.map((t) => ({
@@ -379,6 +382,8 @@ export async function callOpenAiResponses(
       let thinkingTokens: number | undefined;
       let finishReason: string | undefined;
       let sawTerminalResponse = false;
+      /** A server that doesn't know how to only read a request begins to answer it. */
+      let hasBegun = false;
       const usage = (): NonNullable<ParsedLlmResponse['usage']> => ({
         inputTokens,
         outputTokens,
@@ -444,6 +449,7 @@ export async function callOpenAiResponses(
             });
             throw saidError(endpoint, rawErr ?? { code: ev.code, message: ev.message }, { statusCode: status, errorCode: code, secrets: allSecrets });
           }
+          hasBegun ||= ev.type === 'response.output_item.added';
           const deltaStr = nonEmptyString(ev.delta);
           const itemIdStr = nonEmptyString(ev.item_id);
           const itemRec = asRecord(ev.item);
@@ -617,7 +623,11 @@ export async function callOpenAiResponses(
               }
             }
           }
-        }, { isWhole: () => sawTerminalResponse && fnAccum.size === 0 });
+        }, {
+          isWhole: () => sawTerminalResponse && fnAccum.size === 0,
+          ...(options.isOnlyRead ? { isFinished: () => hasBegun || sawTerminalResponse } : {}),
+        });
+        if (options.isOnlyRead && hasBegun) return { text: '', toolCalls: [], usage: usage() };
         if (!sawTerminalResponse) throw brokenOffAnswer(endpoint);
         for (const acc of fnAccum.values()) {
           let args: Record<string, unknown> = {};
@@ -718,6 +728,7 @@ export async function callOpenAiResponses(
         }
       }
 
+      if (options.isOnlyRead) return { text: '', toolCalls: [], usage: usage() };
       const answer = { text, toolCalls: deduplicateToolCallIds(toolCalls) };
       const inOrder = [...output].sort(([a], [b]) => a - b).map(([, item]) => item);
       const thinkingBlocks = finishReason ? [] : keptOutput(inOrder, answer, endpoint.baseUrl);

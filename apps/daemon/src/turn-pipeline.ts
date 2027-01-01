@@ -2023,6 +2023,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             const startSessionPromise = driver.startSession({
               sessionId: ctx.session.id,
               cwd,
+              isGoneOnWith: () => !ctx.session.agent && !isUnattended(ctx.session.id),
+              onUsageOutsideTurn: (usage) => {
+                const model = usage.model ?? activeDriverSessions.get(ctx.session.id)?.model ?? effectiveModel ?? driver.id;
+                bookUsage(ctx.session.id, driver.id, model, usage);
+              },
               ...(resume ? { resumeSessionId: resume.sessionId } : {}),
               ...(resume?.totalCostUsd !== undefined ? { resumeTotalCostUsd: resume.totalCostUsd } : {}),
               ...(resume?.turns ? { resumeTurns: resume.turns } : {}),
@@ -2056,10 +2061,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                       });
                     },
                     onOwnTurn: (turn) => ownTurns.begin(ctx.session.id, driver.id, turn),
-                    onUsageOutsideTurn: (usage) => {
-                      const model = usage.model ?? activeDriverSessions.get(ctx.session.id)?.model ?? effectiveModel ?? driver.id;
-                      bookUsage(ctx.session.id, driver.id, model, usage);
-                    },
                     onShellCommand: ({ folder = '.', ran, ...command }) => {
                       const from = resolve(cwd, folder);
                       watchPushes({

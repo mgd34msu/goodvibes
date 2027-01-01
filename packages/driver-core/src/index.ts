@@ -449,6 +449,8 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly onProgramGone?: (() => void) | undefined;
   /** Asks for a turn nobody typed a message for. The program has asked for no other that still waits. */
   readonly onOwnTurn?: ((turn: DriverOwnTurn) => void) | undefined;
+  /** Whether the chat goes on after the reply that has just ended. GoodVibes' own agent keeps only such a one at its provider. */
+  readonly isGoneOnWith?: (() => boolean) | undefined;
   /** What the program has used for work that is not shown in any turn. */
   readonly onUsageOutsideTurn?: ((usage: DriverTurnUsage) => void) | undefined;
   /** Told when a command has ended that the program or a helper of it ran, in a turn or after it. */

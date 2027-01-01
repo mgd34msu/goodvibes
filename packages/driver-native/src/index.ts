@@ -81,11 +81,9 @@ import {
   computeToolLoadoutDelta,
   formatToolLoadoutDeltaNotice,
   GeminiExplicitCacheManager,
-  PromptCacheWarmer,
   type CacheStrategyConfig,
-  type PromptCacheWarmingSettings,
-  type PromptCacheWarmerUpdate,
 } from './prompt-cache.ts';
+import { CacheKeepalive, keepingOf, type KeepaliveSettings, type KeptRequest } from './cache-keepalive.ts';
 import {
   abortableSleep,
   CONTEXT_REFUSAL_STATUSES,
@@ -208,6 +206,7 @@ export * from './listed-thinking.ts';
 export * from './cloud-auth.ts';
 export * from './compaction.ts';
 export * from './routing-batteries.ts';
+export type { KeepaliveSettings } from './cache-keepalive.ts';
 export * from './prompt-cache.ts';
 export * from './retry.ts';
 export * from './tool-batch.ts';
@@ -284,7 +283,6 @@ interface FromSession {
   readonly turnOneCompleted: boolean;
   readonly pinnedWireTools: readonly CoreToolDefinition[] | undefined;
   readonly lastToolNames: readonly string[];
-  readonly sessionCacheHits: CacheHitTracker;
   readonly contextEdits: readonly ContextEditEntry[];
   readonly lastAnswering: string | undefined;
   readonly answeredFor: { readonly chosen: string | undefined; readonly models: ReadonlySet<string> };
@@ -311,7 +309,6 @@ export interface NativeDriverOptions extends KeySources {
   readonly fetchImpl?: FetchLike | undefined;
   /** Optional DNS lookup override (for offline unit tests; never inferred from custom fetchImpl). */
   readonly dnsLookupFn?: DnsLookupFn | undefined;
-  readonly promptCacheWarmingBudgetAlertUsd?: number | undefined;
   /** Maximum tool-call rounds per turn (`0` = unlimited, `1..1000`, default `200`), or live getter. */
   readonly maxToolRounds?: number | (() => number | undefined) | undefined;
   readonly maxParallelToolCalls?: number | undefined;
@@ -326,7 +323,8 @@ export interface NativeDriverOptions extends KeySources {
   /** What the user says models cost. */
   readonly ownPrices?: (() => readonly OwnPrice[]) | undefined;
   readonly cacheConfig?: CacheStrategyConfig | undefined;
-  readonly promptCacheWarming?: Partial<PromptCacheWarmingSettings> | undefined;
+  /** Whether, and for how long, a conversation is kept at its provider while nothing is sent; for as long as it pays when left out. */
+  readonly cacheKeepalive?: (() => KeepaliveSettings) | undefined;
   /**
    * When enabled (default `true`), pin the turn-1 tool-definition prefix once turn 1 completes
    * and emit deterministic append-only `[Tool Loadout Update]` deltas when tools are added or
@@ -422,6 +420,11 @@ const isInLine = (text: string): boolean => /[^\n\t ][\t ]*$/.test(text);
 const tokensOfTools = (tools: readonly CoreToolDefinition[]): number =>
   estimateTextTokens(JSON.stringify(tools.map((t) => [t.name, t.description, getToolJsonSchema(t)])));
 
+/** What a request used, apart by what it is charged as. */
+function billedParts({ inputTokens, outputTokens, cacheReadTokens = 0, cacheWriteTokens = 0, cacheWriteLongTokens }: NonNullable<ParsedLlmResponse['usage']>) {
+  return { inputTokens: Math.max(0, inputTokens - cacheReadTokens - cacheWriteTokens), outputTokens, cacheReadTokens, cacheWriteTokens, cacheWriteLongTokens };
+}
+
 /** What a conversation always leaves of a model's window for the answer. */
 const shortestAnswerRoom = (window: number): number => Math.min(4_096, Math.floor(window / 8));
 
@@ -454,16 +457,13 @@ export class NativeAgentDriver implements AgentDriver {
   private readonly vertexAuth: GoogleVertexAuthManager;
   private readonly codexAuth: OpenAiCodexAuthManager;
   private readonly copilotAuth: GitHubCopilotSessionManager;
-  private readonly activeWarmers = new Set<PromptCacheWarmer>();
+  private readonly keepalives = new Set<CacheKeepalive>();
   private readonly activeSessions = new Map<string, NativeDriverSession>();
-  private promptCacheWarmingOverrides: Partial<PromptCacheWarmingSettings> = {};
-  private promptCacheWarmingBudgetAlertUsd: number | undefined;
 
   constructor(private readonly options: NativeDriverOptions) {
     this.providerHealth = new ProviderHealthTracker({
       secretValuesProvider: () => this.getEffectiveSecretValues(),
     });
-    this.promptCacheWarmingBudgetAlertUsd = options.promptCacheWarmingBudgetAlertUsd;
     this.geminiCache = new GeminiExplicitCacheManager({
       ...(options.dnsLookupFn ? { dnsLookupFn: options.dnsLookupFn } : {}),
     });
@@ -504,17 +504,13 @@ export class NativeAgentDriver implements AgentDriver {
     });
   }
 
-  /** Dispose active sessions and background timers (cache warmers, remote Gemini explicit caches). */
+  /** Dispose active sessions and remote Gemini explicit caches. */
   dispose(): void {
     const sessions = [...this.activeSessions.values()];
     this.activeSessions.clear();
     for (const s of sessions) {
       void s.stop().catch(() => {});
     }
-    for (const warmer of this.activeWarmers) {
-      warmer.dispose();
-    }
-    this.activeWarmers.clear();
     this.modelCatalog.dispose();
     void this.geminiCache.dispose().catch(() => {});
   }
@@ -551,8 +547,6 @@ export class NativeAgentDriver implements AgentDriver {
     };
   }
 
-  getActiveCacheWarmers(): readonly PromptCacheWarmer[] { return [...this.activeWarmers]; }
-
   private getEffectiveSecretValues(): readonly string[] {
     return this.options.secretValuesProvider?.() ?? [];
   }
@@ -576,37 +570,14 @@ export class NativeAgentDriver implements AgentDriver {
     return true;
   }
 
-  private getEffectivePromptCacheWarming(): Partial<PromptCacheWarmingSettings> {
-    return {
-      ...(this.options.promptCacheWarming ?? {}),
-      ...this.promptCacheWarmingOverrides,
-    };
+  private keepaliveSettings(): KeepaliveSettings {
+    if (this.options.cacheConfig?.enabled === false) return { isOn: false };
+    return this.options.cacheKeepalive?.() ?? { isOn: true };
   }
 
-  /**
-   * Live-update prompt-cache warming settings (including `enabled`, `intervalMinutes`,
-   * `maxIdleWindowMinutes`, and `budgetAlertUsd`) across all existing live sessions AND
-   * future sessions without requiring session recreation or daemon restart.
-   */
-  updatePromptCacheSettings(next: PromptCacheWarmerUpdate): void {
-    if (next.enabled !== undefined) {
-      this.promptCacheWarmingOverrides = { ...this.promptCacheWarmingOverrides, enabled: next.enabled };
-    }
-    if (next.maxIdleWindowMinutes !== undefined) {
-      this.promptCacheWarmingOverrides = { ...this.promptCacheWarmingOverrides, maxIdleWindowMinutes: next.maxIdleWindowMinutes };
-    }
-    if (next.intervalMinutes !== undefined) {
-      this.promptCacheWarmingOverrides = { ...this.promptCacheWarmingOverrides, intervalMinutes: next.intervalMinutes };
-    }
-    if ('budgetAlertUsd' in next) {
-      this.promptCacheWarmingBudgetAlertUsd =
-        typeof next.budgetAlertUsd === 'number' && Number.isFinite(next.budgetAlertUsd) && next.budgetAlertUsd > 0
-          ? next.budgetAlertUsd
-          : undefined;
-    }
-    for (const warmer of this.activeWarmers) {
-      warmer.updateSettings(next);
-    }
+  /** The settings for it have changed. They hold for the chats that are open, too. */
+  keepaliveChanged(): void {
+    for (const keepalive of this.keepalives) keepalive.schedule();
   }
 
   private resolveJudgmentPort(): JudgmentPort | undefined {
@@ -861,11 +832,20 @@ export class NativeAgentDriver implements AgentDriver {
   /** What a request cost; `undefined` when that is not known. */
   private usageCost(model: string, usage: NonNullable<ParsedLlmResponse['usage']>, endpoint: NativeProviderEndpoint): number | undefined {
     if (endpoint.localOnly) return undefined;
-    const { inputTokens, outputTokens, cacheReadTokens = 0, cacheWriteTokens = 0, cacheWriteLongTokens } = usage;
-    const cost = computeUsageCostUsd(model, {
-      inputTokens: Math.max(0, inputTokens - cacheReadTokens - cacheWriteTokens), outputTokens, cacheReadTokens, cacheWriteTokens, cacheWriteLongTokens,
-    }, this.prices());
-    return cost ?? undefined;
+    return computeUsageCostUsd(model, billedParts(usage), this.prices()) ?? undefined;
+  }
+
+  /** Compares requests to a model by their cost: in US dollars, or in tokens of input where nobody knows a price. */
+  private costScale(model: string): (usage: NonNullable<ParsedLlmResponse['usage']>) => number {
+    const { provider, bareModel } = parseProviderModel(model, this.getCustomProviderIds());
+    // A subscription counts them in the same proportion.
+    const priced = provider === 'openai-codex' ? `openai/${bareModel}` : model;
+    const inDollars = (usage: NonNullable<ParsedLlmResponse['usage']>): number => computeUsageCostUsd(priced, billedParts(usage), this.prices()) ?? 0;
+    if (inDollars({ inputTokens: 1_000, outputTokens: 0, cacheReadTokens: 1_000 }) > 0) return inDollars;
+    return (usage) => {
+      const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = billedParts(usage);
+      return inputTokens + 5 * outputTokens + 0.1 * cacheReadTokens + 1.25 * cacheWriteTokens;
+    };
   }
 
   /** The models to ask for pictures, as `provider/model`, the first one first. */
@@ -1053,7 +1033,6 @@ export class NativeAgentDriver implements AgentDriver {
     let turnOneCompleted = from?.turnOneCompleted ?? false;
     let pinnedWireTools: CoreToolDefinition[] | undefined = from?.pinnedWireTools && [...from.pinnedWireTools];
     let lastToolNames: string[] = [...from?.lastToolNames ?? []];
-    const sessionCacheHits = from?.sessionCacheHits ?? new CacheHitTracker();
     let sessionSpendUsd = 0;
     const compactionManager = new CompactionManager({
       sessionId: sessionOpts.sessionId,
@@ -1064,99 +1043,121 @@ export class NativeAgentDriver implements AgentDriver {
     const trackedReadFiles = new Set<string>(cumulativeTracked.read);
     const trackedModifiedFiles = new Set<string>(cumulativeTracked.modified);
 
-    let lastWarmEndpoint: { ep: NativeProviderEndpoint; model: string } | null = null;
     let lastAnswering = from?.lastAnswering;
     /** The models that answered since another one was chosen. Of those that take over for it, each is new only once. */
     const answeredFor = { chosen: from?.answeredFor.chosen, models: new Set<string>(from?.answeredFor.models) };
     /** What was said about thinking levels. It holds for every answer, and is said with the first. */
     const saidOfLevels = new Set<string>();
-    // Always instantiate the lightweight PromptCacheWarmer (allocates zero timers when `enabled: false`)
-    // so toggling `promptCache.warming.enabled` from false -> true or updating `budgetAlertUsd` activates
-    // live warming on already-running sessions immediately.
-    const cacheWarmer = new PromptCacheWarmer({
-      settings: this.getEffectivePromptCacheWarming(),
-      shouldWarm: () => {
-        if (this.options.cacheConfig?.enabled === false) return 'skipped';
-        if (closed || turnInFlight || currentAbort !== null) return 'in-flight';
-        if (reasoningEffort && reasoningEffort !== 'none') return 'unreplayable-thinking';
-        const projected = compactionManager.projectMessages(history);
-        if (!lastWarmEndpoint || lastWarmEndpoint.ep.kind !== 'anthropic' || !projected.some((m) => m.role !== 'system')) return 'skipped';
-        const tailMsg = projected[projected.length - 1];
-        if (tailMsg?.role === 'assistant' && tailMsg.toolCalls && tailMsg.toolCalls.length > 0) return 'skipped';
-        return null;
+    /** Sends a request in the format of its provider. */
+    const askWire = (
+      ep: NativeProviderEndpoint,
+      mdl: string,
+      messages: readonly WireMessage[],
+      tools: readonly CoreToolDefinition[],
+      cbs: ModelCallbacks,
+      signal: AbortSignal,
+      retries: { readonly maxRetries: number; readonly baseDelayMs: number; readonly canRetry?: (() => boolean) | undefined },
+      { longestAnswer, wished, noCacheWrite, isOnlyRead, onNote }: {
+        readonly longestAnswer?: number | undefined;
+        readonly wished?: WishedFields | undefined;
+        readonly noCacheWrite?: boolean | undefined;
+        /** The model writes no answer. */
+        readonly isOnlyRead?: boolean | undefined;
+        readonly onNote?: ((note: string) => void) | undefined;
       },
-      getCacheableTokens: () => compactionManager.getEffectiveTokens(history as readonly CompactableMessage[]).tokens,
-      getEstimatedPingCostUsd: () => {
-        if (!lastWarmEndpoint || lastWarmEndpoint.ep.localOnly) return 0;
-        const tokens = compactionManager.getEffectiveTokens(history as readonly CompactableMessage[]).tokens;
-        return computeUsageCostUsd(lastWarmEndpoint.model, { inputTokens: 0, outputTokens: 1, cacheReadTokens: tokens }, this.prices()) ?? 0;
-      },
-      getEstimatedSavingsUsd: () => {
-        if (!lastWarmEndpoint || lastWarmEndpoint.ep.localOnly) return 0;
-        const tokens = compactionManager.getEffectiveTokens(history as readonly CompactableMessage[]).tokens;
-        const pricingOpts = this.prices();
-        const writeCost = computeUsageCostUsd(lastWarmEndpoint.model, { inputTokens: 0, outputTokens: 0, cacheWriteTokens: tokens }, pricingOpts) ?? 0;
-        const readCost = computeUsageCostUsd(lastWarmEndpoint.model, { inputTokens: 0, outputTokens: 0, cacheReadTokens: tokens }, pricingOpts) ?? 0;
-        return Math.max(0, writeCost - readCost);
-      },
-      getSessionSpendUsd: () => sessionSpendUsd,
-      budgetAlertUsd: this.promptCacheWarmingBudgetAlertUsd,
-      ping: async (warmSignal) => {
-        if (this.options.cacheConfig?.enabled === false) return { cacheHit: false };
-        const initial = lastWarmEndpoint;
-        if (!initial) return { cacheHit: false };
-        const mdl = initial.model;
-        // Re-resolve endpoint live so short-lived Vertex/Copilot tokens stay fresh during idle warming.
-        // Fail closed (never fall back to stale `initial.ep` or post to an unauthenticated endpoint
-        // after credentials are deleted/revoked).
-        const resolvedFresh = await this.resolveLiveEndpoint(mdl, env, fetchImpl, warmSignal).catch(() => undefined);
-        const warmCustomIds = this.getCustomProviderIds();
-        const freshEp = resolvedFresh?.ep;
-        if (!freshEp || warmSignal.aborted || closed || turnInFlight || currentAbort !== null || lastWarmEndpoint !== initial) {
-          return { cacheHit: false };
-        }
-        if (!canReach(freshEp) && !resolvedFresh?.fromCustomResolver) return { cacheHit: false };
-        const ep = freshEp;
-        if (ep.kind !== 'anthropic') return { cacheHit: false };
-        lastWarmEndpoint = { ep: freshEp, model: mdl };
-        const projectedWarmHistory = withoutStopped(compactionManager.projectMessages(history), mdl);
-        if (!projectedWarmHistory.some((m) => m.role !== 'system')) return { cacheHit: false };
-        const tailMsg = projectedWarmHistory[projectedWarmHistory.length - 1];
-        if (tailMsg?.role === 'assistant' && tailMsg.toolCalls && tailMsg.toolCalls.length > 0) return { cacheHit: false };
-        const warmMessages: ConversationMessage[] = tailMsg?.role === 'assistant'
-          ? [...projectedWarmHistory, { role: 'user', content: '[cache-keepalive]', written: '' }]
-          : [...projectedWarmHistory];
-        const warmProv = parseProviderModel(mdl, warmCustomIds).provider ?? ep.kind;
-        try {
-          const lastSent = await this.modelFiles.asLastSent(fileTarget(mdl, ep, warmSignal), warmMessages, warmSignal);
-          const countWarming = (usage: ParsedLlmResponse['usage']): void => {
-            if (usage) sessionSpendUsd += this.usageCost(mdl, usage, ep) ?? 0;
+    ): Promise<ParsedLlmResponse> => {
+      const customProviderIds = this.getCustomProviderIds();
+      const provId = parseProviderModel(mdl, customProviderIds).provider ?? ep.kind;
+      const secrets = this.getEffectiveSecretValues();
+      const thinking = this.modelCatalog.thinkingOf(mdl);
+      if (ep.kind === 'anthropic') {
+        return callAnthropic(ep, mdl, messages, tools, cbs, signal, fetchImpl, reasoningEffort, retries, {
+          config: this.options.cacheConfig,
+          noCacheWrite,
+          isOnlyRead,
+          providerId: provId,
+          customProviderIds,
+          maxOutputTokens: this.modelCatalog.listedLimits(mdl)?.maxOutputTokens,
+          thinking,
+          maxTokensOverride: longestAnswer,
+          wished,
+          isWithoutThinking: isThinkingRefused,
+          onThinkingRefused,
+        }, secrets);
+      }
+      if (ep.kind === 'google') {
+        return callGemini(
+          ep, mdl, messages, tools, cbs, signal, fetchImpl, reasoningEffort, retries, noCacheWrite ? undefined : this.geminiCache,
+          secrets, customProviderIds, thinking, isOnlyRead ? { longest: 1 } : wished,
+        );
+      }
+      return callOpenAi(ep, mdl, messages, tools, cbs, signal, fetchImpl, reasoningEffort, retries, {
+        noCacheWrite,
+        isOnlyRead,
+        sessionId: sessionOpts.sessionId,
+        providerId: normalizeHealthProviderKey(provId),
+        customProviderIds,
+        longestAnswer,
+        wished,
+        thinking,
+        endpoints: this.modelCatalog.inputs.of(mdl).endpoints,
+        onNote: (note) => {
+          if (!onNote || saidOfLevels.has(note)) return;
+          saidOfLevels.add(note);
+          onNote(note);
+        },
+        isWithoutThinking: isThinkingRefused,
+        onThinkingRefused,
+      }, secrets);
+    };
+
+    const keepalive = from ? undefined : new CacheKeepalive(() => this.keepaliveSettings());
+    /** How the provider is made to go on keeping a request it has answered; undefined when that is of no use. */
+    const keptRequest = (
+      mdl: string,
+      ep: NativeProviderEndpoint,
+      messages: readonly ConversationMessage[],
+      tools: readonly CoreToolDefinition[],
+      startedAt: number,
+      answered: ParsedLlmResponse['usage'],
+    ): KeptRequest | undefined => {
+      const provider = normalizeHealthProviderKey(parseProviderModel(mdl, this.getCustomProviderIds()).provider ?? ep.kind);
+      const keeping = ep.localOnly || ep.isConnection ? undefined : keepingOf(provider, mdl, startedAt);
+      const { inputTokens = 0, cacheReadTokens = 0, cacheWriteTokens = 0 } = answered ?? {};
+      if (!keeping || inputTokens < keeping.leastTokens) return undefined;
+      // Claude says what it keeps.
+      if (ep.kind === 'anthropic' && cacheReadTokens + cacheWriteTokens === 0) return undefined;
+      const costOf = this.costScale(mdl);
+      const whole = { inputTokens, outputTokens: 0, cacheReadTokens: inputTokens };
+      return {
+        keeping,
+        startedAt,
+        readCost: costOf(whole),
+        storeCost: costOf({ inputTokens, outputTokens: 0, cacheWriteTokens: inputTokens }),
+        readAgain: async (signal) => {
+          const budget = this.keepaliveSettings().budgetUsd ?? Infinity;
+          if (sessionSpendUsd + (this.usageCost(mdl, whole, ep) ?? 0) >= budget) return undefined;
+          // Some keys are good for an hour only, and the user can have taken this one out.
+          const now = await this.resolveLiveEndpoint(mdl, env, fetchImpl, signal).catch(() => undefined);
+          if (!now || (!canReach(now.ep) && !now.fromCustomResolver)) return undefined;
+          const sent = await this.modelFiles.asLastSent(fileTarget(mdl, now.ep, signal), withoutStopped(messages, mdl), signal);
+          const count = (said: ParsedLlmResponse['usage']): number => {
+            // One that was left before its end doesn't say what it used.
+            const isSaid = said !== undefined && said.inputTokens > 0;
+            const used = isSaid ? said : whole;
+            const costUsd = this.usageCost(mdl, used, now.ep);
+            sessionSpendUsd += costUsd ?? 0;
+            sessionOpts.onUsageOutsideTurn?.({ ...used, model: mdl, ...(costUsd === undefined ? {} : { costUsd, ...(isSaid ? {} : { costIs: 'estimated' as const }) }) });
+            return costOf(used);
           };
-          const warmRes = await withResponseObserver({
-            onHeaders: () => {}, onBrokenOff: ({ said }) => countWarming(said),
-          }, () => callWithModelNames(lastSent, pinnedWireTools ?? listDirectWireTools(), (msgs, wireTools) => callAnthropic(
-            ep,
-            mdl,
-            msgs,
-            wireTools,
-            { onDelta: () => {} },
-            warmSignal,
-            fetchImpl,
-            undefined,
-            { maxRetries: 0, baseDelayMs: 50 },
-            {
-              config: this.options.cacheConfig, providerId: warmProv, maxTokensOverride: 1, customProviderIds: warmCustomIds,
-              isWithoutThinking: isThinkingRefused, onThinkingRefused, thinking: this.modelCatalog.thinkingOf(mdl),
-            },
-            this.getEffectiveSecretValues(),
-          )));
-          countWarming(warmRes.usage);
-          return { cacheHit: (warmRes.usage?.cacheReadTokens ?? 0) > 0 };
-        } catch {
-          return { cacheHit: false };
-        }
-      },
-    });
+          const { usage } = await withResponseObserver({ onHeaders: () => {}, onBrokenOff: ({ said }) => { if (said) count(said); } }, () =>
+            callWithModelNames(sent, tools, (wireMessages, wireTools) => askWire(
+              now.ep, mdl, wireMessages, wireTools, { onDelta: () => {} }, signal, { maxRetries: 0, baseDelayMs: 0 }, { isOnlyRead: true },
+            )));
+          return count(usage);
+        },
+      };
+    };
 
     const session: NativeDriverSession = {
       driverId: 'native',
@@ -1178,8 +1179,6 @@ export class NativeAgentDriver implements AgentDriver {
           signal.addEventListener('abort', onOuterAbort, { once: true });
         }
         try {
-        cacheWarmer?.pause();
-
         const turnUserMessageId =
           typeof callbacks.userMessageId === 'string' && callbacks.userMessageId.trim().length > 0
             ? callbacks.userMessageId.trim()
@@ -1409,7 +1408,6 @@ export class NativeAgentDriver implements AgentDriver {
           throw new Error(noProviderFor(activeModel));
         }
         currentResolvedModel = resolvedModel;
-        lastWarmEndpoint = { ep: endpoint, model: resolvedModel };
         /** Takes the key and the address that count now. False when they are the same as before, or cannot be read. */
         const renewAccess = async (before: NativeProviderEndpoint): Promise<boolean> => {
           const changes = this.providerHealth.changes;
@@ -1421,7 +1419,6 @@ export class NativeAgentDriver implements AgentDriver {
           if (!canReach(now.ep) && !now.fromCustomResolver) throw noKeyError(resolvedModel);
           keysSeen = changes;
           endpoint = now.ep;
-          lastWarmEndpoint = { ep: endpoint, model: resolvedModel };
           return accessOf(now.ep) !== accessOf(before);
         };
         /** What came of a request, unless a key was changed in the meantime: then it was sent with the former one. */
@@ -1640,7 +1637,6 @@ export class NativeAgentDriver implements AgentDriver {
             cacheWriteTokens: roundCacheWrite,
             cacheWriteLongTokens: roundCacheWriteLong,
           };
-          sessionCacheHits.recordTurn(hitSample);
           this.cacheHits.recordTurn(hitSample);
           reportUsage();
         };
@@ -1745,10 +1741,7 @@ export class NativeAgentDriver implements AgentDriver {
           },
         ): Promise<ParsedLlmResponse> => {
           const messages = withoutStopped(conversation, mdl);
-          const customProviderIds = this.getCustomProviderIds();
-          const provId = parseProviderModel(mdl, customProviderIds).provider ?? ep.kind;
-          const normProvId = normalizeHealthProviderKey(provId);
-          const extraSecrets = this.getEffectiveSecretValues();
+          const normProvId = providerIdFor(mdl, ep);
           const effectiveRetryOpts = extra?.canRetry ? { ...retryOpts, canRetry: extra.canRetry } : retryOpts;
           const callSignal = extra?.signal ?? localAbort.signal;
           const to: NativeProviderEndpoint = ep.leavesOutEnd ? ep : { ...ep, leavesOutEnd: () => leavesOutEnd(ep, mdl, callSignal) };
@@ -1768,82 +1761,8 @@ export class NativeAgentDriver implements AgentDriver {
           const shortestRoom = shortestAnswerRoom(window.tokens);
           const roomForAnswer = isWindowKnown && usualAnswer !== undefined && roomLeft < usualAnswer ? Math.max(shortestRoom, roomLeft) : undefined;
           const runWireCall = async (msgs: readonly WireMessage[], wireTools: readonly CoreToolDefinition[]): Promise<ParsedLlmResponse> => {
-            const ask = (longestAnswer: number | undefined): Promise<ParsedLlmResponse> => {
-              if (ep.kind === 'anthropic') {
-                return callAnthropic(
-                  to,
-                  mdl,
-                  msgs,
-                  wireTools,
-                  cbs,
-                  callSignal,
-                  fetchImpl,
-                  reasoningEffort,
-                  effectiveRetryOpts,
-                  {
-                    config: this.options.cacheConfig,
-                    recentCacheHitRate: sessionCacheHits.getMetrics().turnsRecorded > 0 ? sessionCacheHits.getHitRate() : undefined,
-                    noCacheWrite: extra?.noCacheWrite,
-                    providerId: provId,
-                    customProviderIds,
-                    maxOutputTokens: this.modelCatalog.listedLimits(mdl)?.maxOutputTokens,
-                    thinking: this.modelCatalog.thinkingOf(mdl),
-                    maxTokensOverride: longestAnswer,
-                    wished,
-                    isWithoutThinking: isThinkingRefused,
-                    onThinkingRefused,
-                  },
-                  extraSecrets,
-                );
-              }
-              if (ep.kind === 'google') {
-                return callGemini(
-                  to,
-                  mdl,
-                  msgs,
-                  wireTools,
-                  cbs,
-                  callSignal,
-                  fetchImpl,
-                  reasoningEffort,
-                  effectiveRetryOpts,
-                  extra?.noCacheWrite ? undefined : this.geminiCache,
-                  extraSecrets,
-                  customProviderIds,
-                  this.modelCatalog.thinkingOf(mdl),
-                  wished,
-                );
-              }
-              return callOpenAi(
-                to,
-                mdl,
-                msgs,
-                wireTools,
-                cbs,
-                callSignal,
-                fetchImpl,
-                reasoningEffort,
-                effectiveRetryOpts,
-                {
-                  noCacheWrite: extra?.noCacheWrite,
-                  sessionId: sessionOpts.sessionId,
-                  providerId: normProvId,
-                  customProviderIds,
-                  longestAnswer,
-                  wished,
-                  thinking: this.modelCatalog.thinkingOf(mdl),
-                  endpoints: this.modelCatalog.inputs.of(mdl).endpoints,
-                  onNote: (note) => {
-                    if (saidOfLevels.has(note)) return;
-                    saidOfLevels.add(note);
-                    sayNote(note);
-                  },
-                  isWithoutThinking: isThinkingRefused,
-                  onThinkingRefused,
-                },
-                extraSecrets,
-              );
-            };
+            const ask = (longestAnswer: number | undefined): Promise<ParsedLlmResponse> =>
+              askWire(to, mdl, msgs, wireTools, cbs, callSignal, effectiveRetryOpts, { longestAnswer, wished, noCacheWrite: extra?.noCacheWrite, onNote: sayNote });
             const response = await ask(roomForAnswer).catch(async (refusal: unknown) => {
               const stated = ep.kind === 'google' ? undefined : statedRoomForAnswer(refusal);
               // Without numbers the answer can be the reason only when the request names a long one.
@@ -2168,7 +2087,7 @@ export class NativeAgentDriver implements AgentDriver {
                   }
                 : undefined,
             };
-            const askModel = (
+            const askModel = async (
               ep: NativeProviderEndpoint,
               mdl: string,
               messages: readonly ConversationMessage[],
@@ -2179,8 +2098,14 @@ export class NativeAgentDriver implements AgentDriver {
                 const isApart = needsSemanticRepairSeparator && isInLine(fullText);
                 lastRequest = { messages, tools, left: keeper.left, all: isApart ? `${fullText}\n\n` : fullText, last: answerSoFar };
               }
-              return keeper.ask(askSignal, told, (callSignal, cbs, wished) =>
+              // The conversation goes on in the same list.
+              const asked = [...messages];
+              const startedAt = Date.now();
+              keepalive?.pause();
+              const answered = await keeper.ask(askSignal, told, (callSignal, cbs, wished) =>
                 invokeWithEndpoint(ep, mdl, messages, tools, cbs, { canRetry: () => !deliveredOutput, signal: callSignal, wished }));
+              keepalive?.keep(keptRequest(mdl, ep, asked, [...tools], startedAt, answered.usage));
+              return answered;
             };
 
             let res: ParsedLlmResponse;
@@ -2328,7 +2253,6 @@ export class NativeAgentDriver implements AgentDriver {
                         ...(accountId ? { 'chatgpt-account-id': accountId } : {}),
                       },
                     };
-                    lastWarmEndpoint = { ep: endpoint, model: resolvedModel };
                     try {
                       recoveredFromPrimary = await askModel(endpoint, resolvedModel, wireHistory);
                       noteOutcome(primaryProv);
@@ -2576,7 +2500,6 @@ export class NativeAgentDriver implements AgentDriver {
                   endpoint = fbEp;
                   resolvedModel = fbModel;
                   currentResolvedModel = fbModel;
-                  lastWarmEndpoint = { ep: fbEp, model: fbModel };
                   noteOutcome(fbProv);
                   break;
                 }
@@ -2930,7 +2853,6 @@ export class NativeAgentDriver implements AgentDriver {
               }
               if (!localAbort.signal.aborted) {
                 if (truncated) sayWhyItStops('it reached the longest length of an answer.');
-                cacheWarmer?.touch();
               }
               isComplete = true;
               break;
@@ -3031,6 +2953,8 @@ export class NativeAgentDriver implements AgentDriver {
           if (currentAbort === localAbort) currentAbort = null;
           openReply = undefined;
           turnInFlight = false;
+          if (closed || sessionOpts.isGoneOnWith?.() === false) keepalive?.forget();
+          else keepalive?.goOn();
         }
       },
       ...(from ? {} : {
@@ -3053,7 +2977,7 @@ export class NativeAgentDriver implements AgentDriver {
           const answer = new AnswerAhead(({ costUsd = 0 }) => { sessionSpendUsd += costUsd; });
           const twin = this.openSession({ ...sessionOpts, model: activeModel, reasoningEffort, history }, {
             ahead: answer, isModelChosen, automaticModel, isThinkingRefused, countedPerEstimated, answerOfProvider, turnOneCompleted,
-            pinnedWireTools, lastToolNames, sessionCacheHits, contextEdits: compactionManager.getContextEdits(), lastAnswering, answeredFor,
+            pinnedWireTools, lastToolNames, contextEdits: compactionManager.getContextEdits(), lastAnswering, answeredFor,
           });
           answer.run((signal, onUsage) => twin.sendTurn(prompt, {
             ...about,
@@ -3074,22 +2998,20 @@ export class NativeAgentDriver implements AgentDriver {
         if (closed) {
           throw new Error(programClosed(PROGRAM_NAMES.native));
         }
+        if (model !== activeModel) keepalive?.forget();
         activeModel = model;
         isModelChosen = true;
         if (!turnInFlight) {
           currentResolvedModel = model;
         }
-        lastWarmEndpoint = null;
-        cacheWarmer?.pause();
       },
       setReasoningEffort(effort: string | undefined): void {
         if (closed) {
           throw new Error(programClosed(PROGRAM_NAMES.native));
         }
-        reasoningEffort = askedLevel(effort);
-        if (reasoningEffort && reasoningEffort !== 'none') {
-          cacheWarmer?.pause();
-        }
+        const level = askedLevel(effort);
+        if (level !== reasoningEffort) keepalive?.forget();
+        reasoningEffort = level;
       },
       addContextEdit(edit: ContextEditInput): ContextEditEntry {
         if (closed) {
@@ -3110,14 +3032,14 @@ export class NativeAgentDriver implements AgentDriver {
             throw new Error('The instructions for the model can\'t be left out or changed here.');
           }
         }
-        cacheWarmer?.pause();
+        keepalive?.forget();
         return compactionManager.recordContextEdit(edit);
       },
       removeContextEdit(editId: string): void {
         if (turnInFlight) {
           throw new Error(whyNotIdle({ status: 'running' }));
         }
-        cacheWarmer?.pause();
+        keepalive?.forget();
         compactionManager.removeContextEdit(editId);
       },
       getContextEdits(): readonly ContextEditEntry[] {
@@ -3143,15 +3065,15 @@ export class NativeAgentDriver implements AgentDriver {
         if (this.activeSessions.get(sessionOpts.sessionId) === session) {
           this.activeSessions.delete(sessionOpts.sessionId);
         }
-        if (cacheWarmer) {
-          cacheWarmer.dispose();
-          this.activeWarmers.delete(cacheWarmer);
+        if (keepalive) {
+          keepalive.forget();
+          this.keepalives.delete(keepalive);
         }
         compactionManager.dispose();
         currentAbort?.abort();
       },
     };
-    this.activeWarmers.add(cacheWarmer);
+    if (keepalive) this.keepalives.add(keepalive);
     return session;
   }
 }

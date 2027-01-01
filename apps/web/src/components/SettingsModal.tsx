@@ -27,7 +27,7 @@ import {
 } from '@goodvibes/contracts';
 import { clockFormat } from '@goodvibes/contracts/date-language';
 import { isSwitchedOn, START_AGAIN } from '@goodvibes/contracts/failed-modules';
-import { PROGRAM_SWITCHES, programOfKey } from '@goodvibes/contracts/programs';
+import { OWN_AGENT_SWITCHES, PROGRAM_SWITCHES, programOfKey } from '@goodvibes/contracts/programs';
 import { savedAccess } from '@goodvibes/contracts/provider-settings';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { getDesktopInfo, type DesktopInfo } from '../lib/desktop-actions.ts';
@@ -734,6 +734,8 @@ export function SettingsModal(props: {
                   <HistorySize {...storedSettings} />
                 </ProgramSwitches>
                 <ProgramSwitches title="Usage History" switches={USAGE_SWITCHES} {...storedSettings} />
+
+                <ProgramSwitches title="Pauses in a Chat" switches={OWN_AGENT_SWITCHES} {...storedSettings} />
 
                 <div className="gv-card">
                   <strong>Tool rounds in a reply</strong>

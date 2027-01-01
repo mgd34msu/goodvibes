@@ -8,13 +8,11 @@ import {
   resolveSafeServiceDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
-import { unrefTimer } from '@goodvibes/contracts';
 import { nameForModels } from '@goodvibes/tools-core';
 
 /**
  * Full prompt-caching capability registry, multi-breakpoint strategy engine,
- * Anthropic/OpenAI/Gemini wire placement, hit-rate tracking, and EV-guarded
- * prompt-cache warming.
+ * Anthropic/OpenAI/Gemini wire placement, and hit-rate tracking.
  */
 
 export type CacheMechanism = 'explicit' | 'automatic' | 'implicit' | 'none';
@@ -43,7 +41,7 @@ export const PROVIDER_CACHE_CAPABILITIES: Readonly<Record<string, ProviderCacheC
     provider: 'anthropic',
     type: 'explicit',
     maxBreakpoints: 4,
-    minCacheableTokens: 1_024,
+    minCacheableTokens: 512,
     readCostMultiplier: 0.1,
     defaultStableTtl: '5m',
     ttlOptions: [
@@ -55,7 +53,7 @@ export const PROVIDER_CACHE_CAPABILITIES: Readonly<Record<string, ProviderCacheC
     provider: 'anthropic-vertex',
     type: 'explicit',
     maxBreakpoints: 4,
-    minCacheableTokens: 1_024,
+    minCacheableTokens: 512,
     readCostMultiplier: 0.1,
     defaultStableTtl: '5m',
     ttlOptions: [
@@ -67,7 +65,7 @@ export const PROVIDER_CACHE_CAPABILITIES: Readonly<Record<string, ProviderCacheC
     provider: 'amazon-bedrock',
     type: 'explicit',
     maxBreakpoints: 4,
-    minCacheableTokens: 1_024,
+    minCacheableTokens: 512,
     readCostMultiplier: 0.1,
     defaultStableTtl: '5m',
     ttlOptions: [
@@ -79,7 +77,7 @@ export const PROVIDER_CACHE_CAPABILITIES: Readonly<Record<string, ProviderCacheC
     provider: 'github-copilot',
     type: 'explicit',
     maxBreakpoints: 4,
-    minCacheableTokens: 1_024,
+    minCacheableTokens: 512,
     readCostMultiplier: 0.1,
     defaultStableTtl: '5m',
     ttlOptions: [
@@ -221,7 +219,7 @@ export function oneHourWriteCostMultiplier(provider: string): number | undefined
 // Breakpoint Strategy Resolution & Hit-Rate Tracking
 // ---------------------------------------------------------------------------
 
-export type CacheBreakpointTarget = 'system_and_tools' | 'conversation_prefix' | 'last_tool_result' | 'dynamic';
+export type CacheBreakpointTarget = 'system_and_tools' | 'conversation';
 
 export interface CacheBreakpointPlan {
   readonly target: CacheBreakpointTarget;
@@ -232,9 +230,7 @@ export interface CacheStrategyContext {
   readonly provider: string;
   readonly systemPromptTokens: number;
   readonly toolTokens: number;
-  readonly conversationTurns: number;
   readonly conversationTokens: number;
-  readonly recentCacheHitRate?: number | undefined;
   readonly noCacheWrite?: boolean | undefined;
 }
 
@@ -266,29 +262,12 @@ export function resolveCacheStrategy(
   const dynamicTtl: CacheTtlLabel = cap.ttlOptions.some((o) => o.label === '5m') ? '5m' : cap.defaultStableTtl;
   const breakpoints: CacheBreakpointPlan[] = [];
 
-  // BP1: static system prompt + tool definitions
-  if (context.systemPromptTokens + context.toolTokens >= cap.minCacheableTokens && breakpoints.length < cap.maxBreakpoints) {
+  const beginning = context.systemPromptTokens + context.toolTokens;
+  if (beginning >= cap.minCacheableTokens && cap.maxBreakpoints > 0) {
     breakpoints.push({ target: 'system_and_tools', ttl: stableTtl });
   }
-  // BP2: conversation prefix checkpoint
-  if (
-    breakpoints.length < cap.maxBreakpoints
-    && context.conversationTurns >= 2
-    && context.conversationTokens >= cap.minCacheableTokens
-  ) {
-    breakpoints.push({ target: 'conversation_prefix', ttl: dynamicTtl });
-  }
-  // BP3: largest recent tool result checkpoint
-  if (breakpoints.length < cap.maxBreakpoints && context.conversationTurns >= 3) {
-    breakpoints.push({ target: 'last_tool_result', ttl: dynamicTtl });
-  }
-  // BP4: dynamic fallback breakpoint when recent hit rate drops below 30%
-  if (
-    breakpoints.length < cap.maxBreakpoints
-    && context.recentCacheHitRate !== undefined
-    && context.recentCacheHitRate < 0.3
-  ) {
-    breakpoints.push({ target: 'dynamic', ttl: dynamicTtl });
+  if (beginning + context.conversationTokens >= cap.minCacheableTokens && cap.maxBreakpoints > breakpoints.length) {
+    breakpoints.push({ target: 'conversation', ttl: dynamicTtl });
   }
 
   return {
@@ -477,13 +456,21 @@ function isCacheableAnthropicBlock(block: AnthropicContentBlock): boolean {
   return true;
 }
 
+type Markable = { cache_control?: { type: 'ephemeral'; ttl?: '1h' } | undefined };
+
+/** The last thing in a message that a mark can stand on. */
+function endOf(message: AnthropicMessageWire): Markable | undefined {
+  if (typeof message.content !== 'string') return message.content.findLast(isCacheableAnthropicBlock);
+  if (!message.content.trim()) return undefined;
+  const block: AnthropicContentBlock = { type: 'text', text: message.content };
+  message.content = [block];
+  return block;
+}
+
 /**
- * Clone an Anthropic `/v1/messages` request payload and apply BP1 (last non-empty system block
- * or last tool), BP2 (last non-thinking assistant content block), BP3 (largest tool_result > 500
- * chars at distance > 2 from BP2), and BP4 (dynamic midpoint fallback) without mutating the caller's
- * payload in place and while strictly respecting `strategy.capability.maxBreakpoints` inclusive of
- * any pre-existing `cache_control` markers. Never places `cache_control` on `thinking` or
- * `redacted_thinking` blocks.
+ * Says with marks in a copy of the request what Claude is to keep: the tools and the instructions, and the conversation up to
+ * its end, where the next request goes on. Claude looks for what it kept only a short way back from a mark, so another one
+ * stands where the request before this one ended.
  */
 export function applyAnthropicCacheBreakpoints(
   body: {
@@ -495,151 +482,27 @@ export function applyAnthropicCacheBreakpoints(
 ): AnthropicCachePlacementResult {
   const cloned = cloneAnthropicBody(body);
   const existing = countExistingCacheControls(cloned);
-  if (strategy.breakpoints.length === 0) {
-    return { appliedBreakpoints: 0, needsExtendedTtlBeta: existing.has1h, body: cloned };
-  }
-
-  const maxBreakpoints = Math.max(0, strategy.capability.maxBreakpoints);
-  let totalBreakpoints = existing.count;
-  let applied = 0;
+  let left = Math.max(0, strategy.capability.maxBreakpoints - existing.count);
+  let appliedBreakpoints = 0;
   let needsExtendedTtlBeta = existing.has1h;
-
-  const bp1 = strategy.breakpoints.find((b) => b.target === 'system_and_tools');
-  if (bp1 && totalBreakpoints < maxBreakpoints) {
-    const cc = makeCacheControl(bp1.ttl);
-    let lastCacheableSys: AnthropicSystemBlock | undefined;
-    if (cloned.system) {
-      for (let i = cloned.system.length - 1; i >= 0; i -= 1) {
-        const candidate = cloned.system[i]!;
-        if (candidate.text.trim().length > 0) {
-          lastCacheableSys = candidate;
-          break;
-        }
-      }
+  const mark = (target: CacheBreakpointTarget, places: () => ReadonlyArray<Markable | undefined>): void => {
+    const ttl = strategy.breakpoints.find((planned) => planned.target === target)?.ttl;
+    if (ttl === undefined) return;
+    for (const place of places()) {
+      if (!place || place.cache_control !== undefined || left === 0) continue;
+      place.cache_control = makeCacheControl(ttl);
+      left -= 1;
+      appliedBreakpoints += 1;
+      needsExtendedTtlBeta ||= ttl === '1h';
     }
-    if (lastCacheableSys) {
-      if (lastCacheableSys.cache_control === undefined) {
-        lastCacheableSys.cache_control = cc;
-        applied += 1;
-        totalBreakpoints += 1;
-        if (bp1.ttl === '1h') needsExtendedTtlBeta = true;
-      }
-    } else if (cloned.tools && cloned.tools.length > 0) {
-      const lastTool = cloned.tools[cloned.tools.length - 1]!;
-      if (lastTool.cache_control === undefined) {
-        lastTool.cache_control = cc;
-        applied += 1;
-        totalBreakpoints += 1;
-        if (bp1.ttl === '1h') needsExtendedTtlBeta = true;
-      }
-    }
-  }
-
-  let bp2MessageIdx = -1;
-  const bp2 = strategy.breakpoints.find((b) => b.target === 'conversation_prefix');
-  if (bp2 && cloned.messages.length >= 3 && totalBreakpoints < maxBreakpoints) {
-    const cc = makeCacheControl(bp2.ttl);
-    for (let i = cloned.messages.length - 2; i >= 0; i -= 1) {
-      const msg = cloned.messages[i]!;
-      if (msg.role !== 'assistant') continue;
-      if (typeof msg.content === 'string') {
-        if (msg.content.trim().length > 0) {
-          msg.content = [{ type: 'text', text: msg.content, cache_control: cc }];
-          bp2MessageIdx = i;
-          applied += 1;
-          totalBreakpoints += 1;
-          if (bp2.ttl === '1h') needsExtendedTtlBeta = true;
-          break;
-        }
-        continue;
-      }
-      if (msg.content.some((b) => b.cache_control !== undefined)) continue;
-      for (let b = msg.content.length - 1; b >= 0; b -= 1) {
-        const block = msg.content[b]!;
-        if (!isCacheableAnthropicBlock(block) || block.cache_control !== undefined) continue;
-        block.cache_control = cc;
-        bp2MessageIdx = i;
-        applied += 1;
-        totalBreakpoints += 1;
-        if (bp2.ttl === '1h') needsExtendedTtlBeta = true;
-        break;
-      }
-      if (bp2MessageIdx >= 0) break;
-    }
-  }
-
-  let bp3MessageIdx = -1;
-  const bp3 = strategy.breakpoints.find((b) => b.target === 'last_tool_result');
-  if (bp3 && cloned.messages.length >= 4 && totalBreakpoints < maxBreakpoints) {
-    const cc = makeCacheControl(bp3.ttl);
-    let bestBlock: AnthropicContentBlock | undefined;
-    let bestLen = 500;
-    for (let i = 0; i <= cloned.messages.length - 2; i += 1) {
-      if (bp2MessageIdx >= 0 && Math.abs(i - bp2MessageIdx) <= 2) continue;
-      const msg = cloned.messages[i]!;
-      if (msg.role !== 'user' || typeof msg.content === 'string') continue;
-      if (msg.content.some((b) => b.cache_control !== undefined)) continue;
-      for (const block of msg.content) {
-        if (block.type === 'tool_result' && typeof block.content === 'string' && block.content.trim().length > bestLen) {
-          bestLen = block.content.trim().length;
-          bestBlock = block;
-          bp3MessageIdx = i;
-        }
-      }
-    }
-    if (bestBlock) {
-      bestBlock.cache_control = cc;
-      applied += 1;
-      totalBreakpoints += 1;
-      if (bp3.ttl === '1h') needsExtendedTtlBeta = true;
-    } else {
-      bp3MessageIdx = -1;
-    }
-  }
-
-  // BP4: dynamic midpoint fallback breakpoint when recent hit rate drops below threshold
-  const bp4 = strategy.breakpoints.find((b) => b.target === 'dynamic');
-  if (bp4 && cloned.messages.length >= 2 && totalBreakpoints < maxBreakpoints) {
-    const cc = makeCacheControl(bp4.ttl);
-    const maxCandidateIdx = cloned.messages.length - 2;
-    const mid = Math.floor(maxCandidateIdx / 2);
-    const candidateOrder: number[] = [];
-    for (let offset = 0; offset <= maxCandidateIdx; offset += 1) {
-      const left = mid - offset;
-      const right = mid + offset;
-      if (left >= 0) candidateOrder.push(left);
-      if (offset > 0 && right <= maxCandidateIdx) candidateOrder.push(right);
-    }
-    for (const idx of candidateOrder) {
-      if (idx === bp2MessageIdx || idx === bp3MessageIdx) continue;
-      const msg = cloned.messages[idx]!;
-      if (typeof msg.content === 'string') {
-        if (msg.content.trim().length > 0) {
-          msg.content = [{ type: 'text', text: msg.content, cache_control: cc }];
-          applied += 1;
-          totalBreakpoints += 1;
-          if (bp4.ttl === '1h') needsExtendedTtlBeta = true;
-          break;
-        }
-        continue;
-      }
-      if (msg.content.some((b) => b.cache_control !== undefined)) continue;
-      let placed = false;
-      for (let b = msg.content.length - 1; b >= 0; b -= 1) {
-        const block = msg.content[b]!;
-        if (!isCacheableAnthropicBlock(block) || block.cache_control !== undefined) continue;
-        block.cache_control = cc;
-        applied += 1;
-        totalBreakpoints += 1;
-        if (bp4.ttl === '1h') needsExtendedTtlBeta = true;
-        placed = true;
-        break;
-      }
-      if (placed) break;
-    }
-  }
-
-  return { appliedBreakpoints: applied, needsExtendedTtlBeta, body: cloned };
+  };
+  mark('system_and_tools', () => [cloned.system?.findLast(({ text }) => text.trim().length > 0) ?? cloned.tools?.at(-1)]);
+  mark('conversation', () => {
+    const { messages } = cloned;
+    const before = messages.slice(0, Math.max(0, messages.findLastIndex(({ role }) => role === 'assistant'))).findLast(({ role }) => role === 'user');
+    return [messages.at(-1), before].map((message) => message && endOf(message));
+  });
+  return { appliedBreakpoints, needsExtendedTtlBeta, body: cloned };
 }
 
 /** Stable OpenAI prompt cache key deliberately excluding `reasoningEffort`. */
@@ -660,6 +523,8 @@ export const GEMINI_CACHED_CONTENT_LIMIT = 4;
 export const GEMINI_SEEN_INPUT_LIMIT = 16;
 export const GEMINI_MIN_CACHE_ESTIMATED_TOKENS = 28_000;
 const GEMINI_BELOW_CACHE_MINIMUM_RE = /min_total_token_count|too small/i;
+/** From Gemini 4 on, Google keeps the beginning of a chat by itself and takes none that is made by hand. */
+const KEPT_BY_GOOGLE_ITSELF_RE = /^(?:models\/)?gemini-(?:[4-9]|helium)(?=[-.]|$)/i;
 const GEMINI_RESOURCE_NAME_RE = /^cachedContents\/(?!\.\.?$)[A-Za-z0-9._-]+$/;
 
 interface GeminiCacheEntry {
@@ -742,8 +607,9 @@ export class GeminiExplicitCacheManager {
     this.uncacheableKey = undefined;
   }
 
-  /** What it is kept under, unless it is too short to be. */
+  /** What it is kept under, unless it is too short to be or the model keeps it by itself. */
   private keyOf({ baseUrl, apiKey, model, systemPrompt, tools }: GeminiBeginning): string | undefined {
+    if (KEPT_BY_GOOGLE_ITSELF_RE.test(model)) return undefined;
     const estimatedChars = (systemPrompt?.length ?? 0) + JSON.stringify(tools ?? []).length;
     if (estimatedChars / 3 < GEMINI_MIN_CACHE_ESTIMATED_TOKENS) return undefined;
     return this.computeScopedKey(baseUrl, apiKey, this.computeKey(model, systemPrompt, tools));
@@ -999,268 +865,6 @@ export class GeminiExplicitCacheManager {
     await Promise.all(
       victims.map((v) => this.deleteRemoteResource(v.baseUrl, v.apiKey, v.resourceName, v.fetchImpl, v.dnsLookupFn)),
     );
-  }
-}
-
-// ---------------------------------------------------------------------------
-// EV-Guarded Prompt Cache Warmer
-// ---------------------------------------------------------------------------
-
-export interface PromptCacheWarmingSettings {
-  readonly enabled: boolean;
-  readonly maxIdleWindowMinutes: number;
-  readonly intervalMinutes: number;
-}
-
-export const DEFAULT_PROMPT_CACHE_WARMING_SETTINGS: PromptCacheWarmingSettings = {
-  enabled: false,
-  maxIdleWindowMinutes: 15,
-  intervalMinutes: 4,
-};
-
-export const MAX_PROMPT_CACHE_WARM_IDLE_MINUTES = 30;
-export const DEFAULT_PROMPT_CACHE_WARM_MAX_MISS_STREAK = 2;
-
-export function normalizePromptCacheWarmingSettings(
-  raw?: Partial<PromptCacheWarmingSettings>,
-): PromptCacheWarmingSettings {
-  const rawMaxIdle = typeof raw?.maxIdleWindowMinutes === 'number' && Number.isFinite(raw.maxIdleWindowMinutes)
-    ? raw.maxIdleWindowMinutes
-    : DEFAULT_PROMPT_CACHE_WARMING_SETTINGS.maxIdleWindowMinutes;
-  const maxIdle = Math.max(
-    1,
-    Math.min(MAX_PROMPT_CACHE_WARM_IDLE_MINUTES, Math.floor(rawMaxIdle)),
-  );
-  const rawInterval = typeof raw?.intervalMinutes === 'number' && Number.isFinite(raw.intervalMinutes)
-    ? raw.intervalMinutes
-    : DEFAULT_PROMPT_CACHE_WARMING_SETTINGS.intervalMinutes;
-  const interval = Math.max(
-    1,
-    Math.min(15, maxIdle, Math.floor(rawInterval)),
-  );
-  return {
-    enabled: raw?.enabled ?? DEFAULT_PROMPT_CACHE_WARMING_SETTINGS.enabled,
-    maxIdleWindowMinutes: maxIdle,
-    intervalMinutes: interval,
-  };
-}
-
-export type PromptCacheWarmSkipReason =
-  | 'disabled'
-  | 'paused'
-  | 'idle-window-expired'
-  | 'budget-exceeded'
-  | 'negative-ev'
-  | 'unreplayable-thinking'
-  | 'miss-streak-disabled'
-  | 'in-flight'
-  | 'skipped'
-  | 'disposed';
-
-export type PromptCacheWarmOutcome =
-  | { readonly warmed: true; readonly cacheHit: boolean }
-  | { readonly warmed: false; readonly reason: PromptCacheWarmSkipReason };
-
-export interface PromptCacheWarmerOptions {
-  readonly settings?: Partial<PromptCacheWarmingSettings> | undefined;
-  readonly maxMissStreak?: number | undefined;
-  readonly minExpectedValueRatio?: number | undefined;
-  readonly minCacheableTokens?: number | undefined;
-  readonly getCacheableTokens?: (() => number) | undefined;
-  readonly getEstimatedPingCostUsd?: (() => number) | undefined;
-  readonly getEstimatedSavingsUsd?: (() => number | undefined) | undefined;
-  readonly getSessionSpendUsd?: (() => number) | undefined;
-  readonly budgetAlertUsd?: number | undefined;
-  readonly shouldWarm?: (() => PromptCacheWarmSkipReason | null) | undefined;
-  readonly ping: (signal: AbortSignal) => Promise<{ readonly cacheHit: boolean }>;
-  readonly now?: (() => number) | undefined;
-}
-
-export interface PromptCacheWarmerUpdate extends Partial<PromptCacheWarmingSettings> {
-  readonly budgetAlertUsd?: number | null | undefined;
-}
-
-export class PromptCacheWarmer {
-  private settings: PromptCacheWarmingSettings;
-  private budgetAlertUsd: number;
-  private readonly maxMissStreak: number;
-  private readonly minExpectedValueRatio: number;
-  private readonly minCacheableTokens: number;
-  private readonly now: () => number;
-  private timer: ReturnType<typeof setTimeout> | null = null;
-  private inFlightAbort: AbortController | null = null;
-  private lastActivityAt: number;
-  private consecutiveMisses = 0;
-  private paused = false;
-  private disposed = false;
-  private resetGeneration = 0;
-
-  constructor(private readonly options: PromptCacheWarmerOptions) {
-    this.settings = normalizePromptCacheWarmingSettings(options.settings);
-    this.budgetAlertUsd = typeof options.budgetAlertUsd === 'number' && Number.isFinite(options.budgetAlertUsd) && options.budgetAlertUsd > 0
-      ? options.budgetAlertUsd
-      : 0;
-    const rawMaxMissStreak = typeof options.maxMissStreak === 'number' && Number.isFinite(options.maxMissStreak)
-      ? options.maxMissStreak
-      : DEFAULT_PROMPT_CACHE_WARM_MAX_MISS_STREAK;
-    this.maxMissStreak = Math.max(1, Math.floor(rawMaxMissStreak));
-    this.minExpectedValueRatio = typeof options.minExpectedValueRatio === 'number' && Number.isFinite(options.minExpectedValueRatio)
-      ? options.minExpectedValueRatio
-      : 1;
-    this.minCacheableTokens = typeof options.minCacheableTokens === 'number' && Number.isFinite(options.minCacheableTokens)
-      ? options.minCacheableTokens
-      : 1_024;
-    this.now = options.now ?? (() => Date.now());
-    this.lastActivityAt = this.now();
-  }
-
-  getBudgetAlertUsd(): number {
-    return this.budgetAlertUsd;
-  }
-
-  updateSettings(next: PromptCacheWarmerUpdate): void {
-    this.settings = normalizePromptCacheWarmingSettings({ ...this.settings, ...next });
-    if ('budgetAlertUsd' in next) {
-      this.budgetAlertUsd =
-        typeof next.budgetAlertUsd === 'number' && Number.isFinite(next.budgetAlertUsd) && next.budgetAlertUsd > 0
-          ? next.budgetAlertUsd
-          : 0;
-    }
-    if (!this.settings.enabled) {
-      this.resetGeneration += 1;
-      this.clearTimer();
-      this.inFlightAbort?.abort();
-      this.inFlightAbort = null;
-    } else {
-      this.schedule();
-    }
-  }
-
-  touch(): void {
-    if (this.disposed) return;
-    this.lastActivityAt = this.now();
-    this.paused = false;
-    this.consecutiveMisses = 0;
-    this.schedule();
-  }
-
-  pause(): void {
-    this.paused = true;
-    this.resetGeneration += 1;
-    this.clearTimer();
-    this.inFlightAbort?.abort();
-    this.inFlightAbort = null;
-  }
-
-  reset(): void {
-    this.resetGeneration += 1;
-    this.consecutiveMisses = 0;
-    this.clearTimer();
-    this.inFlightAbort?.abort();
-    this.inFlightAbort = null;
-  }
-
-  dispose(): void {
-    this.disposed = true;
-    this.reset();
-  }
-
-  private clearTimer(): void {
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-  }
-
-  private schedule(): void {
-    this.clearTimer();
-    if (this.disposed || this.paused || !this.settings.enabled) return;
-    const maxIdleMs = this.settings.maxIdleWindowMinutes * 60_000;
-    const intervalMs = this.settings.intervalMinutes * 60_000;
-    const idleMs = Math.max(0, this.now() - this.lastActivityAt);
-    if (idleMs >= maxIdleMs) return;
-    const delay = Math.min(intervalMs, Math.max(1_000, maxIdleMs - idleMs));
-    this.timer = setTimeout(() => {
-      this.timer = null;
-      void this.tick().then((outcome) => {
-        if (this.disposed || this.paused || !this.settings.enabled) return;
-        if (!outcome.warmed && (
-          outcome.reason === 'miss-streak-disabled'
-          || outcome.reason === 'budget-exceeded'
-          || outcome.reason === 'idle-window-expired'
-          || outcome.reason === 'disabled'
-          || outcome.reason === 'paused'
-          || outcome.reason === 'disposed'
-        )) {
-          return;
-        }
-        if (this.consecutiveMisses < this.maxMissStreak) {
-          this.schedule();
-        }
-      });
-    }, delay);
-    unrefTimer(this.timer);
-  }
-
-  async tick(): Promise<PromptCacheWarmOutcome> {
-    if (this.disposed) return { warmed: false, reason: 'disposed' };
-    if (this.paused) return { warmed: false, reason: 'paused' };
-    if (this.inFlightAbort) return { warmed: false, reason: 'in-flight' };
-    if (!this.settings.enabled) return { warmed: false, reason: 'disabled' };
-    if (this.consecutiveMisses >= this.maxMissStreak) {
-      return { warmed: false, reason: 'miss-streak-disabled' };
-    }
-    const idleMs = Math.max(0, this.now() - this.lastActivityAt);
-    if (idleMs > this.settings.maxIdleWindowMinutes * 60_000) {
-      return { warmed: false, reason: 'idle-window-expired' };
-    }
-    const pingCost = this.options.getEstimatedPingCostUsd?.() ?? 0.005;
-    const budget = this.budgetAlertUsd;
-    const spend = this.options.getSessionSpendUsd?.() ?? 0;
-    if (budget > 0 && spend + pingCost >= budget) {
-      return { warmed: false, reason: 'budget-exceeded' };
-    }
-    const skipReason = this.options.shouldWarm?.();
-    if (skipReason) {
-      return { warmed: false, reason: skipReason };
-    }
-    const cacheableTokens = this.options.getCacheableTokens?.() ?? this.minCacheableTokens;
-    if (cacheableTokens < this.minCacheableTokens) {
-      return { warmed: false, reason: 'skipped' };
-    }
-    if (this.options.getEstimatedSavingsUsd) {
-      const savings = this.options.getEstimatedSavingsUsd();
-      if (
-        (savings === undefined && pingCost > 0)
-        || (savings !== undefined && savings <= pingCost * this.minExpectedValueRatio)
-      ) {
-        return { warmed: false, reason: 'negative-ev' };
-      }
-    }
-
-    const gen = this.resetGeneration;
-    const abort = new AbortController();
-    this.inFlightAbort = abort;
-    try {
-      const res = await this.options.ping(abort.signal);
-      if (this.disposed) return { warmed: false, reason: 'disposed' };
-      if (this.paused) return { warmed: false, reason: 'paused' };
-      if (!this.settings.enabled) return { warmed: false, reason: 'disabled' };
-      if (gen !== this.resetGeneration) return { warmed: false, reason: 'skipped' };
-      if (res.cacheHit) this.consecutiveMisses = 0;
-      else this.consecutiveMisses += 1;
-      return { warmed: true, cacheHit: res.cacheHit };
-    } catch {
-      if (gen === this.resetGeneration) {
-        this.consecutiveMisses += 1;
-      }
-      if (this.disposed) return { warmed: false, reason: 'disposed' };
-      if (this.paused) return { warmed: false, reason: 'paused' };
-      if (!this.settings.enabled) return { warmed: false, reason: 'disabled' };
-      return { warmed: false, reason: 'skipped' };
-    } finally {
-      if (this.inFlightAbort === abort) this.inFlightAbort = null;
-    }
   }
 }
 

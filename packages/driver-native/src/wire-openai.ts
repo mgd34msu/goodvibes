@@ -69,6 +69,8 @@ export async function callOpenAi(
       endpoint, model, messages, tools, callbacks, signal, fetchImpl, first, retryOpts, all, secretValues,
     );
   };
+  // Only there a request can be read without an answer.
+  if (options.isOnlyRead) return ask('responses', true);
   const isAtResponses = endpoint.kind === 'openai-responses' || endpoints?.some((path) => /^(?!ws).*\/responses$/.test(path));
   const way = OTHER_WAY.get(at) ?? (isAtResponses ? 'responses' : 'chat');
   const isOnlyWay = ONE_WAY.has(at);

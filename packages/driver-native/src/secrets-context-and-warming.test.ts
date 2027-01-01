@@ -3,7 +3,6 @@ import type { JudgmentPort, JudgmentRequest, JudgmentResult, Questions, ResultFo
 import { ToolRegistry } from '@goodvibes/tools-core';
 import {
   NativeAgentDriver,
-  PromptCacheWarmer,
   type FetchLike,
 } from './index.ts';
 
@@ -280,94 +279,6 @@ describe('NativeAgentDriver async op:// secrets, message IDs, empty tierModels g
       );
       await session.stop();
       expect(askedBatteries.some((keys) => keys.includes('tier'))).toBe(false);
-    } finally {
-      driver.dispose();
-    }
-  });
-
-  test('PromptCacheWarmer.updateSettings updates budgetAlertUsd live and NativeAgentDriver activates warming on already-live sessions', async () => {
-    // 1. Direct PromptCacheWarmer live budgetAlertUsd update
-    let pingCount = 0;
-    const warmer = new PromptCacheWarmer({
-      settings: { enabled: true, intervalMinutes: 4, maxIdleWindowMinutes: 15 },
-      budgetAlertUsd: 1.0,
-      getEstimatedPingCostUsd: () => 0.05,
-      getEstimatedSavingsUsd: () => 0.20,
-      getSessionSpendUsd: () => 0.50,
-      getCacheableTokens: () => 2_048,
-      ping: async () => {
-        pingCount += 1;
-        return { cacheHit: true };
-      },
-    });
-    expect(warmer.getBudgetAlertUsd()).toBe(1.0);
-    expect(await warmer.tick()).toEqual({ warmed: true, cacheHit: true });
-    expect(pingCount).toBe(1);
-
-    // Lower budgetAlertUsd live below spend+pingCost (0.50 + 0.05 >= 0.52) -> budget-exceeded!
-    warmer.updateSettings({ budgetAlertUsd: 0.52 });
-    expect(warmer.getBudgetAlertUsd()).toBe(0.52);
-    expect(await warmer.tick()).toEqual({ warmed: false, reason: 'budget-exceeded' });
-    expect(pingCount).toBe(1);
-
-    // Clear budgetAlertUsd (null/0) -> warming allowed again
-    warmer.updateSettings({ budgetAlertUsd: null });
-    expect(warmer.getBudgetAlertUsd()).toBe(0);
-    expect(await warmer.tick()).toEqual({ warmed: true, cacheHit: true });
-    expect(pingCount).toBe(2);
-    warmer.dispose();
-
-    // 2. NativeAgentDriver: session started while promptCacheWarming.enabled=false gets activated when toggled true
-    let anthropicCalls = 0;
-    const driver = new NativeAgentDriver({
-      tools: new ToolRegistry(),
-      promptCacheWarming: { enabled: false, intervalMinutes: 4, maxIdleWindowMinutes: 15 },
-      resolveEndpoint: () => ({ kind: 'anthropic', baseUrl: 'https://api.anthropic.com', apiKey: 'test-key' }),
-      fetchImpl: async () => {
-        anthropicCalls += 1;
-        return sseAnthropicText('x'.repeat(5_000));
-      },
-      dnsLookupFn: publicDnsLookup,
-    });
-
-    try {
-      const session = await driver.startSession({
-        sessionId: 's_live_warm_toggle',
-        cwd: '/tmp',
-        model: 'anthropic/claude-sonnet-4-6',
-      });
-      await session.sendTurn(
-        'y'.repeat(5_000),
-        {
-          onDelta: () => {},
-          onToolCall: () => {},
-          onToolResult: () => {},
-          onApproval: async () => true,
-        },
-        new AbortController().signal,
-      );
-      expect(anthropicCalls).toBe(1);
-
-      const warmers = (driver as unknown as { readonly activeWarmers: ReadonlySet<PromptCacheWarmer> }).activeWarmers;
-      expect(warmers.size).toBe(1);
-      const sessionWarmer = [...warmers][0]!;
-
-      // While disabled, tick reports disabled
-      expect(await sessionWarmer.tick()).toEqual({ warmed: false, reason: 'disabled' });
-
-      // Toggle enabled -> true and set budgetAlertUsd via updatePromptCacheSettings
-      driver.updatePromptCacheSettings({ enabled: true, budgetAlertUsd: 10 });
-      expect(sessionWarmer.getBudgetAlertUsd()).toBe(10);
-      const outcome = await sessionWarmer.tick();
-      expect(outcome).toEqual({ warmed: true, cacheHit: true });
-      expect(anthropicCalls).toBe(2);
-
-      // Tighten budgetAlertUsd below 0.0001 -> immediately blocks live session warmer
-      driver.updatePromptCacheSettings({ budgetAlertUsd: 0.0000001 });
-      expect(await sessionWarmer.tick()).toEqual({ warmed: false, reason: 'budget-exceeded' });
-
-      await session.stop();
-      expect(warmers.size).toBe(0);
     } finally {
       driver.dispose();
     }

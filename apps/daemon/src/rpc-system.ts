@@ -20,6 +20,7 @@ import {
   permissionModeToAutonomyLevel,
   PROGRAM_SWITCHES,
   programOfKey,
+  OWN_AGENT_SWITCHES,
   PURCHASE_WAIT,
   ReasoningEffortSchema,
   SCHEDULES_AND_WATCHERS,
@@ -1311,7 +1312,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         syncClusterSetting(p.key, nextDefault);
         return { ok: true };
       }
-      if ([...PROGRAM_SWITCHES, ...USAGE_SWITCHES, SCHEDULES_AND_WATCHERS].some((option) => option.key === p.key) && p.value !== null && typeof p.value !== 'boolean') {
+      if ([...PROGRAM_SWITCHES, ...OWN_AGENT_SWITCHES, ...USAGE_SWITCHES, SCHEDULES_AND_WATCHERS].some((option) => option.key === p.key) && p.value !== null && typeof p.value !== 'boolean') {
         throw new Error(`${p.key} must be true or false`);
       }
       if (p.key === HISTORY_AS_TEXT.key && p.value !== null && !isHistoryTokens(p.value)) {

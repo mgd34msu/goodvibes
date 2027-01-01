@@ -288,7 +288,8 @@ export class BrowserViews {
   async isAtWork(pageId: string): Promise<void> {
     const isUsers = !this.steps.getStore() && this.chats.get(this.host().pages.get(pageId)?.sessionId ?? '')?.taken !== undefined;
     if (isUsers) return;
-    if (this.pageWindows.goOn(pageId, 'agent')) await this.pageWindows.untilDrawn(pageId);
+    const stoodStill = this.pageWindows.goOn(pageId, 'agent');
+    await this.pageWindows.untilAwake(pageId, stoodStill);
   }
 
   /** The agent has ended its turn. Its pages stand still now, except the one on which the user is to do something. */
@@ -382,12 +383,12 @@ export class BrowserViews {
 
   opened(page: BrowserPageSession): void {
     const chat = page.sessionId ?? '';
+    const openedBy = this.host().pageTrails.get(page.pageId)?.origin().openedBy;
     if (page.backend === 'cdp') {
       // A tab that a page opens while the agent is at work there is part of that work.
       if (this.atWork(chat).length > 0) this.pageWindows.goOn(page.pageId, 'agent');
-      this.pageWindows.opened(page.pageId);
+      this.pageWindows.opened(page.pageId, openedBy);
     }
-    const openedBy = this.host().pageTrails.get(page.pageId)?.origin().openedBy;
     // The user pressed something that opened it, such as a sign-in with an account of another site.
     for (const each of this.windowsOf(chat)) {
       if (openedBy !== undefined && each.pageId === openedBy && this.chats.get(chat)?.taken?.by.has(each.viewId)) each.pinned = page.pageId;

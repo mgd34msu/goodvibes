@@ -11,6 +11,7 @@ import {
 import type { BrowserControllerHost, FrameAddress, KnownName, PlacedFrame } from './controller-host.ts';
 import { ANSWER_LIMIT_MS } from './cdp-client.ts';
 import { isCardFrame, readOtherFrames, readPage, readPageScript } from './frames.ts';
+import { pressControl, pressIn, type PressWay } from './mouse-press.ts';
 import { PageHeldError } from './page-hold-guard.ts';
 import { PageBoxOpenError, type PageBox } from './page-dialog.ts';
 import {
@@ -479,7 +480,8 @@ export async function actRefInternalImpl(
     const effectiveKey = input.action === 'press' ? (input.key ?? 'Enter') : input.key;
     const rawTargetSelector = ctrl ? host.resolveInternalSelector(pageId, ctrl) : '';
     const frameOf = (ref: string): FrameAddress | undefined => host.controlFrames.get(pageId)?.get(ref)?.address;
-    const frame = ctrl ? frameOf(ctrl.ref) : undefined;
+    const placed = ctrl ? host.controlFrames.get(pageId)?.get(ctrl.ref) : undefined;
+    const frame = placed?.address;
     let expectedActivationState: {
       readonly tag?: string | undefined;
       readonly submits?: boolean | undefined;
@@ -665,7 +667,7 @@ export async function actRefInternalImpl(
           press,
           ...(expectedActivationState ? { expectedState: expectedActivationState } : {}),
           displaySelector: ctrl!.selector,
-          frame,
+          placed,
         });
         return { ok: true, ref: input.ref, action: 'click', control: ctrl, notes };
       case 'type':
@@ -739,7 +741,7 @@ export async function actRefInternalImpl(
         const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr, { ...frame, action: true });
         const rawPressVal = (res['result'] as { value?: unknown } | undefined)?.value;
         if (typeof rawPressVal === 'string' && rawPressVal.startsWith('toctou_')) {
-          throw new Error(`Refused browser press on "${input.ref}": target control mutated between safety verification and execution (TOCTOU guard); refresh snapshot and retry.`);
+          throw new Error(`Nothing was pressed: ${input.ref} changed right before. Take a new snapshot (browser_snapshot), then press the key if it is still the one you want.`);
         }
         if (!Boolean(rawPressVal)) {
           throw new Error(`Failed to press "${key}" on "${input.ref}" (element no longer attached)`);
@@ -898,7 +900,7 @@ export async function clickInternalImpl(
       readonly expectedOrigin?: string | undefined;
       readonly press?: OrderPress | undefined;
       readonly displaySelector?: string | undefined;
-      readonly frame?: FrameAddress | undefined;
+      readonly placed?: PlacedFrame | undefined;
       /** What was found when the control was last looked at, and checked. Without it, it is looked at and checked here. */
       readonly expectedState?: {
         readonly tag?: string | undefined;
@@ -922,7 +924,7 @@ export async function clickInternalImpl(
     const publicSelector = options?.displaySelector ?? host.scrubForPage(selector, pageId, page.sessionId);
     let expectedState = options?.expectedState;
     if (!expectedState) {
-      const shown = options?.frame ? undefined : host.controlSnapshots.get(pageId)?.controls.find((each) => each.selector === selector && each.frame === undefined);
+      const shown = options?.placed ? undefined : host.controlSnapshots.get(pageId)?.controls.find((each) => each.selector === selector && each.frame === undefined);
       const inspectExpr = `(() => {
         ${FIND_ELEMENT_DEEP_HELPER}
         ${shown ? NAME_NOW_HELPER : ''}
@@ -949,7 +951,7 @@ export async function clickInternalImpl(
           targets: targetInfos,
         });
       })()`;
-      const { evalRes: inspectRes } = await host.evaluateInIsolatedWorld(cdp, inspectExpr, options?.frame);
+      const { evalRes: inspectRes } = await host.evaluateInIsolatedWorld(cdp, inspectExpr, options?.placed?.address);
       if (inspectRes['exceptionDetails']) {
         throw new Error(`Refused browser click on "${publicSelector}": live control safety inspection failed.`);
       }
@@ -1006,9 +1008,8 @@ export async function clickInternalImpl(
           .join('|'),
       };
     }
-    const toctouClickGuard = expectedState
+    const changedSince = expectedState
       ? `
-          ${DESCRIBE_DOM_ACTIVATION_HELPER}
           const _s = describeNode(el);
           const _ts = resolveActivationTargets(el).map(describeNode);
           const _sub = _s.submits || _ts.some((t) => t.submits);
@@ -1022,6 +1023,7 @@ export async function clickInternalImpl(
           if (_fsl !== ${JSON.stringify(expectedState.formSubmitLabel ?? '')}) return 'toctou_form_submit_changed';
           if (_tsig !== ${JSON.stringify(expectedState.targetSignature ?? '')}) return 'toctou_targets_changed';`
       : '';
+    const toctouClickGuard = `${DESCRIBE_DOM_ACTIVATION_HELPER}${changedSince}`;
     const button = options?.press?.frame;
     const inFrameGuard = button
       ? `
@@ -1029,7 +1031,7 @@ export async function clickInternalImpl(
           ${SEEN_HELPER}
           if (!isSeen(el)) return 'unseen';`
       : '';
-    const expr = pinnedOrigin !== undefined
+    const expr = (way: PressWay): string => (pinnedOrigin !== undefined
       ? `(() => {
           ${FIND_ELEMENT_DEEP_HELPER}
           if (typeof location === 'undefined' || !location || location.protocol !== 'https:') return 'origin_protocol';
@@ -1040,15 +1042,14 @@ export async function clickInternalImpl(
           if (!el.ownerDocument || !el.ownerDocument.location) return 'doc_origin_mismatch';
           if (el.ownerDocument.location.origin !== ${JSON.stringify(pinnedOrigin)}) return 'doc_origin_mismatch';
           if (el.ownerDocument.location.href && !(() => { try { const u = new URL(el.ownerDocument.location.href); return u.protocol === 'https:' && !u.username && !u.password; } catch { return false; } })()) return 'origin_userinfo';${inFrameGuard}${toctouClickGuard}
-          el.click();
-          return 'ok';
+          ${pressIn(way, changedSince)}
         })()`
-      : `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(selector)}); if (!el) return false;${toctouClickGuard} el.click(); return 'ok'; })()`;
+      : `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(selector)}); if (!el) return false;${toctouClickGuard}
+          ${pressIn(way, changedSince)}
+        })()`);
     if (options?.press) options.press.mayBePressed = true;
-    const { evalRes: res, frameUrl: authoritativeClickUrl } = await host.evaluateInIsolatedWorld(cdp, expr, {
-      ...options?.frame,
-      action: true,
-    });
+    // What is pressed for a purchase is pressed in one go with the checks: an order is sent once, and only on the shop's own page.
+    const { evalRes: res, frameUrl: authoritativeClickUrl } = await pressControl(host, pageId, options?.placed, expr, pinnedOrigin !== undefined || options?.press !== undefined);
     if (res['exceptionDetails']) {
       throw new Error(`Refused browser click on "${publicSelector}": click evaluation failed.`);
     }
@@ -1065,7 +1066,7 @@ export async function clickInternalImpl(
       }
     }
     if (typeof rawVal === 'string' && rawVal.startsWith('toctou_')) {
-      throw new Error(`Refused browser click on "${publicSelector}": target control mutated between safety verification and click (TOCTOU guard); refresh snapshot and retry.`);
+      throw new Error(`Nothing was pressed: "${publicSelector}" changed right before the click, as some controls do when the mouse is over them. Take a new snapshot (browser_snapshot), then click it if it is still the one you want.`);
     }
     if (pinnedOrigin !== undefined) {
       if (rawVal === 'origin_protocol' || rawVal === 'origin_userinfo') {

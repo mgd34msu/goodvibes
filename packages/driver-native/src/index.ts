@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { endedTooSoon, firstChars, noKeyYet, noProviderFor, nothingFitted, PROGRAM_NAMES, programBusy, programClosed, saysKeyNotGiven, saysProviderSetting, toolsFailed, whyNotIdle, wroteNothing, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
+import { endedTooSoon, firstChars, NO_MODEL_YET, noKeyYet, noProviderFor, nothingFitted, PROGRAM_NAMES, programBusy, programClosed, saysKeyNotGiven, saysProviderSetting, toolsFailed, whyNotIdle, wroteNothing, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
 import {
   doneOrAborted,
   inferProviderFamily,
@@ -533,19 +533,19 @@ export class NativeAgentDriver implements AgentDriver {
     return this.modelCatalog.automaticModel(current, stop);
   }
 
-  /** How much of its model's window a conversation takes. `stored` is what a session goes on from that is not open. */
+  /** How much of its model's window a conversation takes, without a model when none was chosen. `stored` is what a session goes on from that is not open. */
   async contextUse(
     session: { readonly id: string; readonly model?: string | undefined },
     stored: () => Promise<readonly ConversationMessage[]>,
-  ): Promise<{ readonly model: string; readonly contextWindow: number; readonly usedTokens: number; readonly toolTokens: number }> {
+  ): Promise<{ readonly model?: string; readonly contextWindow: number; readonly usedTokens: number; readonly toolTokens: number }> {
     const open = this.activeSessions.get(session.id)?.contextUse?.();
     const isPool = session.model?.toLowerCase().startsWith('multi/') === true;
     const model = (isPool ? open?.model ?? (await this.modelCatalog.resolveSyntheticBackendsAsync(session.model!))[0] : undefined)
-      ?? session.model ?? await this.automaticModel(open?.model) ?? open?.model ?? DEFAULT_MODEL;
+      ?? session.model ?? await this.automaticModel(open?.model) ?? open?.model;
     const toolTokens = this.toolTokens(session.id);
     return {
-      model,
-      contextWindow: this.contextWindows.resolve(model).tokens,
+      ...(model === undefined ? {} : { model }),
+      contextWindow: this.contextWindows.resolve(model ?? DEFAULT_MODEL).tokens,
       usedTokens: open?.usedTokens ?? toolTokens + estimateConversationTokens(await stored() as readonly CompactableMessage[]),
       toolTokens,
     };
@@ -1401,8 +1401,7 @@ export class NativeAgentDriver implements AgentDriver {
         if (!endpoint && firstEndpointError instanceof Error
           && (saysKeyNotGiven(firstEndpointError.message) || saysProviderSetting(firstEndpointError.message))) throw firstEndpointError;
         if (!endpoint && firstWithoutKey !== undefined) {
-          const why = isModelChosen || automaticModel ? undefined : await this.modelCatalog.whyNoModel();
-          if (why) throw new Error(why);
+          if (!isModelChosen && !automaticModel) throw new Error(await this.modelCatalog.whyNoModel() ?? NO_MODEL_YET);
           throw noKeyError(firstWithoutKey);
         }
         if (!endpoint) {
@@ -3126,7 +3125,10 @@ export class NativeAgentDriver implements AgentDriver {
       },
       contextUse: () => {
         const { tokens, source } = compactionManager.getEffectiveTokens(history as readonly CompactableMessage[]);
-        return { model: currentResolvedModel, usedTokens: source === 'reported' ? tokens : tokens + this.toolTokens(sessionOpts.sessionId) };
+        return {
+          ...(isModelChosen || currentResolvedModel !== DEFAULT_MODEL ? { model: currentResolvedModel } : {}),
+          usedTokens: source === 'reported' ? tokens : tokens + this.toolTokens(sessionOpts.sessionId),
+        };
       },
       getHistoryMessageIds(): readonly { readonly index: number; readonly id: string; readonly role: ConversationMessage['role']; readonly turnMessageId?: string | undefined }[] {
         return history.map((m, index) => ({

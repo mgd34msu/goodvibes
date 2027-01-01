@@ -3,8 +3,8 @@ import { getActiveSession, isTurnRunning, type TuiSessionState } from './tui-sta
 
 export interface ContextUse {
   readonly sessionId: string;
-  /** The model that answers, also when the session has none of its own. */
-  readonly model: string;
+  /** The model that answers, also when the session has none of its own. Nothing when none was chosen anywhere. */
+  readonly model?: string | undefined;
   readonly contextWindow: number;
   /** What the next request takes, with the descriptions of the tools. */
   readonly usedTokens: number;
@@ -30,7 +30,7 @@ export function loadContextUse(s: TuiSessionState, renderNow: () => void): void 
   s.isContextUseLoading = true;
   void s.client.call<Partial<Omit<ContextUse, 'sessionId'>>>('session.contextUse', { sessionId })
     .then(({ model, contextWindow, usedTokens, toolTokens }) => {
-      if (model !== undefined && contextWindow !== undefined && usedTokens !== undefined && toolTokens !== undefined) {
+      if (contextWindow !== undefined && usedTokens !== undefined && toolTokens !== undefined) {
         s.contextUse = { sessionId, model, contextWindow, usedTokens, toolTokens };
       }
     })

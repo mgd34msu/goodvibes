@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { approvalChoices, isNotReached, isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { addCosts, ApprovalAnswerSchema, firstChars, NOTHING_SHOWN, pluginScreenAfter, PURCHASE_TOOL, saysKeyNotGiven, saysNoAgent, saysNoKeyYet, saysNoProvider, saysProviderSetting, saysToolsFailed, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type MessageRecord, type PluginQuestion, type SessionDetailSnapshot, type TurnUsage } from '@goodvibes/contracts';
+import { addCosts, ApprovalAnswerSchema, firstChars, NO_MODEL_YET, NOTHING_SHOWN, pluginScreenAfter, PURCHASE_TOOL, saysKeyNotGiven, saysNoAgent, saysNoKeyYet, saysNoProvider, saysProviderSetting, saysToolsFailed, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type MessageRecord, type PluginQuestion, type SessionDetailSnapshot, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { runningService } from './cli-daemon-bootstrap.ts';
 import {
@@ -509,7 +509,8 @@ export function classifyTurnFailureStopReason(errorMessage: string): HeadlessSto
     return 'context_overflow';
   }
   if (
-    saysNoKeyYet(errorMessage)
+    errorMessage === NO_MODEL_YET
+    || saysNoKeyYet(errorMessage)
     || saysKeyNotGiven(errorMessage)
     || saysNoProvider(errorMessage)
     || saysNoAgent(errorMessage)

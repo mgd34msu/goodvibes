@@ -44,8 +44,8 @@ export interface NativeDriverSession extends DriverSession {
   /** Does nothing when a summary has taken it in already. */
   removeContextEdit?(editId: string): void;
   getContextEdits?(): readonly ContextEditEntry[];
-  /** The model that answered last, and the tokens the next request takes. */
-  contextUse?(): { readonly model: string; readonly usedTokens: number };
+  /** The model that answered last, when one did or was chosen, and the tokens the next request takes. */
+  contextUse?(): { readonly model?: string; readonly usedTokens: number };
   /**
    * Begins the answer to a message that is perhaps not over yet, without changing anything in the conversation. The turn
    * that gets it as `ahead` goes on with it, when that asks the model for the same.

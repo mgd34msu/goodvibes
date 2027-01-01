@@ -85,6 +85,9 @@ export const keyNotGiven = (who: string, model: string, by: string, problem: str
 /** Whether a text is that sentence. */
 export const saysKeyNotGiven = (text: string): boolean => /^.{1,60} did not give the key for .{1,300}, so .{1,300} can't answer\. /.test(text);
 
+/** Nobody has chosen a model, and there is no provider to take one from. */
+export const NO_MODEL_YET = 'No model is chosen yet, and no provider is set up that has one. Set one up under Providers, then choose a model.';
+
 /** Nothing is set up for what stands before the slash in the name of a model. */
 export const noProviderFor = (model: string): string =>
   `${model} belongs to a provider that is not set up here. Choose another model, or set this one up under Providers.`;

@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { MOD_SKILLS_DDL } from '@goodvibes/contracts';
 import { rebuildTableSafely, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { hashOfText } from './instructions.ts';
 import { formerSkillIdOf, skillIdOf } from './skill-id.ts';
 import { projectOfSkillsFolder } from './skill-project.ts';
 
@@ -133,6 +134,25 @@ const MOD_SKILLS_V7_EARLIER_SQL = `
   ALTER TABLE mod_skill_choices ADD COLUMN instead_of TEXT;
 `;
 
+/** What was taken or turned down isn't proposed again, and its text isn't kept. */
+const MOD_SKILLS_V9_PROPOSED_ONCE_SQL = `
+  ALTER TABLE mod_skill_proposals ADD COLUMN text_hash TEXT;
+  ALTER TABLE mod_skill_proposals DROP COLUMN review_reason;
+  CREATE INDEX idx_skill_proposals_text ON mod_skill_proposals(text_hash);
+  CREATE TABLE mod_skill_settled_texts (text_hash TEXT PRIMARY KEY);
+`;
+const MOD_SKILLS_V9_SETTLE_SQL = `
+  INSERT OR IGNORE INTO mod_skill_settled_texts SELECT text_hash FROM mod_skill_proposals WHERE status != 'proposed';
+  UPDATE mod_skill_proposals SET body = '' WHERE status != 'proposed';
+  DELETE FROM mod_skill_proposals WHERE status = 'proposed' AND (
+    text_hash IN (SELECT text_hash FROM mod_skill_settled_texts)
+    OR EXISTS (
+      SELECT 1 FROM mod_skill_proposals AS newer
+      WHERE newer.text_hash = mod_skill_proposals.text_hash AND newer.status = 'proposed' AND newer.rowid > mod_skill_proposals.rowid
+    )
+  );
+`;
+
 export const MOD_SKILLS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -228,6 +248,20 @@ export const MOD_SKILLS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
         db.query('UPDATE mod_skills SET id = ?, source_path = ? WHERE project = ? AND id = ?').run(newId, newPath, '', id);
         if (hasHistory(db)) db.query('UPDATE mod_skill_ledger SET skill_id = ?, source_path = ? WHERE skill_id = ? AND source_path = ?').run(newId, newPath, id, path);
       }
+    },
+  },
+  {
+    version: 9,
+    name: 'mod_skills_v9_proposed_once',
+    checksumSource: `${MOD_SKILLS_V9_PROPOSED_ONCE_SQL}\n${MOD_SKILLS_V9_SETTLE_SQL}`,
+    up(db: Database): void {
+      runStatements(db, MOD_SKILLS_V9_PROPOSED_ONCE_SQL);
+      const write = db.query<unknown, [string, string]>('UPDATE mod_skill_proposals SET text_hash = ? WHERE id = ?');
+      // A reply without a heading got one from the name of the proposal
+      for (const { id, body } of db.query<{ id: string; body: string }, []>('SELECT id, body FROM mod_skill_proposals').all()) {
+        write.run(hashOfText(body.replace(/^# [a-z0-9-]+\n\n/, '')), id);
+      }
+      runStatements(db, MOD_SKILLS_V9_SETTLE_SQL);
     },
   },
 ];

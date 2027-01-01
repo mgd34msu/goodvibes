@@ -6,6 +6,7 @@ export const MOD_SKILLS_OWNED_TABLES = [
   'mod_skill_ledger',
   'mod_skill_bundles',
   'mod_skill_proposals',
+  'mod_skill_settled_texts',
   'mod_skill_choices',
 ] as const;
 

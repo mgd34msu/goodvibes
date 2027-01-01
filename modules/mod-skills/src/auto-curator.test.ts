@@ -203,7 +203,6 @@ describe('mod-skills quarantined background auto-curator', () => {
       const promoted = await harness.call('skills.promoteProposal', {
         proposalId: prop.id,
         approveAndEnable: true,
-        reason: 'Manually audited by owner',
       }) as { proposal: SkillProposalRecord; skill: { id: string; reviewState: string; enabled: boolean } };
       expect(promoted.proposal.status).toBe('promoted');
       expect(promoted.proposal.reviewedBy).toBe('owner');
@@ -226,12 +225,9 @@ describe('mod-skills quarantined background auto-curator', () => {
 
       const remaining = await harness.call('skills.proposals.list', { status: 'proposed' }) as { proposals: SkillProposalRecord[] };
       expect(remaining.proposals).toHaveLength(1);
-      const rejected = await harness.call('skills.rejectProposal', {
-        proposalId: remaining.proposals[0]!.id,
-        reason: 'One-off command, not reusable',
-      }) as { proposal: SkillProposalRecord };
+      const rejected = await harness.call('skills.rejectProposal', { proposalId: remaining.proposals[0]!.id }) as { proposal: SkillProposalRecord };
       expect(rejected.proposal.status).toBe('rejected');
-      expect(rejected.proposal.reviewReason).toBe('One-off command, not reusable');
+      expect(rejected.proposal.body).toBe('');
 
       await mod.dispose?.();
     } finally {

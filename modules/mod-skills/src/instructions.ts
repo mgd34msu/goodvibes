@@ -1,4 +1,5 @@
 /** Tells instructions, which can become a skill, from the other replies by their form. */
+import { createHash } from 'node:crypto';
 
 const HEADING = /^(?:#{1,6}\s+\S|\*\*[^*]+\*\*:?$)/;
 /** `1. …`, `1) …`, `Step 1: …`, also as a heading or in bold. */
@@ -31,6 +32,11 @@ const beginningOf = (point: string): string => point
 function isDirection(point: string): boolean {
   const word = /^([a-z]+(?:['’]t)?)(?![\w'’-]|:)/i.exec(beginningOf(point))?.[1];
   return word !== undefined && DIRECTIONS.has(word.toLowerCase());
+}
+
+/** The same for texts that differ only in their spaces and line breaks. */
+export function hashOfText(text: string): string {
+  return createHash('sha256').update(text.normalize('NFC').replace(/\s+/g, ' ').trim()).digest('hex');
 }
 
 /** The lines of a reply, without those in code blocks. */

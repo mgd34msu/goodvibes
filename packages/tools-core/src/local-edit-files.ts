@@ -93,7 +93,7 @@ export async function putFile(ctx: MultiWorkspaceContextLike, path: string, { by
   if (!target.ok) throw new NotChanged(target.error);
   let folder: HeldFolder;
   try {
-    folder = openOrMakeFolder(dirname(target.fullPath), dirname(target.realPath));
+    folder = openOrMakeFolder(dirname(target.fullPath), dirname(target.realPath), target.matchedRoot);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ELOOP') throw new NotChanged(throughLink(label, action));
     throw err;

@@ -888,14 +888,14 @@ export function openPlace(path: string): number {
   return fd;
 }
 
-/** The same, with every folder made that is missing on the way. */
-export function openOrMakeFolder(path: string, real = path): HeldFolder {
+/** The same, with every folder made that is missing on the way. `inside`: the real path of the one that has to be there and isn't made. */
+export function openOrMakeFolder(path: string, real = path, inside?: string): HeldFolder {
   try {
     return openFolder(path, real);
   } catch (err) {
-    if (codeOf(err) !== 'ENOENT' || dirname(path) === path) throw err;
+    if (codeOf(err) !== 'ENOENT' || dirname(path) === path || real === inside) throw err;
   }
-  const above = openOrMakeFolder(dirname(path), dirname(real));
+  const above = openOrMakeFolder(dirname(path), dirname(real), inside);
   try {
     return above.folder(basename(path), 'make');
   } catch (err) {

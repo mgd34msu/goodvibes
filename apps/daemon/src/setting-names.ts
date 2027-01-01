@@ -65,7 +65,7 @@ const KNOWN: ReadonlyMap<string, SettingKind | undefined> = new Map<string, Sett
   ['display.showUsage', SWITCH],
   ['display.theme', TEXT],
   ['drivers.mcpServers', shapedAs(z.array(ProgramServerSchema), 'a list, such as [{"driverId": "codex", "name": "docs", "leftOut": true}]')],
-  ['embeddings.dimensions', numberOf('a whole number above 0, such as 1024', { isWhole: true })],
+  ['embeddings.dimensions', numberOf('a whole number from 1 to 16384, such as 1024', { most: 16_384, isWhole: true })],
   ['embeddings.model', TEXT],
   ['embeddings.provider', oneOf(['openai', 'openai-compatible', 'gemini', 'mistral', 'ollama'])],
   [EVENT_RETENTION_SETTING_KEYS.archiveEnabled, SWITCH],

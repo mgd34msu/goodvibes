@@ -18,7 +18,7 @@ export async function turnOutcome({ sink, engine, cutOffWork }: TurnOutcomeDeps,
   const replies: MessageRecord[] = [];
   const as = (state: TurnOutcome['state'], more: Pick<TurnOutcome, 'error' | 'isCutOff'> = {}): TurnOutcome => ({
     state,
-    replies: replies.map((reply) => ({ turnId: reply.turnId ?? reply.id, messageId: reply.id, content: writtenOf(reply) })),
+    replies: replies.map((reply) => ({ turnId: reply.turnId ?? reply.id, messageId: reply.id, content: writtenOf(reply), ...(reply.tools?.length ? { tools: reply.tools } : {}) })),
     ...more,
   });
   if (isQueued(messageId)) return as('waiting');

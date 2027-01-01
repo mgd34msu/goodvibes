@@ -15,6 +15,7 @@ import {
   type IntakeBinding,
   type NativeIntakeJournalRecord,
 } from './intake-journal.ts';
+import { HeadlessSteps, stepsOfReplies } from './headless-steps.ts';
 import { pluginLineIn } from './plugin-ui-events.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
 import { sanitizeDisplayText, StreamingAnsiStripper, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -459,6 +460,7 @@ export async function reconcileHeadlessIntakeResume(input: {
           sessionId,
           content,
           ...(why === undefined ? {} : { error: why }),
+          ...stepsOfReplies(replies),
         })}\n`);
       } else {
         const stdoutIsTty = isTty ?? Boolean(process.stdout.isTTY);
@@ -894,6 +896,7 @@ export async function executeHeadlessRun(
     const refuseUnanswered = (approvalId: string): void =>
       resolveApprovalNow(approvalId, false, 'once', 'No answer came: the input of the run ended', undefined, true);
 
+    const steps = new HeadlessSteps();
     /** What the run was not allowed to do, by the card that asked for it. A card that went away with its agent was not answered, so it has no scope. */
     const refused = new Map<string, { readonly tool: string; readonly summary: string; readonly reason?: string }>();
     const noteRefusal = ({ id, toolName, summary, status, scope, decisionReason }: ApprovalRecord): void => {
@@ -1153,8 +1156,9 @@ export async function executeHeadlessRun(
       });
     };
 
-    const emitFinalFrame = (payload: Record<string, unknown>): void => {
+    const emitFinalFrame = (result: Record<string, unknown>): void => {
       const aggregateUsage = getAggregateUsage();
+      let payload: Record<string, unknown> = { ...result, ...steps.result() };
       if (refused.size > 0) payload = { ...payload, refused: [...refused.values()] };
       if (parsed.output === 'json') {
         out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ...payload, ...(aggregateUsage ? { usage: aggregateUsage } : {}) })}\n`);
@@ -1233,6 +1237,7 @@ export async function executeHeadlessRun(
       }
       const evTurnId = extractEventTurnId(env.event);
       if (targetTurnId && evTurnId && evTurnId !== targetTurnId) return;
+      steps.take(env);
 
       if (env.event.type === 'turn.started' && env.event.assistantMessageId === writtenIn) {
         written = '';
@@ -1508,6 +1513,7 @@ export async function executeHeadlessRun(
         return;
       }
       if (!env.sessionId || !trackedChildSessions.has(env.sessionId)) return;
+      steps.take(env, trackedChildSessions.get(env.sessionId));
       const end = endOfChat(env.event);
       if (end) {
         if (runningChildSessions.has(env.sessionId)) childEnded(env.sessionId, end);

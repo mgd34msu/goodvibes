@@ -14,6 +14,8 @@ export const ToolOutputInfoSchema = z.object({
   lines: z.number().int().nonnegative(),
   /** The file it is from, when it is from one file. */
   path: z.string().optional(),
+  /** The files a `diff` is from, when it is from several. */
+  paths: z.array(z.string()).optional(),
   /** The line number `code` starts at. */
   firstLine: z.number().int().positive().optional(),
   added: z.number().int().nonnegative().optional(),
@@ -64,15 +66,16 @@ export function describeToolOutput(output: ToolOutput): ToolOutputInfo {
   let lines = 0;
   let added = 0;
   let removed = 0;
+  let paths: readonly string[] = [];
   if (output.text) {
     const all = output.text.split('\n');
     lines = all.length - (all.at(-1) === '' ? 1 : 0);
-    if (output.kind === 'diff') ({ added, removed } = countChanges(all));
+    if (output.kind === 'diff') ({ added, removed, paths } = countChanges(all));
   }
   return {
     kind: output.kind,
     lines,
-    ...(output.path ? { path: output.path } : {}),
+    ...(output.path ? { path: output.path } : paths.length > 0 ? { paths: [...paths] } : {}),
     ...(output.kind === 'code' && output.firstLine ? { firstLine: output.firstLine } : {}),
     ...(output.kind === 'diff' ? { added, removed } : {}),
   };
@@ -138,14 +141,16 @@ export function parseDiffLines(lines: readonly string[]): DiffLine[] {
   return out;
 }
 
-function countChanges(lines: readonly string[]): { readonly added: number; readonly removed: number } {
+function countChanges(lines: readonly string[]): { readonly added: number; readonly removed: number; readonly paths: readonly string[] } {
   let added = 0;
   let removed = 0;
+  const paths: string[] = [];
   for (const line of parseDiffLines(lines)) {
     if (line.kind === 'added') added += 1;
     else if (line.kind === 'removed') removed += 1;
+    else if (line.kind === 'file') paths.push(line.text);
   }
-  return { added, removed };
+  return { added, removed, paths };
 }
 
 /** Changes to one or more files as one output, or undefined when no file has any. */

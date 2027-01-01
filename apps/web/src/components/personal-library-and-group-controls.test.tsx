@@ -1050,7 +1050,8 @@ describe('R424-B4 Owner Controls Wiring', () => {
             state={CONNECTED_STATE}
             activeCwd="/repo"
             onNotify={() => {}}
-            onInsertPrompt={() => {}}
+            onSendToChat={() => {}}
+            onPutInChat={() => {}}
           />,
         );
         await flushMicrotasks();

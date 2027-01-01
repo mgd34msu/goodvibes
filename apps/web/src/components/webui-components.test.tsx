@@ -489,7 +489,7 @@ describe('component parity & defect regression proofs', () => {
     expect(mapHtml).toContain('As Text');
 
     const packetHtml = renderToStaticMarkup(
-      <KnowledgePacketPanel client={null} onInsertPrompt={noop} onNotify={noop} />,
+      <KnowledgePacketPanel client={null} onPutInChat={noop} onNotify={noop} />,
     );
     expect(packetHtml).toContain('Knowledge for a Task');
 

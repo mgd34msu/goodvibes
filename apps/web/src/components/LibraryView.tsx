@@ -100,9 +100,10 @@ export function LibraryView(props: {
   readonly state: ClientRuntimeState;
   readonly activeCwd: string;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
-  readonly onInsertPrompt: (text: string) => void;
+  readonly onSendToChat: (text: string) => void;
+  readonly onPutInChat: (text: string) => void;
 }) {
-  const { client, state, activeCwd, onNotify, onInsertPrompt } = props;
+  const { client, state, activeCwd, onNotify, onSendToChat, onPutInChat } = props;
   const [wantedTab, setTab] = usePlaceState<LibraryTab>('library', 'memory');
   useAskedFor('library', () => setTab('memory'));
   const isHere = pagesFor(state, LIBRARY_CALLS, LIBRARY_MODULES);
@@ -393,7 +394,7 @@ export function LibraryView(props: {
     // The text as it is saved can have a head, and take in other templates.
     void runGuardedMutation(
       (c) => c.call<{ rendered: string }>('templates.render', { nameOrId: id, values: {}, ...(projectId ? { projectId } : {}) }),
-      ({ rendered }) => onInsertPrompt(rendered),
+      ({ rendered }) => onSendToChat(rendered),
     );
   });
   const confirmDeleteTpl = useStableCallback(({ id, name }: SavedTemplate) => setConfirmAction({
@@ -708,7 +709,7 @@ export function LibraryView(props: {
                   />
                   <KnowledgePacketPanel
                     client={client}
-                    onInsertPrompt={onInsertPrompt}
+                    onPutInChat={onPutInChat}
                     onNotify={onNotify}
                   />
                   {mayDoEverything(state.rights) && <BrowserHistoryPanel client={client} isConnected={isConnected} onNotify={onNotify} />}
@@ -1043,7 +1044,7 @@ export function LibraryView(props: {
                       });
                       if (!isCurrentHost(reqClient, reqHostGen) || renderModalGenRef.current !== reqRenderGen) return;
                       closeRenderModal();
-                      onInsertPrompt(res.rendered);
+                      onSendToChat(res.rendered);
                     } catch (err) {
                       if (isCurrentHost(reqClient, reqHostGen) && renderModalGenRef.current === reqRenderGen) notifyRpcErr(err);
                     } finally {

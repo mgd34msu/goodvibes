@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { Package, Send } from 'lucide-react';
+import { MessageSquarePlus, Package } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -31,10 +31,10 @@ export function clampPacketBudgetTokens(raw: string, fallback = 2000): number {
 
 export function KnowledgePacketPanel(props: {
   readonly client: GoodVibesClient | null;
-  readonly onInsertPrompt: (text: string) => void;
+  readonly onPutInChat: (text: string) => void;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, onInsertPrompt, onNotify } = props;
+  const { client, onPutInChat, onNotify } = props;
   const [task, setTask] = useState('');
   const [budgetInput, setBudgetInput] = useState('2000');
   const [builtPacket, setBuiltPacket] = useState<{
@@ -131,10 +131,10 @@ export function KnowledgePacketPanel(props: {
                   const assembled = builtPacket.response.items
                     .map((n) => `### ${n.title} (${n.space}/${n.slug})\n${n.snippet}`)
                     .join('\n\n');
-                  onInsertPrompt(`Use this knowledge packet as context:\n\n${assembled}`);
+                  onPutInChat(`Use these entries as context:\n\n${assembled}\n\n`);
                 }}
               >
-                <Send size={12} /> Insert in Chat
+                <MessageSquarePlus size={12} /> Insert in Chat
               </button>
             )}
           </div>

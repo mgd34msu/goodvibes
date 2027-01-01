@@ -27,7 +27,8 @@ export function readTheme(): ChosenTheme {
   const saved = safeGetLocalStorage('gv_theme');
   const color = colorTheme(saved);
   const base = color ? safeGetLocalStorage('gv_theme_before_neon') : saved;
-  return { base: base === 'light' || base === 'auto' ? base : 'dark', color };
+  // Until one is chosen it is that of the computer.
+  return { base: base === 'light' || base === 'dark' ? base : 'auto', color };
 }
 
 export function keepTheme({ base, color }: ChosenTheme): void {

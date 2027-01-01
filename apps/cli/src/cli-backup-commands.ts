@@ -438,7 +438,7 @@ function formatImportText(res: ImportEncryptedHomeBackupResult): string {
     ...(res.mode === 'clone'
       ? [
           '  Paired devices:      none taken over, since the other computer goes on. Pair them with this one again',
-          '  On both computers:   Schedules, watches and chat listeners that are on run here too. The app says so and has a button that stops them here',
+          '  On both computers:   The assistant, schedules, watches and chat listeners that are on run here too. The app says so and has a button that stops them here',
         ]
       : []),
     ...formatLeftOut(res.leftOut),

@@ -6,6 +6,7 @@ import {
   AUTONOMY_LEVEL_SPECS,
   type AutonomyLevel,
 } from '@goodvibes/contracts';
+import { levelCountsFor } from '@goodvibes/client-runtime';
 import { lazy } from '../lib/lazy-part.ts';
 import { YOLO_MESSAGE } from '../lib/permission-mode-guard.ts';
 import type { ModelFailure } from '../lib/use-model-failure.ts';
@@ -20,6 +21,8 @@ const SHOWN_AFTER_CHOICE_MS = 1_500;
 
 export function AutonomySlider(props: {
   readonly value: AutonomyLevel;
+  /** Whether it is the level of one chat, and not the one for all. */
+  readonly isOfChat: boolean;
   /** While the decision model that `value` needs does not answer. */
   readonly failure?: ModelFailure | undefined;
   readonly onChange: (level: AutonomyLevel) => void | Promise<void>;
@@ -224,7 +227,7 @@ export function AutonomySlider(props: {
           ))}
         </div>
         <div className="gv-muted" style={{ fontSize: 12 }}>
-          {spec.description}
+          {spec.description} {levelCountsFor(props.isOfChat)}
         </div>
         {props.failure && <div role="status" style={WARNING}>{props.failure.why}</div>}
       </div>

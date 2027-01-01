@@ -499,7 +499,7 @@ describe('component parity & defect regression proofs', () => {
     expect(receiptsHtml).toContain('Memory Consolidation');
 
     const sliderHtml = renderToStaticMarkup(
-      <AutonomySlider value="medium" onChange={noop} />,
+      <AutonomySlider value="medium" isOfChat={false} onChange={noop} />,
     );
     expect(sliderHtml).toContain('Autonomy level');
 

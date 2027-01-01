@@ -17,6 +17,21 @@ export function approvalDetailLabel(kind: ApprovalDetailKind | undefined): strin
   return 'Command';
 }
 
+/** What a card says before its detail. A command stands there in full, so of the summary only the rest is left. */
+export function approvalSummary({ summary, detail, detailKind }: Pick<ApprovalRecord, 'summary' | 'detail' | 'detailKind'>): string {
+  const command = detailKind === undefined ? detail?.replace(/\s+/g, ' ').trim() : undefined;
+  const begin = command ? /^(?:Running|Starting background:) /.exec(summary)?.[0] : undefined;
+  if (!command || !begin) return summary;
+  const said = summary.slice(begin.length);
+  let same = 0;
+  while (same < command.length && said[same] === command[same]) same += 1;
+  const isCut = same < command.length && said[same] === '…';
+  if (same < command.length && !isCut) return summary;
+  const rest = said.slice(same + (isCut ? 1 : 0)).trim().replace(/^\((.*)\)$/s, '$1');
+  const deletes = rest.charAt(0).toUpperCase() + rest.slice(1);
+  return [begin.startsWith('Starting') ? 'In the background' : '', deletes].filter(Boolean).join('. ');
+}
+
 /** Whether the command will have the network. Nothing for a card where that is no question. */
 export function approvalNetworkText(
   record: Pick<ApprovalRecord, 'networkIsolated' | 'networkIsolationUnavailable' | 'detectedDestinations'>,

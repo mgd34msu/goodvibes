@@ -17,7 +17,7 @@ import {
   type QueuedMessageRecord,
   type ToolActivitySummary,
 } from '@goodvibes/contracts';
-import { AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, askerElsewhere, nameOfProgram, stateWords } from '@goodvibes/client-runtime';
+import { AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, approvalSummary, askerElsewhere, nameOfProgram, stateWords } from '@goodvibes/client-runtime';
 import { formatQuestionLines, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { approvalDetailLines } from './approval-details.ts';
@@ -197,25 +197,28 @@ export function renderApprovalCard(
   theme: TuiThemePalette = resolveTuiTheme(),
   questionHint = QUESTION_HINT,
   questionIndex = 0,
+  /** Without a frame, for a screen reader. */
+  isPlain = false,
 ): string {
   const width = getTerminalWidth();
   const innerW = Math.max(24, width - 4);
-  const title = approval.askedBy ? `─ ${sanitizeDisplayText(approval.askedBy)} asks ` : '─ Approval Required ';
-  const border = ansiWrap(theme.warning, `┌${title}${'─'.repeat(Math.max(4, width - title.length - 2))}┐`);
-  const footer = ansiWrap(theme.warning, `└${'─'.repeat(Math.max(4, width - 2))}┘`);
+  const side = isPlain ? '' : '│ ';
+  const title = approval.askedBy ? `${sanitizeDisplayText(approval.askedBy)} asks` : 'Approval Required';
+  const border = ansiWrap(theme.warning, isPlain ? title : `┌─ ${title} ${'─'.repeat(Math.max(4, width - title.length - 5))}┐`);
+  const footer = isPlain ? '' : `${ansiWrap(theme.warning, `└${'─'.repeat(Math.max(4, width - 2))}┘`)}\n`;
   const safeToolName = sanitizeDisplayText(approval.toolName);
   const safeKind = sanitizeDisplayText(approvalKind(approval));
-  const headerLine = `│ ${ansiWrap(theme.warning, `[${safeKind}]`)} ${ansiWrap(theme.warning, truncateDisplay(safeToolName, Math.max(12, innerW - safeKind.length - 4)))}`;
+  const headerLine = `${side}${ansiWrap(theme.warning, `[${safeKind}]`)} ${ansiWrap(theme.warning, truncateDisplay(safeToolName, Math.max(12, innerW - safeKind.length - 4)))}`;
   // A question card lists the question that is answered next; the others follow as each is answered.
   const question = approval.questions?.[questionIndex];
   // Whatever is typed at a question is its answer, so no key can show the rest of it: it is printed whole.
   const atMost = (count: number): number => (question ? Infinity : count);
   const summaryWrapped = question
     ? { lines: formatQuestionLines(approval, questionIndex).flatMap((line) => wrapAnsiLine(line, innerW)), truncated: false }
-    : wrapApprovalTextLines(approval.summary, innerW, 8);
-  const summaryLines = summaryWrapped.lines.map((line) => `│ ${line}`);
+    : wrapApprovalTextLines(approvalSummary(approval), innerW, 8);
+  const summaryLines = summaryWrapped.lines.map((line) => `${side}${line}`);
   if (summaryWrapped.truncated) {
-    summaryLines.push(`│ ${ansiWrap(theme.muted, '… (summary truncated)')}`);
+    summaryLines.push(`${side}${ansiWrap(theme.muted, '… (summary truncated)')}`);
   }
   const summaryBlock = summaryLines.join('\n');
   let detailBlock = '';
@@ -224,9 +227,9 @@ export function renderApprovalCard(
       ? `${approvalDetailLabel(approval.detailKind)}: ${approval.detail}`
       : approval.detail;
     const detailWrapped = wrapApprovalTextLines(labelled, innerW, atMost(20));
-    const detailLines = detailWrapped.lines.map((line) => `│ ${ansiWrap(theme.muted, line)}`);
+    const detailLines = detailWrapped.lines.map((line) => `${side}${ansiWrap(theme.muted, line)}`);
     if (detailWrapped.truncated) {
-      detailLines.push(`│ ${ansiWrap(theme.muted, '… (detail truncated)')}`);
+      detailLines.push(`${side}${ansiWrap(theme.muted, '… (detail truncated)')}`);
     }
     detailBlock = `${detailLines.join('\n')}\n`;
   }
@@ -236,18 +239,18 @@ export function renderApprovalCard(
     ...(approval.folder ? [`Folder: ${approval.folder}`] : []),
     ...(approval.reason ? [`Reason: ${approval.reason}`] : []),
   ]) {
-    detailBlock += `${wrapApprovalTextLines(extra, innerW, atMost(4)).lines.map((line) => `│ ${ansiWrap(theme.muted, line)}`).join('\n')}\n`;
+    detailBlock += `${wrapApprovalTextLines(extra, innerW, atMost(4)).lines.map((line) => `${side}${ansiWrap(theme.muted, line)}`).join('\n')}\n`;
   }
   const networkText = approvalNetworkText(approval);
   const networkColor = approval.networkIsolated ? theme.accent : theme.warning;
   const networkBlock = networkText
-    ? `${wrapApprovalTextLines(networkText, innerW, atMost(4)).lines.map((line) => `│ ${ansiWrap(networkColor, line)}`).join('\n')}\n`
+    ? `${wrapApprovalTextLines(networkText, innerW, atMost(4)).lines.map((line) => `${side}${ansiWrap(networkColor, line)}`).join('\n')}\n`
     : '';
   const coversBlock = approval.covers
-    ? `${wrapApprovalTextLines(`Longer answers cover: ${approval.covers}`, innerW, atMost(4)).lines.map((line) => `│ ${ansiWrap(theme.muted, line)}`).join('\n')}\n`
+    ? `${wrapApprovalTextLines(`Longer answers cover: ${approval.covers}`, innerW, atMost(4)).lines.map((line) => `${side}${ansiWrap(theme.muted, line)}`).join('\n')}\n`
     : '';
-  const keys = `│ ${question ? questionHint : approvalKeys(approval, theme)}`;
-  return `\n${border}\n${headerLine}\n${summaryBlock ? `${summaryBlock}\n` : ''}${detailBlock}${networkBlock}${coversBlock}${keys}\n${footer}\n`;
+  const keys = `${side}${question ? questionHint : approvalKeys(approval, theme)}`;
+  return `\n${border}\n${headerLine}\n${summaryBlock ? `${summaryBlock}\n` : ''}${detailBlock}${networkBlock}${coversBlock}${keys}\n${footer}`;
 }
 
 /** The keys that answer it, and the one for all that it says. */

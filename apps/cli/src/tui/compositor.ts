@@ -1,6 +1,6 @@
 import { shownMessage, type ApprovalRecord, type AutonomyLevel, type FleetNodeRecord, type PermissionMode, type PluginText, type QueuedMessageRecord } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, askerElsewhere, formatElapsed, nameOfProgram, stateWords } from '@goodvibes/client-runtime';
+import { AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, approvalSummary, askerElsewhere, formatElapsed, nameOfProgram, stateWords } from '@goodvibes/client-runtime';
 import { formatQuestionLines, inOneLine, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { widthBelowChat } from './below-chat.ts';
@@ -1411,7 +1411,7 @@ export function buildScreenFrame(
     const maxBodyLines = height <= 16
       ? 2
       : Math.min(8, Math.max(3, Math.floor((height - headerRows.length - composerChromeRows - 7) / 2)));
-    const summaryWrapped = wrapApprovalText(a.summary, availW);
+    const summaryWrapped = wrapApprovalText(approvalSummary(a), availW);
     const asker = askerElsewhere(a);
     const detailText = [
       a.detail?.trim() ? `${approvalDetailLabel(a.detailKind)}: ${a.detail}` : '',

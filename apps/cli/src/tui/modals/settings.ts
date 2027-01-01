@@ -1,4 +1,4 @@
-import { isNotInstalled, nameOfProgram, programCalled, programInList } from '@goodvibes/client-runtime';
+import { isNotInstalled, levelCountsFor, nameOfProgram, programCalled, programInList } from '@goodvibes/client-runtime';
 import { AUTONOMY_LEVEL_SPECS, type AutonomyLevel, type ReasoningEffort } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { SurfaceLayer } from '../cell-grid.ts';
@@ -628,6 +628,8 @@ export function buildSettingsModal(input: {
 export function buildAutonomyModal(input: {
   readonly currentLevel: AutonomyLevel;
   readonly selectedIndex: number;
+  /** Whether it is the level of the open chat, and not the one for all. */
+  readonly isOfChat?: boolean | undefined;
   readonly confirmingYolo?: boolean | undefined;
   readonly decisionModel?: DecisionModelState | undefined;
   readonly spinnerTick?: number | undefined;
@@ -676,6 +678,7 @@ export function buildAutonomyModal(input: {
   }));
 
   const modelLine = input.decisionModel && decisionModelLine(input.decisionModel, tokens);
+  const countsFor = levelCountsFor(input.isOfChat === true);
   const confirmation: InsetLine = {
     text: '▲ Press Enter again to confirm YOLO!, or Esc to leave it. Then you are only asked about purchases. Commands that never run stay refused.',
     style: { fg: tokens.error, bold: true },
@@ -691,12 +694,14 @@ export function buildAutonomyModal(input: {
         ? [confirmation]
         : []),
       { text: focused.description, style: { fg: tokens.text } },
+      { text: '' },
+      { text: countsFor, style: { fg: tokens.textMuted } },
       ...(modelLine ? [{ text: '' }, { text: modelLine.text, style: { fg: modelLine.fg, bold: modelLine.bold } }] : []),
     ];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
     const texts: readonly InsetLine[] = input.confirmingYolo ? [confirmation] : [
-      { text: focused.description, style: { fg: tokens.textMuted } },
+      { text: `${focused.description} ${countsFor}`, style: { fg: tokens.textMuted } },
       ...(modelLine ? [{ text: modelLine.text, style: { fg: modelLine.fg, bold: modelLine.bold } }] : []),
     ];
     // The bar shows every level, so in a low window the list gives way to the texts.
@@ -708,7 +713,7 @@ export function buildAutonomyModal(input: {
       return shown.map((line) => ({ text: line, style }));
     });
     // As many rows for every level, so that the list stays where it is
-    const most = Math.max(...AUTONOMY_LEVEL_SPECS.map(({ description }) => wrapLines(description, innerW).length))
+    const most = Math.max(...AUTONOMY_LEVEL_SPECS.map(({ description }) => wrapLines(`${description} ${countsFor}`, innerW).length))
       + (modelLine ? wrapLines(modelLine.text, innerW).length : 0);
     const textTop = Math.max(bodyTop + 1, frame.bottom - Math.max(lines.length, Math.min(most, room)) + 1);
     drawList(frame.canvas, { rows, top: bodyTop, bottom: textTop - 1, x0: frame.l, x1: frame.r });

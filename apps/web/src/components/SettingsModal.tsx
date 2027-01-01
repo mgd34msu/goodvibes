@@ -904,6 +904,7 @@ export function SettingsModal(props: {
                   <AutonomySlider
                     hostEpoch={hostEpoch}
                     value={state.autonomyLevel}
+                    isOfChat={false}
                     failure={modelFailure}
                     disabled={state.connection !== 'connected'}
                     onChange={async (level) => {

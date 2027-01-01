@@ -12,8 +12,10 @@ const OptionsMenu = lazy(() =>
 );
 
 /** Names the autonomy level of the chat below the message box. The slider is there only while a level is chosen. */
-export function AutonomyChoice({ level, failure, chatKey, isOff, onChange }: {
+export function AutonomyChoice({ level, isOfChat, failure, chatKey, isOff, onChange }: {
   readonly level: AutonomyLevel;
+  /** Whether the chat has a level of its own. */
+  readonly isOfChat: boolean;
   /** While the decision model that the level needs does not answer. */
   readonly failure: ModelFailure | undefined;
   /** The computer and the chat that the level is of. */
@@ -43,7 +45,7 @@ export function AutonomyChoice({ level, failure, chatKey, isOff, onChange }: {
       {isOpen && (
         <Suspense fallback={null}>
           <OptionsMenu title="Autonomy level" anchor={buttonRef.current} onClose={close}>
-            <AutonomySlider hostEpoch={chatKey} value={level} failure={failure} disabled={isOff} onChange={onChange} onDone={close} />
+            <AutonomySlider hostEpoch={chatKey} value={level} isOfChat={isOfChat} failure={failure} disabled={isOff} onChange={onChange} onDone={close} />
           </OptionsMenu>
         </Suspense>
       )}

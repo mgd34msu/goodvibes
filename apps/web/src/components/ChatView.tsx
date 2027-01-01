@@ -21,6 +21,7 @@ import {
   accountTrouble,
   approvalChoices,
   approvalDetailLabel,
+  approvalSummary,
   approvalKind,
   approvedText,
   askedElsewhereLine,
@@ -1950,7 +1951,7 @@ export function ChatView(props: {
                     <span className="gv-pill">{app.toolName}</span>
                   </span>
                 </div>
-                {(!app.questions || beforeQuestions(app)) && <div>{app.summary}</div>}
+                {(!app.questions || beforeQuestions(app)) && approvalSummary(app) && <div>{approvalSummary(app)}</div>}
                 <DeletedPaths id={app.id} deletes={app.deletes} />
                 {app.detail && app.detailKind && (
                   <div className="gv-muted" style={{ fontSize: 12 }}>{approvalDetailLabel(app.detailKind)}</div>
@@ -2487,6 +2488,7 @@ export function ChatView(props: {
               )}
               <AutonomyChoice
                 level={autonomyLevel}
+                isOfChat={activeSession?.autonomyLevel !== undefined}
                 failure={modelFailure}
                 chatKey={`${hostId}/${activeSessionId ?? ''}`}
                 isOff={connection !== 'connected' || !onChangeAutonomy}

@@ -1,5 +1,5 @@
 /** All that a question says, for the key `d`: the card itself has room for the beginning only. */
-import { approvalDetailLabel, approvalKind, approvalNetworkText, askerElsewhere, deletedPaths } from '@goodvibes/client-runtime';
+import { approvalDetailLabel, approvalKind, approvalNetworkText, approvalSummary, askerElsewhere, deletedPaths } from '@goodvibes/client-runtime';
 import type { ApprovalRecord } from '@goodvibes/contracts';
 import { formatQuestionLines } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
@@ -30,7 +30,7 @@ export function approvalDetailLines(approval: ApprovalRecord): string[] {
   if (questions?.length) {
     addText('Questions:', questions.flatMap((_, i) => formatQuestionLines(approval, i)).join('\n'));
   } else {
-    addText('Summary:', approval.summary);
+    addText('Summary:', approvalSummary(approval));
   }
   const deleted = deletedPaths(approval);
   if (deleted) addSection(`${deleted.title}:`, deleted.lines);

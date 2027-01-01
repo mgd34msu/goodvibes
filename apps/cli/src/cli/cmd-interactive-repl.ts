@@ -501,7 +501,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   const writeCard = (card: ApprovalRecord): void => {
     lastCardId = card.id;
     lastElsewhere = card.elsewhere && card;
-    writeInline(renderApprovalCard(card, getEffectiveTheme(), questionHint(nextQuestion(card)), nextQuestionIndex(card)));
+    writeInline(renderApprovalCard(card, getEffectiveTheme(), questionHint(nextQuestion(card)), nextQuestionIndex(card), inlineAccessible));
   };
   /** Writes the card that is answered next once more when another one stands below it, answered or not. */
   const writeNextCard = (): boolean => {

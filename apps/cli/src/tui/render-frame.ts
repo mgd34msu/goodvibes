@@ -613,6 +613,7 @@ function buildWorkspaceModalLayerUncached(
       cols,
       rows,
       currentLevel: getCurrentAutonomyLevel(s),
+      isOfChat: hasOwnLevel(s),
       selectedIndex: wm.selectedIndex,
       confirmingYolo: wm.confirmingYolo,
       decisionModel: s.decisionModel,

@@ -597,7 +597,7 @@ export async function handlePluginSubcommand(input: {
   ) => verifyCliMarketplaceCatalog({
     flagArgs,
     rawParsed,
-    ecosystemDir,
+    dataDir,
     managedPolicy,
     valueFlags: VALUE_FLAGS,
     readFlag,

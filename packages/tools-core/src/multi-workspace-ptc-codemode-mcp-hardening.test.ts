@@ -575,10 +575,10 @@ describe('Plugin confinement (sensitive files & network isolation) and signed ca
     expect(parseMarketplaceIndex(v1).version).toBe(1);
     expect(() =>
       parseMarketplaceIndex(v1, { trustedPublisherFingerprints: ['a'.repeat(64)] }),
-    ).toThrow(/signed v2 catalog is required/i);
+    ).toThrow(/isn't signed/i);
     expect(() =>
       parseMarketplaceIndex(v1, { minSequence: 1 }),
-    ).toThrow(/signed v2 catalog is required/i);
+    ).toThrow(/isn't signed/i);
   });
 });
 

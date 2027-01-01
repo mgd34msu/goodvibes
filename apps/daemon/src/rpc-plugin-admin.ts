@@ -6,6 +6,7 @@ import { notInManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
 import { doInSteps } from '@goodvibes/sandbox';
 import {
   archivedSignatureInSteps,
+  catalogByRules,
   computeEd25519SpkiFingerprint,
   fetchAndVerifyBundle,
   fetchCatalog,
@@ -14,7 +15,6 @@ import {
   KNOWN_BUNDLE_TRUST_KINDS,
   listInstalledBundles,
   MAX_MANIFEST_BYTES,
-  parseMarketplaceIndex,
   PLUGIN_NAME_RE,
   planBundleActivation,
   PluginTrustStore,
@@ -25,11 +25,13 @@ import {
   SHA256_HEX_RE,
   signatureInSteps,
   snapshotInSteps,
+  TRUSTED_PUBLISHERS_SETTING,
   uninstallBundle,
   unpackInSteps,
   validateBundleManifest,
   validatePluginManifest,
   type BundleKind,
+  type CatalogRules,
   type GovernedMarketplaceIndex,
   type InstalledBundleReceipt,
   type PinnedBundleSource,
@@ -170,30 +172,6 @@ export function sanitizeRenderedPanelForRpc(rendered: PluginPanelRenderResult, t
   };
 }
 
-function readLockedStringArraySetting(
-  managedPolicy: ManagedPolicy | null,
-  key: string,
-): readonly string[] | undefined {
-  const locked = managedPolicy?.lockedSettings;
-  if (!locked || !Object.hasOwn(locked, key)) return undefined;
-  const raw = locked[key];
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .filter((v): v is string => typeof v === 'string')
-    .map((v) => v.trim())
-    .filter((v) => v.length > 0);
-}
-
-function readLockedBooleanSetting(
-  managedPolicy: ManagedPolicy | null,
-  key: string,
-): boolean | undefined {
-  const locked = managedPolicy?.lockedSettings;
-  if (!locked || !Object.hasOwn(locked, key)) return undefined;
-  const raw = locked[key];
-  return typeof raw === 'boolean' ? raw : undefined;
-}
-
 function resolveInstalledBundleMatch(
   ecosystemDir: string,
   rawId: string,
@@ -246,90 +224,16 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
     }
   };
 
-  const resolveCatalogVerifyPolicy = (opts?: {
-    readonly requireSigned?: boolean | undefined;
-    readonly trustedPublisherFingerprints?: readonly string[] | undefined;
-  }): {
-    readonly requireSigned: boolean;
-    readonly trustedPublisherFingerprints?: readonly string[] | undefined;
-  } => {
-    const lockedRequireSigned = readLockedBooleanSetting(managedPolicy, 'plugins.catalog.requireSigned');
-    const requireSigned = lockedRequireSigned === true ? true : Boolean(opts?.requireSigned);
-
-    const lockedFingerprints = readLockedStringArraySetting(
-      managedPolicy,
-      'plugins.catalog.trustedPublisherFingerprints',
-    );
-    if (lockedFingerprints !== undefined) {
-      return { requireSigned, trustedPublisherFingerprints: lockedFingerprints };
-    }
-    if (opts?.trustedPublisherFingerprints !== undefined) {
-      return { requireSigned, trustedPublisherFingerprints: opts.trustedPublisherFingerprints };
-    }
-    const savedFingerprints = sink.getSetting<unknown>('plugins.catalog.trustedPublisherFingerprints', undefined);
-    if (Array.isArray(savedFingerprints)) {
-      const clean = savedFingerprints
-        .filter((v): v is string => typeof v === 'string')
-        .map((v) => v.trim())
-        .filter((v) => v.length > 0);
-      if (clean.length > 0) {
-        return { requireSigned, trustedPublisherFingerprints: clean };
-      }
-    }
-    return { requireSigned };
-  };
-
-  const readStoredCatalogSequences = (): Record<string, number> => {
-    const raw = sink.getSetting<unknown>(CATALOG_SEQUENCES_SETTING_KEY, {});
-    const out: Record<string, number> = {};
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-        if (typeof v === 'number' && Number.isInteger(v) && v >= 1) {
-          out[k] = v;
-        }
-      }
-    }
-    return out;
-  };
-
-  const parseAndRecordCatalog = (
-    rawParsed: unknown,
-    opts?: {
-      readonly requireSigned?: boolean | undefined;
-      readonly trustedPublisherFingerprints?: readonly string[] | undefined;
-      readonly minSequence?: number | undefined;
-    },
-  ): GovernedMarketplaceIndex => {
-    const verifyPolicy = resolveCatalogVerifyPolicy(opts);
-    const storedSeqs = readStoredCatalogSequences();
-    const peekCatalogId =
-      rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed)
-      && typeof (rawParsed as Record<string, unknown>)['catalogId'] === 'string'
-        ? ((rawParsed as Record<string, unknown>)['catalogId'] as string).trim()
-        : undefined;
-    const storedFloor = peekCatalogId ? (storedSeqs[peekCatalogId] ?? 0) : 0;
-    const callerFloor = opts?.minSequence ?? 0;
-    const effectiveMinSequence = Math.max(storedFloor, callerFloor);
-
-    const parsed = parseMarketplaceIndex(rawParsed, {
-      requireSigned: verifyPolicy.requireSigned,
-      ...(verifyPolicy.trustedPublisherFingerprints !== undefined
-        ? { trustedPublisherFingerprints: verifyPolicy.trustedPublisherFingerprints }
-        : {}),
-      ...(effectiveMinSequence > 0 ? { minSequence: effectiveMinSequence } : {}),
+  const parseAndRecordCatalog = (rawParsed: unknown, named: Pick<CatalogRules, 'requireSigned' | 'trustedPublishers' | 'minSequence'>): GovernedMarketplaceIndex => {
+    const { index, seen } = catalogByRules(rawParsed, {
+      ...named,
+      locked: managedPolicy?.lockedSettings,
+      savedPublishers: sink.getSetting<unknown>(TRUSTED_PUBLISHERS_SETTING, undefined),
+      seen: sink.getSetting<unknown>(CATALOG_SEQUENCES_SETTING_KEY, {}),
       nowMs: daemon.clockNow(),
     });
-
-    if (parsed.version === 2) {
-      const prev = storedSeqs[parsed.catalogId] ?? 0;
-      if (parsed.sequence > prev) {
-        sink.setSetting(CATALOG_SEQUENCES_SETTING_KEY, {
-          ...storedSeqs,
-          [parsed.catalogId]: parsed.sequence,
-        });
-      }
-    }
-    return parsed;
+    if (seen) sink.setSetting(CATALOG_SEQUENCES_SETTING_KEY, seen);
+    return index;
   };
 
   // 1. plugins.bundles.list
@@ -406,7 +310,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
 
       const index = parseAndRecordCatalog(rawParsed, {
         requireSigned: p.requireSigned,
-        trustedPublisherFingerprints: p.trustedPublisherFingerprints,
+        trustedPublishers: p.trustedPublisherFingerprints,
         minSequence: p.minSequence,
       });
 
@@ -475,7 +379,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       if (p.catalogIndex !== undefined) {
         const verifiedCatalog = parseAndRecordCatalog(p.catalogIndex, {
           requireSigned: true,
-          trustedPublisherFingerprints: p.trustedPublisherFingerprints,
+          trustedPublishers: p.trustedPublisherFingerprints,
         });
         const targetSha = (p.source?.sha256 ?? p.sha256)?.trim().toLowerCase();
         const entry = verifiedCatalog.bundles.find((b) => {

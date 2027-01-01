@@ -96,7 +96,7 @@ On a computer without bubblewrap, Landlock or Seatbelt, the agent's commands run
 ### A signed plugin catalog can be signed by anybody until you name publishers
 
 - **Why**: There is no office that knows all publishers of plugins. The signature proves that nobody changed the catalog after it was signed, and GoodVibes shows the fingerprint of the key, so that you can compare it with the one the publisher names.
-- **What you can set**: Enter the fingerprints you trust in the field **Fingerprints of the keys you trust** before you load a catalog in the web app, or keep them in the setting `plugins.catalog.trustedPublisherFingerprints`. Every other publisher is refused then.
+- **What you can set**: Enter the fingerprints you trust in the field **Fingerprints of the keys you trust** before you load a catalog in the web app, or keep them in the setting `plugins.catalog.trustedPublisherFingerprints`, which goes for the command line too. Every other publisher is refused then, and so is a catalog without a signature.
 
 ---
 

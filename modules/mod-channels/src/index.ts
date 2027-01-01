@@ -1210,7 +1210,7 @@ export class ChannelManager implements MessageTaker {
     if (isSlackPerson(target)) return;
     const name = target.trim().replace(/^#/, '').toLowerCase();
     for (let cursor: string | undefined = ''; cursor !== undefined;) {
-      const page = SlackChannelsSchema.safeParse(
+      const page: z.infer<typeof SlackChannelsSchema> | undefined = SlackChannelsSchema.safeParse(
         await this.askSlack(`conversations.list?limit=1000&exclude_archived=true${cursor && `&cursor=${encodeURIComponent(cursor)}`}`),
       ).data;
       const found = page?.channels.find((channel) => channel.name.toLowerCase() === name);

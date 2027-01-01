@@ -322,7 +322,7 @@ export interface OpenCodeV2SessionInput {
   /** The conversation goes on in a copy, which gets the rules this one has. */
   readonly moveTo: (remoteSessionId: string) => Promise<void>;
   /** What has to be so before OpenCode gets a message. */
-  readonly beforeTurn: (callbacks: DriverTurnCallbacks) => Promise<void>;
+  readonly beforeTurn: (callbacks: DriverTurnCallbacks, over: AbortSignal) => Promise<void>;
   /** A reply is over, with all OpenCode does for it: ends the calls to MCP servers whose results it has not asked for. */
   readonly stopCalls: () => void;
   readonly systemAppend: string;
@@ -677,7 +677,7 @@ class OpenCodeV2Conversation implements DriverSession {
     if (isDefaultUnknown && !this.isDefaultMissed) isolated(() => { callbacks.onNote?.(NO_DEFAULT_NOTE); });
     this.isDefaultMissed = isDefaultUnknown;
     await this.giveInstructions(over.signal);
-    await doneOrAborted(this.input.beforeTurn(callbacks), over.signal);
+    await doneOrAborted(this.input.beforeTurn(callbacks, over.signal), over.signal);
     const isCompaction = isCompactCommand(prompt);
     const command = isCompaction ? undefined : await openCodeCommandOf(prompt, this.input.loadCommands);
     if (over.signal.aborted) return;

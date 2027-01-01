@@ -205,6 +205,10 @@ export const missingServersNote = (address: string, problem: string): string =>
   + 'If there is a proxy in front of that OpenCode, let it pass WebSockets on. When the address in the settings of OpenCode is empty, '
   + 'GoodVibes starts OpenCode on this computer, where it has them.';
 
+/** For one of them, while OpenCode has others. */
+export const missingServerNote = (name: string, reason: string): string =>
+  `OpenCode works without the MCP server "${name}" here: ${reason}${/[.!?]$/.test(reason) ? '' : '.'}`;
+
 export async function joinGivenServer(input: JoinInput): Promise<GivenServerConversation> {
   return await runsOnThisComputer(input.list.server.baseClean) ? NearConversation.join(input) : FarConversation.join(input);
 }
@@ -257,14 +261,14 @@ class NearConversation implements GivenServerConversation {
     const record = recordIn(stateDir);
     await record.clear(list.server, list.generation);
     // Without servers of its own it needs no place, and OpenCode need not be asked.
-    const states = servers.length > 0 ? await listServers(list, signal).catch(() => new Map<string, string>()) : new Map<string, string>();
+    const states = servers.length > 0 ? await listServers(list, signal).catch(() => undefined) : undefined;
     signal?.throwIfAborted();
     const key = folderKey(list);
     const there = conversations.get(key) ?? new Set();
     conversations.set(key, there);
     // Another GoodVibes on this computer can have put servers there as well.
     const used = new Set([
-      ...[...states].flatMap(([name, state]) => (state === 'disabled' ? [] : placeOf(name) ?? [])),
+      ...[...(states ?? [])].flatMap(([name, { status }]) => (status === 'disabled' ? [] : placeOf(name) ?? [])),
       ...[...there].flatMap((other) => other.place ?? []),
     ]);
     const closed = new Set([...used, ...placesDenied(rulesBefore)]);
@@ -319,9 +323,11 @@ class NearConversation implements GivenServerConversation {
       const reached = this.servers.filter(({ id }) => !this.brought.has(id));
       if (reached.length === 0) return;
       const states = await listServers(this.list);
-      const missing = reached.filter(({ id }) => (states.get(id) ?? 'failed') === 'failed');
+      const connected = reached.filter(({ id }) => states.get(id)?.status === 'connected');
+      for (const { id } of connected) this.list.failures?.delete(id);
+      const missing = reached.filter(({ id }) => (states.get(id)?.status ?? 'failed') === 'failed');
       if (missing.length === 0 || this.leaving) return;
-      this.adding = this.give(missing, reached.some(({ id }) => states.get(id) === 'connected'));
+      this.adding = this.give(missing, connected.length > 0);
       await this.adding;
     } catch (err) {
       if (!this.leaving) console.warn(`[goodvibes] ${err instanceof Error ? err.message : String(err)}`);

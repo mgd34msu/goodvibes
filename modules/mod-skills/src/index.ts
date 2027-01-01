@@ -15,7 +15,7 @@ import { defineModule, fileSizeText, firstChars, type GoodVibesModule, ledFromCh
 import { LONGEST_SKILL_BYTES, textsInHead } from '@goodvibes/contracts/front-matter';
 import { SKILLS_CHANGE_TAG, SKILLS_HEADING } from '@goodvibes/contracts/message-notes';
 import { runSchemaMigrations, runStatements } from '@goodvibes/kernel';
-import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
+import { FORGET_SKILL_TEXTS_SQL, MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 import { MOD_SKILLS_OWNED_TABLES, publishSkillsCatalogEvent } from './events.ts';
 import { readSkillFile, readSkillText, type CopiedFolder } from './skill-files.ts';
 import { projectOfSkillsFolder } from './skill-project.ts';
@@ -163,10 +163,17 @@ export interface SkillLedgerEntry {
   readonly createdAt: number;
 }
 
+/** A change in the history of one skill. */
+export interface SkillHistoryEntry extends SkillLedgerEntry {
+  /** What going back to before it does to the skill there is now. Missing where that can't be done. */
+  readonly goingBack?: 'restores' | 'deletes' | undefined;
+}
+
 export interface SkillRollbackResult {
   readonly rolledBackEntryId: string;
-  readonly preRollbackEntry: SkillLedgerEntry;
-  readonly rollbackEntry: SkillLedgerEntry;
+  /** Missing with the next one when there was no skill before that change. Then it is deleted for good, with its history. */
+  readonly preRollbackEntry?: SkillLedgerEntry | undefined;
+  readonly rollbackEntry?: SkillLedgerEntry | undefined;
   readonly skill: DiscoveredSkill | null;
   readonly restoredSha256: string | null;
 }
@@ -646,10 +653,8 @@ function sha256Hex(content: string): string {
 }
 
 /**
- * Content-addressed audit & rollback ledger for skills.
- * Stores SHA-256 deduplicated blobs (`mod_skill_blobs`) and an append-only audit log
- * (`mod_skill_ledger`) in SQLite (with an in-memory fallback when no DB is attached)
- * plus fail-closed integrity checks and JSONL export.
+ * The changes of the skills (`mod_skill_ledger`) and their texts, each stored once under its hash (`mod_skill_blobs`).
+ * Without a database they are kept in memory.
  */
 export class SkillLedger {
   private readonly db?: Database | undefined;
@@ -919,6 +924,33 @@ export class SkillLedger {
         ).map((r) => this.rowToEntry(r))
       : (skillId ? this.memEntries.filter((e) => e.skillId === skillId) : [...this.memEntries]);
     return entries.map((e) => JSON.stringify(e)).join('\n');
+  }
+
+  /** Deletes these entries for good, and their texts. */
+  forget(entries: readonly SkillLedgerEntry[]): void {
+    const gone = new Set(entries.map(({ entryId }) => entryId));
+    if (!this.db) {
+      this.memEntries.splice(0, this.memEntries.length, ...this.memEntries.filter(({ entryId }) => !gone.has(entryId)));
+      this.forgetTexts();
+      return;
+    }
+    const { db } = this;
+    db.transaction(() => {
+      db.query('DELETE FROM mod_skill_ledger WHERE entry_id IN (SELECT value FROM json_each(?))').run(JSON.stringify([...gone]));
+      this.forgetTexts();
+    })();
+  }
+
+  /** Deletes the texts that no entry needs. Of a skill file only those before and after its last change are kept. */
+  forgetTexts(): void {
+    if (this.db) {
+      this.db.exec(FORGET_SKILL_TEXTS_SQL);
+      return;
+    }
+    const lastOfFile = new Map(this.memEntries.filter(({ sourceTier }) => sourceTier && sourceTier !== 'db').map((entry) => [`${entry.skillId}\n${entry.sourcePath}`, entry]));
+    const needed = new Set([...this.memEntries.filter(({ sourceTier }) => !sourceTier || sourceTier === 'db'), ...lastOfFile.values()]
+      .flatMap(({ prevSha256, nextSha256 }) => [prevSha256, nextSha256]));
+    for (const sha256 of [...this.memBlobs.keys()]) if (!needed.has(sha256)) this.memBlobs.delete(sha256);
   }
 }
 
@@ -1793,19 +1825,16 @@ export class SkillRegistry {
         JSON.stringify(skill.requiresEnv),
         JSON.stringify(skill.requiresCommands),
       );
-      if (!existing || bodyChanged) {
-        this.ledger.record({
-          skillId: id,
-          action: 'discover',
-          prevContent: existing ? (prevBody ?? null) : null,
-          nextContent: raw,
-          sourceTier,
-          sourcePath: safePath,
-        });
-      }
+      if (!existing || bodyChanged) this.noteFile(skill, existing ? prevBody : undefined, raw);
       if (!existing || bodyChanged || existing.reviewState !== skill.reviewState) this.onListChanged?.();
     }
     return found;
+  }
+
+  /** Puts into the history that the file of a skill is there, or that its text is another one than before. */
+  private noteFile({ id, sourceTier, path }: DiscoveredSkill, before: string | undefined, now: string): void {
+    this.ledger.record({ skillId: id, action: 'discover', prevContent: before ?? null, nextContent: now, sourceTier, sourcePath: path });
+    if (before !== undefined) this.ledger.forgetTexts();
   }
 
   /**
@@ -1881,29 +1910,51 @@ export class SkillRegistry {
     readonly project?: string | undefined;
     readonly limit?: number | undefined;
     readonly offset?: number | undefined;
-  }): { readonly entries: readonly SkillLedgerEntry[]; readonly total: number } {
+  }): { readonly entries: readonly SkillHistoryEntry[]; readonly total: number } {
     const { project, ...wanted } = opts ?? {};
     const id = wanted.skillId?.trim();
     if (project === undefined || !id) return { entries: this.ledger.list(wanted), total: this.ledger.count(id) };
     this.loadFromDb();
     const skill = this.find(id, project);
-    const wantedProject = skill ? skill.project ?? '' : project;
+    const entries = this.historyOf(id, skill ? skill.project ?? '' : project);
+    const { limit = 100, offset = 0 } = wanted;
+    return {
+      entries: entries.slice(offset, offset + limit).map((entry) => {
+        const goingBack = skill && this.goingBackTo(entry, skill);
+        return goingBack ? { ...entry, goingBack } : entry;
+      }),
+      total: entries.length,
+    };
+  }
+
+  /** The changes of the skill that a project has under this ID, or of the one for every project, the newest first. */
+  private historyOf(id: string, project: string): readonly SkillLedgerEntry[] {
+    const projectOf = this.projectsOfEntries();
+    return this.ledger.list({ skillId: id, limit: -1 }).filter((entry) => projectOf(entry) === project);
+  }
+
+  /** Tells the project whose skill a change was made to; empty for a skill of every project. */
+  private projectsOfEntries(): (entry: SkillLedgerEntry) => string {
     const roots = this.getProjectRoots();
     const projectOfFile = new Map<string, string>();
-    const entries = this.ledger.list({ skillId: id, limit: -1 })
-      .filter(({ sourcePath, sourceTier }) => {
-        if (sourceTier !== 'workspace' || !sourcePath) return wantedProject === '';
-        let owner = projectOfFile.get(sourcePath);
-        if (owner === undefined) {
-          // `<skills>/<name>.md` or `<skills>/<name>/SKILL.md`
-          const folder = dirname(sourcePath);
-          owner = projectOfSkillsFolder(folder, roots) ?? projectOfSkillsFolder(dirname(folder), roots) ?? '';
-          projectOfFile.set(sourcePath, owner);
-        }
-        return owner === wantedProject;
-      });
-    const { limit = 100, offset = 0 } = wanted;
-    return { entries: entries.slice(offset, offset + limit), total: entries.length };
+    return ({ sourcePath, sourceTier }) => {
+      if (sourceTier !== 'workspace' || !sourcePath) return '';
+      let owner = projectOfFile.get(sourcePath);
+      if (owner === undefined) {
+        // `<skills>/<name>.md` or `<skills>/<name>/SKILL.md`
+        const folder = dirname(sourcePath);
+        owner = projectOfSkillsFolder(folder, roots) ?? projectOfSkillsFolder(dirname(folder), roots) ?? '';
+        projectOfFile.set(sourcePath, owner);
+      }
+      return owner;
+    };
+  }
+
+  private goingBackTo({ action, prevSha256 }: SkillLedgerEntry, skill: DiscoveredSkill): SkillHistoryEntry['goingBack'] {
+    // A file is changed back in the file, and with `pre-rollback` nothing had changed
+    if (skill.sourceTier !== 'db' || action === 'pre-rollback') return undefined;
+    if (prevSha256 === null) return 'deletes';
+    return this.ledger.hasBlob(prevSha256) ? 'restores' : undefined;
   }
 
   /** The project's own skill before the one for every project. Without a project, the only one there is. */
@@ -2033,11 +2084,12 @@ export class SkillRegistry {
     if (isDeleted) this.broughtAlong.delete(id);
   }
 
-  /** Deletes a skill for the user. One of a plugin stays deleted when the plugin is loaded again. */
+  /** Deletes a skill for the user, with its history. One of a plugin stays deleted when the plugin is loaded again. */
   deleteForUser(id: string, project?: string): boolean {
     this.loadFromDb();
     const skill = this.find(id, project);
     const deleted = this.deleteSkill(id, project);
+    if (deleted) this.ledger.forget(this.historyOf(id, skill?.project ?? ''));
     if (deleted && skill?.sourceTier === 'db') this.keepChoice(skill, true);
     return deleted;
   }
@@ -2065,10 +2117,14 @@ export class SkillRegistry {
     const wantedName = (fm.name ?? trimmedInputName).trim();
     if (!wantedName) throw new Error('Skill name cannot be empty or whitespace-only.');
     let rawName = wantedName;
-    for (let n = 2; input.isNew && this.skills.has(sanitizeSkillId(rawName, trimmedInputName)); n += 1) rawName = `${wantedName} ${n}`;
+    const thereAs = (name: string): DiscoveredSkill | undefined => {
+      const skill = this.skills.get(sanitizeSkillId(name, trimmedInputName));
+      return skill && hasItsFile(skill) ? skill : undefined;
+    };
+    for (let n = 2; input.isNew && thereAs(rawName); n += 1) rawName = `${wantedName} ${n}`;
     const id = sanitizeSkillId(rawName, trimmedInputName);
     if (!id) throw new Error('Skill name must produce a non-empty identifier.');
-    const existing = this.skills.get(id);
+    const existing = thereAs(rawName);
     if (existing) {
       if (existing.sourceTier !== 'db') {
         throw new SkillNotRewritableError(`Skill "${id}" is the file ${existing.path}. Change that file, or take another name.`);
@@ -2122,12 +2178,28 @@ export class SkillRegistry {
     ) {
       return this.stripInlineContent(existing);
     }
-    const prevBody = existing?.inlineContent ?? this.diskBodies.get(id) ?? null;
-    this.skills.set(id, skill);
+    const prevBody = existing?.inlineContent ?? null;
+    this.saveKept(skill, input.body);
+    this.ledger.record({
+      skillId: id,
+      action: existing ? 'update' : 'create',
+      prevContent: prevBody,
+      nextContent: input.body,
+      sourceTier: 'db',
+      sourcePath: skill.path,
+    });
+    this.onListChanged?.();
+    return this.stripInlineContent(skill);
+  }
+
+  /** Writes a skill that is kept in GoodVibes, in the place of one with its ID whose file is gone too. */
+  private saveKept(skill: DiscoveredSkill, body: string): void {
+    this.skills.set(skill.id, skill);
+    this.diskBodies.delete(skill.id);
     this.db?.query(
       `INSERT INTO mod_skills
        (id, name, description, body, source_path, root_dir, source_tier, updated_at, enabled, review_state, triggers_json, tags_json, requires_env_json, requires_cmds_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, NULL, 'db', ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(project, id) DO UPDATE SET
          name = excluded.name,
          description = excluded.description,
@@ -2143,31 +2215,19 @@ export class SkillRegistry {
          requires_env_json = excluded.requires_env_json,
          requires_cmds_json = excluded.requires_cmds_json`,
     ).run(
-      id,
-      name,
-      description,
-      input.body,
+      skill.id,
+      skill.name,
+      skill.description,
+      body,
       skill.path,
-      null,
-      'db',
       Date.now(),
-      enabled ? 1 : 0,
-      reviewState,
+      skill.enabled ? 1 : 0,
+      skill.reviewState,
       JSON.stringify(skill.triggers),
       JSON.stringify(skill.tags),
       JSON.stringify(skill.requiresEnv),
       JSON.stringify(skill.requiresCommands),
     );
-    this.ledger.record({
-      skillId: id,
-      action: existing ? 'update' : 'create',
-      prevContent: prevBody,
-      nextContent: input.body,
-      sourceTier: 'db',
-      sourcePath: skill.path,
-    });
-    this.onListChanged?.();
-    return this.stripInlineContent(skill);
   }
 
   setGovernance(
@@ -2224,10 +2284,8 @@ export class SkillRegistry {
   }
 
   /**
-   * Fail-closed rollback of a DB-backed skill to the prior content-addressed bytes of `entryId`.
-   * Validates entry existence, blob SHA-256 integrity, and secret-literal guards BEFORE mutating state,
-   * writes a `pre-rollback` safety entry capturing current live bytes, restores prior bytes in `'draft'`
-   * governance state (or removes the skill if rolling back a `'create'`), and logs a `rollback` entry.
+   * Gives a skill that is kept in GoodVibes the text from before a change, as a draft. Its text until then stays in the
+   * history. Where there was no skill before that change, it is deleted for good.
    */
   rollbackSkill(
     entryId: string,
@@ -2238,29 +2296,26 @@ export class SkillRegistry {
     if (!entry) {
       throw new Error(`Unknown skill ledger entry: ${entryId}`);
     }
-    const current = this.skills.get(entry.skillId);
-    if ((entry.sourceTier && entry.sourceTier !== 'db') || (current && current.sourceTier !== 'db')) {
+    const project = this.projectsOfEntries()(entry);
+    const there = this.find(entry.skillId, project);
+    if (project || (there && there.sourceTier !== 'db' && hasItsFile(there))) {
       throw new SkillNotRewritableError(
-        `Skill "${entry.skillId}" is a file${current?.path ? `, ${current.path}` : ''}. GoodVibes doesn't change it back; do that in the file.`,
+        `Skill "${entry.skillId}" is ${there ? `the file ${there.path}` : 'a file'}. GoodVibes doesn't change it back; do that in the file.`,
       );
     }
+    const current = there?.sourceTier === 'db' ? there : undefined;
 
-    let priorContent: string | null = null;
-    let restoredName = current?.name ?? entry.skillId;
-    let restoredDescription = current?.description ?? `Skill ${restoredName}`;
-    let restoredFm: ReturnType<typeof parseSkillFrontmatter> | null = null;
-
-    if (entry.prevSha256 !== null) {
-      priorContent = this.ledger.getBlob(entry.prevSha256);
-      if (priorContent === null) {
-        throw new Error(
-          `Cannot rollback skill "${entry.skillId}" (entry "${entry.entryId}"): prior blob ${entry.prevSha256} is missing.`,
-        );
-      }
-      restoredFm = parseSkillFrontmatter(priorContent);
-      restoredName = restoredFm.name ?? current?.name ?? entry.skillId;
-      restoredDescription = restoredFm.description ?? current?.description ?? `Skill ${restoredName}`;
+    if (entry.prevSha256 === null) {
+      if (!current) throw noSuchSkill(entry.skillId);
+      this.deleteForUser(entry.skillId, '');
+      return { rolledBackEntryId: entry.entryId, skill: null, restoredSha256: null };
     }
+
+    const priorContent = this.ledger.getBlob(entry.prevSha256);
+    if (priorContent === null) throw new Error(`The text that skill "${entry.skillId}" had before this change isn't stored any more.`);
+    const restoredFm = parseSkillFrontmatter(priorContent);
+    const restoredName = restoredFm.name ?? current?.name ?? entry.skillId;
+    const restoredDescription = restoredFm.description ?? current?.description ?? `Skill ${restoredName}`;
 
     const currentContent = current?.inlineContent ?? null;
     const actor = opts?.actor?.trim() || 'admin';
@@ -2279,64 +2334,22 @@ export class SkillRegistry {
       rollbackOfEntryId: entry.entryId,
     });
 
-    let restoredSkill: DiscoveredSkill | null = null;
-    if (priorContent === null) {
-      this.skills.delete(entry.skillId);
-      this.diskBodies.delete(entry.skillId);
-      this.db?.query("DELETE FROM mod_skills WHERE project = '' AND id = ?").run(entry.skillId);
-    } else {
-      const skill: DiscoveredSkill = {
-        id: entry.skillId,
-        name: restoredName,
-        description: restoredDescription,
-        path: `db://mod_skills/${entry.skillId}`,
-        rootDir: '',
-        inlineContent: priorContent,
-        enabled: current?.enabled ?? true,
-        reviewState: 'draft',
-        triggers: restoredFm!.triggers,
-        tags: restoredFm!.tags,
-        requiresEnv: restoredFm!.requiresEnv,
-        requiresCommands: restoredFm!.requiresCommands,
-        sourceTier: 'db',
-      };
-      this.skills.set(entry.skillId, skill);
-      this.db?.query(
-        `INSERT INTO mod_skills
-         (id, name, description, body, source_path, root_dir, source_tier, updated_at, enabled, review_state, triggers_json, tags_json, requires_env_json, requires_cmds_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(project, id) DO UPDATE SET
-           name = excluded.name,
-           description = excluded.description,
-           body = excluded.body,
-           source_path = excluded.source_path,
-           root_dir = excluded.root_dir,
-           source_tier = excluded.source_tier,
-           updated_at = excluded.updated_at,
-           enabled = excluded.enabled,
-           review_state = excluded.review_state,
-           triggers_json = excluded.triggers_json,
-           tags_json = excluded.tags_json,
-           requires_env_json = excluded.requires_env_json,
-           requires_cmds_json = excluded.requires_cmds_json`,
-      ).run(
-        skill.id,
-        skill.name,
-        skill.description,
-        priorContent,
-        skill.path,
-        null,
-        'db',
-        Date.now(),
-        skill.enabled ? 1 : 0,
-        skill.reviewState,
-        JSON.stringify(skill.triggers),
-        JSON.stringify(skill.tags),
-        JSON.stringify(skill.requiresEnv),
-        JSON.stringify(skill.requiresCommands),
-      );
-      restoredSkill = this.stripInlineContent(skill);
-    }
+    const skill: DiscoveredSkill = {
+      id: entry.skillId,
+      name: restoredName,
+      description: restoredDescription,
+      path: `db://mod_skills/${entry.skillId}`,
+      rootDir: '',
+      inlineContent: priorContent,
+      enabled: current?.enabled ?? true,
+      reviewState: 'draft',
+      triggers: restoredFm.triggers,
+      tags: restoredFm.tags,
+      requiresEnv: restoredFm.requiresEnv,
+      requiresCommands: restoredFm.requiresCommands,
+      sourceTier: 'db',
+    };
+    this.saveKept(skill, priorContent);
 
     const rollbackEntry = this.ledger.record({
       skillId: entry.skillId,
@@ -2355,7 +2368,7 @@ export class SkillRegistry {
       rolledBackEntryId: entry.entryId,
       preRollbackEntry,
       rollbackEntry,
-      skill: restoredSkill,
+      skill: this.stripInlineContent(skill),
       restoredSha256: entry.prevSha256,
     };
   }
@@ -2475,10 +2488,13 @@ export class SkillRegistry {
       throw new Error(`Skill "${id}" can't be used now. Its file is ${skill.path}. ${whyLeftOut(err)}`);
     }
     const key = skillKey(id, skill.project);
-    if (this.diskBodies.get(key) !== content) {
+    const before = this.diskBodies.get(key);
+    if (before !== content) {
       this.diskBodies.set(key, content);
       this.db?.query('UPDATE mod_skills SET body = ?, updated_at = ? WHERE project = ? AND id = ?')
         .run(content, Date.now(), skill.project ?? '', id);
+      this.noteFile(skill, before, content);
+      this.onListChanged?.();
     }
     return { skill: this.stripInlineContent(skill), content };
   }
@@ -2741,7 +2757,7 @@ export function createSkillsModule(
       ctx.registerRpc({
         method: 'skills.delete',
         riskClass: 'admin',
-        description: 'Delete a DB-backed skill, or one whose file is gone, by ID',
+        description: 'Delete a DB-backed skill, or one whose file is gone, by ID, with its history',
         inputSchema: z.object({ id: z.string().min(1), project: SkillProjectSchema }),
         handler: async (p) => { const deleted = reg.deleteForUser(p.id, projectFor(p.project)); if (deleted) emitCatalog('delete'); return { deleted }; },
       });
@@ -2764,13 +2780,13 @@ export function createSkillsModule(
       ctx.registerRpc({
         method: 'skills.rollback',
         riskClass: 'admin',
-        description: 'Fail-closed rollback of a DB-backed skill to the prior content-addressed bytes of a ledger entry',
+        description: 'Gives a skill kept in GoodVibes the text from before a change, as a draft, or deletes it when it wasn\'t there before',
         inputSchema: z.object({
           entryId: z.string().min(1),
           actor: z.string().min(1).optional(),
           reason: z.string().max(500).optional(),
         }),
-        handler: async (p) => { const res = reg.rollbackSkill(p.entryId, { actor: p.actor, reason: p.reason }); emitCatalog('rollback'); return res; },
+        handler: async (p) => { const res = reg.rollbackSkill(p.entryId, { actor: p.actor, reason: p.reason }); emitCatalog(res.skill ? 'rollback' : 'delete'); return res; },
       });
       ctx.registerRpc({
         method: 'skills.bundles.record',

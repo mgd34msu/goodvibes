@@ -100,6 +100,32 @@ const MOD_SKILLS_V5_CHOICES_SQL = `
   );
 `;
 
+/** False in a new database, whose tables for the history are made afterwards. */
+function hasHistory(db: Database): boolean {
+  return db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mod_skill_ledger'").get() !== null;
+}
+
+/** Deletes the texts that no entry needs. Of a skill file only those before and after its last change are kept. */
+export const FORGET_SKILL_TEXTS_SQL = `
+  WITH needed AS (
+    SELECT prev_sha256, next_sha256 FROM mod_skill_ledger
+    WHERE COALESCE(source_tier, 'db') = 'db'
+      OR seq IN (SELECT MAX(seq) FROM mod_skill_ledger WHERE COALESCE(source_tier, 'db') != 'db' GROUP BY skill_id, source_path)
+  )
+  DELETE FROM mod_skill_blobs WHERE sha256 NOT IN (
+    SELECT prev_sha256 FROM needed WHERE prev_sha256 IS NOT NULL
+    UNION SELECT next_sha256 FROM needed WHERE next_sha256 IS NOT NULL
+  );
+`;
+
+/** The skill was deleted with its last entry of this kind. What came after it belongs to another one with the same name. */
+const MOD_SKILLS_V6_DELETED_SQL = `
+  DELETE FROM mod_skill_ledger WHERE seq <= (
+    SELECT MAX(gone.seq) FROM mod_skill_ledger AS gone
+    WHERE gone.skill_id = mod_skill_ledger.skill_id AND gone.next_sha256 IS NULL AND COALESCE(gone.source_tier, 'db') = 'db'
+  );
+`;
+
 export const MOD_SKILLS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -159,6 +185,16 @@ export const MOD_SKILLS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_SKILLS_V5_CHOICES_SQL,
     up(db: Database): void {
       runStatements(db, MOD_SKILLS_V5_CHOICES_SQL);
+    },
+  },
+  {
+    version: 6,
+    name: 'mod_skills_v6_deleted_for_good',
+    checksumSource: MOD_SKILLS_V6_DELETED_SQL,
+    up(db: Database): void {
+      if (!hasHistory(db)) return;
+      db.exec(MOD_SKILLS_V6_DELETED_SQL);
+      db.exec(FORGET_SKILL_TEXTS_SQL);
     },
   },
 ];

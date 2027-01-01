@@ -848,7 +848,7 @@ export function LibraryView(props: {
                                 aria-label={`Delete skill ${s.name}`}
                                 onClick={() => setConfirmAction({
                                   title: 'Delete Skill?',
-                                  message: `The skill "${s.name}" is deleted for good.`,
+                                  message: `The skill "${s.name}" is deleted for good, with its history.`,
                                   confirmLabel: 'Delete Skill',
                                   danger: true,
                                   run: () => runGuardedMutation(
@@ -875,7 +875,11 @@ export function LibraryView(props: {
                             project={project}
                             name={s.name}
                             isDbBacked={isDbBacked}
-                            onRolledBack={() => loadSkills()}
+                            onChanged={async (isDeleted) => {
+                              setSkillPreview((prev) => (prev?.id === key ? null : prev));
+                              if (isDeleted) setHistorySkillId(null);
+                              await loadSkills();
+                            }}
                             onNotify={onNotify}
                           />
                         )}

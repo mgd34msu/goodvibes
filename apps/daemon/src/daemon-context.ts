@@ -68,9 +68,6 @@ import type { EncryptedSecretsStore, MasterKeyStorageMode } from '@goodvibes/sec
 import type {
   AuthorizationServerMetadata,
   BearerChallenge,
-  CodeIndexReindexScheduler,
-  CodeIndexStore,
-  EmbeddingProvider,
   McpHttpClient,
   McpOAuthClientRegistration,
   McpStdioPluginClient,
@@ -97,6 +94,7 @@ import type { McpKeyChange, McpVariableChange } from './mcp-keys.ts';
 import type { PageContexts } from './mcp-pages.ts';
 import type { Connections } from './connections.ts';
 import type { CopiedHomeState } from './cloned-install.ts';
+import type { CodeIndexes } from './code-indexes.ts';
 import type { DaemonBootTiming, DaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import type { LastingPlace } from './persistent-credentials.ts';
 import type { DriverStatuses } from './driver-statuses.ts';
@@ -334,6 +332,8 @@ export interface ActiveDriverSessionEntry {
   isWorkStopped?: boolean | undefined;
   /** The newest message the program has; none while it has not been given one. */
   seenThrough?: string | undefined;
+  /** What was added to its conversation in a terminal and it has not read: all behind `after`, its `seenThrough` then, up to `through`. */
+  unread?: { readonly after: string; readonly through: string } | undefined;
   /**
    * What the assistant has written by itself beside its replies, and the program hasn't been told of yet, the oldest first. And
    * what the user wrote into a reply and the program hasn't shown that it has read.
@@ -464,6 +464,8 @@ export interface ManagedPolicySummary {
   readonly organization: string;
   readonly supportUrl?: string | undefined;
   readonly limits?: ManagedPolicy['limits'] | undefined;
+  /** For the user: which of its locks do nothing, and why. */
+  readonly withoutEffect?: string | undefined;
 }
 
 export interface DaemonLiveServices {
@@ -680,8 +682,7 @@ export interface DaemonContext {
   readonly delegatedChildSessions: Set<string>;
   readonly delegationDepth: Map<string, number>;
   readonly triggerOriginSessions: Set<string>;
-  readonly codeIndexStores: Map<string, CodeIndexStore>;
-  readonly codeIndexSchedulers: Map<string, CodeIndexReindexScheduler>;
+  readonly codeIndexes: CodeIndexes;
   readonly optInMap: Map<string, OptInModuleEntry>;
   readonly moduleLifecycleLocks: Map<string, Promise<void>>;
   readonly sessionMutationLocks: Map<string, Promise<void>>;
@@ -706,7 +707,6 @@ export interface DaemonContext {
   readonly reloadCalibrationIfDiskChanged: () => Promise<boolean>;
   readonly getProtectedContractWorktreePaths: () => Set<string>;
   readonly computeDecisionDrift: (limit?: number) => DecisionDriftSummary;
-  readonly resolveEmbeddingProvider: () => EmbeddingProvider;
   readonly refreshEmbeddingProviders: () => void;
   readonly refreshEmbeddingProvidersAsync: () => Promise<void>;
   readonly updatePromptCacheWarming: () => void;
@@ -754,10 +754,6 @@ export interface DaemonContext {
     hint?: { readonly cwd?: string | undefined; readonly sessionId?: string | undefined },
   ) => ProjectRecord;
   readonly resolveSessionCwd: (sessionId: string) => string | undefined;
-  readonly screenUntrustedContent: (
-    sourceLabel: string,
-    rawContent: string,
-  ) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>;
   readonly notifySettingChanged: (key: string, newValue: unknown) => void;
   readonly reconcileRelayReachability: () => Promise<void>;
   readonly getEnabledModules: () => string[];

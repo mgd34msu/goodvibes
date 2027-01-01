@@ -120,15 +120,20 @@ export interface SingleFileResult {
 export const buildIndex = (work: IndexWork, said: (files: number) => void): Promise<CodeIndexBuildReport> =>
   new IndexUpdate(work, { mayChange: true }).build(said);
 
-/** Takes in one file. `isAnew`: makes its vectors again though it hasn't changed. */
-export const indexFile = (work: IndexWork, path: string, isAnew: boolean): Promise<SingleFileResult> => new IndexUpdate(work, { isAnew }).single(path);
+/** Takes in these files, one after the other. `isAnew`: makes their vectors again though they haven't changed. */
+export async function indexFiles(work: IndexWork, paths: readonly string[], isAnew: boolean): Promise<readonly SingleFileResult[]> {
+  const update = new IndexUpdate(work, { isAnew });
+  const results: SingleFileResult[] = [];
+  for (const path of paths) results.push(await update.single(path));
+  return results;
+}
 
 export const errorText = (err: unknown): string => firstChars(err instanceof Error ? err.message : String(err), MAX_PROBLEM_CHARS).replace(/\.$/, '');
 
 export const someFiles = (count: number): string => (count === 1 ? '1 file is' : `${count} files are`);
 
 /** A file for which this is the same hasn't changed. The number of its disk is no part of it: that changes with each start of the computer. */
-const identityOf = ({ ino, size, mtimeMs, ctimeMs }: Stats): string => `${ino}:${size}:${mtimeMs}:${ctimeMs}`;
+export const identityOf = ({ ino, size, mtimeMs, ctimeMs }: Stats): string => `${ino}:${size}:${mtimeMs}:${ctimeMs}`;
 
 interface ProjectFile {
   readonly path: string;

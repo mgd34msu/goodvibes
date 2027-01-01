@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { GoodVibesClient } from '@goodvibes/client-runtime';
 import { createSystemOnePort } from '@goodvibes/judgment';
 import { BrowserController } from '@goodvibes/mod-browser';
-import { ExposureTracker, findLocalCalibrationRecord, platformDecisionRegistry, UntrustedContentLedger } from '@goodvibes/policy';
+import { ExposureTracker, findLocalCalibrationRecord, gateRegistry, platformDecisionRegistry, UntrustedContentLedger } from '@goodvibes/policy';
 import { composedDeliverableReviewBattery } from '@goodvibes/mod-contracts';
 import { startDaemon } from './server.ts';
 
@@ -76,7 +76,7 @@ function startMockSystemOneServer() {
 }
 
 describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI & Daemon RPCs', () => {
-  test('all 62 spine + domain System One batteries register across spine and lazy opt-in domain modules', async () => {
+  test('spine + domain System One batteries register across spine and lazy opt-in domain modules', async () => {
     // Opt-in modules are lazily loaded on demand; load domain battery modules to verify full registry coverage.
     await Promise.all([
       import('@goodvibes/mod-memory'),
@@ -90,16 +90,13 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
       import('@goodvibes/mod-owner-profile'),
     ]);
     const names = new Set(platformDecisionRegistry.list().map((d) => d.name));
-    expect(names.size).toBeGreaterThanOrEqual(62);
     for (const required of [
       'engine.gate.side-effect',
       'engine.gate.boundary',
       'engine.gate.autonomous-disposition',
-      'engine.security.content-derivation',
+      'engine.security.link-host',
       'engine.redaction.export-privacy',
-      'engine.daemon.approval-reply',
       'engine.tools.edit-target',
-      'engine.tools.dangerous-call',
       'engine.llm.decision-router',
       'engine.llm.model-readiness',
       'engine.compaction.retention',
@@ -114,7 +111,7 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
       'engine.contracts.deliverable-judge',
       'engine.contracts.group-judge',
       'engine.browser.page-content',
-      'engine.browser.action-safety',
+      'engine.browser.control-identity',
     ]) {
       expect(names.has(required)).toBe(true);
     }
@@ -152,7 +149,9 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
       );
       const openedPage = await browserCtrl.open('https://docs.example.com/api', 's_browser_test');
       expect(browserExposure.isExposed('s_browser_test')).toBe(true);
-      expect(browserLedger.hasOrigin('s_browser_test', 'browser', 'https://docs.example.com')).toBe(true);
+      const [readPage] = browserLedger.getSources('s_browser_test');
+      expect(readPage?.surface).toBe('browser');
+      expect(readPage?.origin).toContain('https://docs.example.com');
       const safety = await browserCtrl.assessPageSafety(openedPage.pageId);
       expect(safety.evaluatedBy).toBe('system-one');
       expect(safety.containsInjection).toBe(false);
@@ -203,8 +202,8 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
 
       // Decision calibration RPC
       const cal = await client.call<{ gateBatteryCount: number; platformBatteryCount: number }>('decision.calibration', {});
-      expect(cal.gateBatteryCount).toBeGreaterThanOrEqual(10);
-      expect(cal.platformBatteryCount).toBeGreaterThanOrEqual(62);
+      expect(cal.gateBatteryCount).toBe(gateRegistry.list().length);
+      expect(cal.platformBatteryCount).toBeGreaterThan(cal.gateBatteryCount);
     } finally {
       client.disconnect();
       await daemon.stop();
@@ -273,11 +272,10 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
       expect(stdout).toContain('"model": "local-cal-test"');
       expect(exitCode === 0 || exitCode === 1).toBe(true);
 
-      // Verify `findLocalCalibrationRecord` rejects failed record (`passed: false`) cleanly
-      const notPassed = findLocalCalibrationRecord(dataDir, [
-        { endpoint: `http://127.0.0.1:${oracle.port}`, model: 'local-cal-test' },
-      ]);
-      expect(notPassed).toBeNull();
+      // A measurement that failed is found as well, with the kinds in which the model was wrong too often
+      const notPassed = findLocalCalibrationRecord(dataDir, { endpoint: `http://127.0.0.1:${oracle.port}`, model: 'local-cal-test' });
+      expect(notPassed?.passed).toBe(false);
+      expect(notPassed?.decisions.some(({ passed }) => !passed)).toBe(true);
     } finally {
       oracle.stop(true);
       rmSync(dataDir, { recursive: true, force: true });

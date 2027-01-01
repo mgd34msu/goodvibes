@@ -1,5 +1,5 @@
 import { basename, dirname, relative, resolve } from 'node:path';
-import { channelKindName, channelListener, contractRounds, isUnknownMethod, listeningText, listTemplates, missingSecretsText, readWholeList, unchangeableReason, whyNotDone, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
+import { channelKindName, channelListener, contractRounds, isUnknownMethod, listeningText, listTemplates, missingAddress, missingSecretsText, readWholeList, unchangeableReason, whyNotDone, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
   DATE_LANGUAGE,
   firstChars,
@@ -289,13 +289,15 @@ function channelItem(channel: MessagingChannel, projects: readonly ProjectRecord
   const project = channelProjectText(channel, projects, assistant);
   const accountLines = channelAccountLines(channel);
   const missing = missingSecretsText(channel);
-  const problems = [missing && `${missing}.`, channel.listenProblem, channel.missedProblem].filter((text) => text !== undefined);
+  const address = missingAddress(channel);
+  const problems = [address?.problem, missing && `${missing}.`, channel.listenProblem, channel.missedProblem].filter((text) => text !== undefined);
   return {
     id,
     label: label || id,
     desc: [channelKindName(kind), ...(code ? [`send ${code}`] : []), project].join(' · '),
     // Two names would leave no room for the label. The code of an account can only arrive in one that is listened to.
-    right: missingSecretsText({ kind, missingSecrets: channel.missingSecrets?.slice(0, 1) })
+    right: (address && 'address missing')
+      ?? missingSecretsText({ kind, missingSecrets: channel.missingSecrets?.slice(0, 1) })
       ?? (needsAccount(channel) && !channel.listenProblem ? 'no account' : !enabled ? 'off' : !channelListener(channel) ? 'on' : listeningText(channel)),
     status: problems.length > 0 || needsAccount(channel) ? 'warn' : enabled ? 'ok' : 'off',
     channel,

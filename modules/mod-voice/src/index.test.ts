@@ -6,7 +6,6 @@ import {
   buildRecorderCommand,
   createVoiceModule,
   synthesizeGoogleCloud,
-  type SpokenTurnStatus,
   type VoiceCaptureStatus,
 } from './index.ts';
 
@@ -111,7 +110,7 @@ describe('mod-voice', () => {
     expect(asyncOpenAi?.available).toBe(false);
   });
 
-  test('voice.capture.status and voice.spoken.status report live state and enforce split read/write/admin risk classes', async () => {
+  test('voice.capture.status reports live state and the calls enforce split read/write/admin risk classes', async () => {
     class StubCaptureSession extends PushToTalkSession {
       override async start() {
         this.pushRawPcm16Bytes(new Uint8Array(640));
@@ -155,7 +154,6 @@ describe('mod-voice', () => {
     try {
       // Risk classes: read / write / admin (host mic remains admin)
       expect(rpcs.get('voice.capture.status')?.riskClass).toBe('read');
-      expect(rpcs.get('voice.spoken.status')?.riskClass).toBe('read');
       expect(rpcs.get('voice.providers')?.riskClass).toBe('read');
       expect(rpcs.get('voice.synthesize')?.riskClass).toBe('write');
       expect(rpcs.get('voice.transcribe')?.riskClass).toBe('write');
@@ -186,31 +184,9 @@ describe('mod-voice', () => {
       expect(afterCancel.active).toBe(false);
       expect(afterCancel.activeSessionId).toBeNull();
 
-      // Spoken turn status lifecycle: idle -> speaking -> interrupted -> finished (idle)
-      const idleSpoken = (await rpcs.get('voice.spoken.status')!.invoke({})) as SpokenTurnStatus;
-      expect(idleSpoken).toEqual({ speaking: false, turnId: null, sessionId: null, interrupted: false });
-
-      const startedSpoken = (await rpcs.get('voice.spoken.start')!.invoke({ turnId: 'turn_42' })) as { sessionId: string };
-      const speaking = (await rpcs.get('voice.spoken.status')!.invoke({})) as SpokenTurnStatus;
-      expect(speaking).toEqual({
-        speaking: true,
-        turnId: 'turn_42',
-        sessionId: startedSpoken.sessionId,
-        interrupted: false,
-      });
-
-      await rpcs.get('voice.spoken.interrupt')!.invoke({ sessionId: startedSpoken.sessionId });
-      const interrupted = (await rpcs.get('voice.spoken.status')!.invoke({ sessionId: startedSpoken.sessionId })) as SpokenTurnStatus;
-      expect(interrupted).toEqual({
-        speaking: false,
-        turnId: 'turn_42',
-        sessionId: startedSpoken.sessionId,
-        interrupted: true,
-      });
-
-      await rpcs.get('voice.spoken.finish')!.invoke({ sessionId: startedSpoken.sessionId });
-      const finished = (await rpcs.get('voice.spoken.status')!.invoke({})) as SpokenTurnStatus;
-      expect(finished).toEqual({ speaking: false, turnId: null, sessionId: null, interrupted: false });
+      const spoken = (await rpcs.get('voice.spoken.start')!.invoke({})) as { sessionId: string };
+      await rpcs.get('voice.spoken.interrupt')!.invoke({ sessionId: spoken.sessionId });
+      expect(await rpcs.get('voice.spoken.finish')!.invoke({ sessionId: spoken.sessionId })).toMatchObject({ interrupted: true });
     } finally {
       await mod.dispose?.();
     }

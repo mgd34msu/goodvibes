@@ -1,11 +1,14 @@
+import { existsSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { type ForgeRepository, isBranchName } from '@goodvibes/contracts';
 import { walkShellCommand, type ShellWord } from '@goodvibes/policy';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 import {
   findRemoteRepository, findRepository, type ForgeAddresses, listAllGit, listRemotes, nameText, serverAddress, type VcsContainmentOptions,
 } from '@goodvibes/vcs-git';
+import type { CiForgeKind } from './index.ts';
 
 export interface DetectedCiPush {
   readonly kind: 'push' | 'pr';
@@ -17,10 +20,14 @@ export interface DetectedCiPush {
   readonly dir?: string | undefined;
 }
 
-/** At GitHub. */
-export interface PushedRepository {
+/** Where a repository is at its forge. At GitLab `owner` is the whole path of the group. */
+export interface RepositoryPlace {
   readonly owner: string;
   readonly repo: string;
+}
+
+export interface PushedRepository extends RepositoryPlace {
+  readonly forge: CiForgeKind;
 }
 
 export interface ResolvedGitPushTarget extends PushedRepository {
@@ -161,7 +168,7 @@ export function readPushArguments(words: readonly string[], setUp: ForgeAddresse
   }
   // The first word goes before what `--repo` says.
   const [target = repository, ...refspecs] = named;
-  const remoteUrl = target === undefined ? undefined : atGitHub(findRepository(target, setUp))?.address;
+  const remoteUrl = target === undefined ? undefined : toWatch(findRepository(target, setUp))?.address;
   if (target !== undefined && !remoteUrl && (!SAFE_REMOTE_NAME.test(target) || target === '.' || target === '..')) return [];
   const push: DetectedCiPush = {
     kind: 'push',
@@ -212,19 +219,30 @@ function readPullRequestArguments(words: readonly string[], setUp: ForgeAddresse
   return [push];
 }
 
-/** `--repo` also takes the name without an address, with or without the server in front of it. */
+/** `--repo` also takes the name without an address, with or without the server in front of it. `gh` only knows GitHub. */
 function addressOfNamed(named: string, setUp: ForgeAddresses): string | undefined {
   return [named, `https://${named}`, `${serverAddress('github', setUp)}/${named}`]
-    .map((address) => atGitHub(findRepository(address, setUp))?.address)
-    .find((address) => address !== undefined);
+    .map((address) => toWatch(findRepository(address, setUp)))
+    .find((at) => at?.forge === 'github')?.address;
 }
 
-/** A repository at the GitHub where the checks are asked. Undefined for one that is elsewhere. */
-function atGitHub(repository: ForgeRepository | undefined): { readonly owner: string; readonly repo: string; readonly address: string } | undefined {
-  if (repository?.forge !== 'github' || !repository.isSetUp) return undefined;
-  const { server, owner, repo } = repository;
-  if (owner.length > MAX_CI_WATCH_SLUG_LEN || repo.length > MAX_CI_WATCH_SLUG_LEN) return undefined;
-  return { owner, repo, address: `${server}/${owner}/${repo}` };
+function placeOf(repository: ForgeRepository): PushedRepository | undefined {
+  switch (repository.forge) {
+    case 'github':
+    case 'forgejo': return { forge: repository.forge, owner: repository.owner, repo: repository.repo };
+    case 'gitlab': {
+      const end = repository.projectPath.lastIndexOf('/');
+      return end < 1 ? undefined : { forge: 'gitlab', owner: repository.projectPath.slice(0, end), repo: repository.projectPath.slice(end + 1) };
+    }
+    default: return undefined;
+  }
+}
+
+/** A repository at a server where the checks are asked. Undefined for one that is elsewhere, or whose checks nobody watches. */
+function toWatch(repository: ForgeRepository | undefined): (PushedRepository & { readonly address: string }) | undefined {
+  const at = repository?.isSetUp ? placeOf(repository) : undefined;
+  if (!repository || !at || at.owner.length > MAX_CI_WATCH_SLUG_LEN || at.repo.length > MAX_CI_WATCH_SLUG_LEN) return undefined;
+  return { ...at, address: `${repository.server}/${at.owner}/${at.repo}` };
 }
 
 /** Whether a remote address leads to this repository, on whichever forge. */
@@ -242,6 +260,29 @@ async function askGit(folder: string, args: readonly string[], c: VcsContainment
 /** The remote addresses of the repository in a folder; none when there is no repository. */
 export async function readRemoteUrls(folder: string): Promise<readonly string[]> {
   return (await listRemotes(resolve(folder)).catch(() => [])).flatMap(({ addresses }) => addresses);
+}
+
+export interface ProjectFolder {
+  readonly id: string;
+  readonly path: string;
+}
+
+/** Whether a folder is in this repository. */
+export const isFolderOf = async (folder: string, { owner, repo }: RepositoryPlace): Promise<boolean> =>
+  (await readRemoteUrls(folder)).some((url) => remoteLeadsTo(url, owner, repo));
+
+async function repositoriesRightBelow(folder: string): Promise<readonly string[]> {
+  const entries = await readdir(folder, { withFileTypes: true }).catch(() => []);
+  return entries.filter((entry) => entry.isDirectory()).map(({ name }) => join(folder, name)).filter((below) => existsSync(join(below, '.git')));
+}
+
+/** The first of these projects that holds a repository: its folder is in it, or else has it right below. */
+export async function findProjectWith(repository: RepositoryPlace, projects: readonly ProjectFolder[]): Promise<string | undefined> {
+  for (const { id, path } of projects) if (await isFolderOf(path, repository)) return id;
+  for (const { id, path } of projects) {
+    for (const below of await repositoriesRightBelow(path)) if (await isFolderOf(below, repository)) return id;
+  }
+  return undefined;
 }
 
 /**
@@ -263,7 +304,17 @@ export async function fillInPush(cwd: string, push: DetectedCiPush, c?: VcsConta
   return { ...push, branch, remote: remote || 'origin' };
 }
 
-/** The repository at GitHub that a push went to. It has to name its remote and its branch, see `fillInPush`. */
+/** The forge where a repository of this name is, by the remotes of a folder. */
+export async function findForge(folder: string, { owner, repo }: RepositoryPlace, setUp: ForgeAddresses = {}): Promise<CiForgeKind | undefined> {
+  const wanted = `${owner}/${repo}`.toLowerCase();
+  for (const address of await readRemoteUrls(folder)) {
+    const at = toWatch(await findRemoteRepository(address, setUp));
+    if (at && `${at.owner}/${at.repo}`.toLowerCase() === wanted) return at.forge;
+  }
+  return undefined;
+}
+
+/** The repository that a push went to. It has to name its remote and its branch, see `fillInPush`. */
 export async function resolveGitPushTarget(
   cwd: string,
   { kind, remote, remoteUrl, branch, dir }: DetectedCiPush,
@@ -278,10 +329,11 @@ export async function resolveGitPushTarget(
     return null;
   }
   const at = await findPushedRepository(repoDir, { remote, remoteUrl }, c, setUp);
-  return at ? { ...at, ref: branch, kind, repoDir } : null;
+  // `gh` makes the pull request
+  return at && (kind === 'push' || at.forge === 'github') ? { ...at, ref: branch, kind, repoDir } : null;
 }
 
-/** The repository at GitHub that a remote of this folder or an address leads to. */
+/** The repository whose checks can be watched that a remote of this folder or an address leads to. */
 export async function findPushedRepository(
   folder: string,
   { remote, remoteUrl }: Pick<DetectedCiPush, 'remote' | 'remoteUrl'>,
@@ -289,6 +341,6 @@ export async function findPushedRepository(
   setUp: ForgeAddresses = {},
 ): Promise<PushedRepository | undefined> {
   const [address] = remoteUrl !== undefined ? [remoteUrl] : remote === undefined ? [] : await askGit(folder, ['remote', 'get-url', '--push', '--', remote], c);
-  const at = address === undefined ? undefined : atGitHub(await findRemoteRepository(address, setUp, c));
-  return at && { owner: at.owner, repo: at.repo };
+  const at = address === undefined ? undefined : toWatch(await findRemoteRepository(address, setUp, c));
+  return at && { forge: at.forge, owner: at.owner, repo: at.repo };
 }

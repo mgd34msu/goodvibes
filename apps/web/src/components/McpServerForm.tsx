@@ -216,6 +216,8 @@ export function McpServerForm(props: {
   };
   const isMoved = target.trim() !== '' && (isRemoved || target.trim() !== saved);
   const key = takesKey ? value.trim() : '';
+  const hasSavedKey = Boolean(server.key) && !isRemoved;
+  const isHeaderChanged = takesKey && !isProgram && isHeaderTyped && header.trim() !== (server.key?.header ?? '');
   const submit = (event: FormEvent): void => {
     event.preventDefault();
     const wanted = isProgram ? variableChanges(drafts) : { changes: {} };
@@ -228,10 +230,15 @@ export function McpServerForm(props: {
       onProblem(stillHidden);
       return;
     }
+    if (isHeaderChanged && header.trim() && !key && !hasSavedKey) {
+      onProblem('The header is there, but no key.');
+      return;
+    }
     const change = {
       ...(!isMoved ? {} : isProgram ? { command: splitCommandLine(target) } : { url: target.trim() }),
       ...(Object.keys(wanted.changes).length > 0 ? { variables: wanted.changes } : {}),
-      ...(key ? { key: { value: key, ...(header.trim() ? { header: header.trim() } : {}) } } : {}),
+      // By itself another header is for the saved key.
+      ...(key || (isHeaderChanged && hasSavedKey) ? { key: { ...(key ? { value: key } : {}), ...(header.trim() ? { header: header.trim() } : {}) } } : {}),
     };
     if (Object.keys(change).length > 0) void send(change);
     else onClose();
@@ -257,16 +264,16 @@ export function McpServerForm(props: {
             value={value}
             header={header}
             label="Key"
-            isSaved={Boolean(server.key) && !isRemoved}
+            isSaved={hasSavedKey}
             onValue={setValue}
             onHeader={setHeader}
           />
         )}
       <div className="gv-row-wrap">
-        <button type="submit" className="gv-btn gv-btn-accent" disabled={isSaving || (!isMoved && (isRemoved || (!isProgram && !key)))}>
+        <button type="submit" className="gv-btn gv-btn-accent" disabled={isSaving || (!isMoved && (isRemoved || (!isProgram && !key && !isHeaderChanged)))}>
           {isSaving ? 'Saving…' : 'Save'}
         </button>
-        {!isProgram && takesKey && server.key && !isRemoved && (
+        {!isProgram && takesKey && hasSavedKey && (
           <button type="button" className="gv-btn" disabled={isSaving} onClick={() => void send({ key: null })}>Remove key</button>
         )}
         {!isWanted && <button type="button" className="gv-btn" disabled={isSaving} onClick={onClose}>Cancel</button>}

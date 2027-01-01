@@ -116,6 +116,7 @@ export interface GateReadingSummary {
   readonly modelUnavailableReason?: string | undefined;
   /** The model was not asked, because the input holds keys or is too long. */
   readonly notAsked?: boolean | undefined;
+  /** False only when the model is sure of it. */
   readonly needsNetwork?: boolean | undefined;
   readonly needsPrivilege?: boolean | undefined;
   readonly catastrophic?: YesNoReading | undefined;
@@ -673,6 +674,7 @@ export async function readGateAction(
     ...(primaryCommand ? { command: fit(primaryCommand) } : {}),
     ...(extraCommands.length > 0 ? { additionalCommands: extraCommands.map(fit) } : {}),
     ...(safeTargetPaths && safeTargetPaths.length > 0 ? { targetPaths: [...safeTargetPaths] } : {}),
+    ...(req.actsOn ? { actsOn: Object.fromEntries(Object.entries(req.actsOn.about).map(([name, text]) => [name, fit(masked(text))])) } : {}),
     ...(safeRawInputValue !== undefined ? { rawInput: safeRawInputValue } : {}),
   };
   const conversation = decidesAlone ? req.conversation?.() : undefined;
@@ -855,7 +857,7 @@ export async function readGateAction(
       };
     }
 
-    const needsNetwork = needsNetReading ? isConfidentYes(needsNetReading) : undefined;
+    const needsNetwork = needsNetReading ? !isConfidentNo(needsNetReading) : undefined;
     const needsPrivilege = needsPrivReading ? !isConfidentNo(needsPrivReading) : undefined;
     const shared = {
       decisionId,

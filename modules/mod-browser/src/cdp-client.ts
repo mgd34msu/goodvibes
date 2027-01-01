@@ -9,6 +9,15 @@ export const ANSWER_LIMIT_MS = 15_000;
 
 const CONNECTION_CLOSED = 'The connection to the browser is closed. Open the page again.';
 
+/** The browser, or that part of it, doesn't know the call. */
+export function isMethodMissing(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const cdpCode = (err as { cdpCode?: unknown }).cdpCode;
+  if (cdpCode === -32601) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /wasn't found|method not found|not implemented|unknown method/i.test(msg);
+}
+
 /** Lightweight Chrome DevTools Protocol (CDP) JSON-RPC client over WebSocket with single-flight connect, flattened session routing, fail-closed disconnect, and leak-free close. */
 export class CdpSessionClient {
   private nextId = 1;

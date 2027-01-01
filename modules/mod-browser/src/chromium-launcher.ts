@@ -395,14 +395,18 @@ const HOP_BY_HOP_HEADERS = new Set([
 ]);
 
 const PROXY_CONNECT_TIMEOUT_MS = 10_000;
-const PROXY_IDLE_TIMEOUT_MS = 60_000;
+/** After so long without a word, the system asks whether the other side is still there, and closes the connection if it isn't. */
+const PROXY_KEEP_ALIVE_MS = 30_000;
 
+/**
+ * A connection is silent for as long as the site needs for its answer. Only its two ends say when it is over: the browser
+ * sends a request again, and the site does it twice, when a connection it has used before is cut.
+ */
 async function connectPinnedAnyAddress(
   addresses: readonly string[],
   port: number,
   options: {
     readonly connectTimeoutMs: number;
-    readonly idleTimeoutMs: number;
     readonly isAborted: () => boolean;
     readonly openSockets: Set<Socket>;
   },
@@ -445,7 +449,8 @@ async function connectPinnedAnyAddress(
           }
           settled = true;
           cleanupAttemptListeners();
-          candidate.setTimeout(options.idleTimeoutMs);
+          candidate.setTimeout(0);
+          candidate.setKeepAlive(true, PROXY_KEEP_ALIVE_MS);
           candidate.once('close', () => {
             options.openSockets.delete(candidate);
           });
@@ -552,7 +557,6 @@ async function startPinningBrowserProxy(dnsLookupFn?: DnsLookupFn): Promise<Pinn
         try {
           connected = await connectPinnedAnyAddress(dest.addresses, port, {
             connectTimeoutMs: PROXY_CONNECT_TIMEOUT_MS,
-            idleTimeoutMs: PROXY_IDLE_TIMEOUT_MS,
             isAborted: () => clientClosed || res.destroyed || req.destroyed,
             openSockets,
           });
@@ -565,11 +569,6 @@ async function startPinningBrowserProxy(dnsLookupFn?: DnsLookupFn): Promise<Pinn
           return;
         }
         upstreamSock = connected.socket;
-        connected.socket.on('timeout', () => {
-          if (!connected.socket.destroyed) {
-            try { connected.socket.destroy(new Error('Upstream socket idle timeout')); } catch { /* ignore */ }
-          }
-        });
         const upstream = httpRequest(
           {
             host: connected.address,
@@ -577,7 +576,6 @@ async function startPinningBrowserProxy(dnsLookupFn?: DnsLookupFn): Promise<Pinn
             family: connected.family,
             agent: false,
             createConnection: () => connected.socket,
-            timeout: PROXY_IDLE_TIMEOUT_MS,
             method: req.method ?? 'GET',
             path: `${dest.url.pathname}${dest.url.search}`,
             headers,
@@ -597,10 +595,6 @@ async function startPinningBrowserProxy(dnsLookupFn?: DnsLookupFn): Promise<Pinn
           },
         );
         upstreamReq = upstream;
-        upstream.on('timeout', () => {
-          sendPlainError(504, 'Upstream request timed out');
-          teardownUpstream();
-        });
         upstream.on('error', () => {
           sendPlainError(502, 'Upstream connection failed');
           teardownUpstream();
@@ -617,12 +611,6 @@ async function startPinningBrowserProxy(dnsLookupFn?: DnsLookupFn): Promise<Pinn
   // never hangs and socket errors on idle/aborted connections cannot crash the daemon.
   server.on('connection', (sock: Socket) => {
     openSockets.add(sock);
-    sock.setTimeout(PROXY_IDLE_TIMEOUT_MS);
-    sock.on('timeout', () => {
-      if (!sock.destroyed) {
-        try { sock.destroy(); } catch { /* ignore */ }
-      }
-    });
     sock.once('close', () => openSockets.delete(sock));
     sock.on('error', () => {
       openSockets.delete(sock);
@@ -654,15 +642,8 @@ async function startPinningBrowserProxy(dnsLookupFn?: DnsLookupFn): Promise<Pinn
       }
     };
 
-    // Register error, timeout, & close listeners IMMEDIATELY before any await or socket write so aborted
-    // CONNECT sockets during DNS resolution or error replies can never crash the daemon or leak idle tunnels.
-    clientSocket.setTimeout(PROXY_IDLE_TIMEOUT_MS);
-    clientSocket.on('timeout', () => {
-      cleanupTunnel();
-      if (!clientSocket.destroyed) {
-        try { clientSocket.destroy(); } catch { /* ignore */ }
-      }
-    });
+    // Register error & close listeners IMMEDIATELY before any await or socket write so aborted CONNECT sockets
+    // during DNS resolution or error replies can never crash the daemon or leave a tunnel open.
     clientSocket.on('error', () => {
       cleanupTunnel();
       if (!clientSocket.destroyed) {
@@ -701,7 +682,6 @@ async function startPinningBrowserProxy(dnsLookupFn?: DnsLookupFn): Promise<Pinn
         try {
           connected = await connectPinnedAnyAddress(dest.addresses, portNum, {
             connectTimeoutMs: PROXY_CONNECT_TIMEOUT_MS,
-            idleTimeoutMs: PROXY_IDLE_TIMEOUT_MS,
             isAborted: () => clientClosed || clientSocket.destroyed,
             openSockets,
           });
@@ -715,15 +695,6 @@ async function startPinningBrowserProxy(dnsLookupFn?: DnsLookupFn): Promise<Pinn
         }
         const nextUpstream = connected.socket;
         upstream = nextUpstream;
-        nextUpstream.on('timeout', () => {
-          openSockets.delete(nextUpstream);
-          if (!nextUpstream.destroyed) {
-            try { nextUpstream.destroy(); } catch { /* ignore */ }
-          }
-          if (!clientSocket.destroyed) {
-            try { clientSocket.destroy(); } catch { /* ignore */ }
-          }
-        });
         nextUpstream.once('close', () => {
           openSockets.delete(nextUpstream);
           if (!clientSocket.destroyed) {

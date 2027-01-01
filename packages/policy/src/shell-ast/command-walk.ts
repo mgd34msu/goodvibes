@@ -163,6 +163,7 @@ function tell(visitor: CommandWalkVisitor, told: Told): void {
     case 'onStdinCode': return visitor.onStdinCode?.(told[1]);
     case 'onUnread': return visitor.onUnread?.(told[1]);
     case 'onLeftOut': return visitor.onLeftOut?.(told[1]);
+    case 'onScript': return visitor.onScript?.(told[1]);
     case 'onScriptTooLarge': return visitor.onScriptTooLarge?.(told[1], told[2]);
     case 'onTooDeep': return visitor.onTooDeep?.(told[1]);
   }
@@ -220,6 +221,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     onStdinCode: (...about) => { told.push(['onStdinCode', ...about]); },
     onUnread: (...about) => { told.push(['onUnread', ...about]); },
     onLeftOut: (...about) => { told.push(['onLeftOut', ...about]); },
+    onScript: (...about) => { told.push(['onScript', ...about]); },
     onScriptTooLarge: (...about) => { told.push(['onScriptTooLarge', ...about]); },
     onTooDeep: (...about) => { told.push(['onTooDeep', ...about]); },
   };

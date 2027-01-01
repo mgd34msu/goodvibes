@@ -851,7 +851,7 @@ describe('mcp serve policy and cancel', () => {
         action: 'deny',
         createdAt: 1000,
       });
-      epochAfterSeed = sink.getRuntimeEpoch();
+      epochAfterSeed = sink.getDiagnostics().runtimeEpoch;
       expect(epochAfterSeed).toBe(1);
     } finally {
       sink.close();

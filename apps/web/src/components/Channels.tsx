@@ -9,6 +9,7 @@ import {
   channelKindName,
   channelListener,
   listeningText,
+  missingAddress,
   missingSecretsText,
   sendToChannel,
   signInOfChannel,
@@ -135,6 +136,40 @@ function NewChannel({ call, isOff, projects, change }: {
   );
 }
 
+/** The secret address of a channel, when it is no longer saved. All the rest of the channel is as it was. */
+function AddressAgain({ name, field, example, isOff, onEnter }: {
+  readonly name: string;
+  readonly field: string;
+  readonly example: string | undefined;
+  readonly isOff: boolean;
+  readonly onEnter: (address: string) => void;
+}) {
+  const [address, setAddress] = useState('');
+  return (
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (address.trim() && !isOff) onEnter(address.trim());
+      }}
+    >
+      <Field label={field}>
+        <span className="gv-row">
+          <input
+            {...AS_TYPED}
+            className="gv-input gv-mono"
+            style={{ flex: 1, minWidth: 0 }}
+            aria-label={`${field} for ${name}`}
+            placeholder={example}
+            value={address}
+            onChange={(event) => setAddress(event.target.value)}
+          />
+          <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !address.trim()}>Save</button>
+        </span>
+      </Field>
+    </form>
+  );
+}
+
 function ChannelRow({ channel, call, isOff, projects, typedIds, onTypeIds, change, save, onSignIn, onRemove }: {
   readonly channel: MessagingChannel;
   readonly call: ProgramRpcCall;
@@ -158,6 +193,7 @@ function ChannelRow({ channel, call, isOff, projects, typedIds, onTypeIds, chang
   const [isStarting, setStarting] = useState(false);
   const state = listeningText(channel);
   const missing = missingSecretsText(channel);
+  const address = missingAddress(channel);
   const signIn = missing === undefined ? undefined : signInOfChannel(channel);
   const isTelegram = kind === 'telegram' && listener !== undefined;
   /** What is being written to it, while the field is open. */
@@ -234,7 +270,7 @@ function ChannelRow({ channel, call, isOff, projects, typedIds, onTypeIds, chang
           </button>
         </div>
       </div>
-      {[missing, channel.listenProblem, channel.missedProblem].map((problem) => problem && (
+      {[address?.problem, missing, channel.listenProblem, channel.missedProblem].map((problem) => problem && (
         <div key={problem} className="gv-row-wrap" style={{ flexBasis: '100%' }}>
           <span className="gv-pill gv-pill-warn" style={{ whiteSpace: 'normal' }}>{problem}</span>
           {signIn && problem === missing && (
@@ -243,6 +279,18 @@ function ChannelRow({ channel, call, isOff, projects, typedIds, onTypeIds, chang
         </div>
       ))}
       <div className="gv-dest-stack" style={{ flexBasis: '100%', gap: 4 }}>
+        {address && (
+          <AddressAgain
+            name={label}
+            field={address.field}
+            example={address.example}
+            isOff={isOff}
+            onEnter={(entered) => void change(async () => {
+              await changeChannel(call, id, { target: entered });
+              return `The address of ${label} is saved.`;
+            })}
+          />
+        )}
         {enabled && message !== undefined && (
           <form
             className="gv-row"

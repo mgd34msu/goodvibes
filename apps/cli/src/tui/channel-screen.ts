@@ -11,6 +11,7 @@ import {
   dropUndelivered,
   heldMessages,
   listeningText,
+  missingAddress,
   missingSecretsText,
   sendMessageAgain,
   sendToChannel,
@@ -286,10 +287,12 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
   const listener = enabled ? channelListener(channel) : undefined;
   const isWarning = needsAccount(channel);
   const missing = missingSecretsText(channel);
+  const address = missingAddress(channel);
   const signIn = signInOfChannel(channel);
   return {
     title: label,
     lines: [
+      ...(address ? [{ text: address.problem, isWarning: true }] : []),
       ...(missing ? [{ text: `${missing}.`, isWarning: true }] : []),
       ...[channel.listenProblem, channel.missedProblem].flatMap((text) => (text ? [{ text, isWarning: true }] : [])),
       ...channelAccountLines(channel).map((text, idx, all) => ({ text, isWarning: isWarning && idx === all.length - 1 })),
@@ -297,6 +300,21 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
       { text: `${channelKindName(kind)} · ${channelAddress(target)}` },
     ],
     rows: [
+      ...(address
+        ? [{
+            id: 'address',
+            label: address.field,
+            right: 'missing',
+            run: (visit: ChannelVisit) => visit.edit({
+              label: address.field,
+              help: address.example && `Such as ${address.example}`,
+              before: '',
+              save: (_, text) => {
+                if (text.trim()) visit.change({ target: text.trim() }, `The address of ${label} is saved`);
+              },
+            }),
+          }]
+        : []),
       {
         id: 'project',
         label: tui.assistant.inChannels ? 'Who answers there' : 'Project',

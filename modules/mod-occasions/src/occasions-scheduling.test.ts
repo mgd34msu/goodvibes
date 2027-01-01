@@ -236,7 +236,7 @@ describe('mod-occasions', () => {
       const mockCtx: ModuleContext = {
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: (tool) => { tools.set(tool.name, tool); },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       };
       await mod.setup(mockCtx);
 
@@ -316,7 +316,7 @@ describe('mod-occasions', () => {
       await mod.setup({
         registerRpc: () => {},
         registerTool: (t) => { tools.set(t.name, t); },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const store = new OccasionStore(db);
@@ -413,7 +413,7 @@ describe('mod-occasions', () => {
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       // Whatever isn't 'read' asks for the passkey, so that one change asks once and not again for the lists after it.

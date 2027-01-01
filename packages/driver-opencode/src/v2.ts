@@ -1151,9 +1151,10 @@ class OpenCodeV2Conversation implements DriverSession {
   }
 
   backgroundWork(): readonly DriverBackgroundWork[] {
-    const work = [...this.work.values()].map(({ id, kind, label }): DriverBackgroundWork => ({ id, kind, label }));
+    const work = [...this.work.values()].map(({ id, kind, label, name }): DriverBackgroundWork => (
+      { id, kind, label, ...(kind === 'shell' ? { command: name } : {}) }));
     // OpenCode answers by itself when something it left running has ended.
-    if (this.isAtWork && !this.turn) {
+    if ((this.isAtWork && !this.turn) || this.ownReply) {
       work.push({ id: this.ownId, kind: 'task', label: backgroundWorkLabel(undefined, 'a reply to finished work', '') });
     }
     return work;

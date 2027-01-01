@@ -1317,14 +1317,6 @@ export class BundleActivationLoader {
     return out;
   }
 
-  listPolicyPackBundles(): readonly ActivatedPolicyPackBundle[] {
-    const out: ActivatedPolicyPackBundle[] = [];
-    for (const rec of this.activeBundles.values()) {
-      if (rec.kind === 'policy-pack') out.push(rec.bundle);
-    }
-    return out;
-  }
-
   async unloadBundle(bundleId: string): Promise<boolean> {
     return this.serialize(() => this.performUnloadBundle(bundleId));
   }
@@ -1470,7 +1462,7 @@ export class BundleActivationLoader {
       const resolvedTrust = trustStore.tierForSnapshot(id, snapshot, kind);
       if (resolvedTrust.effectiveTier === 'untrusted') {
         // When only the files on the disk are others, the one that runs is still the one that was trusted.
-        await turnAway(notTrusted(resolvedTrust), manifest, { keepsRights: resolvedTrust.unappliedTier !== undefined });
+        await turnAway(notTrusted(resolvedTrust, manifest), manifest, { keepsRights: resolvedTrust.unappliedTier !== undefined });
         continue;
       }
 

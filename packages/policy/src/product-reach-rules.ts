@@ -29,7 +29,7 @@ import {
   RSYNC_BOOL_SHORT_CHARS,
   RSYNC_VALUE_LONG_FLAGS,
 } from './shell-ast/option-flag-specs.ts';
-import { MOSH_SAFE_BOOL_OPTS, MOSH_SAFE_VALUE_OPTS } from './shell-ast/ssh-recipients.ts';
+import { MOSH_SAFE_BOOL_OPTS, MOSH_SAFE_VALUE_OPTS } from './shell-ast/ssh-options.ts';
 import { extractTokenPathCandidates, matchShortValueFlag } from './short-flag-paths.ts';
 export { matchShortValueFlag };
 import {

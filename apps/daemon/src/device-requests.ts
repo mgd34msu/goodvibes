@@ -2,6 +2,7 @@
 import { randomBytes } from 'node:crypto';
 import { unrefTimer, type LentDevice } from '@goodvibes/contracts';
 import type { EventSink } from '@goodvibes/kernel';
+import { StoreWhenPossible } from '@goodvibes/sandbox';
 import type { DaemonLiveServices, PhoneCommandResultRecord } from './daemon-context.ts';
 import type { NoticeAbout } from './device-notices.ts';
 import { answerCutOffCalls } from './model-conversation.ts';
@@ -43,6 +44,8 @@ export function requestForDevice({ commandId, deviceId, command, args, issuedAtM
 
 export class DeviceRequests {
   private readonly waiting = new Map<string, Waiting>();
+  /** What has become of requests. */
+  private readonly ends = new StoreWhenPossible('Storing what has become of a request to a device', () => this.isEnding());
 
   constructor(
     private readonly store: PhoneCommandStore,
@@ -88,7 +91,8 @@ export class DeviceRequests {
     const { commandId, expiresAtMs } = request;
     return new Promise((resolve) => {
       const timer = expiresAtMs === NO_END ? undefined : setTimeout(() => {
-        if (!this.isEnding()) this.store.markExpired(commandId, this.now());
+        const at = this.now();
+        this.ends.keep(() => { this.store.markExpired(commandId, at); });
         this.answer(commandId, { ok: false, error: NO_PHONE_ANSWER });
       }, Math.max(0, expiresAtMs - this.now()));
       if (timer !== undefined) unrefTimer(timer);
@@ -105,11 +109,12 @@ export class DeviceRequests {
     { signal, seen }: { readonly signal: AbortSignal; readonly seen: () => void },
   ): Promise<PhoneCommandResultRecord> {
     const wanted = JSON.stringify(args ?? {});
-    const before = this.store.listAsked(sessionId).find((asked) => asked.deviceId === deviceId && asked.command === command
-      && asked.status !== 'expired' && !this.waiting.has(asked.commandId) && JSON.stringify(asked.args ?? {}) === wanted);
+    // While that fails, one the session has the answer to already would be taken for this one.
+    const before = this.ends.storeAll() ? this.store.listAsked(sessionId).find((asked) => asked.deviceId === deviceId && asked.command === command
+      && asked.status !== 'expired' && !this.waiting.has(asked.commandId) && JSON.stringify(asked.args ?? {}) === wanted) : undefined;
     const request = before ?? this.send({ deviceId, command, args, sessionId });
     if (request.status !== 'pending') {
-      this.store.handOver(request.commandId);
+      this.ends.keep(() => this.store.handOver(request.commandId));
       return {
         commandId: request.commandId, deviceId, command, ok: request.status === 'completed',
         output: request.result, error: request.error, completedAt: request.updatedAtMs,
@@ -121,7 +126,7 @@ export class DeviceRequests {
     if (signal.aborted) stop();
     try {
       const answer = await answered;
-      if (!this.isEnding()) this.store.handOver(request.commandId);
+      this.ends.keep(() => this.store.handOver(request.commandId));
       return answer;
     } finally {
       signal.removeEventListener('abort', stop);
@@ -184,10 +189,13 @@ export class DeviceRequests {
 
   private giveUp({ commandId, deviceId, status }: StoredPhoneCommand, error: string): void {
     if (this.isEnding()) return;
-    if (status === 'pending' && this.store.markExpired(commandId, this.now(), error)) {
-      this.tell(deviceId, { type: PHONE_COMMAND_OVER, commandId, deviceId });
-    }
-    this.store.handOver(commandId);
+    const at = this.now();
+    this.ends.keep(() => {
+      if (status === 'pending' && this.store.markExpired(commandId, at, error)) {
+        this.tell(deviceId, { type: PHONE_COMMAND_OVER, commandId, deviceId });
+      }
+      this.store.handOver(commandId);
+    });
     this.answer(commandId, { ok: false, error });
   }
 

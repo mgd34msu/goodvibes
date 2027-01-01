@@ -234,7 +234,7 @@ export class MissedMessages {
       // One that could not be kept is asked for once more.
       if (!isSettled) this.askLater();
       else if (position !== undefined && this.isComplete) this.heardUpTo(position);
-    });
+    }).catch(() => this.askLater());
     return passed;
   }
 

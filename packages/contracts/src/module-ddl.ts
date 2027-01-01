@@ -157,7 +157,8 @@ CREATE TABLE IF NOT EXISTS mod_channel_profiles (
   allowed_sender_ids_json TEXT,
   quarantine_non_owner INTEGER NOT NULL DEFAULT 0,
   account_code TEXT,
-  heard_json TEXT
+  heard_json TEXT,
+  chat_id TEXT
 );
 `;
 

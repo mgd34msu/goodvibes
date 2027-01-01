@@ -4,7 +4,6 @@ import { ApprovalRecordSchema, type ApprovalRecord } from '@goodvibes/contracts'
 const EXTRA_FIELDS = [
   'networkIsolated',
   'networkIsolationUnavailable',
-  'detectedDestinations',
   'deletes',
   'covers',
   'askedBy',

@@ -25,7 +25,7 @@ import type { CardMaterialRedactor } from '@goodvibes/redaction';
 import type { RelayReachabilityController, RemoteAccessService } from '@goodvibes/mod-remote-access';
 import {
   notInManagedPolicy,
-  stripCalibratedBands,
+  pluginsAllowedByManagedPolicy,
   type ExposureTracker,
   type ManagedPolicy,
   type PolicyGate,
@@ -53,6 +53,7 @@ import {
   type RollbackSyncResult,
   whatWorktreesNeed,
 } from '@goodvibes/vcs-git';
+import { chosenChannels } from './assistant-channels.ts';
 import { assistantOptions } from './assistant-host.ts';
 import { assistantTeller, calendarThing, dateThing, mailThing, notRunThing, workflowThing } from './assistant-sources.ts';
 import {
@@ -84,6 +85,7 @@ import { commandFolder } from './session-command-cwd.ts';
 import type { DaemonAuthoritySync } from './daemon-authority-sync.ts';
 import { canonicalizeWorktreePath } from './daemon-boot.ts';
 import type { ChannelReplies } from './channel-replies.ts';
+import type { CodeIndexes } from './code-indexes.ts';
 import { goBackInChat, type PutBackOptions, type WayBack } from './checkpoint-chat-restore.ts';
 import { createContractAttemptSessions } from './contract-sessions.ts';
 import { channelsOf, checksOf, registerCopiedHomeRpcs, schedulesOf, watchersOf } from './cloned-install.ts';
@@ -111,7 +113,7 @@ import type { PreviewGates } from './preview-gates.ts';
 import { folderInWorktree } from './moved-project-folders.ts';
 import { PurchaseChats } from './purchase-chats.ts';
 import { createPurchaseHost } from './purchase-host.ts';
-import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
+import { isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
 import { registerAgentModelRpcs } from './rpc-agent-models.ts';
 import { registerAllowedOriginRpcs } from './rpc-allowed-origins.ts';
@@ -151,7 +153,7 @@ export function assertManagedPolicyAllowsOptInModule(
   }
   if (thirdPartyOptInIds.has(moduleId)) {
     if (!allowThirdPartyPlugins) throw new Error(notInManagedPolicy(managedPolicy, 'any plugins'));
-    const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
+    const allowedPlugins = pluginsAllowedByManagedPolicy(managedPolicy);
     if (!isPluginAllowedByAllowlist(moduleId, allowedPlugins)) {
       throw new Error(notInManagedPolicy(managedPolicy, `the plugin "${moduleId}"`));
     }
@@ -163,11 +165,12 @@ export function createContractWorktreeTools(deps: {
   readonly sink: EventSink;
   readonly live: DaemonLiveServices;
   readonly requireGitOsContainment: () => boolean;
+  readonly codeIndexes: CodeIndexes;
 }): {
   readonly getProtectedContractWorktreePaths: () => Set<string>;
   readonly contractWorktreeProvisioner: ContractWorktreeProvisioner;
 } {
-  const { dataDir, sink, live, requireGitOsContainment } = deps;
+  const { dataDir, sink, live, requireGitOsContainment, codeIndexes } = deps;
 
   const getProtectedContractWorktreePaths = (): Set<string> => {
     const out = new Set<string>();
@@ -298,6 +301,7 @@ export function createContractWorktreeTools(deps: {
         force: input.force ?? true,
         requireOsContainment: requireGitOsContainment,
       });
+      void codeIndexes.removeGone().catch(() => {});
     },
     verifyWorktree: async (input) => {
       try {
@@ -601,7 +605,6 @@ export function populateOptInCatalog(deps: {
     whyModelFails: () => policy.whyModelFails(),
     secretResolver: (k) => secrets.resolveRef(k),
     secretResolverAsync: (k) => secrets.resolveRefAsync(k),
-    screenUntrustedContent: channelBridge.screenUntrustedContent,
     secretPort: {
       get: (k) => secrets.get(k),
       set: (k, v) => { secrets.set(k, v, 'daemon-needed'); },
@@ -827,6 +830,7 @@ export function populateOptInCatalog(deps: {
       };
       channelReplies.sendWaiting();
     },
+    writesByItselfTo: () => [...new Set([...chosenChannels(live, false), ...chosenChannels(live, true)])],
     onSchedulesReady: (schedules) => {
       schedulesThere = schedules;
       copiedHome.has('schedules', schedules && schedulesOf(schedules));
@@ -1253,8 +1257,6 @@ export function populateOptInCatalog(deps: {
     projectHere: daemonCtx.projectHere,
     isNeverRun: (command, workspaceRoot, stop) => policy.checkNeverRunAside(command, workspaceRoot, stop),
     isProgramNeverRun: (path) => policy.checkNeverRun(path) !== undefined,
-    runsWithoutAsking: (sessionId) => policy.runsLikeMax(engine.permissionModeOf(sessionId), engine.effectiveAutonomyLevel(sessionId))
-      && !(sessionId && engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other'),
   })) {
     builtinOptInIds.add(entry.manifest.id);
     optInMap.set(entry.manifest.id, entry);
@@ -1283,7 +1285,6 @@ export async function registerCoreAndBuiltinModules(deps: {
   readonly fleet: FleetCoordinator;
   readonly sessionMutationLocks: Map<string, Promise<void>>;
   readonly sessionScopeLookup: SessionScopeLookup;
-  readonly getLatestCalibrationEndpoint: () => string | undefined;
   readonly buildJevEvaluator: DaemonContext['buildJevEvaluator'];
   readonly refreshJudgmentAndCalibration: () => Promise<void>;
   readonly refreshEmbeddingProviders: () => void;
@@ -1309,7 +1310,6 @@ export async function registerCoreAndBuiltinModules(deps: {
     fleet,
     sessionMutationLocks,
     sessionScopeLookup,
-    getLatestCalibrationEndpoint,
     buildJevEvaluator,
     refreshJudgmentAndCalibration,
     refreshEmbeddingProviders,
@@ -1360,10 +1360,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       for (const listener of live.secretListeners) listener(name);
       daemonCtx.execution?.onSecretChanged(name);
     }
-    const syncEval = buildJevEvaluator();
-    policy.setJevEvaluator(syncEval);
-    const rawTaintPort = live.currentJudgmentPort ? stripCalibratedBands(live.currentJudgmentPort) : undefined;
-    policy.setTaintPort(rawTaintPort, { endpoint: getLatestCalibrationEndpoint() });
+    policy.setJevEvaluator(buildJevEvaluator());
     nativeDriver?.providerHealth.clearAll();
     refreshEmbeddingProviders();
     // What it leads to can be another one by now. The others stay as they are.
@@ -1389,6 +1386,7 @@ export async function registerCoreAndBuiltinModules(deps: {
     isSandboxOff: daemonCtx.isSandboxOff,
     forgeAddresses: () => forgeAddresses(secrets),
     nextCheckpointNumber: (sessionId) => sink.nextCheckpointNumber(sessionId),
+    onWorktreeRemoved: () => { void daemonCtx.codeIndexes.removeGone().catch(() => {}); },
   });
   await registry.register(
     containment.wrapModuleWithWorkspaceContainment(
@@ -1580,7 +1578,7 @@ interface EnabledModulesDeps {
 /** The modules the user has enabled, without those an active OS-native ManagedPolicy prohibits. */
 function enabledOptInEntries(deps: EnabledModulesDeps): OptInModuleEntry[] {
   const { managedPolicy, allowThirdPartyPlugins, optInMap, thirdPartyOptInIds, getEnabledModules } = deps;
-  const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
+  const allowedPlugins = pluginsAllowedByManagedPolicy(managedPolicy);
   return getEnabledModules().flatMap((modId) => {
     if (modId === 'mod-browser' && managedPolicy?.limits?.allowLocalBrowser === false) return [];
     if (REMOTE_ACCESS_OPT_IN_MODULES.has(modId) && managedPolicy?.limits?.allowRemoteAccess === false) return [];

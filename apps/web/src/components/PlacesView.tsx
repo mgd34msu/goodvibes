@@ -1,6 +1,6 @@
 /** What GoodVibes is connected to, and from where it is reached: a page for each. */
 import { Suspense, useEffect, useState } from 'react';
-import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, Smartphone } from 'lucide-react';
+import { Blocks, Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, Smartphone } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { useAskedTab } from '../lib/use-navigation-target.ts';
 import { lazy } from '../lib/lazy-part.ts';
@@ -10,6 +10,7 @@ import { PLACES_MODULES } from '../lib/page-modules.ts';
 import { pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useOnNew } from '../lib/use-on-change.ts';
+import { panelPlaceOf, usePluginPanelsOf } from '../lib/use-plugin-panels.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { resolveTabDeepLink, type TabDeepLinkRequest, type WayIn } from '../lib/work-deeplink.ts';
 import { Channels } from './Channels.tsx';
@@ -23,6 +24,7 @@ import { SchedulesPanel } from './SchedulesPanel.tsx';
 import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 import { Tab } from './Tab.tsx';
 
+const PluginPanelsTab = lazy(() => import('./PluginPanelsOnPage.tsx'));
 const PowerControls = lazy(() => import('./PowerControls.tsx').then((m) => ({ default: m.PowerControls })));
 
 const TABS = [
@@ -34,6 +36,7 @@ const TABS = [
   ['phone', 'Phone', Smartphone],
   ['power', 'Keep Awake', Power],
   ['infra', 'Machines', Server],
+  ['plugins', 'Plugins', Blocks],
 ] as const;
 
 export type PlacesTab = (typeof TABS)[number][0];
@@ -48,6 +51,7 @@ const TAB_CALLS: PageCalls<PlacesTab> = {
   remote: 'full',
   power: 'power.status',
   infra: 'tailscale.status',
+  plugins: 'plugins.listPanels',
 };
 
 const NO_CONNECTIONS: AppConnections = { machines: [], others: [] };
@@ -68,8 +72,12 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
   const wanted = asked === 'tailscale' || asked === 'cloudflare' ? 'infra' : asked;
   const [wantedTab, setTab] = usePlaceState<PlacesTab>('places', wanted ?? 'mcp');
   const { pageRef } = useAskedTab('places', (next) => setTab(TABS.find(([id]) => id === next)?.[0] ?? 'mcp'));
-  const tabs = TABS.filter(([id]) => pagesFor<PlacesTab>(state, TAB_CALLS, PLACES_MODULES)(id));
-  const tab = pageFor<PlacesTab>(state, TAB_CALLS, wantedTab, PLACES_MODULES);
+  const isPage = pagesFor<PlacesTab>(state, TAB_CALLS, PLACES_MODULES);
+  const plugins = usePluginPanelsOf('places', {
+    client, isShown: state.connection === 'connected' && isPage('plugins'), isOpen: wantedTab === 'plugins', place: panelPlaceOf(state, { projectId: activeProjectId }), onNotify,
+  });
+  const tabs = TABS.filter(([id]) => isPage(id) && (id !== 'plugins' || plugins.isThere));
+  const tab = pageFor<PlacesTab>(state, TAB_CALLS, wantedTab === 'plugins' && !plugins.isThere ? 'mcp' : wantedTab, PLACES_MODULES);
   const [areSchedulesOff, setSchedulesOff] = useState(false);
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const { tellError } = useClientCalls(client, onNotify, () => setSchedulesOff(false));
@@ -150,6 +158,11 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
         </Suspense>
       </Tab>
       <Tab id="infra" shown={tab}><InfraView {...part} state={state} connections={connections} asked={wayIn && { page: wayIn, seq }} /></Tab>
+      <Tab id="plugins" shown={tab}>
+        <Suspense fallback={<div className="gv-lazy-fallback">Loading…</div>}>
+          <PluginPanelsTab plugins={plugins} client={client} isConnected={part.isConnected} onSelect={plugins.select} />
+        </Suspense>
+      </Tab>
       <StepUpVerificationModal open={pendingPrompt !== null} prompt={pendingPrompt} client={client} onCancel={handleCancel} onVerified={handleVerified} />
     </div>
   );

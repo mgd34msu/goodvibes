@@ -476,6 +476,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly onRemoteAccessReady?: ((svc: RemoteAccessService | null) => void) | undefined;
   readonly onCloudflareReady?: ((svc: CloudflareService | null) => void) | undefined;
   readonly onChannelsReady?: ((mgr: ChannelManager | null) => void) | undefined;
+  /** The channels the assistant may write to by itself, the ones that get everything first. */
+  readonly writesByItselfTo?: (() => readonly string[]) | undefined;
   readonly defaultRelayUrl?: (() => string | undefined) | undefined;
   readonly isRelayedCaller?: (() => boolean) | undefined;
   readonly getRelayReachabilitySnapshot?: (() => import('@goodvibes/mod-remote-access').RelayReachabilitySnapshot | null | undefined) | undefined;
@@ -523,11 +525,9 @@ export function createDefaultOptInCatalog(deps: {
   readonly projectHere?: ((projectId: string) => string | undefined) | undefined;
   /** Settles which of the user's machines answers a chat that several have set up. */
   readonly messageSharing?: import('@goodvibes/mod-channels').MessageSharing | undefined;
-  readonly screenUntrustedContent?: ((origin: string, rawText: string) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>) | undefined;
   /** Says why a command is never run. `stop` ends a check that takes long, and then the command isn't run. */
   readonly isNeverRun?: ((command: string, workspaceRoot?: string, stop?: AbortSignal) => Promise<string | undefined>) | undefined;
   readonly isProgramNeverRun?: ((path: string) => boolean) | undefined;
-  readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   readonly requireOsContainment?: (() => boolean) | undefined;
   /** What the user's own hooks and triggers have as `/tmp`, see `sessionFolder`. Undefined where nothing may be written. */
   readonly commandFolder?: ((sessionId?: string) => string | undefined) | undefined;
@@ -919,6 +919,7 @@ export function createDefaultOptInCatalog(deps: {
         CiWatchService,
         createCiWatchModule,
         formatFailingCheckSummary,
+        gitLabPipelineName,
         mapForgejoStatusToCiCheck,
         mapGitLabStatusToCiCheck,
         runOfForgejoStatus,
@@ -948,7 +949,7 @@ export function createDefaultOptInCatalog(deps: {
           return pipelines.map((pl) => {
             const mapped = mapGitLabStatusToCiCheck(pl.status);
             return {
-              name: `gitlab-pipeline-${pl.id}`,
+              name: gitLabPipelineName(pl.id),
               status: mapped.status,
               conclusion: mapped.conclusion,
               run: runOfGitLabPipeline(pl.id, pl.failedAt),
@@ -967,7 +968,7 @@ export function createDefaultOptInCatalog(deps: {
           return Promise.all(checks.map(async (c) => {
             const mapped = mapForgejoStatusToCiCheck(c.status);
             const check = {
-              name: c.context || 'forgejo-status',
+              name: c.context || 'Check',
               status: mapped.status,
               conclusion: mapped.conclusion,
               run: runOfForgejoStatus(c.context, c.createdAt),
@@ -1004,9 +1005,8 @@ export function createDefaultOptInCatalog(deps: {
         return { means: await (await forgejoService()).meaningOfFailedJob(owner, repo, check.detailsUrl) };
       };
       const newestCommit = async ({ forge, owner, repo, ref, prNumber }: CiRef): Promise<string | undefined> => {
-        // GitLab names the commit with the pipelines that decide.
-        if (forge === 'gitlab') return undefined;
         await keysFor(forge);
+        if (forge === 'gitlab') return (await gitlabService()).newestCommit(`${owner}/${repo}`, ref);
         return (forge === 'github' ? githubForge : await forgejoService()).newestCommit(owner, repo, ref, prNumber);
       };
       const askerOf = async (forge: CiForgeKind): Promise<string> => {
@@ -1036,7 +1036,6 @@ export function createDefaultOptInCatalog(deps: {
           resolveProject: deps.resolveProject,
           listProjects: deps.listProjects,
           resolveSecretAsync,
-          screenUntrustedContent: deps.screenUntrustedContent,
           onReady: deps.onCiWatchReady,
         },
       );
@@ -1085,7 +1084,6 @@ export function createDefaultOptInCatalog(deps: {
         savedTexts,
         taintLedger: deps.taintLedger,
         judgmentPort: deps.judgmentPort,
-        runsWithoutAsking: deps.runsWithoutAsking,
         cardFieldGuard,
         startBrowserWhenNeeded: true,
         isNeverRun: deps.isProgramNeverRun,
@@ -1396,7 +1394,7 @@ export function createDefaultOptInCatalog(deps: {
         vaultSecretResolverAsync,
         outsideKey,
         secretStore: resolvedSecretPort,
-        warmSecrets: () => fetchKeys(deps.secretsStore, READ_AT_ONCE.channels),
+        writesByItselfTo: deps.writesByItselfTo,
         resolveHomeAssistantBaseUrl: () => savedAddress(deps.db, vaultSecretResolver(SAVED_ADDRESS)),
         onInboundMessage: deps.onChannelInbound,
         onMessagesLeftOut: deps.onChannelMessagesLeftOut,

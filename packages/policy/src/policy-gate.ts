@@ -1,48 +1,33 @@
 /**
  * Stateful `PolicyGate` orchestrating remembered rules, policy packs, managed policy ceilings,
- * calibration, owner approvals, never-run rails, and tool/command evaluation.
+ * never-run rails, and tool/command evaluation.
  */
 
 import { homedir } from 'node:os';
-import type { ApprovalScope, AutonomyLevel, CallHost, PermissionMode } from '@goodvibes/contracts';
-import { isServerFailure, type JudgmentPort } from '@goodvibes/judgment';
-import {
-  applyCalibratedRecordsToStakesPorts,
-  applyCalibrationToStakesPorts,
-  loadActiveCalibrationRecord,
-  loadAllActiveCalibrationRecords,
-  stripCalibratedBands,
-} from './calibration.ts';
+import type { ApprovalScope, AutonomyLevel, CallHost, CallTarget, PermissionMode } from '@goodvibes/contracts';
+import { isServerFailure } from '@goodvibes/judgment';
 import { ExposureTracker } from './exposure.ts';
-import { GATE_CALIBRATION_RECORD, type GateCalibrationRecord } from './gate-calibration-record.ts';
 import {
   applyManagedPolicyToAutonomyLevel,
   applyManagedPolicyToPermissionMode,
   type ManagedPolicy,
 } from './managed-policy.ts';
-import {
-  checkOwnerApproval,
-  grantOwnerApproval as mintOwnerApproval,
-  UntrustedContentLedger,
-  type OwnerApproval,
-} from './taint/index.ts';
-import {
-  MAX_OWNER_APPROVALS_PER_SESSION,
-  type CompiledNeverRunPattern,
-  type CompiledPolicyPackRule,
-  type JevEvaluator,
-  type NeverRunPattern,
-  type PolicyCalibrationUpdate,
-  type PolicyDecision,
-  type PolicyPackRule,
-  type PolicyRequest,
-  type PolicyRuleStore,
-  type RememberedRule,
-  type RuleWarning,
+import { UntrustedContentLedger } from './taint/index.ts';
+import type {
+  CompiledNeverRunPattern,
+  CompiledPolicyPackRule,
+  JevEvaluator,
+  NeverRunPattern,
+  PolicyDecision,
+  PolicyPackRule,
+  PolicyRequest,
+  PolicyRuleStore,
+  RememberedRule,
+  RuleWarning,
 } from './policy-types.ts';
 import { isKeptAsWhole, sameThing, type KeptAnswer } from './approval-scope.ts';
 import { hasMalformedRawInputCommands } from './product-reach.ts';
-import { matchRulesFromList, validateAllowPathPrefix, workspaceRootsMatch } from './remembered-rules.ts';
+import { countsInChat, matchRulesFromList,validateAllowPathPrefix, workspaceRootsMatch, type FoundRule, type ReadOfRequest } from './remembered-rules.ts';
 import { checkNeverRunAside, checkNeverRunWithPatterns, evaluatePolicyRequest } from './policy-gate-eval.ts';
 import { remembering } from './shell-ast/judgment-cache.ts';
 
@@ -61,42 +46,31 @@ export class PolicyGate {
   private readonly policyPackRules = new Map<string, readonly CompiledPolicyPackRule[]>();
   private readonly policyPackNeverRun = new Map<string, readonly CompiledNeverRunPattern[]>();
   private readonly attachedFoldersOf = new Map<string, (sessionId: string) => readonly string[]>();
-  private readonly ownerApprovals = new Map<string, OwnerApproval[]>();
   private jev?: JevEvaluator | undefined;
   private modelFailure: string | undefined;
   private readonly onModelFailure: (() => void) | undefined;
-  private rawTaintPort?: JudgmentPort | undefined;
-  private taintPort?: JudgmentPort | undefined;
-  private taintPortEndpoint?: string | undefined;
-  private calibrationRecord: GateCalibrationRecord | null;
-  private calibrationRecords: readonly GateCalibrationRecord[] | undefined;
-  private calibrationEndpoint?: string | undefined;
-  private calibrationExplicitlyCleared = false;
-  private readonly dataDir?: string | undefined;
-  private managedPolicy?: ManagedPolicy | undefined;
+  private readonly managedPolicy?: ManagedPolicy | undefined;
   private readonly ruleStore?: PolicyRuleStore | undefined;
   private readonly findHost: ((toolName: string, input: Readonly<Record<string, unknown>>) => CallHost | undefined) | undefined;
   private readonly isForUser: ((toolName: string, input: Readonly<Record<string, unknown>>) => boolean) | undefined;
+  private readonly findTarget: ((toolName: string, input: Readonly<Record<string, unknown>>) => CallTarget | undefined) | undefined;
   private readonly semanticAllowCache = new Map<string, { readonly decision: Extract<PolicyDecision, { action: 'allow' }>; readonly expiresAt: number }>();
   readonly exposure: ExposureTracker;
   readonly taintLedger: UntrustedContentLedger;
 
   constructor(options?: {
     readonly jev?: JevEvaluator | undefined;
-    readonly taintPort?: JudgmentPort | undefined;
     readonly exposure?: ExposureTracker | undefined;
     readonly taintLedger?: UntrustedContentLedger | undefined;
     readonly ruleStore?: PolicyRuleStore | undefined;
     readonly neverRunPatterns?: readonly NeverRunPattern[] | undefined;
     readonly managedPolicy?: ManagedPolicy | null | undefined;
-    readonly calibrationRecord?: GateCalibrationRecord | null | undefined;
-    readonly calibrationRecords?: readonly GateCalibrationRecord[] | undefined;
-    readonly dataDir?: string | undefined;
-    readonly calibrationEndpoint?: string | undefined;
     /** Which SSH host a call goes to, when it is one of a tool for them. */
     readonly hostOf?: ((toolName: string, input: Readonly<Record<string, unknown>>) => CallHost | undefined) | undefined;
     /** Whether a call only runs once the user has confirmed exactly this one. */
     readonly needsUser?: ((toolName: string, input: Readonly<Record<string, unknown>>) => boolean) | undefined;
+    /** What a call acts on, when its input names that by an ID. */
+    readonly actsOn?: ((toolName: string, input: Readonly<Record<string, unknown>>) => CallTarget | undefined) | undefined;
     /** Told when the decision model begins to fail, fails for another reason, or answers again. */
     readonly onModelFailure?: (() => void) | undefined;
   }) {
@@ -105,33 +79,7 @@ export class PolicyGate {
     this.onModelFailure = options?.onModelFailure;
     this.findHost = options?.hostOf;
     this.isForUser = options?.needsUser;
-    this.dataDir = options?.dataDir;
-    this.calibrationEndpoint = options?.calibrationEndpoint;
-    if (options?.calibrationRecords !== undefined) {
-      this.calibrationRecords = [...options.calibrationRecords];
-      this.calibrationRecord = options.calibrationRecord !== undefined
-        ? options.calibrationRecord
-        : (this.calibrationRecords.find((r) => r.passed) ?? null);
-    } else if (options?.calibrationRecord !== undefined) {
-      this.calibrationRecord = options.calibrationRecord;
-      this.calibrationRecords = options.calibrationRecord ? [options.calibrationRecord] : undefined;
-      if (options.calibrationRecord === null) {
-        this.calibrationExplicitlyCleared = true;
-      }
-    } else if (options?.dataDir) {
-      const diskRecords = loadAllActiveCalibrationRecords(options.dataDir);
-      this.calibrationRecords = diskRecords.length > 0 ? diskRecords : undefined;
-      this.calibrationRecord = loadActiveCalibrationRecord(options.dataDir);
-    } else {
-      this.calibrationRecord = GATE_CALIBRATION_RECORD;
-      this.calibrationRecords = GATE_CALIBRATION_RECORD ? [GATE_CALIBRATION_RECORD] : undefined;
-    }
-    this.rawTaintPort = options?.taintPort ? stripCalibratedBands(options.taintPort) : undefined;
-    this.taintPort = this.applyActiveCalibrationToPort(
-      this.rawTaintPort,
-      this.calibrationEndpoint,
-      this.calibrationExplicitlyCleared ? undefined : options?.taintPort,
-    );
+    this.findTarget = options?.actsOn;
     this.managedPolicy = options?.managedPolicy ?? undefined;
     this.exposure = options?.exposure ?? new ExposureTracker();
     this.taintLedger = options?.taintLedger ?? new UntrustedContentLedger();
@@ -157,175 +105,6 @@ export class PolicyGate {
     this.remembered.push(rule);
   }
 
-  private applyActiveCalibrationToPort(
-    rawPort: JudgmentPort | undefined,
-    endpointOverride?: string | undefined,
-    initialPort?: JudgmentPort | undefined,
-  ): JudgmentPort | undefined {
-    if (!rawPort) return rawPort;
-    const effectiveEndpoint = endpointOverride ?? this.taintPortEndpoint ?? this.calibrationEndpoint;
-    if (this.calibrationRecords && this.calibrationRecords.length > 0) {
-      const calibrated = applyCalibratedRecordsToStakesPorts(rawPort, this.calibrationRecords, {
-        ...(effectiveEndpoint !== undefined ? { endpoint: effectiveEndpoint } : {}),
-      });
-      if (calibrated !== rawPort) return calibrated;
-      return initialPort ?? rawPort;
-    }
-    if (this.calibrationRecord) {
-      const calibrated = applyCalibrationToStakesPorts(rawPort, this.calibrationRecord, {
-        ...(effectiveEndpoint !== undefined ? { endpoint: effectiveEndpoint } : {}),
-      });
-      if (calibrated !== rawPort) return calibrated;
-      return initialPort ?? rawPort;
-    }
-    return initialPort ?? rawPort;
-  }
-
-  getTaintPort(): JudgmentPort | undefined {
-    return this.taintPort;
-  }
-
-  getCalibrationRecord(): GateCalibrationRecord | null {
-    return this.calibrationRecord;
-  }
-
-  getCalibrationEndpoint(): string | undefined {
-    return this.calibrationEndpoint;
-  }
-
-  setCalibrationRecord(record: GateCalibrationRecord | null | undefined): void {
-    this.calibrationRecord = record ?? null;
-    this.calibrationRecords = record ? [record] : undefined;
-    this.calibrationExplicitlyCleared = record === null || record === undefined;
-    this.taintPort = this.applyActiveCalibrationToPort(this.rawTaintPort);
-    this.semanticAllowCache.clear();
-  }
-
-  /**
-   * Live-update calibration records and/or target endpoint (or reload from `dataDir` on disk)
-   * without restarting the daemon or reconstructing `PolicyGate`.
-   */
-  updateCalibration(update: PolicyCalibrationUpdate): GateCalibrationRecord | null {
-    if ('endpoint' in update) {
-      this.calibrationEndpoint = update.endpoint;
-    }
-    if (update.reloadFromDisk && this.dataDir) {
-      const diskRecords = loadAllActiveCalibrationRecords(this.dataDir);
-      this.calibrationRecords = diskRecords.length > 0 ? diskRecords : undefined;
-      this.calibrationRecord = loadActiveCalibrationRecord(this.dataDir);
-      this.calibrationExplicitlyCleared = this.calibrationRecord === null && !this.calibrationRecords;
-    } else if (update.records !== undefined) {
-      this.calibrationRecords = [...update.records];
-      this.calibrationRecord = update.record !== undefined
-        ? update.record
-        : (this.calibrationRecords.find((r) => r.passed) ?? null);
-      this.calibrationExplicitlyCleared = this.calibrationRecords.length === 0 && this.calibrationRecord === null;
-    } else if ('record' in update) {
-      this.calibrationRecord = update.record ?? null;
-      this.calibrationRecords = update.record ? [update.record] : undefined;
-      this.calibrationExplicitlyCleared = this.calibrationRecord === null;
-    }
-    this.taintPort = this.applyActiveCalibrationToPort(this.rawTaintPort);
-    this.semanticAllowCache.clear();
-    return this.calibrationRecord;
-  }
-
-  /**
-   * Grant and register a single-use, payload-bound `OwnerApproval` for an outward action in a session.
-   * Subsequent `evaluate()` calls matching `(sessionId, toolName, outgoingFields)` consume it once.
-   */
-  grantOwnerApproval(input: {
-    readonly action: string;
-    readonly sessionId: string;
-    readonly fields: Readonly<Record<string, string>>;
-    readonly ttlMs?: number | undefined;
-    readonly nowMs?: number | undefined;
-  }): OwnerApproval {
-    const grant = mintOwnerApproval(input);
-    this.registerOwnerApproval(grant);
-    return grant;
-  }
-
-  /** Register an existing single-use `OwnerApproval` grant for automatic lookup in `evaluate()`. */
-  registerOwnerApproval(approval: OwnerApproval): void {
-    const now = Date.now();
-    if (
-      approval.used
-      || typeof approval.grantedAt !== 'number'
-      || !Number.isFinite(approval.grantedAt)
-      || typeof approval.expiresAt !== 'number'
-      || !Number.isFinite(approval.expiresAt)
-      || approval.expiresAt < now
-    ) {
-      return;
-    }
-    const list = (this.ownerApprovals.get(approval.sessionId) ?? [])
-      .filter((entry) => !entry.used && Number.isFinite(entry.expiresAt) && entry.expiresAt >= now);
-    list.push(approval);
-    if (list.length > MAX_OWNER_APPROVALS_PER_SESSION) {
-      list.splice(0, list.length - MAX_OWNER_APPROVALS_PER_SESSION);
-    }
-    this.ownerApprovals.set(approval.sessionId, list);
-  }
-
-  /** Consume a matching unused, unexpired `OwnerApproval` for `(sessionId, action, fields)`, if any. */
-  consumeMatchingOwnerApproval(expected: {
-    readonly action: string;
-    readonly sessionId: string;
-    readonly fields: Readonly<Record<string, string>>;
-    readonly nowMs?: number | undefined;
-  }): OwnerApproval | undefined {
-    if (expected.nowMs !== undefined && (typeof expected.nowMs !== 'number' || !Number.isFinite(expected.nowMs))) {
-      return undefined;
-    }
-    const list = this.ownerApprovals.get(expected.sessionId);
-    if (!list || list.length === 0) return undefined;
-    const now = expected.nowMs ?? Date.now();
-    let matched: OwnerApproval | undefined;
-    const retained: OwnerApproval[] = [];
-    for (const grant of list) {
-      if (grant.used || !Number.isFinite(grant.expiresAt) || !(now <= grant.expiresAt)) continue;
-      if (!matched) {
-        const res = checkOwnerApproval(grant, {
-          action: expected.action,
-          sessionId: expected.sessionId,
-          fields: expected.fields,
-          consume: true,
-          nowMs: now,
-        });
-        if (res.ok) {
-          matched = grant;
-          continue;
-        }
-      }
-      retained.push(grant);
-    }
-    if (retained.length === 0) {
-      this.ownerApprovals.delete(expected.sessionId);
-    } else {
-      this.ownerApprovals.set(expected.sessionId, retained);
-    }
-    return matched;
-  }
-
-  /** Clear registered single-use `OwnerApproval` grants for a session (or all sessions when omitted). */
-  clearOwnerApprovals(sessionId?: string): void {
-    if (sessionId === undefined) {
-      this.ownerApprovals.clear();
-      return;
-    }
-    this.ownerApprovals.delete(sessionId);
-  }
-
-  getManagedPolicy(): ManagedPolicy | undefined {
-    return this.managedPolicy;
-  }
-
-  setManagedPolicy(policy: ManagedPolicy | null | undefined): void {
-    this.managedPolicy = policy ?? undefined;
-    this.semanticAllowCache.clear();
-  }
-
   clampPermissionMode(mode: PermissionMode): PermissionMode {
     return applyManagedPolicyToPermissionMode(mode, this.managedPolicy);
   }
@@ -339,19 +118,6 @@ export class PolicyGate {
   }
 
   clearSemanticCache(): void {
-    this.semanticAllowCache.clear();
-  }
-
-  setTaintPort(port: JudgmentPort | undefined, options?: { readonly endpoint?: string | undefined }): void {
-    this.rawTaintPort = port ? stripCalibratedBands(port) : undefined;
-    if (options && 'endpoint' in options) {
-      this.taintPortEndpoint = options.endpoint;
-    }
-    this.taintPort = this.applyActiveCalibrationToPort(
-      this.rawTaintPort,
-      options?.endpoint,
-      this.calibrationExplicitlyCleared ? undefined : port,
-    );
     this.semanticAllowCache.clear();
   }
 
@@ -482,30 +248,6 @@ export class PolicyGate {
     return false;
   }
 
-  listPolicyPackRules(packId?: string): readonly PolicyPackRule[] {
-    if (packId !== undefined) {
-      return [...(this.policyPackRules.get(packId) ?? [])];
-    }
-    const all: PolicyPackRule[] = [];
-    for (const list of this.policyPackRules.values()) {
-      for (const rule of list) all.push(rule);
-    }
-    return all;
-  }
-
-  listPolicyPackNeverRunPatterns(packId?: string): NeverRunPattern[] {
-    const mapEntry = (list: readonly CompiledNeverRunPattern[]): NeverRunPattern[] =>
-      list.map(({ id, pattern, label }) => ({ id, pattern, label }));
-    if (packId !== undefined) {
-      return mapEntry(this.policyPackNeverRun.get(packId) ?? []);
-    }
-    const all: NeverRunPattern[] = [];
-    for (const list of this.policyPackNeverRun.values()) {
-      for (const item of list) all.push({ id: item.id, pattern: item.pattern, label: item.label });
-    }
-    return all;
-  }
-
   setJevEvaluator(jev: JevEvaluator | undefined): void {
     this.jev = jev;
     this.setModelFailure(jev?.cannotAnswer);
@@ -513,15 +255,9 @@ export class PolicyGate {
   }
 
   /**
-   * Whether a level runs without waiting for anyone: Max and YOLO, and High while no decision model answers.
-   * Where the managed policy allows no level as high as Max, High asks then as well.
+   * The level High acts like while no decision model answers. Medium always asks then, as Low does. Where the managed policy
+   * allows no level as high as Max, High asks then as well.
    */
-  runsLikeMax(mode: PermissionMode, level: AutonomyLevel | undefined): boolean {
-    if (mode === 'jev-decides') return level === 'high' && (!this.jev || this.isModelFailing()) && this.highWithoutModel() === 'max';
-    return mode === 'yolo' || mode === 'just-vibes';
-  }
-
-  /** The level High acts like while no decision model answers. Medium always asks then, as Low does. */
   highWithoutModel(): 'max' | 'low' {
     return this.clampPermissionMode('just-vibes') === 'just-vibes' ? 'max' : 'low';
   }
@@ -628,11 +364,8 @@ export class PolicyGate {
   private matchMemory(
     req: PolicyRequest,
     filterAction?: 'allow' | 'deny',
-    precomputed?: {
-      readonly cmdCandidates?: readonly string[] | undefined;
-      readonly candidateCwds?: readonly string[] | undefined;
-    },
-  ): RememberedRule | undefined {
+    precomputed?: ReadOfRequest,
+  ):FoundRule<RememberedRule> | undefined {
     return matchRulesFromList(this.rulesWhereItRuns(req), req, filterAction, precomputed);
   }
 
@@ -644,6 +377,11 @@ export class PolicyGate {
   /** Whether this call only runs once the user has confirmed exactly this one. */
   needsUser({ toolName, rawInput }: PolicyRequest): boolean {
     return rawInput !== undefined && this.isForUser?.(toolName, rawInput) === true;
+  }
+
+  /** What this call acts on, as it is known now, when its input names that by an ID. */
+  targetOf({ toolName, rawInput }: Pick<PolicyRequest, 'toolName' | 'rawInput'>): CallTarget | undefined {
+    return rawInput && this.findTarget?.(toolName, rawInput);
   }
 
   /** The rules without those that are for another SSH host than the one this call goes to. */
@@ -664,7 +402,7 @@ export class PolicyGate {
       if (scope !== undefined && rule.scope !== scope) return false;
       const name = rule.toolName.trim().toLowerCase();
       if (name !== tool && name !== '*') return false;
-      if (rule.scope === 'session' && rule.sessionId !== req.sessionId && rule.sessionId !== req.userSessionId) return false;
+      if (!countsInChat(rule, req)) return false;
       if (rule.scope === 'workspace' && !workspaceRootsMatch(rule.workspaceRoot, req.workspaceRoot)) return false;
       if (action === 'deny') return true;
       // Up to 4.3.0 allowing one key file to be read for good was saved like this as well, but without `covers`.
@@ -694,7 +432,7 @@ export class PolicyGate {
       const rule = rules[i]!;
       if (!rule.matchKey || rule.action !== action || rule.toolName.trim().toLowerCase() !== tool) continue;
       if (isFromCard && rule.inAdvance) continue;
-      if (rule.scope === 'session' && rule.sessionId !== req.sessionId) continue;
+      if (!countsInChat(rule, req)) continue;
       if (rule.scope === 'workspace' && !workspaceRootsMatch(rule.workspaceRoot, req.workspaceRoot)) continue;
       same ??= [
         sameThing(req, deletes, needsUser),
@@ -734,11 +472,8 @@ export class PolicyGate {
   private matchPolicyPackRules(
     req: PolicyRequest,
     action: 'allow' | 'deny' | 'ask',
-    precomputed?: {
-      readonly cmdCandidates?: readonly string[] | undefined;
-      readonly candidateCwds?: readonly string[] | undefined;
-    },
-  ): CompiledPolicyPackRule | undefined {
+    precomputed?: ReadOfRequest,
+  ):FoundRule<CompiledPolicyPackRule> | undefined {
     if (this.policyPackRules.size === 0) return undefined;
     const rules = this.packRulesFor(req, action);
     return rules.length > 0 ? matchRulesFromList(rules, req, action, precomputed) : undefined;
@@ -783,7 +518,7 @@ export class PolicyGate {
         matchPolicyPackRules: (req, action, precomputed) => this.matchPolicyPackRules(req, action, precomputed),
         policyPackWarnings: (req) => this.policyPackWarnings(req),
       },
-      rawReq,
+      { ...rawReq, actsOn: rawReq.actsOn ?? this.targetOf(rawReq) },
     );
   }
 }

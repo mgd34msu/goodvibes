@@ -15,8 +15,8 @@ export interface RunOfJob {
   readonly workflow: () => Promise<string | undefined>;
 }
 
-/** `open` as long as the run goes on and the job may be one that is allowed to fail. */
-export type FailedJobMeans = 'failure' | 'allowed' | 'open';
+/** `open` as long as the run goes on and the job may be one that is allowed to fail; `canceled` where the forge calls that a failure. */
+export type FailedJobMeans = 'failure' | 'allowed' | 'canceled' | 'open';
 
 /**
  * A job with `continue-on-error` is reported as failed although its run passes, so the run decides. While that goes on,
@@ -31,7 +31,8 @@ export async function meaningOfFailedJob(run: RunOfJob): Promise<FailedJobMeans>
 /** The check of a failed job as it counts: `neutral` when it was allowed to fail, still running while that is open. */
 export function asItCounts<T extends { readonly status: string; readonly conclusion: string | null }>(check: T, means: FailedJobMeans): T {
   if (means === 'failure') return check;
-  return { ...check, ...(means === 'allowed' ? { conclusion: 'neutral' } : { status: 'in_progress', conclusion: null }) };
+  if (means === 'open') return { ...check, status: 'in_progress', conclusion: null };
+  return { ...check, conclusion: means === 'allowed' ? 'neutral' : 'cancelled' };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

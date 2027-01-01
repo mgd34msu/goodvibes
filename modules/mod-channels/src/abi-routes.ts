@@ -48,42 +48,10 @@ function headerCI(headers: Readonly<Record<string, string>> | undefined, name: s
 export interface ChannelsAbiHandlerOptions {
   readonly getActiveManager: () => ChannelManager | null;
   readonly resolveSecretAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-  readonly warmSecrets?: (() => Promise<void>) | undefined;
 }
 
-export function registerChannelsAbiHandlers(
-  ctx: ModuleContext,
-  opts: ChannelsAbiHandlerOptions,
-): (channelId: string, text: string, idempotencyKey?: string) => Promise<void> {
+export function registerChannelsAbiHandlers(ctx: ModuleContext, opts: ChannelsAbiHandlerOptions): void {
   ctx.getStorageNamespace?.()?.registerOwnedTables(MOD_CHANNELS_OWNED_TABLES);
-
-  ctx.registerOutboxHandler?.('channels.outbound', async (payload) => {
-    const activeChannels = opts.getActiveManager();
-    if (!activeChannels || !isRecord(payload)) return;
-    const channelId = typeof payload['channelId'] === 'string' ? payload['channelId'].trim() : '';
-    const text = typeof payload['text'] === 'string' ? payload['text'] : '';
-    if (!channelId || !text) return;
-    await opts.warmSecrets?.();
-    await activeChannels.send(channelId, text, { skipDlq: true, throwOnUndelivered: true });
-  }, { replayClass: 'process_bound' });
-
-  const enqueueOutbound = async (channelId: string, text: string, idempotencyKey?: string): Promise<void> => {
-    if (ctx.enqueueOutbox) {
-      ctx.enqueueOutbox(
-        'channels.outbound',
-        { channelId, text },
-        {
-          replayClass: 'process_bound',
-          ...(idempotencyKey ? { idempotencyKey } : {}),
-        },
-      );
-      return;
-    }
-    const activeChannels = opts.getActiveManager();
-    if (activeChannels) {
-      await activeChannels.send(channelId, text, { skipDlq: true }).catch(() => {});
-    }
-  };
 
   ctx.registerHttpRoute?.({
     method: 'POST',
@@ -135,14 +103,10 @@ export function registerChannelsAbiHandlers(
             ?? (eventId ? `slack_ev_${eventId}` : undefined);
           const activeChannels = opts.getActiveManager();
           if (!activeChannels) return NOT_TAKEN_NOW;
-          const profiles = activeChannels
-            .listProfiles()
-            .filter((p) => p.kind === 'slack' && p.enabled && !/^https?:\/\//i.test(p.target.trim()));
-          const matched = profiles.find((p) => p.target.trim() === slackChannel);
           try {
             const isTaken = await activeChannels.receiveFromSlack({
               slackChannel, sender, ...said, event: evType, id: stableExternalId, writtenAt: eventTs || undefined,
-            }, matched?.id);
+            }, activeChannels.slackChannelAt(slackChannel));
             if (isTaken) accepted += 1;
           } catch (err) {
             if (!isDroppedInbound(err)) throw err;
@@ -228,6 +192,4 @@ export function registerChannelsAbiHandlers(
       return hasFailed ? NOT_TAKEN_NOW : { status: 200, body: { ok: true, accepted } };
     },
   });
-
-  return enqueueOutbound;
 }

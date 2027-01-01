@@ -355,7 +355,7 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
     };
 
     try {
-      daemon.engine.configureOutboxWorker({ retryBaseMs: 0, retryMaxMs: 0 });
+      daemon.engine['outboxRetryBaseMs'] = 0;
       const proj = daemon.engine.upsertProject({ name: 'Bridge Repo', path: projDir });
       daemon.secrets.set('SLACK_SIGNING_SECRET', 'slack-r423-signing-key', 'daemon-needed');
 

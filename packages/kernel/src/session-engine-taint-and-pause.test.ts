@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { extractOutgoingTaintSpecForTool, PolicyGate } from '@goodvibes/policy';
+import { PolicyGate } from '@goodvibes/policy';
 import { EventSink } from './event-sink.ts';
 import { SessionEngine } from './session-engine.ts';
 
@@ -25,7 +25,6 @@ describe('SessionEngine pre-tool rewrites and pause queue guard', () => {
         subject: 'Daily status',
         body: 'All systems nominal.',
       };
-      const initialSpec = extractOutgoingTaintSpecForTool('email_send', initialInput);
 
       const requestedApprovals: string[] = [];
       const unsub = sink.subscribe((env) => {
@@ -44,10 +43,6 @@ describe('SessionEngine pre-tool rewrites and pause queue guard', () => {
           riskClass: 'network',
           summary: 'Send email',
           rawInput: initialInput,
-          outgoingFields: initialSpec.outgoingFields,
-          exactMatchFields: initialSpec.exactMatchFields,
-          stripQuotedFields: initialSpec.stripQuotedFields,
-          ownerAddresses: ['owner@company.example'],
         });
         expect(requestedApprovals).toHaveLength(1);
         expect(res.allowed).toBe(false);

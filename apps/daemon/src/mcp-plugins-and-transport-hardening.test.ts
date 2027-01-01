@@ -400,16 +400,14 @@ describe('DaemonPluginHost event delivery, exposure/taint recording, and command
       const echoRes = await tools.get('echo_payload')!.execute({}, makeCtx(okSession));
       expect(echoRes.ok).toBe(true);
       expect(exposure.isExposed(okSession)).toBe(true);
-      expect(taintLedger.hasOrigin(okSession, 'plugin', 'plugin:observer-plug')).toBe(true);
-      expect(taintLedger.getSources(okSession).some((r) => r.text.includes('external-untrusted-body'))).toBe(true);
+      expect(taintLedger.getSources(okSession).some((r) => r.origin === 'plugin:observer-plug' && r.text.includes('external-untrusted-body'))).toBe(true);
 
       const errSession = 'sess-plugin-err';
       expect(exposure.isExposed(errSession)).toBe(false);
       const failRes = await tools.get('fail_payload')!.execute({}, makeCtx(errSession));
       expect(failRes.ok).toBe(false);
       expect(exposure.isExposed(errSession)).toBe(true);
-      expect(taintLedger.hasOrigin(errSession, 'plugin', 'plugin:observer-plug')).toBe(true);
-      expect(taintLedger.getSources(errSession).some((r) => r.text.includes('untrusted-error-body'))).toBe(true);
+      expect(taintLedger.getSources(errSession).some((r) => r.origin === 'plugin:observer-plug' && r.text.includes('untrusted-error-body'))).toBe(true);
 
       // 4. L-2: DaemonPluginCommand.execute accepts optional cmdCtx and forwards through invokeCommand
       const cmd = pluginHost.getCommand('ctxcheck');

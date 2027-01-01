@@ -236,5 +236,6 @@ export function mcpFormAccess(form: McpForm): { readonly access: Readonly<Record
   if (value.trim()) return { access: { key: { value: value.trim(), ...(header.trim() ? { header: header.trim() } : {}) } } };
   if (isRemoved) return { access: { key: null } };
   if (header.trim() === (saved?.header ?? '')) return { access: {} };
-  return { problem: saved ? 'Type the key again to send it in another header' : 'The header is there, but no key' };
+  // The saved key goes into the other header.
+  return saved ? { access: { key: header.trim() ? { header: header.trim() } : {} } } : { problem: 'The header is there, but no key' };
 }

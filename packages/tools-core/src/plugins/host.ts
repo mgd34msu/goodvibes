@@ -5,7 +5,6 @@ import {
   BundleActivationLoader,
   unusableConditions,
   type ActivatedHookPackBundle,
-  type ActivatedPolicyPackBundle,
   type ActivatedSkillBundle,
   type PluginHookStage,
 } from './bundle-activation.ts';
@@ -633,10 +632,6 @@ export class PluginRuntimeHost {
 
   listHookPackBundles(): readonly ActivatedHookPackBundle[] {
     return this.bundleLoader.listHookPackBundles();
-  }
-
-  listPolicyPackBundles(): readonly ActivatedPolicyPackBundle[] {
-    return this.bundleLoader.listPolicyPackBundles();
   }
 
   /**

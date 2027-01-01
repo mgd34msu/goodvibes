@@ -75,7 +75,7 @@ export { canCloneIn, cloneFile } from './clone-file.ts';
 export { exchangePaths } from './atomic-path-swap.ts';
 export { writeOut } from './sync-file-range.ts';
 export { syncTree } from './sync-tree.ts';
-export { freeSpaceIn, freeText, isDiskFull, liesInMemory, openUnseen, roomAndWhy, sizeText, waitsForRoom, whyDiskFull, whyNoRoom, withReason } from './free-space.ts';
+export { canBeStoredLater, freeSpaceIn, freeText, isDiskFull, isStorageError, liesInMemory, openUnseen, roomAndWhy, sizeText, waitsForRoom, whyDiskFull, whyNoRoom, withReason } from './free-space.ts';
 export { runStatements } from './sql-statements.ts';
 export {
   fillMessageIndex,
@@ -104,6 +104,7 @@ export {
 export {
   compileSafeRegex,
   SafeRegex,
+  fitsPattern,
   safeRegexOrWhy,
   type SafeRegexOptions,
 } from './safe-regex.ts';
@@ -279,7 +280,7 @@ export { hangUp } from './terminal-hangup.ts';
 export { carriedWith, hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './process-ownership.ts';
 export { forgetOpenFile } from './mac-process-marker.ts';
 export {
-  canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, numbersBelow, processorTime, readProcesses, readUntold, readWithHolders, saysItHelps,
+  argumentsOf, canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, numbersBelow, processorTime, readProcesses, readUntold, readWithHolders, saysItHelps,
   signalProcesses, stillRunning, withChildren, type SeenProcess,
 } from './processes.ts';
 export {
@@ -306,6 +307,7 @@ export {
   type SpawnSandboxPolicy,
   type StopChildOptions,
 } from './spawn.ts';
+export { NEXT_TRY_MS, regularJob, RepeatedTrouble, StoreWhenPossible } from './regular-jobs.ts';
 export { byProgram, endToldPrograms, programName, waitingFor, type SayWaiting } from './shutdown-wait.ts';
 export { withinLimit } from './abortable-wait.ts';
 export {

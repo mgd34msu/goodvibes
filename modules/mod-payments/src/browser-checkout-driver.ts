@@ -457,7 +457,7 @@ export class BrowserCheckoutDriver {
     try {
       act = this.engine.submitApprovedCheckoutRef
         ? await this.engine.submitApprovedCheckoutRef(pageId, submitRef, decision.sessionId, { expectedOrigin, frame: termsCheck.frame })
-        : await this.engine.actRef!(pageId, { ref: submitRef, action: 'click', confirmed: true });
+        : await this.engine.actRef!(pageId, { ref: submitRef, action: 'click' });
     } catch (err) {
       if (!(err instanceof Error && /^Refused checkout submit:/i.test(err.message))) throw err;
       // The frame can have been loaded anew at the last moment.

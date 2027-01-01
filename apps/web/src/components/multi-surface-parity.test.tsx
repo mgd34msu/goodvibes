@@ -13,7 +13,6 @@ import {
   readTerminalTheme,
   type GhosttyWasmRuntime,
 } from '../lib/terminal-backend.ts';
-import { VoiceStreamClient, type VoiceRpcCaller } from '../lib/voice-stream-client.ts';
 import { ArtifactsPanel, extractSessionArtifacts } from './ArtifactsPanel.tsx';
 import { DocumentArtifactViewer } from './DocumentArtifactViewer.tsx';
 import { buildOidcStartUrl } from './OidcSsoControls.tsx';
@@ -93,56 +92,7 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
-describe('Voice RPC parity, PlacesView 7 channels & zero phantom relay URL', () => {
-  test('VoiceStreamClient calls real voice.capture.status & voice.spoken.status and never calls phantom voice.spoken.bargeIn', async () => {
-    const called: string[] = [];
-    const caller: VoiceRpcCaller = {
-      async call<T = unknown>(method: string): Promise<T> {
-        called.push(method);
-        if (method === 'voice.capture.status') {
-          return {
-            active: true,
-            activeSessionId: 'cap_99',
-            backend: 'parecord',
-            noiseSuppressionSupported: true,
-          } as T;
-        }
-        if (method === 'voice.spoken.status') {
-          return {
-            active: true,
-            activeSessionId: 'spk_99',
-            chunkCount: 4,
-            interrupted: false,
-          } as T;
-        }
-        if (method === 'voice.spoken.start') return { sessionId: 'spk_99' } as T;
-        if (method === 'voice.spoken.interrupt') return { interrupted: true } as T;
-        throw new Error(`Unexpected voice RPC: ${method}`);
-      },
-    };
-
-    const voice = new VoiceStreamClient(caller);
-    const cap = await voice.fetchCaptureStatus();
-    expect(cap.captureId).toBe('cap_99');
-    expect(cap.backend).toBe('parecord');
-    expect(cap.state).toBe('capturing');
-
-    await voice.startSpoken('alloy');
-    const spk = await voice.fetchSpokenStatus();
-    expect(spk.sessionId).toBe('spk_99');
-    expect(spk.chunkCount).toBe(4);
-    expect(spk.state).toBe('speaking');
-
-    const interrupted = await voice.bargeInSpoken();
-    expect(interrupted).toBe(true);
-    expect(called).toEqual([
-      'voice.capture.status',
-      'voice.spoken.start',
-      'voice.spoken.status',
-      'voice.spoken.interrupt',
-    ]);
-  });
-
+describe('PlacesView 7 channels & zero phantom relay URL', () => {
   test('PlacesView renders all 7 channel kinds, remove/toggle controls, and zero relay.goodvibes.dev defaults', () => {
     const channelsHtml = renderToStaticMarkup(
       <PlacesView

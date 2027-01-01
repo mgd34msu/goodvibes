@@ -59,7 +59,15 @@ export type MetaKey =
   /** It has pieces of an earlier version, some maybe of files that are gone. */
   | 'former'
   /** Which files are missing, and why, in a sentence. */
-  | 'lacks';
+  | 'lacks'
+  /** The folder of the project. */
+  | 'folder'
+  /** Where the disk begins that the folder is on. */
+  | 'disk'
+  /** When the folder was last there as the index was opened. */
+  | 'seen_at'
+  /** What a tool writes is taken in at once. */
+  | 'keep_current';
 
 /** What the index knows of a file. */
 export interface FileState {

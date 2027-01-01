@@ -7,7 +7,7 @@ import { makePageSafe } from '../lib/safe-page.ts';
 import { useTypedPlace } from '../lib/use-form-state.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
-import { panelKeyOf, type PluginPanels } from '../lib/use-plugin-panels.ts';
+import { panelInPlace, panelKeyOf, type PluginPanelPlace, type PluginPanels } from '../lib/use-plugin-panels.ts';
 import { ConfirmDialog } from './Overlays.tsx';
 import { PageFrame } from './PageFrame.tsx';
 import { PanelTable } from './PanelTable.tsx';
@@ -106,6 +106,8 @@ export interface RenderedPluginPanel {
   readonly hasUiHtml?: boolean | undefined;
   /** Of the plugin's style sheet, which its pages come without then. */
   readonly styleSheetVersion?: string | undefined;
+  /** The project it was made for. */
+  readonly worksIn?: string | undefined;
 }
 
 export interface NormalizedStructuredPluginPanel {
@@ -383,6 +385,7 @@ export interface PluginPanelDangerRequest {
 
 export interface PluginPanelRendererProps {
   readonly panel: RenderedPluginPanel;
+  readonly place?: PluginPanelPlace | undefined;
   readonly client?: GoodVibesClient | null | undefined;
   readonly httpBaseUrl?: string | undefined;
   /** Another number: the user asked for the panel to be made again, so its own page starts anew too. */
@@ -401,15 +404,18 @@ export function OpenedPluginPanels({ plugins, client, onRequestDangerAction }: {
   readonly client: GoodVibesClient | null;
   readonly onRequestDangerAction: (req: PluginPanelDangerRequest) => void;
 }) {
-  const { panels, openKey, panel, remade, runningActionId, invoke, loadMoreRows } = plugins;
-  const opened = useRef(new Set<string>());
-  if (panel) opened.current.add(openKey);
+  const { place, panels, openKey, panel, remade, runningActionId, invoke, loadMoreRows } = plugins;
+  const shown = panelInPlace(place, openKey);
+  /** Each with the key it has in every project. */
+  const opened = useRef(new Map<string, string>());
+  if (panel) opened.current.set(shown, openKey);
   const route = client?.getActiveRoute?.();
-  return [...opened.current].filter((key) => key === openKey || !panels || panels.some((one) => panelKeyOf(one) === key)).map((key) => (
-    <Tab key={key} id={key} title={panels?.find((one) => panelKeyOf(one) === key)?.title} shown={panel && openKey}>
+  return [...opened.current].filter(([id, key]) => id === shown || !panels || panels.some((one) => panelKeyOf(one) === key)).map(([id, key]) => (
+    <Tab key={id} id={id} title={panels?.find((one) => panelKeyOf(one) === key)?.title} shown={panel && shown}>
       {panel && (
         <PluginPanelRenderer
           panel={panel}
+          place={place}
           remade={remade}
           client={client}
           httpBaseUrl={normalizeHttpBaseUrl(route?.httpBaseUrl ?? route?.url ?? '') || undefined}
@@ -426,6 +432,7 @@ export function OpenedPluginPanels({ plugins, client, onRequestDangerAction }: {
 export function PluginPanelRenderer(props: PluginPanelRendererProps) {
   const {
     panel,
+    place,
     client = null,
     httpBaseUrl,
     remade = 0,
@@ -448,7 +455,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
   }, [qualifiedPanelId, structured?.form]);
 
   /** Only what the user changed. The other fields say what the plugin gives them now. */
-  const [typedValues, setTypedValues] = useTypedPlace<Record<string, string | boolean>>(`typed.plugin ${qualifiedPanelId}`, {}, (typed) => (
+  const [typedValues, setTypedValues] = useTypedPlace<Record<string, string | boolean>>(`typed.plugin ${place ? panelInPlace(place, qualifiedPanelId) : qualifiedPanelId}`, {}, (typed) => (
     Object.fromEntries((structured?.form?.fields ?? []).flatMap(({ name, kind }) => {
       const value = typed[name];
       return value === undefined || (kind !== 'toggle' && kind !== 'select') ? [] : [[name, value]];
@@ -464,6 +471,10 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
   const shownHtml = useRef<{ readonly raw: string; readonly styleSheet: string | undefined; readonly remade: number } | null>(null);
   /** The style sheet it was fetched with, for the next page of the same plugin. */
   const keptSheet = useRef<{ readonly address: string; readonly text: string } | null>(null);
+
+  /** Another chat in the same folder has the same page. */
+  const latestPlace = useRef(place);
+  latestPlace.current = place;
 
   const isRelayTransport = Boolean(
     client && (
@@ -518,8 +529,14 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
           ? undefined
           : `${address}?part=style-sheet&version=${encodeURIComponent(styleSheetVersion)}`;
         const fetchSheet = async (from: string): Promise<string> => (keptSheet.current?.address === from ? keptSheet.current.text : fetchText(from));
+        const { sessionId, projectId } = latestPlace.current ?? {};
+        const ofPage = new URLSearchParams({
+          ...(sheetAddress === undefined ? {} : { part: 'page' }),
+          ...(sessionId === undefined ? {} : { session: sessionId }),
+          ...(projectId === undefined ? {} : { project: projectId }),
+        });
         const [rawHtml, styleSheet] = await Promise.all([
-          fetchText(sheetAddress === undefined ? address : `${address}?part=page`),
+          fetchText(`${address}?${ofPage}`),
           sheetAddress === undefined ? undefined : fetchSheet(sheetAddress),
         ]);
         if (!isWanted()) return;
@@ -603,6 +620,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
             {panel.description && (
               <div className="gv-muted" style={{ fontSize: 12 }}>{panel.description}</div>
             )}
+            {panel.worksIn && <div className="gv-muted" style={{ fontSize: 12 }}>Works in {panel.worksIn}</div>}
           </div>
           <span className="gv-pill">{panel.pluginId}</span>
         </div>

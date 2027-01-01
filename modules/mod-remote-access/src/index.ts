@@ -6,7 +6,7 @@ import {
   defineModule, MAY_ONLY, notAllowed, RefusedError, unrefTimer,
   type GoodVibesModule, type SharedListHandle, type ShareList,
 } from '@goodvibes/contracts';
-import { runStatements } from '@goodvibes/sandbox';
+import { NEXT_TRY_MS, regularJob, runStatements } from '@goodvibes/sandbox';
 import {
   canonicalNativePushEndpoint,
   decodeAndValidateWebPushKeys,
@@ -462,9 +462,16 @@ export class RemoteAccessService {
        WHERE p.consumed_at IS NULL AND r.revoked_at IS NULL`,
     ).get()?.at ?? undefined;
     if (at === undefined) return;
-    this.relayCodeTimer = setTimeout(() => {
-      if (this.revokeExpiredPairingRelayCodes() === 0) this.endRelayCodesInTime();
-    }, Math.min(Math.max(at - this.nowFn(), 0), 3_600_000));
+    this.endRelayCodesIn(Math.min(Math.max(at - this.nowFn(), 0), 3_600_000));
+  }
+
+  private readonly endDueRelayCodes = regularJob('Ending the relay codes of devices that were not paired in time', () => {
+    if (this.revokeExpiredPairingRelayCodes() === 0) this.endRelayCodesInTime();
+  });
+
+  private endRelayCodesIn(ms: number): void {
+    clearTimeout(this.relayCodeTimer);
+    this.relayCodeTimer = setTimeout(() => { if (!this.endDueRelayCodes()) this.endRelayCodesIn(NEXT_TRY_MS); }, ms);
     unrefTimer(this.relayCodeTimer);
   }
 

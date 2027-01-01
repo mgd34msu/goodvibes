@@ -16,7 +16,6 @@ import {
   ExposureTracker,
   PolicyGate,
   UntrustedContentLedger,
-  extractOutgoingTaintSpecForTool,
   loadManagedPolicy,
   type ManagedPolicy,
 } from '@goodvibes/policy';
@@ -289,7 +288,6 @@ export async function handleMcpServeCommand(input: {
           : {};
         const cmd = extractCommandFromParams(argsRec);
         const targetPaths = extractTargetPathsFromParams(argsRec);
-        const taintSpec = extractOutgoingTaintSpecForTool(req.toolName, argsRec);
         const sid = req.sessionId ?? 'mcp-stdio';
         const dec = await policy.evaluate({
           sessionId: sid,
@@ -304,9 +302,6 @@ export async function handleMcpServeCommand(input: {
           rawInput: argsRec,
           ...(cmd ? { command: cmd } : {}),
           ...(targetPaths.length > 0 ? { targetPaths } : {}),
-          ...(Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
-          ...(taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
-          ...(taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
         });
         if (dec.action === 'allow' && riskClass === 'network') {
           policy.exposure.record(sid, 'mcp', req.toolName);

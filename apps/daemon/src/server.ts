@@ -40,6 +40,7 @@ import {
   CORE_MIGRATIONS,
   EventSink,
   followComputerZone,
+  importedHome,
   KernelWsHub,
   ModuleRegistry,
   noteAwaited,
@@ -53,13 +54,12 @@ import type { SkillsIndexDeltaTracker } from '@goodvibes/mod-skills';
 import {
   ExposureTracker,
   isDriverAllowedByManagedPolicy,
-  loadAllActiveCalibrationRecords,
   loadManagedPolicy,
+  locksWithoutEffect,
   notInManagedPolicy,
+  pluginsAllowedByManagedPolicy,
   parseManagedPolicyObject,
   PolicyGate,
-  stripCalibratedBands,
-  type GateCalibrationRecord,
   type ManagedPolicy,
 } from '@goodvibes/policy';
 import { PreviewRegistry } from '@goodvibes/preview';
@@ -95,8 +95,6 @@ import {
 import {
   McpToolPinStore,
   ToolRegistry,
-  type CodeIndexReindexScheduler,
-  type CodeIndexStore,
   type CoreToolDefinition,
 } from '@goodvibes/tools-core';
 import { pruneOrphanManagedWorktrees } from '@goodvibes/vcs-git';
@@ -152,6 +150,7 @@ import { commandFolder } from './session-command-cwd.ts';
 import { Connections, isOwnName, savedEndpoints } from './connections.ts';
 import { RENEWED_BY_ITSELF } from './persistent-credentials.ts';
 import { CopiedHomeState } from './cloned-install.ts';
+import { CodeIndexes } from './code-indexes.ts';
 import { DecisionModel } from './decision-model.ts';
 import { letGoOfFormerAccounts, takeOverSecretsOfNamedAccounts } from './legacy-account-migration.ts';
 import { FormerKeys } from './legacy-provider-key-migration.ts';
@@ -248,7 +247,6 @@ import { refusedByHook, refusedByPlugin } from './hook-refusal.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { LISTS_OF_SETTINGS } from './remote-origins.ts';
 import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
-import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
 import { carryHomeAssistantAddress } from './transactional-key-save.ts';
 import { keepLargeFiles, SMALL_FILE_CHARS } from './tool-output-files.ts';
@@ -314,6 +312,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       : options.managedPolicyPath !== undefined
         ? loadManagedPolicy({ policyPath: options.managedPolicyPath })
         : loadManagedPolicy();
+  const withoutEffect = managedPolicy ? locksWithoutEffect(managedPolicy) : undefined;
+  if (withoutEffect !== undefined) console.warn(`[goodvibes-daemon] ${withoutEffect}`);
   const allowThirdPartyPlugins = managedPolicy?.limits?.allowThirdPartyPlugins !== false;
   if (managedPolicy?.limits?.allowRemoteAccess === false && !isLoopbackHostName(host)) {
     throw new Error(`${notInManagedPolicy(managedPolicy, 'remote access')} GoodVibes can't listen on "${host}" here, only on an address of the computer itself, such as 127.0.0.1.`);
@@ -334,6 +334,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       organization: managedPolicy.organization,
       ...(managedPolicy.supportUrl !== undefined ? { supportUrl: managedPolicy.supportUrl } : {}),
       ...(managedPolicy.limits !== undefined ? { limits: managedPolicy.limits } : {}),
+      ...(withoutEffect !== undefined ? { withoutEffect } : {}),
     };
   };
 
@@ -631,9 +632,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     cleanupRefs.decisionLog = decisionLog;
     bootTimer.endPhase('sqliteMs');
 
-    let latestCalibrationRecords: readonly GateCalibrationRecord[] = loadAllActiveCalibrationRecords(dataDir);
-    let latestCalibrationEndpoint: string | undefined;
-    let policyRef: PolicyGate | null = null;
     const readCalibrationDiskFingerprint = (): string => {
       const files = [join(dataDir, 'calibration.json'), join(dataDir, 'gate-calibration.json')];
       return files
@@ -658,18 +656,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       runningSince: () => cleanupRefs.engine?.runningSince(),
       onAnswering: (answers) => { cleanupRefs.engine?.noteModelAnswers(answers); },
       onAnswered: () => { cleanupRefs.engine?.noteModelAnswered(); },
-      onCalibrationApplied: (records, endpoint) => {
-        latestCalibrationRecords = records;
-        latestCalibrationEndpoint = endpoint;
-        lastCalibrationDiskFingerprint = readCalibrationDiskFingerprint();
-        if (policyRef) {
-          if (records.length === 0) {
-            policyRef.updateCalibration({ record: null, records: [], endpoint });
-          } else {
-            policyRef.updateCalibration({ records, endpoint });
-          }
-        }
-      },
+      onCalibrationApplied: () => { lastCalibrationDiskFingerprint = readCalibrationDiskFingerprint(); },
     });
     const jevEvaluator = buildJevEvaluator();
 
@@ -688,12 +675,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const policy = new PolicyGate({
       exposure,
       jev: jevEvaluator,
-      taintPort: live.currentJudgmentPort ? stripCalibratedBands(live.currentJudgmentPort) : undefined,
       neverRunPatterns: [],
       managedPolicy,
-      calibrationRecords: latestCalibrationRecords,
-      ...(latestCalibrationEndpoint !== undefined ? { calibrationEndpoint: latestCalibrationEndpoint } : {}),
-      dataDir,
       ruleStore: {
         load: () => sink.listPermissionRules(),
         save: (rule) => sink.savePermissionRule(rule),
@@ -701,6 +684,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       hostOf: (toolName, input) => tools.get(toolName)?.hostOf?.(input),
       needsUser: (toolName, input) => tools.get(toolName)?.needsUser?.(input) === true,
+      actsOn: (toolName, input) => tools.get(toolName)?.actsOn?.(input),
       onModelFailure: () => {
         if (!live.daemonStopped) cleanupRefs.auth?.broadcastCustomEvent({ type: 'list.updated', list: 'decisionModel' });
       },
@@ -713,7 +697,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         console.warn(`[goodvibes-daemon] Skipped invalid persisted permissions.neverRun pattern "${entry.id}": ${msg}`);
       }
     }
-    policyRef = policy;
     const isSandboxOff = (): boolean => sink.getSetting<unknown>('safety.sandbox', true) === false && !policy.requiresOsContainment();
     // Until it is known whether there is a sandbox, nothing is done in a folder that leads somewhere else now.
     const projectPlaces = new ProjectPlaces(sink, dataDir, () => !sink.isClosed() && (isSandboxBeingTried() || hasOsContainmentBackend()) && !isSandboxOff());
@@ -725,13 +708,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         const nextEval = await buildJevEvaluatorAsync();
         if (live.daemonStopped || sink.isClosed()) return;
         policy.setJevEvaluator(nextEval);
-        const rawTaintPort = live.currentJudgmentPort ? stripCalibratedBands(live.currentJudgmentPort) : undefined;
-        policy.setTaintPort(rawTaintPort, { endpoint: latestCalibrationEndpoint });
-        if (latestCalibrationRecords.length === 0) {
-          policy.updateCalibration({ record: null, records: [], endpoint: latestCalibrationEndpoint });
-        } else {
-          policy.updateCalibration({ records: latestCalibrationRecords, endpoint: latestCalibrationEndpoint });
-        }
       });
       judgmentRefreshChain = run.then(() => undefined, () => undefined);
       return run;
@@ -971,10 +947,16 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       isCutOffByPause: (sessionId) => engine.isCutOffByPause(sessionId),
       hasOtherParty: (sessionId) => engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other',
     });
-    const codeIndexStores = new Map<string, CodeIndexStore>();
-    cleanupRefs.codeIndexStores = codeIndexStores;
-    const codeIndexSchedulers = new Map<string, CodeIndexReindexScheduler>();
-    cleanupRefs.codeIndexSchedulers = codeIndexSchedulers;
+    const codeIndexes = new CodeIndexes({
+      place: dbPath === ':memory:' ? undefined : join(dataDir, 'code-indexes'),
+      embeddingProvider: () => embeddings.resolveEmbeddingProvider(),
+      folders: () => [
+        ...sink.allProjects().map(({ path }) => path),
+        ...sink.listSessions().flatMap((chat) => [chat.worktreePath, ...sink.listSessionWorkspaces(chat.id).flatMap(({ path, worktreePath }) => [path, worktreePath])]),
+      ].flatMap((folder) => folder ?? []),
+      importedAt: importedHome(sink.db)?.at,
+    });
+    cleanupRefs.codeIndexes = codeIndexes;
     const mcpServersChanged = (): void => registry.listChanged('mcpServers');
     const mcpClients = new TellingMap<string, McpClientEntry>(mcpServersChanged);
     cleanupRefs.mcpClients = mcpClients;
@@ -1034,7 +1016,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       sink,
       secrets,
       live,
-      codeIndexStores,
+      codeIndexes,
     });
 
     const isSurfaceLeader = (surface: string): boolean => {
@@ -1107,6 +1089,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       sink,
       live,
       requireGitOsContainment,
+      codeIndexes,
     });
 
     const resolvePrimaryWorkspaceRoot = (): string => {
@@ -1136,7 +1119,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       tell: (event) => auth.broadcastCustomEvent(event, { adminOnly: true }),
     });
-    const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
+    const allowedPlugins = pluginsAllowedByManagedPolicy(managedPolicy);
     const pluginHost = new DaemonPluginHost({
       dataDir,
       tools,
@@ -2007,8 +1990,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       delegatedChildSessions: provenance.delegatedChildSessions,
       delegationDepth: provenance.delegationDepth,
       triggerOriginSessions: provenance.triggerOriginSessions,
-      codeIndexStores,
-      codeIndexSchedulers,
+      codeIndexes,
       optInMap,
       moduleLifecycleLocks,
       sessionMutationLocks,
@@ -2029,7 +2011,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       reloadCalibrationIfDiskChanged,
       getProtectedContractWorktreePaths,
       computeDecisionDrift,
-      resolveEmbeddingProvider: embeddings.resolveEmbeddingProvider,
       refreshEmbeddingProviders: embeddings.refreshEmbeddingProviders,
       refreshEmbeddingProvidersAsync: embeddings.refreshEmbeddingProvidersAsync,
       updatePromptCacheWarming,
@@ -2055,7 +2036,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       deleteSessionProvenance: provenance.deleteSessionProvenance,
       resolveTargetProject,
       resolveSessionCwd,
-      screenUntrustedContent: channelBridge.screenUntrustedContent,
       notifySettingChanged,
       reconcileRelayReachability,
       getEnabledModules,
@@ -2209,7 +2189,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       fleet,
       sessionMutationLocks,
       sessionScopeLookup,
-      getLatestCalibrationEndpoint: () => latestCalibrationEndpoint,
       buildJevEvaluator,
       refreshJudgmentAndCalibration,
       refreshEmbeddingProviders: embeddings.refreshEmbeddingProviders,
@@ -2312,9 +2291,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           activeWorktrees.add(canonicalizeWorktreePath(worktreePath));
         }
       }
+      const pruned: Promise<void>[] = [];
       for (const proj of sink.listProjects()) {
         if (existsSync(join(proj.path, '.git'))) {
-          void pruneOrphanManagedWorktrees(proj.path, activeWorktrees, {
+          pruned.push(pruneOrphanManagedWorktrees(proj.path, activeWorktrees, {
             deleteBranches: true,
             requireOsContainment: requireGitOsContainment,
           })
@@ -2325,9 +2305,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
                 );
               }
             })
-            .catch(() => {});
+            .catch(() => {}));
         }
       }
+      void Promise.all(pruned).then(() => codeIndexes.removeGone()).catch(() => {});
     }
     if (!options.checkStartOnly) {
       autoUpdater.start();
@@ -2457,8 +2438,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       drivers,
       mcpClients,
       disposeMcpReconnectTimers: mcpManager.disposeMcpReconnectTimers,
-      codeIndexSchedulers,
-      codeIndexStores,
+      codeIndexes,
       universalHttpMcp: httpRouter.universalHttpMcp,
       turnPipeline,
       registry,

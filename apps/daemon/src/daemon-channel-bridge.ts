@@ -27,12 +27,11 @@ import type { SkillsIndexDeltaTracker } from '@goodvibes/mod-skills';
 import type { TriggeredChat } from '@goodvibes/mod-triggers';
 import type { WatcherChange } from '@goodvibes/mod-watchers';
 import {
-  createProtectedSourceOwner,
-  piecesToScreen,
+  isSurelyPrivate,
   type ExposureTracker,
   type PolicyGate,
 } from '@goodvibes/policy';
-import { redactExportText, redactValue } from '@goodvibes/redaction';
+import { redactExportText, redactLocalText, redactValue } from '@goodvibes/redaction';
 import { Pace } from '@goodvibes/sandbox';
 import { z } from 'zod';
 import { ARRIVED_CALL } from './assistant-channels.ts';
@@ -74,6 +73,9 @@ const PUSH_READ_CHARS = 4_000;
 /** What the history of a trigger says about an event. All of it stands in its chat. */
 const TRIGGER_ABOUT_CHARS = 300;
 
+/** What keeps a text from outside from agents. */
+const SOMETHING_PRIVATE = 'a password, a key or something else private';
+
 /** A message from a channel, as one machine passes it on to the one the assistant works on. */
 const ArrivedSchema = z.object({
   id: z.string().min(1),
@@ -88,8 +90,21 @@ type Arrived = z.infer<typeof ArrivedSchema>;
 /** What a session gets of a message from a chat. */
 interface Taken extends Pick<GotFiles, 'files' | 'missing'> {
   readonly text: string;
-  /** Why it is kept away from the agent. */
-  readonly holdReason: string | undefined;
+  /** Only the user sees it, because it seems to hold something private. */
+  readonly isKeptFromAgent: boolean;
+}
+
+/** Why no agent repairs a failed check now, for the user. Undefined when the watch is only there to tell of failures. */
+function whyNotRepaired(
+  { isFromBackup, maxRepairs, repairAttempts, failureWaits }: CiWatchTarget,
+  { hasProject, isCalledOff }: { readonly hasProject: boolean; readonly isCalledOff: boolean },
+): string | undefined {
+  if (isFromBackup) return 'It may be repaired where your backup comes from, so no repair begins here.';
+  if (maxRepairs <= 0) return undefined;
+  if (failureWaits) return 'An agent is still repairing this branch. What fails after that is repaired next.';
+  if (isCalledOff) return 'No agent repairs it, because its contract was called off.';
+  if (!hasProject) return 'No agent repairs it, because GoodVibes can\'t tell which project it belongs to.';
+  return repairAttempts >= maxRepairs ? `No agent repairs it: all ${maxRepairs} attempts for this branch are used up.` : undefined;
 }
 
 /** What devices are told. Of a long text they get the beginning, and those with limited rights without the owner's details. */
@@ -108,10 +123,6 @@ export interface DaemonChannelBridge {
   readonly tellDevicesOnce: (news: DeviceNews) => Promise<number>;
   /** Tells the devices of the user's that a conversation is done. */
   readonly announceFinished: (turn: FinishedTurn) => void;
-  readonly screenUntrustedContent: (
-    origin: string,
-    rawText: string,
-  ) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>;
   readonly handleCiFailure: (target: CiWatchTarget, checks?: readonly GitHubCheckRun[]) => void;
   readonly handleChannelInbound: (
     msg: {
@@ -261,7 +272,6 @@ export function createDaemonChannelBridge(deps: {
     getAssistantMachines,
   } = deps;
 
-  let sourceScreeningSeq = 0;
 
   const resolveChannelProjectId = (channelId: string): string | undefined => {
     const fromManager = live.channelManager?.getProfile(channelId)?.projectId?.trim();
@@ -298,38 +308,21 @@ export function createDaemonChannelBridge(deps: {
     return undefined;
   };
 
-  const screenUntrustedContent: DaemonChannelBridge['screenUntrustedContent'] = async (origin, rawText) => {
-    const ac = new AbortController();
-    const rev = `screen_${++sourceScreeningSeq}`;
-    const owner = createProtectedSourceOwner({
-      authority: {
-        ownerId: `daemon:${origin}`,
-        revision: rev,
-        retention: 'ephemeral-no-log',
-        signal: ac.signal,
-        assertCurrent: () => {
-          if (live.daemonStopped || daemonShutdownAbort.signal.aborted) {
-            throw new Error('GoodVibes is stopping.');
-          }
-        },
-      },
-      // Use classic local-literal screening synchronously when no local System One port is configured,
-      // or semantic screening when a live judgmentPort is active.
-      port: live.currentJudgmentPort,
-      declaredSecrets: secretValuesProvider,
-    });
+  /**
+   * Whether a text from outside is kept from agents, because the decision model is sure that it holds something private.
+   * Without a model, and with one that fails, which is shown by itself, the text goes on.
+   */
+  const isKeptFromAgents = async (text: string): Promise<boolean> => {
+    const port = live.currentJudgmentPort;
+    const { signal } = daemonShutdownAbort;
+    if (!port || !text.trim()) return false;
     try {
-      for (const piece of piecesToScreen(rawText)) {
-        const captured = owner.capture([piece]);
-        const screened = await owner.screen(captured, { signal: daemonShutdownAbort.signal });
-        if (screened.status === 'held') return { text: rawText, held: true, holdReason: screened.reason };
-        await owner.release(captured);
-      }
-      return { text: rawText, held: false };
+      return await isSurelyPrivate(port, redactLocalText(text, secretValuesProvider()), {
+        site: 'daemon.outside-text', signal, actions: { held: 'outside-text:held-back', free: 'outside-text:passed-on' },
+      });
     } catch {
-      return { text: rawText, held: true, holdReason: 'route-unavailable' };
-    } finally {
-      await owner.close().catch(() => {});
+      signal.throwIfAborted();
+      return false;
     }
   };
 
@@ -387,12 +380,12 @@ export function createDaemonChannelBridge(deps: {
     return told.filter(Boolean).length;
   };
 
-  /** The names of the failed checks, cleaned; undefined when one of them is held back. */
-  const screenCheckNames = async (target: CiWatchTarget): Promise<string[] | undefined> => {
+  /** What an agent gets of the failed checks: everything but what the decision model is sure holds something private. */
+  const readableFailure = async (target: CiWatchTarget, summary: string): Promise<{ readonly names: readonly string[]; readonly text: string }> => {
     const names = target.failingChecks.map((name) => name.replace(/[\r\n]+/g, ' ').trim()).filter(Boolean);
-    if (names.length === 0) return names;
-    const { held } = await screenUntrustedContent(`ci-check-name:${target.owner}/${target.repo}`, names.join('\n'));
-    return held ? undefined : names;
+    if (!await isKeptFromAgents([...names, summary].join('\n'))) return { names, text: summary };
+    if (await isKeptFromAgents(names.join('\n'))) return { names: [], text: `The names and the log of the failed checks are left out here: they seem to hold ${SOMETHING_PRIVATE}.` };
+    return { names, text: [names.join(', '), `The log is left out here: it seems to hold ${SOMETHING_PRIVATE}.`].filter(Boolean).join('\n\n') };
   };
 
   const handleCiFailure: DaemonChannelBridge['handleCiFailure'] = (target, checks = []) => {
@@ -405,14 +398,8 @@ export function createDaemonChannelBridge(deps: {
     }
     const repo = `${target.owner}/${target.repo}`;
     const title = `CI failure: ${repo}@${target.ref}`;
-    let project: ProjectRecord | undefined;
-    try {
-      project = resolveTargetProject(target.projectId, `handle CI failure for ${repo}`);
-    } catch {
-      project = undefined;
-    }
     const checkDetails = checks.length > 0 ? (live.optInRuntimes.ciWatch?.formatFailingCheckSummary(checks) ?? '') : '';
-    const rawSummary = checkDetails || [target.failingChecks.join(', ') || 'CI check failed', target.lastJobLogExcerpt].filter(Boolean).join('\n\n');
+    const summary = checkDetails || [target.failingChecks.join(', ') || 'CI check failed', target.lastJobLogExcerpt].filter(Boolean).join('\n\n');
     const push = (body: string): boolean => {
       const devices = dispatchScopedPush({
         title: `CI failed: ${repo}@${target.ref}`,
@@ -427,22 +414,19 @@ export function createDaemonChannelBridge(deps: {
     /** Ends the repair that has begun, so that the next failure can have one. */
     let endRepair: (() => void) | undefined;
     const handle = async (): Promise<void> => {
-      const screenedSummary = await screenUntrustedContent(`ci-failure:${repo}`, rawSummary);
+      const forAgents = await readableFailure(target, summary);
       if (live.daemonStopped || sink.isClosed()) return;
-      const summary = screenedSummary.held
-        ? `[CI failure summary quarantined by security screening: ${screenedSummary.holdReason ?? 'protected-input'}]`
-        : screenedSummary.text;
       const contract = target.contractId ? live.contractsEngine?.getContract(target.contractId) : undefined;
       // Null when it was deleted, and undefined when the contracts are switched off
       const isCalledOff = contract === null || contract?.status === 'cancelled';
-      // Screen every failing check name before handing it to `beginContinuation` so raw untrusted check names
-      // are never interpolated outside the untrusted CI log fence.
-      const failingChecks = project && !screenedSummary.held && !isCalledOff ? await screenCheckNames(target) : undefined;
+      const projectId = await capturedCiWatch?.projectOf(target.id, sink.listProjects());
       if (live.daemonStopped || sink.isClosed()) return;
+      const project = projectId === undefined ? undefined : sink.getProject(projectId);
       const machines = getClusterBridges();
       const ciWatch = capturedCiWatch && live.ciWatchService === capturedCiWatch ? capturedCiWatch : undefined;
       // One that waits for the end of a repair is only told now.
-      const mayRepair = Boolean(ciWatch && failingChecks && !target.failureWaits && !target.isFromBackup && !ciWatch.whyNoRepair(target.id, target.policyRevision));
+      const mayRepair = Boolean(ciWatch && project && !isCalledOff && !target.failureWaits && !target.isFromBackup && !ciWatch.whyNoRepair(target.id, target.policyRevision));
+      const notRepaired = mayRepair ? undefined : whyNotRepaired(target, { hasProject: project !== undefined, isCalledOff });
       if (!mayRepair) ciWatch?.holdFailure(target.id);
       const failure = ciWatch?.failureOf(target, checks);
       const isTold = target.wasTold || (mayRepair && failure !== undefined && ciWatch?.knownFailures.find(failure.runs).isTold === true);
@@ -458,15 +442,15 @@ export function createDaemonChannelBridge(deps: {
       }
       let isShown = isTold;
       if (isTold) ciWatch?.noteTold(target);
-      else isShown = push(target.isFromBackup ? `It may be repaired where your backup comes from, so no repair begins here. ${summary}` : summary);
+      else isShown = push([notRepaired, summary].filter(Boolean).join(' '));
       isAssistantTold = true;
-      tellAssistant([checkThing(target, { runs: failure?.runs ?? [], summary, isShown })]);
+      tellAssistant([checkThing(target, { runs: failure?.runs ?? [], summary: [notRepaired, forAgents.text].filter(Boolean).join('\n'), isShown })]);
       if (!mayRepair || !project || !ciWatch || !failure || live.ciWatchService !== ciWatch) return;
       // Fail closed: never launch an un-fenced/unbudgeted autonomous CI repair turn without an allowed continuation.
       const contRes = ciWatch.beginContinuation({
         watchId: target.id,
-        failingChecks: failingChecks ?? [],
-        logs: summary,
+        failingChecks: forAgents.names,
+        logs: forAgents.text,
         expectedPolicyRevision: target.policyRevision,
         ...(contract?.goal ? { contractGoal: contract.goal } : {}),
         ...(contract?.criteria?.length ? { acceptanceCriteria: contract.criteria } : {}),
@@ -491,7 +475,7 @@ export function createDaemonChannelBridge(deps: {
         title,
         prompt: repairPrompt,
         signal: daemonShutdownAbort.signal,
-        ci: { ...failure, summary },
+        ci: { ...failure, summary: forAgents.text },
       }).catch(() => {
         isRefused = true;
         return null;
@@ -527,7 +511,7 @@ export function createDaemonChannelBridge(deps: {
           return;
         }
         exposure.record(s.id, 'ci', repo);
-        policy.taintLedger.recordRead(s.id, 'ci', repo, summary);
+        policy.taintLedger.recordRead(s.id, 'ci', repo, forAgents.text);
         engine.sendMessage(s.id, repairPrompt, { explicitOwnerTurn: false });
       } catch {
         couldNotBegin();
@@ -548,23 +532,6 @@ export function createDaemonChannelBridge(deps: {
     }).then(() => {
       if (live.daemonStopped && !sink.isClosed()) capturedCiWatch?.putRepairOff(target.id);
     }).catch(() => {});
-  };
-
-  const screenOutsideMessage = async (msg: {
-    readonly channelId: string;
-    readonly sender: string;
-    readonly content: string;
-  }): Promise<{ readonly sender: string; readonly text: string; readonly holdReason?: string | undefined }> => {
-    const sender = await screenUntrustedContent(`channel-sender:${msg.channelId}`, msg.sender);
-    const content = await screenUntrustedContent(`channel:${msg.channelId}`, msg.content);
-    const holdReason = sender.held
-      ? (sender.holdReason ?? 'protected-sender')
-      : content.held ? (content.holdReason ?? 'protected-input') : undefined;
-    return {
-      sender: (sender.held ? 'untrusted-sender' : sender.text).replace(/[\r\n]+/g, ' ').trim() || 'untrusted-sender',
-      text: content.text,
-      ...(holdReason !== undefined ? { holdReason } : {}),
-    };
   };
 
   const lockOutsideSession = (sessionId: string, msg: { readonly channelId: string; readonly sender: string }): void => {
@@ -620,9 +587,9 @@ export function createDaemonChannelBridge(deps: {
     // Telegram message from an account that is not added, let through from the review, and a plugin's
     // channel, whose public webhook names no account GoodVibes could check.
     const fromOutside = msg.fromReview === true || msg.channelId.startsWith('plugin:');
-    const outside = fromOutside ? await screenOutsideMessage(msg) : undefined;
+    const isKeptFromAgent = fromOutside && await isKeptFromAgents(`${msg.sender}\n${msg.content}`);
     assertNotEnding();
-    const safeSender = outside?.sender ?? (msg.sender.replace(/[\r\n]+/g, ' ').trim() || 'you');
+    const safeSender = msg.sender.replace(/[\r\n]+/g, ' ').trim() || (fromOutside ? 'untrusted-sender' : 'you');
     // The second of two quick messages goes into the session that the first one begins.
     return withKeyedLock(arrivals, `${msg.channelId}\0${safeSender}`, async () => {
       assertNotEnding();
@@ -630,12 +597,13 @@ export function createDaemonChannelBridge(deps: {
         if (!fromOutside && !opts?.onlyForBank && isForAssistant(msg) && !getAssistantMachines().isDoneHere(ARRIVED_CALL, msg) && !isBankCode(msg.content)) {
           return await passToAssistant({ ...msg, sender: safeSender });
         }
-        return await takeIn(msg, { text: outside?.text ?? msg.content, holdReason: outside?.holdReason, safeSender, fromOutside }, opts);
+        return await takeIn(msg, { text: msg.content, isKeptFromAgent, safeSender, fromOutside }, opts);
       } catch (err) {
         // The channel gives it again after the next start.
         assertNotEnding();
         if (msg.channelId.startsWith('plugin:')) throw err;
         if (opts?.mayGoElsewhere) return false;
+        // When that can't be stored either, the channel gives the message again.
         if (!fromOutside) {
           channelReplies.tellNotTaken({ channelId: msg.channelId, sender: safeSender }, `The message was not taken: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -646,10 +614,10 @@ export function createDaemonChannelBridge(deps: {
 
   const takeIn = async (
     msg: Parameters<DaemonChannelBridge['handleChannelInbound']>[0],
-    { text, holdReason, safeSender, fromOutside }: Pick<Taken, 'text' | 'holdReason'> & { readonly safeSender: string; readonly fromOutside: boolean },
+    { text, isKeptFromAgent, safeSender, fromOutside }: Pick<Taken, 'text' | 'isKeptFromAgent'> & { readonly safeSender: string; readonly fromOutside: boolean },
     opts: Parameters<DaemonChannelBridge['handleChannelInbound']>[1],
   ): Promise<boolean> => {
-    let got: Taken = { text, holdReason, files: [], missing: [] };
+    let got: Taken = { text, isKeptFromAgent, files: [], missing: [] };
     try {
       got = await withFiles(msg, got, fromOutside);
       return await bringIntoSession(msg, { ...got, safeSender, fromOutside }, opts);
@@ -685,7 +653,7 @@ export function createDaemonChannelBridge(deps: {
         const where = `on ${getAssistantMachines().where()?.name ?? 'the computer'}, where your assistant works`;
         throw new Error(channelManager ? `This channel isn't set up ${where}.` : `The channels are turned off ${where}.`);
       }
-      const said = { text: msg.content, holdReason: undefined, safeSender: msg.sender, fromOutside: false };
+      const said = { text: msg.content, isKeptFromAgent: false, safeSender: msg.sender, fromOutside: false };
       return { ok: true, result: await takeIn({ ...msg, files: files === undefined ? undefined : channelManager.readFiles(files) }, said, undefined) };
     } catch (err) {
       // Without an answer it is passed on again, to the machine that has the assistant by then.
@@ -700,7 +668,7 @@ export function createDaemonChannelBridge(deps: {
     before: Taken,
     fromOutside: boolean,
   ): Promise<Taken> => {
-    if (!msg.files || before.holdReason !== undefined || (msg.id !== undefined && isInSession(msg.id))) return before;
+    if (!msg.files || before.isKeptFromAgent || (msg.id !== undefined && isInSession(msg.id))) return before;
     const { channelManager: channels, voice } = live;
     if (!channels) throw new Error('The channels are turned off.');
     const { files, spoken, missing, notWritten } = await getFiles(msg.channelId, msg.files, { dataDir, channels, voice, stop: daemonShutdownAbort.signal });
@@ -710,9 +678,7 @@ export function createDaemonChannelBridge(deps: {
       ...missing.map((sentence) => `[${sentence}${fromOutside ? '' : ' The chat was told.'}]`),
       ...notWritten.map((sentence) => `[${sentence}]`),
     ].filter(Boolean).join('\n');
-    if (!fromOutside) return { text, holdReason: undefined, files, missing };
-    const screened = await screenUntrustedContent(`channel:${msg.channelId}`, text);
-    return { text: screened.text, holdReason: screened.held ? screened.holdReason ?? 'protected-input' : undefined, files, missing };
+    return { text, isKeptFromAgent: fromOutside && await isKeptFromAgents(text), files, missing };
   };
 
   const noteInChannelSession: DaemonChannelBridge['noteInChannelSession'] = (channelId, text) => {
@@ -731,7 +697,7 @@ export function createDaemonChannelBridge(deps: {
 
   const bringIntoSession = async (
     msg: Parameters<DaemonChannelBridge['handleChannelInbound']>[0],
-    { text, safeSender, fromOutside, holdReason, files, missing }: Taken & { readonly safeSender: string; readonly fromOutside: boolean },
+    { text, safeSender, fromOutside, isKeptFromAgent, files, missing }: Taken & { readonly safeSender: string; readonly fromOutside: boolean },
     opts: Parameters<DaemonChannelBridge['handleChannelInbound']>[1],
   ): Promise<boolean> => {
     // It comes once more when GoodVibes ended before its channel knew that a session has it.
@@ -828,19 +794,15 @@ export function createDaemonChannelBridge(deps: {
       assertNotEnding();
       const lockedSess = sink.getSession(lockedTargetSessionId);
       if (!lockedSess || lockedSess.status === 'closed') return false;
-      if (holdReason !== undefined) {
+      if (isKeptFromAgent) {
         if (isNewlyBoundSession) lockOutsideSession(lockedTargetSessionId, chat);
-        // Fail closed: quarantine held channel sender/content without killing any active turn or injecting into a model turn
-        const now = Date.now();
-        sink.commit(sink.asNewestMessage({
-          id: `ch_hold_${randomUUID()}`,
+        const channel = live.channelManager?.getProfile(msg.channelId)?.label ?? msg.channelId;
+        engine.addNote({
           sessionId: lockedTargetSessionId,
-          role: 'system',
-          content: `[Inbound channel "${msg.channelId}" message from ${safeSender} quarantined by security screening: ${holdReason}]`,
-          deliveryState: 'sent',
-          createdAt: now,
-          updatedAt: now,
-        }));
+          id: `kept_${msg.id ?? randomUUID()}`,
+          tone: 'plain',
+          text: `The agent doesn't get this message from ${safeSender} in ${channel}, because it seems to hold ${SOMETHING_PRIVATE}. Write to the agent yourself what it may know of it.\n\n${text}`,
+        });
         return true;
       }
       const attachments = await attachFiles(dataDir, lockedTargetSessionId, files);
@@ -875,11 +837,11 @@ export function createDaemonChannelBridge(deps: {
           { explicitOwnerTurn: !fromOutside, beganByItself: false, messageId, ...(attachments.length > 0 ? { attachments } : {}) },
         ));
       }
-      if (missing.length > 0 && !fromOutside) channelReplies.tellNotTaken(chat, missing.join('\n'));
+      if (missing.length > 0 && !fromOutside) channelReplies.tellMissing(chat, missing);
       return true;
     });
     // The session was closed meanwhile: the user's message goes into another one.
-    return isTaken || (!fromOutside && bringIntoSession({ ...msg, sessionId: undefined }, { text, safeSender, fromOutside, holdReason, files, missing }, opts));
+    return isTaken || (!fromOutside && bringIntoSession({ ...msg, sessionId: undefined }, { text, safeSender, fromOutside, isKeptFromAgent, files, missing }, opts));
   };
 
   // Live `mod-triggers` EventSink evaluation handler, wired via `ModuleContext.subscribeEvents` so
@@ -1175,17 +1137,16 @@ export function createDaemonChannelBridge(deps: {
   };
 
   /** What changed, as it may stand in a prompt. */
-  const safeChangePath = async ({ id, path }: NonNullable<TriggeredChat['source']['watcher']>): Promise<string> => {
-    const onOneLine = (text: string): string => text.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f]+/g, ' ').trim();
-    const { text, held, holdReason } = await screenUntrustedContent(`watcher-path:${id}`, onOneLine(path));
-    if (held) throw new Error(`The name of what changed was held back${holdReason ? `: ${holdReason}` : ''}`);
-    return onOneLine(text);
+  const safeChangePath = async (path: string): Promise<string> => {
+    const name = path.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f]+/g, ' ').trim();
+    if (await isKeptFromAgents(name)) throw new Error(`No agent was started, because the name of what changed seems to hold ${SOMETHING_PRIVATE}.`);
+    return name;
   };
 
   const handlePromptTrigger: DaemonChannelBridge['handlePromptTrigger'] = async ({ rule, source, isOver, hasBegun }) => {
     const { projectId, watcher } = source;
     const project = projectOfRule(rule) ?? resolveTargetProject(projectId, `dispatch trigger "${rule.name}"`);
-    const path = watcher ? await safeChangePath(watcher) : undefined;
+    const path = watcher ? await safeChangePath(watcher.path) : undefined;
     if (isOver()) return;
     const title = `${watcher ? 'Watcher' : 'Trigger'}: ${rule.name}`;
     const tellWarnings = await runPreSessionHooks({
@@ -1536,7 +1497,6 @@ export function createDaemonChannelBridge(deps: {
     dispatchScopedPush,
     tellDevicesOnce,
     announceFinished,
-    screenUntrustedContent,
     handleCiFailure,
     handleChannelInbound,
     noteInChannelSession,

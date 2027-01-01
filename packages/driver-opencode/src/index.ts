@@ -316,12 +316,14 @@ export class OpenCodeAgentDriver implements AgentDriver {
     const bin = this.options.binaryPath ?? 'opencode';
     const isElsewhere = Boolean(this.options.server ?? this.options.baseUrl);
     const found = isElsewhere ? bin : resolveHarnessBinary(bin, { env: this.options.env });
+    // It works with keys of the environment or of its settings, and with its free models, without that file.
     const hasLocalAuth = isElsewhere || existsSync(join(openCodeDirs(this.env).data, 'auth.json'));
     return {
       id: 'opencode',
       displayName: this.displayName,
       installed: Boolean(found),
       authenticated: Boolean(found) && hasLocalAuth,
+      ...(found && !hasLocalAuth ? { signInUnknown: true } : {}),
       ...(found ? { binaryPath: found } : {}),
       models: [],
       capabilities: this.capabilities,

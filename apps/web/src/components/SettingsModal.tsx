@@ -1217,7 +1217,7 @@ export function SettingsModal(props: {
             )}</Tab>
             {section === 'voice' && !hasVoice && (
               <div className="gv-dest-stack">
-                <WakeWord writer={isVoiceOff ? 'This browser' : 'The speech service GoodVibes uses'} onNotify={onNotify} />
+                <WakeWord service={isVoiceOff ? undefined : 'GoodVibes\' speech service, where one is set up,'} onNotify={onNotify} />
               </div>
             )}
 

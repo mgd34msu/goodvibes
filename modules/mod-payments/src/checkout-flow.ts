@@ -569,19 +569,23 @@ export class PurchaseWindowManager {
     // The wait for the user is over: from here on the time for filling the card in and ordering runs.
     const waited = toState === 'approved' && allowedFrom.every((s) => s === 'pending_approval' || s === 'awaiting_security_code');
     const placeholders = allowedFrom.map(() => '?').join(', ');
-    const res = this.db.query(
-      `UPDATE mod_payment_windows
-       SET state = ?, resolved_at = COALESCE(?, resolved_at), resolution_note = COALESCE(?, resolution_note), expires_at = COALESCE(?, expires_at)
-       WHERE id = ? AND state IN (${placeholders})`,
-    ).run(toState, terminal ? now : null, safeNote, waited ? now + GOOD_AFTER_APPROVAL_MS : null, windowId, ...allowedFrom);
-    if (res.changes === 0) {
-      const current = this.getWindow(windowId);
-      if (!current) throw new Error(`Unknown purchase window: ${windowId}`);
-      throw notChanged(current.state);
-    }
-    const updated = this.getWindow(windowId)!;
-    if (toState === 'denied') this.dropUnconfirmedOrder(windowId);
-    this.recordJournal(windowId, updated.sessionId, `state:${toState}`, safeNote ?? `Transitioned to ${toState}`);
+    // When only a part of it could be stored, nobody would hear of it.
+    const updated = this.db.transaction(() => {
+      const res = this.db.query(
+        `UPDATE mod_payment_windows
+         SET state = ?, resolved_at = COALESCE(?, resolved_at), resolution_note = COALESCE(?, resolution_note), expires_at = COALESCE(?, expires_at)
+         WHERE id = ? AND state IN (${placeholders})`,
+      ).run(toState, terminal ? now : null, safeNote, waited ? now + GOOD_AFTER_APPROVAL_MS : null, windowId, ...allowedFrom);
+      if (res.changes === 0) {
+        const current = this.getWindow(windowId);
+        if (!current) throw new Error(`Unknown purchase window: ${windowId}`);
+        throw notChanged(current.state);
+      }
+      const win = this.getWindow(windowId)!;
+      if (toState === 'denied') this.dropUnconfirmedOrder(windowId);
+      this.recordJournal(windowId, win.sessionId, `state:${toState}`, safeNote ?? `Transitioned to ${toState}`);
+      return win;
+    })();
     this.listener?.onTransition(updated);
     this.listener?.onChanged();
     return updated;

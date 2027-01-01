@@ -121,7 +121,14 @@ export class SharedChats implements ChatSharer {
   private isAboutToTell = false;
 
   constructor(private readonly port: SharedChatsPort) {
-    port.sink.keepWithEvents((event) => this.keepSaid(event));
+    port.sink.keepWithEvents((event, ifUndone) => {
+      const { length } = this.toTell;
+      try {
+        this.keepSaid(event);
+      } finally {
+        if (this.toTell.length > length) ifUndone(() => { this.toTell.length = length; });
+      }
+    });
     port.sink.subscribe(({ event }) => this.follow(event));
     port.replies.onAwaitedChanged(() => {
       if (this.isAboutToTell) return;

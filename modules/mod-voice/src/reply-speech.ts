@@ -207,13 +207,6 @@ export interface UnspokenPiece {
   readonly language: string;
 }
 
-export interface SpokenTurnStatus {
-  readonly speaking: boolean;
-  readonly turnId: string | null;
-  readonly sessionId: string | null;
-  readonly interrupted: boolean;
-}
-
 /**
  * `message` is what is spoken up to the end of this piece, which alone may not tell its language. `language` is that of
  * the listener, and `chatId` the chat it is from, which may have a voice of its own.
@@ -238,7 +231,6 @@ export const SPOKEN_SESSION_IDLE_TTL_MS = 5 * 60_000;
 
 interface InternalSpokenSession {
   readonly id: string;
-  readonly turnId: string;
   readonly voice?: string | undefined;
   readonly provider?: string | undefined;
   readonly language?: string | undefined;
@@ -327,7 +319,6 @@ export class StreamingVoiceSessionManager {
     voiceOrOptions?: string | {
       readonly voice?: string | undefined;
       readonly provider?: string | undefined;
-      readonly turnId?: string | undefined;
       readonly language?: string | undefined;
       readonly chatId?: string | undefined;
     },
@@ -340,7 +331,6 @@ export class StreamingVoiceSessionManager {
     const rawProvider = typeof voiceOrOptions === 'string'
       ? providerArg
       : (voiceOrOptions?.provider ?? providerArg);
-    const requestedTurnId = typeof voiceOrOptions === 'object' ? voiceOrOptions?.turnId?.trim() : undefined;
     const provider = this.hooks?.validateProvider ? this.hooks.validateProvider(rawProvider) : rawProvider;
     if (this.sessions.size >= 64) {
       const oldest = this.sessions.keys().next().value;
@@ -353,7 +343,6 @@ export class StreamingVoiceSessionManager {
     const id = `vsess_${randomUUID().slice(0, 10)}`;
     this.sessions.set(id, {
       id,
-      turnId: requestedTurnId || id,
       ...(voice ? { voice } : {}),
       ...(provider ? { provider } : {}),
       language: typeof voiceOrOptions === 'object' ? voiceOrOptions.language : undefined,
@@ -375,40 +364,6 @@ export class StreamingVoiceSessionManager {
       lastActivityAt: now,
     });
     return id;
-  }
-
-  getStatus(sessionId?: string): SpokenTurnStatus {
-    this.pruneIdleSessions(this.nowMs());
-    if (sessionId !== undefined) {
-      const s = this.sessions.get(sessionId);
-      if (!s) {
-        return { speaking: false, turnId: null, sessionId: null, interrupted: false };
-      }
-      return {
-        speaking: !s.interrupted && !s.finishing,
-        turnId: s.turnId,
-        sessionId: s.id,
-        interrupted: s.interrupted,
-      };
-    }
-    let active: InternalSpokenSession | undefined;
-    let latest: InternalSpokenSession | undefined;
-    for (const s of this.sessions.values()) {
-      latest = s;
-      if (!s.interrupted && !s.finishing) {
-        active = s;
-      }
-    }
-    const chosen = active ?? latest;
-    if (!chosen) {
-      return { speaking: false, turnId: null, sessionId: null, interrupted: false };
-    }
-    return {
-      speaking: !chosen.interrupted && !chosen.finishing,
-      turnId: chosen.turnId,
-      sessionId: chosen.id,
-      interrupted: chosen.interrupted,
-    };
   }
 
   private bufferChunkOrFail(s: InternalSpokenSession, idx: number, text: string, res: { readonly mimeType: string; readonly audioBase64: string }): void {

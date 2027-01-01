@@ -672,7 +672,7 @@ export async function executeToolCallRound(
                   safeOnToolResult(item.callId, 'cancelled', detail, whyCutOff(own.stopped.signal), shown);
                   const boundedAbortedOutput = toolOut.ok
                     ? `${boundedOutput}${imageDropNotice}`
-                    : cutOffText();
+                    : [cutOffText(), toolOut.howToGoOn].filter(Boolean).join(' ');
                   toolResultsByIndex[origIdx] = {
                     role: 'tool',
                     toolCallId: item.callId,

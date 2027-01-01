@@ -8,6 +8,8 @@ import {
   asksForTrust,
   newerOnesDownLine,
   panelWithRows,
+  PLUGIN_SOURCE_KINDS,
+  pluginSourceKind,
   pluginStateLabel,
   pluginStateSentence,
   runsOnce,
@@ -28,7 +30,6 @@ import {
   fetchAndVerifyBundle,
   fetchCatalog,
   installVerifiedBundle,
-  isAddressForSsh,
   leftOutLines,
   listInstalledBundles,
   MAX_MANIFEST_BYTES,
@@ -124,6 +125,12 @@ function shownArgument(value: string): string {
   return /^[\w./:@%+=,-]+$/.test(shown) ? shown : posixSingleQuote(shown);
 }
 
+/** What the command for installing a plugin of a catalog says beside its address. */
+function sourceOptions({ kind, location, ref }: PinnedBundleSource): string {
+  const branch = kind === 'git' ? ref?.trim() : undefined;
+  return `${kind === pluginSourceKind(location, branch) ? '' : ` --source ${kind}`}${branch ? ` --ref ${shownArgument(branch)}` : ''}`;
+}
+
 const readCatalogAt = (path: string): unknown => readCatalogFile(existsSync(path) ? realPath(path) : path);
 
 function readFlag(args: readonly string[], name: string, valueFlags: ReadonlySet<string> = VALUE_FLAGS): string | undefined {
@@ -209,6 +216,7 @@ function positionalArgs(args: readonly string[], valueFlags: ReadonlySet<string>
 
 const VALUE_FLAGS = new Set([
   '--sha256',
+  '--source',
   '--ref',
   '--id',
   '--kind',
@@ -233,7 +241,7 @@ const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   panel: ['--width', '--height'],
   'bundles list': [],
   'bundles browse': ['--require-signed', '--trusted-publisher', '--min-sequence'],
-  'bundles install': ['--sha256', '--ref'],
+  'bundles install': ['--sha256', '--source', '--ref'],
   'bundles uninstall': [],
   init: ['--id', '--kind', '--out'],
   build: ['--dir', '--out', '--bundle-npm'],
@@ -940,7 +948,7 @@ export async function handlePluginSubcommand(input: {
             : `${index.bundles
                 .map(({ id, version, kind, capabilities, description, source }) => [
                   `${sanitizeDisplayText(id)}@${sanitizeDisplayText(version)} (${kind})${capabilities.highRisk ? ' [high risk]' : ''}: ${sanitizeDisplayText(description)}`,
-                  `    goodvibes plugin bundles install ${shownArgument(source.location)}${source.ref ? ` --ref ${shownArgument(source.ref)}` : ''} --sha256 ${source.sha256}`,
+                  `    goodvibes plugin bundles install ${shownArgument(source.location)}${sourceOptions(source)} --sha256 ${source.sha256}`,
                 ].join('\n'))
                 .join('\n')}\n`;
         emit({ ok: true, index }, lines);
@@ -977,15 +985,21 @@ export async function handlePluginSubcommand(input: {
       const gitRef = readFlag(subRest, '--ref')?.trim();
       const confirmYes = yesFlag.value || Boolean(input.yes);
       if (!refLoc) {
-        return emitError('Usage: goodvibes plugin bundles install <from> --sha256 <checksum> [--ref <branch or tag>] [--yes]', 2, 'usage_error');
+        return emitError('Usage: goodvibes plugin bundles install <from> --sha256 <checksum> [--source <git|url|file>] [--ref <branch or tag>] [--yes]', 2, 'usage_error');
       }
       // Fail-closed security invariant: newly installed bundles ALWAYS start at `untrusted`.
       const trustTier: PluginTrustTier = 'untrusted';
-      const source: PinnedBundleSource = gitRef || isAddressForSsh(refLoc)
-        ? { kind: 'git', location: refLoc, sha256, ref: gitRef }
-        : /^https?:\/\//i.test(refLoc)
-          ? { kind: 'url', location: refLoc, sha256 }
-          : { kind: 'file', location: resolve(cwd, refLoc), sha256 };
+      const named = readFlag(subRest, '--source')?.trim().toLowerCase();
+      const kind = named === undefined ? pluginSourceKind(refLoc, gitRef) : PLUGIN_SOURCE_KINDS.find((one) => one === named);
+      if (!kind) {
+        return emitError('--source takes git for a repository, url for an archive on the web, or file for a file of this computer.', 2, 'usage_error');
+      }
+      if (gitRef && kind !== 'git') {
+        return emitError('--ref names a branch or tag of a Git repository. It does not go with --source url or --source file.', 2, 'usage_error');
+      }
+      const source: PinnedBundleSource = kind === 'git'
+        ? { kind, location: refLoc, sha256, ref: gitRef }
+        : { kind, location: kind === 'file' ? resolve(cwd, refLoc) : refLoc, sha256 };
 
       let arrived: VerifiedBundle | undefined;
       try {

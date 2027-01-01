@@ -3,6 +3,7 @@ import { closeSync, constants as fsConstants, fstatSync, mkdirSync, openSync, re
 import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isAddressForSsh } from '@goodvibes/contracts';
 import {
   assertSafePublicHttpsUrl,
   doInSteps,
@@ -45,9 +46,6 @@ export interface BundleDownloadOptions {
   readonly allowLocalhostUrl?: boolean | undefined;
   readonly stop?: AbortSignal | undefined;
 }
-
-/** Where a repository would be got from over SSH. */
-export const isAddressForSsh = (location: string): boolean => /^(?:git\+ssh|ssh\+git|ssh):\/\/|^[^\s/:@]+@[^\s/:]+:/i.test(location.trim());
 
 const ONLY_OVER_HTTPS = 'GoodVibes gets plugins only over HTTPS, and signs in nowhere for them.';
 

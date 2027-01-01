@@ -208,7 +208,7 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
           '',
           'goodvibes plugin bundles list',
           'goodvibes plugin bundles browse <address or file of a catalog> [--require-signed] [--trusted-publisher <fingerprint>]',
-          'goodvibes plugin bundles install <from> --sha256 <checksum> [--ref <branch or tag>] [--yes]',
+          'goodvibes plugin bundles install <from> --sha256 <checksum> [--source <git|url|file>] [--ref <branch or tag>] [--yes]',
           'goodvibes plugin bundles uninstall <id>',
           '',
           'To make one:',

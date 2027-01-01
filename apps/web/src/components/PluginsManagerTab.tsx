@@ -10,6 +10,7 @@ import {
   pluginStateSentence,
   withPluginRow,
 } from '@goodvibes/contracts/plugin-states';
+import { pluginSourceKind, type PluginSourceKind } from '@goodvibes/contracts/plugin-source';
 import { askedCapabilities, asksForTrust, PLUGINS_INTRODUCTION, runsOnce, trustMeans } from '@goodvibes/contracts/plugin-trust';
 import { usePlaceState } from '../lib/page-state.ts';
 import { isRead, isUpToDate, useReadings } from '../lib/use-readings.ts';
@@ -27,7 +28,6 @@ import { PluginLogView } from './PluginLogView.tsx';
 import { LoadStatusLine } from './LoadStatusLine.tsx';
 
 export type PluginTrustTierValue = 'untrusted' | 'limited' | 'trusted';
-export type BundleSourceKind = 'file' | 'url' | 'git';
 export type BundleKindValue = 'plugin' | 'skill' | 'hook-pack' | 'policy-pack';
 
 const VALID_BUNDLE_KINDS: ReadonlySet<string> = new Set<BundleKindValue>([
@@ -142,14 +142,12 @@ export function inferBundleSourceKind(
   location: string,
   explicitSourceKind?: string,
   ref?: string,
-): BundleSourceKind {
+): PluginSourceKind {
   const normalized = (explicitSourceKind ?? '').trim().toLowerCase();
   if (normalized === 'file' || normalized === 'local-path') return 'file';
   if (normalized === 'url' || normalized === 'https-archive') return 'url';
   if (normalized === 'git' || normalized === 'git-repo') return 'git';
-  if (ref && ref.trim().length > 0) return 'git';
-  if (/^https?:\/\//i.test(location.trim())) return 'url';
-  return 'file';
+  return pluginSourceKind(location, ref);
 }
 
 export function buildBundleInstallPayload(params: {
@@ -331,7 +329,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
   const [error, setError] = useState<string | null>(null);
 
   // Install bundle form
-  const [installSourceKind, setInstallSourceKind] = usePlaceState<'auto' | BundleSourceKind>('typed.plugins.from', 'auto');
+  const [installSourceKind, setInstallSourceKind] = usePlaceState<'auto' | PluginSourceKind>('typed.plugins.from', 'auto');
   const [installSource, setInstallSource] = useState('');
   const [installSha256, setInstallSha256] = useState('');
   const [installRef, setInstallRef] = useState('');
@@ -973,7 +971,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
             <select
               className="gv-select"
               value={installSourceKind}
-              onChange={(e) => setInstallSourceKind(e.target.value as 'auto' | BundleSourceKind)}
+              onChange={(e) => setInstallSourceKind(e.target.value as 'auto' | PluginSourceKind)}
             >
               <option value="auto">Find out by itself</option>
               <option value="url">Archive on the web</option>

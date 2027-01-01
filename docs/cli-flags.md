@@ -128,7 +128,7 @@ goodvibes plugin unload <id> | --all [--json]
 goodvibes plugin run <command> [words...] [--json]
 goodvibes plugin panel [<panelId> [actionId]] [--width <n>] [--height <n>] [--json]
 goodvibes plugin bundles browse <index-url-or-file> [--require-signed] [--trusted-publisher <fingerprint>] [--min-sequence <n>]
-goodvibes plugin bundles install <ref> --sha256 <pin> [--ref <git-ref>] [--yes]
+goodvibes plugin bundles install <address-or-file> --sha256 <pin> [--source git|url|file] [--ref <git-ref>] [--yes]
 goodvibes plugin bundles list | uninstall <id>
 goodvibes plugin init --id <id> [--kind plugin|skill|hook-pack|policy-pack] [--out <dir>]
 goodvibes plugin build <dir> [--out <dir>] [--bundle-npm]

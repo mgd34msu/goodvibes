@@ -88,6 +88,7 @@ export * from './paged-list.ts';
 export * from './panel-table.ts';
 export * from './plugin-screen.ts';
 export * from './plugin-states.ts';
+export * from './plugin-source.ts';
 export * from './plugin-trust.ts';
 export * from './pasted-secret.ts';
 export * from './chunked-rpc.ts';

@@ -148,6 +148,10 @@
       "types": "./src/plugin-states.ts",
       "default": "./src/plugin-states.ts"
     },
+    "./plugin-source": {
+      "types": "./src/plugin-source.ts",
+      "default": "./src/plugin-source.ts"
+    },
     "./plugin-trust": {
       "types": "./src/plugin-trust.ts",
       "default": "./src/plugin-trust.ts"

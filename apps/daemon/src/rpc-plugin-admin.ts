@@ -1,7 +1,7 @@
 import { existsSync, lstatSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import { StoppedError, type ModuleContext } from '@goodvibes/contracts';
+import { pluginSourceKind, StoppedError, type ModuleContext } from '@goodvibes/contracts';
 import { notInManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
 import { doInSteps } from '@goodvibes/sandbox';
 import {
@@ -11,7 +11,6 @@ import {
   fetchAndVerifyBundle,
   fetchCatalog,
   installInSteps,
-  isAddressForSsh,
   KNOWN_BUNDLE_TRUST_KINDS,
   listInstalledBundles,
   MAX_MANIFEST_BYTES,
@@ -408,9 +407,8 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
         if (!loc || !sha || !SHA256_HEX_RE.test(sha)) {
           throw new Error('plugins.bundles.install requires a pinned source with location and 64-hex sha256 (or a verified catalogIndex + bundleId).');
         }
-        const inferredKind: 'file' | 'url' | 'git' = p.kind ?? (p.ref || isAddressForSsh(loc) ? 'git' : /^https?:\/\//i.test(loc) ? 'url' : 'file');
         resolvedSource = {
-          kind: inferredKind,
+          kind: p.kind ?? pluginSourceKind(loc, p.ref),
           location: loc,
           sha256: sha,
           ...(p.ref !== undefined ? { ref: p.ref } : {}),

@@ -45,6 +45,10 @@ interface BegunDictation extends DictationTask {
   refused: string | undefined;
   /** The service on this computer isn't reached, so nobody has tried its microphone. */
   isServiceAway: boolean;
+  /** The service was asked who writes down. */
+  hasAsked: boolean;
+  /** In the desktop app: a service writes it down, and the program of this computer only when nothing can be recorded for it. */
+  isForService: boolean;
 }
 
 function refuse(task: BegunDictation, why: string | undefined): void {
@@ -56,6 +60,8 @@ const NOTHING_HEARD = 'No speech was heard';
 
 const isStopped = ({ stop }: DictationTask): boolean => stop.aborted;
 
+const canPageRecord = (): boolean => canRecord() && window.isSecureContext !== false && typeof navigator.mediaDevices?.getUserMedia === 'function';
+
 function sayWhy({ onNotice }: DictationTask, why: string | undefined): void {
   if (why !== undefined) onNotice(`The dictation has ended: ${why.replace(/\.$/, '')}. What was said until then is not lost.`, 'error');
 }
@@ -66,15 +72,17 @@ function sayError({ onNotice }: DictationTask, err: unknown): void {
   if (!isStepUpCancelledError(err) && text !== WRITING_STOPPED) onNotice(text, 'error');
 }
 
+const sayInstead = ({ onNotice }: DictationTask, chosen: string, by: string): void =>
+  onNotice(`${chosen} can't write this down right now, so ${by} does. The settings say why, under Voice.`, 'info');
+
 /** Some microphones need a while until the first sound comes. The function it gives back is called with that sound. */
 function sayWhatItWaitsFor(task: DictationTask): () => void {
   const waiting = setTimeout(() => { if (!isStopped(task)) task.onNotice('Waiting for the microphone of this computer', 'info'); }, 1_000);
   return () => clearTimeout(waiting);
 }
 
-/** The desktop app records, and writes down itself. */
-const withDesktop: Way = async (task) => {
-  if (!isDesktopShell()) return false;
+/** The desktop app records, and writes down with a program of its computer. */
+const byProgram: Way = async (task) => {
   const waitNoLonger = sayWhatItWaitsFor(task);
   let hasSound = false;
   const onSound = (): void => {
@@ -83,6 +91,10 @@ const withDesktop: Way = async (task) => {
     hasSound = true;
     task.onStart();
     task.onRecording();
+    const nameOfChosen = writerOf(task.client)?.nameOfChosen;
+    if (nameOfChosen === undefined) return;
+    if (task.isForService) task.onNotice(`The microphone could not be recorded for ${nameOfChosen}, so this computer writes this down.`, 'info');
+    else sayInstead(task, nameOfChosen, 'this computer');
   };
   const end = (): void => { void endDesktopSpeech().catch((err: unknown) => task.onNotice(errMsg(err), 'error')); };
   window.addEventListener('goodvibes:dictation-has-sound', onSound, { once: true });
@@ -112,6 +124,16 @@ const withDesktop: Way = async (task) => {
     sayError(task, new Error(result?.reason ?? 'The microphone could not be recorded'));
   }
   return true;
+};
+
+/** In the desktop app. A service that was chosen for writing down goes first there too, as long as one can do it. */
+const withDesktop: Way = async (task) => {
+  if (!isDesktopShell()) return false;
+  await withAnswerOfService(task);
+  if (isStopped(task)) return true;
+  const writer = writerOf(task.client);
+  task.isForService = writer?.chosen !== undefined && writer.by !== undefined && task.client?.getState().connection === 'connected' && canPageRecord();
+  return !task.isForService && byProgram(task);
 };
 
 /** Waits until the person stops it, or it has ended without that: the service tells that, and is asked now and then. Being asked, it knows that this page is still there. */
@@ -227,8 +249,9 @@ async function askWhoWrites(client: GoodVibesClient | null): Promise<void> {
 }
 
 /** Nothing is recorded yet. The ways after this one need to know it. */
-const withAnswerOfService: Way = async ({ client }) => {
-  await askWhoWrites(client);
+const withAnswerOfService: Way = async (task) => {
+  if (!task.hasAsked) await askWhoWrites(task.client);
+  task.hasAsked = true;
   return false;
 };
 
@@ -246,9 +269,7 @@ const withRecognition: Way = async (task) => {
     onSound: () => {
       task.onStart();
       task.onRecording();
-      if (writer?.nameOfChosen !== undefined && writer.by === undefined) {
-        task.onNotice(`${writer.nameOfChosen} can't write this down right now, so this browser does. The settings say why, under Voice.`, 'info');
-      }
+      if (writer?.nameOfChosen !== undefined && writer.by === undefined) sayInstead(task, writer.nameOfChosen, 'this browser');
     },
     onPhrase: task.onText,
   });
@@ -316,7 +337,7 @@ export async function dictateFrom(stream: MediaStream, client: GoodVibesClient, 
 
 const withRecorder: Way = async (task) => {
   const { client } = task;
-  if (!canRecord() || !navigator.mediaDevices?.getUserMedia || !client) {
+  if (!canPageRecord() || !client) {
     task.onEnd();
     task.onNotice(task.refused ?? 'This browser can\'t record what you say', 'error');
     return true;
@@ -335,6 +356,7 @@ const withRecorder: Way = async (task) => {
       }
       if (await withService(task)) return true;
     }
+    if (task.isForService && await byProgram(task)) return true;
     task.onEnd();
     task.onNotice(microphoneProblem(err, task.refused), 'error');
     return true;
@@ -372,6 +394,8 @@ export async function dictate(asked: DictationTask): Promise<void> {
     },
     refused: undefined,
     isServiceAway: false,
+    hasAsked: false,
+    isForService: false,
   };
   for (const way of [withDesktop, withService, withoutMicrophone, withAnswerOfService, withRecognition, withRecorder]) {
     if (await way(task)) break;

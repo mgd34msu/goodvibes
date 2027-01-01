@@ -202,6 +202,10 @@ export const PLUGIN_HOOK_STAGES = [
 ] as const;
 
 export type PluginHookStage = (typeof PLUGIN_HOOK_STAGES)[number];
+/**
+ * What a hook does besides its own work: `deny` refuses what it was called for, in a `pre-` stage. `warn` puts its
+ * `message` into the chat and the log, and `log` writes it into the log only.
+ */
 export type PluginHookAction = 'allow' | 'deny' | 'warn' | 'log';
 
 export interface PluginHookMatchPredicate {
@@ -210,7 +214,8 @@ export interface PluginHookMatchPredicate {
 
 export interface PluginHookResult {
   readonly allow?: boolean | undefined;
-  readonly decision?: 'allow' | 'deny' | undefined;
+  /** With `warn`, the `reason` stands in the chat and the log, and things go on. */
+  readonly decision?: 'allow' | 'deny' | 'warn' | undefined;
   readonly blocked?: boolean | undefined;
   readonly reason?: string | undefined;
   readonly additionalContext?: string | undefined;
@@ -226,7 +231,7 @@ export interface PluginCallbackHookDefinition {
 /**
  * Command hooks require `trusted` tier and run through contained execution + never-run checks, without network access. The
  * payload is on the command's standard input as JSON. In a `pre-` stage, a command refuses by ending with 2 or by answering
- * `{"decision":"deny","reason":"…"}`.
+ * `{"decision":"deny","reason":"…"}`. With `{"decision":"warn","reason":"…"}` it warns in the chat.
  */
 export interface PluginCommandHookDefinition {
   readonly type: 'command';

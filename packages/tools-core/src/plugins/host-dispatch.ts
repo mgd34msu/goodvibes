@@ -368,6 +368,17 @@ export async function runPluginHooks(
     if (sessionId !== undefined) ctx.callbacks.onHookWarning?.(sessionId, warning);
     else warnings.push(warning);
   };
+  /** What a hook that lets things go on warns of or writes into the log. */
+  const say = (ownerId: string, hookId: string, how: string | undefined, text: unknown): void => {
+    const said = typeof text === 'string' ? text.trim() : '';
+    if (how === 'warn') {
+      const warning = said || `Its hook "${hookId}" warns without saying why.`;
+      ctx.callbacks.log?.(ownerId, 'warn', warning);
+      warn({ id: `${ownerId}_${hookId}`, text: `${ownerId}: ${warning}` });
+    } else if (how === 'log') {
+      ctx.callbacks.log?.(ownerId, 'info', said || `Its hook "${hookId}" ran on ${stage}${target ? ` for ${target}` : ''}.`);
+    }
+  };
   let mergedUpdatedInput: Record<string, unknown> | undefined;
   const change = (pluginId: string, made: Record<string, unknown>): void => {
     const input = payload['input'] && typeof payload['input'] === 'object' ? { ...payload['input'] } : undefined;
@@ -456,6 +467,7 @@ export async function runPluginHooks(
         ...buildExtras(),
       };
     }
+    say(params.sourceId, params.hookId, params.action, params.message);
     return undefined;
   };
 
@@ -625,16 +637,16 @@ export async function runPluginHooks(
         parsedOut && (parsedOut['allow'] === false || parsedOut['decision'] === 'deny' || parsedOut['blocked'] === true),
       );
       const exitDenied = cmdRes.exitCode === 2 || (cmdRes.exitCode !== 0 && params.action === 'deny');
+      const ownReason = typeof parsedOut?.['reason'] === 'string' ? parsedOut['reason'].trim() : '';
       if (isPreStage && (jsonDenied || exitDenied)) {
         const reason =
-          (parsedOut && typeof parsedOut['reason'] === 'string' && parsedOut['reason'].trim()
-            ? parsedOut['reason'].trim()
-            : undefined)
+          ownReason
           || hookContext(cmdRes.stderr.trim())
           || params.message
           || (cmdRes.timedOut ? `A hook of ${ofWhom(params.source, params.sourceId)} took too long to answer.` : refusedWithoutReason(params.source, params.sourceId));
         return { stage, allowed: false, reason, invoked, results, ...buildExtras() };
       }
+      say(params.sourceId, params.hookId, parsedOut?.['decision'] === 'warn' ? 'warn' : params.action, ownReason || params.message);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       ctx.callbacks.log?.(params.sourceId, 'error', `Hook command "${params.hookId}" failed on ${stage}: ${msg}`);
@@ -775,6 +787,7 @@ export async function runPluginHooks(
                 : refusedWithoutReason('plugin', active.id);
             return { stage, allowed: false, reason, invoked, results, ...buildExtras() };
           }
+          if (rec['decision'] === 'warn') say(active.id, `${hook.pattern}#${hookIdx}`, 'warn', rec['reason']);
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -852,10 +865,6 @@ export async function runPluginHooks(
         continue;
       }
 
-      if (entry.type === 'warn' && entry.message) {
-        ctx.callbacks.log?.(pack.id, 'warn', entry.message);
-        warn({ id: `${pack.id}_${entry.id}`, text: `${pack.id}: ${entry.message}` });
-      }
       const entryResult = {
         id: entry.id,
         type: entry.type,
@@ -878,6 +887,8 @@ export async function runPluginHooks(
           ...buildExtras(),
         };
       }
+      const warns = entry.type === 'warn' || entry.action === 'warn';
+      say(pack.id, entry.id, warns ? 'warn' : entry.type === 'log' ? 'log' : entry.action, entry.message);
     }
   }
 

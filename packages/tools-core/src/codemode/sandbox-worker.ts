@@ -80,6 +80,8 @@ export interface CodemodeExecutionResult {
   readonly hasStoreLost?: boolean | undefined;
   /** What of the printed or returned output isn't in it. */
   readonly missingOutput?: readonly string[] | undefined;
+  /** Sentences that tell which entries were left out because of their names, of what is printed, returned, passed to a tool or stored. */
+  readonly leftOut?: readonly string[] | undefined;
   /** What failed without the script noticing, such as a call that it didn't await: the first ones, and how many there are. */
   readonly unnoticed?: { readonly said: readonly string[]; readonly count: number } | undefined;
   readonly error?: string | undefined;
@@ -124,6 +126,8 @@ const WHOLE_VALUE_LIMITS = { maxStringChars: 10 * 1024 * 1024, maxTotalChars: 20
 /** A text by itself is never longer than the memory the script may use. */
 const ANY_LENGTH = { maxStringChars: Infinity, maxTotalChars: Infinity };
 const MAX_MISSING_NOTES = 10;
+const PRINTED = 'What was printed';
+const RETURNED = 'The returned value';
 const MAX_UNNOTICED_NOTES = 10;
 const MAX_UNNOTICED_CHARS = 500;
 const MAX_CALL_NAME_CHARS = 100;
@@ -325,7 +329,14 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
   ));
 
   /** A value to save or pass on, or what makes it impossible to take all of it. */
-  const takeWhole = (handle: QuickJSHandle): { readonly value: unknown; readonly size: number; readonly missing?: string | undefined } => {
+  /** The names of the entries that were left out because of them, by where they were. */
+  const leftOut = new Map<string, Set<string>>();
+  const noteLeftOut = (where: string) => (name: string): void => {
+    const at = leftOut.has(where) || leftOut.size < MAX_MISSING_NOTES ? where : 'More that was passed on';
+    leftOut.set(at, (leftOut.get(at) ?? new Set()).add(name));
+  };
+
+  const takeWhole = (handle: QuickJSHandle, where: string): { readonly value: unknown; readonly size: number; readonly missing?: string | undefined } => {
     let missing: string | undefined;
     let size = 0;
     const value = safeDumpQuickJS(ctx, handle, {
@@ -333,6 +344,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
       intrinsics,
       checkStopped,
       onMissing: (what) => { missing ??= what; },
+      onLeftOut: noteLeftOut(where),
       onRead: (chars) => { size = chars; },
     });
     return { value, size, missing };
@@ -362,9 +374,12 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
   const missingOutput = new Set<string>();
   let missingWithoutNote = 0;
   let unnoticed: CodemodeExecutionResult['unnoticed'];
-  const output = (): Pick<CodemodeExecutionResult, 'images' | 'missingOutput' | 'unnoticed'> => {
+  const output = (): Pick<CodemodeExecutionResult, 'images' | 'missingOutput' | 'leftOut' | 'unnoticed'> => {
     const notes = [...missingOutput, ...(missingWithoutNote > 0 ? [`${missingWithoutNote} more values were not complete`] : [])];
-    return { images, ...(notes.length > 0 ? { missingOutput: notes } : {}), ...(unnoticed ? { unnoticed } : {}) };
+    const names = [...leftOut].map(([where, all]) => (
+      `${where} had entries that are left out because of their names: ${[...all].map((name) => `"${name}"`).join(', ')}.${where === PRINTED || where === RETURNED ? ' JSON.stringify shows them.' : ''}`
+    ));
+    return { images, ...(notes.length > 0 ? { missingOutput: notes } : {}), ...(names.length > 0 ? { leftOut: names } : {}), ...(unnoticed ? { unnoticed } : {}) };
   };
 
   const lookForUnnoticed = (): void => {
@@ -408,8 +423,9 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
         if (missingOutput.size < MAX_MISSING_NOTES) missingOutput.add(note);
         else missingWithoutNote += 1;
       },
+      onLeftOut: noteLeftOut(where),
     });
-  const readReturned = (handle: QuickJSHandle): unknown => readOutput(handle, 'The returned value');
+  const readReturned = (handle: QuickJSHandle): unknown => readOutput(handle, RETURNED);
 
   const withoutStore = (): Pick<CodemodeExecutionResult, 'storeUpdates' | 'hasStoreLost'> => ({
     storeUpdates: Object.create(null) as Record<string, unknown>,
@@ -712,7 +728,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         if (hostCallbacksLocked || checkStopped()) return;
         if (level !== 'log') printed.print(`[${level}] `);
         for (const [i, arg] of args.entries()) {
-          const value = readOutput(arg, 'What was printed');
+          const value = readOutput(arg, PRINTED);
           if (checkStopped()) break;
           if (i > 0) printed.print(' ');
           printed.print(typeof value === 'string' ? value : (JSON.stringify(value) ?? 'undefined'));
@@ -736,7 +752,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
 
     const textFn = ctx.newFunction('text', (valHandle = ctx.undefined) => {
       if (hostCallbacksLocked || checkStopped()) return;
-      const value = readOutput(valHandle, 'What was printed');
+      const value = readOutput(valHandle, PRINTED);
       if (checkStopped()) return;
       printed.print(typeof value === 'string' ? value : (JSON.stringify(value, null, 2) ?? 'undefined'));
       printed.print('\n');
@@ -818,7 +834,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       if (storeWrites >= CODEMODE_MAX_STORE_WRITES) {
         return returnSafeError(`store write cap exceeded (${CODEMODE_MAX_STORE_WRITES})`);
       }
-      const { value: val, missing } = valHandle ? takeWhole(valHandle) : { value: undefined };
+      const { value: val, missing } = valHandle ? takeWhole(valHandle, 'What was stored') : { value: undefined };
       if (hostCallbacksLocked || checkStopped() || timedOut || aborted || hostOom) {
         return returnSafeError('codemode execution interrupted');
       }
@@ -972,7 +988,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       if (name === 'codemode') {
         return rejectDeferredImmediate('Recursive codemode invocation is forbidden.');
       }
-      const { value: rawArgs, size: argsChars, missing } = argsHandle ? takeWhole(argsHandle) : { value: {}, size: 0 };
+      const { value: rawArgs, size: argsChars, missing } = argsHandle ? takeWhole(argsHandle, `What was passed to ${firstChars(name, MAX_CALL_NAME_CHARS)}`) : { value: {}, size: 0 };
       if (hostCallbacksLocked || disposed || checkStopped() || timedOut || aborted || hostOom) {
         return rejectDeferredImmediate('codemode execution stopped');
       }

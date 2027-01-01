@@ -647,6 +647,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       }
 
       const notes = (result.missingOutput ?? []).map((what) => `[Not all of the output is here: ${what}.]`);
+      notes.push(...(result.leftOut ?? []).map((what) => `[${what}]`));
       const { said: failures, count: failed } = result.unnoticed ?? { said: [], count: 0 };
       notes.push(...failures.map((what) => `[This failed without the script noticing, as nothing awaited it: ${what}]`));
       if (failed > failures.length) notes.push(`[${failed - failures.length} more failed in the same way.]`);

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { findBrowserProfiles, type BrowserProfile } from '@goodvibes/browser-history';
-import { notEntered, SignInNeededError } from '@goodvibes/contracts';
+import { firstChars, notEntered, SignInNeededError } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker } from '@goodvibes/policy';
 import {
@@ -82,7 +82,9 @@ import type {
 } from './url-guard.ts';
 import {
   assertSafeBrowserUrl,
+  PageUnreachedError,
   parsePinnedHttpsOrigin,
+  UNREACHED_PAGE,
 } from './url-guard.ts';
 
 /** So many pages stay open however little memory is free. */
@@ -224,6 +226,11 @@ export class BrowserController {
     pageId: string,
     sessionId?: string,
   ): Promise<{ readonly safe: URL; readonly cleanUrl: string; readonly markedUrl: string }> {
+    const cdp = rawHref.startsWith(UNREACHED_PAGE) ? this.cdpClients.get(pageId) : undefined;
+    if (cdp) {
+      const unreached = (await this.getAuthoritativeFrameInfo(cdp)).frameTree?.frame?.unreachableUrl;
+      if (typeof unreached === 'string' && unreached) throw new PageUnreachedError(firstChars(this.scrubForPage(unreached, pageId, sessionId), 300));
+    }
     let rawHasUserinfo = false;
     let urlForValidation = rawHref;
     try {

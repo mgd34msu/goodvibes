@@ -561,7 +561,7 @@ async function startPinningBrowserProxy(dnsLookupFn?: DnsLookupFn): Promise<Pinn
             openSockets,
           });
         } catch {
-          sendPlainError(502, 'Upstream connection failed');
+          sendPlainError(502, `${dest.url.host} could not be reached.`);
           return;
         }
         if (clientClosed || res.destroyed || req.destroyed) {
@@ -596,7 +596,7 @@ async function startPinningBrowserProxy(dnsLookupFn?: DnsLookupFn): Promise<Pinn
         );
         upstreamReq = upstream;
         upstream.on('error', () => {
-          sendPlainError(502, 'Upstream connection failed');
+          sendPlainError(502, `The connection to ${dest.url.host} broke off before it had answered.`);
           teardownUpstream();
         });
         void handOn(req, upstream).catch(teardownUpstream);

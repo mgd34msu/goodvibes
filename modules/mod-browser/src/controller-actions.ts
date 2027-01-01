@@ -291,7 +291,7 @@ export async function snapshotControlsInternalImpl(
         pageId,
         sessionId: host.resolveSnapshotSessionId(pageId, livePage.sessionId),
         url: resolvedLive ? resolvedLive.markedUrl : storedUrlOf(livePage),
-        title: parsed.title || livePage.title,
+        title: parsed.title || (resolvedLive && resolvedLive.cleanUrl !== livePage.url ? '' : livePage.title),
         textExcerpt: isContained && !allowInternalContainedText ? '[REDACTED_LIVE_SECRET_PAGE]' : pageText,
         rawControls: found.map(({ control }) => control),
         refs,

@@ -18,6 +18,7 @@ import {
   type BrowserState,
 } from '@goodvibes/contracts/browser-view';
 import type { BrowserControllerHost } from './controller-host.ts';
+import { describeBlockedConnections } from './live-connections.ts';
 import type { FilesForPages } from './page-uploads.ts';
 import type { PageWindows } from './page-windows.ts';
 import type { Pace, PageSize } from './page-screencast.ts';
@@ -366,6 +367,11 @@ export class BrowserViews {
     this.changed();
   }
 
+  /** Something is new about it that stands beside its picture. */
+  noted(pageId: string): void {
+    for (const each of this.windows.values()) if (each.pageId === pageId) each.wake?.();
+  }
+
   closed(page: BrowserPageSession, openedBy: string | undefined): void {
     const { pageId, sessionId: chat = '' } = page;
     this.pageWindows.closed(pageId);
@@ -541,6 +547,7 @@ export class BrowserViews {
     const watched = pageId === undefined ? undefined : this.watched.get(pageId);
     const who: BrowserControl['who'] = !use?.taken ? 'agent' : use.taken.by.has(viewId) ? 'here' : 'elsewhere';
     const isUsed = who === 'here';
+    const notes = pageId === undefined ? [] : describeBlockedConnections(host, pageId);
     return {
       tabs: this.pagesOf(chat).map((page) => ({
         pageId: page.pageId,
@@ -555,6 +562,7 @@ export class BrowserViews {
       isLoading: watched?.isLoading ?? false,
       control: { who, since: use?.taken?.since, ...(use && use.waiting.size > 0 ? { isAgentWaiting: true } : {}) },
       asks: use?.asks?.text,
+      ...(notes.length > 0 ? { notes } : {}),
       box: watched?.box,
       choice: isUsed ? watched?.choice : undefined,
       files: isUsed ? watched?.files?.asked : undefined,

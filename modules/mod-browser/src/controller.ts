@@ -15,7 +15,7 @@ import {
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
 import { BrowserViews, UserHasBrowserError } from './browser-views.ts';
-import { ANSWER_LIMIT_MS, type CdpSessionClient } from './cdp-client.ts';
+import { ANSWER_LIMIT_MS, isMethodMissing, type CdpSessionClient } from './cdp-client.ts';
 import {
   ManagedChromiumManager,
   type ManagedChromiumOptions,
@@ -37,6 +37,7 @@ import { readCheckoutFrames, type CheckoutFrames } from './checkout-frames.ts';
 import type { BrowserControllerHost, CdpTargetEntry, FrameAddress, PageReading, PlacedFrame } from './controller-host.ts';
 import { FilesForPages } from './page-uploads.ts';
 import { findFrameNode, framesWithCardFields, type FrameTreeNode } from './frames.ts';
+import { describeBlockedConnections } from './live-connections.ts';
 import { HELD_CHECK_MS, isHeld, PageHeldError, unlessHeld } from './page-hold-guard.ts';
 import type { ActionReport, OpenedTabs, OpenedTabsReport } from './opened-tabs.ts';
 import { PageBoxOpenError, type PageBox } from './page-dialog.ts';
@@ -107,6 +108,7 @@ export class BrowserController {
   private readonly pageTrails = new Map<string, PageTrail>();
   private readonly pageTexts = new Map<string, string>();
   private readonly openedTabs = new Map<string, OpenedTabs>();
+  private readonly blockedConnections: BrowserControllerHost['blockedConnections'] = new Map();
   /** By the purchases that the buyer's bank checks. */
   private readonly bankChecks = new Map<string, BankCheckPages>();
   private readonly inFlightCdpOpens = new Set<CdpSessionClient>();
@@ -127,7 +129,6 @@ export class BrowserController {
   private readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   private readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   private readonly dnsLookupFn?: DnsLookupFn | undefined;
-  private readonly allowPageWebSockets: boolean;
   private readonly startBrowserWhenNeeded: boolean;
   private readonly historyFolder?: string | undefined;
   private browserStartFailure: { readonly reason: string; readonly at: number } | null = null;
@@ -147,7 +148,6 @@ export class BrowserController {
       readonly cardFieldGuard?: CardFieldGuard | undefined;
       readonly chromiumManager?: ManagedChromiumManager | undefined;
       readonly dnsLookupFn?: DnsLookupFn | undefined;
-      readonly allowPageWebSockets?: boolean | undefined;
       readonly isNeverRun?: ((command: string) => boolean) | undefined;
       /** Start the managed Chromium, with a profile of its own, when a page is opened and no browser is there yet. */
       readonly startBrowserWhenNeeded?: boolean | undefined;
@@ -168,7 +168,6 @@ export class BrowserController {
     this.judgmentPort = options?.judgmentPort;
     this.runsWithoutAsking = options?.runsWithoutAsking;
     this.dnsLookupFn = options?.dnsLookupFn;
-    this.allowPageWebSockets = Boolean(options?.allowPageWebSockets);
     this.guard = options?.cardFieldGuard ?? new DefaultCardFieldGuard();
     this.chromiumManager = options?.chromiumManager ?? new ManagedChromiumManager({
       fetchImpl: this.fetchImpl as typeof fetch,
@@ -256,14 +255,6 @@ export class BrowserController {
     return rawMap.get(match.ref) ?? selector;
   }
 
-  private static isCdpMethodNotFoundError(err: unknown): boolean {
-    if (!err || typeof err !== 'object') return false;
-    const cdpCode = (err as { cdpCode?: unknown }).cdpCode;
-    if (cdpCode === -32601) return true;
-    const msg = err instanceof Error ? err.message : String(err);
-    return /wasn't found|method not found|not implemented|unknown method/i.test(msg);
-  }
-
   /**
    * Query Chromium's authoritative browser/frame tree URL (`Page.getFrameTree`, with `Target.getTargetInfo` fallback
    * ONLY for endpoints that do not implement `Page.getFrameTree`).
@@ -307,7 +298,7 @@ export class BrowserController {
       }
     } catch (err) {
       if (err instanceof PageBoxOpenError) throw err;
-      if (frameTreeSupported || !BrowserController.isCdpMethodNotFoundError(err)) {
+      if (frameTreeSupported || !isMethodMissing(err)) {
         throw new Error(
           `Failed to query authoritative frame tree (Page.getFrameTree): ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -362,7 +353,7 @@ export class BrowserController {
         );
       } catch (err) {
         if (err instanceof PageBoxOpenError) throw err;
-        if (requireIsolation || !BrowserController.isCdpMethodNotFoundError(err)) {
+        if (requireIsolation || !isMethodMissing(err)) {
           throw new Error(
             `Failed to create isolated V8 world for trusted DOM evaluation: ${err instanceof Error ? err.message : String(err)}`,
           );
@@ -718,6 +709,7 @@ export class BrowserController {
       pageTrails: this.pageTrails,
       pageTexts: this.pageTexts,
       openedTabs: this.openedTabs,
+      blockedConnections: this.blockedConnections,
       inFlightCdpOpens: this.inFlightCdpOpens,
       rebindingBlockedHosts: this.rebindingBlockedHosts,
       controlSnapshots: this.controlSnapshots,
@@ -731,7 +723,6 @@ export class BrowserController {
       judgmentPort: this.judgmentPort,
       runsWithoutAsking: this.runsWithoutAsking,
       dnsLookupFn: this.dnsLookupFn,
-      allowPageWebSockets: this.allowPageWebSockets,
       getClearGen: () => this.clearGen,
       incrementClearGen: () => {
         this.clearGen += 1;
@@ -771,6 +762,7 @@ export class BrowserController {
       releaseAllChildTargetOwners: (ownerToken, childTargetIds, excludePrimaryTargetId) =>
         this.releaseAllChildTargetOwners(ownerToken, childTargetIds, excludePrimaryTargetId),
       storePage: (page) => this.storePage(page),
+      pageNoted: (pageId) => this.views.noted(pageId),
       pageClosed: (page, openedBy) => this.views.closed(page, openedBy),
       hasOwnWindows: () => this.hasOwnWindows(),
       densityOf: (pageId) => this.views.densityOf(pageId),
@@ -1047,6 +1039,11 @@ export class BrowserController {
   /** The tabs this page opened since the last call. Each is a page of the same session, with the same checks. */
   async takeOpenedTabs(pageId: string, stop?: AbortSignal): Promise<OpenedTabsReport> {
     return this.openedTabs.get(pageId)?.take((id) => this.pages.has(id), stop) ?? {};
+  }
+
+  /** What the agent is told of the page besides its content, as sentences. */
+  notesOf(pageId: string, readerSessionId?: string): readonly string[] {
+    return describeBlockedConnections(this.getHost(), pageId, readerSessionId);
   }
 
   async remediateFailure(

@@ -90,6 +90,8 @@ export interface BrowserControllerHost {
   readonly pageTexts: Map<string, string>;
   /** For each page, the tabs it opened that have not been reported yet. */
   readonly openedTabs: Map<string, OpenedTabs>;
+  /** For each page, the live connections (WebSockets) it may not have, by address, with the reason. */
+  readonly blockedConnections: Map<string, ReadonlyMap<string, string>>;
   readonly inFlightCdpOpens: Set<CdpSessionClient>;
   readonly rebindingBlockedHosts: Set<string>;
   readonly controlSnapshots: Map<string, BrowserPageControlSnapshot>;
@@ -103,7 +105,6 @@ export interface BrowserControllerHost {
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
-  readonly allowPageWebSockets: boolean;
   /** The Stop of the call that this does something on a page for. No step of it begins after the Stop, and none is waited for. */
   readonly stop?: AbortSignal | undefined;
 
@@ -188,6 +189,8 @@ export interface BrowserControllerHost {
     excludePrimaryTargetId?: string,
   ): string[];
   storePage(page: BrowserPageSession): void;
+  /** Something is new about a page that the windows onto it show beside it. */
+  pageNoted(pageId: string): void;
   /** A page is closed. `openedBy` is the page that had opened its tab. */
   pageClosed(page: BrowserPageSession, openedBy: string | undefined): void;
   /** The browser is the service's own and runs without a window that a person could see. */

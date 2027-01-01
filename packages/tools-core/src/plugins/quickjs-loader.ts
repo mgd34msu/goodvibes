@@ -655,14 +655,14 @@ export async function loadLimitedPluginInSandbox(
       id,
       surface,
       webhookPath,
-      handleWebhook: async (body, headers) => {
+      handleWebhook: async (body, headers, query = {}) => {
         if (unregistered) {
           throw new Error(`Channel plugin "${id}" has been unregistered`);
         }
         if (Buffer.byteLength(body, 'utf8') > MAX_CHANNEL_WEBHOOK_BODY_BYTES) {
           throw new Error(`Channel webhook body exceeded ${MAX_CHANNEL_WEBHOOK_BODY_BYTES} byte limit`);
         }
-        return vm.callVmFunction(retained, [body, headers]);
+        return vm.callVmFunction(retained, [body, headers, query]);
       },
       ...(retainedSend
         ? {

@@ -1534,14 +1534,14 @@ export async function performPluginReload(
               id: channel.id,
               surface: channel.surface,
               webhookPath: channel.webhookPath,
-              handleWebhook: async (body, headers) => {
+              handleWebhook: async (body, headers, query) => {
                 if (unloadState.unloaded) {
                   throw new Error(`Plugin "${manifest.id}" is unloaded.`);
                 }
                 guard.enforce('runtime', 'register.channel');
                 guard.enforce('channels', channel.id);
                 guard.enforce('channels', channel.surface);
-                return channel.handleWebhook(body, headers);
+                return channel.handleWebhook(body, headers, query);
               },
               ...(channel.send
                 ? {

@@ -271,7 +271,7 @@ export interface PluginRuntimeChannelRegistration {
   readonly id: string;
   readonly surface: string;
   readonly webhookPath: string;
-  handleWebhook(body: string, headers: Record<string, string>): Promise<unknown>;
+  handleWebhook(body: string, headers: Record<string, string>, query?: Record<string, string>): Promise<unknown>;
   send?(message: unknown): Promise<unknown>;
 }
 

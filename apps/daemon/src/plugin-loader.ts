@@ -2209,11 +2209,12 @@ export class DaemonPluginHost {
     return undefined;
   }
 
-  /** Invoke a plugin channel's `handleWebhook(body, headers)` by channel id or webhookPath. */
+  /** Invoke a plugin channel's `handleWebhook(body, headers, query)` by channel id or webhookPath. */
   async invokeChannelWebhook(
     channelIdOrPath: string,
     body: string,
     headers: Record<string, string> = {},
+    query: Record<string, string> = {},
     ctx?: {
       readonly sessionId?: string | undefined;
       readonly projectId?: string | undefined;
@@ -2262,7 +2263,7 @@ export class DaemonPluginHost {
     }
     const safeHeaders = sanitizePluginChannelWebhookHeaders(headers);
     const scopedWorkspaceRoot = this.resolveWorkspaceRootFromTrustedHint(ctx);
-    const result = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () => found.handleWebhook(body, safeHeaders));
+    const result = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () => found.handleWebhook(body, safeHeaders, query));
     return {
       pluginId: found.pluginId,
       id: found.id,

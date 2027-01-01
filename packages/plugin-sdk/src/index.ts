@@ -337,7 +337,14 @@ export interface PluginChannelPluginSpec {
   readonly surface: string;
   /** Must start with `/api/plugins/channels/`. */
   readonly webhookPath: string;
-  handleWebhook(body: string, headers: Readonly<Record<string, string>>): unknown | Promise<unknown>;
+  /**
+   * Called for a `POST`, `PUT` or `GET` at `webhookPath`; what it returns goes back in `result` of a JSON answer.
+   * - `headers`: with small letters, and without those that may hold a key of GoodVibes: `authorization`, `proxy-authorization`,
+   *   `x-forwarded-authorization`, `x-api-key`, `x-auth-token`, `cookie`, `set-cookie`, `sec-websocket-protocol`, and all that
+   *   begin with `x-goodvibes-` or `cf-access-`. Have the sender put its key in another header.
+   * - `query`: what stands behind the `?` in the address. A name that is there more than once has all its values, with `, ` between them.
+   */
+  handleWebhook(body: string, headers: Readonly<Record<string, string>>, query: Readonly<Record<string, string>>): unknown | Promise<unknown>;
   send?(message: unknown): unknown | Promise<unknown>;
 }
 

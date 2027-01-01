@@ -1738,7 +1738,7 @@ export async function compactStructured(
   const toolLines: string[] = [];
   let toolChars = 0;
   const maxToolChars = Math.min(budgets.toolResultsBudget * 4, Math.floor(summaryBudgetCapChars * 0.25));
-  for (const m of toolCandidates.slice(-16)) {
+  for (const m of toolCandidates.slice(-16).reverse()) {
     const clean = m.content.trim();
     if (!clean) continue;
     let keep = true;
@@ -1764,6 +1764,7 @@ export async function compactStructured(
     toolLines.push(entry);
     toolChars += entry.length;
   }
+  toolLines.reverse();
   if (toolLines.length > 0) {
     sections.push(`## Key Tool Results\n${toolLines.join('\n')}`);
     included.push('tool-results');
@@ -1777,7 +1778,7 @@ export async function compactStructured(
     const problemCandidates = said.filter(
       (m) => (m.role === 'assistant' || m.role === 'tool') && /\b(?:fix(?:ed)?|resolv(?:ed)?|root cause|error|bug|fail(?:ed)?)\b/i.test(m.content),
     );
-    for (const m of problemCandidates.slice(-6)) {
+    for (const m of problemCandidates.slice(-6).reverse()) {
       if (callsUsed >= 24) break;
       const clean = stripReinjectedInstructions(m.content).trim();
       if (!clean || clean.length >= 4_000) continue;
@@ -1802,6 +1803,7 @@ export async function compactStructured(
         // Skip on judgment unavailability
       }
     }
+    resolvedLines.reverse();
     if (resolvedLines.length > 0) {
       sections.push(`## Resolved Problems\n${resolvedLines.join('\n')}`);
       included.push('resolved-problems');
@@ -1813,7 +1815,7 @@ export async function compactStructured(
     const depCandidates = convCandidates.filter(
       (m) => /\b(?:actually|instead|scratch|alias|rename|correction|never|must|do not)\b/i.test(m.content),
     );
-    for (const m of depCandidates.slice(-6)) {
+    for (const m of depCandidates.slice(-6).reverse()) {
       if (callsUsed >= 24) break;
       const clean = stripReinjectedInstructions(m.content).trim();
       if (!clean || clean.length >= 4_000) continue;
@@ -1838,6 +1840,7 @@ export async function compactStructured(
         // Skip on judgment unavailability
       }
     }
+    depLines.reverse();
     if (depLines.length > 0) {
       sections.push(`## Evidence Dependencies\n${depLines.join('\n')}`);
       included.push('evidence-dependencies');

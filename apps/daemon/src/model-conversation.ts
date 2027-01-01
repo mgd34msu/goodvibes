@@ -408,10 +408,12 @@ function fromReply(sink: EventSink, reply: MessageRecord, keptCalls: ReadonlySet
   return said;
 }
 
-/** How the agent goes on with a script that a restart cut off, when the reply didn't go on by itself and told it that. */
-function howScriptGoesOn(sink: EventSink, { sessionId, isCutOff, updatedAt }: MessageRecord, call: ToolActivitySummary): string[] {
+/** How the agent goes on with a script that a restart cut off, unless the reply went on by itself or `result` says it. */
+function howScriptGoesOn(sink: EventSink, { sessionId, isCutOff, updatedAt }: MessageRecord, call: ToolActivitySummary, result: string): string[] {
   if (call.toolName !== 'codemode' || !(call.isCutOff ?? isCutOff)) return [];
-  return sink.cutOffCodemodeRuns(sessionId, call.startedAt, call.finishedAt ?? updatedAt).map(({ id, code }) => `${goOnWithRun(id)}\n\n${code}`);
+  return sink.cutOffCodemodeRuns(sessionId, call.startedAt, call.finishedAt ?? updatedAt)
+    .filter(({ id }) => !result.includes(id))
+    .map(({ id, code }) => `${goOnWithRun(id)}\n\n${code}`);
 }
 
 function resultOf(sink: EventSink, reply: MessageRecord, call: ToolActivitySummary): ConversationMessage {
@@ -430,7 +432,7 @@ function resultOf(sink: EventSink, reply: MessageRecord, call: ToolActivitySumma
     content: [
       call.label ? `[${call.label}]` : '',
       result === call.label ? '' : result,
-      ...(failed ? howScriptGoesOn(sink, reply, call) : []),
+      ...(failed ? howScriptGoesOn(sink, reply, call, result) : []),
       droppedCount > 0 ? '[Not every picture or PDF of this result is here: they are too many or too large.]' : '',
     ].filter(Boolean).join('\n'),
     ...(images.length > 0 ? { images } : {}),

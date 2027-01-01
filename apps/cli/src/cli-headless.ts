@@ -884,11 +884,19 @@ export async function executeHeadlessRun(
         if (!wanted) return;
         errOut(`Warning: ${sanitizeDisplayText(message)} Answer approval ${sanitizeDisplayText(approvalId)} with ${wanted} or "approved": false.\n`);
         if (stdinClosed) {
-          resolveApprovalNow(approvalId, false, 'once', 'No answer came: the input of the run ended');
+          refuseUnanswered(approvalId);
         } else {
           pendingApprovalIds.add(approvalId);
         }
       });
+    };
+    const refuseUnanswered = (approvalId: string): void =>
+      resolveApprovalNow(approvalId, false, 'once', 'No answer came: the input of the run ended', undefined, true);
+
+    /** What the run was not allowed to do, by the card that asked for it. A card that went away with its agent was not answered, so it has no scope. */
+    const refused = new Map<string, { readonly tool: string; readonly summary: string; readonly reason?: string }>();
+    const noteRefusal = ({ id, toolName, summary, status, scope, decisionReason }: ApprovalRecord): void => {
+      if (status === 'denied' && scope !== undefined) refused.set(id, { tool: toolName, summary, ...(decisionReason ? { reason: decisionReason } : {}) });
     };
 
     /** Whether to buy is for the user alone to answer, wherever they see the card, and the run waits for it. */
@@ -994,7 +1002,7 @@ export async function executeHeadlessRun(
           stdinClosed = true;
           for (const approvalId of [...pendingApprovalIds]) {
             if (purchaseApprovalIds.has(approvalId)) continue;
-            resolveApprovalNow(approvalId, false, 'once', 'No answer came: the input of the run ended');
+            refuseUnanswered(approvalId);
           }
         });
       }
@@ -1146,6 +1154,7 @@ export async function executeHeadlessRun(
 
     const emitFinalFrame = (payload: Record<string, unknown>): void => {
       const aggregateUsage = getAggregateUsage();
+      if (refused.size > 0) payload = { ...payload, refused: [...refused.values()] };
       if (parsed.output === 'json') {
         out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ...payload, ...(aggregateUsage ? { usage: aggregateUsage } : {}) })}\n`);
       } else if (parsed.output === 'stream-json') {
@@ -1311,6 +1320,7 @@ export async function executeHeadlessRun(
 
       if (env.event.type === 'approval.resolved') {
         pendingApprovalIds.delete(env.event.approval.id);
+        noteRefusal(env.event.approval);
       } else if (env.event.type === 'approval.requested') {
         // In interactive stdin mode under stream-json, use preloaded/live stdin NDJSON responses or fail-closed on EOF
         if (parsed.answerPermissions === 'stdin' && parsed.output === 'stream-json') {
@@ -1328,7 +1338,7 @@ export async function executeHeadlessRun(
           }
           if (env.event.approval.toolName === PURCHASE_TOOL) purchaseApprovalIds.add(approvalId);
           else if (stdinClosed) {
-            resolveApprovalNow(approvalId, false, 'once', 'No answer came: the input of the run ended');
+            refuseUnanswered(approvalId);
             return;
           }
           pendingApprovalIds.add(approvalId);
@@ -1412,6 +1422,7 @@ export async function executeHeadlessRun(
     const handleChildApprovalEvent = (env: EventEnvelope): void => {
       if (env.event.type === 'approval.resolved') {
         pendingApprovalIds.delete(env.event.approval.id);
+        noteRefusal(env.event.approval);
         return;
       }
       if (env.event.type !== 'approval.requested') return;
@@ -1433,7 +1444,7 @@ export async function executeHeadlessRun(
         }
         if (env.event.approval.toolName === PURCHASE_TOOL) purchaseApprovalIds.add(approvalId);
         else if (stdinClosed) {
-          resolveApprovalNow(approvalId, false, 'once', 'No answer came: the input of the run ended');
+          refuseUnanswered(approvalId);
           return;
         }
         pendingApprovalIds.add(approvalId);
@@ -1458,15 +1469,20 @@ export async function executeHeadlessRun(
         finish(exitCodeForStopReason(stopReason));
         return;
       }
+      const stopReason = refused.size > 0 ? 'action_refused' : 'completed';
       if (parsed.output === 'json' || parsed.output === 'stream-json') {
-        emitFinalFrame({ ok: true, stopReason: 'completed', sessionId, content });
+        const error = refused.size === 1 ? 'The agent was not allowed to do one thing' : `The agent was not allowed to do ${refused.size} things`;
+        emitFinalFrame({ ok: refused.size === 0, stopReason, sessionId, content, ...(refused.size > 0 ? { error } : {}) });
       } else if (parsed.output === 'text') {
         if (!emittedTextDelta && content) {
           out(stdoutIsTty ? stripAllAnsi(content) : content);
         }
         out('\n');
+        for (const { summary, reason } of refused.values()) {
+          errOut(`Not allowed: ${sanitizeDisplayText(summary)}${reason ? `. ${sanitizeDisplayText(reason)}` : ''}\n`);
+        }
       }
-      finish(0);
+      finish(exitCodeForStopReason(stopReason));
     };
 
     /** An agent has ended its reply. `what` says why it did not finish it. */

@@ -21,6 +21,7 @@ export type HeadlessStopReason =
   | 'native-associated'
   | 'native-cancelled'
   | 'empty_response'
+  | 'action_refused'
   | 'preflight_failed'
   | 'context_overflow'
   | 'unexpected_error'

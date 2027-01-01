@@ -4,8 +4,8 @@ Every GoodVibes binary (`goodvibes`, `goodvibes-daemon`) uses one consistent exi
 
 | Exit Code | Meaning |
 | --- | --- |
-| `0` | Success (command or turn completed cleanly) |
-| `1` | Runtime, daemon, provider, policy denial, or turn failure, and a command of `goodvibes ssh exec` that failed (its own exit code is said at the end) |
+| `0` | Success (command or turn completed cleanly, with everything allowed that the agent asked for) |
+| `1` | Runtime, daemon, provider, or turn failure, a `goodvibes run` whose agent asked for something and was refused (also when the reply was written to its end; `refused` lists what, or the error output without `--json`), and a command of `goodvibes ssh exec` that failed (its own exit code is said at the end) |
 | `2` | Invalid CLI usage, unknown flag, conflicting flags, bad duration/number, missing prompt, or unknown session |
 | `3` | Unsettled turn (daemon disconnected before final settlement), a connection lost while waiting for the end of something, a device removed while watching (`ps --watch` only says that a connection is lost, and goes on when it is back), `--max-budget-usd` spend budget exceeded, or `goodvibes service status` when GoodVibes is not running |
 | `124` | Turn or wait operation exceeded `--timeout <duration>` deadline |

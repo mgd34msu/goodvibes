@@ -305,6 +305,8 @@ interface OwnerOutcome {
   readonly answered?: true | undefined;
   /** The answer was there before the card, so nobody has looked at this call. */
   readonly inAdvance?: boolean | undefined;
+  /** Why a call was refused that nobody has looked at. */
+  readonly whyRefused?: string | undefined;
   readonly scope: ApprovalScope;
   readonly ownerApproval?: OwnerApproval | undefined;
   readonly allowNetworkOnce?: boolean | undefined;
@@ -2689,8 +2691,8 @@ export class SessionEngine {
       scope: outcome.scope,
       reason: outcome.approved
         ? (grantedNetworkOnce ? 'Approved once with network by owner.' : 'Approved by owner.')
-        : outcome.answered ? 'The user denied this.' : OVER_BEFORE_ANSWER,
-      ...(!outcome.approved && outcome.answered ? { deniedByUser: true } : {}),
+        : outcome.whyRefused ?? (outcome.answered ? 'The user denied this.' : OVER_BEFORE_ANSWER),
+      ...(!outcome.approved && outcome.answered && outcome.whyRefused === undefined ? { deniedByUser: true } : {}),
       ...(outcome.approved && !outcome.inAdvance && isCallOnCard ? { confirmedByUser: true } : {}),
       ...hookExtras,
       ...(grantedNetworkOnce
@@ -2777,6 +2779,7 @@ export class SessionEngine {
       allowed: outcome.approved,
       ...(outcome.answered ? { answered: true } : {}),
       scope: outcome.scope,
+      ...(outcome.whyRefused !== undefined ? { reason: outcome.whyRefused } : {}),
       ...(outcome.answers !== undefined ? { answers: outcome.answers } : {}),
     };
   }
@@ -2923,7 +2926,8 @@ export class SessionEngine {
       resolvedAt: Date.now(),
     };
     this.sink.commit([{ event: { type: 'approval.resolved', approval: resolved }, sessionId: existing.sessionId }]);
-    if (pending?.keep) {
+    // An answer that was there before the card says nothing about this call.
+    if (pending?.keep && !options?.inAdvance) {
       try {
         this.approvalTruthCallback?.({
           decisionId: pending.decisionId,
@@ -2937,6 +2941,7 @@ export class SessionEngine {
       approved: effectiveApproved,
       ...(sessionClosed ? {} : { answered: true }),
       ...(options?.inAdvance ? { inAdvance: true } : {}),
+      ...(options?.inAdvance && !effectiveApproved ? { whyRefused: options.reason ?? 'Nobody was asked about this.' } : {}),
       scope: effectiveScope,
       ...(ownerApproval !== undefined ? { ownerApproval } : {}),
       ...(allowNetworkOnce ? { allowNetworkOnce: true } : {}),

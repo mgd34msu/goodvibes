@@ -206,7 +206,7 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
           </Field>
           <Field
             label="Email addresses that get in"
-            help={`Several with a comma between them. Cloudflare sends a code there before it opens the page. ${configured.tunnel ? 'Left empty, nothing changes.' : 'Without an address nobody can open it in a browser.'}`}
+            help={`Several with a comma between them. Cloudflare sends a code there before it opens the page. ${configured.tunnel ? 'What you enter takes the place of the earlier ones. Left empty, those stay.' : 'Without an address nobody can open it in a browser.'}`}
           >
             <input {...AS_TYPED} className="gv-input" placeholder="me@example.com" value={form.emails} onChange={(event) => type({ emails: event.target.value })} />
           </Field>

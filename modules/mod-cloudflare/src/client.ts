@@ -1406,6 +1406,22 @@ export class CloudflareApiClient {
     await this.request(`/accounts/${accId}/access/apps/${aId}`, { method: 'PUT', body: { ...writableAppFields(app), policies } });
   }
 
+  async isReusable(accountId: string, policy: Pick<CloudflareAccessPolicyRecord, 'id' | 'reusable'>): Promise<boolean> {
+    return this.isReusablePolicy(assertCloudflareSlug(accountId, 'accountId'), assertCloudflareSlug(policy.id, 'policyId'), policy);
+  }
+
+  /** Has an app use these reusable policies as well, each at its place among the others. */
+  async addReusablePolicies(
+    accountId: string,
+    appId: string,
+    added: readonly Pick<CloudflareAccessPolicyRecord, 'id' | 'precedence'>[],
+  ): Promise<void> {
+    await this.changePoliciesOfApp(assertCloudflareSlug(accountId, 'accountId'), assertCloudflareSlug(appId, 'appId'), (policies) => [
+      ...policies,
+      ...added.filter(({ id }) => !policies.some((p) => p.id === id)).map(({ id, precedence }) => ({ id, reusable: true, ...(precedence !== undefined ? { precedence } : {}) })),
+    ]);
+  }
+
   /** One policy with all of its settings, unmasked: only for changing it and sending it back, never to show or log. */
   async readAccessPolicy(accountId: string, appId: string, policyId: string): Promise<CloudflareAccessPolicyRecord> {
     const accId = assertCloudflareSlug(accountId, 'accountId');

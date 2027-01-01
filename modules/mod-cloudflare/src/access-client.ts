@@ -395,6 +395,32 @@ const makeAccessPolicy = async (
     find: async () => onlyNew(await client.listAccessPolicies(accountId, appId), before, input.name),
   });
 
+export interface CloudflareEarlierAccessApp {
+  readonly app: CloudflareAccessAppRecord;
+  /** With all of their settings (`readAccessPolicies`). */
+  readonly policies: readonly CloudflareAccessPolicyRecord[];
+}
+
+/**
+ * `wanted` and the policies of the app before it, in the order those had: whom an earlier one keeps out, a later one must
+ * not let in. One of `wanted` counts in place of an earlier one of its name.
+ */
+function withEarlierPolicies(
+  wanted: readonly CloudflareAccessPolicyInput[],
+  earlier: readonly CloudflareAccessPolicyRecord[],
+  isDropped: (policy: CloudflareAccessPolicyRecord) => boolean,
+): readonly (CloudflareAccessPolicyInput | CloudflareAccessPolicyRecord)[] {
+  const nameOf = ({ name }: CloudflareAccessPolicyInput): string => name.trim().toLowerCase();
+  const names = new Set(wanted.map(nameOf));
+  const inOrder = new Set<CloudflareAccessPolicyInput | CloudflareAccessPolicyRecord>();
+  for (const policy of [...earlier].sort((a, b) => (a.precedence ?? 0) - (b.precedence ?? 0))) {
+    const instead = names.has(nameOf(policy)) ? wanted.find((one) => nameOf(one) === nameOf(policy)) : policy;
+    if (instead && !(instead === policy && isDropped(policy))) inOrder.add(instead);
+  }
+  for (const policy of wanted) inOrder.add(policy);
+  return [...inOrder].map((policy, at) => ({ ...policy, precedence: at + 1 }));
+}
+
 export class CloudflareAccessManager {
   constructor(private readonly client: CloudflareApiClient) {}
 
@@ -480,6 +506,8 @@ export class CloudflareAccessManager {
       /** Whether one of GoodVibes' own policies that `policies` doesn't name anymore goes. */
       readonly dropsPolicy?: ((policy: CloudflareAccessPolicyRecord) => boolean) | undefined;
       readonly prefetchedApp?: CloudflareAccessAppRecord | null | undefined;
+      /** The app that this one takes the place of. Who got in there gets in here too, as far as `policies` and `dropsPolicy` say nothing else. */
+      readonly earlier?: CloudflareEarlierAccessApp | undefined;
       /** Told as soon as the app is there. It deletes the app when something fails afterwards. */
       readonly onAppCreated?: ((app: CloudflareAccessAppRecord) => void) | undefined;
     },
@@ -573,7 +601,8 @@ export class CloudflareAccessManager {
           appMutated = true;
         }
       } else {
-        app = await makeAccessApp(this.client, accountId, { name: appName, domain }, []);
+        const { sessionDuration, allowedIdps, autoRedirectToIdentity } = input.earlier?.app ?? {};
+        app = await makeAccessApp(this.client, accountId, { name: appName, domain, sessionDuration, allowedIdps, autoRedirectToIdentity }, []);
         created = true;
         input.onAppCreated?.(app);
       }
@@ -581,51 +610,69 @@ export class CloudflareAccessManager {
 
     const existingPolicies = previousPolicies ?? [];
     const changedIds = new Set<string>();
+    const ownIds = new Set(input.ownPolicyIds ?? []);
+    const isOwn = (p: CloudflareAccessPolicyRecord): boolean => ownIds.has(p.id) || GOODVIBES_POLICY_NAMES.has(p.name);
+    const { earlier } = input;
+    const wantedPolicies = earlier
+      ? withEarlierPolicies(validatedPolicies, earlier.policies, (p) => isOwn(p) && input.dropsPolicy?.(p) === true)
+      : validatedPolicies;
     const before: CloudflareAccessPoliciesBefore = {
       policies: existingPolicies,
       changedIds,
-      madeNames: new Set(validatedPolicies.map((p) => p.name)),
+      madeNames: new Set(wantedPolicies.map((p) => p.name)),
     };
     try {
-      const ownIds = new Set(input.ownPolicyIds ?? []);
-      const isOwn = (p: CloudflareAccessPolicyRecord): boolean => ownIds.has(p.id) || GOODVIBES_POLICY_NAMES.has(p.name);
       const ensuredPolicies: CloudflareAccessPolicyRecord[] = [];
+      const madePolicies: CloudflareAccessPolicyRecord[] = [];
+      const shared: CloudflareAccessPolicyRecord[] = [];
       const places = new Set(existingPolicies.map((p) => p.precedence));
-      for (const desired of validatedPolicies) {
-        const matchPolicy = existingPolicies.find((p) => isOwn(p) && !changedIds.has(p.id) && p.name === desired.name);
+      for (const desired of wantedPolicies) {
+        const fromEarlier = 'id' in desired ? desired : undefined;
+        const isUsersOwn = fromEarlier !== undefined && !isOwn(fromEarlier);
+        if (isUsersOwn && existingPolicies.some((p) => p.id === fromEarlier.id || (!isOwn(p) && p.name === fromEarlier.name))) continue;
+        const matchPolicy = isUsersOwn
+          ? undefined
+          : existingPolicies.find((p) => isOwn(p) && !changedIds.has(p.id) && p.name === desired.name);
         // Every policy of an app has a place of its own, so one that is taken is left to the policy that has it.
-        const { precedence, ...settings } = desired;
+        const { precedence, ...settings } = fromEarlier ? policyInputOf(fromEarlier) : desired;
         const wanted = matchPolicy && GOODVIBES_POLICY_NAMES.has(desired.name) ? undefined : precedence;
         const isFree = wanted !== undefined && (!places.has(wanted) || matchPolicy?.precedence === wanted);
-        if (matchPolicy) {
+        const place = wanted === undefined || isFree ? wanted : Math.max(...[...places].map((p) => p ?? 0)) + 1;
+        if (fromEarlier && await this.client.isReusable(accountId, fromEarlier)) {
+          const sharedPolicy = { ...fromEarlier, precedence: place ?? matchPolicy?.precedence };
+          shared.push(sharedPolicy);
+          if (!isUsersOwn) ensuredPolicies.push(sharedPolicy);
+          places.add(place);
+        } else if (matchPolicy) {
           changedIds.add(matchPolicy.id);
           ensuredPolicies.push(
             await this.client.updateAccessPolicy(
               accountId,
               app.id,
               matchPolicy.id,
-              { ...policyInputOf(matchPolicy), ...settings, ...(isFree ? { precedence: wanted } : {}) },
+              { ...(fromEarlier ? { precedence: matchPolicy.precedence } : policyInputOf(matchPolicy)), ...settings, ...(isFree ? { precedence: wanted } : {}) },
               matchPolicy,
             ),
           );
           if (isFree) places.add(wanted);
         } else {
-          const place = wanted === undefined || isFree ? wanted : Math.max(...[...places].map((p) => p ?? 0)) + 1;
-          ensuredPolicies.push(
-            await makeAccessPolicy(
-              this.client,
-              accountId,
-              app.id,
-              { ...settings, ...(place !== undefined ? { precedence: place } : {}) },
-              [...existingPolicies, ...ensuredPolicies],
-            ),
+          const made = await makeAccessPolicy(
+            this.client,
+            accountId,
+            app.id,
+            { ...settings, ...(place !== undefined ? { precedence: place } : {}) },
+            [...existingPolicies, ...madePolicies],
           );
+          madePolicies.push(made);
+          if (!isUsersOwn) ensuredPolicies.push(made);
           places.add(place);
         }
       }
+      if (shared.length > 0) await this.client.addReusablePolicies(accountId, app.id, shared);
       for (const other of existingPolicies) {
-        if (!other.id || changedIds.has(other.id) || !isOwn(other)) continue;
-        if (!input.dropsPolicy?.(other)) {
+        if (!other.id || changedIds.has(other.id) || !isOwn(other) || ensuredPolicies.some(({ id }) => id === other.id)) continue;
+        // Who got in at this name once, and no longer at the earlier one, doesn't get in again.
+        if (!earlier && !input.dropsPolicy?.(other)) {
           ensuredPolicies.push(other);
           continue;
         }

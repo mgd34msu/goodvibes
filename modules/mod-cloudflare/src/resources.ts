@@ -16,6 +16,7 @@ import {
   signInIsForAnother,
   validateAccessPolicyInput,
   type CloudflareAccessPoliciesBefore,
+  type CloudflareEarlierAccessApp,
 } from './access-client.ts';
 import { type BegunThings, cameUpSince, noting } from './pending-resources.ts';
 import { withCatchAllRule, withTunnelIngressRule, type CloudflareApiClient } from './client.ts';
@@ -929,6 +930,16 @@ export function isAccessServiceTokenExpired(
   return Number.isFinite(expiresMs) && expiresMs <= nowMs;
 }
 
+/** Null if it is gone at Cloudflare. */
+async function readEarlierApp(client: CloudflareApiClient, accountId: string, appId: string): Promise<CloudflareEarlierAccessApp | null> {
+  try {
+    return { app: await client.getAccessApplication(accountId, appId), policies: await client.readAccessPolicies(accountId, appId) };
+  } catch (err) {
+    if (err instanceof CloudflareControlPlaneError && err.status === 404) return null;
+    throw err;
+  }
+}
+
 export async function ensureAccess(
   client: CloudflareApiClient,
   input: {
@@ -942,6 +953,8 @@ export async function ensureAccess(
     readonly policies?: readonly CloudflareAccessPolicyInput[] | undefined;
     /** The policies GoodVibes made for its app earlier. */
     readonly ownPolicyIds?: readonly string[] | undefined;
+    /** The app that stood in front of GoodVibes under the name it had until now. */
+    readonly earlierAppId?: string | undefined;
     readonly zone?: CloudflareZoneRecord | undefined;
     readonly skipVaultTokenWrite?: boolean | undefined;
     readonly persist: boolean;
@@ -1092,6 +1105,15 @@ export async function ensureAccess(
     }
     prefetchedApp = match ?? null;
   }
+  const { earlierAppId } = input;
+  const earlier = earlierAppId && earlierAppId !== prefetchedApp?.id ? await readEarlierApp(client, input.accountId, earlierAppId) : undefined;
+  if (earlier === null && !prefetchedApp && identityRules.length === 0 && !input.policies?.length) {
+    input.steps.push({
+      name: 'zero-trust-access-app',
+      status: 'warning',
+      message: `Nobody gets in at ${daemonHostname} yet, because the sign-in for the earlier name is gone at Cloudflare. Enter who gets in and set it up again.`,
+    });
+  }
 
   // 2. Ensure service token (only after hostname, policies, and target Access app checks succeeded).
   //    Always inspect listed service tokens so expired (or deleted) tokens are never silently reused.
@@ -1233,6 +1255,7 @@ export async function ensureAccess(
         ? input.allowedEmails !== undefined || input.allowedDomains !== undefined
         : input.policies !== undefined,
     prefetchedApp,
+    earlier: earlier ?? undefined,
     ...(rollback
       ? {
           onAppCreated: (app: CloudflareAccessAppRecord) => {

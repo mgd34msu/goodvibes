@@ -455,6 +455,7 @@ export async function provisionOperation(
         allowedDomains: input.accessAllowedDomains,
         policies: input.accessPolicies,
         ownPolicyIds: sameAccountProvisioned?.access?.policyIds,
+        earlierAppId: (hostnameChanged && !explicitAccessAppId && configuredPrevAccessAppId) || undefined,
         zone,
         skipVaultTokenWrite: true,
         persist,

@@ -444,7 +444,7 @@ export async function callOpenAiCompatible(
               inputTokens: promptTokens,
               outputTokens,
               cacheReadTokens,
-              ...(cacheWriteTokens ? { cacheWriteTokens } : {}),
+              ...(cacheWriteTokens ? { cacheWriteTokens, cacheWriteLongTokens: marks.writtenForAnHour(cacheReadTokens, cacheWriteTokens) } : {}),
               ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
             }
           : undefined;
@@ -524,7 +524,9 @@ export async function callOpenAiCompatible(
             inputTokens: lastPromptTokens,
             outputTokens: lastOutputTokens,
             cacheReadTokens: lastCacheReadTokens,
-            ...(lastCacheWriteTokens ? { cacheWriteTokens: lastCacheWriteTokens } : {}),
+            ...(lastCacheWriteTokens
+              ? { cacheWriteTokens: lastCacheWriteTokens, cacheWriteLongTokens: marks.writtenForAnHour(lastCacheReadTokens, lastCacheWriteTokens) }
+              : {}),
             ...(lastThinkingTokens !== undefined ? { thinkingTokens: lastThinkingTokens } : {}),
           };
         }

@@ -33,6 +33,8 @@ export class ChatCacheMarks {
   #isOn: boolean;
   #isMarked = false;
   #isTriedWithout = false;
+  /** What is kept for an hour and not for five minutes: about so many tokens, and so large a part of the request. */
+  #forAnHour = { tokens: 0, part: 0 };
 
   constructor(
     private readonly asked: string,
@@ -45,14 +47,18 @@ export class ChatCacheMarks {
 
   /** Marks the instructions, which stand behind the tools, the end of the conversation, and where the request before this one ended. */
   on(messages: Message[]): Message[] {
+    this.#forAnHour = { tokens: 0, part: 0 };
     if (!this.#isOn) return messages;
+    const systemPromptTokens = tokensOf(messages.filter(isInstruction));
+    const toolTokens = tokensOf(this.tools ?? []);
+    const conversationTokens = tokensOf(messages.filter((message) => !isInstruction(message)));
     const { breakpoints } = resolveCacheStrategy({
-      provider: 'anthropic',
-      systemPromptTokens: tokensOf(messages.filter(isInstruction)),
-      toolTokens: tokensOf(this.tools ?? []),
-      conversationTokens: tokensOf(messages.filter((message) => !isInstruction(message))),
-      noCacheWrite: this.wanted.noCacheWrite,
+      provider: 'anthropic', systemPromptTokens, toolTokens, conversationTokens, noCacheWrite: this.wanted.noCacheWrite,
     }, this.wanted.config);
+    if (breakpoints.some(({ ttl }) => ttl === '1h')) {
+      const tokens = systemPromptTokens + toolTokens;
+      this.#forAnHour = { tokens, part: tokens / (tokens + conversationTokens) };
+    }
     const all = [...messages];
     for (const { target, ttl } of breakpoints) {
       const before = all.slice(0, Math.max(0, all.findLastIndex(({ role }) => role === 'assistant')));
@@ -67,6 +73,14 @@ export class ChatCacheMarks {
       }
     }
     return all;
+  }
+
+  /**
+   * About how much of what was kept anew is kept for an hour, which costs more. The services don't say it. It stands at the
+   * beginning, so a request that found something kept found that as well.
+   */
+  writtenForAnHour(read: number, written: number): number {
+    return read > 0 ? 0 : Math.min(written, Math.max(this.#forAnHour.tokens, Math.round(written * this.#forAnHour.part)));
   }
 
   /** Whether a refusal is about them. They are left out then. */

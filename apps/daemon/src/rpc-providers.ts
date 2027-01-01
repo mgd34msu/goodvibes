@@ -479,10 +479,10 @@ export function registerProviderRpcs(
   ctx.registerRpc({
     method: 'tools.list',
     riskClass: 'read',
-    description: 'List all registered agent tools (built-in, opt-in modules, plugins, and MCP servers)',
-    inputSchema: z.object({ directOnly: z.boolean().optional() }).optional(),
+    description: 'List all registered agent tools (built-in, opt-in modules, plugins, and MCP servers), or with sessionId those the agent of that chat has now',
+    inputSchema: z.object({ directOnly: z.boolean().optional(), sessionId: z.string().optional() }).optional(),
     handler: async (p) => {
-      const list = p?.directOnly ? tools.listDirectTools() : tools.list();
+      const list = p?.directOnly ? tools.listDirectTools(p.sessionId) : tools.list(p?.sessionId);
       return {
         tools: list.map((t) => ({
           name: t.name,

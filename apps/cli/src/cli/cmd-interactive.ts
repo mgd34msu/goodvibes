@@ -269,8 +269,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
   const slashMap = buildSlashCommandMap(commands);
   const persistedHistory = loadCliHistory(dataDir);
   const prevSession = listedChats(snapshot).find((s) => s.id !== state.activeSessionId);
-  const liveToolsRes = await activeClient.call<{ tools: unknown[] }>('tools.list', {}).catch(() => null);
-  const liveToolCount = Array.isArray(liveToolsRes?.tools) ? liveToolsRes.tools.length : 16;
+  const liveToolsRes = await activeClient.call<{ tools: unknown[] }>('tools.list', state.activeSessionId ? { sessionId: state.activeSessionId } : {}).catch(() => null);
+  const liveToolCount = liveToolsRes?.tools.length;
 
   // Optional `--ssh [user@]host[:/path]` remote tool transport:
   // - Always overrides embedded daemon `ToolRegistry` (`read`, `write`, `edit`, `multi_edit`, `exec`, `glob`, `grep`)

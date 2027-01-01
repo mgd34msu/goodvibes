@@ -630,7 +630,8 @@ export interface FullScreenTuiDeps {
   readonly quiet: boolean;
   readonly verbose: boolean;
   readonly sshActive?: boolean | undefined;
-  readonly toolCount: number;
+  /** How many tools the agent of the chat has; nothing when that could not be read. */
+  readonly toolCount: number | undefined;
   readonly lastSessionId?: string | undefined;
   readonly initialHistory: readonly EarlierPrompt[];
   readonly commands: readonly SlashCommandDef[];
@@ -766,7 +767,7 @@ export interface TuiSessionState extends KeptChats {
 
   activeSessionId: string;
   themeId: string;
-  toolCount: number;
+  toolCount: number | undefined;
   activeModeOverride: PermissionMode | undefined;
   explicitAutonomyOverride: AutonomyLevel | undefined;
   sawSettingsUpdate: boolean;

@@ -211,7 +211,7 @@ export interface InlineReplSessionInput {
   readonly snapshot: ShellSnapshot;
   readonly session: SessionRecord;
   readonly prevSession: SessionRecord | undefined;
-  readonly liveToolCount: number;
+  readonly liveToolCount: number | undefined;
   readonly isDumbTerm: boolean;
   readonly state: InteractiveMutableState;
   readonly hostController: CliMultiHostController;

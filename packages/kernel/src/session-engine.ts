@@ -2131,8 +2131,10 @@ export class SessionEngine {
 
   /** Nobody waits any more for the answers to these cards. */
   private endApprovals(isIts: (card: Pick<ApprovalRecord, 'id' | 'sessionId' | 'turnId'>) => boolean, reason: string): void {
+    const ids = new Set<string>();
     for (const [approvalId, pending] of [...this.pendingApprovals.entries()]) {
       if (!isIts({ id: approvalId, sessionId: pending.sessionId, turnId: pending.turnId })) continue;
+      ids.add(approvalId);
       this.pendingApprovals.delete(approvalId);
       pending.detachAbort();
       try {
@@ -2142,7 +2144,12 @@ export class SessionEngine {
       }
     }
     if (this.disposed || this.sink.isClosed()) return;
-    for (const { id } of this.sink.listApprovals(true).filter(isIts)) this.closeCard(id, reason);
+    try {
+      for (const card of this.sink.listApprovals(true)) if (isIts(card)) ids.add(card.id);
+    } catch {
+      // In a damaged database they may not be readable. The reply ends all the same, and the cards known here close.
+    }
+    for (const id of ids) this.closeCard(id, reason);
   }
 
   private buildSessionFleetUpsertEvent(

@@ -1079,6 +1079,28 @@ export class MemoryStore {
     return deleted;
   }
 
+  /** A chat was deleted, and what counted only in that chat goes with it. */
+  deleteOfChat(sessionId: string): void {
+    this.deleteAll(this.db.query<{ id: string }, [string]>("SELECT id FROM mod_memories WHERE scope = 'session' AND scope_id = ?").all(sessionId));
+  }
+
+  /** The same for the chats that were deleted while nobody listened. */
+  deleteOfDeletedChats(): void {
+    if (!this.db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'deleted_sessions'").get()) return;
+    this.deleteAll(this.db.query<{ id: string }, []>(`
+      SELECT id FROM mod_memories
+      WHERE scope = 'session' AND scope_id IN (SELECT id FROM deleted_sessions) AND scope_id NOT IN (SELECT id FROM sessions)`).all());
+  }
+
+  private deleteAll(memories: ReadonlyArray<{ readonly id: string }>): void {
+    if (memories.length === 0) return;
+    this.db.transaction(() => {
+      for (const { id } of memories) this.remove(id);
+      this.pruneConsolidationProposals();
+    })();
+    this.onListChanged?.();
+  }
+
   exportReplicableMemories(
     sinceLamportRev = 0,
     options?: ExportReplicableMemoriesOptions,
@@ -1809,6 +1831,7 @@ export function createMemoryModule(
   let disposed = false;
   let generation = 0;
   let disposeController: AbortController | null = null;
+  let stopListening: (() => void) | undefined;
 
   const getStore = (): MemoryStore => {
     if (!store) {
@@ -1863,6 +1886,11 @@ export function createMemoryModule(
       usageTracker?.dispose();
       const s = getStore();
       s.onListChanged = () => ctx.listChanged?.('memory');
+      s.deleteOfDeletedChats();
+      stopListening?.();
+      stopListening = ctx.subscribeEvents?.(({ event }) => {
+        if (event.type === 'session.deleted') s.deleteOfChat(event.sessionId);
+      }, { domains: ['session'] });
       const isActive = (): boolean => !disposed && gen === generation && !activeDisposeController.signal.aborted;
       const untilStopped = (call: RpcCall | undefined): AbortSignal =>
         call ? AbortSignal.any([activeDisposeController.signal, call.signal]) : activeDisposeController.signal;
@@ -2333,6 +2361,8 @@ export function createMemoryModule(
       generation += 1;
       disposeController?.abort(new Error(SWITCHED_OFF));
       disposeController = null;
+      stopListening?.();
+      stopListening = undefined;
       scheduler?.stop();
       scheduler = null;
       usageTracker?.dispose();

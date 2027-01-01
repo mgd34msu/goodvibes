@@ -49,7 +49,7 @@ export function bringsResult({ kind, isAwaited }: DriverBackgroundWork): boolean
 function listed(said: string, work: readonly DriverBackgroundWork[]): string {
   const lines = work.slice(0, MAX_NAMED).map(({ kind, label }) => `- ${kind}: ${label}`);
   if (work.length > MAX_NAMED) lines.push(`- and ${work.length - MAX_NAMED} more`);
-  return [`${FROM_GOODVIBES}: ${said}Do not wait for anything on this list: none of it will report back.]`, ...lines].join('\n');
+  return [`${FROM_GOODVIBES}: ${said} Do not wait for anything on this list: none of it will report back.]`, ...lines].join('\n');
 }
 
 /** Tells a program what it had running when the process before this one ended. */

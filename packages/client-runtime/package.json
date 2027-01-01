@@ -12,6 +12,7 @@
     "./chat-handover": "./src/chat-handover.ts",
     "./ci-check-text": "./src/ci-check-text.ts",
     "./decision-checks": "./src/decision-checks.ts",
+    "./cloudflare": "./src/cloudflare.ts",
     "./deleted-chats": "./src/deleted-chats.ts",
     "./hosts": "./src/hosts.ts",
     "./chunked-file-transfer": "./src/chunked-file-transfer.ts",

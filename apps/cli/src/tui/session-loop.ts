@@ -283,6 +283,7 @@ import { openRoomScreen } from './room-screen.ts';
 import { openSavedLinksScreen } from './saved-links-screen.ts';
 import { openKeysScreen } from './keys-screen.ts';
 import { openSpeechScreen } from './speech-screen.ts';
+import { openCloudflareScreen } from './cloudflare-screen.ts';
 import { openTailscaleScreen } from './tailscale-screen.ts';
 import { askAgainForAgents, loadWantedOutputs } from './tool-outputs.ts';
 import { followUsageMachines, openUsageScreen, refreshUsage } from './usage-screen.ts';
@@ -1238,6 +1239,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'chat-handover') { openHandoverScreen(tui, actions); return; }
     if (kind === 'rooms') { openRoomScreen(tui, actions); return; }
     if (kind === 'tailscale') { openTailscaleScreen(tui, actions); return; }
+    if (kind === 'cloudflare') { openCloudflareScreen(tui, actions); return; }
     if (kind === 'measurements') { openMeasurementScreen(tui, actions); return; }
     if (kind === 'diagnostics') { openDiagnosticsScreen(tui, actions); return; }
     if (kind === 'outbox') { openOutboxScreen(tui, actions); return; }
@@ -2633,6 +2635,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:cluster', label: 'Your Machines (/cluster)', category: 'Screen', detail: 'A group of your machines that work together: let one in, connect it, take it out' },
       { id: '__modal:remote', label: 'Remote Access', category: 'Screen', detail: 'Use this computer from a phone or another one: pair it, go through a relay, see passkeys and access keys' },
       { id: '__modal:tailscale', label: 'Tailscale', category: 'Screen', detail: 'Open GoodVibes to the devices of your Tailscale network, see what is open to them, and close it' },
+      { id: '__modal:cloudflare', label: 'Cloudflare', category: 'Screen', detail: 'Reach GoodVibes under a name of your own domain: set it up, open and close the tunnel, and switch it off' },
       { id: '__modal:linked', label: 'Linked Computers', category: 'Screen', detail: 'Other computers with GoodVibes that chats can move to: link one, enter its token, end a link' },
       { id: '__modal:measurements', label: 'Measurements', category: 'Screen', detail: 'Send how long replies and tools took to a program of yours, or save it as a file' },
       { id: '__modal:diagnostics', label: 'Diagnostics', category: 'Screen', detail: 'How GoodVibes does: its version, its database, modules that did not start, and unexpected errors' },
@@ -2683,6 +2686,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:remote') { await openWorkspaceModal('remote'); return; }
     if (picked.id === '__modal:linked') { await openWorkspaceModal('linked'); return; }
     if (picked.id === '__modal:tailscale') { await openWorkspaceModal('tailscale'); return; }
+    if (picked.id === '__modal:cloudflare') { await openWorkspaceModal('cloudflare'); return; }
     if (picked.id === '__modal:measurements') { await openWorkspaceModal('measurements'); return; }
     if (picked.id === '__modal:diagnostics') { await openWorkspaceModal('diagnostics'); return; }
     if (picked.id === '__modal:outbox') { await openWorkspaceModal('outbox'); return; }

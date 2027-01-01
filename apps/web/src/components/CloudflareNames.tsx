@@ -1,7 +1,8 @@
 /** The records of a domain: where its names lead. */
 import { useState, type FormEvent } from 'react';
 import { Pencil, Trash2 } from 'lucide-react';
-import { DNS_CONTENT, isDnsType, isProxiable, type CloudflarePart, type DnsRecord, type DnsType, type Named } from '../lib/cloudflare.ts';
+import type { CloudflareThing } from '@goodvibes/client-runtime/cloudflare';
+import { DNS_CONTENT, isDnsType, isProxiable, type CloudflarePart, type DnsRecord, type DnsType } from '../lib/cloudflare.ts';
 import { usePlaceState } from '../lib/page-state.ts';
 import { CloudflareList, useCloudflareRead } from './CloudflareList.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
@@ -18,7 +19,7 @@ interface Typed {
 
 const NEW: Typed = { type: 'CNAME', name: '', content: '', isProxied: true };
 
-export function CloudflareNames({ client, call, act, isOff, changes, zone }: CloudflarePart & { readonly zone: Named }) {
+export function CloudflareNames({ client, call, act, isOff, changes, zone }: CloudflarePart & { readonly zone: CloudflareThing }) {
   const zoneId = zone.id;
   const list = useCloudflareRead<DnsRecord>({ client, changes }, 'cloudflare.dns.list', { zoneId }, ({ records }: { readonly records: readonly DnsRecord[] }) => records);
   const [typed, setTyped] = usePlaceState<Typed>(`typed.cloudflare.record ${zoneId}`, NEW);

@@ -15,7 +15,7 @@ const DESCRIBE_TOOLS = 'describe_tools';
 const CALL_TOOL = 'call_tool';
 
 /** The part of what a model takes in at once that its tools may have, by an estimate that is rather low for schemas. */
-const SHARE = 1 / 5;
+const SHARE = 0.22;
 /** So many tokens the names of the others get also where their share is less. */
 const LEAST_FOR_NAMES = 600;
 

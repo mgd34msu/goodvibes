@@ -812,7 +812,7 @@ How many of them stand in a request depends on the model:
 
 ## Models on Your Own Computer
 
-A model server sets memory aside for what a model takes in at once when it loads the model. That is often much less than the model could take. GoodVibes asks the server for it with each message, shortens a chat in time, and [chooses the tools](#tools-that-fit) to fit.
+A model server sets memory aside for what a model takes in at once when it loads the model. That is often much less than the model could take. GoodVibes asks the server for it with each message, shortens a chat in time, and [chooses the tools](#tools-that-fit) to fit. That also holds for a server you have added by its address, on this computer or on another one in your network.
 
 | Server | What holds |
 | --- | --- |

@@ -1,8 +1,8 @@
 /**
- * How much of a chat a model takes in at once on a server of this computer. That is not what the model could take: the
+ * How much of a chat a model takes in at once on a server of this computer or of the network at home. That is not what the model could take: the
  * server sets it aside when it loads the model, and often much less. Only Ollama lets each request say how much it is to be.
  */
-import type { DnsLookupFn } from '@goodvibes/sandbox';
+import { isAtHome, type DnsLookupFn } from '@goodvibes/sandbox';
 import { ollamaUrl } from './ollama-api.ts';
 import { ProviderHttpError } from './retry.ts';
 import { asRecord, fetchProviderOnce, type FetchLike, type NativeProviderEndpoint } from './wire-shared.ts';
@@ -32,7 +32,7 @@ interface Asking {
 
 const count = (value: unknown): number | undefined => (typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : undefined);
 
-/** `undefined` when the server does not answer, and nothing in it when it doesn't know the question. */
+/** `undefined` when the server does not answer, or can't yet, and nothing in it when it doesn't know the question. */
 async function ask(endpoint: NativeProviderEndpoint, url: string, body: Readonly<Record<string, unknown>> | undefined, { fetchImpl, dnsLookupFn, signal }: Asking, withinMs = ANSWERS_WITHIN_MS): Promise<Record<string, unknown> | undefined> {
   try {
     const response = await fetchProviderOnce(fetchImpl, url, {
@@ -44,7 +44,7 @@ async function ask(endpoint: NativeProviderEndpoint, url: string, body: Readonly
     return asRecord(await response.json()) ?? {};
   } catch (err) {
     signal?.throwIfAborted();
-    return err instanceof ProviderHttpError ? {} : undefined;
+    return err instanceof ProviderHttpError && err.statusCode < 500 && err.statusCode !== 429 ? {} : undefined;
   }
 }
 
@@ -101,7 +101,39 @@ async function contextInOllama(endpoint: NativeProviderEndpoint, model: string, 
   };
 }
 
-/** How a model runs on a local server, or `undefined` when the server doesn't say. `wanted` is the size the user has set for it. */
+type Said = Record<string, unknown> | undefined;
+
+const askLmStudio = (endpoint: NativeProviderEndpoint, model: string, asking: Asking): Promise<Said> =>
+  ask(endpoint, `${new URL(endpoint.baseUrl).origin}/api/v0/models/${model.split('/').map(encodeURIComponent).join('/')}`, undefined, asking);
+
+/** llama.cpp, and what is built on it. One with several models needs the name. */
+const askLlamaCpp = (endpoint: NativeProviderEndpoint, model: string, asking: Asking): Promise<Said> =>
+  ask(endpoint, `${new URL(endpoint.baseUrl).origin}/props?model=${encodeURIComponent(model)}`, undefined, asking);
+
+type Server = 'ollama' | 'lm-studio' | 'llama-cpp';
+
+/** What stands at the address of a connection; `undefined` for a server that knows none of the questions. */
+const SERVERS = new Map<string, Server | undefined>();
+
+async function serverAt(endpoint: NativeProviderEndpoint, model: string, asking: Asking): Promise<Server | undefined> {
+  const { baseUrl } = endpoint;
+  if (SERVERS.has(baseUrl)) return SERVERS.get(baseUrl);
+  const said = await Promise.all([
+    ask(endpoint, ollamaUrl(baseUrl, 'show'), { model }, asking), askLmStudio(endpoint, model, asking), askLlamaCpp(endpoint, model, asking),
+  ]);
+  const [ollama, lmStudio, llamaCpp] = said;
+  const server = asRecord(ollama?.['model_info']) ? 'ollama'
+    : count(lmStudio?.['max_context_length']) !== undefined ? 'lm-studio'
+      : asRecord(llamaCpp?.['default_generation_settings']) ? 'llama-cpp' : undefined;
+  if (server || said.every((answer) => answer !== undefined)) SERVERS.set(baseUrl, server);
+  return server;
+}
+
+/** Whether its server can be asked: one of this computer, or one the user has added that stands in the network at home. */
+export const isOwnServer = ({ localOnly, isConnection, kind, baseUrl, resolvedAddresses = [] }: NativeProviderEndpoint): boolean =>
+  localOnly === true || (isConnection === true && kind === 'custom' && isAtHome({ url: new URL(baseUrl), addresses: resolvedAddresses }));
+
+/** How a model runs on such a server, or `undefined` when the server doesn't say. `wanted` is the size the user has set for it. */
 export async function localContextOf(
   endpoint: NativeProviderEndpoint,
   providerId: string,
@@ -109,14 +141,15 @@ export async function localContextOf(
   wanted: number | undefined,
   asking: Asking,
 ): Promise<LocalContext | undefined> {
-  if (endpoint.kind === 'ollama' || providerId === 'ollama') return contextInOllama(endpoint, model, wanted, asking);
-  if (wanted !== undefined) return undefined;
-  const { origin } = new URL(endpoint.baseUrl);
-  const isLmStudio = providerId === 'lm-studio';
-  const said = isLmStudio
-    ? await ask(endpoint, `${origin}/api/v0/models/${model.split('/').map(encodeURIComponent).join('/')}`, undefined, asking)
-    // llama.cpp, and what is built on it
-    : await ask(endpoint, `${origin}/props`, undefined, asking);
+  const server = endpoint.kind === 'ollama' || providerId === 'ollama' ? 'ollama'
+    : providerId === 'lm-studio' ? 'lm-studio'
+      : endpoint.localOnly ? 'llama-cpp' : await serverAt(endpoint, model, asking);
+  if (server === 'ollama') return contextInOllama(endpoint, model, wanted, asking);
+  if (server === undefined || wanted !== undefined) return undefined;
+  const isLmStudio = server === 'lm-studio';
+  const said = await (isLmStudio ? askLmStudio : askLlamaCpp)(endpoint, model, asking);
+  // Another server may have taken its place.
+  if (said && Object.keys(said).length === 0) SERVERS.delete(endpoint.baseUrl);
   const tokens = count(isLmStudio ? said?.['loaded_context_length'] : asRecord(said?.['default_generation_settings'])?.['n_ctx']);
   if (tokens === undefined) return undefined;
   return {

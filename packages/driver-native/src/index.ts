@@ -106,7 +106,7 @@ import { askLocalServer, type ModelInputs } from './model-inputs.ts';
 import { askedLevel } from './thinking-capabilities.ts';
 import { callWithModelNames } from './model-tool-names.ts';
 import { callWithFittedTools, fittedInContext, tokensOfTools, ToolFits } from './fitted-tools.ts';
-import { LocalContexts, localContextOf } from './local-context.ts';
+import { isOwnServer, LocalContexts, localContextOf } from './local-context.ts';
 import { FIND_TOOLS, finderFor, refusesToolsOnDemand, takesToolsOnDemand, toolsInContext, withFinder, withoutFinder } from './tools-on-demand.ts';
 import { stepWithTalk, type TalkDuringStep } from './concurrent-answer.ts';
 import { executeToolCallRound } from './tool-round-executor.ts';
@@ -547,12 +547,12 @@ export class NativeAgentDriver implements AgentDriver {
     return tokensOfTools(this.toolsRead(withFinder(tools, () => tools), conversation, fits, model));
   }
 
-  /** For a model on this computer, its address with what it takes in of a chat there at once. */
+  /** For a model on the user's own server, its address with what it takes in of a chat there at once. */
   private async withLocalContext(
     model: string, looked: ReturnType<typeof resolveLiveProviderEndpoint>, fetchImpl: FetchLike, signal: AbortSignal | undefined,
   ): ReturnType<typeof resolveLiveProviderEndpoint> {
     const resolved = await looked;
-    if (!resolved?.ep.localOnly) return resolved;
+    if (!resolved || !isOwnServer(resolved.ep)) return resolved;
     const customIds = this.getCustomProviderIds();
     const { tokens, provenance } = this.contextWindows.resolve(model);
     const context = await localContextOf(

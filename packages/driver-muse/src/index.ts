@@ -338,12 +338,19 @@ export class MuseAgentDriver implements AgentDriver {
   /** Muse's own folder, once a session has named it. */
   private home: string | undefined;
 
+  /** It has answered with an account: with its models, with a reply, or with a limit that is used up. */
+  private hasServed = false;
+
   constructor(private readonly options: MuseDriverOptions = {}) {}
 
   recordFolders(): ProgramRecordFolders {
-    const { env } = this.options;
-    const usual = join(getEnvCaseInsensitive(env, 'HOME') || getEnvCaseInsensitive(env, 'USERPROFILE') || homedir(), '.muse');
+    const usual = this.usualFolder();
     return { account: this.home ?? usual, others: [usual] };
+  }
+
+  private usualFolder(): string {
+    const { env } = this.options;
+    return join(getEnvCaseInsensitive(env, 'HOME') || getEnvCaseInsensitive(env, 'USERPROFILE') || homedir(), '.muse');
   }
 
   async probeStatus(): Promise<DriverStatusRecord> {
@@ -354,16 +361,12 @@ export class MuseAgentDriver implements AgentDriver {
         requireOsContainment: this.options.requireOsContainment,
         runImpl: this.options.statusRunImpl,
       });
-      const home = getEnvCaseInsensitive(this.options.env, 'HOME') || getEnvCaseInsensitive(this.options.env, 'USERPROFILE') || homedir();
-      const hasAuthPresence = Boolean(
-        this.options.spawnImpl
-        || (home && (existsSync(join(home, '.muse', 'auth.json')) || existsSync(join(home, '.config', 'muse')))),
-      );
+      const isInstalled = checked.installed && !checked.incompleteInstall;
       return {
         id: 'muse',
         displayName: this.displayName,
-        installed: checked.installed && !checked.incompleteInstall,
-        authenticated: checked.installed && !checked.incompleteInstall && hasAuthPresence,
+        installed: isInstalled,
+        ...this.signInState(isInstalled),
         ...(checked.version ? { version: checked.version } : {}),
         ...(checked.binaryPath ? { binaryPath: checked.binaryPath } : {}),
         models: [],
@@ -372,21 +375,23 @@ export class MuseAgentDriver implements AgentDriver {
     }
     const bin = this.options.binaryPath ?? 'muse';
     const found = this.options.spawnImpl ? bin : resolveHarnessBinary(bin, { env: this.options.env });
-    const home = getEnvCaseInsensitive(this.options.env, 'HOME') || getEnvCaseInsensitive(this.options.env, 'USERPROFILE') || homedir();
-    const hasAuthPresence = Boolean(
-      this.options.spawnImpl
-      || this.options.apiKey
-      || (home && (existsSync(join(home, '.muse', 'auth.json')) || existsSync(join(home, '.config', 'muse')))),
-    );
     return {
       id: 'muse',
       displayName: this.displayName,
       installed: Boolean(found),
-      authenticated: Boolean(found) && hasAuthPresence,
+      ...this.signInState(Boolean(found)),
       ...(found ? { binaryPath: found } : {}),
       models: [],
       capabilities: this.capabilities,
     };
+  }
+
+  /** Muse has no question for it, and where it keeps a sign-in is its own business: a missing file says nothing. */
+  private signInState(isInstalled: boolean): Pick<DriverStatusRecord, 'authenticated' | 'signInUnknown'> {
+    const isSignedIn = this.hasServed
+      || Boolean(this.options.spawnImpl ?? this.options.apiKey)
+      || existsSync(join(this.usualFolder(), 'auth.json'));
+    return { authenticated: isInstalled && isSignedIn, ...(isInstalled && !isSignedIn ? { signInUnknown: true } : {}) };
   }
 
   async probeModels({ signal }: ProgramQuestion = {}): Promise<DriverModelList> {
@@ -400,6 +405,7 @@ export class MuseAgentDriver implements AgentDriver {
       spawnImpl: this.options.spawnImpl,
       spawnContainedImpl: this.options.spawnContainedImpl,
     });
+    if (models.length > 0) this.hasServed = true;
     return { models };
   }
 
@@ -1586,8 +1592,11 @@ export class MuseAgentDriver implements AgentDriver {
           const errText = sanitizeDriverErrorText(rawErrText);
           const isLimit = isMuseUsageLimitFailure(rawErrText) || Number(quota?.['resetsAtMs']) > 0;
           const error = isLimit ? museLimitError(errText, quota, this.lastUsage) : new Error(errText);
+          // Any other failure can be that of an account that is gone.
+          this.hasServed = isLimit;
           settle(() => { turn.reject(error); });
         } else {
+          if (turn.output) this.hasServed = true;
           settle(() => {
             turn.resolve({
               content: turn.output,

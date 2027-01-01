@@ -1,4 +1,5 @@
 import { STEP_END_UNTOLD, STEP_STILL_RUNS, STEP_WENT_ON } from '@goodvibes/contracts';
+import { FROM_GOODVIBES } from '@goodvibes/contracts/message-notes';
 import type { DriverCallResult } from './index.ts';
 
 /** How a call went, without saying which. */
@@ -48,7 +49,7 @@ export function bringsResult({ kind, isAwaited }: DriverBackgroundWork): boolean
 function listed(said: string, work: readonly DriverBackgroundWork[]): string {
   const lines = work.slice(0, MAX_NAMED).map(({ kind, label }) => `- ${kind}: ${label}`);
   if (work.length > MAX_NAMED) lines.push(`- and ${work.length - MAX_NAMED} more`);
-  return [`[From GoodVibes: ${said} Do not wait for anything on this list: none of it will report back.]`, ...lines].join('\n');
+  return [`${FROM_GOODVIBES}: ${said}Do not wait for anything on this list: none of it will report back.]`, ...lines].join('\n');
 }
 
 /** Tells a program what it had running when the process before this one ended. */
@@ -61,4 +62,4 @@ export const stoppedWorkNote = (work: readonly DriverBackgroundWork[]): string =
 
 /** Goes before the message after a reply GoodVibes ended because the model's service failed. */
 export const STOPPED_ON_FAILURE_NOTE =
-  '[From GoodVibes: Your last reply was cut short by a failure of the model service, not by the user. Where a tool call says it was interrupted, that failure is what ended it.]';
+  `${FROM_GOODVIBES}: Your last reply was cut short by a failure of the model service, not by the user. Where a tool call says it was interrupted, that failure is what ended it.]`;

@@ -13,6 +13,7 @@ import {
   type ToolActivitySummary,
   type ToolOutput,
 } from '@goodvibes/contracts';
+import { beginsWithNote, withoutNotes } from '@goodvibes/contracts/message-notes';
 import { hasRoom } from '@goodvibes/sandbox';
 import type { AddedMessages, AddedMessagesQuestion, KnownPosition } from './external-messages.ts';
 
@@ -124,7 +125,7 @@ export class StoredMessages {
   constructor(private readonly maxChars = MAX_KEPT_CHARS) {}
 
   user(sent: string, at: number | undefined, files: readonly SentFile[] = [], nativeId?: string): void {
-    const written = asWritten(sent);
+    const written = withoutNotes(sent);
     const attachments = files.flatMap((file) => ('lost' in file ? [] : [file]));
     const lost = files.flatMap((file) => ('lost' in file ? [`[${file.name}: ${file.lost}]`] : []));
     const content = lost.length === 0 ? written : [written.trim(), ...lost].filter(Boolean).join('\n');
@@ -343,13 +344,10 @@ export class StoredMessages {
   }
 }
 
-const OWN_SECTION = /^\s*<(system_context|prior_conversation_handoff|goodvibes_level)>\n[\s\S]*?\n<\/\1>\s*/;
-
-/** A message as the user wrote it, without what GoodVibes once put in front of it for the program. */
-function asWritten(message: string): string {
-  let words = message;
-  while (OWN_SECTION.test(words)) words = words.replace(OWN_SECTION, '');
-  return words;
+/** The title of a conversation by its first request, which a program can have cut short. Empty when only what GoodVibes put in front of it is left. */
+export function titleByRequest(request: string): string {
+  const words = withoutNotes(request);
+  return beginsWithNote(words) ? '' : titleFrom(words);
 }
 
 /** A file the user sent that cannot be shown any more, and why, in a few words. */

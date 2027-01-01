@@ -12,6 +12,7 @@ import {
   type MessageRecord,
   type ToolActivitySummary,
 } from '@goodvibes/contracts';
+import { WRITTEN_UNASKED } from '@goodvibes/contracts/message-notes';
 import type { DriverOwnTurn, DriverOwnTurnContent, DriverTypedMessage } from '@goodvibes/driver-core';
 import type { EventSink, OwnTurnOwner, OwnTurnRequest, SessionEngine, TurnExecutionContext } from '@goodvibes/kernel';
 import type { ActiveDriverSessionEntry } from './daemon-context.ts';
@@ -51,9 +52,6 @@ export function asHistory(message: MessageRecord, turnId: string): MessageRecord
   if (message.unasked) return { ...message, content: `${WRITTEN_UNASKED}\n\n${message.content}` };
   return message.isSummary ? { ...message, role: 'user' } : message;
 }
-
-/** What the assistant's model is told of a message that the assistant wrote by itself. */
-export const WRITTEN_UNASKED = '[Nobody asked for this. You had looked at something by yourself and then wrote it to the user.]';
 
 /** Two machines that couldn't reach each other have both gone on with the chat, and the other one is still at this reply. */
 export const isWrittenElsewhere = ({ role, deliveryState, turnId }: MessageRecord, activeTurnId: string | undefined): boolean => (

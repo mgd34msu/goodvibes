@@ -34,6 +34,7 @@ import {
   unrefTimer,
   waitRowId,
 } from '@goodvibes/contracts';
+import { RECALL_HEADING, UNDELIVERED_HEADING, withNotes } from '@goodvibes/contracts/message-notes';
 import {
   DELETE_BY_FULL_PATH,
   deniedByUser,
@@ -2457,7 +2458,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             triggeredSkillsBlock = await live.skillsRegistry.textForMessage(ctx.prompt, project);
           }
           const promptBlocks: string[] = [];
-          if (turnRecallBlock) promptBlocks.push(`[Turn Recall — Memory & Knowledge]\n${turnRecallBlock}`);
+          if (turnRecallBlock) promptBlocks.push(`${RECALL_HEADING}\n${turnRecallBlock}`);
           if (skillsDeltaBlock) promptBlocks.push(skillsDeltaBlock);
           if (triggeredSkillsBlock) promptBlocks.push(triggeredSkillsBlock);
           const fromPages = isHeld ? new Map<string, string>() : daemon.pageContexts.waiting(ctx.session.id);
@@ -2513,7 +2514,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             userRequest = current.text;
             attachments = [...earlier.flatMap((m) => m.files), ...current.files];
             if (earlier.length > 0) {
-              promptBlocks.push(`[Earlier messages that did not reach you]\n${earlier.map((m) => m.text).join('\n\n')}`);
+              promptBlocks.push(`${UNDELIVERED_HEADING}\n${earlier.map((m) => m.text).join('\n\n')}`);
             }
           } else if (driver.id === 'native') {
             const message = await readingFiles(withAttachedTexts(dataDir, ctx.session.id, { content: ctx.prompt, attachments }, windowOf(effectiveModel), ctx.signal));
@@ -2525,9 +2526,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const isOwnCommand = typed !== undefined && (program.session.commands?.()?.some(({ name }) => name === typed.name) ?? true);
           const isHeldBack = isOwnCommand && promptBlocks.length > 0;
           const delivered = isHeldBack ? handed.filter((m) => m.id === ctx.userMessageId) : handed;
-          const turnPrompt = promptBlocks.length > 0 && !isOwnCommand
-            ? `${promptBlocks.join('\n\n')}\n\n[User Request]\n${userRequest}`
-            : userRequest;
+          const turnPrompt = withNotes(isOwnCommand ? [] : promptBlocks, userRequest);
           const lastModel = sink.lastMessage(ctx.session.id, (m) => m.role === 'assistant' && m.model !== undefined && m.id !== ctx.assistantMessageId)?.model;
           if (into) {
             into.model = effectiveModel;

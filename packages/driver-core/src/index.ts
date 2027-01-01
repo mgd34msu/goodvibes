@@ -59,6 +59,7 @@ export {
   storedAttachment,
   storedFile,
   StoredMessages,
+  titleByRequest,
   type SentFile,
   type StoredConversation,
   type StoredConversationPage,

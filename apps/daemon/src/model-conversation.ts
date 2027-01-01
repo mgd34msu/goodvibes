@@ -4,6 +4,7 @@
  */
 import { z } from 'zod';
 import { isWaitRow, partsOf, partTexts, writtenOf, type AttachmentRecord, type MessagePart, type MessageRecord, type ToolActivitySummary } from '@goodvibes/contracts';
+import { WRITTEN_UNASKED } from '@goodvibes/contracts/message-notes';
 import { aboutElsewhere } from '@goodvibes/contracts/remote-agent-status';
 import { boundToolImages, fillerBefore, type ContextEditEntry, type ConversationMessage } from '@goodvibes/driver-native';
 import {
@@ -21,7 +22,7 @@ import {
 import { doInSteps } from '@goodvibes/sandbox';
 import { imagesOfCall, type ReadImage } from '@goodvibes/tools-core';
 import { withAttachedTexts } from './attachment-files.ts';
-import { isCallAtWork, isWrittenElsewhere, WRITTEN_ELSEWHERE, WRITTEN_UNASKED } from './unprompted-turns.ts';
+import { isCallAtWork, isWrittenElsewhere, WRITTEN_ELSEWHERE } from './unprompted-turns.ts';
 import { keepSeenFile, readSeenFile, withContentsNow } from './tool-output-files.ts';
 
 /** A message for the model as it is kept: without what the store has in another place. */

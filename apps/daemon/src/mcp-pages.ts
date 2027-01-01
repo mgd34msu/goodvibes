@@ -1,6 +1,7 @@
 /** The pages of MCP tools: which call has one, what the page is told about that call, and what it tells the agent. */
 import { tmpdir } from 'node:os';
 import type { CallOfPage, McpCallResult, PageOfServer, ToolActivitySummary } from '@goodvibes/contracts';
+import { FROM_A_PAGE, FROM_GOODVIBES } from '@goodvibes/contracts/message-notes';
 import type { DriverMcpCall } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import { extractMcpToolUiResourceUri, nameForModels, type McpToolInfo } from '@goodvibes/tools-core';
@@ -182,7 +183,7 @@ export class PageContexts {
     const said = contextText(context);
     const page = `${server} ${uri}`;
     // An empty one takes back what has not been told yet.
-    if (said) pages.set(page, `[From the page ${uri} of the MCP server "${server}", not from the user]\n${said}`);
+    if (said) pages.set(page, `${FROM_A_PAGE}${uri} of the MCP server "${server}", not from the user]\n${said}`);
     else pages.delete(page);
     return said;
   }
@@ -191,7 +192,7 @@ export class PageContexts {
   note(sessionId: string, about: string, note: { readonly text: string } & NoteFollower | undefined): void {
     const pages = this.sessions.get(sessionId) ?? new Map<string, string>();
     if (note) {
-      this.sessions.set(sessionId, pages.set(about, `[From GoodVibes, not from the user]\n${note.text}`));
+      this.sessions.set(sessionId, pages.set(about, `${FROM_GOODVIBES}, not from the user]\n${note.text}`));
       this.followers.set(`${sessionId}\0${about}`, note);
     } else if (pages.delete(about)) {
       this.followers.delete(`${sessionId}\0${about}`);

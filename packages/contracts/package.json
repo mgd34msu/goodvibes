@@ -20,6 +20,10 @@
       "types": "./src/call-notes.ts",
       "default": "./src/call-notes.ts"
     },
+    "./message-notes": {
+      "types": "./src/message-notes.ts",
+      "default": "./src/message-notes.ts"
+    },
     "./assistant-calls": {
       "types": "./src/assistant-calls.ts",
       "default": "./src/assistant-calls.ts"

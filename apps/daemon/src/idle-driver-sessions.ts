@@ -103,7 +103,8 @@ export class IdleDriverSessions {
       resume,
       ...(entry.isWorkStopped ? { isWorkStopped: true } : {}),
       ...(entry.untold?.length ? { untold: entry.untold } : {}),
-      lastMessageId: entry.seenThrough,
+      // What was added in a terminal the program reads when it opens the conversation again.
+      lastMessageId: entry.unread?.after === entry.seenThrough ? entry.unread.through : entry.seenThrough,
     }, turnEnds ?? (entry.turnMessageId === undefined ? undefined : { [entry.turnMessageId]: entry.seenThrough }));
   }
 

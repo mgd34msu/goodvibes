@@ -1100,7 +1100,7 @@ describe('Cycle 12 Phase B: plugin selector/serialization, multi-hop vault indir
     }
   });
 
-  test('D2 M15, M17, M18 & D5 L-17: MCP oauthStart/repin guards, discoverLocal redaction, and CI webhook 400 validation', async () => {
+  test('MCP oauthStart/repin guards, and CI webhook 400 validation', async () => {
     const dir = makeTmp('gv-c12-rpc-webhooks-');
     const dataDir = join(dir, 'data');
     const daemon = await startDaemon({
@@ -1154,42 +1154,6 @@ describe('Cycle 12 Phase B: plugin selector/serialization, multi-hop vault indir
         .query<{ expected_digest: string | null }, [string]>('SELECT expected_digest FROM mcp_servers WHERE id = ?')
         .get('srv-http');
       expect(digestRow?.expected_digest).toBe(origDigest);
-
-      // M18: providers.discoverLocal omits baseUrl & host settings endpoints for restricted devices, and strips userinfo/query for owner
-      daemon.sink.setSetting('providers.localEndpoints', [
-        { id: 'secret-host-ep', displayName: 'Host EP', baseUrl: 'http://alice:supersecret@127.0.0.1:1/v1?api_key=leakme' },
-      ]);
-      const ownerDisc = await callRpc<{ runtimes: Array<Record<string, unknown>> }>(daemon.url, daemon.token, 'providers.discoverLocal', {
-        includeDefaults: false,
-        timeoutMs: 250,
-      });
-      expect(ownerDisc.ok).toBe(true);
-      const ownerJson = JSON.stringify(ownerDisc.result?.runtimes ?? []);
-      expect(ownerJson).not.toContain('supersecret');
-      expect(ownerJson).not.toContain('leakme');
-      expect(ownerDisc.result?.runtimes.find((r) => r['id'] === 'secret-host-ep')?.['baseUrl']).toBe('http://127.0.0.1:1/v1');
-
-      expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);
-      const pairCodeRes = await callRpc<{ code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', {
-        label: 'restricted-disc',
-        scopes: ['session:read'],
-      });
-      const redeemRes = await callRpc<{ bearerToken: string }>(daemon.url, daemon.token, 'remote.redeemPairingCode', {
-        code: pairCodeRes.result!.code,
-        deviceName: 'restricted-disc',
-        principalId: 'restricted-disc-1',
-      });
-      const restrictedDisc = await callRpc<{ runtimes: Array<Record<string, unknown>> }>(
-        daemon.url,
-        redeemRes.result!.bearerToken,
-        'providers.discoverLocal',
-        { includeDefaults: true, timeoutMs: 250 },
-      );
-      expect(restrictedDisc.ok).toBe(true);
-      expect(restrictedDisc.result?.runtimes.some((r) => r['id'] === 'secret-host-ep')).toBe(false);
-      for (const rt of restrictedDisc.result?.runtimes ?? []) {
-        expect('baseUrl' in rt).toBe(false);
-      }
 
       // D5 L-17: signed GitLab & Forgejo webhooks with invalid ref return HTTP 400 (not 500)
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-ci-watch', enabled: true })).ok).toBe(true);

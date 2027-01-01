@@ -2861,13 +2861,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               const withPage = pages.lateRow(callId);
               if (withPage) engine.emitToolCall(ctx.session.id, ctx.turnId, withPage);
               callsToServers?.end(callId);
-              const p = engine.emitToolResultWithHooks(ctx.session.id, ctx.turnId, callId, status, detail, error, output);
-              if (p) {
-                pendingToolResultHooks.add(p);
-                void p.finally(() => {
-                  pendingToolResultHooks.delete(p);
-                });
-              }
+              // Not every program waits for it.
+              const p = engine.emitToolResultWithHooks(ctx.session.id, ctx.turnId, callId, status, detail, error, output).catch((err: unknown) => {
+                daemon.unexpectedErrors.note(err);
+                return undefined;
+              });
+              pendingToolResultHooks.add(p);
+              void p.then(() => pendingToolResultHooks.delete(p));
               // The next step is to ask the model what comes after this.
               return live.assistant?.beforeStep(ctx.session.id)?.then(() => p, () => p) ?? p;
             },

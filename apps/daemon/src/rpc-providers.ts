@@ -38,9 +38,8 @@ import {
   SUBSCRIPTION_PROVIDERS,
   type ModelCatalogRecord,
 } from '@goodvibes/driver-native';
-import { endpointKind } from '@goodvibes/judgment';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
-import { assertWithinWorkspace, discoverLocalOpenAiRuntimes, ensurePrivateSafeTmpCwd, sessionFolder } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, ensurePrivateSafeTmpCwd, sessionFolder } from '@goodvibes/sandbox';
 import { canBeStoredAs } from '@goodvibes/secrets';
 import {
   canonicalizeMcpPinEndpoint,
@@ -1438,94 +1437,6 @@ export function registerProviderRpcs(
       else unpinModels(daemon, models);
       if (chosen) takeChosenModels(daemon, chosen);
       return pinnedModels(sink);
-    },
-  });
-
-  ctx.registerRpc({
-    method: 'providers.discoverLocal',
-    riskClass: 'read',
-    description: 'Look for model servers on this computer, for the chat and for the decision model',
-    inputSchema: z.object({
-      timeoutMs: z.number().int().min(250).max(10_000).optional(),
-      includeDefaults: z.boolean().optional(),
-      extraEndpoints: z.array(z.object({
-        id: z.string().optional(),
-        displayName: z.string().optional(),
-        baseUrl: z.string().url(),
-      })).max(24).optional(),
-    }).optional(),
-    handler: async (p) => {
-      const caller = requestPrincipalStorage.getStore();
-      const isRestrictedDevice =
-        caller?.kind === 'guest'
-        || (caller?.kind === 'user' && !isAdminPrincipal(caller))
-        || (caller?.kind === 'device' && !caller.scopes.includes('admin') && !caller.scopes.includes('network'));
-      if (Array.isArray(p?.extraEndpoints) && p.extraEndpoints.length > 0 && isRestrictedDevice) {
-        throw notAllowed(whyNot(caller));
-      }
-      // Only include host-saved custom endpoints (`providers.localEndpoints` / `decision.baseUrl`)
-      // and host environment overrides for owner/admin/network callers.
-      const extraEndpoints: Array<{ readonly id?: string | undefined; readonly displayName?: string | undefined; readonly baseUrl: string }> = [
-        ...(p?.extraEndpoints ?? []),
-      ];
-      if (!isRestrictedDevice) {
-        const savedExtras = sink.getSetting<unknown>('providers.localEndpoints', []);
-        if (Array.isArray(savedExtras)) {
-          for (const entry of savedExtras) {
-            if (typeof entry === 'string' && entry.trim()) {
-              extraEndpoints.push({ baseUrl: entry.trim() });
-            } else if (entry && typeof entry === 'object' && typeof (entry as Record<string, unknown>)['baseUrl'] === 'string') {
-              const rec = entry as Record<string, unknown>;
-              extraEndpoints.push({
-                ...(typeof rec['id'] === 'string' ? { id: rec['id'] } : {}),
-                ...(typeof rec['displayName'] === 'string' ? { displayName: rec['displayName'] } : {}),
-                baseUrl: (rec['baseUrl'] as string).trim(),
-              });
-            }
-          }
-        }
-        if (live.currentDecisionTarget?.endpoint && endpointKind(live.currentDecisionTarget.endpoint) === 'local') {
-          extraEndpoints.push({
-            id: 'decision-target',
-            displayName: 'Configured Local Decision Target',
-            baseUrl: live.currentDecisionTarget.endpoint,
-          });
-        }
-      }
-      const discovered = await discoverLocalOpenAiRuntimes({
-        timeoutMs: p?.timeoutMs,
-        includeDefaults: p?.includeDefaults,
-        extraEndpoints,
-        ...(isRestrictedDevice ? { env: {} } : {}),
-      });
-      const secretValues = secrets.withoutServers(daemon.secretValuesProvider());
-      const sanitizeDiscoveredUrl = (rawUrl: string): string => {
-        try {
-          const parsed = new URL(rawUrl);
-          return redactLocalText(`${parsed.origin}${parsed.pathname}`, secretValues);
-        } catch {
-          return redactLocalText(rawUrl, secretValues);
-        }
-      };
-      const sanitizedRuntimes = discovered.map((rt) => {
-        const base = {
-          id: rt.id,
-          displayName: rt.displayName,
-          reachable: rt.reachable,
-          models: rt.models,
-          ...(rt.custom !== undefined ? { custom: rt.custom } : {}),
-        };
-        if (isRestrictedDevice) {
-          return base;
-        }
-        return {
-          ...base,
-          baseUrl: sanitizeDiscoveredUrl(rt.baseUrl),
-        };
-      });
-      return {
-        runtimes: redactValue(sanitizedRuntimes, 'local', { secretValues }),
-      };
     },
   });
 

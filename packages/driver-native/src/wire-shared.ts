@@ -461,29 +461,26 @@ export function parseProviderModel(
   return { bareModel: trimmed };
 }
 
-export interface LocalEnvEndpointSpec {
+export interface LocalEndpoint {
   readonly id: string;
   readonly displayName: string;
   readonly baseUrl: string;
 }
 
 /**
- * Parse `GOODVIBES_LOCAL_ENDPOINTS` (comma-separated OpenAI-compatible base URLs) into
- * deterministic, colon-free provider IDs (`local-endpoint-<host-port>`) shared by both
- * `ModelCatalogService` discovery and runtime endpoint resolution.
+ * Model servers of one's own that answer as OpenAI does: those in `GOODVIBES_LOCAL_ENDPOINTS`, with commas between them, and the
+ * `saved` ones. Each has an id without a colon (`local-endpoint-<host-port>`), which its models have before their name.
  */
-export function parseLocalEnvEndpoints(
+export function localEndpoints(
   env: Readonly<Record<string, string | undefined>>,
-): readonly LocalEnvEndpointSpec[] {
-  const rawList = Object.hasOwn(env, 'GOODVIBES_LOCAL_ENDPOINTS')
-    ? env['GOODVIBES_LOCAL_ENDPOINTS']?.trim()
-    : undefined;
-  if (!rawList) return [];
-  const out: LocalEnvEndpointSpec[] = [];
+  saved: readonly string[] = [],
+): readonly LocalEndpoint[] {
+  const ofEnv = Object.hasOwn(env, 'GOODVIBES_LOCAL_ENDPOINTS') ? env['GOODVIBES_LOCAL_ENDPOINTS']?.split(',') ?? [] : [];
+  const out: LocalEndpoint[] = [];
   const seenIds = new Set<string>();
   const seenUrls = new Set<string>();
   let fallbackIdx = 0;
-  for (const entry of rawList.split(',').map((s) => s.trim()).filter(Boolean)) {
+  for (const entry of [...ofEnv, ...saved].map((s) => s.trim()).filter(Boolean)) {
     let parsed: URL;
     try {
       parsed = new URL(entry);
@@ -539,9 +536,8 @@ export function defaultResolveEndpoint(
   env: Readonly<Record<string, string | undefined>>,
   secretResolver?: (k: string) => string | undefined,
 ): NativeProviderEndpoint | undefined {
-  const localEnvEndpoints = parseLocalEnvEndpoints(env);
-  const localEnvIds = localEnvEndpoints.length > 0 ? new Set(localEnvEndpoints.map((e) => e.id)) : undefined;
-  const { provider: prefix } = parseProviderModel(model, localEnvIds);
+  const ownServers = localEndpoints(env);
+  const { provider: prefix } = parseProviderModel(model, new Set(ownServers.map((e) => e.id)));
 
   const spec = BUILTIN_PROVIDER_MAP.get(prefix ?? makerOf(model));
   if (spec) {
@@ -553,19 +549,22 @@ export function defaultResolveEndpoint(
     return { kind: kindOf(spec, baseUrl), baseUrl, apiKey };
   }
   // An unknown provider is not taken for OpenAI.
-  const localEnvEp = localEnvEndpoints.find((e) => e.id === prefix);
-  return localEnvEp && { kind: 'custom', baseUrl: localEnvEp.baseUrl, apiKey: 'local' };
+  return atOwnServer(ownServers, prefix);
 }
+
+const atOwnServer = (ownServers: readonly LocalEndpoint[], id: string | undefined): NativeProviderEndpoint | undefined => {
+  const server = ownServers.find((e) => e.id === id);
+  return server && { kind: 'custom', baseUrl: server.baseUrl, apiKey: 'local' };
+};
 
 export async function defaultResolveEndpointAsync(
   model: string,
   env: Readonly<Record<string, string | undefined>>,
   secretResolverAsync?: (k: string) => Promise<string | undefined>,
   secretResolver?: (k: string) => string | undefined,
+  ownServers: readonly LocalEndpoint[] = localEndpoints(env),
 ): Promise<NativeProviderEndpoint | undefined> {
-  const localEnvEndpoints = parseLocalEnvEndpoints(env);
-  const localEnvIds = localEnvEndpoints.length > 0 ? new Set(localEnvEndpoints.map((e) => e.id)) : undefined;
-  const { provider: prefix } = parseProviderModel(model, localEnvIds);
+  const { provider: prefix } = parseProviderModel(model, new Set(ownServers.map((e) => e.id)));
 
   const spec = BUILTIN_PROVIDER_MAP.get(prefix ?? makerOf(model));
   if (spec) {
@@ -576,9 +575,7 @@ export async function defaultResolveEndpointAsync(
       ?? (spec.localOnly ? 'local' : undefined);
     return { kind: kindOf(spec, baseUrl), baseUrl, apiKey };
   }
-  // An unknown provider is not taken for OpenAI.
-  const localEnvEp = localEnvEndpoints.find((e) => e.id === prefix);
-  return localEnvEp && { kind: 'custom', baseUrl: localEnvEp.baseUrl, apiKey: 'local' };
+  return atOwnServer(ownServers, prefix);
 }
 
 export function stripProviderPrefix(model: string, customProviderIds?: ReadonlySet<string>): string {

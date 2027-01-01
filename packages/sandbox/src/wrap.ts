@@ -5,7 +5,6 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } fro
 import { isClosedInOtherHome } from './account-homes.ts';
 import {
   ContainmentUnavailableError,
-  type ContainmentResourceLimits,
   detectBubblewrapNetworkIsolation,
   detectBubblewrapPath,
   detectContainmentCapabilities,
@@ -24,7 +23,6 @@ import { closedGitSettings, findSystemFile, gitIdentityFolder, gitSettingsCover,
 import { buildLandlockWrappedCommand, submoduleLines } from './landlock.ts';
 import { detectLandlockHelper, processesOfHelper } from './landlock-helper.ts';
 import { setUpLfsHooks } from './lfs-hooks.ts';
-import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
 import { CommandFile, type RunFromFile } from './large-command-file.ts';
 import { withCheckedMounts } from './mount-check.ts';
 import {
@@ -76,10 +74,6 @@ import { assertLeadsWhereAdded } from './project-path-guard.ts';
 import { explainRefusedChanges, explainRefusedSettings, type FoldersNotToChange } from './refused-change-hints.ts';
 import { buildSeatbeltRules, seatbeltStart } from './seatbelt.ts';
 import { startSeatbelt } from './seatbelt-start.ts';
-import {
-  hasActiveResourceLimits,
-  normalizeContainmentResourceLimits,
-} from './resource-limits.ts';
 import { foldersOfPerson, linksToFolders, noteOnTaken, sessionMounts, sharedTmp } from './session-folder.ts';
 import { sshSettingsMounts } from './ssh-settings.ts';
 import { SHELLS_AROUND_SANDBOX, thatStaysBehind, thatWaits } from './background-process-rules.ts';
@@ -133,7 +127,6 @@ export interface WrappedCommand {
   readonly sandboxBackend: SandboxBackend;
   readonly containmentStatus: 'active' | 'unavailable' | 'host';
   readonly containmentWarning?: string | undefined;
-  readonly resourceLimitsApplied?: boolean | undefined;
   /**
    * Call it once the process has ended (or could not be started): it puts the files the command has newly made in the
    * home folder in their place for good, and returns what is worth telling about them.
@@ -157,35 +150,6 @@ export interface WrappedCommand {
 /** The same with what is to be done in the end written as work in steps. */
 interface PreparedCommand extends Omit<WrappedCommand, 'release' | 'releaseInSteps'> {
   readonly finish?: (() => Steps<readonly string[]>) | undefined;
-}
-
-function applyPostWrapResourceLimits(
-  given: Omit<PreparedCommand, 'resourceLimitsApplied' | 'processesAbove'> & { readonly processesAbove?: number },
-  resourceLimits?: ContainmentResourceLimits,
-): PreparedCommand {
-  const result = { processesAbove: 0, ...given };
-  if (!resourceLimits || !hasActiveResourceLimits(resourceLimits)) {
-    return result;
-  }
-  const normalized = normalizeContainmentResourceLimits(resourceLimits);
-  if (process.platform === 'linux') {
-    const cg = wrapWithLinuxCgroup(result.cmd, normalized);
-    return {
-      ...result,
-      early: undefined,
-      cmd: cg.cmd,
-      resourceLimitsApplied: cg.applied,
-    };
-  }
-  if (normalized.requireResourceLimits) {
-    throw new ContainmentUnavailableError(
-      `Refused to run with requireResourceLimits=true because OS resource limits are not supported on platform "${process.platform}".`,
-    );
-  }
-  return {
-    ...result,
-    resourceLimitsApplied: false,
-  };
 }
 
 const depthOf = (path: string): number => {
@@ -232,8 +196,7 @@ function onlyOnce(finish: () => Steps<readonly string[]>): Required<Pick<Wrapped
 
 /**
  * Wrap an argv array with the available OS containment backend (Linux `bwrap`,
- * macOS Seatbelt `sandbox-exec`, or Linux Landlock fallback) and optional OS
- * resource limits (Linux cgroup v2 `systemd-run --user --scope`).
+ * macOS Seatbelt `sandbox-exec`, or Linux Landlock fallback).
  * Shared by `runContained` and long-running background commands.
  */
 export function wrapContainedCommand(argv: Parameters<typeof wrapCommand>[0], options: Parameters<typeof wrapCommand>[1]): WrappedCommand {
@@ -326,7 +289,6 @@ function wrapCommand(
      * one the terminal writes to.
      */
     readonly hasOwnTerminal?: boolean | undefined;
-    readonly resourceLimits?: ContainmentResourceLimits | undefined;
     /**
      * What the command leaves running goes on, although a sandbox of Bubblewrap would end with it: the folder where such a sandbox is
      * noted then, see `PrivateFolder.forThoseLeft`. Only when it has ended too, `release` may be called. The other sandboxes don't end
@@ -1612,30 +1574,27 @@ function wrapCommand(
             ...withCheckedMounts(realCwd, mounts, options.isDetached ? inOwnSession(started) : started),
           ];
 
-      return applyPostWrapResourceLimits(
-        {
-          ...(standIns || check || lfsHooks || ownSettings
-            ? {
-                finish: function* () {
-                  if (worktrees && !check && !options.noOtherPrograms) openWorktrees(worktrees.folders, worktrees.rights);
-                  const notes = standIns ? yield* standIns.finishInSteps() : check?.finish() ?? [];
-                  return [...notes, ...(lfsHooks?.((git) => check?.hasSeenChange(git) !== false) ?? []), ...(ownSettings?.release() ?? [])];
-                },
-                keepFor: (pid: number) => standIns?.keepFor(pid),
-              }
-            : {}),
-          ...(ownGit
-            ? { pushes: ownGit.pushes, explain: (said: string) => explainRefusedSettings(boundGitFolders.map(settingsFileOf), realCwd, said, ownGit.savedErrors, true) }
-            : {}),
-          early: thoseLeft === undefined ? start?.early : undefined,
-          cmd: thoseLeft === undefined ? sandbox : thatStaysBehind(thoseLeft, sandbox),
-          sandboxedWithBwrap: true,
-          processesAbove: (hasShell ? 3 : 2) + (thoseLeft === undefined ? 0 : SHELLS_AROUND_SANDBOX),
-          sandboxBackend: 'bwrap',
-          containmentStatus: 'active',
-        },
-        options.resourceLimits,
-      );
+      return {
+        ...(standIns || check || lfsHooks || ownSettings
+          ? {
+              finish: function* () {
+                if (worktrees && !check && !options.noOtherPrograms) openWorktrees(worktrees.folders, worktrees.rights);
+                const notes = standIns ? yield* standIns.finishInSteps() : check?.finish() ?? [];
+                return [...notes, ...(lfsHooks?.((git) => check?.hasSeenChange(git) !== false) ?? []), ...(ownSettings?.release() ?? [])];
+              },
+              keepFor: (pid: number) => standIns?.keepFor(pid),
+            }
+          : {}),
+        ...(ownGit
+          ? { pushes: ownGit.pushes, explain: (said: string) => explainRefusedSettings(boundGitFolders.map(settingsFileOf), realCwd, said, ownGit.savedErrors, true) }
+          : {}),
+        early: thoseLeft === undefined ? start?.early : undefined,
+        cmd: thoseLeft === undefined ? sandbox : thatStaysBehind(thoseLeft, sandbox),
+        sandboxedWithBwrap: true,
+        processesAbove: (hasShell ? 3 : 2) + (thoseLeft === undefined ? 0 : SHELLS_AROUND_SANDBOX),
+        sandboxBackend: 'bwrap',
+        containmentStatus: 'active',
+      };
     }
     const shownFolders = [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? []), ...around];
     const keptIdentity = forGit?.settings ? null : gitIdentityFolder(realHome, shownFolders);
@@ -1773,32 +1732,30 @@ function wrapCommand(
         readOnlyCwd: options.readOnlyCwd,
       }));
       const endInTmp = inTmp?.begin();
-      return applyPostWrapResourceLimits(
-        {
-          cmd: [
-            seatbelt,
-            ...args,
-            '--',
-            ...seatbeltStart(options.isCheckedCwd ? realCwd : undefined, {
-              GIT_CONFIG_GLOBAL: gitSettingsFile, ...(ownHome ? {} : browserHome(effectivePrivateTmpDir, rawHome, effectivePrivateTmpDir)), ...gitCommand?.env, ...inTmp?.env,
-            }, gitCommand?.folder, seatbeltRoFiles),
-            ...start,
-            ...command,
-          ],
-          ...release,
-          finish: function* () {
-            end();
-            endInTmp?.();
-            return release.finish ? yield* release.finish() : [];
-          },
-          ...(inTmp ? { explain: (said: string) => [...(release.explain?.(said) ?? []), ...inTmp.explain(said)] } : {}),
-          id,
-          sandboxedWithBwrap: false,
-          sandboxBackend: 'seatbelt',
-          containmentStatus: 'active',
+      return {
+        cmd: [
+          seatbelt,
+          ...args,
+          '--',
+          ...seatbeltStart(options.isCheckedCwd ? realCwd : undefined, {
+            GIT_CONFIG_GLOBAL: gitSettingsFile, ...(ownHome ? {} : browserHome(effectivePrivateTmpDir, rawHome, effectivePrivateTmpDir)), ...gitCommand?.env, ...inTmp?.env,
+          }, gitCommand?.folder, seatbeltRoFiles),
+          ...start,
+          ...command,
+        ],
+        ...release,
+        finish: function* () {
+          end();
+          endInTmp?.();
+          return release.finish ? yield* release.finish() : [];
         },
-        options.resourceLimits,
-      );
+        ...(inTmp ? { explain: (said: string) => [...(release.explain?.(said) ?? []), ...inTmp.explain(said)] } : {}),
+        id,
+        sandboxedWithBwrap: false,
+        processesAbove: 0,
+        sandboxBackend: 'seatbelt',
+        containmentStatus: 'active',
+      };
     }
     if (landlock) {
       const notToChange: FoldersNotToChange[] = [];
@@ -1855,34 +1812,26 @@ function wrapCommand(
         forGit,
         noOtherPrograms: options.noOtherPrograms,
       });
-      return applyPostWrapResourceLimits(
-        {
-          cmd,
-          ...release,
-          explain: (said: string) => [...(release.explain?.(said) ?? []), ...notToChange.flatMap((folders) => explainRefusedChanges(folders, argv, said))],
-          sandboxedWithBwrap: false,
-          processesAbove: landlockHelper ? processesOfHelper(landlockHelper, cmd) : 0,
-          sandboxBackend: 'landlock',
-          containmentStatus: 'active',
-        },
-        options.resourceLimits,
-      );
+      return {
+        cmd,
+        ...release,
+        explain: (said: string) => [...(release.explain?.(said) ?? []), ...notToChange.flatMap((folders) => explainRefusedChanges(folders, argv, said))],
+        sandboxedWithBwrap: false,
+        processesAbove: landlockHelper ? processesOfHelper(landlockHelper, cmd) : 0,
+        sandboxBackend: 'landlock',
+        containmentStatus: 'active',
+      };
     }
   }
   if (wantSandbox) {
-    return applyPostWrapResourceLimits(
-      {
-        cmd: [...text.startOf(onHost)],
-        sandboxedWithBwrap: false,
-        sandboxBackend: 'none',
-        containmentStatus: 'unavailable',
-        containmentWarning: `There is no sandbox on this computer, so this runs without one. ${detectContainmentCapabilities().problem ?? ''}`,
-      },
-      options.resourceLimits,
-    );
+    return {
+      cmd: [...text.startOf(onHost)],
+      sandboxedWithBwrap: false,
+      processesAbove: 0,
+      sandboxBackend: 'none',
+      containmentStatus: 'unavailable',
+      containmentWarning: `There is no sandbox on this computer, so this runs without one. ${detectContainmentCapabilities().problem ?? ''}`,
+    };
   }
-  return applyPostWrapResourceLimits(
-    { cmd: [...text.startOf(onHost)], sandboxedWithBwrap: false, sandboxBackend: 'none', containmentStatus: 'host' },
-    options.resourceLimits,
-  );
+  return { cmd: [...text.startOf(onHost)], sandboxedWithBwrap: false, processesAbove: 0, sandboxBackend: 'none', containmentStatus: 'host' };
 }

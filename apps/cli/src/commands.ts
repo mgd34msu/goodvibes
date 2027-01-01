@@ -298,6 +298,7 @@ export type WorkspaceModalKind =
   | 'rooms'
   | 'tailscale'
   | 'measurements'
+  | 'diagnostics'
   | 'outbox'
   | 'copied-home'
   | 'queue'

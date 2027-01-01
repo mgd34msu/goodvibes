@@ -1571,6 +1571,7 @@ export async function bootstrapDaemonConnection(input: {
         try { chmodSync(ephemeralDbPath, 0o600); } catch { /* ignore */ }
       }
       embeddedDaemon = await startDaemon({
+        isInCommand: true,
         port: 0,
         writeDiscoveryFile: false,
         ...standaloneDaemonOptions,
@@ -1589,6 +1590,7 @@ export async function bootstrapDaemonConnection(input: {
     if (!standaloneDaemonOptions?.dataDir) ephemeralStandaloneDir = newPassingFolder(dataDir, 'standalone');
     try {
       embeddedDaemon = await startDaemon({
+        isInCommand: true,
         port: 0,
         writeDiscoveryFile: false,
         ...(ephemeralStandaloneDir ? { dataDir: ephemeralStandaloneDir } : {}),
@@ -1633,6 +1635,7 @@ export async function bootstrapDaemonConnection(input: {
       while (!service && !embeddedDaemon) {
         try {
           embeddedDaemon = await startDaemonFn({
+            isInCommand: true,
             port: 0,
             dataDir: effectiveDataDir,
             writeDiscoveryFile: true,

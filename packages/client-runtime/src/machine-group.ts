@@ -168,6 +168,8 @@ export const MACHINE_GROUP_WORDS = {
   port: 'Port',
   create: 'Create a group…',
   groupName: 'Name of the group',
+  renameGroup: 'Rename the group…',
+  aboutGroupName: 'All machines of the group call it that.',
   newKey: 'New join key…',
   aboutNewKey: 'The machines of the group stay in it. To let another one in you need the new key from then on; the old one no longer works.',
   shownKey: 'This is the join key. You need it to let another machine in. Copy it now, it is not shown again.',
@@ -208,6 +210,9 @@ export const WHICH_TOKEN_LASTS =
   'The token of a device that is paired there works until you remove the device. The one in daemon.json there works only until GoodVibes is restarted.';
 
 export const ABOUT_ACCESS_TOKEN = `A workflow step needs the token of a device with full rights. ${WHICH_TOKEN_LASTS}`;
+
+/** The characters a group's name may have. */
+export const LONGEST_GROUP_NAME = 64;
 
 /** The characters a machine's name may have. */
 export const LONGEST_MACHINE_NAME = 64;
@@ -416,6 +421,13 @@ export async function disconnectMachine(call: ProgramRpcCall, { id, name }: Grou
 export async function renameMachine(call: ProgramRpcCall, { id, name }: GroupMachine, typed: string): Promise<string> {
   const { name: now } = await call('cluster.group.renameMachine', { id, name: typed.trim() }) as { readonly name: string };
   return saidOfNewName(name, now);
+}
+
+export async function renameMachineGroup(call: ProgramRpcCall, before: string, typed: string): Promise<string> {
+  const name = typed.trim();
+  if (!name) throw new Error('Enter a name for the group.');
+  await call('cluster.group.rename', { name });
+  return saidOfNewName(before, name);
 }
 
 export const saidOfNewName = (before: string, now: string): string =>

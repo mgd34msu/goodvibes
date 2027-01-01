@@ -68,6 +68,9 @@ export const RELAY_WORDS = {
   isOn: 'GoodVibes connects to the relay now.',
   isOff: 'The relay is no longer used. What was connected through it is disconnected.',
   codeEnded: 'The code no longer works.',
+  newIdentity: 'New identity…',
+  aboutNewIdentity: 'This computer gets a new key and a new name at the relay. Every code that was made so far ends, and whatever is connected through the relay is disconnected. Each device needs a new code to come in through it again. It stays paired.',
+  identityIsNew: 'This computer has a new identity at the relay, and the earlier codes have ended.',
 } as const;
 
 export const PAIRING_WORDS = {
@@ -148,6 +151,11 @@ export async function makeRelayCode(call: ProgramRpcCall, relayUrl: string, devi
 export async function endRelayCode(call: ProgramRpcCall, id: string): Promise<string> {
   await call('relay.codes.revoke', { id });
   return RELAY_WORDS.codeEnded;
+}
+
+export async function renewRelayIdentity(call: ProgramRpcCall): Promise<string> {
+  await call('relay.identity.rotate', {});
+  return RELAY_WORDS.identityIsNew;
 }
 
 /** `baseUrl` is where the other device opens this computer. */

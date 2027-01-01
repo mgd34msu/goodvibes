@@ -33,6 +33,7 @@ import {
   removeEnteredByHand,
   removeMachine,
   renameMachine,
+  renameMachineGroup,
   requestToJoin,
   stopBeingReachable,
   storeAccessToken,
@@ -515,6 +516,7 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
 }) {
   const [machines, setMachines] = useState<Machines>();
   const [open, setOpen] = usePlaceState<Open | undefined>('machines.open', undefined);
+  const [newName, setNewName] = usePlaceState<string | undefined>('typed.machines.group', undefined);
   const [shownKey, setShownKey] = useState<string>();
   const [asked, setAsked] = useState<Asked>();
   /** Why the port that was asked for can't be used. */
@@ -525,6 +527,7 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
   const { act, isBusy } = useAct(client, onNotify, () => {
     setMachines(undefined);
     setOpen(undefined);
+    setNewName(undefined);
     setShownKey(undefined);
     setAsked(undefined);
     setRefusal(undefined);
@@ -632,6 +635,7 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
           <Reachable group={group} refusal={refusal} isOff={isOff} onChange={reach} />
           <div className="gv-row-wrap">
             {!isOlder && <button type="button" className="gv-btn" aria-expanded={open === 'letIn'} onClick={() => toggle('letIn')}>{WORDS.letIn}</button>}
+            {newName === undefined && <button type="button" className="gv-btn" disabled={isOff} onClick={() => setNewName(group.name)}>{WORDS.renameGroup}</button>}
             <button
               type="button"
               className="gv-btn"
@@ -668,6 +672,16 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
               {WORDS.leave}
             </button>
           </div>
+          {newName !== undefined && group.name !== undefined && (
+            <NewName
+              of={group.name}
+              help={WORDS.aboutGroupName}
+              typed={newName}
+              isOff={isOff || !newName.trim()}
+              onType={setNewName}
+              onSave={() => void change(() => renameMachineGroup(call, group.name ?? '', newName)).then((isDone) => { if (isDone) setNewName(undefined); })}
+            />
+          )}
           {open === 'letIn' && !isOlder && <LetIn call={call} others={others} knownKey={shownKey} isOff={isOff} act={change} onNotify={onNotify} onDone={close} />}
         </>
       )}

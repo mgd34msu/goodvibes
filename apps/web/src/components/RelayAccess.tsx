@@ -2,7 +2,7 @@
 import { useState } from 'react';
 import { Radio } from 'lucide-react';
 import {
-  aboutEndingCode, endRelayCode, makeRelayCode, readRelay, RELAY_WORDS, saveRelayAddress, turnRelay,
+  aboutEndingCode, endRelayCode, makeRelayCode, readRelay, RELAY_WORDS, renewRelayIdentity, saveRelayAddress, turnRelay,
   type GoodVibesClient, type MadeRelayCode, type ProgramRpcCall, type RelayCode, type RelayStatus,
 } from '@goodvibes/client-runtime';
 import { usePlaceState } from '../lib/page-place.ts';
@@ -35,6 +35,7 @@ export function RelayAccess({ client, call, isConnected, changes, devices, onNot
   const [deviceId, setDeviceId] = usePlaceState('typed.relay.device', '');
   const [made, setMade] = useState<MadeRelayCode>();
   const [ending, setEnding] = useState<RelayCode>();
+  const [isRenewing, setRenewing] = useState(false);
   const { readings, load } = useReadings(client);
   const { act, isBusy } = useAct(client, onNotify, () => {
     setStatus(undefined);
@@ -43,6 +44,7 @@ export function RelayAccess({ client, call, isConnected, changes, devices, onNot
     setDeviceId('');
     setMade(undefined);
     setEnding(undefined);
+    setRenewing(false);
   });
   const isOff = isBusy || !isConnected;
   const address = (typed ?? status?.relayUrl ?? '').trim();
@@ -116,6 +118,7 @@ export function RelayAccess({ client, call, isConnected, changes, devices, onNot
             </select>
           </Field>
           <button type="button" className="gv-btn gv-btn-accent" disabled={isOff || !address} onClick={() => void make()}>Show the code for it</button>
+          <button type="button" className="gv-btn" disabled={isOff} onClick={() => setRenewing(true)}>{RELAY_WORDS.newIdentity}</button>
         </div>
       )}
       {made && (
@@ -148,6 +151,19 @@ export function RelayAccess({ client, call, isConnected, changes, devices, onNot
         onConfirm={() => {
           setEnding(undefined);
           if (ending) void change(() => endRelayCode(call, ending.id));
+        }}
+      />
+      <ConfirmDialog
+        open={isRenewing}
+        title="Get a New Identity?"
+        message={RELAY_WORDS.aboutNewIdentity}
+        confirmLabel="Get It"
+        danger
+        onCancel={() => setRenewing(false)}
+        onConfirm={() => {
+          setRenewing(false);
+          setMade(undefined);
+          void change(() => renewRelayIdentity(call));
         }}
       />
     </div>

@@ -2001,12 +2001,16 @@ export function createRemoteAccessModule(
       ctx.registerRpc({
         method: 'relay.identity.rotate',
         riskClass: 'admin',
-        description: 'Rotate the daemon persistent E2EE relay identity keypair in encrypted secret storage',
+        description: 'Rotate the daemon persistent E2EE relay identity keypair in encrypted secret storage, and revoke the relay codes that were made with the one before',
         inputSchema: z.object({}).optional(),
         handler: async () => {
           assertOwnerOnly();
           assertNonContinuationCaller();
-          const id = await getService().relayIdentity.rotate();
+          const svc = getService();
+          const id = await svc.relayIdentity.rotate();
+          // Each code names the identity it was made with, so from now on it leads nowhere.
+          for (const { id: codeId } of svc.listRelayCodesForCaller(false)) svc.revokeRelayCodeForCaller(codeId);
+          svc.authority.bumpRevision();
           options?.onRelayIdentityRotated?.();
           return { rendezvousId: id.rendezvousId, publicKeyBase64Url: id.publicKeyBase64Url };
         },

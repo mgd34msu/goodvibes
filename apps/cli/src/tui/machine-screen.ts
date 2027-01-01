@@ -21,6 +21,7 @@ import {
   leaveMachineGroup,
   letMachineIn,
   letOthersReach,
+  LONGEST_GROUP_NAME,
   LONGEST_MACHINE_NAME,
   MACHINE_GROUP_MODULE,
   MACHINE_GROUP_WORDS as WORDS,
@@ -33,6 +34,7 @@ import {
   removeEnteredByHand,
   removeMachine,
   renameMachine,
+  renameMachineGroup,
   requestToJoin,
   stopBeingReachable,
   storeAccessToken,
@@ -77,7 +79,6 @@ interface OtherMachine {
 }
 
 const NO_COMPUTER: TypedComputer = { name: '', address: '', abilities: '' };
-const LONGEST_GROUP_NAME = 64;
 /** An older service doesn't tell when something about the group changes, so it is read again after this time. */
 const OLDER_READ_MS = 5_000;
 
@@ -299,6 +300,7 @@ class MachineScreen extends PagesScreen<Page> {
         ...headed('Group', [
           { id: 'reachable', label: `${WORDS.reachable}…`, right: why !== undefined ? 'not working' : isOn ? `on, port ${port}` : 'off', run: () => this.open({ at: 'reachable' }) },
           ...this.letInRow(),
+          { id: 'rename', label: WORDS.renameGroup, run: () => this.renameGroup(group.name ?? '') },
           ...(this.newKey ? [{ id: 'key', label: 'Show the join key', run: () => this.open({ at: 'key' }) }] : []),
           { id: 'newKey', label: WORDS.newKey, run: () => this.open({ at: 'newKey' }) },
           { id: 'leave', label: WORDS.leave, isDanger: true, run: () => this.open({ at: 'leave' }) },
@@ -471,6 +473,20 @@ class MachineScreen extends PagesScreen<Page> {
         ...(isThis ? [] : [{ id: 'remove', label: WORDS.remove, isDanger: true, run: () => this.open({ at: 'remove', id }) }]),
       ],
     };
+  }
+
+  private renameGroup(before: string): void {
+    this.edit({
+      label: newNameFor(before),
+      help: WORDS.aboutGroupName,
+      before,
+      problemOf: (text) => (text.trim().length > LONGEST_GROUP_NAME ? `At most ${LONGEST_GROUP_NAME} characters.` : undefined),
+      save: (_, text) => {
+        if (!text.trim()) return;
+        this.screen.editor = undefined;
+        this.change('Renaming the group', () => renameMachineGroup(this.call, before, text));
+      },
+    });
   }
 
   private rename(machine: GroupMachine): void {

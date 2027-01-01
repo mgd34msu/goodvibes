@@ -22,6 +22,7 @@ import {
   REMOTE_ACCESS_MODULE,
   removeDevice,
   renameDevice,
+  renewRelayIdentity,
   rightsLine,
   saveRelayAddress,
   takeBackDevice,
@@ -67,7 +68,7 @@ import { PagesScreen, type ChangeKind, type View as PagesView } from './pages.ts
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 type Page =
-  | { readonly at: 'start' | 'pair' | 'addresses' | 'passkeys' | 'keys' }
+  | { readonly at: 'start' | 'pair' | 'relayIdentity' | 'addresses' | 'passkeys' | 'keys' }
   /** `gone` stands there once the code or key is no longer shown. `key` is the one that is shown, when it is a key. */
   | { readonly at: 'made'; readonly title: string; readonly gone: string; readonly key?: AccessKey | undefined }
   | { readonly at: 'device' | 'remove'; readonly device: PairedDevice }
@@ -267,6 +268,13 @@ class RemoteScreen extends PagesScreen<Page> {
         label: 'End it',
         back: () => this.back(),
         act: () => this.change('Ending it', () => endRelayCode(this.call, page.code.id), 1),
+      });
+      case 'relayIdentity': return askFirst({
+        title: 'Get a new identity?',
+        about: RELAY_WORDS.aboutNewIdentity,
+        label: 'Get it',
+        back: () => this.back(),
+        act: () => this.change('Getting it', () => renewRelayIdentity(this.call), 1),
       });
       case 'addresses': return this.addressesView();
       case 'removeAddress': return this.removeAddressView(page.address);
@@ -471,6 +479,7 @@ class RemoteScreen extends PagesScreen<Page> {
             }),
           },
           ...(isOn ? [{ id: 'relayNew', label: 'Connect a new device through it…', run: () => this.connectThroughRelay(relayUrl) }] : []),
+          ...(isOn ? [{ id: 'relayIdentity', label: RELAY_WORDS.newIdentity, isDanger: true, run: () => this.open({ at: 'relayIdentity' }) }] : []),
         ]) : []),
         ...headed('Codes for the relay', (relay?.codes ?? []).map((code) => ({
           id: `code:${code.id}`, label: `End the code of "${this.nameOf(code)}"`, isDanger: true, run: () => this.open({ at: 'endCode', code }),

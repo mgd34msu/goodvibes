@@ -81,7 +81,8 @@ Below them, `/model` shows the providers: the ones that are ready (with a key or
 When **two or more of your providers** have the same model and bill it the same way (`free`, `paid`, or `subscription`), GoodVibes offers it once more as `multi/<name>`, for example `multi/gpt-oss-120b`. When the provider that answers is overloaded (`429`) or fails (`5xx`), the next one goes on.
 
 - A free one is never followed by a paid one, and a subscription only by another subscription.
-- `/model` shows how many of the providers are ready.
+- Of the providers that are ready, the one that lets the model read the most at once is asked first, and among equals the cheapest.
+- `/model` shows how many of the providers are ready, in which order they are asked, and what the first one takes.
 
 ---
 

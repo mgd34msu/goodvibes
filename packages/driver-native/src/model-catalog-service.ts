@@ -379,6 +379,10 @@ export function canonicalModelSlug(bareModelName: string): string {
   return cleaned;
 }
 
+/** A model whose price nobody knows comes last. */
+const cheapestFirst = (a: number | undefined, b: number | undefined): number =>
+  (a === b ? 0 : a === undefined ? 1 : b === undefined ? -1 : a - b);
+
 /**
  * Group models across >= 2 distinct providers sharing the same canonical model identity
  * AND the exact same billing tier (`free`, `paid`, or `subscription`) into synthetic
@@ -419,6 +423,8 @@ export function buildSyntheticMultiProviderModels(
       (a, b) =>
         Number(b.available) - Number(a.available)
         || (b.contextWindow ?? 0) - (a.contextWindow ?? 0)
+        || cheapestFirst(a.inputPerMTok, b.inputPerMTok)
+        || cheapestFirst(a.outputPerMTok, b.outputPerMTok)
         || a.provider.localeCompare(b.provider),
     );
     validGroups.push({ slug, tier, members });
@@ -431,16 +437,6 @@ export function buildSyntheticMultiProviderModels(
     const idSlug = `${g.slug}-${g.tier}`;
     const rep = g.members[0]!;
     const configuredCount = g.members.filter((m) => m.available).length;
-    const maxContext = g.members.reduce((max, m) => Math.max(max, m.contextWindow ?? 0), 0);
-    const maxOut = g.members.reduce((max, m) => Math.max(max, m.maxOutputTokens ?? 0), 0);
-    const bestInput = g.members.reduce<number | undefined>(
-      (min, m) => (m.inputPerMTok !== undefined ? (min === undefined ? m.inputPerMTok : Math.min(min, m.inputPerMTok)) : min),
-      undefined,
-    );
-    const bestOutput = g.members.reduce<number | undefined>(
-      (min, m) => (m.outputPerMTok !== undefined ? (min === undefined ? m.outputPerMTok : Math.min(min, m.outputPerMTok)) : min),
-      undefined,
-    );
     const hasTools = g.members.some((m) => m.capabilities?.toolCalling);
     const hasReasoning = g.members.some((m) => m.capabilities?.reasoning);
     const hasMultimodal = g.members.some((m) => m.capabilities?.multimodal);
@@ -454,10 +450,11 @@ export function buildSyntheticMultiProviderModels(
       ...(rep.family ? { family: rep.family } : {}),
       pricingTier: g.tier,
       qualityTier: rep.qualityTier,
-      ...(maxContext > 0 ? { contextWindow: maxContext } : {}),
-      ...(maxOut > 0 ? { maxOutputTokens: maxOut } : {}),
-      ...(bestInput !== undefined ? { inputPerMTok: bestInput } : {}),
-      ...(bestOutput !== undefined ? { outputPerMTok: bestOutput } : {}),
+      // What holds for the one that is asked first.
+      ...(rep.contextWindow ? { contextWindow: rep.contextWindow } : {}),
+      ...(rep.maxOutputTokens ? { maxOutputTokens: rep.maxOutputTokens } : {}),
+      ...(rep.inputPerMTok !== undefined ? { inputPerMTok: rep.inputPerMTok } : {}),
+      ...(rep.outputPerMTok !== undefined ? { outputPerMTok: rep.outputPerMTok } : {}),
       capabilities: {
         ...(hasTools ? { toolCalling: true } : {}),
         ...(hasReasoning ? { reasoning: true } : {}),

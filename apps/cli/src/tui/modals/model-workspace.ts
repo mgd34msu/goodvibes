@@ -523,11 +523,12 @@ function formatContextCompact(tokens: number | undefined): string {
 
 const LOCAL_MODEL_PROVIDERS: ReadonlySet<string> = new Set(['ollama', 'lm-studio', 'lmstudio', 'llama-cpp', 'vllm', 'sglang', 'local']);
 
-function formatModelCostLine(m: ModelCatalogEntry): string | undefined {
+function formatModelCostLine(m: ModelCatalogEntry, providerNames?: Readonly<Record<string, string>>): string | undefined {
   if (m.pricingTier === 'subscription') return 'subscription';
   if (m.pricingTier === 'free') return LOCAL_MODEL_PROVIDERS.has(m.provider.toLowerCase()) ? 'local (free)' : 'free ($0 / $0)';
   if (m.inputPerMTok !== undefined && m.outputPerMTok !== undefined) {
-    return `$${m.inputPerMTok} / $${m.outputPerMTok} per 1M`;
+    const first = m.synthetic?.backends[0]?.provider;
+    return `$${m.inputPerMTok} / $${m.outputPerMTok} per 1M${first === undefined ? '' : ` at ${providerNames?.[first] ?? first}`}`;
   }
   return undefined;
 }
@@ -758,7 +759,7 @@ export function buildModelWorkspaceModal(input: {
       insetLines(frame.canvas, p, p.l, p.top, lines);
     } else if (focused?.kind === 'model') {
       const fm = focused.model;
-      const costLine = formatModelCostLine(fm);
+      const costLine = formatModelCostLine(fm, input.providerNames);
       const capWords = fm.capabilities
         ? [
             fm.capabilities.toolCalling ? 'tools' : '',

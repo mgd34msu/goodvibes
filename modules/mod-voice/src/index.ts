@@ -23,6 +23,7 @@ import {
   type ShareList,
   type SpeechServerStands,
   type SpeechVoices,
+  type WritingNow,
 } from '@goodvibes/contracts';
 import { diagnoseRecorderFailure } from '@goodvibes/contracts/recorder-failure';
 import { spokenLanguage } from '@goodvibes/contracts/text-language';
@@ -72,7 +73,8 @@ import type { TakesPiece } from './providers/audio-stream.ts';
 import { piperVoiceFor, type PiperVoices } from './providers/piper-voices.ts';
 import { voicesByName } from './providers/voice-lists.ts';
 import { MODELS_TO_CHOOSE, NoSpeechServiceError, NoVoiceError, serviceVoice, type ServiceVoice, type SpeechService } from './providers/voices.ts';
-import type { ServerAt } from './servers/server-kinds.ts';
+import { SERVER_KINDS, type ServerAt } from './servers/server-kinds.ts';
+import { UnreadSoundError } from './servers/as-wav.ts';
 import { OPENAI_LIKE } from './servers/openai-like.ts';
 import type { ServerEar } from './realtime-transcription.ts';
 import { KEEPS_NO_SERVERS, OwnServers, type KeepsServers } from './servers/custom-servers.ts';
@@ -1142,12 +1144,22 @@ export class VoiceService {
       } catch (err) {
         if (signal.aborted || isExact || (wanted && STAYS_HERE.has(wanted))) throw err;
         const why = err instanceof Error ? err : new Error(String(err));
-        if (isOwnServer(service)) this.servers.failed(service, why.message);
+        if (isOwnServer(service) && !(err instanceof UnreadSoundError)) this.servers.failed(service, why.message);
         fault ??= { of: service, why };
       }
     }
     this.assertNotDisposed();
     throw fault?.why ?? new NoSpeechServiceError('dictation');
+  }
+
+  /** What writes down a dictation now: the service that was chosen when it is ready, or else the first one that is. */
+  writingNow(services: readonly VoiceProviderStatus[]): WritingNow {
+    const isReady = (id: SttProvider): boolean =>
+      services.some((one) => one.id === id && one.supportsStt && one.available && one.server?.problem === undefined);
+    const chosen = this.chosenWriter();
+    const by = (chosen && (STAYS_HERE.has(chosen) || isReady(chosen)) ? [chosen] : this.writers(false)).find(isReady);
+    const can = by && this.servers.find(by)?.can;
+    return { chosen, by, readsOnlyWav: can !== undefined && SERVER_KINDS[can.kind].readsOnlyWav === true };
   }
 
   private chosenWriter(): SttProvider | undefined {
@@ -1193,6 +1205,7 @@ export class VoiceService {
       try {
         return await kind.writeDown(at, { sound: sound(), mimeType, language: toWhisper, model: input.model ?? server.can?.writingModels[0] });
       } catch (err) {
+        if (err instanceof UnreadSoundError) throw err;
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err), at.key));
       }
     }
@@ -1507,9 +1520,12 @@ export function createVoiceModule(
       ctx.registerRpc({
         method: 'voice.providers',
         riskClass: 'read',
-        description: 'List available STT/TTS voice runtimes',
+        description: 'List the speech services, and which of them writes down a dictation now',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ providers: await getService().listProvidersAsync() }),
+        handler: async () => {
+          const providers = await getService().listProvidersAsync();
+          return { providers, writing: getService().writingNow(providers) };
+        },
       });
       ctx.registerRpc({
         method: 'voice.voices',

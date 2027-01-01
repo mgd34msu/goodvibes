@@ -20,6 +20,8 @@ export interface MessagingChannel {
   readonly listenerConnecting?: boolean | undefined;
   /** The names of the secrets it can't listen or answer without and that are not saved. */
   readonly missingSecrets?: readonly string[] | undefined;
+  /** Its secret address is no longer saved, and nothing else of it is lost. */
+  readonly isAddressMissing?: boolean | undefined;
   /** Why what was written while nothing listened can't be fetched, or what of it was left out, in whole sentences. */
   readonly missedProblem?: string | undefined;
   /** Why nothing comes from it now though it should be listened to, in whole sentences. */
@@ -236,6 +238,19 @@ export function missingSecretsText({ kind, missingSecrets: missing = [] }: Pick<
   return `The ${names.join(' and the ')} ${names.length > 1 ? 'are' : 'is'} missing`;
 }
 
+/** The field for the secret address of a channel that is no longer saved, and why it is there. */
+export function missingAddress({ kind, target, isAddressMissing }: Pick<MessagingChannel, 'kind' | 'target' | 'isAddressMissing'>): {
+  readonly problem: string;
+  readonly field: string;
+  readonly example?: string | undefined;
+} | undefined {
+  if (!isAddressMissing) return undefined;
+  const problem = 'Its address is no longer saved. Enter it again.';
+  const { target: field = 'Address', example } = CHANNEL_KINDS[kind] ?? {};
+  const isWebhook = ['slack', 'discord', 'mattermost'].includes(kind) && !target.includes('|');
+  return isWebhook ? { problem, field: 'Address of the webhook', example: 'https://…' } : { problem, field, example };
+}
+
 /** Several account IDs typed in one line. A phone number may be written with spaces. */
 export function typedAccountIds(kind: string, text: string): string[] {
   return text.split(kind === 'whatsapp' ? ',' : /[,\s]+/).map((id) => id.trim()).filter((id) => id.length > 0);
@@ -246,6 +261,7 @@ export async function changeChannel(
   call: ProgramRpcCall,
   channelId: string,
   change: {
+    readonly target?: string;
     readonly enabled?: boolean;
     readonly projectId?: string | null;
     readonly allowedSenderIds?: readonly string[] | null;

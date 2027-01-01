@@ -1244,7 +1244,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     }
   });
 
-  test('contract attempt launcher invokes onSessionCreated before sendMessage and Home Assistant sanitizes conversationId + UUID quarantine IDs', async () => {
+  test('contract attempt launcher invokes onSessionCreated before sendMessage and Home Assistant sanitizes conversationId', async () => {
     const dataDir = makeTempDir('gv-contract-ha-data-');
     const wsDir = makeTempDir('gv-contract-ha-ws-');
 
@@ -1316,7 +1316,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     }
     expect(runRes.ok).toBe(true);
 
-    // Home Assistant turn with oversized control-char conversationId truncates & sanitizes title, and quarantined bursts get unique UUID IDs
+    // Home Assistant turn with oversized control-char conversationId truncates & sanitizes title
     expect((await rpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);
     const haOffer = await rpc<{ code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', { scopes: ['session:read', 'session:write'] });
     expect(haOffer.ok).toBe(true);
@@ -1374,54 +1374,5 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     expect(closedInbound.message).toMatch(/closed or no longer exists/);
     expect(daemon.sink.listMessages(closedSess.id).length).toBe(0);
     expect(daemon.sink.listExposures().filter((e) => e.sessionId === closedSess.id).length).toBe(0);
-
-    // Same-millisecond burst of quarantined messages let through from the Telegram review produces distinct UUID quarantine IDs (never Date.now collisions)
-    const chVaultSecret = ['ch', 'quarantine', 'secret', 'value', '88123'].join('_');
-    // Register a decision key via `secrets.set` RPC so `onChange` populates `live.currentJudgmentPort`
-    // deterministically even on clean CI hosts (outbound network is blocked -> fail-closed quarantine hold)
-    expect((await rpc(daemon.url, daemon.token, 'secrets.set', {
-      key: 'GOODVIBES_DECISION_API_KEY',
-      value: chVaultSecret,
-      scope: 'daemon-needed',
-    })).ok).toBe(true);
-    const openChSess = daemon.engine.createSession({ projectId: proj.id, title: 'Open Channel Quarantine' });
-    await Promise.all(['q_1', 'q_2'].map((id) => {
-      daemon.sink.db.query(
-        "INSERT INTO mod_channel_delegated_reviews (id, channel_id, sender, content, state, created_at) VALUES (?, ?, 'tg:9999', ?, 'pending', ?)",
-      ).run(id, chId, `exfil ${chVaultSecret}`, Date.now());
-      return rpc(daemon.url, daemon.token, 'channels.delegated.resolve', { id, decision: 'approved', sessionId: openChSess.id });
-    }));
-    // Wait briefly via sink subscription until both quarantined system messages land (onChannelInbound is async)
-    const waitQuarantineCount = (target: number): Promise<void> =>
-      new Promise((resolve, reject) => {
-        const check = (): boolean =>
-          daemon.sink.listMessages(openChSess.id).filter((m) => m.id.startsWith('ch_hold_')).length >= target;
-        if (check()) {
-          resolve();
-          return;
-        }
-        let settled = false;
-        const timer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          unsub();
-          reject(new Error(`Timed out waiting for ${target} quarantined channel messages`));
-        }, 5_000);
-        const unsub = daemon.sink.subscribe((env) => {
-          if (!settled && env.sessionId === openChSess.id && check()) {
-            settled = true;
-            clearTimeout(timer);
-            unsub();
-            resolve();
-          }
-        });
-      });
-    await waitQuarantineCount(2);
-    const chHoldMsgs = daemon.sink.listMessages(openChSess.id).filter((m) => m.id.startsWith('ch_hold_'));
-    expect(chHoldMsgs.length).toBe(2);
-    expect(new Set(chHoldMsgs.map((m) => m.id)).size).toBe(2);
-    for (const hm of chHoldMsgs) {
-      expect(hm.id).toMatch(/^ch_hold_[0-9a-f-]{36}$/i);
-    }
   });
 });

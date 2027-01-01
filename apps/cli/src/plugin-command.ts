@@ -19,7 +19,7 @@ import {
   type PanelTablePart,
 } from '@goodvibes/contracts';
 import { acquireHomeSingleWriterLock } from '@goodvibes/kernel';
-import { loadManagedPolicy, notInManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
+import { loadManagedPolicy, notInManagedPolicy, pluginsAllowedByManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
 import { realPath, type DnsLookupFn, type pinnedHttpRequestAnyAddress } from '@goodvibes/sandbox';
 import {
   type BundleKind,
@@ -639,14 +639,14 @@ export async function handlePluginSubcommand(input: {
     if (managedPolicy?.limits?.allowThirdPartyPlugins === false) {
       return emitError(notInManagedPolicy(managedPolicy, 'any plugins'), 1, 'managed_policy_refusal');
     }
-    if (pluginId && managedPolicy?.lockedSettings && (Object.hasOwn(managedPolicy.lockedSettings, 'plugins.allowed') || Object.hasOwn(managedPolicy.lockedSettings, 'plugins.allowlist'))) {
-      const rawAllowlist = managedPolicy.lockedSettings['plugins.allowed'] ?? managedPolicy.lockedSettings['plugins.allowlist'];
-      const denyAllowlist = () => emitError(notInManagedPolicy(managedPolicy, `the plugin "${pluginId}"`), 1, 'managed_policy_refusal');
-      if (!Array.isArray(rawAllowlist) || !rawAllowlist.every((entry): entry is string => typeof entry === 'string')) return denyAllowlist();
-      const allowSet = new Set(rawAllowlist.map((entry) => entry.trim().toLowerCase()).filter((s) => s.length > 0));
+    const allowed = pluginsAllowedByManagedPolicy(managedPolicy);
+    if (pluginId && allowed) {
+      const allowSet = new Set(allowed.map((entry) => entry.toLowerCase()));
       const { kind, bareId } = splitQualifiedTrustId(pluginId);
       const lowerBare = bareId.toLowerCase();
-      if (!allowSet.has(lowerBare) && !allowSet.has(`${(kind ?? 'plugin').toLowerCase()}:${lowerBare}`)) return denyAllowlist();
+      if (!allowSet.has(lowerBare) && !allowSet.has(`${(kind ?? 'plugin').toLowerCase()}:${lowerBare}`)) {
+        return emitError(notInManagedPolicy(managedPolicy, `the plugin "${pluginId}"`), 1, 'managed_policy_refusal');
+      }
     }
     return null;
   };

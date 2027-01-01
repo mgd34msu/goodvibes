@@ -991,7 +991,7 @@ describe('mod-email', () => {
       const mockCtx: ModuleContext = {
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       };
       await mod.setup(mockCtx);
       const call = <T>(method: string, params: unknown): Promise<T> => rpcs.get(method)!(params) as Promise<T>;
@@ -1146,7 +1146,7 @@ describe('mod-email', () => {
     await mod.setup({
       registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
       registerTool: () => {},
-      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
     });
     const call = <T>(m: string, p: unknown): Promise<T> => rpcs.get(m)!(p) as Promise<T>;
 
@@ -2367,7 +2367,7 @@ describe('mod-email', () => {
         rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
       },
       registerTool: () => {},
-      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
     });
     const call = <T>(m: string, p: unknown): Promise<T> => rpcs.get(m)!(p) as Promise<T>;
 
@@ -2582,7 +2582,7 @@ describe('mod-email', () => {
         registerTool: (t) => {
           tools.set(t.name, (i, ctx) => t.execute(i, ctx));
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const svc = new EmailService(db, exposure);
@@ -2651,7 +2651,7 @@ describe('mod-email', () => {
             execute: (i, ctx) => t.execute(i, ctx),
           });
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const sendTool = tools.get('email_send')!;
@@ -2828,7 +2828,7 @@ describe('mod-email', () => {
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       // 1. P1-1: EVERY email.* RPC declares riskClass === 'admin'

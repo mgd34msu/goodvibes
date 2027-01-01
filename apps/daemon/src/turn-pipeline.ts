@@ -34,6 +34,7 @@ import {
   unrefTimer,
   waitRowId,
 } from '@goodvibes/contracts';
+import { RECALL_HEADING, UNDELIVERED_HEADING, withNotes } from '@goodvibes/contracts/message-notes';
 import {
   DELETE_BY_FULL_PATH,
   deniedByUser,
@@ -62,7 +63,6 @@ import type { DecisionRouterTier, NativeDriverSession, NativeDriverTurnCallbacks
 import type { TurnExecutionContext } from '@goodvibes/kernel';
 import type { LongText } from '@goodvibes/mod-contracts';
 import type { WorkflowStepDef, WorkflowStepRunContext, WorkflowToolRunner } from '@goodvibes/mod-workflows';
-import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import {
   CoreToolSessionState,
   createBuiltinCoreTools,
@@ -1145,8 +1145,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       rawInput: rawInputObj,
       ownsItsInput: tool.ownsItsInput,
     });
-    const taintSpec = rawInputObj ? extractOutgoingTaintSpecForTool(tool.name, rawInputObj) : undefined;
-    const ownerEmail = live.ownerProfileStore?.get()?.email?.trim();
     reclampSessionCeilingForLiveGlobal(sink, engine, policy, ctx.sessionId);
     const party = engine.getSessionOverrides(ctx.sessionId)?.turnInputParty;
     const asked: Parameters<typeof engine.gateToolAction>[0] = {
@@ -1167,10 +1165,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ownsItsInput: tool.ownsItsInput,
       rawCommandUnverifiable: unverifiable,
       ...(party ? { turnInputParty: party } : {}),
-      ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
-      ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
-      ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
-      ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
       goodvibesHomes: [dataDir],
       sandboxed: await hasOsContainment() && !isSandboxOff(),
       canIsolateNetwork: await hasOsContainment() && hasNetworkIsolationBackend(),
@@ -1523,6 +1517,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       recall?: string;
       checkpointOf?: string;
       notesOnFiles: number;
+      /** Says what has ended with the program that ran before, until the reply says it. */
+      endedWork?: string | undefined;
       /** Something of the answer is there. */
       hasAnswered?: boolean;
       /** The answer to this message that was begun in a pause. */
@@ -1783,7 +1779,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const hasOldStart = entry.systemPrompt !== sec.systemPrompt || entry.hasOldFolders === true;
           if (!picked && !changed && !hasOldStart) return true;
           // Another program or a new start would end what this one still works on. A server is never done, so nothing waits for it.
-          const work = entry.session.driverId === 'native' ? undefined : await idleDriverSessions.unfinishedWork(entry);
+          const work = entry.session.driverId === 'native' ? undefined : await idleDriverSessions.unfinishedWork(ctx.session.id, entry);
           if (work && (picked || changed)) {
             const program = programAsking(entry.session.driverId);
             const reason = picked
@@ -1920,17 +1916,21 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               reusedCached = true;
             }
           }
-          if (!reusedCached) {
-            if (activeDriverSessions.get(ctx.session.id) === candidate) {
-              // Waited for below, with every other program of the session that is still ending.
-              void idleDriverSessions.close(ctx.session.id, candidate);
-            }
-            cached = activeDriverSessions.get(ctx.session.id);
-          }
+          if (!reusedCached) cached = activeDriverSessions.get(ctx.session.id);
         }
         if (!reusedCached) {
-          // A replaced program's conversation is kept like that of one closed for being idle.
-          if (cached) void idleDriverSessions.close(ctx.session.id, cached);
+          if (cached) {
+            const { driverId } = cached.session;
+            const ended = driverId === 'native' ? [] : await idleDriverSessions.endsWith(ctx.session.id, cached);
+            if (ended.length > 0) {
+              const program = programAsking(driverId);
+              const why = driverId === driver.id ? `${program} had to start again` : `${program} was closed`;
+              prepared.endedWork = `${why}, and that ended what it had left running: ${nameProgramWork(ended)}.`;
+            }
+            // A replaced program's conversation is kept like that of one closed for being idle. Its end is waited for below,
+            // with every other program of the session that is still ending.
+            void idleDriverSessions.close(ctx.session.id, cached);
+          }
           // A program left running through an MCP change starts again with the servers as they are now.
           if (entryAtStart && driver.id !== 'native' && entryAtStart.mcpGeneration !== live.mcpConfigGeneration) {
             daemon.execution?.mcpGateway.revokeBySession(ctx.session.id);
@@ -2384,8 +2384,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ...req,
                 riskClass: effectiveRiskClass,
               });
-            const taintSpec = effectiveRawInput ? extractOutgoingTaintSpecForTool(req.toolName, effectiveRawInput) : undefined;
-            const ownerEmail = live.ownerProfileStore?.get()?.email?.trim();
             const turnGateParty = engine.getSessionOverrides(ctx.session.id)?.turnInputParty;
             const decision = await engine.gateToolAction({
               sessionId: ctx.session.id,
@@ -2412,10 +2410,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               takesNoChange: driver.id === 'native' || req.takesChange ? undefined : PROGRAM_NAMES[driver.id],
               rawCommandUnverifiable: unverifiable,
               ...(turnGateParty ? { turnInputParty: turnGateParty } : {}),
-              ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
-              ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
-              ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
-              ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
               goodvibesHomes: [dataDir],
               sandboxed: await hasOsContainment() && !(driver.id === 'native' && isSandboxOff()),
               canIsolateNetwork: driver.id === 'native' && await hasOsContainment() && hasNetworkIsolationBackend(),
@@ -2460,7 +2454,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             triggeredSkillsBlock = await live.skillsRegistry.textForMessage(ctx.prompt, project);
           }
           const promptBlocks: string[] = [];
-          if (turnRecallBlock) promptBlocks.push(`[Turn Recall — Memory & Knowledge]\n${turnRecallBlock}`);
+          if (turnRecallBlock) promptBlocks.push(`${RECALL_HEADING}\n${turnRecallBlock}`);
           if (skillsDeltaBlock) promptBlocks.push(skillsDeltaBlock);
           if (triggeredSkillsBlock) promptBlocks.push(triggeredSkillsBlock);
           const fromPages = isHeld ? new Map<string, string>() : daemon.pageContexts.waiting(ctx.session.id);
@@ -2516,7 +2510,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             userRequest = current.text;
             attachments = [...earlier.flatMap((m) => m.files), ...current.files];
             if (earlier.length > 0) {
-              promptBlocks.push(`[Earlier messages that did not reach you]\n${earlier.map((m) => m.text).join('\n\n')}`);
+              promptBlocks.push(`${UNDELIVERED_HEADING}\n${earlier.map((m) => m.text).join('\n\n')}`);
             }
           } else if (driver.id === 'native') {
             const message = await readingFiles(withAttachedTexts(dataDir, ctx.session.id, { content: ctx.prompt, attachments }, windowOf(effectiveModel), ctx.signal));
@@ -2528,9 +2522,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const isOwnCommand = typed !== undefined && (program.session.commands?.()?.some(({ name }) => name === typed.name) ?? true);
           const isHeldBack = isOwnCommand && promptBlocks.length > 0;
           const delivered = isHeldBack ? handed.filter((m) => m.id === ctx.userMessageId) : handed;
-          const turnPrompt = promptBlocks.length > 0 && !isOwnCommand
-            ? `${promptBlocks.join('\n\n')}\n\n[User Request]\n${userRequest}`
-            : userRequest;
+          const turnPrompt = withNotes(isOwnCommand ? [] : promptBlocks, userRequest);
           const lastModel = sink.lastMessage(ctx.session.id, (m) => m.role === 'assistant' && m.model !== undefined && m.id !== ctx.assistantMessageId)?.model;
           if (into) {
             into.model = effectiveModel;
@@ -2861,6 +2853,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             onApprovalDetailed: evaluateTurnApproval,
           };
           if (lost.length > 0) leaveOut(lost, 'does not have');
+          if (prepared.endedWork) sayNote(`ended-${ctx.turnId}`, prepared.endedWork);
+          prepared.endedWork = undefined;
           for (const note of [...notesOnChanges(), ...tools.notes.splice(0)]) sayNote(`files-${ctx.turnId}-${++prepared.notesOnFiles}`, note);
           const wanted = driver.id === 'native' ? undefined : daemon.askedReplies.get(ctx.userMessageId);
           // What one of its own commands says has a form of its own.
@@ -3417,8 +3411,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       rawInput: parsedInputObj,
       ownsItsInput: tool.ownsItsInput,
     });
-    const wfTaintSpec = extractOutgoingTaintSpecForTool(tool.name, parsedInputObj);
-    const wfOwnerEmail = live.ownerProfileStore?.get()?.email?.trim();
     const wfGateParty = engine.getSessionOverrides(sess.id)?.turnInputParty;
     const callId = `wftool_${randomUUID()}`;
     const turnId = `wf_${context.runId}_${step.id}`;
@@ -3446,10 +3438,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ownsItsInput: tool.ownsItsInput,
       rawCommandUnverifiable: wfUnverifiable,
       ...(wfGateParty ? { turnInputParty: wfGateParty } : {}),
-      ...(wfTaintSpec && Object.keys(wfTaintSpec.outgoingFields).length > 0 ? { outgoingFields: wfTaintSpec.outgoingFields } : {}),
-      ...(wfTaintSpec && wfTaintSpec.exactMatchFields.length > 0 ? { exactMatchFields: wfTaintSpec.exactMatchFields } : {}),
-      ...(wfTaintSpec && wfTaintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: wfTaintSpec.stripQuotedFields } : {}),
-      ...(wfOwnerEmail ? { ownerAddresses: [wfOwnerEmail] } : {}),
       goodvibesHomes: [dataDir],
       sandboxed: await hasOsContainment() && !isSandboxOff(),
       canIsolateNetwork: await hasOsContainment() && hasNetworkIsolationBackend(),

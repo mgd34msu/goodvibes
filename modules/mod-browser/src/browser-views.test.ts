@@ -23,7 +23,7 @@ async function browserOfAChat() {
   await module.setup({
     registerRpc: (def) => { calls.set(def.method, async (params) => def.handler((def.inputSchema ? def.inputSchema.parse(params) : params) as never)); },
     registerTool: (tool) => { tools.set(tool.name, tool); },
-    publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+    publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
   } as ModuleContext);
   const first = await ctrl.open('https://shop.example.com/cart', 'orders');
   const second = await ctrl.open('https://shop.example.com/help', 'orders');

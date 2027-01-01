@@ -94,7 +94,6 @@ export const ProjectRecordSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   path: z.string().min(1),
-  defaultBranch: z.string().optional(),
   /** The folder of the assistant. It is no project of the user's: no list shows it, and no chat begins in it by itself. */
   assistant: z.literal(true).optional(),
   createdAt: z.number().int(),
@@ -451,7 +450,6 @@ export const ApprovalRecordSchema = z.object({
   detail: z.string().optional(),
   networkIsolated: z.boolean().optional(),
   networkIsolationUnavailable: z.boolean().optional(),
-  detectedDestinations: z.array(z.string()).optional(),
   /** Every path it deletes, when they are too many for the summary. */
   deletes: z.array(z.string()).optional(),
   /** What an answer for the session, the workspace or always covers, in a few words. */

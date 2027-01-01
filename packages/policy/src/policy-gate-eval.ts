@@ -24,7 +24,7 @@ import { LongWalk } from './shell-ast/command-walk.ts';
 import { allFoundOnDisk, foundOnDisk, isStillOnDisk, type OnDisk } from './shell-ast/disk-lookups.ts';
 import { remembering, type Memory } from './shell-ast/judgment-cache.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
-import { detectScriptLanguage, isOfTheSystem, readScriptAsRun } from './shell-ast/walk-paths.ts';
+import { detectScriptLanguage, isOfTheSystem, LONGEST_SCRIPT, readScriptAsRun } from './shell-ast/walk-paths.ts';
 import { forAnyArguments, withoutArguments, writtenOut, type CarriedOut, type ForAny, type Surroundings } from './shell-ast/shell-expansion.ts';
 import { stripLldbShellOptions, WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import {
@@ -39,7 +39,7 @@ import {
   type RememberedRule,
   type RuleWarning,
 } from './policy-types.ts';
-import { findPattern } from './remembered-rules.ts';
+import { findPattern, type FoundRule, type ReadOfRequest } from './remembered-rules.ts';
 import { inputWithPaths } from './tool-input.ts';
 import { findDeletions, type Deletions } from './deletion-paths.ts';
 import { plainCommand, plainRequest, theOneCommand, withFoldersWrittenOut } from './command-normalization.ts';
@@ -61,17 +61,16 @@ import {
   findOpaqueCwdRelativeReason,
   inspectSedProgramsForShellExec,
   isSafeReadOnlyShellCommand,
+  namesGitHook,
   OPAQUE_DYNAMIC_EXEC_RE,
   pathMatchesSensitivePattern,
   resolveCandidateWorkingDirs,
 } from './command-expansion.ts';
 import { withoutHarmlessCode } from './harmless-code.ts';
-import { detectRunByItselfMutation } from './autorun-mutation.ts';
-import {
-  checkInlineCodeAgainstCustomNeverRun,
-  extractInlineCodeForTool,
-  inspectInlineCode,
-} from './inline-code-inspection.ts';
+import { detectRunByItselfMutation, RUN_BY_ITSELF_WRITER_PROGS } from './autorun-mutation.ts';
+import { mayChangeGitHook } from './git-hook-changes.ts';
+import { extractInlineCodeForTool, inspectInlineCode } from './inline-code-inspection.ts';
+import { codeLanguageOf, namesNeverRun, withoutShownTexts } from './never-run-in-code.ts';
 
 export interface SemanticAllowCacheEntry {
   readonly decision: Extract<PolicyDecision, { action: 'allow' }>;
@@ -91,21 +90,15 @@ export interface PolicyGateEvalContext {
   readonly matchMemory: (
     req: PolicyRequest,
     filterAction?: 'allow' | 'deny',
-    precomputed?: {
-      readonly cmdCandidates?: readonly string[] | undefined;
-      readonly candidateCwds?: readonly string[] | undefined;
-    },
-  ) => RememberedRule | undefined;
+    precomputed?: ReadOfRequest,
+  ) => FoundRule<RememberedRule> | undefined;
   readonly matchTool: (req: PolicyRequest, action: 'allow' | 'deny', scope?: ApprovalScope) => RememberedRule | undefined;
   readonly matchKept: (req: PolicyRequest, deletes: readonly string[], action: 'allow' | 'deny') => RememberedRule | undefined;
   readonly matchPolicyPackRules: (
     req: PolicyRequest,
     action: 'allow' | 'deny' | 'ask',
-    precomputed?: {
-      readonly cmdCandidates?: readonly string[] | undefined;
-      readonly candidateCwds?: readonly string[] | undefined;
-    },
-  ) => CompiledPolicyPackRule | undefined;
+    precomputed?: ReadOfRequest,
+  ) => FoundRule<CompiledPolicyPackRule> | undefined;
   readonly policyPackWarnings: (req: PolicyRequest) => readonly RuleWarning[];
 }
 
@@ -208,7 +201,7 @@ function readForNeverRun(
 ) {
   const { dirs: candidateCwds, hasExplicitWorkingDir } = resolveCandidateWorkingDirs(workspaceRoot, rawInput);
   const readScripts = Boolean(workspaceRoot) || hasExplicitWorkingDir;
-  const codeSnippets: string[] = [];
+  const codeSnippets: Array<{ readonly code: string; readonly language: string }> = [];
   const allPrograms: WalkedProgram[] = [];
   let astUnread: string | undefined;
   /** Of a very long list only those are there that say what all the others do as well. */
@@ -227,7 +220,7 @@ function readForNeverRun(
       },
       {
         onCode: (info) => {
-          if (info.code.trim()) codeSnippets.push(info.code);
+          if (info.code.trim() && !codeSnippets.some(({ code }) => code === info.code)) codeSnippets.push(info);
         },
         onUnread: (reason) => {
           astUnread ??= reason;
@@ -496,10 +489,11 @@ function checkOwnNeverRun(
   const { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, leftOut } = read;
   let { astUnread } = read;
   if (cmdCandidates.length === 0 && allPrograms.length === 0) return undefined;
+  const codeTexts = own.length === 0 ? [] : codeSnippets.map(({ code, language }) => withoutShownTexts(code, language));
   for (const entry of own) {
-    const found = findPattern(entry, { commands: cmdCandidates, programs: allPrograms, codeSnippets });
+    const found = findPattern(entry, { commands: cmdCandidates, programs: allPrograms, codeTexts });
     if (found === 'written') return `Blocked by ${entry.label}.`;
-    if (found === 'code') return `Blocked by ${entry.label}: a script or code in this command does it.`;
+    if (found === 'code') return `Blocked by ${entry.label}: a script or code in this command names it.`;
     if (found) return `Blocked by ${entry.label}: what "${found.program}" gets here is only known when it runs.`;
   }
   // Detect GNU sed/gsed shell execution (`e` / `s///e` / unreadable or same-command-modified `-f`) so piped/scripted sed cannot evade owner never-run rules.
@@ -544,9 +538,6 @@ const WHAT_IT_DOES: Readonly<Record<RiskClass, string>> = {
   network: 'it goes to the internet',
   admin: 'it changes settings or access',
 };
-
-/** A script is read up to so many bytes for what is never run. Those that programs come with have up to about one million. */
-const LONGEST_SCRIPT = 4 * 1024 * 1024;
 
 /**
  * A command that is checked for what it comes to: `C="rm -rf /"; $C` is refused as `rm -rf /` is, and so is what a shell carries out
@@ -898,6 +889,26 @@ const WHERE_YOU_SAID_SO: Readonly<Record<ApprovalScope, string>> = {
 
 const youSaid = (rule: RememberedRule): string => `You ${rule.action === 'deny' ? 'ruled this out' : 'allowed this'}${WHERE_YOU_SAID_SO[rule.scope]}.`;
 
+/** What a rule has to do with a request that doesn't name what the rule is about. `said` is who made it, and for what. */
+function whyItCounts({ rule, as }: FoundRule<RememberedRule | CompiledPolicyPackRule>, said: string): string | undefined {
+  if (as === 'around') return `What this deletes, moves or copies has "${rule.pathPrefix}" in it, which ${said}.`;
+  const command = rule.commandPrefix ?? ('commandPattern' in rule ? rule.commandPattern : undefined);
+  return as === 'unsure'
+    ? `Part of this command can't be read, so it can't be told whether it is the "${command}" that ${said}.`
+    : undefined;
+}
+
+const youRuledOut = (found: FoundRule<RememberedRule>): string =>
+  whyItCounts(found, `you ruled out${WHERE_YOU_SAID_SO[found.rule.scope]}`) ?? youSaid(found.rule);
+
+function packSays(found: FoundRule<CompiledPolicyPackRule>): string {
+  const { packId, reason, action } = found.rule;
+  const pack = `policy pack "${packId}" ${action === 'deny' ? 'does not allow' : 'has you confirm'}`;
+  const why = whyItCounts(found, `the ${pack}`);
+  if (why) return reason ? `${why} ${reason}` : why;
+  return reason || `The ${pack} this.`;
+}
+
 /** `what` is worded for the decision model. The person sees the command itself, and here which program in it does that. */
 function lostForGood(what: string): string {
   const program = /\b(?:via|to) "([^"]+)"$/.exec(what)?.[1];
@@ -939,8 +950,7 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
 
 function findRequestedDeletions(req: PolicyRequest): Deletions {
   const { dirs } = resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput);
-  const runtime = req.rawInput?.['runtime'];
-  const language = /python/i.test(req.toolName) ? 'python' : typeof runtime === 'string' ? runtime : 'javascript';
+  const language = codeLanguageOf(req);
   return findDeletions({
     commands: [...(req.command ? [req.command] : []), ...extractCommandCandidatesFromRawInput(req.rawInput, req.command)],
     inlineCode: extractInlineCodeForTool(req.toolName, req.rawInput).map((code) => ({ language, code })),
@@ -1079,7 +1089,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
         await noteCandidates(extractedCmd);
       }
       if (activeCustomNeverRun.length > 0) {
-        const customHit = checkInlineCodeAgainstCustomNeverRun(code, activeCustomNeverRun);
+        const customHit = namesNeverRun(code, codeLanguageOf(req), activeCustomNeverRun);
         if (customHit) {
           return { action: 'deny', reason: customHit, decidedBy: 'rule' };
         }
@@ -1169,18 +1179,12 @@ async function decideByRules(
     return { action: 'deny', reason: `"${req.toolName}" is turned off for this chat.`, decidedBy: 'memory' };
   }
   if (req.mode !== 'yolo') {
-    const memDeny = ctx.matchKept(req, deletions.paths, 'deny') ?? ctx.matchMemory(req, 'deny', { cmdCandidates, candidateCwds });
-    if (memDeny) {
-      return { action: 'deny', reason: youSaid(memDeny), decidedBy: 'memory' };
-    }
-    const packDeny = ctx.matchPolicyPackRules(req, 'deny', { cmdCandidates, candidateCwds });
-    if (packDeny) {
-      return {
-        action: 'deny',
-        reason: packDeny.reason || `The policy pack "${packDeny.packId}" does not allow this.`,
-        decidedBy: 'rule',
-      };
-    }
+    const keptDeny = ctx.matchKept(req, deletions.paths, 'deny');
+    if (keptDeny) return { action: 'deny', reason: youSaid(keptDeny), decidedBy: 'memory' };
+    const memDeny = ctx.matchMemory(req, 'deny', { cmdCandidates, candidateCwds, deletes: deletions.paths });
+    if (memDeny) return { action: 'deny', reason: youRuledOut(memDeny), decidedBy: 'memory' };
+    const packDeny = ctx.matchPolicyPackRules(req, 'deny', { cmdCandidates, candidateCwds, deletes: deletions.paths });
+    if (packDeny) return { action: 'deny', reason: packSays(packDeny), decidedBy: 'rule' };
   }
 
   // Max and YOLO run whatever the lists above let through.
@@ -1337,7 +1341,9 @@ async function decideByRules(
       allCommandsReadOnly,
       knownFolders,
       otherNames,
-    );
+    ) ?? (usedPaths.some(namesGitHook) || plainCandidates.some(namesGitHook) || asOtherName(otherNames, namesGitHook, req.workspaceRoot) !== undefined
+      ? mayChangeGitHook(plainCommands, candidateCwds, RUN_BY_ITSELF_WRITER_PROGS, knownFolders)
+      : undefined);
     if (byItself) {
       const [does, why] = typeof byItself === 'string'
         ? [`it changes "${byItself}", which runs by itself later`, '']
@@ -1387,7 +1393,7 @@ async function decideByRules(
       if (planPackAsk) {
         return {
           action: 'ask',
-          reason: planPackAsk.reason || `The policy pack "${planPackAsk.packId}" has you confirm this.`,
+          reason: packSays(planPackAsk),
           decidedBy: 'rule',
           hardBoundary: true,
         };
@@ -1461,7 +1467,7 @@ async function decideByRules(
   // 3b2. Volatile policy-pack ASK rules enforce explicit confirmation even in Just-Vibes mode.
   const packAsk = ctx.matchPolicyPackRules(req, 'ask', { cmdCandidates, candidateCwds });
   if (packAsk) {
-    const reason = packAsk.reason || `The policy pack "${packAsk.packId}" has you confirm this.`;
+    const reason = packSays(packAsk);
     const answer = held({ action: 'ask', reason, decidedBy: 'rule', hardBoundary: true }, reason);
     if (answer) return answer;
   }
@@ -1478,15 +1484,15 @@ async function decideByRules(
 
   // 5. Remembered user approval rules (never allow-fast-path when polymorphic rawInput carries a differing secondary command)
   const mem = ctx.matchMemory(req, undefined, { cmdCandidates, candidateCwds });
-  if (mem && (mem.action === 'deny' || !hasSecondaryDifferingCommand)) {
-    return { action: mem.action, reason: youSaid(mem), decidedBy: 'memory' };
+  if (mem && (mem.rule.action === 'deny' || !hasSecondaryDifferingCommand)) {
+    return { action: mem.rule.action, reason: youRuledOut(mem), decidedBy: 'memory' };
   }
   if (!hasSecondaryDifferingCommand) {
     const packAllow = ctx.matchPolicyPackRules(req, 'allow', { cmdCandidates, candidateCwds });
     if (packAllow) {
       return {
         action: 'allow',
-        reason: packAllow.reason || `The policy pack "${packAllow.packId}" allows this.`,
+        reason: packAllow.rule.reason || `The policy pack "${packAllow.rule.packId}" allows this.`,
         decidedBy: 'rule',
       };
     }

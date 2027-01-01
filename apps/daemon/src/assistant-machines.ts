@@ -28,6 +28,7 @@ import {
   type WakeAnswer,
 } from '@goodvibes/contracts';
 import type { ClusterService } from '@goodvibes/mod-cluster';
+import { regularJob } from '@goodvibes/sandbox';
 import { z } from 'zod';
 import { ARRIVED_CALL } from './assistant-channels.ts';
 import { answeredCard } from './assistant-chat-calls.ts';
@@ -186,6 +187,8 @@ export class GroupAssistant implements AssistantMachines {
   private stopResting: (() => void) | undefined;
   /** What was told of all this last. */
   private noticed = '';
+  /** What the others of the group read of this machine is not what it is, as that couldn't be stored. */
+  private isUntold = false;
   /** Machines that were tried once more and couldn't be reached. */
   private readonly tried = new Set<string>();
   /** The lost machines whose part in the chat has ended here. */
@@ -734,8 +737,11 @@ export class GroupAssistant implements AssistantMachines {
    * Settles which machine is at work in the chat: one where something goes on in it, and otherwise the one that has the
    * assistant. Two that were apart can both be, until one of them has come to its end. Called whenever that may have changed.
    */
-  private placeChat(): void {
+  private readonly placeChat = regularJob('Settling which machine has the chat of the assistant', () => this.placeChatNow());
+
+  private placeChatNow(): void {
     const { svc, part } = this;
+    if (this.isUntold) this.tell();
     if (!svc || !this.isInGroup(svc)) {
       if (this.place === 'here') this.hasChat = true;
     } else if (!this.port.isEnding()) {
@@ -750,14 +756,19 @@ export class GroupAssistant implements AssistantMachines {
         if (this.place === 'elsewhere' || (isAtWorkThere && part?.isChatAtWork() !== true)) void this.giveChat(svc);
       } else if (this.place === 'here' && !this.chatGoes && gone.length === having.length) {
         this.hasChat = true;
-        this.tell();
         // What they were at goes on here with this.
         for (const { nodeId } of gone) this.ended.add(nodeId);
+        this.tell();
       }
       for (const { nodeId, origin } of gone) {
         if (!this.hasChat || this.ended.has(nodeId)) continue;
         this.ended.add(nodeId);
-        if (origin !== undefined) part?.endWorkOf(origin);
+        try {
+          if (origin !== undefined) part?.endWorkOf(origin);
+        } catch (err) {
+          this.ended.delete(nodeId);
+          throw err;
+        }
       }
       this.takeAgain(svc);
       if (this.place !== 'here' && !this.leaving && part?.chat() !== undefined && this.holder(svc) === undefined) svc.seekAssistant();
@@ -862,7 +873,7 @@ export class GroupAssistant implements AssistantMachines {
       if (!this.port.isEnding()) await this.giveFiles(svc);
     })().catch((err: unknown) => console.warn('[goodvibes-daemon] The chat of the assistant could not be given to the other machines as a whole:', err)).then(() => {
       this.chatGoes = undefined;
-      this.tell();
+      this.isUntold = true;
       this.placeChat();
     });
     this.chatGoes = goes;
@@ -884,10 +895,12 @@ export class GroupAssistant implements AssistantMachines {
   /** What this machine says of itself to all of the group. `taken` is only given when it has changed. */
   private tell(isWaiting = false, taken: Pick<Place, 'tookOver' | 'left' | 'done' | 'knew'> = {}): void {
     const { svc } = this;
+    this.isUntold = false;
     if (!svc || !this.isInGroup(svc)) return;
     const hasChat = this.part?.chat() !== undefined;
     // What it said when it still had one would keep the others from taking it.
     if (!hasChat && svc.rows.get(PLACE_KIND, this.own) === undefined) return;
+    this.isUntold = true;
     const isHere = hasChat && this.place === 'here';
     const before = this.placeOf(svc, this.own);
     const { tookOver = [], left = [], done: ended = [], knew = [] } = { ...before, ...taken };
@@ -907,6 +920,7 @@ export class GroupAssistant implements AssistantMachines {
       ...(done.length > 0 ? { done } : {}),
       ...(left.length > 0 ? { left } : {}),
     } satisfies Place);
+    this.isUntold = false;
   }
 
   private placeOf(svc: ClusterService | undefined, nodeId: string): Place | undefined {
@@ -928,7 +942,13 @@ export class GroupAssistant implements AssistantMachines {
     const now = JSON.stringify([this.place === 'here', this.hasChat, this.isSaidHere(), this.isUpToDate(), this.isSure(), silent, lost, this.mainZone()]);
     if (now === this.noticed) return;
     this.noticed = now;
-    this.tellMovers();
+    try {
+      this.tellMovers();
+    } catch (err) {
+      // They do it once more at the next look.
+      this.noticed = '';
+      throw err;
+    }
   }
 
   private tellMovers(): void {

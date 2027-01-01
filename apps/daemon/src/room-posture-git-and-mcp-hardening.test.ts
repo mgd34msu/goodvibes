@@ -76,6 +76,11 @@ async function callRpc<T = Record<string, unknown>>(
   return { status: resp.status, body };
 }
 
+function addMessage(sink: EventSink, sessionId: string, id: string, role: 'user' | 'assistant', content: string): void {
+  const now = Date.now();
+  sink.commit(sink.asNewestMessage({ id, sessionId, role, content, deliveryState: 'sent', createdAt: now, updatedAt: now }));
+}
+
 function extractCookieValue(setCookies: readonly string[], name: string): string | undefined {
   for (const header of setCookies) {
     const first = header.split(';')[0]?.trim() ?? '';
@@ -581,11 +586,11 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
       title: 'RewindSess',
       driverId: 'native',
     })).body.result!;
-    const rwMsg1 = daemon.sink.appendMessage({ id: 'rw_1', sessionId: sRewind.id, role: 'user', content: 'first', deliveryState: 'sent' });
-    daemon.sink.appendMessage({ id: 'rw_2', sessionId: sRewind.id, role: 'assistant', content: 'second', deliveryState: 'sent' });
+    addMessage(daemon.sink, sRewind.id, 'rw_1', 'user', 'first');
+    addMessage(daemon.sink, sRewind.id, 'rw_2', 'assistant', 'second');
     const rwRes = await callRpc(daemon.url, devAuth, 'session.rewind', {
       sessionId: sRewind.id,
-      upToMessageId: rwMsg1.id,
+      upToMessageId: 'rw_1',
     });
     expect(rwRes.body.ok).toBe(true);
     assertUserLevelKept(sRewind.id);
@@ -624,13 +629,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
       driverId: 'native',
     })).body.result!;
     for (let i = 0; i < 10; i += 1) {
-      compactDaemon.sink.appendMessage({
-        id: `cr_${i}`,
-        sessionId: sCompact.id,
-        role: i % 2 === 0 ? 'user' : 'assistant',
-        content: `compaction message ${i} ${'z'.repeat(240)}`,
-        deliveryState: 'sent',
-      });
+      addMessage(compactDaemon.sink, sCompact.id, `cr_${i}`, i % 2 === 0 ? 'user' : 'assistant', `compaction message ${i} ${'z'.repeat(240)}`);
     }
     const ownerCompact = await callRpc<{ ok: boolean; compacted: boolean; snapshotId?: string }>(
       compactDaemon.url,
@@ -654,13 +653,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
       driverId: 'native',
     })).body.result!;
     for (let i = 0; i < 8; i += 1) {
-      daemon.sink.appendMessage({
-        id: `fc_${i}`,
-        sessionId: sForkSrc.id,
-        role: i % 2 === 0 ? 'user' : 'assistant',
-        content: `message payload ${i} ${'x'.repeat(200)}`,
-        deliveryState: 'sent',
-      });
+      addMessage(daemon.sink, sForkSrc.id, `fc_${i}`, i % 2 === 0 ? 'user' : 'assistant', `message payload ${i} ${'x'.repeat(200)}`);
     }
     const forkRes = await callRpc<{ id: string }>(daemon.url, devAuth, 'session.fork', {
       sessionId: sForkSrc.id,
@@ -823,7 +816,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
       title: 'RunningCtxSess',
       driverId: 'native',
     })).body.result!;
-    const m1 = daemon.sink.appendMessage({ id: 'm_run_1', sessionId: sess.id, role: 'user', content: 'seed', deliveryState: 'sent' });
+    addMessage(daemon.sink, sess.id, 'm_run_1', 'user', 'seed');
 
     const turnCompleted = waitForEvent(daemon.sink, (e) => e.sessionId === sess.id && e.event.type === 'turn.completed');
     await callRpc(daemon.url, ownerAuth, 'turn.send', { sessionId: sess.id, content: 'long running turn' });
@@ -834,7 +827,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
       sessionId: sess.id,
       action: 'add',
       operation: 'rewrite',
-      targetMessageId: m1.id,
+      targetMessageId: 'm_run_1',
       replacementContent: 'mid-turn-injection',
     });
     expect(devAddWhileRunning.body.ok).toBe(false);
@@ -844,7 +837,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
       sessionId: sess.id,
       action: 'add',
       operation: 'omit',
-      targetMessageId: m1.id,
+      targetMessageId: 'm_run_1',
     });
     expect(ownerAddWhileRunning.body.ok).toBe(false);
 
@@ -862,7 +855,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
       sessionId: sess.id,
       action: 'add',
       operation: 'rewrite',
-      targetMessageId: m1.id,
+      targetMessageId: 'm_run_1',
       replacementContent: 'idle-edit-ok',
     });
     expect(addIdle.body.ok).toBe(true);
@@ -923,17 +916,11 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
       title: 'BranchSummarySess',
       driverId: 'native',
     })).body.result!;
-    const msg = daemon.sink.appendMessage({
-      id: 'm_sum_1',
-      sessionId: sess.id,
-      role: 'user',
-      // The summary keeps only the beginning, and how long the path is depends on the temp folder.
-      content: `${secretVal} and ${hostPrivatePath}`,
-      deliveryState: 'sent',
-    });
+    // The summary keeps only the beginning, and how long the path is depends on the temp folder.
+    addMessage(daemon.sink, sess.id, 'm_sum_1', 'user', `${secretVal} and ${hostPrivatePath}`);
     const sumRes = await callRpc<{ ok: boolean; summary: { summary: string } }>(daemon.url, edAuth, 'session.branch.summarize', {
       sessionId: sess.id,
-      leafMessageId: msg.id,
+      leafMessageId: 'm_sum_1',
     });
     expect(sumRes.body.ok).toBe(true);
     expect(sumRes.body.result!.summary.summary).toContain(secretVal);

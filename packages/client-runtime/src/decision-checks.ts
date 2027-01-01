@@ -103,11 +103,11 @@ const percent = (share: number): string => `${Math.round(share * 100)}%`;
 
 export function measuredLine({ target, calibrationRecord: record }: MeasuredModel): string {
   if (target === null) return 'No decision model is set.';
-  if (record === null) return `${target.model} at ${target.endpoint} was not measured on this computer.`;
+  if (record === null) return `${target.model} at ${target.endpoint} was not measured on this computer with the questions it is asked now.`;
   const kinds = record.decisions.length === 1 ? 'one kind' : `${record.decisions.length} kinds`;
   const day = new Date(record.at).toLocaleDateString(DATE_LANGUAGE, { dateStyle: 'medium' });
   const isFine = record.decisions.every(({ passed }) => passed);
-  return `${target.model} was measured on ${day} with ${kinds} of decisions. ${isFine ? 'It was right often enough in all of them.' : 'It was not right often enough in:'}`;
+  return `${target.model} was measured on ${day} with ${kinds} of decisions. ${isFine ? 'It was right often enough in all of them.' : 'In these it was not right often enough, so there GoodVibes goes by it only when it is very sure:'}`;
 }
 
 /** The kinds of decisions in which it was not right often enough when it was measured. */

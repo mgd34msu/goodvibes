@@ -175,15 +175,6 @@ describe('VoiceStreamClient streaming capture, spoken turns, barge-in & fallback
         if (method === 'voice.transcribe') {
           return { text: 'hello from daemon mic' } as T;
         }
-        if (method === 'voice.capture.status') {
-          throw new Error('Unknown RPC method: voice.capture.status');
-        }
-        if (method === 'voice.capture.backends') {
-          return { backends: [{ backend: 'pw-record', path: '/usr/bin/pw-record' }] } as T;
-        }
-        if (method === 'voice.capture.noiseSuppressionSupport') {
-          return { supported: true } as T;
-        }
         throw new Error(`Unexpected RPC: ${method}`);
       },
     };
@@ -195,25 +186,11 @@ describe('VoiceStreamClient streaming capture, spoken turns, barge-in & fallback
       captureId: 'vcap_42',
       spec: { backend: 'pw-record', sampleRate: 16000, channels: 1 },
     });
-    expect(client.getCaptureStatus()).toEqual({
-      state: 'capturing',
-      captureId: 'vcap_42',
-      backend: 'pw-record',
-      sampleRate: 16000,
-    });
-
-    const remoteStatus = await client.fetchCaptureStatus();
-    expect(remoteStatus.noiseSuppressionSupported).toBe(true);
-    expect(remoteStatus.availableBackends).toEqual([{ backend: 'pw-record', path: '/usr/bin/pw-record' }]);
 
     const transcribed = await client.stopCaptureAndTranscribe();
     expect(transcribed.text).toBe('hello from daemon mic');
-    expect(client.getCaptureStatus().state).toBe('idle');
     expect(calls.map((c) => c.method)).toEqual([
       'voice.capture.start',
-      'voice.capture.status',
-      'voice.capture.backends',
-      'voice.capture.noiseSuppressionSupport',
       'voice.capture.stop',
       'voice.transcribe',
     ]);
@@ -260,63 +237,24 @@ describe('VoiceStreamClient streaming capture, spoken turns, barge-in & fallback
     expect(spokenRes.chunks.length).toBe(2);
     expect(calledMethods).toEqual(['voice.spoken.start', 'voice.spoken.push', 'voice.spoken.finish']);
 
-    // Start another spoken session, verify real voice.spoken.status, and trigger barge-in interrupt
+    // Start another spoken session, and trigger barge-in interrupt
     await streamingClient.startSpoken('alloy');
-    expect(streamingClient.getSpokenStatus().state).toBe('speaking');
     const interrupted = await streamingClient.bargeInSpoken();
     expect(interrupted).toBe(true);
     expect(localPlaybackStopped).toBe(1);
-    expect(streamingClient.getSpokenStatus().state).toBe('idle');
     expect(calledMethods).toContain('voice.spoken.interrupt');
-    expect(calledMethods).not.toContain('voice.spoken.bargeIn');
 
-    // Verify real voice.capture.status and voice.spoken.status RPCs work directly without phantom bargeIn fallback
-    const statusCalls: string[] = [];
-    const statusClient = new VoiceStreamClient({
+    const calledWithoutInterrupt: string[] = [];
+    const withoutInterrupt = new VoiceStreamClient({
       async call<T = unknown>(method: string): Promise<T> {
-        statusCalls.push(method);
-        if (method === 'voice.capture.status') {
-          return {
-            active: true,
-            activeSessionId: 'vcap_live_1',
-            backend: 'pw-record',
-            noiseSuppressionSupported: true,
-          } as T;
-        }
-        if (method === 'voice.spoken.status') {
-          return {
-            active: true,
-            activeSessionId: 'vsess_live_1',
-            chunkCount: 3,
-            interrupted: false,
-          } as T;
-        }
+        calledWithoutInterrupt.push(method);
         if (method === 'voice.spoken.start') return { sessionId: 'vsess_live_2' } as T;
-        if (method === 'voice.spoken.interrupt') throw new Error('Method not found: voice.spoken.interrupt');
-        throw new Error(`Unexpected RPC: ${method}`);
+        throw new Error(`Method not found: ${method}`);
       },
     });
-    const capStatus = await statusClient.fetchCaptureStatus();
-    expect(capStatus.state).toBe('capturing');
-    expect(capStatus.captureId).toBe('vcap_live_1');
-    expect(capStatus.backend).toBe('pw-record');
-    expect(capStatus.noiseSuppressionSupported).toBe(true);
-
-    const spkStatus = await statusClient.fetchSpokenStatus();
-    expect(spkStatus.state).toBe('speaking');
-    expect(spkStatus.sessionId).toBe('vsess_live_1');
-    expect(spkStatus.chunkCount).toBe(3);
-
-    await statusClient.startSpoken('alloy');
-    const missingInterrupt = await statusClient.bargeInSpoken();
-    expect(missingInterrupt).toBe(false);
-    expect(statusCalls).toEqual([
-      'voice.capture.status',
-      'voice.spoken.status',
-      'voice.spoken.start',
-      'voice.spoken.interrupt',
-    ]);
-    expect(statusCalls).not.toContain('voice.spoken.bargeIn');
+    await withoutInterrupt.startSpoken('alloy');
+    expect(await withoutInterrupt.bargeInSpoken()).toBe(false);
+    expect(calledWithoutInterrupt).toEqual(['voice.spoken.start', 'voice.spoken.interrupt']);
 
     // Batch fallback when voice.spoken.start is unavailable
     const batchCalls: string[] = [];

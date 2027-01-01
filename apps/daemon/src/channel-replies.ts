@@ -4,7 +4,8 @@
  */
 import { randomUUID } from 'node:crypto';
 import { ASSISTANT_CHAT_ID, firstPart, shortTitle, unrefTimer, writtenOf, type Happened, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
-import type { EventSink, SessionEngine } from '@goodvibes/kernel';
+import type { EventSink, IfUndone, SessionEngine } from '@goodvibes/kernel';
+import { canBeStoredLater, NEXT_TRY_MS, RepeatedTrouble, StoreWhenPossible } from '@goodvibes/sandbox';
 import type { DaemonLiveServices } from './daemon-context.ts';
 import { instructionAfter } from './native-reply-options.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
@@ -118,6 +119,11 @@ export class ChannelReplies {
   /** One text after the other in each channel. */
   private readonly sending = new Map<string, Promise<void>>();
   private readonly going = new Set<Going>();
+  /** What could not be stored at once. Nothing more goes out before it is, or the same would be sent twice. */
+  private readonly notes = new StoreWhenPossible('Noting what was said in your chats', () => this.sink.isClosed());
+  private readonly trouble = new RepeatedTrouble('Sending to your chats');
+  /** Channels that wait until something can be stored again. */
+  private readonly waitingForRoom = new Set<string>();
   private hasStarted = false;
   private awaitedChanged: (() => void) | undefined;
   private linkedChats: LinkedChats | undefined;
@@ -136,11 +142,11 @@ export class ChannelReplies {
     /** Settles once the machines that show the assistant's chat have it as it is now; undefined when there are none. */
     private readonly othersKnow: () => Promise<void> | undefined = () => undefined,
   ) {
-    sink.keepWithEvents((event) => this.follow(event));
-    engine.onLateReply(({ sessionId, turnId, text }) => {
+    sink.keepWithEvents((event, ifUndone) => this.follow(event, ifUndone));
+    engine.onLateReply(({ sessionId, turnId, text }) => this.notes.keep(() => {
       const chat = this.chatOf(sessionId, LATER);
       if (chat) this.say(chat, text, sessionId, turnId);
-    });
+    }));
   }
 
   sendOver(linkedChats: LinkedChats): void {
@@ -269,6 +275,28 @@ export class ChannelReplies {
    * not only with the end of the reply.
    */
   hasSpoken(sessionId: string, turnId: string): void {
+    this.notes.keep(() => {
+      const takeBack = this.asItIs(turnId);
+      try {
+        this.sayBeginning(sessionId, turnId);
+      } catch (err) {
+        takeBack();
+        throw err;
+      }
+    });
+  }
+
+  /** Gives what brings back what is known here of a turn now. */
+  private asItIs(turnId: string): () => void {
+    const turn = this.turns.get(turnId);
+    const before = turn && { ...turn, chats: turn.chats.map((chat) => ({ ...chat, messageIds: [...chat.messageIds] })) };
+    return () => {
+      if (before) this.turns.set(turnId, before);
+      else this.turns.delete(turnId);
+    };
+  }
+
+  private sayBeginning(sessionId: string, turnId: string): void {
     const turn = this.turns.get(turnId);
     const written = turn?.isAwaited ? this.sink.replySoFar(turn.writesIn) : undefined;
     if (!turn || !written?.content.trim()) return;
@@ -317,7 +345,7 @@ export class ChannelReplies {
 
   /** What the assistant writes by itself in this session, for the channels the user has chosen for that. */
   tellOutside(sessionId: string, text: string, isUrgent: boolean): void {
-    for (const channelId of this.chosenFor(sessionId, isUrgent)) this.say({ channelId, sender: '' }, text, sessionId, '');
+    for (const channelId of this.chosenFor(sessionId, isUrgent)) this.notes.keep(() => this.say({ channelId, sender: '' }, text, sessionId, ''));
   }
 
   /**
@@ -341,6 +369,11 @@ export class ChannelReplies {
   /** A message from this chat reaches no session: the chat is told why. */
   tellNotTaken(chat: Chat, why: string): void {
     this.say(chat, `[GoodVibes] ${why}`, '', '');
+  }
+
+  /** A message from this chat has reached its session without these files. */
+  tellMissing(chat: Chat, missing: readonly string[]): void {
+    this.notes.keep(() => this.tellNotTaken(chat, missing.join('\n')));
   }
 
   /** This reply was cut off by a restart and does not go on: the chats that wait for it are told. */
@@ -401,7 +434,7 @@ export class ChannelReplies {
     return to && reply && { to, reply };
   }
 
-  private follow(event: SessionEvent): void {
+  private follow(event: SessionEvent, ifUndone: IfUndone): void {
     switch (event.type) {
       case 'queue.enqueued':
         if (this.arriving?.sessionId !== event.item.sessionId) return;
@@ -411,22 +444,32 @@ export class ChannelReplies {
         this.forget(event.sessionId, event.itemId);
         return;
       case 'turn.started':
-        if (!this.isShownOnly(event.sessionId)) this.begin(event);
+        if (this.isShownOnly(event.sessionId)) return;
+        ifUndone(this.asItIs(event.turnId));
+        if (event.goesOnFrom !== undefined) ifUndone(this.asItIs(event.goesOnFrom));
+        this.begin(event);
         return;
       case 'message.upserted':
-        this.goesOn(event.message);
+        if (event.message.turnId === undefined || this.isShownOnly(event.message.sessionId)) return;
+        ifUndone(this.asItIs(event.message.turnId));
+        this.goesOn(event.message, event.message.turnId, ifUndone);
         return;
       case 'turn.tool_call': {
         const calls = this.turns.get(event.turnId)?.calls;
-        if (!calls || calls.has(event.tool.callId)) return;
-        calls.add(event.tool.callId);
-        this.hasSpoken(event.sessionId, event.turnId);
+        const { callId } = event.tool;
+        if (!calls || calls.has(callId)) return;
+        ifUndone(this.asItIs(event.turnId));
+        ifUndone(() => calls.delete(callId));
+        calls.add(callId);
+        this.sayBeginning(event.sessionId, event.turnId);
         return;
       }
       case 'turn.completed':
       case 'turn.failed':
       case 'turn.cancelled':
-        if (!this.isShownOnly(event.sessionId)) this.sayEnd(event);
+        if (this.isShownOnly(event.sessionId)) return;
+        ifUndone(this.asItIs(event.turnId));
+        this.sayEnd(event);
         return;
       case 'session.deleted':
         this.sink.db.query('DELETE FROM daemon_channel_replies WHERE session_id = ?').run(event.sessionId);
@@ -490,11 +533,11 @@ export class ChannelReplies {
   }
 
   /** Something was written into a reply, or the reply goes on below that in a message of its own. */
-  private goesOn(message: MessageRecord): void {
-    const { id, sessionId, turnId, role, deliveryState } = message;
-    if (turnId === undefined || this.isShownOnly(sessionId)) return;
+  private goesOn(message: MessageRecord, turnId: string, ifUndone: IfUndone): void {
+    const { id, sessionId, role, deliveryState } = message;
     const from = role === 'user' ? this.joining.get(id) : undefined;
     if (from) {
+      ifUndone(() => this.joining.set(id, from));
       this.join(from, message, turnId);
       return;
     }
@@ -651,19 +694,36 @@ export class ChannelReplies {
   private async sendAll(channelId: string): Promise<void> {
     let after: Pick<WaitingText, 'at' | 'id'> = { at: 0, id: 0 };
     try {
-      for (let text = this.nextText(channelId, after); text; text = this.nextText(channelId, after)) {
+      while (this.notes.storeAll()) {
+        const text = this.nextText(channelId, after);
+        if (!text) return;
         if (text.earlierNoted !== null) {
           if (await this.settleEarlier(channelId)) continue;
           return;
         }
         const outcome = await this.sendNext(text);
+        this.trouble.wentWell();
         // One that another machine sends from now on isn't among those that come next.
         if (this.sink.isClosed() || (outcome === 'stays' && !this.isShownOnly(text.sessionId))) return;
         if (outcome === 'later') after = text;
       }
+      this.sendAgain(channelId);
+    } catch (err) {
+      if (!canBeStoredLater(err)) throw err;
+      this.trouble.failed(err);
+      this.sendAgain(channelId);
     } finally {
       this.sending.delete(channelId);
     }
+  }
+
+  private sendAgain(channelId: string): void {
+    if (this.waitingForRoom.has(channelId)) return;
+    this.waitingForRoom.add(channelId);
+    unrefTimer(setTimeout(() => {
+      this.waitingForRoom.delete(channelId);
+      if (!this.sink.isClosed()) this.sendTexts(channelId);
+    }, NEXT_TRY_MS));
   }
 
   private async sendNext(text: WaitingText): Promise<Outcome> {
@@ -676,7 +736,7 @@ export class ChannelReplies {
       const outcome = isToPlugin ? await this.sendToPlugin(text)
         : channelId.startsWith(LINKED) ? await this.sendToLinked(text) : await this.sendToChannel(text, going.end.signal);
       if (outcome === 'done' && !this.sink.isClosed()) {
-        this.sink.db.query('DELETE FROM daemon_channel_texts WHERE id = ?').run(id);
+        this.notes.keep(() => this.sink.db.query('DELETE FROM daemon_channel_texts WHERE id = ?').run(id));
         void this.tellOthers(sessionId);
       }
       return outcome;
@@ -765,7 +825,10 @@ export class ChannelReplies {
       },
       skipDlq: isNotice !== 0,
       end,
-    }).catch(() => undefined);
+    }).catch((err: unknown) => {
+      if (canBeStoredLater(err)) throw err;
+      return undefined;
+    });
     // It threw because the channels were turned off meanwhile, or because this one can't send at all.
     if (!sent) return this.live.channelManager === channelManager ? 'done' : 'stays';
     if (sent.delivered) return 'done';
@@ -826,7 +889,10 @@ export class ChannelReplies {
         return noteThat(`This could not be sent to ${plugin}: ${err instanceof Error ? err.message : String(err)}`, rest);
       }
       rest = next;
-      if (rest) this.keepRest(id, rest, undefined);
+      if (rest) {
+        const left = rest;
+        this.notes.keep(() => this.keepRest(id, left, undefined));
+      }
     }
     return 'done';
   }

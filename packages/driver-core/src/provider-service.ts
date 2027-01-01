@@ -370,7 +370,7 @@ export class HarnessProviderService {
     const auth = driver.authStatus && await this.askAccount(driver, key, accountOf(account ?? {})).catch(() => undefined);
     const isSignedOut = driver.authStatus
       ? auth !== undefined && !auth.loggedIn && !auth.isUnknown && !auth.isNotNeeded
-      : status?.authenticated === false;
+      : status?.authenticated === false && !status.signInUnknown;
     if (isSignedOut) {
       return { reason: 'not-signed-in', message: `${name} is not signed in.` };
     }
@@ -433,7 +433,7 @@ export class HarnessProviderService {
     // Nothing else may run on the account while it changes.
     const asked = under ? undefined
       : driver.authStatus ? await this.askAccount(driver, key, account)
-        : { driverId, loggedIn: found.authenticated, supported: false };
+        : { driverId, loggedIn: found.authenticated, supported: false, isUnknown: found.signInUnknown };
     const isStarting = !under && asked === undefined;
     const auth: DriverAuthStatus = asked ?? {
       driverId,

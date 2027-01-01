@@ -8,6 +8,8 @@ export const SharedChannelSchema = z.object({
   label: z.string(),
   /** Without what is secret in it. */
   target: z.string(),
+  /** The ID of the chat, for one that is given by its name, once it is known. */
+  chatId: z.string().optional(),
   enabled: z.boolean(),
   projectId: z.string().nullable(),
   allowedSenderIds: z.string().nullable(),

@@ -167,7 +167,7 @@ describe('ManagedPolicy fail-closed wiring, containment propagation, and 1Passwo
         requireOsContainment: true,
       },
       lockedSettings: {
-        'internal.auditTag': 'acme-strict',
+        'plugins.catalog.requireSigned': true,
       },
     };
     writeFileSync(policyPath, JSON.stringify(policyDoc), 'utf8');

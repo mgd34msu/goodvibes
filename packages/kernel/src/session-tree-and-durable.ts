@@ -689,26 +689,26 @@ export function resumeCodemodeRunInDb(db: Database, runId: string, sessionId: st
 const HAS_CALLS = 'EXISTS (SELECT 1 FROM codemode_journal WHERE run_id = codemode_runs.id)';
 
 /**
- * At the start: what ran is cut off, and waits for `takeCutOffCodemodeRunsInDb`. Runs that nobody can go on with are deleted:
- * they are over, have made no call, or the agent never heard of them. Before 4.7.2 it never did, and no script was kept.
+ * At the start: what was running is cut off. Runs that nobody can go on with are deleted: they are over or have made no call, or
+ * they are from a version before 4.7.2, which kept no script and told nobody their ID.
  */
-export function suspendCodemodeRunsInDb(db: Database): void {
+export function cancelCodemodeRunsInDb(db: Database, now: number): void {
   db.transaction(() => {
-    db.query(`DELETE FROM codemode_runs WHERE status IN ('completed', 'failed', 'suspended') OR code IS NULL OR NOT ${HAS_CALLS}`).run();
+    db.query(`DELETE FROM codemode_runs WHERE status IN ('completed', 'failed') OR code IS NULL OR NOT ${HAS_CALLS}`).run();
     db.query('DELETE FROM codemode_journal WHERE run_id NOT IN (SELECT id FROM codemode_runs)').run();
-    db.query("UPDATE codemode_runs SET status = 'suspended' WHERE status = 'running'").run();
+    db.query("UPDATE codemode_runs SET status = 'cancelled', completed_at = ? WHERE status = 'running'").run(now);
   })();
 }
 
 /**
- * The scripts of this session that the end of GoodVibes cut off after they had made calls, each once. When it was stopped, it
- * ended those of the reply it was at by itself: they are `cancelled` since `since`.
+ * The scripts of this session that were cut off since then after they had made calls, each once: from now on they are
+ * `suspended`, as all are that the agent was told how to go on with.
  */
 export function takeCutOffCodemodeRunsInDb(db: Database, sessionId: string, since: number): readonly CutOffCodemodeRun[] {
   const runs = db.query<CutOffCodemodeRun, [string, number]>(
-    `SELECT id, code FROM codemode_runs WHERE session_id = ? AND (status = 'suspended' OR (status = 'cancelled' AND completed_at >= ?)) AND code IS NOT NULL AND ${HAS_CALLS} ORDER BY created_at`,
+    `SELECT id, code FROM codemode_runs WHERE session_id = ? AND status = 'cancelled' AND completed_at >= ? AND code IS NOT NULL AND ${HAS_CALLS} ORDER BY created_at`,
   ).all(sessionId, since);
-  for (const { id } of runs) completeCodemodeRunInDb(db, id, 'cancelled');
+  for (const { id } of runs) completeCodemodeRunInDb(db, id, 'suspended');
   return runs;
 }
 
@@ -1106,11 +1106,6 @@ export function upsertAcpAgentInDb(
   };
 }
 
-export function getAcpAgentInDb(db: Database, id: string): AcpAgentRecord | undefined {
-  const row = db.query<RawAcpAgentRow, [string]>('SELECT * FROM acp_agents WHERE id = ?').get(id);
-  return row ? rowToAcpAgent(row) : undefined;
-}
-
 export function listAcpAgentsInDb(db: Database, enabledOnly = false): AcpAgentRecord[] {
   const sql = enabledOnly
     ? 'SELECT * FROM acp_agents WHERE enabled = 1 ORDER BY name ASC, id ASC'
@@ -1283,7 +1278,6 @@ export interface SessionTreeAndDurableBridge {
   readonly commitAtomic: (
     build: () => {
       readonly events: ReadonlyArray<{ readonly sessionId: string; readonly event: SessionEvent }>;
-      readonly afterProjections?: (() => void) | undefined;
     } | null,
   ) => void;
 }
@@ -1472,52 +1466,6 @@ export function recordTurnSignalWithBridge(
     };
   });
   return res!;
-}
-
-export function appendMessageWithBridge(
-  bridge: SessionTreeAndDurableBridge,
-  input: Omit<MessageRecord, 'createdAt' | 'updatedAt'> & { readonly createdAt?: number | undefined; readonly updatedAt?: number | undefined },
-): MessageRecord {
-  let message: MessageRecord | undefined;
-  bridge.commitAtomic(() => {
-    const now = Date.now();
-    const sess = bridge.getSession(input.sessionId);
-    if (sess?.status === 'closed') throw new Error(CHAT_IS_CLOSED);
-    const fallbackParentId = sess?.activeLeafId ?? newestMessagesInDb(bridge.db, input.sessionId).next().value?.id;
-    const parentId = input.parentId ?? fallbackParentId;
-    // As with `asNewestMessage`: the clock can have been set back since the one above.
-    const above = parentId === undefined ? undefined
-      : bridge.db.query<{ created_at: number }, [string, string]>('SELECT created_at FROM messages WHERE session_id = ? AND id = ?').get(input.sessionId, parentId);
-    const createdAt = input.createdAt ?? Math.max(now, above?.created_at ?? 0);
-    message = {
-      ...input,
-      ...(parentId ? { parentId } : {}),
-      createdAt,
-      updatedAt: input.updatedAt ?? Math.max(now, createdAt),
-    };
-    const events: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = [
-      { sessionId: message.sessionId, event: { type: 'message.upserted', message } },
-    ];
-    if (sess) {
-      events.push({
-        sessionId: message.sessionId,
-        event: {
-          type: 'session.updated',
-          session: { ...sess, activeLeafId: message.id, updatedAt: now },
-        },
-      });
-    }
-    return {
-      events,
-      afterProjections: !sess
-        ? () => {
-            bridge.db.query('UPDATE sessions SET active_leaf_id = ?, updated_at = ? WHERE id = ?')
-              .run(message!.id, now, message!.sessionId);
-          }
-        : undefined,
-    };
-  });
-  return message!;
 }
 
 export function switchSessionBranchWithBridge(

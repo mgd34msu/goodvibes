@@ -247,30 +247,47 @@ export interface ChannelHealthRecord {
   readonly consecutiveFailures: number;
   readonly lastError?: string | undefined;
   readonly lastAlertedAt?: number | undefined;
+  readonly failingSince?: number | undefined;
   readonly updatedAt: number;
 }
 
-export interface ChannelHealthAnnouncement {
-  readonly failedChannelId: string;
-  readonly notifyChannelId: string;
-  readonly kind: 'degraded' | 'recovered';
-  readonly message: string;
+interface HealthRow {
+  readonly channel_id: string;
+  readonly healthy: number;
+  readonly consecutive_failures: number;
+  readonly last_error: string | null;
+  readonly last_alerted_at: number | null;
+  readonly failing_since: number | null;
+  readonly updated_at: number;
 }
 
-/** A channel, and its name as the apps show it. */
-interface WatchedChannel {
-  readonly id: string;
-  readonly label: string;
+const recordOf = (row: HealthRow): ChannelHealthRecord => ({
+  channelId: row.channel_id,
+  healthy: row.healthy === 1,
+  consecutiveFailures: row.consecutive_failures,
+  ...(row.last_error ? { lastError: row.last_error } : {}),
+  ...(row.last_alerted_at !== null ? { lastAlertedAt: row.last_alerted_at } : {}),
+  ...(row.failing_since !== null ? { failingSince: row.failing_since } : {}),
+  updatedAt: row.updated_at,
+});
+
+export interface FailedTry {
+  readonly isForGood?: boolean | undefined;
+  readonly countsWithinMs?: number | undefined;
 }
 
-const HEALTH_ALERT_REPEAT_MS = 6 * 60 * 60_000;
+/** A fault of a channel that the user is to be told of. */
+export interface LastingFault {
+  readonly tries: number;
+  readonly lastError: string;
+}
 
-/**
- * Per-channel health tracker:
- * - Announces degradation ONLY over a DIFFERENT healthy channel (never shouting into the broken channel).
- * - Announces recovery once a previously failing channel succeeds again.
- * - Suppresses repeat alerts for 6 hours per degraded channel.
- */
+/** A service that doesn't work for a shorter time than this is only interrupted. */
+const LASTING_MS = 5 * 60_000;
+/** While the fault lasts, the user is told of it again after this time. */
+const TOLD_AGAIN_MS = 6 * 60 * 60_000;
+
+/** Which channels work, and whether the user was told that one doesn't. */
 export class ChannelHealthWatcher {
   constructor(private readonly db: Database) {
     this.db.exec(`
@@ -280,106 +297,71 @@ export class ChannelHealthWatcher {
         consecutive_failures INTEGER NOT NULL DEFAULT 0,
         last_error TEXT,
         last_alerted_at INTEGER,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        failing_since INTEGER
       );
     `);
   }
 
   get(channelId: string): ChannelHealthRecord | null {
-    const r = this.db.query<
-      { channel_id: string; healthy: number; consecutive_failures: number; last_error: string | null; last_alerted_at: number | null; updated_at: number },
-      [string]
-    >('SELECT * FROM mod_channel_health WHERE channel_id = ?').get(channelId);
-    if (!r) return null;
-    return {
-      channelId: r.channel_id,
-      healthy: r.healthy === 1,
-      consecutiveFailures: r.consecutive_failures,
-      ...(r.last_error ? { lastError: r.last_error } : {}),
-      ...(r.last_alerted_at !== null ? { lastAlertedAt: r.last_alerted_at } : {}),
-      updatedAt: r.updated_at,
-    };
+    const row = this.db.query<HealthRow, [string]>('SELECT * FROM mod_channel_health WHERE channel_id = ?').get(channelId);
+    return row && recordOf(row);
   }
 
   listAll(): ChannelHealthRecord[] {
-    return this.db.query<
-      { channel_id: string; healthy: number; consecutive_failures: number; last_error: string | null; last_alerted_at: number | null; updated_at: number },
-      []
-    >('SELECT * FROM mod_channel_health ORDER BY updated_at DESC').all().map((r) => ({
-      channelId: r.channel_id,
-      healthy: r.healthy === 1,
-      consecutiveFailures: r.consecutive_failures,
-      ...(r.last_error ? { lastError: r.last_error } : {}),
-      ...(r.last_alerted_at !== null ? { lastAlertedAt: r.last_alerted_at } : {}),
-      updatedAt: r.updated_at,
-    }));
+    return this.db.query<HealthRow, []>('SELECT * FROM mod_channel_health ORDER BY updated_at DESC').all().map(recordOf);
   }
 
+  /**
+   * A try has failed. Gives back what the user is to be told, once that has gone on for a while or, with `isForGood`, when
+   * it surely will. Where the tries follow each other by themselves, a longer pause than `countsWithinMs` means that the
+   * computer slept or GoodVibes was off, and what was before that doesn't count.
+   */
   recordFailure(
-    { id: channelId, label }: WatchedChannel,
-    errorReason: string,
-    otherHealthyChannelIds: readonly string[],
-    nowMs = Date.now(),
-  ): ChannelHealthAnnouncement | null {
-    const prev = this.get(channelId);
-    const failures = (prev?.consecutiveFailures ?? 0) + 1;
-    const lastError = firstChars(errorReason, 300);
-    const shouldAlert = !prev?.lastAlertedAt || (nowMs - prev.lastAlertedAt >= HEALTH_ALERT_REPEAT_MS);
-    const fallbackChannel = otherHealthyChannelIds.find((id) => id !== channelId);
-
-    const newAlertedAt = shouldAlert && fallbackChannel ? nowMs : (prev?.lastAlertedAt ?? null);
+    channelId: string,
+    reason: string,
+    { isForGood = false, countsWithinMs = Infinity }: FailedTry = {},
+    now = Date.now(),
+  ): LastingFault | undefined {
+    const before = this.get(channelId);
+    const isOngoing = before?.healthy === false && now - before.updatedAt <= countsWithinMs;
+    const since = isOngoing ? before.failingSince ?? before.updatedAt : now;
+    const tries = isOngoing ? before.consecutiveFailures + 1 : 1;
+    const lastError = firstChars(reason, 300);
     this.db.query(
-      `INSERT INTO mod_channel_health (channel_id, healthy, consecutive_failures, last_error, last_alerted_at, updated_at)
+      `INSERT INTO mod_channel_health (channel_id, healthy, consecutive_failures, last_error, failing_since, updated_at)
        VALUES (?, 0, ?, ?, ?, ?)
        ON CONFLICT(channel_id) DO UPDATE SET
          healthy = 0,
          consecutive_failures = excluded.consecutive_failures,
          last_error = excluded.last_error,
-         last_alerted_at = excluded.last_alerted_at,
+         failing_since = excluded.failing_since,
          updated_at = excluded.updated_at`,
-    ).run(channelId, failures, lastError, newAlertedAt, nowMs);
-
-    if (shouldAlert && fallbackChannel) {
-      return {
-        failedChannelId: channelId,
-        notifyChannelId: fallbackChannel,
-        kind: 'degraded',
-        message: failures === 1
-          ? `The channel "${label}" doesn't work: ${lastError}`
-          : `The channel "${label}" doesn't work after ${failures} tries. The last time: ${lastError}`,
-      };
-    }
-    return null;
+    ).run(channelId, tries, lastError, since, now);
+    const isTold = before?.lastAlertedAt !== undefined && now - before.lastAlertedAt < TOLD_AGAIN_MS;
+    return !isTold && (isForGood || now - since >= LASTING_MS) ? { tries, lastError } : undefined;
   }
 
-  recordSuccess(
-    { id: channelId, label }: WatchedChannel,
-    otherHealthyChannelIds: readonly string[],
-    nowMs = Date.now(),
-  ): ChannelHealthAnnouncement | null {
-    const prev = this.get(channelId);
-    const wasUnhealthy = prev !== null && !prev.healthy;
+  /** The user was told that the channel doesn't work. */
+  noteTold(channelId: string, now = Date.now()): void {
+    this.db.query('UPDATE mod_channel_health SET last_alerted_at = ? WHERE channel_id = ?').run(now, channelId);
+  }
+
+  /** The channel works. Gives back whether the user was told that it doesn't. */
+  recordSuccess(channelId: string, now = Date.now()): boolean {
+    const wasTold = this.get(channelId)?.lastAlertedAt !== undefined;
     this.db.query(
-      `INSERT INTO mod_channel_health (channel_id, healthy, consecutive_failures, last_error, last_alerted_at, updated_at)
-       VALUES (?, 1, 0, NULL, NULL, ?)
+      `INSERT INTO mod_channel_health (channel_id, healthy, consecutive_failures, updated_at)
+       VALUES (?, 1, 0, ?)
        ON CONFLICT(channel_id) DO UPDATE SET
          healthy = 1,
          consecutive_failures = 0,
          last_error = NULL,
          last_alerted_at = NULL,
+         failing_since = NULL,
          updated_at = excluded.updated_at`,
-    ).run(channelId, nowMs);
-
-    if (wasUnhealthy) {
-      const fallbackChannel = otherHealthyChannelIds.find((id) => id !== channelId) ?? channelId;
-      return {
-        failedChannelId: channelId,
-        notifyChannelId: fallbackChannel,
-        kind: 'recovered',
-        message: `The channel "${label}" works again after ${prev.consecutiveFailures} failed ${prev.consecutiveFailures === 1 ? 'try' : 'tries'}.`,
-      };
-    }
-    return null;
+    ).run(channelId, now);
+    return wasTold;
   }
 
   deleteByChannel(channelId: string): void {

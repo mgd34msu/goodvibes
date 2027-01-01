@@ -82,6 +82,3 @@ export function createJudgmentPolicyEvaluator(
     },
   };
 }
-
-/** Alias highlighting System One model-agnosticism (hosted Jev or any local System One model). */
-export const createSystemOnePolicyEvaluator = createJudgmentPolicyEvaluator;

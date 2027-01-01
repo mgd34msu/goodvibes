@@ -17,7 +17,6 @@ export {
 export {
   CONFIDENCE_BIN_FLOORS,
   DEFAULT_SWEEP,
-  calibrationCovers,
   calibrationRecord,
   confidenceBins,
   formatReport,

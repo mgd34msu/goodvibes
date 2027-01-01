@@ -197,9 +197,10 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
     }
     const finalStatus = rawResult.ok
       ? 'completed'
-      : rawResult.aborted || rawResult.timedOut
+      : rawResult.aborted
         ? 'cancelled'
-        : 'failed';
+        // The agent reads at once how it goes on.
+        : rawResult.timedOut ? 'suspended' : 'failed';
     await replayController.complete(finalStatus);
     return {
       ...rawResult,

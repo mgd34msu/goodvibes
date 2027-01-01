@@ -13,6 +13,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { z } from 'zod';
 import { defineModule, fileSizeText, firstChars, type GoodVibesModule, ledFromChannel, shortTitle, skillLabel } from '@goodvibes/contracts';
 import { LONGEST_SKILL_BYTES, textsInHead } from '@goodvibes/contracts/front-matter';
+import { SKILLS_CHANGE_TAG, SKILLS_HEADING } from '@goodvibes/contracts/message-notes';
 import { runSchemaMigrations, runStatements } from '@goodvibes/kernel';
 import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 import { MOD_SKILLS_OWNED_TABLES, publishSkillsCatalogEvent } from './events.ts';
@@ -353,7 +354,7 @@ function triggeredSkillsText(matches: readonly TriggeredSkillMatch[]): string {
   );
   const others = matches.slice(DESCRIBED_WITH_A_MESSAGE).map(({ skill }) => `\`${skill.id}\``);
   if (others.length > 0) lines.push(`- ${others.length} more by their id: ${others.join(', ')}`);
-  return `[Triggered Active Skills — call \`skills_read\` to load full instructions]\n${lines.join('\n')}`;
+  return `${SKILLS_HEADING}\n${lines.join('\n')}`;
 }
 
 function sanitizeIndexField(raw: string, maxLen: number): string {
@@ -544,8 +545,8 @@ export class SkillsIndexDeltaTracker {
       deltaLines.push(`- ${sanitizeIndexField(s.id, 64)}`);
     }
 
-    const header = '<skills_delta>\n';
-    const footer = '\n</skills_delta>';
+    const header = `<${SKILLS_CHANGE_TAG}>\n`;
+    const footer = `\n</${SKILLS_CHANGE_TAG}>`;
     const maxBodyLen = Math.max(0, maxChars - header.length - footer.length);
     const fitted: string[] = [];
     let bodyLen = 0;

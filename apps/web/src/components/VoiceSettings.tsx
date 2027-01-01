@@ -19,7 +19,7 @@ import {
 } from '@goodvibes/client-runtime/voice-pipeline';
 import type { SpeechVoices } from '@goodvibes/contracts';
 import { speechLanguage, speechLanguageChoices, speechLanguageName } from '@goodvibes/contracts/speech-language';
-import type { InsteadOf } from '@goodvibes/contracts/voice-settings';
+import type { InsteadOf, WritingNow } from '@goodvibes/contracts/voice-settings';
 import { callOf } from '../lib/sequential-passkey.ts';
 import { useChangesOf } from '../lib/use-changes.ts';
 import { usePlaceState } from '../lib/page-state.ts';
@@ -51,6 +51,8 @@ function Part({ title, about, problem, children }: { readonly title: string; rea
 
 export function VoiceSettings({ client, call, isConnected, onNotify, drivers }: ScreenPart & { readonly drivers: ClientRuntimeState['drivers'] }) {
   const [services, setServices] = useState<readonly SpeechService[]>();
+  /** The service that would write down a dictation now. */
+  const [writerNow, setWriterNow] = useState<string>();
   const [parts, setParts] = useState<VoiceParts>();
   const [agents, setAgents] = useState<ReadonlyMap<string, string>>(new Map());
   const [adding, setAdding] = usePlaceState<SpeechPart | undefined>('voice.adding', undefined);
@@ -65,7 +67,10 @@ export function VoiceSettings({ client, call, isConnected, onNotify, drivers }: 
     setAgents(new Map());
   });
 
-  const readServices = (why: WhyRead): void => void read<{ readonly providers: readonly SpeechService[] }>('services', 'voice.providers', {}, ({ providers }) => setServices(providers), why);
+  const readServices = (why: WhyRead): void => void read<{ readonly providers: readonly SpeechService[]; readonly writing?: WritingNow }>('services', 'voice.providers', {}, ({ providers, writing }) => {
+    setServices(providers);
+    setWriterNow(writing?.by);
+  }, why);
   const readParts = (why: WhyRead): void => void load('parts', async (from, isNewest) => {
     const now = await readVoiceParts(callOf(from));
     if (!isNewest() || saving.current > 0) return false;
@@ -94,7 +99,7 @@ export function VoiceSettings({ client, call, isConnected, onNotify, drivers }: 
     return (
       <div className="gv-dest-stack">
         <ModuleOffNotice client={client} call={call} moduleId={VOICE_MODULE} onOn={() => readAll({ isByPerson: true })} onError={tellError}>{SPEECH_WORDS.isOff}</ModuleOffNotice>
-        <WakeWord writer="A speech service" onNotify={onNotify} />
+        <WakeWord onNotify={onNotify} />
       </div>
     );
   }
@@ -250,10 +255,7 @@ export function VoiceSettings({ client, call, isConnected, onNotify, drivers }: 
         <div className="gv-muted" style={SMALL}>{SPEECH_WORDS.about}</div>
         {services && <SpeechServices where="settings" client={client} call={call} services={services} onNotify={onNotify} onSaved={() => readServices({ isChanged: true })} />}
       </div>
-      <WakeWord
-        writer={writer ? speechServiceName(writer, known) : 'A speech service from above'}
-        onNotify={onNotify}
-      />
+      <WakeWord service={writerNow && speechServiceName(writerNow, known)} onNotify={onNotify} />
     </div>
   );
 }

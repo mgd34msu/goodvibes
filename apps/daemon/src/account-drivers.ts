@@ -8,6 +8,7 @@ import {
   PASSWORD_FIELD,
   PROJECT_FIELD,
 } from '@goodvibes/contracts';
+import { countPdfPages } from '@goodvibes/documents/pdf';
 import { AntigravityAgentDriver, isAntigravityAuthMethod, type AntigravityDriverOptions } from '@goodvibes/driver-antigravity';
 import { ClaudeCodeAgentDriver, type ClaudeCodeDriverOptions } from '@goodvibes/driver-claude-code';
 import { CodexAgentDriver, type CodexDriverOptions } from '@goodvibes/driver-codex';
@@ -43,6 +44,7 @@ export function claudeCode({ accounts, harnessProviderService, dataDir, requireO
         requireOsContainment,
         onAuthChanged: () => harnessProviderService.accountChanged('claude-code', {}),
         mayLeaveLevel: mayHaveFullAccess,
+        countPdfPages,
         ...common(set),
         ...(set.folder === undefined ? {} : { configDir: set.folder }),
         ...(set.arguments ? { arguments: set.arguments } : {}),

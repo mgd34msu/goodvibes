@@ -45,6 +45,16 @@ export type AnsweringModels = z.infer<typeof AnsweringModelsSchema>;
 /** Whether the service with this name is a speech server of the user's own. */
 export const isSpeechServerId = (service: string): boolean => service.startsWith('server-');
 
+/** The services that write down a dictation now, each by its id, as `voice.providers` tells. */
+export interface WritingNow {
+  /** The one that was chosen for it. */
+  readonly chosen?: string | undefined;
+  /** The one that does it: the chosen one, another one in its place, or the first one when none is chosen. Nothing when none is ready. */
+  readonly by?: string | undefined;
+  /** It needs plain sound. */
+  readonly readsOnlyWav: boolean;
+}
+
 /** What was chosen could not do it, and what did it in its place. All are names to read. */
 export interface InsteadOf {
   readonly of: string;

@@ -77,12 +77,6 @@ export function calibrationRecord(report: CalibrationReport, model: string): Cal
   };
 }
 
-/** Whether the record measured every one of these decisions at its current version, and each passed. */
-export function calibrationCovers(record: CalibrationRecord, decisions: readonly Pick<NamedDecision, 'name' | 'version'>[]): boolean {
-  return decisions.length > 0 && decisions.every((decision) => record.decisions.some((measured) =>
-    measured.name === decision.name && measured.version === decision.version && measured.passed));
-}
-
 /** Lower edges of the confidence bins: everything under 0.5 together, then finer steps toward certainty. */
 export const CONFIDENCE_BIN_FLOORS = [0, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95] as const;
 

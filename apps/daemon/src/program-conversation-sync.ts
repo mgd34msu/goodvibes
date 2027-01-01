@@ -86,10 +86,14 @@ export class ProgramAdditions {
       if (!answer || (answer.messages.length === 0 && isSamePlace(answer.position, session.resumeState?.()?.known))) return;
       const added = await this.asRecords(sessionId, session.driverId, answer);
       if (!isFree() || activeDriverSessions.get(sessionId) !== entry) return;
-      const lastMessageId = this.put(sessionId, seenThrough, added);
+      const unread = entry.unread?.after === seenThrough ? entry.unread : undefined;
+      const lastMessageId = this.put(sessionId, unread?.through ?? seenThrough, added);
       if (lastMessageId === undefined) return;
-      session.noteAdded?.(added.turns, answer.position);
-      if (lastMessageId !== seenThrough) {
+      session.noteAdded?.(added.turns, answer.position, answer.isUnread);
+      // What stands behind `seenThrough` goes to the program with the next message.
+      if (answer.isUnread || unread) {
+        entry.unread = { after: seenThrough, through: lastMessageId };
+      } else if (lastMessageId !== seenThrough) {
         entry.seenThrough = lastMessageId;
         entry.turnMessageId = Object.keys(added.turnEnds).at(-1) ?? entry.turnMessageId;
       }

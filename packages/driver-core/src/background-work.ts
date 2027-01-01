@@ -1,4 +1,5 @@
 import { STEP_END_UNTOLD, STEP_STILL_RUNS, STEP_WENT_ON } from '@goodvibes/contracts';
+import { FROM_GOODVIBES } from '@goodvibes/contracts/message-notes';
 import type { DriverCallResult } from './index.ts';
 
 /** How a call went, without saying which. */
@@ -23,6 +24,8 @@ export interface DriverBackgroundWork {
   readonly label: string;
   /** The program waits for its end, as it does not for every command. */
   readonly isAwaited?: boolean | undefined;
+  /** The whole text of a command, by which its processes are found. */
+  readonly command?: string | undefined;
 }
 
 /** About as much as stands in one row of the wider screens. */
@@ -43,16 +46,20 @@ export function bringsResult({ kind, isAwaited }: DriverBackgroundWork): boolean
   return isAwaited === true || WITH_A_RESULT.has(kind);
 }
 
-/** Tells a program what it had running when the process before this one ended. */
-export function lostWorkNote(work: readonly DriverBackgroundWork[]): string {
+function listed(said: string, work: readonly DriverBackgroundWork[]): string {
   const lines = work.slice(0, MAX_NAMED).map(({ kind, label }) => `- ${kind}: ${label}`);
   if (work.length > MAX_NAMED) lines.push(`- and ${work.length - MAX_NAMED} more`);
-  return [
-    '[From GoodVibes: You are running in a new process. What you had left in the background was ended together with the old one, so do not wait for it: nothing on this list will report back.]',
-    ...lines,
-  ].join('\n');
+  return [`${FROM_GOODVIBES}: ${said}Do not wait for anything on this list: none of it will report back.]`, ...lines].join('\n');
 }
+
+/** Tells a program what it had running when the process before this one ended. */
+export const lostWorkNote = (work: readonly DriverBackgroundWork[]): string =>
+  listed('You are running in a new process. What you had left in the background was ended together with the old one.', work);
+
+/** Tells a program that goes on what was ended with a stopped reply. */
+export const stoppedWorkNote = (work: readonly DriverBackgroundWork[]): string =>
+  listed('Your last reply was stopped, and what it had started in the background was ended with it. What you had running before goes on.', work);
 
 /** Goes before the message after a reply GoodVibes ended because the model's service failed. */
 export const STOPPED_ON_FAILURE_NOTE =
-  '[From GoodVibes: Your last reply was cut short by a failure of the model service, not by the user. Where a tool call says it was interrupted, that failure is what ended it.]';
+  `${FROM_GOODVIBES}: Your last reply was cut short by a failure of the model service, not by the user. Where a tool call says it was interrupted, that failure is what ended it.]`;

@@ -1,22 +1,17 @@
 import { BatteryRegistry, type NamedDecision } from '@goodvibes/judgment';
-import { ALL_DAEMON_BATTERIES } from './daemon.ts';
 import { ALL_GATE_BATTERIES } from './gate.ts';
-import { ALL_REDACTION_BATTERIES } from './redaction.ts';
-import { ALL_SECURITY_BATTERIES } from './security.ts';
+import { exportPrivacyBattery } from './redaction.ts';
+import { linkHostBattery } from './security.ts';
 
 /**
- * Unified spine `BatteryRegistry` for all Policy/Gate, Security, Redaction, and Daemon
- * System One decision batteries (`packages/policy`), plus `registerDecisionBatteries`
- * for owning packages/modules (`tools-core`, `driver-native`, `mod-payments`, `mod-memory`,
- * `mod-knowledge`, `mod-contracts`, `mod-browser`) to register their domain batteries cleanly
+ * Unified spine `BatteryRegistry` for the System One decision batteries of `packages/policy`, plus
+ * `registerDecisionBatteries` for owning packages/modules (`tools-core`, `driver-native`, `mod-payments`,
+ * `mod-memory`, `mod-knowledge`, `mod-contracts`, `mod-browser`) to register their domain batteries cleanly
  * without the spine ever importing upward.
  */
 
 export const gateRegistry = new BatteryRegistry();
-for (const b of ALL_GATE_BATTERIES) gateRegistry.register(b);
-for (const b of ALL_SECURITY_BATTERIES) gateRegistry.register(b);
-for (const b of ALL_REDACTION_BATTERIES) gateRegistry.register(b);
-for (const b of ALL_DAEMON_BATTERIES) gateRegistry.register(b);
+for (const b of [...ALL_GATE_BATTERIES, linkHostBattery, exportPrivacyBattery]) gateRegistry.register(b);
 
 export const platformDecisionRegistry = new BatteryRegistry();
 for (const b of gateRegistry.list()) platformDecisionRegistry.register(b);

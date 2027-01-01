@@ -49,7 +49,7 @@ export { displayPath } from './tool-display.ts';
 export { plannedChange, textOfFile, withPlainLineEnds, type PlannedEdit } from './planned-change.ts';
 export { usableChoice, type DriverChoice, type UsableChoice } from './model-choice.ts';
 export { chosenValue, findOption, offeredEffort, thinkingLevels, thinkingOption, type ModelOption, type OptionValue } from '@goodvibes/contracts';
-export { limitResetText, usedUpUntil } from './limit-reset-text.ts';
+export { limitReachedText, limitResetText, usedUpLimit } from './limit-reset-text.ts';
 export { AskedProgram, ProgramRefusalError } from './json-rpc-program.ts';
 export { describeTaskList, readTaskList, showTaskList } from './task-list.ts';
 export {
@@ -59,6 +59,7 @@ export {
   storedAttachment,
   storedFile,
   StoredMessages,
+  titleByRequest,
   type SentFile,
   type StoredConversation,
   type StoredConversationPage,
@@ -86,6 +87,7 @@ export {
   LEFT_RUNNING,
   lostWorkNote,
   STOPPED_ON_FAILURE_NOTE,
+  stoppedWorkNote,
   WENT_ON,
   type DriverBackgroundWork,
   type DriverCallOutcome,
@@ -144,7 +146,7 @@ export { containedTmpFolder, remainsEnded, spawnExternalProgram, type ExternalPr
 export { stopLeftoverPrograms } from './program-ledger.ts';
 export { endWholeProgram, markForProgram, PROGRAM_STOP_GRACE_MS, type NotEnded } from './orphan-process-cleanup.ts';
 export { AFTER_A_CRASH, endRestOfUnit, freeEndedUnit, programsInEndingUnit } from './systemd-unit-cleanup.ts';
-export { hasServerRunning, noteMessage, workForSession } from './session-programs.ts';
+export { hasServerRunning, noteMessage, withoutServers, workForSession } from './session-programs.ts';
 export {
   discoverAcpPresets,
   discoverHostedHarnesses,
@@ -574,8 +576,11 @@ export interface DriverSession {
    * `undefined` when the program tells of it by itself, or cannot be asked now.
    */
   readAdded?(signal: AbortSignal): Promise<AddedMessages | undefined>;
-  /** All up to there has its place in the transcript now, the messages in `turns` among it: a rewind can go back to before them. */
-  noteAdded?(turns: readonly AddedTurn[], position: KnownPosition): void;
+  /**
+   * All up to there has its place in the transcript now, the messages in `turns` among it: a rewind can go back to before them.
+   * `isUnread` as in the answer of `readAdded`.
+   */
+  noteAdded?(turns: readonly AddedTurn[], position: KnownPosition, isUnread?: boolean): void;
   /** False once the program behind the session is gone and the session cannot take another turn. */
   isAlive?(): boolean;
   /** The program was started with `systemPrompt` as its instructions, also when it reopened a conversation. */

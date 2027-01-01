@@ -923,7 +923,7 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
           schemaByMethod.set(spec.method, spec.inputSchema);
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
       expect(riskByMethod.get('workflows.define')).toBe('admin');
       expect(riskByMethod.get('workflows.approveStep')).toBe('admin');
@@ -1020,7 +1020,7 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       mod.setup({
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: (t) => { tools.set(t.name, t.execute); },
-        publishEvent: () => ({ seq: 0, eventId: 'e0', ts: Date.now(), event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e0', ts: Date.now(), event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       // 1. Direct self-recursion cycle via workflows_run is rejected
@@ -1382,7 +1382,7 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       mod.setup({
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: (t) => { tools.set(t.name, t.execute); },
-        publishEvent: () => ({ seq: 0, eventId: 'e0', ts: Date.now(), event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e0', ts: Date.now(), event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       await rpcs.get('workflows.define')!({

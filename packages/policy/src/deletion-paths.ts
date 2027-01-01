@@ -13,7 +13,7 @@ import { inspectInlineCode } from './inline-code-inspection.ts';
 import { neverRunAtAll } from './policy-types.ts';
 import { hereText, walkShellCommand, type ShellWord, type WalkedProgram } from './shell-ast/index.ts';
 import { isThere } from './shell-ast/disk-lookups.ts';
-import { consumeSshClusteredFlag, SSH_VALUE_FLAG_CHARS } from './shell-ast/ssh-recipients.ts';
+import { consumeSshClusteredFlag, SSH_VALUE_FLAG_CHARS } from './shell-ast/ssh-options.ts';
 import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
 
 export interface Deletions {
@@ -104,7 +104,7 @@ function unnamed({ value, word }: Operand): string | undefined {
 }
 
 /** Where the path really is. The last part stays as written, because deleting a link deletes the link. */
-function fullPath(cwd: string, value: string, homeDir: string): string {
+export function fullPath(cwd: string, value: string, homeDir: string): string {
   const path = value.replace(/^(?:~|\$HOME)(?=\/|$)/, () => homeDir);
   const last = basename(path);
   if (!last || last === '.' || last === '..') return resolvePathFollowSymlinks(cwd, path);

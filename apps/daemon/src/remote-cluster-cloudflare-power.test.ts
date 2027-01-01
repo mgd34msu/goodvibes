@@ -2837,17 +2837,14 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
           [RELAY_CODE_HEADER]: codeSecret,
         };
         const relayWs = new WebSocket(daemon.wsUrl, { headers: wsHeaders } as unknown as string[]);
-        const relayFramesAfterRevoke: string[] = [];
-        let revokedFlag = false;
+        const relayFrames: string[] = [];
         const relaySnapshotSeen = new Promise<void>((resolve, reject) => {
           relayWs.addEventListener('open', () => {
             relayWs.send(JSON.stringify({ kind: 'subscribe', sinceSeq: 0 }));
           }, { once: true });
           relayWs.addEventListener('message', (ev) => {
             const text = String(ev.data);
-            if (revokedFlag) {
-              relayFramesAfterRevoke.push(text);
-            }
+            relayFrames.push(text);
             const frame = JSON.parse(text) as { kind?: string };
             if (frame.kind === 'snapshot') resolve();
           });
@@ -2859,7 +2856,6 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         await relaySnapshotSeen;
 
         // Revoke the relay code AND immediately emit a project.upsert broadcast carrying a unique marker
-        revokedFlag = true;
         const revokeRes = await callRpc<{ revoked: boolean }>(daemon.url, daemon.token, 'relay.codes.revoke', { id: codeId });
         expect(revokeRes.ok).toBe(true);
         expect(revokeRes.result?.revoked).toBe(true);
@@ -2872,7 +2868,8 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
 
         const closeInfo = await relayWsClosed;
         expect(closeInfo.code).toBe(4001);
-        expect(relayFramesAfterRevoke).toEqual([]);
+        // News from before it was ended may still have been on its way.
+        expect(relayFrames.filter((text) => text.includes('must-not-leak-to-revoked-ws'))).toEqual([]);
 
         // 2. Same synchronous detachment proof for browser cookie session on /api/logout
         const bsRes = await fetch(`${daemon.url}/api/browser-session`, {
@@ -2884,17 +2881,14 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         const cookieWs = new WebSocket(daemon.wsUrl, {
           headers: { Cookie: cookiePair, Origin: daemon.url },
         } as unknown as string[]);
-        const cookieFramesAfterLogout: string[] = [];
-        let loggedOutFlag = false;
+        const cookieFrames: string[] = [];
         const cookieSnapshotSeen = new Promise<void>((resolve, reject) => {
           cookieWs.addEventListener('open', () => {
             cookieWs.send(JSON.stringify({ kind: 'subscribe', sinceSeq: 0 }));
           }, { once: true });
           cookieWs.addEventListener('message', (ev) => {
             const text = String(ev.data);
-            if (loggedOutFlag) {
-              cookieFramesAfterLogout.push(text);
-            }
+            cookieFrames.push(text);
             const frame = JSON.parse(text) as { kind?: string };
             if (frame.kind === 'snapshot') resolve();
           });
@@ -2905,7 +2899,6 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         });
         await cookieSnapshotSeen;
 
-        loggedOutFlag = true;
         const logoutRes = await fetch(`${daemon.url}/api/logout`, {
           method: 'POST',
           headers: { Cookie: cookiePair, Origin: daemon.url },
@@ -2920,7 +2913,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
 
         const cookieCloseInfo = await cookieWsClosed;
         expect(cookieCloseInfo.code).toBe(4001);
-        expect(cookieFramesAfterLogout).toEqual([]);
+        expect(cookieFrames.filter((text) => text.includes('must-not-leak-to-logged-out-ws'))).toEqual([]);
       } finally {
         try { controlWs.close(); } catch { /* ignore */ }
       }

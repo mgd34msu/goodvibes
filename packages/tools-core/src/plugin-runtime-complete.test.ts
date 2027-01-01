@@ -220,7 +220,7 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
           trustTier: 'limited',
           state: 'quarantined',
         });
-        expect(byId.get('unverified-trusted-plugin')?.reason).toContain('filesystem.write');
+        expect(byId.get('unverified-trusted-plugin')?.reason).toContain('write files');
 
         // Limited plugin requesting shell.exec is quarantined
         expect(byId.get('limited-high-risk')).toMatchObject({
@@ -228,7 +228,7 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
           trustTier: 'limited',
           state: 'quarantined',
         });
-        expect(byId.get('limited-high-risk')?.reason).toContain('shell.exec');
+        expect(byId.get('limited-high-risk')?.reason).toContain('run programs');
 
         // Tampering with signed-trusted-plugin's index.js fails closed to 'untrusted' and quarantines it!
         writeFileSync(

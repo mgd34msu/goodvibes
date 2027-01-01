@@ -342,12 +342,13 @@ describe('ssh overrides and acp', () => {
         title: 'Pre-existing session',
         permissionMode: 'just-vibes',
       });
-      daemon.sink.appendMessage({ id: 'acp-asked', sessionId: sess.id, turnId: 't1', role: 'user', content: 'What is there?', deliveryState: 'sent' });
-      daemon.sink.appendMessage({
-        id: 'acp-reply', sessionId: sess.id, turnId: 't1', parentId: 'acp-asked', role: 'assistant', content: 'I look.Two files.', thinking: 'A folder.', deliveryState: 'sent',
+      const ofTurn = { sessionId: sess.id, turnId: 't1', deliveryState: 'sent', createdAt: 1, updatedAt: 1 } as const;
+      daemon.sink.commit(daemon.sink.asNewestMessage({ ...ofTurn, id: 'acp-asked', role: 'user', content: 'What is there?' }));
+      daemon.sink.commit(daemon.sink.asNewestMessage({
+        ...ofTurn, id: 'acp-reply', role: 'assistant', content: 'I look.Two files.', thinking: 'A folder.',
         tools: [{ callId: 'call_1', toolName: 'exec', status: 'done', label: 'ls', startedAt: 1, finishedAt: 2 }],
         parts: [{ kind: 'thinking', at: 0 }, { kind: 'text', at: 0 }, { kind: 'tool', callId: 'call_1' }, { kind: 'text', at: 7 }],
-      });
+      }));
 
       const cliEntry = join(import.meta.dir, 'index.ts');
       const proc = spawnContainedProcess(

@@ -217,7 +217,7 @@ describe('Execution schemas: multi-repo workspaces, session trees, durable execu
 
     // Every advertised domain in EVENT_DOMAINS must be produced by at least one SessionEvent variant.
     const sampleEvents = [
-      { type: 'project.deleted' as const, projectId: 'p1' },
+      { type: 'project.upserted' as const, project: { id: 'p1', name: 'P', path: '/p', createdAt: 1, updatedAt: 1 } },
       { type: 'session.deleted' as const, sessionId: 's1' },
       { type: 'queue.deleted' as const, sessionId: 's1', itemId: 'q1' },
       {

@@ -132,7 +132,6 @@ export class StreamingDeltaCoalescer {
   private readonly pendingDurable = new Map<string, PendingStreamingDelta>();
   private readonly deltaOffsets = new Map<string, number>();
   private readonly firstTokenFlushed = new Set<string>();
-  private readonly liveDeliveredEnd = new Map<string, number>();
   private liveFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private durableFlushTimer: ReturnType<typeof setTimeout> | null = null;
   /** The sessions with a very long text that waits to be stored. */
@@ -176,7 +175,6 @@ export class StreamingDeltaCoalescer {
         if (!this.pendingDurable.has(oldKey) && !this.pendingLive.has(oldKey)) {
           this.deltaOffsets.delete(oldKey);
           this.firstTokenFlushed.delete(oldKey);
-          this.liveDeliveredEnd.delete(oldKey);
           break;
         }
       }
@@ -203,7 +201,6 @@ export class StreamingDeltaCoalescer {
     if (callbacks.hasLiveSubscribers()) {
       if (!this.firstTokenFlushed.has(key)) {
         this.firstTokenFlushed.add(key);
-        this.liveDeliveredEnd.set(key, nextEnd);
         callbacks.emitLive(
           buildLiveDeltaEnvelope({
             kind: event.type,
@@ -283,14 +280,13 @@ export class StreamingDeltaCoalescer {
       this.liveFlushTimer = null;
     }
     if (this.pendingLive.size === 0) return 0;
-    const batch = [...this.pendingLive.entries()];
+    const batch = [...this.pendingLive.values()];
     this.pendingLive.clear();
     if (!hasLiveSubscribers()) return 0;
 
     let emitted = 0;
-    for (const [key, item] of batch) {
+    for (const item of batch) {
       if (!item.delta) continue;
-      this.liveDeliveredEnd.set(key, item.offset + item.delta.length);
       emitLive(buildLiveDeltaEnvelope(item));
       emitted += 1;
     }
@@ -365,17 +361,6 @@ export class StreamingDeltaCoalescer {
     }
   }
 
-  getLiveDeliveredOffset(
-    sessionId: string,
-    turnId: string,
-    assistantMessageId: string,
-    kind: StreamingDeltaKind,
-  ): number {
-    return this.liveDeliveredEnd.get(
-      makeSinkStreamKey(sessionId, turnId, assistantMessageId, kind),
-    ) ?? 0;
-  }
-
   private clearLongTimer(sessionId: string): void {
     clearTimeout(this.longFlushTimers.get(sessionId));
     this.longFlushTimers.delete(sessionId);
@@ -390,7 +375,6 @@ export class StreamingDeltaCoalescer {
       this.pendingDurable.delete(key);
       this.deltaOffsets.delete(key);
       this.firstTokenFlushed.delete(key);
-      this.liveDeliveredEnd.delete(key);
     }
   }
 
@@ -408,9 +392,6 @@ export class StreamingDeltaCoalescer {
     }
     for (const key of [...this.firstTokenFlushed]) {
       if (key.startsWith(prefix)) this.firstTokenFlushed.delete(key);
-    }
-    for (const key of [...this.liveDeliveredEnd.keys()]) {
-      if (key.startsWith(prefix)) this.liveDeliveredEnd.delete(key);
     }
   }
 

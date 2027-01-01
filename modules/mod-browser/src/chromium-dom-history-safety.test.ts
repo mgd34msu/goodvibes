@@ -1056,7 +1056,7 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
         registerRpc: (spec) => {
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
       await expect(
         rpcs.get('browser.launch')!({ executablePath: nonChromeBin, profileName: 'default' }),
@@ -1256,7 +1256,7 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
           }),
         );
       },
-      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
     });
 
     // 1. Unknown/phantom sessionId MUST be refused on RPC and tool without opening a tab or polluting ExposureTracker

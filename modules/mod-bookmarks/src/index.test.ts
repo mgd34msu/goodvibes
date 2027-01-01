@@ -56,7 +56,7 @@ describe('mod-bookmarks', () => {
         registerTool: (spec) => {
           tools.set(spec.name, async (i, ctx) => spec.execute(i as never, ctx as never) as Promise<{ output: string; detail?: string | undefined }>);
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
       const link = 'https://us02web.zoom.us/j/123456?pwd=S0m3Pa55w0rd.1&lang=en#k9QzR7tLw2XvB5nYp8Ha3S';
       const saved = await tools.get('bookmarks_save')!({ url: link, title: 'Standup' });
@@ -94,7 +94,7 @@ describe('mod-bookmarks', () => {
         registerTool: (spec) => {
           tools.set(spec.name, spec as unknown as { activityLabel?: (i: unknown) => string; execute: (i: unknown, ctx?: { sessionId?: string }) => Promise<{ output: string; isError?: boolean }> });
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       // Fabricated and closed sessionIds MUST be refused

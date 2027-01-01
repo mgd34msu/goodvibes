@@ -53,7 +53,6 @@ import { LongEvents } from './large-event-cache.ts';
 import {
   StreamingDeltaCoalescer,
   type PendingStreamingDelta,
-  type StreamingDeltaKind,
 } from './delta-coalescer.ts';
 import { ownLevelsOf, SELECT_SESSIONS, withOwnLevels } from './session-level-overrides.ts';
 import { rowToProject, SELECT_ALL_PROJECTS, type ProjectRow } from './project-rows.ts';
@@ -483,14 +482,6 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       chmodPrivateFile(`${dbPath}-wal`);
       chmodPrivateFile(`${dbPath}-shm`);
     }
-  }
-
-  getRuntimeEpoch(): number {
-    return this.runtimeEpoch;
-  }
-
-  getIntegrityWarning(): string | null {
-    return this.integrityWarning;
   }
 
   getDiagnostics(): EventSinkDiagnostics {
@@ -1069,10 +1060,6 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return this.retentionPolicy;
   }
 
-  getRetentionPolicy(): EventRetentionPolicy {
-    return this.retentionPolicy;
-  }
-
   setSecretValuesProvider(provider: (() => readonly string[]) | undefined): void {
     this.secretValuesProvider = provider;
   }
@@ -1313,16 +1300,6 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     );
   }
 
-  /** Return the highest character offset delivered to live delta subscribers for a stream. */
-  getLiveDeliveredOffset(
-    sessionId: string,
-    turnId: string,
-    assistantMessageId: string,
-    kind: StreamingDeltaKind,
-  ): number {
-    return this.deltaCoalescer.getLiveDeliveredOffset(sessionId, turnId, assistantMessageId, kind);
-  }
-
   private purgeSessionDeltaTracking(sessionId: string): void {
     this.deltaCoalescer.purgeSession(sessionId);
   }
@@ -1362,9 +1339,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       throw new Error('EventSink is closed');
     }
     // Flush any buffered streaming deltas first so turn ordering is strictly preserved
-    this.flushStreamingDeltas(entries.some(({ event }) => event.type === 'project.deleted')
-      ? undefined
-      : entries.flatMap(({ event, sessionId }) => (this.isLongTextInTime(event) ? [] : [sessionId ?? inferSessionId(event)])));
+    this.flushStreamingDeltas(entries.flatMap(({ event, sessionId }) => (this.isLongTextInTime(event) ? [] : [sessionId ?? inferSessionId(event)])));
     return this.commitRaw(entries, effects, () => {
       for (const { event } of entries) {
         if (event.type === 'turn.completed' || event.type === 'turn.cancelled' || event.type === 'turn.failed') {
@@ -1428,7 +1403,6 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private commitAtomic(
     build: () => {
       readonly events: ReadonlyArray<{ readonly sessionId: string; readonly event: SessionEvent }>;
-      readonly afterProjections?: (() => void) | undefined;
     } | null,
   ): EventEnvelope[] {
     if (this.closed) {
@@ -1454,7 +1428,6 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         this.applyProjection(event, now);
         committed.push({ seq, eventId, ts: now, ...(sessionId !== undefined ? { sessionId } : {}), event });
       }
-      plan.afterProjections?.();
       this.keepWhatFollows(committed);
       if (lastSeq > 0) persistLastEventSeqInTx(this.db, lastSeq, now);
       this.eventsSincePrune += plan.events.length;
@@ -1661,27 +1634,14 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'project.upserted': {
         const p = event.project;
         this.db.query(`
-          INSERT INTO projects (id, name, path, default_branch, created_at, updated_at, assistant)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO projects (id, name, path, created_at, updated_at, assistant)
+          VALUES (?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             path = excluded.path,
-            default_branch = excluded.default_branch,
             updated_at = excluded.updated_at,
             assistant = excluded.assistant
-        `).run(p.id, p.name, p.path, p.defaultBranch ?? null, p.createdAt, p.updatedAt, p.assistant ? 1 : null);
-        break;
-      }
-      case 'project.deleted': {
-        this.db.query('DELETE FROM projects WHERE id = ?').run(event.projectId);
-        this.db.query('UPDATE session_workspaces SET project_id = NULL WHERE project_id = ?').run(event.projectId);
-        this.db.query('UPDATE checkpoints SET project_id = NULL WHERE project_id = ?').run(event.projectId);
-        const orphanSessions = this.db.query<{ id: string }, [string]>(
-          'SELECT id FROM sessions WHERE project_id = ?',
-        ).all(event.projectId);
-        for (const s of orphanSessions) {
-          this.deleteSessionProjections(s.id);
-        }
+        `).run(p.id, p.name, p.path, p.createdAt, p.updatedAt, p.assistant ? 1 : null);
         break;
       }
       case 'session.created':
@@ -2142,11 +2102,6 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   markOutboxDone(id: number): void {
     if (this.closed) return;
     this.db.query('DELETE FROM outbox WHERE id = ?').run(id);
-  }
-
-  markOutboxFailed(id: number, error?: string): void {
-    if (this.closed) return;
-    this.db.query('UPDATE outbox SET status = \'failed\', last_error = ? WHERE id = ?').run(error ?? null, id);
   }
 
   deadLetterOutbox(id: number, error: string, now = Date.now()): void {
@@ -3323,13 +3278,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   deleteCodemodeRun(runId: string, sessionId: string): void { treeDurable.deleteCodemodeRunInDb(this.db, runId, sessionId); }
   resumeCodemodeRun(runId: string, sessionId: string): void { treeDurable.resumeCodemodeRunInDb(this.db, runId, sessionId); }
   takeCutOffCodemodeRuns(sessionId: string, since: number): readonly treeDurable.CutOffCodemodeRun[] { return treeDurable.takeCutOffCodemodeRunsInDb(this.db, sessionId, since); }
-  appendMessage(input: Omit<MessageRecord, 'createdAt' | 'updatedAt'> & { readonly createdAt?: number | undefined; readonly updatedAt?: number | undefined }): MessageRecord { return treeDurable.appendMessageWithBridge(this.treeDurableBridge, input); }
   getSessionTree(sessionId: string, previewChars?: number): treeDurable.SessionMessageTree { this.flushStreamingDeltas([sessionId]); return treeDurable.getSessionTreeInDb(this.db, sessionId, previewChars); }
   switchSessionBranch(sessionId: string, targetLeafId: string): treeDurable.SwitchSessionBranchResult { return treeDurable.switchSessionBranchWithBridge(this.treeDurableBridge, sessionId, targetLeafId); }
   saveBranchSummary(input: treeDurable.SaveBranchSummaryInput): BranchSummaryRecord { return treeDurable.saveBranchSummaryInDb(this.db, input); }
   listBranchSummaries(sessionId: string): BranchSummaryRecord[] { return treeDurable.listBranchSummariesInDb(this.db, sessionId); }
   upsertAcpAgent(agent: Omit<AcpAgentRecord, 'updatedAt'> & { readonly updatedAt?: number | undefined }): AcpAgentRecord { return treeDurable.upsertAcpAgentInDb(this.db, agent); }
-  getAcpAgent(id: string): AcpAgentRecord | undefined { return treeDurable.getAcpAgentInDb(this.db, id); }
   listAcpAgents(enabledOnly = false): AcpAgentRecord[] { return treeDurable.listAcpAgentsInDb(this.db, enabledOnly); }
   removeAcpAgent(id: string): boolean { return treeDurable.removeAcpAgentInDb(this.db, id); }
 

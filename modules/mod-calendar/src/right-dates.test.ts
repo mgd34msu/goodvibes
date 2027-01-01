@@ -78,7 +78,7 @@ describe('calendar dates', () => {
       registerTool: (spec) => {
         tools.set(spec.name, async (input) => spec.execute(spec.inputSchema.parse(input), { sessionId: 's' } as Parameters<typeof spec.execute>[1]) as Promise<{ readonly output: string }>);
       },
-      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
     });
     const store = new CalendarStore(db);
     store.upsert({ title: 'Dentist', startIso: '2027-02-01T20:00:00Z', endIso: '2027-02-01T21:00:00Z', notes: 'gate password: tulip-seven' });

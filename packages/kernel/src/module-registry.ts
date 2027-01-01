@@ -168,8 +168,6 @@ export interface RegisteredHttpRoute {
   readonly handler: ModuleHttpRouteRegistration['handler'];
 }
 
-export type RegisteredModuleHttpRoute = RegisteredHttpRoute;
-
 export interface MatchedHttpRoute extends RegisteredHttpRoute {
   readonly params: Readonly<Record<string, string>>;
 }
@@ -842,21 +840,6 @@ export class ModuleRegistry {
     }));
   }
 
-  getOutboxHandler(kind: string): RegisteredOutboxHandler | undefined {
-    return this.outboxHandlers.get(kind);
-  }
-
-  listOutboxKinds(): string[] {
-    return [...this.outboxHandlers.keys()];
-  }
-
-  async dispatchOutbox(kind: string, payload: unknown): Promise<boolean> {
-    const entry = this.outboxHandlers.get(kind);
-    if (!entry) return false;
-    await entry.handler(payload);
-    return true;
-  }
-
   matchHttpRoute(method: string, path: string): MatchedHttpRoute | undefined {
     const rawMethod = typeof method === 'string' ? method.trim().toUpperCase() : '';
     if (!(MODULE_HTTP_METHODS as readonly string[]).includes(rawMethod)) {
@@ -900,24 +883,6 @@ export class ModuleRegistry {
       }
     }
     return undefined;
-  }
-
-  listHttpRoutes(): Array<{
-    readonly moduleId: string;
-    readonly method: ModuleHttpMethod;
-    readonly path: string;
-    readonly auth: ModuleHttpAuthMode;
-    readonly requiredScopes: readonly string[];
-    readonly description?: string | undefined;
-  }> {
-    return [...this.moduleHttpRoutes.values()].map(({ route }) => ({
-      moduleId: route.moduleId,
-      method: route.method,
-      path: route.path,
-      auth: route.auth,
-      requiredScopes: route.requiredScopes,
-      ...(route.description !== undefined ? { description: route.description } : {}),
-    }));
   }
 
   getRpcLatencyMetrics(): RpcLatencySnapshot {

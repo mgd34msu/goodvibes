@@ -26,7 +26,6 @@ import {
   type ApprovalScope,
   type AttachmentRecord,
   type AutonomyLevel,
-  type CheckpointRecord,
   type Cost,
   type DescribeCall,
   type DriverId,
@@ -445,7 +444,7 @@ export class SessionEngine {
   private ownTurns?: OwnTurnOwner | undefined;
   private elsewhere?: TurnsElsewhere | undefined;
   private onBranchBegins?: ((sessionId: string) => void) | undefined;
-  private isSessionPaused?: ((sessionId: string) => boolean) | undefined;
+  private readonly isSessionPaused?: ((sessionId: string) => boolean) | undefined;
   private readonly mayBegin: SessionEngineOptions['mayBegin'];
   private isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
   private readonly keepFiles: NonNullable<SessionEngineOptions['keepFiles']>;
@@ -487,7 +486,7 @@ export class SessionEngine {
   /** Of the replies that began by themselves, and of what is no reply. A person waits for nothing. */
   private maxConcurrentEffects = 8;
   private outboxRetryBaseMs = 250;
-  private outboxRetryMaxMs = 15_000;
+  private readonly outboxRetryMaxMs = 15_000;
   private outboxRetryTimer: ReturnType<typeof setTimeout> | null = null;
   /** How many times in a row the database could not say what waits. */
   private failedDrains = 0;
@@ -507,11 +506,6 @@ export class SessionEngine {
     this.isUnanswered = options?.isUnanswered;
     this.bootDrainDeferred = options?.deferOutboxDrain === true;
     this.skipUnregisteredOutboxKinds = options?.skipUnregisteredOutboxKinds ?? this.bootDrainDeferred;
-  }
-
-  /** Dynamically wire or clear the predicate indicating whether a session is paused (e.g. via `fleet.pause`). */
-  setSessionPausedPredicate(fn: ((sessionId: string) => boolean) | undefined): void {
-    this.isSessionPaused = fn;
   }
 
   /** What a new session starts with for the model of its program, unless the one who makes it says so. */
@@ -589,22 +583,6 @@ export class SessionEngine {
     readonly nowMs?: number | undefined;
   }): OwnerApproval {
     return this.policy.grantOwnerApproval(input);
-  }
-
-  configureOutboxWorker(options: {
-    readonly maxConcurrentEffects?: number | undefined;
-    readonly retryBaseMs?: number | undefined;
-    readonly retryMaxMs?: number | undefined;
-  }): void {
-    if (options.maxConcurrentEffects !== undefined) {
-      this.maxConcurrentEffects = Math.max(1, Math.min(64, Math.floor(options.maxConcurrentEffects)));
-    }
-    if (options.retryBaseMs !== undefined) {
-      this.outboxRetryBaseMs = Math.max(0, Math.floor(options.retryBaseMs));
-    }
-    if (options.retryMaxMs !== undefined) {
-      this.outboxRetryMaxMs = Math.max(this.outboxRetryBaseMs, Math.floor(options.retryMaxMs));
-    }
   }
 
   getOutboxWorkerStats(): {
@@ -831,7 +809,6 @@ export class SessionEngine {
     readonly id?: string;
     readonly name: string;
     readonly path: string;
-    readonly defaultBranch?: string;
     /** It is the folder of the assistant, which is in no list. */
     readonly assistant?: true | undefined;
   }): ProjectRecord {
@@ -841,7 +818,6 @@ export class SessionEngine {
       id: existing?.id ?? input.id ?? randomUUID(),
       name: input.name,
       path: input.path,
-      ...(input.defaultBranch ? { defaultBranch: input.defaultBranch } : {}),
       ...(input.assistant ?? existing?.assistant ? { assistant: true } : {}),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
@@ -3168,18 +3144,6 @@ export class SessionEngine {
     this.addNote({ sessionId: this.userSessionOf(sessionId), id: ruleNoteId(isForChat ? 'chat' : turnId, id), text, tone: 'plain' });
   }
 
-  recordCheckpoint(checkpoint: CheckpointRecord): void {
-    this.sink.commit([{ event: { type: 'checkpoint.created', checkpoint }, sessionId: checkpoint.sessionId }]);
-  }
-
-  upsertFleetNode(node: FleetNodeRecord): void {
-    this.sink.commit([{ event: { type: 'fleet.upserted', node }, sessionId: node.sessionId }]);
-  }
-
-  removeFleetNode(nodeId: string): void {
-    this.sink.commit([{ event: { type: 'fleet.removed', nodeId } }]);
-  }
-
   // -------------------------------------------------------------------------
   // Outbox EffectWorker (extensible handlers + bounded concurrency + backoff + DLQ)
   // -------------------------------------------------------------------------
@@ -3223,11 +3187,6 @@ export class SessionEngine {
     if (!normalized) return false;
     if (normalized === 'run_turn') return Boolean(this.turnExecutor);
     return this.outboxHandlers.has(normalized);
-  }
-
-  /** Return true while startup outbox draining is still held by `deferOutboxDrain`. */
-  isOutboxDrainDeferred(): boolean {
-    return this.bootDrainDeferred;
   }
 
   /**
@@ -3334,9 +3293,7 @@ export class SessionEngine {
   }
 
   private computeOutboxBackoffMs(attempts: number): number {
-    if (this.outboxRetryBaseMs === 0) return 0;
-    const raw = this.outboxRetryBaseMs * (2 ** Math.max(0, attempts - 1));
-    return Math.min(this.outboxRetryMaxMs, raw);
+    return Math.min(this.outboxRetryMaxMs, this.outboxRetryBaseMs * (2 ** Math.max(0, attempts - 1)));
   }
 
   async drainOutbox(): Promise<void> {

@@ -294,7 +294,7 @@ describe('Daemon storage, migrations, async reads, SSE replay, and online backup
         expect(res.ok).toBe(false);
       }
 
-      // 4. Valid settings apply live to sink.getRetentionPolicy()
+      // 4. Valid settings count at once
       expect(
         (await rpc(daemon.url, daemon.token, 'settings.set', { key: 'events.retention.maxEvents', value: 2500 })).ok,
       ).toBe(true);
@@ -308,7 +308,7 @@ describe('Daemon storage, migrations, async reads, SSE replay, and online backup
         (await rpc(daemon.url, daemon.token, 'settings.set', { key: 'events.retention.archiveEnabled', value: true })).ok,
       ).toBe(true);
 
-      const livePolicy = daemon.sink.getRetentionPolicy();
+      const livePolicy = daemon.sink['retentionPolicy'];
       expect(livePolicy.maxEvents).toBe(2500);
       expect(livePolicy.maxAgeDays).toBe(14);
       expect(livePolicy.archiveEnabled).toBe(true);
@@ -324,7 +324,7 @@ describe('Daemon storage, migrations, async reads, SSE replay, and online backup
         managedPolicy: null,
         keyStorage: 'file',
       });
-      const reloadedPolicy = daemon.sink.getRetentionPolicy();
+      const reloadedPolicy = daemon.sink['retentionPolicy'];
       expect(reloadedPolicy.maxEvents).toBe(2500);
       expect(reloadedPolicy.maxAgeDays).toBe(14);
       expect(reloadedPolicy.archiveEnabled).toBe(true);
@@ -334,7 +334,7 @@ describe('Daemon storage, migrations, async reads, SSE replay, and online backup
       expect(
         (await rpc(daemon.url, daemon.token, 'settings.delete', { key: 'events.retention.archiveEnabled' })).ok,
       ).toBe(true);
-      expect(daemon.sink.getRetentionPolicy().archiveEnabled).toBe(false);
+      expect(daemon.sink['retentionPolicy'].archiveEnabled).toBe(false);
     } finally {
       await daemon?.stop().catch(() => {});
       rmSync(dataDir, { recursive: true, force: true });

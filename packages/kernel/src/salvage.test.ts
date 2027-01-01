@@ -99,8 +99,8 @@ describe('salvageGoodVibesHomeDatabase', () => {
     // Seed core tables
     const now = 1_750_000_000_000;
     db.query(
-      'INSERT INTO projects (id, name, path, default_branch, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
-    ).run('proj_1', 'Demo Project', '/tmp/demo', 'main', now, now);
+      'INSERT INTO projects (id, name, path, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('proj_1', 'Demo Project', '/tmp/demo', now, now);
 
     db.query(`
       INSERT INTO sessions (id, project_id, title, driver_id, status, active_turn_id, created_at, updated_at)

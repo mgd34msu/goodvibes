@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { WEBSOCKET_CHUNK_CHARS, WEBSOCKET_MAX_MESSAGE_CHARS } from '@goodvibes/contracts';
-import { cutAnew, isLongerThan, JsonReader, type LongJson } from '@goodvibes/contracts/large-json';
+import { WEBSOCKET_CHUNK_CHARS } from '@goodvibes/contracts';
+import { cutAnew, JsonReader, type LongJson } from '@goodvibes/contracts/large-json';
 import { joinText, JSON_AT_ONCE_CHARS, noRoomText, readRestOfJson, roomForGrowing } from '@goodvibes/sandbox';
 
 /** Up to 4.4.0 a service kept what waits for its clients in such folders of the temporary folder. */
@@ -85,13 +85,6 @@ export function* framesOf(message: string | Iterable<string>, chunkChars: () => 
     yield { text: JSON.stringify({ type: 'chunk', id, index, final, data }), isLast: final };
     index += 1;
   }
-}
-
-export function* encodeWebSocketMessage(message: string | LongJson): Generator<string> {
-  if (isLongerThan(message, WEBSOCKET_MAX_MESSAGE_CHARS)) {
-    throw new Error(`WebSocket message exceeds the ${WEBSOCKET_MAX_MESSAGE_CHARS} character limit`);
-  }
-  for (const { text } of framesOf(message, () => WEBSOCKET_CHUNK_CHARS)) yield text;
 }
 
 /** The request in a message that wasn't kept, so far as its first chunk names it: what stands before its id are short texts. */

@@ -94,7 +94,6 @@ export const ProjectRecordSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   path: z.string().min(1),
-  defaultBranch: z.string().optional(),
   /** The folder of the assistant. It is no project of the user's: no list shows it, and no chat begins in it by itself. */
   assistant: z.literal(true).optional(),
   createdAt: z.number().int(),

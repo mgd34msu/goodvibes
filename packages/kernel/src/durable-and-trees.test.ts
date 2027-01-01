@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { MessageRecord } from '@goodvibes/contracts';
 import { EventSink, SessionEngine } from './index.ts';
 
 const tempDirs: string[] = [];
@@ -44,6 +45,15 @@ function createBaseSession(sink: EventSink, sessionId = 'sess_1', projectId = 'p
         },
       },
     },
+  ]);
+}
+
+/** A message that was sent, and the conversation that the session shows ends with it. */
+function addMessage(sink: EventSink, { at = Date.now(), ...message }: Pick<MessageRecord, 'id' | 'sessionId' | 'role' | 'content' | 'parentId' | 'branchId'> & { readonly at?: number }): void {
+  const { sessionId } = message;
+  sink.commit([
+    { sessionId, event: { type: 'message.upserted', message: { ...message, deliveryState: 'sent', createdAt: at, updatedAt: at } } },
+    { sessionId, event: { type: 'session.updated', session: { ...sink.getSession(sessionId)!, activeLeafId: message.id } } },
   ]);
 }
 
@@ -239,12 +249,12 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       createBaseSession(sink, 'sess_tree');
       sink.saveExposure('sess_tree', { surface: 'web', origin: 'https://untrusted.example', at: 100 });
 
-      sink.appendMessage({ id: 'm1', sessionId: 'sess_tree', role: 'user', content: 'root prompt', deliveryState: 'sent', createdAt: 100, updatedAt: 100 });
-      sink.appendMessage({ id: 'm2a', sessionId: 'sess_tree', parentId: 'm1', branchId: 'branch_a', role: 'assistant', content: 'answer A', deliveryState: 'sent', createdAt: 110, updatedAt: 110 });
-      sink.appendMessage({ id: 'm3a', sessionId: 'sess_tree', parentId: 'm2a', branchId: 'branch_a', role: 'user', content: 'followup A', deliveryState: 'sent', createdAt: 120, updatedAt: 120 });
+      addMessage(sink, { id: 'm1', sessionId: 'sess_tree', role: 'user', content: 'root prompt', at: 100 });
+      addMessage(sink, { id: 'm2a', sessionId: 'sess_tree', parentId: 'm1', branchId: 'branch_a', role: 'assistant', content: 'answer A', at: 110 });
+      addMessage(sink, { id: 'm3a', sessionId: 'sess_tree', parentId: 'm2a', branchId: 'branch_a', role: 'user', content: 'followup A', at: 120 });
 
       // Branch B off m1
-      sink.appendMessage({ id: 'm2b', sessionId: 'sess_tree', parentId: 'm1', branchId: 'branch_b', role: 'assistant', content: 'answer B', deliveryState: 'sent', createdAt: 130, updatedAt: 130 });
+      addMessage(sink, { id: 'm2b', sessionId: 'sess_tree', parentId: 'm1', branchId: 'branch_b', role: 'assistant', content: 'answer B', at: 130 });
       expect(sink.listMessages('sess_tree').map((m) => m.id)).toEqual(['m1', 'm2b']);
 
       // Emit a live streaming delta on an active streaming turn, then switch branch to m3a!
@@ -286,7 +296,7 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
     }
   });
 
-  test('acp_agents CRUD and cascade delete of all session-scoped tables in deleteSession & project.deleted', () => {
+  test('acp_agents CRUD and cascade delete of all session-scoped tables in deleteSession', () => {
     const sink = new EventSink(':memory:');
     try {
       // ACP agents CRUD
@@ -300,13 +310,12 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
         enabled: true,
       });
       expect(agent.id).toBe('acp_goose');
-      expect(sink.getAcpAgent('acp_goose')?.command).toBe('goose');
-      expect(sink.listAcpAgents(true)).toHaveLength(1);
+      expect(sink.listAcpAgents(true).map(({ command }) => command)).toEqual(['goose']);
       sink.upsertAcpAgent({ ...agent, enabled: false });
       expect(sink.listAcpAgents(true)).toHaveLength(0);
       expect(sink.listAcpAgents(false)).toHaveLength(1);
       expect(sink.removeAcpAgent('acp_goose')).toBe(true);
-      expect(sink.getAcpAgent('acp_goose')).toBeUndefined();
+      expect(sink.listAcpAgents()).toEqual([]);
 
       // Cascade delete across all 6 new session-scoped tables
       createBaseSession(sink, 'sess_del');
@@ -315,7 +324,7 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       sink.recordTurnSignal({ sessionId: 'sess_del', signalName: 'go', idempotencyKey: 'k1', payload: { ok: 1 } });
       const run = sink.createCodemodeRun({ sessionId: 'sess_del', scriptHash: 'h1' });
       sink.appendCodemodeJournalEntry({ runId: run.id, seq: 0, toolName: 'read_file', argsHash: 'a0', resultJson: '{}' });
-      sink.appendMessage({ id: 'md1', sessionId: 'sess_del', role: 'user', content: 'hi', deliveryState: 'sent' });
+      addMessage(sink, { id: 'md1', sessionId: 'sess_del', role: 'user', content: 'hi' });
       sink.saveBranchSummary({ sessionId: 'sess_del', branchId: 'b1', leafMessageId: 'md1', summary: 'sum' });
 
       sink.deleteSession('sess_del');
@@ -350,9 +359,9 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       const sess = engine.createSession({ projectId: proj.id, title: 'Tree Turns' });
 
       // Build branched tree: m1 -> m2a (branch_a) and m1 -> m2b (branch_b)
-      sink.appendMessage({ id: 'm1', sessionId: sess.id, role: 'user', content: 'root', deliveryState: 'sent', createdAt: 100, updatedAt: 100 });
-      sink.appendMessage({ id: 'm2a', sessionId: sess.id, parentId: 'm1', branchId: 'branch_a', role: 'assistant', content: 'ans A', deliveryState: 'sent', createdAt: 110, updatedAt: 110 });
-      sink.appendMessage({ id: 'm2b', sessionId: sess.id, parentId: 'm1', branchId: 'branch_b', role: 'assistant', content: 'ans B', deliveryState: 'sent', createdAt: 120, updatedAt: 120 });
+      addMessage(sink, { id: 'm1', sessionId: sess.id, role: 'user', content: 'root', at: 100 });
+      addMessage(sink, { id: 'm2a', sessionId: sess.id, parentId: 'm1', branchId: 'branch_a', role: 'assistant', content: 'ans A', at: 110 });
+      addMessage(sink, { id: 'm2b', sessionId: sess.id, parentId: 'm1', branchId: 'branch_b', role: 'assistant', content: 'ans B', at: 120 });
       sink.switchSessionBranch(sess.id, 'm2a');
 
       // Send live turn on branch_a: auto-settle MUST preserve full streamed content & advance activeLeafId
@@ -423,10 +432,6 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       sink.deleteSession(sess.id);
       expect(sink.hasSetting(`session.overrides.${sess.id}`)).toBe(false);
       expect(sink.getSession(forked.id)?.parentSessionId).toBeUndefined();
-
-      // project.deleted cascades sessions and unlinks checkpoints/workspaces
-      sink.commit([{ event: { type: 'project.deleted', projectId: proj.id } }]);
-      expect(sink.getSession(forked.id)).toBeUndefined();
     } finally {
       engine.dispose();
       sink.close();
@@ -480,8 +485,8 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
           },
         },
       ]);
-      sink1.appendMessage({ id: 'cm1', sessionId: 'sess_cl', role: 'user', content: 'cluster root keyword', deliveryState: 'sent', createdAt: now + 1, updatedAt: now + 1 });
-      sink1.appendMessage({ id: 'cm2', sessionId: 'sess_cl', parentId: 'cm1', branchId: 'br_cl', role: 'assistant', content: 'cluster branch reply keyword', deliveryState: 'sent', createdAt: now + 2, updatedAt: now + 2 });
+      addMessage(sink1, { id: 'cm1', sessionId: 'sess_cl', role: 'user', content: 'cluster root keyword', at: now + 1 });
+      addMessage(sink1, { id: 'cm2', sessionId: 'sess_cl', parentId: 'cm1', branchId: 'br_cl', role: 'assistant', content: 'cluster branch reply keyword', at: now + 2 });
     } finally {
       await sink1.closeAsync();
     }
@@ -667,16 +672,6 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       for (let i = 1; i < forkedLegMsgs.length; i += 1) {
         expect(forkedLegMsgs[i]!.parentId).toBe(forkedLegMsgs[i - 1]!.id);
       }
-
-      // Sibling appendMessage on a linear session chains onto the latest message when parentId is omitted
-      const linAppend = engine.createSession({ projectId: proj.id, title: 'Linear Append' });
-      sink.commit([
-        { sessionId: linAppend.id, event: { type: 'message.upserted', message: { id: 'au1', sessionId: linAppend.id, role: 'user', content: 'hi', deliveryState: 'sent', createdAt: 1, updatedAt: 1 } } },
-        { sessionId: linAppend.id, event: { type: 'message.upserted', message: { id: 'aa1', sessionId: linAppend.id, parentId: 'au1', role: 'assistant', content: 'yo', deliveryState: 'sent', createdAt: 2, updatedAt: 2 } } },
-      ]);
-      const appended = sink.appendMessage({ id: 'au2', sessionId: linAppend.id, role: 'user', content: 'next', deliveryState: 'sent', createdAt: 3, updatedAt: 3 });
-      expect(appended.parentId).toBe('aa1');
-      expect(sink.listMessages(linAppend.id).map((m) => m.id)).toEqual(['au1', 'aa1', 'au2']);
     } finally {
       engine.dispose();
       sink.close();
@@ -750,9 +745,9 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       const proj = engine.upsertProject({ name: 'Guards', path: '/tmp/guards' });
       const closedSess = engine.createSession({ projectId: proj.id, title: 'Closed' });
       const suspSess = engine.createSession({ projectId: proj.id, title: 'Suspended' });
-      sink.appendMessage({ id: 'cm1', sessionId: closedSess.id, role: 'user', content: 'c1', deliveryState: 'sent' });
-      sink.appendMessage({ id: 'sm1', sessionId: suspSess.id, role: 'user', content: 's1', deliveryState: 'sent' });
-      sink.appendMessage({ id: 'sm2', sessionId: suspSess.id, parentId: 'sm1', role: 'assistant', content: 's2', deliveryState: 'sent' });
+      addMessage(sink, { id: 'cm1', sessionId: closedSess.id, role: 'user', content: 'c1' });
+      addMessage(sink, { id: 'sm1', sessionId: suspSess.id, role: 'user', content: 's1' });
+      addMessage(sink, { id: 'sm2', sessionId: suspSess.id, parentId: 'sm1', role: 'assistant', content: 's2' });
 
       // Close closedSess
       sink.commit([{
@@ -837,13 +832,7 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
     const sink = new EventSink(':memory:');
     try {
       createBaseSession(sink, 'sess_closed_guards');
-      sink.appendMessage({
-        id: 'cg_m1',
-        sessionId: 'sess_closed_guards',
-        role: 'user',
-        content: 'hello',
-        deliveryState: 'sent',
-      });
+      addMessage(sink, { id: 'cg_m1', sessionId: 'sess_closed_guards', role: 'user', content: 'hello' });
       sink.attachSessionWorkspace('sess_closed_guards', {
         path: '/repos/main',
         projectId: 'proj_1',

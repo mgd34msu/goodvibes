@@ -807,6 +807,7 @@ export class BrowserController {
       storePage: (page) => this.storePage(page),
       pageNoted: (pageId) => this.views.noted(pageId),
       pageClosed: (page, openedBy) => this.views.closed(page, openedBy),
+      isTakenOver: (chat) => this.views.isTakenOver(chat),
       hasOwnWindows: () => this.hasOwnWindows(),
       densityOf: (pageId) => this.views.densityOf(pageId),
       recordUntrustedRead: (page, readerSessionId, rawUrl, taintText) =>

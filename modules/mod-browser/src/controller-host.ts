@@ -197,6 +197,8 @@ export interface BrowserControllerHost {
   pageNoted(pageId: string): void;
   /** A page is closed. `openedBy` is the page that had opened its tab. */
   pageClosed(page: BrowserPageSession, openedBy: string | undefined): void;
+  /** The user has the browser of this chat. */
+  isTakenOver(chat: string): boolean;
   /** The browser is the service's own and runs without a window that a person could see. */
   hasOwnWindows(): boolean;
   /** How many pixels a picture has for each pixel of the page. More than one while the user looks at it on a sharp screen. */

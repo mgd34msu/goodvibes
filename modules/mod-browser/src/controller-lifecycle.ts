@@ -22,6 +22,7 @@ import { PageBoxOpenError } from './page-dialog.ts';
 import { FileInsteadError } from './page-downloads.ts';
 import { PageTrail } from './page-referrer.ts';
 import { OWN_WINDOW } from './page-windows.ts';
+import { pdfAsDownload } from './pdf-downloads.ts';
 import {
   evaluateCdpInterceptedRequest,
   MAX_REDIRECTS,
@@ -689,7 +690,14 @@ export async function tryOpenViaCdpImpl(
               if (networkId) pausedResponseByNetworkId.delete(netKey);
               if (activeCdp.isClosed()) return;
               if (allowed) {
-                return activeCdp.send('Fetch.continueResponse', { requestId }, cdpSessionId).catch(() => {});
+                const goOn = (changed: object = {}): Promise<unknown> => activeCdp.send('Fetch.continueResponse', { requestId, ...changed }, cdpSessionId);
+                const tab = cdpSessionId === undefined ? undefined : childTargetsBySessionId.get(cdpSessionId);
+                const isWholePage = params['resourceType'] === 'Document' && typeof params['frameId'] === 'string'
+                  && params['frameId'] === (tab?.type === 'page' ? tab.targetId : targetId);
+                // The user sees it in the browser when they open it themselves.
+                const isAgents = sessionId !== undefined && !host.isTakenOver(sessionId);
+                const pdf = isBrowserSession && isWholePage && isAgents ? pdfAsDownload(params) : undefined;
+                return (pdf ? goOn(pdf).catch(() => goOn()) : goOn()).catch(() => {});
               }
               documentRequests.refused(requestId, cdpSessionId);
               blockedRequestReason ??= `Blocked CDP response for "${reqUrl}"`;

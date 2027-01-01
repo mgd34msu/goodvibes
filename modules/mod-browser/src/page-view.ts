@@ -175,13 +175,14 @@ function describeText({ text, from, next, length, places }: TextShown, query: st
 
 export const STILL_ARRIVING = 'The page is still loading, and only its beginning is here. Take a new snapshot for the rest.';
 
-function describeMissing({ textChars, controls, frames, isArriving }: MissingOfPage): string {
+function describeMissing({ textChars, controls, frames, isArriving, isPdf }: MissingOfPage): string {
   const leftOut = [
     ...(textChars > 0 ? [`${count(textChars)} more characters of its text`] : []),
     ...(controls > 0 ? [`${count(controls)} more controls`] : []),
   ];
   return [
     ...(isArriving ? [STILL_ARRIVING] : []),
+    ...(isPdf ? ['This is a PDF that the browser shows to the user, and nothing of it can be read here. browser_open with its address gives you the file.'] : []),
     ...(leftOut.length > 0 ? [`The page is too large for the free memory of this computer. Missing here: ${leftOut.join(' and ')}.`] : []),
     ...[...new Set(frames)].map((site) => {
       const many = frames.filter((each) => each === site).length;

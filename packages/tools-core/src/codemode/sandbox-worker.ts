@@ -328,7 +328,6 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     ctx.typeof(part) === 'string' ? safeDumpQuickJS(ctx, part, { ...ANY_LENGTH, intrinsics, checkStopped }) : dumpQjs(part)
   ));
 
-  /** A value to save or pass on, or what makes it impossible to take all of it. */
   /** The names of the entries that were left out because of them, by where they were. */
   const leftOut = new Map<string, Set<string>>();
   const noteLeftOut = (where: string) => (name: string): void => {
@@ -336,6 +335,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     leftOut.set(at, (leftOut.get(at) ?? new Set()).add(name));
   };
 
+  /** A value to save or pass on, or what makes it impossible to take all of it. */
   const takeWhole = (handle: QuickJSHandle, where: string): { readonly value: unknown; readonly size: number; readonly missing?: string | undefined } => {
     let missing: string | undefined;
     let size = 0;

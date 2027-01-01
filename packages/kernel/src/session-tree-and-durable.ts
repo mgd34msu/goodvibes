@@ -539,6 +539,7 @@ export interface CodemodeJournalStore {
     completedAt?: number,
     sessionId?: string,
   ): CodemodeRunRecord | undefined;
+  resumeCodemodeRun(runId: string, sessionId: string): void;
   /** With what its calls answered. */
   deleteCodemodeRun(runId: string, sessionId: string): void;
 }
@@ -679,19 +680,34 @@ export function deleteCodemodeRunInDb(db: Database, runId: string, sessionId: st
   })();
 }
 
-/** Those that nothing can go on with: they are over, or from a version before 4.7.2, which kept no script and told nobody their ID. */
-export function deleteEndedCodemodeRunsInDb(db: Database): void {
+/** The script of a run that was cut off goes on. */
+export function resumeCodemodeRunInDb(db: Database, runId: string, sessionId: string): void {
+  db.query("UPDATE codemode_runs SET status = 'running', completed_at = NULL WHERE id = ? AND session_id = ?").run(runId, sessionId);
+}
+
+/** Calls that were over, without which a run has nothing to go on with. */
+const HAS_CALLS = 'EXISTS (SELECT 1 FROM codemode_journal WHERE run_id = codemode_runs.id)';
+
+/**
+ * At the start: what ran is cut off, and waits for `takeCutOffCodemodeRunsInDb`. Runs that nobody can go on with are deleted:
+ * they are over, have made no call, or the agent never heard of them. Before 4.7.2 it never did, and no script was kept.
+ */
+export function suspendCodemodeRunsInDb(db: Database): void {
   db.transaction(() => {
-    db.query("DELETE FROM codemode_journal WHERE run_id IN (SELECT id FROM codemode_runs WHERE status IN ('completed', 'failed') OR code IS NULL)").run();
-    db.query("DELETE FROM codemode_runs WHERE status IN ('completed', 'failed') OR code IS NULL").run();
+    db.query(`DELETE FROM codemode_runs WHERE status IN ('completed', 'failed', 'suspended') OR code IS NULL OR NOT ${HAS_CALLS}`).run();
+    db.query('DELETE FROM codemode_journal WHERE run_id NOT IN (SELECT id FROM codemode_runs)').run();
+    db.query("UPDATE codemode_runs SET status = 'suspended' WHERE status = 'running'").run();
   })();
 }
 
-/** The scripts of this session that the end of GoodVibes cut off after they had made calls. Each is given once. */
-export function takeCutOffCodemodeRunsInDb(db: Database, sessionId: string): readonly CutOffCodemodeRun[] {
-  const runs = db.query<CutOffCodemodeRun, [string]>(
-    "SELECT id, code FROM codemode_runs WHERE session_id = ? AND status = 'running' AND code IS NOT NULL AND EXISTS (SELECT 1 FROM codemode_journal WHERE run_id = codemode_runs.id) ORDER BY created_at",
-  ).all(sessionId);
+/**
+ * The scripts of this session that the end of GoodVibes cut off after they had made calls, each once. When it was stopped, it
+ * ended those of the reply it was at by itself: they are `cancelled` since `since`.
+ */
+export function takeCutOffCodemodeRunsInDb(db: Database, sessionId: string, since: number): readonly CutOffCodemodeRun[] {
+  const runs = db.query<CutOffCodemodeRun, [string, number]>(
+    `SELECT id, code FROM codemode_runs WHERE session_id = ? AND (status = 'suspended' OR (status = 'cancelled' AND completed_at >= ?)) AND code IS NOT NULL AND ${HAS_CALLS} ORDER BY created_at`,
+  ).all(sessionId, since);
   for (const { id } of runs) completeCodemodeRunInDb(db, id, 'cancelled');
   return runs;
 }

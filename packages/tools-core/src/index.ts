@@ -377,6 +377,8 @@ export interface ToolRunOutput {
   readonly shown?: ToolOutput | undefined;
   /** The call was stopped, and that has ended no work: this says what goes on. */
   readonly hasOnlyWaited?: boolean | undefined;
+  /** How the agent can go on with a call that was cut off. It hears of it also when it gets nothing else of a stopped call. */
+  readonly howToGoOn?: string | undefined;
 }
 
 export type ToolExposure = 'direct' | 'codemode';

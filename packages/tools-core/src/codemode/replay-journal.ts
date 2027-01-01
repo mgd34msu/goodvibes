@@ -50,6 +50,8 @@ export interface CodemodeJournalPort {
     completedAt?: number,
     sessionId?: string,
   ): CodemodeRunRecord | undefined | Promise<CodemodeRunRecord | undefined>;
+  /** Its script goes on, and it is `running` again. */
+  resumeCodemodeRun(runId: string, sessionId: string): void | Promise<void>;
   /** With what its calls answered. */
   deleteCodemodeRun(runId: string, sessionId: string): void | Promise<void>;
 }
@@ -256,6 +258,8 @@ export interface CodemodeReplayControllerOptions {
   readonly exposure?: ExposureTracker | undefined;
   readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly liveCallTool: CodemodeToolCaller;
+  /** Aborted when the script is stopped, and the calls it waits for with it. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 export interface CodemodeReplayController {
@@ -275,7 +279,7 @@ export interface CodemodeReplayController {
 /**
  * Prepare a deterministic recording/replay controller for a `codemode` execution. Calls can run side by side: `seq` is the
  * number of a call in the order in which the script makes them, and `createdAt` rises with each answer it gets. A call that
- * a crash has cut off has no entry.
+ * a crash or a stop has cut off has no entry.
  * - Fresh run: creates a `codemode_runs` record and journals every tool result + exposure/taint delta.
  * - Replay run (`replayRunId`): serves the committed entries in the order in which the script got them, so that it makes
  *   the same calls again, fails closed (`CodemodeReplayDivergenceError`) when it doesn't, re-records `ExposureTracker` &
@@ -309,7 +313,8 @@ export async function createCodemodeReplayController(
       });
     }
     runId = existingRun.id;
-    originalRunImmutable = existingRun.status !== 'running';
+    originalRunImmutable = existingRun.status === 'completed' || existingRun.status === 'failed';
+    if (!originalRunImmutable) await options.journal.resumeCodemodeRun(runId, options.sessionId);
     for (const entry of await options.journal.listCodemodeJournalEntries(runId)) committedBySeq.set(entry.seq, entry);
   } else {
     const created = await options.journal.createCodemodeRun({
@@ -434,6 +439,8 @@ export async function createCodemodeReplayController(
       envelope = { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
     liveCalls -= 1;
+    // It was cut off, and is made again when the script goes on.
+    if (!envelope.ok && options.signal?.aborted) throw new Error(envelope.error);
 
     const newExposures: RecordedExposureFlag[] = exposuresNow()
       .filter((e) => isNew(keyOf(e)))
@@ -523,6 +530,8 @@ export async function createCodemodeReplayController(
       await storing;
       if (isReplay && (divergenceError !== undefined || (originalRunImmutable && !childRunForked))) {
         if (divergenceError !== undefined) {
+          // Another script can still go on with it.
+          if (!originalRunImmutable) await options.journal.completeCodemodeRun(runId, 'cancelled', undefined, options.sessionId);
           const childId = await ensureWritableRunId(false);
           return options.journal.completeCodemodeRun(childId, status, undefined, options.sessionId);
         }
@@ -608,6 +617,11 @@ export class InMemoryCodemodeJournal implements CodemodeJournalPort {
     };
     this.runs.set(runId, updated);
     return updated;
+  }
+
+  resumeCodemodeRun(runId: string, sessionId: string): void {
+    const run = this.runs.get(runId);
+    if (run?.sessionId === sessionId) this.runs.set(runId, { ...run, status: 'running', completedAt: undefined });
   }
 
   deleteCodemodeRun(runId: string, sessionId: string): void {

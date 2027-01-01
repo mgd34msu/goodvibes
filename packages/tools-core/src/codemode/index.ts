@@ -139,7 +139,7 @@ const FAILED = { ok: false, images: [], storeUpdates: {} } as const;
 
 /** What the agent is told of a run that was cut off. */
 export const goOnWithRun = (runId: string): string => (
-  `To go on with that script, run the same code again with replay_run_id "${runId}": the calls that were over are not made again.`);
+  `To go on with that script, run the same code again with replay_run_id "${runId}". The calls that were over are not made again, but one that was cut off is.`);
 
 /**
  * Run transpiled JS in an isolated Worker thread backed by `SharedArrayBuffer` Atomics interrupt
@@ -175,6 +175,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
       exposure: options.exposure,
       taintLedger: options.taintLedger,
       liveCallTool: options.callTool,
+      signal,
     });
   }
   const effectiveCallTool: CodemodeToolCaller = replayController ? replayController.callTool : options.callTool;
@@ -562,7 +563,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       code: z.string().min(1).describe('TypeScript/JavaScript body executed inside async QuickJS sandbox (no imports/exports). Whole numbers above 2^53 from tools are BigInts; pass them the same way (123n)'),
       timeout_ms: z.number().int().positive().optional().describe('Execution timeout in ms, not counting the time while a tool it called works or waits for approval (clamped to [1000, settings.timeoutMs])'),
       max_output_tokens: z.number().int().positive().optional().describe('Output token budget (clamped to [500, settings.maxOutputTokens])'),
-      replay_run_id: z.string().optional().describe('Only to go on with a run that was cut off, with the same code: its run ID (cm_...), which you were told then. The calls that were over give the same answers and are not made again. Omit for a new run.'),
+      replay_run_id: z.string().optional().describe('Only to go on with a run that was cut off, with the same code: its run ID (cm_...), which you were told then. The calls that were over give the same answers and are not made again, but one that was cut off is. Omit for a new run.'),
     }),
     describeActivity(input) {
       const firstLine = firstChars(input.code.trim().split('\n', 1)[0] ?? 'script', 60);
@@ -673,23 +674,25 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         ...(files.length > 0 ? { files } : {}),
       };
 
-      const callsOver = (result.replayedSteps ?? 0) + (result.liveSteps ?? 0);
-      const isCutOff = (result.timedOut || result.aborted) === true && callsOver > 0;
+      const hasCalls = (result.replayedSteps ?? 0) + (result.liveSteps ?? 0) > 0;
+      const goesOnWith = !result.timedOut && !result.aborted ? undefined : hasCalls ? result.runId : replayRunId;
+      // Of two runs, the newer one has the answers of both. One that the script didn't fit is still there for the right one.
+      const ended = new Set([result.runId, result.diverged ? undefined : replayRunId]);
       try {
-        if (result.runId && !isCutOff) await host.journal?.deleteCodemodeRun(result.runId, ctx.sessionId);
-        // One that was gone on with is no longer needed: the new run has the answers of its calls too.
-        if (replayRunId && replayRunId !== result.runId && !result.diverged) await host.journal?.deleteCodemodeRun(replayRunId, ctx.sessionId);
+        for (const runId of ended) if (runId && runId !== goesOnWith) await host.journal?.deleteCodemodeRun(runId, ctx.sessionId);
       } catch {
         // They are deleted at the next start of GoodVibes.
       }
 
       if (!result.ok) {
         const error = await host.registry.answerForModel(result.error ?? 'codemode execution failed', maxChars, ctx.sessionId);
+        const howToGoOn = goesOnWith && goOnWithRun(goesOnWith);
         return {
           ok: false,
           output,
-          error: isCutOff && result.runId ? `${error}. ${goOnWithRun(result.runId)}` : error,
+          error: howToGoOn ? `${error}. ${howToGoOn}` : error,
           ...given,
+          ...(howToGoOn ? { howToGoOn } : {}),
         };
       }
       return {

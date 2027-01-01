@@ -396,6 +396,7 @@ export type SshToolMethod =
 
 /** So long the connection may say nothing after a stop. Then the command is ended over another one. */
 const ANSWERS_A_STOP_WITHIN_MS = 10_000;
+const STOPPED = 'Stopped.';
 
 /** After so much of an output has been taken, the program there is told. It sends no more than 2 MB ahead of that. */
 const TELLS_AFTER_BYTES = 256 * 1024;
@@ -699,23 +700,21 @@ export class SshToolShimClient {
     timeoutMs?: number,
     signal?: AbortSignal,
   ): Promise<unknown> {
-    if (signal?.aborted) {
-      throw new Error(`SSH remote "${method}" aborted`);
-    }
+    if (signal?.aborted) throw new Error(STOPPED);
     const { id, answer } = this.send(method, params);
     const giveUp = (why: string): void => {
-      this.pending.get(id)?.reject(new Error(`SSH remote "${method}" ${why}`));
+      this.pending.get(id)?.reject(new Error(why));
       this.pending.delete(id);
     };
     const onAbort = (): void => {
-      giveUp('aborted');
+      giveUp(STOPPED);
       if (!['read', 'find', 'grep'].includes(method)) return;
       // It goes on there for a while with large files, or many of them.
       try {
         this.send('cancel', { requestId: id }).answer.catch(() => {});
       } catch { /* the connection is gone, and with it the reading */ }
     };
-    const timer = timeoutMs === undefined ? undefined : setTimeout(() => giveUp(`timed out after ${timeoutMs}ms`), timeoutMs);
+    const timer = timeoutMs === undefined ? undefined : setTimeout(() => giveUp(`There is no answer from ${this.target.destination}.`), timeoutMs);
     unrefTimer(timer);
     signal?.addEventListener('abort', onAbort, { once: true });
     try {
@@ -765,7 +764,7 @@ export class SshToolShimClient {
           : 'It could not be found out whether it still runs there.',
         ...(unsure.length > 0 ? [unsureWords(unsure, host)] : []),
       ].join(' ');
-      throw new RemoteCommandError(hasEnded && signal?.aborted ? 'Stopped.' : `${what} to ${host} was lost while the command ran. ${now}`, hasEnded);
+      throw new RemoteCommandError(hasEnded && signal?.aborted ? STOPPED :`${what} to ${host} was lost while the command ran. ${now}`, hasEnded);
     } finally {
       clearInterval(silence);
       signal?.removeEventListener('abort', stop);
@@ -783,10 +782,8 @@ export class SshToolShimClient {
     signal?: AbortSignal,
     onOutput?: RemoteOutputListener,
   ): Promise<unknown> {
-    if (signal?.aborted) {
-      throw new Error(`Remote SSH tool "${tool}" aborted`);
-    }
-    if (tool === 'exec' && params['timeoutMs'] !== undefined) {
+    if (signal?.aborted) throw new Error(STOPPED);
+    if (tool === 'exec' &&params['timeoutMs'] !== undefined) {
       const t = Number(params['timeoutMs']);
       if (!Number.isFinite(t) || t <= 0) {
         throw new Error(`Remote SSH exec timeoutMs must be a finite positive number (got ${String(params['timeoutMs'])})`);
@@ -802,9 +799,7 @@ export class SshToolShimClient {
         : tool === 'find' || tool === 'grep' ? readySearch(tool, params)
           : tool === 'write' || tool === 'edit' || tool === 'multi_edit' ? readyChange(params) : params;
     await this.connect();
-    if (signal?.aborted) {
-      throw new Error(`Remote SSH tool "${tool}" aborted`);
-    }
+    if (signal?.aborted) throw new Error(STOPPED);
     if (tool === 'exec') return await this.runCommand(safeParams, signal, onOutput);
     return await this.callRaw(tool, safeParams, undefined, signal);
   }

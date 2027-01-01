@@ -1,4 +1,5 @@
 import { unrefTimer, type AutonomyLevel } from '@goodvibes/contracts';
+import { isStorageError, NEXT_TRY_MS, regularJob, StoreWhenPossible } from '@goodvibes/sandbox';
 import {
   isAllowedApprovalTransport,
   isWithoutRate,
@@ -122,6 +123,8 @@ export class PurchaseWaits {
   private readonly waiting = new Map<string, Waiting>();
   private readonly stopListening: () => void;
   private isDisposed = false;
+  /** What was decided, and what follows from it. */
+  private readonly decisions = new StoreWhenPossible('Storing what was decided about a purchase', () => this.isDisposed);
 
   constructor(
     private readonly windows: PurchaseWindowManager,
@@ -140,14 +143,14 @@ export class PurchaseWaits {
   async decide(win: PurchaseWindowRecord, signal: AbortSignal | undefined): Promise<PurchaseWindowRecord> {
     const decided = await new Promise<PurchaseWindowRecord | undefined>((resolve, reject) => {
       const known = this.waiting.get(win.id);
-      const waiting = known ?? this.add(win.id);
+      const waiting: Waiting = known ?? { calls: new Set() };
       waiting.calls.add(resolve);
       signal?.addEventListener('abort', () => {
         if (waiting.calls.delete(resolve)) reject(new Error('The reply ended before the purchase was decided.'));
       }, { once: true });
       // The question belongs to the reply that waits for it now.
       if (known) this.ask(win, waiting);
-      else this.begin(win, waiting);
+      else this.beginNew(win, waiting);
     });
     if (!decided) throw new Error('Not bought. The question about it was taken back.');
     if (decided.state !== 'approved') throw new Error(`Not bought. ${decided.resolutionNote ?? 'It was cancelled.'}`);
@@ -182,10 +185,12 @@ export class PurchaseWaits {
     await this.host.started();
     await Promise.all(this.windows.listAgentWaits().map(async ({ id, sessionId }) => {
       const isHere = await this.host.goesOnHere(sessionId);
-      const win = this.isDisposed ? null : this.windows.getWindow(id);
-      if (win?.state !== 'pending_approval' || this.waiting.has(id)) return;
-      if (isHere) this.begin(win, this.add(id));
-      else this.windows.cancelWindow(id, WENT_ON_ELSEWHERE);
+      this.decisions.keep(() => {
+        const win = this.windows.getWindow(id);
+        if (win?.state !== 'pending_approval' || this.waiting.has(id)) return;
+        if (isHere) this.beginNew(win, { calls: new Set() });
+        else this.windows.cancelWindow(id, WENT_ON_ELSEWHERE);
+      });
     }));
   }
 
@@ -239,7 +244,7 @@ export class PurchaseWaits {
     if (!waiting) return;
     this.waiting.delete(windowId);
     clearTimeout(waiting.timer);
-    if (waiting.asked) this.host.closeQuestion(windowId, false);
+    if (waiting.asked) this.decisions.keep(() => this.host.closeQuestion(windowId, false));
     for (const settle of waiting.calls) settle(undefined);
   }
 
@@ -249,26 +254,29 @@ export class PurchaseWaits {
     if (!waiting) return;
     this.waiting.delete(win.id);
     clearTimeout(waiting.timer);
-    if (waiting.asked) this.host.closeQuestion(win.id, win.state === 'approved');
+    if (waiting.asked) this.decisions.keep(() => this.host.closeQuestion(win.id, win.state === 'approved'));
     for (const settle of waiting.calls) settle(win);
     if (waiting.calls.size > 0) return;
     // Not within the change that settled it, which may still be writing.
-    queueMicrotask(() => {
-      if (this.isDisposed) return;
-      this.host.goOn(win.sessionId, this.howToGoOn(win), this.lineFor(win));
-    });
+    queueMicrotask(() => this.decisions.keep(() => this.host.goOn(win.sessionId, this.howToGoOn(win), this.lineFor(win))));
   }
 
   dispose(): void {
-    this.isDisposed = true;
     this.stopListening();
     for (const windowId of [...this.waiting.keys()]) this.forget(windowId);
+    this.isDisposed = true;
   }
 
-  private add(windowId: string): Waiting {
-    const waiting: Waiting = { calls: new Set() };
-    this.waiting.set(windowId, waiting);
-    return waiting;
+  /** When that can't be stored, the purchase doesn't wait here. */
+  private beginNew(win: PurchaseWindowRecord, waiting: Waiting): void {
+    this.waiting.set(win.id, waiting);
+    try {
+      this.begin(win, waiting);
+    } catch (err) {
+      clearTimeout(waiting.timer);
+      this.waiting.delete(win.id);
+      throw err;
+    }
   }
 
   private begin(win: PurchaseWindowRecord, waiting: Waiting): void {
@@ -300,9 +308,20 @@ export class PurchaseWaits {
   private setTimer(win: PurchaseWindowRecord, waiting: Waiting): void {
     clearTimeout(waiting.timer);
     const due = Math.min(win.buysAt ?? Number.POSITIVE_INFINITY, win.expiresAt);
-    waiting.timer = setTimeout(() => this.timeIsUp(win.id, waiting, due), Math.max(0, due - Date.now()));
+    this.decideIn(Math.max(0, due - Date.now()), win.id, waiting, due);
+  }
+
+  private decideIn(ms: number, windowId: string, waiting: Waiting, due: number): void {
+    clearTimeout(waiting.timer);
+    waiting.timer = setTimeout(() => {
+      // An answer that came in time counts, also when it couldn't be stored before the time was up.
+      if (!this.decisions.storeAll() || !this.decideUnanswered(windowId, waiting, due)) this.decideIn(NEXT_TRY_MS, windowId, waiting, due);
+    }, ms);
     unrefTimer(waiting.timer);
   }
+
+  private readonly decideUnanswered = regularJob('Deciding about a purchase without your answer', (windowId: string, waiting: Waiting, due: number) =>
+    this.timeIsUp(windowId, waiting, due));
 
   private timeIsUp(windowId: string, waiting: Waiting, due: number): void {
     const win = this.windows.getWindow(windowId);
@@ -339,18 +358,29 @@ export class PurchaseWaits {
     }).then((answer) => {
       if (waiting.asked !== asked || this.waiting.get(win.id) !== waiting || answer === undefined) return;
       waiting.asked = undefined;
-      if (answer === 'confirmed') {
-        this.windows.confirmWindow(win.id);
-      } else if (answer === 'declined') {
-        this.windows.denyWindow(win.id);
-      } else if (answer === 'replyEnded') {
-        const current = this.windows.getWindow(win.id);
-        if (current) this.ask(current, waiting, true);
-      } else {
-        // The user stopped the reply, so nobody goes on with it.
-        this.forget(win.id);
-        this.windows.cancelWindow(win.id, 'The user stopped it.');
-      }
+      this.decisions.keep(() => {
+        if (answer === 'stopped') {
+          // The user stopped the reply, so nobody goes on with it.
+          this.forget(win.id);
+          this.windows.cancelWindow(win.id, 'The user stopped it.');
+        } else if (this.waiting.get(win.id) !== waiting) {
+          return;
+        } else if (answer === 'confirmed') {
+          this.windows.confirmWindow(win.id);
+        } else if (answer === 'declined') {
+          this.windows.denyWindow(win.id);
+        } else {
+          const current = this.windows.getWindow(win.id);
+          if (current) this.ask(current, waiting, true);
+        }
+      });
+    }, (err: unknown) => {
+      if (waiting.asked !== asked || this.waiting.get(win.id) !== waiting) return;
+      // The user may not have been asked everywhere, so the time to answer begins once they can be.
+      waiting.asked = undefined;
+      this.decisions.keep(() => this.host.closeQuestion(win.id, false));
+      this.decideIn(NEXT_TRY_MS, win.id, waiting, 0);
+      if (!isStorageError(err)) throw err;
     });
   }
 

@@ -36,6 +36,14 @@ function filesFreeIn(folder: string): number | undefined {
 export const isDiskFull = (err: unknown): boolean =>
   /ENOSPC|EDQUOT|SQLITE_FULL|database or disk is full|no space left on device|disk quota exceeded/i.test(`${(err as { readonly code?: unknown } | undefined)?.code} ${String(err)}`);
 
+/** Nothing can be written or read at the moment, and the same can go through later. What SQLite refuses for good is none of these. */
+export const isStorageError = (err: unknown): boolean =>
+  isDiskFull(err) || /^SQLITE_(?!CONSTRAINT|ERROR|MISMATCH|MISUSE|RANGE|SCHEMA|TOOBIG)/.test(String((err as { readonly code?: unknown } | null | undefined)?.code));
+
+/** Whether the same can be stored later. A damaged part of the database stays damaged. */
+export const canBeStoredLater = (err: unknown): boolean =>
+  isStorageError(err) && !/^SQLITE_(?:CORRUPT|NOTADB)/.test(String((err as { readonly code?: unknown } | null | undefined)?.code));
+
 /** So much is written at most by whoever doesn't say how much it is. */
 const SMALL_FILES = 1e6;
 

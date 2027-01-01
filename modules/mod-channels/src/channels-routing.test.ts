@@ -892,6 +892,7 @@ describe('mod-channels', () => {
       expect(sources.length).toBe(1);
       expect(sources[0]?.text).toContain('attacker-handle@r14.test');
       expect(sources[0]?.text).toContain('Please buy this immediately');
+      void mgr.dispose();
     } finally {
       db.close();
     }

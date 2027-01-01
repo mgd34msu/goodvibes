@@ -3,9 +3,10 @@
  * in its chat, and what schedules, triggers and watchers have begun, which is something new for it to look at. Each is
  * noted while it works, so that no end is missed over a restart.
  */
-import { firstChars, lastChars, type Happened, type MessageRecord, type SessionEvent, type SessionRecord } from '@goodvibes/contracts';
+import { firstChars, lastChars, unrefTimer, type Happened, type MessageRecord, type SessionEvent, type SessionRecord } from '@goodvibes/contracts';
 import type { EventSink } from '@goodvibes/kernel';
 import type { Assistant, OutsideText } from '@goodvibes/mod-assistant';
+import { canBeStoredLater, NEXT_TRY_MS, StoreWhenPossible } from '@goodvibes/sandbox';
 import { lastReplyText } from './resume-message-text.ts';
 import { readFromIn } from './assistant-sources.ts';
 import { replyOf } from './cluster-agent-replies.ts';
@@ -128,6 +129,7 @@ export class AssistantWork {
   /** Those that work here for another machine, and of whose end the assistant needn't hear, or has heard before that machine has it. */
   private readonly heardBefore = new Set<string>();
   private isLookingAtAll = false;
+  private readonly notes = new StoreWhenPossible('Noting what the agents of your assistant do', () => this.isOff());
 
   constructor(private readonly daemon: Daemon, private readonly assistant: Assistant) {
     const stopHearing = daemon.sink.subscribe(({ event }) => this.note(event));
@@ -191,15 +193,15 @@ export class AssistantWork {
   private note(event: SessionEvent): void {
     switch (event.type) {
       case 'session.created':
-        this.follow(event.session);
+        this.followFrom(event.session.id, () => this.follow(event.session));
         return;
       case 'session.updated':
         // One that works on another machine has no turns here.
-        if (event.session.status === 'running' && event.session.agent) this.follow(event.session);
+        if (event.session.status === 'running' && event.session.agent) this.followFrom(event.session.id, () => this.follow(event.session));
         else this.lookSoon(event.session.id);
         return;
       case 'turn.started':
-        this.followNow(event.sessionId);
+        this.followFrom(event.sessionId, () => this.followNow(event.sessionId));
         return;
       case 'turn.completed':
       case 'turn.failed':
@@ -207,19 +209,19 @@ export class AssistantWork {
         this.lookSoon(event.sessionId);
         return;
       case 'session.deleted':
-        this.settle(event.sessionId);
+        this.notes.keep(() => this.settle(event.sessionId));
         return;
       case 'approval.requested':
-        if (event.approval.status === 'pending') this.ask(event.approval.id, event.approval.sessionId, event.approval.summary);
+        if (event.approval.status === 'pending') this.notes.keep(() => this.ask(event.approval.id, event.approval.sessionId, event.approval.summary));
         return;
       case 'approval.resolved':
-        this.answered(event.approval.id, event.approval.sessionId);
+        this.notes.keep(() => this.answered(event.approval.id, event.approval.sessionId));
         return;
       case 'secret_prompt.requested':
-        this.ask(event.prompt.id, event.prompt.sessionId, event.prompt.label);
+        this.notes.keep(() => this.ask(event.prompt.id, event.prompt.sessionId, event.prompt.label));
         return;
       case 'secret_prompt.resolved':
-        this.answered(event.promptId, event.sessionId);
+        this.notes.keep(() => this.answered(event.promptId, event.sessionId));
         return;
       default:
     }
@@ -228,6 +230,16 @@ export class AssistantWork {
   // ---------------------------------------------------------------------------
   // The end of what works
   // ---------------------------------------------------------------------------
+
+  private followFrom(sessionId: string, follow: () => void): void {
+    let isLate = false;
+    this.notes.keep(() => {
+      // It could not be noted at once, and may have ended since.
+      if (isLate) queueMicrotask(() => this.look(sessionId));
+      isLate = true;
+      follow();
+    });
+  }
 
   /** To be called when a session was marked as one that has begun by itself, for one that works on another machine. */
   followNow(sessionId: string): void {
@@ -264,17 +276,21 @@ export class AssistantWork {
     if (!this.isOff() && this.assistant.store.get<Run>(RUN, sessionId)) queueMicrotask(() => this.look(sessionId));
   }
 
-  /** Takes note of a session that has ended. */
+  /** Takes note of a session that has ended. What can't be stored of that now is looked at again. */
   private look(sessionId: string): void {
+    void this.lookAt(sessionId).catch((err: unknown) => {
+      if (!canBeStoredLater(err)) throw err;
+      unrefTimer(setTimeout(() => this.look(sessionId), NEXT_TRY_MS));
+    });
+  }
+
+  private async lookAt(sessionId: string): Promise<void> {
     if (this.isOff()) return;
     const { sink } = this.daemon;
     const { store } = this.assistant;
     const run = store.get<Run>(RUN, sessionId);
     if (run?.on !== store.origin) return;
-    if (run.job) {
-      void this.lookAtJob(run.title, run.job);
-      return;
-    }
+    if (run.job) return this.lookAtJob(run.title, run.job);
     const session = sink.getSession(sessionId);
     if (!session) {
       this.settle(sessionId);
@@ -282,7 +298,7 @@ export class AssistantWork {
     }
     const reply = this.endOfWork(session);
     if (!reply) return;
-    if (session.agent || this.workerFor(sessionId) !== undefined) void this.agentEnded(session, reply);
+    if (session.agent || this.workerFor(sessionId) !== undefined) await this.agentEnded(session, reply);
     else this.ranByItself(session, reply);
   }
 
@@ -480,14 +496,14 @@ export class AssistantWork {
     const { assistant } = this;
     const chat = assistant.chat && sink.getSession(assistant.chat.sessionId);
     if (!chat || this.telling.has(id)) return false;
-    this.telling.add(id);
     if (session) noteReadIn({ exposure, policy }, session.id, chat.id);
     const written = session ? lastReplyText(sink, session.id).trim() : '';
     const items = assistant.openItems().filter(({ agentSessionId }) => agentSessionId === agentId);
     const isElsewhere = agentId !== session?.id || !this.isReadHere();
     const on = isElsewhere && clusterService ? ` on ${machineName(clusterService, clusterService.group.nodeId)}` : '';
-    const shown = await this.shownTo(chat, (session && clusterBridges?.answerFor(chat.id, session.id, written)) ?? written);
-    this.telling.delete(id);
+    this.telling.add(id);
+    const shown = await this.shownTo(chat, (session && clusterBridges?.answerFor(chat.id, session.id, written)) ?? written)
+      .finally(() => this.telling.delete(id));
     if (this.isOff()) return false;
     assistant.happened(id, [
       `The agent "${title}" (session ${agentId}) ${isLost ? 'is out of reach' : `has ended${on}`}. ${how}`,

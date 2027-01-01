@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
+  canBeStoredLater,
   chmodPrivateFile,
   ensurePrivateDir,
   fillMessageIndex,
@@ -331,6 +332,8 @@ export type QueuedMessageWithAttachments = QueuedMessageRecord & {
 };
 
 export type EventSubscriber = (envelope: EventEnvelope) => void;
+export type IfUndone = (takeBack: () => void) => void;
+type KeepWithEvent = (event: SessionEvent, ifUndone: IfUndone) => void;
 
 export class EventSink implements treeDurable.CodemodeJournalStore {
   readonly db: Database;
@@ -354,7 +357,9 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /** And one that reads the whole file, which takes a minute for a few GB. */
   private readonly checkWorker: SqliteReadWorkerClient | null;
   private readonly subscribers = new Set<EventSubscriber>();
-  private readonly keepers: ((event: SessionEvent) => void)[] = [];
+  private readonly keepers: KeepWithEvent[] = [];
+  /** What the keepers have changed in memory since the running transaction began. */
+  private readonly takeBacks: (() => void)[] = [];
   private readonly fanoutQueue: EventEnvelope[] = [];
   private readonly longEvents = new LongEvents();
   private fanningOut = false;
@@ -722,9 +727,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       const turnId = typeof parsed['turnId'] === 'string' ? parsed['turnId'] : '';
       const assistantMessageId = typeof parsed['assistantMessageId'] === 'string' ? parsed['assistantMessageId'] : '';
       if (!sessionId || !turnId) continue;
-      if (sessionsWithPendingApproval.has(sessionId)) continue;
+      // A question of earlier work in the chat doesn't keep the next reply from beginning.
+      if (pendingApprovals.some((card) => card.session_id === sessionId && card.turn_id === turnId)) continue;
       const sess = sessionById.get(sessionId);
-      if (!sess || sess.status !== 'running' || sess.activeTurnId !== turnId) continue;
+      if (!sess || (sess.status !== 'running' && sess.status !== 'waiting_approval') || sess.activeTurnId !== turnId) continue;
       preservedSessionIds.add(sessionId);
       preservedTurnKeys.add(`${sessionId}:${turnId}`);
       if (assistantMessageId) {
@@ -1202,16 +1208,22 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   /**
    * `keep` stores what follows from an event in one step with the event itself, so that GoodVibes never ends with only
-   * one of the two. It commits no events of its own, and nobody else has heard of this one yet.
+   * one of the two. It commits no events of its own, and nobody else has heard of this one yet. What it changes in memory
+   * it takes back with what it gives to `ifUndone`, for an event that could not be stored comes again.
    */
-  keepWithEvents(keep: (event: SessionEvent) => void): void {
+  keepWithEvents(keep: KeepWithEvent): void {
     this.keepers.push(keep);
   }
 
   private keepWhatFollows(committed: readonly EventEnvelope[]): void {
     for (const { event } of committed) {
       for (const keep of this.keepers) {
-        try { keep(event); } catch { /* isolate its failure, as with a subscriber */ }
+        try {
+          keep(event, (takeBack) => this.takeBacks.push(takeBack));
+        } catch (err) {
+          // Anything else takes nothing from the event, as with a subscriber.
+          if (canBeStoredLater(err)) throw err;
+        }
       }
     }
   }
@@ -1406,7 +1418,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       tx();
     } catch (err) {
       this.transcript.forget();
+      for (const takeBack of this.takeBacks.toReversed()) takeBack();
       throw err;
+    } finally {
+      this.takeBacks.length = 0;
     }
   }
 

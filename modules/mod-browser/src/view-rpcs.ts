@@ -1,8 +1,9 @@
 /** The calls with which the apps show the pages of the browser to the user, and take what the user does in them. */
 import { z } from 'zod';
 import type { ModuleContext } from '@goodvibes/contracts';
-import type { BrowserAct, BrowserActs, BrowserFilePiece, BrowserLook } from '@goodvibes/contracts/browser-view';
+import type { BrowserAct, BrowserActs, BrowserFilePiece, BrowserLook, DownloadAsked } from '@goodvibes/contracts/browser-view';
 import type { BrowserViews } from './browser-views.ts';
+import type { PageDownloads } from './page-downloads.ts';
 
 const viewId = z.string().min(1).max(100);
 const chat = z.string().trim().min(1).optional();
@@ -61,13 +62,17 @@ const pieceSchema: z.ZodType<BrowserFilePiece> = z.object({
   sizeBytes: z.number().int().nonnegative(), offset: z.number().int().nonnegative(), dataBase64: z.string(),
 });
 
+const askedSchema: z.ZodType<DownloadAsked> = z.object({ viewId, chat, id: z.string().min(1), offset: z.number().int().nonnegative() });
+
 export const VIEW_METHODS = [
   'browser.view.chats', 'browser.view.next', 'browser.view.leave', 'browser.view.takeOver', 'browser.view.handBack', 'browser.view.act', 'browser.view.addFile',
+  'browser.view.download', 'browser.view.dropDownload',
 ] as const;
 
 export function registerViewCalls(
   ctx: Pick<ModuleContext, 'registerRpc'>,
   views: () => BrowserViews,
+  downloads: () => PageDownloads,
   /** The chat a call is about, when the one who calls may name it. */
   chatOf: (named: string | undefined) => string | undefined,
 ): void {
@@ -125,5 +130,19 @@ export function registerViewCalls(
     description: 'Take in a piece of a file that the user gives to a page',
     inputSchema: pieceSchema,
     handler: async (p) => views().addFile(p),
+  });
+  ctx.registerRpc({
+    method: 'browser.view.download',
+    riskClass: 'read',
+    description: 'Get a piece of a file that a page of a chat has downloaded',
+    inputSchema: askedSchema,
+    handler: async (p) => downloads().read(chatOf(p.chat) ?? '', p.id, p.offset),
+  });
+  ctx.registerRpc({
+    method: 'browser.view.dropDownload',
+    riskClass: 'write',
+    description: 'Delete a file that a page of a chat has downloaded, or end its download',
+    inputSchema: z.object({ viewId, chat, id: z.string().min(1) }),
+    handler: async (p) => ({ dropped: await downloads().drop(chatOf(p.chat) ?? '', p.id) }),
   });
 }

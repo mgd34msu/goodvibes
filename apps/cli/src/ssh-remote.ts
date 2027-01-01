@@ -764,7 +764,7 @@ export class SshToolShimClient {
           : 'It could not be found out whether it still runs there.',
         ...(unsure.length > 0 ? [unsureWords(unsure, host)] : []),
       ].join(' ');
-      throw new RemoteCommandError(hasEnded && signal?.aborted ? STOPPED :`${what} to ${host} was lost while the command ran. ${now}`, hasEnded);
+      throw new RemoteCommandError(hasEnded && signal?.aborted ? STOPPED : `${what} to ${host} was lost while the command ran. ${now}`, hasEnded);
     } finally {
       clearInterval(silence);
       signal?.removeEventListener('abort', stop);
@@ -783,7 +783,7 @@ export class SshToolShimClient {
     onOutput?: RemoteOutputListener,
   ): Promise<unknown> {
     if (signal?.aborted) throw new Error(STOPPED);
-    if (tool === 'exec' &&params['timeoutMs'] !== undefined) {
+    if (tool === 'exec' && params['timeoutMs'] !== undefined) {
       const t = Number(params['timeoutMs']);
       if (!Number.isFinite(t) || t <= 0) {
         throw new Error(`Remote SSH exec timeoutMs must be a finite positive number (got ${String(params['timeoutMs'])})`);

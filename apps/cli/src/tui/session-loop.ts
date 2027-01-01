@@ -35,6 +35,7 @@ import {
   OWN_AGENT_SWITCHES,
   PROGRAM_SWITCHES,
   REASONING_CHOICES,
+  SANDBOX_FOR_COMMANDS,
   SCHEDULES_AND_WATCHERS,
   SPEECH_LANGUAGE_SETTING,
   speechLanguage,
@@ -107,7 +108,7 @@ import { usagePeriodOf } from '../usage-text.ts';
 import type { CommandView } from '../shell-command-runner.ts';
 import { answerSoon, failureText } from '../command-failure-text.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import { sendCardAnswer } from './approval-answer.ts';
+import { lineAnswersCard, sendCardAnswer } from './approval-answer.ts';
 import { approvalDetailLines, approvalKeysText, changeRowInColour } from './approval-details.ts';
 import {
   draftOfSent, FILES_NOT_KEPT, foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft,
@@ -282,6 +283,7 @@ import { openRoomScreen } from './room-screen.ts';
 import { openSavedLinksScreen } from './saved-links-screen.ts';
 import { openKeysScreen } from './keys-screen.ts';
 import { openSpeechScreen } from './speech-screen.ts';
+import { openCloudflareScreen } from './cloudflare-screen.ts';
 import { openTailscaleScreen } from './tailscale-screen.ts';
 import { askAgainForAgents, loadWantedOutputs } from './tool-outputs.ts';
 import { followUsageMachines, openUsageScreen, refreshUsage } from './usage-screen.ts';
@@ -1237,6 +1239,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'chat-handover') { openHandoverScreen(tui, actions); return; }
     if (kind === 'rooms') { openRoomScreen(tui, actions); return; }
     if (kind === 'tailscale') { openTailscaleScreen(tui, actions); return; }
+    if (kind === 'cloudflare') { openCloudflareScreen(tui, actions); return; }
     if (kind === 'measurements') { openMeasurementScreen(tui, actions); return; }
     if (kind === 'diagnostics') { openDiagnosticsScreen(tui, actions); return; }
     if (kind === 'outbox') { openOutboxScreen(tui, actions); return; }
@@ -1278,7 +1281,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       ] = await Promise.all([
         stored('context.autoCompactThreshold'),
         stored('agent.maxToolRounds'),
-        stored('safety.sandbox'),
+        stored(SANDBOX_FOR_COMMANDS.key),
         stored(SCHEDULES_AND_WATCHERS.key),
         stored('remote.cloudflareHostname'),
         stored(SIGN_IN_SETTING),
@@ -1325,7 +1328,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const maxToolRoundsChoices = baseMaxToolRoundsChoices.includes(maxToolRoundsVal)
         ? baseMaxToolRoundsChoices
         : [maxToolRoundsVal, ...baseMaxToolRoundsChoices];
-      const sandboxOn = sandboxRes?.value !== false;
+      const sandboxOn = isSwitchOn(SANDBOX_FOR_COMMANDS, sandboxRes?.value);
       const automationOn = isSwitchOn(SCHEDULES_AND_WATCHERS, automationRes?.value);
       const switchValue = (settingKey: string): 'on' | 'off' => (isModuleSwitchOn(settingKey, modRes?.modules) ? 'on' : 'off');
       const thinkingOn = showThinkingRes?.value !== undefined && showThinkingRes?.value !== null
@@ -1357,10 +1360,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         {
           id: 'toggle:sandbox',
           category: 'Autonomy',
-          label: 'Sandbox for Commands',
-          description: 'Run the commands of GoodVibes\' own agent in the OS sandbox. Off, they run like commands of your own. Plan sessions and read-only folders keep it.',
+          label: SANDBOX_FOR_COMMANDS.label,
+          description: SANDBOX_FOR_COMMANDS.description,
           kind: 'toggle',
-          settingKey: 'safety.sandbox',
+          settingKey: SANDBOX_FOR_COMMANDS.key,
           value: sandboxOn ? 'on' : 'off',
         },
         // 2. Models
@@ -2050,7 +2053,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       advancedCompactPct,
       advancedMaxToolRounds,
     ] = await Promise.all([
-      readBoolSetting('safety.sandbox', true),
+      readBoolSetting(SANDBOX_FOR_COMMANDS.key, SANDBOX_FOR_COMMANDS.isOnByDefault),
       readStringSetting('remote.cloudflareHostname', ''),
       readBoolSetting(SCHEDULES_AND_WATCHERS.key, SCHEDULES_AND_WATCHERS.isOnByDefault),
       ask('modules', tui.client.call<{ modules?: Array<{ id?: string; enabled: boolean }> }>('modules.list', {})),
@@ -2077,7 +2080,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       ],
       safety: [
         { id: 'autonomy', label: 'Autonomy Level', kind: 'text', description: 'How much GoodVibes does without asking you, from off to yolo. Space or Enter goes on to the next one.', value: getGeneralAutonomyLevel(tui) },
-        { id: 'safety.sandbox', label: 'Sandbox for Commands', kind: 'checklist', description: 'Run the commands of GoodVibes\' own agent in the OS sandbox', value: sandboxEnabled },
+        { id: SANDBOX_FOR_COMMANDS.key, label: SANDBOX_FOR_COMMANDS.label, kind: 'checklist', description: SANDBOX_FOR_COMMANDS.description, value: sandboxEnabled },
       ],
       memory: [
         { id: 'memory.enabled', label: 'Memory', kind: 'checklist', description: 'Remember by itself what matters beyond a chat, about you and your projects', value: isOn('memory.enabled') },
@@ -2632,6 +2635,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:cluster', label: 'Your Machines (/cluster)', category: 'Screen', detail: 'A group of your machines that work together: let one in, connect it, take it out' },
       { id: '__modal:remote', label: 'Remote Access', category: 'Screen', detail: 'Use this computer from a phone or another one: pair it, go through a relay, see passkeys and access keys' },
       { id: '__modal:tailscale', label: 'Tailscale', category: 'Screen', detail: 'Open GoodVibes to the devices of your Tailscale network, see what is open to them, and close it' },
+      { id: '__modal:cloudflare', label: 'Cloudflare', category: 'Screen', detail: 'Reach GoodVibes under a name of your own domain: set it up, open and close the tunnel, and switch it off' },
       { id: '__modal:linked', label: 'Linked Computers', category: 'Screen', detail: 'Other computers with GoodVibes that chats can move to: link one, enter its token, end a link' },
       { id: '__modal:measurements', label: 'Measurements', category: 'Screen', detail: 'Send how long replies and tools took to a program of yours, or save it as a file' },
       { id: '__modal:diagnostics', label: 'Diagnostics', category: 'Screen', detail: 'How GoodVibes does: its version, its database, modules that did not start, and unexpected errors' },
@@ -2682,6 +2686,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:remote') { await openWorkspaceModal('remote'); return; }
     if (picked.id === '__modal:linked') { await openWorkspaceModal('linked'); return; }
     if (picked.id === '__modal:tailscale') { await openWorkspaceModal('tailscale'); return; }
+    if (picked.id === '__modal:cloudflare') { await openWorkspaceModal('cloudflare'); return; }
     if (picked.id === '__modal:measurements') { await openWorkspaceModal('measurements'); return; }
     if (picked.id === '__modal:diagnostics') { await openWorkspaceModal('diagnostics'); return; }
     if (picked.id === '__modal:outbox') { await openWorkspaceModal('outbox'); return; }
@@ -3096,7 +3101,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (isSent) followMessage(line, draft ?? foldDraft(trimmed));
     const kindOf = (): LineKind => {
       if (isShellCommand) return 'command';
-      const isAnswer = /^[yawAn]$/.test(trimmed) && shownCard(tui) !== undefined;
+      const card = shownCard(tui);
+      const isAnswer = card !== undefined && lineAnswersCard(card, trimmed);
       return isMessage && !isAnswer ? 'after-commands' : 'at-once';
     };
     renderNow();

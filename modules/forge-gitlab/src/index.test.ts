@@ -18,7 +18,7 @@ describe('forge-gitlab', () => {
 
     const mrs = await svc.listMergeRequests('group/proj');
     expect(mrs[0]?.iid).toBe(7);
-    expect((await svc.pageOfPipelines('group/proj', 'main')).items[0]?.status).toBe('success');
+    expect((await svc.newestPipeline('group/proj', { ref: 'main' }))?.status).toBe('success');
     await expect(svc.listMergeRequests('group/../escape')).rejects.toThrow();
   });
 
@@ -59,7 +59,7 @@ describe('forge-gitlab', () => {
 
     // All 3 read RPCs record exposure + taint
     await rpcs.get('gitlab.mrs.list')!({ projectPath: 'g/p', sessionId: 'sess-mrs' });
-    await rpcs.get('gitlab.pipelines.list')!({ projectPath: 'g/p', sessionId: 'sess-pipes' });
+    await rpcs.get('gitlab.checks.get')!({ projectPath: 'g/p', sessionId: 'sess-pipes' });
     await rpcs.get('gitlab.issues.list')!({ projectPath: 'g/p', sessionId: 'sess-issues' });
     expect(exposed.has('sess-mrs')).toBe(true);
     expect(exposed.has('sess-pipes')).toBe(true);

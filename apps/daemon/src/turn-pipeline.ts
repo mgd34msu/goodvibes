@@ -101,7 +101,7 @@ import {
 import { GO_ON_AFTER_RESTART, lastReplyText, leftOff, WORK_GOES_ON } from './resume-message-text.ts';
 import { waitForAgent } from './agent-wait.ts';
 import { manageAgents } from './agent-control.ts';
-import { keepToolFile } from './file-upload-chunks.ts';
+import { keepFileAt, keepToolFile } from './file-upload-chunks.ts';
 import { replyAsAsked } from './v1-reply-constraints.ts';
 import { MAX_IN_A_ROW } from './interrupted-work-resume.ts';
 import { holdToStartedFrom, StartedFromSchema } from './cluster-job-origin.ts';
@@ -1286,6 +1286,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         };
       },
       attached: (sessionId, idAndName) => fileOfConversation(sink, dataDir, sessionId, idAndName),
+      keep: (sessionId, name, path) => keepFileAt(dataDir, sessionId, name, path),
     };
     // Register built-in core tools with live secretResolver (+ async op:// warming for web_search) + bounded `delegate` & `delegate_wait` subagent tools
     const builtinCoreTools = createBuiltinCoreTools({

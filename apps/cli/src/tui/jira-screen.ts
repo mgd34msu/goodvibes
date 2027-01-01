@@ -1,5 +1,6 @@
 /** Issues on Jira as pages of the terminal app: first the open ones of the user, then what they look for, and a new one of any type its project has. */
 import {
+  changeJiraStatus,
   createJiraIssue,
   JIRA_SIGN_IN,
   JIRA_TITLE_HELP,
@@ -16,11 +17,14 @@ import {
   jiraValueOf,
   loadsByItself,
   readJiraIssues,
+  readJiraStatuses,
   readNamesInEnvironment,
   refusalOf,
   storeKeys,
   toggledJiraOption,
   whyNotDone,
+  type IssueStatusChoice,
+  type JiraFieldValues,
   type JiraIssue,
   type JiraIssueField,
   type JiraIssueFields,
@@ -29,18 +33,23 @@ import {
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import { firstChars } from '@goodvibes/contracts';
+import { IssueStatuses } from './issue-statuses.ts';
 import { withModule } from './modal-keys/loaders.ts';
 import { failedNotice } from './modals/notice.ts';
-import { headed, issuePage, ROW_CHARS, signInRows } from './page-components.ts';
+import { AFTER_STATUS, headed, issuePage, ROW_CHARS, signInRows } from './page-components.ts';
 import { READ_AHEAD } from './paged-list.ts';
 import { PagesScreen, type ChangeKind, type Row, type View } from './pages.ts';
 import { failureOf, ServiceList, warned, type Failure } from './service-list.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
+/** What the fields of Jira are filled in for. */
+type Form = 'new' | 'status';
 type Page =
   | { readonly at: 'start' | 'new' | 'types' | 'fields' | 'signIn' }
   | { readonly at: 'item'; readonly item: JiraIssue }
-  | { readonly at: 'options'; readonly field: JiraIssueField };
+  | { readonly at: 'statuses'; readonly item: JiraIssue; readonly statuses: IssueStatuses }
+  | { readonly at: 'status'; readonly item: JiraIssue; readonly choice: IssueStatusChoice }
+  | { readonly at: 'options'; readonly field: JiraIssueField; readonly form: Form };
 type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
 
 /** What Jira was asked for, once it is read. */
@@ -64,6 +73,8 @@ class JiraScreen extends PagesScreen<Page> {
   private fields: Answer<readonly JiraIssueField[]> | undefined;
   /** The IDs of the fields that were taken into the form. */
   private added: readonly string[] = [];
+  /** What is filled in for a new status. */
+  private forStatus: JiraFieldValues = {};
   private signIn: Readonly<Record<string, string>> = {};
   /** The keys that are taken from the environment GoodVibes was started with. */
   private inEnvironment: readonly string[] = [];
@@ -145,6 +156,7 @@ class JiraScreen extends PagesScreen<Page> {
     if (loadsByItself(this.list.failure?.problem ?? '')) this.list.goOn();
     if (loadsByItself(this.types?.failure?.problem ?? '')) this.readTypes();
     else if (loadsByItself(this.fields?.failure?.problem ?? '')) this.readFields();
+    if (this.page.at === 'statuses') this.page.statuses.onServiceBack();
   }
 
   protected override selected(page: Page, index: number): void {
@@ -153,24 +165,38 @@ class JiraScreen extends PagesScreen<Page> {
 
   protected override isFilledIn({ at }: Page): boolean {
     if (at === 'new') return [this.typed.title, this.typed.parent, ...Object.values(this.typed.values ?? {})].some(Boolean);
+    if (at === 'status') return Object.values(this.forStatus).some(Boolean);
     return at === 'signIn' && JIRA_SIGN_IN.some(({ key, isSecret }) => isSecret && this.signIn[key]);
   }
 
   protected override drop({ at }: Page): void {
     if (at === 'signIn') this.signIn = {};
+    if (at === 'status') this.forStatus = {};
   }
 
   protected view(page: Page): View<unknown> {
     switch (page.at) {
       case 'start': return this.startView();
       case 'item': {
-        const { key, summary: title, status: state, url } = page.item;
-        return issuePage(this.tui, { key, title, state, url }, (notice) => this.say(notice));
+        const item = this.list.items.find(({ id }) => id === page.item.id) ?? page.item;
+        const { key, summary: title, status: state, url } = item;
+        return issuePage(this.tui, { key, title, state, url }, (notice) => this.say(notice), () => this.open({
+          at: 'statuses', item, statuses: new IssueStatuses(key, () => readJiraStatuses(this.ask, item), (change) => this.keepingRows(change)),
+        }));
       }
+      case 'statuses': return page.statuses.view((choice) => {
+        if (choice.fields.length === 0) {
+          this.changeStatus(page.item, choice);
+          return;
+        }
+        this.forStatus = {};
+        this.open({ at: 'status', item: page.item, choice });
+      });
+      case 'status': return this.statusView(page.item, page.choice);
       case 'new': return this.newView();
       case 'types': return this.typesView();
       case 'fields': return this.fieldsView();
-      case 'options': return this.optionsView(page.field);
+      case 'options': return this.optionsView(page.field, page.form);
       case 'signIn': return this.signInView();
     }
   }
@@ -195,7 +221,7 @@ class JiraScreen extends PagesScreen<Page> {
           id: `issue:${item.id}`,
           label: `${item.key} ${firstChars(item.summary, ROW_CHARS)}`,
           right: item.status,
-          run: () => this.open({ at: 'item', item }),
+          run: () => this.open({ at: 'item', item }, AFTER_STATUS),
         }))),
       ],
     };
@@ -228,25 +254,59 @@ class JiraScreen extends PagesScreen<Page> {
     else if (!this.fields?.known) this.readFields();
   }
 
-  private put(id: string, value: string): void {
-    this.fillIn({ values: { ...this.typed.values, [id]: value } });
+  private valuesIn(form: Form): JiraFieldValues {
+    return (form === 'new' ? this.typed.values : this.forStatus) ?? {};
   }
 
-  private fieldRow(field: JiraIssueField): Row<unknown> {
+  private put(form: Form, id: string, value: string): void {
+    const values = { ...this.valuesIn(form), [id]: value };
+    if (form === 'new') this.fillIn({ values });
+    else this.forStatus = values;
+  }
+
+  private fieldRow(field: JiraIssueField, form: Form): Row<unknown> {
     const { id, kind, isRequired } = field;
     const label = isRequired ? field.name : `${field.name} (optional)`;
-    const value = this.typed.values?.[id] ?? '';
+    const value = this.valuesIn(form)[id] ?? '';
     const whenEmpty = isRequired ? 'missing' : 'empty';
     if (field.options) {
-      const options: Page = { at: 'options', field };
+      const options: Page = { at: 'options', field, form };
       return {
         id: `field:${id}`,
         label,
         detail: firstChars(jiraChoiceOf(field, value), ROW_CHARS) || whenEmpty,
-        run: () => this.open(options, Math.max(0, this.optionsView(field).rows.findIndex(({ right }) => right !== undefined))),
+        run: () => this.open(options, Math.max(0, this.optionsView(field, form).rows.findIndex(({ right }) => right !== undefined))),
       };
     }
-    return this.field({ id: `field:${id}`, label, value, help: jiraFieldHelp(field), whenEmpty, isLong: kind === 'long' }, (text) => this.put(id, text));
+    return this.field({ id: `field:${id}`, label, value, help: jiraFieldHelp(field), whenEmpty, isLong: kind === 'long' }, (text) => this.put(form, id, text));
+  }
+
+  private statusView(item: JiraIssue, choice: IssueStatusChoice): View<unknown> {
+    return {
+      title: `${item.key} to ${choice.status}`,
+      lines: [],
+      rows: [
+        ...choice.fields.map((field) => this.fieldRow(field, 'status')),
+        { id: 'change', label: 'Change it', decides: true, run: () => this.changeStatus(item, choice) },
+      ],
+    };
+  }
+
+  private changeStatus(item: JiraIssue, choice: IssueStatusChoice): void {
+    const { list, forStatus } = this;
+    const missing = jiraFieldsMissing(choice.fields, forStatus);
+    if (missing.length > 0) {
+      this.say(failedNotice(`Jira needs this too: ${missing.join(', ')}.`));
+      return;
+    }
+    const back = this.backFromHere(choice.fields.length > 0 ? 2 : 1);
+    this.work('Changing the status', async () => {
+      await changeJiraStatus(this.ask, item, choice, forStatus);
+      if (this.forStatus === forStatus) this.forStatus = {};
+      list.replace({ ...item, status: choice.status });
+      back();
+      return `The status of ${item.key} is now ${choice.status}`;
+    });
   }
 
   private newView(): View<unknown> {
@@ -283,7 +343,7 @@ class JiraScreen extends PagesScreen<Page> {
           this.field({ id: 'parent', label: 'Issue it belongs to', value: typed.parent ?? '', help: 'Its key, as ENG-12.' }, (parent) => this.fillIn({ parent })),
         ] : []),
         this.field({ id: 'title', label: 'Title', value: typed.title, help: JIRA_TITLE_HELP }, (title) => this.fillIn({ title })),
-        ...shown.map((field) => this.fieldRow(field)),
+        ...shown.map((field) => this.fieldRow(field, 'new')),
         ...(others.length > 0 ? [{ id: 'more', label: 'Another field…', run: () => this.open({ at: 'fields' }) }] : []),
         ...(failure ? [{ id: 'again', label: 'Load the types again', run: () => this.readTypes() }] : []),
         ...(fields?.failure ? [{ id: 'fieldsAgain', label: 'Load the other fields again', run: () => this.readFields() }] : []),
@@ -333,19 +393,19 @@ class JiraScreen extends PagesScreen<Page> {
           // It stands on the form now, and is what the person wants to fill in.
           const { rows } = this.view({ at: 'new' });
           this.screen.selectedIndex = Math.max(0, rows.findIndex(({ id }) => id === `field:${field.id}`));
-          this.fieldRow(field).run?.(undefined);
+          this.fieldRow(field, 'new').run?.(undefined);
         },
       })),
     };
   }
 
-  private optionsView(field: JiraIssueField): View<unknown> {
+  private optionsView(field: JiraIssueField, form: Form): View<unknown> {
     const { id: fieldId, kind, isRequired, options = [] } = field;
-    const chosen = jiraValueOf(field, this.typed.values?.[fieldId]);
+    const chosen = jiraValueOf(field, this.valuesIn(form)[fieldId]);
     const ids = kind === 'choices' ? chosen.split(',') : [chosen];
     const found = this.found(options);
     const put = (value: string): void => {
-      this.put(fieldId, value);
+      this.put(form, fieldId, value);
       this.back();
     };
     return {
@@ -365,7 +425,7 @@ class JiraScreen extends PagesScreen<Page> {
               put(id);
               return;
             }
-            this.put(fieldId, toggledJiraOption(chosen, id));
+            this.put(form, fieldId, toggledJiraOption(chosen, id));
             this.renderNow();
           },
         })),

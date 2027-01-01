@@ -1,12 +1,13 @@
 import { z } from 'zod';
 import { notReadText } from '@goodvibes/browser-history';
-import { chatsOf, defineModule, type GoodVibesModule, type ModuleToolRegistration } from '@goodvibes/contracts';
+import { chatsOf, defineModule, type GoodVibesModule, type ModuleToolRegistration, type ToolFile } from '@goodvibes/contracts';
 import { ASK_USER_TOOL } from '@goodvibes/contracts/browser-view';
 import { UserHasBrowserError, WAS_BUSY, WAS_THERE, type AgentStep } from './browser-views.ts';
 import type { HistoryAnswer } from './controller-secrets.ts';
 import { BrowserController } from './controller.ts';
-import { describeActionReport } from './opened-tabs.ts';
+import { describeActionReport, MAX_FOLLOWS_MS } from './opened-tabs.ts';
 import { PageBoxOpenError } from './page-dialog.ts';
+import { FileInsteadError } from './page-downloads.ts';
 import { showText, STILL_ARRIVING, type PageView } from './page-view.ts';
 import { describeSaved } from './saved-credentials.ts';
 import { describeStep, type StepOnPage } from './step-words.ts';
@@ -17,12 +18,14 @@ interface ToolAnswer {
   readonly output: string;
   readonly isError?: boolean;
   readonly detail?: string;
+  readonly files?: readonly ToolFile[] | undefined;
 }
 
 interface StepContext {
   readonly sessionId?: string | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly onProgress?: ((said: string, since?: number) => void) | undefined;
+  readonly keepFile?: ((name: string, path: string) => Promise<ToolFile & { readonly path: string }>) | undefined;
 }
 
 /** What the agent reads of a page as it is now. */
@@ -191,6 +194,7 @@ export function createBrowserModule(
           if (pageId === undefined) return ctrl.views.inStep(now, () => act(ctrl, sessionId));
           ctrl.assertPageOwnedBySession(pageId, sessionId);
           ctrl.views.agentIsAt(chat, pageId);
+          await ctrl.untilAnswered(pageId, toolCtx);
           await ctrl.views.isAtWork(pageId);
           if (!isTheirs()) {
             const answer = await ctrl.views.inStep(now, () => act(ctrl, sessionId)).catch((err: unknown) => {
@@ -203,8 +207,9 @@ export function createBrowserModule(
         };
         try {
           const answer = await doStep();
-          if (!before && !now.was) return answer;
-          return { ...answer, output: `${isTheirs() ? WAS_BUSY : WAS_THERE}\n\n${answer.output}` };
+          const { text, files } = await ctrl.downloads.news(chat, ctrl.views.hasPages(chat), toolCtx.keepFile);
+          const user = !before && !now.was ? '' : `${isTheirs() ? WAS_BUSY : WAS_THERE}\n\n`;
+          return { ...answer, output: `${user}${answer.output}${text}`, ...(files.length > 0 ? { files } : {}) };
         } catch (err) {
           if (toolCtx.signal?.aborted || (!before && !now.was)) throw err;
           throw new Error(`${WAS_THERE} ${err instanceof Error ? err.message : String(err)}`, { cause: err });
@@ -261,7 +266,12 @@ export function createBrowserModule(
         handler: async (p) => {
           const ctrl = assertActive();
           const sid = chats.ofCall(p.sessionId);
-          return ctrl.open(p.url, sid);
+          const since = performance.now();
+          return ctrl.open(p.url, sid).catch(async (err: unknown) => {
+            if (!(err instanceof FileInsteadError)) throw err;
+            await ctrl.downloads.settled(sid ?? '', { since, until: performance.now() + MAX_FOLLOWS_MS });
+            throw new Error(`${err.message} ${ctrl.downloads.saidOf(sid ?? '', since)}`.trim(), { cause: err });
+          });
         },
       });
       ctx.registerRpc({
@@ -444,12 +454,12 @@ export function createBrowserModule(
       ctx.registerRpc({
         method: 'browser.list',
         riskClass: 'admin',
-        description: 'List open browser pages',
+        description: 'List open browser pages, and the files that pages have downloaded: those of a chat, or those of no chat',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).optional() }).optional(),
         handler: async (p) => {
           const ctrl = assertActive();
           const sid = chats.ofCall(p?.sessionId);
-          return { pages: ctrl.list(sid) };
+          return { pages: ctrl.list(sid), downloads: ctrl.downloads.list(sid ?? '') };
         },
       });
       ctx.registerRpc({
@@ -464,7 +474,7 @@ export function createBrowserModule(
           return { closed: ctrl.close(p.pageId, sid) };
         },
       });
-      registerViewCalls(ctx, () => assertActive().views, (named) => chats.ofCall(named));
+      registerViewCalls(ctx, () => assertActive().views, () => assertActive().downloads, (named) => chats.ofCall(named));
 
       ctx.registerTool?.({
         name: 'browser_open',
@@ -476,7 +486,15 @@ export function createBrowserModule(
         activityLabel: (input) => `Opening ${(input as { url?: string }).url ?? 'URL'}`,
         execute: async (input, toolCtx) => step(toolCtx, { isRead: true }, async (ctrl, sessionId) => {
           const p = input as { url: string };
-          const page = await ctrl.open(p.url, sessionId, toolCtx.signal);
+          const since = performance.now();
+          const page = await ctrl.open(p.url, sessionId, toolCtx.signal).catch((err: unknown) => {
+            if (err instanceof FileInsteadError) return undefined;
+            throw err;
+          });
+          if (!page) {
+            await ctrl.downloads.settled(sessionId ?? '', { since, stop: toolCtx.signal, onProgress: toolCtx.onProgress });
+            return { output: 'There is a file at this address, not a page, so no page was opened.', detail: 'A file' };
+          }
           ctrl.views.agentIsAt(sessionId ?? '', page.pageId);
           await ctrl.views.isAtWork(page.pageId);
           const readOnlyNote = page.backend === 'fetch'
@@ -496,6 +514,7 @@ export function createBrowserModule(
         riskClass: 'read',
         inputSchema: z.object({
           pageId: z.string().min(1),
+          untilDownloaded: z.boolean().optional().describe('Wait first until the files that pages of this chat are downloading are here, for as long as something of them comes'),
           query: z.string().trim().min(1).optional().describe('Only controls and places of the text that contain this'),
           offset: z.number().int().nonnegative().optional().describe('Go on with the controls after this many'),
           textOffset: z.number().int().nonnegative().optional().describe('Go on with the text at this character'),
@@ -505,8 +524,11 @@ export function createBrowserModule(
           return query ? `Searching a page in the browser for “${query}”` : 'Reading a page in the browser';
         },
         execute: async (input, toolCtx) => {
-          const p = input as { pageId: string } & PageView;
-          return step(toolCtx, { pageId: p.pageId, isRead: true }, (ctrl, sessionId) => readPage(ctrl, p, sessionId, toolCtx.signal));
+          const { untilDownloaded, ...p } = input as { pageId: string; untilDownloaded?: boolean } & PageView;
+          return step(toolCtx, { pageId: p.pageId, isRead: true }, async (ctrl, sessionId) => {
+            if (untilDownloaded) await ctrl.downloads.settled(sessionId ?? '', { stop: toolCtx.signal, onProgress: toolCtx.onProgress });
+            return readPage(ctrl, p, sessionId, toolCtx.signal);
+          });
         },
       });
       ctx.registerTool?.({

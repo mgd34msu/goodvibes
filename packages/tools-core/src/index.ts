@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { CallAhead, CallDescription, FoundFile, LookAhead, ModuleToolRegistration, RiskClass, ToolOutput } from '@goodvibes/contracts';
+import type { CallAhead, CallDescription, FoundFile, LookAhead, ModuleToolRegistration, RiskClass, ToolFile, ToolOutput } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import {
@@ -255,15 +255,7 @@ export interface KeptFile {
   readonly storedAs?: string | undefined;
 }
 
-/** A picture or another file a tool gave, for the conversation: with its content, or with what a large one is stored as. */
-export type ToolFile = {
-  readonly name: string;
-  readonly mimeType: string;
-  readonly path?: string | undefined;
-} & (
-  | { readonly dataBase64: string }
-  | { readonly dataBase64?: undefined; readonly storedAs: string; readonly sizeBytes: number }
-);
+export type { ToolFile } from '@goodvibes/contracts';
 
 /** What a call does, in the words the user is asked with, and to what. */
 export interface FoundTarget {
@@ -1248,7 +1240,7 @@ export function createBuiltinCoreTools(options?: {
       if (res.exitCode !== 0 || res.timedOut) {
         // Who asked for it only has to leave it out, unless the decision model keeps the command off the network anyway.
         const netHint = !containment.isolateNetwork ? '' : resolveToolContainment(ctx, {}).isolateNetwork
-          ? ' [It ran without the network, because the decision model was sure that it needs none. If that is why it failed, tell the user: it gets the network at the autonomy level High, or at any level with a saved rule that allows this command.]'
+          ? ' [It ran without the network, because the decision model was sure that it needs none. If that is why it failed, tell the user: it gets the network at the autonomy level High, at any level with a saved rule that allows this command, or when they approve it online on its card, if one comes.]'
           : ' [It ran without the network, as you asked with isolateNetwork.]';
         return {
           ok: false,
@@ -1953,10 +1945,12 @@ export class ToolRegistry {
           onProgress: ctx.onProgress,
           openFile: (path) => openForTool(ctx, path, this.folderOf?.(ctx.sessionId), this.sessionFiles),
           ...(reg.writesPath ? { saveFile: (path: string, bytes: Uint8Array) => writeNewFile(ctx, path, bytes) } : {}),
+          keepFile: this.sessionFiles && ((name, path) => this.sessionFiles!.keep(ctx.sessionId, name, path)),
         });
         return {
           ok: !res.isError,
           output: res.output,
+          ...(res.files && res.files.length > 0 ? { files: res.files } : {}),
           ...(res.images && res.images.length > 0 ? { images: res.images } : {}),
           ...(res.detail ? { summary: res.detail } : {}),
           ...(res.isError ? { error: res.output || `${reg.name} failed` } : {}),

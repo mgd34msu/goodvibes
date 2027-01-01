@@ -105,7 +105,7 @@ export interface DoctorDbDiagnostics {
 }
 
 /** Said with a pairing code when the service knows of no address for another device. */
-const ONLY_THIS_COMPUTER = 'Only this computer can open this address. For a phone, set up Tailscale or Cloudflare in the web app, under Places, Machines. '
+const ONLY_THIS_COMPUTER = 'Only this computer can open this address. For a phone, set up Tailscale or Cloudflare: in the web app under Places, Machines, or in the menu of the terminal app. '
   + 'In your own network it works without them too: end GoodVibes, then start it with `goodvibes serve --hostname 0.0.0.0`. '
   + '`goodvibes pair` then shows an address the phone can open.';
 const NO_COMPUTER = 'No other device can open this address. Leave out --origin, and GoodVibes shows those that lead to this computer.';
@@ -899,7 +899,7 @@ export async function handleDaemonManagementCommand(input: {
     if (parsed.subArgs[0] === 'set' && parsed.subArgs[1] && parsed.subArgs[2] !== undefined) {
       let val: unknown = parsed.subArgs[2];
       try { val = JSON.parse(parsed.subArgs[2]); } catch { /* plain string */ }
-      const problem = whyNoSuchName(parsed.subArgs[1], val || null, dataDir);
+      const problem = await whyNoSuchName(client, parsed.subArgs[1], val || null, dataDir);
       if (problem) throw new Error(problem);
       await client.call('settings.set', { key: parsed.subArgs[1], value: val });
       out(parsed.output === 'json'

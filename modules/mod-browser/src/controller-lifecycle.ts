@@ -14,12 +14,15 @@ import { readWebPage } from '@goodvibes/tools-core';
 import { CdpSessionClient, isMethodMissing } from './cdp-client.ts';
 import { KEPT_TEXT_CHARS } from './controller-actions.ts';
 import type { AttachedChildTarget, BrowserControllerHost } from './controller-host.ts';
+import { DocumentRequests } from './document-requests.ts';
 import { watchLiveConnections } from './live-connections.ts';
 import { newDocumentScript } from './new-document-script.ts';
-import { OpenedTabs } from './opened-tabs.ts';
+import { MAX_FOLLOWS_MS, OpenedTabs } from './opened-tabs.ts';
 import { PageBoxOpenError } from './page-dialog.ts';
+import { FileInsteadError } from './page-downloads.ts';
 import { PageTrail } from './page-referrer.ts';
 import { OWN_WINDOW } from './page-windows.ts';
+import { pdfAsDownload } from './pdf-downloads.ts';
 import {
   evaluateCdpInterceptedRequest,
   MAX_REDIRECTS,
@@ -35,6 +38,13 @@ interface PageDocument {
   readonly href?: string;
   readonly loading?: boolean;
 }
+
+/**
+ * In GoodVibes' own browser everything goes through its proxy, which looks at the address of each request and at where that
+ * leads. These kinds are looked at here as well. What scripts ask for is left to the proxy: the browser puts all that is sent
+ * into what it tells here, and with a large file it would stand still for that, or lose the connection.
+ */
+const CHECKED_BESIDES_PROXY = ['Document', 'Stylesheet', 'Image', 'Media', 'Font', 'Script', 'Ping', 'CSPViolationReport', 'Other'];
 
 /**
  * `openTabId` is a tab that a page has opened and that already shows `safeUrl`: it becomes a page instead of a new tab.
@@ -118,9 +128,9 @@ export async function tryOpenViaCdpImpl(
         },
       });
     try {
-      // 1. Prefer a BROWSER-LEVEL CDP session (`/devtools/browser/...`) so `Browser.setDownloadBehavior`
-      //    and browser-level `Target.setAutoAttach({ waitForDebuggerOnStart: true, flatten: true })`
-      //    contain EVERY popup, `target="_blank"` tab (including `noopener`), OOPIF, and worker before any request fires.
+      // 1. Prefer a BROWSER-LEVEL CDP session (`/devtools/browser/...`) so that
+      //    `Target.setAutoAttach({ waitForDebuggerOnStart: true, flatten: true })` contains EVERY popup,
+      //    `target="_blank"` tab (including `noopener`), OOPIF, and worker before any request fires.
       let browserWsUrl: string | undefined;
       const managedEndpoints = host.chromiumManager.getInternalEndpoints();
       const activePinningProxyPort = managedEndpoints?.cdpBaseUrl === cdpBaseUrl
@@ -165,7 +175,10 @@ export async function tryOpenViaCdpImpl(
         const candidateBrowserCdp = createCdpClient(browserWsUrl);
         host.inFlightCdpOpens.add(candidateBrowserCdp);
         try {
-          await candidateBrowserCdp.connect();
+          await Promise.all([
+            candidateBrowserCdp.connect(),
+            host.downloads.follow(browserWsUrl, managedEndpoints?.cdpBaseUrl === cdpBaseUrl),
+          ]);
           // Snapshot pre-existing targets BEFORE creating ours so external browser user tabs are never touched,
           // while ANY newly spawned non-primary tab (including rel="noopener" popups) is contained fail-closed.
           const existingTargetsRes = await candidateBrowserCdp.sendRoot('Target.getTargets', {}).catch(() => null);
@@ -269,9 +282,13 @@ export async function tryOpenViaCdpImpl(
       const pausedResponseByNetworkId = new Map<string, { readonly requestId: string; readonly cdpSessionId?: string | undefined }>();
       const ownedFrameIds = new Set<string>();
       const ownedOrigins = new Set<string>([safeUrl.origin]);
-      if (targetId) ownedFrameIds.add(targetId);
-      const rememberOwnedFrameId = (fid: string | undefined): void => {
+      if (targetId) {
+        ownedFrameIds.add(targetId);
+        host.downloads.belongs(targetId, sessionId ?? '');
+      }
+      const rememberOwnedFrameId = (fid: string | undefined, isSure = true): void => {
         if (!fid) return;
+        host.downloads.belongs(fid, sessionId ?? '', isSure);
         if (ownedFrameIds.size >= 512) {
           const oldest = ownedFrameIds.values().next().value;
           if (oldest !== undefined && oldest !== targetId) ownedFrameIds.delete(oldest);
@@ -622,6 +639,7 @@ export async function tryOpenViaCdpImpl(
         void activeCdp.send('Page.navigate', { url: 'about:blank' }).catch(() => {});
       };
 
+      const documentRequests = new DocumentRequests(activeCdp, { cdpSessionId: primarySessionId, frameId: targetId });
       const blockedConnections = watchLiveConnections(activeCdp, {
         ownSessionId: primarySessionId,
         check: validateCdpUrl,
@@ -679,14 +697,23 @@ export async function tryOpenViaCdpImpl(
               if (networkId) pausedResponseByNetworkId.delete(netKey);
               if (activeCdp.isClosed()) return;
               if (allowed) {
-                return activeCdp.send('Fetch.continueResponse', { requestId }, cdpSessionId).catch(() => {});
+                const goOn = (changed: object = {}): Promise<unknown> => activeCdp.send('Fetch.continueResponse', { requestId, ...changed }, cdpSessionId);
+                const tab = cdpSessionId === undefined ? undefined : childTargetsBySessionId.get(cdpSessionId);
+                const isWholePage = params['resourceType'] === 'Document' && typeof params['frameId'] === 'string'
+                  && params['frameId'] === (tab?.type === 'page' ? tab.targetId : targetId);
+                // The user sees it in the browser when they open it themselves.
+                const isAgents = sessionId !== undefined && !host.isTakenOver(sessionId);
+                const pdf = isBrowserSession && isWholePage && isAgents ? pdfAsDownload(params) : undefined;
+                return (pdf ? goOn(pdf).catch(() => goOn()) : goOn()).catch(() => {});
               }
+              documentRequests.refused(requestId, cdpSessionId);
               blockedRequestReason ??= `Blocked CDP response for "${reqUrl}"`;
               return activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, cdpSessionId).catch(() => {});
             })
             .catch(() => {
               if (networkId) pausedResponseByNetworkId.delete(netKey);
               if (activeCdp.isClosed()) return;
+              documentRequests.refused(requestId, cdpSessionId);
               blockedRequestReason ??= `Blocked CDP response for "${reqUrl}"`;
               return activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, cdpSessionId).catch(() => {});
             });
@@ -699,11 +726,13 @@ export async function tryOpenViaCdpImpl(
             if (verdict.allowed) {
               return activeCdp.send('Fetch.continueRequest', { requestId }, cdpSessionId).catch(() => {});
             }
+            documentRequests.refused(requestId, cdpSessionId);
             blockedRequestReason ??= verdict.reason ?? `Blocked CDP request to "${reqUrl}"`;
             return activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, cdpSessionId).catch(() => {});
           })
           .catch(() => {
             if (activeCdp.isClosed()) return;
+            documentRequests.refused(requestId, cdpSessionId);
             blockedRequestReason ??= `Blocked CDP request to "${reqUrl}"`;
             return activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, cdpSessionId).catch(() => {});
           });
@@ -725,19 +754,17 @@ export async function tryOpenViaCdpImpl(
           guards.push(sent);
           if (!isNewTab) await sent;
         };
-        await guard(activeCdp.send('Network.enable', {}, targetSessionId));
+        // What a page sends is not needed here, and with a large file the browser would stand still to tell of it. Zero stands for all of it.
+        await guard(activeCdp.send('Network.enable', { maxPostDataSize: 1 }, targetSessionId));
         if (isDocTarget) {
           if (!isPrimary && targetSessionId) {
             await guard(activeCdp.send('Page.enable', {}, targetSessionId));
             await guard(activeCdp.send('Runtime.enable', {}, targetSessionId));
           }
-          // Deny all drive-by file downloads (Content-Disposition: attachment, <a download>, blob:, data:).
-          // Chromium rejects `Browser.setDownloadBehavior` and `Page.setDownloadBehavior` on OOPIF (`iframe`)
-          // targets ("Not allowed"); download denial is already enforced at the browser root and top-level page.
-          if (targetType !== 'iframe') {
-            await guard(activeCdp.send('Browser.setDownloadBehavior', { behavior: 'deny' }, targetSessionId).catch(async () => {
-              await activeCdp.send('Page.setDownloadBehavior', { behavior: 'deny' }, targetSessionId);
-            }));
+          // Only the browser as a whole tells of its downloads. Where nobody hears of them there are none.
+          // A frame from another site has no such setting of its own.
+          if (!isBrowserSession && targetType !== 'iframe') {
+            await guard(activeCdp.send('Page.setDownloadBehavior', { behavior: 'deny' }, targetSessionId));
           }
           // What goes past the check on each address is switched off before anything of the site runs — fail closed!
           await guard(activeCdp.send(
@@ -780,10 +807,9 @@ export async function tryOpenViaCdpImpl(
         const addressCheck = activeCdp.send(
           'Fetch.enable',
           {
-            patterns: [
-              { urlPattern: '*', requestStage: 'Request' },
-              { urlPattern: '*', requestStage: 'Response' },
-            ],
+            patterns: (['Request', 'Response'] as const).flatMap((requestStage) => (activePinningProxyPort === undefined
+              ? [{ urlPattern: '*', requestStage }]
+              : CHECKED_BESIDES_PROXY.map((resourceType) => ({ urlPattern: '*', requestStage, resourceType })))),
           },
           targetSessionId,
         ).catch((err: unknown) => {
@@ -1050,7 +1076,8 @@ export async function tryOpenViaCdpImpl(
           childTargetIds.add(childTargetId);
           host.registerChildTargetOwner(ownerToken, childTargetId);
           if (!childType || childType === 'page' || childType === 'iframe') {
-            rememberOwnedFrameId(childTargetId);
+            // Each page hears of a tab without an opener, and only one of them has opened it.
+            rememberOwnedFrameId(childTargetId, attachedFromOwnedSession || hasOwnedOpenerTarget || hasOwnedOpenerFrame || hasOwnedParentFrame);
           }
         }
         if (childUrl) rememberOwnedOrigin(childUrl);
@@ -1099,11 +1126,8 @@ export async function tryOpenViaCdpImpl(
         })();
       });
 
-      // Enable global browser-level download denial and browser-level Target.setAutoAttach BEFORE navigation
-      // so EVERY popup / target="_blank" tab (including rel="noopener") is paused and contained before firing requests.
-      if (isBrowserSession) {
-        await activeCdp.sendRoot('Browser.setDownloadBehavior', { behavior: 'deny' }).catch(() => {});
-      }
+      // Enable browser-level Target.setAutoAttach BEFORE navigation so EVERY popup / target="_blank" tab
+      // (including rel="noopener") is paused and contained before firing requests.
       await attachGuardToTargetSession(primarySessionId, 'page', true);
       if (openTabId !== undefined) claimPrimaryTarget(openTabId);
       if (isBrowserSession) {
@@ -1172,6 +1196,10 @@ export async function tryOpenViaCdpImpl(
         const navError = typeof navRes['errorText'] === 'string' && navRes['errorText'].trim()
           ? navRes['errorText'].trim()
           : undefined;
+        if (navRes['isDownload'] === true) {
+          if (targetId) await host.downloads.begunIn(targetId, performance.now() + MAX_FOLLOWS_MS, stop);
+          throw new FileInsteadError();
+        }
         if (navError) {
           throw new Error(`CDP Page.navigate failed: ${navError}`);
         }
@@ -1312,6 +1340,7 @@ export async function tryOpenViaCdpImpl(
       cdp = null;
       host.pageTrails.set(pageId, trail);
       host.blockedConnections.set(pageId, blockedConnections);
+      host.documentRequests.set(pageId, documentRequests);
       host.storePage(page);
       return page;
     } catch (err) {
@@ -1341,6 +1370,7 @@ export async function tryOpenViaCdpImpl(
         const msg = err.message;
         const isSecurityOrBlockError =
           err instanceof BlockedAddressError
+          || err instanceof FileInsteadError
           || msg.includes('Blocked ')
           || msg.includes('Refused ')
           || msg.includes('ERR_BLOCKED_BY_CLIENT')
@@ -1496,6 +1526,8 @@ export function closePageImpl(
     host.pageTexts.delete(pageId);
     host.openedTabs.delete(pageId);
     host.blockedConnections.delete(pageId);
+    host.documentRequests.get(pageId)?.clear();
+    host.documentRequests.delete(pageId);
     const cleanupCb = host.pageCleanupCallbacks.get(pageId);
     host.pageCleanupCallbacks.delete(pageId);
     const cdp = host.cdpClients.get(pageId);

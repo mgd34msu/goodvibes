@@ -44,15 +44,55 @@ export interface LinearIssueRecord {
   readonly url: string;
 }
 
+export interface LinearIssueDetail extends LinearIssueRecord {
+  /** In Markdown. */
+  readonly description: string;
+  readonly stateId: string;
+  /** What its status can be, in the order of the work. */
+  readonly states: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+}
+
+/** How far the work is with each kind of status that Linear has. Any other comes after them. */
+const STATE_TYPES: readonly string[] = ['triage', 'backlog', 'unstarted', 'started', 'completed', 'canceled', 'duplicate'];
+
 export type LinearFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 const MAX_LINEAR_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_LINEAR_ERROR_CHARS = 512;
 const MAX_NAME_CHARS = 255;
+const MAX_WORDS_CHARS = 4_096;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+const recordOf = (issue: Record<string, unknown>): LinearIssueRecord => ({
+  id: String(issue['id'] ?? ''),
+  identifier: String(issue['identifier'] ?? ''),
+  title: String(issue['title'] ?? ''),
+  state: isRecord(issue['state']) ? String(issue['state']['name'] ?? '') : '',
+  url: String(issue['url'] ?? ''),
+});
+
+const wholeIssue = ({ identifier, state, title, url, states, description }: LinearIssueDetail): string => [
+  `${identifier} [${state}]: ${title}`,
+  url,
+  `Its status can be: ${states.map(({ name }) => name).join(', ')}`,
+  '',
+  description || '(no description)',
+].join('\n');
+
+/** What Linear is asked for the issues with this word, which can also be the number of one, such as ENG-12. */
+function withWord(word: string): Record<string, unknown> {
+  const [, team, number] = /^([a-z][a-z0-9]*)-(\d{1,9})$/i.exec(word) ?? [];
+  return {
+    or: [
+      { title: { containsIgnoreCase: word } },
+      { description: { containsIgnoreCase: word } },
+      ...(team && number ? [{ team: { key: { eq: team.toUpperCase() } }, number: { eq: Number(number) } }] : []),
+    ],
+  };
 }
 
 function validateLinearUrl(raw: string): string {
@@ -199,20 +239,41 @@ export class LinearTrackerService {
     return [...items].sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  /** The ID of a step in the workflow of the issue's team, such as Done. */
-  private async stateCalled(issueId: string, asked: string): Promise<string> {
-    const data = await this.graphql<unknown>(`query StatesOfIssue($id: String!) {
-      issue(id: $id) { team { states(first: 250) { nodes { id name } } } }
-    }`, { id: issueId });
-    const issue = isRecord(data) && isRecord(data['issue']) ? data['issue'] : {};
+  /** One issue with its text and what its status can be. `id` is its ID or its number, such as ENG-12. */
+  async readIssue(id: string): Promise<LinearIssueDetail> {
+    const data = await this.graphql<unknown>(`query ReadIssue($id: String!) {
+      issue(id: $id) {
+        id identifier title url description
+        state { id name }
+        team { states(first: 250) { nodes { id name type position } } }
+      }
+    }`, { id: id.trim() });
+    const issue = isRecord(data) && isRecord(data['issue']) ? data['issue'] : undefined;
+    if (!issue) throw new Error(`There is no issue "${firstChars(id.trim(), 120)}" at Linear, or your key may not see it.`);
     const team = isRecord(issue['team']) ? issue['team'] : {};
     const nodes = isRecord(team['states']) && Array.isArray(team['states']['nodes']) ? team['states']['nodes'].filter(isRecord) : [];
-    const state = nodes.find((n) => String(n['name'] ?? '').trim().toLowerCase() === asked.trim().toLowerCase());
-    if (state) return String(state['id'] ?? '');
-    throw new Error(`The team of this issue has no step "${firstChars(asked.trim(), 120)}" at Linear. There are: ${nodes.map((n) => String(n['name'] ?? '')).join(', ')}.`);
+    const placeOf = ({ type }: Record<string, unknown>): number => (
+      STATE_TYPES.includes(String(type)) ? STATE_TYPES.indexOf(String(type)) : STATE_TYPES.length
+    );
+    return {
+      ...recordOf(issue),
+      description: String(issue['description'] ?? ''),
+      stateId: isRecord(issue['state']) ? String(issue['state']['id'] ?? '') : '',
+      states: nodes
+        .sort((a, b) => placeOf(a) - placeOf(b) || Number(a['position'] ?? 0) - Number(b['position'] ?? 0))
+        .map((state) => ({ id: String(state['id'] ?? ''), name: String(state['name'] ?? '') })),
+    };
   }
 
-  async listIssues(input: { readonly teamKey?: string | undefined; readonly limit?: number | undefined } = {}): Promise<LinearIssueRecord[]> {
+  /** The ID of a status in the team of the issue, such as Done. */
+  private async stateCalled(issueId: string, asked: string): Promise<string> {
+    const { states } = await this.readIssue(issueId);
+    const state = states.find(({ name }) => name.trim().toLowerCase() === asked.trim().toLowerCase());
+    if (state) return state.id;
+    throw new Error(`The team of this issue has no status "${firstChars(asked.trim(), 120)}" at Linear. There are: ${states.map(({ name }) => name).join(', ')}.`);
+  }
+
+  async listIssues(input: { readonly teamKey?: string | undefined; readonly words?: string | undefined; readonly limit?: number | undefined } = {}): Promise<LinearIssueRecord[]> {
     return [...(await this.pageOfIssues(input)).items];
   }
 
@@ -220,13 +281,19 @@ export class LinearTrackerService {
   async pageOfIssues(input: {
     /** The key or the name of a team. */
     readonly teamKey?: string | undefined;
+    /** Only those that have each of these words in their title or their description, or as their number. */
+    readonly words?: string | undefined;
     readonly limit?: number | undefined;
     readonly cursor?: string | undefined;
   }): Promise<ListPage<LinearIssueRecord>> {
     const first = Math.max(1, Math.min(100, Math.floor(Number.isFinite(input.limit) ? input.limit! : 100)));
     const team = input.teamKey?.trim();
     if (team === '') throw new Error(cantBe(input.teamKey!, 'key of a team', 'Linear'));
-    const filter = team && { team: { or: [{ key: { eq: team.toUpperCase() } }, { name: { eqIgnoreCase: team } }] } };
+    const words = (input.words ?? '').split(/\s+/).filter(Boolean);
+    const filter = {
+      ...(team ? { team: { or: [{ key: { eq: team.toUpperCase() } }, { name: { eqIgnoreCase: team } }] } } : {}),
+      ...(words.length > 0 ? { and: words.map(withWord) } : {}),
+    };
     const query = `query ListIssues($first: Int!, $after: String, $filter: IssueFilter) {
       issues(first: $first, after: $after, filter: $filter) {
         nodes { id identifier title url state { name } }
@@ -234,20 +301,8 @@ export class LinearTrackerService {
       }
     }`;
     const page = await readListPage(input.cursor ?? (input.limit === undefined ? undefined : ''), async (cursor) => {
-      const { items, nextCursor } = await this.nodesOf(query, 'issues', { first, filter: filter || undefined }, cursor);
-      return {
-        items: items.map((n) => {
-          const stateObj = isRecord(n['state']) ? n['state'] : {};
-          return {
-            id: String(n['id'] ?? ''),
-            identifier: String(n['identifier'] ?? ''),
-            title: String(n['title'] ?? ''),
-            state: String(stateObj['name'] ?? ''),
-            url: String(n['url'] ?? ''),
-          };
-        }),
-        nextCursor,
-      };
+      const { items, nextCursor } = await this.nodesOf(query, 'issues', { first, ...(Object.keys(filter).length > 0 ? { filter } : {}) }, cursor);
+      return { items: items.map(recordOf), nextCursor };
     }, (issue) => issue.id);
     // A team that has no issues is something else than one that isn't there.
     if (team && !input.cursor && page.items.length === 0) teamCalled(await this.listTeams(), team);
@@ -282,21 +337,15 @@ export class LinearTrackerService {
     if (!issue) {
       throw new Error('Linear did not add the issue and gave no reason.');
     }
-    const stateObj = isRecord(issue['state']) ? issue['state'] : {};
-    return {
-      id: String(issue['id'] ?? ''),
-      identifier: String(issue['identifier'] ?? ''),
-      title: String(issue['title'] ?? input.title),
-      state: String(stateObj['name'] ?? ''),
-      url: String(issue['url'] ?? ''),
-    };
+    return recordOf({ title: input.title, ...issue });
   }
 
   async updateIssue(input: {
+    /** Or its number, such as ENG-12. */
     readonly id: string;
     readonly title?: string | undefined;
     readonly description?: string | undefined;
-    /** The ID of the step it goes to, or the name of it in `state`. */
+    /** The ID of the status it gets, or the name of it in `state`. */
     readonly stateId?: string | undefined;
     readonly state?: string | undefined;
   }): Promise<LinearIssueRecord> {
@@ -320,14 +369,7 @@ export class LinearTrackerService {
     if (!issue) {
       throw new Error('Linear did not change the issue and gave no reason.');
     }
-    const stateObj = isRecord(issue['state']) ? issue['state'] : {};
-    return {
-      id: String(issue['id'] ?? input.id),
-      identifier: String(issue['identifier'] ?? ''),
-      title: String(issue['title'] ?? ''),
-      state: String(stateObj['name'] ?? ''),
-      url: String(issue['url'] ?? ''),
-    };
+    return recordOf({ id: input.id, ...issue });
   }
 }
 
@@ -352,7 +394,7 @@ export function createLinearTrackerModule(
       version: '4.7.1',
       kind: 'tool-pack',
       description: 'List, create, and update Linear issues via the Linear GraphQL API',
-      capabilities: ['linear.teams.list', 'linear.issues.list', 'linear.issues.create', 'linear.issues.update'],
+      capabilities: ['linear.teams.list', 'linear.issues.list', 'linear.issues.get', 'linear.issues.create', 'linear.issues.update'],
     },
     setup(ctx) {
       const chats = chatsOf(options, 'your Linear account');
@@ -378,9 +420,10 @@ export function createLinearTrackerModule(
       ctx.registerRpc({
         method: 'linear.issues.list',
         riskClass: 'network',
-        description: 'List Linear issues, optionally only of the team with a key or name: all of them, or limit at a time with cursor (empty for the first page, then nextCursor)',
+        description: 'List Linear issues, optionally only of the team with a key or name, and only those with all of these words in their title or description: all of them, or limit at a time with cursor (empty for the first page, then nextCursor)',
         inputSchema: z.object({
           teamKey: z.string().max(MAX_NAME_CHARS).optional(),
+          words: z.string().max(MAX_WORDS_CHARS).optional(),
           limit: z.number().int().min(1).max(100).optional(),
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
@@ -395,6 +438,21 @@ export function createLinearTrackerModule(
             recordRead(sid, `linear:${p?.teamKey?.trim() || 'all'}`, summary);
           }
           return { issues, nextCursor };
+        },
+      });
+      ctx.registerRpc({
+        method: 'linear.issues.get',
+        riskClass: 'network',
+        description: 'Read one Linear issue by its ID or its number, such as ENG-12, with its description and what its status can be',
+        inputSchema: z.object({
+          id: z.string().trim().min(1).max(128),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
+        handler: async (p, call) => {
+          const sid = chats.ofCall(p.sessionId);
+          const issue = await service.until(call?.signal).readIssue(p.id);
+          recordRead(sid, `linear:issue:${issue.id}`, wholeIssue(issue));
+          return issue;
         },
       });
       ctx.registerRpc({
@@ -417,7 +475,7 @@ export function createLinearTrackerModule(
       ctx.registerRpc({
         method: 'linear.issues.update',
         riskClass: 'network',
-        description: 'Update a Linear issue; stateId moves it to a step of the workflow, or the name of the step as state',
+        description: 'Update a Linear issue, whose id is its ID or its number, such as ENG-12: its title, its description, and its status with stateId, or the name of it as state',
         inputSchema: z.object({
           id: z.string().trim().min(1).max(128),
           title: z.string().trim().min(1).max(512).optional(),
@@ -453,10 +511,12 @@ export function createLinearTrackerModule(
       ctx.registerTool?.({
         name: 'linear_issues',
         isRepeatable: true,
-        description: 'List or search Linear issues, limit (default 25) at a time. teamKey is the key or the name of a team.',
+        description: 'List or search Linear issues, limit (default 25) at a time. teamKey is the key or the name of a team. With words, only the issues that have all of them in their title or description. With issue, that one whole instead: its description and what its status can be.',
         riskClass: 'network',
         inputSchema: z.object({
+          issue: z.string().trim().min(1).max(128).optional().describe('Its number, such as ENG-12'),
           teamKey: z.string().max(MAX_NAME_CHARS).optional(),
+          words: z.string().max(MAX_WORDS_CHARS).optional(),
           limit: z.number().int().min(1).max(50).optional(),
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
         }),
@@ -464,12 +524,42 @@ export function createLinearTrackerModule(
         execute: async (i, toolCtx) => {
           const chat = chats.ofTool(toolCtx.sessionId);
           if (chat.refusal !== undefined) return { output: chat.refusal, isError: true };
-          const p = i as { teamKey?: string; limit?: number; cursor?: string };
+          const p = i as { issue?: string; teamKey?: string; words?: string; limit?: number; cursor?: string };
+          if (p.issue) {
+            const issue = await service.until(toolCtx.signal).readIssue(p.issue);
+            const output = wholeIssue(issue);
+            recordRead(chat.sessionId, `linear:issue:${issue.id}`, output);
+            return { output, detail: issue.identifier };
+          }
           const page = await service.until(toolCtx.signal).pageOfIssues({ ...p, limit: p.limit ?? 25 });
           const issues = page.items;
           const output = (issues.map((x) => `- ${x.identifier} [${x.state}]: ${x.title}`).join('\n') || '(no issues)') + sayMorePages(page);
           recordRead(chat.sessionId, `linear:${p.teamKey?.trim() || 'all'}`, output);
           return { output, detail: `${issues.length} issues` };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'linear_issue_change',
+        description: 'Change the title, the description or the status of an issue at Linear. A description takes the place of the whole old one, so read that first: linear_issues with issue.',
+        riskClass: 'network',
+        inputSchema: z.object({
+          issue: z.string().trim().min(1).max(128).describe('Its number, such as ENG-12'),
+          title: z.string().trim().min(1).max(512).optional(),
+          description: z.string().max(65_536).optional().describe('In Markdown'),
+          status: z.string().trim().min(1).max(MAX_NAME_CHARS).optional().describe('The name of it, such as Done'),
+        }),
+        activityLabel: (i) => `Changing ${(i as { issue: string }).issue} at Linear`,
+        execute: async (i, toolCtx) => {
+          const chat = chats.ofTool(toolCtx.sessionId);
+          if (chat.refusal !== undefined) return { output: chat.refusal, isError: true };
+          const { issue: id, title, description, status: state } = i as { issue: string; title?: string; description?: string; status?: string };
+          if ([title, description, state].every((one) => one === undefined)) {
+            return { output: 'Say what to change: the title, the description or the status.', isError: true };
+          }
+          const changed = await service.until(toolCtx.signal).updateIssue({ id, title, description, state });
+          const output = `Changed ${changed.identifier} [${changed.state}]: ${changed.title}\n${changed.url}`;
+          recordRead(chat.sessionId, `linear:issue:${changed.id}`, output);
+          return { output, detail: changed.identifier };
         },
       });
     },

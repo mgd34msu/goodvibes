@@ -6,6 +6,7 @@ import { assertDriverModelCompatible, inferProviderFamily } from '@goodvibes/dri
 import { runStatements, type EventSink, type SchemaMigrationResult, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import { namedAccountFolders, PROGRAMS_WITH_NAMED_ACCOUNT } from './legacy-named-accounts.ts';
 import type { StoredAccount } from './program-accounts.ts';
+import { valueInItsKind } from './setting-names.ts';
 import { takeOverUnanswered } from './legacy-pending-messages.ts';
 
 export const DAEMON_MIGRATIONS_NAMESPACE = 'daemon';
@@ -215,6 +216,16 @@ export function settingValue(db: Database, key: string): unknown {
     return row ? JSON.parse(row.value_json) : undefined;
   } catch {
     return undefined;
+  }
+}
+
+function keepSettingsInTheirKind(db: Database): void {
+  const change = db.query('UPDATE settings SET value_json = ? WHERE key = ?');
+  for (const { key } of db.query<{ key: string }, []>('SELECT key FROM settings').all()) {
+    const stored = settingValue(db, key);
+    if (stored === undefined) continue;
+    const value = JSON.stringify(valueInItsKind(key, stored));
+    if (value !== JSON.stringify(stored)) change.run(value, key);
   }
 }
 
@@ -1074,6 +1085,12 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     up(db) {
       runStatements(db, DAEMON_AGENTS_ELSEWHERE_DDL);
     },
+  },
+  {
+    version: 27,
+    name: 'daemon_settings_in_their_kind_v27',
+    checksumSource: 'What was typed for a setting, such as "off", is kept as the setting understands it.',
+    up: keepSettingsInTheirKind,
   },
 ];
 

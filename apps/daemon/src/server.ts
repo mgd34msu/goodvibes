@@ -657,6 +657,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       runningSince: () => cleanupRefs.engine?.runningSince(),
       onAnswering: (answers) => { cleanupRefs.engine?.noteModelAnswers(answers); },
       onAnswered: () => { cleanupRefs.engine?.noteModelAnswered(); },
+      onServerFailure: (reason) => { cleanupRefs.engine?.noteModelFails(reason); },
       onCalibrationApplied: () => { lastCalibrationDiskFingerprint = readCalibrationDiskFingerprint(); },
     });
     const jevEvaluator = buildJevEvaluator();

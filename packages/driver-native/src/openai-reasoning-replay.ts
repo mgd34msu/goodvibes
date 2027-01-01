@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import type { ProviderHttpError } from './retry.ts';
+import { callIdFor, OPENAI_RESPONSES_IDS } from './tool-call-ids.ts';
 import { asRecord, nonEmptyString, type ParsedLlmResponse, type ThinkingBlockRecord, type WireMessage } from './wire-shared.ts';
 
 type Item = Record<string, unknown>;
@@ -96,7 +97,7 @@ export function answerAsGiven(message: WireMessage, from: string): Item[] | unde
       }];
     }
     const { id: callId, name, arguments: args } = calls[call++]!;
-    return [{ type: 'function_call', ...id, call_id: callId, name, arguments: item.written !== undefined && isSame(item.written, args) ? item.written : args, status: 'completed' }];
+    return [{ type: 'function_call', ...id, call_id: callIdFor(OPENAI_RESPONSES_IDS, callId), name, arguments: item.written !== undefined && isSame(item.written, args) ? item.written : args, status: 'completed' }];
   });
 }
 

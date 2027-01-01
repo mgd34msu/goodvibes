@@ -24,8 +24,22 @@ export interface KeptReasoning {
   readonly opaque?: string | undefined;
   /** The block of thinking that the answer itself began with. */
   readonly inText?: string | undefined;
+  /** What was a part of its own in the answer. */
+  readonly part?: string | undefined;
   /** What stood beside each call of the answer, such as the signature Google gives it. */
   readonly calls?: ReadonlyArray<Item | null> | undefined;
+}
+
+/** An answer as Mistral gives it while a model thinks: in parts, and the thinking in parts of its own among them. */
+export function answerIn(content: unknown): { readonly text: string; readonly thinking: string } {
+  if (!Array.isArray(content)) return { text: nonEmptyString(content) ?? '', thinking: '' };
+  const textIn = (parts: unknown): string =>
+    (Array.isArray(parts) ? parts.map((part) => nonEmptyString(asRecord(part)?.['text']) ?? '').join('') : nonEmptyString(parts) ?? '');
+  const isThinking = (part: unknown): boolean => asRecord(part)?.['type'] === 'thinking';
+  return {
+    text: textIn(content.filter((part) => !isThinking(part))),
+    thinking: content.filter(isThinking).map((part) => textIn(asRecord(part)?.['thinking'])).join(''),
+  };
 }
 
 const wordsIn = (detail: Item): string => nonEmptyString(detail['text']) ?? nonEmptyString(detail['summary']) ?? '';
@@ -34,6 +48,7 @@ const wordsIn = (detail: Item): string => nonEmptyString(detail['text']) ?? nonE
 export class ReasoningReader {
   #field: KeptReasoning['field'];
   #text = '';
+  #part = '';
   #opaque: string | undefined;
   readonly #details: Item[] = [];
 
@@ -49,7 +64,9 @@ export class ReasoningReader {
     const given = piece?.['reasoning_details'];
     const details = (Array.isArray(given) ? given : []).map(asRecord).filter((detail) => detail !== null);
     for (const detail of details) this.#addDetail(detail);
-    return said || details.map(wordsIn).join('');
+    const part = answerIn(piece?.['content']).thinking;
+    this.#part += part;
+    return `${said || details.map(wordsIn).join('')}${part}`;
   }
 
   /** The pieces of one thought are put together again. */
@@ -82,15 +99,16 @@ export class ReasoningReader {
       ...(details.length > 0 ? { details } : {}),
       ...(this.#opaque && !isCutOff ? { opaque: this.#opaque } : {}),
       ...(inText ? { inText } : {}),
+      ...(this.#part ? { part: this.#part } : {}),
       ...(calls.some(Boolean) ? { calls: calls.map((beside) => beside ?? null) } : {}),
     };
-    return chat.text || chat.details || chat.opaque || chat.inText || chat.calls ? [{ thinking: '', chat }] : [];
+    return chat.text || chat.details || chat.opaque || chat.inText || chat.part || chat.calls ? [{ thinking: '', chat }] : [];
   }
 }
 
 /** About how many tokens it takes in a request. */
-export const tokensOfReasoning = ({ text = '', details = [], opaque = '', inText = '', calls = [] }: KeptReasoning): number =>
-  Math.ceil((text.length + inText.length + details.reduce((sum, detail) => sum + wordsIn(detail).length, 0)) / 4)
+export const tokensOfReasoning = ({ text = '', details = [], opaque = '', inText = '', part = '', calls = [] }: KeptReasoning): number =>
+  Math.ceil((text.length + inText.length + part.length + details.reduce((sum, detail) => sum + wordsIn(detail).length, 0)) / 4)
   + [opaque, ...details.map((detail) => nonEmptyString(detail['data']) ?? ''), ...calls.map((beside) => (beside ? JSON.stringify(beside) : ''))]
     .reduce((sum, hidden) => sum + tokensOfHidden(hidden), 0);
 
@@ -137,9 +155,9 @@ export class SentReasoning {
     return at < this.#goesFrom ? undefined : message.thinkingBlocks?.find(({ chat }) => chat?.from === this.#from)?.chat;
   }
 
-  /** What goes with an answer of the conversation, before its text, and with each of its calls. */
-  with(message: WireMessage, at: number): { readonly fields: Item; readonly inText: string; readonly calls: ReadonlyArray<Item | null> } {
-    if (this.#way === 'left out') return { fields: {}, inText: '', calls: [] };
+  /** What goes with an answer of the conversation, before its text, as a part before it, and with each of its calls. */
+  with(message: WireMessage, at: number): { readonly fields: Item; readonly inText: string; readonly part: string; readonly calls: ReadonlyArray<Item | null> } {
+    if (this.#way === 'left out') return { fields: {}, inText: '', part: '', calls: [] };
     const kept = this.#keptOf(message, at);
     const isReadable = kept?.model === this.model;
     const fields = {
@@ -151,14 +169,15 @@ export class SentReasoning {
       // Without a word in it, some take it for missing.
       fields: Object.keys(fields).length === 0 && this.#way === 'with every answer' ? { reasoning_content: ' ' } : fields,
       inText: isReadable ? kept.inText ?? '' : '',
+      part: isReadable ? kept.part ?? '' : '',
       calls: isReadable && kept.calls?.length === message.toolCalls?.length ? kept.calls ?? [] : [],
     };
   }
 
   #goesAlong(): boolean {
     return this.#way !== 'left out' && this.messages.some((m, at) => {
-      const { fields, inText, calls } = this.with(m, at);
-      return m.role === 'assistant' && (Object.keys(fields).length > 0 || inText !== '' || calls.length > 0);
+      const { fields, inText, part, calls } = this.with(m, at);
+      return m.role === 'assistant' && (Object.keys(fields).length > 0 || inText !== '' || part !== '' || calls.length > 0);
     });
   }
 

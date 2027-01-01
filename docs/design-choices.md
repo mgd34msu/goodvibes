@@ -68,7 +68,7 @@ While you read or do something else, GoodVibes' own agent has Anthropic, OpenAI 
 
 - **Why**: The providers forget a chat after some minutes, and then your next message pays the full price for all of it. Reading it once more costs a tenth of that or less.
 - **When it ends**: As soon as going on would cost more than your next message saves. See [A chat stays ready while you pause](providers-and-models.md#keeping-a-chat-ready).
-- **What you can set**: Switch it off under **Settings → Programs → Pauses in a Chat** in the web app, or under **Models** in `/settings` of the terminal app.
+- **What you can set**: Switch it off under **Settings → Programs → Chats Kept at the Provider** in the web app, or under **Models** in `/settings` of the terminal app.
 
 ---
 

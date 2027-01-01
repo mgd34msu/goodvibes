@@ -17,8 +17,8 @@ export interface ModelChoice {
   readonly program: ProgramRef;
   readonly title: string;
   readonly search: string;
-  /** What holds without a choice, in words. */
-  readonly unset: string;
+  /** What holds without a choice, in words. Missing where that can't be chosen, always for the same screen. */
+  readonly unset?: string | undefined;
   /** `null` marks none of them as the one that is chosen. */
   readonly chosen: string | undefined | null;
   readonly choose: (model: string | undefined) => void;
@@ -84,7 +84,7 @@ export class ModelPages {
     }
   }
 
-  private toChoose(key: string, { driverId, acpAgentId }: ProgramRef, unset: string): readonly ModelToChoose[] {
+  private toChoose(key: string, { driverId, acpAgentId }: ProgramRef, unset: string | undefined): readonly ModelToChoose[] {
     const known = this.entries.get(key);
     if (known) return known;
     const models = driverId === 'native' ? this.own ?? [] : groupProgramModels(this.lists.get(key)?.models ?? []).flatMap((group) => group.models.map((listed) => ({
@@ -92,7 +92,7 @@ export class ModelPages {
       name: listed.displayName,
       detail: group.name ?? (listed.id === listed.displayName ? undefined : listed.id),
     })));
-    const all = [{ model: undefined, name: unset }, ...models];
+    const all = [...(unset === undefined ? [] : [{ model: undefined, name: unset }]), ...models];
     this.entries.set(key, all);
     return all;
   }

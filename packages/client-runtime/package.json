@@ -7,6 +7,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./agent-list": "./src/agent-list.ts",
+    "./backup-models": "./src/backup-models.ts",
     "./device-removal-check": "./src/device-removal-check.ts",
     "./browsed-chats": "./src/browsed-chats.ts",
     "./chat-handover": "./src/chat-handover.ts",

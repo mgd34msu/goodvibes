@@ -5,7 +5,7 @@ import { PreparedBody, toJudgmentError } from './client.ts';
 import { acceptsBackendModel, askBackend, CLOUDFLARE_MAX_QUESTIONS, cloudflareContextFits, judgmentAdapter, sharedContextForm, validateBackendInput } from './backends.ts';
 import { DEFAULT_ATTEMPT_TIMEOUT_MS, HOSTED_BASE_URL, validateJudgmentConfig, type JudgmentConfig, type JudgmentEndpoint } from './config.ts';
 import { AnswerWatch, type AnswerWatches } from './recovery-probe.ts';
-import { ENTER_NEW_ADDRESS, JudgmentContextLimitError, JudgmentError, sendsElsewhere, type JudgmentFailureReason } from './errors.ts';
+import { ENTER_NEW_ADDRESS, isServerFailure, JudgmentContextLimitError, JudgmentError, sendsElsewhere, type JudgmentFailureReason } from './errors.ts';
 import { partitionJudgmentInput, type JudgmentPart, type RequestLimit } from './request-partition.ts';
 import { checkInputBytes, LIMITS, requiresLongContextFor, serializeInput, validateQuestions, wireBody, wireBodyBytes, type SerializedInput } from './limits.ts';
 import { mapLimit } from '../patterns/common.ts';
@@ -605,6 +605,10 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
         });
       } catch (error) {
         const failure = toJudgmentError(error);
+        // A deadline of the caller says nothing about the server.
+        if (failure.reason !== undefined && failure.reason !== 'targets-slow' && failure.reason !== 'deadline-missed' && isServerFailure(failure.reason)) {
+          config.onServerFailure?.(failure.reason);
+        }
         // Do not retain upstream causes, bodies, headers, URLs or API keys in a public error/log.
         const requestId = failure.kind === 'internal' ? undefined : safeId(failure.requestId) ?? attempts.at(-1)?.requestId;
         if (failure instanceof JudgmentContextLimitError) throw new JudgmentContextLimitError({

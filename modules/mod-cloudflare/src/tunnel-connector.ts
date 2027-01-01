@@ -24,8 +24,14 @@ import { cleanString } from './hostnames.ts';
 import type { CloudflareTunnelConnectorState, CloudflareTunnelConnectorStatus } from './types.ts';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
-const CONNECTED_LINE_RE = /Registered tunnel connection/i;
+const CONNECTED_LINE_RE = /\bRegistered tunnel connection/i;
+/** cloudflared has several connections, each with a number, and says so when it loses one. */
+const LOST_LINE_RE = /\b(?:Unregistered tunnel connection|Connection terminated|Lost connection|Serve tunnel error|Retrying connection)\b/i;
 const ERROR_LINE_RE = /\b(ERR|error|failed)\b/i;
+/** Of the errors, those that keep it from connecting: others are only about what it would rather have. */
+const CONNECTION_ERROR_RE = /\bERR\b|\bconnIndex=/;
+/** The time and the level in front of what it says. */
+const LINE_START_RE = /^\d{4}-\d\d-\d\dT\S+\s+(?:[A-Z]{3}\s+)?/;
 const MAX_BACKOFF_MS = 60_000;
 const MAX_STDERR_LINE_CHARS = 16 * 1024;
 const INSTALL_URL = 'https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/';
@@ -698,6 +704,7 @@ export class CloudflareTunnelConnector {
       readonly tunnelId?: string | undefined;
       readonly pid?: number | undefined;
       readonly detail: string;
+      readonly isRetrying?: boolean | undefined;
       readonly restarts?: number | undefined;
       readonly next?: readonly string[] | undefined;
     },
@@ -707,6 +714,7 @@ export class CloudflareTunnelConnector {
       ...(next.tunnelId ? { tunnelId: next.tunnelId } : {}),
       ...(next.pid !== undefined ? { pid: next.pid } : {}),
       detail: next.detail,
+      ...(next.isRetrying ? { isRetrying: true } : {}),
       restarts: next.restarts ?? this.current.restarts,
       since: Date.now(),
       ...(next.next ? { next: next.next } : {}),
@@ -884,12 +892,25 @@ export class CloudflareTunnelConnector {
 
     let lastError = '';
     let lastLine = '';
+    let wasConnected = false;
+    const openConnections = new Set<string>();
+    const tellRetrying = (): void => {
+      const what = wasConnected ? 'The connection to Cloudflare is lost' : 'There is no connection to Cloudflare yet';
+      const detail = `${what}, and cloudflared goes on trying.${lastError ? ` It says: ${lastError}` : ''}`;
+      if (this.current.state === 'starting' && this.current.detail === detail) return;
+      this.setStatus({ state: 'starting', tunnelId: target.tunnelId, pid: proc.pid, detail, isRetrying: true });
+    };
     const processLine = (line: string): void => {
       if (proc !== this.child) return;
       const safeLine = redactLocalText(line, [target.token]);
-      lastLine = firstChars(safeLine, 300);
+      const said = firstChars(safeLine.replace(LINE_START_RE, ''), 300);
+      lastLine = said;
+      const connection = /\bconnIndex=(\d+)/.exec(safeLine)?.[1] ?? '';
       if (CONNECTED_LINE_RE.test(safeLine)) {
         this.failuresSinceConnected = 0;
+        openConnections.add(connection);
+        wasConnected = true;
+        lastError = '';
         if (this.current.state !== 'connected') {
           this.setStatus({
             state: 'connected',
@@ -898,9 +919,12 @@ export class CloudflareTunnelConnector {
             detail: 'cloudflared registered a tunnel connection.',
           });
         }
-      } else if (ERROR_LINE_RE.test(safeLine)) {
-        lastError = firstChars(safeLine, 300);
+        return;
       }
+      const isError = ERROR_LINE_RE.test(safeLine);
+      if (isError) lastError = said;
+      if (LOST_LINE_RE.test(safeLine)) openConnections.delete(connection);
+      if (openConnections.size === 0 && (wasConnected || (isError && CONNECTION_ERROR_RE.test(safeLine)))) tellRetrying();
     };
 
     const consumeStream = (stream: ReadableStream<Uint8Array> | undefined): void => {

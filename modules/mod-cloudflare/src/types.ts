@@ -453,6 +453,8 @@ export interface CloudflareTunnelConnectorStatus {
   readonly tunnelId?: string | undefined;
   readonly pid?: number | undefined;
   readonly detail: string;
+  /** While it starts: cloudflared got no connection to Cloudflare, or lost all it had, and goes on trying. */
+  readonly isRetrying?: boolean | undefined;
   readonly restarts: number;
   readonly since: number;
   readonly next?: readonly string[] | undefined;

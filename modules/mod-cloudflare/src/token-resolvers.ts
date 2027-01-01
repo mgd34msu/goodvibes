@@ -485,7 +485,7 @@ export function buildTokenRequirements(
         scope: 'account',
         permission: 'Access: Service Tokens Write',
         alternatives: ['Access Service Tokens Write', 'Zero Trust Service Tokens Write'],
-        reason: 'so that GoodVibes itself gets in',
+        reason: 'to make the service token that belongs to it',
       },
       {
         component: 'zeroTrustAccess',

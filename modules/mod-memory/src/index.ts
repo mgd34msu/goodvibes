@@ -332,6 +332,8 @@ function isVisibleToSession(
 const MAX_SEARCH_QUERY_CHARS = 2_000;
 const MAX_SEARCH_TERMS = 24;
 const MAX_KEPT_RANKINGS = 8;
+/** So many of the memories to look through are put in order by the decision model. */
+const JUDGED_FOR_REVIEW = 16;
 const MAX_CONSOLIDATION_RUNS = 200;
 /** These hold for what is typed or called in, which is refused beyond them. Nothing that comes in is cut. */
 const MAX_MEMORY_TITLE_CHARS = 512;
@@ -435,6 +437,12 @@ function memoryFilter({ scope, scopeId, visibleSessionId, includeExpired, now }:
   return { sql: clauses.join(' AND '), params };
 }
 
+/** Which memories are meant: those of one place, or what one chat may see. All of them when left out. */
+type MemoriesOf = Pick<Parameters<typeof memoryFilter>[0], 'scope' | 'scopeId' | 'visibleSessionId'>;
+
+const allOf = ({ scope, scopeId, visibleSessionId }: MemoriesOf): EntryFilter =>
+  memoryFilter({ scope, scopeId, visibleSessionId, includeExpired: true, now: 0 });
+
 function nonOwnerWriterOf(record: MemoryRecord): string | undefined {
   return record.writtenBy && record.writtenBy !== 'owner' ? record.writtenBy : undefined;
 }
@@ -490,6 +498,8 @@ export class MemoryStore {
   private readonly rankings = new Map<string, readonly RankedHit[]>();
   /** Those of the searches by words. They come with what is typed, and in one map would push out the order a model gave. */
   private readonly rankingsByWords = new Map<string, readonly RankedHit[]>();
+  /** The order of the first memories to look through, as the decision model gave it. */
+  private readonly reviewOrders = new Map<string, readonly string[]>();
   private readonly reads: TableReads;
 
   constructor(
@@ -1198,13 +1208,15 @@ export class MemoryStore {
   }
 
   /** How many memories wait to be looked through. */
-  toReview(): number {
-    return this.db.query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM mod_memories WHERE ${TO_REVIEW}`).get()?.n ?? 0;
+  toReview(of: MemoriesOf = {}): number {
+    const { sql, params } = allOf(of);
+    return this.db.query<{ n: number }, (string | number | null)[]>(`SELECT COUNT(*) AS n FROM mod_memories m WHERE ${TO_REVIEW} AND ${sql}`).get(...params)?.n ?? 0;
   }
 
-  listToReview(limit = 100, offset = 0): MemoryRecord[] {
-    return this.db.query<RawMemoryRow, [number, number]>(`SELECT * FROM mod_memories WHERE ${TO_REVIEW} ORDER BY ${REVIEW_ORDER} LIMIT ? OFFSET ?`)
-      .all(limit, offset).map(rowToMemoryRecord);
+  listToReview(limit = 100, offset = 0, of: MemoriesOf = {}): MemoryRecord[] {
+    const { sql, params } = allOf(of);
+    return this.db.query<RawMemoryRow, (string | number | null)[]>(`SELECT * FROM mod_memories m WHERE ${TO_REVIEW} AND ${sql} ORDER BY ${REVIEW_ORDER} LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset).map(rowToMemoryRecord);
   }
 
   /** The user looked at it, and it is right. */
@@ -1215,32 +1227,42 @@ export class MemoryStore {
     return this.get(id);
   }
 
-  async reviewQueue(opts?: {
+  /** One page of those to look through, the most urgent first. With a decision model the first ones are in the order it gives them. */
+  async reviewQueue(opts: MemoriesOf & {
     readonly limit?: number | undefined;
+    readonly offset?: number | undefined;
     readonly judgmentPort?: JudgmentPort | undefined;
     readonly signal?: AbortSignal | undefined;
-  }): Promise<MemoryRecord[]> {
-    if (opts?.signal?.aborted) return [];
-    const rawLimit = opts?.limit !== undefined && Number.isFinite(opts.limit) ? opts.limit : 20;
-    const limit = Math.max(1, Math.min(100, Math.floor(rawLimit)));
-    const candidateCap = Math.max(limit * 4, 200);
-    const rows = this.db.query<RawMemoryRow, [number]>(`
-      SELECT *
-      FROM mod_memories
-      WHERE ${TO_REVIEW}
-      ORDER BY ${REVIEW_ORDER}
-      LIMIT ?
-    `).all(candidateCap);
-    const candidates = rows.map(rowToMemoryRecord);
-    const port = opts?.judgmentPort;
-    if (!port || candidates.length <= 1) {
-      return candidates.slice(0, limit);
-    }
+  } = {}): Promise<MemoryRecord[]> {
+    if (opts.signal?.aborted) return [];
+    const limit = clampMemoryInt(opts.limit, 20, 1, 100);
+    const offset = clampMemoryInt(opts.offset, 0, 0, Number.MAX_SAFE_INTEGER);
+    const port = opts.judgmentPort;
+    if (!port || offset >= JUDGED_FOR_REVIEW) return this.listToReview(limit, offset, opts);
+    const first = this.listToReview(JUDGED_FOR_REVIEW, 0, opts);
+    const key = JSON.stringify([opts.scope, opts.scopeId, opts.visibleSessionId === undefined ? 'every session' : [opts.visibleSessionId]]);
+    // The pages after the first go on in the order the first one had
+    const known = offset > 0 ? this.reviewOrders.get(key) : undefined;
+    const isKnown = known?.length === first.length && first.every(({ id }) => known.includes(id));
+    const ordered = isKnown
+      ? [...first].sort((a, b) => known.indexOf(a.id) - known.indexOf(b.id))
+      : await this.mostUrgentFirst(first, port, opts.signal);
+    if (opts.signal?.aborted) return [];
+    this.reviewOrders.delete(key);
+    this.reviewOrders.set(key, ordered.map(({ id }) => id));
+    const oldest = this.reviewOrders.keys().next().value;
+    if (this.reviewOrders.size > MAX_KEPT_RANKINGS && oldest !== undefined) this.reviewOrders.delete(oldest);
+    return [...ordered, ...this.listToReview(limit, ordered.length, opts)].slice(offset, offset + limit);
+  }
+
+  /** In the order of the decision model. None when it was stopped. */
+  private async mostUrgentFirst(records: readonly MemoryRecord[], port: JudgmentPort, parentSignal: AbortSignal | undefined): Promise<readonly MemoryRecord[]> {
+    if (records.length <= 1) return records;
     const scored: Array<{ rec: MemoryRecord; priority: number }> = [];
-    for (const rec of candidates.slice(0, 16)) {
-      if (opts.signal?.aborted) return [];
+    for (const rec of records) {
+      if (parentSignal?.aborted) return [];
       try {
-        const run = await withCallLimit(port, CALL_LIMIT_MS, opts.signal, (signal) => memoryReviewPriorityBattery.run(
+        const run = await withCallLimit(port, CALL_LIMIT_MS, parentSignal, (signal) => memoryReviewPriorityBattery.run(
           port,
           {
             record: {
@@ -1252,7 +1274,7 @@ export class MemoryStore {
           },
           { site: 'mod-memory.review-queue', signal },
         ));
-        if (opts.signal?.aborted) return [];
+        if (parentSignal?.aborted) return [];
         const needsReview = run.readings.needs_review;
         run.recordAction(`memory:review-priority:${needsReview.outcome}:${needsReview.verdict}`);
         scored.push({ rec, priority: needsReview.probability });
@@ -1260,9 +1282,8 @@ export class MemoryStore {
         scored.push({ rec, priority: rec.reviewState === 'contradicted' ? 0.9 : 0.5 });
       }
     }
-    if (opts.signal?.aborted) return [];
-    scored.sort((a, b) => b.priority - a.priority);
-    return [...scored.map((s) => s.rec), ...candidates.slice(scored.length)].slice(0, limit);
+    if (parentSignal?.aborted) return [];
+    return scored.sort((a, b) => b.priority - a.priority).map(({ rec }) => rec);
   }
 
   /** Memories that nobody changed for 90 days, and those that were given to the agent five times or more and never used. */
@@ -2292,19 +2313,17 @@ export function createMemoryModule(
             const safeContent = textPiece(sanitizeUntrustedToolText(record.content), offset, room);
             return { output: untrustedMemoryBlock(`${untrustedMemoryTag(record, writer)} ${safeTitle}: ${safeContent}`), detail: safeTitle };
           }
-          const reviewed = parsed.toReview
-            ? (await activeStore.reviewQueue({ limit: 100, judgmentPort: options?.judgmentPort?.(), signal: activeDisposeController.signal })).filter(isVisible)
-            : undefined;
-          const { hits: rawHits, total }: { readonly hits: ReadonlyArray<Pick<MemorySearchHit, 'record' | 'closestPiece'> & { readonly retrievalMode: string }>; readonly total: number } = reviewed ? {
-            hits: reviewed.slice(offset, offset + (parsed.limit ?? 10)).map((record) => ({ record, retrievalMode: record.toReview ?? 'reviewed' })),
-            total: reviewed.length,
-          } : await activeStore.searchPage(parsed.query ?? '', {
+          const page = {
+            ...(scopeFilter ?? { visibleSessionId: trimmedSessionId || null }),
             limit: parsed.limit ?? 10,
             offset,
-            ...(scopeFilter ?? { visibleSessionId: trimmedSessionId || null }),
             judgmentPort: options?.judgmentPort?.(),
             signal: activeDisposeController.signal,
-          });
+          };
+          const { hits: rawHits, total }: { readonly hits: ReadonlyArray<Pick<MemorySearchHit, 'record' | 'closestPiece'> & { readonly retrievalMode: string }>; readonly total: number } = parsed.toReview ? {
+            hits: (await activeStore.reviewQueue(page)).map((record) => ({ record, retrievalMode: record.toReview ?? 'reviewed' })),
+            total: activeStore.toReview(page),
+          } : await activeStore.searchPage(parsed.query ?? '', page);
           if (!isActive()) {
             throw new Error(SWITCHED_OFF);
           }
@@ -2345,7 +2364,7 @@ export function createMemoryModule(
             }
           }
           const next = offset + shown;
-          const place = `Memories ${offset + 1}-${next} of ${total}, ${reviewed ? 'most urgent' : 'best match'} first.`;
+          const place = `Memories ${offset + 1}-${next} of ${total}, ${parsed.toReview ? 'most urgent' : 'best match'} first.`;
           const parts = [next < total ? `${place} The next ones: offset ${next}.` : place];
           if (trustedLines.length > 0) parts.push(trustedLines.join('\n'));
           if (untrustedLines.length > 0) parts.push(untrustedMemoryBlock(untrustedLines.join('\n')));

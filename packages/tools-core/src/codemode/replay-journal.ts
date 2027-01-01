@@ -531,7 +531,7 @@ export async function createCodemodeReplayController(
       if (isReplay && (divergenceError !== undefined || (originalRunImmutable && !childRunForked))) {
         if (divergenceError !== undefined) {
           // Another script can still go on with it.
-          if (!originalRunImmutable) await options.journal.completeCodemodeRun(runId, 'cancelled', undefined, options.sessionId);
+          if (!originalRunImmutable) await options.journal.completeCodemodeRun(runId, 'suspended', undefined, options.sessionId);
           const childId = await ensureWritableRunId(false);
           return options.journal.completeCodemodeRun(childId, status, undefined, options.sessionId);
         }

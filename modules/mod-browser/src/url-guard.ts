@@ -202,11 +202,13 @@ export const DESCRIBE_DOM_ACTIVATION_HELPER = `
           formSubmitEl = formEl.querySelector('button:not([type]), button[type="submit"], input[type="submit"], input[type="image"]');
         } catch {}
       }
-      if (!formSubmitEl && formEl.id) {
+      // A form gives its field with the name "id" in place of its own ID.
+      const formId = typeof formEl.id === 'string' ? formEl.id : formEl.getAttribute && formEl.getAttribute('id');
+      if (!formSubmitEl && formId) {
         const formRoot = (typeof formEl.getRootNode === 'function' ? formEl.getRootNode() : null)
           || ((formEl.ownerDocument && typeof formEl.ownerDocument.querySelectorAll === 'function') ? formEl.ownerDocument : null)
           || (typeof document !== 'undefined' ? document : null);
-        const escapedId = cssEscapeString(formEl.id);
+        const escapedId = cssEscapeString(formId);
         if (formRoot && typeof formRoot.querySelectorAll === 'function') {
           try {
             const extCandidates = Array.from(formRoot.querySelectorAll('button[form="' + escapedId + '"], input[form="' + escapedId + '"]'));

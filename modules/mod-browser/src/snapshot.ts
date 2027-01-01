@@ -551,6 +551,12 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
     }
   }
 
+  // A form gives its field with the name "id" or "children" in place of its own ID and of what is in it.
+  const idOf = (el) => (typeof el.id === 'string' ? el.id : el.getAttribute('id'));
+  const childrenIn = (el) => (el.tagName === 'FORM' && typeof Element === 'function'
+    ? Object.getOwnPropertyDescriptor(Element.prototype, 'children').get.call(el)
+    : el.children);
+
   // Each element is looked at once for all the controls in it, so that a page with thousands of them is read quickly.
   // Which one of its kind an element is in the one around it, or 0 for the only one.
   const siblingNumbers = new Map();
@@ -558,10 +564,11 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
     const tag = el.tagName.toLowerCase();
     const container = el.parentElement || (el.parentNode && el.parentNode.children ? el.parentNode : null);
     if (!container) return tag;
-    if (container.children.length > 1 && !siblingNumbers.has(el)) {
+    const children = childrenIn(container);
+    if (children.length > 1 && !siblingNumbers.has(el)) {
       const first = new Map();
       const count = new Map();
-      for (const child of container.children) {
+      for (const child of children) {
         const number = (count.get(child.tagName) || 0) + 1;
         count.set(child.tagName, number);
         if (number === 1) first.set(child.tagName, child);
@@ -581,7 +588,8 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
     let selector = '';
     for (let cur = el; cur; cur = cur.parentElement) {
       const known = localSelectors.get(cur);
-      const byId = known === undefined && cur.id ? '#' + cssEscapeIdent(cur.id) : undefined;
+      const id = known === undefined ? idOf(cur) : undefined;
+      const byId = id ? '#' + cssEscapeIdent(id) : undefined;
       if (known !== undefined || (byId !== undefined && !isAnotherOne(byId, cur, scope))) {
         selector = known !== undefined ? known : byId;
         localSelectors.set(cur, selector);

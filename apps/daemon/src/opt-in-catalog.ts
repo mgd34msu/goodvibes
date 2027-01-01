@@ -474,6 +474,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly onRemoteAccessReady?: ((svc: RemoteAccessService | null) => void) | undefined;
   readonly onCloudflareReady?: ((svc: CloudflareService | null) => void) | undefined;
   readonly onChannelsReady?: ((mgr: ChannelManager | null) => void) | undefined;
+  /** The channels the assistant may write to by itself, the ones that get everything first. */
+  readonly writesByItselfTo?: (() => readonly string[]) | undefined;
   readonly defaultRelayUrl?: (() => string | undefined) | undefined;
   readonly isRelayedCaller?: (() => boolean) | undefined;
   readonly getRelayReachabilitySnapshot?: (() => import('@goodvibes/mod-remote-access').RelayReachabilitySnapshot | null | undefined) | undefined;
@@ -1392,7 +1394,7 @@ export function createDefaultOptInCatalog(deps: {
         vaultSecretResolverAsync,
         outsideKey,
         secretStore: resolvedSecretPort,
-        warmSecrets: () => fetchKeys(deps.secretsStore, READ_AT_ONCE.channels),
+        writesByItselfTo: deps.writesByItselfTo,
         resolveHomeAssistantBaseUrl: () => savedAddress(deps.db, vaultSecretResolver(SAVED_ADDRESS)),
         onInboundMessage: deps.onChannelInbound,
         onMessagesLeftOut: deps.onChannelMessagesLeftOut,

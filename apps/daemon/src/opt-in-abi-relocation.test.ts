@@ -217,7 +217,6 @@ describe('Opt-in module ABI: storage namespaces, relocated ABI wrappers, domain 
     const exposure = new ExposureTracker();
     const registry = new ModuleRegistry(sink);
     const ciFailures: string[] = [];
-    const sentMessages: Array<{ readonly target: string; readonly text: string }> = [];
 
     try {
       const ciMod = createCiWatchModule(() => new CiWatchService(undefined, sink.db), {
@@ -235,10 +234,7 @@ describe('Opt-in module ABI: storage namespaces, relocated ABI wrappers, domain 
       const channelsMod = createChannelsModule(
         sink.db,
         exposure,
-        async (profile, text) => {
-          sentMessages.push({ target: profile.target, text });
-          return { delivered: true };
-        },
+        undefined,
         {
           secretResolverAsync: async (key) => {
             if (key === 'SLACK_SIGNING_SECRET') return 'slack-secret-test';
@@ -250,9 +246,8 @@ describe('Opt-in module ABI: storage namespaces, relocated ABI wrappers, domain 
       );
       await registry.register(channelsMod);
 
-      // Outbox kinds owned directly by mod-ci-watch and mod-channels
+      // Outbox kind owned directly by mod-ci-watch
       expect(registry.listOutboxKinds()).toContain('ci_watch.notify');
-      expect(registry.listOutboxKinds()).toContain('channels.outbound');
 
       // HTTP webhook routes owned directly by mod-ci-watch and mod-channels
       const routes = registry.listHttpRoutes();
@@ -321,18 +316,6 @@ describe('Opt-in module ABI: storage namespaces, relocated ABI wrappers, domain 
       });
       expect(slackRes.status).toBe(200);
       expect(slackRes.body).toEqual({ challenge: 'slack-chal-456' });
-
-      // Verify channels.outbound outbox handler delivers via ChannelManager
-      const profileRes = await registry.invoke('channels.upsertProfile', {
-        id: 'ch_outbox_test',
-        kind: 'webhook',
-        label: 'Outbox Test',
-        target: 'https://hooks.example.test/outbox',
-      });
-      expect(profileRes.ok).toBe(true);
-      const profile = (profileRes.ok ? profileRes.result : null) as { readonly id: string };
-      await registry.dispatchOutbox('channels.outbound', { channelId: profile.id, text: 'hello outbox' });
-      expect(sentMessages).toEqual([{ target: 'https://hooks.example.test/outbox', text: 'hello outbox' }]);
 
       await registry.unregister('mod-channels');
       await registry.unregister('mod-ci-watch');

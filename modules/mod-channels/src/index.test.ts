@@ -79,41 +79,27 @@ describe('mod-channels', () => {
     }
   });
 
-  test('validates WhatsApp/HA non-URL targets, handles Slack non-2xx HTML without JSON throw, supports throwOnUndelivered, and excludes wildcard WhatsApp peers from health alerts', async () => {
+  test('validates WhatsApp/HA non-URL targets, and handles Slack non-2xx HTML without JSON throw', async () => {
     const db = new Database(':memory:');
     try {
-      const alerts: Array<{ notifyChannelId: string; failedChannelId: string }> = [];
       const mockFetch = (async (): Promise<Response> =>
         new Response('<html>403 Forbidden</html>', { status: 403, headers: { 'content-type': 'text/html' } })
       ) as unknown as typeof fetch;
       const mgr = new ChannelManager(db, undefined, undefined, {
         fetchImpl: mockFetch,
         secretResolver: (k) => (k === 'SLACK_BOT_TOKEN' ? ['slack', 'tok', 'unit', '1234'].join('_') : undefined),
-        onHealthAlert: (a) => { alerts.push({ notifyChannelId: a.notifyChannelId, failedChannelId: a.failedChannelId }); },
       });
 
       // L-11: Reject arbitrary public URLs for whatsapp and homeassistant profiles
       expect(() => mgr.upsertProfile({ kind: 'whatsapp', label: 'Bad WA', target: 'https://example.com/hook' })).toThrow();
       expect(() => mgr.upsertProfile({ kind: 'homeassistant', label: 'Bad HA', target: 'https://example.com/hook' })).toThrow();
 
-      // L-9: Wildcard WhatsApp profile is excluded from healthyPeerChannelIds alert routing
       const slackCh = mgr.upsertProfile({ id: 'ch_slack_1', kind: 'slack', label: 'Slack', target: 'C12345' });
-      mgr.upsertProfile({ id: 'ch_wa_wild', kind: 'whatsapp', label: 'WA Wild', target: '100:*' });
-      const waPinned = mgr.upsertProfile({ id: 'ch_wa_pin', kind: 'whatsapp', label: 'WA Pin', target: '100:+15551234567' });
 
       // L-8: Slack 403 HTML returns { delivered: false, error: 'HTTP 403' } instead of throwing JSON parse error
       const res1 = await mgr.send(slackCh.id, 'hello 1');
       expect(res1.delivered).toBe(false);
       expect(res1.error).toContain('HTTP 403');
-      await mgr.send(slackCh.id, 'hello 2');
-      await mgr.send(slackCh.id, 'hello 3');
-      expect(alerts.length).toBeGreaterThan(0);
-      expect(alerts.every((a) => a.notifyChannelId === waPinned.id)).toBe(true);
-
-      // M-7: throwOnUndelivered propagates HTTP failure so durable outbox retries instead of dropping alerts
-      await expect(
-        mgr.send(slackCh.id, 'health alert', { skipDlq: true, throwOnUndelivered: true }),
-      ).rejects.toThrow(/HTTP 403/);
     } finally {
       db.close();
     }

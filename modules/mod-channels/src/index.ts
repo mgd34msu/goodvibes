@@ -19,7 +19,7 @@ import { MOD_CHANNELS_PROFILES_MIGRATIONS } from './migrations.ts';
 import { DiscordGatewayClient } from './discord-gateway.ts';
 import { albumSaid, ArrivedFileSchema, contentOf, FileLaterError, inWords, ntfySaid, slackSaid, type ArrivedFile, type FileAsking, type Said } from './incoming-files.ts';
 export type { ArrivedFile } from './incoming-files.ts';
-import { ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hashChannelTarget, type ChannelDeadLetterRecord, type ChannelHealthAnnouncement } from './dlq-health.ts';
+import { ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hashChannelTarget, type ChannelDeadLetterRecord, type FailedTry } from './dlq-health.ts';
 import { HomeAssistantChatRuntime, type HomeAssistantInputMode } from './homeassistant-chat.ts';
 import { AccountCodeUsedError, AccountNotAddedError, DuplicateMessageError, accountCodeIn, accountId, isDroppedInbound, isKnownAccount, needsKnownAccount, newAccountCode } from './allowed-accounts.ts';
 import { markInDiscord, markInSlack, markOnNtfy, type ServiceCall } from './answer-claims.ts';
@@ -84,6 +84,8 @@ export interface ChannelProfile {
   readonly listenerConnecting?: boolean | undefined;
   /** The names of the secrets it can't listen or answer without and that are not saved; only in the list of channels. */
   readonly missingSecrets?: readonly string[] | undefined;
+  /** Its secret address is no longer saved and has to be entered again; only in the list of channels. */
+  readonly isAddressMissing?: boolean | undefined;
   /** Why what was written while nothing listened can't be fetched, or what of it was left out; only in the list of channels. */
   readonly missedProblem?: string | undefined;
   /** Why nothing comes from it now though it should be listened to, in whole sentences. */
@@ -154,8 +156,8 @@ interface ChannelInboundPort {
 interface SendOptions extends DeliveryOptions {
   /** What does not arrive is not kept among the messages that did not. */
   readonly skipDlq?: boolean | undefined;
-  /** For whoever sends it again after an error. One that may have arrived is kept instead, so that it does not come twice. */
-  readonly throwOnUndelivered?: boolean | undefined;
+  /** It says something about another channel. When it does not arrive, nobody is told of that in turn. */
+  readonly isNotice?: boolean | undefined;
   /** Another machine is to send what is left of it: from then on it is as when GoodVibes ends. */
   readonly end?: AbortSignal | undefined;
 }
@@ -589,6 +591,8 @@ export class ChannelManager implements MessageTaker {
   private readonly missed = new Map<string, MissedMessages>();
   /** Why nothing comes from a channel that is listened to, or should be, in whole sentences. */
   private readonly troubles = new Map<string, string>();
+  /** The channels of which another one is being told that they don't work. */
+  private readonly telling = new Set<string>();
   /** The last text of each channel that is being sent; the next one waits for it. */
   private readonly sending = new Map<string, Promise<void>>();
   /** The messages that a service has not answered yet. */
@@ -675,7 +679,8 @@ export class ChannelManager implements MessageTaker {
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly ircTransport?: IrcTransportFn | undefined;
       readonly webSocketFactory?: ((url: string) => WebSocket) | undefined;
-      readonly onHealthAlert?: ((alert: ChannelHealthAnnouncement) => Promise<void> | void) | undefined;
+      /** The channels the user lets GoodVibes write to by itself, the best one for a word about another channel first. */
+      readonly writesByItselfTo?: (() => readonly string[]) | undefined;
       readonly onHomeAssistantTurn?: ((ctx: { readonly conversationId: string; readonly deviceId: string; readonly area?: string | undefined; readonly text: string }) => Promise<string> | string) | undefined;
       readonly resolveHomeAssistantBaseUrl?: (() => string | undefined) | undefined;
       readonly taintLedger?: UntrustedContentLedger | undefined;
@@ -714,18 +719,6 @@ export class ChannelManager implements MessageTaker {
 
   private lookupSecret(key: string): string | undefined {
     return this.lookupVaultSecret(key) ?? this.lookupEnvSecret(key);
-  }
-
-  private invokeCallbackSafely<T>(cb: ((arg: T) => Promise<boolean | void> | void) | undefined, arg: T): void {
-    if (!cb) return;
-    try {
-      const res = cb(arg);
-      if (res && typeof res.catch === 'function') {
-        void res.catch(() => {});
-      }
-    } catch {
-      // Isolate synchronous callback errors so delivery, DLQ, health, and dedup state are never corrupted
-    }
   }
 
   private async resolveExternalRefOrThrow(key: string, candidate: string): Promise<string> {
@@ -837,15 +830,38 @@ export class ChannelManager implements MessageTaker {
     return true;
   }
 
-  private healthyPeerChannelIds(excludeId: string): string[] {
-    return this.listProfiles()
-      .filter((p) => p.enabled && p.id !== excludeId)
-      .filter((p) => {
-        const raw = this.getRawProfile(p.id);
-        return raw ? this.isOutboundCapableProfile(raw) : false;
-      })
-      .filter((p) => this.health.get(p.id)?.healthy !== false)
-      .map((p) => p.id);
+  /** A try to reach a channel has failed. When that lasts, the user is told in another one. */
+  private noteFailure({ id, label }: Pick<ChannelProfile, 'id' | 'label'>, reason: string, how?: FailedTry): void {
+    const fault = this.health.recordFailure(id, reason, how);
+    if (!fault || this.telling.has(id)) return;
+    const { tries, lastError } = fault;
+    this.telling.add(id);
+    void this.tellElsewhere(id, `The channel "${label}" doesn't work${tries === 1 ? ':' : ` after ${tries} tries. The last time:`} ${asSentence(lastError)}`).then((isTold) => {
+      const now = isTold && !this.disposed ? this.health.get(id) : null;
+      if (now?.healthy === false) this.health.noteTold(id);
+      else if (now) this.tellWorksAgain(id, label);
+    }).catch(() => {}).finally(() => { this.telling.delete(id); });
+  }
+
+  private noteSuccess({ id, label }: Pick<ChannelProfile, 'id' | 'label'>): void {
+    if (this.health.recordSuccess(id)) this.tellWorksAgain(id, label);
+  }
+
+  private tellWorksAgain(id: string, label: string): void {
+    void this.tellElsewhere(id, `The channel "${label}" works again.`).catch(() => {});
+  }
+
+  /** Says something about a channel in the first one that takes it of those GoodVibes may write to by itself. False when none does. */
+  private async tellElsewhere(about: string, text: string): Promise<boolean> {
+    const others = (this.options?.writesByItselfTo?.() ?? []).filter((id) => {
+      const other = id === about ? undefined : this.readableProfile(id);
+      return other?.enabled === true && this.isOutboundCapableProfile(other);
+    });
+    for (const id of others) {
+      const isThere = await this.send(id, text, { skipDlq: true, isNotice: true }).then(({ delivered }) => delivered, () => false);
+      if (isThere) return true;
+    }
+    return false;
   }
 
   upsertProfile(input: {
@@ -862,23 +878,21 @@ export class ChannelManager implements MessageTaker {
     const label = input.label.trim();
     if (!label) throw new Error('Give the channel a name.');
     const enabled = input.enabled ?? true;
-    let existing: ChannelProfile | undefined;
-    let existingTargetUnreadable = false;
-    try {
-      existing = this.getRawProfile(id);
-    } catch {
-      existingTargetUnreadable = true;
-    }
+    const saved = this.readProfileRow(id);
+    /** When its address can't be read, all the rest of it is still there. */
+    const existing = this.readableProfile(id) ?? (saved ? this.toProfile(saved, saved.target) : undefined);
 
     const rawInputTarget = input.target?.trim();
     const preserveExistingTarget =
       rawInputTarget === undefined
       || rawInputTarget.length === 0
       || isMaskedChannelTarget(rawInputTarget);
+    /** Something else of it is changed, and its address stays to be entered. */
+    const staysWithoutAddress = preserveExistingTarget && existing !== undefined && isMaskedChannelTarget(existing.target);
 
     let validatedTarget: string;
     if (preserveExistingTarget) {
-      if (!existing || existingTargetUnreadable) {
+      if (!existing || (staysWithoutAddress && (rawInputTarget || existing.kind !== input.kind))) {
         throw new Error(
           rawInputTarget && isMaskedChannelTarget(rawInputTarget)
             ? 'The secret part of this address is hidden. Enter the whole address.'
@@ -892,7 +906,7 @@ export class ChannelManager implements MessageTaker {
       validatedTarget = validateChannelTarget(input.kind, rawInputTarget);
     }
 
-    const maskedTarget = maskChannelTarget(validatedTarget);
+    const maskedTarget = staysWithoutAddress ? validatedTarget : maskChannelTarget(validatedTarget);
     const nextProjectId: string | null =
       input.projectId === undefined
         ? (existing?.projectId ?? null)
@@ -923,13 +937,13 @@ export class ChannelManager implements MessageTaker {
       nextAccountCode = newAccountCode();
     }
 
-    if (!enabled || existingTargetUnreadable || pointsElsewhere) {
+    if (!enabled || pointsElsewhere) {
       this.endListening(id);
       this.heard.forget(id);
     }
     const secretStore = this.options?.secretStore;
     let persistedTarget = validatedTarget;
-    if (secretStore) {
+    if (secretStore && !staysWithoutAddress) {
       if (isSecretUrlChannelTarget(input.kind, validatedTarget)) {
         secretStore.set(`channels.target.${id}`, validatedTarget);
         persistedTarget = maskedTarget;
@@ -1119,12 +1133,22 @@ export class ChannelManager implements MessageTaker {
   private getRawProfile(id: string): ChannelProfile | undefined {
     const r = this.readProfileRow(id);
     if (!r) return undefined;
-    const secretStore = this.options?.secretStore;
-    const secretTarget = secretStore?.get(`channels.target.${r.id}`);
-    if (secretTarget === undefined && /\[REDACTED(?:_WEBHOOK)?\]/.test(r.target)) {
+    const secretTarget = this.options?.secretStore?.get(`channels.target.${r.id}`);
+    if (secretTarget === undefined && isMaskedChannelTarget(r.target)) {
       throw new Error(`The secret address of the channel "${r.label}" is no longer saved. Enter it again.`);
     }
     return this.toProfile(r, secretTarget ?? r.target);
+  }
+
+  /** What leads to the channel is saved apart from it, and is no longer there. */
+  private isAddressMissing({ id, target }: ProfileRow): boolean {
+    if (!isMaskedChannelTarget(target)) return false;
+    try {
+      return this.options?.secretStore?.get(`channels.target.${id}`) === undefined;
+    } catch {
+      // It is saved and can't be read now.
+      return false;
+    }
   }
 
   isListenerActive(channelId: string): boolean {
@@ -1162,12 +1186,14 @@ export class ChannelManager implements MessageTaker {
       .map((r) => {
         const missingSecrets = r.enabled === 1 ? this.missingSecrets(r.kind, r.target) : [];
         const missedProblem = [this.missed.get(r.id)?.problem, this.heard.leftOutText(r.id)].filter((text) => text !== undefined).join(' ');
-        const listenProblem = r.enabled === 1 && missingSecrets.length === 0 ? this.troubles.get(r.id) : undefined;
+        const isAddressMissing = this.isAddressMissing(r);
+        const listenProblem = r.enabled === 1 && missingSecrets.length === 0 && !isAddressMissing ? this.troubles.get(r.id) : undefined;
         return {
           ...this.toProfile(r, maskChannelTarget(r.target)),
           listenerBegun: this.isListenerActive(r.id) || this.connectionOf(r.id) !== undefined || this.retries.has(r.id),
           listenerConnecting: this.isListenerConnecting(r.id),
           ...(missingSecrets.length > 0 ? { missingSecrets } : {}),
+          ...(isAddressMissing ? { isAddressMissing } : {}),
           ...(listenProblem ? { listenProblem } : {}),
           ...(missedProblem ? { missedProblem } : {}),
         };
@@ -2728,11 +2754,10 @@ export class ChannelManager implements MessageTaker {
             this.earlierFetches.looked(true);
             consecutiveFailures += 1;
             const safeMsg = shownError(err instanceof Error ? err.message : String(err));
-            const alert = this.health.recordFailure(this.named(channelId), safeMsg, this.healthyPeerChannelIds(channelId));
-            if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
             const isRefused = err instanceof TelegramPollHttpError
               ? err.status === 401 || err.status === 403
               : err instanceof Error && err.message === NOT_A_TELEGRAM_TOKEN;
+            this.noteFailure(this.named(channelId), safeMsg, { isForGood: isRefused, countsWithinMs: 2 * TELEGRAM_POLL_MAX_BACKOFF_MS });
             this.noteTrouble(channelId, safeMsg, !isRefused);
             if (isRefused) {
               // No more polls with this token, until another one is saved.
@@ -2767,8 +2792,7 @@ export class ChannelManager implements MessageTaker {
         this.noteTrouble(channelId);
         if (consecutiveFailures === 0) return;
         consecutiveFailures = 0;
-        const alert = this.health.recordSuccess(this.named(channelId), this.healthyPeerChannelIds(channelId));
-        if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
+        this.noteSuccess(this.named(channelId));
         moveNext(pauseMs());
       },
       askNow: () => moveNext(0),
@@ -3433,16 +3457,14 @@ export class ChannelManager implements MessageTaker {
     const onceId = opts.onceId ?? randomUUID();
     const record = (delivery: Delivery): Delivery => {
       if (delivery.delivered) {
-        const alert = this.health.recordSuccess(profile, this.healthyPeerChannelIds(profile.id));
-        if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
+        this.noteSuccess(profile);
         return delivery;
       }
       const error = delivery.error ? shownError(delivery.error, errorSecrets) : 'it was refused, and no reason was given';
       const { rest = text, triedAt, isStopped, isCutShort } = delivery;
       const undelivered = { ...delivery, error };
       if (isStopped) return undelivered;
-      const isKept = !opts.skipDlq || (opts.throwOnUndelivered === true && triedAt !== undefined);
-      if (isKept && !(isCutShort && opts.onMessage)) {
+      if (!opts.skipDlq && !(isCutShort && opts.onMessage)) {
         this.dlq.enqueue({
           channelId: profile.id,
           maskedTarget: maskChannelTarget(profile.target),
@@ -3455,28 +3477,23 @@ export class ChannelManager implements MessageTaker {
         this.onChanged?.();
       }
       if (isCutShort) return undelivered;
-      const alert = this.health.recordFailure(profile, error, this.healthyPeerChannelIds(profile.id));
-      if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
+      if (!opts.isNotice) this.noteFailure(profile, error);
       return undelivered;
     };
     const notTried = (err: unknown): Error =>
       new Error(`The message was not sent: ${record({ delivered: false, error: err instanceof Error ? err.message : String(err) }).error}`);
-    const finalize = (delivery: Delivery): Delivery => {
-      if (!delivery.delivered && opts.throwOnUndelivered && delivery.triedAt === undefined) throw new Error(`The message was not sent: ${delivery.error}`);
-      return delivery;
-    };
 
     const end = opts.end ? AbortSignal.any([this.end.signal, opts.end]) : this.end.signal;
-    if (end.aborted) return finalize(record({ delivered: false, error: 'GoodVibes ended before it was sent.', triedAt: opts.triedAt, foundBy: opts.foundBy, isCutShort: true }));
+    if (end.aborted) return record({ delivered: false, error: 'GoodVibes ended before it was sent.', triedAt: opts.triedAt, foundBy: opts.foundBy, isCutShort: true });
 
     if (this.outbound) {
       let outcome: Delivery;
       try {
-        outcome = record(await this.outbound(profile, text));
+        outcome = await this.outbound(profile, text);
       } catch (err) {
         throw notTried(err);
       }
-      return finalize(outcome);
+      return record(outcome);
     }
 
     const fetchImpl = this.options?.fetchImpl ?? fetch;
@@ -3766,7 +3783,7 @@ export class ChannelManager implements MessageTaker {
     }, text, end, { ...opts, onceId });
     // Nothing of it went out, and it was not the service's fault.
     if (delivery.isFault && delivery.rest === text) throw notTried(new Error(delivery.error));
-    return finalize(record(delivery));
+    return record(delivery);
   }
 
   /** A message that did not arrive and that the user can still decide on. */
@@ -3887,10 +3904,9 @@ export function createChannelsModule(
     readonly fetchImpl?: typeof fetch | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
     readonly ircTransport?: IrcTransportFn | undefined;
-    readonly onHealthAlert?: ((alert: ChannelHealthAnnouncement) => Promise<void> | void) | undefined;
+    readonly writesByItselfTo?: (() => readonly string[]) | undefined;
     readonly onHomeAssistantTurn?: ((ctx: { readonly conversationId: string; readonly deviceId: string; readonly area?: string | undefined; readonly text: string }) => Promise<string> | string) | undefined;
     readonly resolveHomeAssistantBaseUrl?: (() => string | undefined) | undefined;
-    readonly warmSecrets?: (() => Promise<void>) | undefined;
     readonly getCallerPrincipal?: (() => { readonly kind: 'owner' | 'device'; readonly deviceId?: string | undefined } | undefined) | undefined;
     readonly onReady?: ((manager: ChannelManager | null) => void) | undefined;
     readonly taintLedger?: UntrustedContentLedger | undefined;
@@ -3904,23 +3920,9 @@ export function createChannelsModule(
   let shared: SharedListHandle | undefined;
   let manager: ChannelManager | null = null;
   let disposed = true;
-  let enqueueChannelOutbound: ((channelId: string, text: string, idempotencyKey?: string) => Promise<void>) | null = null;
   const getManager = (): ChannelManager => {
     if (disposed) throw new Error(SWITCHED_OFF);
-    if (!manager) {
-      manager = new ChannelManager(db, exposure, outbound, {
-        ...options,
-        onHealthAlert: options?.onHealthAlert ?? (async (alert) => {
-          if (disposed || alert.notifyChannelId === alert.failedChannelId) return;
-          if (enqueueChannelOutbound) {
-            const alertKey = `ch-health:${alert.failedChannelId}:${alert.notifyChannelId}:${alert.kind}:${Math.floor(Date.now() / 60_000)}`;
-            await enqueueChannelOutbound(alert.notifyChannelId, alert.message, alertKey);
-            return;
-          }
-          await manager?.send(alert.notifyChannelId, alert.message, { skipDlq: true }).catch(() => {});
-        }),
-      });
-    }
+    manager ??= new ChannelManager(db, exposure, outbound, options);
     return manager;
   };
   return defineModule({
@@ -3942,10 +3944,9 @@ export function createChannelsModule(
     },
     setup(ctx) {
       disposed = false;
-      enqueueChannelOutbound = registerChannelsAbiHandlers(ctx, {
+      registerChannelsAbiHandlers(ctx, {
         getActiveManager: () => (!disposed ? getManager() : null),
         resolveSecretAsync: options?.secretResolverAsync,
-        warmSecrets: options?.warmSecrets,
       });
       options?.onReady?.(getManager());
       shared = options?.shareList?.(sharedChannels(getManager));
@@ -4349,7 +4350,6 @@ export function createChannelsModule(
       disposed = true;
       shared?.stop();
       shared = undefined;
-      enqueueChannelOutbound = null;
       options?.onReady?.(null);
       const ended = manager?.dispose();
       manager = null;

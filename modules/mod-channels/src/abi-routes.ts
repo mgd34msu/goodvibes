@@ -48,42 +48,10 @@ function headerCI(headers: Readonly<Record<string, string>> | undefined, name: s
 export interface ChannelsAbiHandlerOptions {
   readonly getActiveManager: () => ChannelManager | null;
   readonly resolveSecretAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-  readonly warmSecrets?: (() => Promise<void>) | undefined;
 }
 
-export function registerChannelsAbiHandlers(
-  ctx: ModuleContext,
-  opts: ChannelsAbiHandlerOptions,
-): (channelId: string, text: string, idempotencyKey?: string) => Promise<void> {
+export function registerChannelsAbiHandlers(ctx: ModuleContext, opts: ChannelsAbiHandlerOptions): void {
   ctx.getStorageNamespace?.()?.registerOwnedTables(MOD_CHANNELS_OWNED_TABLES);
-
-  ctx.registerOutboxHandler?.('channels.outbound', async (payload) => {
-    const activeChannels = opts.getActiveManager();
-    if (!activeChannels || !isRecord(payload)) return;
-    const channelId = typeof payload['channelId'] === 'string' ? payload['channelId'].trim() : '';
-    const text = typeof payload['text'] === 'string' ? payload['text'] : '';
-    if (!channelId || !text) return;
-    await opts.warmSecrets?.();
-    await activeChannels.send(channelId, text, { skipDlq: true, throwOnUndelivered: true });
-  }, { replayClass: 'process_bound' });
-
-  const enqueueOutbound = async (channelId: string, text: string, idempotencyKey?: string): Promise<void> => {
-    if (ctx.enqueueOutbox) {
-      ctx.enqueueOutbox(
-        'channels.outbound',
-        { channelId, text },
-        {
-          replayClass: 'process_bound',
-          ...(idempotencyKey ? { idempotencyKey } : {}),
-        },
-      );
-      return;
-    }
-    const activeChannels = opts.getActiveManager();
-    if (activeChannels) {
-      await activeChannels.send(channelId, text, { skipDlq: true }).catch(() => {});
-    }
-  };
 
   ctx.registerHttpRoute?.({
     method: 'POST',
@@ -228,6 +196,4 @@ export function registerChannelsAbiHandlers(
       return hasFailed ? NOT_TAKEN_NOW : { status: 200, body: { ok: true, accepted } };
     },
   });
-
-  return enqueueOutbound;
 }

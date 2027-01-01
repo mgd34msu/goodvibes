@@ -53,6 +53,7 @@ import {
   type RollbackSyncResult,
   whatWorktreesNeed,
 } from '@goodvibes/vcs-git';
+import { chosenChannels } from './assistant-channels.ts';
 import { assistantOptions } from './assistant-host.ts';
 import { assistantTeller, calendarThing, dateThing, mailThing, notRunThing, workflowThing } from './assistant-sources.ts';
 import {
@@ -821,6 +822,7 @@ export function populateOptInCatalog(deps: {
       };
       channelReplies.sendWaiting();
     },
+    writesByItselfTo: () => [...new Set([...chosenChannels(live, false), ...chosenChannels(live, true)])],
     onSchedulesReady: (schedules) => {
       schedulesThere = schedules;
       copiedHome.has('schedules', schedules && schedulesOf(schedules));

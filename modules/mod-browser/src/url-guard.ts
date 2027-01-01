@@ -410,7 +410,8 @@ export const BROWSER_REF_ACTIONS = ['click', 'type', 'paste', 'select', 'press',
 export type BrowserRefAction = (typeof BROWSER_REF_ACTIONS)[number];
 
 export interface BrowserRefActionInput {
-  readonly ref: string;
+  /** Without one only the page can be scrolled. */
+  readonly ref?: string | undefined;
   readonly action: BrowserRefAction;
   readonly text?: string | undefined;
   readonly value?: string | undefined;

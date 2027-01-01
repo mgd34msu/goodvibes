@@ -269,6 +269,9 @@ export function keyPressEvent(spelling: string): Record<string, string | number>
   };
 }
 
+export const noControl = (pageId: string, ref: string): string =>
+  `No control on page "${pageId}" has the ref "${ref}" now. The page may have changed: take a new snapshot (browser_snapshot) and use the ref from it.`;
+
 /**
  * Determine whether an action on a snapshot control can trigger an outward form submission
  * (clicking a submit button or pressing a form-submitting key inside a form field / submit control).

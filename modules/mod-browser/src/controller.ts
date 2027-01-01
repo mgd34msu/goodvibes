@@ -42,6 +42,7 @@ import { MAX_FOLLOWS_MS, type ActionReport, type OpenedTabs, type OpenedTabsRepo
 import { PageBoxOpenError, type PageBox } from './page-dialog.ts';
 import { PageDownloads, type DownloadFolders } from './page-downloads.ts';
 import type { PageOrigin, PageTrail } from './page-referrer.ts';
+import { scrollImpl } from './page-scroll.ts';
 import { describePage, HIDDEN_TEXT, type PageInWords, type PageView } from './page-view.ts';
 import { PageWindows, untilDrawn } from './page-windows.ts';
 import type { PageOfStep, StepOnPage } from './step-words.ts';
@@ -1051,9 +1052,12 @@ export class BrowserController {
     pageId: string,
     input: BrowserRefActionInput,
     stop?: AbortSignal,
-  ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined } & ActionReport> {
-    if (input.action !== 'scroll') this.assertNotAtBank(pageId);
-    return this.withReport(pageId, stop, () => actRefInternalImpl(this.getHost(stop), pageId, input, undefined));
+  ): Promise<{ readonly ok: boolean; readonly ref?: string | undefined; readonly action: string; readonly control?: BrowserControlSnapshot | undefined } & ActionReport> {
+    const { ref, action } = input;
+    if (action === 'scroll') return this.withReport(pageId, stop, () => scrollImpl(this.getHost(stop), pageId, input));
+    if (ref === undefined) throw new Error('Nothing was done: give the ref of the control, as browser_snapshot shows it. Only the page can be scrolled without one.');
+    this.assertNotAtBank(pageId);
+    return this.withReport(pageId, stop, () => actRefInternalImpl(this.getHost(stop), pageId, { ...input, ref, action }, undefined));
   }
 
   /**

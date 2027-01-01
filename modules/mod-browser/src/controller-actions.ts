@@ -25,6 +25,7 @@ import {
   NAME_NOW_HELPER,
   SEEN_HELPER,
   snapshotInSteps,
+  noControl,
   SWITCHED_OFF_HELPER,
   type BrowserControlSnapshot,
   type BrowserPageControlSnapshot,
@@ -34,6 +35,7 @@ import {
   DESCRIBE_DOM_ACTIVATION_HELPER,
   parsePinnedHttpsOrigin,
   type BrowserPageSession,
+  type BrowserRefAction,
   type BrowserRefActionInput,
   type LiveElementInspectInfo,
   type LiveNodeInspectInfo,
@@ -453,7 +455,7 @@ export async function answerPageBoxImpl(
 export async function actRefInternalImpl(
   host: BrowserControllerHost,
   pageId: string,
-    input: BrowserRefActionInput,
+    input: BrowserRefActionInput & { readonly ref: string; readonly action: Exclude<BrowserRefAction, 'scroll'> },
     paymentActionToken: object | undefined,
     expectedOrigin?: string | undefined,
     press?: OrderPress | undefined,
@@ -472,14 +474,12 @@ export async function actRefInternalImpl(
     const { page, cdp } = host.requireCdp(pageId);
     const snap = host.controlSnapshots.get(pageId) ?? (await host.snapshotControls(pageId));
     const ctrl = snap.controls.find((c) => c.ref === input.ref);
-    if (!ctrl && input.action !== 'scroll') {
-      throw nothingDone(`No control on page "${pageId}" has the ref "${input.ref}" now. The page may have changed: take a new snapshot (browser_snapshot) and use the ref from it.`);
-    }
+    if (!ctrl) throw nothingDone(noControl(pageId, input.ref));
 
     const effectiveKey = input.action === 'press' ? (input.key ?? 'Enter') : input.key;
-    const rawTargetSelector = ctrl ? host.resolveInternalSelector(pageId, ctrl) : '';
+    const rawTargetSelector = host.resolveInternalSelector(pageId, ctrl);
     const frameOf = (ref: string): FrameAddress | undefined => host.controlFrames.get(pageId)?.get(ref)?.address;
-    const placed = ctrl ? host.controlFrames.get(pageId)?.get(ctrl.ref) : undefined;
+    const placed = host.controlFrames.get(pageId)?.get(ctrl.ref);
     const frame = placed?.address;
     let expectedActivationState: {
       readonly tag?: string | undefined;
@@ -493,7 +493,7 @@ export async function actRefInternalImpl(
       targets
         .map((t) => `${t.submits ? '1' : '0'}:${t.inForm ? '1' : '0'}:${String(t.label ?? '').trim()}:${String(t.formSubmitLabel ?? '').trim()}`)
         .join('|');
-    if (ctrl) {
+    {
       // An order and what leads on from a page that holds a card belong to the payment flow
       const submits = isFormSubmittingAction(ctrl, input.action, effectiveKey);
       const isSubmitOrClickAction =
@@ -598,9 +598,9 @@ export async function actRefInternalImpl(
       if (liveTag !== ctrl.tag) {
         throw nothingDone(`Stale ref "${ctrl.ref}": expected <${ctrl.tag}> but found ${String(liveTag ?? 'missing')}; refresh snapshot.`);
       }
-      const newName = input.action === 'scroll' ? undefined : noteNewName(host, page, ctrl.ref, liveInfo?.name);
+      const newName = noteNewName(host, page, ctrl.ref, liveInfo?.name);
       if (newName !== undefined) throw nothingDone(newName);
-      if (input.action !== 'scroll' && liveInfo?.isOff) throw nothingDone(sayOff(ctrl.ref));
+      if (liveInfo?.isOff) throw nothingDone(sayOff(ctrl.ref));
       if (input.action === 'click' && liveInfo?.isMarkedOff) notes.push(MARKED_OFF);
 
       if (isSubmitOrClickAction) {
@@ -665,7 +665,7 @@ export async function actRefInternalImpl(
           ...(pinnedOrigin !== undefined ? { expectedOrigin: pinnedOrigin } : {}),
           press,
           ...(expectedActivationState ? { expectedState: expectedActivationState } : {}),
-          displaySelector: ctrl!.selector,
+          displaySelector: ctrl.selector,
           placed,
         });
         return { ok: true, ref: input.ref, action: 'click', control: ctrl, notes };
@@ -790,14 +790,6 @@ export async function actRefInternalImpl(
           }
         }
         return { ok: true, ref: input.ref, action: 'press', control: ctrl };
-      }
-      case 'scroll': {
-        const dy = Math.max(-5000, Math.min(5000, Math.floor(input.deltaY ?? 480)));
-        const expr = ctrl
-          ? `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(rawTargetSelector)}); if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center' }); else window.scrollBy(0, ${dy}); return true; })()`
-          : `(() => { window.scrollBy(0, ${dy}); return true; })()`;
-        await host.evaluateInIsolatedWorld(cdp, expr, { ...frame, isStep: true });
-        return { ok: true, ref: input.ref, action: 'scroll', ...(ctrl ? { control: ctrl } : {}) };
       }
     }
   }

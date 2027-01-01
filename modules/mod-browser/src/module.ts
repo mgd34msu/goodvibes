@@ -311,7 +311,7 @@ export function createBrowserModule(
         description: 'Execute a ref-addressed DOM action (click, type, paste, select, press, scroll) with identity verification',
         inputSchema: z.object({
           pageId: z.string().min(1),
-          ref: z.string().min(1),
+          ref: z.string().min(1).optional(),
           action: z.enum(BROWSER_REF_ACTIONS),
           text: z.string().optional(),
           saved: savedName.optional(),
@@ -531,24 +531,24 @@ export function createBrowserModule(
       });
       ctx.registerTool?.({
         name: 'browser_act',
-        description: 'Interact with a ref-indexed control (`e1`, `e2`, ...) via click, type, paste, select, press, or scroll. `select` chooses one entry of a list. In a multiple choice it adds that entry to those chosen, or takes it back when it is chosen already. Typing and pasting fill a field anew. In rich text, such as the text of a mail, typing replaces all that is in the field, and `paste` puts something in where the cursor is. `paste` tells the page of a paste, which some pages wait for, such as those with a field for each digit of a code. A saved password is typed or pasted by its name, with `saved` in place of `text`.',
+        description: 'Interact with a ref-indexed control (`e1`, `e2`, ...) via click, type, paste, select, press, or scroll. `select` chooses one entry of a list. In a multiple choice it adds that entry to those chosen, or takes it back when it is chosen already. `scroll` with a ref alone brings that control into view. With `deltaY` it moves the part of the page around that control by so many pixels, such as a long list, and without a ref the page. Typing and pasting fill a field anew. In rich text, such as the text of a mail, typing replaces all that is in the field, and `paste` puts something in where the cursor is. `paste` tells the page of a paste, which some pages wait for, such as those with a field for each digit of a code. A saved password is typed or pasted by its name, with `saved` in place of `text`.',
         riskClass: 'write',
         inputSchema: z.object({
           pageId: z.string().min(1),
-          ref: z.string().min(1),
+          ref: z.string().min(1).optional().describe('The ref of the control from browser_snapshot. Only scrolling the page works without one.'),
           action: z.enum(BROWSER_REF_ACTIONS),
           text: z.string().optional(),
           saved: savedName.optional(),
           value: z.string().optional(),
           key: z.string().optional(),
-          deltaY: z.number().int().optional(),
+          deltaY: z.number().int().optional().describe('For `scroll`: how many pixels down, or up when it is less than 0.'),
         }),
         ...wordsOf((i) => i as { pageId: string; saved?: string | undefined } & BrowserRefActionInput),
         execute: async (input, toolCtx) => {
           const p = input as { pageId: string; saved?: string | undefined } & BrowserRefActionInput;
           return step(toolCtx, { pageId: p.pageId, isRead: false }, async (ctrl) => {
             const res = await ctrl.actRef(p.pageId, { ...p, text: await ctrl.typed(p, toolCtx.signal) }, toolCtx.signal);
-            return { output: `Performed ${res.action} on ${res.ref}${describeActionReport(res)}` };
+            return { output: `Performed ${res.action}${res.ref === undefined ? '' : ` on ${res.ref}`}${describeActionReport(res)}` };
           });
         },
       });

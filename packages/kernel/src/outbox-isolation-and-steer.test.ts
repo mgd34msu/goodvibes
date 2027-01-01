@@ -85,7 +85,7 @@ describe('SessionEngine outbox ALS isolation and steer explicitOwnerTurn', () =>
     const sink = new EventSink(':memory:');
     const policy = new PolicyGate();
     const engine = new SessionEngine(sink, policy);
-    engine.configureOutboxWorker({ retryBaseMs: 0, retryMaxMs: 0 });
+    engine['outboxRetryBaseMs'] = 0;
 
     try {
       const project = engine.upsertProject({ name: 'Test', path: '/tmp/test-tool-retry' });

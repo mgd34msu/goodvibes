@@ -703,7 +703,7 @@ describe('mod-browser', () => {
       await mod.setup({
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const page = await ctrl.open('https://shop.example.test/checkout', 'sess-r3');
@@ -3790,7 +3790,7 @@ exec tail -f /dev/null
             tool.execute(tool.inputSchema.parse(i), { cwd: process.cwd(), workspaceRoot: process.cwd(), sessionId: 'sess-r19' }),
           );
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const page = await ctrl.open('https://shop.example.test/checkout', 'sess-r19');
@@ -4160,7 +4160,7 @@ exec tail -f /dev/null
             tool.execute(tool.inputSchema.parse(i), { cwd: process.cwd(), workspaceRoot: process.cwd(), sessionId: 'sess-r20-opener' }),
           );
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const page = await ctrl.open('https://shop.example.test/checkout', 'sess-r20-opener');
@@ -4332,7 +4332,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     const mod = createBrowserModule(ctrl);
     await mod.setup({
       registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
-      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
     });
 
     try {
@@ -4525,7 +4525,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     const mod = createBrowserModule(ctrl);
     await mod.setup({
       registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
-      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
     });
 
     try {
@@ -4662,7 +4662,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       registerRpc: (spec) => {
         riskClasses.set(spec.method, spec.riskClass);
       },
-      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
     });
     try {
       expect(riskClasses.get('browser.launch')).toBe('admin');
@@ -4916,7 +4916,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     await mod.setup({
       registerRpc: (spec) => { risks.set(spec.method, spec.riskClass); },
       registerTool: () => {},
-      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
     });
     expect(risks.get('browser.shutdown')).toBe('admin');
     expect(risks.get('browser.history.profiles')).toBe('admin');
@@ -4967,7 +4967,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       registerTool: (t) => {
         tools.set(t.name, { riskClass: t.riskClass, execute: (i, ctx) => t.execute(i, ctx) });
       },
-      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
     });
 
     const homeDir = process.env['HOME']!;
@@ -5151,7 +5151,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
             execute: (i, ctx) => t.execute(i, ctx),
           });
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       // Owner session A opens a page
@@ -5294,7 +5294,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
           risks.set(spec.method, spec.riskClass);
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       // P2-1: All 6 elevated interactive/PII browser RPCs MUST have riskClass === 'admin'
@@ -5430,7 +5430,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
           risks.set(spec.method, spec.riskClass);
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       // P1-1 (part 1): All page-access/control RPCs MUST be uniformly riskClass === 'admin'
@@ -5622,7 +5622,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       // P1-1: observeCheckoutSnapshot MUST NOT be exposed as a public RPC

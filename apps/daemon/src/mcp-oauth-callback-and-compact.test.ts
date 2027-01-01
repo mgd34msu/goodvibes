@@ -305,7 +305,9 @@ describe('MCP OAuth callback route (/api/mcp/oauth/callback) & context.autoCompa
       expect(compactedMsgs.some((m) => m.content.includes(`[Compaction Focus]: ${focusPrompt}`))).toBe(true);
 
       // Written after the summary
-      daemon.sink.appendMessage({ id: 'since', sessionId: sess.id, role: 'user', content: 'And one more thing', deliveryState: 'sent' });
+      daemon.sink.commit(daemon.sink.asNewestMessage({
+        id: 'since', sessionId: sess.id, role: 'user', content: 'And one more thing', deliveryState: 'sent', createdAt: Date.now(), updatedAt: Date.now(),
+      }));
 
       // Snapshot is listed and restores the full original 12-message transcript, and what was written since stays
       const snapsRes = await callRpc<{

@@ -155,7 +155,7 @@ describe('regressions', () => {
       customDrivers: [stubDriver],
     });
     daemonRef = daemon;
-    daemon.engine.configureOutboxWorker({ retryBaseMs: 20, retryMaxMs: 50 });
+    daemon.engine['outboxRetryBaseMs'] = 20;
 
     try {
       // Ensure ask mode so exec tool calls require approval (proving autonomous delegation path vs interactive block)
@@ -399,7 +399,7 @@ describe('regressions', () => {
       },
     });
     // Long backoff so the turn deterministically sits in pending outbox backoff while we invoke checkNow()
-    daemon.engine.configureOutboxWorker({ retryBaseMs: 60_000, retryMaxMs: 60_000 });
+    daemon.engine['outboxRetryBaseMs'] = 60_000;
 
     try {
       const projRes = await callRpc<{ id: string }>(daemon.url, daemon.token, 'project.upsert', {

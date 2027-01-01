@@ -606,6 +606,7 @@ export function createDaemonChannelBridge(deps: {
         assertNotEnding();
         if (msg.channelId.startsWith('plugin:')) throw err;
         if (opts?.mayGoElsewhere) return false;
+        // When that can't be stored either, the channel gives the message again.
         if (!fromOutside) {
           channelReplies.tellNotTaken({ channelId: msg.channelId, sender: safeSender }, `The message was not taken: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -839,7 +840,7 @@ export function createDaemonChannelBridge(deps: {
           { explicitOwnerTurn: !fromOutside, beganByItself: false, messageId, ...(attachments.length > 0 ? { attachments } : {}) },
         ));
       }
-      if (missing.length > 0 && !fromOutside) channelReplies.tellNotTaken(chat, missing.join('\n'));
+      if (missing.length > 0 && !fromOutside) channelReplies.tellMissing(chat, missing);
       return true;
     });
     // The session was closed meanwhile: the user's message goes into another one.

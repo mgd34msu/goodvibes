@@ -567,7 +567,7 @@ describe('mod-payments', () => {
     const mockCtx: ModuleContext = {
       registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
       registerTool: () => {},
-      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
     };
     await mod.setup(mockCtx);
 
@@ -710,7 +710,7 @@ describe('mod-payments', () => {
     const mockCtx: ModuleContext = {
       registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
       registerTool: () => {},
-      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
     };
     await mod.setup(mockCtx);
     const call = <T>(method: string, params: unknown): Promise<T> => rpcs.get(method)!(params) as Promise<T>;
@@ -909,7 +909,7 @@ describe('mod-payments', () => {
       const mockCtx: ModuleContext = {
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       };
       await mod.setup(mockCtx);
       const call = <T>(method: string, params: unknown): Promise<T> => rpcs.get(method)!(params) as Promise<T>;
@@ -941,7 +941,7 @@ describe('mod-payments', () => {
       await modDefault.setup({
         registerRpc: (spec) => { rpcsDefault.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
       await expect(rpcsDefault.get('payments.windows.approve')!({ windowId: wApprove.id })).rejects.toThrow(/untrusted transport/i);
       await modDefault.dispose?.();
@@ -1095,7 +1095,7 @@ describe('mod-payments', () => {
       await mod.setup({
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
       const call = <T>(method: string, params: unknown): Promise<T> => rpcs.get(method)!(params) as Promise<T>;
 
@@ -1171,7 +1171,7 @@ describe('mod-payments', () => {
       await mod.setup({
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
       const call = <T>(method: string, params: unknown): Promise<T> => rpcs.get(method)!(params) as Promise<T>;
 
@@ -1356,7 +1356,7 @@ describe('mod-payments', () => {
       const mockCtx: ModuleContext = {
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       };
       await mod.setup(mockCtx);
 
@@ -1557,7 +1557,7 @@ describe('mod-payments', () => {
     await mod.setup({
       registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
       registerTool: () => {},
-      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
     });
     const call = <T>(method: string, params: unknown): Promise<T> => rpcs.get(method)!(params) as Promise<T>;
 
@@ -1898,7 +1898,7 @@ describe('mod-payments', () => {
       await mod.setup({
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
       const call = <T>(m: string, p: unknown): Promise<T> => rpcs.get(m)!(p) as Promise<T>;
 
@@ -2009,7 +2009,7 @@ describe('mod-payments', () => {
       const mockCtx: ModuleContext = {
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       };
       await mod.setup(mockCtx);
       const call = async <T = unknown>(m: string, p?: unknown): Promise<T> => (await rpcs.get(m)!(p)) as T;
@@ -2883,7 +2883,7 @@ describe('mod-payments', () => {
       const mockCtx: ModuleContext = {
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       };
       await mod.setup(mockCtx);
       const call = <T>(method: string, params: unknown): Promise<T> => rpcs.get(method)!(params) as Promise<T>;
@@ -4857,7 +4857,7 @@ describe('mod-payments', () => {
       await mod.setup({
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
       const call = <T>(method: string, params: unknown): Promise<T> => rpcs.get(method)!(params) as Promise<T>;
 
@@ -5041,7 +5041,7 @@ describe('mod-payments', () => {
       await mod.setup({
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
       const call = <T>(method: string, params: unknown): Promise<T> => rpcs.get(method)!(params) as Promise<T>;
 
@@ -5457,7 +5457,7 @@ describe('mod-payments', () => {
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
       const call = <T>(method: string, params: unknown): Promise<T> => rpcs.get(method)!(params) as Promise<T>;
 
@@ -5693,7 +5693,7 @@ describe('mod-payments', () => {
           risks.set(spec.method, spec.riskClass);
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const call = async <T = unknown>(method: string, params: unknown): Promise<T> =>
@@ -6046,7 +6046,7 @@ describe('mod-payments', () => {
       await mod.setup({
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
       const call = <T>(method: string, params: unknown): Promise<T> => rpcs.get(method)!(params) as Promise<T>;
 
@@ -6190,7 +6190,7 @@ describe('mod-payments', () => {
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const prof = (await rpcs.get('payments.registerProfile')!({
@@ -6471,7 +6471,7 @@ describe('mod-payments', () => {
           rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const totals = { approvedTotal: '10.00', newTotal: '15.00', currency: 'USD' };
@@ -6524,7 +6524,7 @@ describe('mod-payments', () => {
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const prof = (await rpcs.get('payments.registerProfile')!({
@@ -6686,7 +6686,7 @@ describe('mod-payments', () => {
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const prof = (await rpcs.get('payments.registerProfile')!({
@@ -6943,7 +6943,7 @@ describe('mod-payments', () => {
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const prof = (await rpcs.get('payments.registerProfile')!({
@@ -7050,7 +7050,7 @@ describe('mod-payments', () => {
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const profA = (await rpcs.get('payments.registerProfile')!({
@@ -7316,7 +7316,7 @@ describe('mod-payments', () => {
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const prof = (await rpcs.get('payments.registerProfile')!({
@@ -7409,7 +7409,7 @@ describe('mod-payments', () => {
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
       const prof = (await rpcs.get('payments.registerProfile')!({
         label: 'Transport Priority Card',

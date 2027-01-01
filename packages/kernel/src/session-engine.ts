@@ -26,7 +26,6 @@ import {
   type ApprovalScope,
   type AttachmentRecord,
   type AutonomyLevel,
-  type CheckpointRecord,
   type Cost,
   type DescribeCall,
   type DriverId,
@@ -65,7 +64,7 @@ import {
   type RuleWarning,
   type TurnInputParty,
 } from '@goodvibes/policy';
-import { fitsPattern, isDiskFull, rest, withReason } from '@goodvibes/sandbox';
+import { fitsPattern, isStorageError, rest, withReason } from '@goodvibes/sandbox';
 import { readTurnContinuation, type CommitEntry, type CutOffTurn, type EventSink, type OutboxLine, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
 import { branchLeftOf } from './orphaned-branches.ts';
 import { copyContextEdits, copyTurns, keysOfTurns, withNewName, type Renamed } from './model-conversation.ts';
@@ -343,6 +342,8 @@ interface PendingApprovalFields {
 
 interface PendingApproval extends PendingApprovalFields {
   readonly resolve: (outcome: OwnerOutcome) => void;
+  /** Ends the wait when the reply is stopped. */
+  readonly attachAbort: () => void;
   readonly detachAbort: () => void;
 }
 
@@ -436,7 +437,7 @@ export class SessionEngine {
   private ownTurns?: OwnTurnOwner | undefined;
   private elsewhere?: TurnsElsewhere | undefined;
   private onBranchBegins?: ((sessionId: string) => void) | undefined;
-  private isSessionPaused?: ((sessionId: string) => boolean) | undefined;
+  private readonly isSessionPaused?: ((sessionId: string) => boolean) | undefined;
   private readonly mayBegin: SessionEngineOptions['mayBegin'];
   private isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
   private readonly keepFiles: NonNullable<SessionEngineOptions['keepFiles']>;
@@ -478,7 +479,7 @@ export class SessionEngine {
   /** Of the replies that began by themselves, and of what is no reply. A person waits for nothing. */
   private maxConcurrentEffects = 8;
   private outboxRetryBaseMs = 250;
-  private outboxRetryMaxMs = 15_000;
+  private readonly outboxRetryMaxMs = 15_000;
   private outboxRetryTimer: ReturnType<typeof setTimeout> | null = null;
   /** How many times in a row the database could not say what waits. */
   private failedDrains = 0;
@@ -498,11 +499,6 @@ export class SessionEngine {
     this.isUnanswered = options?.isUnanswered;
     this.bootDrainDeferred = options?.deferOutboxDrain === true;
     this.skipUnregisteredOutboxKinds = options?.skipUnregisteredOutboxKinds ?? this.bootDrainDeferred;
-  }
-
-  /** Dynamically wire or clear the predicate indicating whether a session is paused (e.g. via `fleet.pause`). */
-  setSessionPausedPredicate(fn: ((sessionId: string) => boolean) | undefined): void {
-    this.isSessionPaused = fn;
   }
 
   /** What a new session starts with for the model of its program, unless the one who makes it says so. */
@@ -566,22 +562,6 @@ export class SessionEngine {
   /** Dynamically wire or clear the predicate indicating whether a session is terminated (e.g. via `fleet.kill` / `fleet.interrupt` / `fleet.stop`). */
   setSessionTerminatedPredicate(fn: ((sessionId: string) => boolean) | undefined): void {
     this.isSessionTerminated = fn;
-  }
-
-  configureOutboxWorker(options: {
-    readonly maxConcurrentEffects?: number | undefined;
-    readonly retryBaseMs?: number | undefined;
-    readonly retryMaxMs?: number | undefined;
-  }): void {
-    if (options.maxConcurrentEffects !== undefined) {
-      this.maxConcurrentEffects = Math.max(1, Math.min(64, Math.floor(options.maxConcurrentEffects)));
-    }
-    if (options.retryBaseMs !== undefined) {
-      this.outboxRetryBaseMs = Math.max(0, Math.floor(options.retryBaseMs));
-    }
-    if (options.retryMaxMs !== undefined) {
-      this.outboxRetryMaxMs = Math.max(this.outboxRetryBaseMs, Math.floor(options.retryMaxMs));
-    }
   }
 
   getOutboxWorkerStats(): {
@@ -808,7 +788,6 @@ export class SessionEngine {
     readonly id?: string;
     readonly name: string;
     readonly path: string;
-    readonly defaultBranch?: string;
     /** It is the folder of the assistant, which is in no list. */
     readonly assistant?: true | undefined;
   }): ProjectRecord {
@@ -818,7 +797,6 @@ export class SessionEngine {
       id: existing?.id ?? input.id ?? randomUUID(),
       name: input.name,
       path: input.path,
-      ...(input.defaultBranch ? { defaultBranch: input.defaultBranch } : {}),
       ...(input.assistant ?? existing?.assistant ? { assistant: true } : {}),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
@@ -2119,63 +2097,37 @@ export class SessionEngine {
       && !(turnCompleted && this.pendingApprovals.get(card.id)?.outlivesTurn), reason);
   }
 
+  /** Nobody waits for the answer to this card any more, so it closes, as soon as that can be stored. */
+  private closeCard(approvalId: string, decisionReason: string): void {
+    const resolvedAt = Date.now();
+    void this.untilStored(() => {
+      const card = this.sink.getApproval(approvalId);
+      if (card?.status !== 'pending') return;
+      this.sink.commit([{ event: { type: 'approval.resolved', approval: { ...card, status: 'denied', decisionReason, resolvedAt } }, sessionId: card.sessionId }]);
+    });
+  }
+
   /** Nobody waits any more for the answers to these cards. */
   private endApprovals(isIts: (card: Pick<ApprovalRecord, 'id' | 'sessionId' | 'turnId'>) => boolean, reason: string): void {
-    const now = Date.now();
+    const ids = new Set<string>();
     for (const [approvalId, pending] of [...this.pendingApprovals.entries()]) {
-      const { sessionId } = pending;
-      if (!isIts({ id: approvalId, sessionId, turnId: pending.turnId })) continue;
+      if (!isIts({ id: approvalId, sessionId: pending.sessionId, turnId: pending.turnId })) continue;
+      ids.add(approvalId);
       this.pendingApprovals.delete(approvalId);
       pending.detachAbort();
-      if (!this.disposed && !this.sink.isClosed()) {
-        try {
-          const existing = this.sink.getApproval(approvalId);
-          if (existing && existing.status === 'pending') {
-            this.sink.commit([{
-              event: {
-                type: 'approval.resolved',
-                approval: {
-                  ...existing,
-                  status: 'denied',
-                  decisionReason: reason,
-                  resolvedAt: now,
-                },
-              },
-              sessionId,
-            }]);
-          }
-        } catch {
-          // ignore commit errors during teardown
-        }
-      }
       try {
         pending.resolve({ approved: false, scope: 'once' });
       } catch {
         // ignore resolver errors
       }
     }
-    if (!this.disposed && !this.sink.isClosed()) {
-      try {
-        for (const existing of this.sink.listApprovals(true)) {
-          const { sessionId } = existing;
-          if (!isIts(existing)) continue;
-          this.sink.commit([{
-            event: {
-              type: 'approval.resolved',
-              approval: {
-                ...existing,
-                status: 'denied',
-                decisionReason: reason,
-                resolvedAt: now,
-              },
-            },
-            sessionId,
-          }]);
-        }
-      } catch {
-        // ignore commit errors during teardown
-      }
+    if (this.disposed || this.sink.isClosed()) return;
+    try {
+      for (const card of this.sink.listApprovals(true)) if (isIts(card)) ids.add(card.id);
+    } catch {
+      // In a damaged database they may not be readable. The reply ends all the same, and the cards known here close.
     }
+    for (const id of ids) this.closeCard(id, reason);
   }
 
   private buildSessionFleetUpsertEvent(
@@ -2870,26 +2822,12 @@ export class SessionEngine {
         const onAbort = (): void => {
           if (!this.pendingApprovals.has(approval.id)) return;
           this.pendingApprovals.delete(approval.id);
-          try {
-            if (!this.disposed && !this.sink.isClosed() && this.sink.getApproval(approval.id)?.status === 'pending') {
-              this.sink.commit([{
-                event: {
-                  type: 'approval.resolved',
-                  approval: {
-                    ...approval,
-                    status: 'denied',
-                    decisionReason: STOPPED_BEFORE_ANSWER,
-                    resolvedAt: Date.now(),
-                  },
-                },
-                sessionId: approval.sessionId,
-              }]);
-            }
-          } catch {
-            // Ignore teardown/closed-sink commit errors so the waiting call always settles.
-          } finally {
-            resolve({ approved: false, scope: 'once' });
-          }
+          this.closeCard(approval.id, STOPPED_BEFORE_ANSWER);
+          resolve({ approved: false, scope: 'once' });
+        };
+        const attachAbort = (): void => {
+          if (signal?.aborted) onAbort();
+          else signal?.addEventListener('abort', onAbort, { once: true });
         };
         // Register pending approval BEFORE emitting `approval.requested` so synchronous EventSink subscribers
         // can resolve immediately without racing the promise listener.
@@ -2899,6 +2837,7 @@ export class SessionEngine {
             signal?.removeEventListener('abort', onAbort);
             resolve(val);
           },
+          attachAbort,
           detachAbort: () => {
             signal?.removeEventListener('abort', onAbort);
           },
@@ -2914,11 +2853,8 @@ export class SessionEngine {
         if (!this.pendingApprovals.has(approval.id)) {
           return;
         }
-        if (signal?.aborted) {
-          onAbort();
-          return;
-        }
-        signal?.addEventListener('abort', onAbort, { once: true });
+        attachAbort();
+        if (signal?.aborted) return;
         parkedEffectId = this.leavePlaceToWait(approval.sessionId, approval.turnId, 'answer');
       });
     } finally {
@@ -2955,18 +2891,14 @@ export class SessionEngine {
     const answers = effectiveApproved && existing.questions
       ? answeredQuestions(existing.questions, options?.answers ?? [])
       : undefined;
-    // Detach abort listener and remove from pendingApprovals BEFORE persisting policy rules or
-    // committing `approval.resolved` so a synchronous subscriber cancelling/deleting the session
-    // cannot re-entrantly fire `onAbort` and overwrite the resolved approval record.
-    if (pending) {
-      this.pendingApprovals.delete(approvalId);
-      pending.detachAbort();
-    }
     const effectiveScope: ApprovalScope = offered.includes(requestedScope) ? requestedScope : 'once';
-    if (pending?.keep && effectiveScope !== 'once') {
+    const ruleId = `rule_${randomUUID()}`;
+    const keepRule = (): void => {
+      if (!pending?.keep || effectiveScope === 'once') return;
       const { covers, listedAs, ...rule } = pending.keep;
       this.policy.remember({
         ...rule,
+        id: ruleId,
         covers: withUnseenNamed(listedAs ?? covers),
         scope: effectiveScope,
         sessionId: pending.sessionId,
@@ -2975,7 +2907,7 @@ export class SessionEngine {
         ...(options?.inAdvance ? { inAdvance: true } : {}),
         action: effectiveApproved ? 'allow' : 'deny',
       });
-    }
+    };
     const decisionReason = sessionClosed ? (options?.reason ?? sessionUnavailableReason) : options?.reason;
     const resolved: ApprovalRecord = {
       ...existing,
@@ -2984,7 +2916,22 @@ export class SessionEngine {
       ...(decisionReason ? { decisionReason } : {}),
       resolvedAt: Date.now(),
     };
-    this.sink.commit([{ event: { type: 'approval.resolved', approval: resolved }, sessionId: existing.sessionId }]);
+    // Nobody waits for the answer while it is stored: what hears of it then may stop the reply, and that is no second answer.
+    if (pending) {
+      this.pendingApprovals.delete(approvalId);
+      pending.detachAbort();
+    }
+    try {
+      this.sink.commit([{ event: { type: 'approval.resolved', approval: resolved }, sessionId: existing.sessionId }], [], keepRule);
+    } catch (err) {
+      // The card stays open for the next answer, or for a stop.
+      try { this.policy.revokeRule(ruleId); } catch { /* it isn't stored either */ }
+      if (pending && !this.disposed && !this.sink.isClosed()) {
+        this.pendingApprovals.set(approvalId, pending);
+        pending.attachAbort();
+      }
+      throw err;
+    }
     // An answer that was there before the card says nothing about this call.
     if (pending?.keep && !options?.inAdvance) {
       try {
@@ -3121,18 +3068,6 @@ export class SessionEngine {
     this.addNote({ sessionId: this.userSessionOf(sessionId), id: ruleNoteId(isForChat ? 'chat' : turnId, id), text, tone: 'plain' });
   }
 
-  recordCheckpoint(checkpoint: CheckpointRecord): void {
-    this.sink.commit([{ event: { type: 'checkpoint.created', checkpoint }, sessionId: checkpoint.sessionId }]);
-  }
-
-  upsertFleetNode(node: FleetNodeRecord): void {
-    this.sink.commit([{ event: { type: 'fleet.upserted', node }, sessionId: node.sessionId }]);
-  }
-
-  removeFleetNode(nodeId: string): void {
-    this.sink.commit([{ event: { type: 'fleet.removed', nodeId } }]);
-  }
-
   // -------------------------------------------------------------------------
   // Outbox EffectWorker (extensible handlers + bounded concurrency + backoff + DLQ)
   // -------------------------------------------------------------------------
@@ -3176,11 +3111,6 @@ export class SessionEngine {
     if (!normalized) return false;
     if (normalized === 'run_turn') return Boolean(this.turnExecutor);
     return this.outboxHandlers.has(normalized);
-  }
-
-  /** Return true while startup outbox draining is still held by `deferOutboxDrain`. */
-  isOutboxDrainDeferred(): boolean {
-    return this.bootDrainDeferred;
   }
 
   /**
@@ -3287,9 +3217,7 @@ export class SessionEngine {
   }
 
   private computeOutboxBackoffMs(attempts: number): number {
-    if (this.outboxRetryBaseMs === 0) return 0;
-    const raw = this.outboxRetryBaseMs * (2 ** Math.max(0, attempts - 1));
-    return Math.min(this.outboxRetryMaxMs, raw);
+    return Math.min(this.outboxRetryMaxMs, this.outboxRetryBaseMs * (2 ** Math.max(0, attempts - 1)));
   }
 
   async drainOutbox(): Promise<void> {
@@ -3624,12 +3552,6 @@ export class SessionEngine {
       }
     }
   }
-}
-
-/** Nothing can be written or read at the moment, and the same can go through later. What SQLite refuses for good is none of these. */
-function isStorageError(error: unknown): boolean {
-  const code = String((error as { readonly code?: unknown } | null | undefined)?.code);
-  return isDiskFull(error) || /^SQLITE_(?!CONSTRAINT|ERROR|MISMATCH|MISUSE|RANGE|SCHEMA|TOOBIG)/.test(code);
 }
 
 /** Something else writes at the moment, and is soon done. */

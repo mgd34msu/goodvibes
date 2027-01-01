@@ -75,7 +75,7 @@ export { canCloneIn, cloneFile } from './clone-file.ts';
 export { exchangePaths } from './atomic-path-swap.ts';
 export { writeOut } from './sync-file-range.ts';
 export { syncTree } from './sync-tree.ts';
-export { freeSpaceIn, freeText, isDiskFull, liesInMemory, openUnseen, roomAndWhy, sizeText, waitsForRoom, whyDiskFull, whyNoRoom, withReason } from './free-space.ts';
+export { canBeStoredLater, freeSpaceIn, freeText, isDiskFull, isStorageError, liesInMemory, openUnseen, roomAndWhy, sizeText, waitsForRoom, whyDiskFull, whyNoRoom, withReason } from './free-space.ts';
 export { runStatements } from './sql-statements.ts';
 export {
   fillMessageIndex,
@@ -307,6 +307,7 @@ export {
   type SpawnSandboxPolicy,
   type StopChildOptions,
 } from './spawn.ts';
+export { NEXT_TRY_MS, regularJob, RepeatedTrouble, StoreWhenPossible } from './regular-jobs.ts';
 export { byProgram, endToldPrograms, programName, waitingFor, type SayWaiting } from './shutdown-wait.ts';
 export { withinLimit } from './abortable-wait.ts';
 export {

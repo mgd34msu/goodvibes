@@ -462,6 +462,8 @@ export interface ManagedPolicySummary {
   readonly organization: string;
   readonly supportUrl?: string | undefined;
   readonly limits?: ManagedPolicy['limits'] | undefined;
+  /** For the user: which of its locks do nothing, and why. */
+  readonly withoutEffect?: string | undefined;
 }
 
 export interface DaemonLiveServices {

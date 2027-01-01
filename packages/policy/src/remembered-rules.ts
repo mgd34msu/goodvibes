@@ -602,12 +602,8 @@ export function matchRulesFromList<
     if (wholeFolders === undefined) {
       const cwds = precomputed?.candidateCwds ?? resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput).dirs;
       const commands = [...(req.command ? [req.command] : []), ...extractCommandCandidatesFromRawInput(req.rawInput, req.command)].filter((c) => c.trim());
-      const deleted = [
-        ...(precomputed?.deletes ?? []),
-        ...(req.riskClass === 'delete' ? expandTargetPathsWithRealpath(req.workspaceRoot, req.targetPaths, inputWithPaths(req)) : []),
-      ];
       wholeFolders = [
-        ...deleted.filter((path) => isAbsolute(path)).map((path) => ({ path, leftOut: [] })),
+        ...(precomputed?.deletes ?? []).filter((path) => isAbsolute(path)).map((path) => ({ path, leftOut: [] })),
         ...movedByInput(req.rawInput, cwds[0] ?? req.workspaceRoot),
         ...wholeFoldersIn(commands, cwds, rules.filter(({ action }) => action === 'deny').flatMap(pathsOfRule)),
       ];

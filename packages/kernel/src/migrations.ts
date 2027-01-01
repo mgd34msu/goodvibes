@@ -1285,6 +1285,14 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       ensureColumn(db, 'codemode_runs', 'code', 'TEXT');
     },
   },
+  {
+    version: 39,
+    name: 'core_v4_projects_without_branch',
+    checksumSource: '-- dropped:projects(default_branch)',
+    up(db) {
+      db.exec('ALTER TABLE projects DROP COLUMN default_branch');
+    },
+  },
 ];
 
 /**

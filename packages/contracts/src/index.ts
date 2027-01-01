@@ -207,7 +207,6 @@ export type ProgramActivity = z.infer<typeof ProgramActivitySchema>;
 
 export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('project.upserted'), project: ProjectRecordSchema }),
-  z.object({ type: z.literal('project.deleted'), projectId: z.string() }),
   /**
    * `agent` when a reply of the parent session started it; forks and branches have a parent too. `isAside` when it stands
    * in no reply there: the assistant looks at something by itself.
@@ -579,7 +578,6 @@ export type EventDomain = z.infer<typeof EventDomainSchema>;
 export function getEventDomain(event: SessionEvent): EventDomain {
   switch (event.type) {
     case 'project.upserted':
-    case 'project.deleted':
     case 'contract.updated':
     case 'channels.updated':
     case 'purchases.updated':

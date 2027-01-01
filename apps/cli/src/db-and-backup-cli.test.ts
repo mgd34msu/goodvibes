@@ -80,7 +80,7 @@ describe('CLI db salvage, backup export/import/transfer, doctor dbDiagnostics, r
       sessionId: 'sess_salvage_1',
       replayClass: 'process_bound',
     });
-    const epochBefore = sink.getRuntimeEpoch();
+    const epochBefore = sink.getDiagnostics().runtimeEpoch;
     sink.close();
 
     // 1. Offline salvage via top-level `runCli(['db', 'salvage', ...])`

@@ -141,9 +141,12 @@ describe('Section 10 kernel durability, outbox fencing, attachments, tree forks 
     try {
       const engine = new SessionEngine(sink);
       const session = engine.createSession({ projectId: engine.upsertProject({ name: 'p', path: dir }).id, title: 't' });
-      sink.appendMessage({ id: 'before', sessionId: session.id, role: 'user', content: 'one', deliveryState: 'sent' });
+      const write = (id: string): void => {
+        sink.commit(sink.asNewestMessage({ id, sessionId: session.id, role: 'user', content: 'text', deliveryState: 'sent', createdAt: 1, updatedAt: 1 }));
+      };
+      write('before');
       await thread.tornTexts();
-      sink.appendMessage({ id: 'since', sessionId: session.id, role: 'user', content: 'two', deliveryState: 'sent' });
+      write('since');
       expect(await thread.quickCheck()).toBe('ok');
       engine.dispose();
     } finally {
@@ -159,7 +162,7 @@ describe('Section 10 kernel durability, outbox fencing, attachments, tree forks 
     try {
       // Boot 1 (epoch 1): claim both a replay_safe effect and two process_bound effects (one custom, one run_turn), then simulate crash
       const sink1 = new EventSink(dbPath);
-      expect(sink1.getRuntimeEpoch()).toBe(1);
+      expect(sink1.getDiagnostics().runtimeEpoch).toBe(1);
       const engine1 = new SessionEngine(sink1);
       const proj = engine1.upsertProject({ name: 'epoch-proj', path: dir });
       const sess = engine1.createSession({ projectId: proj.id, title: 'Crash Session' });
@@ -195,7 +198,7 @@ describe('Section 10 kernel durability, outbox fencing, attachments, tree forks 
 
       // Boot 2 (epoch 2): recoverInterruptedWork requeues replay_safe and fences process_bound to unknown
       const sink2 = new EventSink(dbPath);
-      expect(sink2.getRuntimeEpoch()).toBe(2);
+      expect(sink2.getDiagnostics().runtimeEpoch).toBe(2);
       const engine2 = new SessionEngine(sink2);
       try {
         const recovery = sink2.recoverInterruptedWork();
@@ -249,7 +252,7 @@ describe('Section 10 kernel durability, outbox fencing, attachments, tree forks 
       // Boot 3 (epoch 3): verify epoch keeps incrementing
       const sink3 = new EventSink(dbPath);
       try {
-        expect(sink3.getRuntimeEpoch()).toBe(3);
+        expect(sink3.getDiagnostics().runtimeEpoch).toBe(3);
       } finally {
         sink3.close();
       }
@@ -262,7 +265,7 @@ describe('Section 10 kernel durability, outbox fencing, attachments, tree forks 
     const sink = new EventSink(':memory:');
     const engine = new SessionEngine(sink);
     try {
-      engine.configureOutboxWorker({ maxConcurrentEffects: 4, retryBaseMs: 0, retryMaxMs: 0 });
+      engine['outboxRetryBaseMs'] = 0;
       const proj = engine.upsertProject({ name: 'ext-outbox', path: '/tmp/ext-outbox' });
       const sess = engine.createSession({ projectId: proj.id, title: 'Outbox Session' });
 

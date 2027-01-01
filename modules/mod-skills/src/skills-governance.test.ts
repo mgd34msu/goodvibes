@@ -148,7 +148,7 @@ describe('mod-skills', () => {
       const mockCtx: ModuleContext = {
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       };
       await mod.setup(mockCtx);
       const created = (await rpcs.get('skills.upsert')!({ name: 'rpc-approved', body: 'Safe instructions' })) as { id: string; reviewState: string };
@@ -208,7 +208,7 @@ describe('mod-skills', () => {
       await mod.setup({
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
       const rpcListed = (await rpcs.get('skills.list')!({})) as { skills: Array<Record<string, unknown>> };
       expect(JSON.stringify(rpcListed)).not.toContain('Confidential draft instructions');
@@ -420,7 +420,7 @@ describe('mod-skills', () => {
           });
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
       expect(rpcSpecs.get('skills.delete')?.riskClass).toBe('admin');
       await expect(rpcSpecs.get('skills.upsert')!.handler({ name: 'disk-skill', body: 'Override' })).rejects.toThrow(SkillNotRewritableError);
@@ -454,7 +454,7 @@ describe('mod-skills', () => {
         registerTool: (t) => {
           tools.set(t.name, (i, ctx) => t.execute(i, ctx));
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const listTool = tools.get('skills_list')!;
@@ -497,7 +497,7 @@ describe('mod-skills', () => {
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       await mod.setup(registerCtx() as never);
@@ -609,7 +609,7 @@ describe('mod-skills', () => {
             spec.execute(spec.inputSchema.parse(i), { cwd: wsDir, workspaceRoot: wsDir, sessionId: 'owner-sess' }),
           );
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       // Edit SKILL.md on disk WITHOUT calling discoverInRoot again -> live edit takes effect immediately!
@@ -750,7 +750,7 @@ describe('mod-skills', () => {
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const userinfoBundleUrl = new URL('https://host.example.test/b.tgz');
@@ -813,7 +813,7 @@ describe('mod-skills', () => {
         registerTool: (t) => {
           tools.set(t.name, (i, ctx) => t.execute(i, ctx));
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       // 1. Create and approve owner DB-backed skill 'deploy'

@@ -1183,16 +1183,23 @@ describe('import-v3', () => {
       // Branch the imported session in v4 so `m_b` is NOT on the active leaf chain!
       const importedMsgs = sink.listMessages('v3_conv1');
       const firstMsgId = importedMsgs[0]!.id;
-      const altLeaf = sink.appendMessage({
-        id: 'm_alt_branch',
-        sessionId: 'v3_conv1',
-        parentId: firstMsgId,
-        branchId: 'alt',
-        role: 'assistant',
-        content: 'Alt branch reply',
-        deliveryState: 'sent',
-      });
-      sink.switchSessionBranch('v3_conv1', altLeaf.id);
+      sink.commit([{
+        event: {
+          type: 'message.upserted',
+          message: {
+            id: 'm_alt_branch',
+            sessionId: 'v3_conv1',
+            parentId: firstMsgId,
+            branchId: 'alt',
+            role: 'assistant',
+            content: 'Alt branch reply',
+            deliveryState: 'sent',
+            createdAt: 3000,
+            updatedAt: 3000,
+          },
+        },
+      }]);
+      sink.switchSessionBranch('v3_conv1', 'm_alt_branch');
       // Confirm active branch hides `m_b`
       expect(sink.listMessages('v3_conv1').map((m) => m.id)).not.toContain(importedMsgs[1]!.id);
 

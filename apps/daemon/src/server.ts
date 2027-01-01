@@ -55,6 +55,7 @@ import {
   ExposureTracker,
   isDriverAllowedByManagedPolicy,
   loadManagedPolicy,
+  locksWithoutEffect,
   notInManagedPolicy,
   pluginsAllowedByManagedPolicy,
   parseManagedPolicyObject,
@@ -310,6 +311,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       : options.managedPolicyPath !== undefined
         ? loadManagedPolicy({ policyPath: options.managedPolicyPath })
         : loadManagedPolicy();
+  const withoutEffect = managedPolicy ? locksWithoutEffect(managedPolicy) : undefined;
+  if (withoutEffect !== undefined) console.warn(`[goodvibes-daemon] ${withoutEffect}`);
   const allowThirdPartyPlugins = managedPolicy?.limits?.allowThirdPartyPlugins !== false;
   if (managedPolicy?.limits?.allowRemoteAccess === false && !isLoopbackHostName(host)) {
     throw new Error(`${notInManagedPolicy(managedPolicy, 'remote access')} GoodVibes can't listen on "${host}" here, only on an address of the computer itself, such as 127.0.0.1.`);
@@ -330,6 +333,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       organization: managedPolicy.organization,
       ...(managedPolicy.supportUrl !== undefined ? { supportUrl: managedPolicy.supportUrl } : {}),
       ...(managedPolicy.limits !== undefined ? { limits: managedPolicy.limits } : {}),
+      ...(withoutEffect !== undefined ? { withoutEffect } : {}),
     };
   };
 

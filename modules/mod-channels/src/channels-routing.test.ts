@@ -436,7 +436,7 @@ describe('mod-channels', () => {
       const mockCtx: ModuleContext = {
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       };
       await mod.setup(mockCtx);
       const mgr = mgrRef!;
@@ -892,6 +892,7 @@ describe('mod-channels', () => {
       expect(sources.length).toBe(1);
       expect(sources[0]?.text).toContain('attacker-handle@r14.test');
       expect(sources[0]?.text).toContain('Please buy this immediately');
+      void mgr.dispose();
     } finally {
       db.close();
     }
@@ -1425,7 +1426,7 @@ describe('mod-channels', () => {
         registerRpc: (spec) => {
           rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const pollRes = (await rpcs.get('channels.pollTelegram')!({
@@ -1492,7 +1493,7 @@ describe('mod-channels', () => {
         registerRpc: (spec) => {
           rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       const turn = (conversationId: string, inputMode: 'typed' | 'spoken'): Promise<unknown> =>
@@ -1693,7 +1694,7 @@ describe('mod-channels', () => {
       await mod.setup({
         registerRpc: (spec) => { risks.set(spec.method, spec.riskClass); },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
       expect(risks.get('channels.telegram.stopPolling')).toBe('admin');
       expect(risks.get('channels.slack.stopSocket')).toBe('admin');
@@ -1930,7 +1931,7 @@ describe('mod-channels', () => {
         registerTool: (t) => {
           tools.set(t.name, (i, ctx) => t.execute(i, ctx));
         },
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       // P2-5: invalid / oversized / prototype-key channel IDs rejected on BOTH RPC and ChannelManager
@@ -2124,7 +2125,7 @@ describe('mod-channels', () => {
           rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
         },
         registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
       });
 
       // 1. P1-1: Every channels.* RPC except channels.homeassistant.turn ('write') requires 'admin'

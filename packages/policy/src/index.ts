@@ -114,6 +114,7 @@ export {
   isDriverAllowedByManagedPolicy,
   loadManagedPolicy,
   loadManagedPolicyWithSource,
+  locksWithoutEffect,
   notInManagedPolicy,
   pluginsAllowedByManagedPolicy,
   parseManagedPolicyObject,

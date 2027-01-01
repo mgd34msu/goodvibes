@@ -134,15 +134,6 @@ describe('OS-native ManagedPolicy loader & fail-closed validation', () => {
       );
       expect(() => loadManagedPolicy({ policyPath: unknownLimitPath })).toThrow(ManagedPolicyError);
 
-      // A lock that nothing would hold to makes the file invalid
-      const unknownLockPath = join(dir, 'unknown-lock.json');
-      writeFileSync(
-        unknownLockPath,
-        JSON.stringify({ schemaVersion: 1, organization: 'Acme Corp', lockedSettings: { 'safety.sandbox': true } }),
-        'utf8',
-      );
-      expect(() => loadManagedPolicy({ policyPath: unknownLockPath })).toThrow('"safety.sandbox" can\'t be locked');
-
       // Unsupported future schemaVersion MUST fail closed
       const v2Path = join(dir, 'v2.json');
       writeFileSync(v2Path, JSON.stringify({ schemaVersion: 2, organization: 'Acme Corp' }), 'utf8');

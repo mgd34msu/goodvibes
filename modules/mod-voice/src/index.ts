@@ -141,7 +141,9 @@ const STT_PROVIDERS = ['local-whisper', 'deepgram', 'google', 'azure', 'openai']
 const REQUEST_CHARS = 1_600;
 const MAX_CONCURRENT_CAPTURES = 4;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
-const SAFE_VOICE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:@ -]{0,127}$/;
+/** A server may call its voices as it likes: "Jürgen", "Mike (US)", "clones/anna". */
+const VOICE_NAME_RE = /^\P{Cc}+$/u;
+const NO_VOICE_NAME = 'This is not the name of a voice';
 /**
  * External secret references: any non-http(s) URI scheme (`op://`, `vault://`, `aws-sm://`,
  * `secret://`, `goodvibes://`, etc.) or `env:` / `file:` secret refs.
@@ -732,12 +734,7 @@ export class VoiceService {
     const opSignal = input.signal
       ? AbortSignal.any([this.disposeController.signal, input.signal])
       : this.disposeController.signal;
-    if (input.voice !== undefined) {
-      const trimmedVoice = input.voice.trim();
-      if (!trimmedVoice || trimmedVoice.length > 128 || !SAFE_VOICE_NAME_RE.test(trimmedVoice)) {
-        throw new Error('This is not the name of a voice');
-      }
-    }
+    if (input.voice !== undefined && !VOICE_NAME_RE.test(input.voice.trim())) throw new Error(NO_VOICE_NAME);
 
     // Whoever names a service wants to hear that one, or why it can't be heard
     const isExact = input.chosen === undefined && input.provider !== undefined && input.provider !== 'auto';
@@ -1521,7 +1518,7 @@ export function createVoiceModule(
         inputSchema: z.object({ provider: reader }),
         handler: async (p, call): Promise<SpeechVoices> => {
           const { voices, areAll } = await getService().listVoices(p.provider, call?.signal);
-          return { voices: voices.filter(({ voice }) => SAFE_VOICE_NAME_RE.test(voice)), areAll };
+          return { voices: voices.filter(({ voice }) => VOICE_NAME_RE.test(voice)), areAll };
         },
       });
       ctx.registerRpc({
@@ -1530,7 +1527,7 @@ export function createVoiceModule(
         description: 'Read a text aloud. Without a provider the service, model and voice of the chat (sessionId) or of the voice settings do it, and another one when that one can\'t.',
         inputSchema: z.object({
           text: z.string().trim().min(1).max(4096),
-          voice: z.string().trim().min(1).max(128).regex(SAFE_VOICE_NAME_RE, 'Invalid voice identifier').optional(),
+          voice: z.string().trim().regex(VOICE_NAME_RE, NO_VOICE_NAME).optional(),
           provider: readerOrAny.optional(),
           model: z.string().trim().min(1).max(256).optional(),
           sessionId: z.string().min(1).optional(),
@@ -1649,7 +1646,7 @@ export function createVoiceModule(
         description: 'Start a streaming spoken-turn TTS session. Without a provider the service, model and voice of the chat (chatId) or of the voice settings read, and the answer says how fast that is to be played.',
         inputSchema: z.object({
           chatId: z.string().min(1).optional(),
-          voice: z.string().trim().min(1).max(128).regex(SAFE_VOICE_NAME_RE, 'Invalid voice identifier').optional(),
+          voice: z.string().trim().regex(VOICE_NAME_RE, NO_VOICE_NAME).optional(),
           provider: readerOrAny.optional(),
           language: z.string().trim().max(64).optional(),
         }).optional(),

@@ -370,7 +370,7 @@ class RemoteScreen extends PagesScreen<Page> {
   private passkeysView(): View {
     return {
       title: 'Passkeys',
-      lines: [{ text: PASSKEY_WORDS.about }, { text: 'You make a new one in the web app, under Places, Remote Access.' }],
+      lines: [{ text: PASSKEY_WORDS.about }, { text: 'You make a new one, and choose when it is asked for, in the web app under Places, Remote Access.' }],
       rows: (this.passkeys ?? []).map((passkey) => ({
         id: `passkey:${passkey.credentialId}`,
         label: `Remove "${passkey.label}"`,

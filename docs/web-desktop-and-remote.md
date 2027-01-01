@@ -169,7 +169,7 @@ The **desktop app** has a list of its own under **Hosts** in its settings, where
   - Where an answer needs your passkey, the device shows what would be sent, with **Send** and **Don't send**.
   - **Stop it** takes a device back: there, under **Places → Phone** on another device, or in the terminal app under **Remote Access**. Removing a paired device does the same.
 - **Passkeys**: **Places → Remote Access** makes and removes them, and says when GoodVibes asks for one before something is changed from another device (setting `remote.stepUpScope`):
-  - `off`: never.
+  - `off`: never. So it is at first, also once you have made a passkey.
   - `relay`: when the device is connected through the relay.
   - `all-remote`: from every other device, however it is connected.
   - A paired device can make one of its own within half an hour after it was paired, and later when you choose **Let it make a passkey** beside it, under **Remote Access** on the computer GoodVibes runs on. A device without full rights has its passkeys under **Places → Phone**.

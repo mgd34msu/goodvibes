@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { harnessSearchPath } from '@goodvibes/driver-core';
 import { HomeLockBusyError, HomeLockUnavailableError } from '@goodvibes/kernel';
 import { endProgram, endSignals } from '@goodvibes/sandbox';
@@ -27,7 +27,8 @@ export interface ResolveDaemonWebDistDirOptions {
  * 1. `GOODVIBES_WEB_DIST_DIR`
  * 2. `<dirname(process.execPath)>/web-dist`
  * 3. `<dirname(process.execPath)>/../web-dist`
- * 4. Repo checkout `../../web/dist` relative to `apps/daemon/src`
+ * 4. Where the packages of the desktop app have it: `../lib/GoodVibes/web-dist` in the .deb and the AppImage, `../Resources/web-dist` in the app on a Mac
+ * 5. Repo checkout `../../web/dist` relative to `apps/daemon/src`
  */
 export function resolveDaemonWebDistDir(opts?: ResolveDaemonWebDistDirOptions): string | undefined {
   const env = opts?.env ?? process.env;
@@ -44,6 +45,8 @@ export function resolveDaemonWebDistDir(opts?: ResolveDaemonWebDistDirOptions): 
     const execDir = dirname(resolve(execPath));
     candidates.push(resolve(execDir, 'web-dist'));
     candidates.push(resolve(execDir, '..', 'web-dist'));
+    candidates.push(resolve(execDir, '..', 'lib', 'GoodVibes', 'web-dist'));
+    candidates.push(resolve(execDir, '..', 'Resources', 'web-dist'));
   }
   candidates.push(resolve(moduleDir, '../../web/dist'));
 
@@ -63,13 +66,21 @@ export function formatDaemonStartupLines(input: {
   readonly localUrl: string;
   readonly wsUrl: string;
   readonly webDistDir?: string | undefined;
+  readonly signsInByItself: boolean;
+  readonly dataDir: string;
 }): readonly string[] {
   const lines = [`GoodVibes runs at ${input.url} (${input.wsUrl})`];
   if (input.webDistDir) {
-    lines.push(`The web app: ${input.localUrl}. In a browser on this computer you are signed in; another device connects with a code: goodvibes pair`);
+    lines.push(`The web app: ${input.localUrl}. ${input.signsInByItself
+      ? 'In a browser on this computer you are signed in; another device connects with a code: goodvibes pair'
+      : howToSignIn(input.dataDir)}`);
   }
   return lines;
 }
+
+/** For an address at which nobody is signed in by itself. */
+export const howToSignIn = (dataDir: string): string =>
+  `Every browser connects with a code, on this computer too: goodvibes pair. Or enter the token that stands in ${join(dataDir, 'daemon.json')} there.`;
 
 /**
  * launchd, systemd and the desktop app start the service with a short search path, on which the commands of the agent
@@ -156,7 +167,8 @@ export async function runDaemonCli(start: ServiceStart | undefined): Promise<voi
     endProgram(0);
   }
 
-  for (const line of formatDaemonStartupLines({ url: daemon.url, localUrl: daemon.localUrl, wsUrl: daemon.wsUrl, webDistDir })) {
+  const { url, localUrl, wsUrl, signsInByItself, dataDir } = daemon;
+  for (const line of formatDaemonStartupLines({ url, localUrl, wsUrl, webDistDir, signsInByItself, dataDir })) {
     console.log(line);
   }
 

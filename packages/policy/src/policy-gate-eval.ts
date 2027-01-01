@@ -1569,6 +1569,7 @@ async function decideByRules(
           expandedTargetPaths,
           req.summary,
           req.rawInput ?? null,
+          req.actsOn?.about ?? null,
           noticed?.concern ?? null,
           decidesAlone ? req.conversation?.().userRequest.at(-1) ?? '' : null,
         ]);

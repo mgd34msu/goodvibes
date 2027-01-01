@@ -55,6 +55,8 @@ export class OpenedTabs {
 /** What an action brought up besides its own effect: new tabs, and a box that waits for an answer. */
 export interface ActionReport extends OpenedTabsReport {
   readonly box?: PageBox | undefined;
+  /** What else there is to say of the page, as sentences. */
+  readonly notes?: readonly string[] | undefined;
 }
 
 /** The same in words for the agent, or an empty text when there is nothing to report. */
@@ -62,6 +64,7 @@ export function describeActionReport(report: ActionReport): string {
   return [
     ...(report.newPages ?? []).map((page) => `\nA new tab was opened. Page ID: ${page.pageId}, title: ${page.title}, URL: ${page.url}`),
     ...(report.failedTabs ?? []).map((url) => `\nA new tab was opened, but its page could not be loaded: ${url}`),
+    ...(report.notes ?? []).map((note) => `\n${note}`),
     ...(report.box ? [`\n${describePageBox(report.box)}`] : []),
   ].join('');
 }

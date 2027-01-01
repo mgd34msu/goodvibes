@@ -86,8 +86,6 @@ export function createDaemonBootTimer(
 export const CONTROL_PLANE_RPC_BUDGET_MS: Readonly<Record<string, number>> = {
   'shell.snapshot': 100,
   'session.detail': 100,
-  'session.list': 100,
-  'project.list': 100,
   'fleet.status': 100,
   'approval.resolve': 50,
   'autonomy.set': 50,

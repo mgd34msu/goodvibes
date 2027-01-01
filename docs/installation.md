@@ -81,6 +81,14 @@ An older version can't read data that a newer one has used. GoodVibes leaves the
 
   Where that can't be done, for example because the folder belongs to the system or nothing can ask for the password, GoodVibes downloads and checks the new version and shows the command that installs it. When there is another installation beside the desktop app and that one runs, both stand there with their versions, and each is updated by itself. Up to version 4.4.0 the desktop app can't do this: [download the new one](web-desktop-and-remote.md#packaged-desktop-install-images) once.
 
+GoodVibes installs an update when you ask for it. It can also do so by itself once you have told it where to look:
+
+```sh
+goodvibes config set update.releasesUrl https://api.github.com/repos/mgd34msu/goodvibes/releases/latest
+```
+
+It then looks every hour and installs a new version as soon as nothing runs. That works for a release and for the desktop app, but not for a Git checkout, and not where your system asks for your password, as for the `.deb`. An address of your own can stand there too, if it answers as GitHub does; **Update** then also looks there. `goodvibes config set update.releasesUrl null` switches it off again.
+
 ---
 
 ## First-Time Launch & Onboarding
@@ -127,7 +135,7 @@ goodvibes service uninstall  # Remove the user service
 
 On Linux the unit is written to the folder your systemd reads: `~/.config/systemd/user`, or `systemd/user` in your `XDG_CONFIG_HOME`. If there is one already, `install` changes only the program, the data folder when you name one with `GOODVIBES_HOME`, and the lines GoodVibes needs. What you have written into it stays, and `install` names it. The same holds for the plist on macOS.
 
-A data folder has one GoodVibes at a time, and a command or the desktop app may have started one before the service. `install` and `start` then have the service take over: they wait until the running replies are finished, end the other one and start the service. When GoodVibes runs in an open terminal window, the service starts as soon as you close that window. `stop` and `restart` reach whichever GoodVibes runs for the data folder, and don't wait for running replies. `status` says which one runs, and ends with 0 when one does and with 3 otherwise.
+A data folder has one GoodVibes at a time, and a command or the desktop app may have started one before the service. `install` and `start` then have the service take over: they wait until the running replies are finished, end the other one and start the service. When GoodVibes runs in an open terminal window, the service starts as soon as you close that window. `stop` and `restart` reach whichever GoodVibes runs for the data folder, and don't wait for running replies. `status` says which one runs, and ends with 0 when one does and with 3 otherwise. `uninstall` ends the service and removes its entry. When it can't end it, as without a connection to systemd after `su`, it says what still runs and how to end that, and ends with 1.
 
 Before it ends, GoodVibes stores everything and ends the commands, shells and servers it has started. One that still works then, like a database that writes what it has in memory, gets up to 90 seconds for it. One that does nothing for 5 seconds is ended by force. A program that hangs in the system, for example on a network folder that doesn't answer, can't be ended: it is left behind and does not keep the service from stopping or starting again. `stop`, `restart` and `refresh` say what they wait for when it takes longer than a moment. After a crash, most of what ran in a sandbox has ended with GoodVibes at once. What is left gets the same time before systemd starts GoodVibes again.
 
@@ -188,6 +196,10 @@ goodvibes doctor explain "rm -rf build"
 goodvibes doctor --strict
 ```
 
+When something in GoodVibes goes wrong that it wasn't ready for, it goes on: your other chats, agents and terminals don't notice. What it was doing at that moment may not be done. Each such error stands under **Settings → Diagnostics → Unexpected errors** in the web and desktop app, under **Diagnostics** in the menu of the terminal app, and in `goodvibes doctor`, with how often it came and when, and in the log. The same error many times is one entry. The list is kept over a restart, and an update empties it. GoodVibes only ends when something goes wrong while it starts, or when it can't open its database any more.
+
+On a full disk, a reply that can't be stored ends with a message that says so. What it did until then is kept and stored as soon as there is room, and your next message goes on from there.
+
 ---
 
 ## Uninstalling
@@ -206,7 +218,7 @@ For a Git checkout, in its folder:
 
 This ends GoodVibes, waits until it has stored everything, and then removes its commands, its programs and the background service. Your data stays, and so does the folder of the checkout. Run it in a terminal of your system, not in one inside GoodVibes.
 
-To delete your data as well, export the sessions and backups you want to keep, and add `--purge-state` (`| bash -s -- --purge-state` for a release). This deletes `~/.goodvibes/v4/` (or `$GOODVIBES_HOME`) and the copies of attached files in `~/.cache/goodvibes/files`. `~/.goodvibes/v3/` always stays.
+To delete your data as well, export the sessions and backups you want to keep, and add `--purge-state` (`| bash -s -- --purge-state` for a release). This deletes the folder with your data and the copies of attached files in `~/.cache/goodvibes/files`. That folder is the one in `$GOODVIBES_HOME`, otherwise the one that the background service uses, otherwise `~/.goodvibes/v4/`. When there is data in another one of these folders too, it stays, and the uninstaller names the folder and the command that deletes it. `~/.goodvibes/v3/` always stays.
 
 The uninstaller finds the folders that you chose when you installed GoodVibes by its commands and its background service. If it doesn't, name them with `--bin-dir <folder of the commands>` and `--install-dir <folder of the programs>`.
 

@@ -50,10 +50,10 @@ import {
   defaultResolveEndpointAsync,
   isUnresolvedSecretRef,
   kindOf,
+  localEndpoints,
   lookupCredential,
   lookupCredentialAsync,
   makerOf,
-  parseLocalEnvEndpoints,
   parseProviderModel,
   qualifyDiscoveredModelId,
   type FetchLike,
@@ -111,6 +111,8 @@ async function fetchPinnedDiscovery(
 
 export interface ProviderDiscoveryContext extends KeySources {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  /** The addresses of model servers of one's own that are set beside those in the environment. */
+  readonly savedEndpoints?: (() => readonly string[]) | undefined;
   readonly customProvidersPath?: string | undefined;
   readonly resolveEndpoint?: ((model: string) => NativeProviderEndpoint | undefined) | undefined;
   readonly fetchImpl?: FetchLike | undefined;
@@ -436,10 +438,10 @@ export async function resolveLiveProviderEndpoint(
   signal?: AbortSignal,
 ): Promise<{ readonly ep: NativeProviderEndpoint; readonly fromCustomResolver: boolean } | undefined> {
     const customProviders = loadCustomProviders(ctx.customProvidersPath);
-    const localEnvEndpoints = parseLocalEnvEndpoints(env);
+    const ownServers = localEndpoints(env, ctx.savedEndpoints?.());
     const customProviderIds = new Set([
       ...customProviders.map((p) => p.id.toLowerCase()),
-      ...localEnvEndpoints.map((e) => e.id),
+      ...ownServers.map((e) => e.id),
     ]);
     const parsed = parseProviderModel(model, customProviderIds);
     const provider = parsed.provider;
@@ -506,7 +508,7 @@ export async function resolveLiveProviderEndpoint(
     }
     const builtin = ep ? undefined : BUILTIN_PROVIDER_MAP.get(provider ?? makerOf(model));
     const { secretResolverAsync, secretResolver } = ctx;
-    ep ??= await defaultResolveEndpointAsync(model, env, secretResolverAsync, secretResolver);
+    ep ??= await defaultResolveEndpointAsync(model, env, secretResolverAsync, secretResolver, ownServers);
 
     // Derive region-specific Amazon Bedrock runtime base URL when not overridden via custom resolveEndpoint
     const isBedrock = provider === 'amazon-bedrock' || provider === 'amazon-bedrock-mantle';
@@ -517,9 +519,9 @@ export async function resolveLiveProviderEndpoint(
       ep = { ...ep, baseUrl: resolveBedrockRuntimeBaseUrl(region, provider === 'amazon-bedrock-mantle', addressSet(builtin, env)) };
     }
     const providerSpec = provider ? (BUILTIN_PROVIDER_MAP.get(provider) ?? custom) : undefined;
-    const isSpecLocal = Boolean(providerSpec?.localOnly) || Boolean(provider && localEnvEndpoints.some((e) => e.id === provider));
+    const isSpecLocal = Boolean(providerSpec?.localOnly) || Boolean(provider && ownServers.some((e) => e.id === provider));
     if (ep) {
-      const name = ep.name ?? providerSpec?.displayName ?? localEnvEndpoints.find((e) => e.id === provider)?.displayName ?? provider;
+      const name = ep.name ?? providerSpec?.displayName ?? ownServers.find((e) => e.id === provider)?.displayName ?? provider;
       ep = { ...ep, ...(name === undefined ? {} : { name }), ...(isSpecLocal ? { localOnly: true } : {}) };
     }
     const bedrockAccessKeyId = !customResolved && isBedrock

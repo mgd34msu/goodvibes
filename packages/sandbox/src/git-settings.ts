@@ -133,8 +133,41 @@ function isAboutRemoteBranch(name: string, values: readonly (string | null)[]): 
   return name === 'merge' || name === 'rebase';
 }
 
-const remotesIn = (settings: Settings): ReadonlySet<string> =>
-  new Set([...settings.keys()].flatMap((key) => /^remote\.([^]+)\.[^.]+$/.exec(key)?.[1] ?? []));
+/** The remote and the name of one of its settings. */
+const ofRemote = (key: string): readonly [remote: string, name: string] | null => {
+  const [, remote, name] = /^remote\.([^]+)\.([^.]+)$/.exec(key) ?? [];
+  return remote && name ? [remote, name] : null;
+};
+/** Where a push goes that names no remote. */
+const DEFAULT_REMOTE = 'remote.pushdefault';
+
+/** The settings of each remote, by their names in it. */
+function remotesIn(settings: Settings): ReadonlyMap<string, Settings> {
+  const remotes = new Map<string, Settings>();
+  for (const [key, values] of settings) {
+    const [remote, name] = ofRemote(key) ?? [];
+    if (remote === undefined || name === undefined) continue;
+    const known = remotes.get(remote);
+    if (known) known.set(name, values);
+    else remotes.set(remote, new Map([[name, values]]));
+  }
+  return remotes;
+}
+
+/** Whether the settings of a `remote` are those that one of another name `had`. Git changes where it keeps the branches after that. */
+const isSameRemote = (remote: string, had: Settings | undefined, settings: Settings): boolean =>
+  had?.size === settings.size && [...had].every(([name, values]) => !values.includes(null)
+    && (sameValues(values, settings.get(name)) || (name === 'fetch' && isSameFetch(remote, values, settings.get(name)))));
+
+/** Whether a `remote` gets the same branches as before, and only keeps them under its own name now. */
+const isSameFetch = (remote: string, had: readonly (string | null)[] | undefined, values: readonly (string | null)[] | undefined): boolean =>
+  had?.length === values?.length && (values ?? []).every((value, i) => {
+    const before = had?.[i];
+    if (value === before) return true;
+    const [from, kept, more] = value?.split(`:refs/remotes/${remote}/`) ?? [];
+    return from !== undefined && kept !== undefined && more === undefined && !!before?.startsWith(`${from}:refs/remotes/`)
+      && before.slice(`${from}:refs/remotes/`.length).endsWith(`/${kept}`);
+  });
 
 const NEW_LINE = 10;
 const PIECE = 64 * 1024;
@@ -197,23 +230,73 @@ function differInRemoteBranchesOnly(before: Buffer, now: Buffer): boolean {
   return true;
 }
 
+/** A command that has ended. Of these settings nobody knows whether it has taken them out itself (see `lookAndPutRealFirst`). */
+interface Ended {
+  readonly unseen: readonly string[];
+}
+
+interface SortedRemotes {
+  /** Whether the command has added it. */
+  readonly isNew: (remote: string) => boolean;
+  /** Whether this change of a remote is to be saved. */
+  readonly isSaved: (key: string) => boolean;
+  /** Those that the command has taken out, and that stay. */
+  readonly staying: readonly string[];
+}
+
+/**
+ * What a command has done to the remotes. Another name for one is saved, for it leads nowhere else then. Git removes one in several
+ * steps, and that one stands last in them. So it is saved when the command has `ended`, unless it could be there under another name.
+ */
+function sortRemotes(before: Settings, now: Settings, changed: readonly string[], ended?: Ended): SortedRemotes {
+  const [had, has] = [remotesIn(before), remotesIn(now)];
+  const renamed = new Map<string, string>();
+  for (const [remote, settings] of has) {
+    if (had.has(remote) || remote.includes('\uFFFD')) continue;
+    const then = [...had.keys()].find((name) => isSameRemote(remote, had.get(name), settings) && !isSameRemote(name, had.get(name), has.get(name) ?? new Map()));
+    if (then !== undefined) renamed.set(remote, then);
+  }
+  const names = new Set(renamed.values());
+  const gone = [...had.keys()].filter((remote) => !has.has(remote));
+  const isAllThere = changed.every((key) => {
+    const [remote] = ofRemote(key) ?? [];
+    return remote === undefined ? now.has(key) || key === DEFAULT_REMOTE || ofBranch(key) !== null : !has.has(remote) || had.has(remote) || renamed.has(remote);
+  }) && ended?.unseen.every((key) => {
+    const [remote] = ofRemote(key) ?? [];
+    return remote === undefined || had.has(remote) || has.has(remote);
+  });
+  const removed = new Set(gone.filter((remote) => names.has(remote) || (ended && isAllThere)));
+  const isKnown = (remote: string | null): boolean => remote !== null && has.has(remote) && (had.has(remote) || renamed.has(remote));
+  return {
+    isNew: (remote) => has.has(remote) && !had.has(remote) && !renamed.has(remote),
+    isSaved: (key) => {
+      const [remote, name] = ofRemote(key) ?? [];
+      if (remote !== undefined) return renamed.has(remote) || removed.has(remote) || (name === 'fetch' && has.has(remote) && isSameFetch(remote, before.get(key), now.get(key)));
+      if (key !== DEFAULT_REMOTE) return false;
+      return now.get(key)?.every(isKnown) ?? (before.get(key) ?? []).every((value) => value !== null && removed.has(value));
+    },
+    staying: ended ? gone.filter((remote) => !removed.has(remote)) : [],
+  };
+}
+
 /** What of the changes is to be saved, and what not. */
-function sortChanges(before: Settings, now: Settings, hasBranch: (name: string) => boolean): { readonly saved: Settings; readonly refused: string[] } {
+interface Sorted {
+  readonly saved: Settings;
+  readonly refused: string[];
+  readonly staying: readonly string[];
+}
+
+function sortChanges(before: Settings, now: Settings, hasBranch: (name: string) => boolean, ended?: Ended): Sorted {
   const saved: Settings = new Map();
   const refused: string[] = [];
   const changed = [...before.keys()].filter((key) => !sameValues(before.get(key), now.get(key)));
   for (const key of now.keys()) if (!before.has(key)) changed.push(key);
-  // A remote that the command has added or renamed isn't saved, so no branch may lead to it either.
-  let newRemotes: ReadonlySet<string> | undefined;
-  const isOnlyInCopy = (values: readonly (string | null)[]): boolean => {
-    if (!newRemotes) {
-      const known = remotesIn(before);
-      newRemotes = new Set([...remotesIn(now)].filter((name) => !known.has(name)));
-    }
-    return values.some((name) => name !== null && newRemotes?.has(name));
-  };
-  // Something else has been written over the file, or it is only half there, or the remote was removed, which isn't saved.
-  const hasLostOthers = changed.some((key) => !ofBranch(key) && !now.has(key));
+  let remotes: SortedRemotes | undefined;
+  const aboutRemotes = (): SortedRemotes => remotes ??= sortRemotes(before, now, changed, ended);
+  // A remote that the command has added isn't saved, so no branch may lead to it either.
+  const isOnlyInCopy = (values: readonly (string | null)[]): boolean => values.some((name) => name !== null && aboutRemotes().isNew(name));
+  // Something else has been written over the file, or it is only half there, or a remote was removed and that isn't saved yet.
+  const hasLostOthers = changed.some((key) => !ofBranch(key) && !now.has(key) && !aboutRemotes().isSaved(key));
   let withSettings: ReadonlySet<string | undefined> | undefined;
   const gone = new Map<string, boolean>();
   const isGone = (branch: string): boolean => {
@@ -241,7 +324,7 @@ function sortChanges(before: Settings, now: Settings, hasBranch: (name: string) 
   for (const key of changed) {
     const values = now.get(key) ?? [];
     const [branch, name] = ofBranch(key) ?? [];
-    const isSaved = branch !== undefined && name !== undefined && !key.includes('\uFFFD') && !(hasLostOthers && values.length === 0) && (
+    const isSaved = branch === undefined ? key.startsWith('remote.') && aboutRemotes().isSaved(key) : name !== undefined && !key.includes('\uFFFD') && !(hasLostOthers && values.length === 0) && (
       (isAboutRemoteBranch(name, values) && !(/remote$/.test(name) && isOnlyInCopy(values)))
       // A deleted branch takes all its settings with it, and a renamed one keeps them.
       || (values.length === 0
@@ -251,7 +334,7 @@ function sortChanges(before: Settings, now: Settings, hasBranch: (name: string) 
     if (isSaved) saved.set(key, values);
     else refused.push(key);
   }
-  return { saved, refused };
+  return { saved, refused, staying: remotes?.staying ?? [] };
 }
 
 interface FileNow {
@@ -329,6 +412,12 @@ export class GitSettingsCopy {
   private unseen: readonly string[] = [];
   /** What the command has set at some moment is neither in the copy nor saved (see `settingsBeside`). */
   private isOneLost = false;
+  /** The real file when the command began, and whether the command has ended. */
+  private atStart: FileNow | undefined;
+  private isOver = false;
+  /** The remotes that the command has taken out, and that stay. */
+  private staying: readonly string[] = [];
+  private areFollowedAgain = false;
   private isShown = false;
   /** For those of a submodule: what was known about the files and the folder when the copy was last found right. */
   private then: { readonly submodule: Submodule; readonly real: Stats; readonly folder: Stats; readonly copy: Stats } | undefined;
@@ -379,6 +468,9 @@ export class GitSettingsCopy {
    */
   prepare(rights = new FolderRights(), submodule?: Submodule): boolean {
     this.isShown = false;
+    this.isOver = false;
+    this.staying = [];
+    this.areFollowedAgain = false;
     this.timesOpen = 0;
     this.rights = rights;
     if (submodule && this.then?.submodule === submodule && this.isUntouched()) return this.isShown = true;
@@ -387,6 +479,7 @@ export class GitSettingsCopy {
       this.mode = lstatSync(this.file).mode & 0o7777;
       this.rights.note(dirname(this.file));
       if (!this.isRight()) this.write();
+      this.atStart = this.real;
       const [real, folder, copy] = submodule ? [this.file, this.folder, this.copy].map(settledStats) : [];
       if (submodule && real && folder && copy) this.then = { submodule, real, folder, copy };
     } catch {
@@ -619,7 +712,9 @@ export class GitSettingsCopy {
       openForOwner(this.copy, 0o600);
       for (const file of this.locked) this.unlock(file);
       this.timesOpen = TIMES_OPEN; // Not tried again after this.
+      this.isOver = true;
       this.save();
+      if (this.staying.length > 0) this.followAgain(this.staying);
     } catch (err) {
       const isLocked = err instanceof Error && 'code' in err && err.code === 'EEXIST';
       notes.push(`The new settings for Git in ${this.file} could not be saved: ${isLocked ? `${this.file}.lock is there, so another program is changing them` : err instanceof Error ? err.message : String(err)}.`);
@@ -631,7 +726,25 @@ export class GitSettingsCopy {
       const names = this.refused.slice(0, NAMED_SETTINGS).join(', ') + (others > 0 ? ` and ${others.toLocaleString('en-US')} more` : '');
       notes.push(`${this.file} is protected: ${names} ${this.refused.length > 1 ? 'were' : 'was'} not saved.`);
     }
+    for (const remote of this.staying) {
+      notes.push(`So the remote "${remote}" is still there${this.areFollowedAgain ? ', and the branches that followed it do so again' : ''}. If Git no longer knows its branches, "git fetch ${remote}" gets them again.`);
+    }
     return notes;
+  }
+
+  /** For remotes that stay: the branches follow them again that did so when the command began. Git lets go of these first. */
+  private followAgain(remotes: readonly string[]): void {
+    if (!this.atStart) return;
+    const [then, now] = [this.settingsOf(this.atStart.text), this.settingsOf(this.readReal().text)];
+    const again: Settings = new Map();
+    for (const [key, values] of then) {
+      const [branch] = ofBranch(key) ?? [];
+      const remote = `branch.${branch}.remote`;
+      if (branch === undefined || now.has(key) || now.has(remote) || !then.get(remote)?.some((name) => name !== null && remotes.includes(name))) continue;
+      if (this.hasBranch(branch)) again.set(key, values);
+    }
+    if (again.size > 0) this.replace((real) => this.withValues(real, again));
+    this.areFollowedAgain = again.size > 0;
   }
 
   /** With Landlock alone, a command can close the real file as well. After a crash, it isn't known what permissions it had. */
@@ -742,7 +855,8 @@ export class GitSettingsCopy {
 
   private save(): void {
     const stamp = stampOf(this.copy);
-    if (stamp !== null && stamp === this.copyStamp) return;
+    // What has become of the remotes is only known in the end.
+    if (stamp !== null && stamp === this.copyStamp && !(this.isOver && this.refused.length > 0)) return;
     const now = readFileAt(this.copy);
     // At once: while Git is asked below, others can change it again.
     const changed = this.isAsKnown() ? undefined : this.readReal();
@@ -756,7 +870,8 @@ export class GitSettingsCopy {
     if (settings === undefined) return;
     if (changed) this.leaveToOthers(known, settings, now.text, changed.text);
     this.last = { ...now, settings };
-    const { saved, refused } = sortChanges(known, settings, (branch) => this.hasBranch(branch));
+    const { saved, refused, staying } = sortChanges(known, settings, (branch) => this.hasBranch(branch), this.isOver ? { unseen: this.unseen } : undefined);
+    this.staying = staying;
     if (saved.size > 0) {
       const { before, now: after } = this.replace((real) => this.withValues(real, saved)) ?? {};
       for (const [key, values] of saved) put(known, key, values.length > 0 ? values : undefined);
@@ -767,7 +882,7 @@ export class GitSettingsCopy {
         this.beginWith(known);
       }
     }
-    this.refused = [...new Set([...this.unseen, ...refused])];
+    this.refused = [...new Set([...this.unseen.filter((key) => !saved.has(key)), ...refused])];
     this.copyStamp = now.stamp;
   }
 
@@ -901,7 +1016,7 @@ export class GitSettingsCopy {
     const next = `${this.folder}.next`;
     writeFileSync(next, text, { mode: 0o600 });
     for (const [setting, values] of saved) {
-      const key = setting.replace(/pushremote$/, 'pushRemote');
+      const key = setting.replace(/pushremote$/, 'pushRemote').replace(/^remote\.pushdefault$/, 'remote.pushDefault');
       const [first, ...others] = values;
       if (first === undefined || first === null) {
         askGit('config', '--file', next, '--unset-all', key);

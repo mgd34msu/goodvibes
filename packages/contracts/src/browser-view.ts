@@ -143,6 +143,8 @@ export interface BrowserState {
   readonly control: BrowserControl;
   /** What the agent asked the user to do. */
   readonly asks?: string | undefined;
+  /** What there is to say of the page, such as why a part of it stays empty. */
+  readonly notes?: readonly string[] | undefined;
   readonly box?: BoxShown | undefined;
   readonly choice?: PageChoice | undefined;
   readonly files?: FilesAsked | undefined;

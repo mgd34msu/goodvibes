@@ -50,7 +50,7 @@ export function isOwnPageFetch(headers: Headers): boolean {
 
 type SignInContext = Pick<DaemonContext, 'host' | 'sink' | 'pty' | 'options'>;
 
-function isSignInByItselfOn({ host, sink }: SignInContext): boolean {
+export function isSignInByItselfOn({ host, sink }: SignInContext): boolean {
   return isLoopbackHostName(host) && sink.getSetting<boolean>('daemon.localSessionAutoLogin', true) !== false;
 }
 

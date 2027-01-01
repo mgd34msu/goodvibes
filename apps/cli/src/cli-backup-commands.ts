@@ -438,7 +438,7 @@ function formatImportText(res: ImportEncryptedHomeBackupResult): string {
     ...(res.mode === 'clone'
       ? [
           '  Paired devices:      none taken over, since the other computer goes on. Pair them with this one again',
-          '  On both computers:   Schedules, watches and chat listeners that are on run here too. The app says so and has a button that stops them here',
+          '  On both computers:   The assistant, schedules, watches and chat listeners that are on run here too. The app says so and has a button that stops them here',
         ]
       : []),
     ...formatLeftOut(res.leftOut),
@@ -815,6 +815,12 @@ export async function runBackupCommand(
           await response.body?.cancel().catch(() => {});
           throw new Error(
             `${parsedUrl.origin} sends on to another address, and the token goes only to the one you gave (HTTP ${response.status}).`,
+          );
+        }
+        if (response.status === 428) {
+          await response.body?.cancel().catch(() => {});
+          throw new Error(
+            `${parsedUrl.origin} asks for a passkey before it gives the backup, and only a browser can show one. Make the backup on that computer with "goodvibes backup export <file>", bring the file here, and read it in with "goodvibes backup import <file>".`,
           );
         }
         if (!response.ok) {

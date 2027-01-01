@@ -2,7 +2,8 @@
  * What an answer for the session, the workspace or always covers: never more than the user saw.
  *
  * A command is kept by its first two words where those are harmless, otherwise as exactly that command;
- * a web page by its site; a file by its real path; any other tool by its target, or by the tool where it has none.
+ * a web page by its site; a file by its real path; a step on a page by its button or field and the site; any other tool by
+ * its target, or by the tool where it has none.
  * What runs on an SSH host is kept for that host.
  */
 
@@ -193,6 +194,7 @@ export function sameThing(req: PolicyRequest, deletes: readonly string[], needsU
       listedAs: shorten(`exactly: ${commands.length > 0 ? commands.join(' | ') : req.summary}`),
     };
   }
+  if (req.actsOn) return { matchKey: matchKeyOf('acts', req.actsOn.id), covers: shorten(req.actsOn.words) };
   const files = filesOf(req);
   const target = targetOf(req.rawInput, files.given);
   const site = files.full.length === 0 ? siteOf(req, target) : undefined;

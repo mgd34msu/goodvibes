@@ -15,13 +15,6 @@ export type SandboxBackend =
   | 'landlock'
   | 'none';
 
-export interface ContainmentResourceLimits {
-  readonly maxMemoryBytes?: number | undefined;
-  readonly maxCpuPercent?: number | undefined;
-  readonly maxProcesses?: number | undefined;
-  readonly requireResourceLimits?: boolean | undefined;
-}
-
 export interface LandlockBackendInfo {
   readonly launcherPath: string;
   readonly abiVersion: number;

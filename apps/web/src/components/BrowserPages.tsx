@@ -1,8 +1,9 @@
 /** The pages that are open in the browser GoodVibes uses, seeing and using them, and opening another one. */
-import { Suspense, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import type { BrowserDownload } from '@goodvibes/contracts/browser-view';
 import { renderInModalPortal, useModalPortalTarget } from '../lib/body-portal.ts';
+import { closeLook } from '../lib/browser-view-state.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { countOf, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { emptiedSince } from '../lib/form-reset.ts';
@@ -18,7 +19,7 @@ const BrowserDownloads = lazy(() => import('./BrowserDownloads.tsx').then((m) =>
 
 interface OpenPage {
   readonly pageId: string;
-  /** The chat whose agent has opened it. */
+  /** The chat whose agent has opened it, or was the first to use it. */
   readonly sessionId?: string | undefined;
   readonly url: string;
   readonly title: string;
@@ -47,6 +48,13 @@ export function BrowserPages({ client, call, isConnected, changes, onNotify }: S
   });
   const reading = readings['pages'];
   const isOff = isBusy || !isConnected;
+  // The first chat whose agent uses a page that was opened here has it from then on, and the view goes along.
+  const shownNow = pages.find(({ pageId }) => pageId === shown?.pageId);
+  useEffect(() => {
+    if (!shown || !shownNow || shown.sessionId === shownNow.sessionId) return;
+    closeLook(shown.sessionId);
+    setShown(shownNow);
+  }, [shown, shownNow]);
   const load = (why: WhyRead): void => void read<Partial<BrowserList>>('pages', 'browser.list', {}, (answer) => setList({ ...NOTHING, ...answer }), why);
   useReadingByItself(client, isConnected, changes, load);
 

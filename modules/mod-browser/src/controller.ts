@@ -45,7 +45,7 @@ import type { PageOrigin, PageTrail } from './page-referrer.ts';
 import { scrollImpl } from './page-scroll.ts';
 import { describePage, HIDDEN_TEXT, type PageInWords, type PageView } from './page-view.ts';
 import { PageWindows, untilDrawn } from './page-windows.ts';
-import type { PageOfStep, StepOnPage } from './step-words.ts';
+import { named, type PageOfStep, type StepOnPage } from './step-words.ts';
 import {
   clearPagesImpl,
   closePageImpl,
@@ -114,6 +114,9 @@ export class BrowserController {
   private readonly openedTabs = new Map<string, OpenedTabs>();
   private readonly blockedConnections: BrowserControllerHost['blockedConnections'] = new Map();
   private readonly documentRequests = new Map<string, DocumentRequests>();
+  private readonly pageFrames = new Map<string, ReadonlySet<string>>();
+  /** The pages that the user has opened: whether that was for no chat, and the chats whose agents know of it. */
+  private readonly usersPages = new Map<string, { readonly isOfNone: boolean; readonly told: Set<string> }>();
   /** By the purchases that the buyer's bank checks. */
   private readonly bankChecks = new Map<string, BankCheckPages>();
   private readonly inFlightCdpOpens = new Set<CdpSessionClient>();
@@ -755,6 +758,7 @@ export class BrowserController {
       openedTabs: this.openedTabs,
       blockedConnections: this.blockedConnections,
       documentRequests: this.documentRequests,
+      pageFrames: this.pageFrames,
       downloads: this.downloads,
       inFlightCdpOpens: this.inFlightCdpOpens,
       rebindingBlockedHosts: this.rebindingBlockedHosts,
@@ -808,7 +812,10 @@ export class BrowserController {
         this.releaseAllChildTargetOwners(ownerToken, childTargetIds, excludePrimaryTargetId),
       storePage: (page) => this.storePage(page),
       pageNoted: (pageId) => this.views.noted(pageId),
-      pageClosed: (page, openedBy) => this.views.closed(page, openedBy),
+      pageClosed: (page, openedBy) => {
+        this.usersPages.delete(page.pageId);
+        this.views.closed(page, openedBy);
+      },
       isTakenOver: (chat) => this.views.isTakenOver(chat),
       hasOwnWindows: () => this.hasOwnWindows(),
       densityOf: (pageId) => this.views.densityOf(pageId),
@@ -846,6 +853,37 @@ export class BrowserController {
     return openPageImpl(this.getHost(), url, sessionId, stop);
   }
 
+  /** As `open`, for the user, who can have it open beside a chat or for none. */
+  async openForUser(url: string, sessionId?: string): Promise<BrowserPageSession> {
+    const page = await this.open(url, sessionId);
+    if (this.pages.has(page.pageId)) this.usersPages.set(page.pageId, { isOfNone: sessionId === undefined, told: new Set() });
+    return page;
+  }
+
+  /** No chat has used the page yet. */
+  isOfNoChat(pageId: string): boolean {
+    const page = this.pages.get(pageId);
+    return page !== undefined && !page.sessionId;
+  }
+
+  /**
+   * The open pages that an agent of a chat can use, a line for each: those of the chat, and those of none. With `isOnlyNews`
+   * only what the user has opened and it wasn't told of yet.
+   */
+  describeOpenPages(sessionId = '', isOnlyNews = false): string {
+    return [...this.pages.values()].flatMap((page) => {
+      const { pageId, sessionId: of } = page;
+      const users = this.usersPages.get(pageId);
+      if ((of && of !== sessionId) || (isOnlyNews && users?.told.has(sessionId) !== false)) return [];
+      users?.told.add(sessionId);
+      const now = this.views.nowAt(page);
+      const title = named(this.scrubForPage(now.title, pageId, of));
+      const url = this.scrubForPage(now.url, pageId, of);
+      this.recordUntrustedRead(page, sessionId, now.url, `${title}\n${url}`);
+      return [`\n- ${pageId}: ${title}, ${url}${users ? ' (opened by the user)' : ''}`];
+    }).join('');
+  }
+
   private recordUntrustedRead(
     page: BrowserPageSession,
     readerSessionId: string | undefined,
@@ -868,21 +906,30 @@ export class BrowserController {
     }
   }
 
+  /** Throws when a chat may not use a page. One that belongs to none, as the user has opened it, becomes a page of the first chat that uses it. */
   assertPageOwnedBySession(pageId: string, callerSessionId?: string): void {
     const page = this.pages.get(pageId);
     if (!page) {
       const closed = this.closedForMemory.get(pageId);
-      throw new Error(closed && closed.sessionId === callerSessionId
-        ? `The page ${pageId} was closed because this computer was short of memory. Open it again: ${closed.url}`
-        : `No page ${pageId} is open. When GoodVibes starts again, all pages are closed: open the address again.`);
+      if (closed && (closed.sessionId ?? callerSessionId) === callerSessionId) {
+        throw new Error(`The page ${pageId} was closed because this computer was short of memory. Open it again: ${closed.url}`);
+      }
+      const others = this.describeOpenPages(callerSessionId);
+      throw new Error(`No page ${pageId} is open. When GoodVibes starts again, all pages are closed: open the address again.${others && ` These pages are open:${others}`}`);
     }
-    if (callerSessionId !== undefined && page.sessionId !== callerSessionId && !this.checksAt(pageId).some(({ chat }) => chat === callerSessionId)) {
-      throw new Error(
-        page.sessionId
-          ? `The page ${pageId} was opened in another chat.`
-          : `The page ${pageId} was not opened in a chat, so a chat can't use it.`,
-      );
-    }
+    if (callerSessionId === undefined) return;
+    this.usersPages.get(pageId)?.told.add(callerSessionId);
+    if (page.sessionId === callerSessionId || this.checksAt(pageId).some(({ chat }) => chat === callerSessionId)) return;
+    if (page.sessionId) throw new Error(`The page ${pageId} was opened in another chat, or is used there.`);
+    if (this.views.isTakenOver('')) throw new Error(`The user has the browser with the page ${pageId} now, so nothing was done. Try it again once they have handed it back.`);
+    this.moveTo(page, callerSessionId);
+  }
+
+  /** From now on the page belongs to another chat, or to none. */
+  private moveTo({ sessionId: before = '', ...page }: BrowserPageSession, chat: string | undefined): void {
+    this.pages.set(page.pageId, { ...page, ...(chat === undefined ? {} : { sessionId: chat }) });
+    for (const frameId of this.pageFrames.get(page.pageId) ?? []) this.downloads.belongs(frameId, chat ?? '');
+    this.views.moved(page.pageId, before);
   }
 
   /** Capture a ref-indexed interactive control tree (`e1`, `e2`, ...), scrubbed via `CardFieldGuard`. */
@@ -1226,6 +1273,11 @@ export class BrowserController {
   closePagesForSession(sessionId: string): number {
     for (const [pageId, page] of this.closedForMemory) if (page.sessionId === sessionId) this.closedForMemory.delete(pageId);
     this.views.forgetChat(sessionId);
+    // What the user has opened for no chat stays open when the chat that has used it goes.
+    for (const [pageId, { isOfNone }] of this.usersPages) {
+      const page = this.pages.get(pageId);
+      if (isOfNone && page?.sessionId === sessionId) this.moveTo(page, undefined);
+    }
     const closed = closePagesForSessionImpl(this.getHost(), sessionId);
     this.downloads.forget(sessionId);
     return closed;

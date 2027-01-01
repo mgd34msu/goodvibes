@@ -185,7 +185,9 @@ export function createBrowserModule(
         if (!resolved.ok) return { output: resolved.output, isError: true };
         const { ctrl, sessionId } = resolved;
         const chat = sessionId ?? '';
-        const before = await ctrl.views.beforeStep(chat, toolCtx);
+        // A page that no chat has used yet can be with the user as well.
+        const wasThere = pageId !== undefined && ctrl.isOfNoChat(pageId) && ctrl.views.isTakenOver('') ? await ctrl.views.beforeStep('', toolCtx) : undefined;
+        const before = await ctrl.views.beforeStep(chat, toolCtx) ?? wasThere;
         if (!isActive()) return { output: DISPOSED, isError: true };
         const now: AgentStep = { chat, isRead, signal: toolCtx.signal, onProgress: toolCtx.onProgress };
         const isTheirs = (): boolean => !isRead && (before?.wasBusy === true || now.was?.wasBusy === true);
@@ -266,7 +268,7 @@ export function createBrowserModule(
           const ctrl = assertActive();
           const sid = chats.ofCall(p.sessionId);
           const since = performance.now();
-          return ctrl.open(asAddress(p.url), sid).catch(async (err: unknown) => {
+          return ctrl.openForUser(asAddress(p.url), sid).catch(async (err: unknown) => {
             if (!(err instanceof FileInsteadError)) throw err;
             await ctrl.downloads.settled(sid ?? '', { since, until: performance.now() + MAX_FOLLOWS_MS });
             throw new Error(`${err.message} ${ctrl.downloads.saidOf(sid ?? '', since)}`.trim(), { cause: err });
@@ -480,29 +482,34 @@ export function createBrowserModule(
             ? `\n\n(The first ${page.textExcerpt.length} of ${length} characters. Read on with browser_snapshot and textOffset ${page.textExcerpt.length}, or find something on the page with its query.)`
             : '';
           const arrivingNote = page.wasArriving ? `\n\n${STILL_ARRIVING}` : '';
-          return { output: `Page ID: ${page.pageId} (${page.backend})${readOnlyNote}\n# ${page.title}\nURL: ${page.url}\n\n${page.textExcerpt}${restNote}${arrivingNote}${describeActionReport({ box: ctrl.openBox(page.pageId, sessionId), notes: ctrl.notesOf(page.pageId, sessionId) })}`, detail: page.title || page.url };
+          const users = ctrl.describeOpenPages(sessionId, true);
+          const usersNote = users && `\n\nThe user has opened these pages in this browser. You can use them too, by their page IDs, when it is about them:${users}`;
+          return { output: `Page ID: ${page.pageId} (${page.backend})${readOnlyNote}\n# ${page.title}\nURL: ${page.url}\n\n${page.textExcerpt}${restNote}${arrivingNote}${describeActionReport({ box: ctrl.openBox(page.pageId, sessionId), notes: ctrl.notesOf(page.pageId, sessionId) })}${usersNote}`, detail: page.title || page.url };
         }),
       });
       ctx.registerTool?.({
         name: 'browser_snapshot',
-        description: 'Read an open browser page as it is now: its controls with their refs (`e1`, `e2`, ...), what they hold and whether they are checked or disabled, those on the screen first, and its text. Of a long page the first part comes, with how much there is; `offset` and `textOffset` go on, and `query` finds controls and text anywhere on the page. A control keeps its ref while it is on the page. Take a new one after the page changed.',
+        description: 'Read an open browser page as it is now: its controls with their refs (`e1`, `e2`, ...), what they hold and whether they are checked or disabled, those on the screen first, and its text. Of a long page the first part comes, with how much there is; `offset` and `textOffset` go on, and `query` finds controls and text anywhere on the page. A control keeps its ref while it is on the page. Take a new one after the page changed. Without a page ID it says which pages are open, also those that the user has opened.',
         riskClass: 'read',
         inputSchema: z.object({
-          pageId: z.string().min(1),
+          pageId: z.string().min(1).optional(),
           untilDownloaded: z.boolean().optional().describe('Wait first until the files that pages of this chat are downloading are here, for as long as something of them comes'),
           query: z.string().trim().min(1).optional().describe('Only controls and places of the text that contain this'),
           offset: z.number().int().nonnegative().optional().describe('Go on with the controls after this many'),
           textOffset: z.number().int().nonnegative().optional().describe('Go on with the text at this character'),
         }),
         activityLabel: (i) => {
-          const { query } = i as { query?: string };
+          const { pageId, query } = i as { pageId?: string; query?: string };
+          if (pageId === undefined) return 'Looking which pages are open in the browser';
           return query ? `Searching a page in the browser for “${query}”` : 'Reading a page in the browser';
         },
         execute: async (input, toolCtx) => {
-          const { untilDownloaded, ...p } = input as { pageId: string; untilDownloaded?: boolean } & PageView;
-          return step(toolCtx, { pageId: p.pageId, isRead: true }, async (ctrl, sessionId) => {
+          const { untilDownloaded, pageId, ...view } = input as { pageId?: string; untilDownloaded?: boolean } & PageView;
+          return step(toolCtx, { pageId, isRead: true }, async (ctrl, sessionId) => {
             if (untilDownloaded) await ctrl.downloads.settled(sessionId ?? '', { stop: toolCtx.signal, onProgress: toolCtx.onProgress });
-            return readPage(ctrl, p, sessionId, toolCtx.signal);
+            if (pageId !== undefined) return readPage(ctrl, { pageId, ...view }, sessionId, toolCtx.signal);
+            const open = ctrl.describeOpenPages(sessionId);
+            return { output: open ? `The open pages, by their page IDs:${open}` : 'No page is open. Open one with browser_open.' };
           });
         },
       });

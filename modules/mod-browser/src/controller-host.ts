@@ -96,6 +96,8 @@ export interface BrowserControllerHost {
   readonly blockedConnections: Map<string, ReadonlyMap<string, string>>;
   /** For each page in the browser, what it has asked a site for and has no answer to yet. */
   readonly documentRequests: Map<string, DocumentRequests>;
+  /** For each page in the browser, its frames, by which the browser says where a download began. */
+  readonly pageFrames: Map<string, ReadonlySet<string>>;
   readonly downloads: PageDownloads;
   readonly inFlightCdpOpens: Set<CdpSessionClient>;
   readonly rebindingBlockedHosts: Set<string>;

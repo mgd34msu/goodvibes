@@ -3078,20 +3078,18 @@ exec tail -f /dev/null
     expect(exposure.isExposed('sess-r15-owner')).toBe(true);
     expect(taintLedger.getSources('sess-r15-owner')[0]?.text).toContain('transfer $500');
 
-    // 2. browser_snapshot tool enforces cross-session AND unowned-page ownership, and forwards toolCtx?.sessionId on owned pages
+    // 2. browser_snapshot refuses the page of another chat. One of no chat is for the first that reads it, which counts as having read it
     await expect(
       tools.get('browser_snapshot')!({ pageId: staticPage.pageId }, { sessionId: 'sess-r15-tool-reader' }),
     ).rejects.toThrow(/opened in another chat/);
-    const unownedStaticPage = await staticCtrl.open('https://vendor.example.test/deal');
-    await expect(
-      tools.get('browser_snapshot')!({ pageId: unownedStaticPage.pageId }, { sessionId: 'sess-r15-tool-reader' }),
-    ).rejects.toThrow(/not opened in a chat/);
-    const ownedToolPage = await staticCtrl.open('https://vendor.example.test/deal', 'sess-r15-tool-reader');
-    exposure.clear('sess-r15-tool-reader');
-    taintLedger.clear('sess-r15-tool-reader');
-    await tools.get('browser_snapshot')!({ pageId: ownedToolPage.pageId }, { sessionId: 'sess-r15-tool-reader' });
+    const pageOfNoChat = await staticCtrl.open('https://vendor.example.test/deal');
+    expect(exposure.isExposed('sess-r15-tool-reader')).toBe(false);
+    await tools.get('browser_snapshot')!({ pageId: pageOfNoChat.pageId }, { sessionId: 'sess-r15-tool-reader' });
     expect(exposure.isExposed('sess-r15-tool-reader')).toBe(true);
     expect(taintLedger.getSources('sess-r15-tool-reader')[0]?.text).toContain('transfer $500');
+    await expect(
+      tools.get('browser_snapshot')!({ pageId: pageOfNoChat.pageId }, { sessionId: 'sess-r15-owner' }),
+    ).rejects.toThrow(/opened in another chat/);
 
     // 3. browser.snapshot & browser.snapshotControls RPC enforce ownership and record exposure/taint for owning sessionId
     await expect(
@@ -5140,25 +5138,21 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       await ctrl.snapshotControls(pageA.pageId, 'sess_A');
       await ctrl.snapshotControls(unownedPage.pageId);
 
-      // P1-2 & P2-3: Session B MUST be refused on BOTH Session A's page AND unowned operator page across every RPC + fillSecretBatch + submitApprovedCheckoutRef
-      for (const [targetPageId, expectedRe] of [
-        [pageA.pageId, /opened in another chat/],
-        [unownedPage.pageId, /not opened in a chat/],
-      ] as const) {
-        await expect(rpcs.get('browser.snapshot')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
-        await expect(rpcs.get('browser.snapshotControls')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
-        await expect(rpcs.get('browser.screenshot')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
-        await expect(rpcs.get('browser.cookies')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
-        await expect(rpcs.get('browser.evaluate')!({ pageId: targetPageId, expression: '1+1', sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
-        await expect(rpcs.get('browser.actRef')!({ pageId: targetPageId, ref: 'e1', action: 'click', sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
-        await expect(rpcs.get('browser.click')!({ pageId: targetPageId, selector: '#go', sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
-        await expect(rpcs.get('browser.type')!({ pageId: targetPageId, selector: '#inp', text: 'x', sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
-        await expect(rpcs.get('browser.close')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
-        await expect(
-          ctrl.fillSecretBatch(targetPageId, [{ fieldName: 'number', selector: '#cc', value: '0000111122223333' }], { sessionId: 'sess_B' }),
-        ).rejects.toThrow(expectedRe);
-        await expect(ctrl.submitApprovedCheckoutRef(targetPageId, 'e1', 'sess_B')).rejects.toThrow(expectedRe);
-      }
+      // P1-2 & P2-3: Session B MUST be refused on Session A's page across every RPC + fillSecretBatch + submitApprovedCheckoutRef
+      const [targetPageId, expectedRe] = [pageA.pageId, /opened in another chat/];
+      await expect(rpcs.get('browser.snapshot')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
+      await expect(rpcs.get('browser.snapshotControls')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
+      await expect(rpcs.get('browser.screenshot')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
+      await expect(rpcs.get('browser.cookies')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
+      await expect(rpcs.get('browser.evaluate')!({ pageId: targetPageId, expression: '1+1', sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
+      await expect(rpcs.get('browser.actRef')!({ pageId: targetPageId, ref: 'e1', action: 'click', sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
+      await expect(rpcs.get('browser.click')!({ pageId: targetPageId, selector: '#go', sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
+      await expect(rpcs.get('browser.type')!({ pageId: targetPageId, selector: '#inp', text: 'x', sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
+      await expect(rpcs.get('browser.close')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
+      await expect(
+        ctrl.fillSecretBatch(targetPageId, [{ fieldName: 'number', selector: '#cc', value: '0000111122223333' }], { sessionId: 'sess_B' }),
+      ).rejects.toThrow(expectedRe);
+      await expect(ctrl.submitApprovedCheckoutRef(targetPageId, 'e1', 'sess_B')).rejects.toThrow(expectedRe);
 
       // browser.list({ sessionId: 'sess_B' }) MUST NOT return Session A's page or unowned page, and MUST NOT taint sess_B
       const listB = (await rpcs.get('browser.list')!({ sessionId: 'sess_B' })) as { pages: Array<{ pageId: string }> };
@@ -5285,17 +5279,11 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       }
 
       const pageA = await ctrl.open('https://shop.co.uk/login', 'sess_owner_A');
-      const unownedPage = await ctrl.open('https://shop.co.uk/admin');
 
-      // P1-1 (part 2): a chat uses its own pages only
-      for (const [targetPageId, expectedRe] of [
-        [pageA.pageId, /opened in another chat/],
-        [unownedPage.pageId, /not opened in a chat/],
-      ] as const) {
-        await expect(
-          rpcs.get('browser.cookies')!({ pageId: targetPageId, sessionId: 'sess_owner_B' }),
-        ).rejects.toThrow(expectedRe);
-      }
+      // P1-1 (part 2): a chat doesn't use the pages of another one
+      await expect(
+        rpcs.get('browser.cookies')!({ pageId: pageA.pageId, sessionId: 'sess_owner_B' }),
+      ).rejects.toThrow(/opened in another chat/);
 
       // P1-1 (part 3): Non-owner session MUST be refused on EVERY browser RPC when sessionId is supplied
       const nonOwnerCalls: Array<[string, Record<string, unknown>]> = [

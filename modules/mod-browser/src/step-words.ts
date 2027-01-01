@@ -40,7 +40,7 @@ interface StepInWords {
 
 const oneLine = (text: string): string => stripInvisibleFormatChars(text).replace(/\s+/g, ' ').trim();
 /** A page gives its buttons any name, which must not read like the words around it. */
-const named = (name: string): string => `"${shortTitle(oneLine(name), MOST_NAME_CHARS).replaceAll('"', '\'')}"`;
+export const named = (name: string): string => `"${shortTitle(oneLine(name), MOST_NAME_CHARS).replaceAll('"', '\'')}"`;
 
 function typed(text: string): string {
   const line = oneLine(text);

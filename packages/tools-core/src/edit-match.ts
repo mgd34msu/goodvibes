@@ -39,10 +39,13 @@ export interface EditSpec {
   readonly find_base64?: string | undefined;
   readonly replace?: string | undefined;
   readonly replace_base64?: string | undefined;
-  readonly occurrence?: EditOccurrence | undefined;
+  readonly occurrence?: EditOccurrence | ChosenPlaces | undefined;
   readonly hints?: EditHints | undefined;
   readonly match?: EditMatchOptions | undefined;
 }
+
+/** Those of the found places that are meant, for a text that is only a part of the file. */
+export type ChosenPlaces = (places: readonly EditMatchSpan[]) => readonly EditMatchSpan[];
 
 export interface EditMatchSpan {
   readonly start: number;
@@ -1222,13 +1225,14 @@ export function applyEditHints(
 }
 
 function selectOccurrences(
-  spans: readonly EditMatchSpan[],
-  occurrence: EditOccurrence | undefined,
+  found: readonly EditMatchSpan[],
+  occurrence: EditSpec['occurrence'],
 ): { readonly ok: true; readonly selected: readonly EditMatchSpan[] } | { readonly ok: false; readonly status: 'ambiguous' | 'not_found'; readonly error: string } {
+  const spans = typeof occurrence === 'function' ? occurrence(found) : found;
   if (spans.length === 0) {
     return { ok: false, status: 'not_found', error: 'No matching spans found.' };
   }
-  if (occurrence === 'all') return { ok: true, selected: spans };
+  if (occurrence === 'all' || typeof occurrence === 'function') return { ok: true, selected: spans };
   if (occurrence === 'first') return { ok: true, selected: [spans[0]!] };
   if (occurrence === 'last') return { ok: true, selected: [spans[spans.length - 1]!] };
   if (typeof occurrence === 'number') {
@@ -1377,7 +1381,7 @@ async function computeAstPatternEdit(
   filePath: string | undefined,
   find: string,
   replace: string,
-  occurrence: EditOccurrence | undefined,
+  occurrence: EditSpec['occurrence'],
   hints: EditHints | undefined,
   scopes: NamedScopes | undefined,
   warnings: string[],

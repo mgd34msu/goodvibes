@@ -24,8 +24,8 @@ const CHECK_STATES: Readonly<Record<string, string>> = {
 export const checkWords = (state: string): string => CHECK_STATES[state] ?? state.replaceAll('_', ' ');
 
 /** How all checks of a watched branch stand together. */
-export const WATCHED_BRANCH_WORDS: Readonly<Record<'pending' | 'passing' | 'failing', string>> = {
-  pending: 'not finished', passing: 'passed', failing: 'failed',
+export const WATCHED_BRANCH_WORDS: Readonly<Record<'pending' | 'passing' | 'failing' | 'waiting' | 'canceled' | 'unfinished', string>> = {
+  pending: 'not finished', passing: 'passed', failing: 'failed', waiting: 'waits for you', canceled: 'canceled', unfinished: 'never finished',
 };
 
 /** Why a branch is no longer watched. Without a reason everything has passed. */

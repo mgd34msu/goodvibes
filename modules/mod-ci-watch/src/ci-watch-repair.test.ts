@@ -753,7 +753,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
     });
   });
 
-  test('regression: allowlist CI verdict parity (stale/unrecognized fail, completed+null stays pending) and post-dispose async mutation guards', async () => {
+  test('regression: allowlist CI verdict parity (unrecognized fails, canceled is no failure, completed+null stays pending) and post-dispose async mutation guards', async () => {
     const db = new Database(':memory:');
     try {
       let currentChecks: GitHubCheckRun[] = [];
@@ -773,17 +773,20 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       const cont = svc.beginContinuation({ watchId: target.id, failingChecks: ['initial'] });
       expect(cont.allowed).toBe(true);
 
-      // 1. 'stale' conclusion MUST fail, appear in summary, and NEVER auto-retire or resolve continuations
-      currentChecks = [
-        { name: 'ci/ok', status: 'completed', conclusion: 'success' },
-        { name: 'ci/stale-job', status: 'completed', conclusion: 'stale' },
-      ];
-      const staleRes = await svc.check(target.id);
-      expect(staleRes.target.lastStatus).toBe('failing');
-      expect(staleRes.target.failingChecks).toEqual(['ci/stale-job']);
-      expect(staleRes.target.retiredAt).toBeUndefined();
-      expect(svc.listContinuations(target.id)[0]!.status).toBe('running');
-      expect(formatFailingCheckSummary(currentChecks)).toContain('ci/stale-job: stale');
+      // 1. A run that was canceled, was given up or waits for the user is neither a failure nor a pass
+      for (const [conclusion, lastStatus] of [['stale', 'unfinished'], ['cancelled', 'canceled'], ['action_required', 'waiting']] as const) {
+        currentChecks = [
+          { name: 'ci/ok', status: 'completed', conclusion: 'success' },
+          { name: 'ci/other', status: 'completed', conclusion },
+        ];
+        const res = await svc.check(target.id);
+        expect(res.newlyFailing).toBe(false);
+        expect(res.target.lastStatus).toBe(lastStatus);
+        expect(res.target.failingChecks).toEqual([]);
+        expect(res.target.retiredAt).toBeUndefined();
+        expect(svc.listContinuations(target.id)[0]!.status).toBe('running');
+        expect(formatFailingCheckSummary(currentChecks)).toBe('');
+      }
 
       // 2. Unrecognized completed conclusion MUST also fail (allowlist semantics)
       currentChecks = [

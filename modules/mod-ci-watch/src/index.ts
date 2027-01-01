@@ -74,6 +74,12 @@ export interface CiCheckRun extends GitHubCheckRun {
   readonly isLeftOver?: true | undefined;
 }
 
+/**
+ * How the checks of a branch stand together. With the last three nothing runs any more and nothing is broken: a run
+ * waits for the user, was canceled, or was given up by the forge.
+ */
+export type CiStatus = 'pending' | 'passing' | 'failing' | 'waiting' | 'canceled' | 'unfinished';
+
 export interface CiWatchTarget {
   readonly id: string;
   readonly forge: CiForgeKind;
@@ -81,7 +87,7 @@ export interface CiWatchTarget {
   readonly owner: string;
   readonly repo: string;
   readonly ref: string;
-  readonly lastStatus: 'pending' | 'passing' | 'failing';
+  readonly lastStatus: CiStatus;
   readonly failingChecks: readonly string[];
   readonly lastJobLogExcerpt?: string | undefined;
   readonly contractId?: string | undefined;
@@ -303,7 +309,9 @@ export interface BeginContinuationResult {
 
 const SWITCHED_OFF = 'CI Watch was switched off meanwhile, or GoodVibes stopped.';
 const PASSING_CONCLUSIONS = new Set(['success', 'skipped', 'neutral']);
-const FAILING_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled', 'startup_failure', 'action_required', 'stale']);
+const FAILING_CONCLUSIONS = new Set(['failure', 'timed_out', 'startup_failure']);
+/** The ends that say nothing about the code, the one that the user can do something about first. */
+const WITHOUT_RESULT: ReadonlyMap<string, CiStatus> = new Map([['action_required', 'waiting'], ['cancelled', 'canceled'], ['stale', 'unfinished']]);
 const DEFAULT_MAX_REPAIRS = 3;
 const MAX_RETAINED_CONTINUATIONS = 500;
 const MAX_RETAINED_RETIRED_TARGETS = 200;
@@ -359,9 +367,15 @@ function isPassedCheck(c: CiCheckRun): boolean {
 function isFailingCheck(c: CiCheckRun): boolean {
   if (c.conclusion === null) return false;
   if (c.status === 'completed') {
-    return !PASSING_CONCLUSIONS.has(c.conclusion);
+    return !PASSING_CONCLUSIONS.has(c.conclusion) && !WITHOUT_RESULT.has(c.conclusion);
   }
   return FAILING_CONCLUSIONS.has(c.conclusion);
+}
+
+/** Of all checks of a branch where none has failed. Undefined while one still runs. */
+function statusWithoutResult(checks: readonly CiCheckRun[]): CiStatus | undefined {
+  if (checks.some((c) => c.status !== 'completed' || c.conclusion === null)) return undefined;
+  return [...WITHOUT_RESULT].find(([conclusion]) => checks.some((c) => c.conclusion === conclusion))?.[1];
 }
 
 function extractFailingJobLogExcerpt(checks: readonly CiCheckRun[]): string | undefined {
@@ -1659,8 +1673,8 @@ export class CiWatchService {
       failing = [...new Set([...eventFailing, ...stillFailing.filter((name) => failedJobs.includes(name))])];
       this.stillRunning.delete(id);
     } else {
-      const passedInEvent = new Set(checks.filter(isPassedCheck).map((c) => c.name));
-      const merged = new Set(stillFailing.filter((name) => !passedInEvent.has(name)));
+      const endedOtherwise = new Set(checks.filter((c) => c.status === 'completed' && c.conclusion !== null && !isFailingCheck(c)).map((c) => c.name));
+      const merged = new Set(stillFailing.filter((name) => !endedOtherwise.has(name)));
       for (const failedName of eventFailing) {
         merged.add(failedName);
       }
@@ -1677,7 +1691,7 @@ export class CiWatchService {
       ? 'failing'
       : allPassing
         ? 'passing'
-        : 'pending';
+        : (isCompleteSnapshot ? statusWithoutResult(checks) : undefined) ?? 'pending';
     const jobLogExcerpt = lastStatus === 'failing'
       ? (extractFailingJobLogExcerpt(checks) ?? (stillFailing.length > 0 ? latest.lastJobLogExcerpt : undefined))
       : undefined;
@@ -1860,7 +1874,8 @@ export class CiWatchService {
     if (!seen) return asTold();
     const now = seen.checks.find(({ name }) => name === (run?.id ?? `gitlab-pipeline-${pipeline.id}`));
     // While the pipeline still runs, a job of it that has failed counts already.
-    if (now && (run && !run.job ? isFailingCheck(now) : !isPassedCheck(now))) return told;
+    const isJobOfRunning = (!run || run.job !== undefined) && now?.conclusion === null;
+    if (now && (isFailingCheck(now) || isJobOfRunning)) return told;
     return seen.newlyFailing ? { target: seen.target, checks: seen.checks } : undefined;
   }
 

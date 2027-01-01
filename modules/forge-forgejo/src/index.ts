@@ -334,27 +334,34 @@ export class ForgejoService {
   }
 
   /**
-   * What a failed job means, asked by the address its commit status leads to. Only Gitea (since 1.27) has jobs that are
-   * allowed to fail; at Forgejo, and for the status of another program, a failure is one.
+   * What a failed job means, asked by the address its commit status leads to. Both programs report a canceled one as
+   * failed. Only Gitea (since 1.27) has jobs that are allowed to fail; the status of another program means what it says.
    */
   async meaningOfFailedJob(owner: string, repo: string, statusUrl: string | undefined): Promise<FailedJobMeans> {
-    const [, runUrl, runId] = /^(.*\/actions\/runs\/(\d+))\/jobs\/\d+\/?$/.exec(statusUrl ?? '') ?? [];
-    if (!runUrl || !runId) return 'failure';
+    const [, runUrl, number] = /^(.*\/actions\/runs\/(\d+))\/jobs\/\d+\/?$/.exec(statusUrl ?? '') ?? [];
+    if (!runUrl || !number) return 'failure';
     const repository = `/api/v1/repos/${assertSlug(owner, 'owner')}/${assertSlug(repo, 'repository')}`;
-    let run: unknown;
-    try {
-      run = await this.request<unknown>(`${repository}/actions/runs/${runId}`);
-    } catch (err) {
-      if (isNotReadable(err)) return 'failure';
-      throw err;
+    const read = async (path: string): Promise<Record<string, unknown>> => {
+      try {
+        const found = await this.request<unknown>(`${repository}/${path}`);
+        return isRecord(found) ? found : {};
+      } catch (err) {
+        if (isNotReadable(err)) return {};
+        throw err;
+      }
+    };
+    const isCanceled = (run: Record<string, unknown>): boolean => run['status'] === 'cancelled' || run['conclusion'] === 'cancelled';
+    const run = await read(`actions/runs/${number}`);
+    const { path, head_sha: commit } = run;
+    if (typeof path !== 'string' || !isSamePage(run['html_url'], runUrl)) {
+      // Forgejo counts the runs in its addresses in another way than in its API, which can look one up by that number.
+      const { workflow_runs: runs } = await read(`actions/runs?run_number=${number}`);
+      return Array.isArray(runs) && runs.filter(isRecord).some((one) => isSamePage(one['html_url'], runUrl) && isCanceled(one)) ? 'canceled' : 'failure';
     }
-    // Forgejo counts the runs in its addresses in another way than in its API, and names no workflow file here.
-    if (!isRecord(run) || typeof run['path'] !== 'string' || !isSamePage(run['html_url'], runUrl)) return 'failure';
-    const file = run['path'].split('@')[0] ?? '';
-    const commit = run['head_sha'];
+    if (isCanceled(run)) return 'canceled';
     return meaningOfFailedJob({
       ...(run['status'] === 'completed' ? { passed: run['conclusion'] === 'success' } : {}),
-      workflow: async () => (typeof commit === 'string' ? this.workflowText(repository, file, commit) : undefined),
+      workflow: async () => (typeof commit === 'string' ? this.workflowText(repository, path.split('@')[0] ?? '', commit) : undefined),
     });
   }
 

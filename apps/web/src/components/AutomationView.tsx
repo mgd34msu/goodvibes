@@ -119,7 +119,7 @@ interface CiTargetView {
   readonly owner: string;
   readonly repo: string;
   readonly ref: string;
-  readonly lastStatus?: 'pending' | 'passing' | 'failing';
+  readonly lastStatus?: keyof typeof WATCHED_BRANCH_WORDS;
   readonly failingChecks?: readonly string[];
   readonly retiredAt?: number;
   readonly endedBy?: WatchEnd;

@@ -195,29 +195,6 @@
     min-height: 44px;
   }
 
-  .gv-autonomy-track-wrap,
-  .gv-autonomy-range {
-    height: 44px;
-  }
-
-  .gv-autonomy-range::-webkit-slider-thumb {
-    width: 24px;
-    height: 24px;
-  }
-
-  .gv-autonomy-range::-moz-range-thumb {
-    width: 24px;
-    height: 24px;
-  }
-
-  .gv-autonomy-stop-btn {
-    min-width: 44px;
-    min-height: 44px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-  }
-
   .gv-message-meta { flex-wrap: wrap; }
   .gv-msg-actions { opacity: 1; flex-wrap: wrap; margin-left: auto; }
   .gv-session-row.active {

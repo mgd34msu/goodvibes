@@ -686,7 +686,6 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'providers.connections.test': ADMIN_FORBIDDEN,
   'providers.contextWindows': SCOPED_READ_SESSION_FILTERED,
   'providers.contextWindows.setOverride': ADMIN_FORBIDDEN,
-  'providers.discoverLocal': SCOPED_READ_FORBIDDEN,
   'providers.discoverModels': SCOPED_NETWORK_FORBIDDEN,
   'providers.health': SCOPED_READ_FORBIDDEN,
   'providers.list': SCOPED_READ_PEER_SESSION_FILTERED,

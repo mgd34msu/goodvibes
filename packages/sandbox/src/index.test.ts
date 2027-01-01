@@ -35,8 +35,6 @@ import {
   verifyHomeCustody,
   wrapContainedCommand,
   writeFileAtomic,
-  discoverLocalOpenAiRuntimes,
-  discoverOpenAiModels,
 } from './index.ts';
 import { shownArgs } from './mounts.testing.ts';
 
@@ -335,20 +333,7 @@ describe('@goodvibes/sandbox', () => {
         expect(localRes.addresses).toContain('127.0.0.1');
         expect(localRes.addresses).toContain('::1');
 
-        // 11. discoverOpenAiModels & discoverLocalOpenAiRuntimes unit proofs
-        const discoveredModels = await discoverOpenAiModels(`http://127.0.0.1:${addr.port}`, {
-          fetchImpl: async () => Response.json({ data: [{ id: 'llama3.2:latest' }, { id: 'qwen2.5-coder:7b' }] }),
-        });
-        expect(discoveredModels).toEqual(['llama3.2:latest', 'qwen2.5-coder:7b']);
-        const discoveredRuntimes = await discoverLocalOpenAiRuntimes({
-          extraEndpoints: [{ id: 'custom-local', displayName: 'Custom Local', baseUrl: `http://127.0.0.1:${addr.port}` }],
-          includeDefaults: false,
-          fetchImpl: async () => Response.json({ data: [{ id: 'local-model-1' }] }),
-        });
-        expect(discoveredRuntimes).toHaveLength(1);
-        expect(discoveredRuntimes[0]?.models).toEqual(['local-model-1']);
-
-        // 12. A-R6 #6.4: spawnContainedProcess().kill(sig) terminates the entire setsid process group (including grandchildren)
+        // 11. A-R6 #6.4: spawnContainedProcess().kill(sig) terminates the entire setsid process group (including grandchildren)
         if (process.platform === 'linux' && Bun.which('setsid')) {
           const isLiveNonZombie = (pid: number): boolean => {
             try {

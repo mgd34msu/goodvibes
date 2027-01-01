@@ -13,13 +13,13 @@ export interface CopiedHomeChoice {
 }
 
 export const copiedHomeChoices = ({ running, stopped, isOpen }: CopiedHome): readonly CopiedHomeChoice[] => [
-  ...(running.length > 0 ? [{ id: 'stop', label: 'Stop them here', runsHere: false }] : []),
-  ...(isOpen ? [{ id: 'both', label: 'Let both run', runsHere: true }] : stopped.length > 0 ? [{ id: 'start', label: 'Start them here', runsHere: true }] : []),
+  ...(running.length > 0 ? [{ id: 'stop', label: 'Stop here', runsHere: false }] : []),
+  ...(isOpen ? [{ id: 'both', label: 'Let both run', runsHere: true }] : stopped.length > 0 ? [{ id: 'start', label: 'Start here', runsHere: true }] : []),
 ];
 
 /** Stands above the message box until the user has said how it should be. */
 export const copiedHomeNotice = (copiedHome: CopiedHome): string =>
-  `${copiedHomeText(copiedHome)} Stop them here or let both run in the menu under ${COPIED_HOME_ENTRY}.`;
+  `${copiedHomeText(copiedHome)} Stop that here or let both run in the menu under ${COPIED_HOME_ENTRY}.`;
 
 /** Carries it out, and gives what is said then. */
 export async function decideOnCopy(client: Pick<GoodVibesClient, 'call'>, { runsHere }: CopiedHomeChoice): Promise<string> {

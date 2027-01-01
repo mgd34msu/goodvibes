@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
@@ -50,7 +50,6 @@ import {
   SYSTEMD_UNIT,
   systemdCommand,
   systemdVariable,
-  usualDataDir,
   watchEndOfService,
   type ServiceFile,
 } from '../../daemon/src/service-entry.ts';
@@ -592,18 +591,7 @@ export async function handleServiceSubcommand(
       prompt: `Remove the service (${unitPath})?`,
     });
     if (!confirmed) return 2;
-    if (kind === 'systemd' && Bun.which('systemctl')) {
-      await whileWaiting(run(['systemctl', '--user', 'disable', '--now', SYSTEMD_UNIT]), home ?? usualDataDir()).catch(() => {});
-    } else if (kind === 'launchd' && Bun.which('launchctl') && existsSync(unitPath)) {
-      const { stopWithLaunchd } = await import('./launchd.ts');
-      await whileWaiting(stopWithLaunchd(unitPath), home ?? usualDataDir()).catch((err: unknown) => {
-        errOut(`${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}\n`);
-      });
-    }
-    if (existsSync(unitPath)) rmSync(unitPath, { force: true });
-    dropUnreadEntry(serviceFile);
-    out(`The service is removed (${unitPath}).\n`);
-    return 0;
+    return control((service) => service.removeService(request, serviceFile));
   }
   if (action === 'status' || action === 'start' || action === 'stop' || action === 'restart') {
     if (kind === 'launchd' && !Bun.which('launchctl')) { errOut('launchctl not found in PATH\n'); return 1; }

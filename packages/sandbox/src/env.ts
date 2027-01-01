@@ -128,6 +128,48 @@ export const SANDBOX_TLS_OVERRIDE_ENV_KEYS: ReadonlySet<string> = new Set([
   'SSL_CERT_DIR',
 ]);
 
+/**
+ * Of all these, what only names folders, a settings file or a certificate. What the person has set themselves reaches their
+ * commands, as in their terminal. Git's own are missing: its settings come to a command in another way, see `git-identity.ts`.
+ */
+const NAMES_OF_PLACES: ReadonlySet<string> = new Set([
+  'CARGO_HOME',
+  'GOENV',
+  'NODE_PATH',
+  'NODE_EXTRA_CA_CERTS',
+  'NPM_CONFIG_USERCONFIG',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'OPENSSL_CONF',
+  'OPENSSL_ENGINES',
+  'OPENSSL_MODULES',
+  'PYTHONPATH',
+  'PYTHONHOME',
+  'PYTHONUSERBASE',
+  'PYTHONPLATLIBDIR',
+  'PYTHONSTARTUP',
+  'PERL5LIB',
+  'PERLLIB',
+  'RUBYLIB',
+  'GEM_HOME',
+  'GEM_PATH',
+  'PHPRC',
+  'PHP_INI_SCAN_DIR',
+  'AWKPATH',
+  'AWKLIBPATH',
+  'R_PROFILE',
+  'R_PROFILE_USER',
+  'RIPGREP_CONFIG_PATH',
+  'WGETRC',
+  'CURL_HOME',
+  'HOSTALIASES',
+  'ZDOTDIR',
+  'FPATH',
+]);
+
+/** Whether the person has set this where GoodVibes runs. What a repository, a plugin or a call brings has another value there, or none. */
+const isOwnPlace = (key: string, value: string): boolean => NAMES_OF_PLACES.has(key.toUpperCase()) && process.env[key] === value;
+
 export function isDangerousEnvKey(key: string): boolean {
   const upper = key.toUpperCase();
   return (
@@ -177,6 +219,7 @@ export const sshAgentFor = (
 /**
  * Build a sanitized environment for child processes, stripping ambient secret keys and injection vars.
  * `allowDangerousEnvKeys` is honored ONLY for explicit `overrides` (case-insensitively), never for ambient `baseEnv`.
+ * What the person has set themselves and only names a place stays (see `NAMES_OF_PLACES`), never what `overrides` say about it.
  */
 export function buildSanitizedEnv(
   baseEnv: Record<string, string | undefined>,
@@ -190,7 +233,7 @@ export function buildSanitizedEnv(
   for (const [k, v] of Object.entries(baseEnv)) {
     if (v === undefined) continue;
     const upper = k.toUpperCase();
-    if (isDangerousEnvKey(k) || SANDBOX_TLS_OVERRIDE_ENV_KEYS.has(upper)) continue;
+    if ((isDangerousEnvKey(k) || SANDBOX_TLS_OVERRIDE_ENV_KEYS.has(upper)) && !isOwnPlace(k, v)) continue;
     if (!allow.has(k) && SECRET_ENV_PATTERN.test(k)) continue;
     out[k] = v;
   }

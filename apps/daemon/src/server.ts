@@ -64,7 +64,7 @@ import {
 } from '@goodvibes/policy';
 import { PreviewRegistry } from '@goodvibes/preview';
 import { PtyManager, type PtyAccessContext } from '@goodvibes/pty';
-import { CardMaterialRedactor, hideInLogs, redactLocalText } from '@goodvibes/redaction';
+import { CardMaterialRedactor, goOnAfterErrors, hideInLogs, redactLocalText } from '@goodvibes/redaction';
 import {
   chmodPrivateFile,
   createContainedKeychainRunner,
@@ -148,7 +148,7 @@ import { settleAfterImport } from './backup-import-settlement.ts';
 import { ChannelReplies } from './channel-replies.ts';
 import { CheckoutUpdate } from './checkout-update.ts';
 import { commandFolder } from './session-command-cwd.ts';
-import { Connections, isOwnName } from './connections.ts';
+import { Connections, isOwnName, savedEndpoints } from './connections.ts';
 import { RENEWED_BY_ITSELF } from './persistent-credentials.ts';
 import { CopiedHomeState } from './cloned-install.ts';
 import { DecisionModel } from './decision-model.ts';
@@ -193,7 +193,7 @@ import { FailedModules, whyMissing } from './module-start-failures.ts';
 import { FinishedTurns } from './conversation-completion.ts';
 import { forgeAddresses } from './forge-addresses.ts';
 import { goBack, leaveEntryToVersionBefore } from './update-rollback.ts';
-import { getReadyForPages } from './http/loopback-uid.ts';
+import { getReadyForPages, isSignInByItselfOn } from './http/loopback-uid.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
 import { CheckpointLists } from './checkpoint-lists.ts';
 import { CutOffWork } from './interrupted-work-resume.ts';
@@ -263,11 +263,12 @@ import { TellingMap } from './observable-map.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { clearUnfinishedWrites, noteWrittenFolders } from './stale-write-cleanup.ts';
 import { DraftsOfDeletedChats } from './draft-cleanup.ts';
+import { UnexpectedErrors } from './unexpected-errors.ts';
 import { Updates } from './updates.ts';
 import { DaemonUsageHistory } from './usage-history.ts';
 import { noteVersionOfData } from './data-version.ts';
 import { readPlan } from './checkout-integrity.ts';
-import { whyNoFolder, whyNotStarted } from './start-failure-reason.ts';
+import { isDatabaseLost, whyNoFolder, whyNotStarted } from './start-failure-reason.ts';
 import { projectFolderOf, projectOfFolder } from './folder-project-lookup.ts';
 import { SessionWaits } from './session-waits.ts';
 import { WorkflowCalls } from './workflow-calls.ts';
@@ -922,6 +923,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       sink.setFailedModules(failedModules);
       auth.broadcastCustomEvent({ type: 'settings.failed_modules', failedModules }, { adminOnly: true });
     });
+    const unexpectedErrors = new UnexpectedErrors(dataDir, DAEMON_VERSION, () => {
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'list.updated', list: 'diagnostics' }, { adminOnly: true });
+    });
     /** What is switched off. A module that was to start and could not is among those that failed, and is shown with the reason. */
     const tellModulesOff = (): void => {
       const isOn = new Set(getEnabledModules());
@@ -1482,7 +1486,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       secrets,
       native: nativeDriver,
       lasting: options.lasting,
-      isTaken: (id) => isOwnName(id) || pluginHost.listProviders().some(({ name }) => name.toLowerCase() === id),
+      isTaken: (id) => isOwnName(id, savedEndpoints(sink)) || pluginHost.listProviders().some(({ name }) => name.toLowerCase() === id),
       onChanged: () => {
         if (!sink.isClosed()) auth.broadcastCustomEvent({ type: 'connections.updated' }, { adminOnly: true });
         sharedConnections?.changed();
@@ -1986,6 +1990,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       workflowCalls,
       sessionWaits,
       failedBootModules,
+      unexpectedErrors,
       activePreviewTunnels,
       activeRemotePowerIds,
       activeTurnPowerReasons,
@@ -2477,17 +2482,26 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         }
         options.start?.end();
       }
+      unexpectedErrors.close();
       await rawStopDaemon();
+      endGoingOn();
       // The copy of the database is gone now, so there is no way back from it for a checkout either.
       if (hasShownItRuns) await checkout?.settle(dataDir).catch(() => {});
     };
     stopDaemonRef = stopDaemon;
+    // It runs now. From here on an error that nobody handles takes nothing from what else is at work.
+    const endGoingOn = options.checkStartOnly || options.isInCommand ? () => {} : goOnAfterErrors((err) => {
+      if (isDatabaseLost(err, dbPath)) return false;
+      unexpectedErrors.note(err);
+      return true;
+    });
 
     return {
       port: actualPort,
       host,
       url: httpUrl,
       localUrl,
+      signsInByItself: isSignInByItselfOn(daemonCtx),
       wsUrl,
       token,
       dataDir,
@@ -2553,7 +2567,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 export { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD } from './boot-rollback.ts';
 export { NewerDataError, untilDataMayBeReadable } from './newer-version-data.ts';
 export { KEEPS_COPY } from './startup-status.ts';
-export { setUpAsInTerminal } from './daemon-cli.ts';
+export { howToSignIn, setUpAsInTerminal } from './daemon-cli.ts';
 export { dropConnection, isOwnName, storeConnection } from './connections.ts';
 export type { LastingPlace } from './persistent-credentials.ts';
 export { withMentionedFiles } from './file-mentions.ts';

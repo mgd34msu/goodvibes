@@ -13,23 +13,24 @@ import {
   isHistoryTokens,
   isProgramChoiceKey,
   isPurchaseWait,
+  NAMED_THINKING_LEVELS,
   NOT_DONE_ON_DEVICE,
   notAllowed,
   parseAutonomyLevel,
   PermissionModeSchema,
   permissionModeToAutonomyLevel,
-  PROGRAM_SWITCHES,
   programOfKey,
-  OWN_AGENT_SWITCHES,
   PURCHASE_WAIT,
+  REASONING_EFFORTS,
   ReasoningEffortSchema,
-  SCHEDULES_AND_WATCHERS,
   settingsOfChoice,
+  thinkingLevels,
   type AutonomyLevel,
   type DriverId,
   type ModuleContext,
   type PermissionMode,
-  USAGE_SWITCHES,
+  type ProgramModels,
+  type ProgramRef,
   type WhyNotDone,
 } from '@goodvibes/contracts';
 import { assertDriverModelCompatible, assertProviderDriverCompatible, type DriverSession } from '@goodvibes/driver-core';
@@ -78,7 +79,7 @@ import { requestForDevice } from './device-requests.ts';
 import { findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
 import { isStepUpScope, resolveEffectiveStepUpScope } from './http/shared.ts';
 import { isAllowedDecisionSecretKey } from './judgment-wiring.ts';
-import { whyUnknownSetting } from './setting-names.ts';
+import { settingValue, whyUnknownSetting } from './setting-names.ts';
 import { LentDeviceSchema } from './agent-device-grants.ts';
 import { lateAnswerLine, OTHER_DEVICE_ASKED } from './phone-command-store.ts';
 import { ProjectFiles } from './project-files.ts';
@@ -254,6 +255,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     lentDevices,
     deviceRequests,
     failedBootModules,
+    unexpectedErrors,
     optInMap,
     moduleLifecycleLocks,
     sessionMutationLocks,
@@ -276,8 +278,23 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     reconcileRelayReachability,
     getEnabledModules,
     createContainedOptInModule,
+    harnessProviderService,
   } = daemon;
   const projectFiles = new ProjectFiles({ requireOsContainment: () => policy.requiresOsContainment() });
+
+  /** The program is only asked for its levels when it hasn't said yet which it has. */
+  const assertProgramHasLevel = async ({ driverId, acpAgentId }: ProgramRef, key: string, level: string): Promise<void> => {
+    if (REASONING_EFFORTS.some((usual) => usual === level)) return;
+    const levelsIn = ({ models, options: ofAll }: ProgramModels): readonly string[] =>
+      [ofAll, ...models.map(({ options: ofModel }) => ofModel)].flatMap((ofOne) => thinkingLevels(ofOne)?.choices.map(({ id }) => id) ?? []);
+    const saved = levelsIn(harnessProviderService.savedModels(driverId, { acpAgentId }));
+    const said = saved.length > 0 ? saved : levelsIn(await harnessProviderService.getModels(driverId, { acpAgentId }));
+    const canHaveOthers = driverId === 'acp' || driverId === 'opencode';
+    const levels = said.length > 0 || canHaveOthers ? said : NAMED_THINKING_LEVELS;
+    if (levels.length > 0 && !levels.includes(level)) {
+      throw new Error(`${key} must be one of ${[...new Set([...REASONING_EFFORTS, ...levels])].join(', ')}.`);
+    }
+  };
 
   /** What the user switches off stays off: the Cloudflare tunnel is not opened again with the module. */
   const switchOff = async (moduleId: string): Promise<void> => {
@@ -1147,7 +1164,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       /** It names another service for speech. The model and the voice that were chosen of the one before go in the same moment. */
       isOtherService: z.boolean().optional(),
     }),
-    handler: async (p) => {
+    handler: async (given) => {
+      const p = { ...given, value: settingValue(given.key, given.value) };
       if (p.key === 'modules.enabled') {
         if (!Array.isArray(p.value) || !p.value.every((v) => typeof v === 'string')) {
           throw new Error('modules.enabled must be an array of module IDs');
@@ -1292,16 +1310,16 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         if (p.value !== null && typeof p.value !== 'string') {
           throw new Error(`${p.key} must be a string or null`);
         }
-        const program = /^drivers\.(.+)\.model$/.exec(p.key)?.[1];
-        const driverId = program === undefined ? undefined : programOfKey(program)?.driverId;
-        if (driverId && p.value && p.value !== 'auto') assertDriverModelCompatible(driverId, p.value);
+        const [, name = '', what] = /^drivers\.(.+)\.(model|reasoningEffort)$/.exec(p.key) ?? [];
+        const program = programOfKey(name);
+        if (program && p.value && p.value !== 'auto') {
+          if (what === 'model') assertDriverModelCompatible(program.driverId, p.value);
+          else await assertProgramHasLevel(program, p.key, p.value.trim());
+        }
         const nextDefault = engine.setDefaultModel(p.value, p.key);
         notifySettingChanged(p.key, nextDefault);
         syncClusterSetting(p.key, nextDefault);
         return { ok: true };
-      }
-      if ([...PROGRAM_SWITCHES, ...OWN_AGENT_SWITCHES, ...USAGE_SWITCHES, SCHEDULES_AND_WATCHERS].some((option) => option.key === p.key) && p.value !== null && typeof p.value !== 'boolean') {
-        throw new Error(`${p.key} must be true or false`);
       }
       if (p.key === HISTORY_AS_TEXT.key && p.value !== null && !isHistoryTokens(p.value)) {
         throw new Error(`${p.key} must be a whole number from ${HISTORY_AS_TEXT.least} to ${HISTORY_AS_TEXT.most}`);
@@ -1480,13 +1498,13 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         p.key === 'power.workInhibitMaxMinutes'
         && (typeof p.value !== 'number' || !Number.isInteger(p.value) || p.value < 1 || p.value > 1440)
       ) {
-        throw new Error('power.workInhibitMaxMinutes must be a finite integer between 1 and 1440');
+        throw new Error('power.workInhibitMaxMinutes must be a whole number of minutes from 1 to 1440');
       }
       if (
         (p.key === 'power.defaultLeaseTtlMs' || p.key === 'power.maxLeaseTtlMs')
         && (typeof p.value !== 'number' || !Number.isInteger(p.value) || p.value < 1_000 || p.value > 86_400_000)
       ) {
-        throw new Error(`${p.key} must be a finite integer between 1000 and 86400000`);
+        throw new Error(`${p.key} must be a whole number of milliseconds from 1000 to 86400000`);
       }
       if (p.key === 'power.inhibitMode' && p.value !== 'block' && p.value !== 'delay') {
         throw new Error('power.inhibitMode must be one of block, delay');
@@ -1666,9 +1684,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'daemon.status',
     riskClass: 'read',
-    description: 'Inspect daemon status, active managed policy summary, vault key storage status, DB diagnostics, and plugin posture',
+    description: 'Inspect daemon status, active managed policy summary, vault key storage status, DB diagnostics, plugin posture, and the unexpected errors GoodVibes went on after',
     inputSchema: z.object({}).optional(),
-    handler: async () => buildDaemonHealthPayload(),
+    handler: async () => ({ ...buildDaemonHealthPayload(), unexpectedErrors: unexpectedErrors.list() }),
   });
 
   ctx.registerRpc({

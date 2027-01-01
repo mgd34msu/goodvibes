@@ -592,6 +592,8 @@ describe('HTTP /mcp workspace pinning, relayed cold pairing, stdout redaction, w
       localUrl: 'http://127.0.0.1:4878',
       wsUrl: 'ws://127.0.0.1:4878/ws',
       webDistDir: '/opt/goodvibes/web-dist',
+      signsInByItself: true,
+      dataDir: '/home/me/.goodvibes/v4',
     });
     const combinedWithWeb = linesWithWeb.join('\n');
     expect(combinedWithWeb).toContain('GoodVibes runs at http://127.0.0.1:4878 (ws://127.0.0.1:4878/ws)');
@@ -603,6 +605,8 @@ describe('HTTP /mcp workspace pinning, relayed cold pairing, stdout redaction, w
       url: 'http://127.0.0.1:4878',
       localUrl: 'http://127.0.0.1:4878',
       wsUrl: 'ws://127.0.0.1:4878/ws',
+      signsInByItself: true,
+      dataDir: '/home/me/.goodvibes/v4',
     });
     expect(linesNoWeb.length).toBe(1);
     expect(linesNoWeb[0]).not.toContain('?token=');

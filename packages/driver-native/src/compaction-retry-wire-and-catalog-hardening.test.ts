@@ -4,12 +4,10 @@ import { pathsOverlap, ToolRegistry } from '@goodvibes/tools-core';
 import {
   classifyProviderFailure,
   compactStructured,
-  defaultResolveEndpoint,
   distillConversation,
   isContextSizeExceededError,
   ModelCatalogService,
   NativeAgentDriver,
-  parseLocalEnvEndpoints,
   ProviderHealthTracker,
   ProviderHttpError,
 } from './index.ts';
@@ -205,15 +203,14 @@ describe('driver-native compaction, retry classification, wire SSE/tool assembly
     expect(res.toolCalls[2]!.id.length).toBeGreaterThan(0);
   });
 
-  test('GOODVIBES_LOCAL_ENDPOINTS catalog models use colon-free IDs and route cleanly through inference', async () => {
-    const env = { GOODVIBES_LOCAL_ENDPOINTS: 'http://127.0.0.1:9444/v1' };
-    const parsedEps = parseLocalEnvEndpoints(env);
-    expect(parsedEps).toHaveLength(1);
-    expect(parsedEps[0]!.id).toBe('local-endpoint-127.0.0.1-9444');
-    expect(parsedEps[0]!.id).not.toContain(':');
-
+  const ownServer: ReadonlyArray<readonly [where: string, env: Readonly<Record<string, string>>, savedEndpoints?: () => readonly string[]]> = [
+    ['GOODVIBES_LOCAL_ENDPOINTS', { GOODVIBES_LOCAL_ENDPOINTS: 'http://127.0.0.1:9444/v1' }],
+    ['the setting', {}, () => ['http://127.0.0.1:9444/v1']],
+  ];
+  for (const [where, env, savedEndpoints] of ownServer) test(`the models of a server named in ${where} are in the list, and are asked there`, async () => {
     const catalog = new ModelCatalogService({
       env,
+      savedEndpoints,
       listProviders: () => [],
       discoverProviderModels: async () => [],
       fetchImpl: async (input) => {
@@ -230,20 +227,13 @@ describe('driver-native compaction, retry classification, wire SSE/tool assembly
     expect(found).toBeDefined();
     expect(found!.available).toBe(true);
 
-    // defaultResolveEndpoint resolves that exact advertised model ID
-    const resolved = defaultResolveEndpoint(found!.id, env);
-    expect(resolved).toEqual({
-      kind: 'custom',
-      baseUrl: 'http://127.0.0.1:9444/v1',
-      apiKey: 'local',
-    });
-
     // NativeAgentDriver executes a turn using the exact catalog model ID
     let capturedUrl = '';
     let capturedModel = '';
     const driver = new NativeAgentDriver({
       tools: new ToolRegistry(),
       env,
+      savedEndpoints,
       maxRetries: 0,
       fetchImpl: async (input, init) => {
         capturedUrl = String(input);

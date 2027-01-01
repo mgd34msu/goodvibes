@@ -3,6 +3,7 @@
  * computers. None of it is stopped by itself: the apps say how it is, and the user stops it here or lets both run.
  */
 import {
+  ASSISTANT_CHAT_ID,
   COPIED_PARTS,
   isScheduleOver,
   isSwitchOn,
@@ -11,7 +12,8 @@ import {
   type CopiedPart,
   type ModuleContext,
 } from '@goodvibes/contracts';
-import { ChangeNotice, onceAfterImport, type EventSink } from '@goodvibes/kernel';
+import { ChangeNotice, importedHome, onceAfterImport, type EventSink } from '@goodvibes/kernel';
+import type { Assistant } from '@goodvibes/mod-assistant';
 import type { ChannelManager } from '@goodvibes/mod-channels';
 import type { CiWatchService } from '@goodvibes/mod-ci-watch';
 import type { ScheduleSwitches } from '@goodvibes/mod-schedules';
@@ -23,7 +25,9 @@ const CAME_ALONG_SETTING = 'copy.cameAlong';
 const LOOK_EVERY_MS = 1_000;
 
 /** What can come along, and what the apps call it. */
-const PART_OF = { schedules: 'schedules', watchers: 'watches', checks: 'watches', channels: 'channels' } as const satisfies Record<string, CopiedPart>;
+const PART_OF = {
+  assistant: 'assistant', schedules: 'schedules', watchers: 'watches', checks: 'watches', channels: 'channels',
+} as const satisfies Record<string, CopiedPart>;
 type Kind = keyof typeof PART_OF;
 const KINDS = Object.keys(PART_OF) as Kind[];
 
@@ -31,7 +35,14 @@ const KINDS = Object.keys(PART_OF) as Kind[];
 const SaidSchema = z.array(z.tuple([z.string(), z.enum(['open', 'both', 'stopped'])]));
 type Said = z.infer<typeof SaidSchema>[number][1];
 type CameAlong = Readonly<Record<Kind, Map<string, Said>>>;
-const CameAlongSchema = z.object({ schedules: SaidSchema, watchers: SaidSchema, checks: SaidSchema, channels: SaidSchema });
+const CameAlongSchema = z.object({
+  /** Missing in what 4.7.1 has written. */
+  assistant: SaidSchema.optional(),
+  schedules: SaidSchema,
+  watchers: SaidSchema,
+  checks: SaidSchema,
+  channels: SaidSchema,
+});
 
 /** Those of one kind, while their module is on. */
 export interface SelfRunning {
@@ -63,6 +74,12 @@ export const channelsOf = (channels: ChannelManager): SelfRunning => ({
     id, state: !isWanted ? 'off' : isAtWork ? 'runs' : isBeginning ? 'begins' : 'waits',
   })),
   turn: (id, isOn) => channels.turnListener(id, isOn),
+});
+
+/** Paused, it only answers. `isHere`: no other machine of the group has it. */
+export const assistantOf = (assistant: Assistant, isHere: () => boolean): SelfRunning => ({
+  look: () => (assistant.chat ? [{ id: ASSISTANT_CHAT_ID, state: assistant.settings.isPaused ? 'off' : isHere() ? 'runs' : 'waits' }] : []),
+  turn: (_id, isOn) => void assistant.change({ isPaused: !isOn }),
 });
 
 export class CopiedHomeState {
@@ -172,12 +189,20 @@ export class CopiedHomeState {
   }
 
   private each<T>(of: (kind: Kind) => T): Readonly<Record<Kind, T>> {
-    return { schedules: of('schedules'), watchers: of('watchers'), checks: of('checks'), channels: of('channels') };
+    return { assistant: of('assistant'), schedules: of('schedules'), watchers: of('watchers'), checks: of('checks'), channels: of('channels') };
   }
 
   private read(): CameAlong | undefined {
     const { data } = CameAlongSchema.safeParse(this.sink.getSetting<unknown>(CAME_ALONG_SETTING, undefined));
-    return data && this.each((kind) => new Map(data[kind]));
+    return data && this.each((kind) => new Map(data[kind] ?? this.assistantOfBefore()));
+  }
+
+  /** In a copy that was made when nothing was said of the assistant yet: it came along if its chat is from before the copy. */
+  private assistantOfBefore(): [string, Said][] {
+    const copiedAt = importedHome(this.sink.db)?.at ?? 0;
+    return this.look('assistant')
+      .filter(({ id, state }) => state !== 'off' && (this.sink.getSession(id)?.createdAt ?? Infinity) <= copiedAt)
+      .map(({ id }) => [id, 'open']);
   }
 
   private save(): void {
@@ -190,7 +215,7 @@ export function registerCopiedHomeRpcs(ctx: ModuleContext, copiedHome: CopiedHom
   ctx.registerRpc({
     method: 'daemon.copy.decide',
     riskClass: 'admin',
-    description: 'In a copied installation, stop the schedules, watches and chat listeners that came with it, or let them run on both computers',
+    description: 'In a copied installation, stop the assistant, schedules, watches and chat listeners that came with it, or let them run on both computers',
     inputSchema: z.object({ runsHere: z.boolean() }),
     handler: async ({ runsHere }) => {
       copiedHome.decide(runsHere);

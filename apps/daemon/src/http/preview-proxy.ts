@@ -8,6 +8,7 @@ import {
   buildDefaultExportRedactionContext,
   cleanRpcOutputForPrincipal,
   isRelayedHttpRequest,
+  isRemoteAccess,
   relayStepUpVerifiedStorage,
   whyNot,
 } from '../auth-principals.ts';
@@ -99,14 +100,14 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
       if (badRelayCode) return withCors(badRelayCode);
       const presentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined;
       const wsTransport = classifyRequestTransport(authRes);
-      const wsIsRelayed = isRelayedHttpRequest(req.headers, wsTransport);
+      const wsIsRelayed = isRelayedHttpRequest(req.headers);
       const validation = validatePreviewTunnelRequest({
         principal: authRes.principal,
         rawPort: url.searchParams.get('port'),
         rawHost: url.searchParams.get('host'),
         servedPort: httpCtx.boundPort,
         managedPolicy,
-        isRelayed: wsIsRelayed,
+        isRemoteAccess: isRemoteAccess(wsIsRelayed, wsTransport),
       });
       if (!validation.ok) {
         return withCors(
@@ -195,7 +196,7 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
           rawHost: url.searchParams.get('host'),
           servedPort: httpCtx.boundPort,
           managedPolicy,
-          isRelayed: wsIsRelayed,
+          isRemoteAccess: isRemoteAccess(wsIsRelayed, wsTransport),
         });
         if (!postValidation.ok) {
           return withCors(
@@ -266,7 +267,7 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
       rawHost: url.searchParams.get('host'),
       servedPort: httpCtx.boundPort,
       managedPolicy,
-      isRelayed: isRelayedHttpRequest(req.headers, classifyRequestTransport(authRes)),
+      isRemoteAccess: isRemoteAccess(isRelayedHttpRequest(req.headers), classifyRequestTransport(authRes)),
     });
     if (!validation.ok) return refuse(validation.status, validation.code, validation.message);
     const { host, port } = validation.target;
@@ -323,10 +324,12 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
     if (badRelayCode) return withCors(badRelayCode);
     if (!hasPreviewTunnelScope(authRes.principal)) return withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: whyNot(authRes.principal) }, { status: 403 }));
+    const isRelayed = isRelayedHttpRequest(req.headers);
     const login = {
       ...authRes,
       relayCode: req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined,
-      isRelayed: isRelayedHttpRequest(req.headers, classifyRequestTransport(authRes)),
+      isRelayed,
+      isRemoteAccess: isRemoteAccess(isRelayed, classifyRequestTransport(authRes)),
     };
     const id = url.searchParams.get('line');
     if (id === null && req.method === 'POST') return withCors(Response.json({ ok: true, name: previewPipes.nameFor(login) }, { headers: { 'cache-control': 'no-store' } }));

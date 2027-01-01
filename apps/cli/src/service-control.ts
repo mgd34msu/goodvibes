@@ -1,8 +1,9 @@
 /**
- * `goodvibes service start|stop|restart|status`. The data folder has one GoodVibes at a time, and a command, a terminal
- * window or the desktop app may have started it before the background service could. These reach it, whoever started it.
+ * `goodvibes service start|stop|restart|status|uninstall`. The data folder has one GoodVibes at a time, and a command, a
+ * terminal window or the desktop app may have started it before the background service could. The first four reach it,
+ * whoever started it.
  */
-import { realpathSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { isDaemonSupervised } from '@goodvibes/daemon';
@@ -10,10 +11,15 @@ import { homeHolder, whyItWaits, type HomeOwnerClaim } from '@goodvibes/kernel';
 import { compareVersions } from '../../daemon/src/boot-rollback.ts';
 import { newerDataText, newerVersionIn } from '../../daemon/src/newer-version-data.ts';
 import {
+  dataDirIn,
+  dropEntry,
+  dropUnreadEntry,
+  LAUNCHD_LABEL,
   serviceOfSystemd,
   SYSTEMD_UNIT,
   usualDataDir,
   type KeptService,
+  type ServiceFile,
   type ServiceManager,
 } from '../../daemon/src/service-entry.ts';
 import { readLiveDiscovery, runningService, type DiscoveryFile } from './cli-daemon-bootstrap.ts';
@@ -288,6 +294,45 @@ export async function handOverAfterInstall(request: ServiceRequest): Promise<num
   const keptPid = await place.keptPid();
   const isNothingToDo = running ? running.service === undefined || running.pid === keptPid : keptPid === undefined;
   return isNothingToDo ? 0 : start(place);
+}
+
+/**
+ * Ends the background service and takes its entry away. The entry also goes where systemd or launchd can't be asked or
+ * doesn't end the service, as after `su`. What still runs then is named.
+ */
+export async function removeService({ manager, entry, say, sayWaiting: sayProblem, whileWaiting }: ServiceRequest, file: ServiceFile): Promise<number> {
+  const found = [entry, file.unread].find((path) => path !== undefined && lstatSync(path, { throwIfNoEntry: false }) !== undefined);
+  let problem: string | undefined;
+  let kept: KeptService | undefined;
+  if (Bun.which(manager === 'systemd' ? 'systemctl' : 'launchctl')) {
+    try {
+      kept = manager === 'launchd' ? await serviceOfLaunchd(entry) : await serviceOfSystemd();
+      if (kept.isInstalled || kept.pid !== undefined) {
+        await whileWaiting<unknown>(manager === 'launchd' ? stopWithLaunchd(entry) : output(['systemctl', '--user', 'stop', SYSTEMD_UNIT]), kept.dataDir);
+        // Without an entry there is nothing to switch off, and the links of this one go below.
+        if (manager === 'systemd') await output(['systemctl', '--user', 'disable', SYSTEMD_UNIT]).catch(() => {});
+      }
+    } catch (err) {
+      problem = err instanceof Error ? err.message : String(err);
+    }
+  }
+  const dataDir = kept?.dataDir ?? (found !== undefined && manager === 'systemd' && existsSync(found) ? dataDirIn(found) : usualDataDir());
+  dropEntry(entry);
+  dropUnreadEntry(file);
+  if (kept && manager === 'systemd') await output(['systemctl', '--user', 'daemon-reload']).catch(() => {});
+
+  const running = problem === undefined ? undefined : await whatRuns(dataDir);
+  const isKept = running !== undefined && (running.pid === kept?.pid || await whyItStays(running, undefined) === 'kept by another');
+  if (!running || (found === undefined && !isKept)) {
+    say(found === undefined ? `The service is not installed. There is no ${entry}` : `The service is removed (${found}).`);
+    return 0;
+  }
+  sayProblem(`The service could not be stopped: ${problem}`);
+  sayProblem(`${named(running)} still runs${numbered(running)}. ${isKept
+    ? `To end it, sign in to this computer and run: ${manager === 'systemd' ? `systemctl --user stop ${SYSTEMD_UNIT}` : `launchctl remove ${LAUNCHD_LABEL}`}`
+    : 'To end it: goodvibes service stop'}`);
+  if (found !== undefined) say(`It does not start by itself any more: ${found} is removed.`);
+  return 1;
 }
 
 const ACTIONS = { start, stop, restart, status };

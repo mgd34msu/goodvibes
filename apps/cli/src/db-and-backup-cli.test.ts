@@ -422,7 +422,7 @@ describe('CLI db salvage, backup export/import/transfer, doctor dbDiagnostics, r
     }
   });
 
-  test('goodvibes doctor surfaces dbDiagnostics (offline healthy, offline corrupt with salvage warning, and live daemon.health)', async () => {
+  test('goodvibes doctor surfaces dbDiagnostics (offline healthy, offline corrupt with salvage warning, and live daemon.status)', async () => {
     // 1. Offline healthy DB
     const healthyDir = makePrivateTmp('gv-doctor-healthy-');
     const sink = new EventSink(join(healthyDir, 'goodvibes.db'));
@@ -484,7 +484,7 @@ describe('CLI db salvage, backup export/import/transfer, doctor dbDiagnostics, r
     expect(corruptReport.dbDiagnostics.healthy).toBe(false);
     expect(corruptReport.dbDiagnostics.integrityWarning).toBeTruthy();
 
-    // 3. Live daemon reachable: reads `dbDiagnostics` directly from `daemon.health`
+    // 3. Live daemon reachable: reads `dbDiagnostics` directly from `daemon.status`
     const liveDir = makePrivateTmp('gv-doctor-live-');
     const liveToken = 'gv_test_live_doctor_token_123';
     const wsServer = Bun.serve({
@@ -508,7 +508,7 @@ describe('CLI db salvage, backup export/import/transfer, doctor dbDiagnostics, r
             requestId?: string;
             method?: string;
           };
-          if (msg.kind === 'rpc.request' && msg.requestId && msg.method === 'daemon.health') {
+          if (msg.kind === 'rpc.request' && msg.requestId && msg.method === 'daemon.status') {
             ws.send(JSON.stringify({
               kind: 'rpc.response',
               requestId: msg.requestId,
@@ -526,6 +526,7 @@ describe('CLI db salvage, backup export/import/transfer, doctor dbDiagnostics, r
                   fts5Enabled: true,
                   integrityWarning: 'malformed btree page 17',
                 },
+                unexpectedErrors: [],
               },
             }));
           }

@@ -31,6 +31,7 @@ import {
   stateWords,
   versionLine,
   withNewestVersion,
+  type PairingCode,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import { runningAgents } from '@goodvibes/client-runtime/agent-list';
@@ -58,6 +59,7 @@ import {
   type SessionRecord,
   type ShellSnapshot,
 } from '@goodvibes/contracts';
+import { UNEXPECTED_ERRORS, unexpectedErrorTimes, type UnexpectedError } from '@goodvibes/contracts/unexpected-errors';
 import { acpConnectionParty, createAcpStdioHost } from '@goodvibes/driver-acp';
 import { assertDriverModelCompatible, discoverAcpPresets, resolveHarnessBinary, type DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
@@ -65,6 +67,7 @@ import { homeHolder, quickCheck, whyItWaits } from '@goodvibes/kernel';
 import { loadManagedPolicy, PolicyGate, type ManagedPolicy } from '@goodvibes/policy';
 import { detectWhatConfines, endSignals, stripDynamicLinkerEnv, type SandboxBackend } from '@goodvibes/sandbox';
 import { newerDataText, newerVersionIn } from '../../daemon/src/newer-version-data.ts';
+import { readUnexpectedErrors } from '../../daemon/src/unexpected-errors.ts';
 import { historyFor } from './acp-history.ts';
 import { AcpReply } from './acp-reply.ts';
 import { CLI_VERSION, emitUsageError, type ParsedCliArgs } from './cli-args.ts';
@@ -82,6 +85,7 @@ import { setForRun, takeBackFromRun, type RunOverrides } from './run-overrides.t
 import { inStartFolder, projectToStartIn } from './session-folder.ts';
 import { confirmDestructiveCliAction, deleteStoredKey, ensureModuleRpc, storeKeyCommand } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
+import { whyNoSuchName } from './tui/settings-toggles.ts';
 import { truncateDisplay } from './tui/width.ts';
 
 export interface DoctorDbDiagnostics {
@@ -227,12 +231,17 @@ export function readOfflineDbDiagnosticsReadOnly(dataDir: string): DoctorDbDiagn
   }
 }
 
-async function collectDoctorDbDiagnostics(
+interface DoctorFindings {
+  readonly dbDiagnostics: DoctorDbDiagnostics;
+  readonly unexpectedErrors: readonly UnexpectedError[];
+}
+
+async function collectDoctorFindings(
   dataDir: string,
   discovery: Awaited<ReturnType<typeof readLiveDiscovery>>,
   /** Shows a line in the place of the one before. */
   tell: ((line: string) => void) | undefined,
-): Promise<DoctorDbDiagnostics> {
+): Promise<DoctorFindings> {
   const dbPath = join(dataDir, 'goodvibes.db');
   if (discovery) {
     const rpcClient = new GoodVibesClient({
@@ -242,8 +251,8 @@ async function collectDoctorDbDiagnostics(
     });
     try {
       await rpcClient.connect();
-      const health = await rpcClient.call<{ readonly dbDiagnostics?: unknown }>('daemon.health', {});
-      const raw = health?.dbDiagnostics;
+      const status = await rpcClient.call<{ readonly dbDiagnostics?: unknown; readonly unexpectedErrors: readonly UnexpectedError[] }>('daemon.status', {});
+      const raw = status?.dbDiagnostics;
       if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
         const rec = raw as Record<string, unknown>;
         const journalMode = typeof rec['journalMode'] === 'string' ? rec['journalMode'] : null;
@@ -261,7 +270,7 @@ async function collectDoctorDbDiagnostics(
         const integrityWarning = typeof rec['integrityWarning'] === 'string' && rec['integrityWarning'].trim().length > 0
           ? rec['integrityWarning'].trim()
           : null;
-        return {
+        const dbDiagnostics: DoctorDbDiagnostics = {
           source: 'daemon',
           dbPath,
           journalMode,
@@ -276,6 +285,7 @@ async function collectDoctorDbDiagnostics(
           integrityWarning,
           healthy: integrityWarning === null,
         };
+        return { dbDiagnostics, unexpectedErrors: status.unexpectedErrors };
       }
     } catch {
       // Fall back to strictly read-only offline probe below
@@ -285,7 +295,7 @@ async function collectDoctorDbDiagnostics(
   }
   tell?.('Reading the whole database to see whether it is damaged…');
   try {
-    return readOfflineDbDiagnosticsReadOnly(dataDir);
+    return { dbDiagnostics: readOfflineDbDiagnosticsReadOnly(dataDir), unexpectedErrors: readUnexpectedErrors(dataDir, CLI_VERSION) };
   } finally {
     tell?.('');
   }
@@ -392,13 +402,13 @@ export async function handleDoctorCommand(input: {
   const holder = discovery ? null : homeHolder(dataDir);
   const waitsFor = holder ? whyItWaits(dataDir, holder) : undefined;
   const containmentCaps = await detectWhatConfines();
-  const shouldCollectDbDiagnostics =
+  const shouldCollectFindings =
     parsed.output === 'json'
     || Boolean(parsed.strict)
     || (subView !== 'routing' && subView !== 'hooks');
-  const dbDiagnostics = shouldCollectDbDiagnostics
-    ? await collectDoctorDbDiagnostics(dataDir, discovery, process.stderr.isTTY ? (line) => errOut(`\r\x1b[K${line}`) : undefined)
-    : undefined;
+  const { dbDiagnostics, unexpectedErrors } = shouldCollectFindings
+    ? await collectDoctorFindings(dataDir, discovery, process.stderr.isTTY ? (line) => errOut(`\r\x1b[K${line}`) : undefined)
+    : { dbDiagnostics: undefined, unexpectedErrors: undefined };
   const usedBy = discovery ? undefined : newerVersionIn(dataDir);
   const newerData = usedBy === undefined ? [] : newerDataText(usedBy);
   const acpPresets = discoverAcpPresets();
@@ -440,6 +450,7 @@ export async function handleDoctorCommand(input: {
       ...(containmentCaps.problem === undefined ? {} : { problem: containmentCaps.problem }),
     },
     ...(dbDiagnostics ? { dbDiagnostics } : {}),
+    ...(unexpectedErrors ? { unexpectedErrors } : {}),
     ...(usedBy === undefined ? {} : { dataUsedBy: usedBy, problem: newerData.join(' ') }),
     ...(subView ? { view: subView } : {}),
   };
@@ -520,6 +531,11 @@ export async function handleDoctorCommand(input: {
       `  Database:  ${database}`,
       ...(isDamaged ? ['             To repair it: goodvibes service stop, then goodvibes db salvage'] : []),
       ...newerData.map((line, i) => `  ${i === 0 ? 'WARNING:  ' : '          '} ${sanitizeDisplayText(line)}`),
+      ...(unexpectedErrors && unexpectedErrors.length > 0 ? ['', `${UNEXPECTED_ERRORS.title}: ${UNEXPECTED_ERRORS.about}`] : []),
+      ...(unexpectedErrors ?? []).flatMap((error) => [
+        ...sanitizeDisplayText(error.message).split('\n').map((line) => `  ${line}`),
+        `             ${unexpectedErrorTimes(error)}`,
+      ]),
       '',
     ];
     out(lines.join('\n'));
@@ -883,6 +899,8 @@ export async function handleDaemonManagementCommand(input: {
     if (parsed.subArgs[0] === 'set' && parsed.subArgs[1] && parsed.subArgs[2] !== undefined) {
       let val: unknown = parsed.subArgs[2];
       try { val = JSON.parse(parsed.subArgs[2]); } catch { /* plain string */ }
+      const problem = whyNoSuchName(parsed.subArgs[1], val || null, dataDir);
+      if (problem) throw new Error(problem);
       await client.call('settings.set', { key: parsed.subArgs[1], value: val });
       out(parsed.output === 'json'
         ? `${JSON.stringify({ ok: true, key: parsed.subArgs[1] })}\n`
@@ -1037,15 +1055,15 @@ export async function handleDaemonManagementCommand(input: {
     const reached = wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '');
     const found = isNamed ? [] : await readDeviceAddresses((method, params) => client.call(method, params), reached);
     const baseUrl = pairOriginOverride ?? found[0] ?? reached;
-    const qr = await ensureModuleRpc<{ code: string; url: string; ascii: string; expiresAt: number }>(client, 'mod-remote-access', 'remote.pairingQr', {
+    const { warning: whyNoWebApp, ...qr } = await ensureModuleRpc<PairingCode & { readonly expiresAt: number }>(client, 'mod-remote-access', 'remote.pairingQr', {
       baseUrl,
       ttlMs: 300_000,
     });
     const isOnlyHere = (address: string): boolean => addressForDevices(address)?.isOnlyHere === true;
     // Who names localhost can have a tunnel there on the other computer. Nobody has anything at 0.0.0.0.
-    const warning = isNamed
+    const warning = whyNoWebApp ?? (isNamed
       ? (/^https?:\/\/(0\.0\.0\.0|\[::\])/.test(baseUrl) ? NO_COMPUTER : undefined)
-      : (isOnlyHere(baseUrl) ? ONLY_THIS_COMPUTER : undefined);
+      : (isOnlyHere(baseUrl) ? ONLY_THIS_COMPUTER : undefined));
     // The code works at each of them
     const others = isNamed ? [] : [...new Set([...found, reached])].filter((address) => address !== baseUrl)
       .map((address) => ({ url: `${address}/#pair=${encodeURIComponent(qr.code)}`, isOnlyHere: isOnlyHere(address) }));

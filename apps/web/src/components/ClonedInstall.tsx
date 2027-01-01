@@ -5,7 +5,7 @@ import { COPIED_HOME_SAID, copiedHomeText, type CopiedHome } from '@goodvibes/co
 import { useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 
-/** The sentence, a button that stops them here, and one that lets both run. Settings has it as long as there is a choice. */
+/** The sentence, a button that stops all of it here, and one that lets both run. Settings has it as long as there is a choice. */
 export function CopiedHomeChoice({ client, copiedHome, isConnected, later = '', onNotify }: {
   readonly client: GoodVibesClient | null;
   readonly copiedHome: CopiedHome;
@@ -30,10 +30,10 @@ export function CopiedHomeChoice({ client, copiedHome, isConnected, later = '', 
       <span style={{ flex: '1 1 260px' }}>{copiedHomeText(copiedHome)}</span>
       <span className="gv-row" style={{ flexWrap: 'wrap' }}>
         {running.length > 0 && (
-          <button type="button" className="gv-btn" disabled={isOff} onClick={() => void decide(false)}>Stop Them Here</button>
+          <button type="button" className="gv-btn" disabled={isOff} onClick={() => void decide(false)}>Stop Here</button>
         )}
         {(isOpen || stopped.length > 0) && (
-          <button type="button" className="gv-btn" disabled={isOff} onClick={() => void decide(true)}>{isOpen ? 'Let Both Run' : 'Start Them Here'}</button>
+          <button type="button" className="gv-btn" disabled={isOff} onClick={() => void decide(true)}>{isOpen ? 'Let Both Run' : 'Start Here'}</button>
         )}
       </span>
     </div>

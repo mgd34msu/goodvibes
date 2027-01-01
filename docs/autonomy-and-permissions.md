@@ -126,7 +126,7 @@ GoodVibes asks it the same fixed questions each time, never in words of the mome
 
 - A confident no **denies**.
 - An unsure answer **asks you** at `medium`. At `high` the agent is told why and finds another way.
-- When the main model fails or hangs, the models in `decision.fallbacks` answer in its place, in order. One that hangs is left out for a while. When none answers, `medium` asks you and `high` acts like `max`, as described above.
+- When the main model fails or hangs, the models in `decision.fallbacks` answer in its place, in order. A model hangs when it doesn't answer for 30 seconds. `goodvibes config set decision.timeoutMs 60000` gives each model another time, from 2,000 to 120,000 milliseconds. One that hangs is left out for a while. When none answers, `medium` asks you and `high` acts like `max`, as described above.
 - Calibrate local decision models with `bun scripts/calibrate.ts`.
 
 ---

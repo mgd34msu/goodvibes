@@ -61,6 +61,7 @@ import type { ProgramActivities } from './program-activity.ts';
 import { DaemonAutoUpdater } from './auto-updater.ts';
 import type { BootRollbackCoordinator } from './boot-rollback.ts';
 import { createDaemonClusterBridges } from './cluster-bridges.ts';
+import { savedEndpoints } from './connections.ts';
 import { dateAndBranch } from './date-and-branch.ts';
 import type {
   ActiveSubscriptionFlow,
@@ -709,6 +710,7 @@ export function createDaemonDrivers(deps: {
       isSandboxOff: () => sink.getSetting<unknown>('safety.sandbox', true) === false,
       permissionModeOf,
       customProvidersPath: join(dataDir, 'providers.json'),
+      savedEndpoints: () => savedEndpoints(sink),
       contextWindowOverridesPath: dbPath !== ':memory:' ? join(dataDir, 'context-window-overrides.json') : undefined,
       modelCatalogCacheDir: dbPath !== ':memory:' ? join(dataDir, 'cache') : undefined,
       ownPrices: () => ownPrices(sink),

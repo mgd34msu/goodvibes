@@ -39,8 +39,7 @@ export function hasPreviewTunnelScope(principal: AuthPrincipal | null | undefine
 /**
  * Determine whether a `/api/preview/tunnel` WebSocket upgrade requires WebAuthn step-up verification.
  * Preview tunnels open a raw bidirectional TCP write socket to loopback services and must therefore
- * enforce `remote.requireStepUpForMutations` whenever the connection arrives over a relay or
- * `remote-unpaired` transport without an already-verified step-up context.
+ * ask for the passkey wherever `remote.stepUpScope` asks for it, unless it has been confirmed already.
  */
 export function previewTunnelRequiresStepUp(input: {
   readonly isRelayed: boolean;
@@ -53,7 +52,7 @@ export function previewTunnelRequiresStepUp(input: {
 /**
  * Validate an incoming `/api/preview/tunnel?port=<p>` WebSocket upgrade request:
  * - Requires owner OR paired device with `'terminal:operate'` (or `'admin'`) scope (never peer links)
- * - Enforces `ManagedPolicy` `allowRemoteAccess` when non-owner or relayed
+ * - Enforces `ManagedPolicy` `allowRemoteAccess` when non-owner, or the owner from another computer
  * - Validates strictly decimal port in `[1, 65535]`
  * - Hard-blocks the daemon's own `servedPort` so callers cannot tunnel back into unauthenticated loopback endpoints
  * - Restricts target host strictly to `127.0.0.1` or `::1`
@@ -64,14 +63,14 @@ export function validatePreviewTunnelRequest(input: {
   readonly rawHost?: string | null | undefined;
   readonly servedPort: number;
   readonly managedPolicy?: ManagedPolicy | null | undefined;
-  readonly isRelayed?: boolean | undefined;
+  readonly isRemoteAccess?: boolean | undefined;
 }): PreviewTunnelValidationResult {
   if (!input.principal) {
     return { ok: false, status: 401, code: 'UNAUTHORIZED', message: 'Authentication required for preview tunnel' };
   }
   if (
     input.managedPolicy?.limits?.allowRemoteAccess === false
-    && (input.principal.kind !== 'owner' || input.isRelayed === true)
+    && (input.principal.kind !== 'owner' || input.isRemoteAccess === true)
   ) {
     return {
       ok: false,

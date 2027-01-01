@@ -472,6 +472,10 @@ export class SessionEngine {
   private readonly activeTurnEffectIds = new Map<string, number>();
   /** The end of a turn that could not be stored, for whoever stores it later. */
   private readonly unstoredEnds = new Map<string, () => void>();
+  /** What turns did while nothing could be stored, each in its order, and why it couldn't. */
+  private readonly unstoredSteps = new Map<string, { readonly sessionId: string; readonly steps: Array<() => CommitEntry[]>; why: unknown }>();
+  /** Why turns take no further step: what they do can't be stored. */
+  private readonly unstorable = new Map<string, string>();
   /** Of the rows at work, those that only wait, with how many answers of the user and how much other work each waits for. */
   private readonly waitingEffects = new Map<number, Readonly<Record<EffectWait, number>>>();
   /** The sessions that show the failure of the decision model that lasts now. */
@@ -1752,9 +1756,70 @@ export class SessionEngine {
     return this.replyParts.now(sessionId, turnId, messageId);
   }
 
+  /** Finds the message for the next step of a reply. While nothing can be stored, it goes on in the one it is in. */
+  private inItsPlace<T>(place: () => T, otherwise: T): T {
+    try {
+      return place();
+    } catch (err) {
+      if (!isStorageError(err)) throw err;
+      return otherwise;
+    }
+  }
+
+  /**
+   * Stores what a reply has done. Nothing of it is lost when that fails: it waits in its order and is stored as soon as
+   * something can be. False when it waits.
+   */
+  private storeStep(sessionId: string, turnId: string, step: () => CommitEntry[]): boolean {
+    const key = SessionEngine.turnKey(sessionId, turnId);
+    const waiting = this.unstoredSteps.get(key);
+    if (waiting) {
+      waiting.steps.push(step);
+      return false;
+    }
+    try {
+      this.sink.commit(step());
+      return true;
+    } catch (err) {
+      if (this.disposed || this.sink.isClosed() || !isStorageError(err)) throw err;
+      this.unstoredSteps.set(key, { sessionId, steps: [step], why: err });
+      void rest().then(() => this.untilStored(() => this.storeSteps(key)));
+      return false;
+    }
+  }
+
+  private storeSteps(turnKey: string): void {
+    const waiting = this.unstoredSteps.get(turnKey);
+    if (!waiting) return;
+    if (this.sink.getSession(waiting.sessionId)) {
+      try {
+        this.sink.commit(waiting.steps.flatMap((step) => step()));
+      } catch (err) {
+        waiting.why = err;
+        if (isStorageError(err)) throw err;
+        console.error('[goodvibes:session-engine] What a reply did could not be stored:', err);
+      }
+    }
+    this.unstoredSteps.delete(turnKey);
+  }
+
+  /**
+   * The same for what a reply does to the computer. While that can't be stored, as on a full disk, the reply takes no further
+   * step, and its end says why. It goes on while something else only writes at that moment.
+   */
+  private storeDeed(sessionId: string, turnId: string, step: () => CommitEntry[]): void {
+    if (this.storeStep(sessionId, turnId, step)) return;
+    const key = SessionEngine.turnKey(sessionId, turnId);
+    const why = this.unstoredSteps.get(key)?.why;
+    const active = this.activeAbortControllers.get(sessionId);
+    if (isOnlyBusy(why) || active?.turnId !== turnId || active.controller.signal.aborted) return;
+    this.unstorable.set(key, this.whyItFailed(why));
+    active.controller.abort();
+  }
+
   emitDelta(sessionId: string, turnId: string, messageId: string, said: string): void {
     if (!said || this.isSupersededTurn(sessionId, turnId)) return;
-    const delta = this.replyParts.says(sessionId, turnId, said);
+    const delta = this.inItsPlace(() => this.replyParts.says(sessionId, turnId, said), said);
     if (!delta) return;
     const assistantMessageId = this.replyNow(sessionId, turnId, messageId);
     this.sink.emitStreamingDelta({ type: 'turn.delta', sessionId, turnId, assistantMessageId, delta }, sessionId);
@@ -1762,16 +1827,14 @@ export class SessionEngine {
 
   emitThinkingDelta(sessionId: string, turnId: string, messageId: string, thought: string): void {
     if (!thought || this.isSupersededTurn(sessionId, turnId)) return;
-    const delta = this.replyParts.says(sessionId, turnId, thought);
+    const delta = this.inItsPlace(() => this.replyParts.says(sessionId, turnId, thought), thought);
     if (!delta) return;
     const assistantMessageId = this.replyNow(sessionId, turnId, messageId);
     this.sink.emitStreamingDelta({ type: 'turn.thinking_delta', sessionId, turnId, assistantMessageId, delta }, sessionId);
   }
 
   emitUsage(sessionId: string, turnId: string, usage: TurnUsage): void {
-    this.sink.commit([
-      { event: { type: 'turn.usage', sessionId, turnId, usage }, sessionId },
-    ]);
+    this.storeStep(sessionId, turnId, () => [{ event: { type: 'turn.usage', sessionId, turnId, usage }, sessionId }]);
   }
 
   /**
@@ -1845,7 +1908,7 @@ export class SessionEngine {
 
   emitToolCall(sessionId: string, turnId: string, shown: ToolActivitySummary): void {
     if (!isWaitRow(shown)) this.markTurnExecutedTool(sessionId, turnId);
-    this.replyParts.calls(sessionId, turnId, shown);
+    this.inItsPlace(() => this.replyParts.calls(sessionId, turnId, shown), undefined);
     const metaKey = SessionEngine.toolMetaKey(sessionId, turnId, shown.callId);
     const prev = this.activeToolMeta.get(metaKey);
     const tool = prev?.answeredAt !== undefined && shown.startedAt < prev.answeredAt ? { ...shown, startedAt: prev.answeredAt } : shown;
@@ -1863,7 +1926,7 @@ export class SessionEngine {
       const oldest = this.activeToolMeta.keys().next().value;
       if (oldest !== undefined) this.activeToolMeta.delete(oldest);
     }
-    this.sink.commit([{
+    this.storeDeed(sessionId, turnId, () => [{
       event: { type: 'turn.tool_call', sessionId, turnId, tool: { ...tool, label: withDeletedPaths(tool.label, prev?.deletes) } },
       sessionId,
     }]);
@@ -1872,10 +1935,15 @@ export class SessionEngine {
   /** Shown at the call as long as it runs. */
   emitToolProgress(sessionId: string, turnId: string, callId: string, progress: string, since?: number): void {
     if (this.disposed || this.sink.isClosed()) return;
-    this.sink.commit([{
-      event: { type: 'turn.tool_progress', sessionId, turnId, callId, progress, ...(since !== undefined ? { since } : {}) },
-      sessionId,
-    }]);
+    try {
+      this.sink.commit([{
+        event: { type: 'turn.tool_progress', sessionId, turnId, callId, progress, ...(since !== undefined ? { since } : {}) },
+        sessionId,
+      }]);
+    } catch (err) {
+      // The next one takes its place, or the result does.
+      if (!isStorageError(err)) throw err;
+    }
   }
 
   emitToolResult(
@@ -1906,7 +1974,9 @@ export class SessionEngine {
     const toolName = meta?.toolName ?? 'unknown';
     this.activeToolMeta.delete(metaKey);
     const kept = output?.text ? boundToolOutput(output) : undefined;
-    this.sink.commit([
+    const finishedAt = Date.now();
+    const isCutOff = status === 'cancelled' && this.pausedTurns.has(sessionId, turnId);
+    this.storeDeed(sessionId, turnId, () => [
       {
         event: {
           type: 'turn.tool_result',
@@ -1916,8 +1986,8 @@ export class SessionEngine {
           status,
           ...(detail !== undefined ? { detail } : {}),
           ...(error !== undefined ? { error } : {}),
-          finishedAt: Date.now(),
-          ...(status === 'cancelled' && this.pausedTurns.has(sessionId, turnId) ? { isCutOff: true } : {}),
+          finishedAt,
+          ...(isCutOff ? { isCutOff } : {}),
           ...(kept ? { output: describeToolOutput(kept) } : {}),
           ...(output?.files?.length ? { attachments: this.keepFiles(sessionId, output.files) } : {}),
         },
@@ -1952,7 +2022,7 @@ export class SessionEngine {
   /** Pictures and files a call brought, when its result comes from a program that says nothing of them. */
   addFilesToReply(sessionId: string, turnId: string, attachments: readonly AttachmentRecord[]): void {
     if (this.disposed || this.sink.isClosed() || attachments.length === 0 || !this.sink.getSession(sessionId)) return;
-    this.sink.commit([{ event: { type: 'turn.files', sessionId, turnId, attachments: this.keepFiles(sessionId, attachments) }, sessionId }]);
+    this.storeStep(sessionId, turnId, () => [{ event: { type: 'turn.files', sessionId, turnId, attachments: this.keepFiles(sessionId, attachments) }, sessionId }]);
   }
 
   /** The end of a call that went on after its reply, for the row it has there. Without `ofTurn` it is the newest call of that id. */
@@ -1972,9 +2042,10 @@ export class SessionEngine {
   /** A reply of its own for text a program hands over after the turn `turnId` has ended. */
   addLateReply(sessionId: string, turnId: string, text: string): void {
     if (this.disposed || this.sink.isClosed() || this.getSessionUnavailableReason(sessionId)) return;
+    const id = randomUUID();
     const at = Date.now();
-    this.sink.commit(this.sink.asNewestMessage({
-      id: randomUUID(), sessionId, turnId, role: 'assistant', content: text,
+    this.storeStep(sessionId, turnId, () => this.sink.asNewestMessage({
+      id, sessionId, turnId, role: 'assistant', content: text,
       deliveryState: 'sent', createdAt: at, updatedAt: at,
     }));
     for (const listener of this.lateReplyListeners) {
@@ -2023,7 +2094,7 @@ export class SessionEngine {
       if (this.disposed || this.sink.isClosed()) return;
       const finishedAt = Date.now();
       const kept = result.output?.text ? boundToolOutput(result.output) : undefined;
-      this.sink.commit([{
+      this.storeStep(sessionId, turnId, () => [{
         event: {
           type: 'turn.tool_result',
           sessionId,
@@ -2173,11 +2244,16 @@ export class SessionEngine {
   }
 
   /** Runs `store`, and keeps it when nothing can be written, so that the turn ends the same way as soon as something can. */
-  private storeEnd(sessionId: string, turnId: string, store: () => void): void {
+  private storeEnd(sessionId: string, turnId: string, storeIt: () => void): void {
+    const key = SessionEngine.turnKey(sessionId, turnId);
+    const store = (): void => {
+      this.storeSteps(key);
+      storeIt();
+    };
     try {
       store();
     } catch (err) {
-      if (isStorageError(err)) this.unstoredEnds.set(SessionEngine.turnKey(sessionId, turnId), store);
+      if (isStorageError(err)) this.unstoredEnds.set(key, store);
       throw err;
     }
   }
@@ -2209,6 +2285,11 @@ export class SessionEngine {
   }
 
   settleTurnCancelled(sessionId: string, turnId: string, messageId: string, partialContent: string): void {
+    const why = this.unstorable.get(SessionEngine.turnKey(sessionId, turnId));
+    if (why !== undefined && !this.pausedTurns.has(sessionId, turnId)) {
+      this.settleTurnFailed(sessionId, turnId, messageId, why, true);
+      return;
+    }
     const assistantMessageId = this.replyNow(sessionId, turnId, messageId);
     this.storeEnd(sessionId, turnId, () => {
       this.storeCancelled(sessionId, turnId, assistantMessageId, this.replyParts.restOf(sessionId, turnId, partialContent));
@@ -3613,6 +3694,7 @@ export class SessionEngine {
       }
     } finally {
       this.unstoredEnds.delete(turnKey);
+      this.unstorable.delete(turnKey);
       this.replyParts.over(sessionId, turnId);
       if (this.activeTurnEffectIds.get(turnKey) === row.id) {
         this.activeTurnEffectIds.delete(turnKey);
@@ -3632,6 +3714,9 @@ function isStorageError(error: unknown): boolean {
   const code = String((error as { readonly code?: unknown } | null | undefined)?.code);
   return isDiskFull(error) || /^SQLITE_(?!CONSTRAINT|ERROR|MISMATCH|MISUSE|RANGE|SCHEMA|TOOBIG)/.test(code);
 }
+
+/** Something else writes at the moment, and is soon done. */
+const isOnlyBusy = (error: unknown): boolean => /^SQLITE_(?:BUSY|LOCKED)/.test(String((error as { readonly code?: unknown } | null | undefined)?.code));
 
 function isTransientEffectError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;

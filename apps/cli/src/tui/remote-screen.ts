@@ -85,6 +85,7 @@ interface Made {
   readonly picture?: string | undefined;
   readonly about: string;
   readonly what: string;
+  readonly warning?: string | undefined;
 }
 
 const since = ({ createdAt }: PairedDevice): string => (createdAt === undefined ? '' : `Since ${new Date(createdAt).toLocaleDateString(DATE_LANGUAGE, { dateStyle: 'medium' })}. `);
@@ -572,9 +573,10 @@ class RemoteScreen extends PagesScreen<Page> {
               return;
             }
             this.change('Making the code', async () => {
-              const { code, url, ascii } = await makePairingCode(this.call, typed.address, this.mayDoAll);
+              const { code, url, ascii, warning } = await makePairingCode(this.call, typed.address, this.mayDoAll);
               this.showMade({
                 text: url,
+                warning,
                 picture: ascii,
                 about: `Scan it with that device, or open the link there. Where GoodVibes already asks for a pairing code, enter ${code}`,
                 what: 'the link',
@@ -592,7 +594,7 @@ class RemoteScreen extends PagesScreen<Page> {
     if (!made) return { title, lines: [{ text: gone, isWarning: true }], rows: [] };
     return {
       title,
-      lines: [{ text: made.about }],
+      lines: [...(made.warning ? [{ text: made.warning, isWarning: true }] : []), { text: made.about }],
       written: made,
       rows: [{ id: 'copy', label: `Copy ${made.what}`, run: () => copyText(this.tui, made.text, made.what, (notice) => this.say(notice)) }],
     };

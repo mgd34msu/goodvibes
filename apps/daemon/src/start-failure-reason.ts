@@ -60,6 +60,10 @@ export function whyNotReadable(dbPath: string, readsAll: boolean): string | unde
   }
 }
 
+/** Whether an error means that the running service has lost the file with the chats: it can't be opened again either. */
+export const isDatabaseLost = (err: unknown, dbPath: string): boolean =>
+  /^SQLITE_(?:CANTOPEN|CORRUPT|IOERR|NOTADB|PERM|READONLY)/.test(codeOf(err)) && (!existsSync(dbPath) || whyNotReadable(dbPath, false) !== undefined);
+
 /** SQLite has a file in up to three parts, and needs each of them that is there. */
 const isClosed = (path: string): boolean => [path, `${path}-wal`, `${path}-shm`].some((part) => {
   if (!existsSync(part)) return false;

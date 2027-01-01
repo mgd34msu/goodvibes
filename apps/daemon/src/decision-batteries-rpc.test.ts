@@ -121,19 +121,9 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
     expect(composedDeliverableReviewBattery.name).toBe('engine.contracts.fused-deliverable-review');
   });
 
-  test('daemon exposes autonomy, calibration, drift, local discovery, and live System One domain battery RPCs', async () => {
+  test('daemon exposes autonomy, calibration, drift, and live System One domain battery RPCs', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'gv-md-daemon-'));
     const sys1 = startMockSystemOneServer();
-    const customModelServer = Bun.serve({
-      port: 0,
-      hostname: '127.0.0.1',
-      fetch(req) {
-        if (new URL(req.url).pathname === '/v1/models') {
-          return Response.json({ data: [{ id: 'local-qwen-7b' }] });
-        }
-        return new Response('not found', { status: 404 });
-      },
-    });
     const daemon = await startDaemon({ port: 0, dataDir, writeDiscoveryFile: false });
     const client = new GoodVibesClient({ wsUrl: daemon.wsUrl, token: daemon.token });
     try {
@@ -211,17 +201,6 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
       expect(setYolo.level).toBe('yolo');
       expect(setYolo.permissionMode).toBe('yolo');
 
-      // Open local runtime discovery RPC (includes caller extraEndpoints + configured local decision target)
-      const discovered = await client.call<{
-        runtimes: Array<{ id: string; reachable: boolean; models: string[] }>;
-      }>('providers.discoverLocal', {
-        includeDefaults: false,
-        extraEndpoints: [{ id: 'custom-rig', baseUrl: `http://127.0.0.1:${customModelServer.port}/v1` }],
-      });
-      const customRig = discovered.runtimes.find((r) => r.id === 'custom-rig');
-      expect(customRig?.reachable).toBe(true);
-      expect(customRig?.models).toEqual(['local-qwen-7b']);
-
       // Decision calibration RPC
       const cal = await client.call<{ gateBatteryCount: number; platformBatteryCount: number }>('decision.calibration', {});
       expect(cal.gateBatteryCount).toBeGreaterThanOrEqual(10);
@@ -230,7 +209,6 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
       client.disconnect();
       await daemon.stop();
       sys1.server.stop(true);
-      customModelServer.stop(true);
       rmSync(dataDir, { recursive: true, force: true });
     }
   });

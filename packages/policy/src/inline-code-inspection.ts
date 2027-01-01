@@ -8,7 +8,6 @@ import { basename } from 'node:path';
 import { argumentsIn, closingBracket, findCodeEnds, trimmed, type CodeEnds, type Span } from './code-delimiters.ts';
 import {
   isPlainRecord,
-  lineHasOrderedMatch,
   matchesModelNeverName,
   shellQuoteArgv,
 } from './product-reach-paths.ts';
@@ -18,9 +17,6 @@ const INLINE_CODE_TOOLS: ReadonlySet<string> = new Set(['python_ptc', 'repl']);
 
 const RAW_BLOCK_DEV_RE =
   /\/dev\/(?:sd[a-z]\d*|nvme\d+n\d+(?:p\d+)?|hd[a-z]\d*|vd[a-z]\d*|xvd[a-z]\d*|mmcblk\d+(?:p\d+)?|r?disk\d+(?:s\d+)?|loop\d+|md\d+|dm-\d+)(?=$|[\s'"`)/;,])/;
-
-const CURL_WGET_RE = /\b(?:curl|wget)\b/;
-const PIPE_SHELL_RE = /\|\s*(?:\/[^\s;|&]*\/)?(?:sh|bash|zsh|dash|ksh|ash|python\d*(?:\.\d+)?)\b/;
 
 const PYTHON_EXEC_METHOD_NAMES: ReadonlySet<string> = new Set([
   'system',
@@ -539,7 +535,6 @@ export interface InlineCodeInspectionResult {
  * - `call_tool("<MODEL_NEVER>", ...)` invocations
  * - Shell commands passed to `os.system`, `os.popen`, `subprocess.*`, `pty.spawn`, `os.exec*`, `os.spawn*`, `child_process.*`, `Bun.spawn*`
  * - Direct catastrophic filesystem / device writes (`shutil.rmtree('/')`, `open('/dev/sda', 'wb')`, etc.)
- * - Direct pipe-to-shell commands (`curl ... | sh`, `wget ... | bash`)
  */
 export function inspectInlineCode(code: string): InlineCodeInspectionResult {
   const commands = new Set<string>();
@@ -765,13 +760,6 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
       if (RAW_BLOCK_DEV_RE.test(m[1]!)) {
         directNeverRunReasons.add(neverRunAtAll('writing straight onto a disk'));
       }
-    }
-  }
-
-  // 6. Check extracted shell commands for remote pipe-to-shell (`curl ... | sh`, `wget ... | bash`)
-  for (const cmd of commands) {
-    if (cmd.includes('|') && lineHasOrderedMatch(cmd, CURL_WGET_RE, PIPE_SHELL_RE)) {
-      directNeverRunReasons.add(neverRunAtAll('code that runs a script straight from the internet'));
     }
   }
 

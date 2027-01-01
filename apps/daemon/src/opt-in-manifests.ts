@@ -248,10 +248,8 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
       'channels.receiveInbound', 'channels.pollTelegram', 'channels.telegram.startPolling', 'channels.telegram.stopPolling', 'channels.send',
       'channels.dlq.list', 'channels.dlq.replay', 'channels.dlq.discard', 'channels.health.list', 'channels.delegated.list',
       'channels.delegated.resolve', 'channels.homeassistant.turn', 'channels.slack.startSocket',
-      'channels.slack.stopSocket', 'channels.slack.verifyWebhook', 'channels.discord.startGateway',
-      'channels.discord.stopGateway', 'channels.ntfy.startSubscriber', 'channels.ntfy.stopSubscriber',
-      'channels.whatsapp.verifyChallenge', 'channels.whatsapp.ingestWebhook',
-      'channels.extended.configure',
+      'channels.slack.stopSocket', 'channels.discord.startGateway', 'channels.discord.stopGateway',
+      'channels.ntfy.startSubscriber', 'channels.ntfy.stopSubscriber', 'channels.extended.configure',
     ],
   },
   'mod-owner-profile': {

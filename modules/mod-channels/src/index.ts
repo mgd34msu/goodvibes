@@ -40,11 +40,11 @@ import { hasArrivedInDiscord, hasArrivedInSlack, hasArrivedOnNtfy, SLACK_MESSAGE
 import { channelInWords, channelNamed, type NamedChannel } from './channel-lookup.ts';
 import { AGAIN_AFTER_MS, deliver, pause, type Delivery, type DeliveryOptions, type Route, type Sent } from './message-delivery.ts';
 import { asSentence, errorText, isOwnWord, LISTEN_SENTENCES, lookedUp, mayPass, movedText, noAnswerOf, noneSaved, refusalOf, refusalSaid, serviceName, TokenRefusedError } from './channel-errors.ts';
-import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
+import { SlackSocketModeClient } from './slack-socket.ts';
 import { sizeInSlack, SlackNames, toSlack } from './slack-text.ts';
 import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
 import { WaitingMessages, type ReceivedMessage } from './pending-messages.ts';
-import { normalizeWhatsAppPhone, NtfySubscriber, type NtfyInboundEvent, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature, whatsAppNumberId } from './whatsapp-ntfy.ts';
+import { normalizeWhatsAppPhone, NtfySubscriber, type NtfyInboundEvent, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppWebhookSignature, whatsAppNumberId } from './whatsapp-ntfy.ts';
 
 import {
   extendedRoute, isExtendedChannelKind, noTokenSaved, registerExtendedChannelRpcs, validateExtendedChannelTarget,
@@ -2646,60 +2646,6 @@ export class ChannelManager implements MessageTaker {
     return true;
   }
 
-  /** Whether Slack sent this, by `SLACK_SIGNING_SECRET` (or `slack.signingSecret`), which may be kept in 1Password. */
-  async verifySlackRequestAsync(
-    timestampSec: string,
-    rawBody: string,
-    signatureHeader: string,
-    options?: { readonly resolvedSigningSecret?: string | undefined },
-  ): Promise<boolean> {
-    let secret = options?.resolvedSigningSecret?.trim();
-    if (secret) {
-      if (isUnresolvedSecretRef(secret)) return false;
-    } else {
-      for (const key of ['SLACK_SIGNING_SECRET', 'slack.signingSecret'] as const) {
-        try {
-          const candidate = await this.lookupSecretAsync(key);
-          if (candidate && !isUnresolvedSecretRef(candidate)) {
-            secret = candidate;
-            break;
-          }
-        } catch {
-          // Try secondary fallback key before failing closed
-        }
-      }
-    }
-    if (!secret || isUnresolvedSecretRef(secret)) return false;
-    return verifySlackWebhookSignature({ signingSecret: secret, timestampSec, rawBody, signatureHeader });
-  }
-
-  /** What WhatsApp asks to hear back, when it knows `WHATSAPP_VERIFY_TOKEN` (or `whatsapp.verifyToken`), which may be kept in 1Password. */
-  async verifyWhatsAppGetChallengeAsync(
-    mode?: string,
-    token?: string,
-    challenge?: string,
-    options?: { readonly resolvedVerifyToken?: string | undefined },
-  ): Promise<string | null> {
-    let expected = options?.resolvedVerifyToken?.trim();
-    if (expected) {
-      if (isUnresolvedSecretRef(expected)) return null;
-    } else {
-      for (const key of ['WHATSAPP_VERIFY_TOKEN', 'whatsapp.verifyToken'] as const) {
-        try {
-          const candidate = await this.lookupSecretAsync(key);
-          if (candidate && !isUnresolvedSecretRef(candidate)) {
-            expected = candidate;
-            break;
-          }
-        } catch {
-          // Try secondary fallback key before failing closed
-        }
-      }
-    }
-    if (!expected || isUnresolvedSecretRef(expected)) return null;
-    return verifyWhatsAppChallenge({ mode, token, challenge, expectedVerifyToken: expected });
-  }
-
   private reviewsFromBackup({ state = 'pending', channelId, isFromBackup = true }: WhichReviews): DelegatedReviewRecord[] {
     return state === 'pending' && isFromBackup ? this.waiting.undecided(channelId).map(reviewOf) : [];
   }
@@ -4018,9 +3964,8 @@ export function createChannelsModule(
         'channels.telegram.startPolling', 'channels.telegram.stopPolling',
         'channels.send', 'channels.dlq.list', 'channels.dlq.replay', 'channels.dlq.discard', 'channels.health.list',
         'channels.delegated.list', 'channels.delegated.resolve', 'channels.homeassistant.turn',
-        'channels.slack.startSocket', 'channels.slack.stopSocket', 'channels.slack.verifyWebhook',
-        'channels.discord.startGateway', 'channels.discord.stopGateway',
-        'channels.ntfy.startSubscriber', 'channels.ntfy.stopSubscriber', 'channels.whatsapp.verifyChallenge', 'channels.whatsapp.ingestWebhook', 'channels.extended.configure',
+        'channels.slack.startSocket', 'channels.slack.stopSocket', 'channels.discord.startGateway', 'channels.discord.stopGateway',
+        'channels.ntfy.startSubscriber', 'channels.ntfy.stopSubscriber', 'channels.extended.configure',
       ],
     },
     setup(ctx) {
@@ -4261,35 +4206,6 @@ export function createChannelsModule(
         },
       });
       ctx.registerRpc({
-        method: 'channels.slack.verifyWebhook',
-        riskClass: 'admin',
-        description: 'Verify X-Slack-Signature HMAC-SHA256 webhook signature',
-        inputSchema: z.object({
-          timestampSec: z.string().min(1),
-          rawBody: z.string(),
-          signatureHeader: z.string().min(1),
-        }),
-        handler: async (p) => {
-          assertOwnerSession();
-          return { valid: await getManager().verifySlackRequestAsync(p.timestampSec, p.rawBody, p.signatureHeader) };
-        },
-      });
-      ctx.registerRpc({
-        method: 'channels.whatsapp.verifyChallenge',
-        riskClass: 'admin',
-        description: 'Verify WhatsApp Cloud API GET hub.challenge subscription handshake',
-        inputSchema: z.object({
-          mode: z.string().optional(),
-          token: z.string().optional(),
-          challenge: z.string().optional(),
-        }),
-        handler: async (p) => {
-          assertOwnerSession();
-          const challenge = await getManager().verifyWhatsAppGetChallengeAsync(p.mode, p.token, p.challenge);
-          return { valid: challenge !== null, ...(challenge !== null ? { challenge } : {}) };
-        },
-      });
-      ctx.registerRpc({
         method: 'channels.homeassistant.turn',
         riskClass: 'write',
         description: 'Handle a Home Assistant Assist/chat turn, typed or spoken, as the user',
@@ -4380,23 +4296,6 @@ export function createChannelsModule(
         handler: async (p) => {
           assertOwnerSession();
           return { stopped: getManager().stopNtfySubscriber(p.channelId) };
-        },
-      });
-      ctx.registerRpc({
-        method: 'channels.whatsapp.ingestWebhook',
-        riskClass: 'admin',
-        description: 'Verify X-Hub-Signature-256 and ingest inbound WhatsApp Cloud API webhook payload',
-        inputSchema: z.object({
-          channelId: z.string().min(1),
-          rawBody: z.string().min(1),
-          signatureHeader: z.string().min(1),
-          sessionId: z.string().trim().min(1).optional(),
-        }),
-        handler: async (p) => {
-          const cleanSessionId = assertOwnerSession(p.sessionId);
-          return {
-            messages: await getManager().ingestWhatsAppWebhookAsync(p.channelId, p.rawBody, p.signatureHeader, cleanSessionId),
-          };
         },
       });
       registerExtendedChannelRpcs(ctx, {

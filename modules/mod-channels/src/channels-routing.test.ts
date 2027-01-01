@@ -2164,9 +2164,6 @@ describe('mod-channels', () => {
       await expect(rpcs.get('channels.ntfy.startSubscriber')!({
         channelId: wh.id, sessionId: 'sess-peer-r33',
       })).rejects.toThrow(/led by messages from a channel/);
-      await expect(rpcs.get('channels.whatsapp.ingestWebhook')!({
-        channelId: wh.id, rawBody: '{}', signatureHeader: 'sha256=deadbeef', sessionId: 'sess-peer-r33',
-      })).rejects.toThrow(/led by messages from a channel/);
 
       // 3. P2-2: send() error scrubbing strips embedded URL path/query AND target token segments in thrown error, DLQ, and health
       let thrownMsg = '';
@@ -2466,9 +2463,7 @@ describe('mod-channels', () => {
 
     const opMap = new Map<string, string>([
       ['op://Vault/WhatsApp/app-secret', 'wa-op-app-secret-01'],
-      ['op://Vault/WhatsApp/verify-token', 'wa-op-verify-token-01'],
       ['op://Vault/WhatsApp/access-token', 'wa-op-access-token-01'],
-      ['op://Vault/Slack/signing-secret', 'slack-op-signing-secret-01'],
       ['op://Vault/Slack/bot-token', 'xoxb-op-slack-bot-token-01'],
       ['op://Vault/Telegram/bot-token', '123456789:op-telegram-bot-token-01'],
       ['op://Vault/Discord/bot-token', 'discord-op-bot-token-01'],
@@ -2477,9 +2472,7 @@ describe('mod-channels', () => {
     ]);
     const rawVault = new Map<string, string>([
       ['whatsapp.appSecret', 'op://Vault/WhatsApp/app-secret'],
-      ['whatsapp.verifyToken', 'op://Vault/WhatsApp/verify-token'],
       ['WHATSAPP_ACCESS_TOKEN', 'op://Vault/WhatsApp/access-token'],
-      ['slack.signingSecret', 'op://Vault/Slack/signing-secret'],
       ['SLACK_BOT_TOKEN', 'op://Vault/Slack/bot-token'],
       ['TELEGRAM_BOT_TOKEN', 'op://Vault/Telegram/bot-token'],
       ['DISCORD_BOT_TOKEN', 'op://Vault/Discord/bot-token'],
@@ -2496,7 +2489,6 @@ describe('mod-channels', () => {
       return opMap.get(stored) ?? stored;
     };
 
-    const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
     let activeMgr: ChannelManager | null = null;
     const mod = createChannelsModule(db, new ExposureTracker(), undefined, {
       secretResolver: (k) => rawVault.get(k),
@@ -2505,9 +2497,7 @@ describe('mod-channels', () => {
       onReady: (m) => { activeMgr = m; },
     });
     const ctx: ModuleContext = {
-      registerRpc: (spec) => {
-        rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
-      },
+      registerRpc: () => {},
       publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
     };
     await mod.setup(ctx);
@@ -2549,42 +2539,7 @@ describe('mod-channels', () => {
       // H-13: untrusted contacts[].profile.name MUST NEVER overwrite verified canonical m.from
       expect(viaPreResolved[0]!.sender).toBe('15551234567');
 
-      // 3. Async RPC channels.whatsapp.ingestWebhook resolves whatsapp.appSecret op:// ref cleanly and surfaces bad HMAC errors
-      const rawWaPayload2 = rawWaPayload.replace('wamid_op_1', 'wamid_op_2');
-      const waSig2 = `sha256=${createHmac('sha256', 'wa-op-app-secret-01').update(rawWaPayload2).digest('hex')}`;
-      const rpcIngested = (await rpcs.get('channels.whatsapp.ingestWebhook')!({
-        channelId: waProf.id,
-        rawBody: rawWaPayload2,
-        signatureHeader: waSig2,
-      })) as { messages: ChannelInboundMessage[] };
-      expect(rpcIngested.messages).toHaveLength(1);
-      await expect(
-        rpcs.get('channels.whatsapp.ingestWebhook')!({
-          channelId: waProf.id,
-          rawBody: rawWaPayload2,
-          signatureHeader: 'sha256=0000000000000000000000000000000000000000000000000000000000000000',
-        }),
-      ).rejects.toThrow(/Invalid WhatsApp X-Hub-Signature-256/i);
-
-      // 4. Async WhatsApp GET challenge + Slack HMAC verification resolve op:// refs via RPC
-      const challengeRes = (await rpcs.get('channels.whatsapp.verifyChallenge')!({
-        mode: 'subscribe',
-        token: 'wa-op-verify-token-01',
-        challenge: 'ch_42',
-      })) as { valid: boolean; challenge?: string };
-      expect(challengeRes).toEqual({ valid: true, challenge: 'ch_42' });
-
-      const tsSec = String(Math.floor(Date.now() / 1000));
-      const slackBody = JSON.stringify({ type: 'event_callback' });
-      const slackSig = `v0=${createHmac('sha256', 'slack-op-signing-secret-01').update(`v0:${tsSec}:${slackBody}`).digest('hex')}`;
-      const slackVerifyRes = (await rpcs.get('channels.slack.verifyWebhook')!({
-        timestampSec: tsSec,
-        rawBody: slackBody,
-        signatureHeader: slackSig,
-      })) as { valid: boolean };
-      expect(slackVerifyRes.valid).toBe(true);
-
-      // 5. Outbound send() + pollTelegramUpdates() resolve op:// tokens cleanly across all channel kinds
+      // 3. Outbound send() + pollTelegramUpdates() resolve op:// tokens cleanly across all channel kinds
       await mgr.send(slackProf.id, 'hi slack');
       await mgr.send(tgProf.id, 'hi tg');
       await mgr.pollTelegramUpdates(tgProf.id);

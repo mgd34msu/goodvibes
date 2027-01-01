@@ -37,6 +37,7 @@ import {
   getPrincipalRedactionContext,
   isPeerPrincipal,
   isRelayedHttpRequest,
+  isRemoteAccess,
   isRestrictedDevicePrincipal,
   PEER_DENIED_EVENT_DOMAINS,
   relayStepUpVerifiedStorage,
@@ -621,7 +622,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       const compactWireParam = url.searchParams.get('compact')?.trim().toLowerCase();
       const compactWire = compactWireParam === '1' || compactWireParam === 'true';
       const wsTransport = classifyRequestTransport(authRes);
-      const wsIsRelayed = isRelayedHttpRequest(req.headers, wsTransport);
+      const wsIsRelayed = isRelayedHttpRequest(req.headers);
       if (!httpCtx.upgradeWs) {
         return new Response('WebSocket upgrade not supported on this transport', { status: 400 });
       }
@@ -1085,7 +1086,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
   };
 
   const handleMcpRequest: RpcSseWsHandlers['handleMcpRequest'] = async (req, httpCtx, helpers) => {
-    const { url, allowedCorsOrigin, withCors, isAllowedForRequest, classifyRequestTransport, evaluateHttpRouteStepUp } = helpers;
+    const { url, allowedCorsOrigin, withCors, isAllowedForRequest, evaluateHttpRouteStepUp } = helpers;
     const syncAuthRes = auth.resolveRequestAuth(req);
     const needsAsyncCfAuth = !syncAuthRes && !auth.hasExplicitBearerAuth(req.headers) && req.headers.has('cf-access-jwt-assertion');
     const authRes = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : syncAuthRes;
@@ -1100,8 +1101,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelayCode) return withCors(badRelayCode);
     const presentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined;
-    const reqTransport = classifyRequestTransport(authRes);
-    const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
+    const reqIsRelayed = isRelayedHttpRequest(req.headers);
     if (req.signal.aborted) {
       return withCors(new Response('Client Closed Request', { status: 499 }));
     }
@@ -1299,7 +1299,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         );
       }
       let reqTransport = classifyRequestTransport(liveAuth);
-      let reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
+      let reqIsRelayed = isRelayedHttpRequest(req.headers);
       if (helpers.shouldRequireStepUp(reqIsRelayed) && relayStepUpVerifiedStorage.getStore() !== true) {
         const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
           ?? req.headers.get('x-goodvibes-step-up-assertion')
@@ -1332,7 +1332,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         if (postStepUpBadRelay) return withCors(postStepUpBadRelay);
         liveAuth = postStepUpAuth;
         reqTransport = classifyRequestTransport(liveAuth);
-        reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
+        reqIsRelayed = isRelayedHttpRequest(req.headers);
       }
       const livePrincipal = liveAuth.principal;
       const sessionScopeDenied = authorizePrincipalSessionScope(
@@ -1349,7 +1349,12 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           ),
         );
       }
-      const login = { ...liveAuth, relayCode: req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined, isRelayed: reqIsRelayed };
+      const login = {
+        ...liveAuth,
+        relayCode: req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined,
+        isRelayed: reqIsRelayed,
+        isRemoteAccess: isRemoteAccess(reqIsRelayed, reqTransport),
+      };
       const callId = typeof rec['callId'] === 'string' && rec['callId'].length <= 256 ? rec['callId'] : undefined;
       const principalScope = toPrincipalIdempotencyScope(livePrincipal);
       const work = requestPrincipalStorage.run(livePrincipal, () =>

@@ -439,7 +439,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
         if (refused) return refused;
         routePrincipal = routeAuthRes.principal;
         routeTransport = classifyRequestTransport(routeAuthRes);
-        routeIsRelayed = isRelayedHttpRequest(req.headers, routeTransport);
+        routeIsRelayed = isRelayedHttpRequest(req.headers);
       }
       if (req.signal.aborted) {
         return withCors(new Response('Client Closed Request', { status: 499 }));
@@ -477,7 +477,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
         routeAuthRes = postStepUpAuth;
         routePrincipal = postStepUpAuth.principal;
         routeTransport = classifyRequestTransport(postStepUpAuth);
-        routeIsRelayed = isRelayedHttpRequest(req.headers, routeTransport);
+        routeIsRelayed = isRelayedHttpRequest(req.headers);
       }
       const query: Record<string, string> = {};
       for (const [k, v] of url.searchParams.entries()) query[k] = v;
@@ -526,7 +526,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
           routeAuthRes = postBodyAuth;
           routePrincipal = postBodyAuth.principal;
           routeTransport = classifyRequestTransport(postBodyAuth);
-          routeIsRelayed = isRelayedHttpRequest(req.headers, routeTransport);
+          routeIsRelayed = isRelayedHttpRequest(req.headers);
         }
         const ct = (req.headers.get('content-type') ?? '').toLowerCase();
         if (ct.includes('application/json') && rawBody.trim().length > 0) {

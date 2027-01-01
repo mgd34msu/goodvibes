@@ -122,7 +122,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
   };
 
   const handleWsTicket: AuthRouteHandlers['handleWsTicket'] = async (req, httpCtx, helpers) => {
-    const { url, reqOrigin, allowedCorsOrigin, withCors, isAllowedForRequest, classifyRequestTransport, evaluateHttpRouteStepUp } = helpers;
+    const { url, reqOrigin, allowedCorsOrigin, withCors, isAllowedForRequest, evaluateHttpRouteStepUp } = helpers;
     const syncAuthRes = auth.resolveRequestAuth(req);
     const needsAsyncCfAuth = !syncAuthRes && !auth.hasExplicitBearerAuth(req.headers) && req.headers.has('cf-access-jwt-assertion');
     const authRes = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : syncAuthRes;
@@ -132,8 +132,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
     }
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelayCode) return withCors(badRelayCode);
-    const reqTransport = classifyRequestTransport(authRes);
-    const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
+    const reqIsRelayed = isRelayedHttpRequest(req.headers);
     if (req.signal.aborted) {
       return withCors(new Response('Client Closed Request', { status: 499 }));
     }

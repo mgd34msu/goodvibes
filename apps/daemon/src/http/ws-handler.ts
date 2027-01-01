@@ -19,6 +19,7 @@ import {
   getPrincipalRedactionContext,
   isOwnerPrincipal,
   isPeerPrincipal,
+  isRemoteAccess,
   isRestrictedDevicePrincipal,
   isSessionScopedPrincipal,
   PEER_DENIED_EVENT_DOMAINS,
@@ -693,7 +694,7 @@ export function createBunWebsocketHandler(
           const { rawToken, authSource, cookieId, presentedRelayCode: relayCode } = ws.data;
           const isRelayed = ws.data.isRelayed === true;
           return requestPrincipalStorage.run(livePrincipal, () =>
-            requestLoginStorage.run({ principal: livePrincipal, rawToken, authSource, cookieId, relayCode, isRelayed }, () =>
+            requestLoginStorage.run({ principal: livePrincipal, rawToken, authSource, cookieId, relayCode, isRelayed, isRemoteAccess: isRemoteAccess(isRelayed, ws.data.transport) }, () =>
               requestTransportStorage.run(liveTransport, () =>
                 requestRpcTransportStorage.run('ws', () =>
                   requestRelayedStorage.run(isRelayed, () =>

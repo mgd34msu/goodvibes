@@ -817,6 +817,12 @@ export async function runBackupCommand(
             `${parsedUrl.origin} sends on to another address, and the token goes only to the one you gave (HTTP ${response.status}).`,
           );
         }
+        if (response.status === 428) {
+          await response.body?.cancel().catch(() => {});
+          throw new Error(
+            `${parsedUrl.origin} asks for a passkey before it gives the backup, and only a browser can show one. Make the backup on that computer with "goodvibes backup export <file>", bring the file here, and read it in with "goodvibes backup import <file>".`,
+          );
+        }
         if (!response.ok) {
           const reason = messageIn(await response.text().catch(() => ''));
           throw new Error(

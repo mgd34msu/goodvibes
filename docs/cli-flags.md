@@ -150,7 +150,7 @@ goodvibes db restore
 goodvibes db salvage [--db goodvibes|decisions] [--allow-foreign-key-violations]
 ```
 
-- `transfer` fetches the backup from the GoodVibes at this address and reads it in here. With `--out` alone, it only writes the file.
+- `transfer` fetches the backup from the GoodVibes at this address and reads it in here. With `--out` alone, it only writes the file. Where that GoodVibes asks for a passkey from every other device (`remote.stepUpScope` is `all-remote`), make the backup there with `export` and bring the file here.
 - `--mode migrate` is for a move: this computer takes the place of the other one, and devices stay paired. With `--mode clone` both go on.
 - `--force` replaces the data that is here already. `--include-code-indexes` also takes along what GoodVibes could make again from your files.
 - The passphrase comes from `--passphrase-file <file>` or `GOODVIBES_BACKUP_PASSPHRASE`, and without either you are asked for it.

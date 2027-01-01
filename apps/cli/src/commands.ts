@@ -179,8 +179,8 @@ import {
   formatLeftAlone,
   formatMultiRepoCheckpointList,
   formatUndoSummary,
-  messageCount,
   runTreeSlashCommand,
+  takenBack,
   type UndoRewindResult,
 } from './tree-and-checkpoints.ts';
 import type { CommandView } from './typed-command.ts';
@@ -779,7 +779,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const msgId = args[0];
         if (!msgId) { ctx.write('Usage: /rewind <messageId>\n'); return; }
         const res = await rewind(ctx, { upToMessageId: msgId });
-        ctx.write(`The chat is back at that message. Taken back: ${messageCount(res.removedMessages)}.\n`);
+        ctx.write(`The chat is back at that message. Taken back: ${takenBack(res)}.\n`);
       },
     }),
     defineCommand({

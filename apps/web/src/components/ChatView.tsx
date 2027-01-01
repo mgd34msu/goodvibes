@@ -1255,7 +1255,7 @@ export function ChatView(props: {
     if (!reqClient || !reqSessionId || activeSessionIdRef.current !== reqSessionId) return;
     const reqHostGen = hostGenRef.current;
     try {
-      const res = await callWithStepUp<{ removedMessages: number }>('session.rewind', {
+      const res = await callWithStepUp<{ removedMessages: number; keptMessages?: number }>('session.rewind', {
         sessionId: reqSessionId,
         upToMessageId: msg.id,
       }, { idempotencyKey: newIdempotencyKey() });
@@ -1269,7 +1269,11 @@ export function ChatView(props: {
         savePersistedTurnFailures(next);
         return next;
       });
-      onNotify(`The chat goes on from there. ${res.removedMessages === 1 ? '1 newer message is' : `${res.removedMessages} newer messages are`} gone.`, 'info');
+      const gone = res.removedMessages > 0 || !res.keptMessages
+        ? ` ${res.removedMessages === 1 ? '1 newer message is' : `${res.removedMessages} newer messages are`} gone.` : '';
+      const kept = res.keptMessages
+        ? ` ${res.keptMessages === 1 ? '1 newer message stays' : `${res.keptMessages} newer messages stay`} in another branch.` : '';
+      onNotify(`The chat goes on from there.${gone}${kept}`, 'info');
     } catch (err) {
       if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) notifyRpcErr(err);
     }

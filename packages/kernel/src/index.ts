@@ -24,6 +24,7 @@ export {
   type SearchSessionsAndMessagesResult,
 } from './event-sink.ts';
 export {
+  BEFORE_FIRST_MESSAGE,
   type AppendCodemodeJournalEntryInput,
   type CodemodeJournalStore,
   type CreateCodemodeRunInput,

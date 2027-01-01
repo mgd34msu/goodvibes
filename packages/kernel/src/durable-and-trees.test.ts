@@ -683,6 +683,66 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
     }
   });
 
+  test('a chat that is taken back loses only what it showed: every other branch and every other beginning stays whole', async () => {
+    const sink = new EventSink(':memory:');
+    const engine = new SessionEngine(sink);
+    engine.setTurnExecutor(async (ctx) => { engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `Reply to ${ctx.prompt}`); });
+    const shown = (sessionId: string): string[] => sink.listMessages(sessionId).map(({ content }) => content);
+    const send = async (sessionId: string, text: string, options?: Parameters<SessionEngine['sendMessage']>[2]): Promise<string> => {
+      const { messageId } = engine.sendMessage(sessionId, text, options);
+      await engine.drainOutbox();
+      return messageId;
+    };
+    try {
+      const project = engine.upsertProject({ name: 'Undo', path: '/tmp/undo' });
+      const { id } = engine.createSession({ projectId: project.id, title: 'Undo' });
+      await send(id, 'one');
+      const firstReply = sink.lastMessage(id)!.id;
+      await send(id, 'two');
+      const ofTwo = sink.lastMessage(id)!.id;
+      await send(id, 'other two', { beginsBranch: { after: firstReply } });
+      const ofOther = sink.lastMessage(id)!.id;
+
+      // Two branches begin at the first reply. The one that is shown goes, the other stays.
+      expect(engine.takeBackTo(id, firstReply)).toBe(2);
+      expect(shown(id)).toEqual(['one', 'Reply to one']);
+      expect(sink.getMessage(ofOther)).toBeUndefined();
+      sink.switchSessionBranch(id, ofTwo);
+      expect(shown(id)).toEqual(['one', 'Reply to one', 'two', 'Reply to two']);
+
+      // What another branch goes through stays with it, and the chat still goes back.
+      await send(id, 'three');
+      const ofThree = sink.lastMessage(id)!.id;
+      await send(id, 'other three', { beginsBranch: { after: ofTwo } });
+      expect(engine.takeBackTo(id, firstReply)).toBe(2);
+      expect(shown(id)).toEqual(['one', 'Reply to one']);
+      sink.switchSessionBranch(id, ofThree);
+      expect(shown(id)).toHaveLength(6);
+
+      // A second beginning of the chat is taken back to before its first message. The chat shows nothing then, not the other one.
+      await send(id, 'begin again', { beginsBranch: {} });
+      expect(shown(id)).toEqual(['begin again', 'Reply to begin again']);
+      expect(engine.takeBackTo(id, null)).toBe(2);
+      expect(shown(id)).toEqual([]);
+      expect(sink.lastMessage(id)).toBeUndefined();
+      await send(id, 'begin anew');
+      expect(shown(id)).toEqual(['begin anew', 'Reply to begin anew']);
+      await send(id, 'instead of it', { after: null });
+      expect(shown(id)).toEqual(['instead of it', 'Reply to instead of it']);
+      sink.switchSessionBranch(id, ofThree);
+      expect(shown(id)).toHaveLength(6);
+
+      // Without other beginnings nothing is left.
+      const { id: plain } = engine.createSession({ projectId: project.id, title: 'Plain' });
+      await send(plain, 'only');
+      expect(engine.takeBackTo(plain, null)).toBe(2);
+      expect(sink.getSession(plain)?.activeLeafId).toBeUndefined();
+    } finally {
+      engine.dispose();
+      sink.close();
+    }
+  });
+
   test('suspended and closed session guards hold across suspendTurn, resumeSuspension, approval.resolved, outbox requeue, cancelTurn, and switchSessionBranch', () => {
     const sink = new EventSink(':memory:');
     const engine = new SessionEngine(sink);

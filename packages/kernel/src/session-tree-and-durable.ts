@@ -697,6 +697,9 @@ export interface SaveBranchSummaryInput {
   readonly createdAt?: number | undefined;
 }
 
+/** The marked place of a chat that was taken back to before its first message while it has other beginnings: it shows none of them. */
+export const BEFORE_FIRST_MESSAGE = 'before-the-first-message';
+
 export function listMessagesTreeAwareInDb(db: Database, sessionId: string): MessageRecord[] {
   return shownMessageRows(db, sessionId).map(rowToMessageWithTree);
 }
@@ -719,6 +722,7 @@ function* newestMarks(db: Database, sessionId: string): Generator<{ readonly rid
     ({ rid, marks: { id, role: role as MessageRecord['role'], isUnasked: unasked === 1, ...(turnId ? { turnId } : {}), ...(model ? { model } : {}) } });
   const row = db.query<MarksRow, [string, string]>(`SELECT ${MARKS} FROM messages WHERE id = ? AND session_id = ?`);
   const leafId = db.query<{ active_leaf_id: string | null }, [string]>('SELECT active_leaf_id FROM sessions WHERE id = ?').get(sessionId)?.active_leaf_id;
+  if (leafId === BEFORE_FIRST_MESSAGE) return;
   let last = leafId ? row.get(leafId, sessionId) : null;
   if (!last) {
     const before = db.query<MarksRow, [string, number, number, number]>(`
@@ -810,6 +814,7 @@ function shownMessageRows(db: Database, sessionId: string): Array<RawMessageRowW
 
   // Legacy linear fallback whenever active_leaf_id is unset
   if (!activeLeafId) return allRows;
+  if (activeLeafId === BEFORE_FIRST_MESSAGE) return [];
 
   const byId = new Map<string, RawMessageRowWithTree & { readonly rid: number }>();
   for (const r of allRows) {
@@ -1089,10 +1094,14 @@ export function deleteDurableSessionRowsInDb(db: Database, sessionId: string): v
 // Tree-Aware Rewind Projection & Orchestrated EventSink Helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * Which messages go when a chat is taken back to one of them, or with null to before its first one: those it shows after that,
+ * without the ones that another of its branches goes through.
+ */
 export function computeRewindTargetIdsInDb(
   db: Database,
   sessionId: string,
-  upToMessageId: string,
+  upToMessageId: string | null,
 ): { readonly found: boolean; readonly idsToDelete: readonly string[]; readonly hasTreeState: boolean } {
   const rows = db.query<
     { id: string; parent_id: string | null; branch_id: string | null; created_at: number; rid: number },
@@ -1101,7 +1110,7 @@ export function computeRewindTargetIdsInDb(
     'SELECT id, parent_id, branch_id, created_at, rowid AS rid FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC',
   ).all(sessionId);
   const anchor = rows.find((r) => r.id === upToMessageId);
-  if (!anchor) return { found: false, idsToDelete: [], hasTreeState: false };
+  if (!anchor && upToMessageId !== null) return { found: false, idsToDelete: [], hasTreeState: false };
 
   const sessRow = db.query<{ active_leaf_id: string | null }, [string]>(
     'SELECT active_leaf_id FROM sessions WHERE id = ?',
@@ -1123,6 +1132,18 @@ export function computeRewindTargetIdsInDb(
     || rows.some((r) => r.branch_id !== null),
   );
 
+  if (!anchor || (sessRow?.active_leaf_id && rowIds.has(sessRow.active_leaf_id))) {
+    const shown = shownMessageRows(db, sessionId);
+    const after = anchor ? shown.slice(shown.findIndex((r) => r.id === anchor.id) + 1 || shown.length) : shown;
+    const gone = new Set<string>();
+    // From the end: where another branch goes on from a message, that one stays, and so does all above it.
+    for (const { id } of after.reverse()) {
+      if (childrenByParent.get(id)?.some((child) => !gone.has(child))) break;
+      gone.add(id);
+    }
+    return { found: true, idsToDelete: [...gone], hasTreeState: gone.size < rows.length };
+  }
+
   if (!hasTreeState) {
     const ids = rows
       .filter((r) => r.created_at > anchor.created_at || (r.created_at === anchor.created_at && r.rid > anchor.rid))
@@ -1130,7 +1151,7 @@ export function computeRewindTargetIdsInDb(
     return { found: true, idsToDelete: ids, hasTreeState: false };
   }
 
-  // Tree mode: delete strict descendants of `upToMessageId` plus any unbranched/orphan linear messages
+  // No place is marked: strict descendants of `upToMessageId` plus any unbranched/orphan linear messages
   // strictly after `anchor`, preserving sibling branches rooted at earlier ancestors.
   const toDelete = new Set<string>();
   const queue: string[] = [...(childrenByParent.get(anchor.id) ?? [])];
@@ -1174,6 +1195,13 @@ export function applySessionRewoundInDb(
   now: number,
   takeOut: (messageIds?: readonly string[]) => void,
 ): void {
+  const others = opts.clearAll ? computeRewindTargetIdsInDb(db, sessionId, null) : undefined;
+  if (others?.hasTreeState) {
+    takeOut(others.idsToDelete);
+    deleteWithoutMessage(db, sessionId);
+    db.query('UPDATE sessions SET active_leaf_id = ?, updated_at = ? WHERE id = ?').run(BEFORE_FIRST_MESSAGE, now, sessionId);
+    return;
+  }
   if (opts.clearAll) {
     takeOut();
     db.query('DELETE FROM branch_summaries WHERE session_id = ?').run(sessionId);
@@ -1210,7 +1238,7 @@ export interface SessionTreeAndDurableBridge {
   ) => void;
 }
 
-/** What takes everything after a message out of a session once it is committed, with null all of it. */
+/** What takes everything a session shows after a message out of it once it is committed, with null all that it shows. */
 export function rewindEntryWithBridge(
   bridge: SessionTreeAndDurableBridge,
   sessionId: string,
@@ -1220,18 +1248,10 @@ export function rewindEntryWithBridge(
   const sess = bridge.getSession(sessionId);
   if (!sess) throw noSuchChat();
   if (sess.status === 'closed' || sess.status === 'suspended') throw new Error(whyNotIdle(sess));
-  let removedCount: number;
-  let activeLeafId: string | undefined;
-  if (upToMessageId !== null) {
-    const target = computeRewindTargetIdsInDb(bridge.db, sessionId, upToMessageId);
-    if (!target.found) throw noSuchMessage();
-    removedCount = target.idsToDelete.length;
-    if (target.hasTreeState) activeLeafId = upToMessageId;
-  } else {
-    removedCount = bridge.db.query<{ c: number }, [string]>(
-      'SELECT COUNT(*) AS c FROM messages WHERE session_id = ?',
-    ).get(sessionId)?.c ?? 0;
-  }
+  const target = computeRewindTargetIdsInDb(bridge.db, sessionId, upToMessageId);
+  if (!target.found) throw noSuchMessage();
+  const removedCount = target.idsToDelete.length;
+  const activeLeafId = target.hasTreeState ? upToMessageId ?? BEFORE_FIRST_MESSAGE : undefined;
   bridge.purgeSessionDeltaTracking(sessionId);
   return {
     sessionId,

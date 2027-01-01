@@ -2936,7 +2936,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     const session = this.getSession(message.sessionId);
     const parentId = newestMessageId(this.db, message.sessionId);
     const parent = parentId ? this.getMessage(parentId) : undefined;
-    const branchId = parent?.branchId;
+    const branchId = parent ? parent.branchId : session?.activeLeafId === treeDurable.BEFORE_FIRST_MESSAGE ? randomUUID() : undefined;
     const createdAt = Math.max(message.createdAt, parent?.createdAt ?? 0);
     return [
       {

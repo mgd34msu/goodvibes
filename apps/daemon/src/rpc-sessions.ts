@@ -826,7 +826,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'session.rewind',
     riskClass: 'write',
-    description: 'Rewind conversation messages back to a chosen message anchor or clear all messages (optionally restoring its workspace checkpoint)',
+    description: 'Take a chat back to one of its messages, or with clearAll to before its first one, optionally with the files as they were then. '
+      + 'The messages it shows after that are removed, except those that another of its branches goes through: keptMessages says how many. Other branches stay as they are',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       upToMessageId: z.string().min(1).optional(),
@@ -842,9 +843,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertStillHere(daemon, sessionId);
       return engine.whileNoTurnBegins(sessionId, () => readyToRewind({ sessionId, upToMessageId, restoreWorkspace }), (restored) => {
         assertStillHere(daemon, sessionId);
+        const shown = sink.listMessages(sessionId).length;
+        const removedMessages = restored?.onlyFiles ? 0 : engine.takeBackTo(sessionId, upToMessageId);
+        const keptMessages = shown - sink.listMessages(sessionId).length - removedMessages;
         return {
           ok: true,
-          removedMessages: restored?.onlyFiles ? 0 : engine.takeBackTo(sessionId, upToMessageId),
+          removedMessages,
+          ...(keptMessages > 0 ? { keptMessages } : {}),
           workspaceRestored: false,
           ...restored,
         };

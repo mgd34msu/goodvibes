@@ -64,6 +64,8 @@ export interface SessionTreeResponse {
 
 export interface UndoRewindResult extends RestoreAnswer {
   readonly removedMessages: number;
+  /** Those the chat no longer shows either, which another of its branches goes through. */
+  readonly keptMessages?: number | undefined;
   readonly workspaceRestored?: boolean | undefined;
   readonly restoredGroupId?: string | undefined;
   readonly restoredRepos?: readonly string[] | undefined;
@@ -132,7 +134,7 @@ export function formatMultiRepoCheckpointList(checkpoints: readonly CheckpointRe
 export function formatUndoSummary(res: UndoRewindResult, whyFilesStay: string | undefined): string {
   // The line below it says why the chat stayed.
   if (res.onlyFiles) return 'The files are back as they were before your last message.';
-  const undone = `Your last message was taken back (${messageCount(res.removedMessages)} in all).`;
+  const undone = `Your last message was taken back (${takenBack(res)}).`;
   if (whyFilesStay) return `${undone} ${whyFilesStay}, so files stayed as they are.`;
   // The line below it says which files stayed, and why.
   if (!res.workspaceRestored && res.gone?.length) return undone;
@@ -142,6 +144,10 @@ export function formatUndoSummary(res: UndoRewindResult, whyFilesStay: string | 
 }
 
 export const messageCount = (count: number): string => (count === 1 ? '1 message' : `${count} messages`);
+
+/** How many messages the chat no longer shows, and how many of them another branch still has. */
+export const takenBack = ({ removedMessages, keptMessages = 0 }: UndoRewindResult): string =>
+  `${messageCount(removedMessages + keptMessages)} in all${keptMessages > 0 ? `, ${keptMessages} of them stay in another branch: /tree shows it` : ''}`;
 
 /** What is said when a chat shows other messages from now on, by the event that tells of it. */
 export function otherMessagesText(isShortened: boolean | undefined): string {
@@ -182,7 +188,7 @@ export function formatSessionTreeOutput(res: SessionTreeResponse, fallbackActive
   }
 
   const lines: string[] = [
-    `The branches of this chat (${messageCount(nodes.length)}${activeLeafId ? `, now at ${sanitizeDisplayText(activeLeafId)}` : ''}):`,
+    `The branches of this chat (${messageCount(nodes.length)}${activeLeafId && byId.has(activeLeafId) ? `, now at ${sanitizeDisplayText(activeLeafId)}` : ''}):`,
   ];
   const visited = new Set<string>();
   // A list instead of a function that calls itself: a long chat is as deep as it has messages.

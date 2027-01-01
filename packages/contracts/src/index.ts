@@ -227,6 +227,7 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     type: z.literal('session.rewound'),
     sessionId: z.string(),
     upToMessageId: z.string().optional(),
+    /** All that the chat showed. With `activeLeafId` it has other beginnings, which stay. */
     clearAll: z.boolean().optional(),
     removedCount: z.number().int().nonnegative(),
     /** The marked place in a session with branches from now on. */

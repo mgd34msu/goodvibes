@@ -19,6 +19,7 @@ import {
   type SessionEvent,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { BEFORE_FIRST_MESSAGE } from '@goodvibes/kernel';
 import { hasRoomForText, LONGEST_TEXT, parseLongJson, shareSessionFolder } from '@goodvibes/sandbox';
 import { newCheckpointId, setCommitNames } from '@goodvibes/vcs-git';
 import { removeGivenUpFiles } from './arriving-files.ts';
@@ -164,7 +165,7 @@ class ArrivingSession {
 
   record(now: number, attached: SessionRecord['workspaceRoots']): SessionRecord {
     const { session: { title, pinned, archived, driverId, model, options, lastUsage, createdAt, activeLeafId: sentLeaf } } = this.sent;
-    const activeLeafId = sentLeaf === undefined ? undefined : this.messageIds.get(sentLeaf);
+    const activeLeafId = sentLeaf === undefined || sentLeaf === BEFORE_FIRST_MESSAGE ? sentLeaf : this.messageIds.get(sentLeaf);
     const { projectId, worktreePath, branchName } = this.place;
     return {
       id: this.id,

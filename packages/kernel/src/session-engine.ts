@@ -75,6 +75,7 @@ import { hasSameLevels, ownLevelsIn } from './own-level.ts';
 import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 import { GO_ON_AFTER_PAUSE, PausedTurns } from './paused-turns.ts';
 import { ReplyParts, type ReplyPart } from './reply-parts.ts';
+import { BEFORE_FIRST_MESSAGE } from './session-tree-and-durable.ts';
 import { withNothingHidden, withUnseenNamed } from './shown-question.ts';
 import { VERY_LONG_CHARS } from './stored-events.ts';
 import { copyToolMemory } from './tool-memory.ts';
@@ -1560,8 +1561,12 @@ export class SessionEngine {
       : after !== undefined
         ? (after === null ? undefined : this.sink.getMessage(after))
         : (activeLeaf && activeLeaf.sessionId === session.id ? activeLeaf : undefined) ?? this.sink.lastMessage(session.id);
+    const takenBack = after === undefined ? undefined : this.sink.rewindEntry(session.id, after);
+    const leafId = takenBack?.event.type === 'session.rewound' ? takenBack.event.activeLeafId : session.activeLeafId;
     // A second beginning of the chat has to say that nothing comes before it.
-    const activeBranchId = parentMessage?.branchId ?? (beginsBranch && !parentMessage ? randomUUID() : undefined);
+    const activeBranchId = parentMessage
+      ? parentMessage.branchId
+      : beginsBranch || leafId === BEFORE_FIRST_MESSAGE ? randomUUID() : undefined;
     // As with `asNewestMessage`: the clock can have been set back since the one above.
     const createdAt = Math.max(now, parentMessage?.createdAt ?? 0);
     const userMessage = {
@@ -1574,7 +1579,7 @@ export class SessionEngine {
       ...(happened ? { happened } : {}),
       createdAt, updatedAt: createdAt,
     } satisfies MessageRecord;
-    const events: CommitEntry[] = after === undefined ? [] : [this.sink.rewindEntry(session.id, after)];
+    const events: CommitEntry[] = takenBack ? [takenBack] : [];
     const goesOnFrom = this.pausedTurns.take(session.id)?.turnId;
     if (dequeuedItemId) {
       events.push({ event: { type: 'queue.dequeued', sessionId: session.id, itemId: dequeuedItemId, turnId }, sessionId: session.id });

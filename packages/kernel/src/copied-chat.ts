@@ -4,10 +4,12 @@
  * it and however GoodVibes ended after that.
  */
 import type { Database, SQLQueryBindings } from 'bun:sqlite';
+import { randomUUID } from 'node:crypto';
 import type { SessionEvent } from '@goodvibes/contracts';
 import { z } from 'zod';
 import type { CommitEntry } from './event-sink.ts';
 import { packedWithNewName, type Renamed } from './model-conversation.ts';
+import { BEFORE_FIRST_MESSAGE } from './session-tree-and-durable.ts';
 
 export const COPIED_CHAT_DDL = `
   CREATE TABLE IF NOT EXISTS copied_chat_changes (
@@ -210,7 +212,9 @@ export class CopiedChat {
         UNION SELECT messages.id, messages.parent_id FROM chain JOIN messages ON messages.id = chain.parent_id AND messages.session_id = ?1
       ) SELECT id FROM chain
     `).all(this.sessionId);
-    return shown.length > 0 ? new Set(shown.map(({ id }) => id)) : undefined;
+    const isBeforeFirst = shown.length === 0
+      && this.db.query('SELECT 1 FROM sessions WHERE id = ? AND active_leaf_id = ?').get(this.sessionId, BEFORE_FIRST_MESSAGE) !== null;
+    return shown.length > 0 || isBeforeFirst ? new Set(shown.map(({ id }) => id)) : undefined;
   }
 
   /** Which of these messages it has, and when its last one was written. */
@@ -245,7 +249,7 @@ export class CopiedChat {
       SELECT id, parent_id, branch_id FROM messages WHERE session_id = ? AND id IN (SELECT value FROM json_each(?)) ORDER BY created_at, rowid
     `).all(sessionId, JSON.stringify([...shown, ...added]));
     const place = db.query('UPDATE messages SET parent_id = ?, branch_id = ? WHERE id = ?');
-    const branchId = rows.findLast(({ id }) => shown.has(id))?.branch_id ?? null;
+    const branchId = shown.size === 0 ? randomUUID() : rows.findLast(({ id }) => shown.has(id))?.branch_id ?? null;
     rows.forEach(({ id, parent_id: parentId, branch_id: ownBranch }, at) => {
       const before = rows[at - 1]?.id ?? (shown.has(id) ? parentId : null);
       const isAdded = !shown.has(id);

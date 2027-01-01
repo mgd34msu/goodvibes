@@ -12,7 +12,7 @@ import {
   type SessionNote,
   type WorkflowRunView,
 } from '@goodvibes/contracts';
-import { newestMessagesInDb } from './session-tree-and-durable.ts';
+import { BEFORE_FIRST_MESSAGE, newestMessagesInDb } from './session-tree-and-durable.ts';
 
 type Parts = readonly MessagePart[];
 
@@ -195,9 +195,10 @@ const activeLeaf = (db: Database, sessionId: string): BranchRow | null => db.que
 
 /** The newest message shown, which is what a note comes after. */
 export function newestMessageId(db: Database, sessionId: string): string | undefined {
-  return activeLeaf(db, sessionId)?.id ?? db.query<{ id: string }, [string]>(
-    'SELECT id FROM messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
-  ).get(sessionId)?.id;
+  return activeLeaf(db, sessionId)?.id ?? db.query<{ id: string }, [string, string]>(`
+    SELECT id FROM messages WHERE session_id = ?1 AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND active_leaf_id = ?2)
+    ORDER BY created_at DESC, rowid DESC LIMIT 1
+  `).get(sessionId, BEFORE_FIRST_MESSAGE)?.id;
 }
 
 /** Whether the branch a session is on goes through this message, or ends with it. False when it has no branches. */

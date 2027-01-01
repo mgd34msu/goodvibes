@@ -1210,7 +1210,7 @@ export function applySessionEvent(
       return {
         ...baseState,
         sessions: changeSession(state.sessions, ev.sessionId, ({ activeLeafId, ...s }) => {
-          const leafId = ev.clearAll ? undefined : ev.activeLeafId ?? activeLeafId;
+          const leafId = ev.clearAll ? ev.activeLeafId : ev.activeLeafId ?? activeLeafId;
           return { ...s, ...(leafId ? { activeLeafId: leafId } : {}), updatedAt: effectiveTs };
         }),
         ...(notes ? {

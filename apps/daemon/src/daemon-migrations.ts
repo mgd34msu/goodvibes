@@ -840,6 +840,30 @@ function unlockSessionsOfOwnChannels(db: Database): void {
   }
 }
 
+/** Every room was held to `ask`, and so were the chats of its agents, whatever level was picked in them. */
+function freeRoomsOfLevel(db: Database): void {
+  const chats = db.query<{ id: string; ceiling: string | null; overrides: string | null }, []>(`
+    SELECT s.id, ceiling.value_json AS ceiling, own.value_json AS overrides
+      FROM rooms r
+      JOIN room_participants p ON p.room_id = r.id AND p.kind = 'agent'
+      JOIN sessions s ON s.id = p.session_id AND s.title = r.title || ' [@' || p.display_name || ']'
+      LEFT JOIN settings ceiling ON ceiling.key = 'session.ceiling.' || s.id
+      LEFT JOIN settings own ON own.key = 'session.overrides.' || s.id
+      WHERE r.permission_ceiling = 'ask'
+  `).all();
+  const deleteSetting = db.query('DELETE FROM settings WHERE key = ?');
+  for (const { id, ceiling, overrides } of chats) {
+    const limit = JSON.parse(ceiling ?? 'null') as { readonly permissionCeiling?: unknown } | null;
+    const { permissionMode: _mode, autonomyLevel: _level, ...rest } = (JSON.parse(overrides ?? 'null') ?? {}) as Record<string, unknown>;
+    const party = rest['turnInputParty'] as { readonly party?: unknown } | undefined;
+    if (limit?.permissionCeiling !== 'ask' || party?.party === 'other') continue;
+    deleteSetting.run(`session.ceiling.${id}`);
+    if (Object.keys(rest).length === 0) deleteSetting.run(`session.overrides.${id}`);
+    else db.query('UPDATE settings SET value_json = ? WHERE key = ?').run(JSON.stringify(rest), `session.overrides.${id}`);
+  }
+  db.exec("UPDATE rooms SET permission_ceiling = NULL WHERE permission_ceiling = 'ask'");
+}
+
 const DAEMON_ONE_OWNER_V3_CHECKSUM_SOURCE = [
   'unlock sessions marked by the user\'s own sign-ins and machines',
   OWN_MACHINES_SQL,
@@ -1074,6 +1098,12 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     up(db) {
       runStatements(db, DAEMON_AGENTS_ELSEWHERE_DDL);
     },
+  },
+  {
+    version: 27,
+    name: 'daemon_rooms_at_general_level_v27',
+    checksumSource: 'Rooms that nobody gave a limit, and the chats that were made for their agents, follow the general level.',
+    up: freeRoomsOfLevel,
   },
 ];
 

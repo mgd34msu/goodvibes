@@ -26,7 +26,7 @@ function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
-function createStubDriver(id: 'native' | 'claude-code' | 'codex' = 'native'): AgentDriver {
+function createStubDriver(id: 'native' | 'claude-code' | 'codex' = 'native', onTurn?: (sessionId: string) => void): AgentDriver {
   const caps = {
     streaming: true,
     tools: true,
@@ -53,6 +53,7 @@ function createStubDriver(id: 'native' | 'claude-code' | 'codex' = 'native'): Ag
         sessionId: cfg.sessionId,
         driverId: id,
         async sendTurn(prompt: string, callbacks) {
+          onTurn?.(cfg.sessionId);
           const reply = `Reply from ${id}: ${prompt.slice(0, 60)}`;
           callbacks.onDelta(reply);
           return { content: reply, cancelled: false };
@@ -281,6 +282,8 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
     const wsDir = makeTempDir('gv-p5-ws-');
     tempDirs.push(dataDir, wsDir);
 
+    const modesAtWork: string[] = [];
+    const onTurn = (sid: string): void => { modesAtWork.push(daemon.engine.getSessionOverrides(sid)?.permissionMode ?? 'general'); };
     const daemon = await startDaemon({
       host: '127.0.0.1',
       port: 0,
@@ -288,11 +291,12 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
       dbPath: join(dataDir, 'goodvibes.db'),
       writeDiscoveryFile: false,
       managedPolicy: null,
-      customDrivers: [createStubDriver('native'), createStubDriver('claude-code'), createStubDriver('codex')],
+      customDrivers: [createStubDriver('native', onTurn), createStubDriver('claude-code', onTurn), createStubDriver('codex')],
     });
     daemons.push(daemon);
 
     const ownerAuth = { authorization: `Bearer ${daemon.token}` };
+    expect((await callRpc(daemon.url, ownerAuth, 'permissions.setMode', { mode: 'yolo' })).status).toBe(200);
     const projRes = await callRpc(daemon.url, ownerAuth, 'project.upsert', { name: 'Collab', path: wsDir });
     expect(projRes.status).toBe(200);
     const projectId = (projRes.body['result'] as { id: string }).id;
@@ -304,13 +308,12 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
     const otherSessRes = await callRpc(daemon.url, ownerAuth, 'session.create', { projectId, title: 'Private Owner Session', driverId: 'native' });
     const otherSessionId = (otherSessRes.body['result'] as { id: string }).id;
 
-    // Create a hosted multi-agent room with permissionCeiling 'ask' and attach @claude + @native
+    // Create a hosted multi-agent room and attach @claude + @native
     const roomRes = await callRpc(daemon.url, ownerAuth, 'rooms.create', {
       title: 'Architecture Review',
       projectId,
       sessionId,
       guestAccessRole: 'participate',
-      permissionCeiling: 'ask',
     });
     expect(roomRes.status).toBe(200);
     const roomId = (roomRes.body['result'] as { room: { id: string } }).room.id;
@@ -406,20 +409,28 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
     });
     expect(guestMcpResp.status).toBe(403);
 
-    // A message through the participate link mentions @claude and @native in the room -> triggers both agents at the room's level
-    const postRes = await callRpc(daemon.url, partHeaders, 'rooms.postMessage', {
-      roomId,
-      content: '@claude @native please audit this module',
-    });
-    expect(postRes.status).toBe(200);
-    const triggered = (postRes.body['result'] as { triggeredAgents: Array<{ driverId: string; sessionId: string }> }).triggeredAgents;
-    expect(triggered.map((t) => t.driverId).sort()).toEqual(['claude-code', 'native']);
+    const askBoth = async (by: Record<string, string>): Promise<void> => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      const atWork = new Set([claudeSessionId, nativeSessionId]);
+      const unsubscribe = daemon.sink.subscribe(({ event }) => {
+        if (event.type === 'turn.completed' && atWork.delete(event.sessionId) && atWork.size === 0) resolve();
+      });
+      const postRes = await callRpc(daemon.url, by, 'rooms.postMessage', { roomId, content: '@claude @native please audit this module' });
+      expect(postRes.status).toBe(200);
+      const triggered = (postRes.body['result'] as { triggeredAgents: Array<{ driverId: string; sessionId: string }> }).triggeredAgents;
+      expect(triggered.map((t) => t.driverId).sort()).toEqual(['claude-code', 'native']);
+      await promise;
+      unsubscribe();
+    };
+    // What comes in through the participate link never runs at the user's level, and what the user writes does
+    await askBoth(partHeaders);
+    expect(modesAtWork.splice(0)).toEqual(['ask', 'ask']);
+    await askBoth(ownerAuth);
+    expect(modesAtWork.splice(0)).toEqual(['general', 'general']);
 
-    // The room's own ceiling holds, and the user's words are not outside text
+    // Nothing of it is outside text
     for (const sid of [claudeSessionId, nativeSessionId]) {
-      const ov = daemon.engine.getSessionOverrides(sid);
-      expect(ov?.turnInputParty).toBeUndefined();
-      expect(ov?.permissionMode).toBe('ask');
+      expect(daemon.engine.getSessionOverrides(sid)?.turnInputParty).toBeUndefined();
       expect(daemon.sink.listExposures().filter((e) => e.sessionId === sid)).toEqual([]);
     }
     const eventsAfterRoom = daemon.sink.readEventsSince(0).events;

@@ -38,7 +38,7 @@ export async function goBackInChat<T extends { readonly driverRolledBack: boolea
   sessionId: string,
   asked: { readonly rollbackTurns?: number | undefined; readonly forceFilesystemOnly?: boolean | undefined },
   find: () => Promise<WayBack<T>>,
-): Promise<T & { readonly onlyFiles?: string }> {
+): Promise<T & { readonly onlyFiles?: string; readonly removedMessages?: number; readonly keptMessages?: number }> {
   const { engine, sink, policy, registry, activeDriverSessions, idleDriverSessions, nativeDriver } = daemon;
   assertStillHere(daemon, sessionId);
   return engine.whileNoTurnBegins(sessionId, async () => {
@@ -74,12 +74,15 @@ export async function goBackInChat<T extends { readonly driverRolledBack: boolea
     if (onlyFiles) return { ...restored, onlyFiles };
     if (!takenBack) return restored;
     if (hasGoneElsewhere(daemon, sessionId)) return { ...restored, onlyFiles: 'Your assistant went to another computer before its chat went back too' };
-    engine.takeBackTo(sessionId, takenBack.keepUpTo);
+    const shown = sink.listMessages(sessionId).length;
+    const removedMessages = engine.takeBackTo(sessionId, takenBack.keepUpTo);
+    // Another branch of the chat goes through these.
+    const keptMessages = shown - sink.listMessages(sessionId).length - removedMessages;
     const program = restored.driverRolledBack ? activeDriverSessions.get(sessionId) : undefined;
     if (program) {
       program.seenThrough = sink.lastMessage(sessionId)?.id;
       idleDriverSessions.remember(sessionId, program);
     }
-    return restored;
+    return { ...restored, removedMessages, ...(keptMessages > 0 ? { keptMessages } : {}) };
   });
 }

@@ -6,6 +6,7 @@ import {
   commitDoneLine,
   commitRunLine,
   COMMIT_NOT_BEGUN,
+  describeWayBack,
   foundText,
   heldLevelText,
   isUnknownMethod,
@@ -459,6 +460,13 @@ const rewind = (
   onDone();
   await client.loadSessionDetail(sessionId);
   return res;
+});
+
+/** Goes back to a checkpoint with the files and the chat, and says what came of it. */
+const backToCheckpoint = (ctx: SlashCommandContext, checkpoint: CheckpointRecord): Promise<string> => sayingItself(ctx, async () => {
+  const res = await ctx.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: checkpoint.repoPath ?? ctx.cwd, checkpoint });
+  await ctx.client.loadSessionDetail(ctx.sessionId).catch(() => {});
+  return `${sanitizeDisplayText(describeWayBack(checkpoint.label || checkpoint.id, res))}.\n${formatCheckpointLine(checkpoint)}\n`;
 });
 
 /** Why the files of the project are not put back together with the chat, unless they are. */
@@ -1549,7 +1557,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'checkpoint',
       category: 'workspace',
-      summary: 'Checkpoints of your files: keep one now, see them or bring one back',
+      summary: 'Checkpoints: keep one of your files now, see them, or go back to one with the files and the chat',
       usage: '/checkpoint [create|list|restore <id>]',
       complete: (a) => (a.length <= 1 ? ['create', 'list', 'restore'] : []),
       async run(args, ctx) {
@@ -1569,8 +1577,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
           const target = cps.find((c) => c.id === args[1] || c.commitSha.startsWith(args[1]!));
           if (!target) { ctx.write(`Checkpoint not found: ${sanitizeDisplayText(args[1])}\n`); return; }
-          const res = await ctx.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
-          ctx.write(`The files are back as they were at:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
+          ctx.write(await backToCheckpoint(ctx, target));
           return;
         }
         const cp = await ctx.client.call<CheckpointRecord>('git.checkpoint.create', {
@@ -1584,7 +1591,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'rollback',
       category: 'workspace',
-      summary: 'Bring the files back as they were at a checkpoint, by its ID',
+      summary: 'Go back to a checkpoint with the files and the chat, by its ID',
       usage: '/rollback <checkpointId>',
       async run(args, ctx) {
         if (ctx.sshActive) {
@@ -1599,8 +1606,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
         const target = cps.find((c) => c.id === id || c.commitSha.startsWith(id));
         if (!target) { ctx.write(`No matching checkpoint to roll back to: ${sanitizeDisplayText(id)}\n`); return; }
-        const res = await ctx.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
-        ctx.write(`The files are back as they were at:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
+        ctx.write(await backToCheckpoint(ctx, target));
       },
     }),
     defineCommand({

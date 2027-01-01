@@ -16,7 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import {
-  describeLeftAlone,
+  describeWayBack,
   elsewhereLine,
   fleetNodeStatus,
   folderOfChat,
@@ -1770,7 +1770,7 @@ export function InspectorPanels(props: {
       <ConfirmDialog
         open={confirmRestoreCheckpoint !== null}
         title="Go Back to This Checkpoint?"
-        message={`The files${confirmRestoreCheckpoint?.checkpoint.sessionId ? ' and this chat' : ''} go back to “${confirmRestoreCheckpoint?.checkpoint.label ?? ''}”. How the files are now is kept as a checkpoint of its own.`}
+        message={`The files${confirmRestoreCheckpoint?.checkpoint.sessionId ? ' and this chat' : ''} go back to “${confirmRestoreCheckpoint?.checkpoint.label ?? ''}”${confirmRestoreCheckpoint?.checkpoint.sessionId ? ', without the messages from after it' : ''}. How the files are now is kept as a checkpoint of its own.`}
         confirmLabel="Go Back"
         danger
         onCancel={() => setConfirmRestoreCheckpoint(null)}
@@ -1790,10 +1790,7 @@ export function InspectorPanels(props: {
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             await refreshGit();
             if (!isCurrentHost(reqClient, reqHostGen)) return;
-            onNotify(
-              [`The files are as they were at “${pending.checkpoint.label}”`, describeLeftAlone(res)].filter(Boolean).join('. '),
-              'success',
-            );
+            onNotify(describeWayBack(pending.checkpoint.label, res), 'success');
           } catch (err) {
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             notifyRpcErr(err);

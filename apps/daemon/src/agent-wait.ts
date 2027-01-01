@@ -1,8 +1,8 @@
 /** Waits until an agent is done, for the agent that has started it, or for a program that is no chat here. */
-import { unrefTimer } from '@goodvibes/contracts';
+import { unrefTimer, type SessionRecord } from '@goodvibes/contracts';
 import { NOT_WAITED_FOR, type DelegateWaitRequest, type DelegateWaitResponse } from '@goodvibes/tools-core';
 import { lastReplyText } from './resume-message-text.ts';
-import { isAgentOf } from './agent-control.ts';
+import { goesOnWithMessage, isAgentOf } from './agent-control.ts';
 import type { DaemonContext } from './daemon-context.ts';
 
 type Ended = Pick<DelegateWaitResponse, 'sessionId' | 'status' | 'content'>;
@@ -16,7 +16,7 @@ export interface AgentWait extends Omit<DelegateWaitRequest, 'parentSessionId'> 
 
 type Daemon = Pick<
   DaemonContext,
-  'clusterBridges' | 'daemonShutdownAbort' | 'engine' | 'exposure' | 'live' | 'narrowSessionCeiling' | 'policy' | 'sessionWaits' | 'sink'
+  'clusterBridges' | 'daemonShutdownAbort' | 'engine' | 'exposure' | 'fleet' | 'live' | 'narrowSessionCeiling' | 'policy' | 'sessionWaits' | 'sink'
 >;
 
 export async function waitForAgent(daemon: Daemon, req: AgentWait): Promise<DelegateWaitResponse> {
@@ -77,8 +77,11 @@ export async function waitForAgent(daemon: Daemon, req: AgentWait): Promise<Dele
     const line = chats.lineOf(child.id);
     if (line !== undefined) return { sessionId: child.id, status: 'waiting', content: `The agent has not gone on yet. ${line}.`, ...resolveChildWorktreeMeta() };
   }
+  /** Nothing of it runs, and no message waits that it goes on with. */
+  const isOver = ({ status, activeTurnId }: SessionRecord): boolean => (
+    status === 'closed' || (status === 'idle' && !goesOnWithMessage(daemon, child.id))) && !activeTurnId && !engine.isCutOffByPause(child.id);
   const now = sink.isClosed() ? child : sink.getSession(child.id) ?? child;
-  if ((now.status === 'idle' || now.status === 'closed') && !now.activeTurnId && !engine.isCutOffByPause(child.id)) {
+  if (isOver(now)) {
     const last = readLastAssistant();
     const status = now.status === 'closed' && last.status !== 'completed' ? 'cancelled' : last.status;
     noteEnd();
@@ -121,6 +124,8 @@ export async function waitForAgent(daemon: Daemon, req: AgentWait): Promise<Dele
     const unsub = sink.subscribe((env) => {
       if (env.sessionId !== child.id && !(env.event.type === 'session.deleted' && env.event.sessionId === child.id)) return;
       if (isElsewhere && env.event.type.startsWith('turn.')) return;
+      // The answer to what it was told meanwhile is still to come.
+      if (['turn.completed', 'turn.failed', 'turn.cancelled'].includes(env.event.type) && goesOnWithMessage(daemon, child.id)) return;
       if (env.event.type === 'turn.completed') {
         finish({ sessionId: child.id, status: 'completed', content: lastReplyText(sink, child.id) });
       } else if (env.event.type === 'turn.failed') {
@@ -143,10 +148,9 @@ export async function waitForAgent(daemon: Daemon, req: AgentWait): Promise<Dele
           content: last.content,
         });
       } else if (
-        isElsewhere
-        && env.event.type === 'session.updated'
-        && env.event.session.id === child.id
-        && env.event.session.status === 'idle'
+        (isElsewhere && env.event.type === 'session.updated' && env.event.session.id === child.id && env.event.session.status === 'idle'
+          && !goesOnWithMessage(daemon, child.id))
+        || (env.event.type === 'queue.deleted' && isOver(sink.getSession(child.id) ?? child))
       ) {
         finish({ sessionId: child.id, ...readLastAssistant() });
       }
@@ -160,9 +164,7 @@ export async function waitForAgent(daemon: Daemon, req: AgentWait): Promise<Dele
     const latestChild = sink.isClosed() ? undefined : sink.getSession(child.id);
     if (!latestChild) {
       finish({ sessionId: child.id, status: 'deleted', content: '' });
-    } else if (
-      (latestChild.status === 'idle' || latestChild.status === 'closed') && !latestChild.activeTurnId && !engine.isCutOffByPause(child.id)
-    ) {
+    } else if (isOver(latestChild)) {
       const last = readLastAssistant();
       finish({
         sessionId: child.id,

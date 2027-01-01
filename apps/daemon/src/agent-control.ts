@@ -46,10 +46,13 @@ function forHowLong(since: number, until: number): string {
   return minutes < 120 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
 }
 
-/** One whose next message only waits for the machine it worked on is not at work. */
-function isAtWork({ clusterBridges, engine, sink }: Daemon, { id, status, activeTurnId }: SessionRecord): boolean {
-  return Boolean(activeTurnId) || (status !== 'idle' && status !== 'closed') || engine.isCutOffByPause(id) || clusterBridges?.worksElsewhere(id) === true
-    || (sink.listQueued(id).length > 0 && !clusterBridges?.chats.awaitedBy(id));
+/** Whether it goes on by itself with a message it was sent meanwhile. One that only waits for the machine the agent worked on is none of them. */
+export const goesOnWithMessage = ({ clusterBridges, fleet, sink }: Pick<Daemon, 'clusterBridges' | 'fleet' | 'sink'>, id: string): boolean =>
+  sink.listQueued(id).length > 0 && !clusterBridges?.chats.awaitedBy(id) && !fleet.isSessionTerminated(id);
+
+function isAtWork(daemon: Daemon, { id, status, activeTurnId }: SessionRecord): boolean {
+  return Boolean(activeTurnId) || (status !== 'idle' && status !== 'closed') || daemon.engine.isCutOffByPause(id)
+    || daemon.clusterBridges?.worksElsewhere(id) === true || goesOnWithMessage(daemon, id);
 }
 
 /** What it and its own agents ask the user, on any machine. */

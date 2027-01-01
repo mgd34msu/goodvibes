@@ -40,6 +40,7 @@ export function KnowledgePacketPanel(props: {
   const [builtPacket, setBuiltPacket] = useState<{
     readonly response: KnowledgePacketResponse;
     readonly budgetUsed: number;
+    readonly about: string;
   } | null>(null);
   const [loading, setLoading] = useState(false);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
@@ -57,17 +58,14 @@ export function KnowledgePacketPanel(props: {
     const reqClient = client;
     if (!reqClient) return;
     const reqGen = ++reqGenRef.current;
-    const cleanTask = task.trim() || 'overview';
+    const about = task.trim();
     const budgetTokens = clampPacketBudgetTokens(budgetInput);
     setBudgetInput(String(budgetTokens));
     setLoading(true);
     try {
-      const res = await reqClient.call<KnowledgePacketResponse>('knowledge.packet', {
-        task: cleanTask,
-        budgetTokens,
-      });
+      const res = await reqClient.call<KnowledgePacketResponse>('knowledge.packet', { task: about, budgetTokens });
       if (!mountedRef.current || reqGenRef.current !== reqGen || activeClientRef.current !== reqClient) return;
-      setBuiltPacket({ response: res, budgetUsed: budgetTokens });
+      setBuiltPacket({ response: res, budgetUsed: budgetTokens, about });
     } catch (err) {
       if (mountedRef.current && reqGenRef.current === reqGen && activeClientRef.current === reqClient && !isStepUpCancelledError(err)) {
         onNotify(errMsg(err), 'error');
@@ -83,7 +81,7 @@ export function KnowledgePacketPanel(props: {
     <div className="gv-card">
       <strong><Package size={14} /> Knowledge for a Task</strong>
       <div className="gv-muted" style={{ fontSize: 12 }}>
-        Collects the entries that fit a task, to put into the chat. Not more than the number of tokens you set.
+        Collects the entries that fit a task, or the newest ones, to put into the chat. Not more than the number of tokens you set.
       </div>
       <div className="gv-row-wrap">
         <input
@@ -113,7 +111,7 @@ export function KnowledgePacketPanel(props: {
 
       {builtPacket && (
         <div className="gv-dest-stack">
-          <div className="gv-row-between" style={{ fontSize: 12 }}>
+          {builtPacket.response.totalCandidates > 0 && <div className="gv-row-between" style={{ fontSize: 12 }}>
             <div className="gv-row-wrap">
               <span className="gv-pill gv-pill-ok">{builtPacket.response.items.length} of {builtPacket.response.totalCandidates} entries</span>
               <span className="gv-pill">About {builtPacket.response.estimatedTokens} of {builtPacket.budgetUsed} tokens</span>
@@ -137,9 +135,13 @@ export function KnowledgePacketPanel(props: {
                 <MessageSquarePlus size={12} /> Insert in Chat
               </button>
             )}
-          </div>
+          </div>}
           {builtPacket.response.items.length === 0 ? (
-            <div className="gv-muted" style={{ fontSize: 12 }}>No entry about this fits into that many tokens.</div>
+            <div className="gv-muted" style={{ fontSize: 12 }}>
+              {builtPacket.response.totalCandidates > 0
+                ? 'None of these entries fits into that many tokens.'
+                : builtPacket.about ? 'No entry is about this.' : 'There is nothing to collect yet.'}
+            </div>
           ) : (
             builtPacket.response.items.map((node) => (
               <div key={node.id} className="gv-card" style={{ background: 'var(--bg-canvas)' }}>

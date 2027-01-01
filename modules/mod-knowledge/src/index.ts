@@ -1568,9 +1568,9 @@ export function createKnowledgeModule(
       ctx.registerRpc({
         method: 'knowledge.packet',
         riskClass: 'read',
-        description: 'Pack budget-bounded knowledge snippets for a task with honest truncation metadata',
+        description: 'Pack budget-bounded knowledge snippets for a task, or the last changed entries for an empty one, with honest truncation metadata',
         inputSchema: z.object({
-          task: z.string().trim().min(1).max(MAX_KNOWLEDGE_SEARCH_QUERY_CHARS),
+          task: z.string().trim().max(MAX_KNOWLEDGE_SEARCH_QUERY_CHARS),
           space: z.string().max(MAX_KNOWLEDGE_SPACE_CHARS).optional(),
           budgetTokens: z.number().int().min(128).max(32_000).optional(),
           includeUntrusted: z.boolean().optional(),

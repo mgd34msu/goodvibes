@@ -243,6 +243,7 @@ import { PreviewPipes } from './preview-pipes.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { mayKnowComputer } from './principal-isolation.ts';
 import { ProjectPlaces } from './moved-project-folders.ts';
+import { messageAfterHooks } from './hook-answers.ts';
 import { refusedByHook, refusedByPlugin } from './hook-refusal.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { LISTS_OF_SETTINGS } from './remote-origins.ts';
@@ -1283,11 +1284,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           reason: res.reason || `${res.deniedBy ? `The hook "${res.deniedBy}"` : 'A hook'} refused this without a reason.`,
         };
       }
+      const ownPrompt = messageAfterHooks(res, input.prompt);
       const pluginRes = await pluginHost.runHooks('pre-turn', {
         target: 'turn',
         ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
         sessionId: input.sessionId,
-        prompt: input.prompt,
+        prompt: ownPrompt,
       }, signal);
       if (!pluginRes.allowed) {
         return {
@@ -1296,13 +1298,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           reason: pluginRes.reason ?? 'A hook of a plugin refused this without a reason.',
         };
       }
-      let nextPrompt = input.prompt;
-      const mergedUpdated = res?.updatedInput || pluginRes.updatedInput
-        ? { ...(res?.updatedInput ?? {}), ...(pluginRes.updatedInput ?? {}) }
-        : undefined;
-      if (mergedUpdated && typeof mergedUpdated['prompt'] === 'string' && mergedUpdated['prompt'].trim()) {
-        nextPrompt = mergedUpdated['prompt'];
-      }
+      let nextPrompt = messageAfterHooks(pluginRes, ownPrompt);
       const extraParts: string[] = [];
       if (res?.additionalContext && res.additionalContext.length > 0) {
         extraParts.push(res.additionalContext.join('\n'));

@@ -393,9 +393,12 @@ export async function runPluginHooks(
     // Never allow plugin-supplied `updatedInput` to overwrite ANY top-level lifecycle,
     // routing, identity, or workspace envelope key (`stage`, `target`, `toolName`, `sessionId`,
     // `cwd`, `workspaceRoot`, `turnId`, `principal`, etc.). Only update the tool argument
-    // payload under `input`; downstream `matchesHookPackPredicate` and hooks inspect `input`.
+    // payload under `input`, which downstream `matchesHookPackPredicate` and hooks inspect,
+    // and the message a reply is for, which stands under `prompt`.
+    const { prompt } = mergedUpdatedInput;
     return {
       ...payload,
+      ...(typeof payload['prompt'] === 'string' && typeof prompt === 'string' && prompt.trim() ? { prompt } : {}),
       input: baseInput ? { ...baseInput, ...mergedUpdatedInput } : { ...mergedUpdatedInput },
     };
   };

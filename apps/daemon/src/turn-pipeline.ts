@@ -117,6 +117,7 @@ import type {
   SpawnDelegatedSessionResult,
 } from './daemon-context.ts';
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
+import { messageAfterHooks } from './hook-answers.ts';
 import { fetchKeys, READ_AT_ONCE } from './key-prefetch.ts';
 import { makePictures } from './image-generation.ts';
 import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
@@ -876,7 +877,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           target: 'turn',
           cwd: hctx.cwd,
           sessionId: hctx.sessionId,
-          prompt: hctx.prompt,
+          prompt: messageAfterHooks(res, hctx.prompt),
         }, signal);
         const preTurnContextParts: string[] = [];
         // The agent of a contract's attempt reads in its own chat why its last result was refused.

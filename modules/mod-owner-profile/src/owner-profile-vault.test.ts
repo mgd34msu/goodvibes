@@ -308,16 +308,16 @@ describe('mod-owner-profile', () => {
     }
   });
 
-  test('(Finding 11): postalAddressBattery cannot downgrade regex-matched postal address in classifyNoteCandidate', async () => {
+  test('an address in a note is never told, and the decision model settles what is one', async () => {
     const db = new Database(':memory:');
     try {
-      let batteryVerdict: 'yes' | 'no' = 'no';
+      let isAddress = 0.5;
       const mockPort = {
         async ask(req: { readonly questions: Record<string, unknown> }) {
           if ('is_postal_address' in req.questions) {
             return {
               answers: {
-                is_postal_address: { type: 'noul', noul: batteryVerdict === 'yes' ? 0.99 : 0.01 },
+                is_postal_address: { type: 'noul', noul: isAddress },
               },
               recordAction: () => {},
             };
@@ -331,22 +331,27 @@ describe('mod-owner-profile', () => {
         },
       };
       const store = new OwnerProfileStore(db, { judgmentPort: () => mockPort as never });
+      const alwaysTold = async (text: string, section: 'general' | 'addresses' = 'general'): Promise<string> =>
+        (await store.addNoteClassified({ section, text, disclosure: 'open' })).disclosure;
 
-      // Regex-matched postal address MUST remain isPostalAddress=true and disclosure='closed' even if battery votes 'no'
-      batteryVerdict = 'no';
-      const cls = await store.classifyNoteCandidate('Ship packages to 742 Evergreen Terrace, Springfield');
-      expect(cls.isPostalAddress).toBe(true);
-      const saved = await store.addNoteClassified({
-        section: 'general',
-        text: 'Ship packages to 742 Evergreen Terrace, Springfield',
-        disclosure: 'open',
-      });
-      expect(saved.disclosure).toBe('closed');
+      // Not sure, so neither is told
+      expect(await alwaysTold('Ship packages to 742 Evergreen Terrace, Springfield')).toBe('closed');
+      expect(await alwaysTold('Flat 4B, The Old Mill, Cotswolds')).toBe('closed');
+      isAddress = 0.99;
+      expect(await alwaysTold('Flat 4B, The Old Mill, Cotswolds')).toBe('closed');
+      isAddress = 0.01;
+      expect(await alwaysTold('I saw 2 Sesame Street shows')).toBe('open');
+      expect(await alwaysTold('The blue house by the lake', 'addresses')).toBe('closed');
 
-      // Battery voting 'yes' can still upgrade a non-regex address candidate to isPostalAddress=true
-      batteryVerdict = 'yes';
-      const upgraded = await store.classifyNoteCandidate('Flat 4B, The Old Mill, Cotswolds');
-      expect(upgraded.isPostalAddress).toBe(true);
+      // Without a decision model
+      const alone = new OwnerProfileStore(db);
+      const aloneTold = (text: string): string => alone.addNote({ section: 'general', text, disclosure: 'open' }).disclosure;
+      for (const text of [
+        'Ship packages to 742 Evergreen Terrace, Springfield', 'i live at 5 maple drive in austin', '12 rue de Rivoli, Paris', 'Via Roma 12, Milano', 'Flat 2, SW1A 2AA',
+      ]) expect([text, aloneTold(text)]).toEqual([text, 'closed']);
+      for (const text of [
+        'I have 3 kids and drive an old car', 'I run 5 km on the way to work', 'Use 2 spaces in the right place', 'I commute via Amtrak 5 days a week',
+      ]) expect([text, aloneTold(text)]).toEqual([text, 'open']);
     } finally {
       db.close();
     }

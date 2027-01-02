@@ -9,6 +9,7 @@ import {
 import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { redactExportText } from '@goodvibes/redaction';
 import { postalAddressBattery, profilePersonLineBattery } from './batteries.ts';
+import { isPostalAddressText } from './postal-addresses.ts';
 import { sharedProfile, type OwnerPicture, type ProfileFields, type SharedNote } from './shared-profile.ts';
 
 export * from './batteries.ts';
@@ -117,23 +118,6 @@ function whereOf({ section, disclosure, includeDeleted }: NoteFilter): { readonl
   };
 }
 
-const POSTAL_ADDRESS_RE = /\b\d{1,6}(?:\s+[A-Za-z0-9.'-]{1,40}){1,6}\s+(?:st|street|ave|avenue|rd|road|blvd|boulevard|dr|drive|ln|lane|ct|court|way|pl|place|pkwy|parkway|cir|circle|hwy|highway|terrace)\b/i;
-const PO_BOX_RE = /\b(?:P\.?\s*O\.?\s*Box|Postfach|Bo[îi]te\s+Postale|Apartado\s+Postal)\s+\d{1,12}\b/i;
-const INTL_STREET_PREFIX_RE = /\b(?:rue|avenue|boulevard|calle|carrer|via|viale|piazza|corso|avenida|travessa|rua|ul\.|ulica)\s+(?:de(?:l|la|s)?\s+|du\s+|d['’])?[A-Za-zÀ-ÿ0-9.'-]{2,40}(?:\s+[A-Za-zÀ-ÿ0-9.'-]{1,30}){0,4}[,\s]+\d{1,5}[A-Za-z]?\b|\b\d{1,5}[A-Za-z]?[,\s]+(?:rue|avenue|boulevard|calle|carrer|via|viale|piazza|corso|avenida|rua)\s+[A-Za-zÀ-ÿ0-9.'-]{2,40}\b/i;
-const INTL_STREET_SUFFIX_RE = /\b[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ'-]{2,40}(?:stra(?:ß|ss)e|gasse|platz|weg|allee|straat|laan|gatan|gränd|veien|gate|dori|chome)\s+\d{1,5}[A-Za-z]?\b/i;
-const UK_POSTCODE_RE = /\b(?:[A-PR-UWYZ][A-HK-Y]?\d[A-Z\d]?)\s+\d[ABD-HJLNP-UW-Z]{2}\b/;
-const CA_POSTCODE_RE = /\b[ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTV-Z]\s+\d[ABCEGHJ-NPRSTV-Z]\d\b/;
-
-function isPostalAddressText(text: string): boolean {
-  return (
-    POSTAL_ADDRESS_RE.test(text)
-    || PO_BOX_RE.test(text)
-    || INTL_STREET_PREFIX_RE.test(text)
-    || INTL_STREET_SUFFIX_RE.test(text)
-    || UK_POSTCODE_RE.test(text)
-    || CA_POSTCODE_RE.test(text)
-  );
-}
 const INLINE_EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}\b/;
 const INLINE_PHONE_RE = /(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}\b|\+\d{1,3}[\s.-]?\d{2,4}[\s.-]?\d{3,4}[\s.-]?\d{3,4}\b/;
 const ATX_HEADING_RE = /^[ ]{0,3}(#{1,6})(?:[ \t]+([^\r\n]*))?$/;
@@ -702,16 +686,14 @@ export class OwnerProfileStore {
     readonly disclosure?: OwnerDisclosurePolicy | undefined;
     readonly provenance?: string | undefined;
     readonly sessionId?: string | undefined;
-  }): OwnerProfileNote {
+  }, hasAddress = isPostalAddressText(input.text)): OwnerProfileNote {
     this.chats.ofCall(input.sessionId);
     const id = `onote_${randomUUID().slice(0, 10)}`;
     const text = input.text.trim();
     if (!text) throw new Error('Owner note text cannot be empty');
-    const isAddress = input.section === 'addresses' || isPostalAddressText(text);
     const defaultDisclosure: OwnerDisclosurePolicy = input.section === 'preferences' ? 'open' : 'closed';
-    // Postal addresses and `addresses` section notes are ALWAYS forced to `closed` disclosure (cannot be overridden to `open`).
-    // All non-preference sections (`relationships`, `routines`, `work`, `general`, `addresses`) default to `closed`.
-    const disclosure: OwnerDisclosurePolicy = isAddress ? 'closed' : (input.disclosure ?? defaultDisclosure);
+    // The agent is never told an address. Of the others it is told those about what the person likes, unless they chose otherwise.
+    const disclosure: OwnerDisclosurePolicy = input.section === 'addresses' || hasAddress ? 'closed' : (input.disclosure ?? defaultDisclosure);
     const provenance = input.provenance?.trim();
     const createdAt = Date.now();
     this.db.query(
@@ -959,11 +941,7 @@ export class OwnerProfileStore {
     });
   }
 
-  /**
-   * Classify a candidate note with System One batteries (when configured) and add it,
-   * forcing `closed` disclosure if either regex or `postalAddressBattery` detects a postal address
-   * or if `postalAddressBattery` abstains/fails (fail-closed protection for non-US addresses).
-   */
+  /** Adds a note. Whether there is an address in it, which the agent is never told, says the decision model when one is set. */
   async addNoteClassified(input: {
     readonly section: OwnerNoteSection;
     readonly text: string;
@@ -975,18 +953,8 @@ export class OwnerProfileStore {
     const classification = this.options?.judgmentPort?.()
       ? await this.classifyNoteCandidate(input.text)
       : undefined;
-    const effectiveDisclosure: OwnerDisclosurePolicy | undefined =
-      classification?.isPostalAddress || classification?.postalAddressUncertain
-        ? 'closed'
-        : input.disclosure;
-    const note = this.addNote({
-      ...input,
-      ...(effectiveDisclosure !== undefined ? { disclosure: effectiveDisclosure } : {}),
-    });
-    return {
-      ...note,
-      ...(classification ? { classification } : {}),
-    };
+    if (!classification) return this.addNote(input);
+    return { ...this.addNote(input, classification.isPostalAddress || classification.postalAddressUncertain === true), classification };
   }
 
   async classifyNoteCandidate(
@@ -1008,7 +976,7 @@ export class OwnerProfileStore {
         isProfileFact = fact.readings.is_profile_fact.verdict === 'yes';
       }
       if (address?.readings.is_postal_address.outcome === 'act') {
-        isPostalAddress ||= address.readings.is_postal_address.verdict === 'yes';
+        isPostalAddress = address.readings.is_postal_address.verdict === 'yes';
       } else {
         // Without a sure answer it counts as one, so that no address is told.
         postalAddressUncertain = true;

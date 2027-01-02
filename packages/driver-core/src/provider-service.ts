@@ -32,7 +32,7 @@ import { SharedQuestion } from './shared-question.ts';
 export const HARNESS_USAGE_CACHE_TTL_MS = 5 * 60_000;
 /** How long a program's list holds before a picker asks for it again. */
 const PROGRAM_MODELS_TTL_MS = 15 * 60_000;
-/** How long somebody who looks at an account waits before it is shown that the program is still starting. */
+/** How long somebody who looks at an account waits before it is shown that the program has not answered yet. */
 const ACCOUNT_WAIT_MS = 8_000;
 /** A program that gave no list is not asked again before this, unless the user asks. */
 const PROGRAM_MODELS_RETRY_MS = 30_000;
@@ -386,7 +386,7 @@ export class HarnessProviderService {
     await this.getDriver(driverId)?.refreshStatus?.(account);
   }
 
-  /** What the program says of its account; undefined while it is still starting. */
+  /** What the program says of its account; undefined while it has not answered. */
   private async askAccount(driver: AgentDriver, key: string, account: ProgramAccount): Promise<DriverAuthStatus | undefined> {
     let question = this.accountQuestions.get(key);
     if (!question) {
@@ -440,7 +440,8 @@ export class HarnessProviderService {
       loggedIn: false,
       supported: true,
       isUnknown: true,
-      ...(isStarting ? { detail: `${shared.name} is still starting.` } : {}),
+      // It may still be starting, or be a server of the user's that doesn't answer.
+      ...(isStarting ? { detail: `${shared.name} has not answered yet.` } : {}),
     };
     if (auth.loggedIn && auth.supported) this.subscriptions.set(driverId, auth.subscriptionType !== undefined);
     // An ACP agent names them itself, once it has started.

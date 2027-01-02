@@ -13,7 +13,7 @@ import { programParams, type ProgramRpcCall } from './program-models.ts';
 const LOOK_EVERY_MS = 1_000;
 
 /**
- * Hands over how an account stands: at first perhaps only that the program is still starting, then what it
+ * Hands over how an account stands: at first perhaps only that the program has not answered yet, then what it
  * says. Gives that last state, and nothing when it is no longer wanted.
  */
 export async function loadProgramAccount(

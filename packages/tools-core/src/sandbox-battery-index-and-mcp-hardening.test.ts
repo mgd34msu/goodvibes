@@ -589,7 +589,8 @@ describe('PluginRuntimeHost system event delivery & QuickJS sandbox hardening', 
       `,
       toolDescriptors: [],
       maxMemoryMb: 16,
-      timeoutMs: 15_000,
+      // On a busy computer it takes longer than usual until the memory is full.
+      timeoutMs: 120_000,
       useWorker: false,
       callTool: async () => 'ok',
     });

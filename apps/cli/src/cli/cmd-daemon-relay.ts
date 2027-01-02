@@ -1,5 +1,5 @@
-import { GoodVibesClient, isRefused, nameOfProgram, type ClientAccess, type GoodVibesClientOptions } from '@goodvibes/client-runtime';
-import { connectOrFail } from '@goodvibes/client-runtime/hosts';
+import { randomUUID } from 'node:crypto';
+import { GoodVibesClient, nameOfProgram, type ClientAccess, type GoodVibesClientOptions } from '@goodvibes/client-runtime';
 import type { ShellSnapshot } from '@goodvibes/contracts';
 import type { RunningDaemon, ServiceStart } from '@goodvibes/daemon';
 import { emitUsageError, type ParsedCliArgs } from '../cli-args.ts';
@@ -14,7 +14,6 @@ import {
 import { createSwitchableGoodVibesClient } from '../cli-hosts.ts';
 import { beginTheEnd, CommandClient } from '../command-client.ts';
 import { removePassingFolder } from '../ephemeral-services.ts';
-import { takeBackFromRun, type RunOverrides } from '../run-overrides.ts';
 import { stripAllAnsi } from '../tui/ansi-sanitize.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 
@@ -22,16 +21,14 @@ export interface DaemonSessionLifecycleState {
   embeddedDaemon: RunningDaemon | null;
   ephemeralStandaloneDir: string | null;
   client: GoodVibesClient | null;
-  bootstrapHostWsUrl: string | null;
-  bootstrapHostToken: string | undefined;
   /** Address and key of the service as it runs now. Unset when it runs inside this process. */
   renewAccess: (() => Promise<ClientAccess | null>) | undefined;
-  /** Another connection to a host the window was on, which has more than an address and a key. */
-  connectAgain?: (() => GoodVibesClient) | undefined;
   isStillOnBootstrapHost: () => boolean;
-  overrideSessionToRestore: RunOverrides | null;
-  readonly priorConfigToRestore: Map<string, { readonly exists: boolean; readonly value: unknown }>;
-  readonly transientRuleIds: string[];
+  /** Goes with what is set for this run alone, so that the service takes it back. */
+  readonly runId: string;
+  hasSetForRun: boolean;
+  /** What `-c` says and the service keeps with the connection, where nobody else sees it. */
+  readonly settingsOfConnection: Map<string, unknown>;
 }
 
 export function createDaemonSessionLifecycleState(): DaemonSessionLifecycleState {
@@ -39,14 +36,37 @@ export function createDaemonSessionLifecycleState(): DaemonSessionLifecycleState
     embeddedDaemon: null,
     ephemeralStandaloneDir: null,
     client: null,
-    bootstrapHostWsUrl: null,
-    bootstrapHostToken: undefined,
     renewAccess: undefined,
     isStillOnBootstrapHost: () => true,
-    overrideSessionToRestore: null,
-    priorConfigToRestore: new Map(),
-    transientRuleIds: [],
+    runId: randomUUID(),
+    hasSetForRun: false,
+    settingsOfConnection: new Map(),
   };
+}
+
+/** Goes along with a call that sets something for this run alone. */
+export function forThisRun(lifecycle: DaemonSessionLifecycleState): { readonly forRun: string } {
+  lifecycle.hasSetForRun = true;
+  return { forRun: lifecycle.runId };
+}
+
+/** Another setting for this run alone. */
+export async function setForThisRun(lifecycle: DaemonSessionLifecycleState, client: GoodVibesClient, key: string, value: unknown): Promise<void> {
+  const answer = await client.call<{ readonly isOfConnection?: boolean } | null>('settings.set', { key, value, ...forThisRun(lifecycle) });
+  if (answer?.isOfConnection) lifecycle.settingsOfConnection.set(key, value);
+}
+
+/** When the service was out of reach for a while, it has taken back what was set for this run. It gives that again. */
+export function rejoinWhenBack(lifecycle: DaemonSessionLifecycleState, client: GoodVibesClient): void {
+  const isThere = (): boolean => client.getState().connection === 'connected' && lifecycle.isStillOnBootstrapHost();
+  let wasThere = isThere();
+  client.subscribeState(() => {
+    const isBack = isThere() && !wasThere;
+    wasThere = isThere();
+    if (!isBack || !lifecycle.hasSetForRun) return;
+    void client.call('run.rejoin', { id: lifecycle.runId }).catch(() => {});
+    for (const [key, value] of lifecycle.settingsOfConnection) void setForThisRun(lifecycle, client, key, value).catch(() => {});
+  });
 }
 
 /** Whether the chat opens over the whole terminal, and not line by line. */
@@ -202,8 +222,6 @@ export async function connectCliDaemonSession(input: {
   });
   const wsUrl = conn.wsUrl;
   const token = conn.token;
-  lifecycle.bootstrapHostWsUrl = wsUrl;
-  lifecycle.bootstrapHostToken = token;
   lifecycle.embeddedDaemon = conn.embeddedDaemon;
   lifecycle.ephemeralStandaloneDir = conn.ephemeralStandaloneDir;
 
@@ -241,109 +259,24 @@ export async function connectCliDaemonSession(input: {
   const activeClient = switchableClient.client;
   lifecycle.client = activeClient;
   await activeClient.connect();
+  if (clientOptions.reconnect) rejoinWhenBack(lifecycle, activeClient);
   const snapshot = await activeClient.call<ShellSnapshot>('shell.snapshot', {});
 
   return { wsUrl, token, switchableClient, activeClient, snapshot };
 }
 
-/** Takes back the rules, settings and levels that held for this run only, and says what could not be taken back. */
-export async function undoSettingsOfRun(lifecycle: DaemonSessionLifecycleState, client: GoodVibesClient): Promise<readonly string[]> {
-  const { transientRuleIds, priorConfigToRestore, overrideSessionToRestore } = lifecycle;
-  const failures: string[] = [];
-  for (const ruleId of transientRuleIds.splice(0)) {
-    await client.call('permissions.rules.revoke', { id: ruleId }).catch(() => {
-      failures.push(`the rule ${ruleId}`);
-    });
-  }
-  const configEntries = [...priorConfigToRestore.entries()].reverse();
-  priorConfigToRestore.clear();
-  for (const [key, prior] of configEntries) {
-    if (!prior.exists) {
-      await client.call('settings.delete', { key }).catch(() => {
-        failures.push(`the setting ${key}`);
-      });
-    } else {
-      await client.call('settings.set', { key, value: prior.value }).catch(() => {
-        failures.push(`the setting ${key}`);
-      });
-    }
-  }
-  lifecycle.overrideSessionToRestore = null;
-  if (overrideSessionToRestore) {
-    const { sessionId } = overrideSessionToRestore;
-    const noteStays = (err: unknown): void => {
-      // Nothing counts any more in a chat that was deleted, or closed since it moved to another computer.
-      if (isRefused(err, 'SESSION_NOT_FOUND') || client.getState().sessions.some(({ id, status }) => id === sessionId && status === 'closed')) return;
-      failures.push(`the permission mode, effort and system prompt of the chat ${sessionId}`);
-    };
-    await takeBackFromRun(client, overrideSessionToRestore).catch(noteStays);
-  }
-  return failures;
+/** What was set for this run alone goes back. The service does it by itself once the connection has ended, should this not reach it. */
+export async function undoSettingsOfRun(lifecycle: DaemonSessionLifecycleState, client: GoodVibesClient): Promise<void> {
+  if (!lifecycle.hasSetForRun || client.getState().connection !== 'connected') return;
+  lifecycle.hasSetForRun = false;
+  await client.call('run.end', { id: lifecycle.runId }).catch(() => {});
 }
 
-export async function cleanupCliDaemonSession(
-  lifecycle: DaemonSessionLifecycleState,
-  errOut: (s: string) => void,
-): Promise<void> {
-  const {
-    client,
-    embeddedDaemon,
-    ephemeralStandaloneDir,
-    bootstrapHostWsUrl,
-    bootstrapHostToken,
-    connectAgain,
-    isStillOnBootstrapHost,
-    overrideSessionToRestore,
-    priorConfigToRestore,
-    transientRuleIds,
-  } = lifecycle;
+export async function cleanupCliDaemonSession(lifecycle: DaemonSessionLifecycleState): Promise<void> {
+  const { client, embeddedDaemon, ephemeralStandaloneDir, isStillOnBootstrapHost } = lifecycle;
   beginTheEnd();
-
-  const hasTransientCleanup =
-    transientRuleIds.length > 0
-    || priorConfigToRestore.size > 0
-    || overrideSessionToRestore !== null;
   if (client) {
-    let cleanupClient: GoodVibesClient | null = null;
-    let ownsCleanupClient = false;
-    if (hasTransientCleanup) {
-      if (isStillOnBootstrapHost() && client.getState().connection === 'connected') {
-        cleanupClient = client;
-      } else if (connectAgain || bootstrapHostWsUrl) {
-        // Never mutate a foreign peer host with the original host's transient rules/config/overrides,
-        // and recover when the main client disconnected (e.g. `goodvibes run` with `reconnect: false`):
-        // reconnect briefly to the original bootstrap host to restore cleanly instead.
-        const access = await lifecycle.renewAccess?.();
-        const candidate = connectAgain?.() ?? new GoodVibesClient({
-          wsUrl: access?.wsUrl ?? bootstrapHostWsUrl ?? undefined,
-          token: access?.token ?? bootstrapHostToken,
-          reconnect: false,
-          compact: true,
-        });
-        const connected = await connectOrFail(candidate, bootstrapHostWsUrl ?? '').then(() => true).catch(() => false);
-        if (connected) {
-          cleanupClient = candidate;
-          ownsCleanupClient = true;
-        } else {
-          candidate.disconnect();
-        }
-      }
-    }
-    let cleanupFailures: readonly string[] = [];
-    if (cleanupClient) {
-      try {
-        cleanupFailures = await undoSettingsOfRun(lifecycle, cleanupClient);
-      } finally {
-        if (ownsCleanupClient) {
-          cleanupClient.disconnect();
-        }
-      }
-    } else if (hasTransientCleanup && !embeddedDaemon) {
-      cleanupFailures = ['GoodVibes could not be reached any more to take it back'];
-    }
-    if (cleanupFailures.length > 0 && !embeddedDaemon) {
-      errOut(`Warning: What was set for this run alone may still count: ${stripAllAnsi(cleanupFailures.join('; '))}\n`);
-    }
+    if (isStillOnBootstrapHost()) await undoSettingsOfRun(lifecycle, client);
     client.disconnect();
   }
   try {

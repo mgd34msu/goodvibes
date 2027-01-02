@@ -947,15 +947,13 @@ export class SkillLedger {
     })();
   }
 
-  /** Deletes the texts that no entry needs. Of a skill file only those before and after its last change are kept. */
-  forgetTexts(): void {
+  /** Deletes the texts that no entry has any more. */
+  private forgetTexts(): void {
     if (this.db) {
       this.db.exec(FORGET_SKILL_TEXTS_SQL);
       return;
     }
-    const lastOfFile = new Map(this.memEntries.filter(({ sourceTier }) => sourceTier && sourceTier !== 'db').map((entry) => [`${entry.skillId}\n${entry.sourcePath}`, entry]));
-    const needed = new Set([...this.memEntries.filter(({ sourceTier }) => !sourceTier || sourceTier === 'db'), ...lastOfFile.values()]
-      .flatMap(({ prevSha256, nextSha256 }) => [prevSha256, nextSha256]));
+    const needed = new Set(this.memEntries.flatMap(({ prevSha256, nextSha256 }) => [prevSha256, nextSha256]));
     for (const sha256 of [...this.memBlobs.keys()]) if (!needed.has(sha256)) this.memBlobs.delete(sha256);
   }
 }
@@ -1825,7 +1823,6 @@ export class SkillRegistry {
   /** Puts into the history that the file of a skill is there, or that its text is another one than before. */
   private noteFile({ id, sourceTier, path }: DiscoveredSkill, before: string | undefined, now: string): void {
     this.ledger.record({ skillId: id, action: 'discover', prevContent: before ?? null, nextContent: now, sourceTier, sourcePath: path });
-    if (before !== undefined) this.ledger.forgetTexts();
   }
 
   /**

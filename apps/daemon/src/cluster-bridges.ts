@@ -37,6 +37,7 @@ import type {
   WorkflowStepRunContext,
 } from '@goodvibes/mod-workflows';
 import { redactKnownValues } from '@goodvibes/redaction';
+import { beginLike } from './chat-begun-for-chat.ts';
 import {
   CHAT_CALL, ChatsElsewhere, FILE_CALL, isSameProgram, programOf, toAgent, type MoreWork, type WorkElsewhere, type WorksWith,
 } from './remote-agent-chats.ts';
@@ -813,6 +814,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       if (daemon.isTriggerOrigin(req.parentSessionId)) {
         daemon.markTriggerOrigin(child.id, req.parentSessionId);
       }
+      beginLike(daemon, child.id, req.parentSessionId);
     }
     if (run?.ci) {
       daemon.exposure.record(child.id, 'ci', run.ci.repo);

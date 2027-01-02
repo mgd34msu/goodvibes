@@ -41,6 +41,10 @@ export function claudeToolLabel(name: string, input: unknown, cwd: string): stri
     case 'Task':
     case 'Agent':
       return oneLine(args['description']);
+    case 'AskUserQuestion': {
+      const questions: readonly unknown[] = Array.isArray(args['questions']) ? args['questions'] : [];
+      return questions.length > 1 ? `Asking you ${questions.length} questions` : say('Asking you:', oneLine(asRecord(questions[0])?.['question']));
+    }
     default:
       return skillCallLabel(name, args);
   }

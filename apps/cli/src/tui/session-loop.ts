@@ -59,6 +59,7 @@ import {
 import { ASSISTANT_NAME } from '@goodvibes/contracts/assistant-calls';
 import { isSwitchedOn } from '@goodvibes/contracts/module-start-failures';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
+import { keepLogOffScreen } from '@goodvibes/redaction';
 import { launchDetachedCommand, shortenCrashFile } from '@goodvibes/sandbox';
 import { followBegunCommits } from '../pending-commits.ts';
 import type { RemovalByHost } from '../cli-hosts.ts';
@@ -3556,8 +3557,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.compositor.invalidate();
     renderNow();
   };
+  let unshownLog: (() => readonly string[]) | undefined;
   const onProcessExit = (): void => {
     restoreTtySync();
+    // An error ends it here, and that is the last line.
+    for (const line of unshownLog?.() ?? []) process.stderr.write(`${line}\n`);
     try {
       writeDownNow();
     } catch { /* what was written down before is there */ }
@@ -3574,6 +3578,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       resolveLoop();
     };
 
+    unshownLog = keepLogOffScreen();
     tui.compositor.enter();
     if (!deps.subscribeStdin) {
       if (process.stdin.isTTY) {
@@ -3756,6 +3761,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     process.off('SIGCONT', onSigcont);
     process.off('exit', onProcessExit);
     tui.compositor.leave();
+    unshownLog?.();
     const kept = keepAllUnsent(tui);
     typedHistory.finish();
     tui.lines.close();

@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
-import { resolvePathThroughSymlinks, runStatements } from '@goodvibes/sandbox';
+import { canBeStoredLater, resolvePathThroughSymlinks, runStatements } from '@goodvibes/sandbox';
 import { COPIED_CHAT_DDL } from './chat-replica.ts';
 import { rejoinLostBranches } from './orphaned-branches.ts';
 import { noteTextsToMend } from './split-surrogate-repair.ts';
@@ -108,6 +108,30 @@ export class SchemaMigrationIntegrityError extends Error {
 
 export function computeMigrationChecksum(checksumSource: string): string {
   return createHash('sha256').update(checksumSource, 'utf8').digest('hex');
+}
+
+/** Of a change that has been made, when the repair of a damaged database found only that. The next start fills it in. */
+const LOST_CHECKSUM = '';
+
+/**
+ * Which changes were made to the database also stands in an index. One whose row is lost must not be made again over what it
+ * has changed already. Says how many it has found there.
+ */
+export function keepMigrationsKnown(damaged: Database, repaired: Database, now: number): number {
+  const keep = repaired.query<unknown, [string, number, string, number]>(
+    "INSERT OR IGNORE INTO schema_migrations (namespace, version, name, checksum, applied_at) VALUES (?, ?, '', ?, ?)",
+  );
+  let found = 0;
+  try {
+    const made = damaged.query<{ readonly namespace: string; readonly version: number }, []>(
+      'SELECT namespace, version FROM schema_migrations INDEXED BY sqlite_autoindex_schema_migrations_1',
+    );
+    for (const { namespace, version } of made.iterate()) found += keep.run(namespace, version, LOST_CHECKSUM, now).changes;
+  } catch (err) {
+    if (canBeStoredLater(err)) throw err;
+    // The index is damaged too, from there on.
+  }
+  return found;
 }
 
 export function ensureSchemaMigrationsTable(db: Database): void {
@@ -381,6 +405,10 @@ export function runSchemaMigrations(
       );
     }
     const expectedChecksum = computeMigrationChecksum(spec.checksumSource);
+    if (row.checksum === LOST_CHECKSUM) {
+      db.query('UPDATE schema_migrations SET name = ?, checksum = ? WHERE namespace = ? AND version = ?').run(spec.name, expectedChecksum, namespace, row.version);
+      continue;
+    }
     if (row.checksum !== expectedChecksum) {
       if (opts?.allowBaselineChecksumAdoption === true && row.version === baselineVersion) {
         if (db.inTransaction) {
@@ -659,13 +687,15 @@ const CORE_V1_DDL = `
   CREATE INDEX IF NOT EXISTS idx_session_exposure_session ON session_exposure(session_id);
 `;
 
+const hasColumn = (db: Database, table: string, column: string): boolean =>
+  db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().some(({ name }) => name === column);
+
 function ensureColumn(db: Database, table: string, column: string, columnDef: string): void {
-  const cols = new Set(
-    db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().map((c) => c.name),
-  );
-  if (!cols.has(column)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${columnDef}`);
-  }
+  if (!hasColumn(db, table, column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${columnDef}`);
+}
+
+function dropColumn(db: Database, table: string, column: string): void {
+  if (hasColumn(db, table, column)) db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
 }
 
 function applyCoreV1Baseline(db: Database): void {
@@ -1113,9 +1143,7 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     version: 16,
     name: 'core_v4_one_account',
     checksumSource: '-- dropped:sessions(account_id)',
-    up(db) {
-      db.exec('ALTER TABLE sessions DROP COLUMN account_id');
-    },
+    up: (db) => dropColumn(db, 'sessions', 'account_id'),
   },
   {
     version: 17,
@@ -1289,9 +1317,7 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     version: 39,
     name: 'core_v4_projects_without_branch',
     checksumSource: '-- dropped:projects(default_branch)',
-    up(db) {
-      db.exec('ALTER TABLE projects DROP COLUMN default_branch');
-    },
+    up: (db) => dropColumn(db, 'projects', 'default_branch'),
   },
   {
     version: 40,

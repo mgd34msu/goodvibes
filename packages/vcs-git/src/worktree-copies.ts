@@ -24,6 +24,7 @@ import { entriesOf, isRepositoryDir } from './nested-repositories.ts';
 import { comparable, findOthers, hashSizeOf, readAsStored, tryDisk, type OwnBytes, type Worktree } from './raw-file-blobs.ts';
 import { changeFiles, restoreHiddenCheckpoint } from './restore.ts';
 import { addToIndex, updateIndex } from './sparse-checkout.ts';
+import { findWorkNotInStatus } from './submodules.ts';
 import { findInTree, FOLDER, listDifferences, SUBMODULE, type Differences } from './tree-files.ts';
 
 const COPIES = 'refs/goodvibes/copies';
@@ -147,8 +148,10 @@ export type BroughtBack =
     readonly ok: true;
     /** The files of the folder that are otherwise now. */
     readonly files: readonly string[];
-    /** Submodules that are at another commit in the copy, which stay as they are in the folder. */
-    readonly submodules: readonly string[];
+    /** Repositories in the folder, such as submodules, in which something was done in the copy. They stay as they are in the folder. */
+    readonly repositories: readonly string[];
+    /** What is in the copy and Git ignores, folders with a slash at the end. */
+    readonly ignored: readonly string[];
   }
   | {
     readonly ok: false;
@@ -191,11 +194,17 @@ export async function bringBack(
       const there: Worktree = { top, tmpDir, hashSize: hashSizeOf(own.files.tree), containment: c };
       const made = new MadeTrees(there, shared);
       const done = async (files: readonly string[]): Promise<BroughtBack> => {
-        // In a copy they are empty, unless the agent has got them there.
-        const left = submodules.filter((name) => isRepositoryDir(placeOf(from, name)));
+        // In a copy they are empty, unless the agent has got them there or has made files in them.
+        const left = submodules.filter((name) => entriesOf(placeOf(from, name)).length > 0);
         if (left.length > 0) await nameShared(from, copyRef(gitDir), await made.commit(await made.withFilesOf(own.files.tree, shared, left)), c);
         else if (changed.size > 0) await nameShared(from, copyRef(gitDir), own.checkpoint.commitSha, c);
-        return { ok: true, files, submodules: left.map(nameText) };
+        // All that is to come in is there by now. What can't be told of the rest is told once the copy is to be deleted.
+        const [inSubmodules, ignored] = await whenAllEnded([
+          findWorkNotInStatus(from, c).then(({ submodules: work }) => work.map(({ path }) => path), () => []),
+          listAllGit(from, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], c).catch(() => []),
+        ]);
+        const repositories = new Set([...left.map(nameText), ...inSubmodules]);
+        return { ok: true, files, repositories: [...repositories].sort(), ignored: ignored.map(nameText) };
       };
       if (submodules.length === changed.size) return await done([]);
       for (let tries = 1; ; tries += 1) {

@@ -1530,8 +1530,11 @@ export async function bootstrapDaemonConnection(input: {
   ) => DetachedDaemonSpawnResult | Promise<DetachedDaemonSpawnResult>) | undefined;
   /** Gets a line when connecting takes a moment. Without it, the line goes to stderr. */
   readonly say?: SayWaiting | undefined;
+  /** It is open for as long as someone works with it, so a service of its own goes on after an error like any other. */
+  readonly staysOpen?: boolean | undefined;
 }): Promise<BootstrappedDaemonConnection> {
   const { standalone, sshTarget, dataDir, standaloneDaemonOptions } = input;
+  const isInCommand = input.staysOpen !== true;
   const startDaemonFn = input.startDaemonImpl ?? startDaemon;
   let embeddedDaemon: RunningDaemon | null = null;
   let ephemeralStandaloneDir: string | null = null;
@@ -1572,7 +1575,7 @@ export async function bootstrapDaemonConnection(input: {
         try { chmodSync(ephemeralDbPath, 0o600); } catch { /* ignore */ }
       }
       embeddedDaemon = await startDaemon({
-        isInCommand: true,
+        isInCommand,
         port: 0,
         writeDiscoveryFile: false,
         ...standaloneDaemonOptions,
@@ -1591,7 +1594,7 @@ export async function bootstrapDaemonConnection(input: {
     if (!standaloneDaemonOptions?.dataDir) ephemeralStandaloneDir = newPassingFolder(dataDir, 'standalone');
     try {
       embeddedDaemon = await startDaemon({
-        isInCommand: true,
+        isInCommand,
         port: 0,
         writeDiscoveryFile: false,
         ...(ephemeralStandaloneDir ? { dataDir: ephemeralStandaloneDir } : {}),
@@ -1636,7 +1639,7 @@ export async function bootstrapDaemonConnection(input: {
       while (!service && !embeddedDaemon) {
         try {
           embeddedDaemon = await startDaemonFn({
-            isInCommand: true,
+            isInCommand,
             port: 0,
             dataDir: effectiveDataDir,
             writeDiscoveryFile: true,

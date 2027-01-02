@@ -44,7 +44,7 @@ function projectOfWorktree(folder: string, projects: readonly ProjectRecord[], s
   return session && projects.find((p) => p.id === session.projectId);
 }
 
-const realFolder = (folder: string): string => resolvePathThroughSymlinks(resolve(folder)) || resolve(folder);
+export const realFolder = (folder: string): string => resolvePathThroughSymlinks(resolve(folder)) || resolve(folder);
 
 export const isSameFolder = (a: string, b: string): boolean => realFolder(a) === realFolder(b);
 
@@ -63,7 +63,8 @@ export function assertProjectFolder(path: string, isMade: boolean): void {
     if (!['ENOENT', 'ENOTDIR'].includes(codeOf(err))) throw err;
     if (!isMade) throw new RefusedError('NO_FOLDER', `There is no folder ${path}.`);
     try {
-      mkdirSync(path, { recursive: true });
+      // A link can lead to where there is nothing yet.
+      mkdirSync(realFolder(path), { recursive: true });
       return;
     } catch (reason) {
       if (MAY_NOT.has(codeOf(reason))) throw new Error(`GoodVibes may not make the folder ${path}. Make it yourself, or choose another one.`);

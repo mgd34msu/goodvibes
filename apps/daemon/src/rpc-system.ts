@@ -554,6 +554,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       workspaceRoot: z.string().refine(isAbsolute, 'The folder of the project must be a full path').optional(),
       commandPrefix: z.string().min(1).optional(),
       pathPrefix: z.string().min(1).optional(),
+      isForRun: z.boolean().optional().describe('Of a single run, which takes it back: it is not stored'),
     }),
     handler: async (p) => {
       if (p.scope === 'workspace' && !p.workspaceRoot?.trim()) {
@@ -576,6 +577,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         ...(workspaceRoot ? { workspaceRoot } : {}),
         ...(p.commandPrefix ? { commandPrefix: p.commandPrefix } : {}),
         ...(p.pathPrefix ? { pathPrefix: p.pathPrefix } : {}),
+        ...(p.isForRun ? { isForRun: true } : {}),
         ...(!p.commandPrefix && !p.pathPrefix
           ? { covers: p.toolName.trim() === '*' ? 'every tool' : `every use of ${p.toolName.trim()}` }
           : {}),

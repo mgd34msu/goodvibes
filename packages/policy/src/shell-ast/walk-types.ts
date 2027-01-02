@@ -281,6 +281,8 @@ export interface WalkState {
   readonly aliasAlternatives: SharedMap<string, readonly string[]>;
   /** Aliases defined/modified conditionally or dynamically. */
   readonly opaqueAliases: SharedSet<string>;
+  /** Aliases in whose own text this is. There a shell leaves their names as they are. */
+  openAliases: readonly string[];
   /** True if bare `exec < ...` / `exec <<< ...` redirected stdin for the rest of the current shell. */
   stdinRedirected: boolean;
   /** What the program before the pipe prints, when the command shows it. */
@@ -441,6 +443,7 @@ export const cloneWalkState = (state: WalkState): WalkState => ({
   aliases: state.aliases.copy(),
   aliasAlternatives: state.aliasAlternatives.copy(),
   opaqueAliases: state.opaqueAliases.copy(),
+  openAliases: state.openAliases,
   stdinRedirected: state.stdinRedirected,
   stdinText: state.stdinText,
   outputTaken: state.outputTaken,
@@ -506,6 +509,7 @@ export const cloneChildProcessState = (state: WalkState): WalkState => {
     aliases: new SharedMap(),
     aliasAlternatives: new SharedMap(),
     opaqueAliases: new SharedSet(),
+    openAliases: [],
     stdinRedirected: state.stdinRedirected,
     stdinText: state.stdinText,
     outputTaken: state.outputTaken,

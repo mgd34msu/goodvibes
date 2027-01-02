@@ -254,7 +254,8 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
 
   const programs: WalkedProgram[] = [];
   const codes: WalkedCode[] = [];
-  const definitions: Array<{ readonly name: string; readonly fn: StoredFunction; readonly here: Stretch }> = [];
+  /** Functions and aliases, whose text is walked where they are defined as well. `fn` is undefined for an alias. */
+  const definitions: Array<{ readonly name: string; readonly fn: StoredFunction | undefined; readonly here: Stretch }> = [];
   const called = new Set<StoredFunction>();
   const endings: ShellEnding[] = [];
   const unreadReasons: string[] = [];
@@ -1723,11 +1724,14 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
             state.aliasAlternatives.delete(name);
             state.opaqueAliases.delete(name);
             state.mutations += 1;
-            walkText(trimmedBody, cloneWalkState(state), depth + 1);
+            const own = cloneForSubshell(state);
+            own.openAliases = [...state.openAliases, name];
+            const here = ctx.stretchOf(() => { walkText(trimmedBody, own, depth + 1); });
+            if (!here.hasReadScript) definitions.push({ name, fn: undefined, here });
           }
         }
       }
-    } else if (!head.built && (state.aliases.has(rawProgram) || state.aliasAlternatives.has(rawProgram))) {
+    } else if (!head.built && (state.aliases.has(rawProgram) || state.aliasAlternatives.has(rawProgram)) && !state.openAliases.includes(rawProgram)) {
       // Alias expansion depends on interactive/`expand_aliases` & line boundaries: walk on a clone so
       // commands inside the alias are inspected, and if it mutates cwd/state, mark parent opaque (NEVER reset `cwd`).
       // Preserve original raw word quoting (`w.raw`) so whitespace/quotes in arguments are never stripped on re-parse.
@@ -1770,6 +1774,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
           expandedParts.push(formatAliasArg(rest[k]!));
         }
         const expanded = expandedParts.filter((part) => part.length > 0).join(' ');
+        aliasState.openAliases = [...state.openAliases, ...seenChain];
         walkText(expanded, aliasState, depth + 1, aliasPiped);
         if (aliasState.exitedEarly) state.exitedEarly = true;
         mergeConservativeBranchFlags(state, aliasState);
@@ -2012,6 +2017,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       aliases: new SharedMap(),
       aliasAlternatives: new SharedMap(),
       opaqueAliases: new SharedSet(),
+      openAliases: [],
       stdinRedirected: false,
       stdinText: undefined,
       outputTaken: false,
@@ -2079,7 +2085,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     if (ctx.tooDeep || ctx.isCutShort || (definitions.length === 0 && endings.length === 0)) return all;
     const isOnly = definitions.length > 0 ? isOnlyDefined() : undefined;
     const atEnd = endings.length > 0 ? walkEndings() : [];
-    const bodies = definitions.flatMap(({ name, fn, here }) => (isOnly?.(name) && !(here.hasReadScript && called.has(fn)) ? [here] : []));
+    const bodies = definitions.flatMap(({ name, fn, here }) => (isOnly?.(name) && !(here.hasReadScript && fn && called.has(fn)) ? [here] : []));
     const leftOut = new Set([...bodies, ...(atEnd ?? []).flatMap(({ here }) => (here.hasReadScript ? [] : [here]))]
       .flatMap(({ from, to }) => programs.slice(from, to)));
     // What a function sets that is only defined isn't set.

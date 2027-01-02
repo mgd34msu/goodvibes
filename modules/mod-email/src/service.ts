@@ -346,6 +346,13 @@ const signInMissing = (account: EmailAccountRecord): Error => (
 );
 
 const SETTINGS_MAILBOX = 'the mailbox set up in the settings';
+
+interface SettingsMailboxInfo {
+  readonly address?: string | undefined;
+  /** False when only its IMAP server is set up. */
+  readonly canSend?: boolean | undefined;
+  readonly problem?: string | undefined;
+}
 const GMAIL_KEY = 'GMAIL_ACCESS_TOKEN';
 /** What the mailbox set up in the settings needs when it is not one of Gmail. */
 const SERVER_KEYS = ['IMAP', 'SMTP'].flatMap((server) => ['PASSWORD', 'HOST', 'USER', 'PORT'].map((part) => `${server}_${part}`));
@@ -957,8 +964,8 @@ export class EmailService {
     return { host: host.value, port: Number.parseInt(port ?? '', 10) || defaultPort, user: user.value, pass: pass.value };
   }
 
-  private async resolveDefaultImapConfigAsync(): Promise<{ readonly host: string; readonly port: number; readonly user: string; readonly pass: string } | null> {
-    return this.resolveDefaultMailConfigAsync('IMAP', 993);
+  private async resolveDefaultImapConfigAsync(isAtHand = false): Promise<{ readonly host: string; readonly port: number; readonly user: string; readonly pass: string } | null> {
+    return this.resolveDefaultMailConfigAsync('IMAP', 993, isAtHand);
   }
 
   private async resolveDefaultSmtpConfigAsync(isAtHand = false): Promise<{ readonly host: string; readonly port: number; readonly user: string; readonly pass: string } | null> {
@@ -2898,18 +2905,28 @@ export class EmailService {
   }
 
   /**
-   * The mailbox set up in the settings of this service instead of as an account; it is used where no account is named.
-   * `problem` says why it can't send. `isAtHand`: with what is known now, without waiting for another password manager.
+   * The mailbox set up in the settings of this service instead of as an account; a mail goes out from it where no account
+   * is named, unless only its IMAP server is set up. `problem` says why it can't be used now. `isAtHand`: with what is
+   * known now, without waiting for another password manager.
    */
-  async configuredSender(isAtHand = false): Promise<{ readonly address?: string | undefined; readonly problem?: string | undefined } | null> {
+  async configuredMailbox(isAtHand = false): Promise<SettingsMailboxInfo | null> {
+    const problemWith = (err: unknown): string => (err instanceof Error ? err.message : String(err));
     let problem: string | undefined;
+    let canSend = true;
     try {
-      if (!(await this.configuredGmailToken(isAtHand)) && !(await this.resolveDefaultSmtpConfigAsync(isAtHand))) return null;
+      canSend = Boolean(await this.configuredGmailToken(isAtHand) ?? await this.resolveDefaultSmtpConfigAsync(isAtHand));
     } catch (err) {
-      problem = err instanceof Error ? err.message : String(err);
+      problem = problemWith(err);
     }
-    const address = await this.configuredFromAddress(isAtHand).catch(() => undefined);
-    return { ...(address ? { address } : {}), ...(problem === undefined ? {} : { problem }) };
+    if (!canSend) {
+      try {
+        if (!(await this.resolveDefaultImapConfigAsync(isAtHand))) return null;
+      } catch (err) {
+        problem = problemWith(err);
+      }
+    }
+    const address = await (canSend ? this.configuredFromAddress(isAtHand) : this.lookupAsync('IMAP_USER', isAtHand)).catch(() => undefined);
+    return { ...(address ? { address } : {}), ...(canSend ? {} : { canSend }), ...(problem === undefined ? {} : { problem }) };
   }
 
   /** The connected account a mail goes out from when none is named: the only one that can send. */
@@ -2937,9 +2954,12 @@ export class EmailService {
     const matches = byAddress.length > 0 ? byAddress : accounts.filter((a) => a.label.toLowerCase() === wanted || a.id === name.trim());
     const match = matches.find(canSendMail) ?? matches[0];
     if (match && (byAddress.length > 0 || matches.length === 1)) return match.id;
-    const configured = await this.configuredSender();
-    if (!match && configured?.address && isWanted(configured.address)) return undefined;
-    const known = [...(configured?.address ? [configured.address] : []), ...accounts.map(describeAccount)];
+    const configured = await this.configuredMailbox();
+    if (!match && configured?.address && isWanted(configured.address)) {
+      if (configured.canSend === false) throw this.cannotSend(configured.address, configured);
+      return undefined;
+    }
+    const known = [...(configured?.address && configured.canSend !== false ? [configured.address] : []), ...accounts.map(describeAccount)];
     throw new Error(
       `${match ? 'Several email accounts are' : 'No email account is'} named "${name}". ${known.length > 0 ? `Use one of these addresses: ${known.join(', ')}.` : 'None is connected.'}`,
     );
@@ -2952,12 +2972,19 @@ export class EmailService {
   async accountToAnswerFrom(mailId: string): Promise<string | undefined> {
     const { accountId = 'default' } = this.answeredMail(mailId);
     const account = accountId === 'default' ? null : this.accounts.getAccount(accountId);
-    if (!account) return undefined;
-    if (canSendMail(account)) return accountId;
-    const configured = await this.configuredSender();
-    const able = [...(configured?.address ? [configured.address] : []), ...this.accounts.listAccounts().filter(canSendMail).map(describeAccount)];
-    throw new Error(`The mail came to ${describeAccount(account)}, which cannot send: its SMTP server is missing.${
-      able.length > 0 ? ` Name the account to answer from: ${able.join(', ')}.` : ''}`);
+    if (account && canSendMail(account)) return accountId;
+    if (!account && accountId !== 'default') return undefined;
+    const configured = await this.configuredMailbox();
+    if (!account && configured?.canSend !== false) return undefined;
+    throw this.cannotSend(`The mail came to ${account ? describeAccount(account) : configured?.address ?? SETTINGS_MAILBOX}, which`, configured);
+  }
+
+  private cannotSend(who: string, configured: SettingsMailboxInfo | null): Error {
+    const able = [
+      ...(configured?.address && configured.canSend !== false ? [configured.address] : []),
+      ...this.accounts.listAccounts().filter(canSendMail).map(describeAccount),
+    ];
+    return new Error(`${who} cannot send: its SMTP server is missing.${able.length > 0 ? ` These can: ${able.join(', ')}.` : ''}`);
   }
 
   /** The connected account a mail belongs to, in words; undefined for the mailbox set up in the settings. */

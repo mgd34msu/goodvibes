@@ -593,7 +593,7 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.accounts.list',
         riskClass: 'admin',
-        description: 'List the connected mailboxes, without their credentials. `problem` says why the last sync of one failed; `configuredSender` is the mailbox set up in the settings',
+        description: 'List the connected mailboxes, without their credentials. `problem` says why the last sync of one failed; `configuredSender` is the mailbox set up in the settings; with `canSend` false it only receives',
         inputSchema: z.object({}).optional(),
         handler: async () => {
           chats.ofCall();
@@ -602,7 +602,7 @@ export function createEmailModule(
             const problem = service.problemOf(id);
             return problem === undefined ? mailbox : { ...mailbox, problem };
           };
-          const configuredSender = await service.configuredSender(true);
+          const configuredSender = await service.configuredMailbox(true);
           return {
             accounts: service.accounts.listAccounts().map((account) => withProblem(account, account.id)),
             ...(configuredSender ? { configuredSender: withProblem(configuredSender, 'default') } : {}),

@@ -106,7 +106,7 @@ const NEW_ENTRIES: Partial<Record<ResourceInspectorModalKind, NewEntry>> = {
   work: {
     row: 'New contract…',
     title: 'New contract',
-    about: 'A task that agents work on until its criteria are met.',
+    about: 'A goal with criteria that the work of each attempt is checked against.',
     parts: [
       TITLE,
       { id: 'goal', label: 'What is to be reached', isLong: true },

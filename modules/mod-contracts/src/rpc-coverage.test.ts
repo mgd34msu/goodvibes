@@ -37,7 +37,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 describe('mod-contracts RPC coverage', () => {
-  test('contracts.amend, contracts.checks.list, and contracts.tasks.update mutate and inspect contracts properly', async () => {
+  test('contracts.amend and contracts.tasks.update change contracts properly', async () => {
     const db = new Database(':memory:');
     try {
       const mod = createContractsModule(db);
@@ -54,15 +54,6 @@ describe('mod-contracts RPC coverage', () => {
         throw new Error('Unexpected contracts.create response');
       }
       const contractId = created.id;
-
-      // contracts.checks.list returns empty checks array initially + policy drift boolean
-      const initialChecks = await harness.call('contracts.checks.list', { contractId, limit: 10 });
-      expect(isRecord(initialChecks)).toBe(true);
-      if (isRecord(initialChecks)) {
-        expect(initialChecks.checks).toEqual([]);
-        expect(typeof initialChecks.needsRecheckForPolicy).toBe('boolean');
-      }
-      await expect(harness.call('contracts.checks.list', { contractId, limit: 0 })).rejects.toThrow();
 
       // contracts.amend adds criteria, updates stakes, and records amendment history
       const amended = await harness.call('contracts.amend', {

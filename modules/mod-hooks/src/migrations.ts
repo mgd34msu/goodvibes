@@ -54,4 +54,13 @@ export const MOD_HOOKS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       if (!cols.has('timeout_seconds')) db.exec('ALTER TABLE mod_hooks ADD COLUMN timeout_seconds REAL');
     },
   },
+  {
+    // Up to here the no of a command or an address always refused, whatever had been chosen. What a hook refused stays refused.
+    version: 3,
+    name: 'mod_hooks_v3_refusing_as_before',
+    checksumSource: '-- v3:command and http hooks that come beforehand and were set to warn or allow refuse',
+    up(db: Database): void {
+      db.exec("UPDATE mod_hooks SET action = 'deny' WHERE runner IN ('command', 'http') AND stage LIKE 'pre-%' AND action IN ('warn', 'allow')");
+    },
+  },
 ];

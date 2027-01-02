@@ -61,7 +61,7 @@ import {
   type RanCommand,
 } from '@goodvibes/driver-core';
 import type { DecisionRouterTier, NativeDriverSession, NativeDriverTurnCallbacks } from '@goodvibes/driver-native';
-import type { TurnExecutionContext } from '@goodvibes/kernel';
+import type { PreHookOutcome, TurnExecutionContext } from '@goodvibes/kernel';
 import type { LongText } from '@goodvibes/mod-contracts';
 import type { WorkflowStepDef, WorkflowStepRunContext, WorkflowToolRunner } from '@goodvibes/mod-workflows';
 import {
@@ -848,6 +848,41 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     if (doneWithout.size > 0) goneOnWithout.set(sessionId, doneWithout);
   };
 
+  /** The hook whose question before a reply was answered with yes. A reply that begins again after an error doesn't ask it again. */
+  const approvedBeforeReply = new Map<string, string | undefined>();
+
+  /** A hook asks before a reply, so you get a card. Gives back what ends the reply, and nothing when you approve. */
+  const askBeforeReply = async (
+    { sessionId, turnId, prompt, explicitOwnerTurn }: {
+      readonly sessionId: string; readonly turnId: string; readonly prompt: string; readonly explicitOwnerTurn: boolean;
+    },
+    { deniedBy, reason }: { readonly deniedBy?: string | undefined; readonly reason?: string | undefined },
+    signal: AbortSignal,
+  ): Promise<PreHookOutcome | undefined> => {
+    if (approvedBeforeReply.has(turnId) && approvedBeforeReply.get(turnId) === deniedBy) return undefined;
+    const hook = deniedBy ? `Your hook "${deniedBy}"` : 'One of your hooks';
+    if (isUnattended(sessionId) && !explicitOwnerTurn) {
+      const why = `${hook} asks you before a reply, and you can't be asked when GoodVibes works by itself.`;
+      return { allow: false, decision: 'deny', reason: reason ? `${why} What it says: ${reason}` : why };
+    }
+    const answer = await engine.askOwner({
+      sessionId,
+      turnId,
+      callId: `hook_${turnId}`,
+      toolName: 'message',
+      riskClass: 'read',
+      summary: `Reply to: ${firstChars(prompt, 200)}`,
+      reason,
+      askedBy: hook,
+      scopes: ['once'],
+      isBeforeReply: true,
+      signal,
+    });
+    if (!answer.allowed) return { allow: false, decision: 'deny', ...(answer.answered ? { deniedByUser: true as const } :answer.reason ? { reason: answer.reason } : {}) };
+    approvedBeforeReply.set(turnId, deniedBy);
+    return undefined;
+  };
+
   const wireLifecycleHooks = (): void => {
     // Wire SessionEngine lifecycle hooks to live `mod-hooks` (async pattern, command, HTTP, and prompt runners)
     engine.setLifecycleHooks({
@@ -870,15 +905,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               signal,
             })
           : undefined;
-        if (res && !res.allowed) {
-          return {
-            allow: false,
-            ...(res.decision ? { decision: res.decision } : {}),
-            ...(res.reason ? { reason: res.reason } : {}),
-            ...(res.updatedInput ? { updatedInput: res.updatedInput } : {}),
-            ...(res.additionalContext && res.additionalContext.length > 0 ? { additionalContext: res.additionalContext.join('\n') } : {}),
-          };
-        }
+        // What a hook asks comes last, as another one may refuse it.
+        const asks = res?.decision === 'ask' ? res : undefined;
+        if (res && !res.allowed && !asks) return { allow: false, decision: 'deny', ...(res.reason ? { reason: res.reason } : {}) };
         const pluginRes = await pluginHost.runHooks('pre-turn', {
           target: 'turn',
           cwd: hctx.cwd,
@@ -909,15 +938,16 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ...(preTurnContextParts.length > 0 ? { additionalContext: preTurnContextParts.join('\n') } : {}),
           };
         }
+        const no = asks && await askBeforeReply(hctx, asks, signal);
+        if (no) return no;
         return {
           allow: true,
-          ...(res?.decision ? { decision: res.decision } : {}),
-          ...(res?.reason ? { reason: res.reason } : {}),
           ...(preTurnUpdatedInput ? { updatedInput: preTurnUpdatedInput } : {}),
           ...(preTurnContextParts.length > 0 ? { additionalContext: preTurnContextParts.join('\n') } : {}),
         };
       },
       onPostTurn: async (hctx) => {
+        approvedBeforeReply.delete(hctx.turnId);
         daemon.deviceRequests.endOf(hctx.sessionId);
         if (hctx.status === 'completed') {
           daemon.workflowCalls.replied(hctx.sessionId);

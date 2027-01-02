@@ -40,19 +40,16 @@ export const NOTHING_SAID_YET = 'It has said nothing yet.';
 export const SWITCHED_OFF = 'The contracts were switched off meanwhile, or GoodVibes stopped.';
 export const CHANGED_WHILE_JUDGED = 'The contract was changed while it was judged. Judge it again.';
 export const ATTEMPT_CHANGED_WHILE_JUDGED = 'This attempt went on while it was judged. Judge it again.';
-export const CHANGED_WHILE_CHECKED = 'This was changed while it was checked. Check it again.';
 
-export const CHANGED_AFTER_JUDGING = 'The work of this attempt changed after it was judged. Judge it again, then take it.';
-export const CHANGED_AFTER_CHECK = 'The work of this attempt changed after its check. Check it again, then take it.';
+export const CHANGED_AFTER_CHECK = 'The work of this attempt changed after its check. It is checked again now, and you can take it after that.';
+export const CHANGED_AND_AT_WORK = 'The work of this attempt changed after its check, and it is still at work. It is checked again when it is done, and you can take it after that.';
 export const MERGED_NOT_COMPLETED = 'The work of this attempt is in the project now, but the contract could not be marked as completed.';
 
 export const CHAT_OF_OTHER_PROJECT = 'That chat is in another project than the contract.';
 export const CHAT_HAS_ATTEMPT = 'That chat works on another attempt already.';
-export const PASSED_NEEDS_CHECK = 'An attempt with a worktree or expected files passes only when they are checked. It can\'t be entered as passed.';
 export const PROJECT_GONE = 'The project of this contract is not in GoodVibes any more.';
 export const OTHER_FOLDER = 'That folder is not the one this contract works in.';
 
-export const notChecked = (reason: string): string => `The work of this attempt can't be checked. ${reason}`;
 export const notTaken = (reason: string): string => `The work of this attempt can't be taken. ${reason}`;
 
 // What is wrong with the worktree of an attempt. It stands in the chat of the attempt too.
@@ -64,7 +61,6 @@ export const NOT_COMMITTED = 'Its worktree has changes that are not committed. C
 export const CHANGED_MEANWHILE = 'Its worktree changed while it was checked. Check it again.';
 export const onOtherBranch = (expected: string, now: string | undefined): string =>
   now ? `Its worktree is on the branch ${now} now, not on ${expected}.` : `Its worktree is on no branch any more. It was on ${expected}.`;
-export const noSuchDecision = (id: string): string => `It names the decision ${id}, which is not in the list of decisions.`;
 
 // What is wrong with the files that are checked.
 export const NO_FILES = 'No files were named that can be checked.';
@@ -72,10 +68,5 @@ export const tooManyFiles = (most: number): string => `More files were named tha
 export const outsideOfFolder = (path: string): string => `"${path}" is no file in the folder that is checked.`;
 export const noPlainFile = (path: string): string => `"${path}" is a link, a folder or something else that is no plain file.`;
 export const fileChanged = (path: string): string => `"${path}" changed while it was checked. Check it again.`;
-export const otherContent = (path: string, expected: string, now: string): string =>
-  `"${path}" has other content than expected (SHA-256 ${now}, expected ${expected}).`;
-export const noHash = (path: string): string => `The hash expected for "${path}" is empty.`;
-export const twoHashes = (path: string): string => `Two different hashes are expected for "${path}".`;
-export const hashWithoutFile = (path: string): string => `A hash is expected for "${path}", but it is not among the files that are checked.`;
 
 export const gitFailed = (what: string, detail: string): string => `Git can't ${what}: ${detail}`;

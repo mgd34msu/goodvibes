@@ -180,10 +180,8 @@ export function buildAppPaletteActions(ctx: AppPaletteContext): PaletteAction[] 
     hasDestination(ctx, to) ? [{ id, label, group: 'Go to', run: () => ctx.navigate(to) }] : [];
   const panel = (id: string, label: string, tab: InspectorTab): PaletteAction[] =>
     hasInspectorTab(rights, tab) ? [{ id, label, group: 'Side panel', run: () => ctx.openInspector(tab) }] : [];
-  const settings = (id: string, label: string, section: SettingsSection, shortcut?: string): PaletteAction[] =>
-    hasSettings(ctx, section)
-      ? [{ id, label, group: 'Settings', ...(shortcut ? { shortcut } : {}), run: () => ctx.openSettingsTab(section) }]
-      : [];
+  const settings = (id: string, label: string, section: SettingsSection): PaletteAction[] =>
+    hasSettings(ctx, section) ? [{ id, label, group: 'Settings', run: () => ctx.openSettingsTab(section) }] : [];
   return [
     { id: 'new-chat', label: 'New Chat', group: 'Chat', shortcut: `${ALT_KEY}+N`, run: ctx.handleNewChat },
     { id: 'toggle-cockpit', label: 'Show or Hide the Side Panel', group: 'Side panel', shortcut: `${MOD_KEY}+J`, run: ctx.toggleInspector },
@@ -222,7 +220,9 @@ export function buildAppPaletteActions(ctx: AppPaletteContext): PaletteAction[] 
     ...panel('open-preview', 'Preview', 'preview'),
     ...panel('open-fleet', 'Fleet (the agents at work)', 'fleet'),
     ...panel('open-plugins', 'Panels of Plugins', 'plugins'),
-    ...settings('set-harnesses', 'Programs', 'harnesses', `${MOD_KEY}+,`),
+    // The key belongs to the settings as a whole, whichever page they open at
+    { id: 'open-settings', label: 'Settings', group: 'App', shortcut: `${MOD_KEY}+,`, run: () => ctx.openSettingsTab() },
+    ...settings('set-harnesses', 'Programs', 'harnesses'),
     ...settings('set-providers', 'Providers (keys and subscriptions)', 'providers'),
     ...settings('set-assistant', 'Customize the Assistant', 'assistant'),
     ...settings('set-permissions','Permissions (rules and the decision model)', 'permissions'),

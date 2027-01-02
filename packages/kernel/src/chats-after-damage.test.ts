@@ -41,7 +41,8 @@ test('every message that outlasts damage is shown: on both sides of a lost one, 
       .toEqual({ projectsBack: 1, projectsWithoutFolder: 0, chatsBack: 1, chatsInLastProject: 0, messagesJoined: 1 });
     expect(sink.listMessages(withGap).map(({ id }) => id)).toEqual([0, 1, 2, 3, 6, 7, 8, 9].map((k) => `${withGap}-${k}`));
     expect(sink.listMessages(withoutEntry)).toHaveLength(10);
-    expect(sink.getSession(withoutEntry)).toMatchObject({ projectId: two.id, title: `0 ${join(two.path, 'file.ts')}`, status: 'idle' });
+    // Its first message is the title, cut where a title ends
+    expect(sink.getSession(withoutEntry)).toMatchObject({ projectId: two.id, title: expect.stringMatching(/^0 \//), status: 'idle' });
     expect(sink.allProjects().find(({ id }) => id === one.id)?.path).toBe(one.path);
   } finally {
     engine.dispose();

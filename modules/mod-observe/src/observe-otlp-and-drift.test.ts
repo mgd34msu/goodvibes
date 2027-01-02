@@ -846,7 +846,9 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
         getExtraSecrets: () => [extraSecret],
         fetchImpl: fakeFetch,
       });
-      const sensitiveServiceName = `svc ${home}/proj ${currentUser} ${extraSecret}`;
+      // A user name that is an everyday word, such as `runner`, is only hidden where it names a user.
+      const userAtHost = `${currentUser}@laptop`;
+      const sensitiveServiceName = `svc ${home}/proj ${userAtHost} ${extraSecret}`;
       svc.configureOtlp({
         enabled: true,
         endpoint: 'http://127.0.0.1:4318',
@@ -855,12 +857,12 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
 
       // 1. recordSpan scrubs homeDirectory, userName, and extraSecrets from span name, attributes, and enqueued OTLP trace payload
       const sp = svc.recordSpan({
-        name: `read ${home}/notes by ${currentUser} ${extraSecret}`,
+        name: `read ${home}/notes by ${userAtHost} ${extraSecret}`,
         kind: 'tool',
         startTimeMs: 1_000,
         endTimeMs: 1_020,
         attributes: {
-          'tool.name': `tool ${home}/file ${currentUser} ${extraSecret}`,
+          'tool.name': `tool ${home}/file ${userAtHost} ${extraSecret}`,
         },
       });
       expect(sp.name).not.toContain(home);

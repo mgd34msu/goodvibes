@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DriverId, SessionRecord } from '@goodvibes/contracts';
@@ -308,7 +308,7 @@ describe('Workstream 1: Data-Loss, Reliability & ACP Agent Selection', () => {
       expect(daemon.sink.getSession(sess.id)?.status).toBe('closed');
       // What clears away the worktrees of closed chats leaves this one
       const { skippedDirtyPaths } = await pruneOrphanManagedWorktrees(repo, new Set(), { minAgeMs: 0, deleteBranches: true });
-      expect(skippedDirtyPaths).toEqual([wtPath]);
+      expect(skippedDirtyPaths).toEqual([realpathSync(wtPath)]);
       expect(existsSync(join(wtPath, 'uncommitted.ts'))).toBe(true);
     } finally {
       peerServer.stop(true);

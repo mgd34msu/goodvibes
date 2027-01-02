@@ -128,6 +128,8 @@ export function ProgramAccountPage(props: {
           key={JSON.stringify([account.fields, account.storedFields, account.variables])}
           client={client}
           program={account}
+          name={account.name}
+          revision={account.revision}
           onNotify={onNotify}
           showsAbsent
           beginsWithSignIn={props.isNew}

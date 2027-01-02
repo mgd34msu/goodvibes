@@ -98,9 +98,11 @@ export function ProgramAccounts(props: {
     return (
       <ProgramAccountCard
         // With another path, folder or key there is another program or sign-in to ask about.
-        key={`${key} ${JSON.stringify([account.name, account.fields, account.storedFields, account.variables])}`}
+        key={`${key} ${JSON.stringify([account.fields, account.storedFields, account.variables])}`}
         client={client}
         program={account}
+        name={account.name}
+        revision={account.revision}
         onNotify={onNotify}
         showsAbsent={isAlwaysListed(account)}
         onStatus={({ state }) => noteFound(key, state !== 'not-installed')}

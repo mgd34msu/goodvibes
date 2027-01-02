@@ -97,6 +97,7 @@ export class ProgramAccounts {
   /** Those that led to nothing, and why. */
   private readonly unread = new Map<string, KeyHold>();
   private lateLook: ReturnType<typeof setTimeout> | undefined;
+  private readonly revisions = new Map<string, number>();
 
   constructor(private readonly deps: ProgramAccountsDeps) {
     const rows = deps.sink.db
@@ -165,6 +166,7 @@ export class ProgramAccounts {
   private view(program: ProgramRef): ProgramAccountSettings {
     const { isOff, projects, fields, variables, storedFields, models } = this.stored(program);
     const { problem } = this.readNow(program);
+    const revision = this.revisions.get(keyOf(program));
     return {
       ...program,
       name: this.nameOf(program),
@@ -182,7 +184,13 @@ export class ProgramAccounts {
       ...(problem ? { problem } : {}),
       ...(this.references(program).some((reference) => this.unread.get(reference)?.why === 'not-given') ? { canReadAgain: true } : {}),
       running: this.deps.running(program),
+      ...(revision === undefined ? {} : { revision }),
     };
+  }
+
+  /** Counts on from the time, so that none from before a restart comes again. */
+  private noteChange(program: ProgramRef): void {
+    this.revisions.set(keyOf(program), (this.revisions.get(keyOf(program)) ?? Date.now()) + 1);
   }
 
   // --- How a program is started ----------------------------------------------------------------------
@@ -397,6 +405,8 @@ export class ProgramAccounts {
       await this.write(program, change);
       if (this.readNow(program).start?.fingerprint !== before) this.deps.setAnew(program);
     });
+    // Which models are shown says nothing of the account.
+    if (!change.models) this.noteChange(program);
     this.deps.changed();
     if (change.isOn === false) await this.deps.stop(program);
     return this.view(program);
@@ -410,6 +420,7 @@ export class ProgramAccounts {
       const { profile } = this.stored(program);
       await this.forget(program, profile === undefined ? undefined : { profile });
       this.deps.setAnew(program);
+      this.noteChange(program);
       this.deps.changed();
     });
   }

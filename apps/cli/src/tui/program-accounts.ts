@@ -98,8 +98,8 @@ export interface ProgramAccountsScreen extends Pages<AccountPage, AccountsVisit>
   readonly path: PageOnPath[];
   answer?: { readonly list: ProgramAccountList; readonly live: readonly ProgramAccountSettings[] | undefined } | undefined;
   readonly statuses: Map<string, ProgramAccountStatus>;
-  /** The programs that were asked how they stand, with what kept each from being used then. */
-  readonly asked: Map<string, string | undefined>;
+  /** The programs that were asked how they stand, as each was set up then. */
+  readonly asked: Map<string, Pick<ProgramAccountSettings, 'problem' | 'revision'> | undefined>;
   readonly limits: Map<string, readonly UsageWindow[]>;
   readonly models: Map<string, ProgramModels>;
   /** What is being installed. */
@@ -152,11 +152,13 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
   }
 
   async readStatus(account: ProgramRef): Promise<void> {
-    this.screen.asked.set(keyOf(account), this.accounts.find((known) => sameProgram(known, account))?.problem);
+    const { asked, statuses } = this.screen;
+    const asSetUp = this.accounts.find((known) => sameProgram(known, account));
+    asked.set(keyOf(account), asSetUp);
     const status = await loadProgramAccount(this.call, account, (read) => {
-      this.screen.statuses.set(keyOf(account), read);
+      statuses.set(keyOf(account), read);
       this.actions.renderNow();
-    }, () => this.isOver());
+    }, () => this.isOver() || asked.get(keyOf(account)) !== asSetUp);
     if (status?.signIn && isSigningIn(status)) void this.followSignIn(account, status.signIn).catch(() => {});
   }
 
@@ -182,16 +184,18 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
     for (const account of this.accounts) if (account.isOn) void this.readStatus(account).catch(() => {});
   }
 
-  /** Asks those that were added, turned on or can be used again. One that was removed is asked anew when it comes back. */
+  /** Asks those that were added, turned on, changed or can be used again. One that was removed is asked anew when it comes back. */
   readNewStatuses(): void {
     const { asked, statuses } = this.screen;
     const { accounts } = this;
     const known = new Map(accounts.map((account) => [keyOf(account), account]));
-    for (const [key, problem] of [...asked]) {
+    for (const [key, before] of [...asked]) {
       const now = known.get(key);
-      if (now && now.problem === problem) continue;
+      const isSame = now !== undefined && now.problem === before?.problem;
+      if (isSame && now.revision === before?.revision) continue;
       asked.delete(key);
-      statuses.delete(key);
+      // After a mere change of its settings the last answer is shown until the next one is there.
+      if (!isSame) statuses.delete(key);
     }
     for (const account of accounts) if (account.isOn && !asked.has(keyOf(account))) void this.readStatus(account).catch(() => {});
   }
@@ -286,7 +290,7 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
       close();
       await this.read();
       if (change.models) await this.readModels(account);
-      else if (change.isOn !== false) void this.readStatus(account).catch(() => {});
+      else this.readNewStatuses();
     }, said ?? (() => accountSavedLine(changed)));
   }
 

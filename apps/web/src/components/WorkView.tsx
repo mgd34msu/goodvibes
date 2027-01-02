@@ -2,7 +2,7 @@ import { memo, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { Briefcase, Download, Plus, ShieldAlert } from 'lucide-react';
 import {
   AGENT_WORDS, approvalKind, approvedText, askerElsewhere, CANDIDATE_COUNTS, CANDIDATE_DRIVERS,
-  contractCandidates, fleetNodeStatus, isContractOver, isRefused, listedChats, nameOfProgram, newIdempotencyKey, parseContractCriteria, projectToBeginIn, stateWords, TASK_NOT_CHANGED,
+  contractCandidates, fleetNodeStatus, isContractOver, isRefused, listedChats, nameOfProgram, newIdempotencyKey, parseContractCriteria, stateWords, TASK_NOT_CHANGED,
   type ChangeableContract, type ClientRuntimeState, type ContractChange as ContractChangeInput, type ContractTask, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
@@ -482,7 +482,7 @@ export function WorkView(props: {
 
   const selectedContract = contracts.find((c) => c.id === selectedContractId);
   const isSelectedOver = selectedContract !== undefined && isContractOver(selectedContract);
-  const projectId = activeProjectId ?? projectToBeginIn(state.projects, false)?.id ?? 'default';
+  const projectId = activeProjectId ?? state.projects[0]?.id ?? 'default';
 
   return (
     <div ref={pageRef} className="gv-dest-root">
@@ -544,7 +544,7 @@ export function WorkView(props: {
                 value={newCriteria}
                 onChange={(e) => setNewCriteria(e.target.value)}
               />
-              <ProjectSelect label="Project of the contract" places={projectPlaces(state.projects, newProject)} value={newProject ?? ''} onChange={setNewProject} />
+              <ProjectSelect label="Project of the contract" places={projectPlaces(state.projects)} value={newProject ?? ''} onChange={setNewProject} />
               <button
                 type="button"
                 className="gv-btn gv-btn-accent"

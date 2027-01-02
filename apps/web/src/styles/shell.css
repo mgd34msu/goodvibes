@@ -215,9 +215,7 @@
   opacity: 0;
 }
 
-.gv-project-head .gv-icon-btn + .gv-icon-btn { right: 30px; }
 .gv-project-head:is(:hover, :focus-within) .gv-icon-btn { opacity: 1; }
-.gv-project-head:is(:hover, :focus-within) .gv-nav-item { padding-right: 58px; }
 
 .gv-project-chats {
   display: flex;

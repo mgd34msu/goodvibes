@@ -140,7 +140,7 @@ export async function readMachines(call: ProgramRpcCall): Promise<Machines> {
   ]);
   const projects = new Map<string, string[]>();
   for (const { name, machines } of known) {
-    for (const { nodeId, offList } of machines) if (!offList) projects.set(nodeId, [...projects.get(nodeId) ?? [], name]);
+    for (const { nodeId } of machines) projects.set(nodeId, [...projects.get(nodeId) ?? [], name]);
   }
   for (const names of projects.values()) names.sort(compareNames);
   return {

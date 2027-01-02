@@ -44,9 +44,9 @@ export function putChatsTogether(db: Database, dataDir: string, lost: LostFrom):
   })();
 }
 
-function addProject(db: Database, { id, name, path, createdAt, updatedAt, assistant, offList }: ProjectRecord): void {
-  db.query('INSERT INTO projects (id, name, path, created_at, updated_at, assistant, off_list) VALUES (?, ?, ?, ?, ?, ?, ?)')
-    .run(id, name, path, createdAt, updatedAt, assistant ? 1 : null, offList ? 1 : null);
+function addProject(db: Database, { id, name, path, createdAt, updatedAt, assistant }: ProjectRecord): void {
+  db.query('INSERT INTO projects (id, name, path, created_at, updated_at, assistant) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(id, name, path, createdAt, updatedAt, assistant ? 1 : null);
 }
 
 /** One whose folder is not known. Its chats can be read there and moved to another project. Gives back its id. */
@@ -149,7 +149,7 @@ function bringChatsBack(db: Database, dataDir: string): { readonly back: number;
   const hasProject = db.query<{ id: string }, [string]>('SELECT id FROM projects WHERE id = ?');
   const hasBranches = db.query<{ id: string }, [string]>("SELECT id FROM messages WHERE session_id = ? AND (branch_id IS NOT NULL OR (role = 'user' AND parent_id IS NOT NULL)) LIMIT 1");
   const newest = db.query<{ id: string }, [string]>('SELECT id FROM messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1');
-  const usedLast = db.query<{ id: string }, []>('SELECT id FROM projects WHERE assistant IS NULL ORDER BY off_list IS NULL DESC, updated_at DESC LIMIT 1');
+  const usedLast = db.query<{ id: string }, []>('SELECT id FROM projects WHERE assistant IS NULL ORDER BY updated_at DESC LIMIT 1');
   let back = 0;
   let inLastProject = 0;
   let projectsMade = 0;

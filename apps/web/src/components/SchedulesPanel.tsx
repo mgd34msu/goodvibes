@@ -109,7 +109,7 @@ function NewSchedule({ where, projects, activeProjectId, defaultTimeZone, onMake
       <strong>New Schedule</strong>
       <input className="gv-input" aria-label="Schedule name" placeholder="Name" value={draft.name} onChange={(e) => change({ name: e.target.value })} />
       <textarea className="gv-input" rows={3} aria-label="What it does" placeholder="What it does, such as: Look through yesterday's changes and write a summary" value={draft.prompt} onChange={(e) => change({ prompt: e.target.value })} />
-      <ProjectSelect label="Project it runs in" places={projectPlaces(projects, projectId)} value={projectId ?? ''} otherwise="In the project used last" onChange={chooseProject} />
+      <ProjectSelect label="Project it runs in" places={projectPlaces(projects)} value={projectId ?? ''} otherwise="In the project used last" onChange={chooseProject} />
       <div className="gv-row-wrap">
         <select aria-label="When it runs" className="gv-select" value={draft.when} onChange={(e) => change({ when: e.target.value as ScheduleDraft['when'] })}>
           <option value="once">Once</option>

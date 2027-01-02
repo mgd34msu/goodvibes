@@ -32,13 +32,7 @@ export function projectOfFolder(
   if (direct) return direct;
   const real = resolvePathThroughSymlinks(written) || written;
   const behindLinks = nearestAbove(real, projects, (p) => resolvePathThroughSymlinks(resolve(p.path)) || undefined);
-  return behindLinks ?? projectOfWorktree(folder, projects, sessions);
-}
-
-/** The project of the session that works in this worktree. */
-function projectOfWorktree(folder: string, projects: readonly ProjectRecord[], sessions: readonly SessionRecord[]): ProjectRecord | undefined {
-  const written = resolve(folder.trim());
-  const real = resolvePathThroughSymlinks(written) || written;
+  if (behindLinks) return behindLinks;
   const session = nearestAbove(written, sessions, (s) => (s.worktreePath ? resolve(s.worktreePath) : undefined))
     ?? nearestAbove(real, sessions, (s) => (s.worktreePath ? resolvePathThroughSymlinks(resolve(s.worktreePath)) : undefined));
   return session ? projects.find((p) => p.id === session.projectId) : undefined;
@@ -75,15 +69,9 @@ export function assertProjectFolder(path: string, isMade: boolean): void {
   throw new Error(`${path} is a file. A project needs a folder.`);
 }
 
-/** For a choice nobody made. One that the user took off the list is only chosen when there is no other. */
-export function projectsToPickFrom(projects: readonly ProjectRecord[]): readonly ProjectRecord[] {
-  const listed = projects.filter(({ offList }) => !offList);
-  return listed.length > 0 ? listed : projects;
-}
-
 /**
  * The project for work that is started in a folder: the nearest one above it. The home folder and the root hold everything
- * a user has: a project there is only for work that is started in that very folder, and so is one the user took off the list.
+ * a user has: a project there is only for work that is started in that very folder.
  */
 export function projectToStartIn(
   folder: string,
@@ -95,8 +83,7 @@ export function projectToStartIn(
     const real = realFolder(path);
     return real === here || (real !== home && real !== parse(real).root);
   });
-  return projectOfFolder(folder, projects.filter(({ path, offList }) => !offList || realFolder(path) === here), [])
-    ?? projectOfWorktree(folder, projects, sink.listSessions());
+  return projectOfFolder(folder, projects, []) ?? projectOfFolder(folder, projects, sink.listSessions());
 }
 
 /**

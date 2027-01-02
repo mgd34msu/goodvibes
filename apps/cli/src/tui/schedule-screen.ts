@@ -1,5 +1,5 @@
 /** A schedule as pages of the terminal app, opened from the list of schedules: its switch, what it does and its history, or the form for a new one. */
-import { projectsToChoose, type ClientRuntimeState } from '@goodvibes/client-runtime';
+import type { ClientRuntimeState } from '@goodvibes/client-runtime';
 import {
   CRON_HELP,
   DATE_LANGUAGE,
@@ -78,7 +78,7 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
   }
 
   private get projects() {
-    return projectsToChoose(this.client.getState().projects, this.draft.projectId);
+    return this.client.getState().projects;
   }
 
   /** The list or a page of one of its schedules is still open. */
@@ -99,10 +99,10 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
 
   /** The form begins with the project that is open and the time zone that counts now. */
   begin(): void {
-    const { sessions, projects } = this.client.getState();
+    const { sessions } = this.client.getState();
     const openId = sessions.find(({ id }) => id === this.tui.activeSessionId)?.projectId;
     // The assistant's folder is none of the projects.
-    this.draft = { ...this.draft, projectId: projects.find(({ id }) => id === openId)?.id };
+    this.draft = { ...this.draft, projectId: this.projects.find(({ id }) => id === openId)?.id };
     this.show();
     this.attemptHere(async () => {
       const { defaultTimeZone } = await this.client.call<ScheduleList>('schedules.list', {});

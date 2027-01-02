@@ -1,7 +1,7 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import {
-  chooseReasoningEffort, folderOfChat, heldLevelText, isRefused, lastChat, levelOfChat, modeOfChat, moveChat, newIdempotencyKey, ofThisChat, projectToBeginIn, replyToStop,
+  chooseReasoningEffort, folderOfChat, heldLevelText, isRefused, lastChat, levelOfChat, modeOfChat, moveChat, newIdempotencyKey, ofThisChat, replyToStop,
   SIGNED_OUT, SignInRefusedError, whenLoaded, type ClientRuntimeState, type GoodVibesClient, type LevelPicked,
 } from '@goodvibes/client-runtime';
 import { permissionModeToAutonomyLevel, type AutonomyLevel, type PermissionMode, type ReasoningChoice, type SessionRecord } from '@goodvibes/contracts';
@@ -841,8 +841,8 @@ export function App() {
   const chatMode = modeOfChat({ permissionMode }, activeSession);
   const chatEffort = (shownPick && shownPick.sessionId === activeSession?.id ? undefined : activeSession?.reasoningEffort) ?? reasoningEffort;
   const activeProject = useMemo(
-    () => projects.find((p) => p.id === activeSession?.projectId) ?? projectToBeginIn(projects, isEverythingHere),
-    [projects, activeSession, isEverythingHere],
+    () => projects.find((p) => p.id === activeSession?.projectId) ?? projects[0],
+    [projects, activeSession],
   );
   const activeCwd = folderOfChat(activeSession, { projects, assistantProject }) ?? activeProject?.path ?? '.';
   // The assistant's folder is GoodVibes' own, so nobody is asked whether it is trusted. Its list and the profile have to do with no folder.
@@ -923,8 +923,7 @@ export function App() {
       )
     ) return activeSessionId;
     try {
-      const loaded = await whenLoaded(client);
-      let projectId = projectToBeginIn(loaded.projects, mayDoEverything(loaded.rights))?.id;
+      let projectId = (await whenLoaded(client)).projects[0]?.id;
       if (isGone()) return undefined;
       if (!projectId) {
         const p = await callWithStepUp<{ id: string }>(

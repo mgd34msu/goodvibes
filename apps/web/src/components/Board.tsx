@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Plus } from 'lucide-react';
 import {
-  addBoardCard, deleteBoardCard, editBoardCard, giveBackBoardCard, loadBoard, moveBoardCard, projectsToChoose, putOnBoard, takeBoardCard, whyNotDone,
+  addBoardCard, deleteBoardCard, editBoardCard, giveBackBoardCard, loadBoard, moveBoardCard, putOnBoard, takeBoardCard, whyNotDone,
   whyNotLoaded, type ClientRuntimeState, type GoodVibesClient, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import {
@@ -99,13 +99,12 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
   const { act: actOnItem, isBusy: isCheckingItem } = useAct(client, onNotify);
 
   const projectNames = useMemo(() => {
-    const meant = [shownProject, ...(cards ?? []).map(({ projectId }) => projectId)];
-    const names = new Map(projectsToChoose(state.projects, openProject, ...meant).map(({ id, name: called }) => [id, called]));
-    for (const id of meant) {
+    const names = new Map(state.projects.map(({ id, name: called }) => [id, called]));
+    for (const id of [shownProject, ...(cards ?? []).map(({ projectId }) => projectId)]) {
       if (id && !names.has(id)) names.set(id, id);
     }
     return names;
-  }, [cards, state.projects, shownProject, openProject]);
+  }, [cards, state.projects, shownProject]);
   const newIn = shownProject || openProject || BOARD_WITHOUT_PROJECT;
   const goesTo = shownProject || state.projects.length < 2 ? undefined : projectNames.get(newIn);
   const shown = (cards ?? []).filter(({ projectId }) => !shownProject || projectId === shownProject);

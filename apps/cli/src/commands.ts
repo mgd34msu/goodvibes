@@ -269,7 +269,6 @@ export type WorkspaceModalKind =
   | 'autonomy'
   | 'theme'
   | 'sessions'
-  | 'projects'
   | 'import'
   | 'modules'
   | 'plugins'

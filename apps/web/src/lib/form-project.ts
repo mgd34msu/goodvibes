@@ -1,6 +1,5 @@
 /** The project that something new belongs to while it is being filled in on a page. */
 import { useLayoutEffect } from 'react';
-import { projectsToChoose } from '@goodvibes/client-runtime';
 import type { ProjectRecord } from '@goodvibes/contracts';
 import { usePlaceState } from './page-state.ts';
 
@@ -31,17 +30,15 @@ export interface FormPlace {
   readonly folder: string;
 }
 
-/** The projects of the list, and those of `chosen`, by their ID or folder. */
-export function projectPlaces(projects: readonly ProjectRecord[], ...chosen: readonly (string | undefined)[]): readonly FormPlace[] {
-  const offered = projectsToChoose(projects, ...chosen);
+export function projectPlaces(projects: readonly ProjectRecord[]): readonly FormPlace[] {
   const counts = new Map<string, number>();
-  for (const { name } of offered) counts.set(name, (counts.get(name) ?? 0) + 1);
-  return offered.map(({ id, name, path }) => ({ id, text: counts.get(name) === 1 ? `In ${name}` : `In ${name} (${path})`, projectId: id, folder: path }));
+  for (const { name } of projects) counts.set(name, (counts.get(name) ?? 0) + 1);
+  return projects.map(({ id, name, path }) => ({ id, text: counts.get(name) === 1 ? `In ${name}` : `In ${name} (${path})`, projectId: id, folder: path }));
 }
 
 /** With the worktrees that chats work in and that are meant here. */
 export function folderPlaces(projects: readonly ProjectRecord[], meant: readonly (Pick<FormPlace, 'projectId' | 'folder'> | undefined)[]): readonly FormPlace[] {
-  const places = [...projectPlaces(projects, ...meant.map((place) => place?.folder))];
+  const places = [...projectPlaces(projects)];
   for (const place of meant) {
     if (!place || places.some(({ folder }) => folder === place.folder)) continue;
     const project = projects.find(({ id }) => id === place.projectId)?.name;

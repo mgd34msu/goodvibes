@@ -5,7 +5,6 @@ export interface ProjectRow {
   readonly name: string;
   readonly path: string;
   readonly assistant: number | null;
-  readonly off_list: number | null;
   readonly created_at: number;
   readonly updated_at: number;
 }
@@ -18,7 +17,6 @@ export const rowToProject = (r: ProjectRow): ProjectRecord => ({
   name: r.name,
   path: r.path,
   ...(r.assistant ? { assistant: true } : {}),
-  ...(r.off_list ? { offList: true } : {}),
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 });

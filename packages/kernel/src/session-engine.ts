@@ -815,15 +815,6 @@ export class SessionEngine {
     return project;
   }
 
-  /** Nothing of it is lost. `upsertProject` with its folder puts it back. */
-  takeProjectOffList(id: string): ProjectRecord | undefined {
-    const project = this.sink.listProjects().find((one) => one.id === id);
-    if (!project || project.offList) return project;
-    const off: ProjectRecord = { ...project, offList: true };
-    this.sink.commit([{ event: { type: 'project.upserted', project: off } }]);
-    return off;
-  }
-
   getAutonomyLevel(): AutonomyLevel {
     return this.sink.getAutonomyLevel();
   }

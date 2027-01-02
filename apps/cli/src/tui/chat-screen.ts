@@ -3,7 +3,6 @@ import {
   collectBranchLineage,
   deleteChatText,
   goOnNow,
-  listedProjects,
   moveChat,
   nameOfProgram,
   placeChat,
@@ -94,7 +93,7 @@ class ChatScreen extends PagesScreen<Page> {
       case 'projects': return {
         title: 'Move It To',
         lines: [{ text: 'It works in the folder of that project from then on.' }],
-        rows: listedProjects(this.client.getState().projects).map((project) => ({
+        rows: this.client.getState().projects.map((project) => ({
           id: project.id,
           label: sanitizeDisplayText(project.name),
           detail: sanitizeDisplayText(project.path),
@@ -202,7 +201,7 @@ class ChatScreen extends PagesScreen<Page> {
   private moveRows({ projectId }: SessionRecord): readonly Row[] {
     const { projects, rights } = this.client.getState();
     // Only on a connection that may do everything.
-    if (rights !== undefined || !listedProjects(projects).some(({ id }) => id !== projectId)) return [];
+    if (projects.length < 2 || rights !== undefined) return [];
     const here = projects.find(({ id }) => id === projectId);
     return [{ id: 'move', label: 'Move it to another project…', right: here && `now in ${sanitizeDisplayText(here.name)}`, run: () => this.open({ at: 'projects' }) }];
   }

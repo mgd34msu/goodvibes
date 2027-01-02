@@ -11,7 +11,6 @@ import {
   listeningText,
   missingAddress,
   missingSecretsText,
-  projectsToChoose,
   sendToChannel,
   signInOfChannel,
   startListening,
@@ -75,7 +74,7 @@ function AnsweredBy({ name, projects, projectId, isOff, onChange }: {
       >
         <option value="">{assistant?.chat ? `${assistant.settings.name}, your assistant` : 'The one you used last'}</option>
         {projectId && !projects.some((project) => project.id === projectId) && <option value={projectId}>No longer in GoodVibes</option>}
-        {projectsToChoose(projects, projectId).map((project) => <option key={project.id} value={project.id}>{assistant?.chat ? `The project ${project.name}` : project.name}</option>)}
+        {projects.map((project) => <option key={project.id} value={project.id}>{assistant?.chat ? `The project ${project.name}` : project.name}</option>)}
       </select>
     </Field>
   );

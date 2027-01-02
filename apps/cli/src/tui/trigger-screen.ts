@@ -2,7 +2,7 @@
  * The triggers as pages of the terminal app: what each one waits for and does, what runs for it now, with a way to stop it, and what it did
  * before. New ones are made here, and the commands they can run.
  */
-import { isUnknownMethod, projectsToChoose, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
+import { isUnknownMethod, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
 import { DATE_LANGUAGE, firstChars, splitCommandLine } from '@goodvibes/contracts';
 import {
   commandOfTrigger,
@@ -170,7 +170,7 @@ class TriggerScreen extends PagesScreen<Page> {
   }
 
   private get projects() {
-    return projectsToChoose(this.client.getState().projects, this.typed.projectId);
+    return this.client.getState().projects;
   }
 
   private commandOf(id: string | undefined): TriggerCommand | undefined {
@@ -179,10 +179,10 @@ class TriggerScreen extends PagesScreen<Page> {
 
   /** It begins with the project that is open. */
   private openNew(): void {
-    const { sessions, projects } = this.client.getState();
+    const { sessions } = this.client.getState();
     const openId = sessions.find(({ id }) => id === this.tui.activeSessionId)?.projectId;
     // The assistant's folder is none of the projects.
-    this.typed = { ...NEW_TRIGGER, projectId: projects.find(({ id }) => id === openId)?.id };
+    this.typed = { ...NEW_TRIGGER, projectId: this.projects.find(({ id }) => id === openId)?.id };
     this.open({ at: 'new' });
   }
 

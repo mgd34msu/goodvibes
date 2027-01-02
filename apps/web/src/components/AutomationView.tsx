@@ -469,7 +469,7 @@ export function AutomationView(props: {
                   </select>
                 )}
                 {!trGrant && <textarea className="gv-input" rows={2} aria-label="What the agent should do then" placeholder="What the agent should do then" value={trPrompt} onChange={(e) => setTrPrompt(e.target.value)} />}
-                <ProjectSelect label="Project of the trigger" places={projectPlaces(state.projects, trProject)} value={trProject ?? ''} onChange={setTrProject} />
+                <ProjectSelect label="Project of the trigger" places={projectPlaces(state.projects)} value={trProject ?? ''} onChange={setTrProject} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"

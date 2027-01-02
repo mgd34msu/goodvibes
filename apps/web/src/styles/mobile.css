@@ -216,10 +216,6 @@
   .gv-session-row.active .gv-session-hover-actions .gv-icon-btn { flex: 1; min-width: 0; }
   .gv-project-head .gv-nav-item { padding-right: 48px; }
   .gv-project-head .gv-icon-btn { right: 0; opacity: 1; }
-  /* Not under a finger that opens the project */
-  .gv-project-head [aria-expanded='false'] ~ .gv-icon-btn + .gv-icon-btn { display: none; }
-  .gv-project-head .gv-icon-btn + .gv-icon-btn { right: 44px; }
-  .gv-project-head [aria-expanded='true'].gv-nav-item { padding-right: 92px; }
   .gv-recent-label { min-height: 44px; }
   .gv-recent-header { padding-block: 4px 0; }
   /* As high with the field for its name as before: the chats below must not move up under the finger that ends it */

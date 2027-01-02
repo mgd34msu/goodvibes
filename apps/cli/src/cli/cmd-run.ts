@@ -164,8 +164,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     }
   }
 
-  // Apply explicit `-c/--config` overrides (restored in `finally`), NEVER mutating global security-sensitive
-  // or admin-only runtime settings on a shared daemon where concurrent sessions or SIGKILL/SIGHUP would inherit/persist them.
+  // `-c/--config` counts for this run alone. How a shared service itself is set up, such as what it asks about, can't.
   for (const ov of parsed.configOverrides ?? []) {
     const lowerKey = ov.key.toLowerCase();
     if (
@@ -184,17 +183,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
       };
     }
     if (isWithoutYolo && setsYolo(ov)) continue;
-    let prevBaseline: { readonly exists: boolean; readonly value: unknown } | undefined;
-    if (!lifecycle.priorConfigToRestore.has(ov.key)) {
-      // Fail closed if baseline cannot be read so a transient RPC error never records
-      // `{ exists: false }` and deletes pre-existing user configuration during `finally` cleanup.
-      const prev = await activeClient.call<{ exists?: boolean; value: unknown }>('settings.get', { key: ov.key });
-      prevBaseline = { exists: Boolean(prev.exists), value: prev.value };
-    }
-    await activeClient.call('settings.set', { key: ov.key, value: ov.value });
-    if (prevBaseline !== undefined && !lifecycle.priorConfigToRestore.has(ov.key)) {
-      lifecycle.priorConfigToRestore.set(ov.key, prevBaseline);
-    }
+    await lifecycle.config.set(activeClient, ov.key, ov.value, () => lifecycle.isStillOnBootstrapHost());
   }
 
   // Handle `goodvibes acp` BEFORE project.upsert(cwd) so GUI IDEs launching from `/` don't fail

@@ -13,6 +13,7 @@ import {
 } from '../cli-daemon-bootstrap.ts';
 import { createSwitchableGoodVibesClient } from '../cli-hosts.ts';
 import { beginTheEnd, CommandClient } from '../command-client.ts';
+import { ConfigOfRun } from '../config-of-run.ts';
 import { removePassingFolder } from '../ephemeral-services.ts';
 import { takeBackFromRun, type RunOverrides } from '../run-overrides.ts';
 import { stripAllAnsi } from '../tui/ansi-sanitize.ts';
@@ -30,7 +31,8 @@ export interface DaemonSessionLifecycleState {
   connectAgain?: (() => GoodVibesClient) | undefined;
   isStillOnBootstrapHost: () => boolean;
   overrideSessionToRestore: RunOverrides | null;
-  readonly priorConfigToRestore: Map<string, { readonly exists: boolean; readonly value: unknown }>;
+  /** What `-c` says. */
+  readonly config: ConfigOfRun;
   readonly transientRuleIds: string[];
 }
 
@@ -44,7 +46,7 @@ export function createDaemonSessionLifecycleState(): DaemonSessionLifecycleState
     renewAccess: undefined,
     isStillOnBootstrapHost: () => true,
     overrideSessionToRestore: null,
-    priorConfigToRestore: new Map(),
+    config: new ConfigOfRun(),
     transientRuleIds: [],
   };
 }
@@ -248,26 +250,14 @@ export async function connectCliDaemonSession(input: {
 
 /** Takes back the rules, settings and levels that held for this run only, and says what could not be taken back. */
 export async function undoSettingsOfRun(lifecycle: DaemonSessionLifecycleState, client: GoodVibesClient): Promise<readonly string[]> {
-  const { transientRuleIds, priorConfigToRestore, overrideSessionToRestore } = lifecycle;
+  const { transientRuleIds, config, overrideSessionToRestore } = lifecycle;
   const failures: string[] = [];
   for (const ruleId of transientRuleIds.splice(0)) {
     await client.call('permissions.rules.revoke', { id: ruleId }).catch(() => {
       failures.push(`the rule ${ruleId}`);
     });
   }
-  const configEntries = [...priorConfigToRestore.entries()].reverse();
-  priorConfigToRestore.clear();
-  for (const [key, prior] of configEntries) {
-    if (!prior.exists) {
-      await client.call('settings.delete', { key }).catch(() => {
-        failures.push(`the setting ${key}`);
-      });
-    } else {
-      await client.call('settings.set', { key, value: prior.value }).catch(() => {
-        failures.push(`the setting ${key}`);
-      });
-    }
-  }
+  failures.push(...(await config.takeBack(client)).map((key) => `the setting ${key}`));
   lifecycle.overrideSessionToRestore = null;
   if (overrideSessionToRestore) {
     const { sessionId } = overrideSessionToRestore;
@@ -294,14 +284,14 @@ export async function cleanupCliDaemonSession(
     connectAgain,
     isStillOnBootstrapHost,
     overrideSessionToRestore,
-    priorConfigToRestore,
+    config,
     transientRuleIds,
   } = lifecycle;
   beginTheEnd();
 
   const hasTransientCleanup =
     transientRuleIds.length > 0
-    || priorConfigToRestore.size > 0
+    || config.hasStored
     || overrideSessionToRestore !== null;
   if (client) {
     let cleanupClient: GoodVibesClient | null = null;

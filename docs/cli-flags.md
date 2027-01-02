@@ -74,7 +74,7 @@ GoodVibes v4.7.1 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `--max-turns <number>` | End after this many steps (`goodvibes run` only) |
 | `--max-budget-usd <num>` | Maximum spend budget for headless run (exit `3` if exceeded; `goodvibes run` only). It can only count a model whose price is known. For any other, such as one on a server of your own, the run says so on the error output and in `warnings`, and [you can enter a price](providers-and-models.md#usage-history) |
 | `--system-prompt <text>` | Transient per-session system prompt override (never mutates global daemon settings) |
-| `-c`, `--config <key=value>` | Apply transient configuration override for the invocation (JSON-parsed when valid) |
+| `-c`, `--config <key=value>` | Another setting for this run alone, or for as long as this window of the terminal app is open (read as JSON when it is valid). It counts for the chats of the run and the agents they start. Your own setting stays as it is, and other chats don't notice. What GoodVibes does by itself, such as keeping the computer awake (`power.*`) or running schedules (`automation.enabled`), goes by it while the run lasts. Settings of the service itself, such as `permissions.*`, `remote.*` or `modules.*`, are refused while GoodVibes runs as a service |
 
 ### Model, Driver & Autonomy
 

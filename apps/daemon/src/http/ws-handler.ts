@@ -9,7 +9,7 @@ import {
   type WsServerFrame,
 } from '@goodvibes/contracts';
 import { isLongerThan, jsonOf } from '@goodvibes/contracts/large-json';
-import { waitingFolder, WebSocketOutbox, WS_FRAME_TOO_LARGE } from '@goodvibes/kernel';
+import { RunSettings, waitingFolder, WebSocketOutbox, withSettingsOfRun, WS_FRAME_TOO_LARGE } from '@goodvibes/kernel';
 import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
 import { describeStepUpRefusal } from '../opt-in-ports.ts';
 import { needsPasskey, PASSKEY_NOT_CHECKED, passkeyHolder, PASSKEYS_ARE_OFF, RELAY_KEY_IS_NEW } from '../passkey-gate.ts';
@@ -50,6 +50,7 @@ import {
 import { eventWithContents } from '../tool-output-files.ts';
 import { TextsOnce } from '../text-delta-dedup.ts';
 import { createWsRevalidationCache } from '../ws-auth-cache.ts';
+import { endOfRun } from '../settings-of-runs.ts';
 import { HeldNotes, type Note } from './change-notifications.ts';
 import { countConnection } from './connected-devices.ts';
 import {
@@ -656,6 +657,7 @@ export function createBunWebsocketHandler(
           }
           return null;
         },
+        settingsOfRun: () => ws.data.settingsOfRun,
         runRpc: (fn) => {
           const livePrincipal = ws.data.principal;
           if (!livePrincipal) {
@@ -781,13 +783,16 @@ export function createBunWebsocketHandler(
           // Malformed JSON will be rejected downstream by KernelWsHub
         }
       }
+      const settingsOfRun = ws.data.settingsOfRun ??= new RunSettings();
       const runWithContext = (): Promise<void> =>
         requestPrincipalStorage.run(livePrincipal, () =>
           requestTransportStorage.run(transport, () =>
             requestRpcTransportStorage.run('ws', () =>
               requestRelayedStorage.run(ws.data.isRelayed === true, () =>
                 requestOriginStorage.run(ws.data.allowedOrigin ?? null, () =>
-                  ws.data.handlers?.onMessage(raw) ?? Promise.resolve(),
+                  withSettingsOfRun(settingsOfRun, () =>
+                    ws.data.handlers?.onMessage(raw) ?? Promise.resolve(),
+                  ),
                 ),
               ),
             ),
@@ -847,6 +852,7 @@ export function createBunWebsocketHandler(
       }
       ws.data.handlers?.onClose();
       ws.data.handlers = undefined;
+      if (ws.data.settingsOfRun) endOfRun(daemon, ws.data.settingsOfRun);
       if (ws.data.deviceWsEntry) {
         auth.activeDeviceWsEntries.delete(ws.data.deviceWsEntry);
         ws.data.endCount?.();

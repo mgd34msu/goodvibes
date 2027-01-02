@@ -79,6 +79,7 @@ import { findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
 import { isStepUpScope, resolveEffectiveStepUpScope } from './http/shared.ts';
 import { isAllowedDecisionSecretKey } from './judgment-wiring.ts';
 import { settingValue, whyUnknownSetting } from './setting-names.ts';
+import { runFor, setForRun } from './settings-of-runs.ts';
 import { remarkOnToolName } from './tool-name-remark.ts';
 import { LentDeviceSchema } from './agent-device-grants.ts';
 import { lateAnswerLine, OTHER_DEVICE_ASKED } from './phone-command-store.ts';
@@ -1092,9 +1093,11 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       value: z.unknown().refine((v) => v !== undefined, 'value is required'),
       /** It names another service for speech. The model and the voice that were chosen of the one before go in the same moment. */
       isOtherService: z.boolean().optional(),
+      isForRun: z.boolean().optional().describe('Only for the run this connection is of. The answer says so too, unless the setting can only be stored'),
     }),
     handler: async (given) => {
       const p = { ...given, value: settingValue(given.key, given.value) };
+      const run = p.isForRun ? runFor(p.key) : undefined;
       if (p.key === 'modules.enabled') {
         if (!Array.isArray(p.value) || !p.value.every((v) => typeof v === 'string')) {
           throw new Error('modules.enabled must be an array of module IDs');
@@ -1244,6 +1247,11 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         if (program && p.value && p.value !== 'auto') {
           if (what === 'model') assertDriverModelCompatible(program.driverId, p.value);
           else await assertProgramHasLevel(program, p.key, p.value.trim());
+        }
+        if (run) {
+          const model = p.value?.trim();
+          setForRun(daemon, run, p.key, model && model.toLowerCase() !== 'auto' ? model : undefined);
+          return { ok: true, isForRun: true };
         }
         const nextDefault = engine.setDefaultModel(p.value, p.key);
         notifySettingChanged(p.key, nextDefault);
@@ -1441,6 +1449,11 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key.startsWith('events.retention.')) valueToStore = validateEventRetentionSetting(sink, dataDir, p.key, p.value);
       const whyUnknown = whyUnknownSetting(p.key);
       if (whyUnknown) throw new Error(whyUnknown);
+      if (run) {
+        setForRun(daemon, run, p.key, valueToStore);
+        engine.tellSettings();
+        return { ok: true, isForRun: true };
+      }
       sink.setSetting(p.key, valueToStore);
       const ofFormerService = (p.isOtherService ? settingsOfChoice(p.key) : []).filter((key) => sink.deleteSetting(key));
       if (p.key.startsWith('events.retention.')) applyEventRetentionPolicyFromSettings(sink, dataDir, secretValuesProvider);

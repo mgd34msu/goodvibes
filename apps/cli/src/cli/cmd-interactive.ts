@@ -171,6 +171,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     isFullScreen: opensFullScreen({ options, parsed }),
     onClientSwapped: (nextClient) => {
       switchableClient.swap(nextClient);
+      if (hostController.isOnInitialHost()) void lifecycle.config.tellAgain(nextClient);
     },
   });
   const problems = [

@@ -1,4 +1,4 @@
-import { SUBCOMMAND_ALIASES, type CliCommand, type ParsedCliArgs } from './args-parse.ts';
+import { SUBCOMMAND_ALIASES, SUPPORT_BUNDLE_USAGE, type CliCommand, type ParsedCliArgs } from './args-parse.ts';
 import { CLI_VERSION } from './version.ts';
 
 interface CommandHelp {
@@ -481,7 +481,7 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
         id: 'support-bundle',
         name: 'support-bundle',
         does: 'Write a report for help with a fault, without passwords, keys and who you are',
-        usage: ['goodvibes support-bundle [export <file>|inspect <file>|import <file>]'],
+        usage: [SUPPORT_BUNDLE_USAGE],
       },
       {
         id: 'import-v3',

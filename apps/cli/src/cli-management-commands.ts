@@ -1108,12 +1108,6 @@ export async function handleDaemonManagementCommand(input: {
         : `The report is written to ${sanitizeDisplayText(dest)}, without passwords, keys and who you are.\n`);
       return 0;
     }
-    if (sub === 'inspect' || sub === 'import') {
-      return emitUsageError(`Usage: goodvibes support-bundle ${sub} <file>`, parsed.output, out, errOut);
-    }
-    if (sub !== undefined && sub !== 'generate' && sub !== 'create') {
-      return emitUsageError(`Unknown support-bundle subcommand "${sub}". Usage: goodvibes support-bundle [export <file>|inspect <file>|import <file>]`, parsed.output, out, errOut);
-    }
     out(await report());
     return 0;
   }

@@ -371,7 +371,8 @@ function formatLeaderDisplay(raw: string, leaderPrefix: string): string {
   const parsed = parseKeyText(raw);
   if (!parsed) return raw;
   if (parsed.leader) {
-    const keyPart = parsed.key.length === 1 ? parsed.key.toLowerCase() : formatKeyCombo({ ...parsed, leader: false });
+    const isPlain = parsed.key.length === 1 && !parsed.ctrl && !parsed.alt && !parsed.shift;
+    const keyPart = isPlain ? parsed.key : formatKeyCombo({ ...parsed, leader: false });
     return `${leaderPrefix} ${keyPart}`;
   }
   const short: Readonly<Record<string, string>> = { delete: 'Del', pageup: 'PgUp', pagedown: 'PgDn' };

@@ -115,7 +115,7 @@ You can give an action other keys in `~/.goodvibes/v4/keybindings.json`, which t
 { "version": 1, "overrides": { "palette.open": ["ctrl+l"], "modal.bookmarks": ["leader l", "f4"] } }
 ```
 
-`leader` stands for the first key of two, `Ctrl+G`. An empty list, `[]`, takes an action its key, and the list of keys leaves it out. The chat says at the start, and the list of keys (`?`) shows, when something in this file can't be used and when two actions have the same key. These actions can have other keys:
+A key is a letter, a digit, a sign, `f1` to `f12`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`, `delete`, `tab`, `enter`, `space`, `backspace` or `esc`. `ctrl+`, `alt+` and `shift+` go before it. `leader` stands for the first key of two, `Ctrl+G`. An empty list, `[]`, takes an action its key, and the list of keys leaves it out. The chat says at the start, and the list of keys (`?`) shows, when something in this file can't be used and when two actions have the same key. These actions can have other keys:
 
 - **Screens**: `leader`, `palette.open`, `history.search`, `transcript.search`, `mode.cycle`, `fleet.toggle`, `work-tree.focus`, `editor.open`, `modal.models`, `modal.diff`, `modal.context`, `modal.bookmarks`, `modal.mcp`, `modal.setup`, `blocks.actions`, `secret.field`
 - **Message box**: `composer.paste`, `composer.undo`, `composer.yank`, `composer.yank-pop`, `composer.kill-to-start`, `composer.kill-line`, `composer.kill-word-back`, `composer.kill-word-forward`, `composer.line-start`, `composer.line-end`, `composer.word-left`, `composer.word-right`
@@ -126,6 +126,8 @@ The other keys inside a screen stay as they are.
 ### Everywhere & Message Box
 
 On a Mac, `Alt` is the `Option` key, and the app names it so there. Terminal types signs such as `´` with it until you turn on **Use Option as Meta key** in its settings, under Profiles and Keyboard; in iTerm, set the Option key to **Esc+** in the keys of the profile. Over SSH, the app often can't tell which keyboard you have and says `Alt`.
+
+With a keyboard layout of another script, such as Cyrillic, Greek or Hebrew, the keys with `Ctrl` and `Alt` are where they are on a US keyboard.
 
 | Key | Action |
 | --- | --- |

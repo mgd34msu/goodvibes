@@ -71,6 +71,7 @@ export * from './restricted-connection.ts';
 export type * from './pinned-models.ts';
 export * from './plugin-log.ts';
 export * from './programs.ts';
+export * from './provider-cache.ts';
 export * from './provider-settings.ts';
 export * from './schedules.ts';
 export * from './server-address.ts';
@@ -876,6 +877,8 @@ export interface ModuleToolRegistration {
    * of the class `read` counts as one.
    */
   readonly isRepeatable?: boolean | undefined;
+  /** Whether what this call gives depends on the calls made before it, whatever they do. It waits for them then. */
+  readonly waitsForOthers?: ((input: unknown) => boolean) | undefined;
   readonly inputSchema: z.ZodTypeAny;
   /** `findFile` takes a path as `openFile` does. */
   readonly activityLabel?: ((input: unknown, findFile: (path: string) => FoundFile | undefined) => string) | undefined;

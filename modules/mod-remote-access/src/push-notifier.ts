@@ -114,6 +114,8 @@ export class PushNotifier {
   private readonly holdups = new Map<string, Holdup>();
   /** By place, for one that was tried last at a service that asked to be left alone. */
   private readonly quietUntil = new Map<string, number>();
+  /** By place, the last notification that was taken or refused there for good. */
+  private readonly lastAnswers = new Map<string, { readonly id: string; readonly isTaken: boolean }>();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private isResumed = false;
   /** What has become of notifications. */
@@ -217,8 +219,7 @@ export class PushNotifier {
         for (const { id } of ended) {
           this.db.query('UPDATE OR IGNORE mod_waiting_pushes SET subscription_id = ?, not_before = 0 WHERE subscription_id = ?').run(byId, id);
           this.db.query('DELETE FROM mod_waiting_pushes WHERE subscription_id = ?').run(id);
-          this.holdups.delete(id);
-          this.quietUntil.delete(id);
+          this.leave(id);
         }
       }
     })();
@@ -302,11 +303,16 @@ export class PushNotifier {
   private forget({ id }: Place): 'gone' {
     this.later.keep(() => {
       this.db.query('DELETE FROM mod_push_subscriptions WHERE id = ?').run(id);
-      this.holdups.delete(id);
-      this.quietUntil.delete(id);
+      this.leave(id);
       this.deps.onPlacesChanged();
     });
     return 'gone';
+  }
+
+  private leave(placeId: string): void {
+    this.holdups.delete(placeId);
+    this.quietUntil.delete(placeId);
+    this.lastAnswers.delete(placeId);
   }
 
   /** Asked before every try but the first. */
@@ -349,18 +355,54 @@ export class PushNotifier {
           () => this.drop(row),
           () => { this.db.query('UPDATE mod_waiting_pushes SET is_told = 1 WHERE id = ? AND device_id = ?').run(id, deviceId); },
           () => this.goOnAt(placeId),
+          () => this.noteAnswer(row, true),
           () => this.deps.onArrived?.({ about: row.about }),
         ];
       }
-      return [
-        () => this.drop(row),
-        () => { if (outcome === 'gone' && this.placesOf(deviceId).length === 0) this.giveUp(row, NO_MORE_THERE, row.attempts + 1); },
-      ];
+      if (outcome === 'unwanted') return [() => this.drop(row)];
+      // Another place of the device may have refused it before.
+      return this.endAt(row, row.attempts + 1, (reason) => (this.placesOf(deviceId).length === 0 ? NO_MORE_THERE : reason));
     } catch (err) {
       const reason = this.wordsOf(err);
       if (err instanceof PushLaterError) return [this.holdUp(row, err, reason)];
       if (isStorageError(err)) return [this.holdUp(row, { isAway: false }, reason)];
-      return [() => this.drop(row), () => this.giveUp(row, reason, row.attempts + 1)];
+      return [() => this.noteAnswer(row, false), ...this.endAt(row, row.attempts + 1, () => reason)];
+    }
+  }
+
+  /**
+   * It is not tried at this place again. It is reported, with what `why` makes of the last reason known, when no other place of
+   * the device has it or still waits for it.
+   */
+  private endAt(row: WaitingRow, attempts: number, why: (lastError: string | null) => string | null): ReadonlyArray<() => void> {
+    const { id, subscription_id: placeId } = row;
+    let reason: string | null = null;
+    return [
+      () => {
+        const now = this.rowOf(id, placeId);
+        if (now?.is_told) return;
+        const wordsHere = why(now?.last_error ?? null);
+        const { changes } = this.db.query('UPDATE mod_waiting_pushes SET last_error = COALESCE(last_error, ?) WHERE id = ? AND subscription_id <> ?').run(wordsHere, id, placeId);
+        if (changes === 0) reason = wordsHere;
+      },
+      () => this.drop(row),
+      () => { if (reason !== null) this.giveUp(row, reason, attempts); },
+    ];
+  }
+
+  /**
+   * A place that refuses what another one of the same device has just got from the same service is a former one of its browser.
+   * It would refuse everything from now on, so it is forgotten.
+   */
+  private noteAnswer({ id, subscription_id: placeId, device_id: deviceId }: WaitingRow, isTaken: boolean): void {
+    this.lastAnswers.set(placeId, { id, isTaken });
+    const asked = this.placesOf(deviceId).flatMap((place) => {
+      const last = this.lastAnswers.get(place.id);
+      const { protocol, host } = new URL(place.endpoint);
+      return last?.id === id ? [{ place, service: `${protocol}//${host}`, isTaken: last.isTaken }] : [];
+    });
+    for (const refusing of asked) {
+      if (!refusing.isTaken && asked.some((other) => other.isTaken && other.service === refusing.service)) this.forget(refusing.place);
     }
   }
 
@@ -417,10 +459,10 @@ export class PushNotifier {
     const due = this.db.query<WaitingRow, [number]>('SELECT * FROM mod_waiting_pushes WHERE not_before <= ? ORDER BY created_at, rowid').all(now);
     const isBusy = (placeId: string): boolean => [...this.underWay].some((key) => key.endsWith(`\0${placeId}`));
     for (const row of due) {
-      const { subscription_id: placeId, last_error: reason } = row;
+      const { subscription_id: placeId } = row;
       if (this.underWay.has(keyOf(row))) continue;
       if (now - row.created_at >= PUSH_LASTS_MS) {
-        this.settle(row, [() => this.drop(row), () => { if (reason !== null && !row.is_told) this.giveUp(row, reason, row.attempts); }]);
+        this.settle(row, this.endAt(row, row.attempts, (reason) => reason));
         continue;
       }
       if (this.holdups.has(placeId) && isBusy(placeId)) continue;

@@ -29,7 +29,6 @@ import {
   isSafeAttachmentImageMime,
   markdownUrlTransform,
 } from './MarkdownMessage.tsx';
-import { MemoryProvenanceChip, resolveProvenanceMemoryIds } from './MemoryProvenanceChip.tsx';
 import { ConnectionGate } from './Overlays.tsx';
 import { PairingQrScanner, startPairingQrSession } from './PairingQrScanner.tsx';
 import { TurnFailureRow } from './TurnFailureRow.tsx';
@@ -173,36 +172,6 @@ describe('MarkdownMessage security guards & highlight auto-detect', () => {
 });
 
 describe('component parity & defect regression proofs', () => {
-  test('MemoryProvenanceChip honors honest-absence and prefers explicit daemon memoryIds', () => {
-    // Honest-absence: even when enabled=true, empty memoryIds renders nothing
-    const emptyHtml = renderToStaticMarkup(
-      <MemoryProvenanceChip
-        client={null}
-        enabled={true}
-        content="Normal response without any memories."
-      />,
-    );
-    expect(emptyHtml).toBe('');
-
-    // Explicit daemon IDs take precedence over prose regex
-    expect(
-      resolveProvenanceMemoryIds({
-        explicitMemoryIds: ['mem_daemon_1'],
-        content: 'Prose mentioning mem_prose_2',
-      }),
-    ).toEqual(['mem_daemon_1']);
-
-    const populatedHtml = renderToStaticMarkup(
-      <MemoryProvenanceChip
-        client={null}
-        enabled={true}
-        explicitMemoryIds={['mem_alpha', 'mem_beta']}
-        content="Response using injected context."
-      />,
-    );
-    expect(populatedHtml).toContain('Used 2 memories');
-  });
-
   test('AttemptComparison supports live mod-contracts ContractAttemptRecord fields (unifiedDiff, verificationStatus) and guards failed winners', () => {
     const attempts: ContractAttemptView[] = [
       {
@@ -489,7 +458,7 @@ describe('component parity & defect regression proofs', () => {
     expect(mapHtml).toContain('As Text');
 
     const packetHtml = renderToStaticMarkup(
-      <KnowledgePacketPanel client={null} onInsertPrompt={noop} onNotify={noop} />,
+      <KnowledgePacketPanel client={null} onPutInChat={noop} onNotify={noop} />,
     );
     expect(packetHtml).toContain('Knowledge for a Task');
 
@@ -514,7 +483,7 @@ describe('component parity & defect regression proofs', () => {
     expect(failureHtml).toContain('Sign In or Enter a Key');
 
     expect(renderToStaticMarkup(<PairingQrScanner open={false} onDetected={noop} onClose={noop} />)).toBe('');
-    expect(renderToStaticMarkup(<PairingQrScanner open={true} onDetected={noop} onClose={noop} />)).toContain('Scan the Pairing Code');
+    expect(renderToStaticMarkup(<PairingQrScanner open={true} onDetected={noop} onClose={noop} />)).toContain('Scan the Code');
 
     const authGateHtml = renderToStaticMarkup(
       <ConnectionGate

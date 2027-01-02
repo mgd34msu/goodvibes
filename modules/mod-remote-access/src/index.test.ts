@@ -24,7 +24,7 @@ describe('mod-remote-access', () => {
 
       const offer = svc.createPairingCode({ scopes: ['session:read'], ttlMs: 60_000 });
       const { device, bearerToken } = svc.redeemPairingCode({ code: offer.code, deviceName: 'Phone', principalId: 'op-1' });
-      expect(svc.verifyDeviceToken(device.id, bearerToken).valid).toBe(true);
+      expect(svc.verifyAnyDeviceToken(bearerToken)).toMatchObject({ valid: true, deviceId: device.id });
       // Replay must fail
       expect(() => svc.redeemPairingCode({ code: offer.code, deviceName: 'Clone', principalId: 'op-1' })).toThrow();
 
@@ -48,7 +48,7 @@ describe('mod-remote-access', () => {
       expect((await svc.dispatchPush({ deviceId: device.id, title: 'After unsub', body: 'None' })).sent).toBe(0);
 
       expect(svc.revokeDevice(device.id)).toBe(true);
-      expect(svc.verifyDeviceToken(device.id, bearerToken).valid).toBe(false);
+      expect(svc.verifyAnyDeviceToken(bearerToken).valid).toBe(false);
 
       // Pairing QR, RFC 8291 Web Push encryption, and VAPID ES256 JWT
       const qr = generatePairingQr('https://box.tailnet.ts.net/#pair=GVP-TEST');

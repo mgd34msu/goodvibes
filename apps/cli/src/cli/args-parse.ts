@@ -889,7 +889,7 @@ export function generateShellCompletion(shell: string): string {
     return [
       ...Object.keys(SUBCOMMAND_ALIASES).map((c) => `complete -c goodvibes -n "__fish_use_subcommand" -a "${c}"`),
       'complete -c goodvibes -n "__fish_seen_subcommand_from service" -a "print status check install start stop restart refresh uninstall"',
-      'complete -c goodvibes -n "__fish_seen_subcommand_from ps fleet" -a "list inspect stop clean wait"',
+      'complete -c goodvibes -n "__fish_seen_subcommand_from ps fleet" -a "list inspect stop clean wait bring"',
       'complete -c goodvibes -n "__fish_seen_subcommand_from mcp" -a "list serve import add change reconnect remove repin oauth"',
       'complete -c goodvibes -n "__fish_seen_subcommand_from plugin" -a "status reload panel run unload bundles init build validate sign verify trust"',
       'complete -c goodvibes -n "__fish_seen_subcommand_from db" -a "check restore salvage"',

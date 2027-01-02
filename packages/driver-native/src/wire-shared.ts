@@ -485,7 +485,8 @@ export function localEndpoints(
   const seenIds = new Set<string>();
   const seenUrls = new Set<string>();
   let fallbackIdx = 0;
-  for (const entry of [...ofEnv, ...saved].map((s) => s.trim()).filter(Boolean)) {
+  for (const typed of [...ofEnv, ...saved].map((s) => s.trim()).filter(Boolean)) {
+    const entry = /^[a-z][a-z0-9+.-]*:\/\//i.test(typed) ? typed : `http://${typed}`;
     let parsed: URL;
     try {
       parsed = new URL(entry);

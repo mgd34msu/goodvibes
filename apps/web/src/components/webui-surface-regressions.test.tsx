@@ -942,8 +942,14 @@ describe('H4: ConnectionGate Passkey Step-Up Dismiss button & defensive non-stri
 
 describe('H5: QR-paired non-admin phone degrades gracefully on 403 remote.listDevices', () => {
   test('a browser stays the device it was paired as while the list of devices is refused, and no longer once it was removed', () => {
-    expect(deviceOfBrowser({ devices: [], reading: { isShown: false, isRefused: true } }, 'dev-phone-1')).toBe('dev-phone-1');
-    expect(deviceOfBrowser({ devices: [], reading: READ }, 'dev-phone-1')).toBe('');
+    expect(deviceOfBrowser({ devices: [], isOnlyOwn: false, reading: { isShown: false, isRefused: true } }, 'dev-phone-1')).toBe('dev-phone-1');
+    expect(deviceOfBrowser({ devices: [], isOnlyOwn: false, reading: READ }, 'dev-phone-1')).toBe('');
+  });
+
+  test('the browser of the computer itself is none of the paired devices, so what it lends is never lent as another one', () => {
+    const devices = [{ id: 'dev-phone-1', name: 'Phone', scopes: ['admin'] }];
+    expect(deviceOfBrowser({ devices, isOnlyOwn: false, reading: READ }, '')).toBe('');
+    expect(deviceOfBrowser({ devices, isOnlyOwn: true, reading: READ }, '')).toBe('dev-phone-1');
   });
 
   test('the Phone tab of Places keeps its controls for this device, without an error, where the list of devices is refused', async () => {
@@ -1507,7 +1513,7 @@ describe('L14: Accessible aria-label coverage on icon-only buttons and toggle ch
 
       // LibraryView skill preview close button aria-label
       await act(async () => {
-        root.render(<LibraryView client={client} state={EMPTY_STATE} activeCwd="/tmp/repo" onInsertPrompt={noop} onNotify={noop} />);
+        root.render(<LibraryView client={client} state={EMPTY_STATE} activeCwd="/tmp/repo" onSendToChat={noop} onPutInChat={noop} onNotify={noop} />);
         await flushMicrotasks();
       });
       await act(async () => {
@@ -1605,7 +1611,8 @@ describe('Skills in the library', () => {
             client={client}
             state={EMPTY_STATE}
             activeCwd="/tmp/repo"
-            onInsertPrompt={noop}
+            onSendToChat={noop}
+            onPutInChat={noop}
             onNotify={(msg, tone) => notifications.push({ msg, tone })}
           />,
         );

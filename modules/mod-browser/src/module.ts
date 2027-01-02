@@ -9,6 +9,7 @@ import { describeActionReport, MAX_FOLLOWS_MS } from './opened-tabs.ts';
 import { PageBoxOpenError } from './page-dialog.ts';
 import { FileInsteadError } from './page-downloads.ts';
 import { showText, STILL_ARRIVING, type PageView } from './page-view.ts';
+import { asAddress } from './page-viewer.ts';
 import { describeSaved } from './saved-credentials.ts';
 import { describeStep, type StepOnPage } from './step-words.ts';
 import { BROWSER_REF_ACTIONS, type BrowserRefActionInput, type BrowserTaintLedgerPort } from './url-guard.ts';
@@ -105,7 +106,7 @@ export function createBrowserModule(
       name: 'Browser Automation',
       version: '4.7.1',
       kind: 'tool-pack',
-      description: 'Managed Chromium, CDP/ref DOM control engine, CardFieldGuard secret containment, failure remediation, and browser history readers',
+      description: 'Managed Chromium, CDP/ref DOM control engine, CardFieldGuard secret containment, and browser history readers',
       capabilities: [
         'browser.launch',
         'browser.status',
@@ -119,8 +120,6 @@ export function createBrowserModule(
         'browser.screenshot',
         'browser.evaluate',
         'browser.cookies',
-        'browser.assessSafety',
-        'browser.remediateFailure',
         'browser.history.profiles',
         'browser.history.read',
         'browser.list',
@@ -186,7 +185,9 @@ export function createBrowserModule(
         if (!resolved.ok) return { output: resolved.output, isError: true };
         const { ctrl, sessionId } = resolved;
         const chat = sessionId ?? '';
-        const before = await ctrl.views.beforeStep(chat, toolCtx);
+        // A page that no chat has used yet can be with the user as well.
+        const wasThere = pageId !== undefined && ctrl.isOfNoChat(pageId) && ctrl.views.isTakenOver('') ? await ctrl.views.beforeStep('', toolCtx) : undefined;
+        const before = await ctrl.views.beforeStep(chat, toolCtx) ?? wasThere;
         if (!isActive()) return { output: DISPOSED, isError: true };
         const now: AgentStep = { chat, isRead, signal: toolCtx.signal, onProgress: toolCtx.onProgress };
         const isTheirs = (): boolean => !isRead && (before?.wasBusy === true || now.was?.wasBusy === true);
@@ -261,13 +262,13 @@ export function createBrowserModule(
       ctx.registerRpc({
         method: 'browser.open',
         riskClass: 'admin',
-        description: 'Open a web URL safely and record session external exposure',
+        description: 'Open a web URL safely, also one without https:// as people type it, and record session external exposure',
         inputSchema: z.object({ url: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
           const ctrl = assertActive();
           const sid = chats.ofCall(p.sessionId);
           const since = performance.now();
-          return ctrl.open(p.url, sid).catch(async (err: unknown) => {
+          return ctrl.openForUser(asAddress(p.url), sid).catch(async (err: unknown) => {
             if (!(err instanceof FileInsteadError)) throw err;
             await ctrl.downloads.settled(sid ?? '', { since, until: performance.now() + MAX_FOLLOWS_MS });
             throw new Error(`${err.message} ${ctrl.downloads.saidOf(sid ?? '', since)}`.trim(), { cause: err });
@@ -312,7 +313,7 @@ export function createBrowserModule(
         description: 'Execute a ref-addressed DOM action (click, type, paste, select, press, scroll) with identity verification',
         inputSchema: z.object({
           pageId: z.string().min(1),
-          ref: z.string().min(1),
+          ref: z.string().min(1).optional(),
           action: z.enum(BROWSER_REF_ACTIONS),
           text: z.string().optional(),
           saved: savedName.optional(),
@@ -399,30 +400,6 @@ export function createBrowserModule(
         },
       });
       ctx.registerRpc({
-        method: 'browser.assessSafety',
-        riskClass: 'admin',
-        description: 'Assess an open browser page for prompt injection and login/CAPTCHA walls',
-        inputSchema: z.object({ pageId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
-        handler: async (p) => {
-          const ctrl = assertActive();
-          const sid = chats.ofCall(p.sessionId);
-          if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
-          return ctrl.assessPageSafety(p.pageId);
-        },
-      });
-      ctx.registerRpc({
-        method: 'browser.remediateFailure',
-        riskClass: 'admin',
-        description: 'Classify a browser DOM/navigation failure into a concrete recovery strategy',
-        inputSchema: z.object({ pageId: z.string().min(1), errorMessage: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
-        handler: async (p) => {
-          const ctrl = assertActive();
-          const sid = chats.ofCall(p.sessionId);
-          if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
-          return ctrl.remediateFailure(p.pageId, p.errorMessage);
-        },
-      });
-      ctx.registerRpc({
         method: 'browser.history.profiles',
         riskClass: 'admin',
         description: 'Discover local Chromium, Firefox, and Safari browser history profiles',
@@ -505,29 +482,39 @@ export function createBrowserModule(
             ? `\n\n(The first ${page.textExcerpt.length} of ${length} characters. Read on with browser_snapshot and textOffset ${page.textExcerpt.length}, or find something on the page with its query.)`
             : '';
           const arrivingNote = page.wasArriving ? `\n\n${STILL_ARRIVING}` : '';
-          return { output: `Page ID: ${page.pageId} (${page.backend})${readOnlyNote}\n# ${page.title}\nURL: ${page.url}\n\n${page.textExcerpt}${restNote}${arrivingNote}${describeActionReport({ box: ctrl.openBox(page.pageId, sessionId), notes: ctrl.notesOf(page.pageId, sessionId) })}`, detail: page.title || page.url };
+          const users = ctrl.describeOpenPages(sessionId, true);
+          const usersNote = users && `\n\nThe user has opened these pages in this browser. You can use them too, by their page IDs, when it is about them:${users}`;
+          return { output: `Page ID: ${page.pageId} (${page.backend})${readOnlyNote}\n# ${page.title}\nURL: ${page.url}\n\n${page.textExcerpt}${restNote}${arrivingNote}${describeActionReport({ box: ctrl.openBox(page.pageId, sessionId), notes: ctrl.notesOf(page.pageId, sessionId) })}${usersNote}`, detail: page.title || page.url };
         }),
       });
       ctx.registerTool?.({
         name: 'browser_snapshot',
-        description: 'Read an open browser page as it is now: its controls with their refs (`e1`, `e2`, ...), what they hold and whether they are checked or disabled, those on the screen first, and its text. Of a long page the first part comes, with how much there is; `offset` and `textOffset` go on, and `query` finds controls and text anywhere on the page. A control keeps its ref while it is on the page. Take a new one after the page changed.',
+        description: 'Read an open browser page as it is now: its controls with their refs (`e1`, `e2`, ...), what they hold and whether they are checked or disabled, those on the screen first, and its text. Of a long page the first part comes, with how much there is; `offset` and `textOffset` go on, and `query` finds controls and text anywhere on the page. A control keeps its ref while it is on the page. Take a new one after the page changed. Without a page ID it says which pages are open, also those that the user has opened.',
         riskClass: 'read',
         inputSchema: z.object({
-          pageId: z.string().min(1),
+          pageId: z.string().min(1).optional(),
           untilDownloaded: z.boolean().optional().describe('Wait first until the files that pages of this chat are downloading are here, for as long as something of them comes'),
           query: z.string().trim().min(1).optional().describe('Only controls and places of the text that contain this'),
           offset: z.number().int().nonnegative().optional().describe('Go on with the controls after this many'),
           textOffset: z.number().int().nonnegative().optional().describe('Go on with the text at this character'),
         }),
+        // Another call of the same answer can be opening a page, or beginning a download.
+        waitsForOthers: (i) => {
+          const { pageId, untilDownloaded } = i as { pageId?: string; untilDownloaded?: boolean };
+          return pageId === undefined || untilDownloaded === true;
+        },
         activityLabel: (i) => {
-          const { query } = i as { query?: string };
+          const { pageId, query } = i as { pageId?: string; query?: string };
+          if (pageId === undefined) return 'Checking which pages are open in the browser';
           return query ? `Searching a page in the browser for “${query}”` : 'Reading a page in the browser';
         },
         execute: async (input, toolCtx) => {
-          const { untilDownloaded, ...p } = input as { pageId: string; untilDownloaded?: boolean } & PageView;
-          return step(toolCtx, { pageId: p.pageId, isRead: true }, async (ctrl, sessionId) => {
+          const { untilDownloaded, pageId, ...view } = input as { pageId?: string; untilDownloaded?: boolean } & PageView;
+          return step(toolCtx, { pageId, isRead: true }, async (ctrl, sessionId) => {
             if (untilDownloaded) await ctrl.downloads.settled(sessionId ?? '', { stop: toolCtx.signal, onProgress: toolCtx.onProgress });
-            return readPage(ctrl, p, sessionId, toolCtx.signal);
+            if (pageId !== undefined) return readPage(ctrl, { pageId, ...view }, sessionId, toolCtx.signal);
+            const open = ctrl.describeOpenPages(sessionId);
+            return { output: open ? `The open pages, by their page IDs:${open}` : 'No page is open. Open one with browser_open.' };
           });
         },
       });
@@ -556,24 +543,24 @@ export function createBrowserModule(
       });
       ctx.registerTool?.({
         name: 'browser_act',
-        description: 'Interact with a ref-indexed control (`e1`, `e2`, ...) via click, type, paste, select, press, or scroll. Typing and pasting fill a field anew. In rich text, such as the text of a mail, typing replaces all that is in the field, and `paste` puts something in where the cursor is. `paste` tells the page of a paste, which some pages wait for, such as those with a field for each digit of a code. A saved password is typed or pasted by its name, with `saved` in place of `text`.',
+        description: 'Interact with a ref-indexed control (`e1`, `e2`, ...) via click, type, paste, select, press, or scroll. `select` chooses one entry of a list. In a multiple choice it adds that entry to those chosen, or takes it back when it is chosen already. `scroll` with a ref alone brings that control into view. With `deltaY` it moves the part of the page around that control by so many pixels, such as a long list, and without a ref the page. Typing and pasting fill a field anew. In rich text, such as the text of a mail, typing replaces all that is in the field, and `paste` puts something in where the cursor is. `paste` tells the page of a paste, which some pages wait for, such as those with a field for each digit of a code. A saved password is typed or pasted by its name, with `saved` in place of `text`.',
         riskClass: 'write',
         inputSchema: z.object({
           pageId: z.string().min(1),
-          ref: z.string().min(1),
+          ref: z.string().min(1).optional().describe('The ref of the control from browser_snapshot. Only scrolling the page works without one.'),
           action: z.enum(BROWSER_REF_ACTIONS),
           text: z.string().optional(),
           saved: savedName.optional(),
           value: z.string().optional(),
           key: z.string().optional(),
-          deltaY: z.number().int().optional(),
+          deltaY: z.number().int().optional().describe('For `scroll`: how many pixels down, or up when it is less than 0.'),
         }),
         ...wordsOf((i) => i as { pageId: string; saved?: string | undefined } & BrowserRefActionInput),
         execute: async (input, toolCtx) => {
           const p = input as { pageId: string; saved?: string | undefined } & BrowserRefActionInput;
           return step(toolCtx, { pageId: p.pageId, isRead: false }, async (ctrl) => {
             const res = await ctrl.actRef(p.pageId, { ...p, text: await ctrl.typed(p, toolCtx.signal) }, toolCtx.signal);
-            return { output: `Performed ${res.action} on ${res.ref}${describeActionReport(res)}` };
+            return { output: `Performed ${res.action}${res.ref === undefined ? '' : ` on ${res.ref}`}${describeActionReport(res)}` };
           });
         },
       });

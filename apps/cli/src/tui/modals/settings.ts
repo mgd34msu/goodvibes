@@ -1,5 +1,5 @@
 import { isNotInstalled, levelCountsFor, nameOfProgram, programCalled, programInList } from '@goodvibes/client-runtime';
-import { AUTONOMY_LEVEL_SPECS, type AutonomyLevel, type ReasoningEffort } from '@goodvibes/contracts';
+import { AUTONOMY_LEVEL_SPECS, type AutonomyLevel, type ProgramSwitch, type ReasoningEffort } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
@@ -258,6 +258,8 @@ export interface SettingsModalEntry {
   readonly kind: SettingsEntryKind;
   readonly value: string;
   readonly settingKey?: string | undefined;
+  /** What a switch stores, when that isn't just true or false. */
+  readonly values?: ProgramSwitch['values'];
   readonly choices?: readonly string[] | undefined;
   /** What is stored could not be read; Enter reads it again. */
   readonly isNotRead?: boolean | undefined;

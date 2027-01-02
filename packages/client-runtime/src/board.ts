@@ -106,6 +106,6 @@ export async function takeSkillProposal(call: ProgramRpcCall, proposalId: string
   return skill.name;
 }
 
-export async function rejectSkillProposal(call: ProgramRpcCall, proposalId: string, reason?: string): Promise<void> {
-  await call('skills.rejectProposal', { proposalId, ...(reason ? { reason } : {}) });
+export async function rejectSkillProposal(call: ProgramRpcCall, proposalId: string): Promise<void> {
+  await call('skills.rejectProposal', { proposalId });
 }

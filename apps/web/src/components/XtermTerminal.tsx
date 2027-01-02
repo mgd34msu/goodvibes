@@ -120,11 +120,12 @@ export function XtermTerminal(props: {
       let prevConn = client.getState().connection;
 
       const pushResize = (): void => {
-        if (disposed || exitedRef.current) return;
+        if (disposed) return;
         const fitted = backend.fit();
         if (!fitted) return;
         const { cols, rows } = fitted;
         setDims({ cols, rows });
+        if (exitedRef.current) return;
         if (resizeTimer) clearTimeout(resizeTimer);
         resizeTimer = setTimeout(() => {
           if (!disposed && !exitedRef.current) {
@@ -138,7 +139,7 @@ export function XtermTerminal(props: {
         hydrating = true;
         suppressingReplayOnData = true;
         void client
-          .call<{ buffer: string; vtBuffer?: string; totalChars?: number }>('pty.buffer', { ptyId })
+          .call<{ buffer: string; vtBuffer?: string; totalChars?: number; cols?: number; rows?: number }>('pty.buffer', { ptyId })
           .then((res) => {
             if (disposed || hydrateGen !== gen) return;
             const initial = typeof res.vtBuffer === 'string'
@@ -147,15 +148,16 @@ export function XtermTerminal(props: {
                 ? res.buffer.replace(/\r?\n/g, '\r\n')
                 : '';
             suppressingReplayOnData = true;
+            // What a program has drawn belongs to the size it had. The one there is room for here comes after that.
+            if (res.cols && res.rows) backend.resize(res.cols, res.rows);
             writer.hydrate(initial, res.totalChars, pendingChunks, () => {
-              if (!disposed && hydrateGen === gen) {
-                suppressingReplayOnData = false;
-              }
+              if (disposed || hydrateGen !== gen) return;
+              suppressingReplayOnData = false;
+              pushResize();
             });
             pendingChunks.length = 0;
             sayItEnded();
             hydrating = false;
-            pushResize();
             if (focusAfter) backend.focus();
           })
           .catch((err: unknown) => {

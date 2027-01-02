@@ -48,7 +48,7 @@ import type {
   KanbanBoardStore,
 } from '@goodvibes/mod-contracts';
 import type { HookChainEngine } from '@goodvibes/mod-hooks';
-import type { KnowledgeGraphStore } from '@goodvibes/mod-knowledge';
+import type { FoundInReply, KnowledgeGraphStore } from '@goodvibes/mod-knowledge';
 import type { MemoryModuleHandle } from '@goodvibes/mod-memory';
 import type { ObserveService } from '@goodvibes/mod-observe';
 import type { OwnerProfileStore } from '@goodvibes/mod-owner-profile';
@@ -465,6 +465,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly onSshRuns?: ((areRunning: boolean) => void) | undefined;
   readonly onMemoryReady?: ((handle: MemoryModuleHandle | null) => void) | undefined;
   readonly onKnowledgeReady?: ((store: KnowledgeGraphStore | null) => void) | undefined;
+  /** The agent of this chat has looked up memories or knowledge. */
+  readonly onFound?: ((sessionId: string, found: FoundInReply) => void) | undefined;
   readonly getEmbeddingProvider?: (() => EmbeddingProvider) | undefined;
   readonly getProjectRoot?: (() => string | undefined) | undefined;
   readonly getProjectRoots?: (() => readonly string[]) | undefined;
@@ -479,6 +481,7 @@ export function createDefaultOptInCatalog(deps: {
   /** The channels the assistant may write to by itself, the ones that get everything first. */
   readonly writesByItselfTo?: (() => readonly string[]) | undefined;
   readonly defaultRelayUrl?: (() => string | undefined) | undefined;
+  readonly nameOverRelay?: (() => string | undefined) | undefined;
   readonly isRelayedCaller?: (() => boolean) | undefined;
   readonly getRelayReachabilitySnapshot?: (() => import('@goodvibes/mod-remote-access').RelayReachabilitySnapshot | null | undefined) | undefined;
   readonly onRelayCodeRevoked?: ((event: { readonly codeId?: string | undefined; readonly deviceId?: string | undefined }) => void) | undefined;
@@ -503,6 +506,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly onPowerBeforeSleep?: ((event: PowerSleepEdgeEvent) => void | Promise<void>) | undefined;
   readonly onPowerWake?: ((event: PowerSleepEdgeEvent) => void | Promise<void>) | undefined;
   readonly powerManagerOptions?: PowerManagerOptions | undefined;
+  readonly isRemoteAccessOn?: (() => Promise<boolean>) | undefined;
   readonly readSetting?: ((key: string) => unknown) | undefined;
   readonly writeSetting?: ((key: string, value: unknown) => void) | undefined;
   /** Takes back what was chosen, wherever it counts, because it is gone. `isElsewhere`: it was removed on another machine. */
@@ -809,19 +813,12 @@ export function createDefaultOptInCatalog(deps: {
     // Intelligence, Browser & Automation
     entry('mod-memory', async () => {
       const modMem = await import('@goodvibes/mod-memory');
-      if (deps.optInRuntimes) {
-        deps.optInRuntimes.memory = {
-          exportReplicableMemories: modMem.exportReplicableMemories,
-          ingestReplicatedMemory: modMem.ingestReplicatedMemory,
-          ingestReplicatedTombstone: modMem.ingestReplicatedTombstone,
+      if (deps.optInRuntimes && !deps.optInRuntimes.knowledge) {
+        const modKnow = await import('@goodvibes/mod-knowledge');
+        deps.optInRuntimes.knowledge = {
+          TurnInjectionHistory: modKnow.TurnInjectionHistory,
+          buildTurnKnowledgeInjection: modKnow.buildTurnKnowledgeInjection,
         };
-        if (!deps.optInRuntimes.knowledge) {
-          const modKnow = await import('@goodvibes/mod-knowledge');
-          deps.optInRuntimes.knowledge = {
-            TurnInjectionHistory: modKnow.TurnInjectionHistory,
-            buildTurnKnowledgeInjection: modKnow.buildTurnKnowledgeInjection,
-          };
-        }
       }
       return modMem.createMemoryModule(deps.db, {
         judgmentPort: deps.judgmentPort,
@@ -830,6 +827,7 @@ export function createDefaultOptInCatalog(deps: {
         isNonOwnerSession: deps.isNonOwnerSession,
         getSessionProjectId: deps.getSessionProjectId,
         onUntrustedRead: recordUntrustedModuleRead,
+        onFound: deps.onFound,
         ...(deps.getEmbeddingProvider ? { embeddingProvider: deps.getEmbeddingProvider() } : {}),
         getExtraSecrets: deps.getExtraSecrets,
         onReady: deps.onMemoryReady,
@@ -853,6 +851,7 @@ export function createDefaultOptInCatalog(deps: {
         getSessionProjectId: deps.getSessionProjectId,
         getCallerPrincipal: deps.getCallerPrincipal,
         onUntrustedRead: recordUntrustedModuleRead,
+        onFound: deps.onFound,
         ...(deps.getEmbeddingProvider ? { embeddingProvider: deps.getEmbeddingProvider() } : {}),
         onReady: (store) => {
           deps.onKnowledgeReady?.(store);
@@ -1138,7 +1137,6 @@ export function createDefaultOptInCatalog(deps: {
       };
       const { dataDir } = deps;
       const skillOpts = {
-        isKeySaved: hasVaultKey,
         isNonOwnerSession: deps.isNonOwnerSession,
         isSessionExposed: holdsOutsideText,
         isSessionTainted: (sid: string) => holdsOutsideText(sid) || Boolean(deps.taintLedger?.hasSources(sid)),
@@ -1637,10 +1635,7 @@ export function createDefaultOptInCatalog(deps: {
               { message: 'Provide bearerToken or set clear: true' },
             ),
             handler: async (p) => {
-              const caller = deps.getCallerPrincipal?.();
-              if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
-                throw notAllowed(MAY_ONLY.shortTime);
-              }
+              if (deps.getCallerPrincipal?.()?.credentialExpiresAt !== undefined) throw notAllowed(MAY_ONLY.shortTime);
               if (!deps.secretPort) {
                 throw new Error('Encrypted secrets store is unavailable');
               }
@@ -1679,7 +1674,6 @@ export function createDefaultOptInCatalog(deps: {
           ClusterJobLeaseManager: modCluster.ClusterJobLeaseManager,
           computeEffectiveSessionPermissionMode: modCluster.computeEffectiveSessionPermissionMode,
           getWorkerAuthToken: modCluster.getWorkerAuthToken,
-          MemoryReplicationBridge: modCluster.MemoryReplicationBridge,
           sendMeshExecutionFrame: modCluster.sendMeshExecutionFrame,
           SessionReplicationManager: modCluster.SessionReplicationManager,
           settingsInParts: modCluster.settingsInParts,
@@ -1764,6 +1758,7 @@ export function createDefaultOptInCatalog(deps: {
         {
           secretStore: deps.secretPort,
           defaultRelayUrl: deps.defaultRelayUrl,
+          nameOverRelay: deps.nameOverRelay,
           isRelayedCaller: deps.isRelayedCaller,
           getExtraSecrets: deps.getExtraSecrets,
           getRelayReachabilitySnapshot: deps.getRelayReachabilitySnapshot,
@@ -1784,7 +1779,7 @@ export function createDefaultOptInCatalog(deps: {
           await inner.setup({
             ...ctx,
             registerRpc: (reg) => {
-              if (reg.method === 'remote.redeemPairingCode' || reg.method === 'pairing.handoff.complete') {
+              if (reg.method === 'remote.redeemPairingCode') {
                 ctx.registerRpc({
                   ...reg,
                   handler: async (input, call) => {
@@ -1973,6 +1968,7 @@ export function createDefaultOptInCatalog(deps: {
       const { createPowerModule } = await import('@goodvibes/mod-power');
       return createPowerModule(undefined, deps.onPowerReady, {
         managerOptions: {
+          isRemoteAccessOn: deps.isRemoteAccessOn,
           ...(deps.powerManagerOptions ?? {}),
           ...(deps.readSetting ? { readConfig: (key) => deps.readSetting!(key) } : {}),
           ...(deps.writeSetting ? { writeConfig: (key, value) => deps.writeSetting!(key, value) } : {}),

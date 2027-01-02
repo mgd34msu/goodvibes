@@ -15,14 +15,15 @@ import { defineModule, fileSizeText, firstChars, type GoodVibesModule, ledFromCh
 import { LONGEST_SKILL_BYTES, textsInHead } from '@goodvibes/contracts/front-matter';
 import { SKILLS_CHANGE_TAG, SKILLS_HEADING } from '@goodvibes/contracts/message-notes';
 import { runSchemaMigrations, runStatements } from '@goodvibes/kernel';
-import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
+import { FORGET_SKILL_TEXTS_SQL, MOD_SKILLS_MIGRATIONS } from './migrations.ts';
+import { formerSkillIdOf, skillIdOf } from './skill-id.ts';
+import { missingNeeds, needsProblem, type MissingNeeds } from './skill-needs.ts';
 import { MOD_SKILLS_OWNED_TABLES, publishSkillsCatalogEvent } from './events.ts';
 import { readSkillFile, readSkillText, type CopiedFolder } from './skill-files.ts';
 import { projectOfSkillsFolder } from './skill-project.ts';
 import { isStillThere, NoSkillError, skillFileOf, whyLeftOut, type LeftOutSkill } from './skipped-skills.ts';
 import { wireSkillAutoCurator } from './auto-curator.ts';
 export * from './auto-curator.ts';
-import { classifyCredentialScope } from '@goodvibes/policy';
 import {
   assertSafeWorkspaceDir,
   assertWithinWorkspace,
@@ -70,11 +71,9 @@ export interface DiscoveredSkill {
   readonly sourceTier?: 'workspace' | 'user' | 'builtin' | 'db' | undefined;
 }
 
-export interface SkillReadinessReport {
+export interface SkillReadinessReport extends MissingNeeds {
   readonly id: string;
   readonly ready: boolean;
-  readonly missingEnv: readonly string[];
-  readonly missingCommands: readonly string[];
   readonly blockedReason?: string | undefined;
 }
 
@@ -163,10 +162,17 @@ export interface SkillLedgerEntry {
   readonly createdAt: number;
 }
 
+/** A change in the history of one skill. */
+export interface SkillHistoryEntry extends SkillLedgerEntry {
+  /** What going back to before it does to the skill there is now. Missing where that can't be done. */
+  readonly goingBack?: 'restores' | 'deletes' | undefined;
+}
+
 export interface SkillRollbackResult {
   readonly rolledBackEntryId: string;
-  readonly preRollbackEntry: SkillLedgerEntry;
-  readonly rollbackEntry: SkillLedgerEntry;
+  /** Missing with the next one when there was no skill before that change. Then it is deleted for good, with its history. */
+  readonly preRollbackEntry?: SkillLedgerEntry | undefined;
+  readonly rollbackEntry?: SkillLedgerEntry | undefined;
   readonly skill: DiscoveredSkill | null;
   readonly restoredSha256: string | null;
 }
@@ -646,10 +652,8 @@ function sha256Hex(content: string): string {
 }
 
 /**
- * Content-addressed audit & rollback ledger for skills.
- * Stores SHA-256 deduplicated blobs (`mod_skill_blobs`) and an append-only audit log
- * (`mod_skill_ledger`) in SQLite (with an in-memory fallback when no DB is attached)
- * plus fail-closed integrity checks and JSONL export.
+ * The changes of the skills (`mod_skill_ledger`) and their texts, each stored once under its hash (`mod_skill_blobs`).
+ * Without a database they are kept in memory.
  */
 export class SkillLedger {
   private readonly db?: Database | undefined;
@@ -920,6 +924,41 @@ export class SkillLedger {
       : (skillId ? this.memEntries.filter((e) => e.skillId === skillId) : [...this.memEntries]);
     return entries.map((e) => JSON.stringify(e)).join('\n');
   }
+
+  /** Gives the entries of a skill another ID. */
+  rename({ id, path }: Pick<DiscoveredSkill, 'id' | 'path'>, newId: string, newPath: string): void {
+    this.db?.query('UPDATE mod_skill_ledger SET skill_id = ?, source_path = ? WHERE skill_id = ? AND source_path = ?').run(newId, newPath, id, path);
+    this.memEntries.forEach((entry, at) => {
+      if (entry.skillId === id && entry.sourcePath === path) this.memEntries[at] = { ...entry, skillId: newId, sourcePath: newPath };
+    });
+  }
+
+  /** Deletes these entries for good, and their texts. */
+  forget(entries: readonly SkillLedgerEntry[]): void {
+    const gone = new Set(entries.map(({ entryId }) => entryId));
+    if (!this.db) {
+      this.memEntries.splice(0, this.memEntries.length, ...this.memEntries.filter(({ entryId }) => !gone.has(entryId)));
+      this.forgetTexts();
+      return;
+    }
+    const { db } = this;
+    db.transaction(() => {
+      db.query('DELETE FROM mod_skill_ledger WHERE entry_id IN (SELECT value FROM json_each(?))').run(JSON.stringify([...gone]));
+      this.forgetTexts();
+    })();
+  }
+
+  /** Deletes the texts that no entry needs. Of a skill file only those before and after its last change are kept. */
+  forgetTexts(): void {
+    if (this.db) {
+      this.db.exec(FORGET_SKILL_TEXTS_SQL);
+      return;
+    }
+    const lastOfFile = new Map(this.memEntries.filter(({ sourceTier }) => sourceTier && sourceTier !== 'db').map((entry) => [`${entry.skillId}\n${entry.sourcePath}`, entry]));
+    const needed = new Set([...this.memEntries.filter(({ sourceTier }) => !sourceTier || sourceTier === 'db'), ...lastOfFile.values()]
+      .flatMap(({ prevSha256, nextSha256 }) => [prevSha256, nextSha256]));
+    for (const sha256 of [...this.memBlobs.keys()]) if (!needed.has(sha256)) this.memBlobs.delete(sha256);
+  }
 }
 
 function stripMatchedQuotes(val: string): string {
@@ -1000,42 +1039,6 @@ export function parseSkillFrontmatter(rawContent: string): {
   };
 }
 
-const SAFE_SKILL_COMMAND_RE = /^[a-zA-Z0-9._-]+$/;
-
-const SKILL_SECRET_ENV_KEY_RE =
-  /(?:^|_)(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASS|CREDENTIAL|CREDS|AUTH|COOKIE|SESSION|PRIVATE|CERT|PEM|DSN|WEBHOOK|APIKEY)(?:$|_)/i;
-
-const BLOCKED_SKILL_ENV_KEYS = new Set([
-  'DATABASE_URL',
-  'REDIS_URL',
-  'MONGO_URI',
-  'MONGODB_URI',
-  'CONNECTION_STRING',
-  'POSTGRES_URL',
-  'MYSQL_URL',
-]);
-
-/**
- * Strict allowlist for `skills.readiness` secret/env checks:
- * Prevents probing existence of internal encrypted vault keys (`payments.card.*`, `email.account.*`,
- * `calendar.account.*`, `mcp.*`, `GOODVIBES_*`, `OTEL_*`), secret-patterned env/vault keys
- * (`STRIPE_SECRET_KEY`, `DATABASE_URL`, `NPM_TOKEN`, `JWT_SECRET`, `CUSTOM_API_KEY`, etc.),
- * and ALL `daemon-needed` credentials registered in `@goodvibes/policy`.
- */
-export function isAllowedSkillEnvKey(rawKey: string): boolean {
-  const trimmed = rawKey.trim();
-  if (!/^[A-Z][A-Z0-9_]{1,63}$/.test(trimmed)) return false;
-  if (trimmed.startsWith('GOODVIBES_') || trimmed.startsWith('OTEL_')) return false;
-  if (BLOCKED_SKILL_ENV_KEYS.has(trimmed) || SKILL_SECRET_ENV_KEY_RE.test(trimmed)) return false;
-  if (
-    classifyCredentialScope(trimmed)?.scope === 'daemon-needed'
-    || classifyCredentialScope(trimmed.toLowerCase())?.scope === 'daemon-needed'
-  ) {
-    return false;
-  }
-  return true;
-}
-
 function checkBundleSourceUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   let parsed: URL;
@@ -1051,11 +1054,6 @@ function checkBundleSourceUrl(rawUrl: string): string {
     throw new Error('The address the skills came from has a name or a password in it. Leave it out.');
   }
   return parsed.href;
-}
-
-function sanitizeSkillId(raw: string, fallback: string): string {
-  const clean = raw.trim().replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^-+|-+$/g, '');
-  return clean.length > 0 ? clean : fallback.trim().replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^-+|-+$/g, '');
 }
 
 function normalizeSkillDirPath(p: string): string {
@@ -1295,11 +1293,14 @@ export class SkillRegistry {
   /** The folders of skills that came with a plugin, by their ID. They are told at every start. */
   private readonly pluginFolders = new Map<string, string>();
   /** The skills that plugins bring along, by ID: the plugin, and how it brings them. */
-  private readonly broughtAlong = new Map<string, { readonly plugin: string; readonly enabled: boolean; readonly reviewState: SkillReviewState }>();
+  private readonly broughtAlong = new Map<string, {
+    readonly plugin: string; readonly enabled: boolean; readonly reviewState: SkillReviewState;
+    /** Of its text. */
+    readonly sha256: string;
+  }>();
   private readonly trustedUserDataDirs = new Set<string>();
   private readonly preCheckerWorkspaceSkills = new Set<string>();
   private readonly db?: Database | undefined;
-  private readonly isKeySaved?: ((key: string) => boolean) | undefined;
   private isWorkspaceTrusted?: ((rootPath: string) => boolean) | undefined;
   private readonly getProjectRoots: () => readonly string[];
   readonly ledger: SkillLedger;
@@ -1310,8 +1311,6 @@ export class SkillRegistry {
   constructor(
     db?: Database,
     options?: {
-      /** Whether a value is saved under a name. */
-      readonly isKeySaved?: ((key: string) => boolean) | undefined;
       readonly dataDir?: string | undefined;
       readonly isWorkspaceTrusted?: ((rootPath: string) => boolean) | undefined;
       readonly getProjectRoots?: (() => readonly string[]) | undefined;
@@ -1319,7 +1318,6 @@ export class SkillRegistry {
   ) {
     this.db = db;
     this.getProjectRoots = options?.getProjectRoots ?? (() => []);
-    this.isKeySaved = options?.isKeySaved;
     this.isWorkspaceTrusted = options?.isWorkspaceTrusted;
     this.registerTrustedUserDataDir(options?.dataDir);
     this.ledger = new SkillLedger(db);
@@ -1648,6 +1646,13 @@ export class SkillRegistry {
     if (canonicalRoot === undefined) return [];
     const followsLinks = sourceTier === 'user' && this.isTrustedUserSkillsRoot(folder, canonicalRoot);
     const found: DiscoveredSkill[] = [];
+    const skillsAt = new Map<string, DiscoveredSkill[]>();
+    for (const skill of this.skills.values()) {
+      if (skill.rootDir !== canonicalRoot || skill.project !== project) continue;
+      const others = skillsAt.get(skill.path);
+      if (others) others.push(skill);
+      else skillsAt.set(skill.path, [skill]);
+    }
     for (const entry of readdirSync(canonicalRoot).sort()) {
       const leaveOut = (why: string, path = join(folder, entry)): void => { leftOut.push({ path, why }); };
       let safePath: string;
@@ -1673,11 +1678,12 @@ export class SkillRegistry {
         leaveOut(whyLeftOut(err));
         continue;
       }
-      const id = sanitizeSkillId(fm.name ?? fallbackName, fallbackName);
+      const id = skillIdOf(fm.name ?? '') || skillIdOf(fallbackName);
       if (!id) {
-        leaveOut('Its name has neither a letter from A to Z nor a digit.');
+        leaveOut('Its name has neither a letter nor a digit.');
         continue;
       }
+      for (const former of skillsAt.get(safePath) ?? []) if (former.id !== id) this.takeNewId(former, id);
       // Higher-precedence roots win within a multi-root discovery pass while allowing subsequent refreshes and re-discovery after delete
       const key = skillKey(id, project);
       const existing = this.skills.get(key);
@@ -1793,19 +1799,42 @@ export class SkillRegistry {
         JSON.stringify(skill.requiresEnv),
         JSON.stringify(skill.requiresCommands),
       );
-      if (!existing || bodyChanged) {
-        this.ledger.record({
-          skillId: id,
-          action: 'discover',
-          prevContent: existing ? (prevBody ?? null) : null,
-          nextContent: raw,
-          sourceTier,
-          sourcePath: safePath,
-        });
-      }
+      if (!existing || bodyChanged) this.noteFile(skill, existing ? prevBody : undefined, raw);
       if (!existing || bodyChanged || existing.reviewState !== skill.reviewState) this.onListChanged?.();
     }
     return found;
+  }
+
+  /** The skill has another name now. It stays as the user has set it, with its history, unless there is one with that ID already. */
+  private takeNewId(former: DiscoveredSkill, id: string): void {
+    const project = former.project ?? '';
+    const formerKey = skillKey(former.id, former.project);
+    const key = skillKey(id, former.project);
+    const other = this.skills.get(key);
+    const isTaken = other !== undefined && hasItsFile(other);
+    const path = former.sourceTier === 'db' ? `db://mod_skills/${id}` : former.path;
+    if (!isTaken || other.path === former.path) this.ledger.rename(former, id, path);
+    if (isTaken) {
+      this.db?.query('DELETE FROM mod_skills WHERE project = ? AND id = ?').run(project, former.id);
+    } else {
+      this.db?.query('DELETE FROM mod_skills WHERE project = ? AND id = ?').run(project, id);
+      this.db?.query('UPDATE mod_skills SET id = ?, source_path = ? WHERE project = ? AND id = ?').run(id, path, project, former.id);
+      this.skills.set(key, { ...former, id, path });
+      const body = this.diskBodies.get(formerKey);
+      if (body === undefined) this.diskBodies.delete(key);
+      else this.diskBodies.set(key, body);
+      if (this.preCheckerWorkspaceSkills.has(formerKey)) this.preCheckerWorkspaceSkills.add(key);
+    }
+    this.skills.delete(formerKey);
+    this.diskBodies.delete(formerKey);
+    this.preCheckerWorkspaceSkills.delete(formerKey);
+    this.onListChanged?.();
+  }
+
+  /** Puts into the history that the file of a skill is there, or that its text is another one than before. */
+  private noteFile({ id, sourceTier, path }: DiscoveredSkill, before: string | undefined, now: string): void {
+    this.ledger.record({ skillId: id, action: 'discover', prevContent: before ?? null, nextContent: now, sourceTier, sourcePath: path });
+    if (before !== undefined) this.ledger.forgetTexts();
   }
 
   /**
@@ -1881,29 +1910,52 @@ export class SkillRegistry {
     readonly project?: string | undefined;
     readonly limit?: number | undefined;
     readonly offset?: number | undefined;
-  }): { readonly entries: readonly SkillLedgerEntry[]; readonly total: number } {
+  }): { readonly entries: readonly SkillHistoryEntry[]; readonly total: number; readonly isFromPlugin?: boolean } {
     const { project, ...wanted } = opts ?? {};
     const id = wanted.skillId?.trim();
     if (project === undefined || !id) return { entries: this.ledger.list(wanted), total: this.ledger.count(id) };
     this.loadFromDb();
     const skill = this.find(id, project);
-    const wantedProject = skill ? skill.project ?? '' : project;
+    const entries = this.historyOf(id, skill ? skill.project ?? '' : project);
+    const { limit = 100, offset = 0 } = wanted;
+    return {
+      isFromPlugin: skill?.sourceTier === 'db' && this.broughtAlong.has(id),
+      entries: entries.slice(offset, offset + limit).map((entry) => {
+        const goingBack = skill && this.goingBackTo(entry, skill);
+        return goingBack ? { ...entry, goingBack } : entry;
+      }),
+      total: entries.length,
+    };
+  }
+
+  /** The changes of the skill that a project has under this ID, or of the one for every project, the newest first. */
+  private historyOf(id: string, project: string): readonly SkillLedgerEntry[] {
+    const projectOf = this.projectsOfEntries();
+    return this.ledger.list({ skillId: id, limit: -1 }).filter((entry) => projectOf(entry) === project);
+  }
+
+  /** Tells the project whose skill a change was made to; empty for a skill of every project. */
+  private projectsOfEntries(): (entry: SkillLedgerEntry) => string {
     const roots = this.getProjectRoots();
     const projectOfFile = new Map<string, string>();
-    const entries = this.ledger.list({ skillId: id, limit: -1 })
-      .filter(({ sourcePath, sourceTier }) => {
-        if (sourceTier !== 'workspace' || !sourcePath) return wantedProject === '';
-        let owner = projectOfFile.get(sourcePath);
-        if (owner === undefined) {
-          // `<skills>/<name>.md` or `<skills>/<name>/SKILL.md`
-          const folder = dirname(sourcePath);
-          owner = projectOfSkillsFolder(folder, roots) ?? projectOfSkillsFolder(dirname(folder), roots) ?? '';
-          projectOfFile.set(sourcePath, owner);
-        }
-        return owner === wantedProject;
-      });
-    const { limit = 100, offset = 0 } = wanted;
-    return { entries: entries.slice(offset, offset + limit), total: entries.length };
+    return ({ sourcePath, sourceTier }) => {
+      if (sourceTier !== 'workspace' || !sourcePath) return '';
+      let owner = projectOfFile.get(sourcePath);
+      if (owner === undefined) {
+        // `<skills>/<name>.md` or `<skills>/<name>/SKILL.md`
+        const folder = dirname(sourcePath);
+        owner = projectOfSkillsFolder(folder, roots) ?? projectOfSkillsFolder(dirname(folder), roots) ?? '';
+        projectOfFile.set(sourcePath, owner);
+      }
+      return owner;
+    };
+  }
+
+  private goingBackTo({ action, prevSha256 }: SkillLedgerEntry, skill: DiscoveredSkill): SkillHistoryEntry['goingBack'] {
+    // A file is changed back in the file, and with `pre-rollback` nothing had changed
+    if (skill.sourceTier !== 'db' || action === 'pre-rollback') return undefined;
+    if (prevSha256 === null) return 'deletes';
+    return this.ledger.hasBlob(prevSha256) ? 'restores' : undefined;
   }
 
   /** The project's own skill before the one for every project. Without a project, the only one there is. */
@@ -1937,7 +1989,8 @@ export class SkillRegistry {
    *   pre-existing owner-approved DB skills not present in `previouslyOwnedIds`.
    * - Deletes any previously owned DB skill ID that is no longer present in `desiredSkills`
    *   (preventing orphaned approved skills after removals while `mod-skills` was disabled).
-   * - Leaves a skill as the user wants it: switched off or on, rejected or approved, and deleted when they deleted it.
+   * - Leaves a skill as the user wants it: switched off or on, rejected or approved, deleted when they deleted it, and with
+   *   the earlier text they went back to until the plugin brings another one than it did then.
    */
   reconcileOwnedSkills(
     previouslyOwnedIds: ReadonlySet<string>,
@@ -1963,12 +2016,22 @@ export class SkillRegistry {
     const registeredSet = new Set<string>();
     const skippedIds: string[] = [];
     const deletedByUser = new Set<string>();
+    const ownedIds = new Set(previouslyOwnedIds);
 
     for (const input of desiredSkills) {
-      let fallbackId = sanitizeSkillId(input.name, input.name);
+      let fallbackId = skillIdOf(input.name);
       try {
         const fm = parseSkillFrontmatter(input.head ?? input.body);
-        fallbackId = sanitizeSkillId(fm.name ?? input.name, input.name);
+        fallbackId = skillIdOf(fm.name ?? '') || skillIdOf(input.name);
+        const formerId = formerSkillIdOf(fm.name ?? '') || formerSkillIdOf(input.name);
+        if (formerId !== fallbackId && !registeredSet.has(formerId)) {
+          this.db?.query('UPDATE OR IGNORE mod_skill_choices SET id = ? WHERE id = ? AND plugin = ?').run(fallbackId, formerId, plugin);
+          if (ownedIds.delete(formerId)) {
+            ownedIds.add(fallbackId);
+            const former = this.skills.get(formerId);
+            if (former?.sourceTier === 'db') this.takeNewId(former, fallbackId);
+          }
+        }
         const { enabled = true, reviewState = 'draft' } = input;
         const choice = this.choiceAbout(fallbackId);
         if (choice?.isDeleted) {
@@ -1976,11 +2039,23 @@ export class SkillRegistry {
           skippedIds.push(fallbackId);
           continue;
         }
-        const upserted = this.upsertSkillInternal({ ...input, enabled: choice?.enabled ?? enabled, reviewState: choice?.reviewState ?? reviewState }, {
-          ownedIds: previouslyOwnedIds,
+        const sha256 = sha256Hex(input.body);
+        const isNewText = choice?.earlier !== undefined && choice.earlier.insteadOf !== sha256;
+        // Going back made it a draft, and that was about the earlier text
+        const chosenState = isNewText && choice?.reviewState === 'draft' ? undefined : choice?.reviewState;
+        const upserted = this.upsertSkillInternal({
+          ...input,
+          ...(choice?.earlier && !isNewText ? { body: choice.earlier.body, head: input.head ?? input.body } : {}),
+          enabled: choice?.enabled ?? enabled,
+          reviewState: chosenState ?? reviewState,
+        }, {
+          ownedIds,
           skipUnchanged: true,
         });
-        this.broughtAlong.set(upserted.id, { plugin, enabled, reviewState });
+        this.broughtAlong.set(upserted.id, { plugin, enabled, reviewState, sha256 });
+        if (isNewText) {
+          this.db?.query('UPDATE mod_skill_choices SET earlier_body = NULL, instead_of = NULL, review_state = ? WHERE id = ?').run(chosenState ?? null, upserted.id);
+        }
         if (input.folder === undefined) this.pluginFolders.delete(upserted.id);
         else this.pluginFolders.set(upserted.id, input.folder);
         if (!registeredSet.has(upserted.id)) {
@@ -1993,7 +2068,7 @@ export class SkillRegistry {
     }
 
     const deletedIds: string[] = [];
-    for (const oldId of previouslyOwnedIds) {
+    for (const oldId of ownedIds) {
       // One with that name that is there again is the user's own.
       if (registeredSet.has(oldId) || deletedByUser.has(oldId)) continue;
       try {
@@ -2009,36 +2084,49 @@ export class SkillRegistry {
   }
 
   /** What the user has decided about a skill that a plugin brings along, where that differs from how the plugin brings it. */
-  private choiceAbout(id: string): { readonly enabled?: boolean; readonly reviewState?: SkillReviewState; readonly isDeleted: boolean } | undefined {
-    const row = this.db?.query<{ enabled: number | null; review_state: string | null; is_deleted: number }, [string]>(
-      'SELECT enabled, review_state, is_deleted FROM mod_skill_choices WHERE id = ?',
-    ).get(id);
+  private choiceAbout(id: string): {
+    readonly enabled?: boolean;
+    readonly reviewState?: SkillReviewState;
+    readonly isDeleted: boolean;
+    /** The text they went back to, and the hash of the plugin's text at that time. */
+    readonly earlier?: { readonly body: string; readonly insteadOf: string };
+  } | undefined {
+    const row = this.db?.query<{
+      enabled: number | null; review_state: string | null; is_deleted: number; earlier_body: string | null; instead_of: string | null;
+    }, [string]>('SELECT enabled, review_state, is_deleted, earlier_body, instead_of FROM mod_skill_choices WHERE id = ?').get(id);
     return row ? {
       ...(row.enabled === null ? {} : { enabled: row.enabled !== 0 }),
       ...(row.review_state === null ? {} : { reviewState: row.review_state as SkillReviewState }),
       isDeleted: row.is_deleted !== 0,
+      ...(row.earlier_body === null || row.instead_of === null ? {} : { earlier: { body: row.earlier_body, insteadOf: row.instead_of } }),
     } : undefined;
   }
 
-  /** The plugin brings its skills at every start, and then this counts again. */
-  private keepChoice({ id, enabled, reviewState }: DiscoveredSkill, isDeleted = false): void {
+  /** The plugin brings its skills at every start, and then this counts again. An earlier text stays until the skill is deleted. */
+  private keepChoice({ id, enabled, reviewState }: DiscoveredSkill, more: { readonly isDeleted?: boolean; readonly earlierBody?: string } = {}): void {
     const brought = this.broughtAlong.get(id);
     if (!brought) return;
+    const { isDeleted = false, earlierBody } = more;
     this.db?.query(`
-      INSERT INTO mod_skill_choices (id, plugin, enabled, review_state, is_deleted) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET plugin = excluded.plugin, enabled = excluded.enabled, review_state = excluded.review_state, is_deleted = excluded.is_deleted
+      INSERT INTO mod_skill_choices (id, plugin, enabled, review_state, is_deleted, earlier_body, instead_of) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        plugin = excluded.plugin, enabled = excluded.enabled, review_state = excluded.review_state, is_deleted = excluded.is_deleted,
+        earlier_body = CASE WHEN excluded.is_deleted THEN NULL ELSE COALESCE(excluded.earlier_body, earlier_body) END,
+        instead_of = CASE WHEN excluded.is_deleted THEN NULL ELSE COALESCE(excluded.instead_of, instead_of) END
     `).run(
       id, brought.plugin, enabled === brought.enabled ? null : Number(enabled), reviewState === brought.reviewState ? null : reviewState, Number(isDeleted),
+      earlierBody ?? null, earlierBody === undefined ? null : brought.sha256,
     );
     if (isDeleted) this.broughtAlong.delete(id);
   }
 
-  /** Deletes a skill for the user. One of a plugin stays deleted when the plugin is loaded again. */
+  /** Deletes a skill for the user, with its history. One of a plugin stays deleted when the plugin is loaded again. */
   deleteForUser(id: string, project?: string): boolean {
     this.loadFromDb();
     const skill = this.find(id, project);
     const deleted = this.deleteSkill(id, project);
-    if (deleted && skill?.sourceTier === 'db') this.keepChoice(skill, true);
+    if (deleted) this.ledger.forget(this.historyOf(id, skill?.project ?? ''));
+    if (deleted && skill?.sourceTier === 'db') this.keepChoice(skill, { isDeleted: true });
     return deleted;
   }
 
@@ -2065,10 +2153,15 @@ export class SkillRegistry {
     const wantedName = (fm.name ?? trimmedInputName).trim();
     if (!wantedName) throw new Error('Skill name cannot be empty or whitespace-only.');
     let rawName = wantedName;
-    for (let n = 2; input.isNew && this.skills.has(sanitizeSkillId(rawName, trimmedInputName)); n += 1) rawName = `${wantedName} ${n}`;
-    const id = sanitizeSkillId(rawName, trimmedInputName);
-    if (!id) throw new Error('Skill name must produce a non-empty identifier.');
-    const existing = this.skills.get(id);
+    const idOf = (name: string): string => skillIdOf(name) || skillIdOf(trimmedInputName);
+    const thereAs = (name: string): DiscoveredSkill | undefined => {
+      const skill = this.skills.get(idOf(name));
+      return skill && hasItsFile(skill) ? skill : undefined;
+    };
+    for (let n = 2; input.isNew && thereAs(rawName); n += 1) rawName = `${wantedName} ${n}`;
+    const id = idOf(rawName);
+    if (!id) throw new Error('The name of a skill needs at least one letter or digit.');
+    const existing = thereAs(rawName);
     if (existing) {
       if (existing.sourceTier !== 'db') {
         throw new SkillNotRewritableError(`Skill "${id}" is the file ${existing.path}. Change that file, or take another name.`);
@@ -2122,12 +2215,28 @@ export class SkillRegistry {
     ) {
       return this.stripInlineContent(existing);
     }
-    const prevBody = existing?.inlineContent ?? this.diskBodies.get(id) ?? null;
-    this.skills.set(id, skill);
+    const prevBody = existing?.inlineContent ?? null;
+    this.saveKept(skill, input.body);
+    this.ledger.record({
+      skillId: id,
+      action: existing ? 'update' : 'create',
+      prevContent: prevBody,
+      nextContent: input.body,
+      sourceTier: 'db',
+      sourcePath: skill.path,
+    });
+    this.onListChanged?.();
+    return this.stripInlineContent(skill);
+  }
+
+  /** Writes a skill that is kept in GoodVibes, in the place of one with its ID whose file is gone too. */
+  private saveKept(skill: DiscoveredSkill, body: string): void {
+    this.skills.set(skill.id, skill);
+    this.diskBodies.delete(skill.id);
     this.db?.query(
       `INSERT INTO mod_skills
        (id, name, description, body, source_path, root_dir, source_tier, updated_at, enabled, review_state, triggers_json, tags_json, requires_env_json, requires_cmds_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, NULL, 'db', ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(project, id) DO UPDATE SET
          name = excluded.name,
          description = excluded.description,
@@ -2143,31 +2252,19 @@ export class SkillRegistry {
          requires_env_json = excluded.requires_env_json,
          requires_cmds_json = excluded.requires_cmds_json`,
     ).run(
-      id,
-      name,
-      description,
-      input.body,
+      skill.id,
+      skill.name,
+      skill.description,
+      body,
       skill.path,
-      null,
-      'db',
       Date.now(),
-      enabled ? 1 : 0,
-      reviewState,
+      skill.enabled ? 1 : 0,
+      skill.reviewState,
       JSON.stringify(skill.triggers),
       JSON.stringify(skill.tags),
       JSON.stringify(skill.requiresEnv),
       JSON.stringify(skill.requiresCommands),
     );
-    this.ledger.record({
-      skillId: id,
-      action: existing ? 'update' : 'create',
-      prevContent: prevBody,
-      nextContent: input.body,
-      sourceTier: 'db',
-      sourcePath: skill.path,
-    });
-    this.onListChanged?.();
-    return this.stripInlineContent(skill);
   }
 
   setGovernance(
@@ -2224,10 +2321,8 @@ export class SkillRegistry {
   }
 
   /**
-   * Fail-closed rollback of a DB-backed skill to the prior content-addressed bytes of `entryId`.
-   * Validates entry existence, blob SHA-256 integrity, and secret-literal guards BEFORE mutating state,
-   * writes a `pre-rollback` safety entry capturing current live bytes, restores prior bytes in `'draft'`
-   * governance state (or removes the skill if rolling back a `'create'`), and logs a `rollback` entry.
+   * Gives a skill that is kept in GoodVibes the text from before a change, as a draft. Its text until then stays in the
+   * history. Where there was no skill before that change, it is deleted for good.
    */
   rollbackSkill(
     entryId: string,
@@ -2238,29 +2333,28 @@ export class SkillRegistry {
     if (!entry) {
       throw new Error(`Unknown skill ledger entry: ${entryId}`);
     }
-    const current = this.skills.get(entry.skillId);
-    if ((entry.sourceTier && entry.sourceTier !== 'db') || (current && current.sourceTier !== 'db')) {
+    const project = this.projectsOfEntries()(entry);
+    const there = this.find(entry.skillId, project);
+    if (project || (there && there.sourceTier !== 'db' && hasItsFile(there))) {
       throw new SkillNotRewritableError(
-        `Skill "${entry.skillId}" is a file${current?.path ? `, ${current.path}` : ''}. GoodVibes doesn't change it back; do that in the file.`,
+        `Skill "${entry.skillId}" is ${there ? `the file ${there.path}` : 'a file'}. GoodVibes doesn't change it back; do that in the file.`,
       );
     }
+    const current = there?.sourceTier === 'db' ? there : undefined;
 
-    let priorContent: string | null = null;
-    let restoredName = current?.name ?? entry.skillId;
-    let restoredDescription = current?.description ?? `Skill ${restoredName}`;
-    let restoredFm: ReturnType<typeof parseSkillFrontmatter> | null = null;
-
-    if (entry.prevSha256 !== null) {
-      priorContent = this.ledger.getBlob(entry.prevSha256);
-      if (priorContent === null) {
-        throw new Error(
-          `Cannot rollback skill "${entry.skillId}" (entry "${entry.entryId}"): prior blob ${entry.prevSha256} is missing.`,
-        );
-      }
-      restoredFm = parseSkillFrontmatter(priorContent);
-      restoredName = restoredFm.name ?? current?.name ?? entry.skillId;
-      restoredDescription = restoredFm.description ?? current?.description ?? `Skill ${restoredName}`;
+    if (entry.prevSha256 === null) {
+      if (!current) throw noSuchSkill(entry.skillId);
+      this.deleteForUser(entry.skillId, '');
+      return { rolledBackEntryId: entry.entryId, skill: null, restoredSha256: null };
     }
+
+    const priorContent = this.ledger.getBlob(entry.prevSha256);
+    if (priorContent === null) throw new Error(`The text that skill "${entry.skillId}" had before this change isn't stored any more.`);
+    const restoredFm = parseSkillFrontmatter(priorContent);
+    const name = restoredFm.name ?? current?.name ?? entry.skillId;
+    // The text of a plugin's skill is stored without the head of its file
+    const isFromPlugin = current !== undefined && this.broughtAlong.has(current.id);
+    const { triggers, tags, requiresEnv, requiresCommands } = isFromPlugin ? current : restoredFm;
 
     const currentContent = current?.inlineContent ?? null;
     const actor = opts?.actor?.trim() || 'admin';
@@ -2279,64 +2373,23 @@ export class SkillRegistry {
       rollbackOfEntryId: entry.entryId,
     });
 
-    let restoredSkill: DiscoveredSkill | null = null;
-    if (priorContent === null) {
-      this.skills.delete(entry.skillId);
-      this.diskBodies.delete(entry.skillId);
-      this.db?.query("DELETE FROM mod_skills WHERE project = '' AND id = ?").run(entry.skillId);
-    } else {
-      const skill: DiscoveredSkill = {
-        id: entry.skillId,
-        name: restoredName,
-        description: restoredDescription,
-        path: `db://mod_skills/${entry.skillId}`,
-        rootDir: '',
-        inlineContent: priorContent,
-        enabled: current?.enabled ?? true,
-        reviewState: 'draft',
-        triggers: restoredFm!.triggers,
-        tags: restoredFm!.tags,
-        requiresEnv: restoredFm!.requiresEnv,
-        requiresCommands: restoredFm!.requiresCommands,
-        sourceTier: 'db',
-      };
-      this.skills.set(entry.skillId, skill);
-      this.db?.query(
-        `INSERT INTO mod_skills
-         (id, name, description, body, source_path, root_dir, source_tier, updated_at, enabled, review_state, triggers_json, tags_json, requires_env_json, requires_cmds_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(project, id) DO UPDATE SET
-           name = excluded.name,
-           description = excluded.description,
-           body = excluded.body,
-           source_path = excluded.source_path,
-           root_dir = excluded.root_dir,
-           source_tier = excluded.source_tier,
-           updated_at = excluded.updated_at,
-           enabled = excluded.enabled,
-           review_state = excluded.review_state,
-           triggers_json = excluded.triggers_json,
-           tags_json = excluded.tags_json,
-           requires_env_json = excluded.requires_env_json,
-           requires_cmds_json = excluded.requires_cmds_json`,
-      ).run(
-        skill.id,
-        skill.name,
-        skill.description,
-        priorContent,
-        skill.path,
-        null,
-        'db',
-        Date.now(),
-        skill.enabled ? 1 : 0,
-        skill.reviewState,
-        JSON.stringify(skill.triggers),
-        JSON.stringify(skill.tags),
-        JSON.stringify(skill.requiresEnv),
-        JSON.stringify(skill.requiresCommands),
-      );
-      restoredSkill = this.stripInlineContent(skill);
-    }
+    const skill: DiscoveredSkill = {
+      id: entry.skillId,
+      name,
+      description: restoredFm.description ?? current?.description ?? `Skill ${name}`,
+      path: `db://mod_skills/${entry.skillId}`,
+      rootDir: '',
+      inlineContent: priorContent,
+      enabled: current?.enabled ?? true,
+      reviewState: 'draft',
+      triggers,
+      tags,
+      requiresEnv,
+      requiresCommands,
+      sourceTier: 'db',
+    };
+    this.saveKept(skill, priorContent);
+    this.keepChoice(skill, { earlierBody: priorContent });
 
     const rollbackEntry = this.ledger.record({
       skillId: entry.skillId,
@@ -2355,49 +2408,43 @@ export class SkillRegistry {
       rolledBackEntryId: entry.entryId,
       preRollbackEntry,
       rollbackEntry,
-      skill: restoredSkill,
+      skill: this.stripInlineContent(skill),
       restoredSha256: entry.prevSha256,
     };
   }
 
-  checkReadiness(
-    id: string,
-    env: Readonly<Record<string, string | undefined>> = process.env,
-    whichFn: (cmd: string) => string | null = (c) => Bun.which(c),
-    project?: string,
-  ): SkillReadinessReport {
+  /** Whether commands have here what a skill says it needs. For one that isn't used, nothing is looked for. */
+  checkReadiness(id: string, project?: string, env?: Readonly<Record<string, string | undefined>>): SkillReadinessReport {
     this.loadFromDb();
     const skill = this.find(id, project);
     if (!skill) throw noSuchSkill(id);
     if (!skill.enabled || skill.reviewState !== 'approved') {
-      return {
-        id: skill.id,
-        ready: false,
-        missingEnv: [],
-        missingCommands: [],
-        blockedReason: 'unapproved_or_disabled',
-      };
+      return { id: skill.id, ready: false, missingEnv: [], missingCommands: [], withheldEnv: [], blockedReason: 'unapproved_or_disabled' };
     }
-    const missingEnv = skill.requiresEnv.filter((k) => {
-      if (!isAllowedSkillEnvKey(k)) return true;
-      return !env[k]?.trim() && !this.isKeySaved?.(k);
-    });
-    const missingCommands = skill.requiresCommands.filter((c) => {
-      if (!SAFE_SKILL_COMMAND_RE.test(c) || c === '.' || c === '..') return true;
-      return !whichFn(c);
-    });
-    return {
-      id: skill.id,
-      ready: missingEnv.length === 0 && missingCommands.length === 0,
-      missingEnv,
-      missingCommands,
-    };
+    const missing = this.missingFor(skill, env);
+    return { id: skill.id, ready: needsProblem(missing) === undefined, ...missing };
+  }
+
+  /** What a skill needs and doesn't have here, in sentences. Undefined when it has everything or isn't used. */
+  needsProblemOf(skill: DiscoveredSkill): string | undefined {
+    return skill.enabled && skill.reviewState === 'approved' ? needsProblem(this.missingFor(skill)) : undefined;
+  }
+
+  private missingFor(skill: DiscoveredSkill, env?: Readonly<Record<string, string | undefined>>): MissingNeeds {
+    if (skill.requiresEnv.length === 0 && skill.requiresCommands.length === 0) return { missingEnv: [], missingCommands: [], withheldEnv: [] };
+    let folder: string | undefined;
+    try {
+      folder = this.folderOf(skill);
+    } catch {
+      // Reading the skill says what is wrong with its folder
+    }
+    return missingNeeds(skill, folder, env);
   }
 
   recordBundle(input: { readonly id?: string | undefined; readonly name: string; readonly sha256: string; readonly sourceUrl?: string | undefined }): SkillBundleRecord {
     const name = input.name.trim();
     const sourceUrl = input.sourceUrl !== undefined ? checkBundleSourceUrl(input.sourceUrl) : undefined;
-    const id = input.id?.trim() || `sbun_${sanitizeSkillId(name, 'bundle')}`;
+    const id = input.id?.trim() || `sbun_${skillIdOf(name) || 'bundle'}`;
     const installedAt = Date.now();
     this.db?.query(
       'INSERT OR REPLACE INTO mod_skill_bundles (id, name, sha256, source_url, installed_at) VALUES (?, ?, ?, ?, ?)',
@@ -2475,10 +2522,13 @@ export class SkillRegistry {
       throw new Error(`Skill "${id}" can't be used now. Its file is ${skill.path}. ${whyLeftOut(err)}`);
     }
     const key = skillKey(id, skill.project);
-    if (this.diskBodies.get(key) !== content) {
+    const before = this.diskBodies.get(key);
+    if (before !== content) {
       this.diskBodies.set(key, content);
       this.db?.query('UPDATE mod_skills SET body = ?, updated_at = ? WHERE project = ? AND id = ?')
         .run(content, Date.now(), skill.project ?? '', id);
+      this.noteFile(skill, before, content);
+      this.onListChanged?.();
     }
     return { skill: this.stripInlineContent(skill), content };
   }
@@ -2509,7 +2559,6 @@ export function createSkillsModule(
   registryOrDb?: SkillRegistry | Database,
   options?: {
     readonly db?: Database | undefined;
-    readonly isKeySaved?: ((key: string) => boolean) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
     readonly isSessionTainted?: ((sessionId: string) => boolean) | undefined;
@@ -2640,8 +2689,8 @@ export function createSkillsModule(
         }).optional(),
         handler: async (p) => ({
           skills: reg.list({ onlyEnabled: p?.onlyEnabled, project: projectFor(p?.project) }).map((skill) => {
-            const problem = triggerProblem(skill);
-            return problem === undefined ? skill : { ...skill, problem };
+            const problem = [triggerProblem(skill), reg.needsProblemOf(skill)].filter(Boolean).join(' ');
+            return problem ? { ...skill, problem } : skill;
           }),
           leftOut: reg.listLeftOut(projectFor(p?.project)),
         }),
@@ -2736,12 +2785,12 @@ export function createSkillsModule(
         riskClass: 'admin',
         description: 'Check whether a skill required environment variables and host commands are satisfied',
         inputSchema: z.object({ id: z.string().min(1), project: SkillProjectSchema }),
-        handler: async (p) => reg.checkReadiness(p.id, undefined, undefined, projectFor(p.project)),
+        handler: async (p) => reg.checkReadiness(p.id, projectFor(p.project)),
       });
       ctx.registerRpc({
         method: 'skills.delete',
         riskClass: 'admin',
-        description: 'Delete a DB-backed skill, or one whose file is gone, by ID',
+        description: 'Delete a DB-backed skill, or one whose file is gone, by ID, with its history',
         inputSchema: z.object({ id: z.string().min(1), project: SkillProjectSchema }),
         handler: async (p) => { const deleted = reg.deleteForUser(p.id, projectFor(p.project)); if (deleted) emitCatalog('delete'); return { deleted }; },
       });
@@ -2764,13 +2813,13 @@ export function createSkillsModule(
       ctx.registerRpc({
         method: 'skills.rollback',
         riskClass: 'admin',
-        description: 'Fail-closed rollback of a DB-backed skill to the prior content-addressed bytes of a ledger entry',
+        description: 'Gives a skill kept in GoodVibes the text from before a change, as a draft, or deletes it when it wasn\'t there before',
         inputSchema: z.object({
           entryId: z.string().min(1),
           actor: z.string().min(1).optional(),
           reason: z.string().max(500).optional(),
         }),
-        handler: async (p) => { const res = reg.rollbackSkill(p.entryId, { actor: p.actor, reason: p.reason }); emitCatalog('rollback'); return res; },
+        handler: async (p) => { const res = reg.rollbackSkill(p.entryId, { actor: p.actor, reason: p.reason }); emitCatalog(res.skill ? 'rollback' : 'delete'); return res; },
       });
       ctx.registerRpc({
         method: 'skills.bundles.record',
@@ -2837,9 +2886,10 @@ export function createSkillsModule(
             signal: toolCtx?.signal,
             forCommands: async () => (sessionId ? options?.folderForCommands?.(sessionId, skill.id, path, toolCtx?.signal) : undefined),
           };
-          return file === undefined
-            ? readSkillText(skill.name, content, folder, { from, maxBytes })
-            : readSkillFile(skill.name, file, folder, { from, maxBytes });
+          if (file !== undefined) return readSkillFile(skill.name, file, folder, { from, maxBytes });
+          const answer = await readSkillText(skill.name, content, folder, { from, maxBytes });
+          const problem = from === 0 ? reg.needsProblemOf(skill) : undefined;
+          return problem === undefined ? answer : { ...answer, output: `${answer.output}\n\n[${problem}]` };
         },
       });
     },

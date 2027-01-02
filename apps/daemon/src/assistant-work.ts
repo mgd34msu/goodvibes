@@ -3,7 +3,7 @@
  * in its chat, and what schedules, triggers and watchers have begun, which is something new for it to look at. Each is
  * noted while it works, so that no end is missed over a restart.
  */
-import { firstChars, lastChars, unrefTimer, type Happened, type MessageRecord, type SessionEvent, type SessionRecord } from '@goodvibes/contracts';
+import { firstChars, lastChars, unrefTimer, worksInCopy, type Happened, type MessageRecord, type SessionEvent, type SessionRecord } from '@goodvibes/contracts';
 import type { EventSink } from '@goodvibes/kernel';
 import type { Assistant, OutsideText } from '@goodvibes/mod-assistant';
 import { canBeStoredLater, NEXT_TRY_MS, StoreWhenPossible } from '@goodvibes/sandbox';
@@ -508,7 +508,7 @@ export class AssistantWork {
     assistant.happened(id, [
       `The agent "${title}" (session ${agentId}) ${isLost ? 'is out of reach' : `has ended${on}`}. ${how}`,
       ...items.map((item) => `It worked on the entry "${item.title}" [${item.id}] of your list.`),
-      ...(session?.branchName ? [`Its changes are on the branch ${session.branchName}${session.worktreePath ? ` in ${session.worktreePath}` : ''}${on}.`] : []),
+      ...(session && worksInCopy(session) ? [`What it has changed is in its copy of the project${on}. \`delegate_bring\` brings it into the project.`] : session?.branchName ? [`Its changes are on the branch ${session.branchName}${session.worktreePath ? ` in ${session.worktreePath}` : ''}${on}.`] : []),
       shown ? `Its answer:\n${shown}` : 'It wrote no answer.',
     ].join('\n'), { source: 'agent', id: agentId, title, text: `"${title}" ${short}` });
     return true;

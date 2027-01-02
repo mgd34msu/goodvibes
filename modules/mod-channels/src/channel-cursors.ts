@@ -52,24 +52,28 @@ export class HeardChannels {
     this.write(channelId, leftOut || stops ? { leftOut, stops } : undefined);
   }
 
-  /** The user has stopped the channel or started it again. Telegram keeps what is written there meanwhile, and gives it out then. */
-  turned(channelId: string, isStopped: boolean): void {
+  /**
+   * The user has stopped the channel, at the time `from`, or started it again. Telegram keeps what is written there
+   * meanwhile, and gives it out then.
+   */
+  turned(channelId: string, isStopped: boolean, from = Date.now()): void {
     const { stops = [] } = this.of(channelId);
     const last = stops.at(-1);
     const isOpen = last !== undefined && last.to === undefined;
     if (isStopped === isOpen) return;
     const now = Date.now();
     const kept = stops.filter(({ to }) => to === undefined || now - to < TELEGRAM_KEEPS_MS);
-    this.keep(channelId, { stops: isStopped ? [...kept, { from: now }] : kept.map((stop) => ({ to: now, ...stop })) });
+    this.keep(channelId, { stops: isStopped ? [...kept, { from }] : kept.map((stop) => ({ to: now, ...stop })) });
   }
 
   /**
-   * Whether a message of this second was written while the channel was stopped. `aheadMs`: how much later it is by the clock
-   * of Telegram than here. One of the very second of the stop or the start is taken.
+   * Whether a message of this second was written while the channel was stopped, which it isn't any more. What is asked for
+   * while it is stopped is wanted. `aheadMs`: how much later it is by the clock of Telegram than here. One of the very
+   * second of the stop or the start is taken.
    */
   wasStoppedAt(channelId: string, second: number, aheadMs: number): boolean {
     const secondOf = (at: number): number => Math.floor((at + aheadMs) / 1_000);
-    return this.of(channelId).stops?.some(({ from, to = Infinity }) => second > secondOf(from) && second < secondOf(to)) === true;
+    return this.of(channelId).stops?.some(({ from, to }) => to !== undefined && second > secondOf(from) && second < secondOf(to)) === true;
   }
 
   /** Counts a message that was written at this time among those that were left out. */

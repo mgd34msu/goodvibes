@@ -19,13 +19,9 @@ import {
   ed25519Sign,
   ed25519Verify,
   encodeCoseEd25519PublicKey,
-  evaluateOriginPosture,
   generateEd25519KeyPair,
   generateRelayIdentity,
   importEd25519PublicKey,
-  inspectGuidedHttps,
-  isLoopbackHostname,
-  isTailnetHostname,
   isValidEd25519Point,
   signRelayRegisterProof,
   wrapDispatchWithStepUp,
@@ -789,7 +785,7 @@ describe('mod-remote-access', () => {
     reg.stop();
   });
 
-  test('RelayReachabilityController start() & mintPairing() post-await staleness guards and throwing superseded socket.close', async () => {
+  test('RelayReachabilityController start() post-await staleness guard and throwing superseded socket.close', async () => {
     const secretStore = createMemorySecretStore();
     const identityStore = new RelayIdentityStore(secretStore);
     let enabled = true;
@@ -829,32 +825,6 @@ describe('mod-remote-access', () => {
     await expect(startP).resolves.toBeUndefined();
     expect(supersededCloseCalls).toBe(1);
     expect(ctrl.rendezvousId).toBeNull();
-
-    // mintPairing() returns null if disabled/disposed during await identityStore.getOrCreate()
-    let releaseId!: (id: Awaited<ReturnType<typeof generateRelayIdentity>>['identity']) => void;
-    const { identity } = await generateRelayIdentity();
-    const slowIdStore = {
-      getOrCreate: () => new Promise<typeof identity>((resolve) => { releaseId = resolve; }),
-      rotate: () => Promise.resolve(identity),
-      clearCache: () => {},
-    } as unknown as RelayIdentityStore;
-
-    let enabled2 = true;
-    const ctrl2 = new RelayReachabilityController({
-      config: () => ({ enabled: enabled2, url: 'ws://127.0.0.1:4900/ws' }),
-      featureFlagEnabled: () => enabled2,
-      allowLoopback: true,
-      identityStore: slowIdStore,
-      dispatchLocalRequest: async () => ({ status: 200, headers: {}, body: new Uint8Array(0) }),
-      openSocket: async () => createMemoryRelaySocketPair().left,
-    });
-    const mintP = ctrl2.mintPairing('code-123');
-    enabled2 = false;
-    releaseId(identity);
-    expect(await mintP).toBeNull();
-
-    ctrl2.dispose();
-    expect(await ctrl2.mintPairing('code-456')).toBeNull();
     ctrl.dispose();
   });
 
@@ -998,52 +968,7 @@ describe('mod-remote-access', () => {
     }
   });
 
-  test('inspectGuidedHttps redaction & port 1..65535 bounds', async () => {
-    const secretVal = 'ultra-secret-r9-marker-xyz';
-    const getExtraSecrets = () => [secretVal];
-
-    // 1. inspectGuidedHttps redacts tailscale fields, checklist, AND rejected runner error
-    const inspected = await inspectGuidedHttps({
-      port: 99999, // invalid > 65535 -> fallback to 4878
-      whichFn: () => `/opt/${secretVal}/tailscale`,
-      tailscaleRunner: {
-        runAsync: async () => ({
-          status: 0,
-          stdout: JSON.stringify({
-            BackendState: 'Running',
-            Self: { DNSName: `${secretVal}.tailnet.ts.net.`, TailscaleIPs: ['100.64.1.2'] },
-          }),
-          stderr: '',
-        }),
-      },
-      getExtraSecrets,
-    });
-    expect(inspected.port).toBe(4878);
-    const serialized = JSON.stringify(inspected);
-    expect(serialized).not.toContain(secretVal);
-
-    // Invalid ports all fall back to 4878
-    for (const badPort of [0, -1, 65536, 4878.5, Number.NaN, Number.POSITIVE_INFINITY]) {
-      const res = await inspectGuidedHttps({
-        port: badPort,
-        whichFn: () => null,
-        tailscaleRunner: { runAsync: async () => ({ status: 1, stdout: '', stderr: '' }) },
-      });
-      expect(res.port).toBe(4878);
-    }
-
-    // Rejected tailscale runner error is caught and redacted
-    const rejectedTs = await inspectGuidedHttps({
-      whichFn: (b) => (b === 'tailscale' ? '/usr/bin/tailscale' : null),
-      tailscaleRunner: {
-        runAsync: async () => { throw new Error(`boom with ${secretVal}`); },
-      },
-      getExtraSecrets,
-    });
-    expect(rejectedTs.tailscale.running).toBe(false);
-    expect(rejectedTs.tailscale.detail).not.toContain(secretVal);
-
-    // 2. relay.pairing.mint without a relay URL, and pairing.guidedHttps Zod port bounds
+  test('relay.pairing.mint without a relay URL fails closed', async () => {
     const db = new Database(':memory:');
     try {
       const rpcs = new Map<string, { readonly inputSchema: { parse: (v: unknown) => unknown }; readonly handler: (p: unknown) => Promise<unknown> }>();
@@ -1055,15 +980,10 @@ describe('mod-remote-access', () => {
         },
       } as unknown as Parameters<typeof mod.setup>[0]);
 
-      const guidedRpc = rpcs.get('pairing.guidedHttps')!;
-      expect(() => guidedRpc.inputSchema.parse({ port: 0, inspect: true })).toThrow();
-      expect(() => guidedRpc.inputSchema.parse({ port: 65536, inspect: true })).toThrow();
-      expect(() => guidedRpc.inputSchema.parse({ port: 65535, inspect: true })).not.toThrow();
-
       const offer = modSvc!.createPairingCode();
       const { device } = modSvc!.redeemPairingCode({ code: offer.code, deviceName: 'Laptop', principalId: 'p1' });
       const mintRpc = rpcs.get('relay.pairing.mint')!;
-      // Fails closed when neither relayUrl nor defaultRelayUrl is configured
+      // Neither relayUrl nor defaultRelayUrl is configured
       await expect(mintRpc.handler({
         deviceId: device.id,
         name: 'Missing Relay URL',
@@ -1074,95 +994,30 @@ describe('mod-remote-access', () => {
     }
   });
 
-  test('isTailnetHostname octets, 0:0:0:0:0:0:0:1 loopback, reachableFromPhone alignment, & throwing onDeviceRevoked isolation', () => {
-    // 1. isTailnetHostname validates all 4 octets 0..255
-    expect(isTailnetHostname('100.64.0.1')).toBe(true);
-    expect(isTailnetHostname('100.127.255.255')).toBe(true);
-    expect(isTailnetHostname('box.tailnet.ts.net')).toBe(true);
-    expect(isTailnetHostname('100.64.256.1')).toBe(false);
-    expect(isTailnetHostname('100.64.0.999')).toBe(false);
-    expect(isTailnetHostname('100.63.0.1')).toBe(false);
-    expect(isTailnetHostname('100.128.0.1')).toBe(false);
-
-    // 2. Expanded IPv6 loopback
-    expect(isLoopbackHostname('0:0:0:0:0:0:0:1')).toBe(true);
-    expect(isLoopbackHostname('[0:0:0:0:0:0:0:1]')).toBe(true);
-
-    // 3. reachableFromPhone aligns with reach.otherDevices
-    const lanDisabled = evaluateOriginPosture('http://192.168.1.50:4878', { servesOtherMachines: false });
-    expect(lanDisabled.reach?.otherDevices).toBe(false);
-    expect(lanDisabled.reachableFromPhone).toBe(false);
-
-    const lanEnabled = evaluateOriginPosture('http://192.168.1.50:4878', { servesOtherMachines: true });
-    expect(lanEnabled.reach?.otherDevices).toBe(true);
-    expect(lanEnabled.reachableFromPhone).toBe(true);
-
-    // 4. Throwing onDeviceRevoked in PairingAuthorityStore.applySnapshot does NOT abort remaining devices or invalidation listeners
-    const primaryDb = new Database(':memory:');
-    const replicaDb = new Database(':memory:');
+  test('an onDeviceRevoked that throws does not keep the devices it let in from being reported', () => {
+    const modDb = new Database(':memory:');
     try {
-      const primary = new RemoteAccessService(primaryDb, () => 1_000);
-      const replica = new RemoteAccessService(replicaDb, () => 1_000);
-
-      const c1 = primary.createPairingCode();
-      const { device: parent } = primary.redeemPairingCode({ code: c1.code, deviceName: 'Parent', principalId: 'p1' });
-      const c2 = primary.createPairingCode({ mintedBy: parent.id });
-      const { device: child } = primary.redeemPairingCode({ code: c2.code, deviceName: 'Child', principalId: 'p2' });
-      // Sync devices to replica first
-      replica.authority.applySnapshot(primary.authority.exportSnapshot());
-      // Create a pending code minted by parent on replica so pairingInvalidationListeners must fire
-      replica.createPairingCode({ mintedBy: parent.id });
-
-      // Revoke parent on primary (cascades to child)
-      primary.revokeDevice(parent.id);
-      const revokedSnap = primary.authority.exportSnapshot();
-
-      const seenHooks: string[] = [];
-      let invalidationEvents = 0;
-      replica.authority.onPairingCodesInvalidated(() => { invalidationEvents += 1; });
-
-      const syncRes = replica.authority.applySnapshot(revokedSnap, {
-        onDeviceRevoked: (devId) => {
-          seenHooks.push(devId);
-          throw new Error(`observer failed for ${devId}`);
+      const modSeen: string[] = [];
+      let modSvc: RemoteAccessService | null = null;
+      const mod = createRemoteAccessModule(
+        modDb,
+        undefined,
+        (s) => { modSvc = s; },
+        (devId) => {
+          modSeen.push(devId);
+          throw new Error(`module observer failed for ${devId}`);
         },
-      });
-      expect(syncRes.revocationsPropagated).toContain(parent.id);
-      expect(syncRes.revocationsPropagated).toContain(child.id);
-      expect(seenHooks).toHaveLength(2);
-      expect(invalidationEvents).toBe(1);
-
-      // 5. Throwing onDeviceRevoked in createRemoteAccessModule does NOT abort cascade callbacks
-      const modDb = new Database(':memory:');
-      try {
-        const modSeen: string[] = [];
-        let modSvc: RemoteAccessService | null = null;
-        const mod = createRemoteAccessModule(
-          modDb,
-          undefined,
-          (s) => { modSvc = s; },
-          (devId) => {
-            modSeen.push(devId);
-            throw new Error(`module observer failed for ${devId}`);
-          },
-        );
-        mod.setup({ registerRpc: () => {} } as unknown as Parameters<typeof mod.setup>[0]);
-        const mc1 = modSvc!.createPairingCode();
-        const { device: mp } = modSvc!.redeemPairingCode({ code: mc1.code, deviceName: 'P', principalId: 'p1' });
-        const mc2 = modSvc!.createPairingCode({ mintedBy: mp.id });
-        const { device: mc } = modSvc!.redeemPairingCode({ code: mc2.code, deviceName: 'C', principalId: 'p2' });
-        expect(() => modSvc!.revokeDevice(mp.id)).not.toThrow();
-        expect(modSeen).toEqual([mp.id, mc.id]);
-        mod.dispose?.();
-      } finally {
-        modDb.close();
-      }
-
-      primary.dispose();
-      replica.dispose();
+      );
+      mod.setup({ registerRpc: () => {} } as unknown as Parameters<typeof mod.setup>[0]);
+      const mc1 = modSvc!.createPairingCode();
+      const { device: mp } = modSvc!.redeemPairingCode({ code: mc1.code, deviceName: 'P', principalId: 'p1' });
+      const mc2 = modSvc!.createPairingCode({ mintedBy: mp.id });
+      const { device: mc } = modSvc!.redeemPairingCode({ code: mc2.code, deviceName: 'C', principalId: 'p2' });
+      expect(() => modSvc!.revokeDevice(mp.id)).not.toThrow();
+      expect(modSeen).toEqual([mp.id, mc.id]);
+      mod.dispose?.();
     } finally {
-      primaryDb.close();
-      replicaDb.close();
+      modDb.close();
     }
   });
 

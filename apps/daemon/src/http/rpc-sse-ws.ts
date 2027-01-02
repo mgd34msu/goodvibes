@@ -1280,7 +1280,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         && typeof (rawParams as Record<string, unknown>)['_stepUpAssertion'] === 'string'
           ? ((rawParams as Record<string, unknown>)['_stepUpAssertion'] as string)
           : undefined;
-      // Enforce single-session continuation scoping BEFORE WebAuthn step-up so out-of-scope calls
+      // Keep a connection for one session in it BEFORE WebAuthn step-up so out-of-scope calls
       // immediately fail closed with 403 Forbidden rather than prompting 428 Step-Up Required.
       const preStepUpScopeDenied = authorizePrincipalSessionScope(
         liveAuth.principal,

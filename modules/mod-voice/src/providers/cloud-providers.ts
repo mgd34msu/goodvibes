@@ -510,7 +510,7 @@ export async function synthesizeAzureSpeech(params: {
   const { text, onPiece } = params;
   const apiKey = assertResolvedCloudApiKey(params.apiKey, 'AZURE_SPEECH_KEY');
   const region = azureRegion(params.region);
-  const voice =params.voiceName?.trim() || 'en-US-JennyNeural';
+  const voice = params.voiceName?.trim() || 'en-US-JennyNeural';
   const langMatch = /^([a-z]{2,3}-[A-Za-z]{2,4})(?=-)/.exec(voice);
   const xmlLang = langMatch?.[1] ?? 'en-US';
   const ssml = `<speak version='1.0' xml:lang='${escapeXmlForSsml(xmlLang)}'><voice name='${escapeXmlForSsml(voice)}'>${escapeXmlForSsml(params.text)}</voice></speak>`;
@@ -540,7 +540,7 @@ export async function transcribeAzureSpeech(params: {
 }): Promise<{ readonly text: string }> {
   const apiKey = assertResolvedCloudApiKey(params.apiKey, 'AZURE_SPEECH_KEY');
   const region = azureRegion(params.region);
-  const lang =encodeURIComponent(params.language ?? 'en-US');
+  const lang = encodeURIComponent(params.language ?? 'en-US');
   const safeMimeType = sanitizeVoiceAudioMimeType(params.mimeType);
   const cleanB64 = validateStrictBase64Audio(params.audioBase64, 'Azure Speech STT');
   const { body, contentType } = forAzure(Buffer.from(cleanB64, 'base64'), safeMimeType);

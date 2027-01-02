@@ -10,6 +10,24 @@ export interface RestoreAnswer {
   readonly gone?: readonly string[] | undefined;
   /** Why only the files went back and not the chat, in a sentence without its period. */
   readonly onlyFiles?: string | undefined;
+  readonly removedMessages?: number | undefined;
+  /** Those the chat no longer shows either, which another of its branches goes through. */
+  readonly keptMessages?: number | undefined;
+}
+
+const inWords = (count: number): string => `${count} ${count === 1 ? 'message' : 'messages'}`;
+
+/** What is said once the files of a checkpoint are back, and the chat with them, in sentences without the last period. */
+export function describeWayBack(label: string, res: RestoreAnswer): string {
+  const { removedMessages = 0, keptMessages = 0 } = res;
+  const chat = [
+    ...(removedMessages > 0 ? [`${inWords(removedMessages)} from after it ${removedMessages === 1 ? 'is' : 'are'} gone`] : []),
+    ...(keptMessages > 0 ? [`${inWords(keptMessages)} from after it ${keptMessages === 1 ? 'is' : 'are'} only in another branch now`] : []),
+  ].join(', and ');
+  return [
+    `The files ${chat ? 'and the chat ' : ''}are as they were at “${label}”${chat ? `: ${chat}` : ''}`,
+    describeLeftAlone(res),
+  ].filter(Boolean).join('. ');
 }
 
 const named = (paths: readonly string[]): string =>

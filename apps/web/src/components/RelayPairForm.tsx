@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Radio } from 'lucide-react';
 import { typedSecret } from '@goodvibes/contracts';
 import {
@@ -7,10 +7,16 @@ import {
   WHICH_TOKEN_LASTS,
   type ParsedRelayPairingPayload,
 } from '@goodvibes/client-runtime';
+import { partIfThere } from '../lib/lazy-part.ts';
 import { savePushDeviceId } from '../lib/push-client.ts';
+import { relayScope } from '../lib/push-scope.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { AS_TYPED } from './FormField.tsx';
 import { SecretInput } from './SecretInput.tsx';
+
+/** Called ahead: it is needed most when the computer the page came from can't be reached. */
+export const loadSignIn = partIfThere(() => import('../lib/relay-code-sign-in.ts'));
+const lookFor = async (relayCode: string) => (relayCode.trim() ? (await loadSignIn())?.signInOfRelayCode(relayCode) : undefined);
 
 export type RelayAuthMode = 'pair' | 'token';
 
@@ -26,6 +32,8 @@ export function resolveInitialRelayAuthMode(input: {
 export interface RelayPairFormProps {
   readonly relayPayload: string;
   readonly onChangeRelayPayload: (value: string) => void;
+  /** Reads the relay code from its picture. */
+  readonly scan: ReactNode;
   readonly pairCode: string;
   readonly onChangePairCode: (value: string) => void;
   readonly deviceName: string;
@@ -43,13 +51,21 @@ export interface RelayPairFormProps {
 }
 
 /**
- * Connects over a relay: with a pairing code, which pairs this device and gives it a token of its own, or with a token it
- * has already.
+ * Connects over a relay: as what this browser is paired already, with a pairing code, which pairs this device and gives it a
+ * token of its own, or with a token that is entered.
  */
 export function RelayPairForm(props: RelayPairFormProps) {
   const [authMode, setAuthMode] = useState<RelayAuthMode>(() =>
     resolveInitialRelayAuthMode({ pairCode: props.pairCode, token: props.token }),
   );
+  const [found, setFound] = useState<Awaited<ReturnType<typeof lookFor>>>();
+  const { relayPayload } = props;
+  useEffect(() => {
+    let isOver = false;
+    void lookFor(relayPayload).then((now) => { if (!isOver) setFound(now); });
+    return () => { isOver = true; };
+  }, [relayPayload]);
+  const isPaired = authMode === 'pair' && found?.signIn !== undefined;
   const mountedRef = useRef(true);
   const localAttemptGenRef = useRef(0);
   const prevPairCodeRef = useRef(props.pairCode);
@@ -87,6 +103,19 @@ export function RelayPairForm(props: RelayPairFormProps) {
       return;
     }
 
+    if (isPaired) {
+      const isCurrent = startAttempt();
+      // It is gone again when the computer has refused it meanwhile
+      const now = await lookFor(raw);
+      if (!isCurrent()) return;
+      setFound(now);
+      if (!now?.signIn) return;
+      const { relay, token, deviceId } = now.signIn;
+      if (deviceId) savePushDeviceId(deviceId, relayScope(relay));
+      props.onStatus('Connecting over the relay…');
+      props.onConnectRelay(relay, token);
+      return;
+    }
     if (authMode === 'pair') {
       const cleanCode = props.pairCode.trim();
       if (!cleanCode) {
@@ -105,7 +134,7 @@ export function RelayPairForm(props: RelayPairFormProps) {
         });
         if (!isCurrent()) return;
         if (redeemed.deviceId.trim()) {
-          savePushDeviceId(redeemed.deviceId.trim(), redeemed.pairing.relayUrl);
+          savePushDeviceId(redeemed.deviceId.trim(), relayScope(redeemed.pairing));
         }
         props.onChangePairCode('');
         props.onStatus('This device is paired. Connecting over the relay…');
@@ -145,8 +174,9 @@ export function RelayPairForm(props: RelayPairFormProps) {
     }
   };
 
+  const hint = authMode === 'token' ? WHICH_TOKEN_LASTS : found?.said;
   const canSubmit = Boolean(props.relayPayload.trim())
-    && Boolean((authMode === 'pair' ? props.pairCode : props.token).trim())
+    && (isPaired || Boolean((authMode === 'pair' ? props.pairCode : props.token).trim()))
     && !props.busy;
 
   return (
@@ -163,6 +193,7 @@ export function RelayPairForm(props: RelayPairFormProps) {
           if (e.key === 'Enter') void handleSubmit();
         }}
       />
+      {props.scan}
       <div className="gv-segmented" role="group" aria-label="What this device signs in with">
         <button
           type="button"
@@ -183,7 +214,7 @@ export function RelayPairForm(props: RelayPairFormProps) {
           Access Token
         </button>
       </div>
-      {authMode === 'pair' ? (
+      {isPaired ? null : authMode === 'pair' ? (
         <>
           <input
             className="gv-input gv-mono"
@@ -228,9 +259,9 @@ export function RelayPairForm(props: RelayPairFormProps) {
         disabled={!canSubmit}
         onClick={() => void handleSubmit()}
       >
-        <Radio size={13} /> {authMode === 'pair' ? 'Pair and Connect' : 'Connect'}
+        <Radio size={13} /> {authMode === 'pair' && !isPaired ? 'Pair and Connect' : 'Connect'}
       </button>
-      {authMode === 'token' && <div className="gv-muted" style={{ flexBasis: '100%', fontSize: 11 }}>{WHICH_TOKEN_LASTS}</div>}
+      {hint && <div className="gv-muted" style={{ flexBasis: '100%', fontSize: 11 }}>{hint}</div>}
     </>
   );
 }

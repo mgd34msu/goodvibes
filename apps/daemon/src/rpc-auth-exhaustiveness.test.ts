@@ -174,9 +174,9 @@ describe('Exhaustive RPC Auth Policy Map & Fail-Closed authorizePrincipalRpc', (
       scopes: ['session:read', 'session:write'],
       peerCeiling: 'ask',
     };
-    const continuationDevice: AuthPrincipal = {
+    const scopedDevice: AuthPrincipal = {
       kind: 'device',
-      deviceId: 'dev-cont',
+      deviceId: 'dev-scoped',
       scopes: ['session:read', 'session:write'],
       sessionId: 'sess-1',
     };
@@ -207,13 +207,13 @@ describe('Exhaustive RPC Auth Policy Map & Fail-Closed authorizePrincipalRpc', (
     expect(peerDenied.ok).toBe(false);
     if (!peerDenied.ok) expect(peerDenied.code).toBe('FORBIDDEN_PEER_DENIED');
 
-    const contDenied = authorizePrincipalRpc(continuationDevice, 'plugins.listPanels');
-    expect(contDenied.ok).toBe(false);
-    if (!contDenied.ok) expect(contDenied.code).toBe('FORBIDDEN_SESSION_SCOPED');
+    const scopedDenied = authorizePrincipalRpc(scopedDevice, 'plugins.listPanels');
+    expect(scopedDenied.ok).toBe(false);
+    if (!scopedDenied.ok) expect(scopedDenied.code).toBe('FORBIDDEN_SESSION_SCOPED');
 
-    // Session-scoped continuation device CAN call session-required & session-filtered RPCs
-    expect(authorizePrincipalRpc(continuationDevice, 'session.detail')).toEqual({ ok: true });
-    expect(authorizePrincipalRpc(continuationDevice, 'shell.snapshot')).toEqual({ ok: true });
+    // Session-scoped device CAN call session-required & session-filtered RPCs
+    expect(authorizePrincipalRpc(scopedDevice, 'session.detail')).toEqual({ ok: true });
+    expect(authorizePrincipalRpc(scopedDevice, 'shell.snapshot')).toEqual({ ok: true });
 
     // Every `sessionScoped: 'required'` method in RPC_AUTH_POLICY_MAP must be accepted by
     // authorizePrincipalSessionScope for its own sessionId and rejected for a foreign sessionId
@@ -312,7 +312,7 @@ describe('Exhaustive RPC Auth Policy Map & Fail-Closed authorizePrincipalRpc', (
 });
 
 describe('plugins.listPanels scope symmetry, sanitization & gateway access', () => {
-  test('enforces live daemon scope matrix for plugins.listPanels, admin plugin RPCs, peer/continuation blocks, and gateway methods', async () => {
+  test('enforces live daemon scope matrix for plugins.listPanels, admin plugin RPCs, peer blocks, and gateway methods', async () => {
     const dir = makeTmp('gv-p2-w8-plugins-');
     const dataDir = join(dir, 'data');
     const homePathTitle = `Host Panel ${homedir()}/private-repo/secret.env`;
@@ -329,7 +329,7 @@ describe('plugins.listPanels scope symmetry, sanitization & gateway access', () 
     });
 
     try {
-      // Enable remote-access and peer-links so we can mint real paired, peer, and continuation tokens
+      // Enable remote-access and peer-links so we can mint real paired and peer tokens
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', {
         moduleId: 'mod-remote-access',
         enabled: true,
@@ -343,16 +343,13 @@ describe('plugins.listPanels scope symmetry, sanitization & gateway access', () 
       const reloadRes = await callRpc(daemon.url, daemon.token, 'plugins.reload', {});
       expect(reloadRes.ok).toBe(true);
 
-      const mintPairedDevice = async (
-        label: string,
-        scopes: readonly string[],
-      ): Promise<{ readonly token: string; readonly deviceId: string }> => {
+      const mintPairedDevice = async (label: string, scopes: readonly string[]): Promise<string> => {
         const codeRes = await callRpc<{ code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', {
           label,
           scopes: [...scopes],
         });
         expect(codeRes.ok).toBe(true);
-        const redeemRes = await callRpc<{ bearerToken: string; device: { id: string } }>(
+        const redeemRes = await callRpc<{ bearerToken: string }>(
           daemon.url,
           daemon.token,
           'remote.redeemPairingCode',
@@ -363,12 +360,12 @@ describe('plugins.listPanels scope symmetry, sanitization & gateway access', () 
           },
         );
         expect(redeemRes.ok).toBe(true);
-        return { token: redeemRes.result!.bearerToken, deviceId: redeemRes.result!.device.id };
+        return redeemRes.result!.bearerToken;
       };
 
-      const { token: readToken } = await mintPairedDevice('dev-read', ['session:read']);
-      const { token: writeToken, deviceId: writeDeviceId } = await mintPairedDevice('dev-write', ['session:read', 'session:write']);
-      const { token: adminToken } = await mintPairedDevice('dev-admin', ['admin']);
+      const readToken = await mintPairedDevice('dev-read', ['session:read']);
+      const writeToken = await mintPairedDevice('dev-write', ['session:read', 'session:write']);
+      const adminToken = await mintPairedDevice('dev-admin', ['admin']);
 
       // Mint a peer link token
       const peerRes = await callRpc<{ bearerToken: string }>(daemon.url, daemon.token, 'peers.createLink', {
@@ -379,27 +376,6 @@ describe('plugins.listPanels scope symmetry, sanitization & gateway access', () 
       });
       expect(peerRes.ok).toBe(true);
       const peerToken = peerRes.result!.bearerToken;
-
-      // Create a project + session so we can mint a session-scoped continuation token
-      const projRes = await callRpc<{ id: string }>(daemon.url, daemon.token, 'project.upsert', {
-        name: 'demo-proj',
-        path: dir,
-      });
-      expect(projRes.ok).toBe(true);
-      const sessRes = await callRpc<{ id: string }>(daemon.url, daemon.token, 'session.create', {
-        projectId: projRes.result!.id,
-        title: 'Scoped Session',
-      });
-      expect(sessRes.ok).toBe(true);
-      const contRes = await callRpc<{ continuationToken: string }>(daemon.url, daemon.token, 'pairing.continuation.mint', {
-        deviceId: writeDeviceId,
-        principalId: 'dev-write-id',
-        targetSurface: 'web',
-        sessionId: sessRes.result!.id,
-        scopes: ['session:read', 'session:write'],
-      });
-      expect(contRes.ok).toBe(true);
-      const continuationToken = contRes.result!.continuationToken;
 
       // 1. Paired session:read device CAN call plugins.listPanels and receives ONLY sanitized descriptors
       const listPanelsRes = await callRpc<{
@@ -451,12 +427,7 @@ describe('plugins.listPanels scope symmetry, sanitization & gateway access', () 
       expect(peerGw.ok).toBe(false);
       expect(peerGw.status).toBe(403);
 
-      // 5. Session-scoped continuation principal CANNOT call plugins.listPanels
-      const contPanels = await callRpc(daemon.url, continuationToken, 'plugins.listPanels', {});
-      expect(contPanels.ok).toBe(false);
-      expect(contPanels.status).toBe(403);
-
-      // 6. plugins.invokeGatewayMethod requires admin unless gateway declares access: 'authenticated' AND caller holds session:write
+      // 5. plugins.invokeGatewayMethod requires admin unless gateway declares access: 'authenticated' AND caller holds session:write
       const readGwAuth = await callRpc(daemon.url, readToken, 'plugins.invokeGatewayMethod', {
         method: 'p2w8-demo:authPing',
       });

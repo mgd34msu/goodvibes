@@ -25,17 +25,19 @@ interface IssueRowProps {
   readonly url: string | undefined;
   readonly readStatuses: (call: ProgramRpcCall) => Promise<readonly IssueStatusChoice[]>;
   readonly changeStatus: (call: ProgramRpcCall, choice: IssueStatusChoice, values: JiraFieldValues) => Promise<unknown>;
+  /** The choice with more to fill in, when the change was refused and that can be the reason. */
+  readonly withMore?: ((call: ProgramRpcCall, choice: IssueStatusChoice, refusal: unknown) => Promise<IssueStatusChoice | undefined>) | undefined;
   readonly onChanged: (status: string) => void;
   readonly onNotify: Notify;
 }
 
-const NOTHING_ADDED: readonly string[] = [];
-
-function NewStatus({ client, hostId, name, readStatuses, changeStatus, onChanged, onNotify }: IssueRowProps) {
+function NewStatus({ client, hostId, name, readStatuses, changeStatus, withMore, onChanged, onNotify }: IssueRowProps) {
   const form = `status ${name}`;
   const [choices, setChoices] = useState<readonly IssueStatusChoice[]>();
   /** The one that something has to be filled in for. */
   const [begun, setBegun] = useState<IssueStatusChoice>();
+  /** The IDs of the fields the person took into the form. */
+  const [added, setAdded] = useState<readonly string[]>([]);
   const [values, type] = useKeptForm(hostId, form);
   const [isSending, send] = useSending(`${hostId}:${form}`, onNotify);
   const { readings, load } = useReadings(client);
@@ -50,8 +52,16 @@ function NewStatus({ client, hostId, name, readStatuses, changeStatus, onChanged
   const change = (choice: IssueStatusChoice): void => {
     if (!client) return;
     const isOut = takenOut(values);
+    const call: ProgramRpcCall = (method, params) => client.call(method, params);
     void send(async () => {
-      await changeStatus((method, params) => client.call(method, params), choice, values);
+      await changeStatus(call, choice, values).catch(async (err: unknown) => {
+        const whole = await withMore?.(call, choice, err);
+        if (whole) {
+          setChoices((all) => all?.map((one) => (one.id === whole.id ? whole : one)));
+          setBegun(whole);
+        }
+        throw err;
+      });
       if (choice.fields.length > 0) type(isOut);
       onChanged(choice.status);
       return `The status of ${name} is now ${choice.status}`;
@@ -89,7 +99,14 @@ function NewStatus({ client, hostId, name, readStatuses, changeStatus, onChanged
             change(begun);
           }}
         >
-          <JiraFields fields={begun.fields} values={values} added={NOTHING_ADDED} onValue={(id, value) => type(() => ({ [id]: value }))} onAdd={() => {}} />
+          <JiraFields
+            fields={begun.fields}
+            isForStatus
+            values={values}
+            added={added}
+            onValue={(id, value) => type(() => ({ [id]: value }))}
+            onAdd={(id) => setAdded((ids) => [...ids, id])}
+          />
           <button type="submit" className="gv-btn gv-btn-accent" style={{ alignSelf: 'flex-start' }} disabled={!client || isSending || jiraFieldsMissing(begun.fields, values).length > 0}>
             {isSending ? 'Changing…' : `Change to ${begun.status}`}
           </button>

@@ -628,8 +628,6 @@ self.addEventListener('push', (event) => {
     data.kind === 'phone.command' ||
     data.event === 'phone.command' ||
     data.type === 'phone.command' ||
-    data.kind === 'node.dispatch' ||
-    data.event === 'node.dispatch' ||
     payload.kind === 'phone.command' ||
     payload.type === 'phone.command' ||
     typeof data.commandId === 'string';

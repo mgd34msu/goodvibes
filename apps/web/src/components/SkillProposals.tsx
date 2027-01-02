@@ -8,9 +8,7 @@ import {
 import { proposalSourceLine, type SkillProposal } from '@goodvibes/contracts/board';
 import { usePlaceState } from '../lib/page-state.ts';
 import { isUpToDate, useListReading } from '../lib/use-readings.ts';
-import { emptiedSince } from '../lib/form-reset.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
-import { Field } from './FormField.tsx';
 import { LoadMore } from './LoadMore.tsx';
 import { MarkdownMessage } from './MarkdownMessage.tsx';
 import { LoadStatusLine } from './LoadStatusLine.tsx';
@@ -31,7 +29,6 @@ export function SkillProposals({ where, client, call, state, onNotify, onError }
   );
   const [busyId, setBusyId] = useState<string>();
   const [openId, setOpenId] = usePlaceState<string | undefined>(`skills.proposal ${where}`, undefined);
-  const [reason, setReason] = useState('');
   /** Taken or turned down here, also when the list can't be read again without the passkey. */
   const [settled, setSettled] = useState<ReadonlySet<string>>(new Set());
   const proposals = list.items.filter(({ id }) => !settled.has(id));
@@ -40,7 +37,6 @@ export function SkillProposals({ where, client, call, state, onNotify, onError }
   // Another computer has other proposals.
   useOnChange([client], () => {
     setOpenId(undefined);
-    setReason('');
     setSettled(new Set());
   });
 
@@ -73,11 +69,6 @@ export function SkillProposals({ where, client, call, state, onNotify, onError }
       </span>
       <LoadStatusLine reading={reading} what="The proposals" onLoad={load} />
       {isUpToDate(reading) && total === 0 && <div className="gv-muted">No proposals at the moment.</div>}
-      {proposals.length > 0 && (
-        <Field label="Why you turn one down (if you like)">
-          <input className="gv-input" value={reason} onChange={(event) => setReason(event.target.value)} />
-        </Field>
-      )}
       <div className="gv-long-list">
         {proposals.map((proposal) => {
           const isOpen = openId === proposal.id;
@@ -104,14 +95,10 @@ export function SkillProposals({ where, client, call, state, onNotify, onError }
                   type="button"
                   className="gv-btn"
                   disabled={busyId !== undefined}
-                  onClick={() => {
-                    const emptied = emptiedSince();
-                    void settle(proposal, async () => {
-                      await rejectSkillProposal(call, proposal.id, reason.trim() || undefined);
-                      setReason(emptied(reason));
-                      return `Turned down "${proposal.name}".`;
-                    });
-                  }}
+                  onClick={() => void settle(proposal, async () => {
+                    await rejectSkillProposal(call, proposal.id);
+                    return `Turned down "${proposal.name}".`;
+                  })}
                 >
                   <XCircle size={12} /> Turn it down
                 </button>

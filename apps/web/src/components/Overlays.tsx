@@ -800,6 +800,12 @@ export function ConnectionGate(props: {
     props.onReconnect(validated.wsUrl, token.trim());
   };
 
+  const scan = (
+    <button type="button" className="gv-btn" onClick={() => setScannerOpen(true)}>
+      <Camera size={13} /> Scan QR
+    </button>
+  );
+
   const beginRelayAttempt = (): (() => boolean) => {
     localBootPollGenRef.current += 1;
     const attemptGen = ++userConnectGenRef.current;
@@ -1158,13 +1164,7 @@ export function ConnectionGate(props: {
                 value={deviceName}
                 onChange={(e) => setDeviceName(e.target.value)}
               />
-              <button
-                type="button"
-                className="gv-btn"
-                onClick={() => setScannerOpen(true)}
-              >
-                <Camera size={13} /> Scan QR
-              </button>
+              {scan}
               <button
                 type="button"
                 className="gv-btn gv-btn-accent"
@@ -1178,6 +1178,7 @@ export function ConnectionGate(props: {
             <RelayPairForm
               relayPayload={relayPayloadInput}
               onChangeRelayPayload={setRelayPayloadInput}
+              scan={scan}
               pairCode={pairCode}
               onChangePairCode={setPairCode}
               deviceName={deviceName}
@@ -1239,7 +1240,12 @@ export function ConnectionGate(props: {
             onClose={() => setScannerOpen(false)}
             onDetected={(payload) => {
               setScannerOpen(false);
-              setMode('pair');
+              setMode(payload.relayCode ? 'relay' : 'pair');
+              if (payload.relayCode) {
+                setRelayPayloadInput(payload.relayCode);
+                setBootStatus('');
+                return;
+              }
               const candidateWsUrl = payload.daemonUrl ? defaultBrowserWsUrl(payload.daemonUrl) : wsUrl;
               const nextValidation = validateDaemonWsUrl(candidateWsUrl);
               if (payload.daemonUrl && !nextValidation.ok) {

@@ -24,10 +24,8 @@ import {
 import {
   actRefInternalImpl,
   answerPageBoxImpl,
-  assessPageSafetyImpl,
   clickInternalImpl,
   openPageBoxImpl,
-  remediateFailureImpl,
   snapshotControlsInternalImpl,
   typeImpl,
   type OrderPress,
@@ -44,9 +42,10 @@ import { MAX_FOLLOWS_MS, type ActionReport, type OpenedTabs, type OpenedTabsRepo
 import { PageBoxOpenError, type PageBox } from './page-dialog.ts';
 import { PageDownloads, type DownloadFolders } from './page-downloads.ts';
 import type { PageOrigin, PageTrail } from './page-referrer.ts';
+import { scrollImpl } from './page-scroll.ts';
 import { describePage, HIDDEN_TEXT, type PageInWords, type PageView } from './page-view.ts';
 import { PageWindows, untilDrawn } from './page-windows.ts';
-import type { PageOfStep, StepOnPage } from './step-words.ts';
+import { named, type PageOfStep, type StepOnPage } from './step-words.ts';
 import {
   clearPagesImpl,
   closePageImpl,
@@ -72,9 +71,9 @@ import {
   type SecretFillTarget,
 } from './secret-fill.ts';
 import type { SavedTexts } from './saved-credentials.ts';
+import { whyUnreached } from './unreached-page.ts';
 import type { BrowserControlSnapshot, BrowserPageControlSnapshot } from './snapshot.ts';
 import type {
-  BrowserFailureRemediationResult,
   BrowserFetchLike,
   BrowserPageSession,
   BrowserRefActionInput,
@@ -115,6 +114,9 @@ export class BrowserController {
   private readonly openedTabs = new Map<string, OpenedTabs>();
   private readonly blockedConnections: BrowserControllerHost['blockedConnections'] = new Map();
   private readonly documentRequests = new Map<string, DocumentRequests>();
+  private readonly pageFrames = new Map<string, ReadonlySet<string>>();
+  /** The pages that the user has opened: whether that was for no chat, and the chats whose agents know of it. */
+  private readonly usersPages = new Map<string, { readonly isOfNone: boolean; readonly told: Set<string> }>();
   /** By the purchases that the buyer's bank checks. */
   private readonly bankChecks = new Map<string, BankCheckPages>();
   private readonly inFlightCdpOpens = new Set<CdpSessionClient>();
@@ -230,7 +232,10 @@ export class BrowserController {
     const cdp = rawHref.startsWith(UNREACHED_PAGE) ? this.cdpClients.get(pageId) : undefined;
     if (cdp) {
       const unreached = (await this.getAuthoritativeFrameInfo(cdp)).frameTree?.frame?.unreachableUrl;
-      if (typeof unreached === 'string' && unreached) throw new PageUnreachedError(firstChars(this.scrubForPage(unreached, pageId, sessionId), 300));
+      if (typeof unreached === 'string' && unreached) {
+        const why = whyUnreached(unreached, this.documentRequests.get(pageId)?.endOf(), this.chromiumManager.whyUnreached(unreached));
+        throw new PageUnreachedError(firstChars(this.scrubForPage(unreached, pageId, sessionId), 300), why && this.scrubForPage(why, pageId, sessionId));
+      }
     }
     let rawHasUserinfo = false;
     let urlForValidation = rawHref;
@@ -754,6 +759,7 @@ export class BrowserController {
       openedTabs: this.openedTabs,
       blockedConnections: this.blockedConnections,
       documentRequests: this.documentRequests,
+      pageFrames: this.pageFrames,
       downloads: this.downloads,
       inFlightCdpOpens: this.inFlightCdpOpens,
       rebindingBlockedHosts: this.rebindingBlockedHosts,
@@ -808,7 +814,10 @@ export class BrowserController {
         this.releaseAllChildTargetOwners(ownerToken, childTargetIds, excludePrimaryTargetId),
       storePage: (page) => this.storePage(page),
       pageNoted: (pageId) => this.views.noted(pageId),
-      pageClosed: (page, openedBy) => this.views.closed(page, openedBy),
+      pageClosed: (page, openedBy) => {
+        this.usersPages.delete(page.pageId);
+        this.views.closed(page, openedBy);
+      },
       isTakenOver: (chat) => this.views.isTakenOver(chat),
       hasOwnWindows: () => this.hasOwnWindows(),
       densityOf: (pageId) => this.views.densityOf(pageId),
@@ -846,6 +855,37 @@ export class BrowserController {
     return openPageImpl(this.getHost(), url, sessionId, stop);
   }
 
+  /** As `open`, for the user, who can have it open beside a chat or for none. */
+  async openForUser(url: string, sessionId?: string): Promise<BrowserPageSession> {
+    const page = await this.open(url, sessionId);
+    if (this.pages.has(page.pageId)) this.usersPages.set(page.pageId, { isOfNone: sessionId === undefined, told: new Set() });
+    return page;
+  }
+
+  /** No chat has used the page yet. */
+  isOfNoChat(pageId: string): boolean {
+    const page = this.pages.get(pageId);
+    return page !== undefined && !page.sessionId;
+  }
+
+  /**
+   * The open pages that an agent of a chat can use, a line for each: those of the chat, and those of none. With `isOnlyNews`
+   * only what the user has opened and it wasn't told of yet.
+   */
+  describeOpenPages(sessionId = '', isOnlyNews = false): string {
+    return [...this.pages.values()].flatMap((page) => {
+      const { pageId, sessionId: of } = page;
+      const users = this.usersPages.get(pageId);
+      if ((of && of !== sessionId) || (isOnlyNews && users?.told.has(sessionId) !== false)) return [];
+      users?.told.add(sessionId);
+      const now = this.views.nowAt(page);
+      const title = named(this.scrubForPage(now.title, pageId, of));
+      const url = this.scrubForPage(now.url, pageId, of);
+      this.recordUntrustedRead(page, sessionId, now.url, `${title}\n${url}`);
+      return [`\n- ${pageId}: ${title}, ${url}${users ? ' (opened by the user)' : ''}`];
+    }).join('');
+  }
+
   private recordUntrustedRead(
     page: BrowserPageSession,
     readerSessionId: string | undefined,
@@ -868,21 +908,30 @@ export class BrowserController {
     }
   }
 
+  /** Throws when a chat may not use a page. One that belongs to none, as the user has opened it, becomes a page of the first chat that uses it. */
   assertPageOwnedBySession(pageId: string, callerSessionId?: string): void {
     const page = this.pages.get(pageId);
     if (!page) {
       const closed = this.closedForMemory.get(pageId);
-      throw new Error(closed && closed.sessionId === callerSessionId
-        ? `The page ${pageId} was closed because this computer was short of memory. Open it again: ${closed.url}`
-        : `No page ${pageId} is open. When GoodVibes starts again, all pages are closed: open the address again.`);
+      if (closed && (closed.sessionId ?? callerSessionId) === callerSessionId) {
+        throw new Error(`The page ${pageId} was closed because this computer was short of memory. Open it again: ${closed.url}`);
+      }
+      const others = this.describeOpenPages(callerSessionId);
+      throw new Error(`No page ${pageId} is open. When GoodVibes starts again, all pages are closed: open the address again.${others && ` These pages are open:${others}`}`);
     }
-    if (callerSessionId !== undefined && page.sessionId !== callerSessionId && !this.checksAt(pageId).some(({ chat }) => chat === callerSessionId)) {
-      throw new Error(
-        page.sessionId
-          ? `The page ${pageId} was opened in another chat.`
-          : `The page ${pageId} was not opened in a chat, so a chat can't use it.`,
-      );
-    }
+    if (callerSessionId === undefined) return;
+    this.usersPages.get(pageId)?.told.add(callerSessionId);
+    if (page.sessionId === callerSessionId || this.checksAt(pageId).some(({ chat }) => chat === callerSessionId)) return;
+    if (page.sessionId) throw new Error(`The page ${pageId} was opened in another chat, or is used there.`);
+    if (this.views.isTakenOver('')) throw new Error(`The user has the browser with the page ${pageId} now, so nothing was done. Try it again once they have handed it back.`);
+    this.moveTo(page, callerSessionId);
+  }
+
+  /** From now on the page belongs to another chat, or to none. */
+  private moveTo({ sessionId: before = '', ...page }: BrowserPageSession, chat: string | undefined): void {
+    this.pages.set(page.pageId, { ...page, ...(chat === undefined ? {} : { sessionId: chat }) });
+    for (const frameId of this.pageFrames.get(page.pageId) ?? []) this.downloads.belongs(frameId, chat ?? '');
+    this.views.moved(page.pageId, before);
   }
 
   /** Capture a ref-indexed interactive control tree (`e1`, `e2`, ...), scrubbed via `CardFieldGuard`. */
@@ -1056,16 +1105,19 @@ export class BrowserController {
     pageId: string,
     input: BrowserRefActionInput,
     stop?: AbortSignal,
-  ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined } & ActionReport> {
-    if (input.action !== 'scroll') this.assertNotAtBank(pageId);
-    return this.withReport(pageId, stop, () => actRefInternalImpl(this.getHost(stop), pageId, input, undefined));
+  ): Promise<{ readonly ok: boolean; readonly ref?: string | undefined; readonly action: string; readonly control?: BrowserControlSnapshot | undefined } & ActionReport> {
+    const { ref, action } = input;
+    if (action === 'scroll') return this.withReport(pageId, stop, () => scrollImpl(this.getHost(stop), pageId, input));
+    if (ref === undefined) throw new Error('Nothing was done: give the ref of the control, as browser_snapshot shows it. Only the page can be scrolled without one.');
+    this.assertNotAtBank(pageId);
+    return this.withReport(pageId, stop, () => actRefInternalImpl(this.getHost(stop), pageId, { ...input, ref, action }, undefined));
   }
 
   /**
    * Does something on a page, and adds what it brought up: new tabs and a box that waits for an answer. When it leads to
    * another page or to a file, it waits for a few seconds until that is there.
    */
-  private async withReport<T>(pageId: string, stop: AbortSignal | undefined, act: () => Promise<T>): Promise<T & ActionReport> {
+  private async withReport<T extends object>(pageId: string, stop: AbortSignal | undefined, act: () => Promise<T>): Promise<T & ActionReport> {
     const chat = this.pages.get(pageId)?.sessionId ?? '';
     const requests = this.documentRequests.get(pageId);
     const since = performance.now();
@@ -1078,7 +1130,10 @@ export class BrowserController {
       isAnswered = await requests?.settled({ since, until, stop }) ?? true;
       await this.downloads.settled(chat, { since, until, stop });
     } catch { /* It was stopped. What comes still is told with the next step. */ }
-    const notes = isAnswered ? [] : ['The site has not answered yet. The next browser_snapshot waits for it, and shows what came.'];
+    const notes: readonly string[] = [
+      ...('notes' in result && Array.isArray(result.notes) ? result.notes : []),
+      ...(isAnswered ? [] : ['The site has not answered yet. The next browser_snapshot waits for it, and shows what came.']),
+    ];
     const box = this.openBox(pageId);
     return { ...result, ...tabs, ...(box ? { box } : {}), ...(notes.length > 0 ? { notes } : {}) };
   }
@@ -1120,20 +1175,6 @@ export class BrowserController {
   /** What the agent is told of the page besides its content, as sentences. */
   notesOf(pageId: string, readerSessionId?: string): readonly string[] {
     return describeBlockedConnections(this.getHost(), pageId, readerSessionId);
-  }
-
-  async remediateFailure(
-    pageId: string,
-    errorMessage: string,
-  ): Promise<BrowserFailureRemediationResult> {
-    return remediateFailureImpl(this.getHost(), pageId, errorMessage);
-  }
-
-  async assessPageSafety(
-    pageId: string,
-    signal?: AbortSignal,
-  ): Promise<{ readonly pageId: string; readonly evaluatedBy: 'system-one' | 'heuristic'; readonly containsInjection: boolean; readonly pageState: string }> {
-    return assessPageSafetyImpl(this.getHost(), pageId, signal);
   }
 
   private requireCdp(pageId: string): { page: BrowserPageSession; cdp: CdpSessionClient } {
@@ -1234,6 +1275,11 @@ export class BrowserController {
   closePagesForSession(sessionId: string): number {
     for (const [pageId, page] of this.closedForMemory) if (page.sessionId === sessionId) this.closedForMemory.delete(pageId);
     this.views.forgetChat(sessionId);
+    // What the user has opened for no chat stays open when the chat that has used it goes.
+    for (const [pageId, { isOfNone }] of this.usersPages) {
+      const page = this.pages.get(pageId);
+      if (isOfNone && page?.sessionId === sessionId) this.moveTo(page, undefined);
+    }
     const closed = closePagesForSessionImpl(this.getHost(), sessionId);
     this.downloads.forget(sessionId);
     return closed;

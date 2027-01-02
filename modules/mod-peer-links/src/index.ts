@@ -360,7 +360,6 @@ export interface PeerLinksCallerPrincipal {
   readonly kind: 'owner' | 'device';
   readonly deviceId?: string | undefined;
   readonly scopes?: readonly string[] | undefined;
-  readonly authSource?: 'cookie' | 'token' | 'continuation' | undefined;
   readonly credentialExpiresAt?: number | undefined;
 }
 
@@ -377,8 +376,7 @@ export function createPeerLinksModule(
     return store;
   };
   const assertMayChangeLinks = (): void => {
-    const caller = getCallerPrincipal?.();
-    if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) throw notAllowed(MAY_ONLY.shortTime);
+    if (getCallerPrincipal?.()?.credentialExpiresAt !== undefined) throw notAllowed(MAY_ONLY.shortTime);
   };
   return defineModule({
     manifest: {

@@ -1,11 +1,11 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DriverId, SessionRecord } from '@goodvibes/contracts';
 import type { AgentDriver, DriverSession, DriverSessionOptions } from '@goodvibes/driver-core';
 import { runContained } from '@goodvibes/sandbox';
-import { createWorktree } from '@goodvibes/vcs-git';
+import { createWorktree, pruneOrphanManagedWorktrees } from '@goodvibes/vcs-git';
 import { BootRollbackCoordinator } from './boot-rollback.ts';
 import { DAEMON_VERSION } from './daemon-boot.ts';
 import { startDaemon } from './server.ts';
@@ -248,7 +248,7 @@ describe('Workstream 1: Data-Loss, Reliability & ACP Agent Selection', () => {
     }
   });
 
-  test('session.handoff without its files preserves a dirty managed worktree instead of closing the session for orphan GC', async () => {
+  test('session.handoff without its files closes the session and leaves its dirty managed worktree', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-ws1-handoff-'));
     const repo = join(dir, 'repo');
     const wtPath = join(dir, 'wt-subagent-1');
@@ -305,9 +305,11 @@ describe('Workstream 1: Data-Loss, Reliability & ACP Agent Selection', () => {
       );
       expect(ho.ok).toBe(true);
       expect(ho.result?.worktreePreserved).toBe(true);
-      // Session MUST NOT be marked closed (which would drop worktree protection), while permission ceiling is locked to 'plan'
-      expect(daemon.sink.getSession(sess.id)?.status).toBe('idle');
-      expect(daemon.engine.getSessionOverrides(sess.id)?.permissionMode).toBe('plan');
+      expect(daemon.sink.getSession(sess.id)?.status).toBe('closed');
+      // What clears away the worktrees of closed chats leaves this one
+      const { skippedDirtyPaths } = await pruneOrphanManagedWorktrees(repo, new Set(), { minAgeMs: 0, deleteBranches: true });
+      expect(skippedDirtyPaths).toEqual([wtPath]);
+      expect(existsSync(join(wtPath, 'uncommitted.ts'))).toBe(true);
     } finally {
       peerServer.stop(true);
       await daemon.stop();

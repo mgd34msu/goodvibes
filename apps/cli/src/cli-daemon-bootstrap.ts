@@ -1092,6 +1092,7 @@ export async function handleRelayCommand(input: {
     if (handle.healthUrl) {
       out(`Whether it is well: ${handle.healthUrl}\n`);
     }
+    out('GoodVibes connects only to relays on the internet at wss://. Have a web server with a public name and a certificate pass connections on to this address, and enter that name as the address of the relay, such as wss://relay.example.com/ws.\n');
   }
 
   if (abortSignal?.aborted) {

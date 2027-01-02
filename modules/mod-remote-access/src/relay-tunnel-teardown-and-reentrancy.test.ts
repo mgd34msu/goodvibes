@@ -23,10 +23,6 @@ import {
   importEd25519PrivateKeyFromPkcs8,
   importRelayIdentityFromJwk,
   importX25519PrivateKeyFromPkcs8,
-  isCloudflareTunnelHostname,
-  isLoopbackHostname,
-  isTailnetHostname,
-  mdnsLocalName,
   wrapDispatchWithStepUp,
   type DaemonLocalResponse,
   type RelayControlFrame,
@@ -655,48 +651,6 @@ describe('mod-remote-access', () => {
 
     client.close();
     reg.stop();
-  });
-
-  test('handoff-posture hostname predicates reject leading-dot and double-dot empty labels while accepting valid subdomains', () => {
-    // Leading-dot / empty-label rejections
-    expect(isLoopbackHostname('.localhost')).toBe(false);
-    expect(isLoopbackHostname('..localhost')).toBe(false);
-    expect(isLoopbackHostname('a..localhost')).toBe(false);
-    expect(isLoopbackHostname('.a.localhost')).toBe(false);
-    expect(isLoopbackHostname('.localhost.')).toBe(false);
-
-    expect(isTailnetHostname('.ts.net')).toBe(false);
-    expect(isTailnetHostname('..ts.net')).toBe(false);
-    expect(isTailnetHostname('a..ts.net')).toBe(false);
-    expect(isTailnetHostname('.box.ts.net')).toBe(false);
-    expect(isTailnetHostname('.ts.net.')).toBe(false);
-
-    expect(isCloudflareTunnelHostname('.trycloudflare.com')).toBe(false);
-    expect(isCloudflareTunnelHostname('..trycloudflare.com')).toBe(false);
-    expect(isCloudflareTunnelHostname('a..trycloudflare.com')).toBe(false);
-    expect(isCloudflareTunnelHostname('.a.trycloudflare.com')).toBe(false);
-    expect(isCloudflareTunnelHostname('.cfargotunnel.com')).toBe(false);
-    expect(isCloudflareTunnelHostname('a..cfargotunnel.com')).toBe(false);
-
-    // Valid hostnames still accepted
-    expect(isLoopbackHostname('localhost')).toBe(true);
-    expect(isLoopbackHostname('localhost.')).toBe(true);
-    expect(isLoopbackHostname('app.localhost')).toBe(true);
-    expect(isLoopbackHostname('sub.app.localhost.')).toBe(true);
-    expect(isLoopbackHostname('127.0.0.1')).toBe(true);
-    expect(isLoopbackHostname('::1')).toBe(true);
-
-    expect(isTailnetHostname('box.tail1234.ts.net')).toBe(true);
-    expect(isTailnetHostname('box.ts.net.')).toBe(true);
-    expect(isTailnetHostname('100.64.0.1')).toBe(true);
-
-    expect(isCloudflareTunnelHostname('my-demo.trycloudflare.com')).toBe(true);
-    expect(isCloudflareTunnelHostname('my-demo.cfargotunnel.com.')).toBe(true);
-
-    // Sibling mdnsLocalName guard against empty labels / double dots
-    expect(mdnsLocalName('.local')).toBeNull();
-    expect(mdnsLocalName('foo..local')).toBe('foo.local');
-    expect(mdnsLocalName('workstation.local.')).toBe('workstation.local');
   });
 
   test('wrapDispatchWithStepUp post-await rendezvousId rotation 428 response includes next guidance array', async () => {

@@ -82,6 +82,8 @@ import {
   loadPrograms,
   AGENT_MODELS_ENTRY,
   AUTOMATIC_MODEL_ENTRY,
+  BACKUP_MODELS_ENTRY,
+  DIFFICULTY_MODELS_ENTRY,
   NEW_MODEL_ENTRY,
   newChatsBeginWith,
   OPTIONS_ITEM,
@@ -98,6 +100,7 @@ import {
   SIGN_IN_ITEM,
 } from '../program-models.ts';
 import { agentModelName, readAgentModels } from '@goodvibes/client-runtime/agent-list';
+import { readBackupModels } from '@goodvibes/client-runtime/backup-models';
 import { Closing } from '../shutdown-sequence.ts';
 import { COPIED_HOME_ABOUT, COPIED_HOME_ENTRY } from '../cloned-install.ts';
 import { withMentionedFiles } from '../file-mentions.ts';
@@ -113,7 +116,8 @@ import { approvalDetailLines, approvalKeysText, changeRowInColour } from './appr
 import {
   draftOfSent, FILES_NOT_KEPT, foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft,
 } from './composer.ts';
-import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
+import { backupModelEntries } from './backup-models-screen.ts';
+import type { TerminalEvent } from './compositor.ts';
 import { doByItself } from './screen-auto-refresh.ts';
 import { refreshChannels } from './channel-screen.ts';
 import { followHooks } from './hook-screen.ts';
@@ -621,7 +625,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       query: '',
       items: [],
       selectedIndex: 0,
-      bodyLines: buildTuiShortcutsHelpLines(tui.keybindings),
     };
     renderNow();
   };
@@ -1257,6 +1260,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       /** Otherwise only rows are shown that need none of this. */
       const isEverythingHere = rights === undefined;
       const stored = (key: string): ReturnType<typeof read> => (isEverythingHere ? read(key) : Promise.resolve(undefined));
+      const readingBackups = isEverythingHere ? readBackupModels((method, params) => tui.client.call(method, params)) : undefined;
       const newChatsDriver = isEverythingHere ? programOfNewChats(tui.client) : undefined;
       const [
         compactRes,
@@ -1278,6 +1282,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         agentModels,
         newModelRes,
         contextSize,
+        backupModels,
       ] = await Promise.all([
         stored('context.autoCompactThreshold'),
         stored('agent.maxToolRounds'),
@@ -1298,6 +1303,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           description: option.description,
           kind: 'toggle',
           settingKey: option.key,
+          values: option.values,
           value: isSwitchOn(option, (await stored(option.key))?.value) ? 'on' : 'off',
         }))),
         stored(HISTORY_AS_TEXT.key),
@@ -1306,6 +1312,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         isEverythingHere ? ask(AGENT_MODELS_ENTRY, readAgentModels((method, params) => tui.client.call(method, params))) : undefined,
         newChatsDriver === undefined ? undefined : ask(NEW_MODEL_ENTRY, tui.client.call<{ value?: unknown }>('settings.get', { key: modelSettingKey(newChatsDriver) })),
         isEverythingHere && cur.driverId === 'native' && cur.model ? loadContextSize((method, params) => tui.client.call(method, params), cur.model).catch(() => undefined) : undefined,
+        readingBackups && ask(BACKUP_MODELS_ENTRY, readingBackups),
+        readingBackups && ask(DIFFICULTY_MODELS_ENTRY, readingBackups),
       ]);
       if (isStaleOpen()) return;
       const signInProvider = signInProviderIn(signInRes);
@@ -1408,7 +1416,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           description: 'Agents can have other models than the chat that starts them. The chat chooses among these.',
           kind: 'action' as const,
           value: agentModels === undefined ? '' : agentModels.length === 0 ? 'like new chats' : agentModels.map(agentModelName).join(', '),
-        }] : []),
+        }, ...backupModelEntries(backupModels)] : []),
         {
           id: LEVEL_ROW,
           category: 'Models',

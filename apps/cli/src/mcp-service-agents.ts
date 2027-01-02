@@ -4,7 +4,8 @@ import { basename, join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { isRefused } from '@goodvibes/client-runtime';
 import { AGENT_MODEL_SETTINGS, storedAgentModels, type AgentModel, type PermissionMode } from '@goodvibes/contracts';
-import type { DelegateToolRequest, DelegateToolResponse, DelegateWaitRequest, DelegateWaitResponse } from '@goodvibes/tools-core';
+import type { DelegateBringRequest, DelegateToolRequest, DelegateToolResponse, DelegateWaitRequest, DelegateWaitResponse } from '@goodvibes/tools-core';
+import { toldOfBroughtIn, type BroughtIn } from '../../daemon/src/agent-copies.ts';
 import { toldOfAgentModels, type ModelsForTools } from '../../daemon/src/rpc-agent-models.ts';
 import { runningService, withDaemonRpcSession, type CallRpc } from './cli-daemon-bootstrap.ts';
 import type { StartedIn } from './session-folder.ts';
@@ -25,6 +26,7 @@ export interface AgentsInService {
   readonly models: ModelsForTools;
   readonly onDelegate: (req: DelegateToolRequest) => Promise<DelegateToolResponse>;
   readonly onDelegateWait: (req: DelegateWaitRequest) => Promise<DelegateWaitResponse>;
+  readonly onDelegateBring: (req: DelegateBringRequest) => Promise<string>;
 }
 
 function toldOfModels(dataDir: string): string {
@@ -77,6 +79,8 @@ export function agentsInService(dataDir: string, level: PermissionMode, errOut: 
       }, { signal });
       return { ...begun, status: 'running' };
     }),
+    onDelegateBring: ({ childSessionId: sessionId, conflicts }) => inService(async (callRpc) =>
+      toldOfBroughtIn(await callRpc<BroughtIn>('agents.bringIn', { sessionId, ...(conflicts === undefined ? {} : { conflicts }) }))),
     onDelegateWait: ({ childSessionId: sessionId, timeoutMs, signal }) => inService(async (callRpc) => {
       const endsAt = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
       // While GoodVibes is there it says itself that the time is over, with what the agent has written until then.

@@ -85,6 +85,7 @@ import { ProjectFiles } from './project-files.ts';
 import { PROJECT_MOVES_SETTING } from './project-moves.ts';
 import { PROJECT_PLACES_SETTING } from './moved-project-folders.ts';
 import { ALLOWED_ORIGINS_SETTING, originOf, parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
+import { LINK_LEVEL_SETTING_PREFIX } from './share-link-level.ts';
 import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './folder-project-lookup.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
@@ -92,6 +93,7 @@ const ADMIN_ONLY_SETTING_PREFIXES = [
   'cloudflare.',
   'session.overrides.',
   'session.ceiling.',
+  'session.linklevel.',
   'local.',
   'remote.',
   'cluster.',
@@ -552,6 +554,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       workspaceRoot: z.string().refine(isAbsolute, 'The folder of the project must be a full path').optional(),
       commandPrefix: z.string().min(1).optional(),
       pathPrefix: z.string().min(1).optional(),
+      isForRun: z.boolean().optional().describe('Of a single run, which takes it back: it is not stored'),
     }),
     handler: async (p) => {
       if (p.scope === 'workspace' && !p.workspaceRoot?.trim()) {
@@ -574,6 +577,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         ...(workspaceRoot ? { workspaceRoot } : {}),
         ...(p.commandPrefix ? { commandPrefix: p.commandPrefix } : {}),
         ...(p.pathPrefix ? { pathPrefix: p.pathPrefix } : {}),
+        ...(p.isForRun ? { isForRun: true } : {}),
         ...(!p.commandPrefix && !p.pathPrefix
           ? { covers: p.toolName.trim() === '*' ? 'every tool' : `every use of ${p.toolName.trim()}` }
           : {}),
@@ -818,26 +822,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     }),
   });
 
-  ctx.registerRpc({
-    method: 'phone.dispatch',
-    riskClass: 'admin',
-    description: 'Dispatch a command to a paired phone node and wait for or track its result',
-    inputSchema: z.object({
-      deviceId: z.string().min(1),
-      command: z.string().min(1).max(128),
-      args: z.record(z.string(), z.unknown()).optional(),
-      timeoutMs: z.number().int().min(250).max(60_000).optional(),
-      awaitResult: z.boolean().optional(),
-    }),
-    handler: async (p) => {
-      const caller = requestPrincipalStorage.getStore();
-      if (caller && !isAdminPrincipal(caller)) throw notAllowed(whyNot(caller));
-      const request = deviceRequests.send({ deviceId: p.deviceId, command: p.command, args: p.args, lastsMs: p.timeoutMs ?? 15_000 });
-      const answered = deviceRequests.waitFor(request);
-      return { dispatched: true, ...(p.awaitResult ? await answered : requestForDevice(request)) };
-    },
-  });
-
   const assertPhoneCommandCaller = (caller: ReturnType<typeof requestPrincipalStorage.getStore>): void => {
     if (caller && (caller.kind === 'guest' || (caller.kind === 'user' && !isAdminPrincipal(caller)))) throw notAllowed(whyNot(caller));
   };
@@ -908,31 +892,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     },
   });
 
-  ctx.registerRpc({
-    method: 'phone.commands.list',
-    riskClass: 'read',
-    description: 'List persisted phone node commands (pending, completed, failed, or expired)',
-    inputSchema: z.object({
-      deviceId: z.string().min(1).optional(),
-      status: z.enum(['pending', 'completed', 'failed', 'expired']).optional(),
-      limit: z.number().int().min(1).max(256).optional(),
-    }).optional(),
-    handler: async (p) => {
-      const caller = requestPrincipalStorage.getStore();
-      assertPhoneCommandCaller(caller);
-      const targetDeviceId = caller?.kind === 'device' ? caller.deviceId : p?.deviceId;
-      const commands = phoneCommandStore.list(
-        {
-          ...(targetDeviceId ? { deviceId: targetDeviceId } : {}),
-          ...(p?.status ? { status: p.status } : {}),
-          ...(p?.limit !== undefined ? { limit: p.limit } : {}),
-        },
-        clockNow(),
-      );
-      return { commands };
-    },
-  });
-
   const handlePhoneCommandResult = async (p: {
     readonly commandId: string;
     readonly ok: boolean;
@@ -991,34 +950,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   });
 
   ctx.registerRpc({
-    method: 'phone.result',
-    riskClass: 'write',
-    description: 'Report the execution result of a dispatched phone node command',
-    inputSchema: z.object({
-      commandId: z.string().min(1),
-      ok: z.boolean(),
-      output: z.unknown().optional(),
-      error: z.string().optional(),
-      deviceId: z.string().min(1).optional(),
-    }),
-    handler: handlePhoneCommandResult,
-  });
-
-  ctx.registerRpc({
-    method: 'device.commandResult',
-    riskClass: 'write',
-    description: 'Report the execution result of a dispatched device/phone node command',
-    inputSchema: z.object({
-      commandId: z.string().min(1),
-      ok: z.boolean(),
-      output: z.unknown().optional(),
-      error: z.string().optional(),
-      deviceId: z.string().min(1).optional(),
-    }),
-    handler: handlePhoneCommandResult,
-  });
-
-  ctx.registerRpc({
     method: 'settings.get',
     riskClass: 'read',
     description: 'Read a daemon setting',
@@ -1048,7 +979,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key.startsWith('session.overrides.')) {
         throw new Error(CHAT_HAS_ITS_OWN);
       }
-      if (p.key.startsWith(SESSION_CEILING_SETTING_PREFIX)) {
+      if (p.key.startsWith(SESSION_CEILING_SETTING_PREFIX) || p.key.startsWith(LINK_LEVEL_SETTING_PREFIX)) {
         throw new Error(keptByGoodVibes(p.key));
       }
       if (SERVICE_SETTINGS.has(p.key)) {
@@ -1367,7 +1298,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key.startsWith('session.overrides.')) {
         throw new Error(CHAT_HAS_ITS_OWN);
       }
-      if (p.key.startsWith(SESSION_CEILING_SETTING_PREFIX)) {
+      if (p.key.startsWith(SESSION_CEILING_SETTING_PREFIX) || p.key.startsWith(LINK_LEVEL_SETTING_PREFIX)) {
         throw new Error(keptByGoodVibes(p.key));
       }
       if (SERVICE_SETTINGS.has(p.key)) {

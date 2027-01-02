@@ -284,6 +284,11 @@ export class PolicyGate {
     this.setModelFailure(answers ? undefined : 'targets-slow');
   }
 
+  /** Something else than a check of an action got no answer, because of the server. */
+  noteModelFails(reason: string): void {
+    this.setModelFailure(reason);
+  }
+
   /** The model answered another question. That ends what its server failed with, but not what it can't do with an action. */
   noteModelAnswered(): void {
     if (this.modelFailure !== undefined && isServerFailure(this.modelFailure)) this.setModelFailure(undefined);
@@ -299,15 +304,12 @@ export class PolicyGate {
     return [...this.remembered];
   }
 
-  /** Reload durable rules from the backing `ruleStore` (e.g. after `import-v3`), keeping active session-scoped rules intact. */
+  /** Reload the rules from the backing `ruleStore` (e.g. after `import-v3`), keeping those of a run, which aren't in it. */
   reloadRules(): void {
     if (!this.ruleStore) return;
-    const sessionRules = this.remembered.filter((r) => r.scope === 'session');
+    const ofRuns = this.remembered.filter((r) => r.isForRun);
     this.remembered.length = 0;
-    for (const rule of this.ruleStore.load()) {
-      this.upsertRememberedInMemory(rule);
-    }
-    for (const rule of sessionRules) {
+    for (const rule of [...this.ruleStore.load(), ...ofRuns]) {
       this.upsertRememberedInMemory(rule);
     }
     this.semanticAllowCache.clear();
@@ -341,6 +343,7 @@ export class PolicyGate {
     readonly covers?: string | undefined;
     readonly host?: string | undefined;
     readonly inAdvance?: boolean | undefined;
+    readonly isForRun?: boolean | undefined;
     readonly action: 'allow' | 'deny';
   }): boolean {
     if (rule.scope === 'once') return true;
@@ -362,9 +365,8 @@ export class PolicyGate {
     };
     this.upsertRememberedInMemory(stored);
     this.semanticAllowCache.clear();
-    if (stored.scope === 'workspace' || stored.scope === 'always') {
-      this.ruleStore?.save(stored);
-    }
+    // One for a chat counts until it is revoked or the chat is deleted, also after a restart.
+    if (!stored.isForRun) this.ruleStore?.save(stored);
     return true;
   }
 
@@ -372,7 +374,7 @@ export class PolicyGate {
     req: PolicyRequest,
     filterAction?: 'allow' | 'deny',
     precomputed?: ReadOfRequest,
-  ):FoundRule<RememberedRule> | undefined {
+  ): FoundRule<RememberedRule> | undefined {
     return matchRulesFromList(this.rulesWhereItRuns(req), req, filterAction, precomputed);
   }
 
@@ -480,7 +482,7 @@ export class PolicyGate {
     req: PolicyRequest,
     action: 'allow' | 'deny' | 'ask',
     precomputed?: ReadOfRequest,
-  ):FoundRule<CompiledPolicyPackRule> | undefined {
+  ): FoundRule<CompiledPolicyPackRule> | undefined {
     if (this.policyPackRules.size === 0) return undefined;
     const rules = this.packRulesFor(req, action);
     return rules.length > 0 ? matchRulesFromList(rules, req, action, precomputed) : undefined;

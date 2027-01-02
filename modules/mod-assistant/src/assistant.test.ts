@@ -53,6 +53,7 @@ function service() {
     hasAgent: () => true,
     look: async (_chat, { id, prompt }) => { looks.push({ id, titles: [...prompt.matchAll(/^## \d+\. (.*)$/gm)].map(([, title = '']) => title), state: 'works' }); },
     stateOf: (id) => looks.find((look) => look.id === id)?.state ?? 'gone',
+    leftSince: () => [],
     forget: () => {},
     lastWritten: () => [],
     lastShown: () => undefined,
@@ -61,7 +62,7 @@ function service() {
     atWork: () => [],
     storeWhenPossible: (store: () => void) => store(),
     changed: () => {},
-  } as Pick<AssistantHost, 'write' | 'tell' | 'look' | 'hasMessage' | 'stateOf'> as AssistantHost;
+  } as Pick<AssistantHost, 'write' | 'tell' | 'look' | 'hasMessage' | 'stateOf' | 'leftSince'> as AssistantHost;
   const start = (): Assistant => {
     assistant = new Assistant(new AssistantStore(db, 'laptop'), host, () => now.is);
     assistant.begin();

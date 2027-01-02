@@ -6,10 +6,9 @@ import { memoryUsageBattery } from './batteries.ts';
 import type { MemoryConsolidationReceipt, MemoryRecord, MemoryStore } from './index.ts';
 
 /** What looking through the memories led to, in one line. Nothing when it led to nothing. */
-export function formatConsolidationReceipt({ scanned, merged, archived, proposalsCreated, toCompare, problem }: MemoryConsolidationReceipt): string | null {
+export function formatConsolidationReceipt({ scanned, outOfDate, proposalsCreated, toCompare, problem }: MemoryConsolidationReceipt): string | null {
   const parts: string[] = [];
-  if (merged > 0) parts.push(`${merged} merged into others`);
-  if (archived > 0) parts.push(`${archived} marked as out of date`);
+  if (outOfDate > 0) parts.push(`${outOfDate} marked as out of date`);
   if (proposalsCreated > 0) parts.push(proposalsCreated === 1 ? '1 suggestion waits for you' : `${proposalsCreated} suggestions wait for you`);
   if (parts.length === 0 && !problem) return null;
   if (toCompare) parts.push(`${toCompare} left to compare in the next runs`);

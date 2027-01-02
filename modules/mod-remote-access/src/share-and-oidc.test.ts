@@ -106,12 +106,9 @@ describe('ShareLinkStore', () => {
       expect(JSON.stringify(listed)).not.toContain(token);
       expect(JSON.stringify(listed)).not.toContain('correct-horse-42');
 
-      // Verify without passcode / wrong passcode fails closed
-      expect(store.verifyShareLink(token)).toEqual({ valid: false, reason: 'passcode_required' });
-      expect(store.verifyShareLink(token, 'wrong-passcode')).toEqual({ valid: false, reason: 'invalid_passcode' });
-      const verified = store.verifyShareLink(token, 'correct-horse-42');
-      expect(verified.valid).toBe(true);
-      if (verified.valid) expect(verified.link.usesCount).toBe(0);
+      // Without passcode / wrong passcode fails closed and uses nothing up
+      expect(store.redeemShareLink({ token })).toEqual({ ok: false, reason: 'passcode_required' });
+      expect(store.redeemShareLink({ token, passcode: 'wrong-passcode' })).toEqual({ ok: false, reason: 'invalid_passcode' });
 
       // Atomic redemption up to maxUses = 2
       const r1 = store.redeemShareLink({ token, passcode: 'correct-horse-42' });

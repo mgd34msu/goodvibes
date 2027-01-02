@@ -275,19 +275,23 @@ class GhosttyWasmTerminalBackend implements TerminalBackend {
     callback?.();
   }
 
+  resize(cols: number, rows: number): void {
+    this._cols = cols;
+    this._rows = rows;
+    this.runtime.resize(cols, rows);
+  }
+
   fit(): { readonly cols: number; readonly rows: number } | null {
     if (this.disposed || !this.host) return null;
     const width = this.host.clientWidth || 640;
     const height = this.host.clientHeight || 360;
     const cellW = 7.6;
     const cellH = 16.5;
-    this._cols = Math.max(20, Math.floor(width / cellW));
-    this._rows = Math.max(8, Math.floor(height / cellH));
     if (this.canvas) {
       this.canvas.width = Math.max(1, Math.floor(width));
       this.canvas.height = Math.max(1, Math.floor(height));
     }
-    this.runtime.resize(this._cols, this._rows);
+    this.resize(Math.max(20, Math.floor(width / cellW)), Math.max(8, Math.floor(height / cellH)));
     this.render();
     return { cols: this._cols, rows: this._rows };
   }

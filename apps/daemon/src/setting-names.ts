@@ -16,6 +16,7 @@ import {
   SpeechServerSchema,
   USAGE_SWITCHES,
   VOICE_SETTINGS,
+  type ProgramSwitch,
 } from '@goodvibes/contracts';
 import { JUDGMENT_ADAPTER_KINDS } from '@goodvibes/judgment';
 import { EVENT_RETENTION_SETTING_KEYS } from './daemon-storage.ts';
@@ -49,7 +50,7 @@ const KNOWN: ReadonlyMap<string, SettingKind | undefined> = new Map<string, Sett
   ...SAID_WHERE_IT_IS_SET.map((name) => [name, undefined] as const),
   ...[
     ...PROGRAM_SWITCHES, ...OWN_AGENT_SWITCHES, ...USAGE_SWITCHES, SCHEDULES_AND_WATCHERS,
-  ].map(({ key }) => [key, SWITCH] as const),
+  ].map(({ key, values }: ProgramSwitch) => [key, values ? oneOf([values.off, values.on]) : SWITCH] as const),
   ['auth.defaultProvider', TEXT],
   ['cloudflare.accessAppAud', TEXT],
   ['cloudflare.accessOwnerEmails', LIST],
@@ -77,9 +78,7 @@ const KNOWN: ReadonlyMap<string, SettingKind | undefined> = new Map<string, Sett
   ['power.inhibitWhileWorking', SWITCH],
   ['power.keepAwake', SWITCH],
   ['power.remoteEnabled', SWITCH],
-  ['promptCache.enabled', SWITCH],
   ['promptCache.extended1hTtl', SWITCH],
-  ['promptCache.extendedTtl', oneOf(['5m', '1h'])],
   ['promptCache.warming.budgetAlertUsd', numberOf('a number of dollars above 0, such as 5')],
   ['promptCache.warming.intervalMinutes', numberOf(MINUTES)],
   ['promptCache.warming.maxIdleWindowMinutes', numberOf(MINUTES)],

@@ -38,6 +38,8 @@ export interface ParsedRelayPairingPayload {
   readonly daemonStaticPubBase64Url: string;
   readonly relayCode: string;
   readonly label?: string | undefined;
+  /** In a code for a paired device: which sign-in goes with it. */
+  readonly signInMark?: string | undefined;
 }
 
 export function validateClientRelayUrl(

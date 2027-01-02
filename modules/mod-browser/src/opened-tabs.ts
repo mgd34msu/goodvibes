@@ -3,12 +3,13 @@ import { withinLimit } from '@goodvibes/sandbox';
 import { describePageBox, type PageBox } from './page-dialog.ts';
 import type { BrowserPageSession } from './url-guard.ts';
 
-/** A tab that a page opened: the page it became, or the address that could not be opened. */
-export type OpenedTab = { readonly page: BrowserPageSession } | { readonly failedUrl: string };
+/** A tab that a page opened: the page it became, or the address that could not be opened, with the reason in a sentence if it is known. */
+export type OpenedTab = { readonly page: BrowserPageSession } | { readonly failedUrl: string; readonly why?: string };
 
 /** What an action reports about the tabs it opened. */
 export interface OpenedTabsReport {
   readonly newPages?: ReadonlyArray<{ readonly pageId: string; readonly title: string; readonly url: string }>;
+  /** Each with its address, and with the reason after that. */
   readonly failedTabs?: readonly string[];
 }
 
@@ -44,7 +45,7 @@ export class OpenedTabs {
     const newPages = tabs.flatMap((tab) => ('page' in tab && isOpen(tab.page.pageId)
       ? [{ pageId: tab.page.pageId, title: tab.page.title, url: tab.page.url }]
       : []));
-    const failedTabs = tabs.flatMap((tab) => ('failedUrl' in tab ? [tab.failedUrl] : []));
+    const failedTabs = tabs.flatMap((tab) => ('failedUrl' in tab ? [tab.why === undefined ? tab.failedUrl : `${tab.failedUrl} (${tab.why})`] : []));
     return {
       ...(newPages.length > 0 ? { newPages } : {}),
       ...(failedTabs.length > 0 ? { failedTabs } : {}),

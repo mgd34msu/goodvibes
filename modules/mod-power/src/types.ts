@@ -50,7 +50,6 @@ export interface PowerInhibitRequest {
   readonly who: string;
   readonly why: string;
   readonly mode?: PowerInhibitMode | undefined;
-  readonly preventDisplaySleep?: boolean | undefined;
 }
 
 /** One held OS inhibitor with honest per-class grant/deny reporting. */
@@ -126,6 +125,7 @@ export interface PowerPolicyConfig {
   readonly defaultLeaseTtlMs: number;
   readonly maxLeaseTtlMs: number;
   readonly inhibitMode: PowerInhibitMode;
+  /** Remote access counts as on also where GoodVibes can't see that it is, such as behind a VPN. */
   readonly remoteEnabled: boolean;
 }
 
@@ -161,6 +161,10 @@ export interface PowerInhibitorView {
 /** Unified sleep-ownership, work-signal, keep-awake lease, and sleep-edge status surface. */
 export interface PowerInhibitStatus {
   readonly active: boolean;
+  /** Only while the mode goes by it. */
+  readonly isRemoteAccessOn?: boolean | undefined;
+  /** What was changed last could not be stored, and the note says so. */
+  readonly isUnsaved?: true | undefined;
   readonly reason?: string | undefined;
   readonly backend: PowerInhibitBackend;
   readonly acquiredAt?: number | undefined;

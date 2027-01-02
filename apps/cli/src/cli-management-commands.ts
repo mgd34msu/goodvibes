@@ -369,6 +369,7 @@ export async function handleDoctorCommand(input: {
       delegate: 'exec',
       delegate_wait: 'read',
       delegate_manage: 'read',
+      delegate_bring: 'write',
       agent_models: 'read',
       agent_models_change: 'write',
     };

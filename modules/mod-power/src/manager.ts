@@ -16,6 +16,7 @@ import { defaultRegisterProcessExitHooks } from './child-hygiene.ts';
 import { createDarwinCaffeinateSeam } from './darwin-caffeinate.ts';
 import {
   DEFAULT_POWER_POLICY,
+  KEEP_AWAKE_NEVER_CHOSEN,
   KEEP_AWAKE_NOT_HELD,
   KEEP_AWAKE_NOT_SAVED,
   KEEP_AWAKE_REQUEST_NOT_APPLIED,
@@ -116,6 +117,8 @@ export interface PowerManagerOptions {
   readonly writeConfig?: ((key: string, value: unknown) => void) | undefined;
   readonly subscribeConfig?: ((key: string, cb: (newValue: unknown) => void) => () => void) | undefined;
   readonly holdsKeepAwake?: (() => boolean) | undefined;
+  /** Whether another device can open GoodVibes here right now. Asked for while the mode goes by it. */
+  readonly isRemoteAccessOn?: (() => Promise<boolean>) | undefined;
   readonly onStateChanged?: ((state: PowerInhibitStatus) => void) | undefined;
   readonly registerProcessExitHooks?: ((cleanup: () => void) => () => void) | undefined;
   readonly enableClockJump?: boolean | undefined;
@@ -213,8 +216,12 @@ export class PowerManager {
   private keepAwakeLossCount = 0;
   private keepAwakeLastLossAt = 0;
   private ownerKeepAwakeEnabled = false;
-  private keepAwakePersistFailed = false;
+  /** The settings that count now and could not be stored. */
+  private readonly unsaved = new Set<string>();
   private seamAvailable: boolean | null = null;
+  /** Undefined while the mode doesn't go by it, and until the first answer. */
+  private isRemoteAccessOn: boolean | undefined;
+  private lookingAtRemoteAccess: Promise<void> | undefined;
 
   private started = false;
   private startPromise: Promise<void> | null = null;
@@ -350,6 +357,7 @@ export class PowerManager {
         }
       }
 
+      void this.lookAtRemoteAccess();
       await this.enqueue(() => this.reconcileAll());
     } catch (err) {
       for (const unsub of this.configUnsubscribes.splice(0)) {
@@ -362,7 +370,7 @@ export class PowerManager {
       try { this.clearWorkCapTimer(); } catch { /* ignore */ }
       try { this.clearPowerSourcePollTimer(); } catch { /* ignore */ }
       this.ownerKeepAwakeEnabled = false;
-      this.keepAwakePersistFailed = false;
+      this.unsaved.clear();
       this.blockedByBattery = false;
       this.batteryNote = null;
       await this.enqueue(async () => {
@@ -400,7 +408,7 @@ export class PowerManager {
     this.stopped = true;
     this.started = false;
     this.ownerKeepAwakeEnabled = false;
-    this.keepAwakePersistFailed = false;
+    this.unsaved.clear();
     this.blockedByBattery = false;
     this.batteryNote = null;
 
@@ -572,28 +580,44 @@ export class PowerManager {
     if (patch.maxLeaseTtlMs !== undefined) persistEntries.push(['power.maxLeaseTtlMs', this.policy.maxLeaseTtlMs]);
     if (patch.inhibitMode !== undefined) persistEntries.push(['power.inhibitMode', this.policy.inhibitMode]);
     if (patch.remoteEnabled !== undefined) persistEntries.push(['power.remoteEnabled', this.policy.remoteEnabled]);
-    for (const [key, value] of persistEntries) {
-      try {
-        this.options.writeConfig?.(key, value);
-      } catch {
-        // Isolate config persistence failure so live policy still takes effect
-      }
-    }
+    for (const [key, value] of persistEntries) this.store(key, value);
+    void this.lookAtRemoteAccess();
     await this.enqueue(() => this.reconcileAll());
     return this.status();
+  }
+
+  /** What can't be stored counts all the same, and the status says so. */
+  private store(key: string, value: unknown): void {
+    try {
+      this.options.writeConfig?.(key, value);
+      this.unsaved.delete(key);
+    } catch {
+      this.unsaved.add(key);
+    }
+  }
+
+  /** Tailscale tells nobody when it opens or closes an address, so this is asked again with every look at the power source. */
+  private lookAtRemoteAccess(): Promise<void> {
+    return (this.lookingAtRemoteAccess ??= (async () => {
+      const before = this.isRemoteAccessOn;
+      const isOn = this.goesByRemoteAccess() ? await this.options.isRemoteAccessOn?.().catch(() => before) : undefined;
+      if (this.stopped || isOn === before) return;
+      this.isRemoteAccessOn = isOn;
+      void this.enqueue(() => this.reconcileAll());
+    })().finally(() => { this.lookingAtRemoteAccess = undefined; }));
+  }
+
+  private goesByRemoteAccess(): boolean {
+    return this.policy.mode === 'always-while-remote-enabled';
   }
 
   /** Apply one live `power.*` config update (e.g., pushed from daemon `settings.set` or `subscribeConfig`). */
   async applyConfigChange(key: string, value: unknown): Promise<PowerInhibitStatus> {
     if (this.stopped) return this.status();
+    if (this.unsaved.delete(key)) this.emitState();
     if (key === 'power.keepAwake') {
       const enabled = value === true && this.holdsKeepAwakeHere();
-      const clearedPersistFailure = this.keepAwakePersistFailed;
-      this.keepAwakePersistFailed = false;
-      if (enabled === this.ownerKeepAwakeEnabled) {
-        if (clearedPersistFailure) this.emitState();
-        return this.status();
-      }
+      if (enabled === this.ownerKeepAwakeEnabled) return this.status();
       return this.setKeepAwake(enabled, { persist: false });
     }
 
@@ -649,6 +673,7 @@ export class PowerManager {
     if (policiesEqual(merged, this.policy)) return this.status();
     this.policy = merged;
     this.leaseStore.setBounds(this.policy.defaultLeaseTtlMs, this.policy.maxLeaseTtlMs);
+    void this.lookAtRemoteAccess();
     await this.enqueue(() => this.reconcileAll());
     return this.status();
   }
@@ -663,7 +688,8 @@ export class PowerManager {
       const nextKeepAwake = rawKeepAwake === true && this.holdsKeepAwakeHere();
       this.applyHydratedPolicy(patch, true);
       this.ownerKeepAwakeEnabled = nextKeepAwake;
-      this.keepAwakePersistFailed = false;
+      this.unsaved.clear();
+      void this.lookAtRemoteAccess();
     }
     await this.enqueue(() => this.reconcileAll());
     return this.status();
@@ -752,14 +778,7 @@ export class PowerManager {
     }
 
     this.ownerKeepAwakeEnabled = enabled && this.holdsKeepAwakeHere();
-    if (options.persist !== false) {
-      try {
-        this.options.writeConfig?.('power.keepAwake', enabled);
-        this.keepAwakePersistFailed = false;
-      } catch {
-        this.keepAwakePersistFailed = true;
-      }
-    }
+    if (options.persist !== false) this.store('power.keepAwake', enabled);
 
     await this.enqueue(() => this.reconcileAll());
     return this.status();
@@ -790,6 +809,7 @@ export class PowerManager {
           workReasons: allWorkReasons,
           leases,
           ownerKeepAwakeEnabled: this.ownerKeepAwakeEnabled,
+          isRemoteAccessOn: this.isRemoteAccessOn,
         });
 
     const keepAwakeActiveDemand = !this.stopped && demand.keepAwakeReasons.length > 0;
@@ -824,7 +844,9 @@ export class PowerManager {
     const noteParts: string[] = [];
     if (this.blockedByBattery && this.batteryNote) {
       noteParts.push(this.batteryNote);
-    } else if (keepAwakeActiveDemand && !keepAwakeHeld && this.policy.mode !== 'off') {
+    } else if (this.policy.mode === 'off') {
+      if (this.ownerKeepAwakeEnabled || leases.length > 0) noteParts.push(KEEP_AWAKE_NEVER_CHOSEN);
+    } else if (keepAwakeActiveDemand && !keepAwakeHeld) {
       noteParts.push(
         this.seamAvailable === false
           ? keepAwakeUnsupportedNote(this.seam.platform)
@@ -833,9 +855,7 @@ export class PowerManager {
     } else if (keepAwakeHeld && keepAwakeDenied.includes('handle-lid-switch')) {
       noteParts.push(LID_SWITCH_HONEST_SPLIT);
     }
-    if (this.keepAwakePersistFailed) {
-      noteParts.push(KEEP_AWAKE_NOT_SAVED);
-    }
+    if (this.unsaved.size > 0) noteParts.push(KEEP_AWAKE_NOT_SAVED);
 
     const workCapAnchor = this.workHeldSince !== null
       ? (this.workSignals.earliestUncappedStartedAt(this.cappedWork) ?? this.workHeldSince)
@@ -843,6 +863,8 @@ export class PowerManager {
 
     return {
       active,
+      ...(this.goesByRemoteAccess() ? { isRemoteAccessOn: this.policy.remoteEnabled || this.isRemoteAccessOn } : {}),
+      ...(this.unsaved.size > 0 ? { isUnsaved: true } : {}),
       ...(reason !== undefined ? { reason } : {}),
       backend,
       ...(acquiredAt !== undefined ? { acquiredAt } : {}),
@@ -985,19 +1007,17 @@ export class PowerManager {
     if (this.stopped || !this.started) return false;
     if (this.policy.mode === 'off') return false;
     if (this.powerSourcePollIntervalMs <= 0) return false;
+    if (this.goesByRemoteAccess()) return true;
     if (!this.seam.readPowerSource) return false;
     const hasWorkDemand =
       this.policy.inhibitWhileWorking
-      && (this.policy.mode === 'while-active' || this.policy.mode === 'always-while-remote-enabled')
+      && this.policy.mode === 'while-active'
       && this.workSignals.hasActiveWork(this.cappedWork);
-    const hasAlwaysRemoteDemand =
-      this.policy.mode === 'always-while-remote-enabled' && this.policy.remoteEnabled;
     return (
       this.workHandle !== null
       || this.keepAwakeHandle !== null
       || this.blockedByBattery
       || this.ownerKeepAwakeEnabled
-      || hasAlwaysRemoteDemand
       || this.leaseStore.list().length > 0
       || hasWorkDemand
     );
@@ -1012,6 +1032,7 @@ export class PowerManager {
     const delayMs = Math.min(MAX_TIMER_DELAY_MS, Math.max(1, this.powerSourcePollIntervalMs));
     this.powerSourcePollTimer = this.setTimer(() => {
       this.powerSourcePollTimer = null;
+      void this.lookAtRemoteAccess();
       void this.enqueue(async () => {
         if (!this.shouldPollPowerSource()) return;
         const prev = this.powerSource;
@@ -1076,6 +1097,7 @@ export class PowerManager {
       workReasons: liveWorkReasons,
       leases,
       ownerKeepAwakeEnabled: this.ownerKeepAwakeEnabled,
+      isRemoteAccessOn: this.isRemoteAccessOn,
     });
 
     this.blockedByBattery = demand.blockedByBattery;

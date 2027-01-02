@@ -95,6 +95,8 @@ export interface ProgramSwitch {
   /** What the page says beside the switch while it is off. */
   readonly whenOff?: string | undefined;
   readonly isOnByDefault: boolean;
+  /** What the setting holds then, when it isn't just true or false. */
+  readonly values?: { readonly on: string; readonly off: string } | undefined;
 }
 
 export const CONTINUE_AFTER_RESTART: ProgramSwitch = {
@@ -123,16 +125,6 @@ export const LOOK_FOR_UPDATES: ProgramSwitch = {
 
 /** What the settings let the user turn on and off for the outside programs. */
 export const PROGRAM_SWITCHES: readonly ProgramSwitch[] = [CONTINUE_AFTER_RESTART, SUGGEST_NEXT_MESSAGE, LOOK_FOR_UPDATES];
-
-export const KEEP_AT_PROVIDER: ProgramSwitch = {
-  key: 'promptCache.warming.enabled',
-  label: 'Keep chats ready at the provider while you pause',
-  description: 'Anthropic, OpenAI and Google forget a chat after some minutes, and then your next message makes them read all of it again at the full price. So GoodVibes\' own agent sends them a short request now and then, which also counts as usage. It stops as soon as that would cost more than it saves.',
-  isOnByDefault: true,
-};
-
-/** What the settings let the user turn on and off for GoodVibes' own agent. */
-export const OWN_AGENT_SWITCHES: readonly ProgramSwitch[] = [KEEP_AT_PROVIDER];
 
 /** How much of a conversation a program gets that did not hold it itself. */
 export const HISTORY_AS_TEXT = {
@@ -212,9 +204,13 @@ export function updateForTerminal(setup: ProgramSetup): string | undefined {
   return setup.isBehind && setup.update && !setup.update.runsHere ? setup.update.command : undefined;
 }
 
-export function isSwitchOn({ isOnByDefault }: ProgramSwitch, stored: unknown): boolean {
+export function isSwitchOn({ isOnByDefault, values }: ProgramSwitch, stored: unknown): boolean {
+  if (values && typeof stored === 'string') return stored === values.on;
   return typeof stored === 'boolean' ? stored : isOnByDefault;
 }
+
+/** What is stored when a switch is turned. */
+export const switchedTo = ({ values }: Pick<ProgramSwitch, 'values'>, isOn: boolean): boolean | string => (values ? values[isOn ? 'on' : 'off'] : isOn);
 
 /** An ACP conversation names its agent in front of the model: `acp:gemini-cli/gemini-3-pro`. */
 export function acpSelection(model: string | undefined): {

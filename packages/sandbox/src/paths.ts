@@ -1193,7 +1193,7 @@ export function ensurePrivateSafeTmpCwd(prefix: string): string {
   try { chmodSync(fallbackDir, 0o700); } catch { /* verified below */ }
   const verifiedFallback = tryVerifyPrivateSafeTmpDir(fallbackDir);
   if (verifiedFallback === null) {
-    let why = 'A folder there can\'t be closed to other users of this computer.';
+    let why = 'It can\'t make a folder there that only your account can open.';
     try {
       assertSafeWorkspaceDir(fallbackDir);
     } catch (err) {

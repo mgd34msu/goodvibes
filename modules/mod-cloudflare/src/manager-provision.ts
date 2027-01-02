@@ -296,11 +296,14 @@ export async function provisionOperation(
   let accessTeamFound = '';
   let connectorStarted = false;
   let transactionCommitted = false;
+  /** What is being made right now. Cloudflare's own words don't say it when it refuses. */
+  let making: string | undefined;
 
   try {
     if (components.queues) {
       const dlqName = cleanString(input.deadLetterQueueName) || sameAccountConfig?.deadLetterQueueName || DEFAULT_CLOUDFLARE_CONFIG.deadLetterQueueName;
       const qName = cleanString(input.queueName) || sameAccountConfig?.queueName || DEFAULT_CLOUDFLARE_CONFIG.queueName;
+      making = `the queue ${qName}`;
       const dlq = await ensureQueue(client, {
         accountId,
         queueName: dlqName,
@@ -335,6 +338,7 @@ export async function provisionOperation(
     if (components.kv) {
       const kvName = cleanString(input.kvNamespaceName) || sameAccountConfig?.kvNamespaceName || DEFAULT_CLOUDFLARE_CONFIG.kvNamespaceName;
       const kvId = cleanString(input.kvNamespaceId) || sameAccountConfig?.kvNamespaceId || undefined;
+      making = `the KV namespace ${kvName}`;
       const kv = await ensureKvNamespace(client, {
         accountId,
         namespaceName: kvName,
@@ -354,6 +358,7 @@ export async function provisionOperation(
 
     if (components.r2) {
       const bucketName = cleanString(input.r2BucketName) || sameAccountConfig?.r2BucketName || DEFAULT_CLOUDFLARE_CONFIG.r2BucketName;
+      making = `the R2 bucket ${bucketName}`;
       const bucket = await ensureR2Bucket(client, {
         accountId,
         bucketName,
@@ -372,6 +377,7 @@ export async function provisionOperation(
     if (components.secretsStore) {
       const storeName = cleanString(input.secretsStoreName) || sameAccountConfig?.secretsStoreName || DEFAULT_CLOUDFLARE_CONFIG.secretsStoreName;
       const storeId = cleanString(input.secretsStoreId) || sameAccountConfig?.secretsStoreId || undefined;
+      making = `the Secrets Store ${storeName}`;
       const store = await ensureSecretsStore(client, {
         accountId,
         storeName,
@@ -425,6 +431,7 @@ export async function provisionOperation(
         }
       }
       const wanted = wantedTunnelName({ typed: typedTunnelName, kept: config.tunnelName, hasTunnel: Boolean(config.tunnelId), computer: ctx.computer });
+      making = `the tunnel ${wanted.name}`;
       tunnelOutcome = await ensureTunnel(client, {
         accountId,
         tunnelName: wanted.name,
@@ -472,6 +479,7 @@ export async function provisionOperation(
     if (components.zeroTrustAccess) {
       // It is only for checking a sign-in, so a key that may not read it is good enough.
       const findingTeam = persist && !teamDomain ? client.readAccessTeam(accountId).catch(() => '') : '';
+      making = `the sign-in for ${daemonHostname || 'GoodVibes'}`;
       accessOutcome = await ensureAccess(client, {
         accountId,
         daemonHostname,
@@ -512,6 +520,7 @@ export async function provisionOperation(
 
     // Publish tunnel ingress ONLY after requested Zero Trust Access protection succeeded.
     if (components.zeroTrustTunnel && components.zeroTrustAccess && tunnelOutcome && !accessBlocked) {
+      making = `the tunnel ${tunnelOutcome.name}`;
       const ingressOutcome = await configureTunnelIngress(client, {
         accountId,
         tunnelId: tunnelOutcome.id,
@@ -529,6 +538,7 @@ export async function provisionOperation(
       }
     }
 
+    making = undefined;
     const problems: string[] = [];
     const revertUpdatedTunnelConfigs = async (reasonLabel: string): Promise<boolean> => {
       if (rollbackTracker.updatedTunnelConfigs.length === 0) return true;
@@ -586,6 +596,7 @@ export async function provisionOperation(
             message: `${daemonHostname} was not put on the internet, because it could not be read where the names of the tunnel lead now.`,
           });
         } else {
+          making = `the DNS record ${daemonHostname}`;
           const ensuredDns = await ensureCnameRecord(client, {
             zoneId: zone.id,
             hostname: daemonHostname,
@@ -602,6 +613,7 @@ export async function provisionOperation(
             newDaemonDnsRecord = cleanDnsRecord;
             dnsRecords.push(cleanDnsRecord);
           }
+          making = undefined;
         }
       }
     }
@@ -1624,9 +1636,10 @@ export async function provisionOperation(
         : rollbackSteps.length > 0
           ? `${isUnclear ? 'Everything else that' : 'What'} was made for it was taken back.`
           : `Nothing ${isUnclear ? 'else ' : ''}was made for it.`;
-      const why = isUnclear && persist ? err.said : safeMsg;
+      const why = (isUnclear && persist ? err.said : safeMsg).replace(/\.$/, '');
+      const at = making && !why.includes(making) ? ` (for ${making})` : '';
       throw new CloudflareControlPlaneError(
-        redactLocalText(`This could not be set up: ${why.replace(/\.$/, '')}. ${takenBack}`, secretsToRedact),
+        redactLocalText(`This could not be set up: ${why}${at}. ${takenBack}`, secretsToRedact),
         err instanceof CloudflareControlPlaneError ? err.code : 'CLOUDFLARE_PROVISION_FAILED',
         err instanceof CloudflareControlPlaneError ? err.status : 502,
       );

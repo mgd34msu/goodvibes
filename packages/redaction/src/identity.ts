@@ -1,6 +1,6 @@
 /** What tells who the owner is: the home folder, the user name and the values of the profile. */
 import type { ExportRedactionContext } from './index.ts';
-import { isOrdinaryName } from './ordinary-names.ts';
+import { isNameAndWord, isOrdinaryName } from './ordinary-names.ts';
 import type { RedactionSpan } from './spans.ts';
 
 /** Next to one of these, a short value or a name is a part of another word. */
@@ -64,11 +64,10 @@ interface Value {
   readonly folded: string;
   readonly joinsInFront: Joins;
   readonly joinsBehind: Joins;
-  /** A name that can be an ordinary word as well, such as Will or Rose. It isn't meant where all of it is in small letters. */
+  /** A name that is an everyday word as well, such as Will or Rose. It isn't meant where all of it is in small letters. */
   readonly isWordAsWell: boolean;
 }
 
-const ONE_WORD = /^[\p{L}\p{M}'’]+$/u;
 const isInSmallLetters = (text: string): boolean => text === text.toLowerCase();
 
 function escapeRegExp(value: string): string {
@@ -130,7 +129,7 @@ export class Identity {
         .sort((a, b) => b.length - a.length)
         .map((value) => {
           const joins = value.length <= 4 ? 'words' : 'never';
-          return hiding(value, '[REDACTED_PROFILE]', joins, joins, ONE_WORD.test(value) && !isInSmallLetters(value));
+          return hiding(value, '[REDACTED_PROFILE]', joins, joins, isNameAndWord(value) && !isInSmallLetters(value));
         }),
       ...(homeDirectory ? homeFolders(homeDirectory) : []),
       ...(user ? userNames(user) : []),

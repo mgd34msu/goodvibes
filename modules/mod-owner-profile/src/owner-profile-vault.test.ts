@@ -53,6 +53,12 @@ describe('mod-owner-profile', () => {
     store.undoNote(openNote.id);
     expect(store.undoNote().note?.text).toBe(openNote.text);
     expect(store.pageOfNotes().notes.map((n) => n.id)).toEqual([addrNote.id, openNote.id]);
+    // Several that were deleted come back one after the other
+    store.undoNote(openNote.id);
+    store.undoNote(addrNote.id);
+    store.undoNote();
+    store.undoNote();
+    expect(store.pageOfNotes().notes.map((n) => n.id)).toEqual([addrNote.id, openNote.id]);
     db.close();
   });
 

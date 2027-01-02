@@ -1043,14 +1043,14 @@ describe('@goodvibes/redaction tiers', () => {
 
   test('a text that comes in pieces is cleaned like the whole one wherever it is cut, and only what may be hidden waits', () => {
     const context = { homeDirectory: '/home/alice', userName: 'alice', profileValues: ['Alice Miller', 'alice@example.test', 'Ali', 'Rose'] };
-    const text = 'ls /home/alice/work /home/alice.old: Alice Miller, alice and Ali, not Alicia. Rose and ROSE rose early. \u{1F600} Write to alice@example.test. Look in /home/alice. By alice...';
+    const text = 'ls /home/alice/work /home/alice.old: Alice Miller, alice and Ali, not Alicia. Rose and ROSE rose early, and ali too. \u{1F600} Write to alice@example.test. Look in /home/alice. By alice...';
     const inPieces = (pieces: readonly string[], of: ExportRedactionContext = context): string => {
       const cleaner = new TextCleaner();
       return pieces.map((piece) => cleaner.next(piece, of)).join('') + cleaner.rest(of);
     };
     const whole = redactExportText(text, context);
     expect(whole).toEndWith('Look in /home/[REDACTED]. By [REDACTED]...');
-    expect(whole).toContain('[REDACTED_PROFILE] and [REDACTED_PROFILE] rose early.');
+    expect(whole).toContain('[REDACTED_PROFILE] and [REDACTED_PROFILE] rose early, and [REDACTED_PROFILE] too.');
     expect(inPieces(text.split(''))).toBe(whole);
     for (let cut = 0; cut <= text.length; cut += 1) expect(inPieces([text.slice(0, cut), text.slice(cut)])).toBe(whole);
 

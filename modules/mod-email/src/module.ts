@@ -117,6 +117,7 @@ export function createEmailModule(
         'mod_email_expectations',
         'mod_email_settings_mailbox',
         'mod_email_returned',
+        'mod_email_stored_twice',
       ]);
       disposed = false;
       tellAccounts();

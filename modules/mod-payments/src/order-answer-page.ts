@@ -1,5 +1,7 @@
 /** Reads what a shop, or its payment service, shows in answer to an order. */
+import { withoutLastStep } from './checkout-steps.ts';
 import { stripInvisibleFormatChars } from './money.ts';
+import { readInOtherLanguages } from './order-answers-by-language.ts';
 
 export interface OrderReading {
   readonly status: 'confirmed' | 'failed' | 'verification_required';
@@ -100,11 +102,13 @@ export function readOrderAnswer(title: string, text: string, isService = false):
   const stated = sentences.join('\n');
   const ofThisOne = sentences.filter((sentence) => !IN_GENERAL_RE.test(sentence) || OF_THIS_ONE_RE.test(sentence)).join('\n');
 
+  const answers = withoutLastStep(sentences);
+  const elsewhere = readInOtherLanguages(sentences, answers);
   const isNotOrdered = NOT_ORDERED_RE.test(ofThisOne);
-  const isRefused = isSaid(REFUSED_RES, ofThisOne);
+  const isRefused = isSaid(REFUSED_RES, ofThisOne) || elsewhere.isRefused;
   const isAsking = isSaid(ASKS_FOR_PAYMENT_RES, stated) || IS_3DS_TITLE_RE.test(clean(title));
   // A page that thanks for the order and also speaks of a failed payment shows neither for certain.
-  if (isSaid(THANKS_RES, stated) && !isNotOrdered && !isAsking) return isRefused ? null : { status: 'confirmed' };
+  if ((isSaid(THANKS_RES, answers.join('\n')) || elsewhere.isThanking) && !isNotOrdered && !isAsking) return isRefused ? null : { status: 'confirmed' };
   if (isAsking || isSaid(ASKS_FOR_HUMAN_RES, stated)) return { status: 'verification_required' };
   const isPaid = isService ? PAID_RE.test(shown) : shown.split(/[\n.!;]+/).some((sentence) => PAID_AT_SHOP_RE.test(sentence));
   if (isRefused) return isPaid ? null : { status: 'failed' };

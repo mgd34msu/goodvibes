@@ -10,6 +10,7 @@ import {
   type KnownPosition,
 } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
+import { isSummaryOf } from './conversation-summary.ts';
 
 /** What a driver session was started with that decides whether its conversation may be reopened. */
 export interface DriverConversationScope {
@@ -31,6 +32,10 @@ export interface ReopenableConversation extends DriverConversationScope {
   readonly untold?: readonly string[] | undefined;
   /** The summaries that stand in the chat for what the program still has whole: with one of them there, it begins a new conversation. */
   readonly summaries?: readonly string[] | undefined;
+  /** The summaries it began with itself. */
+  readonly begunWith?: readonly string[] | undefined;
+  /** One of those was taken back, so the program has less than the chat and begins a new conversation. */
+  readonly lacksMessages?: boolean | undefined;
   /** The last message of each turn in `resume.turns`, by the message the turn began with. */
   readonly turnEnds: Readonly<Record<string, string>>;
 }
@@ -70,7 +75,7 @@ export function sharedPart(
   messages: readonly MessageRecord[],
 ): { readonly lastMessageId: string; readonly rewindTo?: string | undefined } | undefined {
   const inTranscript = new Set(messages.map((m) => m.id));
-  if (earlier.summaries?.some((id) => inTranscript.has(id))) return undefined;
+  if (earlier.lacksMessages || earlier.summaries?.some((id) => inTranscript.has(id))) return undefined;
   if (earlier.lastMessageId === NOT_TOLD || inTranscript.has(earlier.lastMessageId)) return { lastMessageId: earlier.lastMessageId };
   const turns = earlier.resume.turns ?? [];
   let lastMessageId: string | undefined;
@@ -125,6 +130,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
     const turns = Array.isArray(resume?.['turns']) ? resume['turns'].flatMap(parseTurn) : [];
     const untold = Array.isArray(row['untold']) ? row['untold'].filter((id) => typeof id === 'string') : [];
     const summaries = Array.isArray(row['summaries']) ? row['summaries'].filter((id) => typeof id === 'string') : [];
+    const begunWith = Array.isArray(row['begunWith']) ? row['begunWith'].filter((id) => typeof id === 'string') : [];
     const openCalls = Array.isArray(resume?.['openCalls']) ? resume['openCalls'].flatMap(parseOpenCall) : [];
     if (typeof cwd !== 'string' || typeof hash !== 'string' || typeof sessionId !== 'string') return undefined;
     return {
@@ -135,6 +141,8 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
       ...(row['isWorkStopped'] === true ? { isWorkStopped: true } : {}),
       ...(untold.length > 0 ? { untold } : {}),
       ...(summaries.length > 0 ? { summaries } : {}),
+      ...(begunWith.length > 0 ? { begunWith } : {}),
+      ...(row['lacksMessages'] === true ? { lacksMessages: true } : {}),
       lastMessageId,
       turnEnds: Object.fromEntries(
         Object.entries(row['turnEnds'] ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
@@ -366,6 +374,16 @@ export class DriverConversations {
     if (!earlier) return;
     const { turnEnds: _kept, ...conversation } = earlier;
     this.set(sessionId, program, { ...conversation, summaries: [...(earlier.summaries ?? []), summaryId] }, undefined);
+  }
+
+  /** What these summaries stood for is in the chat again. A program whose conversation began with one of them has never read it. */
+  summariesTakenBack(sessionId: string, snapshotIds: readonly string[]): void {
+    for (const { program } of this.programIds(sessionId)) {
+      const earlier = this.get(sessionId, program);
+      if (!earlier?.begunWith?.some((id) => snapshotIds.some((snapshotId) => isSummaryOf(id, snapshotId)))) continue;
+      const { turnEnds: _kept, ...conversation } = earlier;
+      this.set(sessionId, program, { ...conversation, lacksMessages: true }, undefined);
+    }
   }
 
   delete(sessionId: string, program: string): void {

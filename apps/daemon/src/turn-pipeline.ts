@@ -2191,6 +2191,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             untold: reopened || driver.id === 'native' ? reopened?.untold
               : sink.newestMessages(ctx.session.id, ({ id }) => id === ctx.userMessageId)
                 .flatMap(({ id, unasked }) => (unasked && !storedMessages.some((m) => m.id === id) ? [id] : [])),
+            begunWith: reopened ? reopened.begunWith : storedMessages.flatMap(({ id, isSummary }) => (isSummary ? [id] : [])),
             isWorkStopped: reopened?.isWorkStopped,
             instructionsHash: (startedSession.hasInstructions ? undefined : reopened?.instructionsHash)
               ?? instructionsHash(liveSec.systemPrompt),

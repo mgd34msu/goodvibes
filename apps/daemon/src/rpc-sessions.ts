@@ -2596,8 +2596,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const snap = summaryCalled(p.snapshotRef, all);
       if (!snap) throw new Error(daemon.formerSummaries.whyNotAll() ?? NOT_KEPT);
       sink.flushStreamingDeltas();
-      const restoredMessages = await undoSummaries(sink, dataDir, p.sessionId, all.slice(all.indexOf(snap)));
-      await evictCachedDriver(p.sessionId);
+      const undone = all.slice(all.indexOf(snap));
+      const restoredMessages = await undoSummaries(sink, dataDir, p.sessionId, undone);
+      const gone = evictCachedDriver(p.sessionId);
+      idleDriverSessions.conversations.summariesTakenBack(p.sessionId, undone.map(({ snapshotId }) => snapshotId));
+      await gone;
       return { ok: true, snapshotId: snap.snapshotId, restoredMessages };
     }),
   });

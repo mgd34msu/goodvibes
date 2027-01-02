@@ -520,6 +520,13 @@ export function defineCommand(cmd: SlashCommandDef): SlashCommandDef {
   return Object.freeze(cmd);
 }
 
+/** Nothing stands behind a command, or `word`. Anything else is a slip or was not finished, and the usage line is shown. */
+function hasNoSlip({ usage }: SlashCommandDef, typed: string | undefined, { write }: SlashCommandContext, word = 'list'): boolean {
+  if (!typed || typed.toLowerCase() === word) return true;
+  write(`Usage: ${usage}\n`);
+  return false;
+}
+
 const SECRET_NAME = '(?:token|api-key|password|passwd|passphrase|secret|private-key)';
 /** The name at the end of a flag such as `--github-token`, with what the flag is given. Whether a flag begins in front of that name is asked last, so that a long line of dashes takes no time. */
 const SENSITIVE_FLAG_INLINE_RE = new RegExp(
@@ -918,6 +925,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('queue');
           return;
         }
+        if (!hasNoSlip(this, args[0], ctx)) return;
         const items = ctx.client.getState().queuedBySession[ctx.sessionId] ?? [];
         if (items.length === 0) { ctx.write('No message waits to be sent.\n'); return; }
         for (const [idx, item] of items.entries()) {
@@ -1158,7 +1166,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`The work contract "${sanitizeDisplayText(created.title)}" is saved (${sanitizeDisplayText(created.id)}).\n`);
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('work');
           return;
         }
@@ -1383,11 +1392,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
               : `${sanitizeDisplayText(args[2])} is off the list of commands that never run.\n`);
             return;
           }
+          if (!hasNoSlip(this, args[1], ctx)) return;
           if (ctx.openWorkspaceModal) {
             await ctx.openWorkspaceModal('permissions', { initialTab: 'never-run' });
             return;
           }
           const res = await ctx.client.call<{ patterns: Array<{ id: string; pattern: string; note?: string }> }>('permissions.neverRun.list', {});
+          if (res.patterns.length === 0) ctx.write('You have not added any commands that never run.\n');
           for (const p of res.patterns) ctx.write(`  ${sanitizeDisplayText(p.id)}  ${sanitizeDisplayText(p.pattern)}${p.note ? ` (${sanitizeDisplayText(p.note)})` : ''}\n`);
           return;
         }
@@ -1395,6 +1406,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('permissions');
           return;
         }
+        if (!hasNoSlip(this, args[0], ctx)) return;
         const st = ctx.client.getState();
         const rules = await ctx.client.call<{ rules: Array<{ id: string; toolName: string; action: string; scope: string }> }>('permissions.rules.list', {});
         const nr = await ctx.client.call<{ patterns: Array<{ id: string; pattern: string }> }>('permissions.neverRun.list', {});
@@ -1419,6 +1431,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('permissions', { initialTab: 'exposure' });
           return;
         }
+        if (!hasNoSlip(this, args[0], ctx)) return;
         const res = await ctx.client.call<{
           sessionId: string;
           exposures: Array<{ surface: string; origin: string; at: number }>;
@@ -1463,7 +1476,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`${sanitizeDisplayText(args[2])} is ${args[1] === 'allow' ? 'allowed' : 'denied'} ${sanitizeDisplayText(place)} from now on.\n`);
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('permissions', { initialTab: 'rules' });
           return;
         }
@@ -1593,6 +1607,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(await backToCheckpoint(ctx, target));
           return;
         }
+        if (!hasNoSlip(this, args[0], ctx, 'create')) return;
         const cp = await ctx.client.call<CheckpointRecord>('git.checkpoint.create', {
           cwd: ctx.cwd,
           sessionId: ctx.sessionId,
@@ -1652,7 +1667,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`Removed ${sanitizeDisplayText(worktreeName(loss))}.\n`);
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('worktrees');
           return;
         }
@@ -1686,6 +1702,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('modules');
           return;
         }
+        if (!hasNoSlip(this, args[0], ctx)) return;
         const res = await ctx.client.call<{ modules: ListedModule[] }>('modules.list', {});
         const lines = res.modules.map((m) => `  ${moduleMark(m)} ${sanitizeDisplayText(m.id)} — ${moduleText(m)}`);
         ctx.write(`Modules:\n${lines.join('\n')}\n`);
@@ -1756,6 +1773,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('mcp');
           return;
         }
+        if (!hasNoSlip(this, args[0], ctx)) return;
         const { servers } = await ctx.client.call<{ servers: readonly ListedMcpServer[] }>('mcp.servers.list', {});
         ctx.write(mcpServerListText(servers));
       },
@@ -1778,6 +1796,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`${sanitizeDisplayText(said)}\n`);
           return;
         }
+        if (!hasNoSlip(this, args[0], ctx)) return;
         const res = await ctx.client.call<ListedKeys>('secrets.list', {});
         if (res.secrets.length === 0) { ctx.write('No keys or passwords are stored yet.\n'); return; }
         for (const s of res.secrets) ctx.write(`  ${sanitizeDisplayText(s.key)} (${sanitizeDisplayText(s.scope)})\n`);
@@ -1833,7 +1852,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(changedLine('memory', saved.id, true, 'saved'));
           return;
         }
-        if (args[0] === 'delete' && args[1]) {
+        if (args[0] === 'delete') {
+          if (!args[1]) { ctx.write('Usage: /memory delete <id>\n'); return; }
           const { deleted } = await callModule<{ deleted?: boolean }>(ctx, 'memory.delete', { id: args[1] });
           ctx.write(changedLine('memory', args[1], deleted, 'deleted'));
           return;
@@ -1867,7 +1887,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(changedLine('entry', n.id, true, 'saved'));
           return;
         }
-        if (args[0] === 'delete' && args[1]) {
+        if (args[0] === 'delete') {
+          if (!args[1]) { ctx.write('Usage: /knowledge delete <id>\n'); return; }
           const { deleted } = await callModule<{ deleted?: boolean }>(ctx, 'knowledge.deleteNode', { id: args[1] });
           ctx.write(changedLine('entry', args[1], deleted, 'deleted'));
           return;
@@ -1920,12 +1941,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(changedSkillLine(updated));
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('skills');
-          return;
-        }
-        if (args[0] && args[0] !== 'list') {
-          ctx.write('Usage: /skills [list|discover|read <id>|approve <id>|reject <id>|enable <id>|disable <id>]\n');
           return;
         }
         await callModule(ctx, 'skills.discover', { projectRoot: project });
@@ -2014,7 +2032,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`The hook is saved (${sanitizeDisplayText(h.id)}).${runner === 'command' ? ' It runs your command.' : runner === 'http' ? ' It calls your address.' : ''}\n`);
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('hooks');
           return;
         }
@@ -2061,7 +2080,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(workflowRunLines(runs));
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('workflows');
           return;
         }
@@ -2092,7 +2112,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(changedLine('schedule', args[1], deleted, 'deleted'));
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('schedules');
           return;
         }
@@ -2112,7 +2133,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(sentLine(args[1]));
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('channels');
           return;
         }
@@ -2162,7 +2184,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`${stripAllAnsi(res.rendered)}\n`);
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('templates');
           return;
         }
@@ -2190,7 +2213,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(changedLine('page', args[1], closed, 'closed'));
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('browser');
           return;
         }
@@ -2210,6 +2234,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(tailscaleDeviceLines(peers));
           return;
         }
+        if (!hasNoSlip(this, args[0], ctx, 'status')) return;
         ctx.write(tailscaleLine(await callModule<TailscaleState>(ctx, 'tailscale.status', {})));
       },
     }),
@@ -2235,7 +2260,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           });
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('ssh');
           return;
         }
@@ -2257,7 +2283,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(machineForTaskLine(node));
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('cluster');
           return;
         }

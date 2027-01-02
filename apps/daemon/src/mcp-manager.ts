@@ -1094,7 +1094,9 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   const withSavedSettings = (change: McpConnectConfig): McpConnectConfig => {
     const row = change.renames || change.replace ? loadSavedMcpServerRow(change.renames ?? change.id) : null;
     if (!row) {
-      if (change.renames || (change.replace && !change.url && !change.command)) {
+      // One that only runs, without being saved, is changed by a whole address or command.
+      const canChange = mcpClients.has(change.id) && Boolean(change.url || change.command);
+      if (change.renames || (change.replace && !canChange)) {
         throw new Error(noServerText(change.renames ?? change.id));
       }
       return change;

@@ -1027,7 +1027,8 @@ function redactParts(
     const telemetryKeyAllowed = tier !== 'telemetry' || isSafeTelemetryKeyName(k);
     const baseSafeKey = telemetryKeyAllowed ? rawSafeKey : '[REDACTED_KEY]';
     const safeKey = allocateUniqueOutputKey(out, baseSafeKey, nextSuffixByBase);
-    const keyRedacted = rawSafeKey !== k;
+    // In an export only the owner's folder or name was taken out of it, which says nothing about the value.
+    const keyRedacted = tier !== 'export' && rawSafeKey !== k;
     const isSiblingVal = SIBLING_VALUE_TOKENS.has(norm);
 
     let safeVal: unknown;

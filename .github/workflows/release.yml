@@ -441,8 +441,8 @@ jobs:
           # Verify both goodvibes-desktop and goodvibes-daemon sidecar are bundled inside .deb and .AppImage
           dpkg-deb -c "${DEB_SRC}" | grep -E '/goodvibes-desktop$'
           dpkg-deb -c "${DEB_SRC}" | grep -E '/goodvibes-daemon$'
-          dpkg-deb -c "${DEB_SRC}" | grep -E '/usr/lib/GoodVibes/web-dist/index\.html$'
-          dpkg-deb -c "${DEB_SRC}" | grep -E '/usr/lib/GoodVibes/web-dist/assets/index-[^/]+\.js$'
+          dpkg-deb -c "${DEB_SRC}" | grep -E 'usr/lib/GoodVibes/web-dist/index\.html$'
+          dpkg-deb -c "${DEB_SRC}" | grep -E 'usr/lib/GoodVibes/web-dist/assets/index-[^/]+\.js$'
           dpkg-deb -c "${DEB_SRC}" | grep -E '/licenses/LIST\.txt$'
           dpkg-deb -c "${DEB_SRC}" | grep -E '/licenses/desktop-crates\.txt$'
           CHECK_DIR="$(mktemp -d)"

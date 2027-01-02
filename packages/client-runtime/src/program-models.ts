@@ -125,18 +125,18 @@ export async function takeTypedModel(call: ProgramRpcCall, sessionId: string, ty
   const { driverId, model, notice } = await call('session.update', { sessionId, ...(isDefault ? { defaultModel: true } : { model: typed }) }) as
     Pick<SessionRecord, 'driverId' | 'model'> & { readonly notice?: string };
   const { acpAgentId, model: name } = driverId === 'acp' ? acpSelection(model) : { model };
-  const lines = [isDefault
-    ? `This chat now uses the model that new chats begin with${name ? `: ${name}` : ''}.`
-    : `"${typed}" answers from now on.`];
-  if (!isDefault && name) {
+  const lines: string[] = [];
+  if (isDefault) lines.push(`This chat now uses the model that new chats begin with${name ? `: ${name}` : ''}.`);
+  else if (name) {
     const program = { driverId, acpAgentId };
     const [notSaved, isKnown] = await Promise.all([
-      isKept ? call('settings.set', { key: modelSettingKey(driverId, acpAgentId), value: name }).then(() => undefined, (err: unknown) => whyNotDone('Only in this chat: it could not be saved for new ones', err)) : undefined,
+      // The program may not be able to run it at all, which is said here.
+      isKept ? call('settings.set', { key: modelSettingKey(driverId, acpAgentId), value: name }).then(() => undefined, (err: unknown) => whyNotDone(`This chat has the model "${typed}" now, but new ones won't`, err)) : undefined,
       isListedModel(call, program, name).catch(() => true),
     ]);
+    lines.push(notSaved ?? `"${typed}" answers from now on.`);
     if (!isKnown) lines.push("GoodVibes doesn't know this model. If no answer comes, check its name.");
-    if (notSaved) lines.push(notSaved);
-  }
+  } else lines.push(`"${typed}" answers from now on.`);
   if (notice) lines.push(notice);
   return lines.join(' ');
 }

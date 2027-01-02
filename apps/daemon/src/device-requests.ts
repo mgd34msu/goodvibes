@@ -1,12 +1,12 @@
 /** What the agent asks of a device the user has lent to it, from the question to the answer, also over a restart. */
 import { randomBytes } from 'node:crypto';
-import { unrefTimer, type LentDevice } from '@goodvibes/contracts';
+import type { LentDevice } from '@goodvibes/contracts';
 import type { EventSink } from '@goodvibes/kernel';
 import { StoreWhenPossible } from '@goodvibes/sandbox';
 import type { DaemonLiveServices, PhoneCommandResultRecord } from './daemon-context.ts';
 import type { NoticeAbout } from './device-notices.ts';
 import { answerCutOffCalls } from './model-conversation.ts';
-import { NO_END, NO_PHONE_ANSWER, type PhoneCommandStore, type StoredPhoneCommand } from './phone-command-store.ts';
+import { NO_END, type PhoneCommandStore, type StoredPhoneCommand } from './phone-command-store.ts';
 
 /** The tool GoodVibes' own agent asks with. */
 export const ASK_DEVICE = 'ask_device';
@@ -23,9 +23,8 @@ type Args = Readonly<Record<string, unknown>>;
 interface Waiting {
   readonly request: StoredPhoneCommand;
   readonly resolve: (answer: PhoneCommandResultRecord) => void;
-  readonly timer: ReturnType<typeof setTimeout> | undefined;
   /** The device has got the question. */
-  readonly seen: (() => void) | undefined;
+  readonly seen: () => void;
 }
 
 /** As the device gets it. */
@@ -56,13 +55,12 @@ export class DeviceRequests {
     private readonly tell: (deviceId: string, event: Readonly<Record<string, unknown>>) => void,
   ) {}
 
-  /** `lastsMs` is how long it waits for an answer; without it for as long as the device needs. */
-  send({ deviceId, command, args, sessionId, lastsMs }: {
+  /** It waits for an answer for as long as the device needs. */
+  private send({ deviceId, command, args, sessionId }: {
     readonly deviceId: string;
     readonly command: string;
-    readonly args?: Args | undefined;
-    readonly sessionId?: string | undefined;
-    readonly lastsMs?: number | undefined;
+    readonly args: Args | undefined;
+    readonly sessionId: string;
   }): StoredPhoneCommand {
     const issuedAtMs = this.now();
     const request = this.store.insertPending({
@@ -71,7 +69,7 @@ export class DeviceRequests {
       command,
       args,
       issuedAtMs,
-      expiresAtMs: lastsMs === undefined ? NO_END : issuedAtMs + lastsMs,
+      expiresAtMs: NO_END,
       sessionId,
     });
     this.live.remoteAccessService?.notify({
@@ -85,19 +83,6 @@ export class DeviceRequests {
     });
     this.tell(deviceId, { type: 'phone.command', ...requestForDevice(request) });
     return request;
-  }
-
-  waitFor(request: StoredPhoneCommand, seen?: () => void): Promise<PhoneCommandResultRecord> {
-    const { commandId, expiresAtMs } = request;
-    return new Promise((resolve) => {
-      const timer = expiresAtMs === NO_END ? undefined : setTimeout(() => {
-        const at = this.now();
-        this.ends.keep(() => { this.store.markExpired(commandId, at); });
-        this.answer(commandId, { ok: false, error: NO_PHONE_ANSWER });
-      }, Math.max(0, expiresAtMs - this.now()));
-      if (timer !== undefined) unrefTimer(timer);
-      this.waiting.set(commandId, { request, resolve, timer, seen });
-    });
   }
 
   /** Waits until the device has answered. A session that asked for the same before a restart gets the answer to that. */
@@ -120,7 +105,7 @@ export class DeviceRequests {
         output: request.result, error: request.error, completedAt: request.updatedAtMs,
       };
     }
-    const answered = this.waitFor(request, seen);
+    const answered = new Promise<PhoneCommandResultRecord>((resolve) => { this.waiting.set(request.commandId, { request, resolve, seen }); });
     const stop = (): void => this.giveUp(request, NOT_WAITED_FOR);
     signal.addEventListener('abort', stop, { once: true });
     if (signal.aborted) stop();
@@ -135,7 +120,7 @@ export class DeviceRequests {
 
   /** The device has looked what is asked of it. */
   seenBy(requests: readonly StoredPhoneCommand[]): void {
-    for (const { commandId } of requests) this.waiting.get(commandId)?.seen?.();
+    for (const { commandId } of requests) this.waiting.get(commandId)?.seen();
   }
 
   /** The device has answered, and that is stored. Its other pages needn't any more. */
@@ -149,7 +134,6 @@ export class DeviceRequests {
     const waiting = this.waiting.get(commandId);
     if (!waiting) return;
     this.waiting.delete(commandId);
-    clearTimeout(waiting.timer);
     const { deviceId, command } = waiting.request;
     waiting.resolve({ commandId, deviceId, command, ok, output, error, completedAt: this.now() });
   }

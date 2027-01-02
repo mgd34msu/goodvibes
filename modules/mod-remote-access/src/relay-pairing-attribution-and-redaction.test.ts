@@ -23,13 +23,9 @@ import {
   encodeDaemonPipeFrame,
   encodeStepUpAssertionHeader,
   encodeTunnelMessage,
-  evaluateOriginPosture,
-  evaluatePairingReach,
   generateRelayIdentity,
   initiateRelayHandshake,
-  isLoopbackHostname,
   parseStepUpAssertionHeader,
-  probeRelayReachability,
   respondRelayHandshake,
   verifyWebAuthnAssertion,
   verifyWebAuthnRegistration,
@@ -105,7 +101,6 @@ interface ErasedRpcReg {
 
 function createTestModuleHarness(params: {
   readonly db: Database;
-  readonly onDeviceRevoked?: ((deviceId: string) => void) | undefined;
   readonly getCallerPrincipal?: (() => RemoteAccessCallerPrincipal | undefined) | undefined;
   readonly onRelayCodeRevoked?: ((ev: { readonly codeId?: string | undefined; readonly deviceId?: string | undefined }) => void) | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
@@ -120,7 +115,7 @@ function createTestModuleHarness(params: {
     params.db,
     undefined,
     (svc) => { svcRef = svc; },
-    params.onDeviceRevoked,
+    undefined,
     params.getCallerPrincipal,
     {
       onRelayCodeRevoked: params.onRelayCodeRevoked,
@@ -343,130 +338,10 @@ describe('mod-remote-access', () => {
     }
   });
 
-  test('PairingAuthorityStore.applySnapshot cleans artifacts & fires callbacks for absent or pre-revoked Step-1 devices', async () => {
-    const db = new Database(':memory:');
-    const revokedDevices: string[] = [];
-    const relayRevokeEvents: Array<{ readonly codeId?: string | undefined; readonly deviceId?: string | undefined }> = [];
-    const harness = createTestModuleHarness({
-      db,
-      onDeviceRevoked: (id) => revokedDevices.push(id),
-      onRelayCodeRevoked: (ev) => relayRevokeEvents.push(ev),
-    });
-    const remoteDb = new Database(':memory:');
-    try {
-      const svc = harness.getService();
-      const remoteSvc = new RemoteAccessService(remoteDb);
-
-      // Case 1: Revoked device `dev_absent` is NOT in mod_paired_devices locally,
-      // yet local DB holds a relay code, push subscription, continuation, and step-up offer for it.
-      const absentRelay = svc.relayCodes.mint({ deviceId: 'dev_absent', name: 'Absent Relay' });
-      db.query(
-        'INSERT INTO mod_push_subscriptions (id, device_id, endpoint, p256dh, auth, created_at) VALUES (?, ?, ?, NULL, NULL, ?)',
-      ).run('push_absent_1', 'dev_absent', 'https://push.example/absent', 1000);
-      db.query(
-        'INSERT INTO mod_native_continuations (id, token_hash, device_id, principal_id, target_surface, session_id, scopes_json, expires_at, consumed_at, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?)',
-      ).run('cont_absent_1', 'hash_absent_1', 'dev_absent', 'user-absent', 'desktop', '["read"]', Date.now() + 60_000, 1000);
-      svc.stepUp.createRegistrationOffer('dev_absent');
-      expect(svc.stepUp.hasValidRegistrationOffer('dev_absent')).toBe(true);
-
-      remoteSvc.authority.recordRevocation('dev_absent', 'lost-phone');
-      remoteSvc.authority.bumpRevision();
-      const snap1 = remoteSvc.authority.exportSnapshot({ includeTokenHashes: false });
-
-      const syncRes1 = await harness.callRpc<{
-        applied: boolean;
-        revocationsPropagated: string[];
-        relayCodesRevoked: number;
-      }>('pairing.authority.sync', snap1);
-
-      expect(syncRes1.applied).toBe(true);
-      expect(syncRes1.revocationsPropagated).toContain('dev_absent');
-      expect(syncRes1.relayCodesRevoked).toBe(1);
-      expect(svc.relayCodes.verify(absentRelay.code).valid).toBe(false);
-      expect(db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_push_subscriptions WHERE device_id = ?').get('dev_absent')?.c).toBe(0);
-      expect(db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_native_continuations WHERE device_id = ?').get('dev_absent')?.c).toBe(0);
-      expect(svc.stepUp.hasValidRegistrationOffer('dev_absent')).toBe(false);
-      expect(revokedDevices).toContain('dev_absent');
-      expect(relayRevokeEvents.length).toBeGreaterThanOrEqual(1);
-
-      // Case 2: Device `dev_prerev` is newly inserted PRE-REVOKED in Step 1 (isNewer + tokenHash + revokedAt)
-      // while local artifacts exist for `dev_prerev`.
-      const remoteOffer = remoteSvc.createPairingCode();
-      const remotePaired = remoteSvc.redeemPairingCode({
-        code: remoteOffer.code,
-        deviceName: 'PreRev Phone',
-        principalId: 'user-prerev',
-      });
-      const devPreRevId = remotePaired.device.id;
-      remoteSvc.revokeDevice(devPreRevId, 'revoked-upstream');
-      // Ensure remote revision is strictly higher than local so Step 1 runs
-      for (let i = 0; i < 4; i += 1) remoteSvc.authority.bumpRevision();
-      const snap2 = remoteSvc.authority.exportSnapshot({ includeTokenHashes: true });
-
-      const prerevRelay = svc.relayCodes.mint({ deviceId: devPreRevId, name: 'PreRev Relay' });
-      db.query(
-        'INSERT INTO mod_push_subscriptions (id, device_id, endpoint, p256dh, auth, created_at) VALUES (?, ?, ?, NULL, NULL, ?)',
-      ).run('push_prerev_1', devPreRevId, 'https://push.example/prerev', 2500);
-      db.query(
-        'INSERT INTO mod_native_continuations (id, token_hash, device_id, principal_id, target_surface, session_id, scopes_json, expires_at, consumed_at, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?)',
-      ).run('cont_prerev_1', 'hash_prerev_1', devPreRevId, 'user-prerev', 'desktop', '["read"]', Date.now() + 60_000, 2500);
-      svc.stepUp.createRegistrationOffer(devPreRevId);
-
-      const prevRelayEvents = relayRevokeEvents.length;
-      const hookCalls: string[] = [];
-      const res2 = svc.authority.applySnapshot(snap2, { onDeviceRevoked: (id) => hookCalls.push(id) });
-      expect(res2.applied).toBe(true);
-      expect(res2.revocationsPropagated).toContain(devPreRevId);
-      expect(res2.relayCodesRevoked).toBe(1);
-      expect(hookCalls).toContain(devPreRevId);
-      expect(revokedDevices).toContain(devPreRevId);
-      expect(svc.relayCodes.verify(prerevRelay.code).valid).toBe(false);
-      expect(db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_push_subscriptions WHERE device_id = ?').get(devPreRevId)?.c).toBe(0);
-      expect(db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_native_continuations WHERE device_id = ?').get(devPreRevId)?.c).toBe(0);
-      expect(svc.stepUp.hasValidRegistrationOffer(devPreRevId)).toBe(false);
-
-      // Inverse / Idempotency check: re-applying snap2 when nothing changed does not spuriously re-fire callbacks
-      const hookCallsBefore = hookCalls.length;
-      const revokedBefore = revokedDevices.length;
-      const res2Again = svc.authority.applySnapshot(snap2, { onDeviceRevoked: (id) => hookCalls.push(id) });
-      expect(res2Again.applied).toBe(false);
-      expect(res2Again.revocationsPropagated).toEqual([]);
-      expect(res2Again.relayCodesRevoked).toBe(0);
-      expect(hookCalls.length).toBe(hookCallsBefore);
-      expect(revokedDevices.length).toBe(revokedBefore);
-      expect(relayRevokeEvents.length).toBe(prevRelayEvents);
-    } finally {
-      remoteDb.close();
-      harness.dispose();
-      db.close();
-    }
-  });
-
-  test('getExtraSecrets redacts custom secrets in probeRelayReachability, RelayDaemonRegistration, and RelayReachabilityController', async () => {
+  test('getExtraSecrets redacts custom secrets in RelayDaemonRegistration and RelayReachabilityController', async () => {
     const customSecret = 'vault-custom-marker-9f8e7d6c5b4a';
 
-    // 1. probeRelayReachability: without getExtraSecrets marker leaks; with getExtraSecrets it is redacted
-    const dnsOk = async () => [{ address: '93.184.216.34', family: 4 as const }];
-    const failingRequester: typeof import('@goodvibes/sandbox').pinnedHttpRequestAnyAddress = async () => {
-      throw new Error(`upstream rejected header ${customSecret}`);
-    };
-    const probeWithout = await probeRelayReachability('wss://relay.example.com/ws', {
-      dnsLookupFn: dnsOk,
-      requestFn: failingRequester,
-    });
-    expect(probeWithout.reachable).toBe(false);
-    expect(probeWithout.error).toContain(customSecret);
-
-    const probeWith = await probeRelayReachability('wss://relay.example.com/ws', {
-      dnsLookupFn: dnsOk,
-      requestFn: failingRequester,
-      getExtraSecrets: () => [customSecret],
-    });
-    expect(probeWith.reachable).toBe(false);
-    expect(probeWith.error).not.toContain(customSecret);
-    expect(probeWith.error).toContain('[REDACTED]');
-
-    // 2. RelayDaemonRegistration: 502 error body, stream-close error, and error frame lastError all redact extra secrets
+    // 1. RelayDaemonRegistration: 502 error body, stream-close error, and error frame lastError all redact extra secrets
     const { identity } = await generateRelayIdentity();
     const relayServer = new RelayServer();
     const { left: daemonSock, right: relayDaemonSock } = createMemoryRelaySocketPair();
@@ -517,7 +392,7 @@ describe('mod-remote-access', () => {
     client.close();
     reg.stop();
 
-    // 3. RelayReachabilityController: start() error and forwarded registration lastError/lastRefusal redact extra secrets
+    // 2. RelayReachabilityController: start() error and forwarded registration lastError/lastRefusal redact extra secrets
     const idStore = new RelayIdentityStore();
     const ctrlFailStart = new RelayReachabilityController({
       config: { enabled: true, url: 'ws://127.0.0.1:9999/ws' },
@@ -974,27 +849,6 @@ describe('mod-remote-access', () => {
 
     clientChan.close();
     reg.stop();
-  });
-
-  test('isLoopbackHostname strips trailing DNS dot for localhost. and *.localhost.', () => {
-    expect(isLoopbackHostname('localhost.')).toBe(true);
-    expect(isLoopbackHostname('sub.localhost.')).toBe(true);
-    expect(isLoopbackHostname('LOCALHOST..')).toBe(true);
-    expect(isLoopbackHostname('notlocalhost.')).toBe(false);
-    expect(isLoopbackHostname('0.0.0.0')).toBe(false);
-
-    const p1 = evaluateOriginPosture('http://localhost.:4878');
-    expect(p1.posture).toBe('loopback');
-    expect(p1.isLoopbackOnly).toBe(true);
-    expect(p1.reachableFromPhone).toBe(false);
-
-    const p2 = evaluateOriginPosture('http://sub.localhost.:4878');
-    expect(p2.posture).toBe('loopback');
-    expect(p2.isLoopbackOnly).toBe(true);
-    expect(p2.reachableFromPhone).toBe(false);
-
-    expect(evaluatePairingReach('http://localhost.:4878').otherDevices).toBe(false);
-    expect(evaluatePairingReach('http://sub.localhost.:4878').otherDevices).toBe(false);
   });
 
   test('remote.revokeDevice invokes onRelayCodeRevoked({ deviceId }) iff revoked === true', async () => {

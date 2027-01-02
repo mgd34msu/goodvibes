@@ -471,9 +471,9 @@ const rewind = (
   return res;
 });
 
-/** Goes back to a checkpoint with the files and the chat, and says what came of it. */
+/** Goes back to a checkpoint with the chat and the files in all of its folders, and says what came of it. */
 const backToCheckpoint = (ctx: SlashCommandContext, checkpoint: CheckpointRecord): Promise<string> => sayingItself(ctx, async () => {
-  const res = await ctx.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: checkpoint.repoPath ?? ctx.cwd, checkpoint });
+  const res = await ctx.client.call<RestoreAnswer>('session.restoreCheckpoint', { sessionId: checkpoint.sessionId, checkpointId: checkpoint.id });
   await ctx.client.loadSessionDetail(ctx.sessionId).catch(() => {});
   return `${sanitizeDisplayText(describeWayBack(checkpoint.label || checkpoint.id, res))}.\n${formatCheckpointLine(checkpoint)}\n`;
 });

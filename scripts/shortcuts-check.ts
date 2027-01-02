@@ -2,7 +2,7 @@ import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import ts from 'typescript';
 import { KeybindingsManager } from '../apps/cli/src/tui/keybindings.ts';
-import { buildTuiShortcutsHelpLines } from '../apps/cli/src/tui/modal-key-contexts.ts';
+import { buildTuiShortcutSections } from '../apps/cli/src/tui/modal-key-contexts.ts';
 import { findShortcutCollisions, SHORTCUT_REGISTRY } from '../apps/web/src/lib/shortcut-registry.ts';
 
 const IGNORE_DIRS = new Set(['node_modules', 'dist', 'dist-types', 'target', '.git']);
@@ -100,18 +100,10 @@ function main(): void {
     violations.push(`TUI keybinding conflict: ${conflict.sentence}`);
   }
 
-  // 3. Registry-backed TUI shortcuts help lines check
-  const helpLines = buildTuiShortcutsHelpLines(kb);
-  const helpText = helpLines.join('\n');
-  const requiredHelpMarkers: ReadonlyArray<{ readonly token: string; readonly label: string }> = [
-    { token: 'Ctrl+G p', label: 'MCP leader chord (Ctrl+G p)' },
-    { token: '/ d', label: 'approval detail shortcut (d)' },
-    { token: 'Ctrl+D', label: 'modal delete shortcut (Ctrl+D)' },
-  ];
-  for (const marker of requiredHelpMarkers) {
-    if (!helpText.includes(marker.token)) {
-      violations.push(`buildTuiShortcutsHelpLines() missing required registry-backed entry: ${marker.label}`);
-    }
+  // 3. The TUI's list of keys is made from the registry
+  const listedKeys = buildTuiShortcutSections(kb).flatMap(({ items }) => items.map(([keys]) => keys));
+  for (const keys of ['Ctrl+K', 'Ctrl+G m/d/c', 'Ctrl+G b/p/s', 'Ctrl+D']) {
+    if (!listedKeys.includes(keys)) violations.push(`buildTuiShortcutSections() doesn't list "${keys}"`);
   }
   if (!kb.getBindings('approval.detail').includes('d')) {
     violations.push('KeybindingsManager approval.detail default binding must include "d"');
@@ -168,7 +160,7 @@ function main(): void {
     .map(([file, count]) => `${file}(${count})`)
     .join(', ');
   console.log(
-    `shortcuts:check OK (WebUI: ${SHORTCUT_REGISTRY.length} specs / 0 collisions; TUI: ${contextIds.length} contexts / 0 conflicts / ${helpLines.length} help lines verified; AST scanned ${webFiles.length} WebUI files, allowlisted keydown listeners: ${listenerSummary}).`,
+    `shortcuts:check OK (WebUI: ${SHORTCUT_REGISTRY.length} specs / 0 collisions; TUI: ${contextIds.length} contexts / 0 conflicts / ${listedKeys.length} rows in the list of keys; AST scanned ${webFiles.length} WebUI files, allowlisted keydown listeners: ${listenerSummary}).`,
   );
 }
 

@@ -2,7 +2,7 @@ import { commitDoneLine, commitRunLine, describeWayBack, followCommit, limitedLi
 import { mayCall, splitCommandLine, type CommitOutcome, type CommitRun, type CommitState, type StageResult } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { commitAndKeep } from '../../pending-commits.ts';
-import { folderOfSession, isOnThisComputer } from '../../session-folder.ts';
+import { isOnThisComputer } from '../../session-folder.ts';
 import { stripAllAnsi } from '../ansi-sanitize.ts';
 import { openBranchComparison } from '../branch-comparison.ts';
 import { describeChangesError, loadCutFile } from '../git-changes.ts';
@@ -950,9 +950,8 @@ export function handleInspectorModalKey(
         }
         setModalInFlight(wm, opKey, true);
         actions.closeModal(null);
-        const restoreCwd = target.repoPath ?? folderOfSession(tui.client, targetSessionId, tui.cwd);
         tui.sayingItself += 1;
-        void tui.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: restoreCwd, checkpoint: target })
+        void tui.client.call<RestoreAnswer>('session.restoreCheckpoint', { sessionId: target.sessionId, checkpointId: target.id })
           .then((res) => {
             if (tui.closed || tui.hostGen !== hostGen) return;
             actions.setTransientStatus(describeWayBack(target.label || target.id, res));

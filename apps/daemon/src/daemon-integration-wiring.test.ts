@@ -448,8 +448,8 @@ describe('Daemon integration wiring regressions', () => {
     }
   });
 
-  test('single-use gvcont_ continuation tokens work across ws-ticket -> /ws + WS RPC and browser-session -> SSE ?compact=1, and phone.dispatch delivers live phone.command over WS', async () => {
-    const dataDir = makeTempDir('gv-cont-phone-');
+  test('a paired device works across ws-ticket -> /ws + WS RPC and browser-session -> SSE ?compact=1', async () => {
+    const dataDir = makeTempDir('gv-device-wire-');
     const daemon = await startDaemon({
       port: 0,
       dataDir,
@@ -458,7 +458,6 @@ describe('Daemon integration wiring regressions', () => {
     });
     try {
       expect((await rpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);
-      // Pair a device so we have a real deviceId & can mint single-use gvcont_ continuations
       const codeRes = await rpc<{ readonly code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', {
         scopes: ['session:read', 'session:write'],
       });
@@ -469,8 +468,7 @@ describe('Daemon integration wiring regressions', () => {
         body: JSON.stringify({ code: codeRes.result!.code, deviceName: 'Test Phone', principalId: 'phone-1' }),
       });
       expect(redeemRes.status).toBe(200);
-      const redeemed = (await redeemRes.json()) as { device: { id: string }; bearerToken: string };
-      const deviceId = redeemed.device.id;
+      const redeemed = (await redeemRes.json()) as { bearerToken: string };
 
       // Also verify non-admin paired device is blocked from reading owner.profileMarkdown via settings.get
       expect((await rpc(daemon.url, daemon.token, 'settings.set', { key: 'owner.profileMarkdown', value: '# Private owner bio' })).ok).toBe(true);
@@ -478,17 +476,10 @@ describe('Daemon integration wiring regressions', () => {
       expect(deniedOwnerSetting.ok).toBe(false);
       expect(deniedOwnerSetting.message ?? '').toMatch(/may only do what it was paired for/);
 
-      // Mint a single-use gvcont_ continuation token for WS ticket -> /ws -> WS RPC
-      const cont1 = await rpc<{ readonly continuationToken: string }>(daemon.url, daemon.token, 'pairing.continuation.mint', {
-        deviceId,
-        principalId: 'phone-1',
-        targetSurface: 'web',
-        scopes: ['session:read', 'session:write'],
-      });
-      expect(cont1.ok).toBe(true);
+      // WS ticket -> /ws -> WS RPC
       const ticketRes = await fetch(`${daemon.url}/api/ws-ticket`, {
         method: 'POST',
-        headers: { authorization: `Bearer ${cont1.result!.continuationToken}` },
+        headers: { authorization: `Bearer ${redeemed.bearerToken}` },
       });
       expect(ticketRes.status).toBe(200);
       const { ticket } = (await ticketRes.json()) as { ticket: string };
@@ -496,44 +487,13 @@ describe('Daemon integration wiring regressions', () => {
       const ws = new WebSocket(daemon.wsUrl, ['goodvibes-v4', `gv-ticket.${ticket}`]);
       await new Promise<void>((resOpen, rejOpen) => {
         ws.addEventListener('open', () => resOpen(), { once: true });
-        ws.addEventListener('error', () => rejOpen(new Error('WS failed to open with continuation ticket')), { once: true });
+        ws.addEventListener('error', () => rejOpen(new Error('WS failed to open with the ticket of a device')), { once: true });
       });
 
-      // Live WS RPC over continuation-authenticated WebSocket must NOT 401!
-      const rpcRespP = waitForWsMessage(ws, (m) => m['kind'] === 'rpc.response' && m['requestId'] === 'req_cont_1');
-      ws.send(JSON.stringify({ kind: 'rpc.request', requestId: 'req_cont_1', method: 'shell.snapshot', params: {} }));
+      const rpcRespP = waitForWsMessage(ws, (m) => m['kind'] === 'rpc.response' && m['requestId'] === 'req_device_1');
+      ws.send(JSON.stringify({ kind: 'rpc.request', requestId: 'req_device_1', method: 'shell.snapshot', params: {} }));
       const rpcResp = await rpcRespP;
       expect(rpcResp['ok']).toBe(true);
-
-      // Live `phone.dispatch` must immediately deliver `phone.command` over the connected WS!
-      const phoneCmdP = waitForWsMessage(
-        ws,
-        (m) => m['kind'] === 'event' && (m['envelope'] as Record<string, Record<string, unknown>>)?.['event']?.['type'] === 'phone.command',
-      );
-      const dispatchP = rpc<{ readonly ok: boolean; readonly output: { text: string } }>(
-        daemon.url,
-        daemon.token,
-        'phone.dispatch',
-        { deviceId, command: 'clipboard.read', awaitResult: true, timeoutMs: 5000 },
-      );
-      const phoneCmdFrame = await phoneCmdP;
-      const phoneEv = (phoneCmdFrame['envelope'] as Record<string, Record<string, unknown>>)['event']!;
-      expect(phoneEv['deviceId']).toBe(deviceId);
-      expect(phoneEv['command']).toBe('clipboard.read');
-      const commandId = String(phoneEv['commandId']);
-      expect(commandId).toMatch(/^phcmd_/);
-
-      // Device reports result -> awaiting phone.dispatch resolves immediately
-      const reportRes = await rpc(daemon.url, redeemed.bearerToken, 'phone.commandResult', {
-        commandId,
-        ok: true,
-        output: { text: 'copied-live' },
-      });
-      expect(reportRes.ok).toBe(true);
-      const dispatchRes = await dispatchP;
-      expect(dispatchRes.ok).toBe(true);
-      expect(dispatchRes.result?.ok).toBe(true);
-      expect(dispatchRes.result?.output).toEqual({ text: 'copied-live' });
       ws.close();
 
       // Create a project + session so the restricted `session:read` snapshot contains repeated IDs
@@ -551,17 +511,10 @@ describe('Daemon integration wiring regressions', () => {
         });
         expect(sseSess.ok).toBe(true);
 
-        // Mint a second single-use gvcont_ continuation token -> POST /api/browser-session -> GET /api/events?compact=1
-        const cont2 = await rpc<{ readonly continuationToken: string }>(daemon.url, daemon.token, 'pairing.continuation.mint', {
-          deviceId,
-          principalId: 'phone-1',
-          targetSurface: 'web',
-          scopes: ['session:read'],
-        });
-        expect(cont2.ok).toBe(true);
+        // POST /api/browser-session -> GET /api/events?compact=1
         const sessRes = await fetch(`${daemon.url}/api/browser-session`, {
           method: 'POST',
-          headers: { authorization: `Bearer ${cont2.result!.continuationToken}` },
+          headers: { authorization: `Bearer ${redeemed.bearerToken}` },
         });
         expect(sessRes.status).toBe(200);
         const setCookie = sessRes.headers.get('set-cookie') ?? '';

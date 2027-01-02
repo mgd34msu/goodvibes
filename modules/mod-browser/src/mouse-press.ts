@@ -117,9 +117,12 @@ const AIM_HELPER = `${PLACE_HELPER}
       // The user's own press is none of this.
       if (event.isTrusted && Math.abs(event.clientX - own.x) < 2 && Math.abs(event.clientY - own.y) < 2) act(event);
     }, { capture: true, signal: over.signal });
+    // A control can call itself something else once the mouse is over it, and is still the one to press.
+    let since;
+    for (const type of ['pointerover', 'pointermove']) on(type, () => { since ??= changed(); });
     on('pointerdown', (event) => {
       if (press.state !== 'silent') return;
-      press.state = !el.isConnected || !isIt(event.composedPath()[0]) ? 'elsewhere' : changed() || 'down';
+      press.state = !el.isConnected || !isIt(event.composedPath()[0]) ? 'elsewhere' : (since ?? changed()) || 'down';
       if (press.state !== 'down') { event.preventDefault(); event.stopImmediatePropagation(); }
     });
     for (const type of ['mousedown', 'pointerup', 'mouseup', 'click']) {

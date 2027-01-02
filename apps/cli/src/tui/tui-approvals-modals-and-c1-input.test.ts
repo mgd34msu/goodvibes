@@ -213,7 +213,7 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
     }
   });
 
-  test('H4: /checkpoints inspector 2-step Enter confirmation restores checkpoint with session worktreePath/projectPath and compaction Esc cancels only confirmation', async () => {
+  test('H4: /checkpoints inspector 2-step Enter confirmation goes back to the chosen checkpoint and compaction Esc cancels only confirmation', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-cp-modal-'));
     try {
       const sess: SessionRecord = {
@@ -252,11 +252,11 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
 
       const restoreCalls: Array<Record<string, unknown>> = [];
       const tui = makeTestTuiState(state, sess, async (method, params) => {
-        if (method === 'git.checkpoint.restore') restoreCalls.push(params);
+        if (method === 'session.restoreCheckpoint') restoreCalls.push(params);
         return {};
       }, dir);
 
-      // 1. /checkpoints inspector modal: first Enter arms, second Enter invokes git.checkpoint.restore!
+      // 1. /checkpoints inspector modal: first Enter arms, second Enter goes back
       tui.activeWorkspaceModal = {
         kind: 'inspector',
         resourceKind: 'checkpoints',
@@ -278,15 +278,13 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
         expect(tui.activeWorkspaceModal.statusNotice).toContain('Press Enter again within 5s');
       }
 
-      // Second Enter -> confirms and executes restore with session worktreePath!
+      // Second Enter -> goes back, with the chat and all of its folders
       handleWorkspaceModalKey(tui, actions, { kind: 'key', name: 'return' }, 'choose');
       await flushMicrotasks();
-      expect(restoreCalls.length).toBe(1);
-      expect(restoreCalls[0]!['cwd']).toBe('/tmp/wt-feature-branch');
-      expect((restoreCalls[0]!['checkpoint'] as CheckpointRecord).id).toBe('cp-1');
+      expect(restoreCalls).toEqual([{ sessionId: 'sess-cp', checkpointId: 'cp-1' }]);
       expect(calls).toContain('closeModal');
 
-      // 1b. Attached/subdirectory checkpoint uses checkpoint.repoPath instead of forcing main worktreePath!
+      // 1b. The checkpoint of another folder of the chat
       tui.activeWorkspaceModal = {
         kind: 'inspector',
         resourceKind: 'checkpoints',
@@ -302,9 +300,7 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
       handleWorkspaceModalKey(tui, actions, { kind: 'key', name: 'return' }, 'choose');
       handleWorkspaceModalKey(tui, actions, { kind: 'key', name: 'return' }, 'choose');
       await flushMicrotasks();
-      expect(restoreCalls.length).toBe(2);
-      expect(restoreCalls[1]!['cwd']).toBe('/tmp/attached-repo');
-      expect((restoreCalls[1]!['checkpoint'] as CheckpointRecord).id).toBe('cp-attached');
+      expect(restoreCalls[1]).toEqual({ sessionId: 'sess-cp', checkpointId: 'cp-attached' });
 
       // 2. Sibling bug: compaction modal Esc cancels armed restore confirmation without closing modal
       const compActions = makeStubActions();

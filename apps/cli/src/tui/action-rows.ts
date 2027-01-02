@@ -28,4 +28,5 @@ export function offeredRows(offered: Omit<OfferedWay, 'way'>, { theme, isPlain, 
   };
 }
 
-export const howToChoose = (count: number, key: string): string => `Click ${count > 1 ? 'one' : 'it'}, or press ${key} and Enter`;
+/** `key` leads to the rows, and is empty when it was taken from that. */
+export const howToChoose = (count: number, key: string): string => `Click ${count > 1 ? 'one' : 'it'}${key ? `, or press ${key} and Enter` : ''}`;

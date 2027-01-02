@@ -8,3 +8,9 @@ export function looksIn(db: Database): string[] {
     "SELECT id FROM sessions s WHERE is_agent = 1 AND EXISTS (SELECT 1 FROM mod_assistant_rows r WHERE r.kind = 'look' AND r.id = s.id)",
   ).all().map(({ id }) => id);
 }
+
+/** Those of this chat of the assistant that stand on this machine and in which nothing has happened since then. */
+export const looksLeftSince = (db: Database, chatId: string, since: number): string[] => db.query<{ id: string }, [string, number]>(`
+  SELECT id FROM sessions s WHERE is_agent = 1 AND parent_session_id = ? AND updated_at < ?
+    AND EXISTS (SELECT 1 FROM mod_assistant_rows r WHERE r.kind = 'look' AND r.id = s.id)
+`).all(chatId, since).map(({ id }) => id);

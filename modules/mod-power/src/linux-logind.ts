@@ -119,17 +119,6 @@ export function stampLinuxWho(who: string, ownerPid: number): string {
 }
 
 /**
- * Legacy helper returning a login1-pinned inert match rule encoding an owning PID.
- * `linuxSleepMonitorArgs` no longer subscribes to this rule (owner identity is passed
- * via `GOODVIBES_POWER_OWNER_PID` / `GOODVIBES_POWER_OWNER_START` in child env), and
- * pinning `sender='org.freedesktop.login1'` ensures unprivileged local users cannot
- * emit matching signals even if this helper is invoked directly.
- */
-export function linuxSleepWatchOwnerMatchRule(ownerPid: number): string {
-  return `type='signal',sender='org.freedesktop.login1',path='/org/freedesktop/login1',interface='org.goodvibes.SleepWatch',member='GoodvibesSleepWatchOwner${ownerPid}'`;
-}
-
-/**
  * Build exact `systemd-inhibit` argv for one inhibitor class.
  * Runs `cat` with piped stdin (rather than `sleep infinity` with ignored stdin) so that
  * if the parent daemon is terminated by `SIGKILL`/OOM, the kernel immediately closes the

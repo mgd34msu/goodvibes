@@ -96,6 +96,17 @@ function nameFor(suggested: string, number: number): string {
   return `${stem.join('')}${after}`;
 }
 
+/** The chats can be kept on another drive than what arrives. */
+async function move(from: string, to: string): Promise<void> {
+  try {
+    await rename(from, to);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err;
+    await copyFile(from, to);
+    await rm(from, { force: true });
+  }
+}
+
 const howFar = ({ sizeBytes, ofBytes }: Download): string => (ofBytes === undefined ? `${fileSizeText(sizeBytes)} so far` : `${fileSizeText(sizeBytes)} of ${fileSizeText(ofBytes)}`);
 const whyOf = (err: unknown): string => {
   const why = err instanceof Error ? err.message : String(err);
@@ -262,7 +273,7 @@ export class PageDownloads {
       await mkdir(folder, { recursive: true, mode: 0o700 });
       const { path, name } = await PageDownloads.place(folder, download.name);
       try {
-        await (isOwn ? rename(from, path) : copyFile(from, path));
+        await (isOwn ? move(from, path) : copyFile(from, path));
         await chmod(path, 0o600);
         download.sizeBytes = (await stat(path)).size;
       } catch (err) {

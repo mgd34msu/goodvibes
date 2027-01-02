@@ -389,16 +389,12 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
     }
 
     const controller: RelayReachabilityController = new remoteAccessRt.RelayReachabilityController({
-      config: () => {
-        const lbl = sink.getSetting<unknown>('remote.relayLabel', null);
-        return {
-          enabled:
-            managedPolicy?.limits?.allowRemoteAccess !== false
-            && sink.getSetting<boolean>('remote.relayEnabled', false) === true,
-          url: readConfiguredRelayUrl(),
-          ...(typeof lbl === 'string' && lbl.trim() ? { label: lbl.trim() } : {}),
-        };
-      },
+      config: () => ({
+        enabled:
+          managedPolicy?.limits?.allowRemoteAccess !== false
+          && sink.getSetting<boolean>('remote.relayEnabled', false) === true,
+        url: readConfiguredRelayUrl(),
+      }),
       featureFlagEnabled: () =>
         !live.daemonStopped
         && managedPolicy?.limits?.allowRemoteAccess !== false
@@ -510,13 +506,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
               }
               if (pathnameOnly === '/api/backup/import' || pathnameOnly.startsWith('/api/backup/import/')) return MAY_ONLY.onlyThere;
               if (pathnameOnly === '/api/backup/export') {
-                if (
-                  resolved.principal.kind !== 'owner'
-                  || resolved.principal.sessionId !== undefined
-                  || resolved.principal.authSource === 'continuation'
-                ) {
-                  return whyNot(resolved.principal);
-                }
+                if (resolved.principal.kind !== 'owner' || resolved.principal.sessionId !== undefined) return whyNot(resolved.principal);
               }
               const matchedModuleRoute = registry.matchHttpRoute(method, pathnameOnly);
               return matchedModuleRoute ? refusalOfModuleRoute(resolved.principal, matchedModuleRoute)?.message ?? null : null;

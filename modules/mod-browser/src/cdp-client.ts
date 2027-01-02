@@ -260,9 +260,10 @@ export class CdpSessionClient {
     return this.sendRaw(method, params, undefined);
   }
 
-  async send(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<Record<string, unknown>> {
+  /** With `isPatient` it waits for as long as the answer takes, where that depends on how soon a site answers. */
+  async send(method: string, params: Record<string, unknown> = {}, sessionId?: string, isPatient = false): Promise<Record<string, unknown>> {
     const effectiveSessionId = sessionId !== undefined ? sessionId : this.defaultSessionId;
-    return this.sendRaw(method, params, effectiveSessionId, effectiveSessionId === this.defaultSessionId);
+    return this.sendRaw(method, params, effectiveSessionId, effectiveSessionId === this.defaultSessionId, isPatient ? {} : undefined);
   }
 
   /**

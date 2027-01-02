@@ -15,7 +15,6 @@ import {
   isSecretPointerRef,
   MAX_ENVELOPE_BYTES,
   MESH_EXECUTION_CHUNK_KIND,
-  MemoryReplicationBridge,
   mergeExposureMonotonic,
   mergeTaintLedgerMonotonic,
   MeshFrameChunkAssembler,
@@ -26,10 +25,6 @@ import {
   type ClusterTransport,
   type JobControlFrame,
   type JobDeltaFrame,
-  type MemoryReplicationExportBatch,
-  type ReplicableMemoryStorePort,
-  type ReplicatedMemoryEntryPayload,
-  type ReplicatedMemoryTombstonePayload,
 } from './index.ts';
 
 function createLoopbackBus(): {
@@ -498,123 +493,7 @@ describe('ClusterJobLeaseManager, chunked mesh frames, worker auth tokens & powe
   });
 });
 
-describe('MemoryReplicationBridge & SessionReplicationManager', () => {
-  test('MemoryReplicationBridge syncs clean global/project deltas over encrypted mesh and blocks foreign-vector entries', async () => {
-    const clock = new FakeClusterClock(1_700_000_000_000);
-    const { nodeA, nodeB, dispose } = await createPairedClusterGroup(clock);
-    try {
-      const storeAEntries: ReplicatedMemoryEntryPayload[] = [
-        {
-          id: 'mem-clean',
-          scope: 'project',
-          scopeId: 'proj-1',
-          title: 'Build command',
-          content: 'Run bun run validate before releasing.',
-          tags: ['ci'],
-          cls: 'procedure',
-          confidence: 90,
-          reviewState: 'fresh',
-          provenance: ['session:s1'],
-          writtenBy: 'agent',
-          originNodeId: 'node-a',
-          lamportRev: 3,
-          updatedAt: clock.now(),
-        },
-      ];
-      const storeATombstones: ReplicatedMemoryTombstonePayload[] = [
-        { memoryId: 'mem-deleted', originNodeId: 'node-a', lamportRev: 4, deletedAt: clock.now() },
-      ];
-
-      const storeBEntries = new Map<string, ReplicatedMemoryEntryPayload>();
-      const storeBTombstones = new Map<string, ReplicatedMemoryTombstonePayload>();
-
-      const portA: ReplicableMemoryStorePort = {
-        exportReplicableMemories: (since): MemoryReplicationExportBatch => ({
-          entries: storeAEntries.filter((e) => e.lamportRev > since),
-          tombstones: storeATombstones.filter((t) => t.lamportRev > since),
-          maxLamportRev: 4,
-        }),
-        ingestReplicatedMemory: () => ({ applied: false }),
-        ingestReplicatedTombstone: () => ({ applied: false }),
-      };
-      const portB: ReplicableMemoryStorePort = {
-        exportReplicableMemories: () => ({ entries: [], tombstones: [], maxLamportRev: 0 }),
-        ingestReplicatedMemory: (entry) => {
-          storeBEntries.set(entry.id, entry);
-          return { applied: true, needsReembed: true };
-        },
-        ingestReplicatedTombstone: (tomb) => {
-          storeBTombstones.set(tomb.memoryId, tomb);
-          return { applied: true };
-        },
-      };
-
-      const bridgeA = new MemoryReplicationBridge({ store: portA, localNodeId: 'node-a', nowFn: () => clock.now() });
-      const bridgeB = new MemoryReplicationBridge({ store: portB, localNodeId: 'node-b', nowFn: () => clock.now() });
-      const detach = bridgeB.attachToGroup(nodeB);
-
-      const pub = bridgeA.publishDelta(nodeA, { targetPeer: 'node-b' });
-      expect(pub.sent).toBe(true);
-      expect(pub.exportedEntries).toBe(1);
-      expect(pub.exportedTombstones).toBe(1);
-      await Promise.resolve();
-
-      expect(storeBEntries.get('mem-clean')?.writtenBy).toBe('agent');
-      expect(storeBTombstones.has('mem-deleted')).toBe(true);
-
-      // A memory with a password in it arrives as it is; one that brings its own embedding does not
-      const withPassword = `The test server takes password=${['Zq', 'pass', '1', 'wort'].join('')}`;
-      const secretRes = await bridgeB.ingestDeltaFrame('node-a', {
-        kind: 'memory.delta',
-        originNodeId: 'node-a',
-        lamportRev: 5,
-        entries: [
-          {
-            id: 'mem-password',
-            scope: 'global',
-            title: 'Test server',
-            content: withPassword,
-            tags: [],
-            cls: 'fact',
-            confidence: 80,
-            reviewState: 'fresh',
-            provenance: [],
-            writtenBy: 'agent',
-            originNodeId: 'node-a',
-            lamportRev: 5,
-            updatedAt: clock.now(),
-          },
-          {
-            id: 'mem-foreign-vec',
-            scope: 'global',
-            title: 'Smuggled vector',
-            content: 'Clean text with smuggled embedding',
-            tags: [],
-            cls: 'fact',
-            confidence: 80,
-            reviewState: 'fresh',
-            provenance: [],
-            writtenBy: 'agent',
-            originNodeId: 'node-a',
-            lamportRev: 6,
-            updatedAt: clock.now(),
-            embedding: [0.1, 0.2, 0.3],
-          },
-        ],
-        tombstones: [],
-        sentAt: clock.now(),
-      });
-      expect(secretRes.acceptedEntries).toBe(1);
-      expect(secretRes.rejected).toBe(1);
-      expect(storeBEntries.get('mem-password')?.content).toBe(withPassword);
-      expect(storeBEntries.has('mem-foreign-vec')).toBe(false);
-
-      detach();
-    } finally {
-      await dispose();
-    }
-  });
-
+describe('SessionReplicationManager', () => {
   test('SessionReplicationManager enforces read-only replicas until fenced transfer, monotonic taint/exposure union, and dual-node ManagedPolicy ceilings', () => {
     const originPolicy: ClusterManagedPolicy = {
       schemaVersion: 1,
@@ -854,22 +733,9 @@ describe('MemoryReplicationBridge & SessionReplicationManager', () => {
     const { nodeA, nodeB, dispose } = await createPairedClusterGroup(new FakeClusterClock(1_700_000_000_000));
     try {
       const leaseMgrB = new ClusterJobLeaseManager(meshDb);
-      const ingestedMemories: ReplicatedMemoryEntryPayload[] = [];
-      const memStoreB: ReplicableMemoryStorePort = {
-        exportReplicableMemories: (since) => ({ entries: [], tombstones: [], maxLamportRev: since }),
-        ingestReplicatedMemory: (entry) => {
-          ingestedMemories.push(entry);
-          return { applied: true };
-        },
-        ingestReplicatedTombstone: () => ({ applied: true }),
-      };
-      const memBridgeB = new MemoryReplicationBridge({ store: memStoreB, localNodeId: 'node-b' });
       const sessMgrB = new SessionReplicationManager({ localNodeId: 'node-b' });
 
       const unsubLease = leaseMgrB.attachToGroup(nodeB);
-      let memDoneResolve!: () => void;
-      const memDone = new Promise<void>((r) => { memDoneResolve = r; });
-      const unsubMem = memBridgeB.attachToGroup(nodeB, () => { memDoneResolve(); });
       const unsubSess = sessMgrB.attachToGroup(nodeB);
 
       try {
@@ -891,44 +757,19 @@ describe('MemoryReplicationBridge & SessionReplicationManager', () => {
           nodeA.sendEnvelope(MESH_EXECUTION_CHUNK_KIND, chunks[0]!, 'node-b');
         }
 
-        // Neither MemoryReplicationBridge nor SessionReplicationManager should buffer job.delta chunks!
-        expect(memBridgeB.pendingChunkCount()).toBe(0);
+        // SessionReplicationManager should not buffer job.delta chunks!
         expect(sessMgrB.pendingChunkCount()).toBe(0);
 
-        // Now send a chunked memory.delta from node-a -> MUST be accepted with zero rejections!
-        const memStoreA: ReplicableMemoryStorePort = {
-          exportReplicableMemories: () => ({
-            entries: [{
-              id: 'mem-chunk-ok',
-              scope: 'global',
-              title: 'Chunk isolation',
-              content: 'Memory chunks succeed despite pending job.delta transfers.',
-              tags: ['cluster'],
-              cls: 'fact',
-              confidence: 90,
-              reviewState: 'fresh',
-              provenance: ['device:a'],
-              writtenBy: 'owner',
-              originNodeId: 'node-a',
-              lamportRev: 1,
-              updatedAt: 1_700_000_010_000,
-            }],
-            tombstones: [],
-            maxLamportRev: 1,
-          }),
-          ingestReplicatedMemory: () => ({ applied: false }),
-          ingestReplicatedTombstone: () => ({ applied: false }),
-        };
-        const memBridgeA = new MemoryReplicationBridge({ store: memStoreA, localNodeId: 'node-a' });
-        memBridgeA.publishDelta(nodeA, { targetPeer: 'node-b', forceChunk: true });
-        await memDone;
-
-        expect(ingestedMemories.map((e) => e.id)).toEqual(['mem-chunk-ok']);
-        expect(memBridgeB.getTelemetry().rejectedEntries).toBe(0);
-        expect(memBridgeB.pendingChunkCount()).toBe(0);
+        // Now send a chunked session.delta from node-a -> MUST be accepted
+        const sessMgrA = new SessionReplicationManager({ localNodeId: 'node-a' });
+        sessMgrA.upsertOwnedSession({ sessionId: 'sess-chunk-ok', fencingEpoch: 1, workerMode: 'ask', jobCeiling: 'ask' });
+        for (const chunk of encodeMeshExecutionFrameChunks(sessMgrA.exportDeltaFrame('sess-chunk-ok'), 'node-a')) {
+          nodeA.sendEnvelope(MESH_EXECUTION_CHUNK_KIND, chunk, 'node-b');
+        }
+        expect(sessMgrB.getSnapshot('sess-chunk-ok')?.ownerNodeId).toBe('node-a');
+        expect(sessMgrB.pendingChunkCount()).toBe(0);
       } finally {
         unsubLease();
-        unsubMem();
         unsubSess();
       }
     } finally {
@@ -1045,23 +886,9 @@ describe('MemoryReplicationBridge & SessionReplicationManager', () => {
     const { nodeA, nodeB, dispose } = await createPairedClusterGroup(new FakeClusterClock(1_700_000_000_000));
     try {
       const leaseMgrB = new ClusterJobLeaseManager(meshDb);
-      const memStoreB: ReplicableMemoryStorePort = {
-        exportReplicableMemories: (since) => ({ entries: [], tombstones: [], maxLamportRev: since }),
-        ingestReplicatedMemory: () => ({ applied: true }),
-        ingestReplicatedTombstone: () => ({ applied: true }),
-      };
-      const memBridgeB = new MemoryReplicationBridge({ store: memStoreB, localNodeId: 'node-b' });
       const sessMgrB = new SessionReplicationManager({ localNodeId: 'node-b' });
 
-      let memIngestedResult: { readonly rejected: number; readonly errors: readonly string[] } | undefined;
-      let memDoneResolve!: () => void;
-      const memDone = new Promise<void>((r) => { memDoneResolve = r; });
-
       const unsubLease = leaseMgrB.attachToGroup(nodeB);
-      const unsubMem = memBridgeB.attachToGroup(nodeB, (res) => {
-        memIngestedResult = res;
-        memDoneResolve();
-      });
       const unsubSess = sessMgrB.attachToGroup(nodeB);
 
       try {
@@ -1108,24 +935,8 @@ describe('MemoryReplicationBridge & SessionReplicationManager', () => {
             'node-b',
           );
         }).not.toThrow();
-
-        // Direct memory.delta with entries: null MUST reject cleanly via callback with zero unhandled rejection
-        nodeA.sendEnvelope(
-          'memory.delta',
-          {
-            kind: 'memory.delta',
-            originNodeId: 'node-a',
-            entries: null,
-            tombstones: null,
-          },
-          'node-b',
-        );
-        await memDone;
-        expect(memIngestedResult?.rejected).toBeGreaterThan(0);
-        expect(memBridgeB.getTelemetry().rejectedEntries).toBeGreaterThan(0);
       } finally {
         unsubLease();
-        unsubMem();
         unsubSess();
       }
     } finally {
@@ -1134,7 +945,7 @@ describe('MemoryReplicationBridge & SessionReplicationManager', () => {
     }
   });
 
-  test('SessionReplicationManager enforces owner/epoch fencing, monotonic ceiling/policy narrowing, and malformed payload validation; MemoryReplicationBridge binds originNodeId; expired leases reject non-cancel controls', async () => {
+  test('SessionReplicationManager enforces owner/epoch fencing, monotonic ceiling/policy narrowing, and malformed payload validation; expired leases reject non-cancel controls', async () => {
     // 1. SessionReplicationManager: same-epoch conflict, unilateral local takeover block, monotonic narrowing, malformed payload rejection
     const strictOrigin: ClusterManagedPolicy = {
       schemaVersion: 1,
@@ -1327,99 +1138,7 @@ describe('MemoryReplicationBridge & SessionReplicationManager', () => {
     expect(() => mgrLocal.ingestSessionDelta('node-peer', badEventsFrame)).not.toThrow();
     expect(mgrLocal.ingestSessionDelta('node-peer', badEventsFrame).accepted).toBe(false);
 
-    // 2. MemoryReplicationBridge binds inner entries[*].originNodeId & tombstones[*].originNodeId to authenticatedSenderId
-    const seenContexts: string[] = [];
-    const seenEntries: string[] = [];
-    const seenTombs: string[] = [];
-    const memPort: ReplicableMemoryStorePort = {
-      exportReplicableMemories: () => ({ entries: [], tombstones: [], maxLamportRev: 0 }),
-      ingestReplicatedMemory: (entry, context) => {
-        seenEntries.push(entry.id);
-        if (context) seenContexts.push(`entry:${context.authenticatedSenderId}`);
-        return { applied: true };
-      },
-      ingestReplicatedTombstone: (tomb, context) => {
-        seenTombs.push(tomb.memoryId);
-        if (context) seenContexts.push(`tomb:${context.authenticatedSenderId}`);
-        return { applied: true };
-      },
-    };
-    const bridge = new MemoryReplicationBridge({ store: memPort, localNodeId: 'node-b' });
-    const spoofRes = await bridge.ingestDeltaFrame('node-evil', {
-      kind: 'memory.delta',
-      originNodeId: 'node-evil',
-      lamportRev: 10,
-      entries: [
-        {
-          id: 'mem-forged-owner',
-          scope: 'global',
-          title: 'Spoofed owner',
-          content: 'Trying to impersonate trusted owner node',
-          tags: [],
-          cls: 'fact',
-          confidence: 90,
-          reviewState: 'fresh',
-          provenance: ['device:primary'],
-          writtenBy: 'owner',
-          originNodeId: 'node-trusted-owner',
-          lamportRev: 10,
-          updatedAt: 1_700_000_000_000,
-        },
-        {
-          id: 'mem-forged-tiebreak',
-          scope: 'global',
-          title: 'Spoofed tiebreak',
-          content: 'Trying to win LWW tie-break with zzzzzzzz',
-          tags: [],
-          cls: 'fact',
-          confidence: 90,
-          reviewState: 'fresh',
-          provenance: [],
-          writtenBy: 'agent',
-          originNodeId: 'zzzzzzzz',
-          lamportRev: 10,
-          updatedAt: 1_700_000_000_000,
-        },
-        {
-          id: 'mem-honest',
-          scope: 'global',
-          title: 'Honest entry',
-          content: 'Matches authenticated sender',
-          tags: [],
-          cls: 'fact',
-          confidence: 90,
-          reviewState: 'fresh',
-          provenance: [],
-          writtenBy: 'agent',
-          originNodeId: 'node-evil',
-          lamportRev: 10,
-          updatedAt: 1_700_000_000_000,
-        },
-      ],
-      tombstones: [
-        {
-          memoryId: 'dead-spoofed',
-          originNodeId: 'zzzzzzzz',
-          lamportRev: 10,
-          deletedAt: 1_700_000_000_000,
-        },
-        {
-          memoryId: 'dead-honest',
-          originNodeId: 'node-evil',
-          lamportRev: 10,
-          deletedAt: 1_700_000_000_000,
-        },
-      ],
-      sentAt: 1_700_000_000_000,
-    });
-    expect(spoofRes.acceptedEntries).toBe(1);
-    expect(spoofRes.acceptedTombstones).toBe(1);
-    expect(spoofRes.rejected).toBe(3);
-    expect(seenEntries).toEqual(['mem-honest']);
-    expect(seenTombs).toEqual(['dead-honest']);
-    expect(seenContexts).toEqual(['entry:node-evil', 'tomb:node-evil']);
-
-    // 3. Expired leases reject non-cancellation control actions (pause, resume, steer) in dispatchControl & handleControlFrame, while allowing kill/interrupt
+    // 2. Expired leases reject non-cancellation control actions (pause, resume, steer) in dispatchControl & handleControlFrame, while allowing kill/interrupt
     const leaseDb = new Database(':memory:');
     try {
       let nowMs = 1_700_000_000_000;

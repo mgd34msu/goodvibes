@@ -389,6 +389,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
         sessionId: session.id,
         toolName,
         action,
+        isForRun: true,
       });
       for (const r of res.rules ?? []) {
         if (r.scope === 'session' && r.sessionId === session.id && !knownSessionRuleIds.has(r.id)) {

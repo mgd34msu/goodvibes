@@ -210,6 +210,15 @@ const MOD_MEMORY_V10_RUNS_SQL = `
   ALTER TABLE mod_memory_consolidation_runs RENAME COLUMN archived TO out_of_date;
 `;
 
+/** What was kept to send memories to other machines, which was never done. A mark stayed of every memory that was deleted. */
+const MOD_MEMORY_V11_NOT_SENT_SQL = `
+  DROP TABLE IF EXISTS mod_memory_tombstones;
+  DROP INDEX IF EXISTS idx_mod_memories_lamport_rev;
+  ALTER TABLE mod_memories DROP COLUMN origin_node_id;
+  ALTER TABLE mod_memories DROP COLUMN lamport_rev;
+  DELETE FROM mod_memory_meta WHERE key = 'replication_lamport_clock';
+`;
+
 export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -346,6 +355,14 @@ export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_MEMORY_V10_RUNS_SQL,
     up(db: Database): void {
       runStatements(db, MOD_MEMORY_V10_RUNS_SQL);
+    },
+  },
+  {
+    version: 11,
+    name: 'mod_memory_v11_not_sent',
+    checksumSource: MOD_MEMORY_V11_NOT_SENT_SQL,
+    up(db: Database): void {
+      runStatements(db, MOD_MEMORY_V11_NOT_SENT_SQL);
     },
   },
 ];

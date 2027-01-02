@@ -59,6 +59,8 @@ export interface SignInFlow {
   readonly answer: (answer: SignInAnswer) => Promise<boolean>;
   readonly cancel: () => void;
   readonly open: (url: string) => void;
+  /** How the last one ended is no longer shown. */
+  readonly forgetEnded: () => void;
 }
 
 interface SignInView {
@@ -155,6 +157,7 @@ export function useSignInFlow(client: GoodVibesClient | null, onOver: (signIn: P
       if (signIn) await cancelProgramSignIn(programCallOf(at), signIn.id);
     }),
     open,
+    forgetEnded: () => setSignIn((shown) => shown && isSignInOver(shown) ? undefined : shown),
   };
 }
 
@@ -365,12 +368,18 @@ export function SignInSteps(props: {
 export function ProgramAccountCard(props: {
   readonly client: GoodVibesClient;
   readonly program: ProgramRef;
+  /** What the user calls it now, where that is known. */
+  readonly name?: string | undefined;
+  /** With another one than before the account is asked again how it stands. */
+  readonly revision?: number | undefined;
   readonly onNotify: Notify;
   /** Without it a program that is not installed is left out. */
   readonly showsAbsent?: boolean | undefined;
   /** The ways to sign in are shown at once. */
   readonly beginsWithSignIn?: boolean | undefined;
   readonly onSignedIn?: (() => void) | undefined;
+  /** A sign-in has ended in some way, or the user has signed out. */
+  readonly onAccountChanged?: (() => void) | undefined;
   readonly onStatus?: ((status: ProgramAccountStatus) => void) | undefined;
   /** What stands in the corner of the card. */
   readonly corner?: ReactNode;
@@ -388,6 +397,7 @@ export function ProgramAccountCard(props: {
   /** The account that is shown, new for each program and client; none once this is gone. */
   const shown = useRef<object>(undefined);
   const call = programCallOf(client);
+  const name = props.name ?? status?.name ?? 'the program';
 
   const load = async (): Promise<ProgramAccountStatus | undefined> => {
     const account = shown.current;
@@ -405,7 +415,8 @@ export function ProgramAccountCard(props: {
   };
 
   const flow = useSignInFlow(client, (ended) => {
-    if (ended.state === 'signed-in') onNotify(`Signed in to ${status?.name ?? 'the program'}.`, 'success');
+    if (ended.state === 'signed-in') onNotify(`Signed in to ${name}.`, 'success');
+    props.onAccountChanged?.();
     void loadAndFollow().then((read) => { if (read && ended.state === 'signed-in') props.onSignedIn?.(); });
     void client.refreshDrivers().catch(() => {});
   });
@@ -418,9 +429,10 @@ export function ProgramAccountCard(props: {
 
   useEffect(() => {
     shown.current = {};
+    flow.forgetEnded();
     void loadAndFollow();
     return () => { shown.current = undefined; };
-  }, [client, programKey(program.driverId, program.acpAgentId)]);
+  }, [client, programKey(program.driverId, program.acpAgentId), props.revision]);
 
   if (!status) {
     if (!loadProblem && !props.showsAbsent) return null;
@@ -428,7 +440,7 @@ export function ProgramAccountCard(props: {
   }
   if (status.state === 'not-installed' && !props.showsAbsent) return null;
 
-  const { methods, name } = status;
+  const { methods } = status;
   const isSignedIn = status.state === 'signed-in';
   const isRunning = flow.signIn !== undefined && !isSignInOver(flow.signIn);
   // A sign-in that has just ended is still running in the status, until that is read again.
@@ -444,6 +456,7 @@ export function ProgramAccountCard(props: {
     try {
       await signOutOfProgram(call, program);
       onNotify(`Signed out of ${name}.`, 'info');
+      props.onAccountChanged?.();
       await load();
       await client.refreshDrivers();
     } catch (err) {

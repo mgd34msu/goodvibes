@@ -1284,7 +1284,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     }
     if (tui.keybindings.isLeaderPending()) {
       tui.keybindings.cancelLeader();
-      actions.setTransientStatus(`Left ${keyOfAction(tui.keybindings, 'leader', 'Ctrl+G')}`);
+      actions.setTransientStatus(`Left ${keyOfAction(tui.keybindings, 'leader')}`);
       return;
     }
     if (tui.workTreeFocus.isFocused()) {
@@ -1337,7 +1337,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   }
   // If leader chord was active and the follow-up key was unbound, consume/cancel instead of leaking into composer!
   if (wasLeaderPending && resolvedAction === null) {
-    actions.setTransientStatus(`Nothing is on this key after ${keyOfAction(tui.keybindings, 'leader', 'Ctrl+G')}: ${ev.name}`);
+    actions.setTransientStatus(`Nothing is on this key after ${keyOfAction(tui.keybindings, 'leader')}: ${ev.name}`);
     return;
   }
   if (resolvedAction === 'palette.open') {
@@ -1391,7 +1391,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     if (nextLevel === 'yolo' && Date.now() > tui.pendingYoloConfirmUntil) {
       tui.pendingYoloConfirmUntil = Date.now() + 5_000;
       tui.onePress.spend(PRESS_AGAIN_MS);
-      actions.setTransientStatus(`Press ${keyOfAction(tui.keybindings, 'mode.cycle', 'Shift+Tab')} again within 5s to switch YOLO! on`, 5_000);
+      actions.setTransientStatus(`Press ${keyOfAction(tui.keybindings, 'mode.cycle')} again within 5s to switch YOLO! on`, 5_000);
       return;
     }
     tui.pendingYoloConfirmUntil = 0;

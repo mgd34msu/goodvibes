@@ -19,6 +19,8 @@ export interface ToolLaneInput {
   readonly riskClass?: RiskClass | undefined;
   readonly isRepeatable?: boolean | undefined;
   readonly targetPaths?: readonly string[] | undefined;
+  /** What the tool says of this call itself, where its class doesn't tell. */
+  readonly amongOthers?: 'alone' | 'waits' | undefined;
   readonly argumentError?: string | undefined;
   readonly cwd: string;
 }
@@ -28,7 +30,7 @@ export function toolCallLane(input: ToolLaneInput): ToolLane {
   if (input.argumentError !== undefined) {
     return { kind: 'read', paths: [] };
   }
-  if (!input.riskClass) return { kind: 'alone' };
+  if (!input.riskClass || input.amongOthers === 'alone') return { kind: 'alone' };
   if (input.riskClass === 'network' && input.isRepeatable) return { kind: 'elsewhere' };
   if (input.riskClass === 'exec' || input.riskClass === 'network' || input.riskClass === 'admin') {
     return { kind: 'alone' };

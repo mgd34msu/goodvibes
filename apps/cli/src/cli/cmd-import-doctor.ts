@@ -13,6 +13,7 @@ import {
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   emitUsageError,
+  SUPPORT_BUNDLE_USAGE,
   type ParsedCliArgs,
 } from '../cli-args.ts';
 import { runningService } from '../cli-daemon-bootstrap.ts';
@@ -20,9 +21,18 @@ import { handleDoctorCommand } from '../cli-management-commands.ts';
 import { stripAllAnsi } from '../tui/ansi-sanitize.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 
+/** Whether a file is what `support-bundle export` writes: by its version, its time and the use of the last day and week. */
+function isSupportReport(value: unknown): value is { readonly version: string } {
+  if (value === null || typeof value !== 'object') return false;
+  const { version, generatedAt, usage24h, usage7d } = value as Record<string, unknown>;
+  return typeof version === 'string' && /^\d+\.\d+\.\d+/.test(version)
+    && typeof generatedAt === 'string' && !Number.isNaN(Date.parse(generatedAt))
+    && [usage24h, usage7d].every((usage) => usage !== null && typeof usage === 'object' && !Array.isArray(usage));
+}
+
 /**
  * Handle offline `import-v3`, standalone `providers`, `doctor`, offline `fleet`/`ps`,
- * and `support-bundle inspect/import`. Returns an exit code when handled, or `null` otherwise.
+ * and `support-bundle inspect`. Returns an exit code when handled, or `null` otherwise.
  */
 export async function handleOfflineImportAndDoctorCommands(input: {
   readonly parsed: ParsedCliArgs;
@@ -146,28 +156,22 @@ export async function handleOfflineImportAndDoctorCommands(input: {
     }
   }
 
-  if (parsed.command === 'support-bundle' && (parsed.subArgs[0] === 'inspect' || parsed.subArgs[0] === 'import')) {
-    if (!parsed.subArgs[1]) {
-      return emitUsageError(`Usage: goodvibes support-bundle ${parsed.subArgs[0]} <file>`, parsed.output, out, errOut);
+  if (parsed.command === 'support-bundle') {
+    const [action, file] = parsed.subArgs;
+    if (action === undefined || action === 'export' || action === 'generate' || action === 'create') return null;
+    if (action !== 'inspect' || !file) {
+      return emitUsageError(`Usage: ${SUPPORT_BUNDLE_USAGE}`, parsed.output, out, errOut);
     }
     try {
-      const raw = readFileSync(resolve(cwd, parsed.subArgs[1]), 'utf8');
-      const parsedBundle = JSON.parse(raw) as unknown;
-      if (!parsedBundle || typeof parsedBundle !== 'object' || Array.isArray(parsedBundle)) {
-        return emitUsageError(`${parsed.subArgs[1]} is no report of GoodVibes.`, parsed.output, out, errOut);
+      const report: unknown = JSON.parse(readFileSync(resolve(cwd, file), 'utf8'));
+      if (!isSupportReport(report)) {
+        return emitUsageError(`${file} is no report of GoodVibes.`, parsed.output, out, errOut);
       }
-      const rec = parsedBundle as Record<string, unknown>;
-      const summary = {
-        action: parsed.subArgs[0],
-        file: parsed.subArgs[1],
-        keys: Object.keys(rec),
-        version: rec['version'] ?? null,
-        validated: true,
-      };
+      const summary = { action, file, keys: Object.keys(report), version: report.version, validated: true };
       out(`${JSON.stringify(summary, null, 2)}\n`);
       return 0;
     } catch (err) {
-      return emitUsageError(`The report ${parsed.subArgs[1]} could not be read: ${err instanceof Error ? err.message : String(err)}`, parsed.output, out, errOut);
+      return emitUsageError(`The report ${file} could not be read: ${err instanceof Error ? err.message : String(err)}`, parsed.output, out, errOut);
     }
   }
 

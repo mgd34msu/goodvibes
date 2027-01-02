@@ -117,7 +117,7 @@ import {
   draftOfSent, FILES_NOT_KEPT, foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft,
 } from './composer.ts';
 import { backupModelEntries } from './backup-models-screen.ts';
-import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
+import type { TerminalEvent } from './compositor.ts';
 import { doByItself } from './screen-auto-refresh.ts';
 import { refreshChannels } from './channel-screen.ts';
 import { followHooks } from './hook-screen.ts';
@@ -625,7 +625,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       query: '',
       items: [],
       selectedIndex: 0,
-      bodyLines: buildTuiShortcutsHelpLines(tui.keybindings),
     };
     renderNow();
   };

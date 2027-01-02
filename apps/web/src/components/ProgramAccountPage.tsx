@@ -18,17 +18,18 @@ export interface AccountProject {
   readonly name: string;
 }
 
-function Limits({ client, driverId }: { readonly client: GoodVibesClient; readonly driverId: DriverId }) {
+/** `revision`: with another one than before another account may be signed in, with limits of its own. */
+function Limits({ client, driverId, revision }: { readonly client: GoodVibesClient; readonly driverId: DriverId; readonly revision: number }) {
   const [usage, setUsage] = useState<DriverUsageEntry>();
   useEffect(() => {
     let isCurrent = true;
     client.call<{ usage: DriverUsageEntry[] }>('drivers.usage', { driverId }).then(
       (answer) => { if (isCurrent) setUsage(answer.usage[0]); },
       // The account's own line says when the program does not answer.
-      () => {},
+      () => { if (isCurrent) setUsage(undefined); },
     );
     return () => { isCurrent = false; };
-  }, [client, driverId]);
+  }, [client, driverId, revision]);
   if (!usage || (usage.windows.length === 0 && !usage.summary)) return null;
   return (
     <div className="gv-card">
@@ -55,6 +56,9 @@ export function ProgramAccountPage(props: {
   readonly isNew: boolean;
   readonly read: (again?: boolean) => Promise<readonly ProgramAccountSettings[] | undefined>;
   readonly onTurn: (isOn: boolean) => void;
+  /** How often a sign-in has ended or the user has signed out here. */
+  readonly signIns: number;
+  readonly onAccountChanged: () => void;
   readonly onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
   readonly onClose: () => void;
 }) {
@@ -63,6 +67,8 @@ export function ProgramAccountPage(props: {
   const [isSaving, setSaving] = useState(false);
   const [asks, setAsks] = useState<'leave' | 'reset'>();
   const call = programCallOf(client);
+  /** With another one the limits and the models are read again. */
+  const revision = (account.revision ?? 0) + props.signIns;
   const change = draftChange(account, draft);
   const problems = draftProblems(account, draft);
   const setups = useProgramSetups({
@@ -128,9 +134,12 @@ export function ProgramAccountPage(props: {
           key={JSON.stringify([account.fields, account.storedFields, account.variables])}
           client={client}
           program={account}
+          name={account.name}
+          revision={account.revision}
           onNotify={onNotify}
           showsAbsent
           beginsWithSignIn={props.isNew}
+          onAccountChanged={props.onAccountChanged}
           corner={<Switch label={`Use ${account.name}`} isOn onChange={props.onTurn} />}
         />
       ) : (
@@ -156,7 +165,9 @@ export function ProgramAccountPage(props: {
         </div>
       )}
       {setup && card('Program', <ProgramSetupLine setup={setup} setups={setups} />)}
-      {account.isOn && account.driverId !== 'acp' && <Limits client={client} driverId={account.driverId} />}
+      {account.isOn && account.driverId !== 'acp' && (
+        <Limits client={client} driverId={account.driverId} revision={revision} />
+      )}
       {card('Name', <AccountNameField {...form} />)}
       {card('Settings', <AccountFields {...form} />)}
       {card('Environment variables', <AccountVariables {...form} />)}
@@ -178,7 +189,7 @@ export function ProgramAccountPage(props: {
       )}
       {account.isOn && (
         <div className="gv-card">
-          <ProgramAccountModels client={client} account={account} onChange={async (models) => await send({ models }) !== undefined} />
+          <ProgramAccountModels client={client} account={account} revision={revision} onChange={async (models) => await send({ models }) !== undefined} />
         </div>
       )}
       <div className="gv-row">

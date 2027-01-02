@@ -348,6 +348,7 @@ export async function executeToolCallRound(
             riskClass: item.tool.riskClass,
             isRepeatable: item.tool.isRepeatable,
             targetPaths: item.desc.targetPaths,
+            amongOthers: item.desc.amongOthers,
             cwd,
           }),
     );
@@ -575,6 +576,7 @@ export async function executeToolCallRound(
                   riskClass: tool.riskClass,
                   isRepeatable: tool.isRepeatable,
                   targetPaths: effectiveDesc.targetPaths,
+                  amongOthers: effectiveDesc.amongOthers,
                   cwd,
                 });
               }

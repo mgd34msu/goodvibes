@@ -35,6 +35,7 @@ import {
   RelayTunnelClient,
   sha256Bytes,
   STEP_UP_ASSERTION_HEADER,
+  StepUpService,
   VAPID_KEYPAIR_SECRET_KEY,
 } from '@goodvibes/mod-remote-access';
 import { classifyCredentialScope } from '@goodvibes/policy';
@@ -153,7 +154,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       const relayIdRes = await callRpc<{ rendezvousId: string; publicKeyBase64Url: string }>(
         daemon.url,
         daemon.token,
-        'relay.identity.get',
+        'relay.identity.rotate',
         {},
       );
       expect(relayIdRes.ok).toBe(true);
@@ -270,7 +271,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         scopes: ['session:read', 'session:write'],
       });
       expect(codeRes.ok).toBe(true);
-      const redeemRes = await callRpc<{ bearerToken: string; device: { id: string } }>(
+      const redeemRes = await callRpc<{ bearerToken: string }>(
         daemon.url,
         daemon.token,
         'remote.redeemPairingCode',
@@ -295,10 +296,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
 
       const adminDeniedCases: ReadonlyArray<{ readonly method: string; readonly params: unknown }> = [
         { method: 'remote.listDevices', params: {} },
-        { method: 'remote.verifyDeviceToken', params: { deviceId: redeemRes.result!.device.id, bearerToken: deviceToken } },
-        { method: 'relay.identity.get', params: {} },
         { method: 'relay.identity.rotate', params: {} },
-        { method: 'pairing.guidedHttps', params: {} },
         { method: 'stepup.registration.begin', params: { principalId: 'owner', rpId: 'localhost', label: 'Key' } },
         { method: 'cluster.group.create', params: { name: 'unauth-group' } },
         { method: 'cluster.status', params: {} },
@@ -322,13 +320,8 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       }
 
       // Peer links are also denied the read-only power/remote RPCs that rpc-auth-policy.ts doesn't allow them
-      for (const peerReadDenied of ['power.status', 'remote.vapidKey', 'pairing.posture.get'] as const) {
-        const r = await callRpc(
-          daemon.url,
-          peerToken,
-          peerReadDenied,
-          peerReadDenied === 'pairing.posture.get' ? { origin: 'https://example.test' } : {},
-        );
+      for (const peerReadDenied of ['power.status', 'remote.vapidKey'] as const) {
+        const r = await callRpc(daemon.url, peerToken, peerReadDenied, {});
         expect(r.ok).toBe(false);
         expect(r.status).toBe(403);
       }
@@ -374,7 +367,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       }
 
       // 1. Trigger mod-remote-access relay identity & mod-cluster group creation
-      const relayId = await callRpc<{ rendezvousId: string }>(daemon.url, daemon.token, 'relay.identity.get', {});
+      const relayId = await callRpc<{ rendezvousId: string }>(daemon.url, daemon.token, 'relay.identity.rotate', {});
       expect(relayId.ok).toBe(true);
 
       const clusterCreate = await callRpc<{ groupId: string; joinKey: string }>(
@@ -620,7 +613,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       const coseP256 = encodeCoseP256PublicKey(rawP256);
       const coseB64 = base64UrlEncode(coseP256);
 
-      // P0-1: Sending `x-goodvibes-via-relay: 1` MUST refuse ALL 4 passkey registration RPCs!
+      // P0-1: Sending `x-goodvibes-via-relay: 1` MUST refuse both passkey registration RPCs!
       const localRegBegin = await callRpc<{ challenge: string }>(daemon.url, daemon.token, 'stepup.registration.begin', {
         principalId: 'owner',
         rpId: 'localhost',
@@ -668,36 +661,6 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       expect(relayedRegComplete.ok).toBe(false);
       expect(relayedRegComplete.message ?? '').toContain('relay');
 
-      const relayedCredRegister = await callRpc(
-        daemon.url,
-        daemon.token,
-        'stepup.credentials.register',
-        { credentialId: 'relayed-direct-cred', publicKeyCoseBase64Url: coseB64, label: 'Relayed Direct' },
-        { [RELAY_VIA_HEADER]: '1' },
-      );
-      expect(relayedCredRegister.ok).toBe(false);
-      expect(relayedCredRegister.message ?? '').toContain('relay');
-
-      const handoff = await callRpc<{ code: string }>(daemon.url, daemon.token, 'pairing.handoff.create', {
-        baseUrl: daemon.url,
-        offers: ['passkey'],
-      });
-      expect(handoff.ok).toBe(true);
-      const relayedHandoffComplete = await callRpc(
-        daemon.url,
-        daemon.token,
-        'pairing.handoff.complete',
-        {
-          code: handoff.result!.code,
-          deviceName: 'Relayed Phone',
-          principalId: 'relayed-phone',
-          passkey: { credentialId: 'relayed-handoff-cred', publicKeyCoseBase64Url: coseB64, label: 'Phone Key' },
-        },
-        { [RELAY_VIA_HEADER]: '1' },
-      );
-      expect(relayedHandoffComplete.ok).toBe(false);
-      expect(relayedHandoffComplete.message ?? '').toContain('relay');
-
       // relay.pairing.mint fails closed when remote.relayUrl is unset (no phantom relay.goodvibes.dev default),
       // and succeeds with valid QR when an explicit relayUrl is configured or provided!
       const missingRelayQr = await callRpc(
@@ -728,12 +691,11 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       expect(lockoutRefused.message ?? '').toContain('Add a passkey first.');
 
       // Register passkey locally -> now enabling remote.requireStepUpForMutations succeeds!
-      const localCred = await callRpc<{ credentialId: string }>(daemon.url, daemon.token, 'stepup.credentials.register', {
+      new StepUpService(daemon.sink.db).registerCredential({
         credentialId: 'daemon-local-passkey-1',
         publicKeyCoseBase64Url: coseB64,
         label: 'Owner Local Key',
       });
-      expect(localCred.ok).toBe(true);
 
       const enabledStepUp = await callRpc(daemon.url, daemon.token, 'settings.set', {
         key: 'remote.requireStepUpForMutations',
@@ -967,13 +929,12 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       const ecPair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
       const spki = ecPair.publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
       const coseB64 = base64UrlEncode(encodeCoseP256PublicKey(new Uint8Array(spki.subarray(spki.length - 65))));
-      const regRes = await callRpc(daemon.url, daemon.token, 'stepup.credentials.register', {
+      new StepUpService(daemon.sink.db).registerCredential({
         credentialId: 'r2-daemon-cred',
         publicKeyCoseBase64Url: coseB64,
         label: 'R2 Local Passkey',
         initialSignCount: 1,
       });
-      expect(regRes.ok).toBe(true);
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'remote.requireStepUpForMutations', value: true })).ok).toBe(true);
 
       let signCounter = 10;
@@ -1464,33 +1425,19 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       expect(bunRelay.relayServer.stats().registeredDaemons).toBe(1);
 
       // Mint a pairing code + device + relay code
-      const pairHandoff = await callRpc<{ code: string }>(
-        daemon.url,
-        daemon.token,
-        'pairing.handoff.create',
-        { baseUrl: daemon.url, offers: ['notifications', 'passkey'] },
-      );
-      expect(pairHandoff.ok).toBe(true);
+      const pairQr = await callRpc<{ code: string }>(daemon.url, daemon.token, 'remote.pairingQr', { baseUrl: daemon.url });
+      expect(pairQr.ok).toBe(true);
       const redeemed = await callRpc<{ device: { id: string }; bearerToken: string }>(
         daemon.url,
         daemon.token,
         'remote.redeemPairingCode',
-        { code: pairHandoff.result!.code, deviceName: 'R3Phone', principalId: 'owner' },
+        { code: pairQr.result!.code, deviceName: 'R3Phone', principalId: 'owner' },
       );
       expect(redeemed.ok).toBe(true);
       const pairedDevId = redeemed.result!.device.id;
       const pairedDevToken = redeemed.result!.bearerToken;
 
-      // [R4 P1-4] Non-admin paired device granted 'passkey' offer MUST use WebAuthn ceremony (raw stepup.credentials.register is 403 FORBIDDEN!)
-      const rawDeniedWithOffer = await callRpc(
-        daemon.url,
-        pairedDevToken,
-        'stepup.credentials.register',
-        { credentialId: 'r3-passkey-raw', publicKeyCoseBase64Url: cosePubB64, label: 'Raw Denied' },
-      );
-      expect(rawDeniedWithOffer.ok).toBe(false);
-      expect(rawDeniedWithOffer.status).toBe(403);
-
+      // [R4 P1-4] Non-admin paired device granted 'passkey' offer goes through the WebAuthn ceremony
       const devBeginRes = await callRpc<{ challenge: string; rpId: string }>(
         daemon.url,
         pairedDevToken,
@@ -1538,35 +1485,28 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       expect(devRegSecond.status).toBe(403);
 
       // Non-admin device paired WITHOUT 'passkey' offer is refused 403 FORBIDDEN immediately
-      const noPasskeyHandoff = await callRpc<{ code: string }>(
-        daemon.url,
-        daemon.token,
-        'pairing.handoff.create',
-        { baseUrl: daemon.url, offers: ['notifications'] },
-      );
+      const noPasskeyCode = await callRpc<{ code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', {});
       const redeemedNoPasskey = await callRpc<{ device: { id: string }; bearerToken: string }>(
         daemon.url,
         daemon.token,
         'remote.redeemPairingCode',
-        { code: noPasskeyHandoff.result!.code, deviceName: 'NoOfferPhone', principalId: 'owner' },
+        { code: noPasskeyCode.result!.code, deviceName: 'NoOfferPhone', principalId: 'owner' },
       );
       const deniedNoOffer = await callRpc(
         daemon.url,
         redeemedNoPasskey.result!.bearerToken,
-        'stepup.credentials.register',
-        { credentialId: 'r3-passkey-denied', publicKeyCoseBase64Url: cosePubB64, label: 'No Offer' },
+        'stepup.registration.begin',
+        { principalId: redeemedNoPasskey.result!.device.id, label: 'No Offer' },
       );
       expect(deniedNoOffer.ok).toBe(false);
       expect(deniedNoOffer.status).toBe(403);
 
       // Register an owner passkey locally (device-scoped passkeys alone do not satisfy owner lockout guard)
-      const ownerRegPasskey = await callRpc<{ credentialId: string }>(
-        daemon.url,
-        daemon.token,
-        'stepup.credentials.register',
-        { credentialId: r3CredIdB64, publicKeyCoseBase64Url: cosePubB64, label: 'R3 Owner Passkey' },
-      );
-      expect(ownerRegPasskey.ok).toBe(true);
+      new StepUpService(daemon.sink.db).registerCredential({
+        credentialId: r3CredIdB64,
+        publicKeyCoseBase64Url: cosePubB64,
+        label: 'R3 Owner Passkey',
+      });
 
       // Enable step-up requirement for relayed mutations
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', {
@@ -1718,7 +1658,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         },
         body: new TextEncoder().encode(JSON.stringify({
           method: 'stepup.challenge.mint',
-          params: { method: 'POST', path: '/api/rpc/stepup.credentials.register', rendezvousId: decodedRelay.r },
+          params: { method: 'POST', path: '/api/rpc/stepup.registration.begin', rendezvousId: decodedRelay.r },
         })),
       });
       const regChJson = JSON.parse(new TextDecoder().decode(regChResp.body)) as { result: { challenge: string } };
@@ -1732,8 +1672,8 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
           [STEP_UP_ASSERTION_HEADER]: signAssertion(regChJson.result.challenge, ipOrigin, 'localhost'),
         },
         body: new TextEncoder().encode(JSON.stringify({
-          method: 'stepup.credentials.register',
-          params: { credentialId: 'relayed-bad', publicKeyCoseBase64Url: cosePubB64, label: 'Bad' },
+          method: 'stepup.registration.begin',
+          params: { principalId: 'owner', rpId: 'localhost', label: 'Bad' },
         })),
       });
       const tunnelRegBody = JSON.parse(new TextDecoder().decode(tunnelRegAttempt.body)) as { ok: boolean; message?: string };
@@ -1909,17 +1849,12 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       expect(ctrl.status).toBe('registered');
 
       // Pair a device with passkey offer to test P1-4 WebAuthn policy enforcement on daemon
-      const handoff = await callRpc<{ code: string }>(
-        daemon.url,
-        daemon.token,
-        'pairing.handoff.create',
-        { baseUrl: daemon.url, offers: ['passkey'] },
-      );
+      const pairQr = await callRpc<{ code: string }>(daemon.url, daemon.token, 'remote.pairingQr', { baseUrl: daemon.url });
       const paired = await callRpc<{ device: { id: string }; bearerToken: string }>(
         daemon.url,
         daemon.token,
         'remote.redeemPairingCode',
-        { code: handoff.result!.code, deviceName: 'R4Phone', principalId: 'owner' },
+        { code: pairQr.result!.code, deviceName: 'R4Phone', principalId: 'owner' },
       );
       const devId = paired.result!.device.id;
       const devToken = paired.result!.bearerToken;
@@ -1961,11 +1896,11 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       expect(hijackAttempt.message ?? '').toMatch(/passkey/i);
 
       // Register owner passkey & enable step-up
-      expect((await callRpc(daemon.url, daemon.token, 'stepup.credentials.register', {
+      new StepUpService(daemon.sink.db).registerCredential({
         credentialId: 'r4-owner-key',
         publicKeyCoseBase64Url: coseB64,
         label: 'R4 Owner Key',
-      })).ok).toBe(true);
+      });
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', {
         key: 'remote.requireStepUpForMutations',
         value: true,
@@ -2323,12 +2258,11 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
           signatureBase64Url: base64UrlEncode(sigDer),
         });
       };
-      const regKey = await callRpc(daemon.url, daemon.token, 'stepup.credentials.register', {
+      new StepUpService(daemon.sink.db).registerCredential({
         credentialId: 'r5-owner-key',
         publicKeyCoseBase64Url: coseB64,
         label: 'R5 Owner Passkey',
       });
-      expect(regKey.ok).toBe(true);
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', {
         key: 'remote.requireStepUpForMutations',
         value: true,
@@ -2622,11 +2556,11 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         });
       };
 
-      expect((await callRpc(daemon.url, daemon.token, 'stepup.credentials.register', {
+      new StepUpService(daemon.sink.db).registerCredential({
         credentialId: 'r6-owner-key',
         publicKeyCoseBase64Url: coseB64,
         label: 'R6 Owner Key',
-      })).ok).toBe(true);
+      });
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', {
         key: 'remote.requireStepUpForMutations',
         value: true,
@@ -2777,12 +2711,9 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         value: bunRelay.url,
       })).ok).toBe(true);
 
-      const handoff = await callRpc<{ code: string }>(daemon.url, daemon.token, 'pairing.handoff.create', {
-        baseUrl: daemon.url,
-        offers: ['passkey'],
-      });
+      const pairCode = await callRpc<{ code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', {});
       const paired = await callRpc<{ device: { id: string } }>(daemon.url, daemon.token, 'remote.redeemPairingCode', {
-        code: handoff.result!.code,
+        code: pairCode.result!.code,
         deviceName: 'R6WsDevice',
         principalId: 'owner',
       });
@@ -2956,12 +2887,9 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         value: bunRelay.url,
       })).ok).toBe(true);
 
-      const handoff = await callRpc<{ code: string }>(daemon.url, daemon.token, 'pairing.handoff.create', {
-        baseUrl: daemon.url,
-        offers: ['passkey'],
-      });
+      const pairCode = await callRpc<{ code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', {});
       const paired = await callRpc<{ device: { id: string } }>(daemon.url, daemon.token, 'remote.redeemPairingCode', {
-        code: handoff.result!.code,
+        code: pairCode.result!.code,
         deviceName: 'R6McpDevice',
         principalId: 'owner',
       });
@@ -3117,16 +3045,19 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         value: bunRelay.url,
       })).ok).toBe(true);
 
-      // Create an unredeemed pairing handoff with a relay offer -> mints a pair_... relay code
-      const handoff = await callRpc<{ code: string; relayPairing?: string }>(
-        daemon.url,
-        daemon.token,
-        'pairing.handoff.create',
-        { baseUrl: daemon.url, offers: ['relay'], relayUrl: 'wss://relay.example.test/ws' },
-      );
-      expect(handoff.ok).toBe(true);
-      expect(handoff.result?.relayPairing).toBeTruthy();
-      const pairRelayCodeSecret = decodeRelayPairingPayload(handoff.result!.relayPairing!).c;
+      // A relay code for a new device, whose pairing code isn't redeemed yet
+      const mintForNewDevice = async (url: string, token: string): Promise<string> => {
+        const pairing = await callRpc<{ id: string }>(url, token, 'remote.createPairingCode', {});
+        expect(pairing.result?.id).toStartWith('pair_');
+        const minted = await callRpc<{ payload: string }>(url, token, 'relay.pairing.mint', {
+          deviceId: pairing.result!.id,
+          name: 'New device',
+          relayUrl: 'wss://relay.example.test/ws',
+        });
+        expect(minted.ok).toBe(true);
+        return decodeRelayPairingPayload(minted.result!.payload).c;
+      };
+      const pairRelayCodeSecret = await mintForNewDevice(daemon.url, daemon.token);
 
       // Open /ws and /api/events presenting the unredeemed pair_... relay code
       const pairWs = new WebSocket(daemon.wsUrl, {
@@ -3191,14 +3122,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
           moduleId: 'mod-remote-access',
           enabled: true,
         })).ok).toBe(true);
-        const h2 = await callRpc<{ relayPairing?: string }>(
-          daemon2.url,
-          daemon2.token,
-          'pairing.handoff.create',
-          { baseUrl: daemon2.url, offers: ['relay'], relayUrl: 'wss://relay.example.test/ws' },
-        );
-        expect(h2.ok).toBe(true);
-        const code2 = decodeRelayPairingPayload(h2.result!.relayPairing!).c;
+        const code2 = await mintForNewDevice(daemon2.url, daemon2.token);
         const ws2 = new WebSocket(daemon2.wsUrl, {
           headers: {
             Authorization: `Bearer ${daemon2.token}`,
@@ -3801,11 +3725,11 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       const ecPair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
       const spki = ecPair.publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
       const coseB64 = base64UrlEncode(encodeCoseP256PublicKey(new Uint8Array(spki.subarray(spki.length - 65))));
-      expect((await callRpc(daemon.url, daemon.token, 'stepup.credentials.register', {
+      new StepUpService(daemon.sink.db).registerCredential({
         credentialId: 'r7-owner-passkey',
         publicKeyCoseBase64Url: coseB64,
         label: 'R7 Owner Key',
-      })).ok).toBe(true);
+      });
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', {
         key: 'remote.requireStepUpForMutations',
         value: true,
@@ -4555,11 +4479,11 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       const ecPair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
       const spki = ecPair.publicKey.export({ format: 'der', type: 'spki' });
       const coseB64 = base64UrlEncode(encodeCoseP256PublicKey(new Uint8Array(spki.subarray(spki.length - 65))));
-      expect((await callRpc(daemon.url, daemon.token, 'stepup.credentials.register', {
+      new StepUpService(daemon.sink.db).registerCredential({
         credentialId: 'r9-p2-1-passkey',
         publicKeyCoseBase64Url: coseB64,
         label: 'R9 P2-1 Key',
-      })).ok).toBe(true);
+      });
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', {
         key: 'remote.requireStepUpForMutations',
         value: true,
@@ -4874,11 +4798,11 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       const ecPair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
       const spki = ecPair.publicKey.export({ format: 'der', type: 'spki' });
       const coseB64 = base64UrlEncode(encodeCoseP256PublicKey(new Uint8Array(spki.subarray(spki.length - 65))));
-      expect((await callRpc(daemon.url, daemon.token, 'stepup.credentials.register', {
+      new StepUpService(daemon.sink.db).registerCredential({
         credentialId: 'r9-p2-2-passkey',
         publicKeyCoseBase64Url: coseB64,
         label: 'R9 P2-2 Key',
-      })).ok).toBe(true);
+      });
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', {
         key: 'remote.requireStepUpForMutations',
         value: true,
@@ -5234,11 +5158,11 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       const ecPair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
       const spki = ecPair.publicKey.export({ format: 'der', type: 'spki' });
       const coseB64 = base64UrlEncode(encodeCoseP256PublicKey(new Uint8Array(spki.subarray(spki.length - 65))));
-      expect((await callRpc(daemon.url, daemon.token, 'stepup.credentials.register', {
+      new StepUpService(daemon.sink.db).registerCredential({
         credentialId: 'r10-p2-1-passkey',
         publicKeyCoseBase64Url: coseB64,
         label: 'R10 P2-1 Key',
-      })).ok).toBe(true);
+      });
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', {
         key: 'remote.requireStepUpForMutations',
         value: true,

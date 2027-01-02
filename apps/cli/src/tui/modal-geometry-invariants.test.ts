@@ -6,8 +6,6 @@ import { ComposerBuffer } from './composer.ts';
 import { TuiCompositor } from './compositor.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type FrameSchedulerTimerHandle } from './frame-scheduler.ts';
 import {
-  ALT_KEY,
-  buildTuiShortcutsHelpLines,
   KeybindingsManager,
   MODAL_KEY_CONTEXTS,
 } from './keybindings.ts';
@@ -1011,28 +1009,16 @@ describe('Declarative modal KeyContexts & dynamic shortcuts help', () => {
     expect(kb.getConflicts()).toEqual([]);
   });
 
-  test('buildTuiShortcutsHelpLines and buildShortcutsHelpModal include Ctrl+G p, d, Ctrl+D and honor user overrides', () => {
+  test('the list of keys names each action with the keys it has now, and none that has no key', () => {
     const kb = new KeybindingsManager();
-    const defaultLines = buildTuiShortcutsHelpLines(kb).join('\n');
-    expect(defaultLines).toContain('Ctrl+G p MCP Servers');
-    expect(defaultLines).toContain('Ctrl+G d Changes');
-    expect(defaultLines).toContain('Ctrl+D');
-    expect(defaultLines).toContain('/ d');
+    const listed = (): string => layerToPlainText(buildShortcutsHelpModal({ cols: 110, rows: 34, keybindings: kb }));
+    for (const shown of ['Ctrl+K', 'm/d/c', 'b/p/s', 'Ctrl+D']) expect(listed()).toContain(shown);
 
-    // Override user bindings and confirm both flat help lines and two-column modal update dynamically
     kb.setBinding('palette.open', ['ctrl+l']);
     kb.setBinding('modal.mcp', ['leader x']);
-    kb.setBinding('mcp.delete', ['alt+x']);
-    const overriddenLines = buildTuiShortcutsHelpLines(kb).join('\n');
-    expect(overriddenLines).toContain('Ctrl+L');
-    expect(overriddenLines).toContain('Ctrl+G x MCP Servers');
-    expect(overriddenLines).toContain(`${ALT_KEY}+X`);
-
-    const modalLayer = buildShortcutsHelpModal({ cols: 110, rows: 34, keybindings: kb });
-    const modalText = layerToPlainText(modalLayer);
-    expect(modalText).toContain('Ctrl+L');
-    expect(modalText).toContain(`${ALT_KEY}+X`);
-    expect(modalText).toContain('b/x/s');
+    kb.setBinding('fleet.toggle', []);
+    for (const shown of ['Ctrl+L', 'b/x/s']) expect(listed()).toContain(shown);
+    for (const gone of ['Ctrl+K', 'F2', 'the fleet']) expect(listed()).not.toContain(gone);
   });
 });
 

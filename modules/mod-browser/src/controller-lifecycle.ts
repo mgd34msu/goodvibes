@@ -58,7 +58,7 @@ class NotLoadedError extends Error {
 async function unlessSilent<T>(answer: Promise<T>): Promise<T | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const isSilent = new Promise<undefined>((resolve) => {
-    timer = setTimeout(resolve, SILENCE_MS);
+    timer = setTimeout(() => resolve(undefined), SILENCE_MS);
     unrefTimer(timer);
   });
   try {

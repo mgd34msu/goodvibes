@@ -108,6 +108,17 @@ function countToolsThere(db: Database): void {
   for (const { calls } of rows) addTools(db, toolsUsed(JSON.parse(calls) as readonly CalledTool[], serverOfCall));
 }
 
+/**
+ * `by_hand` is what the user added of use that GoodVibes did not see. Up to 4.7.1 only its missing folder and conversation told
+ * it from a reply, and for a program with records of its own it was not counted: that goes to the end, where it is taken over.
+ */
+const ADDED_BY_HAND = `
+  ALTER TABLE usage_ledger ADD COLUMN by_hand INTEGER NOT NULL DEFAULT 0;
+  UPDATE usage_ledger SET by_hand = 1, place = place + (SELECT max(place) FROM usage_ledger)
+  WHERE folder IS NULL AND conversation IS NULL AND driver_id NOT IN ('native', 'acp')
+    AND recorded_at > (SELECT applied_at FROM schema_migrations WHERE namespace = 'usage-ledger' AND version = 1);
+`;
+
 const MIGRATIONS: readonly SchemaMigrationSpec[] = [{
   version: 1,
   name: 'usage_ledger_v1',
@@ -128,6 +139,11 @@ const MIGRATIONS: readonly SchemaMigrationSpec[] = [{
     db.exec(REPLIES_THERE);
     countToolsThere(db);
   },
+}, {
+  version: 3,
+  name: 'usage_added_by_hand',
+  checksumSource: ADDED_BY_HAND,
+  up: (db) => { runStatements(db, ADDED_BY_HAND); },
 }];
 
 export interface ReplyUsage {
@@ -146,6 +162,8 @@ export interface ReplyUsage {
   readonly thinkingTokens?: number | undefined;
   /** Missing when it is not known. */
   readonly costUsd?: number | undefined;
+  /** The user added it: GoodVibes did not see it, and neither do the records of the program have it. */
+  readonly isByHand?: boolean | undefined;
 }
 
 /** A reply, or the part of it since it went on after a pause. */
@@ -175,6 +193,7 @@ export interface LedgerRow {
   readonly thinkingTokens: number;
   readonly costUsd: number | null;
   readonly recordedAt: number;
+  readonly isByHand: 0 | 1;
 }
 
 export function clampTokenCount(value: number): number {
@@ -197,8 +216,8 @@ export class UsageLedger {
     const named = (text: string, length: number): string => text.trim().slice(0, length);
     this.db.query(`
       INSERT INTO usage_ledger (id, session_id, driver_id, agent, conversation, folder, model, input_tokens, output_tokens,
-        cache_read_tokens, cache_write_tokens, thinking_tokens, cost_usd, recorded_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        cache_read_tokens, cache_write_tokens, thinking_tokens, cost_usd, recorded_at, by_hand)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       named(used.sessionId, 256) || 'unknown',
@@ -214,6 +233,7 @@ export class UsageLedger {
       clampTokenCount(used.thinkingTokens ?? 0),
       recordedCost(used.costUsd) ?? null,
       recordedAt,
+      used.isByHand === true,
     );
     return { id, recordedAt };
   }
@@ -250,14 +270,14 @@ export class UsageLedger {
     return row?.cost ?? 0;
   }
 
-  /** The rows of these drivers that stand after `place`, oldest first. */
+  /** The rows of these drivers that stand after `place`, and what was added by hand for any program, oldest first. */
   rowsAfter(place: number, driverIds: readonly string[], limit: number): LedgerRow[] {
     return this.db.query<LedgerRow, [number, string, number]>(`
       SELECT place, id, session_id AS sessionId, driver_id AS driverId, agent, folder, model, input_tokens AS inputTokens,
         output_tokens AS outputTokens, cache_read_tokens AS cacheReadTokens, cache_write_tokens AS cacheWriteTokens,
-        thinking_tokens AS thinkingTokens, cost_usd AS costUsd, recorded_at AS recordedAt
+        thinking_tokens AS thinkingTokens, cost_usd AS costUsd, recorded_at AS recordedAt, by_hand AS isByHand
       FROM usage_ledger
-      WHERE place > ? AND driver_id IN (SELECT value FROM json_each(?))
+      WHERE place > ? AND (by_hand = 1 OR driver_id IN (SELECT value FROM json_each(?)))
       ORDER BY place LIMIT ?
     `).all(place, JSON.stringify(driverIds), limit);
   }
@@ -276,6 +296,13 @@ export class UsageLedger {
     return this.db.query<{ driverId: string; agent: string | null; conversation: string | null }, [string]>(
       'SELECT DISTINCT driver_id AS driverId, agent, conversation FROM usage_ledger WHERE session_id = ?',
     ).all(sessionId);
+  }
+
+  /** The last conversation a session had with a program, as the program names it. */
+  lastConversation(sessionId: string, driverId: string): string | undefined {
+    return this.db.query<{ conversation: string }, [string, string]>(
+      'SELECT conversation FROM usage_ledger WHERE session_id = ? AND driver_id = ? AND conversation IS NOT NULL ORDER BY place DESC LIMIT 1',
+    ).get(sessionId, driverId)?.conversation;
   }
 
   /** The session a conversation of a program was held in. */

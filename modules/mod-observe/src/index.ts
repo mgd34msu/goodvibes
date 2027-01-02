@@ -832,7 +832,7 @@ export function createObserveModule(
           thinkingTokens: z.number().int().min(0).max(MAX_RECORDED_TOKENS_PER_TURN).optional(),
           costUsd: z.number().finite().min(0).max(MAX_RECORDED_COST_USD).optional(),
         }),
-        handler: async (p) => requireActiveSvc().recordUsage(p),
+        handler: async (p) => requireActiveSvc().recordUsage({ ...p, isByHand: true }),
       });
       ctx.registerRpc({
         method: 'observe.summary',

@@ -13,6 +13,7 @@ import { placeSharedContext, type SharedContextForm } from './shared-context.ts'
 import { withRequestId } from './request-id.ts';
 import { connectionRefused, delay, interruptible, retryable, retryDelay, retryPolicy } from './retry.ts';
 import { recordNativeModelObservation } from './model-observation.ts';
+import { isJudgmentModelName } from './model-profiles.ts';
 import { captureJudgmentInput } from './input-snapshot.ts';
 import { cooldownNotice, DECISION_MODELS_UNAVAILABLE_NOTICE, missedDeadlineNotice, SILENT_MODELS_NOTICE } from './availability-notice.ts';
 import { TEST_QUESTION } from './target-check.ts';
@@ -236,8 +237,8 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
       };
       try {
         if (owners.length === 0) throw new JudgmentError('invalid-request', 'judgment calls require an owning AbortSignal on the request or port', { reason: 'no-owner-signal' });
-        if (typeof requestedModel !== 'string' || !/^[A-Za-z0-9@][A-Za-z0-9._:/@+-]{0,255}$/.test(requestedModel)) {
-          throw new JudgmentError('invalid-request', 'judgment model overrides must be nonempty model identifiers', { reason: 'invalid-model' });
+        if (!isJudgmentModelName(requestedModel)) {
+          throw new JudgmentError('invalid-request', 'the name of a judgment model must be one line of text with 1 to 256 characters', { reason: 'invalid-model' });
         }
         if ('totalTimeoutMs' in request) throw new JudgmentError('invalid-request', 'judgment total-time limits are set with deadlineMs', { reason: 'invalid-deadline' });
         if (deadlineMs !== undefined && (!Number.isInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > 2_147_483_647)) {

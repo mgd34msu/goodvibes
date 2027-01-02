@@ -7,6 +7,11 @@ export function isJudgmentAdapterKind(value: unknown): value is JudgmentAdapterK
   return (JUDGMENT_ADAPTER_KINDS as readonly unknown[]).includes(value);
 }
 
+/** The name a server has for its model, as the server wrote it: also the path of a file, or one with spaces. It is one line of text. */
+export function isJudgmentModelName(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 256 && value === value.trim() && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value);
+}
+
 export interface DecisionModelProfile {
   readonly id: string;
   readonly name: string;

@@ -1355,7 +1355,7 @@ describe('fleet', () => {
           sessionId: 'quota_sess_overflow',
           state: 'running',
         }),
-      ).rejects.toThrow('32 are at work from this connection');
+      ).rejects.toThrow('32 are listed from this connection');
 
       // Removing a node frees quota immediately
       fleet.removeNode('qp_0');
@@ -1388,7 +1388,7 @@ describe('fleet', () => {
           sessionId: 'S_QUOTA',
           state: 'running',
         }),
-      ).rejects.toThrow('32 are at work for this chat');
+      ).rejects.toThrow('32 are listed for this chat');
 
       // Admin caller can run fleet.clean and clean finished nodes
       const cleanRes = (await rpcs.get('fleet.clean')!({})) as { cleaned: number };

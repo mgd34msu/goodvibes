@@ -313,28 +313,20 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
     db.close();
   });
 
-  test('enforces DELTA OTLP temporality, cancels response bodies without buffering, rejects missing budget match, survives bad persisted OTLP URL, and guards malformed span JSON', async () => {
+  test('enforces DELTA OTLP temporality, reads only the beginning of an answer, rejects missing budget match, survives bad persisted OTLP URL, and guards malformed span JSON', async () => {
     const db = new Database(':memory:');
     try {
-      // 1. OTLP exporter cancels response body instead of buffering via arrayBuffer()
+      // 1. An answer without an end is given up
       let cancelCalled = false;
-      let arrayBufferCalled = false;
       const sentBodies: unknown[] = [];
       const fakeFetch = (async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
         if (typeof init?.body === 'string') {
           sentBodies.push(JSON.parse(init.body));
         }
-        return {
-          ok: true,
-          status: 200,
-          body: {
-            cancel: async () => { cancelCalled = true; },
-          },
-          arrayBuffer: async () => {
-            arrayBufferCalled = true;
-            return new ArrayBuffer(0);
-          },
-        } as unknown as Response;
+        return new Response(new ReadableStream({
+          pull: (controller) => controller.enqueue(new Uint8Array(1024)),
+          cancel: () => { cancelCalled = true; },
+        }));
       }) as unknown as typeof fetch;
 
       const svc = new ObserveService(db, { fetchImpl: fakeFetch });
@@ -343,7 +335,6 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
       const flushRes = await svc.flushOtlp();
       expect(flushRes.exported).toBe(1);
       expect(cancelCalled).toBe(true);
-      expect(arrayBufferCalled).toBe(false);
 
       // 2. Enqueued OTLP sum metrics use AGGREGATION_TEMPORALITY_DELTA (1) with startTimeUnixNano + timeUnixNano
       const payload = sentBodies[0] as {

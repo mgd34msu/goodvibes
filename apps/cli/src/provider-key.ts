@@ -1,6 +1,6 @@
 /** Sets a provider up with its key, given with `/login` or `goodvibes auth set`, or asked for line by line. */
 import { storeKeys, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { onlyMissing, providerKeyLine, providerSettingLine, typedSecret, type KeyPlace, type ProviderAccess, type ProviderSetting } from '@goodvibes/contracts';
+import { onlyMissing, providerKeyLine, providerSettingLine, typedSecret, type KeyPlace, type ListedKeys, type ProviderAccess, type ProviderSetting } from '@goodvibes/contracts';
 import type { LineTerminal } from './program-login.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
@@ -43,6 +43,13 @@ export async function keyedProvider(client: Client, id: string): Promise<KeyedPr
   if (!found || !keyName) return undefined;
   const { displayName, name, configured, localOnly, settings = [], access, keyPlace } = found;
   return { id: found.id, name: displayName ?? name ?? found.id, keyName, isConfigured: configured, isLocal: localOnly === true, settings, access, keyPlace };
+}
+
+/** What a stored key goes by that is named as that of a provider, as in `goodvibes auth delete openai`, or by its own name. */
+export async function storedKeyName(client: Client, typed: string): Promise<string> {
+  const [{ secrets }, provider] = await Promise.all([client.call<ListedKeys>('secrets.list', {}), keyedProvider(client, typed)]);
+  const isStored = (name: string): boolean => secrets.some(({ key }) => key === name);
+  return provider && (isStored(provider.keyName) || !isStored(typed)) ? provider.keyName : typed;
 }
 
 /** Stores what was given for the provider, by the names it is stored under. Gives how the provider stands with it, in a line. */

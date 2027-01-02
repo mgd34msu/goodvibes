@@ -1,7 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import { createHash, generateKeyPairSync, sign as nodeSign, type KeyObject } from 'node:crypto';
-import type { ModuleContext, RpcMethodRegistration } from '@goodvibes/contracts';
 import {
   RELAY_CODE_HEADER,
   RELAY_PROTOCOL_VERSION,
@@ -16,13 +15,11 @@ import {
   base64UrlEncode,
   connectRelayWebSocket,
   createMemoryRelaySocketPair,
-  createRemoteAccessModule,
   decodeTunnelMessage,
   encodeCoseEd25519PublicKey,
   encodeStepUpAssertionHeader,
   encodeTunnelMessage,
   generateRelayIdentity,
-  inspectGuidedHttps,
   wrapDispatchWithStepUp,
   type RelayReachabilityScheduler,
   type RelaySocket,
@@ -397,11 +394,10 @@ describe('mod-remote-access relay socket lifecycle and redaction', () => {
     controller.dispose();
   });
 
-  test('getExtraSecrets redaction in RelayReachabilityController.start(), connectRelayWebSocket(), and pairing.guidedHttps', async () => {
+  test('getExtraSecrets redaction in RelayReachabilityController.start() and connectRelayWebSocket()', async () => {
     const startSecret = 'R8_OPEN_SOCKET_SECRET_7788';
     const closeSecret = 'R8_WS_CLOSE_REASON_SECRET_4455';
     const querySecret = 'R8_WS_QUERY_TOKEN_3322';
-    const tsSecret = 'R8_TAILSCALE_STDERR_SECRET_6611';
     const generated = await generateRelayIdentity();
 
     // 1. RelayReachabilityController.start() redacts thrown error even when openSocket rejects
@@ -506,56 +502,6 @@ describe('mod-remote-access relay socket lifecycle and redaction', () => {
       expect(timeoutErr).not.toContain('?token=');
     } finally {
       silentTcp.stop(true);
-    }
-
-    // 3. inspectGuidedHttps & pairing.guidedHttps RPC redact tailscale.detail using getExtraSecrets
-    const directInspected = await inspectGuidedHttps({
-      port: 4878,
-      whichFn: (bin) => (bin === 'tailscale' ? '/usr/bin/tailscale' : null),
-      tailscaleRunner: {
-        async runAsync() {
-          return { status: 1, stdout: '', stderr: `tailscale auth error: ${tsSecret}` };
-        },
-      },
-      getExtraSecrets: () => [tsSecret],
-    });
-    expect(directInspected.tailscale.detail).toContain('[REDACTED]');
-    expect(directInspected.tailscale.detail).not.toContain(tsSecret);
-    expect(directInspected.checklist.join('\n')).not.toContain(tsSecret);
-
-    // Module RPC pairing.guidedHttps redacts tailscale.detail with options.getExtraSecrets
-    const db = new Database(':memory:');
-    try {
-      const baseline = await inspectGuidedHttps({ port: 4878 });
-      const sampleToken = baseline.tailscale.detail.trim().split(/\s+/)[0] || 'Tailscale';
-      const rpcs = new Map<string, { invoke: (raw: unknown) => Promise<unknown> }>();
-      const mod = createRemoteAccessModule(
-        db,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        { getExtraSecrets: () => [sampleToken] },
-      );
-      const ctx: ModuleContext = {
-        registerRpc<TInput, TOutput>(reg: RpcMethodRegistration<TInput, TOutput>) {
-          rpcs.set(reg.method, {
-            invoke: async (raw) => reg.handler((reg.inputSchema ? reg.inputSchema.parse(raw) : raw) as TInput),
-          });
-        },
-        publishEvent() {
-          throw new Error('Unexpected publishEvent');
-        },
-      };
-      mod.setup(ctx);
-      const rpcRes = (await rpcs.get('pairing.guidedHttps')!.invoke({ inspect: true, port: 4878 })) as {
-        readonly tailscale: { readonly detail: string };
-      };
-      expect(rpcRes.tailscale.detail).toContain('[REDACTED]');
-      expect(rpcRes.tailscale.detail).not.toContain(sampleToken);
-      mod.dispose?.();
-    } finally {
-      db.close();
     }
   });
 

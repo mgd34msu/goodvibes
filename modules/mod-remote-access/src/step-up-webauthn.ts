@@ -304,20 +304,6 @@ export function decodeCosePublicKey(
 }
 
 /**
- * Decode a COSE_Key EC2 P-256 (`kty=2, alg=-7, crv=1, x=32B, y=32B`) into a 65-byte uncompressed P-256 point.
- */
-export function decodeCoseP256PublicKey(
-  coseBytes: Uint8Array,
-): { readonly ok: true; readonly rawPublicKey: Uint8Array } | { readonly ok: false; readonly code: WebAuthnRefusalCode; readonly reason: string } {
-  const res = decodeCosePublicKey(coseBytes);
-  if (!res.ok) return res;
-  if (res.key.algorithm !== 'ES256') {
-    return { ok: false, code: 'unsupported-key-algorithm', reason: 'Expected COSE EC2 ES256 (P-256) passkey' };
-  }
-  return { ok: true, rawPublicKey: res.key.rawPublicKey };
-}
-
-/**
  * Encode a 65-byte uncompressed P-256 point into canonical CBOR COSE_Key (ES256 / P-256) bytes.
  */
 export function encodeCoseP256PublicKey(rawPublicKey: Uint8Array): Uint8Array {

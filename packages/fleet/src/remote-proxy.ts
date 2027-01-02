@@ -102,15 +102,15 @@ export type FleetPrincipalRole =
 export interface FleetReadFilterOptions {
   /** True for peer links: hides host `/proc` observed processes (`obs_*`), background services (`svc_*`), external harnesses, and nodes without a session binding. */
   readonly isPeer?: boolean | undefined;
-  /** True for non-admin / restricted principals (non-admin paired devices, peers, session-scoped continuation tokens, guests, non-owner users): hides host-global processes/services (`obs_*`, `svc_*`, `isBackgroundService`, `external-harness`, `background-service`) and strips `observedPid`. */
+  /** True for non-admin / restricted principals (non-admin paired devices, peers, guests, non-owner users): hides host-global processes/services (`obs_*`, `svc_*`, `isBackgroundService`, `external-harness`, `background-service`) and strips `observedPid`. */
   readonly hideHostProcesses?: boolean | undefined;
-  /** True for non-admin / restricted principals (non-admin paired devices, peers, session-scoped continuation tokens, guests, non-owner users): strips pending owner approval attention details. */
+  /** True for non-admin / restricted principals (non-admin paired devices, peers, guests, non-owner users): strips pending owner approval attention details. */
   readonly hideApprovalDetails?: boolean | undefined;
   /** Optional principal role (`'owner'`, `'admin'`, `'user'`, `'guest'`, workspace/guest role). Any `'guest'` or non-owner `'user'` role is enforced fail-closed. */
   readonly principalRole?: FleetPrincipalRole | (string & {}) | undefined;
   /** Optional principal kind (`'owner' | 'device' | 'peer' | 'user' | 'guest'`). Enforced fail-closed alongside `principalRole`. */
   readonly principalKind?: 'owner' | 'device' | 'peer' | 'user' | 'guest' | (string & {}) | undefined;
-  /** Optional continuation-token session scope: only returns nodes bound to this `sessionId`. */
+  /** Of a connection for one session: only returns nodes bound to this `sessionId`. */
   readonly sessionId?: string | undefined;
   /** Optional explicit allowlist of session IDs visible to a guest or non-owner user principal. */
   readonly allowedSessionIds?: readonly string[] | ReadonlySet<string> | undefined;

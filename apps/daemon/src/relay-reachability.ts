@@ -510,13 +510,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
               }
               if (pathnameOnly === '/api/backup/import' || pathnameOnly.startsWith('/api/backup/import/')) return MAY_ONLY.onlyThere;
               if (pathnameOnly === '/api/backup/export') {
-                if (
-                  resolved.principal.kind !== 'owner'
-                  || resolved.principal.sessionId !== undefined
-                  || resolved.principal.authSource === 'continuation'
-                ) {
-                  return whyNot(resolved.principal);
-                }
+                if (resolved.principal.kind !== 'owner' || resolved.principal.sessionId !== undefined) return whyNot(resolved.principal);
               }
               const matchedModuleRoute = registry.matchHttpRoute(method, pathnameOnly);
               return matchedModuleRoute ? refusalOfModuleRoute(resolved.principal, matchedModuleRoute)?.message ?? null : null;

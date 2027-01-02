@@ -1638,10 +1638,7 @@ export function createDefaultOptInCatalog(deps: {
               { message: 'Provide bearerToken or set clear: true' },
             ),
             handler: async (p) => {
-              const caller = deps.getCallerPrincipal?.();
-              if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
-                throw notAllowed(MAY_ONLY.shortTime);
-              }
+              if (deps.getCallerPrincipal?.()?.credentialExpiresAt !== undefined) throw notAllowed(MAY_ONLY.shortTime);
               if (!deps.secretPort) {
                 throw new Error('Encrypted secrets store is unavailable');
               }
@@ -1785,7 +1782,7 @@ export function createDefaultOptInCatalog(deps: {
           await inner.setup({
             ...ctx,
             registerRpc: (reg) => {
-              if (reg.method === 'remote.redeemPairingCode' || reg.method === 'pairing.handoff.complete') {
+              if (reg.method === 'remote.redeemPairingCode') {
                 ctx.registerRpc({
                   ...reg,
                   handler: async (input, call) => {

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { MAY_ONLY, type PreviewTargetRecord } from '@goodvibes/contracts';
 import { NativeAgentDriver } from '@goodvibes/driver-native';
 import { gateRegistry, resolveGateCalibrationPath, type GateCalibrationRecord } from '@goodvibes/policy';
-import type { StoredPhoneCommand } from './phone-command-store.ts';
+import { NO_END, PhoneCommandStore } from './phone-command-store.ts';
 import { startDaemon } from './server.ts';
 
 interface RpcResponse<T = unknown> {
@@ -91,29 +91,6 @@ async function createPeerToken(baseUrl: string, ownerToken: string, label: strin
   return peerCreated.result!.bearerToken;
 }
 
-async function mintSessionScopedContinuationToken(
-  baseUrl: string,
-  ownerToken: string,
-  deviceId: string,
-  sessionId: string,
-  scopes: readonly string[] = ['session:read', 'session:write'],
-): Promise<string> {
-  const minted = await callRpc<{ readonly continuationToken: string }>(
-    baseUrl,
-    ownerToken,
-    'pairing.continuation.mint',
-    {
-      deviceId,
-      principalId: `scoped-${deviceId}`,
-      sessionId,
-      targetSurface: 'web',
-      scopes,
-    },
-  );
-  expect(minted.ok).toBe(true);
-  return minted.result!.continuationToken;
-}
-
 function makeCalibrationRecord(endpoint: string, model: string, passed = true): GateCalibrationRecord {
   return {
     at: '2026-12-20T00:00:00.000Z',
@@ -142,12 +119,10 @@ function makeCalibrationRecord(endpoint: string, model: string, passed = true): 
 }
 
 describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWindows, preview, github boundaries)', () => {
-  test('cache.metrics returns live prompt-cache telemetry and enforces read/peer/session-scope auth boundaries', async () => {
+  test('cache.metrics returns live prompt-cache telemetry and enforces read/peer auth boundaries', async () => {
     const dir = makeTempDir('gv-rpc-cache-');
     const dataDir = join(dir, 'data');
-    const wsDir = join(dir, 'ws');
     mkdirSync(dataDir, { recursive: true });
-    mkdirSync(wsDir, { recursive: true });
 
     const daemon = await startDaemon({
       host: '127.0.0.1',
@@ -217,7 +192,7 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       expect(afterTurns.result?.metrics.totalCacheWriteLongTokens).toBe(50);
       expect(afterTurns.result?.metrics.hitRate).toBeCloseTo(1500 / 2000, 6);
 
-      // 3. Principal boundaries: session:read device allowed; write-only device, peer, and session-scoped token denied
+      // 3. Principal boundaries: session:read device allowed; write-only device and peer denied
       const readDevice = await pairDevice(daemon.url, daemon.token, {
         deviceName: 'Cache Reader',
         principalId: 'cache-reader',
@@ -229,21 +204,6 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
         scopes: ['session:write'],
       });
       const peerToken = await createPeerToken(daemon.url, daemon.token, 'Cache Peer');
-      const proj = await callRpc<{ readonly id: string }>(daemon.url, daemon.token, 'project.upsert', {
-        name: 'CacheProj',
-        path: wsDir,
-      });
-      const sess = await callRpc<{ readonly id: string }>(daemon.url, daemon.token, 'session.create', {
-        projectId: proj.result!.id,
-        title: 'CacheSess',
-      });
-      const scopedToken = await mintSessionScopedContinuationToken(
-        daemon.url,
-        daemon.token,
-        readDevice.deviceId,
-        sess.result!.id,
-        ['session:read'],
-      );
 
       expect((await callRpc(daemon.url, readDevice.bearerToken, 'cache.metrics', {})).ok).toBe(true);
 
@@ -254,10 +214,6 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       const deniedPeer = await callRpc(daemon.url, peerToken, 'cache.metrics', {});
       expect(deniedPeer.ok).toBe(false);
       expect(deniedPeer.message ?? '').toBe(MAY_ONLY.ofOtherComputer);
-
-      const deniedScoped = await callRpc(daemon.url, scopedToken, 'cache.metrics', {});
-      expect(deniedScoped.ok).toBe(false);
-      expect(deniedScoped.message ?? '').toBe(MAY_ONLY.oneChat);
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });
@@ -375,14 +331,11 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
     }
   });
 
-  test('phone.commands.list and phone.result enforce device isolation, expiration, awaitResult wakeup, and auth boundaries', async () => {
+  test('phone.pendingCommands and phone.commandResult enforce device isolation and auth boundaries', async () => {
     const dir = makeTempDir('gv-rpc-phone-');
     const dataDir = join(dir, 'data');
-    const wsDir = join(dir, 'ws');
     mkdirSync(dataDir, { recursive: true });
-    mkdirSync(wsDir, { recursive: true });
 
-    let fakeNow = Date.now();
     const daemon = await startDaemon({
       host: '127.0.0.1',
       port: 0,
@@ -390,13 +343,11 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       dbPath: join(dataDir, 'goodvibes.db'),
       writeDiscoveryFile: false,
       managedPolicy: null,
-      now: () => fakeNow,
     });
     try {
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-peer-links', enabled: true })).ok).toBe(true);
 
-      // Seed a secret value so we prove phone.result redacts vault secrets in output & error
       const secretMarker = 'vault-phone-redaction-sentinel-7741';
       expect((await callRpc(daemon.url, daemon.token, 'secrets.set', { key: 'OPENAI_API_KEY', value: secretMarker })).ok).toBe(true);
 
@@ -417,93 +368,22 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       });
       const peerToken = await createPeerToken(daemon.url, daemon.token, 'Phone Peer');
 
-      // 1. Dispatch awaiting command to phoneA, plus non-awaiting commands to phoneB & phoneA (for expiry)
-      const awaitDispatchP = callRpc<{
-        readonly dispatched: boolean;
-        readonly commandId: string;
-        readonly ok: boolean;
-        readonly output?: { readonly text?: string };
-      }>(daemon.url, daemon.token, 'phone.dispatch', {
-        deviceId: phoneA.deviceId,
-        command: 'clipboard',
-        args: { purpose: 'verify' },
-        timeoutMs: 10_000,
-        awaitResult: true,
-      });
+      const asked = new PhoneCommandStore(daemon.sink.db);
+      const ask = (deviceId: string, command: string): string =>
+        asked.insertPending({ commandId: `phcmd_${command}`, deviceId, command, issuedAtMs: Date.now(), expiresAtMs: NO_END }).commandId;
+      const cmdAId = ask(phoneA.deviceId, 'clipboard');
+      const cmdBId = ask(phoneB.deviceId, 'camera');
 
-      const pendingListForA = await callRpc<{ readonly commands: StoredPhoneCommand[] }>(
-        daemon.url,
-        phoneA.bearerToken,
-        'phone.commands.list',
-        { status: 'pending' },
-      );
-      expect(pendingListForA.ok).toBe(true);
-      expect(pendingListForA.result?.commands.length).toBe(1);
-      const cmdAId = pendingListForA.result!.commands[0]!.commandId;
+      // 1. The owner sees both, or those of one device. Phone A gets its own, also when it asks for those of phone B.
+      const pending = async (token: string, params: { readonly deviceId?: string }): Promise<readonly string[] | undefined> =>
+        (await callRpc<{ readonly commands: readonly { readonly commandId: string }[] }>(daemon.url, token, 'phone.pendingCommands', params))
+          .result?.commands.map((command) => command.commandId);
+      expect(new Set(await pending(daemon.token, {}))).toEqual(new Set([cmdAId, cmdBId]));
+      expect(await pending(daemon.token, { deviceId: phoneB.deviceId })).toEqual([cmdBId]);
+      expect(await pending(phoneA.bearerToken, { deviceId: phoneB.deviceId })).toEqual([cmdAId]);
 
-      const dispatchB = await callRpc<{ readonly commandId: string }>(daemon.url, daemon.token, 'phone.dispatch', {
-        deviceId: phoneB.deviceId,
-        command: 'camera',
-        timeoutMs: 10_000,
-      });
-      expect(dispatchB.ok).toBe(true);
-      const cmdBId = dispatchB.result!.commandId;
-
-      const dispatchExpire = await callRpc<{ readonly commandId: string }>(daemon.url, daemon.token, 'phone.dispatch', {
-        deviceId: phoneA.deviceId,
-        command: 'location',
-        timeoutMs: 500,
-      });
-      expect(dispatchExpire.ok).toBe(true);
-      const cmdExpireId = dispatchExpire.result!.commandId;
-
-      // 2. phone.commands.list isolation:
-      //    - Owner sees all 3 commands, can filter by deviceId and limit
-      const ownerAll = await callRpc<{ readonly commands: StoredPhoneCommand[] }>(
-        daemon.url,
-        daemon.token,
-        'phone.commands.list',
-        {},
-      );
-      expect(ownerAll.ok).toBe(true);
-      expect(ownerAll.result?.commands.length).toBe(3);
-
-      const ownerLimited = await callRpc<{ readonly commands: StoredPhoneCommand[] }>(
-        daemon.url,
-        daemon.token,
-        'phone.commands.list',
-        { limit: 1 },
-      );
-      expect(ownerLimited.ok).toBe(true);
-      expect(ownerLimited.result?.commands.length).toBe(1);
-
-      const ownerOnlyB = await callRpc<{ readonly commands: StoredPhoneCommand[] }>(
-        daemon.url,
-        daemon.token,
-        'phone.commands.list',
-        { deviceId: phoneB.deviceId },
-      );
-      expect(ownerOnlyB.ok).toBe(true);
-      expect(ownerOnlyB.result?.commands.map((c) => c.commandId)).toEqual([cmdBId]);
-
-      //    - Paired device A trying to query phoneB's deviceId is clamped to phoneA's own commands only!
-      const crossDeviceList = await callRpc<{ readonly commands: StoredPhoneCommand[] }>(
-        daemon.url,
-        phoneA.bearerToken,
-        'phone.commands.list',
-        { deviceId: phoneB.deviceId },
-      );
-      expect(crossDeviceList.ok).toBe(true);
-      expect(crossDeviceList.result?.commands.every((c) => c.deviceId === phoneA.deviceId)).toBe(true);
-      expect(crossDeviceList.result?.commands.some((c) => c.commandId === cmdBId)).toBe(false);
-
-      //    - Schema validation errors on phone.commands.list
-      expect((await callRpc(daemon.url, daemon.token, 'phone.commands.list', { status: 'bogus' })).ok).toBe(false);
-      expect((await callRpc(daemon.url, daemon.token, 'phone.commands.list', { limit: 0 })).ok).toBe(false);
-      expect((await callRpc(daemon.url, daemon.token, 'phone.commands.list', { limit: 500 })).ok).toBe(false);
-
-      // 3. phone.result cross-device & auth enforcement BEFORE resolving cmdAId
-      const crossDeviceReport = await callRpc(daemon.url, phoneB.bearerToken, 'phone.result', {
+      // 2. Cross-device & auth enforcement BEFORE phone A answers
+      const crossDeviceReport = await callRpc(daemon.url, phoneB.bearerToken, 'phone.commandResult', {
         commandId: cmdAId,
         ok: true,
         output: { hijacked: true },
@@ -511,7 +391,7 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       expect(crossDeviceReport.ok).toBe(false);
       expect(crossDeviceReport.message ?? '').toBe('Another device was asked for this.');
 
-      const spoofedDeviceId = await callRpc(daemon.url, phoneA.bearerToken, 'phone.result', {
+      const spoofedDeviceId = await callRpc(daemon.url, phoneA.bearerToken, 'phone.commandResult', {
         commandId: cmdAId,
         ok: true,
         deviceId: phoneB.deviceId,
@@ -519,40 +399,32 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       expect(spoofedDeviceId.ok).toBe(false);
       expect(spoofedDeviceId.message ?? '').toBe('Another device was asked for this.');
 
-      const readOnlyReport = await callRpc(daemon.url, phoneReadOnly.bearerToken, 'phone.result', {
+      const readOnlyReport = await callRpc(daemon.url, phoneReadOnly.bearerToken, 'phone.commandResult', {
         commandId: cmdAId,
         ok: true,
       });
       expect(readOnlyReport.ok).toBe(false);
       expect(readOnlyReport.message ?? '').toMatch(/may only read/);
 
-      const peerReport = await callRpc(daemon.url, peerToken, 'phone.result', {
+      const peerReport = await callRpc(daemon.url, peerToken, 'phone.commandResult', {
         commandId: cmdAId,
         ok: true,
       });
       expect(peerReport.ok).toBe(false);
       expect(peerReport.message ?? '').toBe(MAY_ONLY.ofOtherComputer);
 
-      const peerList = await callRpc(daemon.url, peerToken, 'phone.commands.list', {});
+      const peerList = await callRpc(daemon.url, peerToken, 'phone.pendingCommands', {});
       expect(peerList.ok).toBe(false);
       expect(peerList.message ?? '').toBe(MAY_ONLY.ofOtherComputer);
 
-      // 4. phone.result happy path on phoneA: wakes awaiting phone.dispatch & hands the output on as it is
-      const reportA = await callRpc(daemon.url, phoneA.bearerToken, 'phone.result', {
-        commandId: cmdAId,
-        ok: true,
-        output: { text: `copied ${secretMarker}` },
-      });
+      // 3. Happy path on phoneA hands the output on as it is
+      const output = { text: `copied ${secretMarker}` };
+      const reportA = await callRpc(daemon.url, phoneA.bearerToken, 'phone.commandResult', { commandId: cmdAId, ok: true, output });
       expect(reportA.ok).toBe(true);
+      expect(asked.get(cmdAId)).toMatchObject({ status: 'completed', result: output });
 
-      const awaitedRes = await awaitDispatchP;
-      expect(awaitedRes.ok).toBe(true);
-      expect(awaitedRes.result?.ok).toBe(true);
-      expect(awaitedRes.result?.commandId).toBe(cmdAId);
-      expect(awaitedRes.result?.output?.text).toBe(`copied ${secretMarker}`);
-
-      // 5. Duplicate phone.result on already-completed command is refused; unknown commandId is refused
-      const duplicateReport = await callRpc(daemon.url, phoneA.bearerToken, 'phone.result', {
+      // 4. A second answer is refused; unknown commandId is refused
+      const duplicateReport = await callRpc(daemon.url, phoneA.bearerToken, 'phone.commandResult', {
         commandId: cmdAId,
         ok: false,
         error: 'overwrite attempt',
@@ -560,77 +432,25 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       expect(duplicateReport.ok).toBe(false);
       expect(duplicateReport.message ?? '').toMatch(/has an answer to this already/);
 
-      const unknownReport = await callRpc(daemon.url, daemon.token, 'phone.result', {
+      const unknownReport = await callRpc(daemon.url, daemon.token, 'phone.commandResult', {
         commandId: 'phcmd_does_not_exist',
         ok: true,
       });
       expect(unknownReport.ok).toBe(false);
       expect(unknownReport.message ?? '').toMatch(/no longer waits for this answer/);
 
-      // Schema validation on phone.result
-      expect((await callRpc(daemon.url, daemon.token, 'phone.result', { commandId: '', ok: true })).ok).toBe(false);
-      expect((await callRpc(daemon.url, daemon.token, 'phone.result', { commandId: cmdBId })).ok).toBe(false);
+      // Schema validation
+      expect((await callRpc(daemon.url, daemon.token, 'phone.commandResult', { commandId: '', ok: true })).ok).toBe(false);
+      expect((await callRpc(daemon.url, daemon.token, 'phone.commandResult', { commandId: cmdBId })).ok).toBe(false);
 
-      // 6. phone.result failure path on phoneB: records failed status and redacts secret in error
-      const reportB = await callRpc(daemon.url, phoneB.bearerToken, 'phone.result', {
+      // 5. Failure path on phoneB
+      const reportB = await callRpc(daemon.url, phoneB.bearerToken, 'phone.commandResult', {
         commandId: cmdBId,
         ok: false,
         error: 'camera denied',
       });
       expect(reportB.ok).toBe(true);
-
-      // 7. Advance deterministic clock past cmdExpireId TTL (500ms) -> phone.commands.list prunes to 'expired'
-      fakeNow += 2_000;
-      const completedList = await callRpc<{ readonly commands: StoredPhoneCommand[] }>(
-        daemon.url,
-        daemon.token,
-        'phone.commands.list',
-        { status: 'completed' },
-      );
-      expect(completedList.ok).toBe(true);
-      expect(completedList.result?.commands.map((c) => c.commandId)).toEqual([cmdAId]);
-
-      const failedList = await callRpc<{ readonly commands: StoredPhoneCommand[] }>(
-        daemon.url,
-        daemon.token,
-        'phone.commands.list',
-        { status: 'failed' },
-      );
-      expect(failedList.ok).toBe(true);
-      expect(failedList.result?.commands.map((c) => [c.commandId, c.error])).toEqual([[cmdBId, 'camera denied']]);
-
-      const expiredList = await callRpc<{ readonly commands: StoredPhoneCommand[] }>(
-        daemon.url,
-        daemon.token,
-        'phone.commands.list',
-        { status: 'expired' },
-      );
-      expect(expiredList.ok).toBe(true);
-      expect(expiredList.result?.commands.map((c) => c.commandId)).toEqual([cmdExpireId]);
-
-      // Session-scoped continuation token is denied on both phone.commands.list and phone.result
-      const proj = await callRpc<{ readonly id: string }>(daemon.url, daemon.token, 'project.upsert', {
-        name: 'PhoneProj',
-        path: wsDir,
-      });
-      const sess = await callRpc<{ readonly id: string }>(daemon.url, daemon.token, 'session.create', {
-        projectId: proj.result!.id,
-        title: 'PhoneSess',
-      });
-      const scopedListTok = await mintSessionScopedContinuationToken(
-        daemon.url,
-        daemon.token,
-        phoneA.deviceId,
-        sess.result!.id,
-      );
-      const scopedResultTok = await mintSessionScopedContinuationToken(
-        daemon.url,
-        daemon.token,
-        phoneA.deviceId,
-        sess.result!.id,
-      );
-      expect((await callRpc(daemon.url, scopedListTok, 'phone.commands.list', {})).ok).toBe(false);
-      expect((await callRpc(daemon.url, scopedResultTok, 'phone.result', { commandId: cmdAId, ok: true })).ok).toBe(false);
+      expect(asked.get(cmdBId)).toMatchObject({ status: 'failed', error: 'camera denied' });
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });

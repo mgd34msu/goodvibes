@@ -1112,7 +1112,7 @@ export interface WsConnectionAdapter {
   /** The client said that it keeps the texts it gets piece by piece (`texts=once`). It gets long pieces in parts. */
   readonly keepsTexts?: boolean | undefined;
   readonly deviceId?: string | undefined;
-  /** Optional session ID when this WS connection is scoped to a single session (e.g. `gvcont_` continuation token). */
+  /** Optional session ID when this WS connection is scoped to a single session (e.g. that of a shared chat). */
   readonly sessionId?: string | undefined;
   /** Optional dynamic principal-scope resolver used to partition RPC idempotency keys (e.g. `device:<id>:session:<sid>`). */
   readonly getPrincipalScope?: (() => string) | undefined;

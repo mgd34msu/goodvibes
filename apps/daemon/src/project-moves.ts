@@ -6,7 +6,7 @@ import type { DaemonContext } from './daemon-context.ts';
 /** The projects of chats that go there once their work is done, by the chat. */
 export const PROJECT_MOVES_SETTING = 'projects.moves';
 
-type Daemon = Pick<DaemonContext, 'sink' | 'engine' | 'sessionMutationLocks' | 'idleDriverSessions' | 'activeDriverSessions'>;
+type Daemon = Pick<DaemonContext, 'sink' | 'engine' | 'sessionMutationLocks' | 'idleDriverSessions' | 'activeDriverSessions' | 'cutOffWork'>;
 
 const isWorking = ({ status, activeTurnId }: SessionRecord): boolean =>
   (status !== 'idle' && status !== 'closed') || Boolean(activeTurnId);
@@ -36,7 +36,8 @@ export class ProjectMoves {
           break;
       }
     });
-    for (const id of this.waiting.keys()) this.goOn(id);
+    // A reply that the end of GoodVibes has cut off goes on in the folder it has begun in, and the chat moves after it.
+    for (const id of this.waiting.keys()) void daemon.cutOffWork.untilSettled(id).then(() => { this.goOn(id); });
   }
 
   /** To be called with the lock of the chat. A chat at work stays in its folder until that work is done; then `notice` says so. */

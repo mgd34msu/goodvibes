@@ -7,7 +7,7 @@ import { noSuchChat, worksInCopy, type SessionRecord } from '@goodvibes/contract
 import { escapesRelative } from '@goodvibes/sandbox';
 import { bringBack, copiedFolder } from '@goodvibes/vcs-git';
 import type { DaemonContext } from './daemon-context.ts';
-import { isSameFolder } from './folder-project-lookup.ts';
+import { isSameFolder, realFolder } from './folder-project-lookup.ts';
 import { keepInSession } from './safety-checkpoints.ts';
 
 /** So many files are named at most. */
@@ -81,8 +81,10 @@ export async function bringIn(daemon: Pick<DaemonContext, 'engine' | 'live' | 'p
   const { files, repositories, ignored } = brought;
   const starter = agent.parentSessionId === undefined ? undefined : sink.getSession(agent.parentSessionId);
   // One that was started in a worktree has a copy of that.
-  const isOfStarter = starter?.worktreePath !== undefined && starter.worktreePath !== worktreePath && !escapesRelative(relative(folder, starter.worktreePath));
-  const place = isOfStarter ? `the folder that "${starter.title}" works in` : 'the project';
+  const holds = (path: string | undefined): boolean => path !== undefined && !escapesRelative(relative(realFolder(folder), realFolder(path)));
+  const isOfStarter = starter?.worktreePath !== worktreePath && holds(starter?.worktreePath);
+  // The chat and its agents may have been moved to another project since.
+  const place = isOfStarter ? `the folder that "${starter?.title}" works in` : holds(sink.getProject(agent.projectId)?.path) ? 'the project' : folder;
   const isLeft = repositories.length + ignored.length > 0;
   return {
     ok: true,

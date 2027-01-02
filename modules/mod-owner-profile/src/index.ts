@@ -8,7 +8,7 @@ import {
 } from '@goodvibes/contracts';
 import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { redactExportText } from '@goodvibes/redaction';
-import { postalAddressBattery, profilePersonLineBattery } from './batteries.ts';
+import { postalAddressBattery } from './batteries.ts';
 import { isPostalAddressText } from './postal-addresses.ts';
 import { sharedProfile, type OwnerPicture, type ProfileFields, type SharedNote } from './shared-profile.ts';
 
@@ -948,7 +948,7 @@ export class OwnerProfileStore {
     readonly disclosure?: OwnerDisclosurePolicy | undefined;
     readonly provenance?: string | undefined;
     readonly sessionId?: string | undefined;
-  }): Promise<OwnerProfileNote & { readonly classification?: { readonly isProfileFact: boolean; readonly isPostalAddress: boolean; readonly postalAddressUncertain?: boolean | undefined } | undefined }> {
+  }): Promise<OwnerProfileNote & { readonly classification?: { readonly isPostalAddress: boolean; readonly postalAddressUncertain?: boolean | undefined } | undefined }> {
     this.chats.ofCall(input.sessionId);
     const classification = this.options?.judgmentPort?.()
       ? await this.classifyNoteCandidate(input.text)
@@ -960,33 +960,15 @@ export class OwnerProfileStore {
   async classifyNoteCandidate(
     text: string,
     options?: { readonly signal?: AbortSignal | undefined },
-  ): Promise<{ readonly isProfileFact: boolean; readonly isPostalAddress: boolean; readonly postalAddressUncertain?: boolean | undefined }> {
-    let isPostalAddress = isPostalAddressText(text);
-    let postalAddressUncertain = false;
-    let isProfileFact = text.trim().length >= 8;
+  ): Promise<{ readonly isPostalAddress: boolean; readonly postalAddressUncertain?: boolean | undefined }> {
     const port = this.options?.judgmentPort?.();
-    if (port) {
-      const [fact, address] = await Promise.all([
-        withCallLimit(port, CALL_LIMIT_MS, options?.signal, (signal) =>
-          profilePersonLineBattery.run(port, { line: text }, { site: 'mod-owner-profile.person-line', signal })).catch(() => undefined),
-        withCallLimit(port, CALL_LIMIT_MS, options?.signal, (signal) =>
-          postalAddressBattery.run(port, { text }, { site: 'mod-owner-profile.postal-address', signal })).catch(() => undefined),
-      ]);
-      if (fact?.readings.is_profile_fact.outcome === 'act') {
-        isProfileFact = fact.readings.is_profile_fact.verdict === 'yes';
-      }
-      if (address?.readings.is_postal_address.outcome === 'act') {
-        isPostalAddress = address.readings.is_postal_address.verdict === 'yes';
-      } else {
-        // Without a sure answer it counts as one, so that no address is told.
-        postalAddressUncertain = true;
-      }
-    }
-    return {
-      isProfileFact,
-      isPostalAddress,
-      ...(postalAddressUncertain ? { postalAddressUncertain: true } : {}),
-    };
+    if (!port) return { isPostalAddress: isPostalAddressText(text) };
+    const address = await withCallLimit(port, CALL_LIMIT_MS, options?.signal, (signal) =>
+      postalAddressBattery.run(port, { text }, { site: 'mod-owner-profile.postal-address', signal })).catch(() => undefined);
+    const reading = address?.readings.is_postal_address;
+    if (reading?.outcome === 'act') return { isPostalAddress: reading.verdict === 'yes' };
+    // Without a sure answer it counts as one, so that no address is told.
+    return { isPostalAddress: isPostalAddressText(text), postalAddressUncertain: true };
   }
 
   exportMaskValues(): string[] {
@@ -1148,7 +1130,7 @@ export function createOwnerProfileModule(
       ctx.registerRpc({
         method: 'owner.notes.classify',
         riskClass: 'admin',
-        description: 'Classify a candidate note using profilePersonLineBattery and postalAddressBattery',
+        description: 'Whether there is a postal address in the text of a note, by the decision model when one is set',
         inputSchema: z.object({ text: z.string().min(1) }),
         handler: async (p) => getStore().classifyNoteCandidate(p.text),
       });

@@ -58,15 +58,10 @@ describe('mod-owner-profile', () => {
 
   test('6//P3: refuses open-disclosure override on addresses, wires batteries, and masks closed notes on export', async () => {
     const db = new Database(':memory:');
-    let personBatteryCalls = 0;
-    let addressBatteryCalls = 0;
+    let calls = 0;
     const fakePort = {
-      ask: async (req: { questions: Record<string, unknown> }) => {
-        if ('is_profile_fact' in req.questions) {
-          personBatteryCalls += 1;
-          return { answers: { is_profile_fact: { type: 'noul', noul: 0.96 } }, recordAction: () => {} };
-        }
-        addressBatteryCalls += 1;
+      ask: async () => {
+        calls += 1;
         return { answers: { is_postal_address: { type: 'noul', noul: 0.97 } }, recordAction: () => {} };
       },
     };
@@ -79,10 +74,9 @@ describe('mod-owner-profile', () => {
     const forcedAddr2 = store.addNote({ section: 'addresses', text: 'PO Box 999, Austin TX', disclosure: 'open' });
     expect(forcedAddr2.disclosure).toBe('closed');
 
-    // P1-9 #7: classifyNoteCandidate & addNoteClassified invoke both System One batteries and force closed when battery detects an address
+    // The decision model is asked once for a note, and what it takes for an address is not told
     const classified = await store.addNoteClassified({ section: 'general', text: 'Apartment 4B near Central Station', disclosure: 'open' });
-    expect(personBatteryCalls).toBe(1);
-    expect(addressBatteryCalls).toBe(1);
+    expect(calls).toBe(1);
     expect(classified.disclosure).toBe('closed');
     expect(classified.classification?.isPostalAddress).toBe(true);
 
@@ -162,11 +156,8 @@ describe('mod-owner-profile', () => {
     const db = new Database(':memory:');
     const seenPrompts: string[] = [];
     const spyPort = {
-      async ask(req: { readonly state?: unknown; readonly questions: Record<string, unknown> }) {
+      async ask(req: { readonly state?: unknown }) {
         seenPrompts.push(JSON.stringify(req.state ?? req));
-        if ('is_profile_fact' in req.questions) {
-          return { answers: { is_profile_fact: { type: 'noul', noul: 0.95 } }, recordAction: () => {} };
-        }
         return { answers: { is_postal_address: { type: 'noul', noul: 0.05 } }, recordAction: () => {} };
       },
     };
@@ -189,7 +180,7 @@ describe('mod-owner-profile', () => {
       const text = `Prefers Rust; the router password=${['Zq', 'pass', '1', 'wort'].join('')}`;
       const note = await store.addNoteClassified({ section: 'work', text, sessionId: 'sess-clean-r4' });
       expect(note.text).toBe(text);
-      expect(seenPrompts.length).toBe(2);
+      expect(seenPrompts.length).toBe(1);
     } finally {
       db.close();
     }
@@ -313,22 +304,7 @@ describe('mod-owner-profile', () => {
     try {
       let isAddress = 0.5;
       const mockPort = {
-        async ask(req: { readonly questions: Record<string, unknown> }) {
-          if ('is_postal_address' in req.questions) {
-            return {
-              answers: {
-                is_postal_address: { type: 'noul', noul: isAddress },
-              },
-              recordAction: () => {},
-            };
-          }
-          return {
-            answers: {
-              is_profile_fact: { type: 'noul', noul: 0.99 },
-            },
-            recordAction: () => {},
-          };
-        },
+        ask: async () => ({ answers: { is_postal_address: { type: 'noul', noul: isAddress } }, recordAction: () => {} }),
       };
       const store = new OwnerProfileStore(db, { judgmentPort: () => mockPort as never });
       const alwaysTold = async (text: string, section: 'general' | 'addresses' = 'general'): Promise<string> =>

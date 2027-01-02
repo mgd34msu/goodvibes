@@ -33,7 +33,6 @@ describe('finite configured decision model failover', () => {
     expect(result.lineage?.attempts.map((a) => [a.endpointIndex, a.outcome, a.requestId])).toEqual([[0, 'unavailable', 'req-1'], [1, 'answered', 'req-2']]);
     expect(log.query()).toHaveLength(1);
     expect(log.query()[0]?.lineage).toEqual(result.lineage);
-    expect(port.health?.().map((h) => [h.attempts, h.consecutiveFailures, h.lastOutcome])).toEqual([[1, 1, 'unavailable'], [1, 0, 'answered']]);
     expect(JSON.stringify(log.query())).not.toContain(primary.apiKey);
     expect(JSON.stringify(log.query())).not.toContain(primary.baseURL);
   });
@@ -71,6 +70,5 @@ describe('finite configured decision model failover', () => {
     expect(result.lineage?.attempts.map((attempt) => [attempt.endpointIndex, attempt.outcome])).toEqual([[0, 'answered']]);
     expect(log.query()).toHaveLength(1);
     expect(log.query()[0]?.status).toBe('answered');
-    expect(port.health?.().map((endpoint) => endpoint.attempts)).toEqual([1, 0]);
   });
 });

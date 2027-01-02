@@ -240,8 +240,6 @@ export function withDecisionLog(inner: JudgmentPort, log: DecisionLog, options: 
   };
   return {
     get model() { return inner.model; },
-    ...(inner.revision ? { revision: () => inner.revision!() } : {}),
-    ...(inner.health ? { health: () => inner.health!() } : {}),
     ...(inner.callLimitMs === undefined ? {} : { callLimitMs: inner.callLimitMs }),
     ...(inner.takes === undefined ? {} : { takes: inner.takes }),
     ...(inner.calibratedBands === undefined ? {} : { calibratedBands: inner.calibratedBands }),

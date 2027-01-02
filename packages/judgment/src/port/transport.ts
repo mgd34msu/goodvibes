@@ -16,7 +16,7 @@ import { isJudgmentModelName } from './model-profiles.ts';
 import { captureJudgmentInput } from './input-snapshot.ts';
 import { cooldownNotice, DECISION_MODELS_UNAVAILABLE_NOTICE, MISSED_DEADLINE_NOTICE, SILENT_MODELS_NOTICE } from './availability-notice.ts';
 import { TEST_QUESTION } from './target-check.ts';
-import { type EntryType, type JudgmentAttempt, type JudgmentEndpointHealth, type JudgmentPort, type JudgmentRequest, type JudgmentResult } from './types.ts';
+import { type EntryType, type JudgmentAttempt, type JudgmentPort, type JudgmentRequest, type JudgmentResult } from './types.ts';
 
 /** The reason AbortSignal.timeout (or an enclosing deadline abort) gives; the owner's deadline passed. */
 function isTimeoutReason(reason: unknown): boolean {
@@ -152,10 +152,6 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
     });
   }
   config.onAnswering?.(answersNow);
-  const health: JudgmentEndpointHealth[] = targets.map(({ endpoint, model }, endpointIndex) => ({ endpointIndex, endpointKind: endpoint.kind, model, attempts: 0, consecutiveFailures: 0 }));
-  const noteFailedAttempt = (endpointIndex: number, outcome: JudgmentAttempt['outcome']): void => {
-    health[endpointIndex] = { ...health[endpointIndex]!, attempts: health[endpointIndex]!.attempts + 1, consecutiveFailures: health[endpointIndex]!.consecutiveFailures + 1, lastOutcome: outcome };
-  };
   const keys = targets.map((target) => target.endpoint.apiKey).filter(key => key.length > 0);
   const safeId = (value: string | undefined): string | undefined => {
     // Provider request IDs are kept for support cases: the card scanner reads
@@ -349,7 +345,6 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
                 // mode, retaining this refusal.
                 if (last.kind !== 'internal' && !longContext.has(index) && judgmentAdapter(target.endpoint) === 'system-one' && needsContextUpgrade(failure)) {
                   remember(attempt);
-                  noteFailedAttempt(endpointIndex, last.kind);
                   longContext.set(index, { 'TypeSafe-Danger-Zone-Long-Context': 'true' });
                   continue;
                 }
@@ -383,7 +378,6 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
                 name,
                 done.find((part) => Object.hasOwn(part.answers, name))!.answers[name],
               ]))) as JudgmentResult<Q>['answers'];
-              health[endpointIndex] = { ...health[endpointIndex]!, attempts: health[endpointIndex]!.attempts + 1, consecutiveFailures: 0, lastOutcome: 'answered' };
               const answered = freezeData({
                 answers, requestedModel, model: first.model,
                 usage: {
@@ -407,7 +401,6 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
               if (last.kind === 'unavailable' && lastReason !== 'no-credential') transientTargets.add(endpointIndex);
               else transientTargets.delete(endpointIndex);
               remember(attempt);
-              noteFailedAttempt(endpointIndex, last.kind);
               // A valid semantic refusal or abstention is final; HTTP/config/response
               // failures (including HTTP 3xx redirects on this target) belong to
               // this target and may advance to another configured model.
@@ -532,10 +525,6 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
         return limit.fits(state, questions) || partitionJudgmentInput(state, questions, limit) !== undefined;
       });
     },
-    health: () => health.map((item, index) => {
-      const remaining = Math.max(0, (cooldowns[index] ?? 0) - Date.now());
-      return { ...item, ...(remaining > 0 ? { cooldownRemainingMs: remaining } : {}) };
-    }),
     ask,
   };
 }

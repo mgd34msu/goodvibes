@@ -97,17 +97,6 @@ export interface JudgmentLineage {
   readonly omittedAttempts?: number;
 }
 
-/** Observed health only; it never authorizes an unconfigured target or changes order. */
-export interface JudgmentEndpointHealth {
-  readonly endpointIndex: number;
-  readonly endpointKind: 'hosted' | 'local';
-  readonly model: string;
-  readonly attempts: number;
-  readonly consecutiveFailures: number;
-  readonly lastOutcome?: JudgmentAttempt['outcome'];
-  readonly cooldownRemainingMs?: number;
-}
-
 /** Typed answers for one call, with what answered and what it cost. */
 export interface JudgmentResult<Q extends Questions> {
   readonly answers: { readonly [K in keyof Q]: ResultFor<Q[K]> };
@@ -161,8 +150,6 @@ export interface JudgmentPort {
   ask<const Q extends Questions>(request: JudgmentRequest<Q>): Promise<JudgmentResult<Q>>;
   /** Present when the port records decisions. */
   readonly recorder?: DecisionRecorder;
-  /** A credential-free snapshot of the currently configured targets. */
-  readonly health?: () => readonly JudgmentEndpointHealth[];
   /** The longest one call can take, with every target taking its turn. */
   readonly callLimitMs?: number | undefined;
   /**
@@ -171,8 +158,6 @@ export interface JudgmentPort {
    * exactly. Asks nothing and records nothing.
    */
   readonly takes?: ((request: Pick<JudgmentRequest<Questions>, 'state' | 'questions' | 'sharedContext' | 'withoutSharedContext'>) => boolean) | undefined;
-  /** Moves up when what decides this port's answers changes (targets, models, credentials); `judge` keys cached answers by it. */
-  readonly revision?: (() => number) | undefined;
   /** Optional calibrated yes/no confidence bands applied automatically when reading battery answers on this port. */
   readonly calibratedBands?: PortCalibratedBands | undefined;
 }
@@ -209,7 +194,7 @@ export function resolveYesNoBandForPort(
 
 /**
  * Decorate a `JudgmentPort` with validated calibrated yes/no confidence bands.
- * All batteries (single, composed, and `judge(...)`) read answers through the calibrated bands automatically.
+ * All batteries, single and composed, read answers through the calibrated bands automatically.
  */
 export function withCalibratedBands(
   port: JudgmentPort,
@@ -248,10 +233,8 @@ export function withCalibratedBands(
     },
     ask: <const Q extends Questions>(request: JudgmentRequest<Q>) => port.ask(request),
     ...(port.recorder !== undefined ? { recorder: port.recorder } : {}),
-    ...(port.health !== undefined ? { health: () => port.health!() } : {}),
     ...(port.callLimitMs !== undefined ? { callLimitMs: port.callLimitMs } : {}),
     ...(port.takes !== undefined ? { takes: port.takes } : {}),
-    ...(port.revision !== undefined ? { revision: () => port.revision!() } : {}),
     calibratedBands: normalized,
   };
 }

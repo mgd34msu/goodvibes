@@ -9,8 +9,6 @@ import {
   createTerminalBackend,
   readTerminalTheme,
   type TerminalBackend,
-  type TerminalBackendKind,
-  type TerminalBackendPreference,
   type TerminalDisposable,
 } from '../lib/terminal-backend.ts';
 import { TerminalInput } from '../lib/terminal-input.ts';
@@ -26,7 +24,6 @@ export function XtermTerminal(props: {
   readonly isNativePty?: boolean | undefined;
   /** It had ended before it was opened here. */
   readonly exitCode?: number | undefined;
-  readonly preferredBackend?: TerminalBackendPreference | undefined;
   readonly createBackend?: typeof createTerminalBackend | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
   readonly onSendToChat?: ((text: string) => void) | undefined;
@@ -36,7 +33,6 @@ export function XtermTerminal(props: {
     client,
     ptyId,
     isNativePty,
-    preferredBackend = 'auto',
     createBackend = createTerminalBackend,
     onNotify,
     onSendToChat,
@@ -52,7 +48,6 @@ export function XtermTerminal(props: {
   const isUsedRef = useRef(false);
   const [dims, setDims] = useState<{ cols: number; rows: number }>({ cols: 80, rows: 24 });
   const [exitedCode, setExitedCode] = useState<number | null>(null);
-  const [activeBackendKind, setActiveBackendKind] = useState<TerminalBackendKind>('xterm');
 
   useEffect(() => {
     const host = hostRef.current;
@@ -97,11 +92,10 @@ export function XtermTerminal(props: {
     void createBackend({
       convertEol: isNativePty === false,
       theme: readTerminalTheme(),
-      preference: preferredBackend,
       onBlockedHyperlink: () => {
         if (!disposed) onNotify("This link can't be opened: there is a name or password in its address.", 'error');
       },
-    }).then(({ backend }) => {
+    }).then((backend) => {
       if (disposed) {
         backend.dispose();
         return;
@@ -109,7 +103,6 @@ export function XtermTerminal(props: {
 
       backend.open(host);
       backendRef.current = backend;
-      setActiveBackendKind(backend.kind);
 
       const writer = new PtyStreamWriter(backend);
       let hydrating = true;
@@ -234,7 +227,7 @@ export function XtermTerminal(props: {
       backendRef.current?.dispose();
       backendRef.current = null;
     };
-  }, [client, callWithStepUp, createBackend, ptyId, preferredBackend, onNotify]);
+  }, [client, callWithStepUp, createBackend, ptyId, onNotify]);
 
   useEffect(() => {
     return () => {
@@ -298,7 +291,6 @@ export function XtermTerminal(props: {
         ref={hostRef}
         className="gv-xterm-host"
         data-terminal-surface="true"
-        data-terminal-backend={activeBackendKind}
         aria-label="Terminal"
       />
       <StepUpVerificationModal

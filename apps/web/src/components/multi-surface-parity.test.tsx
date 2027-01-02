@@ -8,11 +8,6 @@ import { Archive, parseDocxDocument, parsePptxDocument, partsOf } from '@goodvib
 import { subscribeDesktopMenuEvents } from '../lib/desktop-bridge.ts';
 import { detectDocumentKind } from '../lib/document-kind.ts';
 import { readDocument, type ParsedDocumentArtifact } from '../lib/document-parsers.ts';
-import {
-  createTerminalBackend,
-  readTerminalTheme,
-  type GhosttyWasmRuntime,
-} from '../lib/terminal-backend.ts';
 import { ArtifactsPanel, extractSessionArtifacts } from './ArtifactsPanel.tsx';
 import { DocumentArtifactViewer } from './DocumentArtifactViewer.tsx';
 import { buildOidcStartUrl } from './OidcSsoControls.tsx';
@@ -161,55 +156,8 @@ describe('Sign-in link & desktop menu', () => {
   });
 });
 
-describe('TerminalBackend (libghostty WASM + xterm fallback) & Tauri CSP', () => {
-  test('createTerminalBackend selects ghostty-wasm when runtime loader succeeds and falls back cleanly to xterm when unavailable', async () => {
-    const fedChunks: string[] = [];
-    const decoder = new TextDecoder();
-    const stubRuntime: GhosttyWasmRuntime = {
-      feed(bytes) {
-        fedChunks.push(decoder.decode(bytes));
-      },
-      resize() {},
-      snapshotLines() {
-        return ['ghostty$ echo ok', 'ok'];
-      },
-      reset() {
-        fedChunks.length = 0;
-      },
-      dispose() {},
-    };
-
-    const prevDoc = globalThis.document;
-    Object.defineProperty(globalThis, 'document', { value: {}, configurable: true, writable: true });
-    try {
-      const selected = await createTerminalBackend({
-        convertEol: false,
-        theme: readTerminalTheme(),
-        preference: 'auto',
-        ghosttyRuntimeLoader: async () => stubRuntime,
-      });
-      expect(selected.backend.kind).toBe('ghostty-wasm');
-      expect(selected.fallbackReason).toBeUndefined();
-      selected.backend.write('hello ghostty');
-      expect(fedChunks).toEqual(['hello ghostty']);
-      expect(selected.backend.extractRecentText(120).text).toContain('ghostty$ echo ok');
-      selected.backend.dispose();
-
-      // Automatic fallback when libghostty WASM is not provisioned
-      const fallback = await createTerminalBackend({
-        convertEol: false,
-        theme: readTerminalTheme(),
-        preference: 'auto',
-        ghosttyRuntimeLoader: async () => null,
-      });
-      expect(fallback.backend.kind).toBe('xterm');
-      expect(fallback.fallbackReason).toContain('libghostty');
-      fallback.backend.dispose();
-    } finally {
-      Object.defineProperty(globalThis, 'document', { value: prevDoc, configurable: true, writable: true });
-    }
-
-    // XtermTerminal preserves [data-terminal-surface="true"] for shortcut-registry passthrough
+describe('Terminal & Tauri CSP', () => {
+  test('the terminal is marked as one, so that the keys of the app go to it', () => {
     const client = new GoodVibesClient({ wsUrl: 'ws://127.0.0.1:1/ws', reconnect: false });
     const termHtml = renderToStaticMarkup(
       <XtermTerminal client={client} ptyId="pty_1" onNotify={noop} onKill={noop} />,

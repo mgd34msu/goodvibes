@@ -12,7 +12,6 @@ import type {
 } from './terminal-backend.ts';
 
 class XtermTerminalBackend implements TerminalBackend {
-  readonly kind = 'xterm' as const;
   private readonly term: Terminal;
   private readonly fitAddon: FitAddon;
   private disposed = false;
@@ -55,7 +54,6 @@ class XtermTerminalBackend implements TerminalBackend {
 
   open(host: HTMLElement): void {
     host.setAttribute('data-terminal-surface', 'true');
-    host.setAttribute('data-terminal-backend', 'xterm');
     this.term.open(host);
   }
 

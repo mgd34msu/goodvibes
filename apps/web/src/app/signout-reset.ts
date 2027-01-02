@@ -37,7 +37,6 @@ export function performSignOutReset(hooks: SignOutResetHooks): void {
   const extraClients = hooks.detachPoolClients?.() ?? [];
   hooks.resetUiState();
   safeRemoveSessionStorage('gv_ws_url');
-  safeRemoveSessionStorage('gv_ws_token');
   safeRemoveSessionStorage('gv_env_id');
   safeRemoveSessionStorage('gv_env_label');
   // The keys of the hosts go with the pairings, so the window doesn't go to one by itself

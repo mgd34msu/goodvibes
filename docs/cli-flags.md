@@ -76,6 +76,8 @@ GoodVibes v4.7.1 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `--system-prompt <text>` | Transient per-session system prompt override (never mutates global daemon settings) |
 | `-c`, `--config <key=value>` | Another setting for this run alone, or for as long as this window of the terminal app is open (read as JSON when it is valid). It counts for the chats of the run and the agents they start. Your own setting stays as it is, and other chats don't notice. What GoodVibes does by itself, such as keeping the computer awake (`power.*`) or running schedules (`automation.enabled`), goes by it while the run lasts. Settings of the service itself, such as `permissions.*`, `remote.*` or `modules.*`, are refused while GoodVibes runs as a service |
 
+What you set with `-c`, `--autonomy`, `--mode`, `--effort`, `--system-prompt` and the two lists of tools goes back to what it was when the command ends, also when it is killed or the computer goes off. What you change meanwhile in an app stays.
+
 ### Model, Driver & Autonomy
 
 | Flag | Description |

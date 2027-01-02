@@ -63,6 +63,13 @@ const DEVICE_SIGNED_OUT = 'device-signed-out';
 /** Settings that only make sense together. */
 const BROUGHT_AS_A_WHOLE = ['decision.', 'embeddings.', 'voice.'];
 
+/** What the user has said of models in the usage history. Each list has one entry for a model. */
+const USAGE_LISTS = ['usage.leftOutModels', 'usage.prices'] as const;
+/** Settings in which each thing that is different goes to the group by itself. */
+const SHARED_BY_PARTS = ['drivers.providers', 'routing.tierModels', ...USAGE_LISTS] as const;
+type SharedByParts = typeof SHARED_BY_PARTS[number];
+const isSharedByParts = (setting: string): setting is SharedByParts => (SHARED_BY_PARTS as readonly string[]).includes(setting);
+
 const isAddressOnThisComputer = (address: unknown): boolean =>
   typeof address === 'string' && URL.canParse(address.trim()) && isThisComputer(new URL(address.trim()).hostname);
 
@@ -207,10 +214,12 @@ export function createDaemonAuthoritySync(deps: {
 
   const send = (path: string, value: unknown, at: number | undefined): void => {
     const now = inGroup();
-    if (!now?.runtime.classifyConfigPath(path).replicate) return;
+    if (!now) return;
+    const name = now.parts.nameInGroup(path);
+    if (!now.runtime.classifyConfigPath(name).replicate) return;
     try {
-      if (value !== undefined) now.runtime.assertNoRawSecretInReplica(path, value);
-      now.group.setReplicatedConfig(path, value, value === undefined, at);
+      if (value !== undefined) now.runtime.assertNoRawSecretInReplica(name, value);
+      now.group.setReplicatedConfig(name, value, value === undefined, at);
     } catch {
       // It holds a key, or this machine was removed from the group.
     }
@@ -229,7 +238,7 @@ export function createDaemonAuthoritySync(deps: {
   };
 
   /** Shares only those things in the setting that are different here now, each by itself. */
-  const shareParts = (setting: 'drivers.providers' | 'routing.tierModels', value: unknown, at?: number): void => {
+  const shareParts = (setting: SharedByParts, value: unknown, at?: number): void => {
     const now = inGroup();
     if (!now) return;
     const { entries } = now.group.getConfigReplica();
@@ -244,7 +253,7 @@ export function createDaemonAuthoritySync(deps: {
       const part = here.has(path) ? undefined : now.parts.partAt(path);
       if (part?.setting !== setting) continue;
       // What can't be used here is missing here without having been taken out.
-      if (setting === 'routing.tierModels' || usableRoute(part.name, entries[path]?.value)) share(path, undefined, at);
+      if (setting !== 'drivers.providers' || usableRoute(part.name, entries[path]?.value)) share(path, undefined, at);
     }
   };
 
@@ -258,7 +267,7 @@ export function createDaemonAuthoritySync(deps: {
   const syncClusterSetting = (key: string, value: unknown | undefined, at?: number): void => {
     if (isApplyingClusterState) return;
     if (!live.clusterService) noteForLater('setting', key);
-    else if (key === 'drivers.providers' || key === 'routing.tierModels') shareParts(key, value, at);
+    else if (isSharedByParts(key)) shareParts(key, value, at);
     else share(key, value, at);
   };
 
@@ -303,8 +312,22 @@ export function createDaemonAuthoritySync(deps: {
       if (Object.values(entries).some(({ path, deleted }) => !deleted && path.startsWith(prefix))) continue;
       for (const [name, value] of sink.settingsBelow(prefix)) syncClusterSetting(prefix + name, value);
     }
+    bringOwn(cluster, (entry) => !entry || entry.deleted);
     bringParts(cluster, (entry) => !entry || entry.deleted || entry.value === false);
     sink.setSetting(SHARED_WITH, cluster.group.getStatus().groupId);
+  };
+
+  /** Shares what of the settings that were not shared up to 4.7.1 is set here, and of which the group says something like this. */
+  const bringOwn = (cluster: ClusterService, isMissing: (entry: SharedConfigEntry | undefined) => boolean): void => {
+    const parts = live.optInRuntimes.cluster?.settingsInParts;
+    if (!parts) return;
+    const { entries } = cluster.group.getConfigReplica();
+    for (const name of parts.NAMED_OTHERWISE) {
+      if (isMissing(entries[parts.nameInGroup(name)]) && sink.hasSetting(name)) syncClusterSetting(name, sink.getSetting<unknown>(name, undefined));
+    }
+    for (const setting of USAGE_LISTS) {
+      for (const [path, entry] of parts.partsOf(setting, sink.getSetting<unknown>(setting, []))) if (isMissing(entries[path])) share(path, entry);
+    }
   };
 
   /** Shares the features that are on here and the never-run rules of which the group says something like this. */
@@ -436,6 +459,22 @@ export function createDaemonAuthoritySync(deps: {
     if (Object.keys(now).length > 0) sink.setSetting(setting, now);
     else sink.deleteSetting(setting);
     notifySettingChanged(setting, Object.keys(now).length > 0 ? now : undefined);
+    return true;
+  };
+
+  /** Whether the list has other entries here now. */
+  const applyUsageList = (parts: SharedParts, setting: typeof USAGE_LISTS[number], members: readonly PartOfGroup[]): boolean => {
+    if (members.length === 0) return false;
+    const before = sink.getSetting<unknown>(setting, []);
+    const now = new Map(parts.partsOf(setting, before));
+    for (const { entry: { path, deleted, value } } of members) {
+      if (deleted) now.delete(path);
+      else now.set(path, value);
+    }
+    const list = [...now.values()];
+    if (JSON.stringify(list) === JSON.stringify(before)) return false;
+    sink.setSetting(setting, list);
+    notifySettingChanged(setting, list);
     return true;
   };
 
@@ -653,6 +692,7 @@ export function createDaemonAuthoritySync(deps: {
         needsTierModelsRefresh = true;
         emitSettingsUpdated = true;
       }
+      for (const setting of USAGE_LISTS) if (applyUsageList(parts, setting, partsOf(setting))) emitSettingsUpdated = true;
 
       for (const entry of Object.values(entries)) {
         if (
@@ -787,18 +827,19 @@ export function createDaemonAuthoritySync(deps: {
         }
 
         let changed = false;
+        const name = parts.settingNamed(entry.path);
         if (entry.deleted) {
-          if (sink.hasSetting(entry.path)) {
-            sink.deleteSetting(entry.path);
-            notifySettingChanged(entry.path, undefined);
+          if (sink.hasSetting(name)) {
+            sink.deleteSetting(name);
+            notifySettingChanged(name, undefined);
             changed = true;
           }
         } else {
-          const current = sink.getSetting<unknown>(entry.path, undefined);
-          const value = valueInItsKind(entry.path, entry.value);
+          const current = sink.getSetting<unknown>(name, undefined);
+          const value = valueInItsKind(name, entry.value);
           if (JSON.stringify(current) !== JSON.stringify(value)) {
-            sink.setSetting(entry.path, value);
-            notifySettingChanged(entry.path, value);
+            sink.setSetting(name, value);
+            notifySettingChanged(name, value);
             changed = true;
           }
         }
@@ -887,6 +928,7 @@ export function createDaemonAuthoritySync(deps: {
       isApplyingClusterState = false;
     }
     // What the group has never heard of, such as a feature that could not be shared before.
+    bringOwn(cluster, (entry) => entry === undefined);
     bringParts(cluster, (entry) => entry === undefined);
   };
 

@@ -1,5 +1,5 @@
 /** The folders the agent of a chat may work in: the chat's own one, and those that were added to it. */
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { FolderGit2, Plus } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import { BRING_IN } from '@goodvibes/client-runtime/agent-copies';
@@ -14,13 +14,15 @@ import { AS_TYPED } from './FormField.tsx';
 
 const SMALL = { fontSize: 12 } as const;
 
-export function ChatFolders({ client, call, isConnected, session, onNotify }: {
+export function ChatFolders({ client, call, isConnected, session, onNotify, children }: {
   readonly client: GoodVibesClient | null;
   /** Asks for the passkey when the host wants that. */
   readonly call: ProgramRpcCall;
   readonly isConnected: boolean;
   readonly session: SessionRecord;
   readonly onNotify: Notify;
+  /** What is said of the project's folder. */
+  readonly children?: ReactNode;
 }) {
   const { id: sessionId, driverId, workspaceRoots = [], status } = session;
   const [path, setPath] = useState('');
@@ -48,6 +50,7 @@ export function ChatFolders({ client, call, isConnected, session, onNotify }: {
   return (
     <div className="gv-card gv-dest-stack" style={{ gap: 8 }} data-testid="chat-folders">
       <strong className="gv-row"><FolderGit2 size={13} /> Folders</strong>
+      {children}
       {workspaceRoots.map((root) => (
         <div key={root.path} className="gv-row-between" style={SMALL}>
           <span className="gv-row-wrap" style={{ minWidth: 0, gap: 6 }}>

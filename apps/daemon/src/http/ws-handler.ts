@@ -672,7 +672,7 @@ export function createBunWebsocketHandler(
           const { rawToken, authSource, cookieId, presentedRelayCode: relayCode } = ws.data;
           const isRelayed = ws.data.isRelayed === true;
           return requestPrincipalStorage.run(livePrincipal, () =>
-            requestLoginStorage.run({ principal: livePrincipal, rawToken, authSource, cookieId, relayCode, isRelayed, isRemoteAccess: isRemoteAccess(isRelayed, ws.data.transport) }, () =>
+            requestLoginStorage.run({ principal: livePrincipal, rawToken, authSource, cookieId, relayCode, isRelayed, isRemoteAccess: isRemoteAccess(isRelayed, ws.data.transport), connection: ws.data }, () =>
               requestTransportStorage.run(liveTransport, () =>
                 requestRpcTransportStorage.run('ws', () =>
                   requestRelayedStorage.run(isRelayed, () =>
@@ -841,6 +841,7 @@ export function createBunWebsocketHandler(
     },
     close(ws) {
       ws.data.previewSocket?.closed();
+      if (!live.daemonStopped && !sink.isClosed()) daemon.runLoans.connectionEnded(ws.data);
       ws.data.invalidateAuthCache?.();
       ws.data.invalidateAuthCache = undefined;
       ws.data.refreshAuthCache = undefined;

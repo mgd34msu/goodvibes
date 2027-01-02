@@ -27,6 +27,7 @@ import type {
   JobLeaseRecord,
   SessionReplicaSnapshot,
   SessionReplicationManager,
+  StepNeeds,
 } from '@goodvibes/mod-cluster';
 import type { PowerManager } from '@goodvibes/mod-power';
 import type {
@@ -512,8 +513,10 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       linked: () => svc.connectedPeerIds(),
       send: (frame, nodeId) => leases.sendWhileLinked(svc.group, frame, nodeId),
     });
+    svc.nodesForStep = (step) => nodesForStep(svc, clusterRt, step);
     daemon.connectMachines?.(svc);
     detachFns.push(() => {
+      svc.nodesForStep = undefined;
       daemon.connectMachines?.(null);
       svc.copies.disconnect();
       svc.calls.disconnect();
@@ -565,8 +568,10 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
   };
 
   /** Asks machines that have not been heard of for a while whether they are there. Those with an access token say nothing by themselves. */
-  const lookForSilent = async (svc: ClusterService, isMeant: (nodeId: string) => boolean, signal?: AbortSignal): Promise<void> => {
-    const silent = svc.coordinator.listNodes().filter(({ id, online, draining, endpoint }) => !online && !draining && endpoint && isMeant(id));
+  const lookForSilent = async (
+    svc: ClusterService, isMeant: (nodeId: string) => boolean, signal?: AbortSignal, staleAfterMs?: number,
+  ): Promise<void> => {
+    const silent = svc.coordinator.listNodes(staleAfterMs).filter(({ id, online, draining, endpoint }) => !online && !draining && endpoint && isMeant(id));
     await Promise.all(silent.map(async ({ id }) => {
       const find = (): ClusterNodeRecord | undefined => svc.coordinator.listNodes().find((node) => node.id === id);
       if (await isThere(find, signal)) svc.coordinator.heartbeat(id);
@@ -579,18 +584,36 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     canReach: (nodeId: string) => boolean,
     requiredCapabilities?: readonly string[],
     excludeNodeIds: readonly string[] = [],
+    staleAfterMs?: number,
   ): readonly string[] => {
-    const usable = new Set(svc.coordinator.listNodes().filter((n) => isClusterNodeAwake(n) && canReach(n.id)).map((n) => n.id));
+    const usable = new Set(svc.coordinator.listNodes(staleAfterMs).filter((n) => isClusterNodeAwake(n) && canReach(n.id)).map((n) => n.id));
     const found: string[] = [];
     for (;;) {
       const next = svc.coordinator.routeJob({
         requiredCapabilities,
+        staleAfterMs,
         excludeNodeIds: [...excludeNodeIds, ...found],
         isNodeAwake: (nodeId) => usable.has(nodeId),
       });
       if (!next) return found;
       found.push(next.id);
     }
+  };
+
+  /** A workflow step also runs on a computer that isn't in the group, with its access token. */
+  const isByHand = (clusterRt: ClusterRuntimePort, nodeId: string): boolean => workerTokenOf(clusterRt, nodeId) !== null;
+  const reachesForStep = (svc: ClusterService, clusterRt: ClusterRuntimePort) => (nodeId: string): boolean =>
+    svc.isPeerReachableOnMesh(nodeId) || isByHand(clusterRt, nodeId);
+
+  /** The machines that can take a workflow step now. Before there is none, those that have been silent are asked. */
+  const nodesForStep = async (svc: ClusterService, clusterRt: ClusterRuntimePort, step: StepNeeds): Promise<readonly string[]> => {
+    const { requiredCapabilities, excludeNodeIds, staleAfterMs, signal } = step;
+    const free = (): readonly string[] =>
+      nodesForJob(svc, reachesForStep(svc, clusterRt), requiredCapabilities, excludeNodeIds, staleAfterMs);
+    const now = free();
+    if (now.length > 0) return now;
+    await lookForSilent(svc, (nodeId) => isByHand(clusterRt, nodeId), signal, staleAfterMs);
+    return free();
   };
 
   /**
@@ -1169,21 +1192,16 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       const clusterRt = getDaemon().live.optInRuntimes.cluster;
       if (!svc || !clusterRt) return { whyNone: LINK_IS_OFF };
       const fencingToken = Math.max(1, minFencingToken);
-      const canReach = (nodeId: string): boolean => svc.isPeerReachableOnMesh(nodeId) || workerTokenOf(clusterRt, nodeId) !== null;
+      const canReach = reachesForStep(svc, clusterRt);
       const namedId = machineIdOf(svc, placement.nodeId?.trim());
       if (namedId === svc.group.nodeId) return null;
       if (namedId && excludeNodeIds.includes(namedId)) return null;
       if (namedId) await untilLinked(svc, namedId, canReach, signal);
-      const isByHand = (nodeId: string): boolean => workerTokenOf(clusterRt, nodeId) !== null;
-      if (namedId) await lookForSilent(svc, (id) => id === namedId && isByHand(id), signal);
+      if (namedId) await lookForSilent(svc, (id) => id === namedId && isByHand(clusterRt, id), signal);
       const whyNone = namedId && whyNotFree(svc, namedId, canReach);
       if (whyNone) return { whyNone };
-      const free = (): readonly string[] => nodesForJob(svc, canReach, placement.requiredCapabilities, excludeNodeIds);
-      let nodeIds = namedId ? [namedId] : free();
-      if (nodeIds.length === 0) {
-        await lookForSilent(svc, isByHand, signal);
-        nodeIds = free();
-      }
+      const { requiredCapabilities } = placement;
+      const nodeIds = namedId ? [namedId] : await nodesForStep(svc, clusterRt, { requiredCapabilities, excludeNodeIds, signal });
       const projects = getDaemon().sink.listProjects();
       const project = context?.projectId ? projects.find((p) => p.id === context.projectId) : projects.length === 1 ? projects[0] : undefined;
       if (!project) return null;

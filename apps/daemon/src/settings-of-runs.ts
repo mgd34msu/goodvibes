@@ -4,7 +4,7 @@ import type { DaemonContext } from './daemon-context.ts';
 
 type Service = Pick<DaemonContext, 'sink' | 'live' | 'notifySettingChanged' | 'updatePromptCacheWarming'>;
 
-/** All others are part of how the service itself is set up. They are stored, and the run puts them back. */
+/** All others are part of how the service itself is set up. They are stored, and go back after the run (run-loans.ts). */
 const KEPT_WITH_RUN = /^(?:agent|automation|context|daemon|display|model|plugins|power|promptCache|providers|routing|speech|usage|voice)\./;
 
 /** Where a setting of a run is kept; undefined for one that can only be stored, or without a connection that stays open. */

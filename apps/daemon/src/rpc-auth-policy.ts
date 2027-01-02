@@ -710,6 +710,8 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'rooms.list': SCOPED_READ_FORBIDDEN,
   'rooms.postMessage': SCOPED_WRITE_FORBIDDEN,
   'rooms.removeAgent': SCOPED_WRITE_FORBIDDEN,
+  'run.end': ADMIN_FORBIDDEN,
+  'run.rejoin': ADMIN_FORBIDDEN,
   'schedules.create': ADMIN_FORBIDDEN,
   'schedules.delete': ADMIN_FORBIDDEN,
   'schedules.due': SCOPED_READ_FORBIDDEN,

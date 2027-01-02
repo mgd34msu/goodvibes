@@ -1,10 +1,13 @@
 /** The parts of the list in the sidebar, and the projects in it: folders that open to show their chats and take chats that are put down on them. */
-import { Suspense, useMemo, useState, type ReactNode } from 'react';
+import { Suspense, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ChevronDown, Folder, FolderOpen, Plus } from 'lucide-react';
+import { isRefused, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { ProjectRecord, SessionRecord } from '@goodvibes/contracts';
 import { LoadMore } from '../components/LoadMore.tsx';
 import { PLACE_ATTRIBUTE } from '../lib/drag-row.ts';
 import { lazy } from '../lib/lazy-part.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 
 const OptionsMenu = lazy(() =>
@@ -93,31 +96,69 @@ export function ProjectFolder({ project, isOpen, isTarget, onToggle, onNewChat, 
   );
 }
 
-/** The field for the folder of a new project. */
-export function NewProject({ path, takesFocus, onChange, onAdd, onClose }: {
+/** The field for the folder of a new project. A folder that isn't there is only made with a button of its own. */
+export function NewProject({ path, takesFocus, projects, connectionId, callRpc, onChange, onAdded, onClose, onNotify }: {
   readonly path: string;
   readonly takesFocus: boolean;
+  readonly projects: readonly ProjectRecord[];
+  readonly connectionId: string;
+  readonly callRpc: ProgramRpcCall;
   readonly onChange: (path: string) => void;
-  readonly onAdd: () => void;
+  readonly onAdded: (projectId: string) => void;
   readonly onClose: () => void;
+  readonly onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
+  const [missing, setMissing] = useState<{ readonly path: string; readonly why: string }>();
+  const typed = path.trim();
+  const now = useRef({ connectionId, typed });
+  now.current = { connectionId, typed };
+
+  const add = async (createFolder?: true): Promise<void> => {
+    if (!typed) return;
+    const isSameConnection = (): boolean => now.current.connectionId === connectionId;
+    setMissing(undefined);
+    try {
+      const { id } = await callRpc('project.upsert', {
+        name: typed.split('/').filter(Boolean).at(-1) ?? 'Repo',
+        path: typed,
+        ...(createFolder ? { createFolder } : {}),
+      }) as { readonly id: string };
+      if (!isSameConnection()) return;
+      if (now.current.typed === typed) onChange('');
+      onNotify(projects.some((project) => project.id === id) ? 'This project is in the list already.' : 'The project was added.', 'success');
+      onAdded(id);
+    } catch (err) {
+      if (!isSameConnection() || isStepUpCancelledError(err)) return;
+      if (isRefused(err, 'NO_FOLDER')) setMissing({ path: typed, why: errMsg(err) });
+      else onNotify(errMsg(err), 'error');
+    }
+  };
+
   return (
-    <form className="gv-new-project" onSubmit={(e) => { e.preventDefault(); onAdd(); }}>
-      <input
-        className="gv-input"
-        autoFocus={takesFocus}
-        placeholder="Folder of a project"
-        aria-label="Folder of a project"
-        value={path}
-        onChange={(e) => onChange(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key !== 'Escape' || !takesFocus) return;
-          e.stopPropagation();
-          onClose();
-        }}
-      />
-      <button type="submit" className="gv-btn">Add</button>
-    </form>
+    <>
+      <form className="gv-new-project" onSubmit={(e) => { e.preventDefault(); void add(); }}>
+        <input
+          className="gv-input"
+          autoFocus={takesFocus}
+          placeholder="Folder of a project"
+          aria-label="Folder of a project"
+          value={path}
+          onChange={(e) => onChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key !== 'Escape' || !takesFocus) return;
+            e.stopPropagation();
+            onClose();
+          }}
+        />
+        <button type="submit" className="gv-btn">Add</button>
+      </form>
+      {missing?.path === typed && (
+        <div className="gv-new-project" role="alert" style={{ flexWrap: 'wrap' }}>
+          <span className="gv-text-danger" style={{ flexBasis: '100%', fontSize: 12, overflowWrap: 'anywhere' }}>{missing.why}</span>
+          <button type="button" className="gv-btn" onClick={() => void add(true)}>Create Folder</button>
+        </div>
+      )}
+    </>
   );
 }
 

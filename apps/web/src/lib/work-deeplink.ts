@@ -1,7 +1,7 @@
 export type WorkSubTab = 'contracts' | 'automation' | 'approvals' | 'fleet' | 'usage' | 'plugins';
 
-/** The pages about ways to GoodVibes from elsewhere, which other parts lead to. */
-export type WayIn = 'tailscale' | 'cloudflare';
+/** The pages about ways to GoodVibes from elsewhere, and from here to another computer, which other parts lead to. */
+export type WayIn = 'tailscale' | 'cloudflare' | 'links';
 
 export interface TabDeepLinkRequest<T extends string> {
   readonly tab: T;

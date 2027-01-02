@@ -27,6 +27,7 @@ import {
   stateWords,
   StoppedWaitingError,
   storeKeys,
+  takeTypedModel,
   unofferedApprovalText,
   versionLine,
   whyNotDone,
@@ -152,7 +153,7 @@ import {
   SUBSCRIPTION_LOGINS,
   type LineTerminal,
 } from './program-login.ts';
-import { effortItems, setSessionEffort, setSessionModel } from './program-models.ts';
+import { effortItems, setSessionEffort } from './program-models.ts';
 import { saveHostHere } from './saved-hosts.ts';
 import { sendMessage, type MessageHooks, type OutgoingMessage } from './send-message.ts';
 import { inStartFolder, isOnThisComputer } from './session-folder.ts';
@@ -1239,7 +1240,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       summary: 'Choose the model of this chat',
       usage: '/model [<provider/model|default>]',
       async run(args, ctx) {
-        const model = args[0];
+        const model = args.join(' ').trim();
         if (!model) {
           if (ctx.openWorkspaceModal) {
             await ctx.openWorkspaceModal('model');
@@ -1248,10 +1249,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write('Usage: /model <provider/model|default>\n');
           return;
         }
-        const notice = await setSessionModel(ctx.client, answeredSession(ctx), model === 'default' ? undefined : model);
+        const said = await takeTypedModel((method, params) => ctx.client.call(method, params), ctx.sessionId, model, ctx.client.getState().rights === undefined);
         ctx.refreshStatus?.();
-        ctx.write(model === 'default' ? 'This chat takes the model you chose for all chats.\n' : `"${sanitizeDisplayText(model)}" answers from now on.\n`);
-        if (notice) ctx.write(`${notice}\n`);
+        ctx.write(`${sanitizeDisplayText(said)}\n`);
       },
     }),
     defineCommand({
@@ -1267,12 +1267,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const session = answeredSession(ctx);
-        const levels = (await effortItems(ctx.client, session)).map((item) => item.id);
-        if (!eff || !levels.includes(eff)) {
-          ctx.write(levels.length > 0 ? `Usage: /effort <${levels.map(sanitizeDisplayText).join('|')}>\n` : 'This model has no thinking levels to choose from.\n');
+        // What leaves it to the program comes first in the list, and is typed as `none` where the model has no level of that name.
+        const levels = new Map((await effortItems(ctx.client, session)).map(({ id }) => [id || 'none', id]));
+        const level = eff && levels.get(eff);
+        if (!eff || level === undefined) {
+          ctx.write(levels.size > 0 ? `Usage: /effort <${[...levels.keys()].map(sanitizeDisplayText).join('|')}>\n` : 'This model has no thinking levels to choose from.\n');
           return;
         }
-        await setSessionEffort(ctx.client, session, eff);
+        await setSessionEffort(ctx.client, session, level);
         ctx.write(`Reasoning effort: ${sanitizeDisplayText(eff)}.\n`);
       },
     }),
@@ -2256,7 +2258,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'route'] : []),
       async run(args, ctx) {
         if (args[0] === 'route') {
-          const { node } = await callWithAutoEnable<{ node: { label: string } | null }>(ctx, 'mod-cluster', 'cluster.routeJob', {
+          const { node } = await callWithAutoEnable<{ node: ListedMachine | null }>(ctx, 'mod-cluster', 'cluster.routeJob', {
             requiredCapabilities: args.slice(1),
           });
           ctx.write(machineForTaskLine(node));

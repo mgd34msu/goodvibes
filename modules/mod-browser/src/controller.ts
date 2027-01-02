@@ -10,6 +10,7 @@ import {
   pinnedHttpRequestAnyAddress,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
+  SILENCE_MS,
   withinLimit,
   type DnsLookupFn,
   type ResolvedDestination,
@@ -38,7 +39,7 @@ import { FilesForPages } from './page-uploads.ts';
 import { findFrameNode, framesWithCardFields, type FrameTreeNode } from './frames.ts';
 import { describeBlockedConnections } from './live-connections.ts';
 import { HELD_CHECK_MS, isHeld, PageHeldError, unlessHeld } from './page-hold-guard.ts';
-import { MAX_FOLLOWS_MS, type ActionReport, type OpenedTabs, type OpenedTabsReport } from './opened-tabs.ts';
+import { MAX_FOLLOWS_MS, NOT_ANSWERED, type ActionReport, type OpenedTabs, type OpenedTabsReport } from './opened-tabs.ts';
 import { PageBoxOpenError, type PageBox } from './page-dialog.ts';
 import { PageDownloads, type DownloadFolders } from './page-downloads.ts';
 import type { PageOrigin, PageTrail } from './page-referrer.ts';
@@ -95,7 +96,10 @@ export class BrowserController {
   private static readonly MAX_EPOCH_TOMBSTONES = 2_048;
   private readonly controllerGuardTag = `__gv_net_guard_${randomUUID().replace(/-/g, '')}`;
   private readonly pages = new Map<string, BrowserPageSession>();
-  private readonly closedForMemory = new Map<string, Pick<BrowserPageSession, 'sessionId' | 'url'>>();
+  /** The pages that GoodVibes itself has closed, with the reason in a sentence. */
+  private readonly closedPages = new Map<string, { readonly sessionId?: string | undefined; readonly why: string }>();
+  /** The pages whose site hadn't answered when they were opened, until it is known what became of them. */
+  private readonly latePages = new Map<string, Promise<void>>();
   private readonly cdpClients = new Map<string, CdpSessionClient>();
   private readonly cdpTargetIds = new Map<string, CdpTargetEntry>();
   private readonly ownPrimaryTargetIds = new Set<string>();
@@ -371,6 +375,7 @@ export class BrowserController {
       readonly action?: boolean | undefined;
       readonly isStep?: boolean | undefined;
       readonly isHeard?: boolean | undefined;
+      readonly isAwaited?: boolean | undefined;
       readonly reading?: PageReading | undefined;
     },
     stop?: AbortSignal,
@@ -423,6 +428,7 @@ export class BrowserController {
         expression: isHeard ? unlessHeld(expression) : expression,
         returnByValue: true,
         ...(options?.action ? { userGesture: true } : {}),
+        ...(options?.isAwaited ? { awaitPromise: true } : {}),
         ...(contextId !== undefined ? { contextId } : {}),
       },
       options?.cdpSessionId,
@@ -630,7 +636,9 @@ export class BrowserController {
   }
 
   /** Why a page was read without a browser, and what helps. */
-  whyNoBrowser(): string {
+  whyNoBrowser(pageId: string): string {
+    const { whyNotInBrowser } = this.pages.get(pageId) ?? {};
+    if (whyNotInBrowser !== undefined) return `The browser could not load it: ${whyNotInBrowser}`;
     if (this.browserStartFailure) return `The browser could not be started: ${this.browserStartFailure.reason}`;
     if (this.configuredCdpBaseUrl) return 'The browser at GOODVIBES_BROWSER_CDP_URL did not open this page.';
     if (this.effectiveCdpBaseUrl()) return 'A browser is running now: open the page again to use it.';
@@ -813,6 +821,10 @@ export class BrowserController {
       releaseAllChildTargetOwners: (ownerToken, childTargetIds, excludePrimaryTargetId) =>
         this.releaseAllChildTargetOwners(ownerToken, childTargetIds, excludePrimaryTargetId),
       storePage: (page) => this.storePage(page),
+      closeBecause: (pageId, why) => this.closeBecause(pageId, why),
+      comesLate: (pageId, untilKnown) => {
+        this.latePages.set(pageId, untilKnown.catch(() => undefined).finally(() => this.latePages.delete(pageId)));
+      },
       pageNoted: (pageId) => this.views.noted(pageId),
       pageClosed: (page, openedBy) => {
         this.usersPages.delete(page.pageId);
@@ -837,14 +849,26 @@ export class BrowserController {
         .filter(({ pageId }) => !kept.has(pageId) && !this.hasActiveSecretContainment(pageId))
         .sort((a, b) => a.updatedAt - b.updatedAt);
       if (longestUnused) {
-        const { pageId, sessionId, url } = longestUnused;
-        this.close(pageId);
-        this.closedForMemory.set(pageId, { sessionId, url });
+        const { pageId, url } = longestUnused;
+        this.closeBecause(pageId, `The page ${pageId} was closed because this computer was short of memory. Open it again: ${url}`);
       }
     }
     this.getOrInitSecretContainmentEpoch(page.pageId);
     this.pages.set(page.pageId, page);
     this.views.opened(page);
+  }
+
+  private closeBecause(pageId: string, why: string): void {
+    const page = this.pages.get(pageId);
+    if (!page) return;
+    this.close(pageId);
+    this.closedPages.set(pageId, { sessionId: page.sessionId, why });
+  }
+
+  /** Why GoodVibes itself has closed a page of this chat. */
+  whyClosed(pageId: string, callerSessionId?: string): string | undefined {
+    const closed = this.closedPages.get(pageId);
+    return closed && (closed.sessionId ?? callerSessionId) === callerSessionId ? closed.why : undefined;
   }
 
   private hasOwnWindows(): boolean {
@@ -856,8 +880,8 @@ export class BrowserController {
   }
 
   /** As `open`, for the user, who can have it open beside a chat or for none. */
-  async openForUser(url: string, sessionId?: string): Promise<BrowserPageSession> {
-    const page = await this.open(url, sessionId);
+  async openForUser(url: string, sessionId?: string, stop?: AbortSignal): Promise<BrowserPageSession> {
+    const page = await this.open(url, sessionId, stop);
     if (this.pages.has(page.pageId)) this.usersPages.set(page.pageId, { isOfNone: sessionId === undefined, told: new Set() });
     return page;
   }
@@ -912,12 +936,10 @@ export class BrowserController {
   assertPageOwnedBySession(pageId: string, callerSessionId?: string): void {
     const page = this.pages.get(pageId);
     if (!page) {
-      const closed = this.closedForMemory.get(pageId);
-      if (closed && (closed.sessionId ?? callerSessionId) === callerSessionId) {
-        throw new Error(`The page ${pageId} was closed because this computer was short of memory. Open it again: ${closed.url}`);
-      }
+      const why = this.whyClosed(pageId, callerSessionId);
+      if (why !== undefined) throw new Error(why);
       const others = this.describeOpenPages(callerSessionId);
-      throw new Error(`No page ${pageId} is open. When GoodVibes starts again, all pages are closed: open the address again.${others && ` These pages are open:${others}`}`);
+      throw new Error(`No page ${pageId} is open: it was closed, or GoodVibes has started again since, which closes all pages. Open the address again if you still need it.${others && ` These pages are open:${others}`}`);
     }
     if (callerSessionId === undefined) return;
     this.usersPages.get(pageId)?.told.add(callerSessionId);
@@ -1132,7 +1154,8 @@ export class BrowserController {
     } catch { /* It was stopped. What comes still is told with the next step. */ }
     const notes: readonly string[] = [
       ...('notes' in result && Array.isArray(result.notes) ? result.notes : []),
-      ...(isAnswered ? [] : ['The site has not answered yet. The next browser_snapshot waits for it, and shows what came.']),
+      ...(isAnswered ? [] : [NOT_ANSWERED]),
+      ...(this.pages.has(pageId) ? [] : [this.whyClosed(pageId, chat || undefined) ?? 'The page is closed now.']),
     ];
     const box = this.openBox(pageId);
     return { ...result, ...tabs, ...(box ? { box } : {}), ...(notes.length > 0 ? { notes } : {}) };
@@ -1157,14 +1180,23 @@ export class BrowserController {
 
   /**
    * To be awaited before a step on a page. When that has asked for another one in its place, it can only be read and used
-   * again once the site has answered, however long it takes for that.
+   * again once the site has answered. False when that says nothing for a minute, and the next step can wait for it again.
    */
-  async untilAnswered(pageId: string, { signal, onProgress }: StepCalls): Promise<void> {
+  async untilAnswered(pageId: string, { signal, onProgress }: StepCalls): Promise<boolean> {
     const requests = this.documentRequests.get(pageId);
-    if (!requests?.isHeldBack) return;
-    onProgress?.('Waits for the site to answer', Date.now());
-    await requests.settled({ stop: signal }, true);
-    onProgress?.('');
+    let isAnswered = true;
+    if (requests?.isHeldBack) {
+      onProgress?.('Waits for the site to answer', Date.now());
+      isAnswered = await requests.settled({ until: performance.now() + SILENCE_MS, stop: signal }, true);
+      onProgress?.('');
+    }
+    if (isAnswered) await withinLimit(this.latePages.get(pageId) ?? Promise.resolve(), signal);
+    return isAnswered;
+  }
+
+  /** The page shows nothing yet, or no more, as the site has not answered with the next one. */
+  isUnanswered(pageId: string): boolean {
+    return this.documentRequests.get(pageId)?.isHeldBack ?? false;
   }
 
   /** The tabs this page opened since the last call. Each is a page of the same session, with the same checks. */
@@ -1182,7 +1214,7 @@ export class BrowserController {
     if (!page) throw new Error(`Unknown browser page: ${pageId}`);
     const cdp = this.cdpClients.get(pageId);
     if (!cdp) {
-      throw new Error(`Page ${pageId} was read without a browser, so nothing on it can be clicked or typed into. ${this.whyNoBrowser()}`);
+      throw new Error(`Page ${pageId} was read without a browser, so nothing on it can be clicked or typed into. ${this.whyNoBrowser(pageId)}`);
     }
     return { page, cdp };
   }
@@ -1273,7 +1305,7 @@ export class BrowserController {
   }
 
   closePagesForSession(sessionId: string): number {
-    for (const [pageId, page] of this.closedForMemory) if (page.sessionId === sessionId) this.closedForMemory.delete(pageId);
+    for (const [pageId, page] of this.closedPages) if (page.sessionId === sessionId) this.closedPages.delete(pageId);
     this.views.forgetChat(sessionId);
     // What the user has opened for no chat stays open when the chat that has used it goes.
     for (const [pageId, { isOfNone }] of this.usersPages) {
@@ -1286,7 +1318,7 @@ export class BrowserController {
   }
 
   async clear(): Promise<void> {
-    this.closedForMemory.clear();
+    this.closedPages.clear();
     this.views.forgetChats();
     const cleared = clearPagesImpl(this.getHost());
     this.views.clear();

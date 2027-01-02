@@ -20,15 +20,6 @@ function lastProject(worked: Worked): Worked['projects'][number] | undefined {
   return projects.find(({ id }) => id === last) ?? projects[0];
 }
 
-/**
- * The chat to go on with when none is named. An archived one was put away, that of the assistant has a place of its own,
- * and one of an agent is somebody's only when there is nothing else.
- */
-export function lastChat(worked: Worked): Worked['sessions'][number] | undefined {
-  const chats = listedChats(worked).filter(({ archived }) => !archived);
-  return chats.find(({ agent }) => !agent) ?? chats[0];
-}
-
 /** The project for work that is started in this folder: the one it is in already, or a new one. */
 export async function projectToStartIn(client: Pick<GoodVibesClient, 'call' | 'getState'>, folder: string): Promise<StartedIn> {
   const state = client.getState();

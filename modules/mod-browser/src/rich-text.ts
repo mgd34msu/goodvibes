@@ -14,6 +14,19 @@ const LOOK_AGAIN_MS = 50;
 /** The key that a page hears of when text comes from something else than keys, such as an input method. */
 export const NO_KEY = { key: 'Process', windowsVirtualKeyCode: 229 };
 
+/**
+ * `tellKeyUp(el, text)` tells a page that the last key of this text has come up, once the text is in the field. Some pages
+ * look at a code or a card only then, and let their button be used after that.
+ */
+export const KEY_UP_HELPER = `function tellKeyUp(el, text) {
+    const key = text.slice(-1);
+    const isDigit = /^[0-9]$/.test(key);
+    el.dispatchEvent(new KeyboardEvent('keyup', {
+      key: isDigit ? key : ${JSON.stringify(NO_KEY.key)}, code: isDigit ? 'Digit' + key : '', keyCode: isDigit ? key.charCodeAt(0) : ${NO_KEY.windowsVirtualKeyCode},
+      bubbles: true, cancelable: true, composed: true,
+    }));
+  }`;
+
 const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms); });
 
 const valueOf = ({ evalRes }: { readonly evalRes: Record<string, unknown> }): unknown =>

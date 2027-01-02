@@ -403,8 +403,8 @@ describe('Product-Reach Probe, Provider Service, Discovery & Contained Spawn', (
     }
 
     // spawnContainedProcess rejects forbidden system roots (including shared /tmp) & incompatible sandboxPolicy='host' + boundary='required'
-    expect(() => spawnContainedProcess(['true'], { cwd: '/etc' })).toThrow(/system root/i);
-    expect(() => spawnContainedProcess(['true'], { cwd: '/tmp' })).toThrow(/system root/i);
+    expect(() => spawnContainedProcess(['true'], { cwd: '/etc' })).toThrow(/system folder/i);
+    expect(() => spawnContainedProcess(['true'], { cwd: '/tmp' })).toThrow(/system folder/i);
 
     // Real contained subprocess verifies incompatible host+required rejection, dynamic-linker env scrubbing, and graceful exit
     const work = mkdtempSync(join(tmpdir(), 'gv-spawn-c-'));

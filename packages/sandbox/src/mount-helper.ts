@@ -237,7 +237,9 @@ while (1) {
         ($stays, $waits) = (0, 1);
       } else {
         finish_trees() if @trees;
-        say_end($code, $who < 0) if $last_word ne '';
+        # If this ended first, the others would get no answers any more, and say that their calls don't work here.
+        end_others() if $who >= 0;
+        say_end($code) if $last_word ne '';
         # At once, without Perl putting everything in order first.
         syscall($n{exit_group}, $code);
       }
@@ -265,14 +267,14 @@ sub failed {
     : "goodvibes: the sandbox could not be set up: $_[0]: $!\n";
   exit 126;
 }
+sub end_others {
+  kill 'KILL', -1;
+  1 while waitpid(-1, 0) > 0 || $! == 4;
+}
 # The kernel takes longer to take the mounts down than many a command runs. Nobody has to wait for that, only until nothing runs in here
-# any more. So this ends everything else first, and then says so behind all that the command has written, with its exit code.
+# any more. So this says so behind all that the command has written, with its exit code.
 sub say_end {
-  my ($code, $is_alone) = @_;
-  if (!$is_alone) {
-    kill 'KILL', -1;
-    1 while waitpid(-1, 0) > 0 || $! == 4;
-  }
+  my ($code) = @_;
   for my $to (\*STDOUT, \*STDERR) {
     my $text = sprintf '%s%03d', $last_word, $code;
     while ($text ne '') {
@@ -4702,6 +4704,11 @@ for (;;) {
     else if (listener >= 0) for (let i = 0; i < 64 && readChanges(); i += 1);
     if (!stays || who < 0) {
       if (trees.length) finishTrees();
+      // If this ended first, the others would get no answers any more, and say that their calls don't work here.
+      if (who >= 0) {
+        call("kill", -1, 9);
+        while (call("waitpid", -1, status, 0) > 0 || error === 4);
+      }
       call("exit", code);
     }
     if (trees.length) { settleTrees(true); closeOpened(); }

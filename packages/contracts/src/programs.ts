@@ -335,6 +335,8 @@ export interface ProgramCommands {
     /** What to type after the name. */
     readonly argumentHint?: string | undefined;
   }>;
+  /** It shortens its conversation itself, and decides how much stays of it. Otherwise GoodVibes writes the summary. */
+  readonly shortensItself?: boolean | undefined;
 }
 
 /** One line on a program's command for a menu: what to type after its name, and what it does. */

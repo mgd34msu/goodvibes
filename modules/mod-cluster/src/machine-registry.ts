@@ -83,6 +83,8 @@ export interface KnownMachinesPort {
   answering(): readonly string[];
   /** Whether all rows of that linked machine have come since it was linked. */
   isHeard(nodeId: string): boolean;
+  /** Whether that machine is there and refuses this one, as the user has disconnected it there. */
+  isRefusing(nodeId: string): boolean;
 }
 
 export class KnownMachines {
@@ -194,8 +196,14 @@ export class KnownMachines {
     });
   }
 
+  /** Whether that machine is on and can be reached, also over another one. */
   isOn(nodeId: string): boolean {
     return nodeId === this.port.nodeId || this.wayTo(nodeId) !== undefined;
+  }
+
+  /** The same, or it is on and refuses this one, as the user has disconnected it there. */
+  isUp(nodeId: string): boolean {
+    return this.isOn(nodeId) || this.port.isRefusing(nodeId);
   }
 
   /** The same, and nobody has taken over yet what it leads because it says nothing any more. */
@@ -211,16 +219,16 @@ export class KnownMachines {
 
   /** Turns that machine on, and answers when it is there or doesn't come. */
   async wake(nodeId: string, signal?: AbortSignal): Promise<WakeAnswer> {
-    if (this.isOn(nodeId)) return { is: 'on' };
+    if (this.isUp(nodeId)) return { is: 'on' };
     const why = this.whyNoWake(nodeId);
     if (why !== undefined) return { is: 'unreachable', why };
     const { promise: isThere, resolve: come } = Promise.withResolvers<void>();
-    const comeIfOn = (): void => { if (this.isOn(nodeId)) come(); };
+    const comeIfOn = (): void => { if (this.isUp(nodeId)) come(); };
     const stopHearing = this.onMet(comeIfOn);
     const stopWatching = this.onWays(comeIfOn);
     signal?.addEventListener('abort', () => come(), { once: true });
     try {
-      for (let left = COMES_WITHIN_MS; left > 0 && !this.isOn(nodeId) && !signal?.aborted; left -= SIGNAL_EVERY_MS) {
+      for (let left = COMES_WITHIN_MS; left > 0 && !this.isUp(nodeId) && !signal?.aborted; left -= SIGNAL_EVERY_MS) {
         void this.signal(nodeId).catch(() => {});
         for (const other of this.nearTo(nodeId)) void this.call(other, WAKE_CALL, { nodeId }, signal).catch(() => {});
         const { promise: isTime, resolve } = Promise.withResolvers<void>();
@@ -233,7 +241,7 @@ export class KnownMachines {
       stopHearing();
       stopWatching();
     }
-    return { is: this.isOn(nodeId) ? 'on' : 'called' };
+    return { is: this.isUp(nodeId) ? 'on' : 'called' };
   }
 
   /** Why that machine can't be turned on over the network now, and what helps; undefined when it can. */

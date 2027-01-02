@@ -21,6 +21,7 @@ import {
   isInConversation,
   isWaitRow,
   isWrittenByUser,
+  LEAST_CHARS_TO_KEEP,
   MessageMarksSchema,
   NO_LONGER_WAITS,
   noSuchChat,
@@ -145,6 +146,7 @@ import type { PlaceOfComputer } from './remote-computer-client.ts';
 import { canAnswer } from './pending-model-messages.ts';
 import { noteChosenModel } from './pinned-models.ts';
 import { ProjectMoves } from './project-moves.ts';
+import { RunIdSchema } from './run-loans.ts';
 import { refusedByHook, refusedByPlugin } from './hook-refusal.ts';
 import { checkpointOf, checkpointsMadeWith } from './safety-checkpoints.ts';
 import { stopInChat } from './chat-stop.ts';
@@ -486,10 +488,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       acpAgentId: z.string().trim().min(1).max(64).nullable().optional(),
       replace: z.boolean().optional(),
       clear: z.boolean().optional(),
+      forRun: RunIdSchema.optional(),
     }),
     // Neither a running reply nor an external program is stopped: a level counts from the agent's next action, the
     // rest from the next turn (turn-pipeline.ts).
-    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => daemon.runLoans.lend(p.forRun, [
+      ...(p.permissionMode !== undefined || p.autonomyLevel !== undefined ? ['level'] : []),
+      ...(['reasoningEffort', 'systemPrompt'] as const).filter((name) => p[name] !== undefined),
+    ].map((name) => ({ sessionId: p.sessionId, name })), async () => {
       assertSessionScope(p.sessionId);
       const existing = sink.getSession(p.sessionId);
       if (!existing) throw noSuchChat();
@@ -571,7 +577,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
       });
       return { ok: true, previous: previous ?? null, now: engine.getSessionOverrides(p.sessionId) ?? null };
-    }),
+    })),
   });
 
   ctx.registerRpc({
@@ -580,13 +586,15 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     description: 'Update session title, place in the list (pinned, archived), project, driver, model with its options, or worktree',
     inputSchema: z.object({
       sessionId: z.string().min(1),
-      title: z.string().optional(),
+      title: z.string().trim().min(1, 'A chat needs a title, which can\'t be empty').optional(),
       pinned: z.boolean().optional(),
       archived: z.boolean().optional(),
       /** Moves the chat to another project, whose folder it works in from then on. One at work moves when that is done, as `notice` says. */
       projectId: z.string().min(1).optional(),
       driverId: DriverIdSchema.optional(),
       model: z.string().nullable().optional(),
+      /** Gives the chat the model that new chats begin with, in place of `model`. */
+      defaultModel: z.literal(true).optional(),
       /** What changes for the model, by the ids `drivers.models` gives; `null` leaves it to the program. */
       options: z.array(z.object({
         id: z.string().min(1),
@@ -637,7 +645,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const programChanges = nextDriverId !== existing.driverId
         || (nextDriverId === 'acp' && (p.acpAgentId !== undefined || (named.acpAgentId !== undefined && named.acpAgentId !== before.acpAgentId)));
       const nextAgentId = p.acpAgentId ?? named.acpAgentId ?? (programChanges ? undefined : before.acpAgentId);
-      const nextModel = programChanges && (p.model === undefined || (named.acpAgentId !== undefined && !named.model))
+      const nextModel = p.defaultModel || (programChanges && (p.model === undefined || (named.acpAgentId !== undefined && !named.model)))
         ? engine.rememberedModel(nextDriverId, nextAgentId) ?? null
         : p.model !== undefined && p.acpAgentId === undefined && nextDriverId === 'acp' && nextAgentId && !named.acpAgentId
           ? acpModel(nextAgentId, p.model ?? undefined)
@@ -672,7 +680,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       // An outside program is left as it is: the next message starts what the session needs then.
       if (
         !isAnswering
-        && (p.worktreePath !== undefined || p.driverId !== undefined || p.model === null || p.acpAgentId !== undefined)
+        && (p.worktreePath !== undefined || p.driverId !== undefined || nextModel === null || p.acpAgentId !== undefined)
         && activeDriverSessions.get(p.sessionId)?.session.driverId === 'native'
       ) {
         await idleDriverSessions.closeOf(p.sessionId);
@@ -1166,7 +1174,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const session = sink.getSession(p.sessionId);
       if (!session) throw noSuchChat();
       const outside = await outsideProgram(session);
-      return outside ? { program: outside.program, commands: outside.commands ?? [] } : { commands: [] };
+      return outside ? { program: outside.program, commands: outside.commands ?? [], shortensItself: outside.canCompact } : { commands: [] };
     },
   });
 
@@ -1954,12 +1962,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       let strategyUsed = 'manual';
       let focusApplied = false;
       if (nativeDriver && sess.driverId === 'native') {
-        const targetWindow = p.maxChars !== undefined
-          ? Math.max(2_048, Math.floor(p.maxChars / 4))
-          : nativeDriver.contextWindows.resolve(effectiveModel ?? 'default').tokens;
+        const modelWindow = nativeDriver.contextWindows.resolve(effectiveModel ?? 'default').tokens;
         const cm = new CompactionManager({
           sessionId: p.sessionId,
-          contextWindow: targetWindow,
+          ...(p.maxChars === undefined
+            ? { contextWindow: modelWindow }
+            : { contextWindow: Math.floor(Math.max(LEAST_CHARS_TO_KEEP, p.maxChars) / 4), readWindow: modelWindow }),
         });
         for (const edit of resolvedEdits) {
           cm.recordContextEdit(edit);

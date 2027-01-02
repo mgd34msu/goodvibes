@@ -657,6 +657,8 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'rooms.list': 'ui',
   'rooms.postMessage': 'ui',
   'rooms.removeAgent': 'ui',
+  'run.end': 'ui',
+  'run.rejoin': 'ui',
   'schedules.create': 'ui',
   'schedules.delete': 'ui',
   'schedules.due': 'internal',

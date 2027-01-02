@@ -3,6 +3,7 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { RefusedError } from '@goodvibes/contracts/chunked-rpc';
 import { removeTreeSync } from './fs-safety.ts';
 import { assertLeadsWhereAdded } from './project-path-guard.ts';
 import { parseIpv4AnyForm, parseIpv6Hextets } from './ssrf.ts';
@@ -390,7 +391,7 @@ export function resolvePathThroughSymlinks(p: string): string {
 }
 
 /** Canonical set of system root directories forbidden as workspace or PTY roots. */
-export const FORBIDDEN_SYSTEM_ROOTS: ReadonlySet<string> = new Set([
+const FORBIDDEN_SYSTEM_ROOTS: ReadonlySet<string> = new Set([
   '/',
   '/etc',
   '/var',
@@ -426,10 +427,11 @@ export const FORBIDDEN_SYSTEM_ROOTS: ReadonlySet<string> = new Set([
   '/private/var/run',
   '/private/var/log',
   '/private/var/db',
+  '/var/root',
   '/private/var/root',
 ]);
 
-export const FORBIDDEN_SYSTEM_PREFIXES: readonly string[] = [
+const FORBIDDEN_SYSTEM_PREFIXES: readonly string[] = [
   '/etc/',
   '/usr/',
   '/bin/',
@@ -454,6 +456,7 @@ export const FORBIDDEN_SYSTEM_PREFIXES: readonly string[] = [
   '/private/var/run/',
   '/private/var/log/',
   '/private/var/db/',
+  '/var/root/',
   '/private/var/root/',
 ];
 
@@ -462,6 +465,25 @@ const FORBIDDEN_SYSTEM_ROOTS_LOWER: ReadonlySet<string> = new Set(
 );
 
 const FORBIDDEN_SYSTEM_PREFIXES_LOWER: readonly string[] = FORBIDDEN_SYSTEM_PREFIXES.map((p) => p.toLowerCase());
+
+/** The home folders of root on Linux and macOS. */
+const HOMES_OF_ROOT: ReadonlySet<string> = new Set(['/root', '/var/root', '/private/var/root']);
+/** Where the desktop puts drives (`/run/media/<name>/<drive>`) and the folders of network drives. */
+const DRIVE_IN_RUN = /^(?:\/var)?\/run\/(?:media|user\/\d+\/gvfs)\/./i;
+
+/** The home folder of the account that GoodVibes runs as, by its name and where it really is, unless it is a folder of the system itself. */
+function ownHomes(): readonly string[] {
+  const home = process.env['HOME']?.trim() || homedir();
+  return [...new Set([home, resolveRealOrParent(home)])].filter((path) => path.startsWith('/') && (HOMES_OF_ROOT.has(path) || !FORBIDDEN_SYSTEM_ROOTS.has(path)));
+}
+
+/**
+ * Whether something is the person's although it may lie in a folder of the system: a drive, or the own home folder. That one is
+ * `/root` on many servers, and below `/var/lib` for a service with an account of its own.
+ */
+export function isOfPersonInSystem(path: string, caseInsensitive = isCaseInsensitivePlatform()): boolean {
+  return isPlainPath(path) && (DRIVE_IN_RUN.test(path) || ownHomes().some((home) => isPathAtOrInside(path, home, caseInsensitive)));
+}
 
 const WINDOWS_FORBIDDEN_ROOT_RE = /^(?:[a-z]:\/?|[a-z]:\/users|(?:\\\\|\/\/)[?.][\\/].*|(?:\\\\|\/\/)[^\\/]+(?:[\\/][^\\/]+)?[\\/]?)$/i;
 const WINDOWS_FORBIDDEN_SUBTREE_RE = /^[a-z]:\/(?:windows|program files(?: \(x86\))?|programdata|system volume information|recovery|\$recycle\.bin)(?:\/|$)/i;
@@ -640,7 +662,7 @@ export function matchesForbiddenSystemPath(candidate: string, caseInsensitive = 
   const norm = normalizePathForCompare(trimmed, caseInsensitive);
   const roots = caseInsensitive ? FORBIDDEN_SYSTEM_ROOTS_LOWER : FORBIDDEN_SYSTEM_ROOTS;
   const prefixes = caseInsensitive ? FORBIDDEN_SYSTEM_PREFIXES_LOWER : FORBIDDEN_SYSTEM_PREFIXES;
-  return roots.has(norm) || prefixes.some((prefix) => norm.startsWith(prefix));
+  return (roots.has(norm) || prefixes.some((prefix) => norm.startsWith(prefix))) && !isOfPersonInSystem(norm, caseInsensitive);
 }
 
 export function macPathVariants(pathStr: string): string[] {
@@ -874,24 +896,15 @@ export function isGoodVibesDatabaseFile(path: string): boolean {
  * and shared world-writable temp roots (`/tmp`, `/private/tmp`, `/var/tmp`, `/private/var/tmp`, `/dev/shm`)
  * so no sandbox backend can overmount host system or shared temp paths.
  */
-export function assertNotForbiddenSystemCwd(
-  rawPath: string,
-  label = 'working directory',
-  caseInsensitive = isCaseInsensitivePlatform(),
-): string {
+export function assertNotForbiddenSystemCwd(rawPath: string, caseInsensitive = isCaseInsensitivePlatform()): string {
+  const refused = (path: string): RefusedError =>
+    new RefusedError('SYSTEM_FOLDER', `"${path}" is a system folder, and GoodVibes doesn't work in those. Choose a folder of your own.`);
   const trimmed = rawPath.trim();
-  if (isWindowsStylePath(trimmed) && matchesForbiddenSystemPath(trimmed, true)) {
-    throw new Error(`Refused to use system root "${trimmed}" as ${label}`);
-  }
-  const abs = resolve(rawPath);
-  const absNorm = stripTrailingSeparators(abs);
-  const real = resolveRealOrParent(rawPath);
-  const realNorm = stripTrailingSeparators(real);
-  for (const candidate of [absNorm, realNorm]) {
-    if (matchesForbiddenSystemPath(candidate, caseInsensitive)) {
-      throw new Error(`Refused to use system root "${candidate}" as ${label}`);
-    }
-  }
+  if (isWindowsStylePath(trimmed) && matchesForbiddenSystemPath(trimmed, true)) throw refused(trimmed);
+  const absNorm = stripTrailingSeparators(resolve(rawPath));
+  if (matchesForbiddenSystemPath(absNorm, caseInsensitive)) throw refused(absNorm);
+  const realNorm = stripTrailingSeparators(resolveRealOrParent(rawPath));
+  if (matchesForbiddenSystemPath(realNorm, caseInsensitive)) throw refused(realNorm);
   return realNorm;
 }
 
@@ -944,7 +957,7 @@ export function assertSafeWorkspaceDir(rawPath: string, label = 'workspace path'
 export function assertSafeNewWorkspaceDir(rawPath: string, label = 'workspace path'): string {
   const abs = resolve(rawPath);
   const absNorm = stripTrailingSeparators(abs);
-  const realNorm = assertNotForbiddenSystemCwd(rawPath, label);
+  const realNorm = assertNotForbiddenSystemCwd(rawPath);
   assertNotInProductHome(realNorm, realNorm, label);
   if (absNorm !== realNorm) assertNotGoodVibesProductHome(absNorm, label);
   return realNorm;
@@ -1180,8 +1193,14 @@ export function ensurePrivateSafeTmpCwd(prefix: string): string {
   try { chmodSync(fallbackDir, 0o700); } catch { /* verified below */ }
   const verifiedFallback = tryVerifyPrivateSafeTmpDir(fallbackDir);
   if (verifiedFallback === null) {
+    let why = 'A folder there can\'t be closed to other users of this computer.';
+    try {
+      assertSafeWorkspaceDir(fallbackDir);
+    } catch (err) {
+      why = err instanceof Error ? err.message : String(err);
+    }
     try { removeTreeSync(fallbackDir); } catch { /* ignore */ }
-    throw new Error(`Refused private temp cwd "${fallbackDir}": failed ownership/0700 verification`);
+    throw new Error(`GoodVibes can't keep temporary files in "${baseTmp}". ${why}`);
   }
   registerFallbackPrivateTmpCleanup(verifiedFallback);
   privateSafeTmpCwdCache.set(cacheKey, verifiedFallback);
@@ -1386,7 +1405,7 @@ const PROTECTED_COVER_ROOTS_LOWER: ReadonlySet<string> = new Set(
 
 export function isProtectedCoverRoot(candidate: string, caseInsensitive = isCaseInsensitivePlatform()): boolean {
   const norm = normalizePathForCompare(candidate, caseInsensitive);
-  return (caseInsensitive ? PROTECTED_COVER_ROOTS_LOWER : PROTECTED_COVER_ROOTS).has(norm);
+  return (caseInsensitive ? PROTECTED_COVER_ROOTS_LOWER : PROTECTED_COVER_ROOTS).has(norm) && !(HOMES_OF_ROOT.has(norm) && ownHomes().includes(norm));
 }
 
 export function pathEntryLstat(p: string): ReturnType<typeof lstatSync> | null {

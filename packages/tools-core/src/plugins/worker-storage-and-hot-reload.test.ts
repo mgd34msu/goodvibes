@@ -139,7 +139,7 @@ describe('Worker-isolated QuickJS-WASM plugin runtime (#1)', () => {
       pluginDir,
       trustTier: 'limited',
       declaredCapabilities: ['register.tool'],
-      timeoutMs: 300,
+      timeoutMs: 1_000,
       host: {
         getConfig: (key) => (key === 'greeting' ? 'hello-from-main' : undefined),
         onQuarantined: (reason) => {

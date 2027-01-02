@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { askCanAnswer, nameOfProgram, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { askCanAnswer, lastChat, nameOfProgram, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
   firstChars,
@@ -19,11 +19,10 @@ import {
 } from '../cli-headless.ts';
 import { handleAcpCommand } from '../cli-management-commands.ts';
 import { exitCodeForStopReason, HEADLESS_SCHEMA_VERSION, type IntakeBinding } from '../intake-journal.ts';
-import { setForRun } from '../run-overrides.ts';
-import { folderOfSession, inStartFolder, lastChat, projectToStartIn, type StartedIn } from '../session-folder.ts';
+import { folderOfSession, inStartFolder, projectToStartIn, type StartedIn } from '../session-folder.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import type { TypedAhead } from '../tui/key-input-buffer.ts';
-import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
+import { forThisRun, setForThisRun, type DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 import type { TypedLines } from './readline-paste.ts';
 import { askWorkspaceTrust, isFolderRefused, withoutYoloText } from './workspace-trust-question.ts';
@@ -183,12 +182,12 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
       };
     }
     if (isWithoutYolo && setsYolo(ov)) continue;
-    await lifecycle.config.set(activeClient, ov.key, ov.value, () => lifecycle.isStillOnBootstrapHost());
+    await setForThisRun(lifecycle, activeClient, ov.key, ov.value);
   }
 
   // Handle `goodvibes acp` BEFORE project.upsert(cwd) so GUI IDEs launching from `/` don't fail
   if (parsed.command === 'acp') {
-    const exitCode = await handleAcpCommand({ parsed, client: activeClient, stdin: options.stdin, out });
+    const exitCode = await handleAcpCommand({ parsed, client: activeClient, forThisRun: () => forThisRun(lifecycle), stdin: options.stdin, out });
     return { kind: 'exit', exitCode };
   }
 
@@ -231,7 +230,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     if (!parsed.sshTarget) return projectToStartIn(activeClient, cwd);
     const sshWorkspaceDir = join(lifecycle.ephemeralStandaloneDir ?? dataDir, 'ssh-workspace');
     mkdirSync(sshWorkspaceDir, { recursive: true, mode: 0o700 });
-    return activeClient.call<StartedIn>('project.upsert', { name: `ssh:${parsed.sshTarget}`, path: sshWorkspaceDir });
+    return activeClient.call<StartedIn>('project.upsert', { name: `ssh:${parsed.sshTarget}`, path: sshWorkspaceDir, createFolder: true });
   };
   let startedHere: StartedIn | undefined;
   /** The project of this folder, which it becomes only for what begins here: a run that goes on in a chat works in the folder of that one. */
@@ -353,11 +352,13 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
   const activeAutonomyLevel: AutonomyLevel | undefined = isWithoutYolo && parsed.autonomy === 'yolo' ? undefined : parsed.autonomy;
   const activeModeOverride: PermissionMode | undefined = mode ?? (activeAutonomyLevel ? autonomyLevelToPermissionMode(activeAutonomyLevel) : undefined);
   if (mode || activeAutonomyLevel || parsed.effort || parsed.systemPrompt) {
-    lifecycle.overrideSessionToRestore = await setForRun(activeClient, session.id, {
+    await activeClient.call('session.setOverrides', {
+      sessionId: session.id,
       ...(mode ? { permissionMode: mode } : {}),
       ...(activeAutonomyLevel ? { autonomyLevel: activeAutonomyLevel } : {}),
       ...(parsed.effort ? { reasoningEffort: parsed.effort } : {}),
       ...(parsed.systemPrompt ? { systemPrompt: parsed.systemPrompt } : {}),
+      ...forThisRun(lifecycle),
     });
   }
 
@@ -369,39 +370,16 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     if (ranWith !== 'native') {
       warnings.push(`--allowed-tools and --disallowed-tools count for GoodVibes' own agent. ${nameOfProgram(ranWith)}, which this chat runs with, goes by rules of its own.`);
     }
-    const beforeRules = await activeClient.call<{ rules: Array<{ id: string; scope?: string; sessionId?: string }> }>('permissions.rules.list', {});
-    const knownSessionRuleIds = new Set(
-      beforeRules.rules
-        .filter((r) => r.scope === 'session' && r.sessionId === session.id)
-        .map((r) => r.id),
-    );
-    const addTransientRule = async (toolName: string, action: 'allow' | 'deny'): Promise<void> => {
-      const res = await activeClient.call<{
-        rules?: Array<{ id: string; scope?: string; sessionId?: string }>;
-        saved?: { remark?: string };
-      }>('permissions.rules.add', {
-        scope: 'session',
-        sessionId: session.id,
-        toolName,
-        action,
-        isForRun: true,
-      });
-      if (res.saved?.remark && ranWith === 'native') {
-        warnings.push(`${action === 'allow' ? '--allowed-tools' : '--disallowed-tools'} ${toolName}: ${res.saved.remark}`);
-      }
-      for (const r of res.rules ?? []) {
-        if (r.scope === 'session' && r.sessionId === session.id && !knownSessionRuleIds.has(r.id)) {
-          knownSessionRuleIds.add(r.id);
-          lifecycle.transientRuleIds.push(r.id);
-        }
+    const addRule = async (toolName: string, action: 'allow' | 'deny'): Promise<void> => {
+      const { saved } = await activeClient.call<{ readonly saved?: { readonly remark?: string } }>(
+        'permissions.rules.add', { scope: 'session', sessionId: session.id, toolName, action, ...forThisRun(lifecycle) },
+      );
+      if (saved?.remark && ranWith === 'native') {
+        warnings.push(`${action === 'allow' ? '--allowed-tools' : '--disallowed-tools'} ${toolName}: ${saved.remark}`);
       }
     };
-    for (const toolName of parsed.allowedTools ?? []) {
-      await addTransientRule(toolName, 'allow');
-    }
-    for (const toolName of parsed.disallowedTools ?? []) {
-      await addTransientRule(toolName, 'deny');
-    }
+    for (const toolName of parsed.allowedTools ?? []) await addRule(toolName, 'allow');
+    for (const toolName of parsed.disallowedTools ?? []) await addRule(toolName, 'deny');
   }
 
   if (parsed.command === 'run') {

@@ -69,10 +69,8 @@ describe('shortcut-registry & terminal passthrough', () => {
             ...chord,
             defaultPrevented: false,
             signedOut: false,
-            modalOpen: false,
             target,
             activeElement: target,
-            doc: null,
           }),
         ).toBe('ignore');
       }
@@ -101,10 +99,8 @@ describe('shortcut-registry & terminal passthrough', () => {
     const base = {
       defaultPrevented: false,
       signedOut: false,
-      modalOpen: false,
       target: bodyTarget,
       activeElement: bodyTarget,
-      doc: null,
     };
 
     expect(evaluateAppGlobalShortcut({ ...base, key: 'k', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false })).toBe('palette');

@@ -62,7 +62,7 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
           '  --schema <json|file>           The JSON schema the answer has to fit',
           '  --timeout <time>               End after this time, such as 30s or 5m',
           '  --max-turns <number>           End after this many steps',
-          '  --max-budget-usd <amount>      End when it has cost this much',
+          '  --max-budget-usd <amount>      End when it has cost this much. You are told if the price of the model is not known',
           '  -c, --config <key=value>       Another setting for this chat alone',
           '  --standalone                   Apart from everything else: nothing is taken along, nothing is kept',
           '',

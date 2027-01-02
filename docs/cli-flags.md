@@ -64,15 +64,15 @@ GoodVibes v4.7.1 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 
 | Flag | Description |
 | --- | --- |
-| `--output`, `-o <text\|json\|stream-json>` | Output format (`json` and `stream-json` include `schemaVersion: 1` and `stopReason`). `json` also has `steps`, each thing the agent and the agents it started did, with its `status` (`done`, `failed`, `refused`, `cancelled` or `unfinished`) and, where it changed something, its `files` with the number of lines `added` and `removed`, and `changedFiles` with all of them. When the model's answer breaks off and begins anew, `text` has the whole new one below what came of the first, and the error output says so; `json` has only the new one, and in `stream-json` it follows another `turn.started` |
+| `--output`, `-o <text\|json\|stream-json>` | Output format (`json` and `stream-json` include `schemaVersion: 1` and `stopReason`). `json` also has `steps`, each thing the agent and the agents it started did, with its `status` (`done`, `failed`, `refused`, `cancelled` or `unfinished`) and, where it changed something, its `files` with the number of lines `added` and `removed`, and `changedFiles` with all of them. Both have `warnings` when something you asked for with a flag can't be kept to in full. When the model's answer breaks off and begins anew, `text` has the whole new one below what came of the first, and the error output says so; `json` has only the new one, and in `stream-json` it follows another `turn.started` |
 | `--json` | Shorthand for `--output json` |
 | `--omit-accumulated` | Omit accumulated text field from `stream-json` delta frames (`goodvibes run` only) |
 | `-p`, `--prompt <text>` / `--print` | Run headless with the given prompt (cannot be combined with a positional prompt or `--prompt-file`) |
 | `--prompt-file <path\|->` | Read prompt text from a file or `-` (stdin) (`goodvibes run` only) |
-| `--schema <json\|file>` | Enforce structured JSON output schema in headless mode (`goodvibes run` only) |
+| `--schema <json\|file>` | The JSON schema the answer has to fit (`goodvibes run` only). The model is given it, and the answer is checked against all of it. One that doesn't fit ends the run with `schema_error` and exit `1`, and `error` names the field that is wrong. What in the schema can't be checked, such as an address outside it, is named at the start and in `warnings` |
 | `--timeout <duration>` | Turn or wait deadline (`500ms`, `30s`, `2m`, `1h`; bare number = seconds; exit `124` on expiry) |
 | `--max-turns <number>` | End after this many steps (`goodvibes run` only) |
-| `--max-budget-usd <num>` | Maximum spend budget for headless run (exit `3` if exceeded; `goodvibes run` only) |
+| `--max-budget-usd <num>` | Maximum spend budget for headless run (exit `3` if exceeded; `goodvibes run` only). It can only count a model whose price is known. For any other, such as one on a server of your own, the run says so on the error output and in `warnings`, and [you can enter a price](providers-and-models.md#usage-history) |
 | `--system-prompt <text>` | Transient per-session system prompt override (never mutates global daemon settings) |
 | `-c`, `--config <key=value>` | Apply transient configuration override for the invocation (JSON-parsed when valid) |
 

@@ -83,6 +83,7 @@ import { acpAgentLines, shownAcpAgents, type AcpAgentsAnswer } from './module-li
 import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import { loadPrograms } from './program-models.ts';
 import { inStartFolder, projectToStartIn } from './session-folder.ts';
+import { storedSettingLine, type StoredSetting } from './stored-setting-line.ts';
 import { confirmDestructiveCliAction, deleteStoredKey, storeKeyCommand } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { whyNoSuchName } from './tui/settings-toggles.ts';
@@ -910,10 +911,10 @@ export async function handleDaemonManagementCommand(input: {
       try { val = JSON.parse(parsed.subArgs[2]); } catch { /* plain string */ }
       const problem = await whyNoSuchName(client, parsed.subArgs[1], val || null, dataDir);
       if (problem) throw new Error(problem);
-      await client.call('settings.set', { key: parsed.subArgs[1], value: val });
+      const stored = await client.call<StoredSetting>('settings.set', { key: parsed.subArgs[1], value: val });
       out(parsed.output === 'json'
-        ? `${JSON.stringify({ ok: true, key: parsed.subArgs[1] })}\n`
-        : `${sanitizeDisplayText(parsed.subArgs[1])} is changed.\n`);
+        ? `${JSON.stringify({ ok: true, key: parsed.subArgs[1], ...(stored.note === undefined ? {} : { value: stored.value, note: stored.note }) })}\n`
+        : `${sanitizeDisplayText(storedSettingLine(parsed.subArgs[1], stored))}\n`);
       return 0;
     }
     if (parsed.subArgs[0] === 'get' && parsed.subArgs[1]) {

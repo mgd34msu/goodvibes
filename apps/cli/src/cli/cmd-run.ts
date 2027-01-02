@@ -182,7 +182,8 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
       };
     }
     if (isWithoutYolo && setsYolo(ov)) continue;
-    await setForThisRun(lifecycle, activeClient, ov.key, ov.value);
+    const note = await setForThisRun(lifecycle, activeClient, ov.key, ov.value);
+    if (note !== undefined) errOut(`${sanitizeDisplayText(note)}\n`);
   }
 
   // Handle `goodvibes acp` BEFORE project.upsert(cwd) so GUI IDEs launching from `/` don't fail

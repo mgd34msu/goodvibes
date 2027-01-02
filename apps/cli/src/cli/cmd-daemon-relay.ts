@@ -14,6 +14,7 @@ import {
 import { createSwitchableGoodVibesClient } from '../cli-hosts.ts';
 import { beginTheEnd, CommandClient } from '../command-client.ts';
 import { removePassingFolder } from '../ephemeral-services.ts';
+import { storedSettingLine, type StoredSetting } from '../stored-setting-line.ts';
 import { stripAllAnsi } from '../tui/ansi-sanitize.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 
@@ -50,10 +51,11 @@ export function forThisRun(lifecycle: DaemonSessionLifecycleState): { readonly f
   return { forRun: lifecycle.runId };
 }
 
-/** Another setting for this run alone. */
-export async function setForThisRun(lifecycle: DaemonSessionLifecycleState, client: GoodVibesClient, key: string, value: unknown): Promise<void> {
-  const answer = await client.call<{ readonly isOfConnection?: boolean } | null>('settings.set', { key, value, ...forThisRun(lifecycle) });
+/** Another setting for this run alone. Gives the line to say when another value counts than this one. */
+export async function setForThisRun(lifecycle: DaemonSessionLifecycleState, client: GoodVibesClient, key: string, value: unknown): Promise<string | undefined> {
+  const answer = await client.call<(StoredSetting & { readonly isOfConnection?: boolean }) | null>('settings.set', { key, value, ...forThisRun(lifecycle) });
   if (answer?.isOfConnection) lifecycle.settingsOfConnection.set(key, value);
+  return answer?.note === undefined ? undefined : storedSettingLine(key, answer);
 }
 
 /** When the service was out of reach for a while, it has taken back what was set for this run. It gives that again. */

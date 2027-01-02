@@ -91,6 +91,10 @@ import { ALLOWED_ORIGINS_SETTING, originOf, parseTunnelHostname, TUNNEL_HOSTNAME
 import { LINK_LEVEL_SETTING_PREFIX } from './share-link-level.ts';
 import { assertProjectFolder, discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './folder-project-lookup.ts';
 
+/** The level that counts now, with the reason when it isn't the one that was asked for. */
+const storedLevel = (asked: string, value: string): { readonly ok: true; readonly value: string; readonly note?: string } =>
+  ({ ok: true, value, ...(value === asked ? {} : { note: 'The rules of your organization don\'t allow more.' }) });
+
 const ADMIN_ONLY_SETTING_PREFIXES = [
   'owner.',
   'cloudflare.',
@@ -1226,7 +1230,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         notifySettingChanged('permissions.mode', clampedMode);
         syncClusterSetting(p.key, clampedLevel);
         syncClusterSetting('permissions.mode', clampedMode);
-        return { ok: true };
+        return storedLevel(parsed, clampedLevel);
       }
       if (p.key === 'permissions.mode') {
         const parsed = PermissionModeSchema.safeParse(p.value);
@@ -1240,7 +1244,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         notifySettingChanged('autonomy.level', clampedAutonomy);
         syncClusterSetting(p.key, clampedMode);
         syncClusterSetting('autonomy.level', clampedAutonomy);
-        return { ok: true };
+        return storedLevel(parsed.data, clampedMode);
       }
       if (p.key === 'drivers.default') {
         const parsed = DriverIdSchema.safeParse(p.value);

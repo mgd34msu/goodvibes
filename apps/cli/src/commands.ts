@@ -157,6 +157,7 @@ import { effortItems, setSessionEffort } from './program-models.ts';
 import { saveHostHere } from './saved-hosts.ts';
 import { sendMessage, type MessageHooks, type OutgoingMessage } from './send-message.ts';
 import { inStartFolder, isOnThisComputer } from './session-folder.ts';
+import { storedSettingLine, type StoredSetting } from './stored-setting-line.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { wholeTurn, type TakenBackMessage, type TakenBackMessages } from './undone-messages.ts';
 import { sanitizeDisplayText, stripAllAnsi, stripLongText } from './tui/ansi-sanitize.ts';
@@ -1806,8 +1807,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             return;
           }
           const problem = await whyNoSuchName(ctx.client, args[1], val || null, ctx.dataDir);
-          if (!problem) await ctx.client.call('settings.set', { key: args[1], value: val });
-          ctx.write(`${sanitizeDisplayText(problem ?? `${args[1]} is changed.`)}\n`);
+          ctx.write(`${sanitizeDisplayText(problem ?? storedSettingLine(args[1], await ctx.client.call<StoredSetting>('settings.set', { key: args[1], value: val })))}\n`);
           return;
         }
         if (!args[0] && ctx.openWorkspaceModal) {

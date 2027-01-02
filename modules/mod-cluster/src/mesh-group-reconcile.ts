@@ -513,7 +513,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
   }
 
   /** What one machine has told goes on to the others, as they may not be linked with that one. */
-  private passOnAuthority(from: string): void {
+  private passOnAuthority(from: string | undefined): void {
     for (const nodeId of this.transport?.connectedPeerIds?.() ?? []) {
       if (nodeId === from) continue;
       try {
@@ -847,6 +847,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     let stagedMaterial: PersistedGroupMaterial = { ...this.material };
     let materialChanged = false;
     const groupEntry = res.doc.entries[authorityEntryKey('group', stagedMaterial.groupId)];
+    const groupBefore = this.authority.entries[authorityEntryKey('group', stagedMaterial.groupId)];
     if (groupEntry && !isEffectivelyRevoked(res.doc, 'group', stagedMaterial.groupId)) {
       const syncedName =
         typeof groupEntry.state.name === 'string' && groupEntry.state.name.trim().length > 0
@@ -1342,7 +1343,13 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       }
 
       // A rotation forced here has told all of them already.
-      if (authorityChanged && !forcedRotationDelta) this.passOnAuthority(delta.senderNodeId);
+      if (authorityChanged && !forcedRotationDelta) {
+        // Two changes of the group that were made apart are one now, and the sender may be a version that can't do that itself.
+        const toldOfGroup = delta.entries.find((entry) => entry.kind === 'group' && entry.id === groupEntry?.id);
+        const isMerged = toldOfGroup !== undefined && groupEntry !== undefined
+          && groupEntry.revision > Math.max(toldOfGroup.revision, groupBefore?.revision ?? 0);
+        this.passOnAuthority(isMerged ? undefined : delta.senderNodeId);
+      }
 
       // If this delta upgraded or replaced our active symmetric key epoch, re-send our config
       // snapshot under the new epoch to any peer that previously received a stale-epoch snapshot

@@ -810,19 +810,12 @@ export function createDefaultOptInCatalog(deps: {
     // Intelligence, Browser & Automation
     entry('mod-memory', async () => {
       const modMem = await import('@goodvibes/mod-memory');
-      if (deps.optInRuntimes) {
-        deps.optInRuntimes.memory = {
-          exportReplicableMemories: modMem.exportReplicableMemories,
-          ingestReplicatedMemory: modMem.ingestReplicatedMemory,
-          ingestReplicatedTombstone: modMem.ingestReplicatedTombstone,
+      if (deps.optInRuntimes && !deps.optInRuntimes.knowledge) {
+        const modKnow = await import('@goodvibes/mod-knowledge');
+        deps.optInRuntimes.knowledge = {
+          TurnInjectionHistory: modKnow.TurnInjectionHistory,
+          buildTurnKnowledgeInjection: modKnow.buildTurnKnowledgeInjection,
         };
-        if (!deps.optInRuntimes.knowledge) {
-          const modKnow = await import('@goodvibes/mod-knowledge');
-          deps.optInRuntimes.knowledge = {
-            TurnInjectionHistory: modKnow.TurnInjectionHistory,
-            buildTurnKnowledgeInjection: modKnow.buildTurnKnowledgeInjection,
-          };
-        }
       }
       return modMem.createMemoryModule(deps.db, {
         judgmentPort: deps.judgmentPort,
@@ -1680,7 +1673,6 @@ export function createDefaultOptInCatalog(deps: {
           ClusterJobLeaseManager: modCluster.ClusterJobLeaseManager,
           computeEffectiveSessionPermissionMode: modCluster.computeEffectiveSessionPermissionMode,
           getWorkerAuthToken: modCluster.getWorkerAuthToken,
-          MemoryReplicationBridge: modCluster.MemoryReplicationBridge,
           sendMeshExecutionFrame: modCluster.sendMeshExecutionFrame,
           SessionReplicationManager: modCluster.SessionReplicationManager,
           settingsInParts: modCluster.settingsInParts,

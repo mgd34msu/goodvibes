@@ -33,21 +33,6 @@ import {
   MemoryUsageTracker,
   formatConsolidationReceipt,
 } from './scheduler.ts';
-import {
-  exportReplicableMemories as exportReplicableMemoriesFromDb,
-  ingestReplicatedMemory as ingestReplicatedMemoryIntoDb,
-  ingestReplicatedTombstone as ingestReplicatedTombstoneIntoDb,
-  nextMemoryLamportRev,
-  recordMemoryTombstone,
-  type ExportReplicableMemoriesOptions,
-  type IngestReplicatedMemoryOptions,
-  type MemoryReplicationExportBatch,
-  type MemoryReplicationIngestResult,
-  type ReplicatedMemoryEntry,
-  type ReplicatedMemoryTombstone,
-} from './replication.ts';
-
-export * from './replication.ts';
 
 export type MemoryClass = 'preference' | 'fact' | 'procedure' | 'project' | 'decision' | 'constraint' | 'incident';
 export type MemoryReviewState = 'fresh' | 'reviewed' | 'stale' | 'contradicted';
@@ -74,8 +59,6 @@ export interface MemoryRecord {
   readonly lastInjectedAt?: number | undefined;
   readonly lastReferencedAt?: number | undefined;
   readonly revision: string;
-  readonly originNodeId?: string | undefined;
-  readonly lamportRev?: number | undefined;
   readonly updatedAt: number;
   /** Why the user may want to look at it. Missing once they did, and for what nobody needs to look at. */
   readonly toReview?: string | undefined;
@@ -154,8 +137,6 @@ interface RawMemoryRow {
   last_injected_at: number | null;
   last_referenced_at: number | null;
   revision: string;
-  origin_node_id?: string | null;
-  lamport_rev?: number | null;
   updated_at: number;
 }
 
@@ -286,8 +267,6 @@ function rowToMemoryRecord(r: RawMemoryRow): MemoryRecord {
     ...(r.last_injected_at !== null && r.last_injected_at !== undefined ? { lastInjectedAt: r.last_injected_at } : {}),
     ...(r.last_referenced_at !== null && r.last_referenced_at !== undefined ? { lastReferencedAt: r.last_referenced_at } : {}),
     revision: r.revision || computeContentRevision(r.title, r.content, tags),
-    ...(r.origin_node_id ? { originNodeId: r.origin_node_id } : {}),
-    ...(typeof r.lamport_rev === 'number' && Number.isFinite(r.lamport_rev) ? { lamportRev: r.lamport_rev } : {}),
   };
 }
 
@@ -460,7 +439,6 @@ function extractBoundedSearchTerms(query: string): string[] {
 
 export class MemoryStore {
   private readonly vectors: EntryVectors;
-  private readonly nodeId: string;
   private readonly writeLarge: (write: () => void) => void;
   /** Called when a memory comes, changes or goes, or when something was looked through or decided. Not when one is used. */
   onListChanged: (() => void) | undefined;
@@ -474,7 +452,6 @@ export class MemoryStore {
     private readonly db: Database,
     options?: {
       readonly embeddingProvider?: EmbeddingProvider | undefined;
-      readonly nodeId?: string | undefined;
       /** Does one large write, so that nothing else waits for the disk because of it. */
       readonly writeLarge?: ((write: () => void) => void) | undefined;
       /** Does many writes, one small piece of `writes` after the other. */
@@ -483,7 +460,6 @@ export class MemoryStore {
       readonly readApart?: ReadApart | undefined;
     },
   ) {
-    this.nodeId = options?.nodeId?.trim() || 'local';
     this.reads = new TableReads(db, 'mod_memories', options?.readApart);
     this.writeLarge = options?.writeLarge ?? ((write) => write());
     runSchemaMigrations(this.db, 'mod-memory', MOD_MEMORY_MIGRATIONS, {
@@ -593,15 +569,14 @@ export class MemoryStore {
     const writtenBy = input.writtenBy?.trim();
     const revision = computeContentRevision(title, content, tags);
     const updatedAt = Date.now();
-    const lamportRev = scope === 'session' ? 0 : nextMemoryLamportRev(this.db);
 
     const write = (): void => void this.db.query(`
       INSERT INTO mod_memories (
         id, scope, scope_id, title, content, tags_json,
         cls, confidence, review_state, stale_reason, provenance_json, written_by,
-        valid_from, valid_until, revision, origin_node_id, lamport_rev, updated_at
+        valid_from, valid_until, revision, updated_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         scope = excluded.scope,
         scope_id = excluded.scope_id,
@@ -617,8 +592,6 @@ export class MemoryStore {
         valid_from = excluded.valid_from,
         valid_until = excluded.valid_until,
         revision = excluded.revision,
-        origin_node_id = excluded.origin_node_id,
-        lamport_rev = excluded.lamport_rev,
         updated_at = excluded.updated_at
     `).run(
       id,
@@ -636,15 +609,10 @@ export class MemoryStore {
       validFrom,
       validUntil,
       revision,
-      this.nodeId,
-      lamportRev,
       updatedAt,
     );
     if (content.length > LARGE_WRITE_CHARS) this.writeLarge(write);
     else write();
-    if (scope !== 'session') {
-      this.db.query('DELETE FROM mod_memory_tombstones WHERE memory_id = ?').run(id);
-    }
     this.onListChanged?.();
 
     const record = this.get(id)!;
@@ -1033,14 +1001,10 @@ export class MemoryStore {
     `).run();
   }
 
-  /** Deletes a memory with its vectors. What is left is a mark, so that a copy on another machine doesn't bring it back. */
+  /** Deletes a memory with its vectors. */
   private remove(id: string): boolean {
     this.vectors.forget(id);
-    const existing = this.db.query<{ scope: string }, [string]>('SELECT scope FROM mod_memories WHERE id = ?').get(id);
-    if (!existing) return false;
-    this.db.query('DELETE FROM mod_memories WHERE id = ?').run(id);
-    if (existing.scope !== 'session') recordMemoryTombstone(this.db, id, this.nodeId);
-    return true;
+    return this.db.query('DELETE FROM mod_memories WHERE id = ?').run(id).changes > 0;
   }
 
   delete(id: string): boolean {
@@ -1055,37 +1019,6 @@ export class MemoryStore {
     const deleted = tx();
     if (deleted) this.onListChanged?.();
     return deleted;
-  }
-
-  exportReplicableMemories(
-    sinceLamportRev = 0,
-    options?: ExportReplicableMemoriesOptions,
-  ): MemoryReplicationExportBatch {
-    return exportReplicableMemoriesFromDb(this.db, sinceLamportRev, {
-      defaultOriginNodeId: this.nodeId,
-      ...options,
-    });
-  }
-
-  async ingestReplicatedMemory(
-    entry: ReplicatedMemoryEntry,
-    options?: IngestReplicatedMemoryOptions & { readonly reembed?: boolean | undefined },
-  ): Promise<MemoryReplicationIngestResult> {
-    const res = ingestReplicatedMemoryIntoDb(this.db, entry, options);
-    if (res.applied) this.onListChanged?.();
-    if (res.applied && res.needsReembed && options?.reembed !== false) {
-      const rec = this.get(res.memoryId);
-      if (rec) {
-        await this.indexRecords([rec]).catch(() => {});
-      }
-    }
-    return res;
-  }
-
-  ingestReplicatedTombstone(tombstone: ReplicatedMemoryTombstone, options?: { readonly authenticatedSenderId?: string | undefined }): MemoryReplicationIngestResult {
-    const res = ingestReplicatedTombstoneIntoDb(this.db, tombstone, options);
-    if (res.applied) this.onListChanged?.();
-    return res;
   }
 
   recordInjected(ids: readonly string[], now = Date.now()): void {
@@ -1840,7 +1773,6 @@ export function createMemoryModule(
       storageNs?.registerOwnedTables([
         'mod_memories', 'mod_memory_consolidation_runs', 'mod_memory_consolidation_proposals',
         'mod_memory_vectors', 'mod_memory_meta', 'mod_memories_fts', 'mod_memory_vec0',
-        'mod_memory_tombstones',
       ]);
       disposed = false;
       generation += 1;

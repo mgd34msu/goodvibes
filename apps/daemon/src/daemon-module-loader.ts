@@ -864,7 +864,6 @@ export function populateOptInCatalog(deps: {
     },
     onMemoryReady: (h) => {
       live.memoryHandle = h;
-      daemonCtx.clusterBridges?.onMemoryReady(h);
       if (h) ensurePersistentTurnInjectionHistory();
     },
     onKnowledgeReady: (st) => {

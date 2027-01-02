@@ -25,12 +25,9 @@ import type {
   ClusterService,
   JobClaimFrame,
   JobLeaseRecord,
-  MemoryReplicationBridge,
-  ReplicableMemoryStorePort,
   SessionReplicaSnapshot,
   SessionReplicationManager,
 } from '@goodvibes/mod-cluster';
-import type { MemoryModuleHandle } from '@goodvibes/mod-memory';
 import type { PowerManager } from '@goodvibes/mod-power';
 import type {
   WorkflowEngine,
@@ -39,7 +36,6 @@ import type {
   WorkflowStepRunContext,
 } from '@goodvibes/mod-workflows';
 import { redactKnownValues } from '@goodvibes/redaction';
-import { buildDefaultExportRedactionContext } from './auth-principals.ts';
 import {
   CHAT_CALL, ChatsElsewhere, FILE_CALL, isSameProgram, programOf, toAgent, type MoreWork, type WorkElsewhere, type WorksWith,
 } from './remote-agent-chats.ts';
@@ -83,10 +79,7 @@ export interface RunOnLeader {
 
 export interface DaemonClusterBridges {
   readonly getJobLeaseManager: () => ClusterJobLeaseManager | null;
-  readonly getMemoryReplicationBridge: () => MemoryReplicationBridge | null;
-  readonly getSessionReplicationManager: () => SessionReplicationManager | null;
   readonly onClusterReady: (svc: ClusterService | null) => void;
-  readonly onMemoryReady: (handle: MemoryModuleHandle | null) => void;
   readonly onWorkflowsReady: (engine: WorkflowEngine | null) => void;
   readonly onPowerReady: (mgr: PowerManager | null) => void;
   readonly syncLocalPowerState: (overrideState?: ClusterNodePowerState) => void;
@@ -141,11 +134,6 @@ export interface DaemonClusterBridges {
   /** Settles which machine answers a chat or a mail account that several have set up. */
   readonly messages: SharedMessages;
   readonly createWorkflowRemoteStepExecutor: () => WorkflowRemoteStepExecutor<WorkflowStepDef, WorkflowStepRunContext>;
-  readonly publishMemoryDelta: () => {
-    readonly sent: boolean;
-    readonly exportedEntries: number;
-    readonly exportedTombstones: number;
-  };
   readonly dispose: () => void;
 }
 
@@ -239,7 +227,7 @@ export type ClusterBridgeDaemonPort = Pick<
 > & {
   readonly agentModels: Pick<DaemonContext['agentModels'], 'forAgent'>;
   readonly tools: Pick<DaemonContext['tools'], 'answerForModel'>;
-  readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ownerProfileStore' | 'ciWatchService'> & Partial<Pick<DaemonContext['live'], 'activePaymentsHandle' | 'assistant' | 'assistantHandoff' | 'assistantWork'>>;
+  readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ciWatchService'> & Partial<Pick<DaemonContext['live'], 'activePaymentsHandle' | 'assistant' | 'assistantHandoff' | 'assistantWork'>>;
   readonly dataDir: string;
   readonly programActivities: Pick<DaemonContext['programActivities'], 'showElsewhere'>;
   readonly pausedFleetSessions: ReadonlySet<string>;
@@ -266,7 +254,6 @@ export function isClusterNodeAwake(node: ClusterNodeRecord): boolean {
 
 export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonPort): DaemonClusterBridges {
   let clusterService: ClusterService | null = null;
-  let memoryHandle: MemoryModuleHandle | null = null;
   let workflowsEngine: WorkflowEngine | null = null;
   let isWorkflowsEnding = false;
   let powerManager: PowerManager | null = null;
@@ -280,7 +267,6 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
   let ciFailures: CiFailures | null = null;
   const messages = new SharedMessages(getDaemon);
   const chats = new ChatsElsewhere(getDaemon);
-  let memoryBridge: MemoryReplicationBridge | null = null;
   let sessionReplication: SessionReplicationManager | null = null;
 
   const detachFns: Array<() => void> = [];
@@ -331,48 +317,6 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     } catch {
       // Non-fatal if local node is not registered in coordinator table yet
     }
-  };
-
-  const rebindMemoryBridge = (): void => {
-    memoryBridge = null;
-    if (!clusterService || !memoryHandle) return;
-    const daemon = getDaemon();
-    const clusterRt = daemon.live.optInRuntimes.cluster;
-    const memoryRt = daemon.live.optInRuntimes.memory;
-    if (!clusterRt || !memoryRt) return;
-    const localNodeId = clusterService.group.nodeId;
-    const storePort: ReplicableMemoryStorePort = {
-      exportReplicableMemories: (sinceLamportRev, opts) =>
-        memoryRt.exportReplicableMemories(daemon.sink.db, sinceLamportRev, {
-          scopes: opts?.scopes ?? ['global', 'project'],
-          defaultOriginNodeId: localNodeId,
-          redactionContext: buildDefaultExportRedactionContext({
-            profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
-          }),
-        }),
-      ingestReplicatedMemory: (entry) => memoryRt.ingestReplicatedMemory(daemon.sink.db, entry),
-      ingestReplicatedTombstone: (tombstone) =>
-        memoryRt.ingestReplicatedTombstone(daemon.sink.db, tombstone),
-    };
-    const service = clusterService;
-    memoryBridge = new clusterRt.MemoryReplicationBridge({
-      store: storePort,
-      localNodeId,
-      allowedScopes: ['global', 'project'],
-      nowFn: daemon.clockNow,
-      elapsedFn: () => service.group.clock.elapsed(),
-      send: (frame, targetPeer) => {
-        for (const peerId of targetPeer === '*' ? service.getMeshStatus().connectedPeers : [targetPeer]) {
-          try {
-            jobLeaseManager?.sendBeside(service.group, frame, peerId);
-          } catch {
-            // It runs an earlier version, which takes none that is that long. The other machines get it.
-          }
-        }
-      },
-    });
-    const unsubMem = memoryBridge.attachToGroup(service.group);
-    detachFns.push(unsubMem);
   };
 
   const ingestJobClaimChunk = (senderId: string, rawPayload: unknown): JobClaimFrame | null => {
@@ -444,7 +388,6 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     clusterService = svc;
     jobLeaseManager = null;
     sessionReplication = null;
-    memoryBridge = null;
     if (!svc) return;
 
     const daemon = getDaemon();
@@ -549,10 +492,6 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     };
     detachFns.push(sessionReplication.attachToGroup(svc.group, takeReadTexts));
     leases.onLongFrame = (senderId, frame) => {
-      if (frame.kind === 'memory.delta') {
-        memoryBridge?.receive(senderId, frame);
-        return;
-      }
       if (frame.kind !== 'session.delta') {
         takeClaim(senderId, frame);
         return;
@@ -581,17 +520,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
 
     elsewhere.restore();
     chats.connect({ svc, begin: goOnThere });
-    rebindMemoryBridge();
     syncLocalPowerState();
-  };
-
-  const onMemoryReady = (handle: MemoryModuleHandle | null): void => {
-    memoryHandle = handle;
-    if (clusterService && handle) {
-      rebindMemoryBridge();
-    } else {
-      memoryBridge = null;
-    }
   };
 
   const onWorkflowsReady = (engine: WorkflowEngine | null): void => {
@@ -1370,35 +1299,18 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     },
   });
 
-  const publishMemoryDelta: DaemonClusterBridges['publishMemoryDelta'] = () => {
-    if (!clusterService || !memoryBridge) {
-      return { sent: false, exportedEntries: 0, exportedTombstones: 0 };
-    }
-    const res = memoryBridge.publishDelta(clusterService.group);
-    return {
-      sent: res.sent,
-      exportedEntries: res.exportedEntries,
-      exportedTombstones: res.exportedTombstones,
-    };
-  };
-
   const dispose = (): void => {
     clearDetachFns();
     clusterService = null;
-    memoryHandle = null;
     workflowsEngine = null;
     powerManager = null;
     jobLeaseManager = null;
-    memoryBridge = null;
     sessionReplication = null;
   };
 
   return {
     getJobLeaseManager: () => jobLeaseManager,
-    getMemoryReplicationBridge: () => memoryBridge,
-    getSessionReplicationManager: () => sessionReplication,
     onClusterReady,
-    onMemoryReady,
     onWorkflowsReady,
     onPowerReady,
     syncLocalPowerState,
@@ -1446,7 +1358,6 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     messages,
     branchWatchedElsewhere: (sessionId) => jobs?.here.branchOf(sessionId),
     createWorkflowRemoteStepExecutor,
-    publishMemoryDelta,
     dispose,
   };
 }

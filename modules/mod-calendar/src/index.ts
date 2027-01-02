@@ -3475,7 +3475,9 @@ export class CalendarStore {
    * Change an event that is kept here: one event, one date of a series (by the id of that date), or a whole series, whose
    * start and end are those of its first date. What `changes` leaves out stays as it is; an empty text removes it.
    */
-  changeEvent(id: string, changes: EventChanges): { readonly before: CalendarEventRecord; readonly after: CalendarEventRecord } {
+  changeEvent(
+    id: string, changes: EventChanges, ownDate?: ChangedDate,
+  ): { readonly before: CalendarEventRecord; readonly after: CalendarEventRecord } {
     const found = this.locate(id);
     if (!found) throw new CalendarChangeError('This event is no longer in the calendar.', `The id was "${id}". List the calendar again for its present id.`);
     const { stored, dateMs } = found;
@@ -3521,7 +3523,7 @@ export class CalendarStore {
       return { before, after: this.upsert({ ...date, id: `${stored.id}@${dateMs}`, recurrenceId: new Date(dateMs).toISOString() }) };
     }
     if (!CalendarStore.isSeries(stored)) return { before, after: this.upsert(next) };
-    return { before, after: this.changeSeries(stored, next) };
+    return { before, after: this.changeSeries(stored, next, ownDate) };
   }
 
   /**
@@ -3535,27 +3537,44 @@ export class CalendarStore {
     if (!series || !CalendarStore.isSeries(series)) return this.changeEvent(id, changes).after;
     const firstMs = Date.parse(series.startIso);
     if (scope !== 'series') return this.changeEvent(found.stored.recurrenceId ? id : `${series.id}#${found.dateMs ?? firstMs}`, changes).after;
+    const shown = found.stored;
+    const ownDate = shown.recurrenceId ? { id: shown.id, changes } : undefined;
     const { start, end } = changes;
-    if (!start || !end) return this.changeEvent(series.id, changes).after;
+    if (!start || !end) return this.changeEvent(series.id, changes, ownDate).after;
 
-    const shownMs = found.dateMs ?? Date.parse(found.stored.startIso);
+    const wasDate = shown.allDay ?? false;
+    const isNewKind = start.isDate !== wasDate;
+    // A date that was changed alone can last all day when its series doesn't, and the other way round. That alone changes nothing for the series.
+    const isDate = isNewKind ? start.isDate : series.allDay ?? false;
     const zone = series.timeZone ?? (series.allDay ? this.localTimeZone() : 'UTC');
-    const onClock = (ms: number, isDate = false): number => {
-      const clockMs = isDate ? ms : clockAsUtcMs(ms, zone);
-      return start.isDate ? Math.floor(clockMs / DAY_MS) * DAY_MS : clockMs;
+    const dayOf = (clockMs: number): number => Math.floor(clockMs / DAY_MS) * DAY_MS;
+    const onClock = (ms: number, isDay = false): number => {
+      const clockMs = isDay ? ms : clockAsUtcMs(ms, zone);
+      return isDate ? dayOf(clockMs) : clockMs;
     };
-    const firstClockMs = onClock(firstMs, series.allDay) + onClock(start.ms, start.isDate) - onClock(shownMs, found.stored.allDay);
-    const newFirstMs = start.isDate ? firstClockMs : clockToMs(firstClockMs, zone);
+    const firstWasMs = onClock(firstMs, series.allDay);
+    const firstClockMs = (isNewKind ? dayOf(firstWasMs) : firstWasMs)
+      + onClock(start.ms, start.isDate) - onClock(found.dateMs ?? Date.parse(shown.startIso), wasDate);
+    const newFirstMs = isDate ? firstClockMs : clockToMs(firstClockMs, zone);
+
+    const lengthOf = (ev: CalendarEventRecord): number => Date.parse(ev.endIso) - Date.parse(ev.startIso);
+    const typedMs = end.ms - start.ms;
+    const longerMs = wasDate === (series.allDay ?? false) ? typedMs - lengthOf(shown) : 0;
+    const lengthMs = lengthOf(series) + longerMs;
+    const isNothingLeft = longerMs < 0 && (isDate ? lengthMs < 0 : lengthMs <= 0);
     return this.changeEvent(series.id, {
       ...changes,
-      start: { ms: newFirstMs, isDate: start.isDate },
-      end: { ms: newFirstMs + end.ms - start.ms, isDate: end.isDate },
-      ...(series.allDay && !start.isDate ? { timeZone: zone } : {}),
-    }).after;
+      start: { ms: newFirstMs, isDate },
+      end: { ms: newFirstMs + (isNewKind || isNothingLeft ? typedMs : lengthMs), isDate },
+      ...(series.allDay && !isDate ? { timeZone: zone } : {}),
+    }, ownDate).after;
   }
 
-  /** Store a changed series. The dates it leaves out, adds or has changed move along with its start, on the clock of its zone. */
-  private changeSeries(stored: CalendarEventRecord, next: CalendarEventRecord): CalendarEventRecord {
+  /**
+   * Store a changed series. The dates it leaves out, adds or has changed move along with its start, on the clock of its zone.
+   * `ownDate` is the changed date the person was looking at, with what they typed there.
+   */
+  private changeSeries(stored: CalendarEventRecord, next: CalendarEventRecord, ownDate?: ChangedDate): CalendarEventRecord {
     const zoneOf = (ev: { readonly allDay?: boolean | undefined; readonly timeZone?: string | undefined }): string =>
       (ev.allDay ? 'UTC' : ev.timeZone ?? 'UTC');
     const movedByMs = clockAsUtcMs(Date.parse(next.startIso), zoneOf(next)) - clockAsUtcMs(Date.parse(stored.startIso), zoneOf(stored));
@@ -3590,7 +3609,8 @@ export class CalendarStore {
         const recurrenceId = moveAlong(changed.recurrenceId!);
         // A date the series no longer has goes, and with it what was changed about it.
         if (!hasDateAt(Date.parse(recurrenceId))) continue;
-        this.upsert({ ...this.followSeries(changed, stored, after, recurrenceId), id: `${stored.id}@${Date.parse(recurrenceId)}`, recurrenceId });
+        const { id } = this.upsert({ ...this.followSeries(changed, stored, after, recurrenceId), id: `${stored.id}@${Date.parse(recurrenceId)}`, recurrenceId });
+        if (changed.id === ownDate?.id) this.changeEvent(id, ownDate.changes);
       }
       return after;
     })();
@@ -3632,6 +3652,12 @@ interface EventChanges {
   readonly location?: string | undefined;
   readonly notes?: string | undefined;
   readonly rrule?: string | undefined;
+}
+
+/** A date of a series that was changed alone before, and what is changed of it now. */
+interface ChangedDate {
+  readonly id: string;
+  readonly changes: EventChanges;
 }
 
 /** Why an event cannot be changed, and what the agent can do about it. */

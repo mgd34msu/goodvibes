@@ -80,7 +80,8 @@ export type RefusalCode =
   | 'SERVICE_REFUSED'
   | 'SESSION_NOT_FOUND'
   | 'SIGN_IN_NEEDED'
-  | 'STEP_GIVEN_UP';
+  | 'STEP_GIVEN_UP'
+  | 'SYSTEM_FOLDER';
 
 /** For a handler. The app goes by the code, which it gets with the words: they are for people, and may change. */
 export class RefusedError extends Error {

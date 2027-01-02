@@ -28,8 +28,7 @@ import {
   assertSafeWorkspaceDir,
   assertWithinWorkspace,
   doInSteps,
-  FORBIDDEN_SYSTEM_PREFIXES,
-  FORBIDDEN_SYSTEM_ROOTS,
+  matchesForbiddenSystemPath,
   openInPlace,
   Pace,
   realPath,
@@ -1066,17 +1065,7 @@ function escapesSkillRelativePath(rel: string): boolean {
 }
 
 function isForbiddenSkillSystemPath(rawPath: string): boolean {
-  const lexNorm = normalizeSkillDirPath(rawPath);
-  const realNorm = normalizeSkillDirPath(resolvePathThroughSymlinks(rawPath));
-  for (const candidate of [lexNorm, realNorm]) {
-    if (
-      FORBIDDEN_SYSTEM_ROOTS.has(candidate)
-      || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => candidate.startsWith(prefix))
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return [rawPath, resolvePathThroughSymlinks(rawPath)].some((path) => matchesForbiddenSystemPath(normalizeSkillDirPath(path)));
 }
 
 /** The first link on the way from a folder to something in it, the folder itself included. */

@@ -149,19 +149,6 @@ export {
   type RpcAuthDenialCode,
 };
 
-export const FORBIDDEN_WORKSPACE_PREFIXES = [
-  '/etc/',
-  '/usr/',
-  '/bin/',
-  '/sbin/',
-  '/proc/',
-  '/sys/',
-  '/dev/',
-  '/boot/',
-  '/root/',
-  '/private/etc/',
-];
-
 /** The same for a folder that is worked in: it has to lead where it led when the user added it. */
 export function validateWorkspaceInUse(rawPath: string): string {
   const folder = validateWorkspacePath(rawPath);
@@ -173,12 +160,6 @@ export function validateWorkspaceInUse(rawPath: string): string {
 export function validateWorkspacePath(rawPath: string): string {
   const resolved = resolve(rawPath.trim().replace(/^~(?=\/|$)/, () => homedir()));
   assertSafeNewWorkspaceDir(resolved, 'workspace/worktree path');
-  const real = resolvePathThroughSymlinks(resolved);
-  for (const c of [resolved, real]) {
-    if (!c || FORBIDDEN_WORKSPACE_PREFIXES.some((prefix) => c.startsWith(prefix))) {
-      throw new Error(`Refused restricted workspace/worktree path: "${resolved}"`);
-    }
-  }
   return resolved;
 }
 

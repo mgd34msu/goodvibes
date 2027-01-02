@@ -41,10 +41,9 @@ import {
   collectRelocatedSensitiveEnvPaths,
   ensurePrivateSafeTmpCwd,
   escapesRelative,
-  FORBIDDEN_SYSTEM_PREFIXES,
-  FORBIDDEN_SYSTEM_ROOTS,
   HARNESS_PROFILES,
   isInOneOf,
+  isOfPersonInSystem,
   isPathAtOrInside,
   isPathEqual,
   isPathStrictlyInside,
@@ -310,7 +309,7 @@ function wrapCommand(
   const seatbelt = !bwrap && wantSandbox ? detectSeatbeltPath() : null;
   const landlock = !bwrap && !seatbelt && wantSandbox ? detectLandlockBackend() : null;
   // Where there is a sandbox, this comes later.
-  if (wantSandbox && !bwrap && !seatbelt && !landlock) assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
+  if (wantSandbox && !bwrap && !seatbelt && !landlock) assertNotForbiddenSystemCwd(options.cwd);
   const landlockHelper = landlock ? detectLandlockHelper(landlock.abiVersion) : null;
   const ownProgram = options.isOwnBun && IS_COMPILED ? realPlaceOf(process.execPath) : undefined;
   const onHost = options.isOwnBun ? throughOwnBun(argv, process.execPath) : [...argv];
@@ -337,7 +336,7 @@ function wrapCommand(
     // The same paths are asked for again and again while one command is prepared.
     const pathEntryLstat = rememberedEntries();
     const resolveRealOrParent = seatbelt ? remembered(realPlaceOf) : rememberedRealPaths(pathEntryLstat);
-    const realCwd = assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
+    const realCwd = assertNotForbiddenSystemCwd(options.cwd);
     if (options.isCheckedCwd && realCwd !== options.cwd) throw leadsElsewhere(options.cwd);
     assertLeadsWhereAdded(options.cwd, realCwd, true);
     const { ownProfile } = options;
@@ -472,24 +471,22 @@ function wrapCommand(
     if (bwrap) {
       // Read-only bind the directory (or safe tool-manager prefix) of argv[0] if it lives outside
       // standard system prefixes (e.g. ~/.bun, ~/.local/share/mise, ~/.nvm, ~/.volta, ~/.cargo/bin)
-      // while NEVER exposing `/`, `/tmp`, `/run`, `/var/*`, `/dev/shm`, `/sys`, `/root`, `/home`, `/Users`,
+      // while NEVER exposing `/`, `/tmp`, `/run` (but for drives), `/var/*`, `/dev/shm`, `/sys`, `/root`, `/home`, `/Users`,
       // $HOME, another home folder as a whole, or any sensitive subpath or its ancestors.
       const BLOCKED_AUTO_BIND_SUBTREES = ['/tmp', '/private/tmp', '/private/var/tmp', '/run', '/var/run', '/var/log', '/var/lib', '/var/tmp', '/dev/shm', '/sys', '/root', '/home', '/Users'];
       const HOME_HOSTING_ROOTS = new Set(['/home', '/Users', '/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp']);
       const isBlockedAutoBindDir = (dir: string): boolean => {
         for (const blocked of BLOCKED_AUTO_BIND_SUBTREES) {
           if (dir === blocked) return true;
+          if (!dir.startsWith(`${blocked}/`)) continue;
           // Allow user-owned tool-manager subdirs strictly INSIDE `realHome` (checked below),
           // even when an isolated/ephemeral `$HOME` lives under `/tmp`, but NEVER what lies beside it there.
-          if (!HOME_HOSTING_ROOTS.has(blocked) && dir.startsWith(`${blocked}/`)) {
-            return true;
-          }
-          if (HOME_HOSTING_ROOTS.has(blocked) && dir.startsWith(`${blocked}/`)) {
-            const isOutside = blocked === '/home' || blocked === '/Users'
+          const isOutside = !HOME_HOSTING_ROOTS.has(blocked)
+            ? !isOfPersonInSystem(dir)
+            : blocked === '/home' || blocked === '/Users'
               ? isClosedInOtherHome(dir, realHome)
               : !realHome || escapesRelative(relative(realHome, dir));
-            if (dir === realHome || isOutside) return true;
-          }
+          if (dir === realHome || isOutside) return true;
         }
         return false;
       };
@@ -508,20 +505,7 @@ function wrapCommand(
       const ownExecReal = ownExecPath ? resolveRealOrParent(ownExecPath) : '';
       const isBlockedSingleFileAutoBind = (candidate: string): boolean => {
         const norm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
-        if (
-          norm === '/'
-          || norm === '/root' || norm.startsWith('/root/')
-          || norm === '/var/root' || norm.startsWith('/var/root/')
-          || norm === '/private/var/root' || norm.startsWith('/private/var/root/')
-          || norm === '/run' || norm.startsWith('/run/')
-          || norm === '/var/run' || norm.startsWith('/var/run/')
-          || norm === '/private/var/run' || norm.startsWith('/private/var/run/')
-          || norm === '/dev/shm' || norm.startsWith('/dev/shm/')
-          || FORBIDDEN_SYSTEM_ROOTS.has(norm)
-          || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
-        ) {
-          return true;
-        }
+        if (matchesForbiddenSystemPath(norm)) return true;
         const isOwnRuntimeBinary = Boolean(ownExecPath && (norm === ownExecPath || norm === ownExecReal));
         if (!isOwnRuntimeBinary && isClosedInOtherHome(norm, realHome)) return true;
         if (expandedDeniedTargets.some((d) => !escapesRelative(relative(d, norm)) || !escapesRelative(relative(norm, d)))) {
@@ -628,7 +612,7 @@ function wrapCommand(
       }
 
       // Explicit caller-supplied extra read-only & read-write binds (e.g. vendor CLI config/cache dirs)
-      // Strictly refuses ALL FORBIDDEN_SYSTEM_ROOTS / FORBIDDEN_SYSTEM_PREFIXES, `/tmp`, `$HOME` root/ancestors,
+      // Strictly refuses every folder of the system, `/tmp`, `$HOME` root/ancestors,
       // and any sensitive credential/GoodVibes subpath.
       const extraRwBindsArgs: string[] = [];
       const boundGitFolders: GitFolder[] = [];
@@ -650,13 +634,7 @@ function wrapCommand(
         ) {
           return false;
         }
-        if (isClosedInOtherHome(norm, realHome)) return false;
-        if (
-          FORBIDDEN_SYSTEM_ROOTS.has(norm)
-          || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
-        ) {
-          return false;
-        }
+        if (isClosedInOtherHome(norm, realHome) || matchesForbiddenSystemPath(norm)) return false;
         if (realHome && (norm === realHome || !escapesRelative(relative(norm, realHome)))) return false;
         if (
           expandedDeniedTargets.some((d) => {

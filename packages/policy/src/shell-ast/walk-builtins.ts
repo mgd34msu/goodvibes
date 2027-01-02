@@ -552,14 +552,12 @@ export function handleVarAndOptionBuiltins(
       const isOnlyAtEnd = signals.length > 0 && signals.every(isAtEnd);
       // `trap - SIG` resets traps; any other action string executes shell code in the current shell
       // (e.g. `DEBUG`/`ERR`/`RETURN`), so state mutations & file writes MUST propagate conservatively.
-      // Nothing in this shell comes after what it does on `EXIT`.
+      // Nothing in this shell comes after what it does on `EXIT`, but another one can run a file that it writes.
       if (actionWord.built) {
         noteUnread(onlyWhenRun(actionWord.value, 'trap'));
-        if (!isOnlyAtEnd) {
-          markOpaqueControlFlow(state);
-          state.opaqueWrite = true;
-          state.mutations += 1;
-        }
+        if (!isOnlyAtEnd) markOpaqueControlFlow(state);
+        state.opaqueWrite = true;
+        state.mutations += 1;
       }
       if (actionWord.value !== '-' && actionWord.value.trim().length > 0 && signals.length > 0) {
         const trapState = cloneWalkState(state);

@@ -155,6 +155,13 @@ export class ProgramAccounts {
     return this.stored(program).isOff !== true;
   }
 
+  /** Whether the user has set anything for it. */
+  hasSettings(program: ProgramRef): boolean {
+    const { name, isOff, projects = {}, fields = {}, storedFields = {}, variables = [], models = {} } = this.stored(program);
+    return name !== undefined || isOff === true
+      || [projects, fields, storedFields, variables, models].some((part) => Object.keys(part).length > 0);
+  }
+
   private view(program: ProgramRef): ProgramAccountSettings {
     const { isOff, projects, fields, variables, storedFields, models } = this.stored(program);
     const { problem } = this.readNow(program);

@@ -904,6 +904,7 @@ export function createDaemonDrivers(deps: {
       cancelAuthLogin: (flowId) => acpAccounts.cancel(flowId),
       logoutAuth: async (options = {}) => acpAccounts.signOut(allowed(options)),
       forgetAccount: (account) => { acpAccounts.remove(account); },
+      hasStoredValues: (account) => acpAccounts.hasValues(account),
       dispose: () => { acpAccounts.dispose(); },
       startSession: async (sessionOpts) => {
         const account: ProgramAccount = { acpAgentId: sessionOpts.acpAgentId };

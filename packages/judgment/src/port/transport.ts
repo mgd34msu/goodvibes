@@ -95,10 +95,10 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
   const dnsLookupFn = config.dnsLookupFn;
   const policy = retryPolicy(config.retry);
   const timeoutMs = config.timeoutMs || DEFAULT_ATTEMPT_TIMEOUT_MS;
-  const startAttemptTimer = config.attemptTimer ?? ((ms: number, expire: () => void) => {
+  const startAttemptTimer = (ms: number, expire: () => void): (() => void) => {
     const timer = setTimeout(expire, ms);
     return () => clearTimeout(timer);
-  });
+  };
   // A target is skipped until the time its Retry-After named; the status it
   // came with says why (429 is a rate limit; anything else an outage).
   const cooldowns = targets.map(() => 0);

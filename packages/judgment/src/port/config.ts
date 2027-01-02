@@ -54,12 +54,6 @@ export interface JudgmentConfig {
   /** Optional DNS lookup override for SSRF resolution verification (primarily for deterministic tests). */
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   /**
-   * Starts the per-attempt timeout: calls `expire` once `timeoutMs` has passed
-   * and returns what cancels it. Defaults to a timer; a proof passes its own
-   * so the timeout fires when the proof says, not after real time.
-   */
-  readonly attemptTimer?: (timeoutMs: number, expire: () => void) => () => void;
-  /**
    * When the longest running reply began, by `performance.now()`; undefined while none runs. A model that stopped
    * answering is tested only while one runs, or when something asked since the last test. All a reply waits for from a
    * model that does not answer has one time limit together.

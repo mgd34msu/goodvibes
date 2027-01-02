@@ -1985,7 +1985,12 @@ export async function deleteNewFile(cwd: string, filePath: string, containment?:
     const own = name.toString('latin1');
     const file = placeOf(absRoot, own);
     if (isThere(file) && lstatSync(file).isDirectory()) throw new Error(`"${path}" is a folder, so it was not deleted.`);
-    if (await isAmong(['ls-files', '--cached', '--', ...where])) await unstageNames(safeCwd, [name], c);
+    const isStaged = await isAmong(['ls-files', '--cached', '--', ...where]);
+    // One that Git ignores is no change, and nobody is shown it as one.
+    if (!isStaged && !await isAmong(['ls-files', '--others', '--exclude-standard', '--', ...where])) {
+      throw new Error(`"${path}" is not among the changes, so it was not deleted.`);
+    }
+    if (isStaged) await unstageNames(safeCwd, [name], c);
     const files = new HeldFiles(absRoot);
     try {
       files.remove(own);

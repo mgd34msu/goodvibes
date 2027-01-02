@@ -629,7 +629,7 @@ describe('vcs-git', () => {
     }
   });
 
-  test('a new file is deleted when it is taken back, and never one that is in the last commit by now', async () => {
+  test('a new file is deleted when it is taken back, and never one that is in the last commit by now or that Git ignores', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-git-new-'));
     const run = (...args: string[]): Promise<{ readonly stdout: string }> => runContained(['git', ...args], { cwd: dir, workspaceRoot: dir });
     const file = join(dir, 'folder', 'new.txt');
@@ -655,6 +655,11 @@ describe('vcs-git', () => {
       writeFileSync(file, 'changed since\n');
       await expect(deleteNewFile(dir, 'folder/new.txt')).rejects.toThrow(/in the last commit by now/);
       expect(readFileSync(file, 'utf8')).toBe('changed since\n');
+
+      writeFileSync(join(dir, '.gitignore'), 'local.txt\n');
+      writeFileSync(join(dir, 'local.txt'), 'mine\n');
+      await expect(deleteNewFile(dir, 'local.txt')).rejects.toThrow(/not among the changes/);
+      expect(readFileSync(join(dir, 'local.txt'), 'utf8')).toBe('mine\n');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

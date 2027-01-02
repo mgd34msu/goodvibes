@@ -2,10 +2,11 @@
 import { useEffect, useState } from 'react';
 import { Layers } from 'lucide-react';
 import { nameOfProgram, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
-import { whyNotIdle, type SessionRecord } from '@goodvibes/contracts';
+import { LEAST_CHARS_TO_KEEP, whyNotIdle, type SessionRecord } from '@goodvibes/contracts';
 import { isInConversation, whoWrote } from '@goodvibes/contracts/message-files';
+import type { ProgramCommands } from '@goodvibes/contracts/programs';
 import { usePlaceState } from '../lib/page-state.ts';
-import { isUpToDate, useReadings, type WhyRead } from '../lib/use-readings.ts';
+import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { emptiedSince } from '../lib/form-reset.ts';
 import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -50,6 +51,8 @@ interface ChatPartProps {
   readonly onNotify: Notify;
 }
 
+/** The service takes no smaller number. */
+const LEAST_TYPED = 200;
 const PREVIEW_CHARS = 100;
 const EDITS_AT_ONCE = 30;
 
@@ -65,16 +68,24 @@ function shortenedLine({ messagesBefore, messagesAfter, compacted, strategy }: S
 export function ShortenChat({ client, call, isConnected, session, onNotify }: ChatPartProps) {
   const [focus, setFocus] = useState('');
   const [most, setMost] = useState('');
+  const [shortensItself, setShortensItself] = useState<boolean>();
+  const { read } = useReadings(client);
   const { act, isBusy } = useAct(client, onNotify);
+  const program = nameOfProgram(session.driverId);
+  const isOwnAgent = session.driverId === 'native';
+  useReadingByItself(client, isConnected, session.updatedAt, (why) => {
+    if (!isOwnAgent) void read<ProgramCommands>('program', 'session.commands', { sessionId: session.id }, (answer) => setShortensItself(answer.shortensItself), why);
+  }, `${session.id} ${session.driverId}`);
   const isIdle = session.status === 'idle';
-  const maxChars = Math.round(Number(most));
+  const hasNumber = isOwnAgent || shortensItself === false;
+  const maxChars = hasNumber ? Math.round(Number(most)) : 0;
   const shorten = (): Promise<boolean> => act(async () => shortenedLine(
     await call('session.compact', {
       sessionId: session.id,
       ...(focus.trim() ? { focus: focus.trim() } : {}),
-      ...(maxChars > 0 ? { maxChars: Math.min(Math.max(maxChars, 200), 500_000) } : {}),
+      ...(maxChars > 0 ? { maxChars: Math.min(Math.max(maxChars, LEAST_TYPED), 500_000) } : {}),
     }) as Shortened,
-    nameOfProgram(session.driverId),
+    program,
   ));
   return (
     <div className="gv-card gv-dest-stack" style={{ gap: 8 }}>
@@ -83,9 +94,23 @@ export function ShortenChat({ client, call, isConnected, session, onNotify }: Ch
       <Field label="What it should keep above all (if you like)">
         <input className="gv-input" value={focus} onChange={(event) => setFocus(event.target.value)} />
       </Field>
-      <Field label="About how many characters may stay (if you like)" help="With a small number a chat that counts as short enough is shortened too.">
-        <input className="gv-input" type="number" min={200} style={{ width: 130 }} value={most} onChange={(event) => setMost(event.target.value)} />
-      </Field>
+      {hasNumber && (
+        <Field
+          label="About how many characters may stay at most (if you like)"
+          help={`${isOwnAgent ? `Up to ${LEAST_CHARS_TO_KEEP.toLocaleString('en-US')} may always stay. ` : ''}With a small number a chat that counts as short enough is shortened too.`}
+        >
+          <input
+            className="gv-input"
+            type="number"
+            min={isOwnAgent ? LEAST_CHARS_TO_KEEP : LEAST_TYPED}
+            step={1_000}
+            style={{ width: 130 }}
+            value={most}
+            onChange={(event) => setMost(event.target.value)}
+          />
+        </Field>
+      )}
+      {!isOwnAgent && shortensItself && <div className="gv-muted" style={SMALL}>{program} decides how much stays.</div>}
       <span className="gv-row-wrap">
         <button type="button" className="gv-btn gv-btn-accent" disabled={isBusy || !isConnected || !isIdle} onClick={() => void shorten()}>
           {isBusy ? 'Shortening…' : 'Shorten it'}

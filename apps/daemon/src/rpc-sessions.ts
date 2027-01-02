@@ -21,6 +21,7 @@ import {
   isInConversation,
   isWaitRow,
   isWrittenByUser,
+  LEAST_CHARS_TO_KEEP,
   MessageMarksSchema,
   NO_LONGER_WAITS,
   noSuchChat,
@@ -1166,7 +1167,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const session = sink.getSession(p.sessionId);
       if (!session) throw noSuchChat();
       const outside = await outsideProgram(session);
-      return outside ? { program: outside.program, commands: outside.commands ?? [] } : { commands: [] };
+      return outside ? { program: outside.program, commands: outside.commands ?? [], shortensItself: outside.canCompact } : { commands: [] };
     },
   });
 
@@ -1954,12 +1955,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       let strategyUsed = 'manual';
       let focusApplied = false;
       if (nativeDriver && sess.driverId === 'native') {
-        const targetWindow = p.maxChars !== undefined
-          ? Math.max(2_048, Math.floor(p.maxChars / 4))
-          : nativeDriver.contextWindows.resolve(effectiveModel ?? 'default').tokens;
+        const modelWindow = nativeDriver.contextWindows.resolve(effectiveModel ?? 'default').tokens;
         const cm = new CompactionManager({
           sessionId: p.sessionId,
-          contextWindow: targetWindow,
+          ...(p.maxChars === undefined
+            ? { contextWindow: modelWindow }
+            : { contextWindow: Math.floor(Math.max(LEAST_CHARS_TO_KEEP, p.maxChars) / 4), readWindow: modelWindow }),
         });
         for (const edit of resolvedEdits) {
           cm.recordContextEdit(edit);

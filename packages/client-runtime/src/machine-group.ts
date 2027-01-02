@@ -16,6 +16,8 @@ export interface GroupMachine {
   readonly isTried: boolean;
   /** The user disconnected it here, and it stays so until the user connects it again. */
   readonly isDisconnected: boolean;
+  /** The user disconnected this machine on that one, and it stays so until the user connects it there again. */
+  readonly isDisconnectedThere: boolean;
 }
 
 export interface MachineGroup {
@@ -55,6 +57,7 @@ interface ClusterStatus {
     // An older service has none of these but the first of them, and says where it listens instead.
     readonly waitingPeers?: readonly string[] | undefined;
     readonly disconnectedPeers?: readonly string[] | undefined;
+    readonly disconnectedThere?: readonly string[] | undefined;
     readonly reachable?: MachineGroup['reachable'] | undefined;
     readonly listening?: { readonly host: string; readonly port: number } | null | undefined;
   };
@@ -70,6 +73,7 @@ export async function readMachineGroup(call: ProgramRpcCall): Promise<MachineGro
   const connected = new Set(mesh.connectedPeers);
   const tried = new Set(mesh.waitingPeers);
   const disconnected = new Set(mesh.disconnectedPeers);
+  const disconnectedThere = new Set(mesh.disconnectedThere);
   return {
     name: group.inGroup ? group.groupName ?? undefined : undefined,
     removedFrom: group.removedFrom,
@@ -82,6 +86,7 @@ export async function readMachineGroup(call: ProgramRpcCall): Promise<MachineGro
       isConnected: connected.has(nodeId),
       isTried: tried.has(nodeId),
       isDisconnected: disconnected.has(nodeId),
+      isDisconnectedThere: disconnectedThere.has(nodeId),
     })).sort((one, other) => Number(other.isThis) - Number(one.isThis) || compareNames(one.name, other.name)),
     reachable: mesh.reachable ?? reachableAt(mesh),
     isOlder: mesh.reachable === undefined,
@@ -239,15 +244,24 @@ export const aboutRemovingMachine = (name: string): string =>
   `"${name}" no longer gets anything from the group. To let it in again later, make a new join key first.`;
 
 /** @param now the time on the computer of the service */
-export function machineLine({ workers }: Machines, { id, isThis, isConnected, isTried, isDisconnected }: GroupMachine, now: number): string {
+export function machineLine(
+  { workers }: Machines, { id, isThis, isConnected, isTried, isDisconnected, isDisconnectedThere }: GroupMachine, now: number,
+): string {
   if (isThis) return 'this machine';
   if (isDisconnected) return 'disconnected';
   if (isConnected) return 'connected';
+  if (isDisconnectedThere) return 'disconnected on that machine';
   const { isOn, lastOnAt } = workers.find((worker) => worker.id === id) ?? {};
   if (isOn) return 'connected with another machine of the group';
   if (lastOnAt !== undefined) return now - lastOnAt < 30_000 ? 'not connected, on until just now' : `not connected, last on ${lastUsedText(lastOnAt, now)}`;
   return isTried ? 'not connected; GoodVibes keeps trying' : 'not connected';
 }
+
+const disconnectedOn = (name: string): string => `This machine was disconnected on "${name}". To link the two again, press Connect there.`;
+
+/** Said beside a machine on which the user has disconnected this one. */
+export const disconnectedThereLine = ({ name, isDisconnected, isDisconnectedThere }: GroupMachine): string | undefined =>
+  (isDisconnectedThere && !isDisconnected ? disconnectedOn(name) : undefined);
 
 /** Said beside the machine the assistant works on. */
 export const worksHereLine = ({ assistant }: Machines, { id }: GroupMachine): string | undefined =>
@@ -286,7 +300,7 @@ export const projectsOf = ({ projects }: Machines, { id }: GroupMachine): readon
 
 /** Said about the machines that no machine of the group can be reached over. An address of theirs is known also when they aren't reachable. */
 export function unreachableLine({ group: { machines, reachable }, workers }: Machines): string | undefined {
-  const away = machines.filter((machine) => !machine.isThis && !machine.isConnected && !machine.isDisconnected
+  const away = machines.filter((machine) => !machine.isThis && !machine.isConnected && !machine.isDisconnected && !machine.isDisconnectedThere
     && !workers.some(({ id, isOn }) => id === machine.id && isOn));
   if (away.length === 0 || (reachable.isOn && reachable.problem)) return undefined;
   const names = away.map(({ name }) => `"${name}"`).join(', ');
@@ -399,7 +413,10 @@ export async function letMachineIn(call: ProgramRpcCall, newMachine: KnownMachin
 /** Without an address wherever it can be reached. */
 export async function connectMachine(call: ProgramRpcCall, { id, name }: GroupMachine, address?: string): Promise<string> {
   const where = address === undefined ? {} : { url: machineAddress(address) };
-  const { connected } = await call('cluster.mesh.connectPeer', { peerId: id, ...where }) as { readonly connected: boolean };
+  const { connected, isDisconnectedThere } = await call('cluster.mesh.connectPeer', { peerId: id, ...where }) as {
+    readonly connected: boolean; readonly isDisconnectedThere?: boolean;
+  };
+  if (isDisconnectedThere) throw new Error(disconnectedOn(name));
   return connected ? `"${name}" is connected.` : `GoodVibes connects "${name}" again as soon as one of the two reaches the other.`;
 }
 

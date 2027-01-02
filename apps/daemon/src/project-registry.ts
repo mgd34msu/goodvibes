@@ -106,7 +106,7 @@ export class KnownProjects {
       const known = machines.get(nodeId);
       if (known) return known;
       const isThisOne = nodeId === own;
-      const isOn = isThisOne || svc.known.isOn(nodeId);
+      const isOn = isThisOne || svc.known.isUp(nodeId);
       const lastOnAt = isOn ? undefined : svc.known.lastOnAt(nodeId);
       const machine = { nodeId, name: machineName(svc, nodeId), isThisOne, isOn, ...(lastOnAt === undefined ? {} : { lastOnAt }) };
       machines.set(nodeId, machine);

@@ -803,6 +803,18 @@ function redactValueInternal(
   }
 }
 
+/** How far the first line in an array or an object is indented. */
+const INDENT_RE = /^[{[]\r?\n([ \t]+)/;
+
+/** Whether a text says the same as some JSON that was written without blanks. */
+function isJsonOf(text: string, json: string): boolean {
+  try {
+    return JSON.stringify(parseJsonExactly(text.trim())) === json;
+  } catch {
+    return false;
+  }
+}
+
 /** Everything but what an array or an object holds. */
 function redactSingle(
   value: unknown,
@@ -834,9 +846,15 @@ function redactSingle(
       budget.isCut = false;
       try {
         const parsed = parseJsonExactly(trimmed);
-        const cleaned = JSON.stringify(redactValueInternal(parsed, tier, ctx, depth + 1, pathPrefix, budget));
+        const safe = redactValueInternal(parsed, tier, ctx, depth + 1, pathPrefix, budget);
+        const cleaned = JSON.stringify(safe);
         // With nothing to take out, or when it couldn't be gone through whole, it is cleaned as the text that was written.
-        if (isForLogs(tier) || (!budget.isCut && cleaned !== JSON.stringify(parsed))) return cleaned;
+        if (isForLogs(tier) || (!budget.isCut && cleaned !== JSON.stringify(parsed))) {
+          if (tier !== 'export') return cleaned;
+          const written = redactTextOfTier(value, tier, ctx, budget);
+          // Anew only when something would stay readable in the text, such as a field of the profile.
+          return isJsonOf(written, cleaned) ? written : value.replace(trimmed, () => JSON.stringify(safe, null, INDENT_RE.exec(trimmed)?.[1]));
+        }
       } catch {
         // Not valid JSON; treat as ordinary text.
       } finally {

@@ -64,7 +64,7 @@ export const isOn = ({ modulesOff }: Reach, moduleId: string | undefined): boole
 
 export const hasCommand = (reach: Reach, name: string): boolean => isOn(reach, COMMAND_MODULES.get(name)) && isOffered(reach.rights, COMMANDS.get(name));
 
-export const SWITCHED_OFF ='That is switched off. You switch it on under Modules (/modules).';
+export const SWITCHED_OFF = 'That is switched off. You switch it on under Modules (/modules).';
 
 /** Why a command does nothing here. Nothing for one that does. */
 export const whyNoCommand = (reach: Reach, name: string): string | undefined =>

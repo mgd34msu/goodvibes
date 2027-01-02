@@ -785,16 +785,42 @@ export class OwnerProfileStore {
     ];
   }
 
-  /** Soft-delete the most recent note (or a specific note by ID) for instant `owner.undo`. */
-  undoNote(noteId?: string, sessionId?: string): { readonly undoneId: string | null } {
+  /**
+   * Undoes the last change of the notes: one that was added or brought back last is deleted, one that was deleted last is
+   * back. With an id that note is deleted. The answer has the note as it is now.
+   */
+  undoNote(noteId?: string, sessionId?: string): { readonly undoneId: string | null; readonly note?: OwnerProfileNote | undefined } {
     this.chats.ofCall(sessionId);
-    const targetId = noteId
-      ?? this.db.query<{ id: string }, []>(
-        'SELECT id FROM mod_owner_profile_notes WHERE deleted_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1',
-      ).get()?.id;
-    if (!targetId || !this.deleteNote(targetId)) return { undoneId: null };
+    const change = this.db.transaction(() => {
+      const last = noteId === undefined ? this.lastChange() : { id: noteId, isGone: false };
+      if (!last || !(last.isGone ? this.bringBack(last.id) : this.deleteNote(last.id))) return undefined;
+      return this.db.query<NoteRow, [string]>('SELECT * FROM mod_owner_profile_notes WHERE id = ?').get(last.id) ?? undefined;
+    })();
+    if (!change) return { undoneId: null };
     this.onListChanged?.();
-    return { undoneId: targetId };
+    return { undoneId: change.id, note: asNote(change) };
+  }
+
+  /** The note that was added, deleted or brought back last. */
+  private lastChange(): { readonly id: string; readonly isGone: boolean } | undefined {
+    type Change = { readonly id: string; readonly at: number };
+    const added = this.db.query<Change, []>(
+      'SELECT id, created_at AS at FROM mod_owner_profile_notes WHERE deleted_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1',
+    ).get();
+    const deleted = this.db.query<Change, []>(
+      'SELECT id, deleted_at AS at FROM mod_owner_profile_notes WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, rowid DESC LIMIT 1',
+    ).get();
+    const back = this.onPage<Change>('noteBroughtBack');
+    const isBackHere = back !== undefined
+      && this.db.query('SELECT 1 FROM mod_owner_profile_notes WHERE id = ? AND deleted_at IS NULL').get(back.id) !== null;
+    const here = isBackHere && back.at >= (added?.at ?? 0) ? back : added;
+    if (deleted && deleted.at >= (here?.at ?? 0)) return { id: deleted.id, isGone: true };
+    return here ? { id: here.id, isGone: false } : undefined;
+  }
+
+  private bringBack(id: string): boolean {
+    this.putOnPage('noteBroughtBack', { id, at: Date.now() });
+    return this.db.query('UPDATE mod_owner_profile_notes SET deleted_at = NULL WHERE id = ? AND deleted_at IS NOT NULL').run(id).changes > 0;
   }
 
   deleteNote(id: string): boolean {
@@ -1173,7 +1199,7 @@ export function createOwnerProfileModule(
       ctx.registerRpc({
         method: 'owner.undo',
         riskClass: 'admin',
-        description: 'Undo (soft-delete) the most recent owner profile note or a specific note by ID',
+        description: 'Undo the last change of the owner profile notes: one that was added last is deleted, one that was deleted last is back. With noteId that note is deleted. The answer has the note as it is now',
         inputSchema: z.object({ noteId: z.string().trim().min(1).optional(), sessionId: z.string().trim().min(1).optional() }).optional(),
         handler: async (p) => getStore().undoNote(p?.noteId, p?.sessionId),
       });

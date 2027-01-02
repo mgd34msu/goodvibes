@@ -48,6 +48,11 @@ describe('mod-owner-profile', () => {
     const undone = store.undoNote();
     expect(undone.undoneId).toBe(addrNote.id);
     expect(store.pageOfNotes().notes.map((n) => n.id)).toEqual([openNote.id]);
+    // A note that was deleted is what comes back, and no other one goes
+    store.undoNote();
+    store.undoNote(openNote.id);
+    expect(store.undoNote().note?.text).toBe(openNote.text);
+    expect(store.pageOfNotes().notes.map((n) => n.id)).toEqual([addrNote.id, openNote.id]);
     db.close();
   });
 

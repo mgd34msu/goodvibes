@@ -105,9 +105,17 @@ interface SaidRow {
  */
 const readAs = (id: string): string => `read_${id}`;
 
-/** Of what a chat shows, the messages that another machine would begin with. */
-const lastOf = (shown: readonly MessageRecord[]): readonly MessageRecord[] =>
-  shown.filter((m) => isInConversation(m) && m.content.trim() && m.deliveryState === 'sent' && !m.ownTurn && !m.happened).slice(-KEPT_MESSAGES);
+/**
+ * Of what a chat shows, the messages that another machine would begin with. The others put them in order by their time, and a reply
+ * is made in the same moment as the message it answers, so each counts as written after the one before.
+ */
+function lastOf(shown: readonly MessageRecord[]): readonly MessageRecord[] {
+  let at = 0;
+  return shown.filter((m) => isInConversation(m) && m.content.trim() && m.deliveryState === 'sent' && !m.ownTurn && !m.happened).slice(-KEPT_MESSAGES).map((m) => {
+    at = Math.max(at + 1, m.createdAt);
+    return { ...m, createdAt: at };
+  });
+}
 
 function asSaid(chat: Chat, { id, role, content, isSummary, createdAt: at }: MessageRecord): Pick<Said, 'id' | 'kind' | 'text' | 'at'> {
   const line = chatLine(chat, '');

@@ -108,4 +108,4 @@ Mail, the calendar, memory, skills, schedules and 33 other parts of GoodVibes ar
 
 - **Why they are off**: What you don't use runs nothing and adds no tools to the requests.
 - **Why they are not shown**: A page for something that is off only leads to a dead end. What you see is what works.
-- **What is left**: Your assistant is offered until you set it up for the first time, because setting it up is what switches it on. A command that you type although its part is off tells you where you switch it on.
+- **What is left**: Your assistant is offered until you set it up for the first time, because setting it up is what switches it on. A command that you type although its part is off tells you where you switch it on. In a shell, one that makes something, such as `goodvibes memory save`, switches its part on and says so.

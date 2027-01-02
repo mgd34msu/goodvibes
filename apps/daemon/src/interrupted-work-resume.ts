@@ -82,6 +82,8 @@ export class CutOffWork {
   /** Those that another machine was at, until GoodVibes has started. */
   private readonly takenOver: CutOffTurn[] = [];
   private readonly started = Promise.withResolvers<void>();
+  /** Who waits for `settle`, by session. */
+  private readonly settled = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
   /** What became known since of a call that was cut off, by session. */
   private readonly foundOut = new Map<string, string[]>();
   /** What the user still has to be told about it, by session. */
@@ -237,6 +239,17 @@ export class CutOffWork {
     if (!turn) return;
     this.cutOff?.delete(sessionId);
     this.sink.settleCutOffTurn(turn.turnId);
+    this.settled.get(sessionId)?.resolve();
+    this.settled.delete(sessionId);
+  }
+
+  /** Until it is decided whether a reply of this session goes on that the end of GoodVibes cut off. When it does, the session is at work again by then. */
+  async untilSettled(sessionId: string): Promise<void> {
+    await this.started.promise;
+    if (!this.isOpen(sessionId)) return;
+    const settled = this.settled.get(sessionId) ?? Promise.withResolvers<void>();
+    this.settled.set(sessionId, settled);
+    await settled.promise;
   }
 
   /** The program of a session that waits for its background work is gone, and the work with it. */

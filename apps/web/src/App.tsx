@@ -1,10 +1,10 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import {
-  chooseReasoningEffort, deleteChatText, folderOfChat, heldLevelText, isRefused, lastChat, levelOfChat, modeOfChat, moveChat, newIdempotencyKey, ofThisChat, replyToStop,
-  SIGNED_OUT, SignInRefusedError, whenLoaded, type ClientRuntimeState, type GoodVibesClient, type LeftWorktree, type LevelPicked,
+  chooseReasoningEffort, folderOfChat, heldLevelText, isRefused, lastChat, levelOfChat, modeOfChat, moveChat, newIdempotencyKey, ofThisChat, replyToStop,
+  SIGNED_OUT, SignInRefusedError, whenLoaded, type ClientRuntimeState, type GoodVibesClient, type LevelPicked,
 } from '@goodvibes/client-runtime';
-import { permissionModeToAutonomyLevel, type AutonomyLevel, type PermissionMode, type ReasoningChoice, type SessionRecord } from '@goodvibes/contracts';
+import { listedProjects, permissionModeToAutonomyLevel, type AutonomyLevel, type PermissionMode, type ReasoningChoice, type SessionRecord } from '@goodvibes/contracts';
 import { ASSISTANT_CHAT_ID } from '@goodvibes/contracts/assistant-chat';
 import { failedModuleText } from '@goodvibes/contracts/module-start-failures';
 import { NOTHING_SHOWN, PLUGIN_QUESTION_IS_OVER } from '@goodvibes/contracts/plugin-screen';
@@ -68,17 +68,6 @@ export interface ExtractedShareLocation {
   readonly cleanedUrl: string;
 }
 
-export interface SessionDeleteRpcResult {
-  readonly ok?: boolean | undefined;
-  readonly worktreePreserved?: boolean | undefined;
-  readonly worktreeRemoved?: boolean | undefined;
-  readonly removedWorktreePaths?: readonly string[] | undefined;
-  readonly worktreePath?: string | undefined;
-  readonly branchName?: string | undefined;
-  readonly preservedWorktrees?: readonly LeftWorktree[] | undefined;
-  readonly warning?: string | undefined;
-}
-
 /**
  * Extract a guest share token from `#/share/<token>`, `#share/<token>`, or `?share=<token>` and compute a scrubbed URL
  * free of the share secret. The service sends a browser that asks for `/share/<token>` to the first of them.
@@ -139,37 +128,6 @@ function pushHash(hash: string): void {
   }
 }
 
-const CHAT_DELETED = 'The chat was deleted.';
-
-/**
- * Format user-facing status for `session.delete`, surfacing any preserved managed worktree warning.
- */
-export function formatSessionDeleteOutcome(
-  res: SessionDeleteRpcResult | null | undefined,
-): {
-  readonly preserved: boolean;
-  readonly message: string;
-  readonly worktreePath?: string | undefined;
-  readonly branchName?: string | undefined;
-  readonly preservedWorktrees?: readonly LeftWorktree[] | undefined;
-} {
-  if (res?.worktreePreserved) {
-    const fallback = res.worktreePath
-      ? `The chat is deleted. Its worktree at ${res.worktreePath} stays, because it has uncommitted files or unmerged commits.`
-      : 'The chat is deleted. Its worktree stays, because it has uncommitted files or unmerged commits.';
-    return {
-      preserved: true,
-      message: res.warning?.trim() || fallback,
-      ...(res.worktreePath ? { worktreePath: res.worktreePath } : {}),
-      ...(res.branchName ? { branchName: res.branchName } : {}),
-      ...(res.preservedWorktrees && res.preservedWorktrees.length > 0
-        ? { preservedWorktrees: res.preservedWorktrees }
-        : {}),
-    };
-  }
-  return { preserved: false, message: CHAT_DELETED };
-}
-
 export {
   buildClientRoutes, normalizeHttpBaseUrl, performSignOutReset, type AppPaletteContext, type AppSlashCommandContext, type SignOutResetHooks,
 };
@@ -181,6 +139,8 @@ const DeferredStartup = lazy(() => import('./components/DeferredStartup.tsx').th
 const AppSidebar = lazy(() => import('./app/AppSidebar.tsx').then((m) => ({ default: m.AppSidebar })));
 const LazyCommandPaletteHost = lazy(() => import('./app/LazyCommandPaletteHost.tsx').then((m) => ({ default: m.LazyCommandPaletteHost })));
 const ConfirmDialog = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })));
+const DeleteChat = lazy(() => import('./components/DeleteChat.tsx').then((m) => ({ default: m.DeleteChat })));
+const DenyByLink = lazy(() => import('./components/DenyByLink.tsx').then((m) => ({ default: m.DenyByLink })));
 const ConnectionGate = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConnectionGate })));
 const DesktopHosts = lazy(() => import('./components/DesktopHosts.tsx').then((m) => ({ default: m.DesktopHosts })));
 const PluginPromptModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.PluginPromptModal })));
@@ -477,6 +437,7 @@ export function App() {
   const chats = useListedChats(clientStore);
   const lastChatId = useClientStore(clientStore, (known) => lastChat(known)?.id);
   const projects = useProjectList(clientStore);
+  const listed = useMemo(() => listedProjects(projects), [projects]);
   /** A chat that isn't in the list can be one of an agent of the assistant on another computer. Loading it tells. */
   const mayBeElsewhere = isEverythingHere && assistantProject !== undefined;
   const approvals = usePendingApprovals(clientStore);
@@ -876,8 +837,8 @@ export function App() {
   const chatMode = modeOfChat({ permissionMode }, activeSession);
   const chatEffort = (shownPick && shownPick.sessionId === activeSession?.id ? undefined : activeSession?.reasoningEffort) ?? reasoningEffort;
   const activeProject = useMemo(
-    () => projects.find((p) => p.id === activeSession?.projectId) ?? projects[0],
-    [projects, activeSession],
+    () => projects.find((p) => p.id === activeSession?.projectId) ?? listed[0],
+    [projects, listed, activeSession],
   );
   const activeCwd = folderOfChat(activeSession, { projects, assistantProject }) ?? activeProject?.path ?? '.';
   // The assistant's folder is GoodVibes' own, so nobody is asked whether it is trusted. Its list and the profile have to do with no folder.
@@ -958,7 +919,7 @@ export function App() {
       )
     ) return activeSessionId;
     try {
-      let projectId = (await whenLoaded(client)).projects[0]?.id;
+      let projectId = listedProjects((await whenLoaded(client)).projects)[0]?.id;
       if (isGone()) return undefined;
       if (!projectId) {
         const p = await callWithStepUp<{ id: string }>(
@@ -1490,7 +1451,8 @@ export function App() {
             destination={destination}
             connection={connection}
             approvalsCount={approvals.length}
-            projects={projects}
+            projects={listed}
+            canMoveChats={projects.length > 1}
             activeProjectName={activeProject?.name}
             newProjectPath={newProjectPath}
             onChangeNewProjectPath={setNewProjectPath}
@@ -1868,38 +1830,16 @@ export function App() {
 
       {confirmDeleteId !== null && (
         <Suspense fallback={null}>
-          <ConfirmDialog
-            open
-            title="Delete This Chat?"
-            message={deleteChatText(sessions.find(({ id }) => id === confirmDeleteId)?.title ?? 'This chat')}
-            confirmLabel="Delete"
-            danger
-            onCancel={() => setConfirmDeleteId(null)}
-            onConfirm={async () => {
-              const targetId = confirmDeleteId;
-              setConfirmDeleteId(null);
-              if (!targetId) return;
-              const reqEpoch = hostEpochRef.current;
-              try {
-                const res = await callWithStepUp<SessionDeleteRpcResult>('session.delete', { sessionId: targetId });
-                if (hostEpochRef.current !== reqEpoch) return;
-                setActiveSessionId((now) => (now === targetId ? undefined : now));
-                const outcome = formatSessionDeleteOutcome(res);
-                const isAskable = outcome.preserved && isEverythingHere;
-                notify(outcome.preserved && !isAskable ? outcome.message : CHAT_DELETED, 'info');
-                if (isAskable) {
-                  setPreservedWorktreeConfirm({
-                    sessionId: targetId,
-                    warning: outcome.message,
-                    ...(outcome.worktreePath ? { worktreePath: outcome.worktreePath } : {}),
-                    ...(outcome.branchName ? { branchName: outcome.branchName } : {}),
-                    ...(outcome.preservedWorktrees ? { preservedWorktrees: outcome.preservedWorktrees } : {}),
-                  });
-                }
-              } catch (err) {
-                if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
-              }
-            }}
+          <DeleteChat
+            sessionId={confirmDeleteId}
+            title={sessions.find(({ id }) => id === confirmDeleteId)?.title ?? 'This chat'}
+            mayRemoveWorktrees={isEverythingHere}
+            call={callWithStepUp}
+            hostEpochRef={hostEpochRef}
+            onClose={() => setConfirmDeleteId(null)}
+            onDeleted={(deletedId) => setActiveSessionId((now) => (now === deletedId ? undefined : now))}
+            onLeft={setPreservedWorktreeConfirm}
+            onNotify={notify}
           />
         </Suspense>
       )}
@@ -1918,44 +1858,16 @@ export function App() {
 
       {confirmDenyApproval !== null && (
         <Suspense fallback={null}>
-          <ConfirmDialog
-            open
-            title="Deny This?"
-            message={(() => {
-              const matched = approvals.find((a) => a.id === confirmDenyApproval.approvalId);
-              return matched
-                ? `The link you opened denies what the agent is asking you: "${matched.summary}".`
-                : 'The link you opened denies something the agent is asking you.';
-            })()}
-            confirmLabel={connection === 'connected' ? 'Deny' : 'Connecting…'}
-            confirmDisabled={connection !== 'connected' || !clientRef.current}
-            danger
-            onCancel={() => setConfirmDenyApproval(null)}
-            onConfirm={async () => {
-              const pending = confirmDenyApproval;
-              if (!pending || !clientRef.current || connection !== 'connected') return;
-              setConfirmDenyApproval(null);
-              if (hostEpochRef.current !== pending.hostEpoch) return;
-              const activeScope = resolvePushHostScope(clientRef.current);
-              const isHostMismatch = Boolean(
-                (pending.targetEnvId && activeEnvIdRef.current !== pending.targetEnvId)
-                || (pending.targetHostScope && activeScope && activeScope !== pending.targetHostScope)
-                || (pending.targetHostScope && !activeScope),
-              );
-              if (isHostMismatch) {
-                notify('Nothing was denied, as this was asked on another computer. Switch to it first.', 'info');
-                return;
-              }
-              const reqEpoch = hostEpochRef.current;
-              try {
-                await callWithStepUp('approval.resolve', { approvalId: pending.approvalId, approved: false });
-                if (hostEpochRef.current === reqEpoch) {
-                  notify('Denied.', 'info');
-                }
-              } catch (err) {
-                if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
-              }
-            }}
+          <DenyByLink
+            pending={confirmDenyApproval}
+            summary={approvals.find(({ id }) => id === confirmDenyApproval.approvalId)?.summary}
+            isConnected={connection === 'connected'}
+            clientRef={clientRef}
+            activeEnvIdRef={activeEnvIdRef}
+            hostEpochRef={hostEpochRef}
+            call={callWithStepUp}
+            onClose={() => setConfirmDenyApproval(null)}
+            onNotify={notify}
           />
         </Suspense>
       )}

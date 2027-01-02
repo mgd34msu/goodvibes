@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { extractShareTokenFromLocation, formatSessionDeleteOutcome } from './App.tsx';
+import { extractShareTokenFromLocation } from './App.tsx';
+import { formatSessionDeleteOutcome } from './components/DeleteChat.tsx';
 import { syncPushMetadataToServiceWorker } from './lib/push-client.ts';
 import { redeemShareToken } from './lib/share-redeem.ts';
 

@@ -32,13 +32,19 @@ export function projectOfFolder(
   if (direct) return direct;
   const real = resolvePathThroughSymlinks(written) || written;
   const behindLinks = nearestAbove(real, projects, (p) => resolvePathThroughSymlinks(resolve(p.path)) || undefined);
-  if (behindLinks) return behindLinks;
-  const session = nearestAbove(written, sessions, (s) => (s.worktreePath ? resolve(s.worktreePath) : undefined))
-    ?? nearestAbove(real, sessions, (s) => (s.worktreePath ? resolvePathThroughSymlinks(resolve(s.worktreePath)) : undefined));
-  return session ? projects.find((p) => p.id === session.projectId) : undefined;
+  return behindLinks ?? projectOfWorktree(folder, projects, sessions);
 }
 
-const realFolder = (folder: string): string => resolvePathThroughSymlinks(resolve(folder)) || resolve(folder);
+/** The project of the session working in a worktree that holds this folder. */
+function projectOfWorktree(folder: string, projects: readonly ProjectRecord[], sessions: readonly SessionRecord[]): ProjectRecord | undefined {
+  const written = resolve(folder.trim());
+  const real = resolvePathThroughSymlinks(written) || written;
+  const session = nearestAbove(written, sessions, (s) => (s.worktreePath ? resolve(s.worktreePath) : undefined))
+    ?? nearestAbove(real, sessions, (s) => (s.worktreePath ? resolvePathThroughSymlinks(resolve(s.worktreePath)) : undefined));
+  return session && projects.find((p) => p.id === session.projectId);
+}
+
+export const realFolder = (folder: string): string => resolvePathThroughSymlinks(resolve(folder)) || resolve(folder);
 
 export const isSameFolder = (a: string, b: string): boolean => realFolder(a) === realFolder(b);
 
@@ -57,7 +63,8 @@ export function assertProjectFolder(path: string, isMade: boolean): void {
     if (!['ENOENT', 'ENOTDIR'].includes(codeOf(err))) throw err;
     if (!isMade) throw new RefusedError('NO_FOLDER', `There is no folder ${path}.`);
     try {
-      mkdirSync(path, { recursive: true });
+      // A link can lead to where there is nothing yet.
+      mkdirSync(realFolder(path), { recursive: true });
       return;
     } catch (reason) {
       if (MAY_NOT.has(codeOf(reason))) throw new Error(`GoodVibes may not make the folder ${path}. Make it yourself, or choose another one.`);
@@ -70,7 +77,7 @@ export function assertProjectFolder(path: string, isMade: boolean): void {
 
 /**
  * The project for work that is started in a folder: the nearest one above it. The home folder and the root hold everything
- * a user has: a project there is only for work that is started in that very folder.
+ * a user has: a project there is only for work that is started in that very folder. So is one that is off the list.
  */
 export function projectToStartIn(
   folder: string,
@@ -78,11 +85,14 @@ export function projectToStartIn(
 ): ProjectRecord | undefined {
   const here = realFolder(folder.trim());
   const home = realFolder(homedir());
-  const projects = sink.listProjects().filter(({ path }) => {
-    const real = realFolder(path);
+  const isHere = new Set<ProjectRecord>();
+  const projects = sink.listProjects().filter((project) => {
+    const real = realFolder(project.path);
+    if (real === here) isHere.add(project);
     return real === here || (real !== home && real !== parse(real).root);
   });
-  return projectOfFolder(folder, projects, []) ?? projectOfFolder(folder, projects, sink.listSessions());
+  return projectOfFolder(folder, projects.filter((project) => !project.unlisted || isHere.has(project)), [])
+    ?? projectOfWorktree(folder, projects, sink.listSessions());
 }
 
 /**

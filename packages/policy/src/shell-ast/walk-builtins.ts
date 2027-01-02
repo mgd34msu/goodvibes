@@ -547,17 +547,25 @@ export function handleVarAndOptionBuiltins(
     }
     if (!isQueryOnly && ti < rest.length) {
       const actionWord = rest[ti]!;
+      const isAtEnd = ({ value }: ShellWord): boolean => /^(?:0|(?:SIG)?EXIT)$/i.test(value);
+      const signals = rest.slice(ti + 1);
+      const isOnlyAtEnd = signals.length > 0 && signals.every(isAtEnd);
       // `trap - SIG` resets traps; any other action string executes shell code in the current shell
-      // (e.g. `DEBUG`/`ERR`/`RETURN`/`EXIT`), so state mutations & file writes MUST propagate conservatively.
+      // (e.g. `DEBUG`/`ERR`/`RETURN`), so state mutations & file writes MUST propagate conservatively.
+      // Nothing in this shell comes after what it does on `EXIT`, but another one can run a file that it writes.
       if (actionWord.built) {
         noteUnread(onlyWhenRun(actionWord.value, 'trap'));
-        markOpaqueControlFlow(state);
+        if (!isOnlyAtEnd) markOpaqueControlFlow(state);
         state.opaqueWrite = true;
         state.mutations += 1;
       }
-      if (actionWord.value !== '-' && actionWord.value.trim().length > 0 && rest.length > ti + 1) {
+      if (actionWord.value !== '-' && actionWord.value.trim().length > 0 && signals.length > 0) {
         const trapState = cloneWalkState(state);
-        walkText(actionWord.value, trapState, depth + 1);
+        const here = ctx.stretchOf(() => { walkText(actionWord.value, trapState, depth + 1); });
+        if (isOnlyAtEnd || (signals.some(isAtEnd) && !didFolderChange(state, trapState))) {
+          ctx.noteEnding({ text: actionWord.value, depth: depth + 1, shell: state.shell, isOnlyThen: isOnlyAtEnd, here });
+        }
+        if (isOnlyAtEnd) return;
         if (trapState.exitedEarly) state.exitedEarly = true;
         mergeConservativeBranchFlags(state, trapState);
         if (didStateChange(state, trapState)) {

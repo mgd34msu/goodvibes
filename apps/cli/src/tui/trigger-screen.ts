@@ -3,7 +3,7 @@
  * before. New ones are made here, and the commands they can run.
  */
 import { isUnknownMethod, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
-import { DATE_LANGUAGE, firstChars, splitCommandLine } from '@goodvibes/contracts';
+import { DATE_LANGUAGE, firstChars, listedProjects, splitCommandLine } from '@goodvibes/contracts';
 import {
   commandOfTrigger,
   isFailedFiring,
@@ -170,7 +170,7 @@ class TriggerScreen extends PagesScreen<Page> {
   }
 
   private get projects() {
-    return this.client.getState().projects;
+    return listedProjects(this.client.getState().projects, this.typed.projectId);
   }
 
   private commandOf(id: string | undefined): TriggerCommand | undefined {
@@ -182,7 +182,7 @@ class TriggerScreen extends PagesScreen<Page> {
     const { sessions } = this.client.getState();
     const openId = sessions.find(({ id }) => id === this.tui.activeSessionId)?.projectId;
     // The assistant's folder is none of the projects.
-    this.typed = { ...NEW_TRIGGER, projectId: this.projects.find(({ id }) => id === openId)?.id };
+    this.typed = { ...NEW_TRIGGER, projectId: this.client.getState().projects.find(({ id }) => id === openId)?.id };
     this.open({ at: 'new' });
   }
 

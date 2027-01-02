@@ -1,4 +1,4 @@
-import type { ProjectRecord } from '@goodvibes/contracts';
+import { listedProjects, type ProjectRecord } from '@goodvibes/contracts';
 
 /** Chooses which projects get the tools of an MCP server; the value is a project folder, or empty for all. */
 export function McpProjectSelect(props: {
@@ -7,7 +7,8 @@ export function McpProjectSelect(props: {
   readonly value: string;
   readonly onChange: (project: string) => void;
 }) {
-  const { label, projects, value, onChange } = props;
+  const { label, value, onChange } = props;
+  const projects = listedProjects(props.projects, props.projects.find(({ path }) => path === value)?.id);
   return (
     <select aria-label={label} title={value || undefined} className="gv-select" value={value} onChange={(e) => onChange(e.target.value)}>
       <option value="">All projects</option>

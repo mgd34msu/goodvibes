@@ -79,14 +79,21 @@ import { findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
 import { isStepUpScope, resolveEffectiveStepUpScope } from './http/shared.ts';
 import { isAllowedDecisionSecretKey } from './judgment-wiring.ts';
 import { settingValue, whyUnknownSetting } from './setting-names.ts';
+import { runFor, setForRun } from './settings-of-runs.ts';
+import { remarkOnToolName } from './tool-name-remark.ts';
 import { LentDeviceSchema } from './agent-device-grants.ts';
 import { lateAnswerLine, OTHER_DEVICE_ASKED } from './phone-command-store.ts';
 import { ProjectFiles } from './project-files.ts';
 import { PROJECT_MOVES_SETTING } from './project-moves.ts';
+import { RUN_LOANS_SETTING, RunIdSchema } from './run-loans.ts';
 import { PROJECT_PLACES_SETTING } from './moved-project-folders.ts';
 import { ALLOWED_ORIGINS_SETTING, originOf, parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
 import { LINK_LEVEL_SETTING_PREFIX } from './share-link-level.ts';
 import { assertProjectFolder, discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './folder-project-lookup.ts';
+
+/** The level that counts now, with the reason when it isn't the one that was asked for. */
+const storedLevel = (asked: string, value: string): { readonly ok: true; readonly value: string; readonly note?: string } =>
+  ({ ok: true, value, ...(value === asked ? {} : { note: 'The rules of your organization don\'t allow more.' }) });
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
   'owner.',
@@ -118,7 +125,7 @@ const ADMIN_ONLY_SETTING_PREFIXES = [
   'plugins.',
   'permissions.neverrun',
   'events.retention.',
-  'sandbox.', 'safety.', 'a2a.', 'kanban.', 'bitbucket.', 'azdo.', 'projects.',
+  'sandbox.', 'safety.', 'a2a.', 'kanban.', 'bitbucket.', 'azdo.', 'projects.', 'runs.',
 ] as const;
 
 /** Written by the service alone. */
@@ -127,6 +134,7 @@ const SERVICE_SETTINGS: ReadonlySet<string> = new Set([
   DECISION_KEYS_SETTING,
   PROJECT_PLACES_SETTING,
   PROJECT_MOVES_SETTING,
+  RUN_LOANS_SETTING,
 ]);
 
 const NEVER_RUN_HAS_ITS_OWN = 'The never-run list is changed rule by rule, in Settings under Permissions.';
@@ -368,8 +376,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     handler: async (p) => {
       const path = validateWorkspacePath(p.path);
       const existing = p.orProjectAbove ? projectToStartIn(path, sink) : undefined;
-      // The folder of a project there already is can be away for a while, as on a drive.
-      if (!existing && !sink.listProjects().some((project) => project.path === path)) assertProjectFolder(path, p.createFolder === true);
+      // The folder of a project that is only changed, by its id, can be away for a while, as on a drive.
+      const isChanged = p.id !== undefined && sink.listProjects().some((project) => project.path === path);
+      if (!existing && !isChanged) assertProjectFolder(path, p.createFolder === true);
       const { id, name } = existing ?? p;
       const upserted = engine.upsertProject({
         name,
@@ -380,6 +389,18 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (!p.orProjectAbove) daemon.projectPlaces.take(path);
       discoverProjectSkills(daemon);
       return { ...upserted, ...(existing && !isSameFolder(existing.path, path) ? { startIn: path } : {}) };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'project.unlist',
+    riskClass: 'admin',
+    description: 'Take a project off the list. Its folder, its chats and what runs in it stay. `project.upsert` with its folder brings it back',
+    inputSchema: z.object({ projectId: z.string().min(1) }),
+    handler: async ({ projectId }) => {
+      const project = sink.listProjects().find(({ id }) => id === projectId);
+      if (!project) throw new Error(`Project not found: ${projectId}`);
+      return project.unlisted ? project : engine.upsertProject({ ...project, unlisted: true });
     },
   });
 
@@ -440,6 +461,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     }),
     handler: async (p) => {
       const resolvedPath = validateWorkspacePath(p.path);
+      // Trust can be taken back from one that is gone.
+      if (p.trusted) assertProjectFolder(resolvedPath, false);
       const record = sink.setWorkspaceTrust(resolvedPath, p.trusted);
       if (p.trusted) {
         if (daemon.projectPlaces.has(resolvedPath)) daemon.projectPlaces.take(resolvedPath);
@@ -522,12 +545,14 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     },
   });
 
-  /** The rules, and with each that never counts, or only at High, the reason. */
+  /** The rules, and with each that never counts, only at High or not yet, the reason. */
   const rulesWithRemarks = async (): Promise<Array<RememberedRule & { readonly remark?: string }>> => {
     const kinds = new Map(tools.list().map(({ name, riskClass }) => [name.toLowerCase(), riskClass]));
     const rules: Array<RememberedRule & { readonly remark?: string }> = [];
     for (const rule of policy.listRules()) {
-      const remark = await remarkOnRule(rule, kinds.get(rule.toolName.trim().toLowerCase()));
+      // A rule with a match key comes from a card, so its tool was there.
+      const remark = (rule.matchKey === undefined ? remarkOnToolName(rule.toolName, daemon) : undefined)
+        ?? await remarkOnRule(rule, kinds.get(rule.toolName.trim().toLowerCase()));
       rules.push(remark === undefined ? rule : { ...rule, remark });
     }
     return rules;
@@ -557,7 +582,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       workspaceRoot: z.string().refine(isAbsolute, 'The folder of the project must be a full path').optional(),
       commandPrefix: z.string().min(1).optional(),
       pathPrefix: z.string().min(1).optional(),
-      isForRun: z.boolean().optional().describe('Of a single run, which takes it back: it is not stored'),
+      forRun: RunIdSchema.optional(),
     }),
     handler: async (p) => {
       if (p.scope === 'workspace' && !p.workspaceRoot?.trim()) {
@@ -580,7 +605,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         ...(workspaceRoot ? { workspaceRoot } : {}),
         ...(p.commandPrefix ? { commandPrefix: p.commandPrefix } : {}),
         ...(p.pathPrefix ? { pathPrefix: p.pathPrefix } : {}),
-        ...(p.isForRun ? { isForRun: true } : {}),
+        ...(p.forRun ? { isForRun: true } : {}),
         ...(!p.commandPrefix && !p.pathPrefix
           ? { covers: p.toolName.trim() === '*' ? 'every tool' : `every use of ${p.toolName.trim()}` }
           : {}),
@@ -593,9 +618,32 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             ? `This can't be allowed: there is a ${sign} in it. Name one folder, such as src/. Everything in it is allowed then.`
             : `This can't be allowed: there is a ${sign} in it, and no folder or file has exactly this name. Name one that is there.`);
       }
-      const savedId = policy.listRules().at(-1)?.id;
+      const saved = p.scope === 'once' ? undefined : policy.listRules().at(-1);
+      if (p.forRun && saved) daemon.runLoans.lendRule(p.forRun, saved);
       const rules = await rulesWithRemarks();
-      return { rules, saved: p.scope === 'once' ? undefined : rules.find(({ id }) => id === savedId) };
+      return { rules, saved: saved && rules.find(({ id }) => id === saved.id) };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'run.end',
+    riskClass: 'admin',
+    description: 'A run of the command line is over: what was set for it alone is as it was before. The same happens by itself when its connection ends',
+    inputSchema: z.object({ id: RunIdSchema }),
+    handler: async ({ id }) => {
+      await daemon.runLoans.end(id);
+      return { ok: true };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'run.rejoin',
+    riskClass: 'admin',
+    description: 'A run of the command line that was cut off is there again, and gets back what was set for it alone',
+    inputSchema: z.object({ id: RunIdSchema }),
+    handler: async ({ id }) => {
+      await daemon.runLoans.rejoin(id);
+      return { ok: true };
     },
   });
 
@@ -1092,9 +1140,12 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       value: z.unknown().refine((v) => v !== undefined, 'value is required'),
       /** It names another service for speech. The model and the voice that were chosen of the one before go in the same moment. */
       isOtherService: z.boolean().optional(),
+      forRun: RunIdSchema.optional(),
     }),
-    handler: async (given) => {
+    // Of a run, most are kept with its connection, and nobody else sees them. The others are stored, and go back after it.
+    handler: async (given) => daemon.runLoans.lend(runFor(given.key) ? undefined : given.forRun, [{ name: given.key }], async () => {
       const p = { ...given, value: settingValue(given.key, given.value) };
+      const run = p.forRun ? runFor(p.key) : undefined;
       if (p.key === 'modules.enabled') {
         if (!Array.isArray(p.value) || !p.value.every((v) => typeof v === 'string')) {
           throw new Error('modules.enabled must be an array of module IDs');
@@ -1102,7 +1153,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         const desiredList: string[] = [];
         for (const modId of p.value) {
           if (!optInMap.has(modId)) {
-            throw new Error(`Unknown opt-in module: ${modId}`);
+            throw new Error(`There is no module "${modId}".`);
           }
           assertModuleAllowedByManagedPolicy(modId);
           if (!desiredList.includes(modId)) desiredList.push(modId);
@@ -1192,7 +1243,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         notifySettingChanged('permissions.mode', clampedMode);
         syncClusterSetting(p.key, clampedLevel);
         syncClusterSetting('permissions.mode', clampedMode);
-        return { ok: true };
+        return storedLevel(parsed, clampedLevel);
       }
       if (p.key === 'permissions.mode') {
         const parsed = PermissionModeSchema.safeParse(p.value);
@@ -1206,7 +1257,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         notifySettingChanged('autonomy.level', clampedAutonomy);
         syncClusterSetting(p.key, clampedMode);
         syncClusterSetting('autonomy.level', clampedAutonomy);
-        return { ok: true };
+        return storedLevel(parsed.data, clampedMode);
       }
       if (p.key === 'drivers.default') {
         const parsed = DriverIdSchema.safeParse(p.value);
@@ -1244,6 +1295,11 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         if (program && p.value && p.value !== 'auto') {
           if (what === 'model') assertDriverModelCompatible(program.driverId, p.value);
           else await assertProgramHasLevel(program, p.key, p.value.trim());
+        }
+        if (run) {
+          const model = p.value?.trim();
+          setForRun(daemon, run, p.key, model && model.toLowerCase() !== 'auto' ? model : undefined);
+          return { ok: true, isOfConnection: true };
         }
         const nextDefault = engine.setDefaultModel(p.value, p.key);
         notifySettingChanged(p.key, nextDefault);
@@ -1441,6 +1497,11 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key.startsWith('events.retention.')) valueToStore = validateEventRetentionSetting(sink, dataDir, p.key, p.value);
       const whyUnknown = whyUnknownSetting(p.key);
       if (whyUnknown) throw new Error(whyUnknown);
+      if (run) {
+        setForRun(daemon, run, p.key, valueToStore);
+        engine.tellSettings();
+        return { ok: true, isOfConnection: true };
+      }
       sink.setSetting(p.key, valueToStore);
       const ofFormerService = (p.isOtherService ? settingsOfChoice(p.key) : []).filter((key) => sink.deleteSetting(key));
       if (p.key.startsWith('events.retention.')) applyEventRetentionPolicyFromSettings(sink, dataDir, secretValuesProvider);
@@ -1474,7 +1535,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       }
       engine.tellSettings();
       return { ok: true };
-    },
+    }),
   });
 
   ctx.registerRpc({
@@ -1510,7 +1571,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({ moduleId: z.string().min(1), enabled: z.boolean() }),
     handler: async (p) => {
       const entry = optInMap.get(p.moduleId);
-      if (!entry) throw new Error(`Unknown opt-in module: ${p.moduleId}`);
+      if (!entry) throw new Error(`There is no module "${p.moduleId}".`);
       return withKeyedLock(moduleLifecycleLocks, p.moduleId, async () => {
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
           throw new Error('GoodVibes is stopping.');

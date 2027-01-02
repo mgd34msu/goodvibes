@@ -28,7 +28,7 @@ import {
   type ProcessCostState,
   type ProcessUsage,
 } from '@goodvibes/fleet';
-import type { EventSink, KernelWsHub, SessionEngine, WebSocketOutbox } from '@goodvibes/kernel';
+import type { EventSink, KernelWsHub, RunSettings, SessionEngine, WebSocketOutbox } from '@goodvibes/kernel';
 import type { CloudflareService } from '@goodvibes/mod-cloudflare';
 import type { PeerLinkStore } from '@goodvibes/mod-peer-links';
 import type {
@@ -499,6 +499,8 @@ export interface WsData {
   boundPort?: number | undefined;
   outbox?: WebSocketOutbox | undefined;
   closeSocket?: ((code: number, reason: string) => void) | undefined;
+  /** What the run has in front of the stored settings that this connection is of. */
+  settingsOfRun?: RunSettings | undefined;
   invalidateAuthCache?: (() => void) | undefined;
   refreshAuthCache?: ((principal: AuthPrincipal) => void) | undefined;
   handlers?: {
@@ -524,6 +526,8 @@ export interface CallLogin extends Pick<ResolvedRequestAuth, 'principal' | 'auth
   readonly isRelayed: boolean;
   /** As `isRemoteAccess` says. */
   readonly isRemoteAccess: boolean;
+  /** The same for every call over one WebSocket. A call over HTTP has none. */
+  readonly connection?: object | undefined;
 }
 export const requestLoginStorage = new AsyncLocalStorage<CallLogin>();
 

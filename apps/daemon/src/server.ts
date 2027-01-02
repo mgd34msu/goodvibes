@@ -11,6 +11,7 @@ import {
   isSpeechSetting,
   isSwitchOn,
   keyHoldReason,
+  listedProjects,
   LOOK_FOR_UPDATES,
   MAY_ONLY,
   notAllowed,
@@ -206,6 +207,7 @@ import { createForgeTools } from './forge-tools.ts';
 import { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { IntoReplies } from './mid-reply-messages.ts';
 import { LeftCalls } from './background-call-recovery.ts';
+import { RunLoans } from './run-loans.ts';
 import { LentDevices } from './agent-device-grants.ts';
 import { AgentModels, isOfAgentModels } from './agent-models.ts';
 import { ModelChoices } from './model-choices.ts';
@@ -1046,7 +1048,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     ): ProjectRecord => {
       const caller = requestPrincipalStorage.getStore();
       const allProjects = sink.listProjects();
-      const projects = allProjects.filter((p) => isPrincipalAllowedProject(caller, p.id));
+      const allowed = allProjects.filter((p) => isPrincipalAllowedProject(caller, p.id));
+      const projects = listedProjects(allowed);
       if (explicitProjectId && explicitProjectId.trim()) {
         // Also the folder of the assistant, which nothing picks by itself
         const found = sink.getProject(explicitProjectId.trim());
@@ -1057,19 +1060,19 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       if (hint?.sessionId) {
         const sess = sink.getSession(hint.sessionId);
         if (sess) {
-          const bySess = projects.find((p) => p.id === sess.projectId);
+          const bySess = allowed.find((p) => p.id === sess.projectId);
           if (bySess) return bySess;
         }
       }
       if (hint?.cwd && hint.cwd.trim()) {
-        const holding = projectOfFolder(hint.cwd, projects, sink.listSessions());
+        const holding = projectOfFolder(hint.cwd, projects, []) ?? projectOfFolder(hint.cwd, allowed, sink.listSessions());
         if (holding) return holding;
       }
       if (projects.length === 1) {
         return projects[0]!;
       }
       if (projects.length === 0) {
-        throw allProjects.length > 0
+        throw listedProjects(allProjects).length > 0
           ? notAllowed(MAY_ONLY.projects)
           : new RefusedError('NO_PROJECT', 'There is no project in GoodVibes yet. Add one first, then try again.');
       }
@@ -1100,7 +1103,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         return process.cwd();
       }
       try {
-        const projects = sink.listProjects();
+        const projects = listedProjects(sink.listProjects());
         if (projects.length === 1) {
           return projects[0]!.path;
         }
@@ -1865,6 +1868,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     let programConversations: ProgramConversations | undefined;
     let programAdditions: ProgramAdditions | undefined;
     let leftCalls: LeftCalls | undefined;
+    let runLoans: RunLoans | undefined;
     let agentModels: AgentModels | undefined;
     let checkpointLists: CheckpointLists | undefined;
     // Assemble typed DaemonContext shared cleanly across MCP manager, Turn pipeline, RPC modules, and HTTP router
@@ -1955,6 +1959,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       get leftCalls() {
         return (leftCalls ??= new LeftCalls(daemonCtx));
+      },
+      get runLoans() {
+        return (runLoans ??= new RunLoans(daemonCtx));
       },
       get checkpointLists() {
         return (checkpointLists ??= new CheckpointLists(daemonCtx));
@@ -2329,6 +2336,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       deviceRequests.tellCutOff();
       workflowCalls.tellAllCutOff((sessionId, text) => cutOffWork.addResult(sessionId, text));
       cutOffWork.continueAfterStart(cutOffTurns);
+      daemonCtx.runLoans.goOnAfterStart();
       deviceRequests.endUnwaited();
       void engine.startOutboxDrain();
       for (const s of sink.listSessions()) {

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { StoppedWaitingError } from '@goodvibes/client-runtime/remote-service-call';
 import {
   DriverIdSchema,
+  listedProjects,
   permissionModeToAutonomyLevel,
   RefusedError,
   type DriverId,
@@ -37,6 +38,7 @@ import type {
   WorkflowStepRunContext,
 } from '@goodvibes/mod-workflows';
 import { redactKnownValues } from '@goodvibes/redaction';
+import { beginLike } from './chat-begun-for-chat.ts';
 import {
   CHAT_CALL, ChatsElsewhere, FILE_CALL, isSameProgram, programOf, toAgent, type MoreWork, type WorkElsewhere, type WorksWith,
 } from './remote-agent-chats.ts';
@@ -813,6 +815,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       if (daemon.isTriggerOrigin(req.parentSessionId)) {
         daemon.markTriggerOrigin(child.id, req.parentSessionId);
       }
+      beginLike(daemon, child.id, req.parentSessionId);
     }
     if (run?.ci) {
       daemon.exposure.record(child.id, 'ci', run.ci.repo);
@@ -1201,7 +1204,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       const { requiredCapabilities } = placement;
       const nodeIds = namedId ? [namedId] : await nodesForStep(svc, clusterRt, { requiredCapabilities, excludeNodeIds, signal });
       const projects = getDaemon().sink.listProjects();
-      const project = context?.projectId ? projects.find((p) => p.id === context.projectId) : projects.length === 1 ? projects[0] : undefined;
+      const [only, ...others] = listedProjects(projects);
+      const project = context?.projectId ? projects.find((p) => p.id === context.projectId) : others.length === 0 ? only : undefined;
       if (!project) return null;
       const at = await nodeWithProject({ project, nodeIds, isNamed: Boolean(namedId), mayRunHere, canReach, signal, onWaiting: context?.onWaiting });
       return 'whyNone' in at ? at : { nodeId: at.nodeId, name: machineName(svc, at.nodeId), fencingToken, projectId: at.projectId };

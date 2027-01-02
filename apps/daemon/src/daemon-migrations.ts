@@ -861,16 +861,21 @@ function unlockSessionsOfOwnChannels(db: Database): void {
   }
 }
 
-/** Every room was held to `ask`, and so were the chats of its agents, whatever level was picked in them. */
+/**
+ * Every room was held to `ask`, and so were the chats of its agents, whatever level was picked in them, and what was begun from
+ * those. A chat of a channel or of another machine has a limit of its own, which stays.
+ */
 function freeRoomsOfLevel(db: Database): void {
   const chats = db.query<{ id: string; ceiling: string | null; overrides: string | null }, []>(`
+    WITH RECURSIVE held(id) AS (
+      SELECT p.session_id FROM rooms r JOIN room_participants p ON p.room_id = r.id AND p.kind = 'agent' WHERE r.permission_ceiling = 'ask'
+      UNION SELECT s.id FROM held JOIN sessions s ON s.parent_session_id = held.id
+    )
     SELECT s.id, ceiling.value_json AS ceiling, own.value_json AS overrides
-      FROM rooms r
-      JOIN room_participants p ON p.room_id = r.id AND p.kind = 'agent'
-      JOIN sessions s ON s.id = p.session_id AND s.title = r.title || ' [@' || p.display_name || ']'
+      FROM held JOIN sessions s ON s.id = held.id
       LEFT JOIN settings ceiling ON ceiling.key = 'session.ceiling.' || s.id
       LEFT JOIN settings own ON own.key = 'session.overrides.' || s.id
-      WHERE r.permission_ceiling = 'ask'
+      WHERE s.id NOT IN (SELECT session_id FROM daemon_peer_sessions UNION SELECT session_id FROM channel_session_bindings)
   `).all();
   const deleteSetting = db.query('DELETE FROM settings WHERE key = ?');
   for (const { id, ceiling, overrides } of chats) {

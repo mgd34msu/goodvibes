@@ -22,10 +22,12 @@ describe('a deletion names the actual path', () => {
     for (const command of [
       'rm *.log', 'rm -rf build/{a,b}', 'rm -rf "$OUT"', 'rm -rf "$(cat list)"', 'for f in a b; do rm "$f"; done', "git rm '*.txt'",
       'find . -name "*.log" -delete', 'find . -name x -exec rm {} \\;', 'ls | xargs rm', 'cd "$X" && rm -rf dist', "ssh host 'rm -rf *'",
-      'git clean -fdx', 'git clean -fd .', 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1])" dist',
+      'git clean -fdx', 'git clean -fd .', 'git -C "$X" rm a.log', 'git --work-tree="$X" clean -fd dist', 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1])" dist',
       `python3 - <<'EOF'\nimport glob, os\nfor p in glob.glob('*.log'): os.remove(p)\nEOF`, "echo 'import os; os.remove(x)' | python3",
       `python3 -c "from pathlib import Path; (Path('a') / b).unlink()"`, `python3 -c "import os; os.system('rm -rf ' + d)"`,
       `node -e "require('fs').rmSync(process.env.D, { recursive: true })"`, `bun -e 'await Bun.file("a" + b).delete()'`,
+      // Nobody can tell which function that is, and a trap for the end runs in the folder of the end.
+      'clean() { rm *.log; }; "$DO"', 'trap "rm a.log" EXIT; cd "$X"; ls',
       "perl -e 'unlink glob(\"*.log\")'", "ruby -e 'Dir[\"*.log\"].each { |f| File.delete(f) }'", "bash <<'EOF'\nrm *.log\nEOF",
       // A shell carries out the lines before a quote that is never closed, and all of a long command.
       'rm -rf *\necho "it is', `${'echo a\n'.repeat(5_000)}rm -rf *`, `python3 -c "import os\n${'os.remove(\'a\')\n'.repeat(1_200)}os.remove(x)"`,
@@ -44,6 +46,8 @@ describe('a deletion names the actual path', () => {
     for (const [command, paths] of [
       ['rm -rf dist', [join(project, 'dist')]],
       ['rm -rf ~/x', [join(realpathSync(homedir()), 'x')]],
+      [`rm "~/x" '$HOME/x'`, [join(project, '~/x'), join(project, '$HOME/x')]],
+      ['git -C ~/x rm a.log; git --work-tree=app clean -fd dist', [join(realpathSync(homedir()), 'x/a.log'), join(project, 'app/dist')]],
       ['cd app; rm "a b.txt" ../c.txt', [join(project, 'app/a b.txt'), join(project, 'c.txt')]],
       ["rm 'app/[id].tsx'", [join(project, 'app/[id].tsx')]],
       ['rm link/file', [join(project, 'real/file')]],
@@ -53,12 +57,15 @@ describe('a deletion names the actual path', () => {
       ['git worktree remove app', [join(project, 'app')]],
       [`cd app && python3 - <<'EOF'\nimport os\nos.remove('a.log')  # not os.remove(x)\nEOF`, [join(project, 'app/a.log')]],
       [`node -e "const { rmSync } = require('fs'); rmSync('a'); new Map().delete(k)"`, [join(project, 'a')]],
+      [`node -pe "require('fs').rmSync('a')"; node -p -e "require('fs').rmSync('b')"`, [join(project, 'a'), join(project, 'b')]],
+      ["trap 'rm a.log' EXIT; cd app; echo done", [join(project, 'app/a.log')]],
+      ['clean() { rm a.log; }; cd app; clean', [join(project, 'app/a.log')]],
       [many.map((name) => `rm ${name}`).join('\n'), many.map((name) => join(project, name))],
     ] as const) {
       const decision = await judge(gate, command, 'just-vibes');
       expect(decision, command).toMatchObject({ action: 'allow', deletes: paths });
     }
-    for (const command of ['ls *', 'cp dist/* out/', 'bun run clean', 'git rm --cached *.txt', 'git clean -ndx', 'git worktree remove --force "$WT"', 'git worktree remove -f wt-1', 'git commit -m "drop rm -rf $X"']) {
+    for (const command of ['ls *', 'clean() { rm *.log; }; echo done', 'cp dist/* out/', 'bun run clean', 'git rm --cached *.txt', 'git clean -ndx', 'git worktree remove --force "$WT"', 'git worktree remove -f wt-1', 'git commit -m "drop rm -rf $X"']) {
       const decision = await judge(gate, command, 'just-vibes');
       expect(decision.action, command).toBe('allow');
       expect(decision).not.toHaveProperty('deletes');

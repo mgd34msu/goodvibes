@@ -529,12 +529,15 @@ describe('regressions', () => {
   test('browserSessions and wsTickets partition eviction per principal so peer/device floods cannot evict owner sessions or tickets', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r9-eviction-'));
 
+    // A ticket is good for 15 seconds, and hundreds of requests can take longer. So the clock stands still.
+    const now = Date.now();
     const daemon = await startDaemon({
       port: 0,
       host: '127.0.0.1',
       dataDir: join(dir, 'data'),
       dbPath: join(dir, 'data', 'goodvibes.db'),
       writeDiscoveryFile: false,
+      now: () => now,
     });
 
     try {
@@ -598,7 +601,6 @@ describe('regressions', () => {
       expect(peerEvictedBoundaryCookie.status).toBe(401);
 
       // 3. Peer link floods 520 POST /api/ws-ticket requests (exceeding global cap 512)
-      // A ticket is good for 15 seconds, so the owner gets theirs right before.
       const ownerTicketRes = await fetch(`${daemon.url}/api/ws-ticket`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${daemon.token}`, Origin: 'tauri://localhost' },

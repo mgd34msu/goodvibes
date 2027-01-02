@@ -40,6 +40,9 @@ export interface ListAround {
   readonly projects: readonly KnownProject[];
 }
 
+/** Whether an entry is due at a moment, and not only on a day. */
+export const hasMoment = (due: string): boolean => due.length > 10;
+
 function itemLine(item: AssistantItem, { zone, projects }: ListAround): string {
   const { id, title, note, state, due, lookAt, project, machine, toldAt, agentSessionId, away } = item;
   const states: Readonly<Record<AssistantItem['state'], string>> = {
@@ -52,7 +55,7 @@ function itemLine(item: AssistantItem, { zone, projects }: ListAround): string {
   };
   const about = [
     states[state],
-    due ? `due ${due}` : '',
+    due ? `due ${hasMoment(due) ? clockText(Date.parse(due), zone) : due}` : '',
     lookAt ? `you look at it on ${clockText(lookAt, zone)}` : '',
     project ? `project ${findProject(projects, project)?.name ?? project}` : '',
     agentSessionId ? `agent ${agentSessionId}` : '',

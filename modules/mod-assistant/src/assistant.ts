@@ -37,7 +37,7 @@ import {
 } from './check-prompts.ts';
 import { notAmong, OutsideNotes, type OutsideSource, type OutsideText } from './external-text.ts';
 import type { AssistantStore, Kept } from './store.ts';
-import { briefingPrompt, chatInstructions, happenedText, lookInstructions, lookPrompt, shortened, toldAgainText } from './prompts.ts';
+import { briefingPrompt, chatInstructions, happenedText, hasMoment, lookInstructions, lookPrompt, shortened, toldAgainText } from './prompts.ts';
 import { isLookedAt, outsideOf, sortThing, type NewThing, type Thing } from './inbox-items.ts';
 import { ToldOnce, type Occasion, type Told as ToldOf } from './notification-dedup.ts';
 
@@ -1456,8 +1456,6 @@ const asThing = (id: string): Piece => ({ kind: 'thing', id });
 const asItem = (id: string): Piece => ({ kind: 'item', id });
 const piecesOf = ({ things, items }: Look): Piece[] => [...things.map(asThing), ...items.map(asItem)];
 const aboutThing = ({ source, id, title }: Thing): AssistantAbout => ({ source, ...(id ? { id } : {}), title });
-/** Not only a day. */
-const hasMoment = (due: string): boolean => due.length > 10;
 const keyOf = (source: string, key: string): string => `${source}:${key}`;
 const shortHash = (text: string): string => createHash('sha256').update(text).digest('hex').slice(0, 32);
 

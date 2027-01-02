@@ -49,7 +49,7 @@ export function isAgentAtWorkIn(
 /** What an agent in a copy is told of that. */
 export const aboutCopy = (session: SessionRecord): string => (worksInCopy(session)
   ? 'This folder is a copy of the project, made for this work because other work goes on in the project\'s own folder. It began with the files as they were there, also those that are in no commit. '
-    + 'What Git ignores is not in it, such as installed packages. Leave the project\'s own folder alone. Your changes come into it once they are brought in, '
+    + 'What Git ignores is not in it, such as installed packages, and folders that are repositories of their own, such as submodules, are empty or missing. Leave the project\'s own folder alone. Your changes come into it once they are brought in, '
     + 'which whoever started you or the user does when you are done. You needn\'t commit them for that.'
   : '');
 
@@ -78,17 +78,21 @@ export async function bringIn(daemon: Pick<DaemonContext, 'engine' | 'live' | 'p
       : `Nothing was brought in, because "${title}" has made files where the project has some that are not in Git: ${named(brought.inTheWay)}. Move or delete those in the project, then try again.`;
     return { ok: false, text, files: [], conflicts: brought.conflicts, copy: worktreePath };
   }
-  const { files, submodules } = brought;
+  const { files, repositories, ignored } = brought;
   const starter = agent.parentSessionId === undefined ? undefined : sink.getSession(agent.parentSessionId);
   // One that was started in a worktree has a copy of that.
   const isOfStarter = starter?.worktreePath !== undefined && starter.worktreePath !== worktreePath && !escapesRelative(relative(folder, starter.worktreePath));
   const place = isOfStarter ? `the folder that "${starter.title}" works in` : 'the project';
+  const isLeft = repositories.length + ignored.length > 0;
   return {
     ok: true,
     text: [
-      files.length === 0 ? `There is nothing new to bring in: all that "${title}" has done is in ${place} already.`
-        : `What "${title}" has done is in ${place} now, as changes that are not committed: ${named(files)}.`,
-      ...(submodules.length > 0 ? [`Not brought in, because they are repositories of their own: ${named(submodules)}.`] : []),
+      files.length > 0 ? `What "${title}" has done is in ${place} now, as changes that are not committed: ${named(files)}.`
+        : isLeft ? 'There is nothing new to bring in.'
+          : `There is nothing new to bring in: all that "${title}" has done is in ${place} already.`,
+      ...(repositories.length > 0 ? [`What was done in these folders stays in its copy, because they are repositories of their own: ${named(repositories)}.`] : []),
+      ...(ignored.length > 0 ? [`What Git ignores stays in its copy: ${named(ignored)}.`] : []),
+      ...(isLeft ? [`The copy is at ${worktreePath}.`] : []),
     ].join(' '),
     files,
     conflicts: [],

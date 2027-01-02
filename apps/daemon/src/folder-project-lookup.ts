@@ -37,7 +37,7 @@ export function projectOfFolder(
   return session ? projects.find((p) => p.id === session.projectId) : undefined;
 }
 
-const realFolder = (folder: string): string => resolvePathThroughSymlinks(resolve(folder)) || resolve(folder);
+export const realFolder = (folder: string): string => resolvePathThroughSymlinks(resolve(folder)) || resolve(folder);
 
 export const isSameFolder = (a: string, b: string): boolean => realFolder(a) === realFolder(b);
 

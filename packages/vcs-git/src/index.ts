@@ -9,6 +9,7 @@ import {
   type CommitHookRun,
   folderOfGitFolder,
   isInWorkFolder,
+  isV4GoodVibesWorktreePath,
   makeWorkFolder,
   openFolder,
   openOrMakeFolder,
@@ -1194,6 +1195,11 @@ export async function hasFirstCommit(cwd: string, containment?: VcsContainmentOp
   return exitCode !== 1;
 }
 
+/** Whether the repository at `repoRoot` ignores a folder in it. Then none of its files are in a worktree. */
+export async function isIgnoredFolder(repoRoot: string, folder: string, containment?: VcsContainmentOptions): Promise<boolean> {
+  return (await git(repoRoot, ['check-ignore', '-q', '--', folder], pickContainment(containment))).ok;
+}
+
 /** What a person has to do before agents can have worktrees of the project in `cwd`; undefined when it is ready. Fails when its folder is gone. */
 export async function whatWorktreesNeed(cwd: string, containment?: VcsContainmentOptions): Promise<string | undefined> {
   const hasCommit = await hasFirstCommit(cwd, containment);
@@ -1221,6 +1227,16 @@ export async function createWorktree(input: {
   if (target.startsWith('-')) throw new Error(`Invalid worktreePath: "${input.worktreePath}"`);
   const args = ['worktree', 'add', '-b', branchName, '--', target];
   if (input.baseRef) args.push(assertSafeGitRef(input.baseRef, 'baseRef'));
+  let startsIn = safeRepoRoot;
+  if (isV4GoodVibesWorktreePath(safeRepoRoot)) {
+    // In the sandbox a worktree in the folder of GoodVibes is only open to a program that starts in it, and this one starts in the new one.
+    const main = (await listWorktrees(safeRepoRoot, c)).find(({ isMain }) => isMain)?.path;
+    const head = input.baseRef ? undefined : await git(safeRepoRoot, ['rev-parse', '--verify', 'HEAD'], c);
+    if (main !== undefined && existsSync(main) && head?.ok !== false) {
+      startsIn = main;
+      if (head) args.push(head.stdout.trim());
+    }
+  }
   // The folder is there before Git runs, so that the sandbox (for Git as a whole, or for the filters of the
   // repository) can be opened for this folder alone and not for the one around it.
   const around = openOrMakeFolder(dirname(target));
@@ -1233,7 +1249,7 @@ export async function createWorktree(input: {
   const branchRef = `refs/heads/${branchName}`;
   const branchWasThere = (await git(safeRepoRoot, ['rev-parse', '--verify', '--quiet', branchRef], c)).ok;
   try {
-    const res = await git(safeRepoRoot, args, { ...c, filesWorktree: target });
+    const res = await git(startsIn, args, { ...c, filesWorktree: target });
     if (!res.ok) throw new Error(`git worktree add failed: ${res.stderr || res.stdout}`);
   } catch (err) {
     if (createdEmptyTarget) await removeInPlace(target).catch(() => {});

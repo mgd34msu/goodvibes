@@ -60,12 +60,9 @@ export interface EmailMessageRecord {
   readonly noCopyBecause?: string | undefined;
 }
 
-export interface StoredEmailAttachment extends ListedAttachment {
-  readonly contentBase64: string;
-}
-
 /** An attachment with the file itself, or one piece of it. */
-export interface AttachmentPiece extends StoredEmailAttachment {
+export interface AttachmentPiece extends ListedAttachment {
+  readonly contentBase64: string;
   /** Where the next piece begins, when this is not the last. */
   readonly nextOffset?: number | undefined;
 }

@@ -200,7 +200,6 @@ import {
   type EmailMessageRecord,
   type EmailSenderFn,
   type EmailTransportOptions,
-  type StoredEmailAttachment,
 } from './headers-and-attachments.ts';
 import { withDrafts } from './imap-drafts.ts';
 import { fetchNewViaImap, numbersInInbox, walkInbox } from './imap-inbox.ts';
@@ -636,11 +635,7 @@ export class EmailService {
       this.disposeController.signal,
       this.transport?.outsideKey,
     );
-    this.supervisor = new InboundMailSupervisor(
-      this.db,
-      this.transport?.onTriageNotice,
-      { secretResolverAsync: refResolverAsync },
-    );
+    this.supervisor = new InboundMailSupervisor(this.db, this.transport?.onTriageNotice);
     this.reads = readsOfMails(this.db, this.transport?.readApart);
     this.sentMails = new SentMails(this.db);
     this.returnedMails = new ReturnedMails(this.db);
@@ -1206,15 +1201,10 @@ export class EmailService {
     return row ? { ...this.headOfRow(row), body: await this.longTexts.read(row) } : null;
   }
 
-  storeAttachment(emailId: string, att: MimeAttachmentSpec): StoredEmailAttachment {
-    const file = readAttachment(att);
-    return this.db.transaction(() => ({ ...this.addFile(emailId, file), contentBase64: base64Of(file.read(0, file.sizeBytes)) }))();
-  }
-
-  private addFile(emailId: string, file: OutgoingFile): ListedAttachment {
+  private addFile(emailId: string, file: OutgoingFile): void {
     const id = newFileId();
     this.keptFiles.add(id, file.read(0, file.sizeBytes));
-    return this.listFile(emailId, { ...file, id });
+    this.listFile(emailId, { ...file, id });
   }
 
   /** Lists a file with a mail, which takes it from its draft where it was there before. Its bytes are among the kept files. */
@@ -2903,10 +2893,6 @@ export class EmailService {
       }
       await this.older.fetchNext(wanted, { retry: isFirst, signal });
     }
-  }
-
-  async list(folder?: EmailFolder, limit = 50, sessionId?: string): Promise<EmailMessageRecord[]> {
-    return (await this.page({ folder, limit: Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50))), sessionId })).messages;
   }
 
   /** Reading an inbound email marks the reading session as externally exposed (prompt-injection defense). */

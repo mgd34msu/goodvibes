@@ -2,6 +2,8 @@ import { Database } from 'bun:sqlite';
 import { expect, test } from 'bun:test';
 import { EmailService } from './index.ts';
 
+const draftsIn = async (service: EmailService) => (await service.page({ folder: 'drafts', limit: 50 })).messages;
+
 test('files added to a mail are still there after it could not be sent, stay with its draft, and are not taken from other mails', async () => {
   const db = new Database(':memory:');
   let isOnline = false;
@@ -66,13 +68,13 @@ test('a draft that is changed while it is being sent stays, with its file', asyn
 
     const first = await service.send({ ...mail, to: 'bo@example.test', draftId: draft.id, draftSavedAt: draft.receivedAt });
     expect(first.draftStays).toBe(true);
-    const [kept] = await service.list('drafts');
+    const [kept] = await draftsIn(service);
     expect(kept!.body).toBe('What was written since');
     expect([await contentOf(first.id), await contentOf(kept!.id)]).toEqual([['the plan'], ['the plan']]);
 
     whileSending = async () => {};
     await service.send({ ...mail, to: 'bo@example.test', draftId: kept!.id, draftSavedAt: kept!.receivedAt });
-    expect(await service.list('drafts')).toEqual([]);
+    expect(await draftsIn(service)).toEqual([]);
   } finally {
     service.dispose();
     db.close();
@@ -89,7 +91,7 @@ test('a draft that is saved from an older version of it replaces nothing, and ha
     const mail = { toAddr: 'bo@example.test', subject: 'Plan' };
     const first = await service.saveDraftAndSync({ ...mail, body: 'First', files: [file] });
     const asOpened = { ...mail, id: first.id, draftSavedAt: first.receivedAt, draftFiles: [file] };
-    const drafts = async (): Promise<string[]> => (await Promise.all((await service.list('drafts')).map(async ({ id, body }) => (
+    const drafts = async (): Promise<string[]> => (await Promise.all((await draftsIn(service)).map(async ({ id, body }) => (
       `${body}: ${(await Promise.all(service.listEmailAttachments(id).map(async (a) => Buffer.from((await service.getAttachment(a.id)).contentBase64, 'base64').toString()))).join()}`
     )))).sort();
 
@@ -118,13 +120,13 @@ test('what was typed into a draft and left there is kept once that draft was sen
     const typed = { ...mail, id: first.id, draftSavedAt: first.receivedAt, draftFiles: [file], body: 'Typed and left' };
 
     expect(await service.keepTyped(typed)).toEqual({});
-    expect((await service.list('drafts')).map(({ body }) => body)).toEqual(['First']);
+    expect((await draftsIn(service)).map(({ body }) => body)).toEqual(['First']);
 
     await service.send({ to: mail.toAddr, subject: mail.subject, body: 'First', draftId: first.id });
     expect(await service.keepTyped({ ...typed, body: 'First' })).toEqual({ isSent: true });
     expect(await Promise.all([service.keepTyped(typed), service.keepTyped(typed)])).toEqual([{ isSaved: true }, { isSaved: true }]);
     expect(await service.keepTyped(typed)).toEqual({ isSaved: true });
-    const kept = await service.list('drafts');
+    const kept = await draftsIn(service);
     expect(kept.map(({ body }) => body)).toEqual(['Typed and left']);
     const [copy] = service.listEmailAttachments(kept[0]!.id);
     expect(Buffer.from((await service.getAttachment(copy!.id)).contentBase64, 'base64').toString()).toBe('the plan');

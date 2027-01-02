@@ -474,10 +474,6 @@ function inOrder(messages: readonly ImapFetchedMessage[]): ImapFetchedMessage[] 
   return [...messages].sort((a, b) => (a.uid ?? Number.MAX_SAFE_INTEGER) - (b.uid ?? Number.MAX_SAFE_INTEGER));
 }
 
-export async function fetchRecentViaImap(config: Parameters<typeof fetchNewViaImap>[0]): Promise<ImapFetchedMessage[]> {
-  return [...(await fetchNewViaImap(config)).messages];
-}
-
 const isAscii = (text: string): boolean => /^[\x20-\x7e]*$/.test(text);
 
 /**

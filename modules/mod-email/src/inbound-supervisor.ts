@@ -47,12 +47,6 @@ export interface InboundTriageNotice {
   readonly messageId?: string | undefined;
 }
 
-export interface InboundMailSupervisorOptions {
-  readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-}
-
-const UNRESOLVED_SUPERVISOR_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
-const DISALLOWED_SUPERVISOR_INTERNAL_REF_RE = /(?:^|[\s=,;:'"])(?:(?:secret|goodvibes):\/\/|(?:env|file):)/i;
 /** The first dot of the host with something in front is found without going back, for others write these headers. */
 const CANONICAL_ADDR_SPEC_RE = /^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\=?][^\s@<>(),;:"\\=?.]*\.[^\s@<>(),;:"\\=?]+$/;
 
@@ -154,7 +148,6 @@ export class InboundMailSupervisor {
   constructor(
     private readonly db: Database,
     private readonly onNotice?: (notice: InboundTriageNotice) => void,
-    private readonly options?: InboundMailSupervisorOptions,
   ) {
     runStatements(this.db, `
       CREATE TABLE IF NOT EXISTS mod_email_cursors (
@@ -396,16 +389,6 @@ export class InboundMailSupervisor {
       this.onNotice?.(notice);
     }
     return notice;
-  }
-
-  /** Resolve a secret asynchronously (refreshing external `op://` refs across TTLs; rejects internal vault URIs). */
-  async getSecret(key: string): Promise<string | undefined> {
-    if (!this.options?.secretResolverAsync) return undefined;
-    if (DISALLOWED_SUPERVISOR_INTERNAL_REF_RE.test(key.trim())) return undefined;
-    const resolved = await this.options.secretResolverAsync(key);
-    const trimmed = resolved?.trim();
-    if (!trimmed || /[\r\n\0]/.test(trimmed) || UNRESOLVED_SUPERVISOR_SECRET_REF_RE.test(trimmed)) return undefined;
-    return trimmed;
   }
 
   /** The first time comes with `whenStarted`, without it only after `intervalMs`. */

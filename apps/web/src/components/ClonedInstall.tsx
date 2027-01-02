@@ -3,6 +3,7 @@ import { useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { COPIED_HOME_SAID, copiedHomeText, type CopiedHome } from '@goodvibes/contracts/cloned-install';
 import { useClientStore, type ClientStore } from '../lib/client-store.ts';
+import { WithFullRights } from '../lib/rights.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 
 /** The sentence, a button that stops all of it here, and one that lets both run. Settings has it as long as there is a choice. */
@@ -28,14 +29,14 @@ export function CopiedHomeChoice({ client, copiedHome, isConnected, later = '', 
   return (
     <div className="gv-row-between" style={{ flexWrap: 'wrap' }}>
       <span style={{ flex: '1 1 260px' }}>{copiedHomeText(copiedHome)}</span>
-      <span className="gv-row" style={{ flexWrap: 'wrap' }}>
+      <WithFullRights><span className="gv-row" style={{ flexWrap: 'wrap' }}>
         {running.length > 0 && (
           <button type="button" className="gv-btn" disabled={isOff} onClick={() => void decide(false)}>Stop Here</button>
         )}
         {(isOpen || stopped.length > 0) && (
           <button type="button" className="gv-btn" disabled={isOff} onClick={() => void decide(true)}>{isOpen ? 'Let Both Run' : 'Start Here'}</button>
         )}
-      </span>
+      </span></WithFullRights>
     </div>
   );
 }

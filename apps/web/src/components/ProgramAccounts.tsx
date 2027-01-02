@@ -12,6 +12,7 @@ import {
   type ProgramAccountSettings,
   type ProgramRef,
 } from '@goodvibes/contracts/programs';
+import { WithFullRights } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useProgramAccounts } from '../lib/use-program-accounts.ts';
@@ -76,11 +77,11 @@ export function ProgramAccounts(props: {
 
   const card = (account: ProgramAccountSettings): ReactNode => {
     const key = keyOf(account);
-    const corner = <Switch label={`Use ${account.name}`} isOn={account.isOn} onChange={(isOn) => turn(account, isOn)} />;
+    const corner = <WithFullRights><Switch label={`Use ${account.name}`} isOn={account.isOn} onChange={(isOn) => turn(account, isOn)} /></WithFullRights>;
     const controls = (
-      <button type="button" className="gv-btn" aria-label={`Settings of ${account.name}`} onClick={() => setOpened(account)}>
+      <WithFullRights><button type="button" className="gv-btn" aria-label={`Settings of ${account.name}`} onClick={() => setOpened(account)}>
         <SlidersHorizontal size={12} /> Settings
-      </button>
+      </button></WithFullRights>
     );
     // Nothing is asked of a program that is not to be started.
     if (!account.isOn || account.problem !== undefined) {
@@ -120,7 +121,7 @@ export function ProgramAccounts(props: {
     <>
       <div className="gv-row-between">
         <strong>Accounts of other agent programs{machine ? ` on ${machine}` : ''}</strong>
-        <button type="button" className="gv-btn" disabled={!accounts} onClick={() => setAdding(true)}><Plus size={12} /> Add an ACP agent</button>
+        <WithFullRights><button type="button" className="gv-btn" disabled={!accounts} onClick={() => setAdding(true)}><Plus size={12} /> Add an ACP agent</button></WithFullRights>
       </div>
       {problem && !accounts && <span role="alert" style={{ color: 'var(--warn)', fontSize: 12 }}>{problem}</span>}
       {all.map(card)}
@@ -128,19 +129,19 @@ export function ProgramAccounts(props: {
         <div className="gv-card" data-row={keyOf(wanted)}>
           <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
             <span style={{ color: 'var(--warn)', fontSize: 12, flex: '1 1 200px', overflowWrap: 'anywhere' }}>{agentToAddAgain(wanted.acpAgentId)}</span>
-            <button type="button" className="gv-btn" onClick={() => setAdding(true)}><Plus size={12} /> Add it again</button>
+            <WithFullRights><button type="button" className="gv-btn" onClick={() => setAdding(true)}><Plus size={12} /> Add it again</button></WithFullRights>
           </div>
         </div>
       )}
       {notFound.length > 0 && (
-        <div className="gv-card">
+        <WithFullRights><div className="gv-card">
           <span className="gv-muted" style={{ fontSize: 12 }}>Not found on this computer. Open one to install it or to say where it is.</span>
           <div className="gv-row-wrap">
             {notFound.map((account) => (
               <button key={keyOf(account)} type="button" className="gv-btn" data-row={keyOf(account)} onClick={() => setOpened(account)}>{account.name}</button>
             ))}
           </div>
-        </div>
+        </div></WithFullRights>
       )}
       {opened && (
         <ProgramAccountPage

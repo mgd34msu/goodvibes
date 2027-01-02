@@ -14,8 +14,9 @@ export function VersionRow(props: {
   /** Why the newest version is not known, or why the update did not begin. */
   readonly failure: string | undefined;
   readonly disabled: boolean;
-  readonly onLook: () => void;
-  readonly onUpdate: () => void;
+  /** Without it the connection can only see the version. */
+  readonly onLook: (() => void) | undefined;
+  readonly onUpdate: (() => void) | undefined;
 }) {
   const { name, overview, failure, onLook, onUpdate } = props;
   const { job, problem } = overview ?? {};
@@ -25,10 +26,12 @@ export function VersionRow(props: {
   return (
     <div className="gv-row-wrap" style={{ gap: 6, marginBottom: 8 }}>
       {overview && <span style={{ flexBasis: '100%' }}>{name} {versionLine({ ...overview, problem: undefined })}</span>}
-      <button type="button" className="gv-btn" disabled={disabled} onClick={onLook}>
-        <RefreshCw size={12} /> Check Updates
-      </button>
-      {overview?.isNewer && !problem?.isFinal && (
+      {onLook && (
+        <button type="button" className="gv-btn" disabled={disabled} onClick={onLook}>
+          <RefreshCw size={12} /> Check Updates
+        </button>
+      )}
+      {onUpdate && overview?.isNewer && !problem?.isFinal && (
         <button type="button" className="gv-btn gv-btn-accent" disabled={disabled} onClick={onUpdate}>
           <Download size={12} /> {job?.status === 'failed' || problem ? 'Try Again' : 'Update'}
         </button>

@@ -726,7 +726,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     force: boolean,
   ): void => {
     const { rights } = tui.client.getState();
-    if (rights) {
+    if (rights && !mayCall(rights, 'models.refresh')) {
       wm.statusNotice = failedNotice(limitedLine(rights));
       renderNow();
       return;
@@ -805,7 +805,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     const hasConnections = Array.isArray(connections?.connections);
     const own: ProviderModalEntry[] = !connections || !hasConnections ? [] : [
-      newConnectionEntry(connections.problem),
+      ...(tui.client.getState().rights ? [] : [newConnectionEntry(connections.problem)]),
       ...connections.connections.map((connection) => ({
         id: connection.id,
         displayName: connection.name,
@@ -1899,7 +1899,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         || !Array.isArray(catRes.models)
         || Boolean(catRes.stale)
         || (catRes.sources?.modelsDev === 0 && catRes.sources?.liveProviders === 0);
-      if (needsRefresh && rights === undefined) {
+      if (needsRefresh && mayCall(rights, 'models.refresh')) {
         triggerModelWorkspaceRefresh(nextModelModal, false);
       }
       return;

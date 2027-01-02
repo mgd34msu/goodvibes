@@ -165,7 +165,7 @@ class SpeechScreen extends PagesScreen<Page> {
         ...(services && parts ? headed(PART_WORDS.title, this.partRows(services, parts)) : []),
         ...headed('Services', [
           ...(services ?? []).map((service): Row => this.serviceRow(service)),
-          ...(services ? [this.ownServerRow()] : []),
+          ...(services && this.mayDoEverything ? [this.ownServerRow()] : []),
         ]),
       ],
     };
@@ -180,7 +180,7 @@ class SpeechScreen extends PagesScreen<Page> {
       right: server ? undefined : speechServiceStands(service),
       isMuted: !server && !available,
       isWarning: server?.problem !== undefined,
-      run: () => {
+      run: !this.mayDoEverything ? undefined : () => {
         this.typed = {};
         this.isKeyRemoved = false;
         this.open(server ? { at: 'server', id, part } : { at: 'service', id, part });
@@ -202,30 +202,34 @@ class SpeechScreen extends PagesScreen<Page> {
   }
 
   private partRows(services: readonly SpeechService[], parts: VoiceParts): readonly Row[] {
+    /** Without full rights it says how it stands, all in one row. */
+    const leading = (row: Row, how: ReadonlyArray<string | false> = []): Row => (this.mayDoEverything
+      ? { ...row, label: `${row.label}…` }
+      : { ...row, run: undefined, right: [row.right, ...how].filter(Boolean).join(', ') });
     const row = (part: SpeechPart): Row => {
       const model = part === 'listener' ? '' : part === 'writer' ? parts.writingModel : parts.readingModel;
       const chosen = choicesFor(part, services, parts[part], NOTHING).find(({ id }) => id === parts[part]);
-      return {
+      return leading({
         id: `part:${part}`,
-        label: `${PART_WORDS[part]}…`,
+        label: PART_WORDS[part],
         detail: ABOUT[part],
         right: [chosen?.name, model].filter(Boolean).join(', '),
         run: () => this.open({ at: 'part', part }),
-      };
+      }, part === 'writer' ? [parts.language !== '' && this.languageNow(parts)] : part === 'reader' ? [this.voiceName(parts), parts.speed !== 1 && speedName(parts.speed)] : []);
     };
     const answering = Object.keys(parts.answering).length;
     return [
       row('listener'),
       row('writer'),
-      {
+      leading({
         id: 'answering',
-        label: `${PART_WORDS.answering}…`,
+        label: PART_WORDS.answering,
         detail: PART_WORDS.aboutAnswering,
         right: answering === 0 ? PART_WORDS.asInChat : `chosen for ${answering === 1 ? 'one program' : `${answering} programs`}`,
         run: () => this.openAnswering(parts),
-      },
+      }),
       row('reader'),
-      { id: 'early', label: `${PART_WORDS.early}…`, detail: PART_WORDS.aboutEarly, right: parts.early ? 'on' : 'off', run: () => this.open({ at: 'early' }, parts.early ? 0 : 1) },
+      leading({ id: 'early', label: PART_WORDS.early, detail: PART_WORDS.aboutEarly, right: parts.early ? 'on' : 'off', run: () => this.open({ at: 'early' }, parts.early ? 0 : 1) }),
     ];
   }
 

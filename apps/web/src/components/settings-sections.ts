@@ -75,11 +75,13 @@ export const SETTINGS_SEARCH_INDEX: ReadonlyArray<{
   readonly section: SettingsSection;
   readonly title: string;
   readonly keywords: string;
+  /** Only a connection with full rights has it. */
+  readonly needsFullRights?: true;
 }> = [
   { section: 'harnesses', title: 'Which program does the work', keywords: 'harness driver program routing claude codex opencode muse acp antigravity subscription quota usage tool rounds steps unlimited install update' },
-  { section: 'harnesses', title: 'Program and model for new chats and agents', keywords: 'default model main start begin with new chat agent automatic' },
-  { section: 'harnesses', title: 'Models for agents', keywords: 'agent agents subagent delegate other model own models different which note good for' },
-  { section: 'harnesses', title: 'Backup models and models by difficulty', keywords: 'backup fallback other model fails no answer route routing tier easy ordinary hard fast standard deep decision model' },
+  { section: 'harnesses', title: 'Program and model for new chats and agents', keywords: 'default model main start begin with new chat agent automatic', needsFullRights: true },
+  { section: 'harnesses', title: 'Models for agents', keywords: 'agent agents subagent delegate other model own models different which note good for', needsFullRights: true },
+  { section: 'harnesses', title: 'Backup models and models by difficulty', keywords: 'backup fallback other model fails no answer route routing tier easy ordinary hard fast standard deep decision model', needsFullRights: true },
   { section: 'harnesses', title: 'Chats kept at the provider', keywords: 'pause pauses prompt cache keep ready warm hour claude anthropic price cost' },
   { section: 'harnesses', title: 'ACP agents and context windows', keywords: 'acp agent add remove context window size tokens of a model' },
   { section: 'providers', title: 'Keys and subscriptions', keywords: 'provider api key openai anthropic gemini ollama groq deepseek reasoning effort sign in' },

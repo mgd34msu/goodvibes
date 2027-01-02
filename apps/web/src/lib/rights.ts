@@ -32,8 +32,9 @@ export function useRights(): Rights {
 
 export const mayDoEverything = (rights: Rights): boolean => rights === undefined;
 
-/** For a part of a row or a card that only such a connection can use. */
-export const WithFullRights = ({ children }: { readonly children: ReactNode }): ReactNode => (mayDoEverything(useRights()) ? children : null);
+/** For a part of a row or a card that only such a connection can use. Any other one gets what is there `instead`, such as how it stands. */
+export const WithFullRights = ({ children, instead = null }: { readonly children: ReactNode; readonly instead?: ReactNode }): ReactNode =>
+  (mayDoEverything(useRights()) ? children : instead);
 
 /** What fills each page of a row. One without a call has something for every connection, or only for one with full rights. */
 export type PageCalls<Id extends string> = Readonly<Record<Id, PageNeeds | 'all' | 'full'>>;

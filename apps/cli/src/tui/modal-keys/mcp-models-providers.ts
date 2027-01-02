@@ -1,9 +1,10 @@
-import { chatNowUses, listNotices, providersWithoutList, storeKeys, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
+import { chatNowUses, limitedLine, listNotices, providersWithoutList, storeKeys, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
 import {
   deletedKeyNote,
   hiddenPartLine,
   isMcpServerConnected,
   isMcpServerLeaving,
+  mayCall,
   mcpNotKeptLine,
   mcpServerSignInLine,
   offersSignIn,
@@ -74,6 +75,19 @@ import {
 } from './loaders.ts';
 
 type McpScreen = Extract<ActiveWorkspaceModal, { kind: 'mcp' }>;
+type ProvidersScreen = Extract<ActiveWorkspaceModal, { kind: 'providers' }>;
+
+/** Keys with Ctrl that change a saved server, and those that change a provider. Enter and Delete do so too. */
+const MCP_CHANGES: ReadonlySet<string | undefined> = new Set(['d', 'e', 'n', 'o', 't', 'x']);
+const PROVIDER_CHANGES: ReadonlySet<string | undefined> = new Set(['s', 'x']);
+
+/** On a connection without full rights a key that changes something says so, and does nothing else. */
+function isLeftAlone(tui: TuiSessionState, actions: TuiSessionActions, wm: McpScreen | ProvidersScreen, ev: ModalKeyEvent, withCtrl: ReadonlySet<string | undefined>): boolean {
+  const { rights } = tui.client.getState();
+  if (!rights || !(ev.name === 'return' || ev.name === 'delete' || (ev.ctrl && withCtrl.has(ev.name)))) return false;
+  tellOutcome(tui, actions, wm, failedNotice, limitedLine(rights));
+  return true;
+}
 
 /** Opens the form of a server, at the key when it wants one. */
 function editMcpServer(actions: TuiSessionActions, wm: McpScreen, server: McpWorkspaceServerEntry): void {
@@ -340,6 +354,7 @@ export function handleMcpModalKey(
   }
   const filtered = filterMcpServers(wm.servers, wm.query);
   const focused = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
+  if (isLeftAlone(tui, actions, wm, ev, MCP_CHANGES)) return;
   const isForServer = ev.name === 'return' || ev.name === 'delete' || (ev.ctrl && (ev.name === 'd' || ev.name === 'e'));
   if (focused && isMcpServerLeaving(focused) && isForServer) return;
   if (ev.ctrl && ev.name === 'u') {
@@ -797,6 +812,7 @@ export function handleProvidersModalKey(
     actions.renderNow();
     return;
   }
+  if (isLeftAlone(tui, actions, wm, ev, PROVIDER_CHANGES)) return;
   if (ev.ctrl && ev.name === 'x' && focused) {
     if (focused.connection) return;
     const targetId = focused.id;
@@ -912,6 +928,11 @@ export function handleProvidersModalKey(
   }
   if (ev.ctrl && ev.name === 'r') {
     clearModalConfirm(wm);
+    const { rights } = tui.client.getState();
+    if (rights && !mayCall(rights, 'models.refresh')) {
+      tellOutcome(tui, actions, wm, failedNotice, limitedLine(rights));
+      return;
+    }
     const hostGen = tui.hostGen;
     const focusedId = provider?.id;
     const ticket = ++tui.modelCatalogLoadSeq;

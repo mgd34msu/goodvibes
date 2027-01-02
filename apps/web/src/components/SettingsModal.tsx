@@ -43,7 +43,7 @@ import { dispatchPermissionModeChange, YOLO_MESSAGE } from '../lib/permission-mo
 import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
 import { isRead, isUpToDate, useReadings } from '../lib/use-readings.ts';
 import { MACHINE_PAGE_MODULES } from '../lib/page-modules.ts';
-import { hasSettings, isSwitchedOff, mayDoEverything } from '../lib/rights.ts';
+import { hasSettings, isSwitchedOff, mayDoEverything, WithFullRights } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -508,7 +508,8 @@ export function SettingsModal(props: {
   );
 
   const activeMeta = sectionMeta[section];
-  const searchable = [...SETTINGS_SEARCH_INDEX, ...(state.copiedHome ? [COPIED_HOME_SEARCH] : [])].filter((entry) => hasSettings(state, entry.section));
+  const searchable = [...SETTINGS_SEARCH_INDEX, ...(state.copiedHome ? [COPIED_HOME_SEARCH] : [])]
+    .filter((entry) => hasSettings(state, entry.section) && (isEverythingHere || !entry.needsFullRights));
 
   const settingsBackdrop = (
     <div ref={backdropRef} className="gv-modal-backdrop gv-settings-backdrop" onClick={onClose}>
@@ -678,7 +679,7 @@ export function SettingsModal(props: {
 
             <Tab id="harnesses" shown={section}>{section === 'harnesses' && (
               <div className="gv-dest-stack">
-                <div className="gv-card">
+                <WithFullRights><div className="gv-card">
                   <strong>New chats and agents</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
                     New chats begin with this program and this model, and agents too as long as there are no models for agents below. They keep them when you change it here. What you choose in a chat becomes this too.
@@ -752,7 +753,7 @@ export function SettingsModal(props: {
                       />
                     </div>
                   ))}
-                </div>
+                </div></WithFullRights>
 
                 <ProgramSwitches title="Conversations with Outside Programs" switches={PROGRAM_SWITCHES} {...storedSettings}>
                   <HistorySize {...storedSettings} />
@@ -761,7 +762,7 @@ export function SettingsModal(props: {
 
                 <ProgramSwitches title="Chats Kept at the Provider" switches={OWN_AGENT_SWITCHES} {...storedSettings} />
 
-                <div className="gv-card">
+                <WithFullRights><div className="gv-card">
                   <strong>Tool rounds in a reply</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
                     How often GoodVibes' own agent may use tools one after another in one reply, or 0 for as often as it needs. It is 200 at first.
@@ -814,7 +815,7 @@ export function SettingsModal(props: {
                     </button>
                   </div>
                   {readings['toolRounds'] && <LoadStatusLine reading={readings['toolRounds']} what="The number that is stored" />}
-                </div>
+                </div></WithFullRights>
 
                 <div className="gv-card">
                   <div className="gv-row-between">
@@ -863,14 +864,14 @@ export function SettingsModal(props: {
             <Tab id="providers" shown={section}>{section === 'providers' && (
               <div className="gv-dest-stack">
                 <LoadStatusLine reading={readings['providers']} what="The providers and which of them have a key" />
-                <div className="gv-card">
+                <WithFullRights><div className="gv-card">
                   <div className="gv-row-between">
                     <strong>Default Reasoning Effort</strong>
                     <select className="gv-select" aria-label="Default reasoning effort" value={reasoningEffort} onChange={(e) => onChangeReasoningEffort(e.target.value as ReasoningChoice)}>
                       {REASONING_CHOICES.map((e) => <option key={e} value={e}>{e === 'auto' ? 'auto (up to the model)' : e}</option>)}
                     </select>
                   </div>
-                </div>
+                </div></WithFullRights>
                 <SubscriptionCard
                   row="openai-codex"
                   title="ChatGPT subscription for GoodVibes' own agent"
@@ -1271,7 +1272,7 @@ export function SettingsModal(props: {
                         <strong>{m.name}</strong>
                         <div className="gv-muted" style={{ fontSize: 12 }}>{m.description}</div>
                       </div>
-                      <input
+                      <WithFullRights instead={<span className="gv-pill">{isSwitchedOn(m) ? 'on' : 'off'}</span>}><input
                         type="checkbox"
                         aria-label={m.name}
                         checked={isSwitchedOn(m)}
@@ -1293,7 +1294,7 @@ export function SettingsModal(props: {
                             tellFailed(err, reqClient, reqHostGen);
                           }
                         }}
-                      />
+                      /></WithFullRights>
                     </div>
                     {m.bootError !== undefined && (
                       <div className="gv-banner-warn" role="alert" style={{ fontSize: 12, marginTop: 8 }}>

@@ -4,6 +4,7 @@ import { Plus, Trash2 } from 'lucide-react';
 import { AGENT_REMOVE_NOTE, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { programKey, type ProgramAccountSettings } from '@goodvibes/contracts/programs';
 import { useReadings } from '../lib/use-readings.ts';
+import { WithFullRights } from '../lib/rights.ts';
 import { emptiedSince } from '../lib/form-reset.ts';
 import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -150,7 +151,7 @@ export function AcpAgentsPanel({ client, call, connected, accounts, onNotify }: 
             {agent.installed === false && <NotFound />}
             <div className="gv-muted gv-mono" style={{ fontSize: 11, overflowWrap: 'anywhere' }}>{commandLine(agent)}</div>
           </span>
-          <span className="gv-row-wrap">
+          <WithFullRights><span className="gv-row-wrap">
             <ImportButton className="gv-btn" program={programKey('acp', agent.id)} />
             {agent.source !== 'first-party' && (
               <button
@@ -170,10 +171,10 @@ export function AcpAgentsPanel({ client, call, connected, accounts, onNotify }: 
             {agent.source !== 'first-party' && agent.hasSettings && (
               <span id={`removes-${agent.id}`} className="gv-muted" style={{ fontSize: 11 }}>{AGENT_REMOVE_NOTE}</span>
             )}
-          </span>
+          </span></WithFullRights>
         </div>
       ))}
-      {missing.length > 0 && <strong>Not added yet</strong>}
+      <WithFullRights>{missing.length > 0 && <strong>Not added yet</strong>}
       {missing.map((agent) => (
         <div key={agent.id} className="gv-row-between" data-row={agent.id} style={{ flexWrap: 'wrap', gap: 6 }}>
           <span style={{ minWidth: 0 }}>
@@ -222,7 +223,7 @@ export function AcpAgentsPanel({ client, call, connected, accounts, onNotify }: 
             <Plus size={12} /> {typed.address.trim() ? 'Add from the list' : 'Add it'}
           </button>
         </span>
-      </form>
+      </form></WithFullRights>
     </div>
   );
 }

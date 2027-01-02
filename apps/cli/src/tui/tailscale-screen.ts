@@ -138,7 +138,7 @@ class TailscaleScreen extends PagesScreen<Page> {
       ],
       rows: [
         ...(problem ? [{ id: 'again', label: 'Try again', run: () => void this.load() }] : []),
-        ...(network ? [{ id: 'open', label: 'Open GoodVibes on your Tailscale devices…', run: () => this.open({ at: 'open' }) }] : []),
+        ...(network && this.mayDoEverything ? [{ id: 'open', label: 'Open GoodVibes on your Tailscale devices…', run: () => this.open({ at: 'open' }) }] : []),
         ...headed('Open to them now', (openings ?? []).map((opening) => ({
           id: `opening:${opening.address}`,
           label: opening.address,
@@ -189,7 +189,7 @@ class TailscaleScreen extends PagesScreen<Page> {
       ],
       rows: [
         { id: 'copy', label: 'Copy the address', run: () => copyText(this.tui, address, 'the address', (notice) => this.say(notice)) },
-        { id: 'close', label: 'Close it', isDanger: true, run: () => this.open({ at: 'close', opening }) },
+        ...(this.mayDoEverything ? [{ id: 'close', label: 'Close it', isDanger: true, run: () => this.open({ at: 'close', opening }) }] : []),
       ],
     };
   }

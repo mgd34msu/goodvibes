@@ -143,6 +143,12 @@ class MeasurementScreen extends PagesScreen<Page> {
 
   private sendingRows(status: SendingStatus): View['rows'] {
     const { enabled: isOn, endpoint, serviceName, hasKey } = status;
+    if (!this.mayDoEverything) {
+      return [
+        { id: 'on', label: WORDS.switch, right: isOn ? 'on' : 'off' },
+        ...(endpoint ? [{ id: 'address', label: 'Address', right: endpoint }] : []),
+      ];
+    }
     return [
       { id: 'on', label: WORDS.switch, right: isOn ? 'on' : 'off', decides: true, run: () => this.turnSending(status) },
       this.field({ id: 'address', label: 'Address', value: endpoint, help: `For example ${WORDS.example}` }, (address) => {

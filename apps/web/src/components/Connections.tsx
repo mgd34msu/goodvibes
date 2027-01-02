@@ -26,6 +26,7 @@ import {
   type ConnectionTest,
 } from '@goodvibes/contracts/connections';
 import { useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
+import { WithFullRights } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
@@ -294,7 +295,7 @@ function ConnectionRow({ client, connection, onEdit, onRemove }: {
           <div className="gv-mono" style={{ overflowWrap: 'anywhere' }}>{address}</div>
           <div className="gv-muted">{CONNECTION_FORMAT_NAMES[format]} · {connectionKeyLine(connection)}</div>
         </div>
-        <div className="gv-row-wrap">
+        <WithFullRights><div className="gv-row-wrap">
           {problem === undefined && (isTesting ? (
             <button type="button" className="gv-btn" aria-label={`Stop the test of ${name}`} onClick={stop}><Square size={12} /> Stop</button>
           ) : (
@@ -304,7 +305,7 @@ function ConnectionRow({ client, connection, onEdit, onRemove }: {
           ))}
           <button type="button" className="gv-btn" aria-label={`Edit ${name}`} onClick={onEdit}><Pencil size={12} /> Edit</button>
           <button type="button" className="gv-btn" aria-label={`Remove ${name}`} onClick={onRemove}><Trash2 size={12} /> Remove</button>
-        </div>
+        </div></WithFullRights>
       </div>
       {problem && <span role="alert" style={WARNING}>Not used: {problem}</span>}
       {state && <span role="status" style={state.isProblem ? WARNING : { fontSize: 12 }}>{state.text}</span>}
@@ -346,9 +347,9 @@ export function Connections(props: {
     <div className="gv-card" data-row="local">
       <div className="gv-row-between">
         <strong>Connections</strong>
-        <button type="button" className="gv-btn" disabled={!list || list.problem !== undefined} onClick={() => setEdited('new')}>
+        <WithFullRights><button type="button" className="gv-btn" disabled={!list || list.problem !== undefined} onClick={() => setEdited('new')}>
           <Plus size={12} /> Add a connection
-        </button>
+        </button></WithFullRights>
       </div>
       <span className="gv-muted" style={{ fontSize: 12 }}>Proxies and model servers of your own. Their models are in the model picker.</span>
       <LoadStatusLine reading={readings['connections']} what="Connections" onLoad={() => void load({ isByPerson: true })} />
@@ -365,7 +366,7 @@ export function Connections(props: {
       {gone !== undefined && list && list.problem === undefined && !connections.some(({ id }) => id === gone) && (
         <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }} data-row={gone}>
           <span style={{ ...WARNING, flex: '1 1 200px' }}>{modelFromNowhere(gone)}</span>
-          <button type="button" className="gv-btn" onClick={() => setEdited('new')}><Plus size={12} /> Add it as a connection</button>
+          <WithFullRights><button type="button" className="gv-btn" onClick={() => setEdited('new')}><Plus size={12} /> Add it as a connection</button></WithFullRights>
         </div>
       )}
       {edited && (

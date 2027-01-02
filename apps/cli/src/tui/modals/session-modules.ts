@@ -399,6 +399,8 @@ export function buildModulesModal(input: {
   readonly statusNotice?: string | undefined;
   /** The list could not be loaded, and the notice says why. */
   readonly isNotLoaded?: boolean | undefined;
+  /** The connection can't switch them. */
+  readonly isLimited?: boolean | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -413,7 +415,7 @@ export function buildModulesModal(input: {
   const frame = beginModal(input.cols, input.rows, {
     title: 'Modules',
     ...(input.isNotLoaded ? {} : { sub: `${enabledCount} of ${input.modules.length} are on` }),
-    hints: [['↑↓', 'move'], [input.query.length > 0 ? '⏎' : 'space/⏎', 'turn on or off'], ['ctrl+u', 'clear'], ['esc', 'close']],
+    hints: [['↑↓', 'move'], ...(input.isLimited ? [] : [[input.query.length > 0 ? '⏎' : 'space/⏎', 'turn on or off'] as const]), ['ctrl+u', 'clear'], ['esc', 'close']],
     height: fitModalPresetHeight(input.rows, 'tall'),
     center: true,
     tokens,

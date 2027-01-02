@@ -23,6 +23,7 @@ import type { InsteadOf, WritingNow } from '@goodvibes/contracts/voice-settings'
 import { callOf } from '../lib/sequential-passkey.ts';
 import { useChangesOf } from '../lib/use-changes.ts';
 import { usePlaceState } from '../lib/page-state.ts';
+import { mayDoEverything, useRights, WithFullRights } from '../lib/rights.ts';
 import { insteadOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
 import { CallModels } from './CallModels.tsx';
@@ -60,6 +61,7 @@ export function VoiceSettings({ client, call, isConnected, onNotify, drivers }: 
   /** What was chosen here and is on its way. Until it is stored, what is read is older. */
   const saving = useRef(0);
   const playing = useRef<HTMLAudioElement>(undefined);
+  const isEverythingHere = mayDoEverything(useRights());
   const { readings, load, read } = useReadings(client);
   const { run, tellError } = useClientCalls(client, onNotify, () => {
     setServices(undefined);
@@ -144,7 +146,7 @@ export function VoiceSettings({ client, call, isConnected, onNotify, drivers }: 
   };
   const chooser = (part: SpeechPart, chosen: string, unset: string, model?: ReactNode) => (
     <div className="gv-row-wrap">
-      <select
+      {!isEverythingHere ? choicesFor(part, known, chosen, unset).find(({ id }) => id === chosen)?.name : <select
         className="gv-select"
         style={{ minWidth: 0, maxWidth: '100%' }}
         aria-label={{ listener: WORDS.listener, writer: WORDS.writer, reader: WORDS.reader }[part]}
@@ -153,11 +155,11 @@ export function VoiceSettings({ client, call, isConnected, onNotify, drivers }: 
         onChange={({ target }) => void change(otherService(part, target.value))}
       >
         {choicesFor(part, known, chosen, unset).map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
-      </select>
+      </select>}
       {model}
-      <button type="button" className="gv-btn" aria-expanded={adding === part} aria-label={`${WORDS.add} a service for ${{ listener: 'listening', writer: 'writing down', reader: 'speaking' }[part]}`} onClick={() => setAdding(adding === part ? undefined : part)}>
+      <WithFullRights><button type="button" className="gv-btn" aria-expanded={adding === part} aria-label={`${WORDS.add} a service for ${{ listener: 'listening', writer: 'writing down', reader: 'speaking' }[part]}`} onClick={() => setAdding(adding === part ? undefined : part)}>
         {adding === part ? 'Close' : WORDS.add}
-      </button>
+      </button></WithFullRights>
     </div>
   );
   const setUp = (part: SpeechPart) => adding === part && (
@@ -175,6 +177,7 @@ export function VoiceSettings({ client, call, isConnected, onNotify, drivers }: 
     const models = parts && modelsFor(part, known, parts[part]);
     if (!parts || !models) return null;
     const which = part === 'writer' ? 'writingModel' : 'readingModel';
+    if (!isEverythingHere) return <span className="gv-muted">{parts[which]}</span>;
     return <ModelField label={`${part === 'writer' ? WORDS.writer : WORDS.reader}: ${WORDS.model.toLowerCase()}`} models={models} value={parts[which]} isOff={isOff} onChange={(model) => void change({ [which]: model })} />;
   };
   const { listener = '', writer = '', language = '', speed = 1, early = false, answering = {} } = parts ?? {};
@@ -201,10 +204,10 @@ export function VoiceSettings({ client, call, isConnected, onNotify, drivers }: 
           {setUp('writer')}
           <label className="gv-row-between" style={{ flexWrap: 'wrap' }}>
             <span>{WORDS.language}<span className="gv-muted" style={{ ...SMALL, display: 'block' }}>{WORDS.aboutLanguage}</span></span>
-            <select className="gv-select" value={speechLanguage(language) ?? ''} disabled={isOff} onChange={({ target }) => void change({ language: target.value })}>
+            <WithFullRights instead={<span>{language ? speechLanguageName(speechLanguage(language) ?? language) : 'Automatic'}</span>}><select className="gv-select" value={speechLanguage(language) ?? ''} disabled={isOff} onChange={({ target }) => void change({ language: target.value })}>
               <option value="">Automatic ({speechLanguageName(speechLanguage(navigator.language) ?? 'en-US')})</option>
               {speechLanguageChoices().map(({ tag, name }) => <option key={tag} value={tag}>{name}</option>)}
-            </select>
+            </select></WithFullRights>
           </label>
         </Part>
 
@@ -219,7 +222,9 @@ export function VoiceSettings({ client, call, isConnected, onNotify, drivers }: 
           />
           <div className="gv-row-between">
             <span>{WORDS.early}<span className="gv-muted" style={{ ...SMALL, display: 'block' }}>{WORDS.aboutEarly}</span></span>
-            <Switch label={WORDS.early} isOn={early} disabled={isOff} onChange={(isOn) => void change({ early: isOn })} />
+            <WithFullRights instead={<span className="gv-pill">{early ? 'on' : 'off'}</span>}>
+              <Switch label={WORDS.early} isOn={early} disabled={isOff} onChange={(isOn) => void change({ early: isOn })} />
+            </WithFullRights>
           </div>
         </Part>
 
@@ -229,14 +234,14 @@ export function VoiceSettings({ client, call, isConnected, onNotify, drivers }: 
           <div className="gv-row-between" style={{ flexWrap: 'wrap' }}>
             <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{WORDS.voice} <span className="gv-muted">{voiceName || WORDS.anyVoice}</span></span>
             <span className="gv-row-wrap">
-              <select className="gv-select" aria-label={WORDS.speed} value={speed} disabled={isOff} onChange={({ target }) => void change({ speed: Number(target.value) })}>
+              <WithFullRights instead={<span>{WORDS.speed}: {speedName(speed)}</span>}><select className="gv-select" aria-label={WORDS.speed} value={speed} disabled={isOff} onChange={({ target }) => void change({ speed: Number(target.value) })}>
                 {[...new Set([...VOICE_SPEEDS, speed])].sort((a, b) => a - b).map((one) => <option key={one} value={one}>{WORDS.speed}: {speedName(one)}</option>)}
               </select>
-              <button type="button" className="gv-btn" aria-expanded={isChoosing} aria-label="Choose the voice" onClick={() => setChoosing(!isChoosing)}>{isChoosing ? 'Done' : 'Choose'}</button>
+              <button type="button" className="gv-btn" aria-expanded={isChoosing} aria-label="Choose the voice" onClick={() => setChoosing(!isChoosing)}>{isChoosing ? 'Done' : 'Choose'}</button></WithFullRights>
               <button type="button" className="gv-btn" disabled={!isConnected} onClick={() => void hear()}>{VOICE_CHOICE_WORDS.hear}</button>
             </span>
           </div>
-          {isChoosing && parts && (
+          {isChoosing && parts && isEverythingHere && (
             <VoiceChooser
               client={client}
               call={call}

@@ -6,6 +6,7 @@ import type { CopiedHome, SessionRecord } from '@goodvibes/contracts';
 import { UNEXPECTED_ERRORS, unexpectedErrorTimes, type UnexpectedError } from '@goodvibes/contracts/unexpected-errors';
 import { lazy } from '../lib/lazy-part.ts';
 import { usePlaceState } from '../lib/page-state.ts';
+import { mayDoEverything, useRights } from '../lib/rights.ts';
 import { useReadings } from '../lib/use-readings.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
@@ -279,7 +280,9 @@ export function DiagnosticsPanel({ client, connected, sessions, listChanges, cop
   readonly copiedHome: CopiedHome | undefined;
   readonly onNotify: Notify;
 }) {
-  const [part, setPart] = usePlaceState<'overview' | 'observe' | 'ops' | 'oidc'>('diagnostics', 'overview');
+  const [chosen, setPart] = usePlaceState<'overview' | 'observe' | 'ops' | 'oidc'>('diagnostics', 'overview');
+  const isEverythingHere = mayDoEverything(useRights());
+  const part = chosen === 'oidc' && !isEverythingHere ? 'overview' : chosen;
   const [isRefreshing, setIsRefreshing] = useState(false);
   const readAgain = useRef<() => Promise<unknown>>(async () => undefined);
 
@@ -292,7 +295,7 @@ export function DiagnosticsPanel({ client, connected, sessions, listChanges, cop
           ['observe', 'Measurements and decisions'],
           ['ops', 'Service and power'],
           ['oidc', 'Single sign-on'],
-        ] as const).map(([id, label]) => (
+        ] as const).filter(([id]) => id !== 'oidc' || isEverythingHere).map(([id, label]) => (
           <button
             key={id}
             type="button"

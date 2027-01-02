@@ -30,6 +30,7 @@ import { emptiedSince } from '../lib/form-reset.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { WithFullRights } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, quietly } from '../lib/step-up-rpc.ts';
 import { AccountCardHeader } from './AccountCardHeader.tsx';
@@ -496,7 +497,7 @@ export function ProgramAccountCard(props: {
           </>
         )}
       >
-        {status.canSignOut && !isRunning && (
+        <WithFullRights>{status.canSignOut && !isRunning && (
           <button type="button" className="gv-btn" onClick={() => setAsksSignOut(true)}>Sign out</button>
         )}
         {methods[0] && !isRunning && (
@@ -509,7 +510,7 @@ export function ProgramAccountCard(props: {
           >
             {flow.isStarting ? 'Starting…' : isSignedIn ? 'Change account' : 'Sign in'}
           </button>
-        )}
+        )}</WithFullRights>
         {props.controls}
       </AccountCardHeader>
       {showsMethods && !isRunning && (
@@ -530,14 +531,14 @@ export function ProgramAccountCard(props: {
       {failure && (
         <div className="gv-row-between" style={{ fontSize: 12 }}>
           <span role="alert" style={{ color: 'var(--warn)' }}>{failure.error ?? 'The sign-in did not succeed.'}</span>
-          <button type="button" className="gv-btn" disabled={flow.isStarting} onClick={() => start(failure.method)}>Start again</button>
+          <WithFullRights><button type="button" className="gv-btn" disabled={flow.isStarting} onClick={() => start(failure.method)}>Start again</button></WithFullRights>
         </div>
       )}
       {status.help && <span className="gv-muted" style={{ fontSize: 12 }}>{status.help}</span>}
       {status.leftOutServers?.map((server) => (
         <div key={server} className="gv-row-between" style={{ fontSize: 12 }}>
           <span>The MCP server "{server}" is not used in GoodVibes.</span>
-          <button type="button" className="gv-btn" onClick={() => void allowServer(server)}>Use it again</button>
+          <WithFullRights><button type="button" className="gv-btn" onClick={() => void allowServer(server)}>Use it again</button></WithFullRights>
         </div>
       ))}
       {props.children}

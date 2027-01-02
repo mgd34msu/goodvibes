@@ -48,6 +48,7 @@ interface ClusterStatus {
     readonly inGroup: boolean;
     readonly nodeId: string;
     readonly label: string;
+    readonly groupId: string | null;
     readonly groupName: string | null;
     readonly removedFrom?: string | undefined;
     readonly members: ReadonlyArray<{ readonly nodeId: string; readonly label: string; readonly revoked: boolean }>;
@@ -394,19 +395,36 @@ export async function joinGroupOf(call: ProgramRpcCall, member: KnownMachine, gr
   return `This machine is in the group "${group}" now.`;
 }
 
+/** What the group of a machine is known by; undefined while it is in none. */
+async function groupIdOf(call: ProgramRpcCall): Promise<string | undefined> {
+  const { group } = await call('cluster.status', {}) as ClusterStatus;
+  return group.inGroup ? group.groupId ?? undefined : undefined;
+}
+
+/** When that fails, the new machine has the feature for groups switched off again if it was off before. */
 export async function letMachineIn(call: ProgramRpcCall, newMachine: KnownMachine & { readonly isSwitchedOff: boolean }, joinKey: string): Promise<string> {
   const there = askThere(newMachine);
   const switchGroups = async (enabled: boolean): Promise<void> => {
     if (newMachine.isSwitchedOff) await there('modules.setEnabled', { moduleId: MACHINE_GROUP_MODULE, enabled });
   };
+  const group = await groupIdOf(call);
+  const isIn = `"${newMachine.name}" is in the group now`;
   await switchGroups(true);
   try {
     const inGroup = await joinInOneGo(there, call, joinKey);
-    return `"${newMachine.name}" is in the group now${asIn(newMachine.name, inGroup)}.`;
+    return `${isIn}${asIn(newMachine.name, inGroup)}.`;
   } catch (err) {
-    if (!(err instanceof Error && isUnknownMethod(err.cause))) throw err;
-    await switchGroups(false);
-    throw new Error(aboutOlderNewMachine(newMachine.name));
+    const failure = err instanceof Error && isUnknownMethod(err.cause) ? new Error(aboutOlderNewMachine(newMachine.name)) : err;
+    if (!newMachine.isSwitchedOff) throw failure;
+    // It is in the group when only its last answer was lost.
+    if (await groupIdOf(there).then((now) => now !== undefined && now === group, () => false)) return `${isIn}.`;
+    try {
+      await switchGroups(false);
+    } catch {
+      const why = failure instanceof Error ? failure.message : String(failure);
+      throw new Error(`${why.replace(/\.$/, '')}. Working with a group of your machines stays switched on there.`);
+    }
+    throw failure;
   }
 }
 

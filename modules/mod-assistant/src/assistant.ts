@@ -1241,8 +1241,11 @@ export class Assistant {
     if (thing) this.store.put(THING, key, { ...thing, state } satisfies Thing);
   }
 
+  /** Without a briefing, what was kept for one is looked at with what the decision model hasn't sorted. */
   private things(): Kept<Thing>[] {
-    return this.store.list<Thing>(THING);
+    const all = this.store.list<Thing>(THING);
+    if (!all.some(({ value }) => value.state === 'briefing') || this.settings.briefingTime !== null) return all;
+    return all.map(({ id, value }) => ({ id, value: value.state === 'briefing' ? { ...value, state: 'unsorted' } : value }));
   }
 
   private looks(): Kept<Look>[] {

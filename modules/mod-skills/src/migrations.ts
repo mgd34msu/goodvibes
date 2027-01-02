@@ -120,9 +120,12 @@ export const FORGET_SKILL_TEXTS_SQL = `
   );
 `;
 
-/** The skill was deleted with its last entry of this kind. What came after it belongs to another one with the same name. */
+/**
+ * The skill was deleted with its last entry of this kind. What came after it belongs to another one with the same name, as does
+ * what stands there about a skill file of a project.
+ */
 const MOD_SKILLS_V6_DELETED_SQL = `
-  DELETE FROM mod_skill_ledger WHERE seq <= (
+  DELETE FROM mod_skill_ledger WHERE COALESCE(source_tier, 'db') != 'workspace' AND seq <= (
     SELECT MAX(gone.seq) FROM mod_skill_ledger AS gone
     WHERE gone.skill_id = mod_skill_ledger.skill_id AND gone.next_sha256 IS NULL AND COALESCE(gone.source_tier, 'db') = 'db'
   );

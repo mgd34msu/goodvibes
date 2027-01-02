@@ -32,10 +32,16 @@ export function projectOfFolder(
   if (direct) return direct;
   const real = resolvePathThroughSymlinks(written) || written;
   const behindLinks = nearestAbove(real, projects, (p) => resolvePathThroughSymlinks(resolve(p.path)) || undefined);
-  if (behindLinks) return behindLinks;
+  return behindLinks ?? projectOfWorktree(folder, projects, sessions);
+}
+
+/** The project of the session working in a worktree that holds this folder. */
+function projectOfWorktree(folder: string, projects: readonly ProjectRecord[], sessions: readonly SessionRecord[]): ProjectRecord | undefined {
+  const written = resolve(folder.trim());
+  const real = resolvePathThroughSymlinks(written) || written;
   const session = nearestAbove(written, sessions, (s) => (s.worktreePath ? resolve(s.worktreePath) : undefined))
     ?? nearestAbove(real, sessions, (s) => (s.worktreePath ? resolvePathThroughSymlinks(resolve(s.worktreePath)) : undefined));
-  return session ? projects.find((p) => p.id === session.projectId) : undefined;
+  return session && projects.find((p) => p.id === session.projectId);
 }
 
 const realFolder = (folder: string): string => resolvePathThroughSymlinks(resolve(folder)) || resolve(folder);
@@ -70,7 +76,7 @@ export function assertProjectFolder(path: string, isMade: boolean): void {
 
 /**
  * The project for work that is started in a folder: the nearest one above it. The home folder and the root hold everything
- * a user has: a project there is only for work that is started in that very folder.
+ * a user has: a project there is only for work that is started in that very folder. So is one that is off the list.
  */
 export function projectToStartIn(
   folder: string,
@@ -78,11 +84,14 @@ export function projectToStartIn(
 ): ProjectRecord | undefined {
   const here = realFolder(folder.trim());
   const home = realFolder(homedir());
-  const projects = sink.listProjects().filter(({ path }) => {
-    const real = realFolder(path);
+  const isHere = new Set<ProjectRecord>();
+  const projects = sink.listProjects().filter((project) => {
+    const real = realFolder(project.path);
+    if (real === here) isHere.add(project);
     return real === here || (real !== home && real !== parse(real).root);
   });
-  return projectOfFolder(folder, projects, []) ?? projectOfFolder(folder, projects, sink.listSessions());
+  return projectOfFolder(folder, projects.filter((project) => !project.unlisted || isHere.has(project)), [])
+    ?? projectOfWorktree(folder, projects, sink.listSessions());
 }
 
 /**

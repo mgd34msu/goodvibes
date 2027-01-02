@@ -1,6 +1,7 @@
 /** The panels of plugins, for the page of one, for Work and Places and for the list beside a conversation. */
 import { useEffect, useRef, useState } from 'react';
 import { folderOfChat, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { listedProjects } from '@goodvibes/contracts';
 import { loadedRowsOf, PANEL_TABLE_ROWS, panelWithRows, type PanelRowsAnswer } from '@goodvibes/contracts/panel-table';
 import { panelsNow, type PluginPanelsAnswer } from '@goodvibes/contracts/plugin-states';
 import type { PluginPanelDescriptor, PluginPanelSlot, RenderedPluginPanel } from '../components/PluginPanelRenderer.tsx';
@@ -74,7 +75,7 @@ export interface PluginPanelPlace {
 /** That of the open chat, or else that of a project. */
 export function panelPlaceOf({ sessions, projects, assistantProject }: ClientRuntimeState, open: Omit<PluginPanelPlace, 'folder'>): PluginPanelPlace {
   const chat = open.sessionId === undefined ? undefined : sessions.find(({ id }) => id === open.sessionId);
-  const project = projects.find(({ id }) => id === (chat?.projectId ?? open.projectId)) ?? projects[0];
+  const project = projects.find(({ id }) => id === (chat?.projectId ?? open.projectId)) ?? listedProjects(projects)[0];
   return { folder: folderOfChat(chat, { projects, assistantProject }) ?? project?.path ?? '', sessionId: chat?.id, projectId: project?.id };
 }
 

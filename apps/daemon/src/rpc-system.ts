@@ -386,6 +386,18 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   });
 
   ctx.registerRpc({
+    method: 'project.unlist',
+    riskClass: 'admin',
+    description: 'Take a project off the list. Its folder, its chats and what runs in it stay. `project.upsert` with its folder brings it back',
+    inputSchema: z.object({ projectId: z.string().min(1) }),
+    handler: async ({ projectId }) => {
+      const project = sink.listProjects().find(({ id }) => id === projectId);
+      if (!project) throw new Error(`Project not found: ${projectId}`);
+      return project.unlisted ? project : engine.upsertProject({ ...project, unlisted: true });
+    },
+  });
+
+  ctx.registerRpc({
     method: 'project.findSame',
     riskClass: 'read',
     description: 'Find the project that is the same as one on another of the user\'s machines, by its repository',

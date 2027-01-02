@@ -795,6 +795,8 @@ export class SessionEngine {
     readonly path: string;
     /** It is the folder of the assistant, which is in no list. */
     readonly assistant?: true | undefined;
+    /** It goes off the list. Adding it again brings it back. */
+    readonly unlisted?: true | undefined;
   }): ProjectRecord {
     const existing = this.sink.allProjects().find((p) => p.path === input.path || (input.id && p.id === input.id));
     const now = Date.now();
@@ -803,6 +805,7 @@ export class SessionEngine {
       name: input.name,
       path: input.path,
       ...(input.assistant ?? existing?.assistant ? { assistant: true } : {}),
+      ...(input.unlisted ? { unlisted: true } : {}),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };

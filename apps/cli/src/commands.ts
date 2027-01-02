@@ -298,6 +298,7 @@ export type WorkspaceModalKind =
   | 'linked'
   | 'chat-handover'
   | 'rooms'
+  | 'projects'
   | 'tailscale'
   | 'cloudflare'
   | 'measurements'

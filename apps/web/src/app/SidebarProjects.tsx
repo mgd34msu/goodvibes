@@ -1,7 +1,7 @@
 /** The parts of the list in the sidebar, and the projects in it: folders that open to show their chats and take chats that are put down on them. */
 import { Suspense, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ChevronDown, Folder, FolderOpen, Plus } from 'lucide-react';
-import { isRefused, type ProgramRpcCall } from '@goodvibes/client-runtime';
+import { ChevronDown, Ellipsis, Folder, FolderOpen, ListX, Plus } from 'lucide-react';
+import { ABOUT_UNLISTING, addProject, isRefused, unlistProject, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { ProjectRecord, SessionRecord } from '@goodvibes/contracts';
 import { LoadMore } from '../components/LoadMore.tsx';
 import { PLACE_ATTRIBUTE } from '../lib/drag-row.ts';
@@ -68,13 +68,14 @@ function ProjectChats({ project, sessions, pinnedSet, archivedSet, rowOf }: {
   );
 }
 
-export function ProjectFolder({ project, isOpen, isTarget, onToggle, onNewChat, ...chats }: {
+export function ProjectFolder({ project, isOpen, isTarget, onToggle, onNewChat, onMenu, ...chats }: {
   readonly project: ProjectRecord;
   readonly isOpen: boolean;
   /** A chat of another project is held over it. */
   readonly isTarget: boolean;
   readonly onToggle: () => void;
   readonly onNewChat: () => void;
+  readonly onMenu: ((button: HTMLElement) => void) | undefined;
   readonly sessions: readonly SessionRecord[];
   readonly pinnedSet: ReadonlySet<string>;
   readonly archivedSet: ReadonlySet<string>;
@@ -87,6 +88,11 @@ export function ProjectFolder({ project, isOpen, isTarget, onToggle, onNewChat, 
         <button type="button" className="gv-nav-item" title={project.path} aria-expanded={isOpen} onClick={onToggle}>
           <span className="gv-row" style={{ minWidth: 0 }}><Icon size={15} style={{ flex: 'none' }} /> <span className="gv-truncate">{project.name}</span></span>
         </button>
+        {onMenu && (
+          <button type="button" className="gv-icon-btn" title={`More for ${project.name}`} aria-label={`More for ${project.name}`} aria-haspopup="dialog" onClick={(e) => onMenu(e.currentTarget)}>
+            <Ellipsis size={13} />
+          </button>
+        )}
         <button type="button" className="gv-icon-btn" title={`New chat in ${project.name}`} aria-label={`New chat in ${project.name}`} onClick={onNewChat}>
           <Plus size={13} />
         </button>
@@ -118,11 +124,7 @@ export function NewProject({ path, takesFocus, projects, connectionId, callRpc, 
     const isSameConnection = (): boolean => now.current.connectionId === connectionId;
     setMissing(undefined);
     try {
-      const { id } = await callRpc('project.upsert', {
-        name: typed.split('/').filter(Boolean).at(-1) ?? 'Repo',
-        path: typed,
-        ...(createFolder ? { createFolder } : {}),
-      }) as { readonly id: string };
+      const { id } = await addProject(callRpc, typed, createFolder);
       if (!isSameConnection()) return;
       if (now.current.typed === typed) onChange('');
       onNotify(projects.some((project) => project.id === id) ? 'This project is in the list already.' : 'The project was added.', 'success');
@@ -159,6 +161,39 @@ export function NewProject({ path, takesFocus, projects, connectionId, callRpc, 
         </div>
       )}
     </>
+  );
+}
+
+/** What can be done with a project besides opening it. */
+export function ProjectMenu({ project, anchor, callRpc, onNotify, onClose }: {
+  readonly project: ProjectRecord;
+  readonly anchor: HTMLElement;
+  readonly callRpc: ProgramRpcCall;
+  readonly onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
+  readonly onClose: () => void;
+}) {
+  return (
+    <Suspense fallback={null}>
+      <OptionsMenu title={project.name} anchor={anchor} onClose={onClose}>
+        <button
+          type="button"
+          className="gv-option-row"
+          onClick={() => {
+            onClose();
+            unlistProject(callRpc, project).then(
+              (said) => onNotify(said, 'success'),
+              (err: unknown) => { if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error'); },
+            );
+          }}
+        >
+          <ListX size={15} style={{ flex: 'none' }} />
+          <span className="gv-option-text">
+            <span>Take It Off the List</span>
+            <small className="gv-muted">{ABOUT_UNLISTING}</small>
+          </span>
+        </button>
+      </OptionsMenu>
+    </Suspense>
   );
 }
 

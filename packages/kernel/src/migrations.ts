@@ -1301,6 +1301,14 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       ensureColumn(db, 'external_protocol_runs', 'next_json', 'TEXT');
     },
   },
+  {
+    version: 41,
+    name: 'core_v4_projects_off_the_list',
+    checksumSource: '-- additive:projects(unlisted)',
+    up(db) {
+      ensureColumn(db, 'projects', 'unlisted', 'INTEGER');
+    },
+  },
 ];
 
 /**

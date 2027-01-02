@@ -22,7 +22,7 @@ import {
   User,
 } from 'lucide-react';
 import { SECRET_WANTED, secretPromptIn, type ClientRuntimeState, type EnvironmentPoolRecord, type ProgramRpcCall } from '@goodvibes/client-runtime';
-import type { PluginText, SessionRecord } from '@goodvibes/contracts';
+import type { PluginText, ProjectRecord, SessionRecord } from '@goodvibes/contracts';
 import { ImportButton } from '../components/ImportButton.tsx';
 import { ShortcutHint } from '../components/ShortcutHint.tsx';
 import type { SettingsSection } from '../components/SettingsModal.tsx';
@@ -40,7 +40,7 @@ import type { UiTheme } from '../lib/themes.ts';
 import { useWithKey } from '../lib/touch-keyboard.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
 import type { Destination } from './routes-and-cluster.ts';
-import { ChatRows, MoveChatMenu, NewProject, ProjectFolder, SidebarPart } from './SidebarProjects.tsx';
+import { ChatRows, MoveChatMenu, NewProject, ProjectFolder, ProjectMenu, SidebarPart } from './SidebarProjects.tsx';
 
 const AppAccountMenu = lazy(() =>
   import('./AppAccountMenu.tsx').then((m) => ({ default: m.AppAccountMenu })),
@@ -56,7 +56,9 @@ export interface AppSidebarProps extends Reach {
   readonly destination: Destination;
   readonly connection: ClientRuntimeState['connection'];
   readonly approvalsCount: number;
+  /** Those on the list. Chats can be in one that isn't. */
   readonly projects: ClientRuntimeState['projects'];
+  readonly canMoveChats: boolean;
   readonly activeProjectName: string | undefined;
   readonly newProjectPath: string;
   readonly onChangeNewProjectPath: (path: string) => void;
@@ -331,11 +333,12 @@ function SidebarChats(props: AppSidebarProps & { readonly newNames: NewNames }) 
   const [openProjects, setProjectOpen] = useKeptIds('gv_sidebar_open_projects');
   const [isAdding, setIsAdding] = useState(false);
   const [moving, setMoving] = useState<{ readonly chat: SessionRecord; readonly button: HTMLElement }>();
+  const [menuOf, setMenuOf] = useState<{ readonly project: ProjectRecord; readonly button: HTMLElement }>();
   const { carried, shownBy, onPress } = useCarrying<SessionRecord>(list, (chat, projectId) => {
     if (chat.projectId !== projectId) props.onMoveSession(chat.id, projectId);
   });
   const onMove = useStableCallback((chat: SessionRecord, button: HTMLElement) => setMoving({ chat, button }));
-  const canMove = isEverythingHere && projects.length > 1;
+  const canMove = isEverythingHere && props.canMoveChats && projects.length > 0;
 
   const isFiltered = filterText !== '';
   const pinned = useMemo(() => sessions
@@ -438,6 +441,7 @@ function SidebarChats(props: AppSidebarProps & { readonly newNames: NewNames }) 
               pinnedSet={pinnedSet}
               archivedSet={archivedSet}
               rowOf={rowOf}
+              onMenu={isEverythingHere ? (button) => setMenuOf({ project, button }) : undefined}
             />
           ))}
         </SidebarPart>
@@ -498,6 +502,15 @@ function SidebarChats(props: AppSidebarProps & { readonly newNames: NewNames }) 
           anchor={moving.button}
           onMove={(projectId) => props.onMoveSession(moving.chat.id, projectId)}
           onClose={() => setMoving(undefined)}
+        />
+      )}
+      {menuOf && (
+        <ProjectMenu
+          project={menuOf.project}
+          anchor={menuOf.button}
+          callRpc={props.callRpc}
+          onNotify={props.onNotify}
+          onClose={() => setMenuOf(undefined)}
         />
       )}
       {carried && createPortal(

@@ -4,7 +4,7 @@ import {
   saveChannelSignIn,
   type ChannelSignIn,
 } from '@goodvibes/client-runtime';
-import { typedSecret } from '@goodvibes/contracts';
+import { listedProjects, typedSecret } from '@goodvibes/contracts';
 import { withModule } from './modal-keys/loaders.ts';
 import { doneNotice, failedNotice } from './modals/notice.ts';
 import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
@@ -110,7 +110,7 @@ class ChannelForm extends PagesScreen<Page> {
   }
 
   private projectView(): View {
-    const { projects } = this.tui.client.getState();
+    const projects = listedProjects(this.tui.client.getState().projects, this.draft.projectId);
     const query = this.screen.search.trim().toLowerCase();
     const choose = (projectId: string) => (): void => {
       this.draft = { ...this.draft, projectId };

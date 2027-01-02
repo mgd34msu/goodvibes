@@ -6,6 +6,7 @@ import {
   BANK_ASKS_TITLE,
   CI_WATCH_NODE_PREFIX,
   defineModule,
+  listedProjects,
   notAllowed,
   PermissionModeSchema,
   RECORDINGS_CHANGED,
@@ -792,7 +793,7 @@ export function populateOptInCatalog(deps: {
     getEmbeddingProvider: resolveEmbeddingProvider,
     getProjectRoot: () => {
       const caller = requestPrincipalStorage.getStore();
-      const projects = sink.listProjects().filter((p) => isPrincipalAllowedProject(caller, p.id));
+      const projects = listedProjects(sink.listProjects()).filter((p) => isPrincipalAllowedProject(caller, p.id));
       return projects.length === 1 ? projects[0]!.path : undefined;
     },
     getProjectRoots: () => {

@@ -7,6 +7,7 @@ import {
   EventDomainSchema,
   eventWithFilesUpTo,
   getEventDomain,
+  listedProjects,
   SPOKEN_CALLS,
   STREAM_FILES_CHARS,
   unrefTimer,
@@ -205,8 +206,9 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     session: McpHttpWorkspaceSessionState,
   ): McpWorkspaceResolution => {
     const projects = sink.listProjects();
-    const registeredList = projects.length > 0
-      ? projects.map((p) => p.id).join(', ')
+    const listed = listedProjects(projects);
+    const registeredList = listed.length > 0
+      ? listed.map((p) => p.id).join(', ')
       : '(none)';
 
     const validateRegisteredProject = (project: ProjectRecord): McpWorkspaceResolution => {
@@ -437,12 +439,12 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     }
 
     // 3. Single registered project fallback
-    if (projects.length === 1) {
-      return enrichWithAdditionalWorkspaces(validateRegisteredProject(projects[0]!));
+    if (listed.length === 1) {
+      return enrichWithAdditionalWorkspaces(validateRegisteredProject(listed[0]!));
     }
 
     // 4. Fail closed (0 or >1 registered projects with no explicit selector) — NEVER fall back to process.cwd()
-    if (projects.length === 0) {
+    if (listed.length === 0) {
       return {
         ok: false,
         code: -32602,

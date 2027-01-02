@@ -10,7 +10,6 @@ import {
   ASSISTANT_CHAT_ID,
   AttachmentRecordSchema,
   AutonomyLevelSchema,
-  autonomyLevelToPermissionMode,
   CHAT_IS_CLOSED,
   DriverIdSchema,
   foldedSearchTerms,
@@ -31,7 +30,6 @@ import {
   PDF_QUESTION,
   PermissionModeSchema,
   holdsEveryTerm,
-  permissionModeToAutonomyLevel,
   programKey,
   ReasoningEffortSchema,
   RefusedError,
@@ -126,6 +124,7 @@ import { pictureToShow, shownFile } from './attachment-files.ts';
 import { chatAsJson, chatAsMarkdown } from './chat-export.ts';
 import { isIdle, untilIdle } from './chat-idle.ts';
 import { changeLevelOf } from './chat-autonomy-level.ts';
+import { setChatOverrides } from './chat-overrides.ts';
 import { turnsElsewhere } from './cluster-agent-replies.ts';
 import { goBackInChat, whyOnlyFiles, type PutBackOptions } from './checkpoint-chat-restore.ts';
 import { cleanValue } from './export-redaction.ts';
@@ -140,7 +139,6 @@ import { applyArrivedSecurity } from './handoff-security.ts';
 import { withMentionedFiles, type MentionedFilesOptions, type MessageToSend } from './file-mentions.ts';
 import { isEditInSummary, storedConversation, withFileTexts } from './model-conversation.ts';
 import { linkSeenFiles, withContent, withContents } from './tool-output-files.ts';
-import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-session-ceiling.ts';
 import { storedPeerToken } from './opt-in-catalog.ts';
 import type { PlaceOfComputer } from './remote-computer-client.ts';
 import { canAnswer } from './pending-model-messages.ts';
@@ -490,93 +488,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       clear: z.boolean().optional(),
       forRun: RunIdSchema.optional(),
     }),
-    // Neither a running reply nor an external program is stopped: a level counts from the agent's next action, the
-    // rest from the next turn (turn-pipeline.ts).
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => daemon.runLoans.lend(p.forRun, [
       ...(p.permissionMode !== undefined || p.autonomyLevel !== undefined ? ['level'] : []),
       ...(['reasoningEffort', 'systemPrompt'] as const).filter((name) => p[name] !== undefined),
     ].map((name) => ({ sessionId: p.sessionId, name })), async () => {
       assertSessionScope(p.sessionId);
-      const existing = sink.getSession(p.sessionId);
-      if (!existing) throw noSuchChat();
-      if (existing.status === 'closed') {
-        throw new Error(CHAT_IS_CLOSED);
-      }
-      if (
-        !p.clear
-        && p.permissionMode !== undefined
-        && p.autonomyLevel !== undefined
-        && (p.autonomyLevel === null || autonomyLevelToPermissionMode(p.autonomyLevel) !== p.permissionMode)
-      ) {
-        throw new Error(
-          `Conflicting session override: permissionMode="${p.permissionMode}" does not match autonomyLevel="${p.autonomyLevel}"`,
-        );
-      }
-      const previous = engine.getSessionOverrides(p.sessionId);
-      const preservedOtherParty =
-        previous?.turnInputParty?.party === 'other' ? previous.turnInputParty : undefined;
-      const isNonOwnerSession = preservedOtherParty !== undefined;
-      changeLevelOf(daemon, p.sessionId, () => {
-        let deletedCeiling = false;
-        if (p.clear) {
-          if (isNonOwnerSession) {
-            intersectAndWriteNonOwnerSessionCeiling(sink, p.sessionId, {
-              previousMode: previous?.permissionMode,
-              previousAutonomy: previous?.autonomyLevel,
-            });
-          } else {
-            deleteSessionCeiling(sink, p.sessionId);
-            deletedCeiling = true;
-          }
-          engine.setSessionOverrides(
-            p.sessionId,
-            preservedOtherParty ? { turnInputParty: preservedOtherParty } : undefined,
-          );
-        } else {
-          const { permissionMode, autonomyLevel, reasoningEffort, systemPrompt, acpAgentId, ...rest } = (p.replace ? undefined : previous) ?? {};
-          const level = p.autonomyLevel ?? undefined;
-          const effectiveMode = p.permissionMode !== undefined
-            ? policy.clampPermissionMode(p.permissionMode)
-            : level && policy.clampPermissionMode(autonomyLevelToPermissionMode(level));
-          const effectiveAutonomy = level
-            ? policy.clampAutonomyLevel(level)
-            : p.permissionMode && policy.clampAutonomyLevel(permissionModeToAutonomyLevel(p.permissionMode));
-          // null takes away what was chosen before.
-          const chosen = <T,>(asked: T | null | undefined, before: T | undefined): T | undefined => (asked === undefined ? before : asked ?? undefined);
-          const nextMode = p.autonomyLevel === null ? undefined : effectiveMode ?? permissionMode;
-          const nextLevel = p.autonomyLevel === null ? undefined : effectiveAutonomy ?? autonomyLevel;
-          const nextEffort = chosen<string>(p.reasoningEffort, reasoningEffort);
-          const nextPrompt = chosen(p.systemPrompt, systemPrompt);
-          const nextAgent = chosen(p.acpAgentId, acpAgentId);
-          const next = {
-            ...rest,
-            ...(preservedOtherParty ? { turnInputParty: preservedOtherParty } : {}),
-            ...(nextMode !== undefined ? { permissionMode: nextMode } : {}),
-            ...(nextLevel !== undefined ? { autonomyLevel: nextLevel } : {}),
-            ...(nextEffort !== undefined ? { reasoningEffort: nextEffort } : {}),
-            ...(nextPrompt !== undefined ? { systemPrompt: nextPrompt } : {}),
-            ...(nextAgent !== undefined ? { acpAgentId: nextAgent } : {}),
-          };
-          engine.setSessionOverrides(p.sessionId, Object.keys(next).length > 0 ? next : undefined);
-          // Owner explicit permissionMode/autonomyLevel overrides replace the ceiling, except on a
-          // channel session, whose ceiling they only intersect downward (never deleting or widening).
-          if ((effectiveMode !== undefined || p.autonomyLevel === null) && !isNonOwnerSession) {
-            deleteSessionCeiling(sink, p.sessionId);
-            deletedCeiling = true;
-          } else if (isNonOwnerSession) {
-            intersectAndWriteNonOwnerSessionCeiling(sink, p.sessionId, {
-              effectiveMode,
-              effectiveAutonomy,
-              previousMode: previous?.permissionMode,
-              previousAutonomy: previous?.autonomyLevel,
-            });
-          }
-        }
-        if (!deletedCeiling) {
-          reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
-        }
-      });
-      return { ok: true, previous: previous ?? null, now: engine.getSessionOverrides(p.sessionId) ?? null };
+      const { previous, now } = setChatOverrides(daemon, p.sessionId, p);
+      return { ok: true, previous: previous ?? null, now: now ?? null };
     })),
   });
 

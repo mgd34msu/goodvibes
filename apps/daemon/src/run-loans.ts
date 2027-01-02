@@ -4,9 +4,11 @@
  * back once the connection is gone and the chat isn't at work any more, or at its next start when it was ended too.
  */
 import { isDeepStrictEqual } from 'node:util';
+import type { AutonomyLevel, PermissionMode } from '@goodvibes/contracts';
 import type { RememberedRule } from '@goodvibes/policy';
 import { z } from 'zod';
 import { requestLoginStorage, requestPrincipalStorage } from './auth-principals.ts';
+import { setChatOverrides } from './chat-overrides.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { isWorking } from './project-moves.ts';
 
@@ -32,6 +34,8 @@ interface Loan {
   readonly isBack: boolean;
   readonly lent: readonly Lent[];
   readonly rules: readonly RememberedRule[];
+  /** Its messages that had to wait for their turn. */
+  readonly sent?: readonly string[] | undefined;
 }
 
 const isSamePlace = (a: Place, b: Place): boolean => a.sessionId === b.sessionId && a.name === b.name;
@@ -50,7 +54,7 @@ export class RunLoans {
   private readonly ended = new WeakSet<object>();
   private lastChange: Promise<void> = Promise.resolve();
 
-  constructor(private readonly daemon: Pick<DaemonContext, 'sink' | 'engine' | 'policy' | 'registry' | 'live'>) {
+  constructor(private readonly daemon: Pick<DaemonContext, 'sink' | 'engine' | 'policy' | 'registry' | 'live' | 'narrowSessionCeiling'>) {
     const { sink } = daemon;
     this.loans = new Map(Object.entries(sink.getSetting<Record<string, Loan>>(RUN_LOANS_SETTING, {})));
     sink.subscribe(({ event }) => {
@@ -61,7 +65,10 @@ export class RunLoans {
         case 'turn.completed':
         case 'turn.cancelled':
         case 'turn.failed':
-          sink.whenAllTold(() => this.goOnFor(event.sessionId));
+          this.goOnBeforeNext(event.sessionId);
+          break;
+        case 'queue.enqueued':
+          this.noteWaiting(event.item.id);
           break;
         case 'session.deleted':
           this.forget(event.sessionId);
@@ -84,11 +91,12 @@ export class RunLoans {
     if (id === undefined || places.length === 0) return await set();
     const before = places.map((place) => this.read(place));
     const done = await set();
-    const { lent, rules } = this.loanOf(id);
+    const { lent, rules, sent } = this.loanOf(id);
     const known = places.map((place) => lent.find((one) => isSamePlace(one, place)));
     this.keep(id, {
       isBack: false,
       rules,
+      sent,
       lent: [
         ...lent.filter((one) => !known.includes(one)),
         ...places.map((place, at) => ({ ...place, before: known[at] ? known[at].before : before[at], during: this.read(place) })),
@@ -99,8 +107,8 @@ export class RunLoans {
   }
 
   lendRule(id: string, rule: RememberedRule): void {
-    const { lent, rules } = this.loanOf(id);
-    this.keep(id, { isBack: false, lent, rules: [...rules, rule] });
+    const { rules, ...rest } = this.loanOf(id);
+    this.keep(id, { ...rest, isBack: false, rules: [...rules, rule] });
     this.noteConnection(id);
   }
 
@@ -143,7 +151,16 @@ export class RunLoans {
     else this.goOn(id);
   }
 
-  private loanOf(id: string): Pick<Loan, 'lent' | 'rules'> {
+  /** A message of a run that waits is answered with what the run has, also when the run is gone by then. */
+  private noteWaiting(messageId: string): void {
+    const connection = requestLoginStorage.getStore()?.connection;
+    for (const [id, one] of this.connections) {
+      const loan = one === connection ? this.loans.get(id) : undefined;
+      if (loan && !loan.isBack) this.keep(id, { ...loan, sent: [...loan.sent ?? [], messageId] });
+    }
+  }
+
+  private loanOf(id: string): Pick<Loan, 'lent' | 'rules' | 'sent'> {
     const loan = this.loans.get(id);
     return loan && !loan.isBack ? loan : { lent: [], rules: [] };
   }
@@ -156,17 +173,40 @@ export class RunLoans {
     return new Set([...lent, ...rules].flatMap(({ sessionId }) => sessionId ?? []));
   }
 
-  /** Gives back what a run had that is gone, unless the agent is still at work on what it wrote. */
+  /** The same right when a reply has ended: the next message waits for it, and so gets nothing that another run had. */
+  private goOnBeforeNext(sessionId: string): void {
+    const { engine } = this.daemon;
+    const areGone = [...this.loans].filter(([id, loan]) => !loan.isBack && !this.connections.has(id) && this.chatsOf(loan).has(sessionId));
+    if (areGone.length === 0) return;
+    engine.whenTurnsMayBegin(sessionId, () => {
+      void engine.whileNoTurnBegins(sessionId, async () => {
+        // Everybody hears that the reply has ended before they hear of this.
+        await Promise.resolve();
+        for (const [id] of areGone) await this.giveBackIfGone(id);
+      }, () => {}).catch((err: unknown) => this.sayUnlessEnding(err));
+    });
+  }
+
   private goOn(id: string): void {
-    const isGone = (): boolean => {
-      const loan = this.loans.get(id);
-      if (!loan || loan.isBack || this.connections.has(id) || this.isEnding()) return false;
-      return [...this.chatsOf(loan)].every((chat) => {
-        const session = this.daemon.sink.getSession(chat);
-        return !session || !isWorking(session);
-      });
-    };
-    if (isGone()) void this.inTurn(async () => { if (isGone()) await this.giveBack(id); });
+    if (this.isGone(id)) void this.giveBackIfGone(id);
+  }
+
+  /** Whether the run is gone and the agent no longer at work on what it wrote. */
+  private isGone(id: string): boolean {
+    const loan = this.loans.get(id);
+    if (!loan || loan.isBack || this.connections.has(id) || this.isEnding()) return false;
+    const { sink, engine } = this.daemon;
+    const { sent = [] } = loan;
+    return [...this.chatsOf(loan)].every((chat) => {
+      const session = sink.getSession(chat);
+      if (!session) return true;
+      const isWaitedFor = sent.length > 0 && sink.listQueued(chat).some((message) => sent.includes(message.id));
+      return !isWaitedFor && !isWorking(session) && !engine.isCutOffByPause(chat);
+    });
+  }
+
+  private async giveBackIfGone(id: string): Promise<void> {
+    await this.inTurn(async () => { if (this.isGone(id)) await this.giveBack(id); });
   }
 
   private async giveBack(id: string): Promise<void> {
@@ -219,11 +259,11 @@ export class RunLoans {
     // Nothing counts any more in a chat that was closed
     if (this.daemon.sink.getSession(sessionId)?.status === 'closed') return;
     if (name !== 'level') {
-      await this.call('session.setOverrides', { sessionId, [name]: value });
+      setChatOverrides(this.daemon, sessionId, { [name]: value });
       return;
     }
-    const { permissionMode, autonomyLevel = null } = (value ?? {}) as { readonly permissionMode?: string; readonly autonomyLevel?: string };
-    await this.call('session.setOverrides', { sessionId, ...(permissionMode && !autonomyLevel ? { permissionMode } : { autonomyLevel }) });
+    const { permissionMode, autonomyLevel = null } = (value ?? {}) as { readonly permissionMode?: PermissionMode; readonly autonomyLevel?: AutonomyLevel };
+    setChatOverrides(this.daemon, sessionId, permissionMode && !autonomyLevel ? { permissionMode } : { autonomyLevel });
   }
 
   private async call(method: string, params: Readonly<Record<string, unknown>>): Promise<void> {
@@ -237,10 +277,12 @@ export class RunLoans {
   }
 
   private async inTurn(change: () => Promise<void>): Promise<void> {
-    this.lastChange = this.lastChange.then(change).catch((err: unknown) => {
-      if (!this.isEnding()) sayNotBack(err instanceof Error ? err.message : String(err));
-    });
+    this.lastChange = this.lastChange.then(change).catch((err: unknown) => this.sayUnlessEnding(err));
     await this.lastChange;
+  }
+
+  private sayUnlessEnding(err: unknown): void {
+    if (!this.isEnding()) sayNotBack(err instanceof Error ? err.message : String(err));
   }
 
   private keep(id: string, loan: Loan | undefined): void {

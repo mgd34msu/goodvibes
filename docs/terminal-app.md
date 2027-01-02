@@ -15,6 +15,8 @@ goodvibes --ssh user@host    # Work in a folder on another computer over SSH
 goodvibes --standalone       # Apart from everything else: nothing is taken along, nothing is kept
 ```
 
+With `--inline` and `--accessible`, a chat you go on in begins with its last message and the answer to it, so that you see where it stands.
+
 The folder you start in becomes a project. In a folder below a project you already have, GoodVibes uses that project (the nearest one above) and works in the folder you are in. A project in your home folder counts only for the home folder itself.
 
 ---

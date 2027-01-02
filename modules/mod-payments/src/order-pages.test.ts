@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import { readOrderAnswer } from './order-answer-page.ts';
+import { readOrderList } from './order-list-page.ts';
 
 /** An order that is read wrongly is missing, or is bought twice. */
 test('a page counts as an order taken or refused only for what it says of this order', () => {
@@ -14,4 +15,23 @@ test('a page counts as an order taken or refused only for what it says of this o
     statusOf('Thank you for your order', 'Order #123\nPay safely with Visa Secure, 3-D Secure'),
     statusOf('Order received', 'Order number: 123\nOrders whose payment was declined are cancelled after 24 hours.'),
   ]).toEqual(['confirmed', 'confirmed', 'confirmed']);
+});
+
+test('only a list that reaches back to the day of an order shows that the order is missing', () => {
+  const sent = Date.parse('2027-01-01T15:00:00Z');
+  const isMissing = (path: string, text: string): boolean =>
+    readOrderList({ url: `https://shop.example.com${path}`, title: 'Your orders', text }, 1299, 'USD', sent, sent).isMissing;
+  expect([
+    isMissing('/orders', 'Order 8812\nJanuary 1, 2027\nUSB-C cable\nIn preparation'),
+    isMissing('/orders', 'Order #8812\nPending\nOrder #7310\nDecember 3, 2026\n$41.50'),
+    isMissing('/orders', 'Your orders'),
+    isMissing('/orders/7001', 'Order 7001\nJuly 2, 2026\n$40.00\nDelivered'),
+    isMissing('/orders?page=2', 'Order #7310\nDecember 3, 2026\n$41.50'),
+    isMissing('/help/order-status', 'How long does shipping take?'),
+  ]).toEqual([false, false, false, false, false, false]);
+  expect([
+    isMissing('/orders', 'You have not placed any orders yet.'),
+    isMissing('/orders', 'Order #7310\nDecember 3, 2026\n$41.50\nDelivered'),
+    isMissing('/orders', 'Order #8812\nJanuary 1, 2027\n$40.00\nOrder #7310\nDecember 3, 2026\n$41.50'),
+  ]).toEqual([true, true, true]);
 });

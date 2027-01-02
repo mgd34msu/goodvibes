@@ -4,6 +4,7 @@
  */
 import { hasCardNumber } from './card-data.ts';
 import { stripInvisibleFormatChars } from './money.ts';
+import { MONTHS } from './month-names.ts';
 import type { BankPlace, SentOrder } from './order-result.ts';
 
 export interface BankCheck {
@@ -39,13 +40,6 @@ export const joinCode = (text: string): string =>
   text.replace(/(?<!\d|\d[\s-])(?:\d{3}[\s-]\d{3}|\d{4}[\s-]\d{4})(?![\s-]?\d)/g, (code) => code.replace(/\D/g, ''));
 
 export const isCodeForBank = (text: string): boolean => ONLY_CODE_RE.test(text) || (CODE_RE.test(text) && CALLED_CODE_RE.test(text));
-
-/** The number of a month by its name, whole and short, in the languages banks are read in. */
-const MONTHS: ReadonlyMap<string, string> = new Map(['en', 'de', 'fr', 'es', 'it', 'nl', 'pt'].flatMap((language) =>
-  (['long', 'short'] as const).flatMap((month) => {
-    const names = new Intl.DateTimeFormat(language, { month, timeZone: 'UTC' });
-    return Array.from({ length: 12 }, (_, i) => [names.format(Date.UTC(2000, i, 1)).toLowerCase().replace('.', ''), String(i + 1)] as const);
-  })));
 
 /** The ways to write a date with digits only, of the three numbers it has. */
 function waysToWrite(numbers: readonly string[]): string[] {

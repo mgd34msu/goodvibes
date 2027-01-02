@@ -21,8 +21,8 @@ import {
 import { formatMinorUnits } from './money.ts';
 import type { BankCheck } from './bank-checks.ts';
 import type { BankReading } from './bank-page.ts';
+import { ORDER_IS_MISSING, type OrderListReading } from './order-list-page.ts';
 import {
-  ORDER_IS_MISSING,
   ORDER_OUTCOMES,
   findAgain,
   shownPage,
@@ -32,7 +32,6 @@ import {
   type Beside,
   type OrderAnswer,
   type OrderAnswerTiming,
-  type OrderListReading,
   type PageBefore,
   type SeenStranger,
   type SentOrder,
@@ -712,7 +711,7 @@ export class BrowserCheckoutDriver {
     });
     if (choice === 'not_listed') return ORDER_IS_MISSING;
     if (choice === 'listed') return { isMissing: false, reason: 'The shop\'s list of orders has it.' };
-    return readPage('readOrderList', page, totalMinor, currency)
+    return readPage('readOrderList', page, totalMinor, currency, createdAt)
       .catch((err: Error) => ({ isMissing: false, reason: `The page could not be read: ${err.message}` }));
   }
 

@@ -39,7 +39,7 @@ export function projectOfFolder(
 function projectOfWorktree(folder: string, projects: readonly ProjectRecord[], sessions: readonly SessionRecord[]): ProjectRecord | undefined {
   const written = resolve(folder.trim());
   const real = resolvePathThroughSymlinks(written) || written;
-  const session =nearestAbove(written, sessions, (s) => (s.worktreePath ? resolve(s.worktreePath) : undefined))
+  const session = nearestAbove(written, sessions, (s) => (s.worktreePath ? resolve(s.worktreePath) : undefined))
     ?? nearestAbove(real, sessions, (s) => (s.worktreePath ? resolvePathThroughSymlinks(resolve(s.worktreePath)) : undefined));
   return session ? projects.find((p) => p.id === session.projectId) : undefined;
 }

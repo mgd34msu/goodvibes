@@ -407,7 +407,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
     if (projectId) return daemon.resolveTargetProject(projectId, 'find the project of a room');
     const caller = requestPrincipalStorage.getStore();
     const project = projectsToPickFrom(daemon.sink.listProjects().filter((pr) => isPrincipalAllowedProject(caller, pr.id)))[0]
-      ??daemon.resolveTargetProject(undefined, 'find the project of a room');
+      ?? daemon.resolveTargetProject(undefined, 'find the project of a room');
     daemon.sink.db.query('UPDATE rooms SET project_id = ? WHERE id = ?').run(project.id, id);
     return project;
   };

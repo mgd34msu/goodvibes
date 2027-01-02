@@ -957,6 +957,7 @@ export class ClusterService {
       throw new Error(`${name} is in the group and stays in this list as long as it is. Turn off "Takes work from the others" to give it none.`);
     }
     const isRemoved = this.coordinator.removeNode(nodeId);
+    if (isRemoved) this.workers.dropToken(nodeId);
     this.tellChanged();
     return isRemoved;
   }
@@ -1012,6 +1013,7 @@ export class ClusterService {
       if (others.has(nodeId)) continue;
       this.copies.forget(nodeId);
       this.rows.forgetMachine(nodeId);
+      this.workers.dropToken(nodeId);
       const tombstones = this.group.tombstonesOf(nodeId);
       if (tombstones[0]?.revoked?.reason !== LEFT_REASON) this.farewells.removed(nodeId, tombstones, this.links.addressesOf(nodeId));
     }

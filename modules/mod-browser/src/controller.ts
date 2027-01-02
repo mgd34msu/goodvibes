@@ -939,7 +939,7 @@ export class BrowserController {
       const why = this.whyClosed(pageId, callerSessionId);
       if (why !== undefined) throw new Error(why);
       const others = this.describeOpenPages(callerSessionId);
-      throw new Error(`No page ${pageId} is open. When GoodVibes starts again, all pages are closed: open the address again.${others && ` These pages are open:${others}`}`);
+      throw new Error(`No page ${pageId} is open: it was closed, or GoodVibes has started again since, which closes all pages. Open the address again if you still need it.${others && ` These pages are open:${others}`}`);
     }
     if (callerSessionId === undefined) return;
     this.usersPages.get(pageId)?.told.add(callerSessionId);
@@ -1155,6 +1155,7 @@ export class BrowserController {
     const notes: readonly string[] = [
       ...('notes' in result && Array.isArray(result.notes) ? result.notes : []),
       ...(isAnswered ? [] : [NOT_ANSWERED]),
+      ...(this.pages.has(pageId) ? [] : [this.whyClosed(pageId, chat || undefined) ?? 'The page is closed now.']),
     ];
     const box = this.openBox(pageId);
     return { ...result, ...tabs, ...(box ? { box } : {}), ...(notes.length > 0 ? { notes } : {}) };

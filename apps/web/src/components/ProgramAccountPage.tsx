@@ -174,7 +174,7 @@ export function ProgramAccountPage(props: {
       {change && (
         <div
           className="gv-card"
-          style={{ position: 'sticky', bottom: 0, zIndex: 1, boxShadow: '0 -6px 16px color-mix(in srgb, var(--bg) 60%, transparent)' }}
+          style={{ position: 'sticky', bottom: 0, zIndex: 1, boxShadow: '0 -6px 16px color-mix(in srgb, var(--canvas) 60%, transparent)' }}
         >
           <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
             <span className="gv-muted" style={{ fontSize: 12 }}>A reply that is running is finished as it began.</span>

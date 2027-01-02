@@ -374,7 +374,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         ...(id !== undefined ? { id } : {}),
       });
       // Starting to work in a folder is not adding it again.
-      if (!p.orProjectAbove) daemon.projectPlaces.take(path);
+      if (!p.orProjectAbove) daemon.projectPlaces.add(path);
       discoverProjectSkills(daemon);
       return { ...upserted, ...(existing && !isSameFolder(existing.path, path) ? { startIn: path } : {}) };
     },

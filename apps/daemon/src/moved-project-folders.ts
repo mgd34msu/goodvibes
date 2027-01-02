@@ -37,7 +37,7 @@ export function sayWhenFolderIsGone({ engine, sink }: Pick<DaemonContext, 'engin
     id: `no_folder_${createHash('sha256').update(gone).digest('hex').slice(0, 24)}`,
     tone: 'error',
     text: isProjectGone
-      ? `The folder of this project isn't there: ${gone}. If you moved or renamed it, add the new one with + at Projects in the web app, or open the terminal app in it, and then move this chat to that project. If it is on a drive, connect the drive.`
+      ? `The folder of this project isn't there: ${gone}. If you moved or renamed it, add the new one with + at Projects in the web app, or open the terminal app in it, and then move this chat to that project. If it is on a drive, connect the drive. To begin again with an empty folder, add this one with + once more.`
       : `The folder this chat works in isn't there: ${gone}. Put it back, or go on in a new chat.`,
   });
 }
@@ -72,6 +72,16 @@ export class ProjectPlaces {
     });
     const takeBack = useProjectPlaces({ led: this.led, worktrees: this.worktrees, isAgentContained });
     this.giveBack = () => { unsubscribe(); takeBack(); };
+  }
+
+  /** The user names a folder to work in. It is made when it isn't there yet, as one that is missing later counts as moved or renamed. */
+  add(path: string): void {
+    try {
+      mkdirSync(placeOf(resolve(path)), { recursive: true });
+    } catch {
+      // It can't be made, and the chats in it say that it isn't there.
+    }
+    this.take(path);
   }
 
   /** The user adds a folder, or adds it again: what matters is where it leads now. */

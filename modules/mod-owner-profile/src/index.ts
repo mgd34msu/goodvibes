@@ -769,7 +769,8 @@ export class OwnerProfileStore {
 
   /**
    * Undoes the last change of the notes: one that was added or brought back last is deleted, one that was deleted last is
-   * back. With an id that note is deleted. The answer has the note as it is now.
+   * back. Undone again and again, every note that was deleted since the last one was added comes back. With an id that note
+   * is deleted. The answer has the note as it is now.
    */
   undoNote(noteId?: string, sessionId?: string): { readonly undoneId: string | null; readonly note?: OwnerProfileNote | undefined } {
     this.chats.ofCall(sessionId);
@@ -792,11 +793,12 @@ export class OwnerProfileStore {
     const deleted = this.db.query<Change, []>(
       'SELECT id, deleted_at AS at FROM mod_owner_profile_notes WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, rowid DESC LIMIT 1',
     ).get();
+    // Also when another one was brought back since: several that were deleted by mistake come back one after the other
+    if (deleted && deleted.at >= (added?.at ?? 0)) return { id: deleted.id, isGone: true };
     const back = this.onPage<Change>('noteBroughtBack');
     const isBackHere = back !== undefined
       && this.db.query('SELECT 1 FROM mod_owner_profile_notes WHERE id = ? AND deleted_at IS NULL').get(back.id) !== null;
     const here = isBackHere && back.at >= (added?.at ?? 0) ? back : added;
-    if (deleted && deleted.at >= (here?.at ?? 0)) return { id: deleted.id, isGone: true };
     return here ? { id: here.id, isGone: false } : undefined;
   }
 

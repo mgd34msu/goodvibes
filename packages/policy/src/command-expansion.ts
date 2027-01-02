@@ -58,7 +58,7 @@ import { inPlainForm, resolvePathFollowSymlinks, realPathOf } from './shell-ast/
 import { takenNames } from './shell-ast/output-destination.ts';
 import { WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import { collectCombinedShellAssignments } from './destructive-ops.ts';
-import { leftOutBy, meantByPattern } from './whole-folders.ts';
+import { isHiddenMeant, leftOutBy, meantByPattern } from './whole-folders.ts';
 
 
 const UNSAFE_REMEMBER_PREFIX_HEADS: ReadonlySet<string> = new Set([
@@ -830,6 +830,7 @@ export function expandCommandPathsForSensitiveCheck(
           }
         }
       }
+      let withHidden: boolean | undefined;
       for (const prog of walked.programs) {
         const cwd = prog.cwd || startBase;
         if (
@@ -842,8 +843,11 @@ export function expandCommandPathsForSensitiveCheck(
         for (const [at, arg] of prog.args.entries()) {
           if (!arg || leftOut?.has(at) || !isNew('argument', arg, cwd)) continue;
           if (ofRules.length > 0 && prog.words[at + 1]?.hasUnquotedGlob) {
-            const pattern = normalizeCandidatePath(arg, cwd, homeDir);
-            for (const rule of ofRules) if (pattern && meantByPattern(pattern, rule) === rule) out.add(rule);
+            withHidden ??= isHiddenMeant(walked.programs);
+            for (const value of braceValues(arg, { cwd, names }).values) {
+              const pattern = normalizeCandidatePath(value, cwd, homeDir);
+              for (const rule of ofRules) if (pattern && meantByPattern(pattern, rule, withHidden) === rule) out.add(rule);
+            }
           }
           const argCands = arg.includes('$')
             ? [...new Set([arg, ...expandShellAssignedVars(arg, assignedMap, homeDir, cwd).values])]

@@ -1,20 +1,8 @@
 import type { DeviceRemovedAnswer } from '@goodvibes/contracts';
-import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactLocalText } from '@goodvibes/redaction';
-import {
-  assertSafePublicHttpsUrl,
-  lookUpName,
-  pinnedHttpRequestAnyAddress,
-  resolveSafePublicDestination,
-  type DnsLookupFn,
-} from '@goodvibes/sandbox';
+import { assertSafePublicHttpsUrl, lookUpName, resolveSafePublicDestination, type DnsLookupFn } from '@goodvibes/sandbox';
 import type { RelayIdentityStore } from './relay-crypto.ts';
-import {
-  encodeRelayPairingPayload,
-  isLoopbackRelayHost,
-  validateRelayUrl,
-  type RelayPairingPayload,
-} from './relay-protocol.ts';
+import { isLoopbackRelayHost, validateRelayUrl } from './relay-protocol.ts';
 import {
   RelayDaemonRegistration,
   type ClosePipesPresentingOptions,
@@ -33,8 +21,7 @@ import {
 import { unrefTimer } from '@goodvibes/contracts';
 
 /**
- * Relay Reachability Controller, Status Words, IP-Pinned SSRF-Safe Reachability Probe,
- * and Daemon Step-Up Dispatch Wiring.
+ * Relay Reachability Controller, Status Words, and Daemon Step-Up Dispatch Wiring.
  */
 
 export type RelayReachabilityStatus = RelayRegistrationState | 'disabled' | 'failed';
@@ -77,99 +64,9 @@ export function describeRelayStatus(
   }
 }
 
-export interface RelayProbeResult {
-  readonly reachable: boolean;
-  readonly probeUrl: string;
-  readonly status?: number | undefined;
-  readonly latencyMs: number;
-  readonly error?: string | undefined;
-}
-
-/**
- * Probe a public relay URL's `/health` endpoint with canonical `@goodvibes/sandbox`
- * SSRF validation + fail-closed DNS pinning:
- * - Rejects embedded credentials, cloud metadata hosts, private/restricted IPs, and non-`wss:`/`https:` schemes
- * - Rejects 3xx redirects (`redirect` responses fail closed instead of following)
- * - Uses IP-pinned HTTPS socket (`pinnedHttpRequestAnyAddress`) to eliminate DNS rebinding TOCTOU
- */
-export async function probeRelayReachability(
-  rawRelayUrl: string,
-  options?: {
-    readonly timeoutMs?: number | undefined;
-    readonly dnsLookupFn?: DnsLookupFn | undefined;
-    readonly requestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
-    readonly nowFn?: (() => number) | undefined;
-    readonly getExtraSecrets?: (() => readonly string[]) | undefined;
-  },
-): Promise<RelayProbeResult> {
-  const now = options?.nowFn ?? (() => Date.now());
-  const start = now();
-  const extraSecrets = options?.getExtraSecrets?.();
-  const redact = (value: string): string => redactLocalText(value, extraSecrets);
-  let parsed: URL;
-  try {
-    parsed = validateRelayUrl(rawRelayUrl, { allowLoopback: false });
-  } catch (err) {
-    throw new Error(redact(err instanceof Error ? err.message : String(err)));
-  }
-  // Convert wss://.../ws -> https://.../health
-  const probeTarget = new URL(parsed.toString());
-  probeTarget.protocol = 'https:';
-  probeTarget.pathname = `${probeTarget.pathname.replace(/\/ws\/?$/, '').replace(/\/+$/, '')}/health`;
-  probeTarget.search = '';
-  probeTarget.hash = '';
-
-  let dest: Awaited<ReturnType<typeof resolveSafePublicDestination>>;
-  try {
-    dest = await resolveSafePublicDestination(probeTarget.toString(), options?.dnsLookupFn, {
-      requireHttps: true,
-    });
-  } catch (err) {
-    throw new Error(redact(err instanceof Error ? err.message : String(err)));
-  }
-
-  const safeProbeUrl = redact(dest.url.toString());
-  const timeoutMs = Math.max(500, Math.min(options?.timeoutMs ?? 8_000, 30_000));
-  const requester = options?.requestFn ?? pinnedHttpRequestAnyAddress;
-  try {
-    const resp = await requester(dest.url, dest.addresses, {
-      method: 'GET',
-      headers: { accept: 'application/json', 'user-agent': `GoodVibes-Relay-Probe/${GOODVIBES_VERSION}` },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const latencyMs = Math.max(0, now() - start);
-    if (resp.status >= 300 && resp.status < 400) {
-      await resp.body?.cancel().catch(() => {});
-      return {
-        reachable: false,
-        probeUrl: safeProbeUrl,
-        status: resp.status,
-        latencyMs,
-        error: `Refused HTTP ${resp.status} redirect during relay reachability probe`,
-      };
-    }
-    await resp.body?.cancel().catch(() => {});
-    return {
-      reachable: resp.ok,
-      probeUrl: safeProbeUrl,
-      status: resp.status,
-      latencyMs,
-      ...(resp.ok ? {} : { error: `Relay health probe returned HTTP ${resp.status}` }),
-    };
-  } catch (err) {
-    return {
-      reachable: false,
-      probeUrl: safeProbeUrl,
-      latencyMs: Math.max(0, now() - start),
-      error: redact(err instanceof Error ? err.message : String(err)),
-    };
-  }
-}
-
 export interface RelayReachabilityConfig {
   readonly enabled: boolean;
   readonly url: string;
-  readonly label?: string | undefined;
 }
 
 export interface RelayReachabilitySnapshot {
@@ -771,25 +668,6 @@ export class RelayReachabilityController {
     await this.start();
   }
 
-  async mintPairing(code: string): Promise<{ readonly payload: RelayPairingPayload; readonly encoded: string } | null> {
-    if (this.disposed || !this.isEnabled()) return null;
-    const identity = await this.options.identityStore.getOrCreate();
-    if (this.disposed || !this.isEnabled()) return null;
-    const cfg = this.readConfig();
-    const payload: RelayPairingPayload = {
-      p: 1,
-      u: cfg.url.trim(),
-      r: identity.rendezvousId,
-      k: identity.publicKeyBase64Url,
-      c: code.trim(),
-      ...(cfg.label?.trim() ? { l: cfg.label.trim() } : {}),
-    };
-    return {
-      payload,
-      encoded: encodeRelayPairingPayload(payload, { allowLoopback: this.options.allowLoopback }),
-    };
-  }
-
   closeConnectionsPresenting(
     predicate: (code: string | undefined) => boolean,
     reason = 'revoked',
@@ -1026,8 +904,8 @@ export function wrapDispatchWithStepUp(
     }
 
     // Share ONE canonical Headers object and per-request context across principalId, authorize,
-    // post-step-up re-checks, and local dispatch so single-use gvcont_ continuations redeem ONCE
-    // and async Cloudflare Access JWT verification works seamlessly over E2EE relay tunnels.
+    // post-step-up re-checks, and local dispatch so async Cloudflare Access JWT verification works
+    // seamlessly over E2EE relay tunnels.
     const canonicalHeaders = new Headers();
     for (const [k, v] of Object.entries(req.headers)) {
       if (v !== undefined) canonicalHeaders.set(k, v);

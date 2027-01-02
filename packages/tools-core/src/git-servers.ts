@@ -4,7 +4,7 @@ import { everyGitSetting, type GitServersFor } from '@goodvibes/sandbox';
 /** Those of Git's own options that have a value behind them. */
 const WITH_VALUE: ReadonlySet<string> = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--attr-source', '--super-prefix']);
 /** What reaches a server. */
-const ABOUT_SERVERS: ReadonlySet<string> = new Set(['push', 'fetch', 'pull', 'clone', 'ls-remote', 'remote', 'submodule', 'lfs']);
+const ABOUT_SERVERS: ReadonlySet<string> = new Set(['push', 'fetch', 'pull', 'clone', 'ls-remote', 'remote', 'submodule', 'subtree', 'lfs']);
 /** The command gets the text of an alias, and nothing in there may sign in. */
 const CAN_SIGN_IN = /:\/\/[^/\s]*@|header/i;
 /** An alias for a command of the shell, or one that begins with options. */
@@ -59,7 +59,8 @@ function gitCallIn({ program, args, words }: WalkedProgram, aliases: Aliases): G
   }
 }
 
-const isPush = ([first, second]: readonly string[] = []): boolean => first === 'push' || first === 'send-pack' || (first === 'lfs' && second === 'push');
+const isPush = ([first, ...rest]: readonly string[] = []): boolean =>
+  first === 'push' || first === 'send-pack' || (first === 'lfs' && rest[0] === 'push') || (first === 'subtree' && withoutOptions(rest).includes('push'));
 const withoutOptions = (words: readonly string[]): readonly string[] => words.filter((word) => word !== '' && !word.startsWith('-'));
 
 /**

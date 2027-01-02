@@ -38,7 +38,7 @@ describe('mod-peer-links', () => {
     }
   });
 
-  test('peers.createLink rejects expiring and continuation callers while allowing permanent callers', async () => {
+  test('peers.createLink rejects expiring callers while allowing permanent callers', async () => {
     const db = new Database(':memory:');
     let caller: PeerLinksCallerPrincipal | undefined;
     const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
@@ -67,29 +67,23 @@ describe('mod-peer-links', () => {
       requestedCeiling: 'ask',
     };
     try {
-      caller = { kind: 'owner', authSource: 'token', credentialExpiresAt: Date.now() + 300_000 };
-      await expect(createLink(payload)).rejects.toThrow(MAY_ONLY.shortTime);
-
-      caller = { kind: 'owner', authSource: 'continuation', credentialExpiresAt: Date.now() + 60_000 };
-      await expect(createLink(payload)).rejects.toThrow(MAY_ONLY.shortTime);
-
-      caller = { kind: 'device', deviceId: 'dev-1', scopes: ['admin'], authSource: 'continuation' };
+      caller = { kind: 'owner', credentialExpiresAt: Date.now() + 300_000 };
       await expect(createLink(payload)).rejects.toThrow(MAY_ONLY.shortTime);
 
       // Permanent owner caller succeeds
-      caller = { kind: 'owner', authSource: 'token' };
+      caller = { kind: 'owner' };
       const res = (await createLink(payload)) as { readonly bearerToken: string; readonly link: { readonly id: string } };
       expect(res.bearerToken.startsWith('gvpeer_')).toBe(true);
       expect(res.link.id).toBeTruthy();
 
-      // peers.verifyToken rejects short-lived / continuation credentials with an accurate error message
+      // peers.verifyToken rejects short-lived credentials with an accurate error message
       const verifyToken = rpcs.get('peers.verifyToken')!;
-      caller = { kind: 'owner', authSource: 'continuation', credentialExpiresAt: Date.now() + 60_000 };
+      caller = { kind: 'owner', credentialExpiresAt: Date.now() + 60_000 };
       await expect(
         verifyToken({ linkId: res.link.id, presentedToken: res.bearerToken }),
       ).rejects.toThrow(MAY_ONLY.shortTime);
 
-      caller = { kind: 'owner', authSource: 'token' };
+      caller = { kind: 'owner' };
       const verified = (await verifyToken({
         linkId: res.link.id,
         presentedToken: res.bearerToken,
@@ -191,13 +185,10 @@ describe('mod-peer-links', () => {
     }
   });
 
-  test('peers.rpc and peers.revokeLink reject continuation and short-lived credentials', async () => {
+  test('peers.rpc and peers.revokeLink reject short-lived credentials', async () => {
     const db = new Database(':memory:');
     try {
-      let caller: { kind: 'owner' | 'device'; authSource?: 'cookie' | 'token' | 'continuation'; credentialExpiresAt?: number } = {
-        kind: 'owner',
-        authSource: 'token',
-      };
+      let caller: PeerLinksCallerPrincipal = { kind: 'owner' };
       const mod = createPeerLinksModule(db, () => 'ask', undefined, undefined, () => caller);
       const handlers = new Map<string, (raw: unknown) => Promise<unknown>>();
       await mod.setup({
@@ -216,19 +207,8 @@ describe('mod-peer-links', () => {
         requestedCeiling: 'ask',
       }) as { link: { id: string }; bearerToken: string };
 
-      // Continuation caller rejected on peers.rpc and peers.revokeLink
-      caller = { kind: 'owner', authSource: 'continuation' };
-      await expect(handlers.get('peers.rpc')!({
-        linkId: created.link.id,
-        method: 'system.ping',
-        bearerToken: created.bearerToken,
-      })).rejects.toThrow(MAY_ONLY.shortTime);
-      await expect(handlers.get('peers.revokeLink')!({
-        linkId: created.link.id,
-      })).rejects.toThrow(MAY_ONLY.shortTime);
-
-      // Short-lived (credentialExpiresAt) caller also rejected
-      caller = { kind: 'owner', authSource: 'token', credentialExpiresAt: Date.now() + 60_000 };
+      // Short-lived (credentialExpiresAt) caller rejected on peers.rpc and peers.revokeLink
+      caller = { kind: 'owner', credentialExpiresAt: Date.now() + 60_000 };
       await expect(handlers.get('peers.rpc')!({
         linkId: created.link.id,
         method: 'system.ping',
@@ -239,7 +219,7 @@ describe('mod-peer-links', () => {
       })).rejects.toThrow(MAY_ONLY.shortTime);
 
       // Normal owner succeeds
-      caller = { kind: 'owner', authSource: 'token' };
+      caller = { kind: 'owner' };
       expect(await handlers.get('peers.revokeLink')!({ linkId: created.link.id })).toEqual({ revoked: true });
 
       await mod.dispose?.();

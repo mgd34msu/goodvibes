@@ -421,8 +421,8 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly beforeJudging?: ((input: unknown, signal: AbortSignal | undefined) => Promise<void>) | undefined;
   /**
    * Human-readable activity label shown live in WebUI/Desktop/CLI.
-   * `amongOthers`: for the calls that a script makes at once, what the class and the paths don't say. `alone`: what it does
-   * depends on all that was done before it. `waits`: it is over once another agent has done its work.
+   * `amongOthers`: for the calls made at once by a script or in one answer of the model, what the class and the paths don't say.
+   * `alone`: what it does depends on all that was done before it. `waits`: it is over once another agent has done its work.
    */
   describeActivity(input: TInput, context?: ToolActivityContext): CallDescription & { readonly amongOthers?: 'alone' | 'waits' | undefined };
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
@@ -1963,6 +1963,7 @@ export class ToolRegistry {
         return {
           label: reg.activityLabel ? reg.activityLabel(input, findFile) : `Running ${reg.name}`,
           ...(typeof path === 'string' ? { detail: path, targetPaths: [path], lookAhead: lookAtPath(path, { ...actCtx, workspaceRoot }) } : {}),
+          ...(reg.waitsForOthers?.(input) ? { amongOthers: 'alone' } : {}),
         };
       },
       execute: async (input, ctx) => {

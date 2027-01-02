@@ -102,16 +102,12 @@ export interface DeviceQuestion {
   readonly notification?: string | undefined;
 }
 
-export type PhoneNodeDispatchEventType = 'phone.command' | 'node.dispatch';
-export type PhoneNodeResultRpcMethod = 'phone.commandResult' | 'device.commandResult';
-
 /** What this device has for the agent and only sends when the person presses, because the passkey is needed for it. */
 export interface UnsentPhoneAnswer {
   readonly workId: string;
   readonly capability: DeviceCapabilityId;
   /** After that the agent doesn't wait for it any more. */
   readonly expiresAtMs?: number | undefined;
-  readonly method: PhoneNodeResultRpcMethod;
   readonly result: {
     readonly commandId: string;
     readonly ok: boolean;
@@ -172,7 +168,6 @@ function problemOf(capability: DeviceCapabilityId, err: unknown): { readonly err
 }
 
 export interface PhoneNodeDispatchCommand {
-  readonly eventType: PhoneNodeDispatchEventType;
   readonly workId: string;
   readonly capability: DeviceCapabilityId;
   readonly targetDeviceId?: string | undefined;
@@ -199,7 +194,6 @@ export interface AttachDaemonDispatchOptions {
   readonly executor?: PhoneNodeExecutor | undefined;
   readonly confirmAsk?: ((capability: DeviceCapabilityId, command: PhoneNodeDispatchCommand) => Promise<boolean>) | undefined;
   readonly requireConsentOnDispatch?: boolean | undefined;
-  readonly resultRpcMethod?: PhoneNodeResultRpcMethod | undefined;
   readonly drainOnAttach?: boolean | undefined;
   readonly listenWakeEvents?: boolean | undefined;
   readonly onOutcome?: ((outcome: PhoneNodeWorkOutcome, command: PhoneNodeDispatchCommand) => void) | undefined;
@@ -855,7 +849,6 @@ function normalizeCapabilityName(raw: unknown): unknown {
 }
 
 export function parseDispatchEnvelope(rawEnvelope: unknown): {
-  readonly eventType: PhoneNodeDispatchEventType;
   readonly workId: string;
   readonly rawCapability: unknown;
   readonly targetDeviceId?: string | undefined;
@@ -872,12 +865,8 @@ export function parseDispatchEnvelope(rawEnvelope: unknown): {
     candidate = top['data'] as Record<string, unknown>;
   }
 
-  const rawType = candidate['type'] ?? candidate['event'] ?? candidate['kind'];
-  const effectiveType = rawType === 'goodvibes:phone-command' || rawType === 'goodvibes-phone-command'
-    ? (candidate['event'] === 'node.dispatch' || candidate['kind'] === 'node.dispatch' ? 'node.dispatch' : 'phone.command')
-    : rawType;
-  if (effectiveType !== 'phone.command' && effectiveType !== 'node.dispatch') return null;
-  const eventType: PhoneNodeDispatchEventType = effectiveType;
+  const type = candidate['type'] ?? candidate['event'] ?? candidate['kind'];
+  if (type !== 'phone.command' && type !== 'goodvibes:phone-command' && type !== 'goodvibes-phone-command') return null;
 
   // Support EventSink/WS envelopes where fields live under `payload`
   const payloadObj = candidate['payload'] && typeof candidate['payload'] === 'object' && !Array.isArray(candidate['payload'])
@@ -914,7 +903,6 @@ export function parseDispatchEnvelope(rawEnvelope: unknown): {
     : undefined;
 
   return {
-    eventType,
     workId: workIdRaw.trim(),
     rawCapability,
     ...(targetDeviceId !== undefined ? { targetDeviceId } : {}),
@@ -940,6 +928,7 @@ function givenUpBy(envelope: unknown): string | undefined {
   return typeof id === 'string' ? id : undefined;
 }
 
+const REPORT_RESULT = 'phone.commandResult';
 const resultKey = (workId: string): string => `phone_cmd_res_${workId}`;
 
 /**
@@ -1084,7 +1073,7 @@ export class PhoneNodeExecutor {
     if (!answer || this.atWork.has(workId)) return;
     this.atWork.add(workId);
     try {
-      await client.call(answer.method, answer.result, resultKey(workId));
+      await client.call(REPORT_RESULT, answer.result, resultKey(workId));
       this.unsent.delete(workId);
     } finally {
       this.atWork.delete(workId);
@@ -1313,16 +1302,12 @@ export class PhoneNodeExecutor {
     const quiet = unwrapStepUpRawClient(client);
     const about = { commandId: workId, deviceId: localNodeId } as const;
 
-    const rpcMethod: PhoneNodeResultRpcMethod = opts?.resultRpcMethod
-      ?? (parsed.eventType === 'node.dispatch' ? 'device.commandResult' : 'phone.commandResult');
-
     if (!isDeviceCapabilityId(parsed.rawCapability)) {
       this.atWork.add(workId);
       return this.decline(quiet, about, 'unknown').then(() => true, () => false).finally(() => this.atWork.delete(workId));
     }
 
     const command: PhoneNodeDispatchCommand = {
-      eventType: parsed.eventType,
       workId: parsed.workId,
       capability: parsed.rawCapability,
       ...(parsed.targetDeviceId !== undefined ? { targetDeviceId: parsed.targetDeviceId } : {}),
@@ -1359,7 +1344,6 @@ export class PhoneNodeExecutor {
             workId,
             capability: command.capability,
             expiresAtMs: command.expiresAtMs,
-            method: rpcMethod,
             result: {
               commandId: workId,
               ok: isDone,
@@ -1385,7 +1369,7 @@ export class PhoneNodeExecutor {
           wasPressed = isAllowedByPress || (command.capability === 'screen' && isDone && !outcome.deduplicated);
         }
         try {
-          await (wasPressed ? client : quiet).call(rpcMethod, answer.result, resultKey(workId));
+          await (wasPressed ? client : quiet).call(REPORT_RESULT, answer.result, resultKey(workId));
         } catch (err) {
           if (!this.undelivered.has(workId) || !isPasskeyMissing(err)) throw err;
           this.undelivered.delete(workId);
@@ -1446,10 +1430,10 @@ export class PhoneNodeExecutor {
   }
 
   /**
-   * Subscribe to daemon `phone.command` / `node.dispatch` events targeting this device,
+   * Subscribe to daemon `phone.command` events targeting this device,
    * poll `phone.pendingCommands` on connect/wake/push wakeup, enforce explicit per-capability
    * consent, execute the requested capability, and report the structured outcome back via
-   * daemon-compatible RPC (`phone.commandResult` / `device.commandResult` using `{ commandId, ok, output?, error?, deviceId? }`).
+   * `phone.commandResult` (`{ commandId, ok, output?, error?, deviceId? }`).
    */
   attachDaemonDispatch(
     client: PhoneNodeDispatchClient,
@@ -1543,8 +1527,6 @@ export class PhoneNodeExecutor {
           || data['type'] === 'goodvibes-phone-command'
           || data['kind'] === 'phone.command'
           || data['event'] === 'phone.command'
-          || data['kind'] === 'node.dispatch'
-          || data['event'] === 'node.dispatch'
           || parseDispatchEnvelope(data) !== null
         ) {
           triggerDrain();
@@ -1669,7 +1651,7 @@ export function resetSharedPhoneNodeExecutorForTests(): void {
 }
 
 /**
- * Standalone helper to attach daemon `phone.command` / `node.dispatch` dispatch handling
+ * Standalone helper to attach daemon `phone.command` dispatch handling
  * using an existing or fresh `PhoneNodeExecutor`.
  */
 export function attachDaemonDispatch(

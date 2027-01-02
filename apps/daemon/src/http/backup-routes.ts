@@ -39,11 +39,7 @@ export interface BackupRouteHandlers {
 }
 
 function isStrictOwnerPrincipal(principal: AuthPrincipal): boolean {
-  return (
-    principal.kind === 'owner'
-    && principal.sessionId === undefined
-    && principal.authSource !== 'continuation'
-  );
+  return principal.kind === 'owner' && principal.sessionId === undefined;
 }
 
 function jsonNoStore(

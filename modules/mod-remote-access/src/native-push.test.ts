@@ -337,7 +337,7 @@ describe('APNs & FCM Native Push Dispatchers', () => {
       expect(mod.manifest.capabilities).toContain('remote.push.configureApns');
       expect(mod.manifest.capabilities).toContain('remote.push.configureFcm');
 
-      // Non-owner and continuation callers are rejected
+      // Non-owner callers and those whose sign-in expires are rejected
       caller = { kind: 'device', deviceId: device.id };
       await expect(handlers.get('remote.push.configureApns')!({
         teamId: 'TEAM123456',
@@ -346,7 +346,7 @@ describe('APNs & FCM Native Push Dispatchers', () => {
         bundleId: 'com.goodvibes.ios',
       })).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
-      caller = { kind: 'owner', authSource: 'continuation' };
+      caller = { kind: 'owner', credentialExpiresAt: Date.now() + 60_000 };
       await expect(handlers.get('remote.push.configureFcm')!({
         serviceAccountJson: JSON.stringify({
           project_id: 'goodvibes-prod',

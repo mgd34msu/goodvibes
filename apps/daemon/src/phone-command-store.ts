@@ -37,7 +37,7 @@ interface PhoneCommandRow {
   updated_at_ms: number;
 }
 
-export const NO_PHONE_ANSWER = 'No answer came from the phone in time.';
+const NO_PHONE_ANSWER = 'No answer came from the phone in time.';
 
 /** Said to a phone whose answer comes when there is one already, or when nobody waits for it any more. */
 export const lateAnswerLine = (status: PhoneCommandStatus): string => (status === 'expired'
@@ -219,41 +219,6 @@ export class PhoneCommandStore {
     return rows.map(rowToStoredCommand);
   }
 
-  list(
-    filter: {
-      readonly deviceId?: string | undefined;
-      readonly status?: PhoneCommandStatus | undefined;
-      readonly limit?: number | undefined;
-    } = {},
-    nowMs: number = this.now(),
-  ): StoredPhoneCommand[] {
-    this.pruneExpired(nowMs);
-    const cap = Math.max(1, Math.min(256, Math.floor(filter.limit ?? 100)));
-    const conditions: string[] = [];
-    const params: Array<string | number> = [];
-    if (filter.deviceId) {
-      conditions.push('device_id = ?');
-      params.push(filter.deviceId);
-    }
-    if (filter.status) {
-      conditions.push('status = ?');
-      params.push(filter.status);
-    }
-    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    params.push(cap);
-    const rows = this.db
-      .query<PhoneCommandRow, Array<string | number>>(
-        `SELECT command_id, device_id, command, args_json, issued_at_ms, expires_at_ms,
-                status, result_json, error, updated_at_ms
-         FROM daemon_phone_commands
-         ${whereClause}
-         ORDER BY issued_at_ms DESC, updated_at_ms DESC
-         LIMIT ?`,
-      )
-      .all(...params);
-    return rows.map(rowToStoredCommand);
-  }
-
   /** What sessions have asked and have not got the answer to yet, the oldest first. */
   listAsked(sessionId?: string): readonly (StoredPhoneCommand & { readonly sessionId: string })[] {
     const rows = this.db
@@ -273,7 +238,7 @@ export class PhoneCommandStore {
     this.db.query('UPDATE daemon_phone_commands SET session_id = NULL, result_json = NULL WHERE command_id = ?').run(commandId);
   }
 
-  markExpired(commandId: string, nowMs: number = this.now(), error: string = NO_PHONE_ANSWER): boolean {
+  markExpired(commandId: string, nowMs: number, error: string): boolean {
     const changes = this.db
       .query(
         `UPDATE daemon_phone_commands

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { firstChars } from '@goodvibes/contracts';
+import { firstChars, type ExtractorSpec, type TriggerRuleOperator } from '@goodvibes/contracts';
 import { compileSafeRegex, doAtOnce, type SafeRegex } from '@goodvibes/sandbox';
 
 export type TriggerValue =
@@ -19,21 +19,7 @@ export interface TriggerObservation {
   readonly truncated?: boolean | undefined;
 }
 
-export type ExtractorSpec =
-  | { readonly kind: 'raw' }
-  | { readonly kind: 'jsonpath'; readonly path: string }
-  | { readonly kind: 'regex'; readonly pattern: string; readonly group?: number | undefined }
-  | { readonly kind: 'jq'; readonly expr: string };
-
-export type TriggerRuleOperator =
-  | 'contains'
-  | 'equals'
-  | 'changed'
-  | 'transition'
-  | 'gt'
-  | 'gte'
-  | 'lt'
-  | 'lte';
+export type { ExtractorSpec, TriggerRuleOperator };
 
 export const OBSERVATION_SAMPLE_CHARS = 512;
 const MAX_PATH_STEPS = 32;
@@ -498,6 +484,14 @@ export function* extracting(event: EventPayload, spec: ExtractorSpec): Generator
 
 export const extractValue = (payloadText: string, spec: ExtractorSpec): TriggerValue =>
   doAtOnce(extracting(new EventPayload(payloadText), spec));
+
+const plainWords = (text: string): string => text.normalize('NFC').toLowerCase().replace(/\s+/g, ' ');
+
+/** Whether words occur in what was said, whatever their capitals are and also over the end of a line. A long text is only made ready once. */
+export function wordsIn(said: string): (words: string | undefined) => boolean {
+  let plain: string | undefined;
+  return (words) => !words || (plain ??= plainWords(said)).includes(plainWords(words));
+}
 
 export function matchesCondition(params: {
   readonly operator: TriggerRuleOperator;

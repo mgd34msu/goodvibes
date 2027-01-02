@@ -20,6 +20,34 @@ const HAS_HAPPENED: Readonly<Record<string, string>> = {
   'watcher.changed': 'Something changed that is watched',
 };
 
+/** Where the words are looked for that a trigger waits for. */
+const WORDS_ARE_IN: Readonly<Record<string, string>> = {
+  'turn.completed': 'the answer',
+  'turn.failed': 'the error',
+  'approval.requested': 'what you are asked',
+  'checkpoint.created': 'the name of the checkpoint',
+  'watcher.changed': 'the name, the path or the kind of the change',
+};
+
+export const placeOfWords = (eventType: string): string => WORDS_ARE_IN[eventType] ?? 'the event';
+
+/** What a rule looks at when it is not the words. Only a call can give it to a trigger. */
+export type ExtractorSpec =
+  | { readonly kind: 'raw' }
+  | { readonly kind: 'jsonpath'; readonly path: string }
+  | { readonly kind: 'regex'; readonly pattern: string; readonly group?: number | undefined }
+  | { readonly kind: 'jq'; readonly expr: string };
+
+export type TriggerRuleOperator =
+  | 'contains'
+  | 'equals'
+  | 'changed'
+  | 'transition'
+  | 'gt'
+  | 'gte'
+  | 'lt'
+  | 'lte';
+
 /** A command that triggers may run, as `triggers.grants.list` gives it. */
 export interface TriggerCommand {
   readonly id: string;
@@ -36,6 +64,11 @@ export interface ListedTrigger {
   readonly name: string;
   readonly projectId?: string | undefined;
   readonly eventType: string;
+  readonly operator?: TriggerRuleOperator | undefined;
+  /** What it waits for: the words that have to occur, or what `operator` compares with. */
+  readonly targetValue?: string | undefined;
+  readonly fromValue?: string | undefined;
+  readonly extractor?: ExtractorSpec | undefined;
   readonly actionPrompt: string;
   readonly grantId?: string | undefined;
   readonly grantDigest?: string | undefined;
@@ -44,6 +77,34 @@ export interface ListedTrigger {
   /** How many of its commands and chats wait for a free place. */
   readonly waiting?: number | undefined;
 }
+
+const COMPARED = { gt: 'more than', gte: 'at least', lt: 'less than', lte: 'at most' } as const;
+
+function placeText({ extractor, eventType, operator = 'contains' }: Pick<ListedTrigger, 'extractor' | 'eventType' | 'operator'>): string {
+  switch (extractor?.kind) {
+    case 'jsonpath': return `${extractor.path} in the event`;
+    case 'jq': return `what jq gives for ${extractor.expr}`;
+    case 'regex': return `what /${extractor.pattern}/ finds in the event`;
+    case 'raw': return 'the event';
+    case undefined: return operator === 'contains' ? placeOfWords(eventType) : 'the event';
+  }
+}
+
+function conditionText(trigger: ListedTrigger): string | undefined {
+  const { operator = 'contains', targetValue, fromValue } = trigger;
+  const place = placeText(trigger);
+  switch (operator) {
+    case 'contains': return targetValue ? `only when "${targetValue}" occurs in ${place}` : undefined;
+    case 'equals': return `only when ${place} is "${targetValue ?? ''}"`;
+    case 'changed': return `only when ${place} is different from the last time`;
+    case 'transition': return `only when ${place} changes${fromValue ? ` from "${fromValue}"` : ''}${targetValue ? ` to "${targetValue}"` : ''}`;
+    default: return `only when ${place} is ${COMPARED[operator]} ${targetValue ?? ''}`;
+  }
+}
+
+/** When a trigger does something: its event, and what has to be true of it. */
+export const triggerWhenText = (trigger: ListedTrigger): string =>
+  [triggerEventText(trigger.eventType), conditionText(trigger)].filter(Boolean).join(', ');
 
 export const triggerCommandLine = ({ command, args = [] }: Pick<TriggerCommand, 'command' | 'args'>): string => joinCommandLine([command, ...args]);
 

@@ -22,10 +22,11 @@ import { CI_WATCH_NODE_PREFIX, splitCommandLine } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import {
   commandOfTrigger,
+  placeOfWords,
   TRIGGER_EVENTS,
   triggerCommandLine,
-  triggerEventText,
   triggerText,
+  triggerWhenText,
   type ListedTrigger,
   type TriggerCommand,
 } from '@goodvibes/contracts/triggers';
@@ -466,7 +467,7 @@ export function AutomationView(props: {
                 <select className="gv-select" aria-label="What it waits for" value={trEvent} onChange={(e) => setTrEvent(e.target.value)}>
                   {Object.entries(TRIGGER_EVENTS).map(([id, words]) => <option key={id} value={id}>{words}</option>)}
                 </select>
-                <input className="gv-input" aria-label="Words that have to occur" placeholder="Only if these words occur (optional)" value={trContains} onChange={(e) => setTrContains(e.target.value)} />
+                <input className="gv-input" aria-label="Words that have to occur" placeholder={`Only if these words occur in ${placeOfWords(trEvent)} (optional)`} value={trContains} onChange={(e) => setTrContains(e.target.value)} />
                 {triggerGrants.length > 0 && (
                   <select className="gv-select" aria-label="What the trigger does" value={trGrant?.id ?? ''} onChange={(e) => setTrGrantId(e.target.value)}>
                     <option value="">Send a prompt</option>
@@ -514,7 +515,7 @@ export function AutomationView(props: {
                   <div key={t.id} className="gv-card" data-row={t.id}>
                   <div className="gv-row-between">
                     <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-                      <strong>{t.name}</strong> · {triggerEventText(t.eventType)}
+                      <strong>{t.name}</strong> · {triggerWhenText(t)}
                       <ProjectTag projects={state.projects} projectId={t.projectId} otherwise="runs in the project of the event" />
                       <div className="gv-muted" style={{ fontSize: 12 }}>
                         {command ? <>Runs <code>{triggerCommandLine(command)}</code></> : triggerText(t, areCommandsKnown ? triggerGrants : undefined)}

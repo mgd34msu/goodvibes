@@ -19,7 +19,7 @@ import { triggersTool, type TriggersForAgent } from './agent-tool.ts';
 import { setupTriggerBusSubscriber } from './bus-subscriber.ts';
 import { MOD_TRIGGERS_MIGRATIONS } from './migrations.ts';
 import {
-  EventPayload, extracting, matchesCondition, numericOf, storedObservation, toObservation, validateExtractorSpec,
+  EventPayload, extracting, matchesCondition, numericOf, storedObservation, toObservation, validateExtractorSpec, wordsIn,
   type ExtractorSpec, type TriggerObservation, type TriggerRuleOperator,
 } from './extract.ts';
 import {
@@ -1018,10 +1018,12 @@ export class TriggerEngine {
   private compareEvent(
     eventType: string,
     found: ReadonlyMap<string, TriggerObservation>,
+    said: string,
     now: number,
     source: TriggerSource,
   ): TriggerEvaluationOutcome[] {
     const trimmedEventType = eventType.trim();
+    const isSaid = wordsIn(said);
     const runAtomic = this.db.transaction(() => {
       const matches: TriggerEvaluationOutcome[] = [];
       for (const rule of this.rulesFor(eventType)) {
@@ -1029,13 +1031,16 @@ export class TriggerEngine {
         if (!observation) continue;
         const stored = storedObservation(observation);
 
-        const matched = matchesCondition({
-          operator: rule.operator,
-          current: observation,
-          previous: rule.lastObservation,
-          targetValue: rule.targetValue ?? rule.contains,
-          fromValue: rule.fromValue,
-        });
+        const targetValue = rule.targetValue ?? rule.contains;
+        const matched = rule.operator === 'contains' && rule.extractor === undefined
+          ? isSaid(targetValue)
+          : matchesCondition({
+            operator: rule.operator,
+            current: observation,
+            previous: rule.lastObservation,
+            targetValue,
+            fromValue: rule.fromValue,
+          });
 
         // Always persist the latest observation so `changed` and `transition` have accurate prior state
         this.db.query('UPDATE mod_triggers SET last_observation_json = ? WHERE id = ?').run(
@@ -1063,13 +1068,13 @@ export class TriggerEngine {
   }
 
   /** Reads and compares one event after the other, as they came. A long one is read in steps. */
-  private evaluateInTurn(eventType: string, payloadText: string, now: number, source: TriggerSource): Promise<TriggerEvaluationOutcome[]> {
+  private evaluateInTurn(eventType: string, payloadText: string, said: string, now: number, source: TriggerSource): Promise<TriggerEvaluationOutcome[]> {
     const turn = this.lastEvent.then(async () => {
       if (this.disposed) return [];
       const rules = this.rulesFor(eventType);
       if (rules.length === 0) return [];
       const found = await doInSteps(this.readEvent(rules, payloadText, now));
-      return this.disposed ? [] : this.compareEvent(eventType, found, now, source);
+      return this.disposed ? [] : this.compareEvent(eventType, found, said, now, source);
     });
     this.lastEvent = turn.catch(() => {}).then(() => {
       if (this.pace.isDue()) return this.pace.rest();
@@ -1077,15 +1082,18 @@ export class TriggerEngine {
     return turn;
   }
 
-  /** Sets off what an event is for. The answer comes when the commands among it have ended. */
+  /**
+   * Sets off what an event is for. The answer comes when the commands among it have ended. `said` is the part of it that
+   * a person reads, where the words are looked for that a trigger waits for.
+   */
   async evaluateAndExecute(
     eventType: string,
     payloadText: string,
     now = Date.now(),
-    { source = {} }: { readonly source?: TriggerSource | undefined } = {},
+    { source = {}, said = payloadText }: { readonly source?: TriggerSource | undefined; readonly said?: string | undefined } = {},
   ): Promise<TriggerEvaluationOutcome[]> {
     if (this.disposed) return [];
-    const matched = await this.evaluateInTurn(eventType, payloadText, now, source);
+    const matched = await this.evaluateInTurn(eventType, payloadText, said, now, source);
     if (this.disposed) return [];
     const outcomes = await Promise.all(matched.map(async (outcome) => {
       const grantResult = await this.setOff(outcome, source);

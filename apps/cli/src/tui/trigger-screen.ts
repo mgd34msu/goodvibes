@@ -7,12 +7,14 @@ import { DATE_LANGUAGE, firstChars, listedProjects, splitCommandLine } from '@go
 import {
   commandOfTrigger,
   isFailedFiring,
+  placeOfWords,
   TRIGGER_EVENTS,
   triggerCommandLine,
   triggerEventText,
   triggerFiringNote,
   triggerFiringText,
   triggerText,
+  triggerWhenText,
   type ListedTrigger,
   type TriggerCommand,
   type TriggerFiring,
@@ -331,7 +333,7 @@ class TriggerScreen extends PagesScreen<Page> {
           id: trigger.id,
           label: trigger.name,
           right: nowText(trigger),
-          detail: `${triggerEventText(trigger.eventType)}: ${firstChars(triggerText(trigger, this.commands), ROW_CHARS)}`,
+          detail: firstChars(`${triggerWhenText(trigger)}: ${triggerText(trigger, this.commands)}`, ROW_CHARS),
           run: () => this.openTrigger(trigger.id),
         }))),
         ...(this.commands ? headed('What they can run', [{
@@ -362,7 +364,10 @@ class TriggerScreen extends PagesScreen<Page> {
           run: () => this.open({ at: 'event' }, Object.keys(TRIGGER_EVENTS).indexOf(typed.eventType)),
         },
         this.field(
-          { id: 'contains', label: 'Only if these words occur', value: typed.contains, help: 'Leave it empty for every time.', whenEmpty: 'every time' },
+          {
+            id: 'contains', label: `Only if these words occur in ${placeOfWords(typed.eventType)}`, value: typed.contains,
+            help: 'Leave it empty for every time.', whenEmpty: 'every time',
+          },
           (contains) => this.fill({ contains }),
         ),
         {
@@ -524,14 +529,14 @@ class TriggerScreen extends PagesScreen<Page> {
   }
 
   private triggerView(trigger: ListedTrigger): View {
-    const { id, name, eventType, projectId, grantId } = trigger;
+    const { id, name, projectId, grantId } = trigger;
     const { rows, total = 0, problem } = this.history ?? {};
     const project = this.client.getState().projects.find((one) => one.id === projectId)?.name;
     const runsNothing = grantId !== undefined && this.commands !== undefined && !commandOfTrigger(trigger, this.commands);
     return {
       title: name,
       lines: [
-        { text: `${triggerEventText(eventType)}. It runs in ${project ?? (projectId === undefined ? 'the project of the event' : 'a project that is gone')}.` },
+        { text: `${triggerWhenText(trigger)}. It runs in ${project ?? (projectId === undefined ? 'the project of the event' : 'a project that is gone')}.` },
         ...(runsNothing ? [{ text: triggerText(trigger, this.commands), isWarning: true }] : []),
         ...(problem === undefined ? [] : [{ text: whyNotDone('What it did could not be loaded', problem), isWarning: true }]),
         ...(rows ? (total === 0 ? [{ text: 'It has not run yet.' }] : []) : problem === undefined ? [{ text: 'What it did is loading…' }] : []),

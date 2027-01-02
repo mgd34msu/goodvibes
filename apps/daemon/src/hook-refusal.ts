@@ -6,7 +6,7 @@ const refused = (who: string, reason: string | undefined): Error =>
 /** A hook of the user's own, as it is named to them. */
 export const hookName = (name: string | undefined): string => (name ? `Your hook "${name}"` : 'One of your hooks');
 
-export const refusedByHook =({ deniedBy, reason }: { readonly deniedBy?: string | undefined; readonly reason?: string | undefined }): Error =>
+export const refusedByHook = ({ deniedBy, reason }: { readonly deniedBy?: string | undefined; readonly reason?: string | undefined }): Error =>
   refused(hookName(deniedBy), reason);
 
 /** The plugin that refuses is the last one that was asked. */

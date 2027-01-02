@@ -40,6 +40,8 @@ const ALLOWED_JWT_ALGS: ReadonlySet<string> = new Set(['RS256', 'ES256', 'PS256'
 
 export interface OidcSecretStorePort {
   get(key: string): string | undefined;
+  /** The key itself when only its place in a password manager is stored. Throws and says why when that doesn't give it. */
+  read?(key: string): Promise<string | undefined>;
   set(key: string, value: string, scope?: 'daemon-needed' | 'surface-local'): void;
   delete(key: string): boolean;
 }
@@ -710,7 +712,8 @@ export class OidcSsoService {
         body: new URLSearchParams(body).toString(),
       }));
     const name = this.config.clientId.trim();
-    const secret = this.secrets?.get(OIDC_CLIENT_SECRET_KEY)?.trim();
+    const kept = this.secrets?.read ? await this.secrets.read(OIDC_CLIENT_SECRET_KEY) : this.secrets?.get(OIDC_CLIENT_SECRET_KEY);
+    const secret = kept?.trim();
     if (!secret) return ask({ ...form, client_id: name });
     const withSecret = { ...form, client_id: name, client_secret: secret };
     const takesForm = ways?.includes('client_secret_post');

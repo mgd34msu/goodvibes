@@ -69,6 +69,7 @@ import { isInEnvironment } from './environment-keys.ts';
 import { fillInMcpJsonServer } from './mcp-json-variables.ts';
 import { shownKey, shownNames, shownVariables } from './mcp-keys.ts';
 import {
+  clientSecretReader,
   endPendingMcpSignIns,
   findUntrustedMcpSecretRef,
   parseSaved,
@@ -1012,6 +1013,7 @@ export function registerProviderRpcs(
                   allowHttp: true,
                   ...(daemon.dbPath !== ':memory:' ? { lockDir: join(daemon.dataDir, 'locks') } : {}),
                   loadLatestToken: storedSignIn.load,
+                  readClientSecret: clientSecretReader(secrets),
                 },
               })
             : new McpStdioPluginClient({

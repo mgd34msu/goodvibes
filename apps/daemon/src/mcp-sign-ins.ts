@@ -34,7 +34,7 @@ import {
 } from '@goodvibes/tools-core';
 import type { DaemonContext, PendingMcpOAuthFlow } from './daemon-context.ts';
 import { withoutAuthorization } from './mcp-keys.ts';
-import { mcpSignInReach, normalizeMcpUrlForComparison, parseSaved, resolveMcpRecordSecretRefs, runWithMcpServerLock } from './mcp-manager.ts';
+import { clientSecretReader, mcpSignInReach, normalizeMcpUrlForComparison, parseSaved, resolveMcpRecordSecretRefs, runWithMcpServerLock } from './mcp-manager.ts';
 import { askingDevice } from './rpc-program-sign-ins.ts';
 
 const SERVER_ID = z.string().regex(/^[A-Za-z0-9._-]{1,64}$/);
@@ -109,6 +109,8 @@ async function refusalWithoutSignIn(
 interface OwnClient {
   readonly clientId?: string | undefined;
   readonly clientSecret?: string | undefined;
+  /** False for one that the service once gave by itself. */
+  readonly isSecretEntered?: boolean | undefined;
   /** The sign-in service it was registered at. Its secret goes to no other. */
   readonly clientIsAt?: string | undefined;
 }
@@ -168,7 +170,7 @@ async function startMcpOAuth(daemon: DaemonContext, p: McpOAuthStart, onEnd?: Pe
     throw new Error(`"${p.id}" names another sign-in service now: ${new URL(asMetadata.issuer).host}. Start the sign-in again.`);
   }
   const registration: McpOAuthClientRegistration = p.clientId
-    ? ownMcpOAuthClient(asMetadata, { clientId: p.clientId, clientSecret: p.clientSecret, redirectUri: validatedRedirectUri })
+    ? ownMcpOAuthClient(asMetadata, { clientId: p.clientId, clientSecret: p.clientSecret, isSecretEntered: p.isSecretEntered, redirectUri: validatedRedirectUri })
     : await registerMcpOAuthClient(
         asMetadata,
         {
@@ -277,6 +279,7 @@ async function completeMcpOAuth(daemon: DaemonContext, p: McpOAuthEnd) {
       {
         ...(p.allowHttp || meta?.allowHttp ? { allowHttp: true } : {}),
         ...(approvedPrivateHosts ? { approvedPrivateHosts } : {}),
+        readClientSecret: clientSecretReader(secrets),
       },
     );
     assertRunning(daemon);
@@ -381,8 +384,9 @@ async function askForOwnClient(
     const clientId = typed['clientId']?.trim() || saved?.clientId;
     if (!clientId) throw new Error('The client ID is missing.');
     // A stored secret belongs to the client it came with.
-    const clientSecret = typed['clientSecret']?.trim() || (clientId === saved?.clientId ? saved.clientSecret : undefined);
-    return { clientId, clientSecret, clientIsAt: issuer };
+    const entered = typed['clientSecret']?.trim();
+    const known = clientId === saved?.clientId ? saved : undefined;
+    return { clientId, clientSecret: entered || known?.clientSecret, isSecretEntered: entered ? true : known?.isSecretEntered, clientIsAt: issuer };
   });
   stage.checking(`Asking ${id}…`);
   return own;
@@ -462,7 +466,7 @@ export function registerMcpSignInRpcs(ctx: ModuleContext, daemon: DaemonContext)
       allowHttp: z.boolean().optional(),
       allowPrivateHost: z.boolean().optional(),
     }),
-    handler: async (p) => startMcpOAuth(daemon, p).catch((err: unknown) => {
+    handler: async (p) => startMcpOAuth(daemon, { ...p, isSecretEntered: true }).catch((err: unknown) => {
       if (!(err instanceof McpOAuthNoRegistrationError)) throw err;
       throw new RefusedError('NEEDS_CLIENT_ID', `${err.message} ${toRegisterAnApp(p.redirectUri)}, and start the sign-in with its client ID, and its client secret if it has one.`);
     }),

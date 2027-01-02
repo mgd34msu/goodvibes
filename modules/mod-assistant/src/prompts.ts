@@ -183,6 +183,9 @@ const lookText = (look: AssistantLook): string => (look.kind === 'picture'
   ? 'a picture of the user\'s'
   : `shape ${look.shape}, color ${look.color}, eyes ${look.eyes}, extra ${look.extra}`);
 
+/** A channel for the assistant, which names it by its id. */
+export const channelText = ({ id, name }: { readonly id: string; readonly name: string }): string => `${name} [${id}]`;
+
 /** How it is set up, for itself. */
 export function settingsText(settings: AssistantSettings, channels: readonly { readonly id: string; readonly name: string }[]): string {
   const { name, manner, character, instructions, voice, isPaused, briefingTime, looksAt } = settings;
@@ -199,7 +202,7 @@ export function settingsText(settings: AssistantSettings, channels: readonly { r
     `paused: ${isPaused ? 'yes, you only answer' : 'no'}`,
     `briefing: ${briefingTime ?? 'none'}`,
     `looks at: ${Object.entries(looksAt).flatMap(([what, isOn]) => (isOn ? [what] : [])).join(', ') || 'nothing'}`,
-    `channels you write to by yourself: ${[...chosen].map(([id, gets]) => `${names.get(id) ?? id} [${id}] gets ${gets === 'urgent' ? 'only what is urgent' : 'everything'}`).join('; ') || 'none'}`,
-    ...(others.length > 0 ? [`other channels that are set up: ${others.map(({ id, name: called }) => `${called} [${id}]`).join('; ')}`] : []),
+    `channels you write to by yourself: ${[...chosen].map(([id, gets]) => `${channelText({ id, name: names.get(id) ?? id })} gets ${gets === 'urgent' ? 'only what is urgent' : 'everything'}`).join('; ') || 'none'}`,
+    ...(others.length > 0 ? [`other channels that are set up: ${others.map(channelText).join('; ')}`] : []),
   ].join('\n');
 }

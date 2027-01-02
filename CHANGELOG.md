@@ -8,6 +8,378 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 
 ---
 
+## [4.7.2] - 2027-01-02
+
+This version repairs several hundred faults in every part of GoodVibes, found by going through the whole program. A full disk or an unexpected error no longer ends what runs. Agents that work side by side in one project don't get in each other's way, and you bring their work back with one button. Models that think keep working after their first tool at every provider, and the agent's browser gets along with pages it failed on before.
+
+### When you update
+
+- **Each of your computers has a tunnel of its own at Cloudflare now.** Two computers that you set up with an earlier version share one, and a request can land on either. Set up Cloudflare once more on each of them.
+- **The list of your Workers at Cloudflare** needs a new key. The page says so and which right your token needs.
+- **A saved rule that refuses a command** refuses only that one. Commands that GoodVibes can't read in full are no longer refused because of it, unless its words stand in them.
+- **A key that you stored with `goodvibes auth set openai`**, so under the name of a provider, was never used. Enter it once more, and the provider finds it.
+- **Actions of Home Assistant integrations** that open, unlock or disarm something ask as the plain ones do.
+- **After an unexpected error** GoodVibes goes on, and shows the error under **Diagnostics**. Before, it ended and started again.
+
+### Changed
+
+- **Agents that work side by side**: An agent gets a copy of the project only while another one is at work in the same folder, and the copy begins with the files as they are now. You bring its work back with **Bring Into the Project** at its row under **Fleet** or with `goodvibes ps bring`, and the agent that started it can do that too.
+- **Agents in a room** work at your general level, or at the one you pick in their chat. Only what comes in through a share link is answered at Low at most.
+- **Programs that speak A2A 0.2 to 1.0** can work with GoodVibes. A further message to a task goes to the same chat, the result of a task can be fetched later, and a task can be cancelled as a whole.
+- **Cloudflare in the terminal app**: A page of its own sets it up with your key, a name and the email addresses that get in, opens and closes the tunnel, and switches it off. Before, that was only in the web app.
+- **Diagnostics in the terminal app** shows unexpected errors, how often each came and when. So do the web app and `goodvibes doctor`.
+- **Projects can be taken off the list**: in the web app behind `…` beside a project, in the terminal app on the new page **Projects**, where you also add folders and begin chats. The folder and its chats stay, and adding the folder again or starting GoodVibes in it brings the project back.
+- **Trust in a folder** is asked about only once. Your answer counts in every browser and on every device, and you change it in the side panel, under **Chat** → **Folders**.
+- **The network from a card**: When a command is kept off the network, you can give it the network once from its card in the terminal app, with `--accessible` and in editors too. Before, only the web app had that.
+- **Sandbox for Commands** has a switch in the web app, under **Settings** → **Permissions**.
+- **Downloads in the agent's browser** are kept with the chat. The agent can read them, and you find them under the browser view, where you save, stop or delete them.
+- **CI Watch for GitLab, Forgejo and Gitea**: It follows branches there as it does at GitHub, and what the agent pushes is watched by itself once you have signed in.
+- **Issues on Linear and Jira**: You change the status of an issue in both apps and look for issues with words or a number such as `ENG-12`. The agent changes status, title and description. When Jira wants something for a status, such as a resolution or a comment, you fill it in right there.
+- **Backup models, and a model for easy, ordinary and hard messages**, are chosen in the settings of both apps. There you also choose whether Claude keeps what it has read, and for how long.
+- **Pages that you open in the browser yourself** can be used by agents, and they are told which ones are open. The first chat that uses a page has it from then on, and the page stays open when that chat is deleted.
+- **Several web pages and searches at once**: The agent no longer reads them one after the other.
+- **Your own whisper.cpp server** writes down dictations and voice messages.
+- **Skills, hook packs and policy packs** can be signed and checked as plugins are.
+- **A plugin can answer a webhook with plain text**, which some services want before they accept an address.
+- **Calls of the service that nothing in GoodVibes used** are gone. They were about work contracts, triggers, schedules, remote access and phones.
+
+### Fixed
+
+#### GoodVibes itself
+
+- **A full disk**: When the disk fills up while an agent works, only that reply ends and says so. What it said and did is kept, and your next message goes on from there. Messages, sign-ins and settings that can't be stored say in plain words that there is no space left and where. Once there is room, everything goes on by itself: messages from and to your channels, answers about a purchase, notifications and news for your assistant are no longer lost.
+- **`goodvibes db salvage`** saves every message that can still be read from a damaged database, also behind the damaged part or when the end of the file is missing, and says how many are lost. Chats and projects that were missing from their lists are back, and GoodVibes starts with the saved database also when its list of changes was lost.
+- **Your answer to a question of an agent** that can't be stored leaves the question open, and an Always allow that failed doesn't count.
+- **A message that waited during a restart** is answered also when an older question is open in the same chat.
+- **Characters that can't be seen** are all named in a question of the agent, also behind a full stop or an emoji. Emojis and Chinese, Mongolian, Persian and Indian texts stay as they are.
+- **Settings**: A value that a setting doesn't understand is refused, and GoodVibes says what it expects. Switches take on and off, yes and no as well. Such values from earlier versions count now.
+- **A managed policy that locks a setting which can't be locked** is named in Diagnostics and in the log. Before, such a lock did nothing and nobody was told.
+- **What you set for one run**, with `--autonomy`, `--allowed-tools`, `-c` and the like, goes back to what it was also when the command is killed or the computer goes off. Before, a chat could stay at Max.
+- **A huge list with wrong entries**, in a request or a file, no longer takes several gigabytes of memory.
+- **Programs of yours that add agents to the list** can do so however many chats were answered. When the list is full, the message says so, and clearing it helps.
+- **`goodvibes support-bundle inspect`** says when a file is no report of GoodVibes. `goodvibes support-bundle import` is gone, as it did the same and imported nothing.
+- **`goodvibes sessions import`** ends with an error code when a program could not give its conversations.
+
+#### Chats, agents and projects
+
+- **Finished steps in a chat** say what was done, such as "Clicked "Buy"" or "Looked at the board", without the internal name of the tool in front.
+- **A chat that you move to another project while it works** moves as soon as its reply is over, with its agents.
+- **Moving a chat to another computer, or saving it as a file**, takes only the chat and its agents along. The chat you moved takes no more messages here, and you are told which folders still hold changes.
+- **A project folder that you rename or move** is no longer made anew with only one file in it. The chat says how to go on in the new one.
+- **Agents with a copy of a project in a subfolder** follow the `AGENTS.md` files of the folders above it, as a chat there does.
+- **Full-screen programs in the terminal of the web app** have their whole screen again when you come back to them, and the arrow keys work.
+- **Deleting a chat with a mistyped ID** says that there is no such chat. In the terminal app the beginning of an ID is enough.
+- **The request that writes a summary** counts in the figures of the chat when you shorten it yourself.
+- **Chats from your channels on several computers**: What you went back before or deleted on one of them doesn't come back from another.
+- **An agent that you add twice to a room** keeps its chat.
+- **`/model default`** gives the chat the model that new chats begin with, in both apps, and leaves the model of all chats as it is. A model that you type in the web app is kept for new chats, like a picked one.
+- **Archived chats** are no longer opened by themselves, at the first start in a browser or after you deleted the open chat.
+- **How many characters may stay** when you shorten a chat is asked only where the number counts. The older messages are read whole also with a small number.
+- **A chat can't get an empty title** any more.
+- **The branches of a chat** are only the chats that were forked from it, no longer the agents it has started, also right after the chat has arrived from another computer or a file.
+- **A contract that is run again** numbers its attempts on, so that they can be told apart.
+
+#### Changes, commits and checkpoints
+
+- **Going back to a checkpoint** puts back every folder the chat works in, in both apps, and names those that went back and those that stayed, with the reason. Both apps say that the chat goes back together with the files, and how many messages went.
+- **A checkpoint that you keep yourself** holds the files of all folders of the chat and stays as long as the chat. Before, it held only the first folder and could be gone after 20 more messages or 14 days.
+- **A file that came after the last commit** can be deleted from the changes, after you confirm. Both apps say that Git can't bring it back. Before, taking it back only said to delete it yourself.
+- **A file that was renamed and then changed again** is unstaged and taken back whole from every view.
+- **Commits without a signature**: When your Git signs every commit, you read beside **Commit**, and once it is made, that GoodVibes doesn't sign it.
+- **`:wq`** sees new files also when your Git is set not to list them, and says how many files are really committed. Before, it could say that nothing had changed and close the app.
+- **In the middle of a merge**, `:wq`, **Commit everything** and a commit for GitHub name the files that still have conflict marks in them, and commit nothing until the conflict is solved. Before, the marks went into the commit.
+- **Before you remove a worktree**, GoodVibes names the chats that are at work in it.
+- **Compare Branches** names the commit that is checked out when no branch is, and you can choose it.
+- **Empty views of the changes** say what is true for each, such as "Nothing is staged.", and over SSH that the changes can't be shown.
+
+#### Web app
+
+- **A project whose folder doesn't exist**: The web app says so and offers to create it. The path of a file is refused with the reason, and a project that is in the list already is named as such.
+- **Keys**: The key that opened the search, the settings, the shortcuts or the files closes them too. `Ctrl+P` no longer opens the browser's print window while a window is open. The search has an entry for the settings.
+- **"Offline"** is shown only when GoodVibes can't be reached, no longer whenever the internet is missing. A wrong or outdated access token is named as the reason, with where to find one that works.
+- **Terminals** are easy to read in light themes, in all their colors, and open faster. The output of commands has no leftover terminal signs in it.
+- **Fork and export** before the first chat say that no chat is open yet.
+- **Hints** no longer send you to pages that aren't shown because they are switched off. They say where to switch them on.
+- **Colors** of a bad number in a plugin's panel, of the branch that is shown and of the dot for the wake word are there. The chosen autonomy level, also the word "YOLO!", and "Set it up" beside the assistant are easy to read in every theme.
+- **The 12 tabs of Work, Automation** stand on one row.
+- **When the open chat is deleted elsewhere**, the web app says so and goes on in another one. What you were writing and its files go along.
+
+#### Terminal app
+
+- **Shortcuts** with Ctrl and Alt work with Cyrillic, Greek, Hebrew and other keyboard layouts, and the number pad works without Num Lock.
+- **The message you are writing** is not lost when you look at an earlier one with Up and change it, or when Esc or Ctrl+C has emptied the message box. Undo (`Ctrl+Z`) brings it back.
+- **Hindi, Thai, Tamil and Bengali** are shown with every letter in terminals like tmux, and no stray letters stay behind.
+- **The branch of the chat's folder**, changes that aren't committed, and the autonomy level are those of the chat that is open, also after you went to another one or stopped a reply.
+- **A key in `keybindings.json`** that can't be used is named, and its action keeps the usual key. Spellings such as `pgup`, `del` and `shift+k` work.
+- **Scrolling sideways and the side buttons of the mouse** no longer move the chat or count as a click.
+- **A slash command** that is unfinished or mistyped shows how it goes and does nothing else. `/checkpoint restore` without an ID no longer saves a new checkpoint.
+- **The line "Back to bottom"** names the key that leads there while you are writing.
+- **With `--inline` and `--accessible`**, a chat you go on in begins with its last message and the answer to it, also while that answer is still being written.
+- **When the open chat is deleted elsewhere**, the terminal app says so and goes on in another chat or a new one. What you were writing stays.
+
+#### Command line
+
+- **`goodvibes run`**: A setting given with `-c` counts for that run alone. `--schema` checks the answer against the whole schema and names the field that doesn't fit. `--max-budget-usd` says when the price of a model isn't known. `--continue` goes on in your own last chat, not in that of an agent, and doesn't add the folder to your projects.
+- **Keys of providers**: `/login openai <key>` and `goodvibes auth set openai` store the key where the provider looks for it, and say that the provider is set up. `goodvibes auth delete openai` deletes it there. When you choose a model whose provider isn't set up, they say so at once.
+- **Commands that only read** no longer switch a part of GoodVibes on. They say that it is off and how you switch it on. Commands that make something switch their part on only when they succeed, and say so.
+- **Mistyped IDs and names**: Commands that find nothing to switch, delete, cancel or close say so and end with exit code 1. `goodvibes mcp change` no longer adds a second server, and `goodvibes trust` says when there is no such folder.
+- **A rule or a flag with an unknown tool name** is taken, and GoodVibes says which tool you may mean, such as `exec` for `bash`.
+- **When your organization allows no more**, setting the autonomy level says which one counts and why.
+- **`goodvibes ps wait`** waits until the agent has answered every message that waited for it. It ends with exit code 130 when the agent was stopped, and names the reason when it failed.
+
+#### Your assistant
+
+- **With the daily briefing switched off**, it looks within the hour at what would have waited for the briefing, and brings up an entry for a day at 8:00 that day. A new time for the briefing counts once you have typed it.
+- **Changes to an entry of its list** while it looks for a computer to do the work stay, and an entry that you mark as done meanwhile isn't handed off. It reads the times of its entries on your clock, and a day that doesn't exist is named as such.
+- **A channel that isn't set up** is no longer confirmed when you ask it to write there. It is told which ones there are.
+- **Old chats in which it only looked at something** are deleted on each of your computers. Chats you wrote in stay.
+- **The terminal app** says of a schedule the assistant does itself that the assistant does it, and its list of keys leaves out keys that you took away.
+- **Its settings** count only the connected calendars that are switched on.
+
+#### Groups of machines
+
+- **All machines share** the limit for tool rounds, when a chat is shortened, how much another program is given of a chat, what the terminal app shows, the default program, and the prices of the usage history.
+- **When you disconnect a machine**, the other one says so, on which machine that was, and that you connect it again there.
+- **Changes on two machines that can't reach each other**, such as a new name for the group and a new key, both stay.
+- **A computer that you take out** loses its access token here too. When one can't be let in, groups of machines are switched off there again if they were off before.
+- **`goodvibes cluster route`** names the machine that a workflow step would really go to.
+
+#### Remote access and your devices
+
+- **The code for the relay** can be scanned in GoodVibes, and alone connects a browser, a terminal app or a desktop app that is paired already. Showing it again adds no second one to the list, and each row says when its code was made and whether it was used.
+- **When the relay gets another address**, GoodVibes names the devices that need a new code. In a group of computers they learn the address by themselves when they connect another way.
+- **A relay of your own**: The app, the docs and `goodvibes relay serve` say what it needs in front of it.
+- **The browser on the computer itself** is a device of its own and no longer passes for the phone that was paired last.
+- **Keep it awake** says when the computer can still go to sleep and why, and also counts while remote access goes through your own web server.
+- **Passkeys**: The card says that a passkey is only asked for once you have chosen when. A second one in the same password store no longer replaces the first, and closing the browser's question says "No passkey was made."
+- **Stop it** for a device you lend keeps what you set to **Never**.
+- **A notification that reached a device** is no longer listed as not delivered.
+- **A device that may only chat** no longer gets forms, switches and keys in the settings, on the Automation page and on the board that are refused when it uses them. It sees how things are set. Lists of triggers, schedules, workflows and folders don't show it the path of your home folder.
+
+#### Signing in, backups and updates
+
+- **`goodvibes backup transfer https://…`** fetches the backup from a computer that you reach over Tailscale, Cloudflare or your own web server.
+- **Passkey: through a relay** asks for one only when a request comes through the relay.
+- **Wrong pairing codes, wrong passcodes and unsigned webhooks** count only for the address they come from, so strangers can't keep you from pairing a device or hold up messages from Slack and WhatsApp.
+- **A phone that is connected over the relay** keeps the computer awake, as others do.
+- **With GoodVibes open in your network** and nobody signed in by itself, the start says that every browser needs a code.
+- **The web app for phones and browsers** is there also when only the desktop app is installed. When its files are missing, the page says so.
+- **A copied installation** says that its assistant works on both computers, and **Stop Here** stops it with its schedules, watches and channels.
+- **The uninstaller** names and deletes the data of the background service also when it lies in a folder of your own. `goodvibes service uninstall` says when the service could not be stopped and what still runs.
+- **The docs** no longer say that the checksums of the desktop packages are signed, say that version 4.7 gets security updates, and describe the settings that stand in no screen.
+
+#### Desktop app
+
+- **Open new window** works on the Assistant and Profile pages, and says why when no window can be opened. Links with `goodvibes://` open Plugins, the Assistant and your Profile too.
+- **With several windows open**, a request of an agent to use the browser brings one notification.
+- **When GoodVibes can't be started**, the app says which program it tried and why, and no longer that GoodVibes isn't installed.
+- **Dictations** are written down by the service you chose. Before, a program on the computer did it whenever one was installed.
+
+#### Cloudflare and other computers over SSH
+
+- **A pasted address** such as `https://chat.example.com:443/` is taken as the name in it. A name that can't be set up is refused with the reason.
+- **Another name at Cloudflare** leaves the email addresses that get in, and your own rules, as they are.
+- **After Switch off**, GoodVibes can be reached again as soon as you open the tunnel. If Cloudflare asks for no sign-in there any more, the tunnel stays closed and says so. Setting it up works again after the tunnel or the sign-in was deleted, renamed or moved at Cloudflare.
+- **When Cloudflare refuses a step of the set-up**, the message says which one, such as the DNS record, so that you know which right the key needs.
+- **A tunnel that has lost its connection**, or never got one, says so with the reason.
+- **The tunnel leads to the port where GoodVibes really is**, also after that has changed.
+- **cloudflared from Homebrew**, or in a folder that only your own group may change, is used. If one isn't, the page says which file is the reason and what to do.
+- **Tunnels that you deleted** are no longer listed. A sign-in can be for a path or have a `*`, a DNS name can have a `*` or an underscore, and GoodVibes finds the name of your team by itself.
+- **Work with `--ssh` that can't start** says what is missing there. The top line names the other computer.
+- **A search with a pattern over SSH** also finds long matches in very long lines.
+
+#### Triggers, schedules, workflows, hooks and work contracts
+
+- **When you write in the chat of a run**, such as one of a schedule or a trigger, you get the permission cards there as in any other chat, also those of agents it has started, and also when you write from a channel such as Telegram. Before, what needed a card was refused.
+- **A hook that asks you** shows a card before a reply, and the reply goes on or stops by your answer. Before, it refused every reply. The card says which hook asks and what, and so do the message to your phone, your assistant, an editor and `goodvibes run`.
+- **A hook that decides by a command or a web address** does what you chose when that says no: it warns, refuses, asks you or skips the hooks after it. Hooks before and after a reply always run, and the choices after a tool or a reply are only what can still happen then. "Allows" is now called "Skips the hooks after it".
+- **Work contracts**: With a decision model set, the work of an attempt is checked by the criteria, and one that misses them goes into another round with the reason. A criterion that you add or reword is checked for finished attempts too. Taking an attempt says what happens to the others, and a worktree with files that are in no commit, or with another chat at work in it, stays. A contract is "ready to take" when one of its attempts can be taken and none is at work any more.
+- **The words a trigger waits for** are looked for in what was said, whatever the capitals, and both apps show them with the trigger.
+- **The folder of a trigger's command**, such as `tools`, is looked for in the project of the trigger.
+- **A time that has passed**: When the agent plans something for it, it is told so, and nothing starts. What came due while GoodVibes was off still runs.
+- **Before you delete a workflow**, GoodVibes says that something starts it only when that is certain, and otherwise where its name occurs.
+
+#### Commands, rules and levels
+
+- **A rule that refuses a folder** counts also for deleting, moving or copying the folder around it, and for code that reads, moves or copies it where the path is written out.
+- **What you allow or refuse for a chat** counts for the agents it starts, and is kept over a restart.
+- **When the decision model is in doubt or doesn't answer**, a message that you let through is passed on, and failed checks are told and repaired.
+- **At Medium**, a command is kept off the network only when the decision model is sure that it needs none, and the message names what gives it the network. Commands written out in the command itself (`<<EOF`) are read like those in `bash -c`, so no card comes for harmless ones.
+- **A never-run entry** that only stands in a comment, or in a text that is shown, searched for or used as a message of Git, no longer stops the command.
+- **A script piped from the internet into a shell** from Python or JavaScript is treated as the same plain command is. Before, it was refused at every level.
+- **No card comes** for copying a start-up file or looking at Git's hooks. When something changes them, the card says that they run by themselves.
+- **The agent's commands** get the folders, settings files and certificates of your own environment, such as your company's certificate for Node. Its Git reaches servers directly where your `no_proxy` names their range.
+- **Git remotes** that the agent renames or removes in a worktree or a subfolder are changed in full. GoodVibes says that Git pushed only when the server has taken something, and `git subtree push` signs in as a plain push does.
+- **Closed files in a repository**: `git add -A` stages everything else, and the agent is told which file was left out. When it commits your dotfiles, your Git settings stay out of the commit instead of going in as a dead link. Adding a closed folder such as `.ssh` says so too.
+- **Build tools such as CMake** that note where Git is find it there in the next command too, and when you build yourself. Before, the noted path held only while a command ran, in every project on macOS and with a closed file in the repository on Linux.
+- **Deletions**: One written as `node -pe "…"` is seen like one behind `node -e`. For `git -C`, `trap … EXIT`, functions and `rm "~/notes.txt"`, the path shown is the file that is really deleted. A folder called `~` in a project can be deleted with `rm -rf "~"`.
+- **Commands that only search for or show a dangerous text** run with `sudo`, `timeout`, `ssh`, `docker exec` or `watch` in front too. Everyday `awk` commands, Node options, `tsx watch` and aliases such as `ls='ls --color=auto'` no longer bring cards.
+- **Projects on a USB stick or an external drive** can be added and worked in, and so can those in root's home folder when GoodVibes runs as root.
+- **Conditions of workflows, hooks and skills** that ignore capitals find them outside English too.
+- **On a Linux without a folder `/lib`**, such as Guix System, commands of plugins and commands that may only read work.
+- **A command that succeeded** no longer shows the false error "Function not implemented".
+- **A decision model that failed its measurement** is shown as failed, with the result and what is needed. The page counts only the kinds of decisions that GoodVibes really asks about.
+- **Models of the servers in `providers.localEndpoints`** are in the list of models, also when the address is written without `http://`.
+
+#### The agent's tools
+
+- **Edits**: A regular expression keeps amounts like `$5` and shell variables in the new text. Edits of notebooks follow the match mode and name every cell they changed. A forgotten content leaves a file or a plan as it is.
+- **Searching the code by meaning** looks again at files that have changed. Keeping the index current stays on after a restart and covers every folder, and the index of a project or a copy that is gone is deleted.
+- **The map of a project** lists real declarations only, with exported constants and abstract classes.
+- **Scripts of the agent** hand over paths, dates and sets as they are meant, call the tools of MCP servers by the names the agent knows, and name a call that failed unnoticed. One that was cut off goes on where it was.
+- **Several SQL queries in one call** each give their rows, and columns of the same name are all shown.
+- **Gemini models** are told the right kind of value for every parameter of connected tools.
+- **Background processes**: The agent can read what one put out after it was stopped.
+- **Search results from Brave** are plain text.
+
+#### The agent's browser
+
+- **A page waits as long as its site needs**, and a press is never sent twice.
+- **Every page an agent works on keeps moving**, also when another one is opened.
+- **A press that the level lets through, or that you allow, is carried out**, and the card says what the agent presses, types or chooses and on which site.
+- **Menus, lists and ticks**: The agent clicks with the mouse, sees the choices of a page's own lists and menus, whether a box is ticked and what a field holds, and is told when a field doesn't take what it typed.
+- **Live connections of pages work**, so chats and boards do too. Where a page may not connect, you and the agent are told which address and why.
+- **Large pages load as fast as in any other browser**, and very large ones open. Large files that a page sends go out at once, also in a Chrome of your own that you connected (from version 142 on).
+- **When you close a page on which the agent had asked you for something**, the chat goes on.
+- **Lists that take several entries**: The agent chooses several, takes one back and is told what is chosen now.
+- **Typing**: Search fields and lists that react to keys show their suggestions. A period, a percent sign and the like arrive as what they are; before, a period deleted the next character. Into a field that can only be read, the agent no longer writes, and it is told so.
+- **Scrolling** goes as far as the agent asks, in the page or in a part of it, and it hears how much is left.
+- **Tags, sliders and color fields** take what the agent enters, and an order with a card and a code from the bank goes through where the button waits for keys.
+- **Buttons that count down or change their name** under the mouse are pressed.
+- **Downloads** also arrive when the files of your chats lie on another drive.
+- **A PDF that a page shows inside itself** is named to the agent with its address.
+- **When a site can't be reached or answers with nothing**, the agent and the apps say which address that was and why.
+- **Addresses without `https://`**, such as `example.com`, open from both apps and the command line.
+- **A file that could not be sent to a page** can be chosen again.
+
+#### Models and providers
+
+- **Models that think** at DeepSeek, Kimi, OpenRouter and other services in OpenAI's format go on after their first tool. Before, the service refused the request. The same holds for a chat in which another model used tools before, at Gemini 3, Claude, GPT and Mistral.
+- **OpenRouter's Auto, NVIDIA's Nemotron** and other models with the provider in their own name answer again.
+- **Google Gemini**: A short limit no longer looks like an unpaid bill. GoodVibes waits as long as Google asks and sends the request again. What the model thinks is shown while it works, and counts in the price of a picture.
+- **The thinking of MiniMax and of local servers** is shown as thinking, not in the answer. The answers of Mistral's models that think are shown whole.
+- **Claude at OpenRouter** and other services in OpenAI's format keeps what it has read of a chat, so that only what is new costs the full price.
+- **A model at several of your providers** shows the price and size of the one that is asked first. Of those where it can read equally much, that is the cheapest. Its name also works without the way it is billed.
+- **Long chats**: A summary that is made without a model keeps the newest results, and the next one keeps what stood in the one before. When a chat could not be shortened, it says so once, and you don't pay for another summary with every message.
+- **A limit of a provider** disappears from the settings once it is over.
+- **An answer that breaks off** in the middle of the work has the reason below it, and the agent answers your message with its next step.
+- **The limit in dollars for keeping a chat ready** counts what the chat had cost before a restart.
+- **When the decision model can't be reached**, the chat and the settings say so, whatever it was asked. For each message it is asked only once whether a model is up to it. Replies that you stop no longer count as its failures.
+- **A decision model on your own server** whose name is a path or has spaces in it is asked like any other. Before, every decision with it failed. `scripts/calibrate.ts` also measures a Laya server, and with `--all` the decision of the assistant too.
+- **Use of a model that GoodVibes did not see** can be added in the terminal app too, under **Measurements**, and counts for every program. What you added earlier is shown now as well.
+- **Measurements that your program refuses** are shown as failed, with its reason, and no longer as sent.
+
+#### Claude Code, Codex, Muse and OpenCode
+
+- **Used-up limits**: The chat says which limit it is and when it resets, with the time zone. Codex's limits are called by their real length.
+- **A server that a program has started** no longer holds back your message when the program has to start again. The chat says what ended with it.
+- **Stop on a reply of Claude Code** ends only what that reply has started.
+- **After `/clear` as the first message to Claude Code**, the earlier conversation stays away.
+- **When Claude Code asks you something**, the step says what it asks, no longer the name of its tool. **A sentence of Claude Code** is shown once, also when a result comes while it is written. What you typed to it in a terminal reaches it once.
+- **Launch arguments**: Every value reaches Claude Code, and a word that belongs to no option is named when you save.
+- **PDFs** reach Claude Code as documents also when they are packed or were saved more than once.
+- **Imported conversations** show only your own words.
+- **Muse** is shown as signed in only once that is known. **OpenCode** is no longer called "not signed in" when it works with a key from elsewhere.
+- **Back to the program's own model**: OpenCode and Codex answer on their default model again when you go back to it. Before, they went on with the one you had chosen.
+- **The thinking level at OpenCode** counts also when you leave the model to it, and **None** reaches models that have it. `goodvibes run --effort` says when a program did not take the level.
+- **A missing MCP server**: The chat says when OpenCode works without one of yours, and why.
+- **Photos** that are turned or converted for a program no longer become larger than the program takes.
+- **The ways to sign in to Antigravity** have the same names everywhere.
+- **After you sign in with another account or sign out**, both apps show the limits and models of the account that is signed in then. Where Codex isn't signed in, it says so in place of its limits.
+- **Your OpenCode server**: Its card says whether it doesn't answer or doesn't take the password. Before, OpenCode was shown as signed in.
+- **A new name for a program** shows at once everywhere, and GoodVibes asks the program again after every saved change.
+
+#### Other ACP agents, and GoodVibes in your editor
+
+- **Your MCP servers and GoodVibes' tools** reach agents that take no servers over HTTP. When an agent can take none at all, the chat names what is missing.
+- **An agent counts as installed when its chats find it**, also by the path or the `PATH` in its settings. Its conversations are taken in, and `goodvibes drivers` and `/drivers` list it. The terminal app can remove one that you have added.
+- **Shortening a chat** with an agent that has no command for it: The agent goes on from the summary. Before, it kept the whole chat. When you take the summary back, the agent knows the whole chat again.
+- **A message that an agent or Antigravity refuses while it works** no longer stops the reply from ending as usual.
+- **In your editor**, a question waits until you answer it, also when the reply has ended meanwhile, and no longer counts as denied after two minutes. When the editor can't show it, you answer it in the web app or the terminal app. Questions of Claude Code, OpenCode and Muse come there too. Commands, edits, searches and reads are shown as what they are.
+- **Messages that another program sends for later** are kept over a restart. A program that reads an answer as a stream learns which chat was made, and one that names a message that isn't there is told so.
+
+#### Plugins and MCP servers
+
+- **The page of a plugin works in the project of its chat**, in both apps and on the command line, and says which one that is. Before, it worked in whichever project was used last. Pages made for **Work** or **Places** stand there, under **Plugins**.
+- **Trust**: The screens say that a plugin doesn't run until you choose how far you trust it, and what it needs to run.
+- **A button that a plugin marks as dangerous** is asked about once in the terminal app too.
+- **Catalogs**: The command line goes by your list of trusted publishers as the web app does, and another catalog of the same name can't make the real one look outdated.
+- **A new version that needs a newer GoodVibes or more trust** leaves the version before it running, and the row says why. A plugin that you stopped stays stopped.
+- **Hooks**: When several change a message, each works on what the one before made of it. What they warn of stands in the chat, failed commands and rules without effect stand in the log, and a message you write into a running reply is shown as you wrote it.
+- **Requests, webhooks and texts of plugins**: A trusted plugin can set the Authorization header, a webhook gets what stands behind the `?`, and long texts are encoded whole.
+- **`goodvibes plugin`** stops at an option it doesn't know. An address that ends in `.git` is taken for a Git repository.
+- **Questions of MCP servers** come as a card however their fields are described. When one can't be shown, the chat says what was asked.
+- **Sign-ins and keys of MCP servers**: When a service refuses to renew one, GoodVibes says so. A server whose key can't be read at the moment is saved all the same and starts when the key is there. The header for a saved key can be changed.
+- **A lost connection to an MCP server** is noticed, also after your computer slept.
+- **MCP servers from a `.mcp.json`** with `${VARIABLES}` in their headers, addresses or arguments get the values. When you take them over, GoodVibes says which server gets a key, and which variable has no value and where to enter it.
+
+#### Knowledge, memories, skills and templates
+
+- **The line under a reply** names only the memories and the knowledge that the reply was really given, including what the agent looked up. It says "Given" now. You switch it on under **Appearance**.
+- **The agent finds more**: by a part of a word, and in languages without spaces, however many newer entries there are. It is told how many memories wait for your review and can read all of them.
+- **Collect** brings the newest entries when you give no task, and says why when it finds nothing. **Insert in Chat** puts what was collected into the message box and sends nothing by itself.
+- **Suggestions about memories** go away when one of the memories was changed or deleted, or when you keep it.
+- **Memories that count only in one chat** are deleted with it, also while memories are switched off.
+- **The list of memory runs** says how many memories were looked through, how many were marked as out of date and how many suggestions there are.
+- **Going back to an earlier text of a skill** says beforehand what it does, also works on changes from the time the skill was a file, and stays after a restart for a skill of a plugin. Every change to a skill's file stands in its history.
+- **Deleting a skill** deletes its history too, and the question says so. The terminal app can delete skills that are kept in GoodVibes: `Ctrl+D` or `Delete`, pressed twice.
+- **What a skill needs**: The list and the agent are told which programs and environment variables are missing.
+- **Proposed skills** keep the letters of every script in their names, come only once for the same instructions, and go with their chat. Nobody asks any more why you turn one down.
+- **Deleting a template** that others take in names those others first. One with a missing part says so instead of being sent with the placeholder in it.
+
+#### Files, pictures and web pages
+
+- **Numbers in Excel files** have their currency, unit, thousands, leading zeros and fixed text, such as `02134`, `INV-0042`, `$1,234.50` and `(500)`, in the web app and for the agent. All digits are kept where Excel would round.
+- **Files of this chat**: **Copy** copies a picture as a picture, and a PDF or an Office file as its text. Pieces of code are saved with the right ending, such as `main.go` or `install.sh`. An empty file is shown as empty, and one whose contents are still on their way says so.
+- **HTML mails and web pages** reach the agent with the numbers of their lists and the columns of their tables, also those written with Outlook. Lists that go on, count down or have letters are numbered as a browser shows them.
+- **A cropped AVIF picture** is shown and sent to the model without the parts that were cut away.
+
+#### Mail, calendar, notes about you and your home
+
+- **Mails you wait for** are waited for on every machine of a group, so the notice also comes when the one you entered it on is off. It comes once, also when the mail server hands the mail over only at a later try.
+- **When the agent answers a mail** and names no sender, the answer goes out from the address the mail came to.
+- **Mailboxes that only receive**, set up in the settings, are in the list with the others. When their password is refused, the mail screens say so.
+- **Another mailbox in the settings**: All its mails appear, also when it is another user of the same server. The assistant isn't given the old one's mails as new, and sent mails don't land in the Sent folder of the wrong mailbox.
+- **A mail that was out of the inbox** for a while stays in the list once. Those that are there twice from earlier become one again.
+- **Your answer to an invitation** is for one date or for the whole series of a repeating meeting, as you choose. When the invitation is from a calendar file or a feed, GoodVibes says that the organizer doesn't hear of the answer, and keeps it. If it doesn't know with which address you were invited, it asks for it.
+- **Calendar files**: GoodVibes says when a file is no calendar or cut off, and how many events could not be read. The name you give the calendar stands at its events, and the terminal app has a field for it too. Importing the same file again updates its events instead of doubling them, and those that were doubled before are there once again. Copies that you changed or answered all stay.
+- **Repeating events** keep their times when you change the whole series from a date that you had moved. When the agent enters a time zone that doesn't exist, it is told so and corrects it.
+- **Your own birthday or anniversary** is brought up when you chose a reminder for it.
+- **Notes about you**: "Undo Last Change" brings back the notes you deleted, one after the other. A note that the agent is to be told "Always" is told, also with an address in it, and ordinary notes no longer pass for an address.
+- **Chats that you export or share** keep words such as "will", "rose" or "user" when your name or the user name of your computer is such a word. Your name itself stays out.
+- **Home Assistant**: The agent is told correctly which actions wait for your approval.
+
+#### Purchases and stored keys
+
+- **Whether the shop took an order** is read from what its page says about this order. An order that failed isn't shown as bought because the page names an order number, and a thank-you page that mentions reCAPTCHA or 3-D Secure counts as what it is.
+- **Shops in German, French, Spanish, Italian, Dutch and Portuguese**: Their thanks for an order and their words for a refused payment are understood without a decision model too. Before, such a purchase stayed open as sent.
+- **An order that was sent** counts as missing only when the shop's list of orders really shows that. Before, the agent could order the same thing a second time.
+- **A purchase that wasn't ordered in its time** is shown as not bought at once, and not only after the next start.
+- **Limits that you change on another computer of your group** count for a purchase that waits here: you are asked about it anew.
+- **Exchange rates that could not be read** are named as the reason why your limits don't count a purchase. They are read once more before the order.
+- **A place in 1Password** works as the client secret of single sign-on, and of an app you registered for an MCP server.
+- **The email address for Jira, the user names of mailboxes and calendar servers, and the address you send from** are no longer hidden like passwords in logs and from the decision model.
+- **Logs and support bundles** hide the password in every kind of address, such as those of MariaDB, SQL Server, MQTT or Neo4j.
+- **Chats that you export or share** keep the line breaks of a message that is JSON, and a value whose name holds your home folder.
+
+#### Channels and voice
+
+- **Telegram** is heard again after a week without messages. What was written while you had stopped the channel isn't answered later.
+- **Slack channels given as `#general`** and Telegram groups given as `@my_group` reach GoodVibes.
+- **A channel whose secret address was deleted** says so and has a field for a new one.
+- **A channel that doesn't work** is only told when that lasts for more than five minutes or its token is refused. That it works again is told too, also after another token or a restart.
+- **Dictating in the web app** uses the service you chose.
+- **A wake word of your own** is the only one that counts, and the card names what writes down the message after it. Every voice of your own speech server can be used.
+
+#### GitHub, GitLab, Forgejo, Jira and the others
+
+- **Failed checks**: A run that was canceled or waits isn't called failed. One failure starts one repair, in a project that has the repository. A watch goes on after the first checks, so that later ones are told too.
+- **Pull requests** go to the real main branch when you name no other.
+- **GitLab** shows the pipelines that decide on your branch.
+- **Jira and Azure DevOps**: Issues and work items of the agent keep their headings, lists, code and links.
+- **`goodvibes ci`** waits until the checks are finished and ends with an error code when one failed.
+- **Webhooks**: Their secret is entered where you sign in to GitHub, GitLab and Forgejo. A report about a failed check reaches every branch it is about.
+
 ## [4.7.1] - 2027-01-01
 
 What is switched off is no longer shown, and comes as soon as you switch it on. An approval card shows the lines that change, and the terminal app answers the cards of other chats. Three things GoodVibes could do already have a place in the apps now: the memories it is unsure of, the last runs of your hooks, and the history of your browsers.

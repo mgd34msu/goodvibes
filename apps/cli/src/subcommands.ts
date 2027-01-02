@@ -100,6 +100,7 @@ import {
   type TailscaleDevice,
   type WatchedChecks,
 } from './module-list-text.ts';
+import { keyedProvider, storeForProvider } from './provider-key.ts';
 import { renewedEntry } from './service-entry-update.ts';
 import type { ServiceRequest } from './service-control.ts';
 import { projectToStartIn } from './session-folder.ts';
@@ -274,7 +275,7 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
 export async function storeKeyCommand(
   client: GoodVibesClient,
   command: 'auth' | 'secrets',
-  [key, ...words]: readonly string[],
+  [typed, ...words]: readonly string[],
   { readStdin, stdinText, isTty, output, stdin, out, errOut }: {
     readonly readStdin?: boolean | undefined;
     readonly stdinText?: string | undefined;
@@ -285,9 +286,12 @@ export async function storeKeyCommand(
     readonly errOut: (s: string) => void;
   },
 ): Promise<number> {
-  const usage = (): number => emitUsageError(`Usage: goodvibes ${command} set <KEY> [--stdin]. In a terminal you are asked for the value.`, output, out, errOut);
-  if (!key) return usage();
+  const usage = (): number => emitUsageError(`Usage: goodvibes ${command} set ${command === 'auth' ? '<provider or KEY>' : '<KEY>'} [--stdin]. In a terminal you are asked for the value.`, output, out, errOut);
+  if (!typed) return usage();
   const call: ProgramRpcCall = (method, params) => client.call(method, params);
+  // `auth set openai` means the key of that provider. Under its ID nothing looks for one.
+  const provider = command === 'auth' ? await keyedProvider(client, typed) : undefined;
+  const key = provider?.keyName ?? typed;
   const inCommand = words.join(' ').trim();
   let value = '';
   if (readStdin) {
@@ -302,6 +306,10 @@ export async function storeKeyCommand(
     value = entered;
   }
   if (!value) return usage();
+  if (provider && output === 'text') {
+    out(`${sanitizeDisplayText(await storeForProvider(client, provider, { [key]: value }))}\n`);
+    return 0;
+  }
   const note = await storeKeys(call, { [key]: value });
   out(output === 'json'
     ? `${JSON.stringify({ ok: true, key, ...(note ? { note } : {}) })}\n`
@@ -847,7 +855,7 @@ export async function handleExtendedSubcommand(input: {
     if (action === 'login') {
       const provider = subArgs[1]?.trim() || 'github-copilot';
       if (provider !== 'github-copilot') {
-        errOut(`This command signs in to github-copilot only, not to "${sanitizeDisplayText(provider)}". A key is stored with: goodvibes auth set <KEY> --stdin\n`);
+        errOut(`This command signs in to github-copilot only, not to "${sanitizeDisplayText(provider)}". The key of a provider is stored with: goodvibes auth set <provider>\n`);
         return 2;
       }
       // Keep the raw RFC 8628 device_code secret strictly server-side in the daemon;
@@ -908,7 +916,7 @@ export async function handleExtendedSubcommand(input: {
       return 0;
     }
     if (action !== 'status') {
-      return emitUsageError(`Unknown auth subcommand "${action}". Usage: goodvibes auth [status|set <KEY>|delete <KEY>|login github-copilot|poll github-copilot <id>]`, output, out, errOut);
+      return emitUsageError(`Unknown auth subcommand "${action}". Usage: goodvibes auth [status|set <provider>|set <KEY>|delete <KEY>|login github-copilot|poll github-copilot <id>]`, output, out, errOut);
     }
     const [secs, provs, drvs] = await Promise.all([
       client.call<ListedKeys>('secrets.list', {}),

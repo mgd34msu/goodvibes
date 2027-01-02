@@ -133,7 +133,8 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
         does: 'Who you are signed in with, and the keys of providers',
         usage: [
           'goodvibes auth [status]',
-          'goodvibes auth set <KEY> [--stdin]          Store a key. You are asked for it, or it is read from standard input',
+          'goodvibes auth set <provider> [--stdin]     Store the key of a provider. You are asked for it, or it is read from standard input',
+          'goodvibes auth set <KEY> [--stdin]          The same for a key by its name, such as OPENAI_API_KEY',
           'goodvibes auth delete <KEY> [--yes]',
           'goodvibes auth login github-copilot         Sign in to GitHub Copilot',
           'goodvibes auth poll github-copilot <id>     Finish that sign-in, once the code is entered',

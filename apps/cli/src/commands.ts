@@ -146,6 +146,7 @@ import {
 } from './plugin-command.ts';
 import { runPanelsSlashCommand } from './plugin-ui-events.ts';
 import {
+  canSignInTo,
   namedProgram,
   programLoginName,
   signInToProgramInLines,
@@ -154,6 +155,7 @@ import {
   type LineTerminal,
 } from './program-login.ts';
 import { effortItems, setSessionEffort } from './program-models.ts';
+import { keyedProvider, setUpProviderInLines, storeForProvider } from './provider-key.ts';
 import { saveHostHere } from './saved-hosts.ts';
 import { sendMessage, type MessageHooks, type OutgoingMessage } from './send-message.ts';
 import { inStartFolder, isOnThisComputer } from './session-folder.ts';
@@ -1304,6 +1306,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const standing = providerStandingLine(p);
           ctx.write(`  [${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(label)}${firstModel && ` (${sanitizeDisplayText(firstModel)})`}${standing && ` · ${sanitizeDisplayText(standing)}`}\n`);
         }
+        if (matched.length === 0) ctx.write(`No provider is called "${sanitizeDisplayText(filter)}".\n`);
         if (matched.length > 30) ctx.write(`  ...and ${matched.length - 30} more (use /providers <filter>)\n`);
       },
     }),
@@ -2307,7 +2310,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'login',
       category: 'model',
       summary: 'Sign in to a subscription or a program (ChatGPT, GitHub Copilot, Claude Code, Codex, Antigravity, ACP agents) or store an API key',
-      usage: '/login [openai-codex|github-copilot|claude-code|codex|antigravity|<ACP agent>|<provider>|<ENV_KEY> <value>]',
+      usage: '/login [openai-codex|github-copilot|claude-code|codex|antigravity|<ACP agent>|<provider> [<key>]|<ENV_KEY> <value>]',
       secretArgIndices: [1],
       complete: (a) => (a.length <= 1 ? ['openai-codex', 'github-copilot', 'claude-code', 'codex', 'antigravity', 'openai', 'anthropic', 'google', 'openrouter'] : []),
       async run(args, ctx) {
@@ -2317,18 +2320,30 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const lower = target.toLowerCase();
-        if (args[1]) {
-          await storeTyped(ctx, target, typedAfter(ctx, args, 1));
+        const subscription = SUBSCRIPTION_LOGINS[lower];
+        const provider = args[1] ? await keyedProvider(ctx.client, subscription ?? target) : undefined;
+        if (provider) {
+          const said = await storeForProvider(ctx.client, provider, { [provider.keyName]: typedAfter(ctx, args, 1) });
+          ctx.write(`${sanitizeDisplayText(said)}\n`);
           return;
         }
-        const subscription = SUBSCRIPTION_LOGINS[lower];
+        if (args[1]) {
+          if (!await canSignInTo(ctx.client, target)) {
+            await storeTyped(ctx, target, typedAfter(ctx, args, 1));
+            return;
+          }
+          ctx.write(`Nothing was stored: "${sanitizeDisplayText(target)}" has a sign-in of its own, and takes no key here.\n`);
+        }
         const program = subscription ? undefined : await namedProgram(ctx.client, programLoginName(lower)).catch(() => undefined);
         const { lines } = ctx;
         const isRemote = ctx.sshActive === true || lines?.isRemote() === true;
+        const asked = lines && !subscription && !program ? await keyedProvider(ctx.client, target) : undefined;
         if (lines && subscription) {
           await signInToSubscriptionInLines(ctx.client, subscription, lines, isRemote);
         } else if (lines && program) {
           await signInToProgramInLines(ctx.client, program, lines, isRemote);
+        } else if (lines && asked && !asked.isLocal) {
+          await setUpProviderInLines(ctx.client, asked, lines);
         } else {
           await ctx.openWorkspaceModal?.('providers', {
             initialQuery: subscription ?? program?.acpAgentId ?? program?.driverId ?? target,

@@ -37,8 +37,10 @@ test('an answer in another language counts only for what it says of this order',
     statusOf('Kasse', 'Falls Ihre Zahlung fehlgeschlagen ist, rufen Sie uns an.'),
     statusOf('Kasse', 'Ihre Bestellung ist bestätigt, sobald Sie bezahlt haben.'),
     statusOf('Bedankt voor je bestelling', 'Je betaling is geweigerd.'),
+    statusOf('Vielen Dank für Ihre Bestellung', 'Leider wurde Ihre Zahlung abgelehnt.'),
+    statusOf('Zahlung fehlgeschlagen', 'Geben Sie die neue TAN ein.'),
     statusOf('Obrigado pelo seu pedido', 'O pedido ainda não foi pago.'),
-  ]).toEqual(['open', 'open', 'open', 'open']);
+  ]).toEqual(['open', 'open', 'open', 'open', 'open', 'open']);
 });
 
 test('only a list that reaches back to the day of an order shows that the order is missing', () => {

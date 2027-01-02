@@ -1673,6 +1673,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           if (loss.lost.length > 0) {
             ctx.write(`This is only in ${sanitizeDisplayText(worktreeName(loss))}, so it was not removed:\n`);
             for (const line of loss.lost) ctx.write(`  ${sanitizeDisplayText(line)}\n`);
+          }
+          for (const note of loss.notes) ctx.write(`${sanitizeDisplayText(note)}\n`);
+          if (loss.lost.length > 0) {
             ctx.write('The Worktrees screen (/worktrees) can remove it anyway.\n');
             return;
           }

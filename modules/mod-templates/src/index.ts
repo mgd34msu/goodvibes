@@ -87,6 +87,8 @@ export interface TemplateRecord {
   readonly argumentHint?: string | undefined;
   readonly body: string;
   readonly variables: readonly string[];
+  /** The names of the templates that take it in and would find no other by its name. Only in a list, and missing when there are none. */
+  readonly neededBy?: readonly string[] | undefined;
   readonly updatedAt: number;
 }
 
@@ -173,9 +175,11 @@ const TEMPLATE_TOKEN_RE = new RegExp(
 
 /**
  * The text without its head and with the templates it takes in, and those that they take in; the values are not in it yet.
- * One that is taken in several times is put together once and stays in `whole`. `open` are those that are being put together.
+ * One that is taken in several times is put together once and stays in `whole`. `open` are those that are being put together,
+ * the last of them this one.
  */
 function composeTemplateBody(raw: string, resolveTemplate: ResolveTemplate, open: Set<string>, whole = new Map<string, string>()): string {
+  const taker = [...open].at(-1);
   const { body } = parseTemplateFrontmatter(raw);
   let chars = body.length;
   return body.replace(TEMPLATE_INCLUDE_RE, (match, taken: string) => {
@@ -184,7 +188,7 @@ function composeTemplateBody(raw: string, resolveTemplate: ResolveTemplate, open
     let text = whole.get(name);
     if (text === undefined) {
       const found = resolveTemplate(name);
-      if (found === null || found === undefined) return match;
+      if (found === null || found === undefined) throw new Error(`There is no template "${name}"${taker === undefined ? '' : `, which "${taker}" takes in`}.`);
       if (open.size > MAX_TEMPLATE_INCLUDE_DEPTH) {
         throw new Error(`The templates take each other in more than ${MAX_TEMPLATE_INCLUDE_DEPTH} deep. Put some of them together.`);
       }
@@ -335,6 +339,34 @@ export class TemplateStore {
     return extractTemplateVariables(withTaken(body, 0));
   }
 
+  /** The names of the templates that take in another one and would find nothing in its place, by the id of that one. */
+  private takersById(): ReadonlyMap<string, ReadonlySet<string>> {
+    const named = this.db.query<{ id: string; project_id: string }, [string]>('SELECT id, project_id FROM mod_templates WHERE name = ?');
+    const byName = new Map<string, ReadonlyArray<{ readonly id: string; readonly project_id: string }>>();
+    const takers = new Map<string, Set<string>>();
+    for (const taker of this.db.query<{ id: string; name: string; project_id: string; body: string }, []>(
+      "SELECT id, name, project_id, body FROM mod_templates WHERE instr(body, 'template:') > 0",
+    ).all()) {
+      const { body } = parseTemplateFrontmatter(taker.body);
+      for (const name of new Set(Array.from(body.matchAll(TEMPLATE_INCLUDE_RE), ([, taken = '']) => taken.trim()))) {
+        const all = byName.get(name) ?? named.all(name);
+        byName.set(name, all);
+        const ofAll = all.filter((one) => one.project_id === '');
+        // One for all projects is also used in those that have their own by this name
+        const own = taker.project_id === '' ? all.filter((one) => one.project_id !== '') : all.filter((one) => one.project_id === taker.project_id);
+        // Each of them has the other one in its place
+        if (taker.project_id !== '' && ofAll.length > 0 && own.length > 0) continue;
+        for (const { id } of ofAll.length > 0 ? ofAll : own) {
+          if (id === taker.id) continue;
+          const ofThis = takers.get(id);
+          if (ofThis) ofThis.add(taker.name);
+          else takers.set(id, new Set([taker.name]));
+        }
+      }
+    }
+    return takers;
+  }
+
   /** The templates that take one in go on doing so when it has got another name. */
   private followName(from: string, { id, name, projectId }: { readonly id: string; readonly name: string; readonly projectId: string }): void {
     // A name with one of these can't be taken in
@@ -478,7 +510,14 @@ export class TemplateStore {
       ).all(...projectTemplateNames);
       for (const g of globals) globalNames.add(g.name);
     }
-    return { templates: rows.map((r) => this.rowToRecord(r, globalNames)), total };
+    const takers = this.takersById();
+    return {
+      templates: rows.map((r) => {
+        const neededBy = takers.get(r.id);
+        return { ...this.rowToRecord(r, globalNames), ...(neededBy ? { neededBy: [...neededBy] } : {}) };
+      }),
+      total,
+    };
   }
 
   /**

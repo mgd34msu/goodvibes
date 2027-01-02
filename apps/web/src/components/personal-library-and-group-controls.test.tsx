@@ -992,6 +992,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
       readonly actor: string;
       readonly reason?: string | undefined;
       readonly rollbackOfEntryId?: string | undefined;
+      readonly goingBack?: 'restores' | 'deletes' | undefined;
       readonly createdAt: number;
     }> = [
       {
@@ -999,6 +1000,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
         seq: 2,
         skillId: 'skill_db_1',
         action: 'update',
+        goingBack: 'restores',
         prevSha256: 'aaaa1111bbbb2222',
         nextSha256: 'cccc3333dddd4444',
         sourceTier: 'db',
@@ -1030,7 +1032,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
           rollbackOfEntryId: String(params?.['entryId']),
           createdAt: 1_710_000_050_000,
         });
-        return { rolledBackEntryId: params?.['entryId'] };
+        return { rolledBackEntryId: params?.['entryId'], skill: skills[0] };
       },
       'skills.delete': (params) => {
         const idx = skills.findIndex((s) => s.id === params?.['id']);
@@ -1048,7 +1050,8 @@ describe('R424-B4 Owner Controls Wiring', () => {
             state={CONNECTED_STATE}
             activeCwd="/repo"
             onNotify={() => {}}
-            onInsertPrompt={() => {}}
+            onSendToChat={() => {}}
+            onPutInChat={() => {}}
           />,
         );
         await flushMicrotasks();

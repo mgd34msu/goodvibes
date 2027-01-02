@@ -355,7 +355,7 @@ function contractItem(contract: ChangeableContract): ResourceInspectorItem {
     desc: id,
     right: status,
     contract,
-    status: status === 'failed' ? 'warn' : ['running', 'verifying', 'completed'].includes(status) ? 'ok' : 'off',
+    status: status === 'failed' ? 'warn' : ['running', 'verifying', 'ready to take', 'completed'].includes(status) ? 'ok' : 'off',
     detailLines: [
       `Status: ${status}, ${contractRounds(contract)}`,
       `Goal: ${goal}`,

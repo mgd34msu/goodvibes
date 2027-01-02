@@ -198,13 +198,16 @@ export class ContractEngine {
     });
   }
 
-  /** A contract is called running only while an attempt is at work, not when all that are open are being checked. */
+  /** A contract is called running only while an attempt is at work, not when all that are open are being checked, or when it waits for you to take one. */
   private withChecks(contract: WorkContractRecord): WorkContractRecord {
-    if (contract.status !== 'running' || (this.toCheck.size === 0 && this.attemptWorkQueues.size === 0)) return contract;
-    const open = this.db.query<{ id: string }, [string, string]>(
-      "SELECT id FROM mod_contract_attempts WHERE contract_id = ? AND verification_status = 'pending' AND (session_id IS NOT NULL OR summary = ?)",
-    ).all(contract.id, LAUNCHING_ATTEMPT);
-    return open.length > 0 && open.every(({ id }) => this.isBeingChecked(id)) ? { ...contract, status: 'verifying' } : contract;
+    if (contract.status !== 'running') return contract;
+    const open = this.db.query<{ id: string; verification_status: string }, [string, string]>(`
+      SELECT id, verification_status FROM mod_contract_attempts
+      WHERE contract_id = ? AND (verification_status = 'passed' OR (verification_status = 'pending' AND (session_id IS NOT NULL OR summary = ?)))
+    `).all(contract.id, LAUNCHING_ATTEMPT);
+    const pending = open.filter(({ verification_status: status }) => status === 'pending');
+    if (open.length === 0 || !pending.every(({ id }) => this.isBeingChecked(id))) return contract;
+    return { ...contract, status: pending.length > 0 ? 'verifying' : 'ready to take' };
   }
 
   /** A contract as it is shown. */
@@ -955,10 +958,10 @@ export class ContractEngine {
     void this.onPostTurn({ sessionId, status: 'cancelled', content: '' }).catch(() => {});
   }
 
-  /** The session of an attempt was deleted: without a verdict yet, the attempt ends with it. */
+  /** The session of an attempt was deleted: still at work, the attempt ends with it. One whose work is only being checked gets its verdict. */
   sessionDeleted(sessionId: string): void {
     for (const attempt of this.listOpenAttempts()) {
-      if (attempt.sessionId === sessionId) this.stopAttempt(attempt.id, 'Stopped, because its session was deleted.');
+      if (attempt.sessionId === sessionId && !this.isBeingChecked(attempt.id)) this.stopAttempt(attempt.id, 'Stopped, because its session was deleted.');
     }
   }
 

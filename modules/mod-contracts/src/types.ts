@@ -6,7 +6,8 @@ import type {
   WorkspaceArtifactProof,
 } from './evidence.ts';
 
-export type ContractStatus = 'draft' | 'running' | 'stopped' | 'verifying' | 'completed' | 'failed' | 'cancelled';
+/** `verifying` and `ready to take` are never stored: a contract is shown so while only checks are on, or none is and an attempt has passed. */
+export type ContractStatus = 'draft' | 'running' | 'stopped' | 'verifying' | 'ready to take' | 'completed' | 'failed' | 'cancelled';
 export type ContractTaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
 
 export interface StructuredCriterion {

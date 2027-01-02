@@ -1069,7 +1069,7 @@ describe('M12 & M13: ChatView search key guards and App global shortcut modal/co
     ).toBe('ignore');
   });
 
-  test('M13: evaluateAppGlobalShortcut suppresses all global shortcuts while modals are open and respects isContentEditable', () => {
+  test('M13: evaluateAppGlobalShortcut respects isContentEditable', () => {
     const editableDiv = { tagName: 'DIV', isContentEditable: true, closest: () => null };
     const plainDiv = { tagName: 'DIV', isContentEditable: false, closest: () => null };
 
@@ -1083,11 +1083,9 @@ describe('M12 & M13: ChatView search key guards and App global shortcut modal/co
       shiftKey: false,
       defaultPrevented: false,
       signedOut: false,
-      modalOpen: false,
       target: plainDiv,
     };
 
-    // Normal shortcuts work when no modal is open
     expect(evaluateAppGlobalShortcut({ ...base, key: ',', ctrlKey: true })).toBe('settings');
     expect(evaluateAppGlobalShortcut({ ...base, key: 'k', ctrlKey: true })).toBe('palette');
     expect(evaluateAppGlobalShortcut({ ...base, key: 'n', altKey: true })).toBe('new_chat');
@@ -1095,13 +1093,6 @@ describe('M12 & M13: ChatView search key guards and App global shortcut modal/co
 
     // `?` is suppressed in contentEditable targets
     expect(evaluateAppGlobalShortcut({ ...base, key: '?', target: editableDiv })).toBe('ignore');
-
-    // ALL shortcuts including Ctrl+, are suppressed when any modal is open
-    expect(evaluateAppGlobalShortcut({ ...base, key: ',', ctrlKey: true, modalOpen: true })).toBe('ignore');
-    expect(evaluateAppGlobalShortcut({ ...base, key: 'k', ctrlKey: true, modalOpen: true })).toBe('ignore');
-    expect(evaluateAppGlobalShortcut({ ...base, key: 'n', altKey: true, modalOpen: true })).toBe('ignore');
-    expect(evaluateAppGlobalShortcut({ ...base, key: 'a', ctrlKey: true, shiftKey: true, modalOpen: true })).toBe('ignore');
-    expect(evaluateAppGlobalShortcut({ ...base, key: '?', modalOpen: true })).toBe('ignore');
   });
 });
 

@@ -28,7 +28,7 @@ import {
 } from './lib/desktop-bridge.ts';
 import { evaluateAppGlobalShortcut, hasOpenModalInDom, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
 import { lazy, loadPart, whenIdle } from './lib/lazy-part.ts';
-import { hasOpenModal } from './lib/modal-stack-state.ts';
+import { hasOpenModal, modalStack } from './lib/modal-stack-state.ts';
 import type { Renamed } from './lib/rename-drafts.ts';
 import { messageField } from './lib/toast-placement.ts';
 import { OpenImport } from './lib/import-dialog-state.ts';
@@ -1175,7 +1175,6 @@ export function App() {
       if (!e.repeat) shortcutKeyRef.current = undefined;
       // Held down, it stays the one press it was, also when a window has opened since: the browser would print on Ctrl+P.
       else if (shortcutKeyRef.current === e.code) { e.preventDefault(); return; }
-      if (hasOpenModal()) return;
       const inInput = isEditableKeyTarget(e.target);
       const action = evaluateAppGlobalShortcut({
         key: e.key,
@@ -1186,15 +1185,23 @@ export function App() {
         shiftKey: e.shiftKey,
         defaultPrevented: e.defaultPrevented,
         signedOut,
-        modalOpen: hasOpenModal(),
         target: e.target,
-        activeElement: typeof document !== 'undefined' ? document.activeElement : null,
-        doc: typeof document !== 'undefined' ? document : null,
+        activeElement: document.activeElement,
       });
       if (action !== 'ignore' && action !== 'escape') {
+        // Also with a window open: the browser has other uses for these keys, such as to print.
         e.preventDefault();
         shortcutKeyRef.current = e.code;
         if (e.repeat) return;
+      }
+      if (hasOpenModal() || hasOpenModalInDom(document)) {
+        // The key that opened a window closes it, as long as no other one lies on top of it.
+        if (modalStack.length > 1) return;
+        if (action === 'palette') setPaletteOpen(false);
+        if (action === 'settings') setSettingsOpen(false);
+        if (action === 'shortcuts') setShortcutsOpen(false);
+        if (action === 'artifacts') setArtifactsOpen(false);
+        return;
       }
       if (action === 'palette') {
         setPaletteOpen((v) => !v);
@@ -1226,8 +1233,6 @@ export function App() {
         return;
       }
       if (action === 'escape') {
-        if (e.defaultPrevented) return;
-        if (hasOpenModal()) return;
         if (accountMenuOpen) { setAccountMenuOpen(false); return; }
         // All modals handle Escape in capture phase via `isTopmostModal(dialogRef.current)`
         // against the live modal stack; never dismiss background modals in a static order here.
@@ -1248,7 +1253,6 @@ export function App() {
         }
         // In the message box, an open list or a suggestion takes the key before it gets here.
         if (inInput && e.target !== messageField()) return;
-        if (hasOpenModalInDom(document)) return;
         // A second stop ends the program at once, so a key that is held down stops only once.
         if (e.repeat || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || isInputMethodKey({ nativeEvent: e })) return;
         // There the list of chats and the side panel lie over the reply.

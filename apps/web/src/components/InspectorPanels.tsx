@@ -1135,37 +1135,39 @@ export function InspectorPanels(props: {
                 </span>
               </div>
               <div className="gv-row-wrap">
-                <button
-                  type="button"
-                  className="gv-btn"
-                  disabled={savingCheckpoint || !activeSessionId || !activeCwd}
-                  onClick={async () => {
-                    if (!activeSessionId || !activeCwd || savingCheckpointRef.current) return;
-                    const reqClient = client;
-                    const reqHostGen = panelHostGenRef.current;
-                    savingCheckpointRef.current = true;
-                    setSavingCheckpoint(true);
-                    try {
-                      const kept = await reqClient.call<KeptAnswer>('git.checkpoint.create', {
-                        cwd: activeCwd,
-                        sessionId: activeSessionId,
-                        turnNumber: checkpoints.length + 1,
-                      });
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      onNotify(['Checkpoint saved', describeKept(kept)].filter(Boolean).join('. '), 'success');
-                    } catch (err) {
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      notifyRpcErr(err);
-                    } finally {
-                      if (isCurrentHost(reqClient, reqHostGen)) {
-                        savingCheckpointRef.current = false;
-                        setSavingCheckpoint(false);
+                {mayCall(rights, 'git.checkpoint.create') && (
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    disabled={savingCheckpoint || !activeSessionId || !activeCwd}
+                    onClick={async () => {
+                      if (!activeSessionId || !activeCwd || savingCheckpointRef.current) return;
+                      const reqClient = client;
+                      const reqHostGen = panelHostGenRef.current;
+                      savingCheckpointRef.current = true;
+                      setSavingCheckpoint(true);
+                      try {
+                        const kept = await reqClient.call<KeptAnswer>('git.checkpoint.create', {
+                          cwd: activeCwd,
+                          sessionId: activeSessionId,
+                          turnNumber: checkpoints.length + 1,
+                        });
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        onNotify(['Checkpoint saved', describeKept(kept)].filter(Boolean).join('. '), 'success');
+                      } catch (err) {
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        notifyRpcErr(err);
+                      } finally {
+                        if (isCurrentHost(reqClient, reqHostGen)) {
+                          savingCheckpointRef.current = false;
+                          setSavingCheckpoint(false);
+                        }
                       }
-                    }
-                  }}
-                >
-                  <History size={13} /> {savingCheckpoint ? 'Saving…' : 'Save Checkpoint'}
-                </button>
+                    }}
+                  >
+                    <History size={13} /> {savingCheckpoint ? 'Saving…' : 'Save Checkpoint'}
+                  </button>
+                )}
                 <button type="button" className="gv-btn" onClick={() => setBranchCompareOpen(true)}>
                   <GitBranch size={13} /> Compare Branches
                 </button>

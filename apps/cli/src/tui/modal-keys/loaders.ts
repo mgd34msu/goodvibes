@@ -718,6 +718,7 @@ async function readResourceInspector(
         title: 'Checkpoints',
         emptyMessage: 'This chat has no checkpoints. In a Git repository GoodVibes keeps one with every message you send.',
         ...(mayChange ? { primaryHint: 'go back to it' } : {}),
+        ...(mayCall(tui.client.getState().rights, 'git.checkpoint.create') ? {} : { isOnlyShown: true }),
         items: cps.map((cp) => ({
           id: cp.id,
           label: cp.label || cp.id,

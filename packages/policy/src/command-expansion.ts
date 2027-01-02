@@ -32,6 +32,7 @@ import {
   matchLongOpt,
   recordProgramWriteRedirects,
   recordProgramWritesForScriptCheck,
+  TAKES_NO_PATHS,
   wasPathWrittenInCommand,
 } from './product-reach-paths.ts';
 import { analyzeSedScript, classifyBsdInPlaceSecondPositional } from './product-reach-interpreters.ts';
@@ -883,12 +884,6 @@ const OPAQUE_CWD_POLICY_IMPLICIT_PROGS: ReadonlySet<string> = new Set([
   'ln', 'touch', 'tee', 'patch', 'unzip', 'zip', '7z', '7za', '7zz', 'scp', 'dd', 'install', 'unlink', 'shred',
   'truncate', 'mkdir', 'rmdir', 'rsync',
 ]);
-const OPAQUE_CWD_POLICY_NON_PATH_PROGS: ReadonlySet<string> = new Set([
-  'echo', 'printf', 'true', 'false', ':', 'exit', 'return', 'break', 'continue',
-  'shift', 'sleep', 'cd', 'pushd', 'popd', 'dirs',
-  'export', 'declare', 'typeset', 'local', 'readonly', 'unset', 'set', 'shopt',
-  'alias', 'unalias', 'read', 'mapfile', 'readarray', 'let', 'trap', 'wait',
-]);
 
 export function findOpaqueCwdRelativeReason(programs: readonly WalkedProgram[]): string | undefined {
   for (const prog of programs) {
@@ -911,7 +906,7 @@ export function findOpaqueCwdRelativeReason(programs: readonly WalkedProgram[]):
     if (OPAQUE_CWD_POLICY_IMPLICIT_PROGS.has(prog.program)) {
       return worksInUnknownFolder(prog.program);
     }
-    if (!OPAQUE_CWD_POLICY_NON_PATH_PROGS.has(prog.program)) {
+    if (!TAKES_NO_PATHS.has(prog.program)) {
       for (let i = 0; i < prog.args.length; i += 1) {
         const arg = prog.args[i]!;
         const built = prog.words[i + 1]?.built ?? false;

@@ -38,7 +38,6 @@ import {
   hasRecursiveFlag,
   normalizeCandidatePath,
   OPAQUE_CWD_IMPLICIT_CMDS,
-  OPAQUE_CWD_NON_PATH_BUILTINS,
   pathTouchesOrContainsHome,
   PRODUCT_ENV_MARK_RE,
   PRODUCT_HOME_LITERAL_RE,
@@ -59,6 +58,7 @@ import {
   splitShellSegments,
   substituteHarnessHomeVars,
   SYSTEM_PROGRAM_FOLDERS,
+  TAKES_NO_PATHS,
   TAR_COMMANDS,
   TERMINAL_DRIVERS,
   unwrapSimpleWrappersLinear,
@@ -1281,7 +1281,7 @@ function checkWalkedProgram(
     if (programNamesToCheck.some((n) => OPAQUE_CWD_IMPLICIT_CMDS.has(n))) {
       return { reachesProduct: true, reason: worksInUnknownFolder(prog.program) };
     }
-    if (!programNamesToCheck.some((n) => OPAQUE_CWD_NON_PATH_BUILTINS.has(n))) {
+    if (!programNamesToCheck.some((n) => TAKES_NO_PATHS.has(n))) {
       for (let argIdx = 0; argIdx < prog.args.length; argIdx += 1) {
         const arg = prog.args[argIdx]!;
         const argBuilt = prog.words[argIdx + 1]?.built;
@@ -1953,7 +1953,7 @@ function findReach(
           FLAG_GATED_RECURSIVE_CMDS.has(unwrapped.headBase) && hasRecursiveFlag(argsAfterHead, argsAfterHeadBuilt);
         const isRecursiveSeg = RECURSIVE_SEARCH_CMD_NAMES.has(unwrapped.headBase) || isRecursiveFlagGated;
         const isAncestorTargetSeg = isRecursiveSeg || ANCESTOR_TARGET_CMD_NAMES.has(unwrapped.headBase);
-        const isFileTakingSeg = !OPAQUE_CWD_NON_PATH_BUILTINS.has(unwrapped.headBase) && unwrapped.headBase !== 'env';
+        const isFileTakingSeg = !TAKES_NO_PATHS.has(unwrapped.headBase) && unwrapped.headBase !== 'env';
         const recCmd = isRecursiveSeg ? unwrapped.headBase : '';
 
         for (let i = 0; i < rawTokens.length; i += 1) {

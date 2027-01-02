@@ -569,14 +569,13 @@ export function isComposedMessageId(messageId: string | undefined): boolean {
 
 /**
  * Compose a complete RFC 5322 message supporting threading (`In-Reply-To`, `References`),
- * `Cc`, optional `multipart/mixed` base64 attachments, and 76-char quoted-printable bodies. `stop` ends the writing of a long one.
+ * optional `multipart/mixed` base64 attachments, and 76-char quoted-printable bodies. `stop` ends the writing of a long one.
  */
 export async function composeRfc5322Message(input: {
   readonly from: string;
   readonly to: string;
   readonly subject: string;
   readonly body: string;
-  readonly cc?: readonly string[] | undefined;
   readonly inReplyTo?: string | undefined;
   readonly references?: readonly string[] | undefined;
   readonly messageId?: string | undefined;
@@ -593,11 +592,8 @@ export async function composeRfc5322Message(input: {
     `Date: ${(input.date ?? new Date()).toUTCString()}`,
     `From: ${encodeAddressHeader(from)}`,
     `To: ${encodeAddressHeader(to)}`,
+    `Subject: ${encodeHeaderText(subject)}`,
   ];
-  if (input.cc && input.cc.length > 0) {
-    headers.push(`Cc: ${input.cc.map((c) => encodeAddressHeader(assertSafeHeader(c, 'Cc'))).join(', ')}`);
-  }
-  headers.push(`Subject: ${encodeHeaderText(subject)}`);
   if (input.inReplyTo) {
     headers.push(`In-Reply-To: ${assertSafeHeader(input.inReplyTo, 'In-Reply-To')}`);
   }

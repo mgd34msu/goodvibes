@@ -1175,7 +1175,7 @@ export function populateOptInCatalog(deps: {
       if (live.daemonStopped || sink.isClosed()) return;
       return mailNotices.arrived(notice);
     },
-    onEmailAccounts: (accounts) => mailNotices.accountsChanged(accounts),
+    onEmailAccounts: (accounts, inSettings) => mailNotices.accountsChanged(accounts, inSettings),
     onMailsChanged: () => {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'mail.updated' }, { adminOnly: true });
     },

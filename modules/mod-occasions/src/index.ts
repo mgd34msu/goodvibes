@@ -78,6 +78,12 @@ const MOD_OCCASIONS_V3_SQL = `
 /** When the user acknowledged one reminder. `mod_occasion_acks` has those of a whole year. */
 const MOD_OCCASIONS_V4_SQL = 'ALTER TABLE mod_occasion_dispatches ADD COLUMN acked_at INTEGER;';
 
+/**
+ * The dates whose reminder nobody chose. Of those that were there before, both apps have said that they are brought up, so
+ * for them it counts as chosen.
+ */
+const MOD_OCCASIONS_V5_SQL = 'CREATE TABLE IF NOT EXISTS mod_occasion_unchosen_reminders (occasion_id TEXT PRIMARY KEY);';
+
 const MOD_OCCASIONS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -115,6 +121,14 @@ const MOD_OCCASIONS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       runStatements(db, MOD_OCCASIONS_V4_SQL);
     },
   },
+  {
+    version: 5,
+    name: 'mod_occasions_v5_whether_the_reminder_was_chosen',
+    checksumSource: MOD_OCCASIONS_V5_SQL,
+    up(db: Database): void {
+      runStatements(db, MOD_OCCASIONS_V5_SQL);
+    },
+  },
 ];
 import { occasionInterestBattery, occasionSubjectBattery } from './batteries.ts';
 
@@ -132,9 +146,29 @@ export interface OccasionRecord {
   readonly year?: number | undefined;
   readonly notes?: string | undefined;
   readonly actionKind: OccasionActionKind;
+  /** Whether somebody chose `actionKind`, and not the kind of the date or the decision model. */
+  readonly isReminderChosen: boolean;
   readonly subjectAttribution: OccasionSubjectAttribution;
+  /** The user's own birthday or anniversary. It is only brought up when that was chosen. */
+  readonly isOwn: boolean;
   readonly recipientName?: string | undefined;
 }
+
+interface OccasionRow {
+  readonly id: string;
+  readonly title: string;
+  readonly kind: string;
+  readonly month: number;
+  readonly day: number;
+  readonly year: number | null;
+  readonly notes: string | null;
+  readonly action_kind: string | null;
+  readonly subject_attribution: string | null;
+  readonly recipient_name: string | null;
+  readonly is_unchosen: number;
+}
+
+const SELECT_DATES = `SELECT *, id IN (SELECT occasion_id FROM mod_occasion_unchosen_reminders) AS is_unchosen FROM mod_occasions`;
 
 export interface AmbientPlanRecord {
   readonly id: string;
@@ -318,7 +352,7 @@ const STANDING_FOR_AGENT: Readonly<Record<OccasionStanding, string>> = {
   day_of: 'day_of, it is today',
   later: 'none yet, too early for a reminder',
   never: 'none, set to have no reminder',
-  own: "none, it is the user's own date",
+  own: "none, it is the user's own date and they chose no reminder for it",
   acknowledged: 'none any more, the user has acknowledged it',
 };
 
@@ -506,7 +540,7 @@ export class OccasionStore implements OutsideReminders {
     this.disposeController.abort(new Error(SWITCHED_OFF));
   }
 
-  /** `input.subjectAttribution` is what the user said; `judged` is what the decision model says. */
+  /** `input` has whose date it is and when it is brought up where the user said so; `judged` is what the decision model says. */
   save(input: {
     readonly title: string;
     readonly kind?: OccasionRecord['kind'] | undefined;
@@ -518,7 +552,7 @@ export class OccasionStore implements OutsideReminders {
     readonly subjectAttribution?: OccasionSubjectAttribution | undefined;
     readonly recipientName?: string | undefined;
     readonly sessionId?: string | undefined;
-  }, judged?: OccasionSubjectAttribution): OccasionRecord {
+  }, judged?: Pick<OccasionRecord, 'subjectAttribution' | 'actionKind'>): OccasionRecord {
     this.assertNotDisposed();
     this.chats.ofCall(input.sessionId);
     if (!Number.isInteger(input.month) || !Number.isInteger(input.day)) {
@@ -542,52 +576,42 @@ export class OccasionStore implements OutsideReminders {
     const kind = input.kind ?? 'other';
     const notes = input.notes;
     const ownerNames = this.options?.getOwnerNames?.() ?? [];
-    const subjectAttribution = input.subjectAttribution ?? judged ?? inferSubjectAttribution(title, ownerNames);
-    const actionKind: OccasionActionKind = input.actionKind ?? defaultActionKindForKind(kind);
+    const subjectAttribution = input.subjectAttribution ?? judged?.subjectAttribution ?? inferSubjectAttribution(title, ownerNames);
+    const actionKind: OccasionActionKind = input.actionKind ?? judged?.actionKind ?? defaultActionKindForKind(kind);
     const recipientName = input.recipientName?.trim() || undefined;
 
     this.db.transaction(() => {
       this.db.query(
         'INSERT INTO mod_occasions (id, title, kind, month, day, year, notes, action_kind, subject_attribution, recipient_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       ).run(id, title, kind, input.month, input.day, input.year ?? null, notes ?? null, actionKind, subjectAttribution, recipientName ?? null);
+      if (input.actionKind === undefined) this.db.query('INSERT INTO mod_occasion_unchosen_reminders (occasion_id) VALUES (?)').run(id);
       if (input.subjectAttribution !== undefined) this.rememberSubjectSet(id);
     })();
     this.notice.changed();
-
-    return {
-      id,
-      title,
-      kind,
-      month: input.month,
-      day: input.day,
-      ...(input.year !== undefined ? { year: input.year } : {}),
-      ...(notes !== undefined ? { notes } : {}),
-      actionKind,
-      subjectAttribution,
-      ...(recipientName ? { recipientName } : {}),
-    };
+    return this.get(id)!;
   }
 
   get(id: string): OccasionRecord | null {
-    const r = this.db.query<
-      {
-        id: string; title: string; kind: string; month: number; day: number; year: number | null; notes: string | null;
-        action_kind: string | null; subject_attribution: string | null; recipient_name: string | null;
-      },
-      [string]
-    >('SELECT * FROM mod_occasions WHERE id = ?').get(id);
-    if (!r) return null;
+    const row = this.db.query<OccasionRow, [string]>(`${SELECT_DATES} WHERE id = ?`).get(id);
+    return row && this.recordOf(row, this.options?.getOwnerNames?.() ?? []);
+  }
+
+  private recordOf(row: OccasionRow, ownerNames: readonly string[]): OccasionRecord {
+    const subjectAttribution = (row.subject_attribution as OccasionSubjectAttribution | null) ?? 'unattributed';
     return {
-      id: r.id,
-      title: r.title,
-      kind: r.kind as OccasionRecord['kind'],
-      month: r.month,
-      day: r.day,
-      ...(r.year !== null ? { year: r.year } : {}),
-      ...(r.notes !== null ? { notes: r.notes } : {}),
-      actionKind: (r.action_kind as OccasionActionKind | null) ?? 'remember-only',
-      subjectAttribution: (r.subject_attribution as OccasionSubjectAttribution | null) ?? 'unattributed',
-      ...(r.recipient_name ? { recipientName: r.recipient_name } : {}),
+      id: row.id,
+      title: row.title,
+      kind: row.kind as OccasionRecord['kind'],
+      month: row.month,
+      day: row.day,
+      ...(row.year !== null ? { year: row.year } : {}),
+      ...(row.notes !== null ? { notes: row.notes } : {}),
+      actionKind: (row.action_kind as OccasionActionKind | null) ?? 'remember-only',
+      isReminderChosen: row.is_unchosen === 0,
+      subjectAttribution,
+      // The user may have entered their name only after the date
+      isOwn: subjectAttribution === 'owner' || (subjectAttribution === 'unattributed' && inferSubjectAttribution(row.title, ownerNames) === 'owner'),
+      ...(row.recipient_name ? { recipientName: row.recipient_name } : {}),
     };
   }
 
@@ -627,7 +651,7 @@ export class OccasionStore implements OutsideReminders {
     if (!title) throw new Error('Occasion title cannot be empty');
     const kind = patch.kind ?? existing.kind;
     const notes = patch.notes ?? existing.notes;
-    const actionKind = patch.actionKind ?? existing.actionKind;
+    const actionKind = patch.actionKind ?? (existing.isReminderChosen || kind === existing.kind ? existing.actionKind : defaultActionKindForKind(kind));
     // A new title can make it somebody else's date: "Dan's birthday" becomes "Dan's wife's birthday"
     const subjectAttribution = patch.subjectAttribution
       ?? (title === existing.title || this.isSubjectSet(id)
@@ -646,6 +670,7 @@ export class OccasionStore implements OutsideReminders {
          SET title = ?, kind = ?, month = ?, day = ?, year = ?, notes = ?, action_kind = ?, subject_attribution = ?, recipient_name = ?
          WHERE id = ?`,
       ).run(title, kind, month, day, year ?? null, notes ?? null, actionKind, subjectAttribution, recipientName ?? null, id);
+      if (patch.actionKind !== undefined) this.db.query('DELETE FROM mod_occasion_unchosen_reminders WHERE occasion_id = ?').run(id);
       if (patch.subjectAttribution !== undefined) this.rememberSubjectSet(id);
       if (cadenceChanged) {
         this.db.query('DELETE FROM mod_occasion_dispatches WHERE occasion_id = ?').run(id);
@@ -662,7 +687,7 @@ export class OccasionStore implements OutsideReminders {
     if ((input.subjectAttribution === undefined || input.actionKind === undefined) && this.options?.judgmentPort?.()) {
       const classified = await this.classifyOccasion(input.title, input.notes ?? '', input.kind);
       this.assertNotDisposed();
-      return this.save({ ...input, actionKind: input.actionKind ?? classified.actionKind }, classified.subjectAttribution);
+      return this.save(input, classified);
     }
     return this.save(input);
   }
@@ -684,24 +709,9 @@ export class OccasionStore implements OutsideReminders {
 
   list(): OccasionRecord[] {
     this.judgeMarkedDates();
-    return this.db.query<
-      {
-        id: string; title: string; kind: string; month: number; day: number; year: number | null; notes: string | null;
-        action_kind: string | null; subject_attribution: string | null; recipient_name: string | null;
-      },
-      []
-    >('SELECT * FROM mod_occasions ORDER BY month ASC, day ASC').all().map((r) => ({
-      id: r.id,
-      title: r.title,
-      kind: r.kind as OccasionRecord['kind'],
-      month: r.month,
-      day: r.day,
-      ...(r.year !== null ? { year: r.year } : {}),
-      ...(r.notes !== null ? { notes: r.notes } : {}),
-      actionKind: (r.action_kind as OccasionActionKind | null) ?? 'remember-only',
-      subjectAttribution: (r.subject_attribution as OccasionSubjectAttribution | null) ?? 'unattributed',
-      ...(r.recipient_name ? { recipientName: r.recipient_name } : {}),
-    }));
+    const ownerNames = this.options?.getOwnerNames?.() ?? [];
+    return this.db.query<OccasionRow, []>(`${SELECT_DATES} ORDER BY month ASC, day ASC`).all()
+      .map((row) => this.recordOf(row, ownerNames));
   }
 
   private timeZone(): string {
@@ -784,12 +794,10 @@ export class OccasionStore implements OutsideReminders {
   }
 
   private standingOf(
-    { id, title, actionKind, subjectAttribution, targetYear, daysUntil }: OccasionRecord & { readonly targetYear: number; readonly daysUntil: number },
-    ownerNames: readonly string[],
+    { id, actionKind, isReminderChosen, isOwn, targetYear, daysUntil }: OccasionRecord & { readonly targetYear: number; readonly daysUntil: number },
   ): OccasionStanding {
     if (actionKind === 'neither') return 'never';
-    if (subjectAttribution === 'owner') return 'own';
-    if (subjectAttribution === 'unattributed' && inferSubjectAttribution(title, ownerNames) === 'owner') return 'own';
+    if (isOwn && !isReminderChosen) return 'own';
     if (this.isAcknowledged(id, targetYear)) return 'acknowledged';
     const stage = resolveOccasionCadenceStage(actionKind, daysUntil);
     return stage === 'none' ? 'later' : stage;
@@ -797,22 +805,20 @@ export class OccasionStore implements OutsideReminders {
 
   /** The dates of the next days as the agent reads them, one line each. */
   listForAgent(withinDays: number): { readonly output: string; readonly count: number } {
-    const ownerNames = this.options?.getOwnerNames?.() ?? [];
     const dates = this.upcoming(withinDays);
     const lines = dates.map((date) => {
       const { id, title, kind, month, day, notes, targetYear, daysUntil } = date;
       const noted = notes?.trim() ? `\n  Notes: ${notes.trim().replaceAll('\n', '\n  ')}` : '';
       const when = daysUntil === 0 ? 'today' : daysUntil === 1 ? 'tomorrow' : `in ${daysUntil} days`;
-      return `- [${id}] ${title} (${kind}), ${DAY_AND_MONTH.format(occasionUtcForYear(targetYear, month, day))}, ${when}. Reminder: ${STANDING_FOR_AGENT[this.standingOf(date, ownerNames)]}${noted}`;
+      return `- [${id}] ${title} (${kind}), ${DAY_AND_MONTH.format(occasionUtcForYear(targetYear, month, day))}, ${when}. Reminder: ${STANDING_FOR_AGENT[this.standingOf(date)]}${noted}`;
     });
     return { output: lines.join('\n') || `(no dates in the next ${withinDays} days)`, count: dates.length };
   }
 
   /** The dates whose reminder is due and not acknowledged, for the year or for the stage it is at. */
   sweepDue(withinDays = REMINDED_DAYS, from: Date | CalendarDay = new Date(), timezone?: string): DueOccasion[] {
-    const ownerNames = this.options?.getOwnerNames?.() ?? [];
     return this.upcoming(withinDays, from, timezone).flatMap((occ) => {
-      const standing = this.standingOf(occ, ownerNames);
+      const standing = this.standingOf(occ);
       if (standing === 'later' || standing === 'never' || standing === 'own' || standing === 'acknowledged') return [];
       const isAcknowledged = typeof this.stateOf({ occasionId: occ.id, year: occ.targetYear, stage: standing })?.acked_at === 'number';
       return isAcknowledged ? [] : [{ ...occ, cadenceStage: standing }];
@@ -1074,6 +1080,7 @@ export class OccasionStore implements OutsideReminders {
         this.db.query('DELETE FROM mod_occasion_dispatches WHERE occasion_id = ?').run(id);
         this.db.query('DELETE FROM mod_occasion_gifts WHERE occasion_id = ?').run(id);
         this.db.query('DELETE FROM mod_occasion_set_subjects WHERE occasion_id = ?').run(id);
+        this.db.query('DELETE FROM mod_occasion_unchosen_reminders WHERE occasion_id = ?').run(id);
       }
       return deleted;
     });
@@ -1127,6 +1134,7 @@ export function createOccasionsModule(
         'mod_occasion_gifts',
         'mod_occasion_rejudgments',
         'mod_occasion_set_subjects',
+        'mod_occasion_unchosen_reminders',
       ]);
       disposed = false;
       generation += 1;
@@ -1244,7 +1252,7 @@ export function createOccasionsModule(
       ctx.registerRpc({
         method: 'occasions.sweepDue',
         riskClass: 'read',
-        description: 'Return the dates whose reminder is due and not acknowledged yet (leaves out the owner own milestones)',
+        description: 'Return the dates whose reminder is due and not acknowledged yet. An own date of the user is among them only when a reminder was chosen for it',
         inputSchema: z.object({
           withinDays: z.number().int().min(0).max(366).optional(),
           fromIso: z.string().trim().max(128).refine(isValidStrictIso, 'Invalid ISO date').optional(),

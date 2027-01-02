@@ -647,7 +647,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
         const status = String(params?.['status']) as 'ACCEPTED' | 'DECLINED' | 'TENTATIVE' | 'NEEDS-ACTION';
         const email = String(params?.['attendeeEmail']);
         events[0] = { ...events[0]!, attendees: [{ email, status }] };
-        return { ...events[0], ...shown() };
+        return { ...events[0], isSent: true, ...shown() };
       },
       'calendar.importIcs': () => {
         events.push({
@@ -706,7 +706,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
 
       // Import ICS payload
       const icsSample = 'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Imported Summit\r\nDTSTART:20260602T100000Z\r\nDTEND:20260602T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR';
-      const calIdInput = findField(doc.body, 'input', 'Calendar the events go to');
+      const calIdInput = findField(doc.body, 'input', 'Calendar name');
       const icsTextarea = findField(doc.body, 'textarea', 'Or paste the text of an .ics file');
       await act(async () => {
         fireChange(calIdInput, 'team-cal');
@@ -743,6 +743,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
         month: 4,
         day: 12,
         actionKind: 'gift-giving' as const,
+        isReminderChosen: true,
         notes: 'Likes coffee',
       },
     ];

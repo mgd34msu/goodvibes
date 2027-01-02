@@ -22,6 +22,7 @@ import {
 import { MailEndUnknownError } from './mail-handover.ts';
 import { EmailService, SWITCHED_OFF } from './service.ts';
 import { sharedMailboxes } from './shared-accounts.ts';
+import { sharedAwaitedMails } from './shared-awaited-mails.ts';
 
 /** So much of a mail goes into one answer. The middle of a longer answer is left out of what a model gets. */
 const MAIL_PIECE_CHARS = 192 * 1024;
@@ -66,13 +67,18 @@ export function createEmailModule(
   let disposed = true;
   const getService = (): EmailService => {
     if (disposed) throw new Error(SWITCHED_OFF);
-    if (!service) service = new EmailService(db, exposure, sender, transport);
+    if (!service) {
+      service = new EmailService(db, exposure, sender, transport);
+      service.onSettingsMailbox = () => tellAccounts();
+      service.supervisor.onExpectationsChanged = () => sharedAwaited?.changed();
+    }
     return service;
   };
   const fileInMail = (id: string): FoundFile | undefined => (MAIL_FILE_ID.test(id) ? getService().fileInMail(id) : undefined);
   let shared: SharedListHandle | undefined;
+  let sharedAwaited: SharedListHandle | undefined;
   const tellAccounts = (): void => {
-    transport?.onAccounts?.(getService().accounts.listAccounts());
+    transport?.onAccounts?.(getService().accounts.listAccounts(), getService().settingsMailbox.sharedName);
     shared?.changed();
   };
   const openings = new FileOpenings(transport?.device ?? (() => 'owner'), (id, others) => getService().filesOfSameMail(id, others));
@@ -109,6 +115,8 @@ export function createEmailModule(
         'mod_email_missing_copies',
         'mod_email_draft_copies',
         'mod_email_expectations',
+        'mod_email_settings_mailbox',
+        'mod_email_returned',
       ]);
       disposed = false;
       tellAccounts();
@@ -117,6 +125,7 @@ export function createEmailModule(
         for (const id of ids) if (getService().accounts.getAccount(id)) getService().mailboxConnected(id);
         getService().mailsChanged();
       }));
+      sharedAwaited = transport?.shareList?.(sharedAwaitedMails(getService));
       stopListening = transport?.onOutsideKeys?.(() => service?.outsideKeysHeard());
       transport?.onOpenings?.(openings);
       const chats = chatsOf({ ...transport, isKnownSession: (id) => getService().isVerifiedSession(id) }, 'your email');
@@ -369,7 +378,7 @@ export function createEmailModule(
           subject: z.string().min(1),
           body: z.string(),
           from: z.string().min(1).optional()
-            .describe('Address or label of the connected account to send from. Needed when several are connected; answer a mail from the account it came to.'),
+            .describe('Address or label of the account to send from. Without it an answer goes out from the account its mail came to, and any other mail from the mailbox set up in the settings or the only account that can send. With several accounts and none in the settings, name one.'),
           repliesTo: z.string().min(1).optional()
             .describe('When this answers a mail: the ID of that mail from email_list, so that both stay in one conversation.'),
           files: z.array(z.string().min(1)).optional()
@@ -390,7 +399,9 @@ export function createEmailModule(
           const { from, files: paths = [], ...mail } = input as {
             to: string; subject: string; body: string; from?: string; repliesTo?: string; files?: readonly string[];
           };
-          const accountId = from ? await svc.senderNamed(from) : undefined;
+          const accountId = from ? await svc.senderNamed(from)
+            : mail.repliesTo === undefined ? undefined
+              : await svc.accountToAnswerFrom(mail.repliesTo);
           const files: Array<NamedFile | OpenedFile> = [];
           try {
             for (const path of new Set(paths)) {
@@ -582,7 +593,7 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.accounts.list',
         riskClass: 'admin',
-        description: 'List the connected mailboxes, without their credentials. `problem` says why the last sync of one failed; `configuredSender` is the mailbox set up in the settings',
+        description: 'List the connected mailboxes, without their credentials. `problem` says why the last sync of one failed; `configuredSender` is the mailbox set up in the settings; with `canSend` false it only receives',
         inputSchema: z.object({}).optional(),
         handler: async () => {
           chats.ofCall();
@@ -591,7 +602,7 @@ export function createEmailModule(
             const problem = service.problemOf(id);
             return problem === undefined ? mailbox : { ...mailbox, problem };
           };
-          const configuredSender = await service.configuredSender(true);
+          const configuredSender = await service.configuredMailbox(true);
           return {
             accounts: service.accounts.listAccounts().map((account) => withProblem(account, account.id)),
             ...(configuredSender ? { configuredSender: withProblem(configuredSender, 'default') } : {}),
@@ -685,6 +696,7 @@ export function createEmailModule(
       disposed = true;
       stopListening?.();
       shared?.stop();
+      sharedAwaited?.stop();
       service?.dispose();
       service = null;
       openings.forget(() => true);

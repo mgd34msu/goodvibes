@@ -5,23 +5,6 @@ import { registerDecisionBatteries } from '@goodvibes/policy';
  * What the decision model is asked about your profile.
  */
 
-export const profilePersonLineBattery = defineBattery({
-  name: 'engine.owner-profile.person-line',
-  version: 1,
-  description: 'Identifies whether a note line describes a persistent personal fact/relationship worth keeping in the owner profile.',
-  accuracyFloor: 0.88,
-  items: {
-    is_profile_fact: yesNo(
-      'Does this line state a durable fact about the owner or their close relationships/preferences (not a transient one-off task)?',
-      STAKES_BANDS.low.yesNo,
-    ),
-  },
-  fixtures: [
-    { name: 'durable preference', state: { line: 'Prefers aisle seats on flights and dark roast coffee.' }, expect: { is_profile_fact: 'yes' } },
-    { name: 'transient task', state: { line: 'Restart the staging server after lunch today.' }, expect: { is_profile_fact: 'no' } },
-  ],
-});
-
 export const postalAddressBattery = defineBattery({
   name: 'engine.owner-profile.postal-address',
   version: 1,
@@ -39,9 +22,6 @@ export const postalAddressBattery = defineBattery({
   ],
 });
 
-export const ownerProfileDecisionBatteries = [
-  profilePersonLineBattery,
-  postalAddressBattery,
-] as const;
+export const ownerProfileDecisionBatteries = [postalAddressBattery] as const;
 
 registerDecisionBatteries(ownerProfileDecisionBatteries);

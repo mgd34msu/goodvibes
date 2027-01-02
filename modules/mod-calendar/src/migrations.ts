@@ -148,6 +148,24 @@ export function hasTable(db: Database, name: string): boolean {
   return db.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== null;
 }
 
+// The answers to invitations that the calendar an event comes from does not learn of, and what it said of the same address then.
+// An event with "@" and a time is one date of a series.
+const MOD_CALENDAR_V10_ANSWERS_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_calendar_answers (
+    event_id TEXT NOT NULL,
+    calendar_id TEXT NOT NULL,
+    email TEXT NOT NULL,
+    status TEXT NOT NULL,
+    was TEXT,
+    PRIMARY KEY (event_id, email)
+  );
+`;
+
+// The events of calendar files are found by their UID.
+const MOD_CALENDAR_V11_FILE_UIDS = `
+  CREATE INDEX idx_calendar_file_uid ON mod_calendar_events(remote_uid) WHERE account_id IS NULL AND subscription_id IS NULL AND remote_href IS NULL;
+`;
+
 export const MOD_CALENDAR_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -240,6 +258,22 @@ export const MOD_CALENDAR_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_CALENDAR_V9_MAIN_ADDRESS,
     up(db: Database): void {
       db.exec(MOD_CALENDAR_V9_MAIN_ADDRESS);
+    },
+  },
+  {
+    version: 10,
+    name: 'mod_calendar_v10_answers_kept_here',
+    checksumSource: MOD_CALENDAR_V10_ANSWERS_DDL,
+    up(db: Database): void {
+      runStatements(db, MOD_CALENDAR_V10_ANSWERS_DDL);
+    },
+  },
+  {
+    version: 11,
+    name: 'mod_calendar_v11_events_of_files',
+    checksumSource: MOD_CALENDAR_V11_FILE_UIDS,
+    up(db: Database): void {
+      runStatements(db, MOD_CALENDAR_V11_FILE_UIDS);
     },
   },
 ];

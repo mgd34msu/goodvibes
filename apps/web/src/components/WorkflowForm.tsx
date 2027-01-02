@@ -2,13 +2,14 @@
 import { useMemo, useState } from 'react';
 import { Pencil, Play, Plus, Trash2 } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import type { ProjectRecord } from '@goodvibes/contracts';
+import { mayCall, type ProjectRecord } from '@goodvibes/contracts';
 import { takenOut, useKeptForm, useSending } from '../lib/form-draft.ts';
 import { FORMS } from '../lib/storage-keys.ts';
 import type { OtherMachines } from '../lib/machines.ts';
 import { keptIn } from '../lib/draft-copies.ts';
 import { usePlaceState } from '../lib/page-state.ts';
 import { projectPlaces } from '../lib/form-project.ts';
+import { mayDoEverything, useRights } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import {
@@ -57,7 +58,9 @@ export function WorkflowRow({ saved, projects, isStarting, isBusy, onStart, ...p
   const [isEdited, setIsEdited] = usePlaceState(`workflow.edited.${saved.id}`, false);
   const [isBegun, setIsBegun] = useState(false);
   const [{ draft }] = useKeptForm(part.hostId, formOf(saved));
-  const isOpen = isEdited || draft !== undefined;
+  const rights = useRights();
+  const isEverythingHere = mayDoEverything(rights);
+  const isOpen = isEverythingHere && (isEdited || draft !== undefined);
   return (
     <div data-row={saved.id} className="gv-dest-stack" style={{ gap: 6 }}>
       <div className="gv-row-between">
@@ -66,10 +69,12 @@ export function WorkflowRow({ saved, projects, isStarting, isBusy, onStart, ...p
           <ProjectTag projects={projects} projectId={saved.projectId} otherwise="runs in the project you start it from" />
         </div>
         <div className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
-          <button type="button" className="gv-btn gv-btn-accent" disabled={isBusy} onClick={onStart}>
-            <Play size={12} /> {isStarting ? 'Starting…' : 'Run'}
-          </button>
-          {!isOpen && (
+          {mayCall(rights, 'workflows.start') && (
+            <button type="button" className="gv-btn gv-btn-accent" disabled={isBusy} onClick={onStart}>
+              <Play size={12} /> {isStarting ? 'Starting…' : 'Run'}
+            </button>
+          )}
+          {isEverythingHere && !isOpen && (
             <button
               type="button"
               className="gv-icon-btn"
@@ -83,7 +88,7 @@ export function WorkflowRow({ saved, projects, isStarting, isBusy, onStart, ...p
               <Pencil size={13} />
             </button>
           )}
-          <DeleteWorkflow client={part.client} workflow={saved} onDeleted={part.onSaved} onNotify={part.onNotify} />
+          {isEverythingHere && <DeleteWorkflow client={part.client} workflow={saved} onDeleted={part.onSaved} onNotify={part.onNotify} />}
         </div>
       </div>
       {isOpen && <WorkflowForm {...part} saved={saved} isBegun={isBegun} onClose={() => setIsEdited(false)} />}

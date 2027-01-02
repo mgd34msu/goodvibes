@@ -7,6 +7,7 @@ import {
   hookEndText,
   hookText,
   isMcpServerLeaving,
+  mayCall,
   MCP_LOOK_EVERY_MS,
   parseDiffLines,
   pastHookRunText,
@@ -567,8 +568,8 @@ async function readResourceInspector(
       return {
         title: 'Workflows',
         emptyMessage: 'There are no workflows yet.',
-        primaryHint: 'run, steps and history',
-        deleteHint: 'delete',
+        primaryHint: mayCall(tui.client.getState().rights, 'workflows.start') ? 'run, steps and history' : 'steps and history',
+        ...(mayChange ? { deleteHint: 'delete' } : { isOnlyShown: true }),
         items: list.map((w) => ({
           id: w.id,
           label: w.name,
@@ -593,7 +594,7 @@ async function readResourceInspector(
         title: 'Schedules',
         emptyMessage: 'There are no schedules yet.',
         primaryHint: 'history and more',
-        deleteHint: 'delete',
+        ...(mayChange ? { deleteHint: 'delete' } : { isOnlyShown: true }),
         items: list.map((s) => {
           const when = scheduleTimeText(s, res?.defaultTimeZone);
           const by = whoOrWhere(tui, s.projectId);
@@ -608,7 +609,7 @@ async function readResourceInspector(
               `When: ${when}`,
               'assistant' in by ? `Who does it: ${by.assistant}` : `Runs in: ${by.place}`,
               `Status: ${s.enabled ? 'on' : 'off'}`,
-              ...(areOff ? [`${SCHEDULES_AND_WATCHERS.whenOff} You turn them on in Settings.`] : []),
+              ...(areOff ? [`${SCHEDULES_AND_WATCHERS.whenOff}${mayChange ? ' You turn them on in Settings.' : ''}`] : []),
               `ID: ${s.id}`,
               '',
               ...s.prompt.split('\n'),

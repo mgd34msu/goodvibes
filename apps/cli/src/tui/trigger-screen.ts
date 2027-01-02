@@ -330,7 +330,7 @@ class TriggerScreen extends PagesScreen<Page> {
           : problem === undefined ? [{ text: 'Loading…' }] : []),
       ],
       rows: [
-        { id: 'new', label: 'New trigger', run: () => this.openNew() },
+        ...(this.mayDoEverything ? [{ id: 'new', label: 'New trigger', run: () => this.openNew() }] : []),
         ...headed(triggers?.length === 1 ? '1 trigger' : `${triggers?.length ?? 0} triggers`, (triggers ?? []).map((trigger): Row => ({
           id: trigger.id,
           label: trigger.name,
@@ -456,7 +456,7 @@ class TriggerScreen extends PagesScreen<Page> {
       title: 'Commands for triggers',
       lines: [{ text: 'A trigger can run a command instead of asking the agent.' }],
       rows: [
-        { id: 'new command', label: 'New command', run: () => this.openNewCommand() },
+        ...(this.mayDoEverything ? [{ id: 'new command', label: 'New command', run: () => this.openNewCommand() }] : []),
         ...headed(commands.length === 1 ? '1 command' : `${commands.length} commands`, commands.map((command): Row => ({
           id: `command ${command.id}`,
           label: command.id,
@@ -490,7 +490,7 @@ class TriggerScreen extends PagesScreen<Page> {
         { text: commandFolderText(command), ...(command.isFolderMissing ? { isWarning: true } : {}) },
         { text: users.length > 0 ? `Triggers that run it: ${users.join(', ')}` : 'No trigger runs it.' },
       ],
-      rows: [{ id: 'take back', label: 'Take it back…', isDanger: true, run: () => this.open({ at: 'take back', commandId }) }],
+      rows: this.mayDoEverything ? [{ id: 'take back', label: 'Take it back…', isDanger: true, run: () => this.open({ at: 'take back', commandId }) }] : [],
     };
   }
 
@@ -516,17 +516,26 @@ class TriggerScreen extends PagesScreen<Page> {
     const trigger = this.triggers?.find((one) => one.id === id);
     if (!trigger) return [];
     const { running = [], waiting = 0 } = trigger;
+    const { mayDoEverything } = this;
     return [
-      ...headed('Runs now', running.map((command) => ({
-        id: `stop ${command.id}`, label: 'Stop its command', right: `since ${timeText(command.startedAt)}`, isDanger: true, decides: true, run: () => this.stop(command.id),
+      ...headed('Runs now', running.map(({ id: commandId, startedAt }) => ({
+        id: `stop ${commandId}`,
+        right: `since ${timeText(startedAt)}`,
+        ...(mayDoEverything ? { label: 'Stop its command', isDanger: true, decides: true, run: () => this.stop(commandId) } : { label: 'Its command' }),
       }))),
       ...(waiting > 0
-        ? headed('Waits for a free place', [{ id: 'waiting', label: 'Do not run what waits', right: String(waiting), isDanger: true, decides: true, run: () => this.takeOutWaiting(id) }])
+        ? headed('Waits for a free place', [{
+          id: 'waiting',
+          right: String(waiting),
+          ...(mayDoEverything ? { label: 'Do not run what waits', isDanger: true, decides: true, run: () => this.takeOutWaiting(id) } : { label: waiting === 1 ? 'A run' : 'Runs' }),
+        }])
         : []),
       ...headed('This trigger', [
         { id: 'does', label: 'What it does', detail: firstChars(triggerText(trigger, this.commands), ROW_CHARS), run: () => this.open({ at: 'does', id }) },
-        { id: 'action', label: 'Let it do something else…', run: () => this.open({ at: 'action', id }) },
-        { id: 'delete', label: 'Delete it…', isDanger: true, run: () => this.open({ at: 'delete', id }) },
+        ...(mayDoEverything ? [
+          { id: 'action', label: 'Let it do something else…', run: () => this.open({ at: 'action', id }) },
+          { id: 'delete', label: 'Delete it…', isDanger: true, run: () => this.open({ at: 'delete', id }) },
+        ] : []),
       ]),
     ];
   }

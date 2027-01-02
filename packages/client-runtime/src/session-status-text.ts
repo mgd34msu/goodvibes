@@ -106,6 +106,9 @@ export function askedElsewhereLine(rights: LimitedRights | undefined, session: P
   return 'The agent waits for your answer on the computer GoodVibes runs on, or on a device with full rights.';
 }
 
+/** Below the question of a workflow step on a connection that can't answer it. */
+export const STEP_ANSWERED_ELSEWHERE = 'You answer this on the computer GoodVibes runs on, or on a device with full rights.';
+
 /** The replies that nothing more is heard of, as they are shown meanwhile. */
 const unheard = new WeakMap<MessageRecord, MessageRecord>();
 

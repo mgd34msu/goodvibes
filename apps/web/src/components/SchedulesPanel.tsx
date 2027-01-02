@@ -22,6 +22,7 @@ import {
 } from '@goodvibes/contracts/schedules';
 import { usePlaceState } from '../lib/page-state.ts';
 import { projectPlaces, useProjectOfForm } from '../lib/form-project.ts';
+import { mayDoEverything, useRights } from '../lib/rights.ts';
 import { countOf, isRead, isUpToDate, useListReading, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { LoadMore } from './LoadMore.tsx';
@@ -169,7 +170,7 @@ function NewSchedule({ where, projects, activeProjectId, defaultTimeZone, onMake
   );
 }
 
-/** Schedules: a new one, and the list of them, each with its switch, its history and a way to delete it. */
+/** Schedules: a new one, and the list of them, each with its switch, its history and a way to delete it. A device without full rights has the list with the history. */
 export function SchedulesPanel(props: {
   /** The page it stands on. Both can have something typed on them. */
   readonly where: 'work' | 'places';
@@ -204,6 +205,7 @@ export function SchedulesPanel(props: {
 
   const schedules = listed?.schedules ?? [];
   const defaultTimeZone = listed?.defaultTimeZone;
+  const isEverythingHere = mayDoEverything(useRights());
   return (
     <div className="gv-dest-stack">
       <ProgramSwitches
@@ -218,16 +220,18 @@ export function SchedulesPanel(props: {
         onError={tellError}
       />
       <div className="gv-dest-grid">
-        <NewSchedule
-          where={where}
-          projects={projects}
-          activeProjectId={activeProjectId}
-          defaultTimeZone={defaultTimeZone}
-          onMake={(input) => run((c) => c.call('schedules.create', input), async () => {
-            await load();
-            onNotify('Created the schedule', 'success');
-          })}
-        />
+        {isEverythingHere && (
+          <NewSchedule
+            where={where}
+            projects={projects}
+            activeProjectId={activeProjectId}
+            defaultTimeZone={defaultTimeZone}
+            onMake={(input) => run((c) => c.call('schedules.create', input), async () => {
+              await load();
+              onNotify('Created the schedule', 'success');
+            })}
+          />
+        )}
         <div className="gv-card">
           <strong>Schedules{countOf(schedules.length)}</strong>
           <LoadStatusLine reading={reading} what="The schedules" onLoad={() => void load()} />
@@ -245,7 +249,8 @@ export function SchedulesPanel(props: {
                       otherwise={!s.projectId ? 'runs in the project used last' : assistant && s.projectId === assistant.id ? `${assistant.name} does it` : 'in another project'}
                     />
                   </div>
-                  {!isScheduleOver(s) && (
+                  {!isScheduleOver(s) && !isEverythingHere && <span className="gv-pill">{s.enabled ? 'on' : 'off'}</span>}
+                  {!isScheduleOver(s) && isEverythingHere && (
                     <label className="gv-check-label" style={{ flex: 'none' }}>
                       <input
                         type="checkbox"
@@ -262,9 +267,11 @@ export function SchedulesPanel(props: {
                   <button type="button" className="gv-btn" aria-expanded={isOpen} aria-label={`History of ${s.name}`} onClick={() => setOpenId(isOpen ? undefined : s.id)}>
                     {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />} History
                   </button>
-                  <button type="button" className="gv-icon-btn" aria-label={`Delete schedule ${s.name}`} title="Delete" onClick={() => setDeleting(s)}>
-                    <Trash2 size={13} />
-                  </button>
+                  {isEverythingHere && (
+                    <button type="button" className="gv-icon-btn" aria-label={`Delete schedule ${s.name}`} title="Delete" onClick={() => setDeleting(s)}>
+                      <Trash2 size={13} />
+                    </button>
+                  )}
                 </div>
                 {isOpen && <ScheduleHistory client={client} isConnected={isConnected} scheduleId={s.id} changes={runs} />}
               </div>

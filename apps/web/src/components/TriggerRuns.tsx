@@ -2,6 +2,7 @@
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { isFailedFiring, triggerFiringNote, triggerFiringText, type ListedTrigger, type TriggerFiring } from '@goodvibes/contracts/triggers';
+import { WithFullRights } from '../lib/rights.ts';
 import { isRead, isUpToDate, useListReading } from '../lib/use-readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { LoadMore } from './LoadMore.tsx';
@@ -61,17 +62,21 @@ export function TriggerRuns({ isOpen, onOpen, onNotify, ...shown }: Shown & {
       {running.map((command) => (
         <div key={command.id} className="gv-row-between" style={{ fontSize: 12 }}>
           <span>Its command runs since {new Date(command.startedAt).toLocaleString()}</span>
-          <button type="button" className="gv-btn" aria-label={`Stop the command of ${name}`} onClick={() => void run((c) => c.call('triggers.stop', { id: command.id }))}>
-            Stop
-          </button>
+          <WithFullRights>
+            <button type="button" className="gv-btn" aria-label={`Stop the command of ${name}`} onClick={() => void run((c) => c.call('triggers.stop', { id: command.id }))}>
+              Stop
+            </button>
+          </WithFullRights>
         </div>
       ))}
       {waiting > 0 && (
         <div className="gv-row-between" style={{ fontSize: 12 }}>
           <span>{waiting === 1 ? '1 run waits' : `${waiting} runs wait`} for a free place</span>
-          <button type="button" className="gv-btn" aria-label={`Do not run what waits for ${name}`} onClick={() => void run((c) => c.call('triggers.takeOutWaiting', { triggerId: id }))}>
-            Do Not Run
-          </button>
+          <WithFullRights>
+            <button type="button" className="gv-btn" aria-label={`Do not run what waits for ${name}`} onClick={() => void run((c) => c.call('triggers.takeOutWaiting', { triggerId: id }))}>
+              Do Not Run
+            </button>
+          </WithFullRights>
         </div>
       )}
       <button type="button" className="gv-btn" style={{ alignSelf: 'flex-start' }} aria-expanded={isOpen} aria-label={`History of ${name}`} onClick={() => onOpen(!isOpen)}>

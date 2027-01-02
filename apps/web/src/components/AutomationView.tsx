@@ -18,7 +18,7 @@ import {
 import { projectPlace, stateWords, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { type AskingPause, askingPauseText, WATCHED_BRANCH_WORDS, watchedCheckWords, watchEndText, type WatchedCheck, type WatchEnd } from '@goodvibes/client-runtime/ci-check-text';
 import { watchedForgeName, type WatchedForgeId } from '@goodvibes/client-runtime/watched-branch-form';
-import { CI_WATCH_NODE_PREFIX, splitCommandLine } from '@goodvibes/contracts';
+import { CI_WATCH_NODE_PREFIX, mayCall, splitCommandLine } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import {
   commandFolderText,
@@ -40,7 +40,7 @@ import { folderPlaces, projectPlaces, useProjectOfForm } from '../lib/form-proje
 import { useModelFailure } from '../lib/use-model-failure.ts';
 import { countOf, isRead, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { AUTOMATION_MODULES } from '../lib/page-modules.ts';
-import { pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
+import { mayDoEverything, pageFor, pagesFor, WithFullRights, type PageCalls } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince, type Emptied } from '../lib/form-reset.ts';
@@ -356,6 +356,38 @@ export function AutomationView(props: {
     level: state.autonomyLevel,
   });
   const workflowPart = { client, hostId, machines: otherMachines, onSaved: () => loadTab(), onNotify };
+  const isEverythingHere = mayDoEverything(state.rights);
+  /** It stands in the form for what is watched. A device that has no form finds it above the list. */
+  const lookNow = (
+    <button
+      type="button"
+      className="gv-btn"
+      onClick={() => void runGuardedMutation(
+        async (c) => {
+          const { changes = [], total = changes.length } = await c.call<{ changes?: Array<{ path: string }>; total?: number }>('watchers.poll', {});
+          const { recentChanges = [] } = await c.call<{ recentChanges?: WatcherChangeView[] }>('watchers.list', {});
+          const found = [...new Set(changes.map((change) => change.path))];
+          // Of many changes only the first are named
+          return { found, count: total > changes.length ? total : found.length, last: recentChanges[0] };
+        },
+        async ({ found, count, last }) => {
+          onNotify(
+            found.length > 0
+              ? `Changed: ${found.slice(0, 5).join(', ')}${count > 5 ? ` and ${(count - 5).toLocaleString()} more` : ''}`
+              : last
+                ? `Nothing new. Last change: ${last.path}, ${new Date(last.at).toLocaleString()}`
+                : 'Nothing new.',
+            'info',
+          );
+          await loadTab();
+        },
+        'watchers-poll',
+      )}
+      disabled={busyAction !== null}
+    >
+      <RefreshCw size={12} /> Look Now
+    </button>
+  );
 
   const tabs = ([
     ['workflows', 'Workflows', Workflow],
@@ -423,7 +455,9 @@ export function AutomationView(props: {
 
           <Tab id="workflows" shown={shown}>{shown === 'workflows' && (
             <div className="gv-dest-grid">
-              <WorkflowForm {...workflowPart} workflows={workflows} projects={state.projects} openProjectId={activeProjectId} />
+              <WithFullRights>
+                <WorkflowForm {...workflowPart} workflows={workflows} projects={state.projects} openProjectId={activeProjectId} />
+              </WithFullRights>
               <div className="gv-card">
                 <strong>Workflows{countOf(workflows.length)}</strong>
                 <LoadStatusLine reading={readings['workflows']} what="The workflows" onLoad={() => void loadTab({ isByPerson: true })} />
@@ -446,7 +480,7 @@ export function AutomationView(props: {
                     )}
                   />
                 ))}
-                {isRead(readings['workflows']) && <ChangesToDeleted {...workflowPart} workflows={workflows} />}
+                {isRead(readings['workflows']) && <WithFullRights><ChangesToDeleted {...workflowPart} workflows={workflows} /></WithFullRights>}
                 <WorkflowRuns
                   client={client}
                   isConnected={state.connection === 'connected'}
@@ -463,7 +497,7 @@ export function AutomationView(props: {
           <Tab id="triggers" shown={shown}>{shown === 'triggers' && (
             <div className="gv-dest-stack">
             <div className="gv-dest-grid">
-              <div className="gv-card">
+              <WithFullRights><div className="gv-card">
                 <strong>New Trigger</strong>
                 <input className="gv-input" aria-label="Name of the trigger" placeholder="Name" value={trName} onChange={(e) => setTrName(e.target.value)} />
                 <select className="gv-select" aria-label="What it waits for" value={trEvent} onChange={(e) => setTrEvent(e.target.value)}>
@@ -505,7 +539,7 @@ export function AutomationView(props: {
                 >
                   Add Trigger
                 </button>
-              </div>
+              </div></WithFullRights>
               <div className="gv-card">
                 <strong>Triggers{countOf(triggers.length)}</strong>
                 <LoadStatusLine reading={readings['triggers']} what="The triggers" onLoad={() => void loadTab({ isByPerson: true })} />
@@ -522,7 +556,7 @@ export function AutomationView(props: {
                       <div className="gv-muted" style={{ fontSize: 12 }}>
                         {command ? <>Runs <code>{triggerCommandLine(command)}</code></> : triggerText(t, areCommandsKnown ? triggerGrants : undefined)}
                       </div>
-                      {areCommandsKnown && (triggerGrants.length > 0 || t.grantId) && (
+                      {isEverythingHere && areCommandsKnown && (triggerGrants.length > 0 || t.grantId) && (
                         <select
                           className="gv-select"
                           aria-label={`What trigger ${t.name} does`}
@@ -546,20 +580,22 @@ export function AutomationView(props: {
                         </select>
                       )}
                     </div>
-                    <button
-                      type="button"
-                      className="gv-icon-btn"
-                      aria-label={`Delete trigger ${t.name}`}
-                      onClick={() => setConfirmAction({
-                        title: 'Delete Trigger?',
-                        message: `Permanently delete the trigger "${t.name}"? What runs or waits for it now is stopped.`,
-                        confirmLabel: 'Delete Trigger',
-                        danger: true,
-                        run: () => runGuardedMutation((c) => c.call('triggers.delete', { id: t.id }), () => loadTab()),
-                      })}
-                    >
-                      <Trash2 size={13} />
-                    </button>
+                    <WithFullRights>
+                      <button
+                        type="button"
+                        className="gv-icon-btn"
+                        aria-label={`Delete trigger ${t.name}`}
+                        onClick={() => setConfirmAction({
+                          title: 'Delete Trigger?',
+                          message: `Permanently delete the trigger "${t.name}"? What runs or waits for it now is stopped.`,
+                          confirmLabel: 'Delete Trigger',
+                          danger: true,
+                          run: () => runGuardedMutation((c) => c.call('triggers.delete', { id: t.id }), () => loadTab()),
+                        })}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </WithFullRights>
                   </div>
                   <TriggerRuns
                     client={client}
@@ -576,7 +612,7 @@ export function AutomationView(props: {
               </div>
             </div>
             <div className="gv-dest-grid" data-testid="trigger-grants-panel">
-              <div className="gv-card">
+              <WithFullRights><div className="gv-card">
                 <strong>New Command for Triggers</strong>
                 <div className="gv-muted" style={{ fontSize: 12 }}>
                   A trigger can run a command instead of asking the agent. It runs exactly what you enter here.
@@ -631,7 +667,7 @@ export function AutomationView(props: {
                 >
                   Add Command
                 </button>
-              </div>
+              </div></WithFullRights>
               <div className="gv-card">
                 <strong>Commands for Triggers{countOf(triggerGrants.length)}</strong>
                 <LoadStatusLine reading={readings['grants']} what="The commands" onLoad={() => void loadTab({ isByPerson: true })} />
@@ -646,10 +682,11 @@ export function AutomationView(props: {
                       </div>
                       {g.revokedAt ? (
                         <span className="gv-pill">taken back</span>
-                      ) : (
+                      ) : isEverythingHere && (
                         <button
                           type="button"
                           className="gv-btn gv-btn-danger"
+                          style={{ flexShrink: 0 }}
                           onClick={() => setConfirmAction({
                             title: 'Take Back the Command?',
                             message: `Triggers that run "${g.id}" (${triggerCommandLine(g)}) will run nothing then.`,
@@ -677,7 +714,7 @@ export function AutomationView(props: {
 
           <Tab id="watchers" shown={shown}>{shown === 'watchers' && (
             <div className="gv-dest-grid">
-              <div className="gv-card">
+              {isEverythingHere && <div className="gv-card">
                 <strong>Watch a File or Folder</strong>
                 <div className="gv-muted" style={{ fontSize: 12 }}>A folder is watched with everything in it, except .git, node_modules and .goodvibes.</div>
                 <input className="gv-input" aria-label="Path in the project" placeholder={`Its path ${watcherAt ? projectPlace(watcherAt.folder, state) : 'in the project'}`} value={watcherPath} onChange={(e) => setWatcherPath(e.target.value)} />
@@ -720,38 +757,13 @@ export function AutomationView(props: {
                   >
                     Watch
                   </button>
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    onClick={() => void runGuardedMutation(
-                      async (c) => {
-                        const { changes = [], total = changes.length } = await c.call<{ changes?: Array<{ path: string }>; total?: number }>('watchers.poll', {});
-                        const { recentChanges = [] } = await c.call<{ recentChanges?: WatcherChangeView[] }>('watchers.list', {});
-                        const found = [...new Set(changes.map((change) => change.path))];
-                        // Of many changes only the first are named
-                        return { found, count: total > changes.length ? total : found.length, last: recentChanges[0] };
-                      },
-                      async ({ found, count, last }) => {
-                        onNotify(
-                          found.length > 0
-                            ? `Changed: ${found.slice(0, 5).join(', ')}${count > 5 ? ` and ${(count - 5).toLocaleString()} more` : ''}`
-                            : last
-                              ? `Nothing new. Last change: ${last.path}, ${new Date(last.at).toLocaleString()}`
-                              : 'Nothing new.',
-                          'info',
-                        );
-                        await loadTab();
-                      },
-                      'watchers-poll',
-                    )}
-                    disabled={busyAction !== null}
-                  >
-                    <RefreshCw size={12} /> Look Now
-                  </button>
+                  {lookNow}
                 </div>
-              </div>
+              </div>}
               <div className="gv-card">
-                <strong>Watched{countOf(watchers.length)}</strong>
+                {isEverythingHere ? <strong>Watched{countOf(watchers.length)}</strong> : (
+                  <div className="gv-row-between"><strong>Watched{countOf(watchers.length)}</strong>{lookNow}</div>
+                )}
                 <LoadStatusLine reading={readings['watchers']} what="The watched files and folders" onLoad={() => void loadTab({ isByPerson: true })} />
                 {isUpToDate(readings['watchers']) && watchers.length === 0 && <div className="gv-muted">Nothing is watched yet.</div>}
                 {watchers.map((w) => {
@@ -771,7 +783,7 @@ export function AutomationView(props: {
                         {w.lastError && <div className="gv-muted" style={{ fontSize: 11 }}>{w.lastError}</div>}
                         {!isPaused && <WatchedFiles client={client} id={w.id} folder={w.workspaceRoot} extent={w} onNotify={onNotify} />}
                       </div>
-                      <div className="gv-row" style={{ gap: 6 }}>
+                      {isEverythingHere && <div className="gv-row" style={{ gap: 6 }}>
                         {isPaused ? (
                           <button
                             type="button"
@@ -821,7 +833,7 @@ export function AutomationView(props: {
                         >
                           <Trash2 size={13} />
                         </button>
-                      </div>
+                      </div>}
                     </div>
                   );
                 })}
@@ -842,16 +854,18 @@ export function AutomationView(props: {
 
           <Tab id="ci" shown={shown}>{shown === 'ci' && (
             <div className="gv-dest-grid">
-              <WatchChecksForm
-                key={`${hostId} ${activeCwd}`}
-                client={client}
-                isConnected={state.connection === 'connected'}
-                hostId={hostId}
-                cwd={activeCwd}
-                from={madeHere}
-                onAdded={() => void loadTab()}
-                onNotify={onNotify}
-              />
+              <WithFullRights>
+                <WatchChecksForm
+                  key={`${hostId} ${activeCwd}`}
+                  client={client}
+                  isConnected={state.connection === 'connected'}
+                  hostId={hostId}
+                  cwd={activeCwd}
+                  from={madeHere}
+                  onAdded={() => void loadTab()}
+                  onNotify={onNotify}
+                />
+              </WithFullRights>
               <div className="gv-card">
                 <strong>Watched{countOf(ciTargets.filter((t) => !t.retiredAt).length)}</strong>
                 <LoadStatusLine reading={readings['ci']} what="The watched checks" onLoad={() => void loadTab({ isByPerson: true })} />
@@ -880,7 +894,7 @@ export function AutomationView(props: {
                       ) : null}
                     </div>
                     <div className="gv-row">
-                      {!t.retiredAt && (
+                      {!t.retiredAt && mayCall(state.rights, 'ci.watch.check') && (
                         <button
                           type="button"
                           className="gv-btn"
@@ -904,20 +918,22 @@ export function AutomationView(props: {
                           {busyAction === `ci-check:${t.id}` ? 'Checking…' : 'Check'}
                         </button>
                       )}
-                      <button
-                        type="button"
-                        className="gv-icon-btn"
-                        aria-label={`Remove CI watch ${t.owner}/${t.repo}`}
-                        onClick={() => setConfirmAction({
-                          title: 'Stop Watching?',
-                          message: `Stop watching the checks of ${t.owner}/${t.repo} @ ${t.ref}?`,
-                          confirmLabel: 'Stop Watching',
-                          danger: true,
-                          run: () => runGuardedMutation((c) => c.call('ci.watch.remove', { id: t.id }), () => loadTab()),
-                        })}
-                      >
-                        <Trash2 size={13} />
-                      </button>
+                      <WithFullRights>
+                        <button
+                          type="button"
+                          className="gv-icon-btn"
+                          aria-label={`Remove CI watch ${t.owner}/${t.repo}`}
+                          onClick={() => setConfirmAction({
+                            title: 'Stop Watching?',
+                            message: `Stop watching the checks of ${t.owner}/${t.repo} @ ${t.ref}?`,
+                            confirmLabel: 'Stop Watching',
+                            danger: true,
+                            run: () => runGuardedMutation((c) => c.call('ci.watch.remove', { id: t.id }), () => loadTab()),
+                          })}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </WithFullRights>
                     </div>
                   </div>
                 ))}

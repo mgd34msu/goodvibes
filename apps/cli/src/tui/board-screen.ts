@@ -190,7 +190,7 @@ class BoardScreen extends PagesScreen<Page> {
         }),
         ...(wanted ? [] : headed('Do', [
           { id: 'new', label: 'New card…', run: () => this.open({ at: 'new' }) },
-          { id: 'incoming', label: 'Put a pull request or an issue on the board…', run: () => this.open({ at: 'incoming' }) },
+          ...(this.mayDoEverything ? [{ id: 'incoming', label: 'Put a pull request or an issue on the board…', run: () => this.open({ at: 'incoming' }) }] : []),
           { id: 'project', label: 'Project', right: projectId ? projectNames.get(projectId) ?? projectId : 'all projects', run: () => this.open({ at: 'project' }) },
         ])),
       ],

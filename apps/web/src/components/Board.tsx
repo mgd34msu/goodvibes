@@ -13,6 +13,7 @@ import {
 import { useSwitchings } from '../lib/use-changes.ts';
 import { usePlaceState } from '../lib/page-state.ts';
 import { useProjectOfForm } from '../lib/form-project.ts';
+import { WithFullRights } from '../lib/rights.ts';
 import { isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { emptiedSince } from '../lib/form-reset.ts';
 import { useAct, type Act } from '../lib/use-action.ts';
@@ -182,13 +183,15 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
           })}
         </div>
       </div>
-      <Incoming
-        isBusy={isCheckingItem}
-        isChecking={isCheckingItem && client !== null}
-        goesTo={goesTo}
-        onBegun={setItemBegun}
-        onPut={(item) => actOnItem(() => putOnBoard(call, { ...item, projectId: newIn }, activeSessionId)).finally(read)}
-      />
+      <WithFullRights>
+        <Incoming
+          isBusy={isCheckingItem}
+          isChecking={isCheckingItem && client !== null}
+          goesTo={goesTo}
+          onBegun={setItemBegun}
+          onPut={(item) => actOnItem(() => putOnBoard(call, { ...item, projectId: newIn }, activeSessionId)).finally(read)}
+        />
+      </WithFullRights>
       {leaving && (
         <ConfirmDialog
           open

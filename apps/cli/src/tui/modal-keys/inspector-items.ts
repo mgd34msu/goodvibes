@@ -78,7 +78,7 @@ export function shownItems(wm: InspectorModal): readonly ResourceInspectorItem[]
   const found = foundItems(wm);
   if (found) return [...found.items, ...newEntryRow(wm)];
   const filtered = filterInspectorItems(wm.items, wm.query);
-  if (wm.resourceKind === 'schedules') return [...filtered, NEW_SCHEDULE];
+  if (wm.resourceKind === 'schedules') return wm.isOnlyShown ? filtered : [...filtered, NEW_SCHEDULE];
   if (wm.resourceKind === 'channels') return [...filtered, NEW_CHANNEL];
   if (wm.resourceKind === 'templates') return [...filtered, NEW_TEMPLATE];
   if (wm.resourceKind === 'hooks') {

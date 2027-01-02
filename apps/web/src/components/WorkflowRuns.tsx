@@ -1,9 +1,10 @@
 /** All runs of the workflows, the newest first, with what a run waits for and the answers it needs. */
 import { useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { STEP_ANSWERED_ELSEWHERE, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { RUNS_KEPT } from '@goodvibes/contracts';
 import { usePlaceState } from '../lib/page-state.ts';
+import { mayDoEverything, useRights } from '../lib/rights.ts';
 import { countOf, useListReading } from '../lib/use-readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { LoadMore } from './LoadMore.tsx';
@@ -49,6 +50,7 @@ export function WorkflowRuns({ client, isConnected, workflows, chats, onOpenChat
   const [openId, setOpenId] = usePlaceState<string | undefined>('workflows.run', undefined);
   const [choices, setChoices] = usePlaceState<Readonly<Record<string, string>>>('typed.workflows.choices', {});
   const [isBusy, setIsBusy] = useState(false);
+  const isEverythingHere = mayDoEverything(useRights());
   const { run } = useClientCalls(client, onNotify, () => {
     setChoices({});
     setIsBusy(false);
@@ -118,29 +120,31 @@ export function WorkflowRuns({ client, isConnected, workflows, chats, onOpenChat
                     <strong>{asked.stepName}</strong> waits for you
                   </div>
                   <div className="gv-muted">{asked.prompt}</div>
-                  {asked.choices && asked.choices.length > 0 && (
-                    <select aria-label={`Your choice for ${asked.stepName}`} className="gv-select" value={choice} onChange={(e) => setChoices((before) => ({ ...before, [key]: e.target.value }))}>
-                      {asked.choices.map((each) => <option key={each} value={each}>{each}</option>)}
-                    </select>
-                  )}
-                  <div className="gv-row" style={{ gap: 6 }}>
-                    <button
-                      type="button"
-                      className="gv-btn gv-btn-accent"
-                      disabled={isBusy}
-                      onClick={() => void act('workflows.approveStep', { ...answer, decision: 'approve', ...(choice ? { choice } : {}) }, `Approved workflow step "${asked.stepName}"`)}
-                    >
-                      Approve Step
-                    </button>
-                    <button
-                      type="button"
-                      className="gv-btn gv-btn-danger"
-                      disabled={isBusy}
-                      onClick={() => void act('workflows.approveStep', { ...answer, decision: 'reject' }, `Rejected workflow step "${asked.stepName}"`)}
-                    >
-                      Reject Step
-                    </button>
-                  </div>
+                  {!isEverythingHere ? STEP_ANSWERED_ELSEWHERE : <>
+                    {asked.choices && asked.choices.length > 0 && (
+                      <select aria-label={`Your choice for ${asked.stepName}`} className="gv-select" value={choice} onChange={(e) => setChoices((before) => ({ ...before, [key]: e.target.value }))}>
+                        {asked.choices.map((each) => <option key={each} value={each}>{each}</option>)}
+                      </select>
+                    )}
+                    <div className="gv-row" style={{ gap: 6 }}>
+                      <button
+                        type="button"
+                        className="gv-btn gv-btn-accent"
+                        disabled={isBusy}
+                        onClick={() => void act('workflows.approveStep', { ...answer, decision: 'approve', ...(choice ? { choice } : {}) }, `Approved workflow step "${asked.stepName}"`)}
+                      >
+                        Approve Step
+                      </button>
+                      <button
+                        type="button"
+                        className="gv-btn gv-btn-danger"
+                        disabled={isBusy}
+                        onClick={() => void act('workflows.approveStep', { ...answer, decision: 'reject' }, `Rejected workflow step "${asked.stepName}"`)}
+                      >
+                        Reject Step
+                      </button>
+                    </div>
+                  </>}
                 </div>
               );
             })}

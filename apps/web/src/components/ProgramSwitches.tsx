@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { HISTORY_AS_TEXT, isHistoryTokens, isSwitchOn, switchedTo, type ProgramSwitch } from '@goodvibes/contracts/programs';
 import { useReadings, type Reading } from '../lib/use-readings.ts';
+import { mayDoEverything, useRights } from '../lib/rights.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { LoadStatusLine } from './LoadStatusLine.tsx';
 
@@ -52,7 +53,7 @@ function useStored(settings: readonly { readonly key: string }[], { client, isCo
   return { stored, change, problem };
 }
 
-/** Switches the service keeps, such as those that hold for every outside program. */
+/** Switches the service keeps, such as those that hold for every outside program. A device without full rights only reads how they stand. */
 export function ProgramSwitches(props: StoredSettings & {
   readonly title: string;
   readonly switches: readonly ProgramSwitch[];
@@ -60,21 +61,26 @@ export function ProgramSwitches(props: StoredSettings & {
 }) {
   const { title, switches, client, isConnected, children } = props;
   const { stored, change, problem } = useStored(switches, props);
+  const isEverythingHere = mayDoEverything(useRights());
   return (
     <div className="gv-card">
       <strong>{title}</strong>
       {problem && <LoadStatusLine reading={problem} what="What is switched on here" />}
       {switches.map((option) => (
         <div key={option.key}>
-          <label className="gv-check-label">
-            <input
-              type="checkbox"
-              checked={isSwitchOn(option, stored[option.key])}
-              disabled={!client || !isConnected}
-              onChange={(e) => change(option.key, switchedTo(option, e.target.checked))}
-            />
-            {option.label}
-          </label>
+          {isEverythingHere ? (
+            <label className="gv-check-label">
+              <input
+                type="checkbox"
+                checked={isSwitchOn(option, stored[option.key])}
+                disabled={!client || !isConnected}
+                onChange={(e) => change(option.key, switchedTo(option, e.target.checked))}
+              />
+              {option.label}
+            </label>
+          ) : (
+            <div>{option.label} {option.key in stored && <span className="gv-pill">{isSwitchOn(option, stored[option.key]) ? 'on' : 'off'}</span>}</div>
+          )}
           <div className="gv-muted" style={{ fontSize: 12 }}>{option.description}</div>
           {option.whenOff && !isSwitchOn(option, stored[option.key]) && (
             <div role="status"><span className="gv-pill gv-pill-warn">{option.whenOff}</span></div>

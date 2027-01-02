@@ -133,6 +133,11 @@ export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>>
 
   readonly call: ProgramRpcCall = (method, params, options) => this.client.call(method, params, options);
 
+  /** On a connection that may not do everything, a page leaves out the rows GoodVibes would refuse there. */
+  protected get mayDoEverything(): boolean {
+    return this.client.getState().rights === undefined;
+  }
+
   readonly isOver = (): boolean => {
     const shown: unknown = this.tui.activeWorkspaceModal;
     return this.tui.closed || this.tui.hostGen !== this.hostGen || shown !== this.screen;

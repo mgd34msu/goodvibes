@@ -134,6 +134,7 @@ import type { TurnFilesBack } from './execution-runtime.ts';
 import { findCleanedChats } from './redacted-chat-search.ts';
 import { goneChats } from './deleted-chat-lookup.ts';
 import { handoffTree } from './handoff-folders.ts';
+import { beginLike } from './chat-begun-for-chat.ts';
 import { applyArrivedSecurity } from './handoff-security.ts';
 import { withMentionedFiles, type MentionedFilesOptions, type MessageToSend } from './file-mentions.ts';
 import { isEditInSummary, storedConversation, withFileTexts } from './model-conversation.ts';
@@ -402,6 +403,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(p.reasoningEffort !== undefined && !isOutside ? { reasoningEffort: p.reasoningEffort } : {}),
         ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
       });
+      if (parentSessionId !== undefined) beginLike(daemon, created.id, parentSessionId);
       daemon.narrowSessionCeiling(created.id, undefined, linkSessionLimit(live.peerLinksStore, caller));
       if (p.acpAgentId !== undefined) {
         const curOv = engine.getSessionOverrides(created.id) ?? {};

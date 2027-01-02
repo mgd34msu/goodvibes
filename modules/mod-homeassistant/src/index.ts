@@ -1265,7 +1265,7 @@ export function createHomeAssistantModule(
       });
       ctx.registerTool?.({
         name: 'ha_call_service',
-        description: 'Invoke a Home Assistant domain service (e.g. light.turn_on). Requires admin hard-boundary approval.',
+        description: 'Run an action of Home Assistant, such as light.turn_on. Most run as the autonomy level of the user has it. What can open, unlock or switch off something that protects the home only runs once the user approved exactly that on a card: locks, alarms, covers, garage doors, valves, sirens and cameras, also through scenes, scripts, automations and groups.',
         riskClass: 'admin',
         inputSchema: z.object({
           domain: z.string().min(1).max(64),

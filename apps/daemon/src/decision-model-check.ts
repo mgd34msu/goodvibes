@@ -11,6 +11,7 @@ import {
 import {
   APIConnectionError,
   APIError,
+  decisionEndpoint,
   HOSTED_BASE_URL,
   JUDGMENT_FAILURE_REASONS,
   JudgmentError,
@@ -20,7 +21,7 @@ import {
 } from '@goodvibes/judgment';
 import { redactKnownValues } from '@goodvibes/redaction';
 import { NoAnswerError } from '@goodvibes/sandbox';
-import { checkAddress, decisionEndpoint, type DecisionModel } from './decision-model.ts';
+import { checkAddress, type DecisionModel } from './decision-model.ts';
 
 interface Question {
   readonly target: DecisionTargetInput;

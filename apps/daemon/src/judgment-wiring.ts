@@ -3,6 +3,7 @@ import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import {
   computeStatisticalDrift,
   createSystemOnePort,
+  decisionEndpoint,
   HOSTED_BASE_URL,
   JudgmentError,
   OWNER_ANSWERS,
@@ -25,7 +26,7 @@ import {
 import { assertSafeServiceBaseUrl } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import type { DaemonLiveServices, DecisionDriftSummary } from './daemon-context.ts';
-import { adapterOf, decisionEndpoint, DecisionModel, storedFallbacks } from './decision-model.ts';
+import { adapterOf, DecisionModel, storedFallbacks } from './decision-model.ts';
 
 export interface DaemonJudgmentDeps {
   readonly dataDir: string;

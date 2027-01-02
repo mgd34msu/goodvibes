@@ -4,6 +4,7 @@ export { CALL_LIMIT_MS, withCallLimit, type CallLimitOptions } from './deadline.
 export {
   HOSTED_BASE_URL,
   DEFAULT_MODEL,
+  decisionEndpoint,
   endpointKind,
   judgmentConfigFromEnv,
   type JudgmentConfig,

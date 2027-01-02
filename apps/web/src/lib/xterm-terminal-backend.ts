@@ -26,6 +26,8 @@ class XtermTerminalBackend implements TerminalBackend {
       scrollback: 5000,
       convertEol: options.convertEol,
       theme: options.theme,
+      // White text on a light page, and black text on a dark one, could not be read.
+      minimumContrastRatio: 4.5,
       linkHandler: {
         allowNonHttpProtocols: false,
         activate: (event, address) => {

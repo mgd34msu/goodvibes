@@ -67,9 +67,6 @@
   --border:        var(--line);
   --text-primary:  var(--text);
   --text-muted:    var(--text-3);
-  --danger:        var(--bad);
-  --warning:       var(--warn);
-  --success:       var(--ok);
 }
 
 :root[data-theme='light'] {

@@ -271,6 +271,7 @@ export async function snapshotControlsInternalImpl(
     const emptyFrames = readFrames && !isPdf ? [...(parsed.waitingFrames ?? []), ...otherFrames.missing] : [];
     const missing = {
       isPdf,
+      pdfs: readFrames && !isPdf ? (host.documentRequests.get(pageId)?.pdfs ?? []).map((url) => host.scrubForPage(url, pageId, page.sessionId)) : [],
       textChars: leftOut.reduce((sum, each) => sum + each.textChars, 0),
       controls: leftOut.reduce((sum, each) => sum + each.controls, 0),
       frames: host.documentRequests.get(pageId)?.stillToCome(emptyFrames) ?? emptyFrames,
@@ -298,7 +299,7 @@ export async function snapshotControlsInternalImpl(
         guard: host.guard,
         secretContained: isContained,
         extraSensitiveSelectors: host.secretFilledSelectorsByPage.get(pageId),
-        ...(missing.textChars > 0 || missing.controls > 0 || missing.frames.length > 0 || missing.isArriving || isPdf ? { missing } : {}),
+        ...(missing.textChars > 0 || missing.controls > 0 || missing.frames.length > 0 || missing.pdfs.length > 0 || missing.isArriving || isPdf ? { missing } : {}),
       });
       yield;
       // Store raw internal DOM selectors in a private controller-only map keyed by (pageId, ref) so

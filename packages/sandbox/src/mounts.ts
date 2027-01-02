@@ -251,7 +251,7 @@ const realPathOf = (path: string): string | null => {
 
 /** The folders that the helper needs to start, and that every command sees. Where one is a link to another, it stays one. */
 const firstMounts = (): readonly string[] =>
-  ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/nix/store'].flatMap((path) => {
+  ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/nix/store', '/gnu/store'].flatMap((path) => {
     const real = realPathOf(path);
     if (real === null) return [];
     return real !== path && real.startsWith('/usr/') ? ['--symlink', readlinkSync(path), path] : ['--ro-bind', path, path];

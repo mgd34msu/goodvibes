@@ -137,11 +137,11 @@ describe('@goodvibes/sandbox', () => {
     await expect(readBoundedBytesStrict(new Response('0123456789'), 4, 'Test')).rejects.toThrow(TooLargeError);
 
     // Canonical workspace root validator (including usr-merged /bin -> /usr/bin), DNS metadata check, and (deny default) Seatbelt profile
-    expect(() => assertSafeWorkspaceDir('/')).toThrow(/Refused to use system root/);
-    expect(() => assertSafeWorkspaceDir('/etc')).toThrow(/Refused to use system root/);
-    expect(() => assertSafeWorkspaceDir('/var')).toThrow(/Refused to use system root/);
-    expect(() => assertSafeWorkspaceDir('/bin')).toThrow(/Refused to use system root/);
-    expect(() => assertSafeWorkspaceDir('/usr/bin')).toThrow(/Refused to use system root/);
+    expect(() => assertSafeWorkspaceDir('/')).toThrow(/is a system folder/);
+    expect(() => assertSafeWorkspaceDir('/etc')).toThrow(/is a system folder/);
+    expect(() => assertSafeWorkspaceDir('/var')).toThrow(/is a system folder/);
+    expect(() => assertSafeWorkspaceDir('/bin')).toThrow(/is a system folder/);
+    expect(() => assertSafeWorkspaceDir('/usr/bin')).toThrow(/is a system folder/);
     await expect(
       assertSafeServiceBaseUrlResolved('http://meta.internal', 'SearXNG', {
         dnsLookupFn: async () => [{ address: '169.254.169.254' }],

@@ -2,7 +2,7 @@ import { lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmdirSync 
 import { homedir, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { redactLocalText } from '@goodvibes/redaction';
-import { FORBIDDEN_SYSTEM_PREFIXES, FORBIDDEN_SYSTEM_ROOTS } from '@goodvibes/sandbox';
+import { matchesForbiddenSystemPath } from '@goodvibes/sandbox';
 import {
   collectActiveV4DataDirs,
   isInsideGoodVibesVersionedDir,
@@ -92,10 +92,7 @@ function assertSafeArchiveRoot(candidateRoot: string, activeDataDirs: readonly s
     throw new Error(`Refused to archive legacy v3 state from invalid path "${candidateRoot}"`);
   }
   const norm = candidateRoot.length > 1 ? candidateRoot.replace(/\/+$/, '') : candidateRoot;
-  if (
-    FORBIDDEN_SYSTEM_ROOTS.has(norm)
-    || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
-  ) {
+  if (matchesForbiddenSystemPath(norm)) {
     throw new Error(`Refused to archive legacy v3 state from system path "${candidateRoot}"`);
   }
   const homeResolved = resolve(homedir());

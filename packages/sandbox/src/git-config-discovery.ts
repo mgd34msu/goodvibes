@@ -47,10 +47,10 @@ export const putFirst = (folder: string): string => `case $PATH in ${inShell(fol
 /**
  * For the hooks of a Git that works with a copy of the index (`git-closed-files.ts`). Git tells the hooks of a commit itself which index
  * they are for, and they know that it is not the one of other repositories. For any other hook, the `git` that is put first here
- * gives the copy to the Gits of that repository alone.
+ * gives the copy to the Gits of that repository alone. In the hooks of a commit it sees to what they add.
  */
-export const FORGET_COPY = `if [ -n "\${GV_INDEX-}" ] && [ "\${GIT_INDEX_FILE-}" = "$GV_INDEX" ]; then
-  unset GIT_INDEX_FILE
+export const FORGET_COPY = `if [ -n "\${GV_INDEX-}" ]; then
+  [ "\${GIT_INDEX_FILE-}" != "$GV_INDEX" ] || unset GIT_INDEX_FILE
   PATH=$GV_FIRST:$PATH
 fi
 `;

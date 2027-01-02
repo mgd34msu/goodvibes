@@ -466,6 +466,16 @@ function checkSandboxWrapperArgs(
   return null;
 }
 
+/** Whether each brace has its other half. */
+function hasWholeBraces(text: string): boolean {
+  let open = 0;
+  for (const [brace] of text.matchAll(/[{}]/g)) {
+    open += brace === '{' ? 1 : -1;
+    if (open < 0) return false;
+  }
+  return open === 0;
+}
+
 function checkWalkedProgram(
   prog: WalkedProgram,
   homeDir: string,
@@ -537,6 +547,7 @@ function checkWalkedProgram(
   const argBuiltFlags = prog.args.map((_, idx) => prog.words[idx + 1]?.built ?? false);
   const argGlobFlags: readonly GlobHint[] = prog.args.map((_, idx) => (prog.words[idx + 1]?.hasUnquotedGlob ? prog.words[idx + 1]!.raw : false));
 
+  const awkProgramsAt = new Set<number>();
   for (const name of programNamesToCheck) {
     if (name === 'exec') {
       for (let ei = 0; ei < prog.args.length; ei += 1) {
@@ -1238,7 +1249,7 @@ function checkWalkedProgram(
       if (gitHit) return gitHit;
     }
     if (AWK_COMMANDS.has(name)) {
-      const awkHit = checkAwkArgs(prog.args, cmdBase, homeDir, argBuiltFlags, writeState, argGlobFlags, gvHomes);
+      const awkHit = checkAwkArgs(prog.args, cmdBase, homeDir, argBuiltFlags, writeState, argGlobFlags, gvHomes, awkProgramsAt);
       if (awkHit) return awkHit;
     }
     if (SED_COMMANDS.has(name)) {
@@ -1274,6 +1285,7 @@ function checkWalkedProgram(
       for (let argIdx = 0; argIdx < prog.args.length; argIdx += 1) {
         const arg = prog.args[argIdx]!;
         const argBuilt = prog.words[argIdx + 1]?.built;
+        if (awkProgramsAt.has(argIdx)) continue;
         for (const clean of extractArgPathCandidates(arg)) {
           if (!clean) continue;
           if (argBuilt || (!isAbsolute(clean) && !/^https?:\/\//i.test(clean) && !/^\d+$/.test(clean))) {
@@ -1326,8 +1338,11 @@ function checkWalkedProgram(
     if (argWord?.raw === '<xargs-stdin>' && !programNamesToCheck.every((n) => NON_PATH_XARGS_TARGETS.has(n))) {
       return { reachesProduct: true, reason: worksFromElsewhere('xargs', prog.program) };
     }
+    if (awkProgramsAt.has(argIdx)) continue;
+    // A text such as `{x=$1; print x}` is taken as it stands. Cut in the middle of its braces it is no path.
+    const isPlainText = argBuilt === false && !argWord?.hasUnquotedBrace && !argWord?.hasUnquotedGlob && hasWholeBraces(arg);
     for (const clean of extractArgPathCandidates(arg)) {
-      if (!clean) continue;
+      if (!clean || (isPlainText && !hasWholeBraces(clean))) continue;
       if (shellPathCandidateReachesHomes(clean, cmdBase, gvHomes, homeDir, isAncestorTargetCmd, argBuilt, assignedValues, isFileTakingCmd)) {
         return { reachesProduct: true, reason: leadsHome(clean) };
       }

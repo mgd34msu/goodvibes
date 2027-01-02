@@ -282,6 +282,7 @@ export const AWK_SAFE_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
 ]);
 export const AWK_SAFE_OPTIONAL_LONG_FLAGS: ReadonlySet<string> = new Set(['--lint']);
 
+/** `programsAt` gets the places of the words that are programs of `awk`: they are judged here as what they are, and are no paths. */
 export function checkAwkArgs(
   args: readonly string[],
   cmdBase: string,
@@ -290,6 +291,7 @@ export function checkAwkArgs(
   writeState?: SameCommandWriteState,
   argGlobFlags?: readonly GlobHint[],
   gvHomes: readonly string[] = [],
+  programsAt?: Set<number>,
 ): ProductReachResult | null {
   const programFiles: Array<{ readonly path: string; readonly built: boolean }> = [];
   const sourceSnippets: Array<{ readonly text: string; readonly built: boolean }> = [];
@@ -339,11 +341,13 @@ export function checkAwkArgs(
         const val = args[at + 1];
         if (val === undefined) return { reachesProduct: true, reason: hasNothing(word, 'awk') };
         sourceSnippets.push({ text: val, built: argBuiltFlags?.[at + 1] === true });
+        programsAt?.add(at + 1);
         hasMainProgram = true;
         at += 1;
         continue;
       }
       if (word.startsWith('--source=')) {
+        programsAt?.add(at);
         sourceSnippets.push({ text: word.slice('--source='.length), built });
         hasMainProgram = true;
         continue;
@@ -394,6 +398,7 @@ export function checkAwkArgs(
           sourceSnippets.push({ text: val, built: argBuiltFlags?.[at + 1] === true });
           at += 1;
         }
+        programsAt?.add(at);
         hasMainProgram = true;
         break;
       }
@@ -444,6 +449,7 @@ export function checkAwkArgs(
     }
   }
   if (!hasMainProgram && positionalAt < args.length) {
+    programsAt?.add(positionalAt);
     if (argBuiltFlags?.[positionalAt] === true) {
       return { reachesProduct: true, reason: scriptOnlyWhenRun('awk') };
     }

@@ -156,7 +156,6 @@ describe('regressions', () => {
         { method: 'pty.create', params: { cwd: outsideRepo } },
         { method: 'contracts.verifyExecutionProof', params: { contractId, workspaceRoot: outsideRepo, touchedPaths: ['outside.txt'] } },
         { method: 'contracts.verifyExecutionProof', params: { contractId, workspaceRoot: registeredRepo, touchedPaths: ['../outside-secret.txt'] } },
-        { method: 'hooks.dispatch', params: { stage: 'pre-tool', toolName: 'exec', cwd: outsideRepo } },
         { method: 'ci.watch.autoMint', params: { command: 'git push origin main', cwd: outsideRepo } },
         { method: 'git.diff', params: { cwd: registeredRepo, filePath: '../outside-secret.txt' } },
         { method: 'git.diff', params: { cwd: registeredRepo, filePath: join(dir, 'outside-secret.txt') } },
@@ -193,22 +192,6 @@ describe('regressions', () => {
         touchedPaths: ['tracked.txt'],
       });
       expect(okProof.ok).toBe(true);
-
-      // Area 6 R35 P1-3: hooks.dispatch now requires admin scope (non-admin device refused even inside workspace)
-      const deniedHook = await callRpc(daemon.url, nonAdminToken, 'hooks.dispatch', {
-        stage: 'pre-tool',
-        toolName: 'exec',
-        cwd: registeredRepo,
-      });
-      expect(deniedHook.ok).toBe(false);
-      expect(deniedHook.message ?? '').toMatch(/may only/);
-
-      const okAdminHook = await callRpc(daemon.url, adminToken, 'hooks.dispatch', {
-        stage: 'pre-tool',
-        toolName: 'exec',
-        cwd: registeredRepo,
-      });
-      expect(okAdminHook.ok).toBe(true);
 
       // 3. Admin device positive controls succeed on registered project (and outside workspace is rejected for contract proof forgery)
       const adminProof = await callRpc(daemon.url, adminToken, 'contracts.verifyExecutionProof', {
@@ -249,7 +232,6 @@ describe('regressions', () => {
       const startupBlocked: Array<{ readonly method: string; readonly params: Record<string, unknown> }> = [
         { method: 'contracts.verifyExecutionProof', params: { contractId, workspaceRoot: outsideRepo, touchedPaths: ['outside.txt'] } },
         { method: 'contracts.verifyExecutionProof', params: { contractId, workspaceRoot: registeredRepo, touchedPaths: ['../outside-secret.txt'] } },
-        { method: 'hooks.dispatch', params: { stage: 'pre-tool', toolName: 'exec', cwd: outsideRepo } },
         { method: 'ci.watch.autoMint', params: { command: 'git push origin main', cwd: outsideRepo } },
       ];
       for (const tc of startupBlocked) {

@@ -3,14 +3,20 @@ import { followRunningHooks } from '@goodvibes/client-runtime';
 import {
   DATE_LANGUAGE,
   EMPTY_HOOK,
-  HOOK_ACTIONS,
+  HOOK_HELP,
+  HOOK_NO_HELP,
   HOOK_RUNNERS,
   HOOK_STAGES,
   HOOK_TIMEOUT_HELP,
+  hookActionOf,
+  hookActionsFor,
   hookEndText,
   hookText,
   hookTimeoutOf,
+  isAboutTools,
+  isToldNo,
   newHookOf,
+  refusesSomething,
   runningHookText,
   takesTime,
   type HookDraft,
@@ -31,6 +37,8 @@ type View = PagesView<unknown>;
 const PROBLEM_HERE = 'Seconds are written as a number, such as 30.';
 
 const whatItDoes = ({ command, url, message }: ListedHook): string => command ?? url ?? message;
+
+const whatItDoesLabel = ({ runner }: HookDraft): string => (isToldNo(runner) ? 'What it does when that says no' : 'What it does');
 
 export class HookScreen extends PagesScreen<HookPage> {
   readonly name = 'Hooks';
@@ -123,7 +131,7 @@ export class HookScreen extends PagesScreen<HookPage> {
     switch (page.at) {
       case 'new': return this.formView();
       case 'stage': return this.choiceView('When it runs', HOOK_STAGES, (stage) => ({ stage }));
-      case 'action': return this.choiceView('What it does with the tool', HOOK_ACTIONS, (action) => ({ action }));
+      case 'action': return this.choiceView(whatItDoesLabel(this.draft), hookActionsFor(this.draft), (action) => ({ action }));
       case 'runner': return this.choiceView('How it decides', HOOK_RUNNERS, (runner) => ({ runner }));
       case 'run': return this.runView();
     }
@@ -132,7 +140,7 @@ export class HookScreen extends PagesScreen<HookPage> {
     if (page.at === 'hook') return this.hookView(hook);
     return {
       title: `Remove ${hook.name}?`,
-      lines: hook.action === 'deny' ? [{ text: 'What it refused is not refused any more then.', isWarning: true }] : [],
+      lines: refusesSomething(hook) ? [{ text: 'What it refuses is not refused any more then.', isWarning: true }] : [],
       rows: [
         { id: 'keep', label: 'Leave it as it is', run: () => this.back() },
         { id: 'remove', label: 'Remove', isDanger: true, decides: true, run: () => this.remove(hook) },
@@ -185,15 +193,17 @@ export class HookScreen extends PagesScreen<HookPage> {
     });
     return {
       title: 'New hook',
-      lines: [{ text: 'It runs by itself before or after a tool or a reply, and can warn, refuse or ask.' }],
+      lines: [{ text: HOOK_HELP }],
       rows: [
         line('name', 'Name'),
         { id: 'stage', label: 'When it runs', detail: HOOK_STAGES[draft.stage], run: () => this.open({ at: 'stage' }) },
-        line('toolPattern', 'For which tools', '* for all of them, or a name such as exec.'),
-        { id: 'action', label: 'What it does with the tool', detail: HOOK_ACTIONS[draft.action], run: () => this.open({ at: 'action' }) },
+        ...(isAboutTools(draft.stage) ? [line('toolPattern', 'For which tools', '* for all of them, or a name such as exec.')] : []),
         { id: 'runner', label: 'How it decides', detail: HOOK_RUNNERS[draft.runner], run: () => this.open({ at: 'runner' }) },
-        ...(draft.runner === 'command' ? [line('command', 'Command', 'Such as ./scripts/check-hook.sh. It gets what the tool is called with on its standard input.')] : []),
-        ...(draft.runner === 'http' ? [line('url', 'Address', 'Such as https://hooks.example.com/policy')] : []),
+        ...(draft.runner === 'command'
+          ? [line('command', 'Command', `Such as ./scripts/check-hook.sh. It gets what it is called for on its standard input. ${HOOK_NO_HELP.command}`)]
+          : []),
+        ...(draft.runner === 'http' ? [line('url', 'Address', `Such as https://hooks.example.com/policy. ${HOOK_NO_HELP.http}`)] : []),
+        { id: 'action', label: whatItDoesLabel(draft), detail: hookActionsFor(draft)[hookActionOf(draft)], run: () => this.open({ at: 'action' }) },
         line('message', 'Message', 'What is said when it warns, refuses or asks.'),
         ...(takesTime(draft)
           ? [{
@@ -214,13 +224,13 @@ export class HookScreen extends PagesScreen<HookPage> {
     };
   }
 
-  private choiceView<Choice extends string>(title: string, labels: Readonly<Record<Choice, string>>, partOf: (choice: Choice) => Partial<HookDraft>): View {
+  private choiceView<Choice extends string>(title: string, labels: { readonly [Each in Choice]?: string }, partOf: (choice: Choice) => Partial<HookDraft>): View {
     return {
       title,
       lines: [],
       rows: (Object.keys(labels) as Choice[]).map((choice) => ({
         id: choice,
-        label: labels[choice],
+        label: labels[choice] ?? choice,
         run: () => {
           this.back();
           this.change(partOf(choice));

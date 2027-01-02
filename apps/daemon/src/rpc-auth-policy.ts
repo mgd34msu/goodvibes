@@ -457,7 +457,6 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'ha.listServices': ADMIN_FORBIDDEN,
   'ha.rooms': ADMIN_FORBIDDEN,
   'ha.states': ADMIN_FORBIDDEN,
-  'hooks.dispatch': ADMIN_FORBIDDEN,
   'hooks.list': ADMIN_FORBIDDEN,
   'hooks.register': ADMIN_FORBIDDEN,
   'hooks.remove': ADMIN_FORBIDDEN,

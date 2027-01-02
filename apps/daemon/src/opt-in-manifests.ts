@@ -125,7 +125,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.7.1',
     kind: 'tool-pack',
     description: 'Commands of yours that run before or after what the agent does, and can stop it',
-    capabilities: ['hooks.register', 'hooks.list', 'hooks.update', 'hooks.remove', 'hooks.dispatch', 'hooks.traces'],
+    capabilities: ['hooks.register', 'hooks.list', 'hooks.update', 'hooks.remove', 'hooks.traces'],
   },
   'mod-email': {
     id: 'mod-email',

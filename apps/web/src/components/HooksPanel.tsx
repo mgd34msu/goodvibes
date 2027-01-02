@@ -4,15 +4,21 @@ import { Trash2 } from 'lucide-react';
 import { followRunningHooks, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   EMPTY_HOOK,
-  HOOK_ACTIONS,
+  HOOK_HELP,
+  HOOK_NO_HELP,
   HOOK_RUNNERS,
   HOOK_STAGES,
   HOOK_TIMEOUT_HELP,
+  hookActionOf,
+  hookActionsFor,
   hookEndText,
   hookText,
   hookTimeoutOf,
+  isAboutTools,
+  isToldNo,
   newHookOf,
   pastHookRunText,
+  refusesSomething,
   runningHookText,
   takesTime,
   type HookDraft,
@@ -149,7 +155,7 @@ function NewHook({ onMake }: {
   return (
     <div className="gv-card">
       <strong>New Hook</strong>
-      <div className="gv-muted" style={{ fontSize: 12 }}>It runs by itself before or after a tool or a reply, and can warn, refuse or ask.</div>
+      <div className="gv-muted" style={{ fontSize: 12 }}>{HOOK_HELP}</div>
       <Field label="Name">
         <input className="gv-input" value={draft.name} onChange={(e) => change({ name: e.target.value })} />
       </Field>
@@ -157,23 +163,31 @@ function NewHook({ onMake }: {
         <select aria-label="When it runs" className="gv-select" value={draft.stage} onChange={(e) => change({ stage: e.target.value as HookDraft['stage'] })}>
           {Object.entries(HOOK_STAGES).map(([stage, label]) => <option key={stage} value={stage}>{label}</option>)}
         </select>
-        <select aria-label="What it does with the tool" className="gv-select" value={draft.action} onChange={(e) => change({ action: e.target.value as HookDraft['action'] })}>
-          {Object.entries(HOOK_ACTIONS).map(([action, label]) => <option key={action} value={action}>{label}</option>)}
-        </select>
         <select aria-label="How it decides" className="gv-select" value={draft.runner} onChange={(e) => change({ runner: e.target.value as HookDraft['runner'] })}>
           {Object.entries(HOOK_RUNNERS).map(([runner, label]) => <option key={runner} value={runner}>{label}</option>)}
         </select>
+        {isToldNo(draft.runner) && <span className="gv-muted">When that says no:</span>}
+        <select
+          aria-label={isToldNo(draft.runner) ? 'What it does when that says no' : 'What it does'}
+          className="gv-select"
+          value={hookActionOf(draft)}
+          onChange={(e) => change({ action: e.target.value as HookDraft['action'] })}
+        >
+          {Object.entries(hookActionsFor(draft)).map(([action, label]) => <option key={action} value={action}>{label}</option>)}
+        </select>
       </div>
-      <Field label="For which tools" help="* is every tool. A name, such as exec, is that one.">
-        <input {...AS_TYPED} className="gv-input gv-mono" value={draft.toolPattern} onChange={(e) => change({ toolPattern: e.target.value })} />
-      </Field>
+      {isAboutTools(draft.stage) && (
+        <Field label="For which tools" help="* is every tool. A name, such as exec, is that one.">
+          <input {...AS_TYPED} className="gv-input gv-mono" value={draft.toolPattern} onChange={(e) => change({ toolPattern: e.target.value })} />
+        </Field>
+      )}
       {draft.runner === 'command' && (
-        <Field label="Command">
+        <Field label="Command" help={HOOK_NO_HELP.command}>
           <input {...AS_TYPED} className="gv-input gv-mono" placeholder="./scripts/check.sh" value={draft.command} onChange={(e) => change({ command: e.target.value })} />
         </Field>
       )}
       {draft.runner === 'http' && (
-        <Field label="Address">
+        <Field label="Address" help={HOOK_NO_HELP.http}>
           <input {...AS_TYPED} className="gv-input gv-mono" placeholder="https://example.com" value={draft.url} onChange={(e) => change({ url: e.target.value })} />
         </Field>
       )}
@@ -276,7 +290,7 @@ export function HooksPanel({ client, isConnected, changes, onNotify, onModuleOff
       <ConfirmDialog
         open={removing !== undefined}
         title="Remove Hook?"
-        message={!removing ? '' : `Permanently remove the hook "${removing.name}"?${removing.action === 'deny' ? ` The tools it refuses (${removing.toolPattern}) are then allowed again.` : ''}`}
+        message={!removing ? '' : `Permanently remove the hook "${removing.name}"?${refusesSomething(removing) ? ' What it refuses is not refused any more then.' : ''}`}
         confirmLabel="Remove Hook"
         danger
         onCancel={() => setRemoving(undefined)}

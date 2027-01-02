@@ -578,7 +578,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     description: 'Update session title, place in the list (pinned, archived), project, driver, model with its options, or worktree',
     inputSchema: z.object({
       sessionId: z.string().min(1),
-      title: z.string().optional(),
+      title: z.string().trim().min(1, 'A chat needs a title, which can\'t be empty').optional(),
       pinned: z.boolean().optional(),
       archived: z.boolean().optional(),
       /** Moves the chat to another project, whose folder it works in from then on. One at work moves when that is done, as `notice` says. */

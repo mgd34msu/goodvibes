@@ -32,6 +32,9 @@ import { isCardFieldControl, isSensitiveControl } from './snapshot.ts';
 
 const COLLECT_CONTROLS_CDP_SCRIPT = collectPageScript(1_000_000);
 
+// The scripts for pages run here. Of what every page has, only this one is missing.
+Object.assign(globalThis, { KeyboardEvent: Event });
+
 describe('mod-browser', () => {
   test('DefaultCardFieldGuard redacts PANs and standalone CVVs without corrupting prices', () => {
     const guard = new DefaultCardFieldGuard();

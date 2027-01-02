@@ -683,7 +683,9 @@ export async function handleDaemonManagementCommand(input: {
         return emitUsageError('Usage: goodvibes providers discover <providerId>', parsed.output, out, errOut);
       }
       const res = await client.call<{ models: string[] }>('providers.discoverModels', { providerId: parsed.subArgs[1] });
-      out(parsed.output === 'json' ? `${JSON.stringify(res, null, 2)}\n` : `${res.models.map(sanitizeDisplayText).join('\n')}\n`);
+      if (parsed.output === 'json') out(`${JSON.stringify(res, null, 2)}\n`);
+      else if (res.models.length > 0) out(`${res.models.map(sanitizeDisplayText).join('\n')}\n`);
+      else errOut(`"${sanitizeDisplayText(parsed.subArgs[1])}" lists no models.\n`);
       return 0;
     }
     if (sub !== undefined && sub !== 'list') {

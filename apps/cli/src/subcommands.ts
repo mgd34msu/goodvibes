@@ -676,6 +676,16 @@ export async function handleExtendedSubcommand(input: {
     if (isInWords) out(inWords(val));
     else printVal(val);
   };
+  /** What became of something that was named by its ID. `isDone` false: there is none of that ID, and the command fails. */
+  const showDone = (val: unknown, isDone: boolean | undefined, inWords: string): number => {
+    if (isDone !== false) {
+      show(val, () => inWords);
+      return 0;
+    }
+    if (!isInWords) printVal(val);
+    errOut(inWords);
+    return 1;
+  };
 
   if (command === 'setup') {
     const setupSub = subArgs[0]?.toLowerCase();
@@ -1237,11 +1247,8 @@ export async function handleExtendedSubcommand(input: {
       });
       if (!confirmed) return 2;
       const id = subArgs[1];
-      show(
-        await askModule<{ readonly deleted?: boolean }>(client, 'mod-memory', 'memory.delete', { id }),
-        ({ deleted }) => changedLine('memory', id, deleted, 'deleted'),
-      );
-      return 0;
+      const done = await askModule<{ readonly deleted?: boolean }>(client, 'mod-memory', 'memory.delete', { id });
+      return showDone(done, done.deleted, changedLine('memory', id, done.deleted, 'deleted'));
     }
     if (act === 'search') {
       if (!subArgs[1]) {
@@ -1301,11 +1308,8 @@ export async function handleExtendedSubcommand(input: {
       });
       if (!confirmed) return 2;
       const id = subArgs[1];
-      show(
-        await askModule<{ readonly deleted?: boolean }>(client, 'mod-knowledge', 'knowledge.deleteNode', { id }),
-        ({ deleted }) => changedLine('entry', id, deleted, 'deleted'),
-      );
-      return 0;
+      const done = await askModule<{ readonly deleted?: boolean }>(client, 'mod-knowledge', 'knowledge.deleteNode', { id });
+      return showDone(done, done.deleted, changedLine('entry', id, done.deleted, 'deleted'));
     }
     if (act !== 'search' && act !== 'list') {
       return emitUsageError(`Unknown knowledge subcommand "${act}". Usage: goodvibes knowledge [search <query>|save <title> <body>|delete <id>]`, output, out, errOut);
@@ -1385,11 +1389,8 @@ export async function handleExtendedSubcommand(input: {
       });
       if (!confirmed) return 2;
       const id = subArgs[1];
-      show(
-        await askModule<{ readonly removed?: boolean }>(client, 'mod-hooks', 'hooks.remove', { id }),
-        ({ removed }) => changedLine('hook', id, removed, 'removed'),
-      );
-      return 0;
+      const done = await askModule<{ readonly removed?: boolean }>(client, 'mod-hooks', 'hooks.remove', { id });
+      return showDone(done, done.removed, changedLine('hook', id, done.removed, 'removed'));
     }
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown hooks subcommand "${act}". Usage: goodvibes hooks [list|remove <id>]`, output, out, errOut);
@@ -1418,11 +1419,8 @@ export async function handleExtendedSubcommand(input: {
       });
       if (!confirmed) return 2;
       const id = subArgs[1];
-      show(
-        await askModule<{ readonly deleted?: boolean }>(client, 'mod-schedules', 'schedules.delete', { id }),
-        ({ deleted }) => changedLine('schedule', id, deleted, 'deleted'),
-      );
-      return 0;
+      const done = await askModule<{ readonly deleted?: boolean }>(client, 'mod-schedules', 'schedules.delete', { id });
+      return showDone(done, done.deleted, changedLine('schedule', id, done.deleted, 'deleted'));
     }
     if (act === 'toggle') {
       if (!subArgs[1] || (subArgs[2] !== 'on' && subArgs[2] !== 'off')) {
@@ -1430,11 +1428,8 @@ export async function handleExtendedSubcommand(input: {
       }
       const id = subArgs[1];
       const enabled = subArgs[2] === 'on';
-      show(
-        await askModule<{ readonly ok?: boolean }>(client, 'mod-schedules', 'schedules.toggle', { id, enabled }),
-        ({ ok }) => changedLine('schedule', id, ok, enabled ? 'switched on' : 'switched off'),
-      );
-      return 0;
+      const done = await askModule<{ readonly ok?: boolean }>(client, 'mod-schedules', 'schedules.toggle', { id, enabled });
+      return showDone(done, done.ok, changedLine('schedule', id, done.ok, enabled ? 'switched on' : 'switched off'));
     }
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown schedules subcommand "${act}". Usage: goodvibes schedules [list|delete <id>|toggle <id> <on|off>]`, output, out, errOut);
@@ -1526,11 +1521,8 @@ export async function handleExtendedSubcommand(input: {
     if (act === 'cancel') {
       const runId = subArgs[1];
       if (!runId) return emitUsageError('Usage: goodvibes workflows cancel <runId>', output, out, errOut);
-      show(
-        await askModule<{ readonly cancelled: boolean }>(client, 'mod-workflows', 'workflows.cancel', { runId }),
-        ({ cancelled }) => cancelledRunLine(runId, cancelled),
-      );
-      return 0;
+      const done = await askModule<{ readonly cancelled: boolean }>(client, 'mod-workflows', 'workflows.cancel', { runId });
+      return showDone(done, done.cancelled, cancelledRunLine(runId, done.cancelled));
     }
     if (act === 'delete') {
       const id = subArgs[1];
@@ -1548,11 +1540,8 @@ export async function handleExtendedSubcommand(input: {
         prompt: sanitizeDisplayText([`Delete the workflow "${id}"?`, ...aboutDeletingWorkflow(use)].join(' ')),
       });
       if (!confirmed) return 2;
-      show(
-        await askModule<{ readonly deleted?: boolean }>(client, 'mod-workflows', 'workflows.delete', { id }),
-        ({ deleted }) => changedLine('workflow', id, deleted, 'deleted'),
-      );
-      return 0;
+      const done = await askModule<{ readonly deleted?: boolean }>(client, 'mod-workflows', 'workflows.delete', { id });
+      return showDone(done, done.deleted, changedLine('workflow', id, done.deleted, 'deleted'));
     }
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown workflows subcommand "${act}". Usage: goodvibes workflows [list|run <workflowId> [--wait]|runs|approve <runId> <stepId> [<choice>]|reject <runId> <stepId>|cancel <runId>|delete <workflowId>]`, output, out, errOut);
@@ -1676,11 +1665,8 @@ export async function handleExtendedSubcommand(input: {
         return emitUsageError('Usage: goodvibes browser close <pageId>', output, out, errOut);
       }
       const pageId = subArgs[1];
-      show(
-        await askModule<{ readonly closed?: boolean }>(client, 'mod-browser', 'browser.close', { pageId }),
-        ({ closed }) => changedLine('page', pageId, closed, 'closed'),
-      );
-      return 0;
+      const done = await askModule<{ readonly closed?: boolean }>(client, 'mod-browser', 'browser.close', { pageId });
+      return showDone(done, done.closed, changedLine('page', pageId, done.closed, 'closed'));
     }
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown browser subcommand "${act}". Usage: goodvibes browser [list|open <url>|close <pageId>]`, output, out, errOut);

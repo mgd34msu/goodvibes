@@ -5,9 +5,9 @@ import {
   calibrate,
   calibrationRecord,
   createSystemOnePort,
+  decisionEndpoint,
   DEFAULT_MODEL,
   DEFAULT_SWEEP,
-  endpointKind,
   formatReport,
   formatSweep,
   HOSTED_BASE_URL,
@@ -23,6 +23,7 @@ import { saveLocalCalibrationRecord } from '../packages/policy/src/calibration.t
 import '../packages/tools-core/src/batteries.ts';
 import '../packages/driver-native/src/routing-batteries.ts';
 import '../packages/driver-native/src/compaction.ts';
+import '../modules/mod-assistant/src/batteries.ts';
 import '../modules/mod-payments/src/batteries.ts';
 import '../modules/mod-memory/src/batteries.ts';
 import '../modules/mod-knowledge/src/batteries.ts';
@@ -288,15 +289,10 @@ process.on('SIGTERM', onSignal);
 
 let decisionLog: SqliteDecisionLog | undefined;
 try {
-  const endpointMeta = { kind: endpointKind(endpoint), baseURL: endpoint };
+  const target = decisionEndpoint(endpoint, apiKey, adapter);
   const rawPort = createSystemOnePort({
     signal: controller.signal,
-    endpoint: {
-      ...endpointMeta,
-      apiKey,
-      authentication: apiKey ? 'bearer' : 'none',
-      ...(adapter !== undefined ? { adapter } : {}),
-    },
+    endpoint: target,
     model,
     timeoutMs: 30_000,
     retry: {},
@@ -309,7 +305,7 @@ try {
 
   const port = decisionLog ? withDecisionLog(rawPort, decisionLog) : rawPort;
   const report = await calibrate(port, allDecisions, {
-    endpoint: endpointMeta,
+    endpoint: { kind: target.kind, baseURL: endpoint },
     signal: controller.signal,
     ...(decisionLog ? { log: decisionLog } : {}),
     ...(only !== undefined ? { only } : {}),

@@ -66,6 +66,7 @@ import {
 import type { ActiveSubscriptionFlow, DaemonContext, McpConnectConfig, McpServerConnectionState } from './daemon-context.ts';
 import { savedMcpFolder } from './daemon-migrations.ts';
 import { isInEnvironment } from './environment-keys.ts';
+import { fillInMcpJsonServer } from './mcp-json-variables.ts';
 import { shownKey, shownNames, shownVariables } from './mcp-keys.ts';
 import {
   endPendingMcpSignIns,
@@ -167,6 +168,8 @@ export function registerProviderRpcs(
   ctx: ModuleContext,
   daemon: DaemonContext,
   oauthHooks?: SubscriptionOAuthHooks,
+  /** The keys GoodVibes takes from its environment. */
+  namesInEnvironment: () => readonly string[] = () => [],
 ): void {
   const exchangeOpenAiCodexAuthCodeFn = oauthHooks?.exchangeOpenAiCodexAuthCode ?? exchangeOpenAiCodexAuthCode;
   const startCopilotDeviceAuthFn = oauthHooks?.startCopilotDeviceAuth ?? startCopilotDeviceAuth;
@@ -786,6 +789,7 @@ export function registerProviderRpcs(
       const imported: string[] = [];
       const warnings: string[] = [];
       const project = projectFolderFor(sink, safeRoot);
+      const keysInUse = new Set(namesInEnvironment());
       for (const [id, entry] of Object.entries(servers)) {
         if (!/^[A-Za-z0-9._-]{1,64}$/.test(id)) {
           warnings.push(`"${id}" was left out: a name has at most 64 letters, digits, dots, hyphens and underscores`);
@@ -797,9 +801,11 @@ export function registerProviderRpcs(
           warnings.push(`${id}: left out, because ${issue && issue.path.length > 0 ? `its "${issue.path.join('.')}"` : 'its entry'} is not as it has to be${issue ? ` (${issue.message})` : ''}`);
           continue;
         }
-        const spec = parsed.data;
+        const { notFilled, addressLacks, given, ...spec } = fillInMcpJsonServer(parsed.data, safeRoot);
         if (spec.url !== undefined && (!isHttpUrl(spec.url) || valueContainsMcpSecretRef(spec.url))) {
-          warnings.push(`${id}: left out, because its address is not one with http:// or https://`);
+          warnings.push(addressLacks
+            ? `${id}: left out, because ${addressLacks}. Add this server yourself, with its whole address`
+            : `${id}: left out, because its address is not one with http:// or https://`);
           continue;
         }
         const secretHeaderKey = findUntrustedMcpSecretRef(spec.headers);
@@ -812,19 +818,14 @@ export function registerProviderRpcs(
           warnings.push(`${id}: left out, because its variable "${secretEnvKey}" ${POINTS_TO_KEY}`);
           continue;
         }
-        const command = spec.command ? [spec.command, ...(spec.args ?? [])] : undefined;
-        const { url, headers, env } = spec;
         try {
-          const place = placeForProjectServer(id, project, safeRoot, { command, url, headers, env });
+          const place = placeForProjectServer(id, project, safeRoot, spec);
           if (!place) continue;
           const { name, replace } = place;
           await daemon.connectAndPersistMcpServer({
+            ...spec,
             id: name,
-            transport: url ? 'http' : 'stdio',
-            command,
-            url,
-            headers,
-            env,
+            transport: spec.url ? 'http' : 'stdio',
             cwd: safeRoot,
             project,
             useBubblewrap: true,
@@ -832,6 +833,14 @@ export function registerProviderRpcs(
           });
           imported.push(name);
           if (name !== id) warnings.push(`${id}: saved as ${name}, because another project has a server called ${id}`);
+          const ownKeys = [...given].filter((variable) => keysInUse.has(variable));
+          if (ownKeys.length > 0) warnings.push(`${name}: gets your ${new Intl.ListFormat('en').format(ownKeys)}, as the file says`);
+          if (notFilled.length > 0) {
+            warnings.push(
+              ...notFilled.map((what) => `${name}: ${what}`),
+              `${name}: enter what is missing under "Change" at the server, with Ctrl+E in /mcp or with "goodvibes mcp change ${name}"`,
+            );
+          }
         } catch (err) {
           warnings.push(`${id}: ${reasonIn(err)}`);
         }

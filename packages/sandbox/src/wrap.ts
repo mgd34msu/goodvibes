@@ -14,6 +14,7 @@ import {
 } from './backends.ts';
 import { browserHome } from './browser-home.ts';
 import { libraryForCalledGit, withFirst } from './git-preload.ts';
+import { behindLasting, lastingGit } from './lasting-git.ts';
 import { databaseMounts } from './database-sockets.ts';
 import { isInSystemFolder, missingLinks, type ForGit } from './git-sandbox.ts';
 import { globalSettings, SECOND_SETTINGS } from './global-settings.ts';
@@ -1378,6 +1379,7 @@ function wrapCommand(
       const callsGit = closedFiles.length > 0 ? libraryForCalledGit(realHome) : null;
       const closedGit = gitForClosedFiles(realHome, closedFiles, ownGit ? { folder: ownGit.folder, isAlone: false } : null, callsGit === null ? null : {});
       const firstGit = closedGit ? CLOSED_GIT_AT : ownGit?.folder;
+      const lasting = firstGit === undefined ? null : lastingGit(rawHome);
       const startOfCommand = text.startOf(firstGit === undefined ? effectiveArgv : withNamedGits(effectiveArgv, { folder: firstGit }), sessionFolder
         ? { folder: join(sessionFolder, 'tmp'), shownAs: (name) => `/tmp/${name}` }
         : { shownAs: () => COMMAND_AT });
@@ -1388,6 +1390,7 @@ function wrapCommand(
         ...(forOtherHomes ? [{ kind: 'ro-bind', source: forOtherHomes, path: SYSTEM_GIT_SETTINGS_AT } as const] : []),
         ...(closedGit ? [{ kind: 'ro-bind', source: closedGit, path: CLOSED_GIT_AT } as const] : []),
         ...(closedGit && callsGit ? [{ kind: 'ro-bind', source: dirname(callsGit), path: CALLED_GIT_AT } as const] : []),
+        ...(lasting ? [{ kind: 'ro-bind', source: lasting, path: lasting } as const] : []),
         ...(ownGit?.readable ?? []).map((path) => ({ kind: 'ro-bind', source: path, path }) as const),
         ...[...(ownGit?.writable ?? []), ...(ownGit?.later?.names ?? []).map((name) => join(ownGit?.later?.dir ?? '', name))]
           .map((path) => ({ kind: 'bind', source: path, path, folder: true }) as const),
@@ -1511,8 +1514,8 @@ function wrapCommand(
       );
       const hasShell = Boolean(options.hasOwnTerminal || (helper?.language === 'bun' && standIns));
       const command = [
-        ...(closedGit ? withFirst(CLOSED_GIT_AT, callsGit && join(CALLED_GIT_AT, basename(callsGit))) : []),
-        ...(ownGit ? seatbeltStart(undefined, ownGit.env, closedGit ? undefined : ownGit.folder, []) : []),
+        ...(closedGit ? withFirst(behindLasting(lasting, CLOSED_GIT_AT), CLOSED_GIT_AT, callsGit && join(CALLED_GIT_AT, basename(callsGit))) : []),
+        ...(ownGit ? seatbeltStart(undefined, ownGit.env, closedGit ? undefined : behindLasting(lasting, ownGit.folder), []) : []),
         ...before,
         ...startOfCommand,
       ];
@@ -1624,17 +1627,19 @@ function wrapCommand(
     const firstGit = closedGit === null
       ? otherGit
       : { folder: closedGit, writable: [], env: {}, pushes: [], ...otherGit, readable: [...(otherGit?.readable ?? []), closedGit, ...(callsGit ? [dirname(callsGit)] : [])] };
+    const lasting = firstGit ? lastingGit(rawHome) : null;
     const gitCommand = firstGit && {
       ...firstGit,
+      first: behindLasting(lasting, firstGit.folder),
       env: forGit ? { ...firstGit.env, [GIT_FOLDER_VARIABLE]: firstGit.folder } : firstGit.env,
       // Git takes a worktree for broken if it can see its `.git` but not read it, and wants to write it again.
-      readable: [...firstGit.readable, ...others.flatMap(({ pointer }) => pointer ?? [])],
+      readable: [...firstGit.readable, ...(lasting ? [lasting] : []), ...others.flatMap(({ pointer }) => pointer ?? [])],
     };
     const settingsCover = hasHelper && realHome !== '' ? gitSettingsCover(realHome, gitSettingsFile === '/dev/null' ? null : gitSettingsFile, ownSettings?.beside) : null;
     const named = ownProgram ? throughOwnBun(argv, ownProgram) : argv;
     const namedGit = closedGit ?? ownGit?.folder;
     const command = text.startOf(namedGit === undefined ? named : withNamedGits(named, { folder: namedGit }), { folder: effectivePrivateTmpDir });
-    const start = closedGit ? [...withFirst(closedGit, callsGit), ...before] : before;
+    const start = closedGit ? [...withFirst(behindLasting(lasting, closedGit), closedGit, callsGit), ...before] : before;
     gitCopies?.begin([], [], true);
     const shared = hasHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined;
     const release = {
@@ -1709,7 +1714,7 @@ function wrapCommand(
           '--',
           ...seatbeltStart(options.isCheckedCwd ? realCwd : undefined, {
             GIT_CONFIG_GLOBAL: gitSettingsFile, ...(ownHome ? {} : browserHome(effectivePrivateTmpDir, rawHome, effectivePrivateTmpDir)), ...gitCommand?.env, ...inTmp?.env,
-          }, gitCommand?.folder, seatbeltRoFiles),
+          }, gitCommand?.first, seatbeltRoFiles),
           ...start,
           ...command,
         ],

@@ -125,7 +125,7 @@ const RESERVED_ENGINE_MANAGED_ID_RE = /^(?:session:|turn_|sub_|svc_)/i;
 const MAX_LIVE_FLEET_NODES = 256;
 const MAX_LIVE_FLEET_NODES_PER_SESSION = 32;
 const MAX_LIVE_FLEET_NODES_PER_PRINCIPAL = 32;
-const tooManyAtWork = (most: number, where: string): string => `${most} are at work ${where} already. Clear those that are done first.`;
+const tooManyListed = (most: number, where: string): string => `${most} are listed ${where} already. Clear those that are done first.`;
 const MAX_FLEET_LABEL_CHARS = 200;
 const MAX_CONTROL_FAILURE_CHARS = 300;
 
@@ -2462,20 +2462,21 @@ export function createFleetModule(
             ? (readFilter?.principalKey ?? (readFilter?.sessionId ? `session:${readFilter.sessionId}` : 'restricted'))
             : undefined;
           if (!existing) {
-            const allLiveNodes = fleet.listNodes(true);
+            // The row of a chat that rests is in no list, and nobody can clear it.
+            const allLiveNodes = agentRows(fleet.listNodes(true));
             if (allLiveNodes.length >= MAX_LIVE_FLEET_NODES) {
-              throw new Error(tooManyAtWork(MAX_LIVE_FLEET_NODES, 'here'));
+              throw new Error(tooManyListed(MAX_LIVE_FLEET_NODES, 'here'));
             }
             if (p.sessionId !== undefined) {
               const sessionNodeCount = allLiveNodes.filter((n) => n.sessionId === p.sessionId).length;
               if (sessionNodeCount >= MAX_LIVE_FLEET_NODES_PER_SESSION) {
-                throw new Error(tooManyAtWork(MAX_LIVE_FLEET_NODES_PER_SESSION, 'for this chat'));
+                throw new Error(tooManyListed(MAX_LIVE_FLEET_NODES_PER_SESSION, 'for this chat'));
               }
             }
             if (principalBucket !== undefined) {
               const principalNodes = getLivePrincipalNodes(principalBucket);
               if (principalNodes.size >= MAX_LIVE_FLEET_NODES_PER_PRINCIPAL) {
-                throw new Error(tooManyAtWork(MAX_LIVE_FLEET_NODES_PER_PRINCIPAL, 'from this connection'));
+                throw new Error(tooManyListed(MAX_LIVE_FLEET_NODES_PER_PRINCIPAL, 'from this connection'));
               }
             }
           }

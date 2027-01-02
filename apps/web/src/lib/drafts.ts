@@ -222,7 +222,7 @@ function change(key: string, next: (now: Draft) => Draft): void {
 /** What was sent off stands in the box again, before what was typed since. */
 const takeBack = (draft: Draft): Draft => ({ ...draft, text: allText(draft), files: allFiles(draft), sending: [], onTheWay: undefined });
 
-/** What was written before there was a session goes on in the one that is there now. */
+/** What was written before there was a session goes on in the one that is there now. Another window may have put the same there already. */
 function moveDraft(from: string, to: string, service: string | undefined): void {
   const draft = draftOf(from);
   if (draft.text === '' && draft.files.length === 0 && draft.sending.length === 0) return;
@@ -230,20 +230,28 @@ function moveDraft(from: string, to: string, service: string | undefined): void 
   change(from, () => NOTHING);
   change(to, (now) => ({
     ...now,
-    text: joined([now.text, draft.text]),
-    files: [...now.files, ...draft.files],
+    text: now.text === draft.text ? now.text : joined([now.text, draft.text]),
+    files: [...now.files, ...draft.files.filter(({ id }) => !now.files.some((file) => file.id === id))],
     sending: [...now.sending, ...draft.sending],
     onTheWay: now.onTheWay ?? draft.onTheWay,
     failure: draft.failure ?? now.failure,
   }));
 }
 
+/** The session whose box is open, or was when its page was left for another one. */
+let openSession: string | undefined;
 let goneSession: string | undefined;
-/** The service has refused a message because its session is deleted. Nobody can open that any more, so the message goes on to the box that is open. */
+/**
+ * The session is deleted: the service has said so, or has refused a message for that reason. Nobody can open it any more, so
+ * what is in its box goes on to the box that is open.
+ */
 export function leaveGone(sessionId: string): void {
   goneSession = sessionId;
   for (const listener of listeners) listener();
 }
+/** Not before it is known what becomes of a message that is on its way there, which stands before the rest. */
+const goneToLeave = (): string | undefined =>
+  (goneSession !== undefined && (drafts.get(goneSession)?.sending.length ?? 0) > 0 ? undefined : goneSession);
 
 /**
  * A message that was sent from another place than the message box, and that the service refused. It stands in the box, so
@@ -417,7 +425,7 @@ hearWindows(EDITED_PREFIX, (name, done) => {
   if (one?.text === text) change(key, (now) => ({ ...now, edited: others }));
 });
 
-alsoForget((sessionId) => {
+alsoForget((sessionId, wasOpen) => {
   if (sessionId === undefined) {
     loads.clear();
     unanswered.clear();
@@ -425,8 +433,11 @@ alsoForget((sessionId) => {
   } else {
     loads.delete(sessionId);
     unanswered.set(sessionId, undefined);
-    // What is on its way comes back when it is refused
-    put(sessionId, { ...NOTHING, sending: drafts.get(sessionId)?.sending ?? [] });
+    const { text, files, sending } = drafts.get(sessionId) ?? NOTHING;
+    const isOpen = wasOpen || sessionId === openSession;
+    // What is on its way comes back when it is refused, and what is just being written is no less wanted than before
+    put(sessionId, { ...NOTHING, sending, ...(isOpen ? { text, files } : {}) });
+    if (isOpen) leaveGone(sessionId);
   }
 });
 
@@ -503,7 +514,8 @@ export function useDraft(sessionId: string | undefined, hostId: string, client: 
     if (client && draftOf(key).sending.some((one) => one.client !== client)) change(key, takeBack);
   }, [key, client]);
 
-  const gone = useSyncExternalStore(subscribe, () => goneSession, () => undefined);
+  useLayoutEffect(() => { openSession = sessionId; }, [sessionId]);
+  const gone = useSyncExternalStore(subscribe, goneToLeave, () => undefined);
   useLayoutEffect(() => {
     if (gone === undefined || gone === key) return;
     goneSession = undefined;

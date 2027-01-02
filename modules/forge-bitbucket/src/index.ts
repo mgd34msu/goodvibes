@@ -384,7 +384,7 @@ export function createBitbucketForgeModule(
     manifest: {
       id: 'forge-bitbucket',
       name: 'Bitbucket Forge',
-      version: '4.7.1',
+      version: '4.7.2',
       kind: 'forge',
       description: 'Pull requests, checks and issues at bitbucket.org or on a Bitbucket Data Center',
       capabilities: [

@@ -1157,7 +1157,7 @@ export function createTriggersModule(
     manifest: {
       id: 'mod-triggers',
       name: 'Event Triggers',
-      version: '4.7.1',
+      version: '4.7.2',
       kind: 'tool-pack',
       description: 'Event-driven trigger rules with jsonpath/regex/jq extractors and owner-confirmed action grants',
       capabilities: [

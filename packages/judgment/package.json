@@ -1,6 +1,6 @@
 {
   "name": "@goodvibes/judgment",
-  "version": "4.7.1",
+  "version": "4.7.2",
   "description": "How GoodVibes asks a decision model: judgment port, typed readings, batteries, decision log and calibration.",
   "keywords": [
     "goodvibes",

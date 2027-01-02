@@ -3991,7 +3991,7 @@ export function createChannelsModule(
     manifest: {
       id: 'mod-channels',
       name: 'Messaging Channels',
-      version: '4.7.1',
+      version: '4.7.2',
       kind: 'channel',
       description: 'Chats with GoodVibes over Telegram, Slack, Discord, WhatsApp, ntfy and Home Assistant, and messages from it to Matrix, Teams, Mattermost, IRC and webhooks',
       capabilities: [

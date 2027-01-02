@@ -1345,7 +1345,7 @@ export async function registerCoreAndBuiltinModules(deps: {
     manifest: {
       id: 'core',
       name: 'Chats and Projects',
-      version: '4.7.1',
+      version: '4.7.2',
       kind: 'core',
       description: 'Your projects and chats, the programs and models that work in them, approvals and settings',
       capabilities: ['sessions', 'turns', 'queues', 'approvals', 'drivers', 'modules'],

@@ -10,7 +10,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-memory': {
     id: 'mod-memory',
     name: 'Memory',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'What the agent remembers about you and your projects from one chat to the next',
     capabilities: [
@@ -22,7 +22,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-knowledge': {
     id: 'mod-knowledge',
     name: 'Knowledge',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Linked notes with their earlier versions, which the agent searches and adds to',
     capabilities: [
@@ -35,7 +35,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-schedules': {
     id: 'mod-schedules',
     name: 'Schedules',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Work that starts by itself: once at a time, on days of the week, every so often, or by a cron line',
     capabilities: ['schedules.create', 'schedules.list', 'schedules.toggle', 'schedules.delete', 'schedules.runs'],
@@ -43,7 +43,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-watchers': {
     id: 'mod-watchers',
     name: 'File Watchers',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Does something when files or folders you name change, or files whose names fit a pattern',
     capabilities: ['watchers.register', 'watchers.list', 'watchers.notWatched', 'watchers.poll', 'watchers.pause', 'watchers.resume', 'watchers.remove'],
@@ -51,7 +51,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-triggers': {
     id: 'mod-triggers',
     name: 'Event Triggers',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Rules that start work when something happens, in GoodVibes or at a service that calls it',
     capabilities: [
@@ -63,7 +63,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-ci-watch': {
     id: 'mod-ci-watch',
     name: 'CI Watch',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Follows the checks of your branches and pull requests on GitHub, GitLab and Forgejo, and has the agent repair what fails',
     capabilities: [
@@ -74,7 +74,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-workflows': {
     id: 'mod-workflows',
     name: 'Workflows',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Work in several steps, one after another or at the same time, that goes on after a restart',
     capabilities: [
@@ -86,7 +86,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-browser': {
     id: 'mod-browser',
     name: 'Browser',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'A browser the agent works in: it opens pages, reads them, fills in forms and presses buttons',
     capabilities: [
@@ -100,7 +100,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-skills': {
     id: 'mod-skills',
     name: 'Skills',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Instructions for certain kinds of work (SKILL.md), which the agent finds in your folders and reads when it needs them',
     capabilities: [
@@ -113,7 +113,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-templates': {
     id: 'mod-templates',
     name: 'Prompt Templates',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Messages you send often, with blanks to fill in, for all projects or one',
     capabilities: ['templates.save', 'templates.list', 'templates.render', 'templates.delete'],
@@ -121,7 +121,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-hooks': {
     id: 'mod-hooks',
     name: 'Hooks',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Commands of yours that run before or after what the agent does, and can stop it',
     capabilities: ['hooks.register', 'hooks.list', 'hooks.update', 'hooks.remove', 'hooks.traces'],
@@ -129,7 +129,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-email': {
     id: 'mod-email',
     name: 'Email',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'channel',
     description: 'Reads and sends the email of your accounts at Gmail, Outlook and other providers (IMAP and SMTP)',
     capabilities: [
@@ -142,7 +142,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-calendar': {
     id: 'mod-calendar',
     name: 'Calendar',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Your own events and those of your Google, Outlook and CalDAV calendars and calendar feeds',
     capabilities: [
@@ -156,7 +156,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-voice': {
     id: 'mod-voice',
     name: 'Voice',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Speaking instead of typing, answers read aloud, and calls, with a speech service or a program on this computer',
     capabilities: [
@@ -172,7 +172,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-payments': {
     id: 'mod-payments',
     name: 'Payments',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Payment cards with their CVV, stored encrypted, and purchases by the agent in the browser within the limit you set per card',
     capabilities: [
@@ -189,7 +189,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-homeassistant': {
     id: 'mod-homeassistant',
     name: 'Home Assistant',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Your devices in Home Assistant: how they stand, and switching them',
     capabilities: ['ha.configure', 'ha.states', 'ha.rooms', 'ha.getState', 'ha.listServices', 'ha.callService', 'ha.fireEvent'],
@@ -197,7 +197,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-bookmarks': {
     id: 'mod-bookmarks',
     name: 'Bookmarks',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Web links you keep, with notes and tags; the agent sees them without sign-in data',
     capabilities: ['bookmarks.save', 'bookmarks.update', 'bookmarks.list', 'bookmarks.search', 'bookmarks.delete'],
@@ -205,7 +205,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-assistant': {
     id: 'mod-assistant',
     name: 'Assistant',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'One lasting chat with an agent that also works between your messages: it looks at new mail, your calendar, dates, checks and schedules, keeps a list, writes a daily briefing and hands work to other agents',
     capabilities: [
@@ -217,7 +217,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-checkins': {
     id: 'mod-checkins',
     name: 'Check-Ins',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'How your day was: a note, your mood and your energy',
     capabilities: ['checkins.record', 'checkins.list', 'checkins.delete'],
@@ -225,7 +225,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-occasions': {
     id: 'mod-occasions',
     name: 'Dates and Occasions',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Birthdays, anniversaries and other yearly dates, brought up some days before, with gifts and plans',
     capabilities: [
@@ -238,7 +238,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-channels': {
     id: 'mod-channels',
     name: 'Channels',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'channel',
     description: 'Chats with GoodVibes over Telegram, Slack, Discord, WhatsApp, ntfy and Home Assistant, and messages from it to Matrix, Teams, Mattermost, IRC and webhooks',
     capabilities: [
@@ -253,7 +253,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-owner-profile': {
     id: 'mod-owner-profile',
     name: 'Your Profile',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Who you are and what you like, for the agent to go by; what you export can leave it out',
     capabilities: [
@@ -264,7 +264,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-tailscale': {
     id: 'mod-tailscale',
     name: 'Tailscale',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'The machines in your Tailscale network, and GoodVibes at an address of its own there',
     capabilities: ['tailscale.status', 'tailscale.peers', 'tailscale.serveList', 'tailscale.serveEnable', 'tailscale.serveDisable'],
@@ -272,7 +272,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-cloudflare': {
     id: 'mod-cloudflare',
     name: 'Cloudflare',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'GoodVibes at a name of yours, through a Cloudflare tunnel, with a sign-in in front of it',
     capabilities: [
@@ -291,7 +291,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-ssh': {
     id: 'mod-ssh',
     name: 'SSH Hosts',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Commands on your other computers over SSH',
     capabilities: ['ssh.hosts.upsert', 'ssh.hosts.list', 'ssh.hosts.delete', 'ssh.hosts.check', 'ssh.hosts.trust', 'ssh.hosts.forgetKey', 'ssh.exec', 'ssh.runs', 'ssh.output', 'ssh.stop', 'ssh.forget'],
@@ -299,7 +299,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-peer-links': {
     id: 'mod-peer-links',
     name: 'Linked Computers',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Chats handed over to GoodVibes on another computer, each link with an upper permission level',
     capabilities: ['peers.createLink', 'peers.listLinks', 'peers.verifyToken', 'peers.rpc', 'peers.revokeLink', 'peers.setOutboundToken'],
@@ -307,7 +307,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-cluster': {
     id: 'mod-cluster',
     name: 'Group of Machines',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Machines that share your schedules, chat channels and never-run rules, and take work from each other',
     capabilities: [
@@ -323,7 +323,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-remote-access': {
     id: 'mod-remote-access',
     name: 'Remote Access',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'GoodVibes on your phone and other devices: pairing, an encrypted relay, passkeys and notifications',
     capabilities: [
@@ -341,7 +341,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'forge-gitlab': {
     id: 'forge-gitlab',
     name: 'GitLab',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'forge',
     description: 'Merge requests, their checks, and issues at GitLab',
     capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.mainBranch.get', 'gitlab.checks.get', 'gitlab.issues.list', 'gitlab.issues.create'],
@@ -349,7 +349,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'forge-forgejo': {
     id: 'forge-forgejo',
     name: 'Forgejo and Gitea',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'forge',
     description: 'Pull requests, their checks, and issues at Forgejo and Gitea',
     capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.mainBranch.get', 'forgejo.checks.get', 'forgejo.issues.list', 'forgejo.issues.create'],
@@ -357,7 +357,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'forge-bitbucket': {
     id: 'forge-bitbucket',
     name: 'Bitbucket',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'forge',
     description: 'Pull requests and their checks at Bitbucket, in the cloud or on a server of your own',
     capabilities: ['bitbucket.prs.list', 'bitbucket.prs.create', 'bitbucket.mainBranch.get', 'bitbucket.checks.get', 'bitbucket.issues.list', 'bitbucket.configure'],
@@ -365,7 +365,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'forge-azure-devops': {
     id: 'forge-azure-devops',
     name: 'Azure DevOps',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'forge',
     description: 'Pull requests and work items at Azure DevOps',
     capabilities: ['azdo.prs.list', 'azdo.prs.create', 'azdo.mainBranch.get', 'azdo.workItems.list', 'azdo.workItems.create', 'azdo.workItemTypes.list', 'azdo.configure'],
@@ -373,7 +373,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'tracker-linear': {
     id: 'tracker-linear',
     name: 'Linear',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Your issues in Linear: finding, adding and changing them',
     capabilities: ['linear.teams.list', 'linear.issues.list', 'linear.issues.get', 'linear.issues.create', 'linear.issues.update'],
@@ -381,7 +381,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'tracker-jira': {
     id: 'tracker-jira',
     name: 'Jira',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Your issues in Jira: finding, adding and changing them',
     capabilities: ['jira.issues.search', 'jira.issues.get', 'jira.issueTypes.list', 'jira.issueFields.list', 'jira.issues.create', 'jira.issues.transition'],
@@ -389,7 +389,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'secrets-1password': {
     id: 'secrets-1password',
     name: '1Password',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Keys and passwords taken from 1Password by their address (op://…), through its command line program',
     capabilities: ['onepassword.listItems', 'onepassword.verifyRef'],
@@ -397,7 +397,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-contracts': {
     id: 'mod-contracts',
     name: 'Work Contracts',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Goals with the conditions under which they count as reached, and several attempts to choose from. A decision model checks the conditions when an attempt ends; without one, you do',
     capabilities: [
@@ -411,7 +411,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-power': {
     id: 'mod-power',
     name: 'Keep Awake',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'Keeps this computer from going to sleep while GoodVibes works',
     capabilities: [
@@ -422,7 +422,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
   'mod-observe': {
     id: 'mod-observe',
     name: 'Measurements',
-    version: '4.7.1',
+    version: '4.7.2',
     kind: 'tool-pack',
     description: 'What GoodVibes used and did, how well the decision model does, and sending it to a service of yours (OTLP)',
     capabilities: [

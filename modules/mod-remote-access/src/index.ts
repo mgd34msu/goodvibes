@@ -1334,7 +1334,7 @@ export function createRemoteAccessModule(
     manifest: {
       id: 'mod-remote-access',
       name: 'Remote Access, E2EE Relay & WebAuthn Step-Up',
-      version: '4.7.1',
+      version: '4.7.2',
       kind: 'tool-pack',
       description: 'Zero-knowledge E2EE relay, Noise-NK secure channel, WebAuthn passkey step-up, device pairing, and RFC 8291 Web Push',
       capabilities: [

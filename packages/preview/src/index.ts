@@ -522,7 +522,7 @@ export function createPreviewModule(registry: PreviewRegistry, { open, openPlace
     manifest: {
       id: 'preview',
       name: 'Preview',
-      version: '4.7.1',
+      version: '4.7.2',
       kind: 'core',
       description: 'The web pages your projects serve on this computer, shown beside the chat',
       capabilities: ['preview.list', 'preview.open', 'preview.place', 'preview.here', 'preview.scan', 'preview.register', 'preview.remove'],

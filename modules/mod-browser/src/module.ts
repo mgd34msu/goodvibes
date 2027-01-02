@@ -106,7 +106,7 @@ export function createBrowserModule(
     manifest: {
       id: 'mod-browser',
       name: 'Browser Automation',
-      version: '4.7.1',
+      version: '4.7.2',
       kind: 'tool-pack',
       description: 'Managed Chromium, CDP/ref DOM control engine, CardFieldGuard secret containment, and browser history readers',
       capabilities: [

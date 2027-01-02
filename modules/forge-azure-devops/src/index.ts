@@ -483,7 +483,7 @@ export function createAzureDevOpsForgeModule(
     manifest: {
       id: 'forge-azure-devops',
       name: 'Azure DevOps Forge',
-      version: '4.7.1',
+      version: '4.7.2',
       kind: 'forge',
       description: 'Azure DevOps pull requests and work items via REST API 7.1',
       capabilities: [

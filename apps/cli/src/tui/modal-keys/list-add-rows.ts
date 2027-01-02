@@ -1,5 +1,5 @@
 /** What the last row of a list in the terminal app makes: what is asked for it first, and the call behind it. */
-import { parseContractCriteria, StoppedWaitingError } from '@goodvibes/client-runtime';
+import { describeKept, parseContractCriteria, StoppedWaitingError, type KeptAnswer } from '@goodvibes/client-runtime';
 import { isBranchName, toBranchName, type CheckpointRecord } from '@goodvibes/contracts';
 import type { ResourceInspectorModalKind } from '../../commands.ts';
 import { describeChangesError } from '../git-changes.ts';
@@ -144,7 +144,7 @@ const NEW_ENTRIES: Partial<Record<ResourceInspectorModalKind, NewEntry>> = {
   checkpoints: {
     row: 'Keep a checkpoint now',
     title: 'New checkpoint',
-    about: 'Keeps the files of the project as they are now, so that you can put them back later.',
+    about: 'Keeps the files of this chat as they are now, so that you can put them back later. It stays as long as the chat.',
     parts: [],
     make: 'Keep it',
     making: 'Keeping it…',
@@ -152,8 +152,8 @@ const NEW_ENTRIES: Partial<Record<ResourceInspectorModalKind, NewEntry>> = {
     async run(tui) {
       const sessionId = tui.activeSessionId;
       const kept = tui.client.getState().checkpointsBySession[sessionId] ?? [];
-      const { id } = await tui.client.call<CheckpointRecord>('git.checkpoint.create', { cwd: sessionFolder(tui), sessionId, turnNumber: kept.length + 1 }).catch(inPlainWords);
-      return { id, said: 'The checkpoint is kept' };
+      const made = await tui.client.call<CheckpointRecord & KeptAnswer>('git.checkpoint.create', { cwd: sessionFolder(tui), sessionId, turnNumber: kept.length + 1 }).catch(inPlainWords);
+      return { id: made.id, said: ['The checkpoint is kept', describeKept(made)].filter(Boolean).join('. ') };
     },
   },
 };

@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  describeKept,
   describeWayBack,
   elsewhereLine,
   fleetNodeStatus,
@@ -24,6 +25,7 @@ import {
   stateWords,
   type ClientRuntimeState,
   type GoodVibesClient,
+  type KeptAnswer,
   type ProgramRpcCall,
   type RestoreAnswer,
 } from '@goodvibes/client-runtime';
@@ -1142,13 +1144,13 @@ export function InspectorPanels(props: {
                     savingCheckpointRef.current = true;
                     setSavingCheckpoint(true);
                     try {
-                      await reqClient.call('git.checkpoint.create', {
+                      const kept = await reqClient.call<KeptAnswer>('git.checkpoint.create', {
                         cwd: activeCwd,
                         sessionId: activeSessionId,
                         turnNumber: checkpoints.length + 1,
                       });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      onNotify('Checkpoint saved', 'success');
+                      onNotify(['Checkpoint saved', describeKept(kept)].filter(Boolean).join('. '), 'success');
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       notifyRpcErr(err);

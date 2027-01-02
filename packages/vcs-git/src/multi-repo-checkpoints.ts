@@ -7,6 +7,7 @@ import {
   createSafetyCheckpoint,
   describeFailedRestore,
   execHardenedGit,
+  isAtOrIn,
   listWorktrees,
   removeManagedWorktree,
   restoreHiddenCheckpoint,
@@ -33,6 +34,8 @@ export interface CreateMultiRepoCheckpointGroupInput extends VcsContainmentOptio
   /** Set when the reply of that turn goes on in this message, and doesn't begin. */
   readonly messageId?: string | undefined;
   readonly label?: string | undefined;
+  /** The user has asked for it, so it stays as long as the chat. */
+  readonly keptByHand?: boolean | undefined;
   readonly groupId?: string | undefined;
   readonly repos: readonly MultiRepoCheckpointTarget[];
   /** Hears of a folder that no checkpoint can be made of. The others get theirs. Without it, that is an error. */
@@ -188,6 +191,7 @@ export async function createMultiRepoCheckpointGroup(
         ...(input.turnId ? { turnId: input.turnId } : {}),
         ...(input.messageId ? { messageId: input.messageId } : {}),
         ...(input.label ? { label: input.label } : {}),
+        ...(input.keptByHand ? { keptByHand: true } : {}),
         ...containment,
       });
       checkpoints.push({
@@ -203,6 +207,45 @@ export async function createMultiRepoCheckpointGroup(
   }
 
   return { groupId, checkpoints };
+}
+
+/** A folder of a chat that a checkpoint doesn't hold, with why. */
+export interface FolderNotHeld {
+  readonly folder: string;
+  readonly why: string;
+}
+
+/** The folders a chat works in and may change. */
+export interface FoldersOfChat {
+  readonly inGit: readonly MultiRepoCheckpointTarget[];
+  readonly others: readonly FolderNotHeld[];
+}
+
+/**
+ * Makes the checkpoint that the user has asked for, of all folders of the chat together. Where the chat has none in Git,
+ * it is of `cwd` alone. `asked` is the one of the folder that `cwd` lies in.
+ */
+export async function keepCheckpoint(
+  { cwd, folders, ...input }: Omit<CreateMultiRepoCheckpointGroupInput, 'repos' | 'onFailed' | 'keptByHand'> & { readonly cwd: string; readonly folders?: FoldersOfChat | undefined },
+): Promise<{ readonly asked: CheckpointRecord; readonly checkpoints: readonly CheckpointRecord[]; readonly notHeld: readonly FolderNotHeld[] }> {
+  const notHeld = [...folders?.others ?? []];
+  const failures: unknown[] = [];
+  const { checkpoints: made } = await createMultiRepoCheckpointGroup({
+    ...input,
+    keptByHand: true,
+    repos: folders?.inGit.length ? folders.inGit : [{ cwd }],
+    onFailed: (folder, error) => {
+      failures.push(error);
+      notHeld.push({ folder, why: (error instanceof Error ? error.message : String(error)).trim() });
+    },
+  });
+  // One alone is no group.
+  const checkpoints = made.length === 1 ? made.map(({ groupId: _group, ...checkpoint }) => checkpoint) : made;
+  const [first] = checkpoints;
+  if (!first) throw failures[0];
+  const here = assertSafeWorkspaceDir(cwd, 'git working directory');
+  const asked = checkpoints.find(({ repoPath = '' }) => isAtOrIn(here, [repoPath]) || isAtOrIn(repoPath, [here])) ?? first;
+  return { asked, checkpoints, notHeld };
 }
 
 /**

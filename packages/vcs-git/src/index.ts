@@ -32,7 +32,7 @@ import {
 } from './hardening.ts';
 import { compareReadable, countLines, readDiffWithin, type LineCount } from './comparisons.ts';
 import { foldersOf } from './checkpoint-notes.ts';
-import { createHiddenCheckpoint, isAtOrIn } from './checkpoints.ts';
+import { isAtOrIn } from './checkpoints.ts';
 import { closedNamesIn, isGitContained, missingClosedNamesIn, runGit, type GitExecResult } from './git-runner.ts';
 import {
   copyIndex, findNameBytes, folderOf, isDamagedName, isDotGitSegmentAlias, joinNames, listAllGit, listChangedFiles, listGit, listNameBytes, look,
@@ -45,6 +45,7 @@ import {
 } from './hunk-patch.ts';
 import { inTurn } from './index-lock-queue.ts';
 import { createFolderLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
+import { keepCheckpoint, type FoldersOfChat } from './multi-repo-checkpoints.ts';
 import { failedCommit, failedGit } from './commit-failure-reason.ts';
 import { restoreHiddenCheckpoint } from './restore.ts';
 import { UserCommits, type UserCommitOptions } from './commits.ts';
@@ -2182,6 +2183,8 @@ export function createVcsGitModule(options?: {
   readonly forgeAddresses?: (() => ForgeAddresses) | undefined;
   /** The number of the next checkpoint of a chat. An app can only count those that are still there. */
   readonly nextCheckpointNumber?: ((sessionId: string) => number) | undefined;
+  /** The folders that go into a checkpoint of a chat. Without it, a checkpoint is of the folder in the call alone. */
+  readonly foldersOfChat?: ((sessionId: string) => FoldersOfChat | undefined) | undefined;
   readonly onWorktreeRemoved?: (() => void) | undefined;
 } & UserCommitOptions & VcsContainmentOptions): GoodVibesModule {
   const containment = pickContainment(options);
@@ -2325,14 +2328,18 @@ export function createVcsGitModule(options?: {
       ctx.registerRpc({
         method: 'git.checkpoint.create',
         riskClass: 'write',
-        description: 'Create a hidden-ref checkpoint without polluting branch history',
+        description: 'Keep a hidden-ref checkpoint of all folders of a chat until the chat is deleted, without polluting branch history',
         inputSchema: z.object({ cwd: z.string().min(1), sessionId: z.string().min(1), turnNumber: z.number().int().nonnegative(), label: z.string().optional() }),
         handler: async (input) => {
           const turnNumber = options?.nextCheckpointNumber?.(input.sessionId) ?? input.turnNumber;
-          const cp = await createHiddenCheckpoint({ ...containment, ...input, turnNumber });
-          // Single canonical `checkpoint.created` commit via module context (`EventSink`).
-          ctx.publishEvent({ type: 'checkpoint.created', checkpoint: cp }, input.sessionId);
-          return cp;
+          const { asked, checkpoints, notHeld } = await keepCheckpoint({ ...containment, ...input, turnNumber, folders: options?.foldersOfChat?.(input.sessionId) });
+          // Single canonical `checkpoint.created` commits via module context (`EventSink`).
+          for (const checkpoint of checkpoints) ctx.publishEvent({ type: 'checkpoint.created', checkpoint }, input.sessionId);
+          return {
+            ...asked,
+            ...(checkpoints.length > 1 ? { folders: checkpoints.flatMap(({ repoPath }) => repoPath ?? []) } : {}),
+            ...(notHeld.length > 0 ? { notHeld } : {}),
+          };
         },
       });
       ctx.registerRpc({

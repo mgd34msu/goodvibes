@@ -33,6 +33,22 @@ export function describeWayBack(label: string, res: RestoreAnswer): string {
 const named = (paths: readonly string[]): string =>
   `${paths.slice(0, 5).join(', ')}${paths.length > 5 ? ` and ${paths.length - 5} more` : ''}`;
 
+/** What is answered when the user keeps a checkpoint, beside the checkpoint of the folder that was asked for. */
+export interface KeptAnswer {
+  /** All folders it holds, when there are several. */
+  readonly folders?: readonly string[] | undefined;
+  /** The folders of the chat that it doesn't hold. A device with limited rights isn't told why. */
+  readonly notHeld?: readonly { readonly folder: string; readonly why?: string | undefined }[] | undefined;
+}
+
+/** Says what a checkpoint that was kept holds, in sentences without the last period. Empty for the one folder of the chat. */
+export function describeKept({ folders = [], notHeld = [] }: KeptAnswer): string {
+  return [
+    ...(folders.length > 0 ? [`It holds the files in ${named(folders)}`] : []),
+    ...(notHeld.length > 0 ? [`Not in it: ${named(notHeld.map(({ folder, why }) => `${folder}${why ? ` (${why.replace(/\.$/, '')})` : ''}`))}`] : []),
+  ].join('. ');
+}
+
 /** Says what a rewind left alone, and why. Empty for nothing. */
 export function describeLeftAlone({ leftAlone = [], notRemoved = [], unreadable = [], gone = [], onlyFiles }: RestoreAnswer = {}): string {
   return [

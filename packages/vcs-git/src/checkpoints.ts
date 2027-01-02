@@ -298,6 +298,8 @@ interface CheckpointInput extends FilesInput {
   /** Set when the reply of that turn goes on in this message, and doesn't begin. */
   readonly messageId?: string | undefined;
   readonly label?: string | undefined;
+  /** The user has asked for it, so it stays as long as the chat. */
+  readonly keptByHand?: boolean | undefined;
 }
 
 /** What Git has stored of the files of a worktree, and what it has not. All names begin at the top of the repository. */
@@ -584,6 +586,8 @@ export interface PruneHiddenCheckpointsOptions extends VcsContainmentOptions {
   readonly nowMs?: number | undefined;
   /** When these were made, as far as that is known, the newest first. Git only tells the second. */
   readonly whenMade?: ((refNames: readonly string[]) => readonly { readonly refName: string; readonly createdAt: number }[]) | undefined;
+  /** Which of these chats were deleted. Theirs go, whatever their age. */
+  readonly deletedChats?: ((sessionIds: readonly string[]) => readonly string[]) | undefined;
 }
 
 export interface PruneHiddenCheckpointsResult {
@@ -599,16 +603,25 @@ const DEFAULT_CHECKPOINT_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 const CHECKPOINT_REFS = 'refs/goodvibes/checkpoints';
 /** What the names of those begin with that were made in the middle of a reply. */
 const WITHIN_REPLY = 'cpr_';
+/** And those of the ones that the user has kept. */
+const BY_HAND = 'cph_';
 
-/** The name tells whether it was made when a turn began or in the middle of its reply, since that is how they are counted. */
-export const newCheckpointId = ({ messageId }: Pick<CheckpointRecord, 'messageId'>): string => (
-  `${messageId === undefined ? 'cp_' : WITHIN_REPLY}${randomUUID().slice(0, 12)}`);
+/**
+ * The name tells whether it was made when a turn began, in the middle of its reply or because the user asked for it, since
+ * that is how they are counted.
+ */
+export const newCheckpointId = ({ messageId, keptByHand }: Pick<CheckpointInput, 'messageId' | 'keptByHand'>): string => (
+  `${keptByHand ? BY_HAND : messageId === undefined ? 'cp_' : WITHIN_REPLY}${randomUUID().slice(0, 12)}`);
+
+/** Whether the user asked for this checkpoint. */
+export const isKeptByHand = ({ id }: Pick<CheckpointRecord, 'id'>): boolean => id.startsWith(BY_HAND);
 
 /**
  * Prune expired and excess hidden checkpoint refs (`refs/goodvibes/checkpoints/*`),
  * retaining the newest `maxRefsPerSession` per session and `maxTotalRefs` overall
  * within `maxAgeMs`. Those made in the middle of replies are counted by themselves, so
- * that a reply with many messages in it doesn't take away the ones from before it.
+ * that a reply with many messages in it doesn't take away the ones from before it. Those
+ * that the user has kept are not counted: they stay until their chat is deleted.
  */
 export async function pruneHiddenCheckpoints(
   repoRoot: string,
@@ -653,25 +666,27 @@ export async function pruneHiddenCheckpoints(
     const committerMs = (Number.parseInt(said, 10) || 0) * 1000;
     // One that nothing is known of may just have been made, so it counts as the newest of its second.
     const { createdAt, place } = known.get(refName) ?? { createdAt: committerMs + 999, place: -1 };
-    const isWithinReply = name?.startsWith(WITHIN_REPLY) === true;
-    return { refName, sessionKey: name === undefined ? '__default__' : `${sessionKey}/${isWithinReply}`, isWithinReply, committerMs, createdAt, place };
+    const kind = name?.startsWith(BY_HAND) ? 'byHand' : name?.startsWith(WITHIN_REPLY) ? 'withinReplies' : 'others';
+    return { refName, session: name === undefined ? '__default__' : sessionKey, kind, committerMs, createdAt, place } as const;
   }).sort((a, b) => (b.createdAt - a.createdAt) || (a.place - b.place) || b.refName.localeCompare(a.refName));
 
+  const deleted = new Set(opts?.deletedChats?.([...new Set(entries.map(({ session }) => session))]));
   const old: string[] = [];
   const keptPerSession = new Map<string, number>();
-  const kept = { withinReplies: 0, others: 0 };
-  for (const { refName, sessionKey, isWithinReply, committerMs } of entries) {
-    const kind = isWithinReply ? 'withinReplies' : 'others';
-    const sessionCount = keptPerSession.get(sessionKey) ?? 0;
-    if (nowMs - committerMs > maxAgeMs || sessionCount >= maxRefsPerSession || kept[kind] >= maxTotalRefs) {
+  const kept = { withinReplies: 0, others: 0, byHand: 0 };
+  for (const { refName, session, kind, committerMs } of entries) {
+    const counted = `${session}/${kind}`;
+    const sessionCount = keptPerSession.get(counted) ?? 0;
+    const isOld = kind !== 'byHand' && (nowMs - committerMs > maxAgeMs || sessionCount >= maxRefsPerSession || kept[kind] >= maxTotalRefs);
+    if (isOld || deleted.has(session)) {
       old.push(refName);
     } else {
-      keptPerSession.set(sessionKey, sessionCount + 1);
+      keptPerSession.set(counted, sessionCount + 1);
       kept[kind] += 1;
     }
   }
   await deleteRefs(safeRepoRoot, old, c);
-  return { deletedRefs: [...brokenRefs, ...old], brokenRefs, keptCount: kept.withinReplies + kept.others };
+  return { deletedRefs: [...brokenRefs, ...old], brokenRefs, keptCount: kept.withinReplies + kept.others + kept.byHand };
 }
 
 interface CheckpointRef {

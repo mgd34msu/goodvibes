@@ -1128,9 +1128,14 @@ export function sanitizeGitRpcOutputForPrincipal<T>(
       };
     } else if (method === 'git.commit.state' && typeof rec['trustFolder'] === 'string') {
       out = { ...rec, trustFolder: `[workspace]/${basename(rec['trustFolder'])}` };
-    } else if (method === 'git.checkpoint.create' && 'repoPath' in rec) {
-      const { repoPath: _rp, ...rest } = rec;
-      out = rest;
+    } else if (method === 'git.checkpoint.create') {
+      const { repoPath: _rp, folders, notHeld, ...rest } = rec;
+      const inWorkspace = (folder: unknown): string => `[workspace]/${basename(String(folder)) || 'folder'}`;
+      out = {
+        ...rest,
+        ...(Array.isArray(folders) ? { folders: folders.map(inWorkspace) } : {}),
+        ...(Array.isArray(notHeld) ? { notHeld: notHeld.map(({ folder }: { readonly folder?: unknown }) => ({ folder: inWorkspace(folder) })) } : {}),
+      };
     } else if (
       method === 'git.checkpoint.restore'
       && rec['safetyCheckpoint']

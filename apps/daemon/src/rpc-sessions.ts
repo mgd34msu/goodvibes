@@ -852,6 +852,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (preDeleteCwd) {
         sessionCwdCache.set(p.sessionId, preDeleteCwd);
       }
+      const checkpoints = sink.listAllCheckpoints(p.sessionId);
+      // The folder of the project is there also when the worktree of the chat goes.
+      const withCheckpoints = new Set(checkpoints.length > 0 ? [...checkpoints.map(({ checkpoint }) => checkpoint.repoPath), existingProject?.path] : []);
       engine.deleteSession(p.sessionId);
       deleteSessionCeiling(sink, p.sessionId);
       delegatedChildSessions.delete(p.sessionId);
@@ -870,6 +873,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           ...(p.branchName ? { branchName: p.branchName } : {}),
         },
       );
+      // One whose folder isn't there now goes with the next reply in that repository.
+      for (const folder of withCheckpoints) if (folder !== undefined) void daemon.execution?.clearUpCheckpoints(folder).catch(() => {});
       if (cleanup && cleanup.preservedWorktrees.length > 0) {
         const primary = cleanup.preservedWorktrees[0]!;
         const extraCount = cleanup.preservedWorktrees.length - 1;

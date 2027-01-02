@@ -41,6 +41,9 @@ import {
   resolveSessionGitFolders,
   restoreHiddenCheckpoint,
   restoreMultiRepoCheckpointGroup,
+  type FolderNotHeld,
+  type FoldersOfChat,
+  type MultiRepoCheckpointTarget,
   type SessionManagedWorktreeTarget,
 } from '@goodvibes/vcs-git';
 import { reclampSessionCeilingForLiveGlobal } from './auth-principals.ts';
@@ -139,6 +142,10 @@ export interface DaemonExecutionRuntime {
     readonly messageId?: string | undefined;
     readonly signal: AbortSignal;
   }) => Promise<readonly CheckpointRecord[]>;
+  /** The folders that go into a checkpoint of this chat, and those of it that can't. */
+  readonly checkpointFoldersOf: (sessionId: string) => FoldersOfChat;
+  /** Takes the names of old checkpoints, and of those of deleted chats, out of the repository of this folder. */
+  readonly clearUpCheckpoints: (folder: string) => Promise<void>;
   /** Keeps how the files are now that a reply goes on in a further message. The reply doesn't wait for that. */
   readonly keepFilesOf: (part: ReplyPart) => void;
   /** Over when what `keepFilesOf` keeps for this session is kept, however that ended. Nothing when it is at none. */
@@ -397,40 +404,59 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
     };
   };
 
-  const createTurnCheckpoints: DaemonExecutionRuntime['createTurnCheckpoints'] = async ({
-    sessionId,
-    turnId,
-    messageId,
-    signal,
-  }) => {
+  /** The folders in Git that a chat works in and may change: these go into its checkpoints. */
+  const gitFoldersOf = (
+    sessionId: string,
+    onFailed: (dir: string, error: unknown) => void,
+    onOutside?: (dir: string) => void,
+  ): readonly MultiRepoCheckpointTarget[] => {
     const wsCtx = getSessionWorkspaceContext(sessionId);
     if (!wsCtx) return [];
     const sess = daemon.sink.getSession(sessionId);
     if (!sess) return [];
-
-    const requireOs = (): boolean => daemon.policy.requiresOsContainment();
     const candidates = [
       { dir: wsCtx.primaryCwd, projectId: sess.projectId },
       ...wsCtx.attachedRoots
         .filter((r) => r.readOnly !== true)
         .map((r) => ({ dir: r.worktreePath ?? r.path, projectId: r.projectId })),
     ];
-    const onFailed = (dir: string, error: unknown): void => sayWithoutCheckpoint(daemon, { sessionId, dir, error, signal });
-    const folders = resolveSessionGitFolders(candidates.map((c) => c.dir), onFailed);
-    const gitRepos = folders.map((folder) => {
+    return resolveSessionGitFolders(candidates.map((c) => c.dir), onFailed, onOutside).map((folder) => {
       const projectId = candidates.find((c) => c.dir === folder.dir)?.projectId;
       return { cwd: folder.path, ...(projectId ? { projectId } : {}) };
     });
+  };
 
+  const checkpointFoldersOf: DaemonExecutionRuntime['checkpointFoldersOf'] = (sessionId) => {
+    const others: FolderNotHeld[] = [];
+    const inGit = gitFoldersOf(
+      sessionId,
+      (folder, error) => others.push({ folder, why: (error instanceof Error ? error.message : String(error)).trim() }),
+      (folder) => others.push({ folder, why: existsSync(folder) ? 'it is in no Git repository' : 'it is not there' }),
+    );
+    return { inGit, others };
+  };
+
+  const clearUpCheckpoints: DaemonExecutionRuntime['clearUpCheckpoints'] = async (folder) => {
+    const { sink, live, policy } = daemon;
+    const { brokenRefs } = await pruneHiddenCheckpoints(folder, {
+      requireOsContainment: () => policy.requiresOsContainment(),
+      whenMade: (refNames) => (sink.isClosed() ? [] : sink.checkpointsNamed(refNames)),
+      deletedChats: (ids) => (sink.isClosed() ? [] : sink.missingSessions(ids).deleted),
+    });
+    if (brokenRefs.length > 0 && !live.daemonStopped && !sink.isClosed()) sink.noteBrokenCheckpoints(brokenRefs);
+  };
+
+  const createTurnCheckpoints: DaemonExecutionRuntime['createTurnCheckpoints'] = async ({
+    sessionId,
+    turnId,
+    messageId,
+    signal,
+  }) => {
+    const requireOs = (): boolean => daemon.policy.requiresOsContainment();
+    const onFailed = (dir: string, error: unknown): void => sayWithoutCheckpoint(daemon, { sessionId, dir, error, signal });
+    const gitRepos = gitFoldersOf(sessionId, onFailed);
     if (gitRepos.length === 0) return [];
     const turnNumber = daemon.sink.nextCheckpointNumber(sessionId);
-    const clearUp = async (folder: string): Promise<void> => {
-      const { brokenRefs } = await pruneHiddenCheckpoints(folder, {
-        requireOsContainment: requireOs,
-        whenMade: (refNames) => (daemon.sink.isClosed() ? [] : daemon.sink.checkpointsNamed(refNames)),
-      });
-      if (brokenRefs.length > 0 && !daemon.live.daemonStopped && !daemon.sink.isClosed()) daemon.sink.noteBrokenCheckpoints(brokenRefs);
-    };
 
     if (gitRepos.length === 1) {
       const single = gitRepos[0]!;
@@ -453,7 +479,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
           repoPath: single.cwd,
           ...(single.projectId ? { projectId: single.projectId } : {}),
         });
-        void clearUp(single.cwd).catch(() => {});
+        void clearUpCheckpoints(single.cwd).catch(() => {});
       }
       return [cp];
     }
@@ -472,7 +498,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
       for (const cp of group.checkpoints) {
         daemon.sink.recordCheckpoint(cp);
         if (cp.repoPath) {
-          void clearUp(cp.repoPath).catch(() => {});
+          void clearUpCheckpoints(cp.repoPath).catch(() => {});
         }
       }
     }
@@ -932,6 +958,8 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
     syncAcpRegistryFromSink,
     getSessionWorkspaceContext,
     createTurnCheckpoints,
+    checkpointFoldersOf,
+    clearUpCheckpoints,
     keepFilesOf,
     keepingFiles: (sessionId) => beingKept.get(sessionId),
     restoreTurnCheckpoints,

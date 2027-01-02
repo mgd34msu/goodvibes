@@ -28,18 +28,22 @@ function isInside(folder: string, path: string): boolean {
 /**
  * The folders of a session that lie in a repository, in the given order. A folder inside another one of the same
  * repository is left out: the outer one covers it. These are what checkpoints stand for and all a rewind may touch,
- * also where the repository is larger than the folder. `onFailed` hears of those whose repository can't be read. Every
- * reply asks this first, so Git isn't started for it: what it has to say of a repository comes with the checkpoint.
+ * also where the repository is larger than the folder. `onFailed` hears of those whose repository can't be read, and
+ * `onOutside` of those that are in none, or not there. Every reply asks this first, so Git isn't started for it: what it
+ * has to say of a repository comes with the checkpoint.
  */
 export function resolveSessionGitFolders(
   dirs: readonly string[],
   onFailed?: (dir: string, error: unknown) => void,
+  onOutside?: (dir: string) => void,
 ): readonly SessionGitFolder[] {
   const found: SessionGitFolder[] = [];
   for (const dir of dirs) {
+    if (!dir.trim()) continue;
     try {
-      const root = dir.trim() ? discoverRepoLayout(dir).worktreeRoot : undefined;
+      const root = discoverRepoLayout(dir).worktreeRoot;
       if (root !== undefined && existsSync(dir)) found.push({ dir, path: canonical(dir), repoRoot: assertSafeWorkspaceDir(root, 'git repository root') });
+      else onOutside?.(dir);
     } catch (err) {
       onFailed?.(dir, err);
     }

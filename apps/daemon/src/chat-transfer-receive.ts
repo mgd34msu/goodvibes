@@ -334,12 +334,12 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
       goOn();
 
       const checkpoints = sessions.flatMap((session) =>
-        (head.folders?.sessions[session.sent.session.id]?.checkpoints ?? []).flatMap(({ place, messageId: sentMessageId, ...checkpoint }) => {
+        (head.folders?.sessions[session.sent.session.id]?.checkpoints ?? []).flatMap(({ place, messageId: sentMessageId, keptByHand, ...checkpoint }) => {
           const { repoRoot, projectId, worktreePath } = folders!.at(place) ?? {};
           if (!repoRoot || !worktreePath) return [];
           const { id: sessionId } = session;
           const within = sentMessageId === undefined ? {} : { messageId: session.messageId(sentMessageId) };
-          const id = newCheckpointId(within);
+          const id = newCheckpointId({ ...within, keptByHand });
           return [{
             repoRoot,
             checkpoint: { ...checkpoint, ...within, id, sessionId, refName: `refs/goodvibes/checkpoints/${sessionId}/${id}`, repoPath: worktreePath, ...(projectId ? { projectId } : {}) },

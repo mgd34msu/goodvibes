@@ -6,6 +6,7 @@ import {
   commitDoneLine,
   commitRunLine,
   COMMIT_NOT_BEGUN,
+  describeKept,
   describeWayBack,
   foundText,
   heldLevelText,
@@ -32,6 +33,7 @@ import {
   versionLine,
   whyNotDone,
   type GoodVibesClient,
+  type KeptAnswer,
   type LevelPicked,
   type ProgramRpcCall,
   type RestoreAnswer,
@@ -1617,12 +1619,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (!hasNoSlip(this, args[0], ctx, 'create')) return;
-        const cp = await ctx.client.call<CheckpointRecord>('git.checkpoint.create', {
+        const cp = await ctx.client.call<CheckpointRecord & KeptAnswer>('git.checkpoint.create', {
           cwd: ctx.cwd,
           sessionId: ctx.sessionId,
           turnNumber: ctx.nextCheckpointNum(),
         });
-        ctx.write(`Checkpoint saved:${formatCheckpointLine(cp)}\n`);
+        const held = sanitizeDisplayText(describeKept(cp));
+        ctx.write(`Checkpoint saved:${formatCheckpointLine(cp)}\n${held && `${held}.\n`}`);
       },
     }),
     defineCommand({

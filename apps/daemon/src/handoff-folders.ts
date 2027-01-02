@@ -10,6 +10,7 @@ import {
   execHardenedGit,
   findGitRepoRoot,
   importGitBundle,
+  isKeptByHand,
   materializeHandoffWorktree,
   MissingCommitsError,
   removeManagedWorktree,
@@ -94,6 +95,7 @@ export const foldersSchema = <T extends z.ZodType>(repository: T) => z.object({
       turnId: z.string().optional(),
       messageId: z.string().optional(),
       groupId: z.string().optional(),
+      keptByHand: z.boolean().optional(),
       createdAt: z.number().int(),
     })),
   })),
@@ -370,6 +372,7 @@ export async function describeHandoffFolders(
           ...(cp.turnId ? { turnId: cp.turnId } : {}),
           ...(cp.messageId ? { messageId: cp.messageId } : {}),
           ...(cp.groupId ? { groupId: cp.groupId } : {}),
+          ...(isKeptByHand(cp) ? { keptByHand: true } : {}),
           createdAt: cp.createdAt,
         });
       }

@@ -1,6 +1,7 @@
 /**
- * Which checkpoints of a chat Git still has. GoodVibes gives a name to the newest ones only, and Git clears away what has
- * none when it tidies up, by itself or when the user or an agent tells it to. Until then they can be gone back to as well.
+ * Which checkpoints of a chat Git still has. Only the newest ones, and those the user has kept, go on having a name, and Git
+ * clears away what has none when it tidies up, by itself or when the user or an agent tells it to. Until then they can be
+ * gone back to as well.
  */
 import type { CheckpointRecord } from '@goodvibes/contracts';
 import { rest } from '@goodvibes/sandbox';

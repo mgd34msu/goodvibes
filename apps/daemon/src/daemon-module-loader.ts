@@ -1406,6 +1406,7 @@ export async function registerCoreAndBuiltinModules(deps: {
     isSandboxOff: daemonCtx.isSandboxOff,
     forgeAddresses: () => forgeAddresses(secrets),
     nextCheckpointNumber: (sessionId) => sink.nextCheckpointNumber(sessionId),
+    foldersOfChat: (sessionId) => daemonCtx.execution?.checkpointFoldersOf(sessionId),
     onWorktreeRemoved: () => { void daemonCtx.codeIndexes.removeGone().catch(() => {}); },
   });
   await registry.register(

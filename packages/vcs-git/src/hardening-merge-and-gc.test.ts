@@ -662,6 +662,12 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       const within = [1, 2, 3].map((n) => `refs/goodvibes/checkpoints/sess-b/cpr_${n}`);
       for (const [n, ref] of within.entries()) await createDatedCheckpointRef(dir, ref, nowSec - 30 + n, `within ${n}`);
 
+      // Kept by the user: it stays however old it is, and goes only with its chat
+      const byHand = 'refs/goodvibes/checkpoints/sess-a/cph_1';
+      const ofDeletedChat = 'refs/goodvibes/checkpoints/sess-gone/cph_1';
+      await createDatedCheckpointRef(dir, byHand, nowSec - 400 * daySec, 'by hand');
+      await createDatedCheckpointRef(dir, ofDeletedChat, nowSec - 10, 'by hand, of a deleted chat');
+
       // Policy: maxAgeMs = 14 days, maxRefsPerSession = 2, maxTotalRefs = 3
       // - aOldExpired fails age check -> deleted
       // - sess-a keeps top 2 (a4 @ -100, a3 @ -300); drops a2, a1
@@ -672,10 +678,11 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
         maxTotalRefs: 3,
         maxAgeMs: 14 * daySec * 1000,
         nowMs,
+        deletedChats: (ids) => ids.filter((id) => id === 'sess-gone'),
       });
 
-      expect(result.keptCount).toBe(5);
-      expect(new Set(result.deletedRefs)).toEqual(new Set([aOldExpired, a1, a2, a3, b1, within[0]!]));
+      expect(result.keptCount).toBe(6);
+      expect(new Set(result.deletedRefs)).toEqual(new Set([aOldExpired, a1, a2, a3, b1, within[0]!, ofDeletedChat]));
 
       const remainingRes = await runContained(
         ['git', 'for-each-ref', '--format=%(refname)', 'refs/goodvibes/checkpoints'],
@@ -683,7 +690,7 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       );
       expect(remainingRes.exitCode).toBe(0);
       const remaining = remainingRes.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
-      expect(new Set(remaining)).toEqual(new Set([b3, a4, b2, within[1]!, within[2]!]));
+      expect(new Set(remaining)).toEqual(new Set([b3, a4, b2, within[1]!, within[2]!, byHand]));
 
       // Main branch ref must remain untouched
       expect((await listGitBranches(dir)).branches).toContain('main');

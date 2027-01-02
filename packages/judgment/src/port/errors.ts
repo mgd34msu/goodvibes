@@ -43,7 +43,7 @@ export const JUDGMENT_FAILURE_REASONS = {
   'body-too-large': `This is more than a decision model takes at once, which is ${LIMITS.maxRequestBytes / 1024 ** 2} MB.`,
   'not-serializable': 'The judgment input is not plain JSON.',
   'no-owner-signal': 'The judgment call has no owning AbortSignal on the request or port.',
-  'invalid-model': 'The judgment model name is not a valid model identifier.',
+  'invalid-model': 'The name of the decision model is not one line of text with 1 to 256 characters.',
   'invalid-deadline': 'The judgment deadline must be whole positive milliseconds, set with deadlineMs.',
   'attempt-refused': 'The caller withdrew authority for this judgment attempt.',
   'invalid-attempt-guard': 'The asynchronous judgment attempt guard returned a value; it must return nothing.',

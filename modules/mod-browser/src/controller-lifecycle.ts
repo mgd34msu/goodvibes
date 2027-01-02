@@ -1275,7 +1275,7 @@ export async function tryOpenViaCdpImpl(
           throw new NotLoadedError(navError, whyUnreached(safeUrl.toString(), end, heard));
         }
         // Without HTTPS the way out of the browser answers in place of a site that it can't reach.
-        if (heard !== undefined && documentRequests.endOf()?.status === 502) throw new NotLoadedError('502', heard);
+        if (openTabId === undefined && heard !== undefined && documentRequests.endOf()?.status === 502) throw new NotLoadedError('502', heard);
         targetFrameId = typeof navRes?.['frameId'] === 'string' ? navRes['frameId'] : undefined;
         rememberOwnedFrameId(targetFrameId);
 

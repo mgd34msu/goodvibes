@@ -175,13 +175,15 @@ describe('origin and transport security', () => {
 
   test('periodic cookie session sweep proactively closes silent WebSockets after TTL expiry', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-ar9-sweep-'));
+    let later = 0;
     const daemon = await startDaemon({
       port: 0,
       host: '127.0.0.1',
       dataDir: dir,
       dbPath: join(dir, 'goodvibes.db'),
       writeDiscoveryFile: false,
-      browserSessionTtlMs: 150,
+      now: () => Date.now() + later,
+      browserSessionTtlMs: 3_600_000,
       browserSessionSweepIntervalMs: 25,
       customDrivers: [],
     });
@@ -215,6 +217,7 @@ describe('origin and transport security', () => {
         ws.addEventListener('close', (ev) => resolve({ code: ev.code, reason: ev.reason }), { once: true });
       });
       await openedPromise;
+      later = 3_600_001;
       const closeEvent = await closePromise;
       expect(closeEvent.code).toBe(4001);
 

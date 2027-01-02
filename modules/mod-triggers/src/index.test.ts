@@ -7,20 +7,20 @@ import { matchesCondition, toObservation } from './extract.ts';
 import { TriggerEngine } from './index.ts';
 
 describe('mod-triggers', () => {
-  test('matches event rules and respects bounded cooldown windows', () => {
+  test('matches event rules and respects bounded cooldown windows', async () => {
     const db = new Database(':memory:');
     try {
       const eng = new TriggerEngine(db);
       eng.create({ name: 'CI fail', eventType: 'ci.failed', contains: 'lint', actionPrompt: 'Fix lint', cooldownMs: 60_000 });
-      expect(eng.evaluate('ci.failed', 'lint error', 1000).length).toBe(1);
-      expect(eng.evaluate('ci.failed', 'lint error', 5000).length).toBe(0);
-      expect(eng.evaluate('ci.failed', 'lint error', 70_000).length).toBe(1);
+      expect(await eng.evaluateAndExecute('ci.failed', 'lint error', 1000)).toHaveLength(1);
+      expect(await eng.evaluateAndExecute('ci.failed', 'lint error', 5000)).toHaveLength(0);
+      expect(await eng.evaluateAndExecute('ci.failed', 'lint error', 70_000)).toHaveLength(1);
     } finally {
       db.close();
     }
   });
 
-  test('numeric operators reject empty, whitespace-only, or non-numeric targetValue without coercing to 0', () => {
+  test('numeric operators reject empty, whitespace-only, or non-numeric targetValue without coercing to 0', async () => {
     const obs = toObservation(1);
     for (const op of ['gt', 'gte', 'lt', 'lte'] as const) {
       expect(matchesCondition({ operator: op, current: obs, targetValue: '' })).toBe(false);
@@ -50,14 +50,14 @@ describe('mod-triggers', () => {
       }
       const valid = eng.create({ name: 'valid', eventType: 'metric', operator: 'gt', targetValue: '5', actionPrompt: 'alert' });
       expect(valid.targetValue).toBe('5');
-      expect(eng.evaluate('metric', '10', 1000)).toHaveLength(1);
-      expect(eng.evaluate('metric', '2', 2000)).toHaveLength(0);
+      expect(await eng.evaluateAndExecute('metric', '10', 1000)).toHaveLength(1);
+      expect(await eng.evaluateAndExecute('metric', '2', 2000)).toHaveLength(0);
     } finally {
       db.close();
     }
   });
 
-  test('keeps a password in rules, observations, firings, stream watchers, and granted command output', async () => {
+  test('keeps a password in rules, observations, firings, and granted command output', async () => {
     const db = new Database(':memory:');
     const customSecret = ['corp', 'opaque', 'trigger', 'secret', ['98765', '43210'].join('')].join('_');
     try {
@@ -99,11 +99,6 @@ describe('mod-triggers', () => {
 
       const firings = eng.listFirings(rule.id);
       expect(firings[0]?.observationSample).toContain(customSecret);
-
-      const sw = eng.createStreamWatcher({ id: 'sw_secret', eventType: 'stream.log' });
-      const pushed = await eng.pushStreamChunk(sw.id, `line with ${customSecret}\n`, { now: 20_000 });
-      expect(pushed.events).toHaveLength(1);
-      expect(pushed.events[0]!.line).toBe(`line with ${customSecret}`);
     } finally {
       db.close();
     }

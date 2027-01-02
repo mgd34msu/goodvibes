@@ -3,7 +3,7 @@
  *
  * Guarantees strict O(N * S) worst-case execution time with S <= MAX_PARTS
  * and ZERO backtracking. Eliminates exponential and polynomial ReDoS by construction
- * across untrusted user-supplied patterns in triggers, stream watchers, and workflows.
+ * across untrusted user-supplied patterns in triggers, skills, and workflows.
  */
 
 import { doAtOnce } from './cooperative-scheduling.ts';

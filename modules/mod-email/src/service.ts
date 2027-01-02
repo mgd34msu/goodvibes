@@ -639,7 +639,7 @@ export class EmailService {
     this.reads = readsOfMails(this.db, this.transport?.readApart);
     this.sentMails = new SentMails(this.db);
     this.returnedMails = new ReturnedMails(this.db);
-    this.settingsMailbox =new SettingsMailbox(this.db);
+    this.settingsMailbox = new SettingsMailbox(this.db);
     this.goneDrafts = new GoneDrafts(this.db, (draft) => this.deleteDraftInGmail(draft));
     this.draftCopies = new DraftCopies(this.db);
     this.keptFiles = new KeptFiles(this.db, this.transport?.writeInSteps);

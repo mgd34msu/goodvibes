@@ -54,6 +54,7 @@ import {
   watchEndOfService,
   type ServiceFile,
 } from '../../daemon/src/service-entry.ts';
+import { waitForAgent } from './agent-wait.ts';
 import { LinesTogether, takeTerminalLine } from './cli/readline-paste.ts';
 import { emitUsageError } from './cli-args.ts';
 import { readKnowledge } from './knowledge-entries.ts';
@@ -1010,84 +1011,19 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1]) {
         return emitUsageError('Usage: goodvibes fleet wait <nodeId>', output, out, errOut);
       }
-      const noLongerAtWork = (label: string, state?: string): string =>
-        `"${sanitizeDisplayText(label)}" is no longer at work${state ? `: ${sanitizeDisplayText(state)}` : ''}.\n`;
-      let resolvedTargetId: string | null = null;
-      const bufferedEvents: Array<{ readonly kind: 'upserted'; readonly id: string; readonly status: string } | { readonly kind: 'removed'; readonly id: string }> = [];
-      let settledWait = false;
-      let finishWait!: (code: number, msg?: string) => void;
-      const waitPromise = new Promise<{ readonly code: number; readonly msg?: string }>((resolveWait) => {
-        finishWait = (code, msg) => {
-          if (settledWait) return;
-          settledWait = true;
-          resolveWait(msg ? { code, msg } : { code });
-        };
-      });
-      const checkBufferedEvent = (ev: { readonly kind: 'upserted'; readonly id: string; readonly status: string } | { readonly kind: 'removed'; readonly id: string }): void => {
-        if (!resolvedTargetId || ev.id !== resolvedTargetId) return;
-        if (ev.kind === 'removed') {
-          finishWait(0);
-          return;
-        }
-        if (ev.status !== 'running' && ev.status !== 'waiting') {
-          finishWait(ev.status === 'error' ? 1 : 0, ev.status === 'error' ? `The agent ${ev.id} failed.` : stateWords(ev.status));
-        }
-      };
-      // Subscribe BEFORE calling fleet.list to eliminate lost-wakeup races, buffering until exact targetId resolves
-      const unsubEvents = client.subscribeEvents((env) => {
-        if (env.event.type === 'fleet.upserted') {
-          const item = { kind: 'upserted' as const, id: env.event.node.id, status: env.event.node.status };
-          if (resolvedTargetId) checkBufferedEvent(item);
-          else bufferedEvents.push(item);
-        } else if (env.event.type === 'fleet.removed') {
-          const item = { kind: 'removed' as const, id: env.event.nodeId };
-          if (resolvedTargetId) checkBufferedEvent(item);
-          else bufferedEvents.push(item);
-        }
-      });
-      const unsubState = client.subscribeState((st) => {
-        if (st.connection === 'disconnected') {
-          finishWait(3, 'The connection to GoodVibes was lost while waiting.');
-        }
-      });
-      const onSig = (signal: NodeJS.Signals): void => {
-        endAsInterrupted(signal);
-        finishWait(130, 'Stopped waiting. The agent goes on.');
-      };
-      for (const signal of endSignals()) process.on(signal, onSig);
-      const timer = timeoutMs && timeoutMs > 0
-        ? setTimeout(() => finishWait(124, 'The time is over. The agent is not done and goes on.'), timeoutMs)
-        : null;
-      try {
-        const found = await findAgent(subArgs[1]);
-        if ('problem' in found) return emitUsageError(found.problem, output, out, errOut);
-        const { label } = found;
-        resolvedTargetId = found.id;
-        for (const ev of bufferedEvents) checkBufferedEvent(ev);
-        bufferedEvents.length = 0;
-        if (found.status !== 'running' && found.status !== 'waiting') {
-          const exitCode = found.status === 'error' ? 1 : 0;
-          out(output === 'json' ? `${JSON.stringify(found)}\n` : noLongerAtWork(label, stateWords(found.status)));
-          return exitCode;
-        }
-        const endWatch = isOnlyWatched(found) ? watchOutsideAgents(client) : undefined;
-        const waited = await waitPromise.finally(endWatch);
-        if (waited.code !== 0) {
-          if (output === 'json' || output === 'stream-json') {
-            out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: waited.code === 124 ? 'timeout' : waited.code === 130 ? 'cancelled' : waited.code === 1 ? 'failed' : 'disconnected', error: waited.msg })}\n`);
-          } else if (waited.msg) {
-            errOut(`${sanitizeDisplayText(waited.msg)}\n`);
-          }
-          return waited.code;
-        }
-        out(output === 'json' ? `${JSON.stringify({ ok: true, nodeId: resolvedTargetId })}\n` : noLongerAtWork(label, waited.msg));
-        return 0;
-      } finally {
-        if (timer) clearTimeout(timer);
-        for (const signal of endSignals()) process.off(signal, onSig);
-        unsubEvents();
-        unsubState();
+      const wanted = subArgs[1];
+      const waited = await waitForAgent(client, () => findAgent(wanted), timeoutMs);
+      if ('problem' in waited) return emitUsageError(waited.problem, output, out, errOut);
+      const { agent, wasAtWork, code, text, stopReason } = waited;
+      if (output === 'text') {
+        (code === 0 ? out : errOut)(`${sanitizeDisplayText(text)}\n`);
+      } else {
+        out(`${JSON.stringify({
+          ...(wasAtWork ? {} : agent),
+          ...(code !== 0 ? { schemaVersion: 1, ok: false, stopReason, error: text } : wasAtWork ? { ok: true, nodeId: agent.id } : {}),
+        })}\n`);
       }
+      return code;
     }
     if (action !== 'list') {
       return emitUsageError(`Unknown fleet subcommand "${action}". Usage: goodvibes fleet [list|inspect <id>|stop <id>|wait <id>|bring <id>|clean]`, output, out, errOut);

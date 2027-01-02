@@ -83,6 +83,7 @@ import {
 import {
   bringNextProblem,
   dropSentPrompt,
+  emptyComposer,
   forgetDraft,
   getActiveSession,
   getCurrentAutonomyLevel,
@@ -275,8 +276,6 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
     openFullTable(tui, actions, action.openTable);
   } else if (action.takeWay) {
     takeWay(tui, actions, action.takeWay);
-  } else if (action.openProcessId) {
-    actions.setTransientStatus(`Background process "${action.openProcessId}"`);
   } else if (action.openServer) {
     openProgramServer(tui, actions, action.openServer);
   } else if (action.openFile) {
@@ -1226,7 +1225,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     } else if (command) {
       command.stop();
     } else if (!tui.composer.isEmpty()) {
-      tui.composer.clear();
+      emptyComposer(tui);
       actions.renderNow();
     } else {
       tui.finishLoop?.();
@@ -1273,7 +1272,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     }
     if (cardBeingDenied(tui)) {
       tui.denialFor = undefined;
-      tui.composer.clear();
+      emptyComposer(tui);
       actions.setTransientStatus('Left it: nothing was denied');
       actions.renderNow();
       return;
@@ -1319,7 +1318,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       tui.fleetPaneOpen = false;
       actions.renderNow();
     } else if (!tui.composer.isEmpty()) {
-      tui.composer.clear();
+      emptyComposer(tui);
       actions.renderNow();
     }
     return;
@@ -1773,7 +1772,7 @@ export function handleDaemonEvent(
     tui.turnStartedAt = tui.client.serviceNow();
   } else if (env.event.type === 'turn.completed' || env.event.type === 'turn.cancelled' || env.event.type === 'turn.failed') {
     tui.turnStartedAt = null;
-    if (env.event.type === 'turn.completed') actions.refreshGitDirty();
+    actions.refreshGit();
   }
   syncMessages(tui);
   actions.syncSpinner();

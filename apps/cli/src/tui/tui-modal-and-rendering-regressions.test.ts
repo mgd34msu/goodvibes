@@ -327,9 +327,9 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
 
     // 5. DiffEngine.diff overwrites stale cell even if an orphan `''` continuation cell appears after width-1 char
     const prev = new TerminalBuffer(4, 1);
-    prev.blitLine(0, stringToLine('ABCD', { width: 4 }));
+    prev.shareRow(0, stringToLine('ABCD', { width: 4 }));
     const next = new TerminalBuffer(4, 1);
-    next.blitLine(0, [
+    next.shareRow(0, [
       { char: 'a', fg: '', bg: '', bold: false, dim: false, underline: false, italic: false, strikethrough: false },
       { char: '', fg: '', bg: '', bold: false, dim: false, underline: false, italic: false, strikethrough: false },
       { char: 'C', fg: '', bg: '', bold: false, dim: false, underline: false, italic: false, strikethrough: false },
@@ -370,7 +370,7 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
     // Valid emoji/keycap/flag clusters still measure width 2
     expect(graphemeDisplayWidth('❤\ufe0f')).toBe(2);
     expect(graphemeDisplayWidth('1\ufe0f\u20e3')).toBe(2);
-    expect(graphemeDisplayWidth('#\u20e3')).toBe(2);
+    expect(graphemeDisplayWidth('#\ufe0f\u20e3')).toBe(2);
     expect(graphemeDisplayWidth('🇺🇸')).toBe(2);
     expect(graphemeDisplayWidth('👨‍👩‍👧‍👦')).toBe(2);
   });

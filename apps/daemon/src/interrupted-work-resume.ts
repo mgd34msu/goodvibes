@@ -83,7 +83,7 @@ export class CutOffWork {
   private readonly takenOver: CutOffTurn[] = [];
   private readonly started = Promise.withResolvers<void>();
   /** Who waits for `settle`, by session. */
-  private readonly settled = new Map<string, PromiseWithResolvers<void>>();
+  private readonly settled = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
   /** What became known since of a call that was cut off, by session. */
   private readonly foundOut = new Map<string, string[]>();
   /** What the user still has to be told about it, by session. */

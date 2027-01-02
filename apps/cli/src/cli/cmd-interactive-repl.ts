@@ -2015,7 +2015,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           const tPicked = await invokePicker({
             title: 'Themes',
             items: [
-              { id: 'auto', label: 'The colors of your terminal', category: 'Theme', detail: 'auto' },
+              { id: 'auto', label: 'Light or dark, as your terminal is', category: 'Theme', detail: 'auto' },
               ...getAllTuiThemes(dataDir).map((t) => ({ id: t.id, label: t.name, category: 'Theme', detail: t.id })),
             ],
             theme: getEffectiveTheme(),

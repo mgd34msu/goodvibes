@@ -63,7 +63,7 @@ import { forgetShownLoss, removeWorktree } from './worktree-removal.ts';
 
 type ChangesModal = Extract<ActiveWorkspaceModal, { kind: 'changes' }>;
 type Screen = Pick<TuiSessionActions, 'renderNow'>;
-type ChangesActions = Pick<TuiSessionActions, 'renderNow' | 'setTransientStatus' | 'refreshGitDirty'>;
+type ChangesActions = Pick<TuiSessionActions, 'renderNow' | 'setTransientStatus' | 'refreshGit'>;
 
 const REFRESHING = 'Refreshing…';
 
@@ -160,7 +160,7 @@ async function showCommitEnd(tui: TuiSessionState, actions: ChangesActions, wm: 
     wm.statusNotice = doneNotice(done);
     wm.commitReport = result.hookOutput ? stripAllAnsi(result.hookOutput).split('\n') : undefined;
   }
-  actions.refreshGitDirty();
+  actions.refreshGit();
   actions.setTransientStatus(done);
 }
 
@@ -553,7 +553,7 @@ export function handleChangesModalKey(
           const msg = `${revertingHunk ? 'The first change in' : 'What was changed in'} ${cur.path} is undone`;
           if (await refreshChanges(tui, actions, wm)) wm.statusNotice = doneNotice(msg);
           if (tui.closed || tui.hostGen !== hostGen) return;
-          actions.refreshGitDirty();
+          actions.refreshGit();
           actions.setTransientStatus(msg);
         })
         .catch((err) => {

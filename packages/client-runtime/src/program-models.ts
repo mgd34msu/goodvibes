@@ -116,6 +116,10 @@ async function isListedModel(call: ProgramRpcCall, { driverId, acpAgentId }: Pro
     || models.some(({ id, rawId }) => names.includes(id.toLowerCase()) || rawId.toLowerCase() === typed || (typed.startsWith('multi/') && id.startsWith(`${typed}-`)));
 }
 
+/** What is missing before GoodVibes' own agent can answer with a model: the provider of it is not set up. Undefined when nothing is, or nobody can say. */
+export const whyModelCant = (call: ProgramRpcCall, model: string): Promise<string | undefined> =>
+  call('models.canAnswer', { model }).then((said) => (said as { readonly why?: string } | undefined)?.why, () => undefined);
+
 /**
  * Takes a model whose name was typed in a chat. `default` is the one that new chats begin with, which stays as it is; any other
  * is kept for the program's next chats too, like a picked one. Gives what there is to say about it.
@@ -130,11 +134,13 @@ export async function takeTypedModel(call: ProgramRpcCall, sessionId: string, ty
     : `"${typed}" answers from now on.`];
   if (!isDefault && name) {
     const program = { driverId, acpAgentId };
-    const [notSaved, isKnown] = await Promise.all([
+    const [notSaved, isKnown, whyNot] = await Promise.all([
       isKept ? call('settings.set', { key: modelSettingKey(driverId, acpAgentId), value: name }).then(() => undefined, (err: unknown) => whyNotDone('Only in this chat: it could not be saved for new ones', err)) : undefined,
       isListedModel(call, program, name).catch(() => true),
+      driverId === 'native' ? whyModelCant(call, name) : undefined,
     ]);
-    if (!isKnown) lines.push("GoodVibes doesn't know this model. If no answer comes, check its name.");
+    if (whyNot) lines.push(whyNot);
+    else if (!isKnown) lines.push("GoodVibes doesn't know this model. If no answer comes, check its name.");
     if (notSaved) lines.push(notSaved);
   }
   if (notice) lines.push(notice);

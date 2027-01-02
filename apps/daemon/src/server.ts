@@ -11,6 +11,7 @@ import {
   isSpeechSetting,
   isSwitchOn,
   keyHoldReason,
+  listedProjects,
   LOOK_FOR_UPDATES,
   MAY_ONLY,
   notAllowed,
@@ -1047,7 +1048,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     ): ProjectRecord => {
       const caller = requestPrincipalStorage.getStore();
       const allProjects = sink.listProjects();
-      const projects = allProjects.filter((p) => isPrincipalAllowedProject(caller, p.id));
+      const allowed = allProjects.filter((p) => isPrincipalAllowedProject(caller, p.id));
+      const projects = listedProjects(allowed);
       if (explicitProjectId && explicitProjectId.trim()) {
         // Also the folder of the assistant, which nothing picks by itself
         const found = sink.getProject(explicitProjectId.trim());
@@ -1058,19 +1060,19 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       if (hint?.sessionId) {
         const sess = sink.getSession(hint.sessionId);
         if (sess) {
-          const bySess = projects.find((p) => p.id === sess.projectId);
+          const bySess = allowed.find((p) => p.id === sess.projectId);
           if (bySess) return bySess;
         }
       }
       if (hint?.cwd && hint.cwd.trim()) {
-        const holding = projectOfFolder(hint.cwd, projects, sink.listSessions());
+        const holding = projectOfFolder(hint.cwd, projects, []) ?? projectOfFolder(hint.cwd, allowed, sink.listSessions());
         if (holding) return holding;
       }
       if (projects.length === 1) {
         return projects[0]!;
       }
       if (projects.length === 0) {
-        throw allProjects.length > 0
+        throw listedProjects(allProjects).length > 0
           ? notAllowed(MAY_ONLY.projects)
           : new RefusedError('NO_PROJECT', 'There is no project in GoodVibes yet. Add one first, then try again.');
       }
@@ -1101,7 +1103,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         return process.cwd();
       }
       try {
-        const projects = sink.listProjects();
+        const projects = listedProjects(sink.listProjects());
         if (projects.length === 1) {
           return projects[0]!.path;
         }

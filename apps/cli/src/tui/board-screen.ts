@@ -3,7 +3,7 @@ import {
   addBoardCard, deleteBoardCard, editBoardCard, giveBackBoardCard, loadBoard, moveBoardCard, putOnBoard, takeBoardCard, whyNotDone,
   whyNotLoaded, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
-import { firstChars, unrefTimer } from '@goodvibes/contracts';
+import { firstChars, listedProjects, unrefTimer } from '@goodvibes/contracts';
 import {
   BOARD_COLUMN_NAMES, BOARD_COLUMNS, BOARD_SOURCES, BOARD_WITHOUT_PROJECT, cardTakenLine, heldBackLine, INCOMING_IS_CHECKED, REWORDED_MEANWHILE,
   TEXT_NOT_CHECKED, type BoardCard, type BoardColumn, type BoardSource, type IncomingItem,
@@ -108,8 +108,12 @@ class BoardScreen extends PagesScreen<Page> {
   }
 
   private get projectNames(): ReadonlyMap<string, string> {
-    const names = new Map(this.client.getState().projects.map(({ id, name }) => [id, name]));
-    for (const id of [this.projectId, ...(this.cards ?? []).map(({ projectId }) => projectId)]) if (id && !names.has(id)) names.set(id, id);
+    const { projects } = this.client.getState();
+    const names = new Map(listedProjects(projects).map(({ id, name }) => [id, name]));
+    for (const id of [this.projectId, this.openProject, ...(this.cards ?? []).map(({ projectId }) => projectId)]) {
+      const name = projects.find((project) => project.id === id)?.name;
+      if (id && !names.has(id) && (name || id !== this.openProject)) names.set(id, name ?? id);
+    }
     return names;
   }
 

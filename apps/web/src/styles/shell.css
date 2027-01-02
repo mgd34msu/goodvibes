@@ -215,7 +215,11 @@
   opacity: 0;
 }
 
+.gv-project-head .gv-icon-btn:not(:last-child) { right: 29px; }
+
 .gv-project-head:is(:hover, :focus-within) .gv-icon-btn { opacity: 1; }
+
+.gv-project-head:is(:hover, :focus-within):has(> .gv-icon-btn ~ .gv-icon-btn) .gv-nav-item { padding-right: 57px; }
 
 .gv-project-chats {
   display: flex;

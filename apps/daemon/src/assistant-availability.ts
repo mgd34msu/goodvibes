@@ -1,7 +1,7 @@
 /** Whether the assistant, or an agent, could answer on this machine: with the outside program of its chat, or the provider of its model. */
-import { ADDRESS_FIELD, type DriverId, type ProgramRef } from '@goodvibes/contracts';
+import { ADDRESS_FIELD, noKeyYet, noProviderFor, type DriverId, type ProgramRef } from '@goodvibes/contracts';
 import { accountEnv, discoverHostedHarnesses, inferProviderFamily, resolveHarnessBinary } from '@goodvibes/driver-core';
-import { parseProviderModel, type NativeAgentDriver } from '@goodvibes/driver-native';
+import { parseProviderModel, SIGN_IN_PROVIDERS, type NativeAgentDriver } from '@goodvibes/driver-native';
 import type { DaemonContext } from './daemon-context.ts';
 
 export class AssistantAbility {
@@ -28,6 +28,22 @@ export class AssistantAbility {
     // The models of a provider that is given to a program run in that one.
     if (given && given !== 'native') return this.isProgramHere({ driverId: given });
     return nativeDriver !== undefined && this.isProviderHere(nativeDriver, model);
+  }
+
+  /** Why GoodVibes' own agent can't answer with this model: nothing was entered here for its provider. Undefined when it can, and when only a message shows it. */
+  async whyNot(model: string): Promise<string | undefined> {
+    const { sink, nativeDriver } = this.daemon;
+    if (!nativeDriver || model.toLowerCase() === 'auto' || await this.canUse({ driverId: 'native' }, model)) return undefined;
+    const given = sink.getSetting<Readonly<Record<string, DriverId>>>('drivers.providers', {})[inferProviderFamily(model) ?? ''];
+    if (given && given !== 'native') return undefined;
+    const noPool = nativeDriver.modelCatalog.whyNoPool(model);
+    if (noPool !== undefined) return noPool;
+    const wanted = this.providerOf(nativeDriver, model);
+    const provider = nativeDriver.listProviders().find(({ id }) => id.toLowerCase() === wanted);
+    if (!provider || model.toLowerCase().startsWith('multi/')) return noProviderFor(model);
+    // A model server on this computer may only not run now. With something entered, its own error says what is wrong.
+    if (provider.localOnly || provider.isConnection || provider.hold || provider.access) return undefined;
+    return noKeyYet(provider.displayName, model, SIGN_IN_PROVIDERS.has(provider.id));
   }
 
   private isProgramHere(program: ProgramRef): boolean {

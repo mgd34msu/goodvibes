@@ -106,7 +106,7 @@ function makeStubActions(overrides: Partial<TuiSessionActions> = {}): {
     startSubscriptionAuthFlow: () => {},
     openInBrowser: () => {},
     lendTerminal: () => () => {},
-    refreshGitDirty: () => {},
+    refreshGit: () => {},
     followCommits: () => {},
     refreshAutonomyFallback: () => {},
     resyncActiveSession: () => {},

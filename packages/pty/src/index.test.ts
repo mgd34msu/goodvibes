@@ -50,9 +50,9 @@ describe('pty', () => {
       expect(() => mgr.create({ cwd: fakeDir, shell: './sh' })).toThrow('whole path');
       expect(() => mgr.create({ cwd: fakeDir, shell: '/tmp/nonexistent-dir-999/sh' })).toThrow('no shell');
       expect(() => mgr.create({ cwd: fakeDir, shell: untrustedSh })).toThrow('/etc/shells');
-      expect(() => mgr.create({ cwd: '/', shell: '/bin/sh' })).toThrow(/system root/i);
-      expect(() => mgr.create({ cwd: '/etc', shell: '/bin/sh' })).toThrow(/system root/i);
-      expect(() => mgr.create({ cwd: '/etc/ssl', shell: '/bin/sh' })).toThrow(/system root/i);
+      expect(() => mgr.create({ cwd: '/', shell: '/bin/sh' })).toThrow(/system folder/i);
+      expect(() => mgr.create({ cwd: '/etc', shell: '/bin/sh' })).toThrow(/system folder/i);
+      expect(() => mgr.create({ cwd: '/etc/ssl', shell: '/bin/sh' })).toThrow(/system folder/i);
     } finally {
       rmSync(fakeDir, { recursive: true, force: true });
     }

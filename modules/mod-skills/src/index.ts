@@ -12,7 +12,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { defineModule, fileSizeText, firstChars, type GoodVibesModule, ledFromChannel, shortTitle, skillLabel } from '@goodvibes/contracts';
-import { LONGEST_SKILL_BYTES, textsInHead } from '@goodvibes/contracts/front-matter';
+import { LONGEST_SKILL_BYTES, textsInHead, withoutRemark } from '@goodvibes/contracts/front-matter';
 import { SKILLS_CHANGE_TAG, SKILLS_HEADING } from '@goodvibes/contracts/message-notes';
 import { runSchemaMigrations, runStatements } from '@goodvibes/kernel';
 import { FORGET_SKILL_TEXTS_SQL, MOD_SKILLS_MIGRATIONS } from './migrations.ts';
@@ -28,8 +28,7 @@ import {
   assertSafeWorkspaceDir,
   assertWithinWorkspace,
   doInSteps,
-  FORBIDDEN_SYSTEM_PREFIXES,
-  FORBIDDEN_SYSTEM_ROOTS,
+  matchesForbiddenSystemPath,
   openInPlace,
   Pace,
   realPath,
@@ -948,15 +947,13 @@ export class SkillLedger {
     })();
   }
 
-  /** Deletes the texts that no entry needs. Of a skill file only those before and after its last change are kept. */
-  forgetTexts(): void {
+  /** Deletes the texts that no entry has any more. */
+  private forgetTexts(): void {
     if (this.db) {
       this.db.exec(FORGET_SKILL_TEXTS_SQL);
       return;
     }
-    const lastOfFile = new Map(this.memEntries.filter(({ sourceTier }) => sourceTier && sourceTier !== 'db').map((entry) => [`${entry.skillId}\n${entry.sourcePath}`, entry]));
-    const needed = new Set([...this.memEntries.filter(({ sourceTier }) => !sourceTier || sourceTier === 'db'), ...lastOfFile.values()]
-      .flatMap(({ prevSha256, nextSha256 }) => [prevSha256, nextSha256]));
+    const needed = new Set(this.memEntries.flatMap(({ prevSha256, nextSha256 }) => [prevSha256, nextSha256]));
     for (const sha256 of [...this.memBlobs.keys()]) if (!needed.has(sha256)) this.memBlobs.delete(sha256);
   }
 }
@@ -1003,7 +1000,9 @@ export function parseSkillFrontmatter(rawContent: string): {
     const line = rawLine.replace(/\r$/, '');
     const listItem = /^\s*-\s+(.+)$/.exec(line);
     if (listItem && activeList) {
-      const val = stripMatchedQuotes(listItem[1]!.trim());
+      const item = listItem[1]!.trim();
+      // An item can begin with the sign of a remark itself, such as the name of a channel
+      const val = stripMatchedQuotes(item.startsWith('#') ? item : withoutRemark(item));
       if (val) activeList.push(val);
       continue;
     }
@@ -1011,7 +1010,7 @@ export function parseSkillFrontmatter(rawContent: string): {
     const colon = line.indexOf(':');
     if (colon === -1) continue;
     const key = normalizeKey(line.slice(0, colon).trim());
-    const rawVal = line.slice(colon + 1).trim();
+    const rawVal = withoutRemark(line.slice(colon + 1).trim());
 
     const targetList = lists.get(key);
     if (targetList) {
@@ -1066,17 +1065,7 @@ function escapesSkillRelativePath(rel: string): boolean {
 }
 
 function isForbiddenSkillSystemPath(rawPath: string): boolean {
-  const lexNorm = normalizeSkillDirPath(rawPath);
-  const realNorm = normalizeSkillDirPath(resolvePathThroughSymlinks(rawPath));
-  for (const candidate of [lexNorm, realNorm]) {
-    if (
-      FORBIDDEN_SYSTEM_ROOTS.has(candidate)
-      || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => candidate.startsWith(prefix))
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return [rawPath, resolvePathThroughSymlinks(rawPath)].some((path) => matchesForbiddenSystemPath(normalizeSkillDirPath(path)));
 }
 
 /** The first link on the way from a folder to something in it, the folder itself included. */
@@ -1834,7 +1823,6 @@ export class SkillRegistry {
   /** Puts into the history that the file of a skill is there, or that its text is another one than before. */
   private noteFile({ id, sourceTier, path }: DiscoveredSkill, before: string | undefined, now: string): void {
     this.ledger.record({ skillId: id, action: 'discover', prevContent: before ?? null, nextContent: now, sourceTier, sourcePath: path });
-    if (before !== undefined) this.ledger.forgetTexts();
   }
 
   /**

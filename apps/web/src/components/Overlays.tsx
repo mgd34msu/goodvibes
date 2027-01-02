@@ -884,6 +884,7 @@ export function ConnectionGate(props: {
   const isAuthError = lastError instanceof SignInRefusedError;
   const isPairingRefused = isAuthError && isOverRelay;
   const isShareOver = isAuthError && isSharePage();
+  const isTokenRefused = isAuthError && Boolean(props.client?.getAuthToken?.());
   const canLocalBootstrap = isLoopbackBrowserOrigin() && !props.initialPairCode && !props.blockedExternalNotice;
   const waiting = props.connection !== 'connected' && !isPairingRefused && !isRemoved && !hasPendingPair ? doing ?? bootDiagnostics?.waiting : undefined;
   const address = validateDaemonWsUrl(route?.url || wsUrl);
@@ -992,6 +993,8 @@ export function ConnectionGate(props: {
                 ? 'This browser is not paired any more'
               : isShareOver
                 ? 'This share link is not valid any more'
+              : isTokenRefused
+                ? 'GoodVibes doesn\'t accept this access token'
               : isAuthError
                 ? 'You are not signed in'
               : isAway
@@ -1008,6 +1011,8 @@ export function ConnectionGate(props: {
               ? <> — pair it again to connect over the relay</>
             : isShareOver
               ? <> — open a new one, or connect another way</>
+            : isTokenRefused
+              ? <> — it is wrong, or doesn't work any more. Enter the one that is now in daemon.json on the computer with GoodVibes, or sign in with the code that “goodvibes pair” shows in a terminal</>
             : isAuthError
               ? <> — connect locally, or sign in with the code that “goodvibes pair” shows in a terminal</>
               : lastError && !isAway

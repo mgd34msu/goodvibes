@@ -1975,7 +1975,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           });
           if (effPicked) {
             await setSessionEffort(activeClient, activeSession(), effPicked.id);
-            writeInline(`Reasoning effort: ${effPicked.id}.\n`);
+            writeInline(`Reasoning effort: ${effPicked.id || effPicked.label}.\n`);
           }
           return null;
         }

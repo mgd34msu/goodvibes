@@ -75,10 +75,8 @@ export interface AppGlobalShortcutInput {
   readonly shiftKey: boolean;
   readonly defaultPrevented: boolean;
   readonly signedOut: boolean;
-  readonly modalOpen: boolean;
   readonly target?: unknown;
   readonly activeElement?: unknown;
-  readonly doc?: Pick<Document, 'querySelector'> | null | undefined;
 }
 
 const GLOBAL_ACTION_IDS: ReadonlySet<string> = new Set<AppGlobalShortcutAction>([
@@ -91,9 +89,9 @@ const GLOBAL_ACTION_IDS: ReadonlySet<string> = new Set<AppGlobalShortcutAction>(
   'shortcuts',
 ]);
 
+/** What a key is for, also while a window is open: `App.tsx` decides what becomes of it then. */
 export function evaluateAppGlobalShortcut(input: AppGlobalShortcutInput): AppGlobalShortcutAction {
   if (input.signedOut || input.defaultPrevented) return 'ignore';
-  if (input.modalOpen || hasOpenModalInDom(input.doc)) return 'ignore';
 
   const docActive =
     input.activeElement !== undefined

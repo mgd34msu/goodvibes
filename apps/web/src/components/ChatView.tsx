@@ -36,8 +36,8 @@ import {
   isRefused,
   isSameDay,
   isStopping,
+  lastChat,
   levelOfChat,
-  listedChats,
   newIdempotencyKey,
   NotReachedError,
   replyToStop,
@@ -131,6 +131,7 @@ import { placeBefore, useHoldPage, useKeptPlace, usePlaceState } from '../lib/pa
 import {
   builtinSlashSuggestions,
   mergeSlashSuggestions,
+  NO_CHAT_YET,
   usePluginSlashSuggestions,
   useProgramSlashSuggestions,
 } from '../lib/plugin-slash-commands.ts';
@@ -344,8 +345,7 @@ export function ChatView(props: {
   const storeRights = useClientStore(effectiveStore, (known) => known.rights);
   const storeModulesOff = useClientStore(effectiveStore, (known) => known.modulesOff);
   const storeIsLoaded = useClientStore(effectiveStore, (known) => known.isLoaded);
-  // The app opens none of the assistant's own by itself.
-  const storeHasChats = useClientStore(effectiveStore, (known) => listedChats(known).length > 0);
+  const storeHasChats = useClientStore(effectiveStore, (known) => lastChat(known) !== undefined);
 
   const connection = stateProp ? stateProp.connection : storeConnection;
   const rights = stateProp ? stateProp.rights : storeRights;
@@ -1401,7 +1401,11 @@ export function ChatView(props: {
   };
 
   const handleExportSession = async (format: 'markdown' | 'json'): Promise<void> => {
-    if (!client || !activeSessionId) return;
+    if (!client) return;
+    if (!activeSessionId) {
+      onNotify(NO_CHAT_YET);
+      return;
+    }
     try {
       const res = await client.call<{ content: string; format: string }>('session.export', {
         sessionId: activeSessionId,

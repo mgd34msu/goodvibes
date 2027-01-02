@@ -99,23 +99,13 @@ html, body, #root {
 .gv-btn:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .gv-btn:disabled { opacity: 0.42; cursor: not-allowed; }
 
-.gv-btn-primary {
-  background: var(--primary-bg);
-  border-color: var(--primary-bg);
-  color: var(--primary-fg);
-}
-.gv-btn-primary:hover:not(:disabled) {
-  opacity: 0.92;
-  background: var(--primary-bg);
-  border-color: var(--primary-bg);
-}
-
+.gv-btn-primary,
 .gv-btn-accent {
   background: var(--primary-bg);
   border-color: var(--primary-bg);
   color: var(--primary-fg);
 }
-.gv-btn-accent:hover:not(:disabled) {
+:is(.gv-btn-primary, .gv-btn-accent):hover:not(:disabled) {
   opacity: 0.9;
   background: var(--primary-bg);
   border-color: var(--primary-bg);

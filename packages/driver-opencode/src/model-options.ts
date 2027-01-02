@@ -106,7 +106,7 @@ export class OpenCodeChoices {
     const isAgentGone = agents !== undefined && usableChoice({ options }, agents).refused.length > 0;
     // Off is always the plan agent, whichever the user picked.
     const agent = isReadOnly ? 'plan' : typeof wanted === 'string' && !isAgentGone ? wanted : undefined;
-    const hasLevel = Boolean(reasoningEffort) && reasoningEffort !== 'none' && reasoningEffort !== LEFT_TO_OPENCODE;
+    const hasLevel = Boolean(reasoningEffort) && reasoningEffort !== LEFT_TO_OPENCODE;
     const found = chosenModel ?? (hasLevel || hadModel ? await this.defaultModel(agent) : undefined);
     const model = found ?? undefined;
     const models = hasLevel && found !== undefined ? await this.models() : undefined;

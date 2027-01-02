@@ -63,6 +63,8 @@ export interface MissingOfPage extends LeftOut {
   readonly isArriving: boolean;
   /** It is a PDF, which the browser shows with a program of its own. */
   readonly isPdf?: boolean | undefined;
+  /** The addresses of the PDFs that it shows in itself. */
+  readonly pdfs: readonly string[];
 }
 
 export interface RawDomControl {

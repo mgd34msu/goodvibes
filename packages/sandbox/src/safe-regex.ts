@@ -104,18 +104,21 @@ function characterNode(ch: string, ignoreCase: boolean): AstNode {
   return { kind: 'matcher', match: matcherOfCodes(codes), codes };
 }
 
+/** A letter outside ASCII in both cases. As in JavaScript, none of them counts as one of ASCII, such as the sign for kelvin. */
+function casesOf(code: number): readonly number[] {
+  const upper = String.fromCharCode(code).toUpperCase();
+  const lower = upper.toLowerCase();
+  if (upper.length !== 1 || upper.charCodeAt(0) < 128) return [];
+  return [upper, ...(lower.length === 1 && lower.toUpperCase() === upper ? [lower] : [])].map((ch) => ch.charCodeAt(0));
+}
+
 function makeRangeMatcher(from: number, to: number, ignoreCase: boolean): CharMatcher {
-  if (!ignoreCase) return (c) => c >= from && c <= to;
+  const isIn = (c: number): boolean => c >= from && c <= to;
+  if (!ignoreCase) return isIn;
   return (c) => {
-    if (c >= from && c <= to) return true;
-    const f = asciiFold(c);
-    if (f >= from && f <= to) return true;
-    // Also fold range endpoints if ASCII letters
-    if (c >= 97 && c <= 122) {
-      const u = c - 32;
-      if (u >= from && u <= to) return true;
-    }
-    return false;
+    if (isIn(c)) return true;
+    if (c >= 128) return to >= 128 && casesOf(c).some(isIn);
+    return isIn(asciiFold(c)) || (c >= 97 && c <= 122 && isIn(c - 32));
   };
 }
 

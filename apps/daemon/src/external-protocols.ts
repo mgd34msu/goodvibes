@@ -278,7 +278,7 @@ export class ExternalProtocolsHandler {
     // A wait from 4.3 does not say whose it is. It is that of the last run that began to wait.
     const newest = activeRows
       .filter((row) => row.sessionId === run.sessionId && row.status === 'suspended')
-      .reduce((a, b) => (b.createdAt > a.createdAt ? b : a), run);
+      .reduce<Pick<TrackedExternalRun, 'id' | 'createdAt'>>((a, b) => (b.createdAt > a.createdAt ? b : a), run);
     if (!suspension || (runIdOfWait(suspension) ?? newest.id) !== run.id) {
       this.endRun(run, 'canceled', 'The wait was cancelled.');
       return;

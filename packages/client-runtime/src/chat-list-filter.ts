@@ -28,6 +28,15 @@ export function listedChats(known: Known): readonly SessionRecord[] {
   return chats;
 }
 
+/**
+ * The chat to go on with when none is named. An archived one was put away, that of the assistant has a place of its own,
+ * and one of an agent is somebody's only when there is nothing else.
+ */
+export function lastChat(known: Known): SessionRecord | undefined {
+  const chats = listedChats(known).filter(({ archived }) => !archived);
+  return chats.find(({ agent }) => !agent) ?? chats[0];
+}
+
 export const assistantsChat = ({ sessions }: Pick<Known, 'sessions'>): SessionRecord | undefined => sessions.find(({ assistant }) => assistant);
 
 /** Where work can begin: all projects but the assistant's folder. */

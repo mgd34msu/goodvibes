@@ -28,7 +28,7 @@ import {
   type ProcessCostState,
   type ProcessUsage,
 } from '@goodvibes/fleet';
-import type { EventSink, KernelWsHub, SessionEngine, WebSocketOutbox } from '@goodvibes/kernel';
+import type { EventSink, KernelWsHub, RunSettings, SessionEngine, WebSocketOutbox } from '@goodvibes/kernel';
 import type { CloudflareService } from '@goodvibes/mod-cloudflare';
 import type { PeerLinkStore } from '@goodvibes/mod-peer-links';
 import type {
@@ -149,19 +149,6 @@ export {
   type RpcAuthDenialCode,
 };
 
-export const FORBIDDEN_WORKSPACE_PREFIXES = [
-  '/etc/',
-  '/usr/',
-  '/bin/',
-  '/sbin/',
-  '/proc/',
-  '/sys/',
-  '/dev/',
-  '/boot/',
-  '/root/',
-  '/private/etc/',
-];
-
 /** The same for a folder that is worked in: it has to lead where it led when the user added it. */
 export function validateWorkspaceInUse(rawPath: string): string {
   const folder = validateWorkspacePath(rawPath);
@@ -173,12 +160,6 @@ export function validateWorkspaceInUse(rawPath: string): string {
 export function validateWorkspacePath(rawPath: string): string {
   const resolved = resolve(rawPath.trim().replace(/^~(?=\/|$)/, () => homedir()));
   assertSafeNewWorkspaceDir(resolved, 'workspace/worktree path');
-  const real = resolvePathThroughSymlinks(resolved);
-  for (const c of [resolved, real]) {
-    if (!c || FORBIDDEN_WORKSPACE_PREFIXES.some((prefix) => c.startsWith(prefix))) {
-      throw new Error(`Refused restricted workspace/worktree path: "${resolved}"`);
-    }
-  }
   return resolved;
 }
 
@@ -518,6 +499,8 @@ export interface WsData {
   boundPort?: number | undefined;
   outbox?: WebSocketOutbox | undefined;
   closeSocket?: ((code: number, reason: string) => void) | undefined;
+  /** What the run has in front of the stored settings that this connection is of. */
+  settingsOfRun?: RunSettings | undefined;
   invalidateAuthCache?: (() => void) | undefined;
   refreshAuthCache?: ((principal: AuthPrincipal) => void) | undefined;
   handlers?: {
@@ -543,6 +526,8 @@ export interface CallLogin extends Pick<ResolvedRequestAuth, 'principal' | 'auth
   readonly isRelayed: boolean;
   /** As `isRemoteAccess` says. */
   readonly isRemoteAccess: boolean;
+  /** The same for every call over one WebSocket. A call over HTTP has none. */
+  readonly connection?: object | undefined;
 }
 export const requestLoginStorage = new AsyncLocalStorage<CallLogin>();
 

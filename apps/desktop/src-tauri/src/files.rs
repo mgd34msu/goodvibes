@@ -14,7 +14,6 @@ const FORBIDDEN_SYSTEM_ROOTS: &[&str] = &[
     "/sys",
     "/dev",
     "/boot",
-    "/root",
     "/sbin",
     "/usr",
     "/var",

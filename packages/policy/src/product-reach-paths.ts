@@ -341,7 +341,7 @@ export const INLINE_INTERPRETERS = new Set([
   'guile', 'racket', 'swift',
 ]);
 export const CONTAINER_OTHER_SHORT_VALUE_FLAGS = new Set(['a', 'c', 'e', 'h', 'l', 'm', 'p', 'u', 'w']);
-export const SYSTEM_PROGRAM_FOLDERS: readonly string[] = ['/usr/', '/bin/', '/sbin/', '/opt/', '/nix/', '/System/', '/Library/'];
+export const SYSTEM_PROGRAM_FOLDERS: readonly string[] = ['/usr/', '/bin/', '/sbin/', '/opt/', '/nix/', '/gnu/', '/System/', '/Library/'];
 export const SSH_VALUE_FLAGS: ReadonlySet<string> = SSH_VALUE_FLAG_CHARS;
 export const SCP_VALUE_FLAGS = new Set(['c', 'i', 'l', 'P', 'X']);
 export const SFTP_VALUE_FLAGS = new Set(['B', 'b', 'c', 'i', 'l', 'P', 'R', 's', 'X']);

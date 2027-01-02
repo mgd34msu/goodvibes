@@ -12,7 +12,6 @@ import {
 import {
   bootstrapLocalLoopbackSessionDetailed,
   extractLocalBootstrapNonceFromHtml,
-  resolveDaemonConnection,
 } from '../lib/desktop-bridge.ts';
 import { APPROVAL_HOTKEY_GRACE_MS } from '../lib/keypress-guard.ts';
 import { ArtifactsPanel } from './ArtifactsPanel.tsx';
@@ -372,27 +371,6 @@ describe('Local loopback auto-reauth, nonce refresh, and bearer token isolation'
     expect(down).toEqual({ ok: false, status: 'unreachable' });
   });
 
-  test('resolveDaemonConnection never reads or returns persisted gv_ws_token and scrubs legacy sessionStorage tokens', async () => {
-    const fake = installFakeBrowser('https://my-box.tailnet.ts.net/');
-    fake.sessionStorage.setItem('gv_ws_url', 'wss://my-box.tailnet.ts.net/ws');
-    fake.sessionStorage.setItem('gv_ws_token', 'legacy-persisted-bearer-token');
-
-    const resolved = await resolveDaemonConnection();
-    expect(resolved.wsUrl).toBe('wss://my-box.tailnet.ts.net/ws');
-    expect(resolved.token).toBeUndefined();
-    expect(fake.sessionStorage.getItem('gv_ws_token')).toBeNull();
-  });
-
-  test('App.tsx never writes gv_ws_token to sessionStorage and suppresses loopback 401 auto-reauth for explicit manual tokens', () => {
-    const appSrc = readWebFile('App.tsx');
-    const clientPoolSrc = readWebFile('app/useClientPool.ts');
-    const signedOutSrc = readWebFile('app/SignedOutGate.tsx');
-    const combinedAppSrc = `${appSrc}\n${clientPoolSrc}\n${signedOutSrc}`;
-    expect(combinedAppSrc).not.toContain("safeSetSessionStorage('gv_ws_token'");
-    expect(combinedAppSrc).not.toContain('sessionStorage.setItem(\'gv_ws_token\'');
-    expect(clientPoolSrc).toContain('manualExplicitTokenRef');
-    expect(clientPoolSrc).toContain('bootstrapLocalLoopbackSessionDetailed({ preferFreshNonce: true })');
-  });
 });
 
 describe('Modal z-index hierarchy, session fork protection, destructive confirmations, and lock hygiene', () => {

@@ -104,6 +104,7 @@ import { GO_ON_AFTER_RESTART, lastReplyText, leftOff, WORK_GOES_ON } from './res
 import { waitForAgent } from './agent-wait.ts';
 import { manageAgents } from './agent-control.ts';
 import { aboutCopy, isAgentAtWorkIn } from './agent-copies.ts';
+import { beginLike } from './chat-begun-for-chat.ts';
 import { keepFileAt, keepToolFile } from './file-upload-chunks.ts';
 import { replyAsAsked } from './v1-reply-constraints.ts';
 import { MAX_IN_A_ROW } from './interrupted-work-resume.ts';
@@ -484,8 +485,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             : extraOverrides?.turnInputParty
               ?? existing?.turnInputParty
               ?? sourceOverride?.turnInputParty;
-    const mergedReasoning = extraOverrides?.reasoningEffort ?? existing?.reasoningEffort ?? sourceOverride?.reasoningEffort;
-    const mergedPrompt = extraOverrides?.systemPrompt ?? existing?.systemPrompt ?? sourceOverride?.systemPrompt;
+    const mergedReasoning = extraOverrides?.reasoningEffort ?? existing?.reasoningEffort;
+    const mergedPrompt = extraOverrides?.systemPrompt ?? existing?.systemPrompt;
     if (
       narrowedPermission !== undefined
       || narrowedAutonomy !== undefined
@@ -677,6 +678,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           if (isTriggerOrigin(req.parentSessionId)) {
             markTriggerOrigin(child.id, req.parentSessionId);
           }
+          beginLike(daemon, child.id, req.parentSessionId);
         }
         narrowSessionCeiling(child.id, req.parentSessionId);
         if (req.ownLevel) {
@@ -3027,6 +3029,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       if (exposure.isExposed(prevSid)) inheritedExposure = true;
       exposure.inherit(prevSid, sessionId);
       policy.taintLedger.inherit(prevSid, sessionId);
+      beginLike(daemon, sessionId, prevSid);
       narrowSessionCeiling(sessionId, prevSid);
     };
 

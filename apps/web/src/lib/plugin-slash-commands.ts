@@ -26,7 +26,10 @@ export const PAGE_TEXTS = {
   places: (reach: Reach): string => `Places (MCP servers, keys, ${isSwitchedOff(reach, PLACES_MODULES.channels) ? '' : 'channels, '}machines)`,
 };
 
-const builtinSuggestions = (reach: Reach): readonly SlashCommandSuggestion[] => [
+/** The answer to what works with the open chat, when there is none. */
+export const NO_CHAT_YET = 'No chat is open yet. One begins with your first message.';
+
+const builtinSuggestions =(reach: Reach): readonly SlashCommandSuggestion[] => [
   { command: '/new', description: 'New chat' },
   { command: '/autonomy ', description: 'How much the agent does without asking (off, low, medium, high, max, yolo)' },
   { command: '/model ', description: 'The model of this chat, such as anthropic/claude-sonnet-4' },

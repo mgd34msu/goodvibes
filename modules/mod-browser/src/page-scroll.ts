@@ -63,7 +63,7 @@ function inWords(scrolled: Scrolled | null | undefined, by: number): string {
 
 interface ScrollInput {
   readonly ref?: string | undefined;
-  /** Up when it is less than 0. */
+  /** Up when it is less than 0. Some models fill in everything that can be given: with 0 it isn't said how far either. */
   readonly deltaY?: number | undefined;
 }
 
@@ -77,7 +77,7 @@ export async function scrollImpl(
   { ref, deltaY }: ScrollInput,
 ): Promise<{ readonly ok: true; readonly ref?: string; readonly action: 'scroll'; readonly control?: BrowserControlSnapshot; readonly notes?: readonly string[] }> {
   const { cdp } = host.requireCdp(pageId);
-  const by = deltaY ?? USUAL_PIXELS;
+  const by = deltaY || USUAL_PIXELS;
   const run = async (script: string, frame?: FrameAddress): Promise<unknown> => {
     const { evalRes } = await host.evaluateInIsolatedWorld(cdp, `(() => { ${script} })()`, { ...frame, isStep: true });
     return (evalRes['result'] as { readonly value?: unknown } | undefined)?.value;
@@ -93,7 +93,7 @@ export async function scrollImpl(
     ${SCROLL_HELPER}
     const el = findEl(${JSON.stringify(host.resolveInternalSelector(pageId, control))});
     if (!el || el.tagName.toLowerCase() !== ${JSON.stringify(control.tag)}) return 'gone';
-    ${deltaY === undefined ? `
+    ${!deltaY ? `
       if (el.getClientRects().length === 0) return 'hidden';
       el.scrollIntoView({ block: 'center', behavior: 'instant' });
       return 'ok';` : `return scrollAround(el, ${by}, 'around');`}`, host.controlFrames.get(pageId)?.get(ref)?.address);

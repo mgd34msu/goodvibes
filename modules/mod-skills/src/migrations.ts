@@ -107,16 +107,11 @@ function hasHistory(db: Database): boolean {
   return db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mod_skill_ledger'").get() !== null;
 }
 
-/** Deletes the texts that no entry needs. Of a skill file only those before and after its last change are kept. */
+/** Deletes the texts that no entry of the history has any more, as the skill was deleted. */
 export const FORGET_SKILL_TEXTS_SQL = `
-  WITH needed AS (
-    SELECT prev_sha256, next_sha256 FROM mod_skill_ledger
-    WHERE COALESCE(source_tier, 'db') = 'db'
-      OR seq IN (SELECT MAX(seq) FROM mod_skill_ledger WHERE COALESCE(source_tier, 'db') != 'db' GROUP BY skill_id, source_path)
-  )
   DELETE FROM mod_skill_blobs WHERE sha256 NOT IN (
-    SELECT prev_sha256 FROM needed WHERE prev_sha256 IS NOT NULL
-    UNION SELECT next_sha256 FROM needed WHERE next_sha256 IS NOT NULL
+    SELECT prev_sha256 FROM mod_skill_ledger WHERE prev_sha256 IS NOT NULL
+    UNION SELECT next_sha256 FROM mod_skill_ledger WHERE next_sha256 IS NOT NULL
   );
 `;
 

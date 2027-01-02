@@ -1,4 +1,4 @@
-import { limitedLine, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { limitedLine, takeTypedModel, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
   getAutonomyLevelSpec,
@@ -12,7 +12,7 @@ import type { PaletteAction } from '../components/Overlays.tsx';
 import type { SettingsSection } from '../components/SettingsModal.tsx';
 import { plainNote } from '../lib/ansi-renderer.tsx';
 import { assistantNow } from '../lib/assistant-state.ts';
-import { PAGE_TEXTS } from '../lib/plugin-slash-commands.ts';
+import { NO_CHAT_YET, PAGE_TEXTS } from '../lib/plugin-slash-commands.ts';
 import { hasAppCommand, hasDestination, hasInspectorTab, hasSettings, mayDoEverything, type Reach } from '../lib/rights.ts';
 import { ALT_KEY, MOD_KEY } from '../lib/shortcut-registry.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -99,13 +99,14 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
   }
   if (cmd === '/model' && arg && invokeRpc) {
     const sid = ctx.activeSessionId ?? await ctx.ensureSession();
-    if (sid) {
-      await invokeRpc('session.update', { sessionId: sid, model: arg });
-      ctx.notify(`This chat now uses ${arg}.`, 'success');
-    }
+    if (sid) ctx.notify(await takeTypedModel(invokeRpc, sid, arg, mayDoEverything(ctx.rights)), 'success');
     return true;
   }
-  if (cmd === '/fork' && ctx.activeSessionId) { await ctx.forkSession(ctx.activeSessionId); return true; }
+  if (cmd === '/fork') {
+    if (ctx.activeSessionId) await ctx.forkSession(ctx.activeSessionId);
+    else ctx.notify(NO_CHAT_YET);
+    return true;
+  }
   // Dispatch unknown `/<name>` slash commands to registered daemon plugins (parity with CLI/TUI)
   if (cmd.startsWith('/') && client && invokeRpc && mayDoEverything(ctx.rights)) {
     const normalizedTarget = cmd.slice(1).trim().toLowerCase();
@@ -183,15 +184,13 @@ export function buildAppPaletteActions(ctx: AppPaletteContext): PaletteAction[] 
     hasDestination(ctx, to) ? [{ id, label, group: 'Go to', run: () => ctx.navigate(to) }] : [];
   const panel = (id: string, label: string, tab: InspectorTab): PaletteAction[] =>
     hasInspectorTab(rights, tab) ? [{ id, label, group: 'Side panel', run: () => ctx.openInspector(tab) }] : [];
-  const settings = (id: string, label: string, section: SettingsSection, shortcut?: string): PaletteAction[] =>
-    hasSettings(ctx, section)
-      ? [{ id, label, group: 'Settings', ...(shortcut ? { shortcut } : {}), run: () => ctx.openSettingsTab(section) }]
-      : [];
+  const settings = (id: string, label: string, section: SettingsSection): PaletteAction[] =>
+    hasSettings(ctx, section) ? [{ id, label, group: 'Settings', run: () => ctx.openSettingsTab(section) }] : [];
   return [
     { id: 'new-chat', label: 'New Chat', group: 'Chat', shortcut: `${ALT_KEY}+N`, run: ctx.handleNewChat },
     { id: 'toggle-cockpit', label: 'Show or Hide the Side Panel', group: 'Side panel', shortcut: `${MOD_KEY}+J`, run: ctx.toggleInspector },
     { id: 'open-artifacts', label: 'Files of This Chat', group: 'Chat', shortcut: `${MOD_KEY}+Shift+A`, run: ctx.openArtifacts },
-    { id: 'fork-session', label: 'Fork This Chat', group: 'Chat', run: ctx.forkCurrentSession },
+    ...(ctx.activeSessionId ? [{ id: 'fork-session', label: 'Fork This Chat', group: 'Chat', run: ctx.forkCurrentSession }] : []),
     ...(isEverythingHere ? AUTONOMY_LEVELS : []).map((lvl) => ({
       id: `autonomy-${lvl}`,
       label: `Autonomy: ${getAutonomyLevelSpec(lvl).label}`,
@@ -225,7 +224,9 @@ export function buildAppPaletteActions(ctx: AppPaletteContext): PaletteAction[] 
     ...panel('open-preview', 'Preview', 'preview'),
     ...panel('open-fleet', 'Fleet (the agents at work)', 'fleet'),
     ...panel('open-plugins', 'Panels of Plugins', 'plugins'),
-    ...settings('set-harnesses', 'Programs', 'harnesses', `${MOD_KEY}+,`),
+    // The key belongs to the settings as a whole, whichever page they open at
+    { id: 'open-settings', label: 'Settings', group: 'App', shortcut: `${MOD_KEY}+,`, run: () => ctx.openSettingsTab() },
+    ...settings('set-harnesses', 'Programs', 'harnesses'),
     ...settings('set-providers', 'Providers (keys and subscriptions)', 'providers'),
     ...settings('set-assistant', 'Customize the Assistant', 'assistant'),
     ...settings('set-permissions','Permissions (rules and the decision model)', 'permissions'),

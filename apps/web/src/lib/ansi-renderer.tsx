@@ -31,9 +31,18 @@ function ansi256ToHex(n: number): string {
   return `rgb(${step(r)},${step(g)},${step(b)})`;
 }
 
-// Strip non-SGR CSI / OSC terminal control sequences (title updates, cursor moves, etc.)
-const NON_SGR_ESCAPE_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-ln-z]/g;
-const SGR_TOKEN_RE = /\x1b\[([0-9;]*)m/g;
+// Every other control sequence of a terminal: titles and device texts, cursor moves and modes, character sets and the keypad
+const NON_SGR_ESCAPE_RE = /\x1b[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[(?![\d;:]*m)[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-Z\\^-~]/g;
+const SGR_TOKEN_RE = /\x1b\[([\d;:]*)m/g;
+
+/** The codes of one part between semicolons. With colons, it holds a whole color or a kind of underline. */
+function codesOf(part: string): readonly number[] {
+  const codes = part.split(':').map((code) => Number.parseInt(code || '0', 10));
+  if (codes.length === 1) return codes;
+  if (codes[0] === 4) return [codes[1] === 0 ? 24 : 4];
+  // Before the three numbers of a color can stand the color space, which is mostly left empty
+  return codes[1] === 2 && codes.length > 5 ? [codes[0]!, 2, ...codes.slice(3, 6)] : codes;
+}
 
 /** Parse ANSI SGR escape codes into styled plain-text segments (safe, zero HTML). */
 export function parseAnsiSegments(input: string): AnsiSegment[] {
@@ -70,7 +79,7 @@ export function parseAnsiSegments(input: string): AnsiSegment[] {
     }
     lastIndex = match.index + match[0].length;
     const rawParams = match[1] ?? '';
-    const codes = rawParams === '' ? [0] : rawParams.split(';').map((c) => Number.parseInt(c || '0', 10));
+    const codes = rawParams.split(';').flatMap(codesOf);
     for (let i = 0; i < codes.length; i += 1) {
       const c = codes[i] ?? 0;
       if (c === 0) {
@@ -96,18 +105,19 @@ export function parseAnsiSegments(input: string): AnsiSegment[] {
       else if (c === 49) bg = undefined;
       else if (c >= 90 && c <= 97) fg = ANSI_16[c - 90 + 8];
       else if (c >= 100 && c <= 107) bg = ANSI_16[c - 100 + 8];
-      else if (c === 38 || c === 48) {
+      else if (c === 38 || c === 48 || c === 58) {
+        // 58 is the color of the underline alone, which is not shown
         const mode = codes[i + 1];
         if (mode === 5 && codes[i + 2] !== undefined) {
           const col = ansi256ToHex(codes[i + 2]!);
-          if (c === 38) fg = col; else bg = col;
+          if (c === 38) fg = col; else if (c === 48) bg = col;
           i += 2;
         } else if (mode === 2 && codes[i + 4] !== undefined) {
           const r = Math.max(0, Math.min(255, codes[i + 2]!));
           const g = Math.max(0, Math.min(255, codes[i + 3]!));
           const b = Math.max(0, Math.min(255, codes[i + 4]!));
           const col = `rgb(${r},${g},${b})`;
-          if (c === 38) fg = col; else bg = col;
+          if (c === 38) fg = col; else if (c === 48) bg = col;
           i += 4;
         }
       }

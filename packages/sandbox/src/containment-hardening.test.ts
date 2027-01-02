@@ -735,8 +735,8 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
   });
 
   test('Seatbelt enforces case-insensitive system-root, GoodVibes-home, and other-user-home guards', () => {
-    expect(() => buildSeatbeltProfile('/ETC/x/..', true, '/Users/alice', '/tmp/gv-sb-case')).toThrow(/system root/i);
-    expect(() => buildSeatbeltProfile('/SYSTEM/Library', true, '/Users/alice', '/tmp/gv-sb-case')).toThrow(/system root/i);
+    expect(() => buildSeatbeltProfile('/ETC/x/..', true, '/Users/alice', '/tmp/gv-sb-case')).toThrow(/system folder/i);
+    expect(() => buildSeatbeltProfile('/SYSTEM/Library', true, '/Users/alice', '/tmp/gv-sb-case')).toThrow(/system folder/i);
 
     const profile = buildSeatbeltProfile('/Users/alice/proj', false, '/Users/alice', '/tmp/gv-sb-case', {
       extraRwBinds: [
@@ -952,7 +952,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       '\\\\?\\C:\\Windows',
       '\\\\.\\PhysicalDrive0',
     ]) {
-      expect(() => assertSafeWorkspaceDir(forbidden)).toThrow(/system root/i);
+      expect(() => assertSafeWorkspaceDir(forbidden)).toThrow(/system folder/i);
     }
   });
 
@@ -1016,7 +1016,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     ]) {
       expect(isWindowsStylePath(forbidden), `${forbidden} must be recognized as Windows-style`).toBe(true);
       expect(matchesForbiddenSystemPath(forbidden, true), `${forbidden} must match forbidden system path`).toBe(true);
-      expect(() => assertSafeWorkspaceDir(forbidden)).toThrow(/system root/i);
+      expect(() => assertSafeWorkspaceDir(forbidden)).toThrow(/system folder/i);
     }
     expect(isWindowsStylePath('//server/share/subdir')).toBe(true);
     expect(matchesForbiddenSystemPath('//server/share/subdir', true)).toBe(false);
@@ -1793,7 +1793,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       'C:\\foo\\..',
     ]) {
       expect(matchesForbiddenSystemPath(forbidden, true), `expected forbidden system path: ${forbidden}`).toBe(true);
-      expect(() => assertSafeWorkspaceDir(forbidden), `expected assertSafeWorkspaceDir to throw for: ${forbidden}`).toThrow(/system root/i);
+      expect(() => assertSafeWorkspaceDir(forbidden), `expected assertSafeWorkspaceDir to throw for: ${forbidden}`).toThrow(/system folder/i);
     }
 
     // Benign Windows user project paths remain allowed
@@ -1818,7 +1818,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       '\\\\?\\UNC\\fileserver\\share\\.',
     ]) {
       expect(matchesForbiddenSystemPath(forbiddenUnc, true), `expected forbidden UNC path: ${forbiddenUnc}`).toBe(true);
-      expect(() => assertSafeWorkspaceDir(forbiddenUnc), `expected assertSafeWorkspaceDir to throw for: ${forbiddenUnc}`).toThrow(/system root/i);
+      expect(() => assertSafeWorkspaceDir(forbiddenUnc), `expected assertSafeWorkspaceDir to throw for: ${forbiddenUnc}`).toThrow(/system folder/i);
     }
 
     // Legitimate nested remote UNC project paths remain allowed
@@ -1837,7 +1837,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       '\\\\?\\UNC\\127.0.0.1@SSL\\DavWWWRoot\\sub',
     ]) {
       expect(matchesForbiddenSystemPath(webdavUnc, true), `expected forbidden WebDAV UNC path: ${webdavUnc}`).toBe(true);
-      expect(() => assertSafeWorkspaceDir(webdavUnc), `expected assertSafeWorkspaceDir to throw for: ${webdavUnc}`).toThrow(/system root/i);
+      expect(() => assertSafeWorkspaceDir(webdavUnc), `expected assertSafeWorkspaceDir to throw for: ${webdavUnc}`).toThrow(/system folder/i);
     }
     expect(isDisallowedWindowsUncHostOrShare('localhost@80', 'DavWWWRoot')).toBe(true);
     expect(isDisallowedWindowsUncHostOrShare('127.0.0.1@SSL', 'DavWWWRoot')).toBe(true);

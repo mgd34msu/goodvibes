@@ -1,10 +1,30 @@
 /**
- * Settings that hold several things which are changed one by one, such as the features that are on. In the group each of
- * these things has a path of its own. So a change on one machine takes nothing back that was changed beside it on another.
+ * Settings that the group has under other names. Some hold several things which are changed one by one, such as the
+ * features that are on. In the group each of these things has a path of its own. So a change on one machine takes nothing
+ * back that was changed beside it on another.
  */
 import { createHash } from 'node:crypto';
 
-export type SettingInParts = 'modules.enabled' | 'drivers.providers' | 'routing.tierModels' | 'permissions.neverRun';
+/**
+ * Settings of one value whose own names the group doesn't take, as the rest of their area belongs to one computer, or as
+ * they end like the name of a key. GoodVibes up to 4.7.1 refuses all settings when one of them has a name it doesn't take.
+ * It keeps these, and doesn't use them.
+ */
+const OTHER_NAMES: ReadonlyMap<string, string> = new Map([
+  ['agent.maxToolRounds', 'ui.agent.maxToolRounds'],
+  ['auth.defaultProvider', 'ui.auth.defaultProvider'],
+  ['context.autoCompactThreshold', 'ui.context.autoCompactThreshold'],
+  ['display.showThinking', 'ui.display.showThinking'],
+  ['display.showUsage', 'ui.display.showUsage'],
+  ['drivers.historyTokens', 'ui.drivers.historySize'],
+]);
+const OWN_NAMES: ReadonlyMap<string, string> = new Map([...OTHER_NAMES].map(([setting, path]) => [path, setting]));
+
+export const NAMED_OTHERWISE: readonly string[] = [...OTHER_NAMES.keys()];
+export const nameInGroup = (setting: string): string => OTHER_NAMES.get(setting) ?? setting;
+export const settingNamed = (path: string): string => OWN_NAMES.get(path) ?? path;
+
+export type SettingInParts = 'modules.enabled' | 'drivers.providers' | 'routing.tierModels' | 'permissions.neverRun' | 'usage.leftOutModels' | 'usage.prices';
 
 interface Parts {
   /** The path of each thing, with its name. */
@@ -32,8 +52,15 @@ export function neverRunRuleOf(value: unknown): SharedNeverRunRule | undefined {
 
 export const featurePath = (moduleId: string): string => `modules.${moduleId}.enabled`;
 
-export const neverRunPath = (pattern: string): string =>
-  `permissions.neverRun.${createHash('sha256').update(pattern.trim()).digest('hex').slice(0, 32)}`;
+const shortHash = (text: string): string => createHash('sha256').update(text).digest('hex').slice(0, 32);
+
+export const neverRunPath = (pattern: string): string => `permissions.neverRun.${shortHash(pattern.trim())}`;
+
+/** Each entry of such a list, which is the name of a model or has it. */
+const byModel = (of: string, list: unknown): readonly (readonly [string, unknown])[] => itemsOf(list).flatMap((entry) => {
+  const model = typeof entry === 'string' ? entry : membersOf(entry).model;
+  return typeof model === 'string' ? [[`${of}.${shortHash(model)}`, entry] as const] : [];
+});
 
 const PARTS: Readonly<Record<SettingInParts, Parts>> = {
   'modules.enabled': {
@@ -52,6 +79,8 @@ const PARTS: Readonly<Record<SettingInParts, Parts>> = {
     path: /^permissions\.neverRun\.(.+)$/,
     of: (value) => itemsOf(value).map(neverRunRuleOf).filter((rule) => rule !== undefined).map((rule) => [neverRunPath(rule.pattern), rule]),
   },
+  'usage.leftOutModels': { path: /^ui\.usage\.leftOutModels\.(.+)$/, of: (value) => byModel('ui.usage.leftOutModels', value) },
+  'usage.prices': { path: /^ui\.usage\.prices\.(.+)$/, of: (value) => byModel('ui.usage.prices', value) },
 };
 
 /** The names these settings had when the group still kept each of them as one value. */

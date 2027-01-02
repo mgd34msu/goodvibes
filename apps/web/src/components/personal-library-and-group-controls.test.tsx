@@ -743,6 +743,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
         month: 4,
         day: 12,
         actionKind: 'gift-giving' as const,
+        isReminderChosen: true,
         notes: 'Likes coffee',
       },
     ];

@@ -55,6 +55,7 @@ import {
   type RsvpStatus,
 } from './caldav.ts';
 import { findCaldavCalendars, isSamePlace, maySignInAt } from './caldav-discovery.ts';
+import { withDateOfItsOwn } from './date-of-series.ts';
 import { ChangedHere } from './local-changes.ts';
 import { FileEvents } from './file-events.ts';
 import {
@@ -752,6 +753,25 @@ export function removeDateFromIcs(
   }
   return { kind: 'put', icsData: outLines.join('\r\n') };
 }
+
+/** What an answer to an invitation is for. */
+interface Invitation {
+  /** The event that gets the answer. One date of a series may not be stored yet as the event of its own that it becomes. */
+  readonly event: CalendarEventRecord;
+  /** The time the series has for the date, when that is meant alone. */
+  readonly dateIso?: string | undefined;
+  /** The dates of a series that are events of their own and get the answer too. */
+  readonly dates: readonly CalendarEventRecord[];
+  /** Of a whole series at Google or Microsoft. */
+  readonly seriesUid?: string | undefined;
+}
+
+const isInvited = ({ attendees = [] }: CalendarEventRecord, email: string): boolean =>
+  attendees.some((one) => one.email.toLowerCase() === email.toLowerCase());
+
+const withAnswer = (event: CalendarEventRecord, email: string, status: RsvpStatus): CalendarAttendee[] => (isInvited(event, email)
+  ? event.attendees!.map((one) => (one.email.toLowerCase() === email.toLowerCase() ? { ...one, status } : one))
+  : [...(event.attendees ?? []), { email, status }]);
 
 interface CaldavSyncInput {
   readonly url?: string | undefined;
@@ -1906,20 +1926,46 @@ export class CalendarStore {
     return sorted;
   }
 
-  rsvp(eventId: string, attendeeEmail: string, status: RsvpStatus): CalendarEventRecord {
-    const safeEmail = assertSafeAttendeeEmail(attendeeEmail);
-    // An answer is for the whole event, so for a date of a series it goes to the series.
-    const existing = this.locate(eventId)?.stored;
-    if (!existing) throw new Error('This event is not in the calendar.');
-    const target = safeEmail.toLowerCase();
-    const list = [...(existing.attendees ?? [])];
-    const idx = list.findIndex((a) => a.email.toLowerCase() === target);
-    if (idx !== -1) {
-      list[idx] = { ...list[idx]!, status };
-    } else {
-      list.push({ email: safeEmail, status });
+  /**
+   * What is meant by an answer. Of a repeating event `scope` says it: one date, or the whole series. Without it, the id of a
+   * date stands for that date, and any other id for the whole event.
+   */
+  private invitationOf(id: string, scope: 'date' | 'series' | undefined): Invitation {
+    const found = this.locate(id);
+    if (!found) throw new Error('This event is not in the calendar.');
+    const { stored } = found;
+    const withDates = (event: CalendarEventRecord): Invitation => ({ event, dates: this.changedDatesOf(event).filter((date) => date.id !== event.id) });
+    if (stored.seriesUid) {
+      return scope === 'series' ? { event: stored, seriesUid: stored.seriesUid, dates: this.datesWithSeriesUid(stored) } : { event: stored, dates: [] };
     }
-    return this.upsert({ ...existing, attendees: list });
+    if (stored.recurrenceId) {
+      return scope === 'series' ? withDates(this.seriesOf(stored) ?? stored) : { event: stored, dateIso: stored.recurrenceId, dates: [] };
+    }
+    const dateMs = found.dateMs ?? Date.parse(stored.startIso);
+    const isOneDate = CalendarStore.isSeries(stored) && (scope === 'date' || (scope === undefined && found.dateMs !== undefined));
+    // Of a rule that can't be read only the first date is known, which stands for all of them.
+    if (!isOneDate || startsOfSeries(stored, dateMs, dateMs, 1).isRuleUnread) return withDates(stored);
+    const event = CalendarStore.ownDate(stored, dateMs);
+    return { event, dateIso: event.recurrenceId, dates: [] };
+  }
+
+  /** The stored dates of a Google or Microsoft series besides this one. */
+  private datesWithSeriesUid({ id, seriesUid, calendarId, accountId }: CalendarEventRecord): CalendarEventRecord[] {
+    return this.db.query<CalendarEventRow, [string, string, string | null, string]>(
+      'SELECT * FROM mod_calendar_events WHERE series_uid = ? AND calendar_id = ? AND account_id IS ? AND id <> ?',
+    ).all(seriesUid!, calendarId, accountId ?? null, id).map((row) => this.mapRow(row));
+  }
+
+  /** Notes an answer here only. */
+  rsvp(eventId: string, attendeeEmail: string, status: RsvpStatus, scope?: 'date' | 'series'): CalendarEventRecord {
+    const email = assertSafeAttendeeEmail(attendeeEmail);
+    const { event, dates } = this.invitationOf(eventId, scope);
+    return this.db.transaction(() => {
+      for (const date of dates) {
+        if (isInvited(date, email)) this.upsert({ ...date, attendees: withAnswer(date, email, status) });
+      }
+      return this.upsert({ ...event, attendees: withAnswer(event, email, status) });
+    })();
   }
 
   /** A part of the CalDAV server in the settings. */
@@ -1987,12 +2033,11 @@ export class CalendarStore {
     ).run(etag, accountId, remoteHref);
   }
 
-  /** Update attendee RSVP locally AND propagate to remote provider (Google Calendar / MS Graph / CalDAV PUT) when linked to an account. */
-  async rsvpWithSync(eventId: string, attendeeEmail: string, status: RsvpStatus): Promise<CalendarEventRecord> {
+  /** Answers an invitation at the account its event comes from, and here. */
+  async rsvpWithSync(eventId: string, attendeeEmail: string, status: RsvpStatus, scope?: 'date' | 'series'): Promise<CalendarEventRecord> {
     this.assertNotDisposed();
     const safeEmail = assertSafeAttendeeEmail(attendeeEmail);
-    const existing = this.locate(eventId)?.stored;
-    if (!existing) throw new Error('This event is not in the calendar.');
+    const { event: existing, dateIso, seriesUid } = this.invitationOf(eventId, scope);
     let updatedEtag = existing.etag;
     let caldavEtagUpdated = false;
     let caldavAccountId: string | undefined;
@@ -2001,24 +2046,31 @@ export class CalendarStore {
       if (acc?.provider === 'google-oauth' && existing.id.startsWith('gcal_')) {
         await this.accounts.rsvpGoogleEvent(
           acc.id,
-          CalendarStore.extractGoogleRemoteEventId(existing),
+          seriesUid ?? CalendarStore.extractGoogleRemoteEventId(existing),
           safeEmail,
           status,
           existing.calendarId || 'primary',
         );
       } else if (acc?.provider === 'msgraph-oauth' && existing.id.startsWith('msgraph_')) {
-        await this.accounts.rsvpMicrosoftGraphEvent(acc.id, CalendarStore.extractMsGraphRemoteEventId(existing), status, existing.calendarId);
+        await this.accounts.rsvpMicrosoftGraphEvent(
+          acc.id, seriesUid ?? CalendarStore.extractMsGraphRemoteEventId(existing), status, existing.calendarId,
+        );
       } else if (acc?.provider === 'caldav' && existing.remoteHref) {
         caldavAccountId = acc.id;
         const caldavCfg = await this.resolveAccountCaldavConfigAsync(acc, existing);
         this.assertNotDisposed();
         const remote = await getCaldavEvent(caldavCfg, existing.remoteHref);
         this.assertNotDisposed();
-        const baseIcs = /BEGIN:VEVENT/i.test(remote.icsData) ? remote.icsData : exportEventsToIcs([existing]);
+        const localTimeZone = this.localTimeZone();
+        const asItIs = /BEGIN:VEVENT/i.test(remote.icsData) ? remote.icsData : exportEventsToIcs([existing]);
+        const baseIcs = dateIso === undefined ? asItIs : withDateOfItsOwn(asItIs, dateIso, existing.remoteUid, localTimeZone);
+        if (baseIcs === undefined) {
+          throw new Error(`Could not find this date of "${existing.title}" in the calendar on the server, so nothing was answered. Sync the calendar and try again.`);
+        }
         const ics = patchAttendeePartstatInIcs(baseIcs, safeEmail, status, {
-          ...(existing.recurrenceId !== undefined ? { recurrenceId: existing.recurrenceId } : {}),
+          ...(dateIso !== undefined ? { recurrenceId: dateIso } : {}),
           ...(existing.remoteUid !== undefined ? { remoteUid: existing.remoteUid } : {}),
-          localTimeZone: this.localTimeZone(),
+          localTimeZone,
           fold: true,
         });
         const putRes = await putCaldavEvent(
@@ -2039,8 +2091,9 @@ export class CalendarStore {
       }
     }
     this.assertNotDisposed();
-    this.noteChanged(existing);
-    const updated = this.rsvp(eventId, safeEmail, status);
+    this.noteChanged(existing, seriesUid);
+    // By now a sync can have brought the date as an event of its own.
+    const updated = this.rsvp(this.get(existing.id) ? existing.id : eventId, safeEmail, status, scope);
     let finalRecord = updated;
     if (caldavEtagUpdated || updatedEtag !== updated.etag) {
       const { etag: _prevEtag, ...baseUpdated } = updated;
@@ -3046,6 +3099,18 @@ export class CalendarStore {
     };
   }
 
+  /** One date of a series as the event that is stored next to the series when the date has something for itself. */
+  private static ownDate({ rrule: _rrule, rdates: _rdates, exdates: _exdates, ...series }: CalendarEventRecord, dateMs: number): CalendarEventRecord {
+    const dateIso = new Date(dateMs).toISOString();
+    return {
+      ...series,
+      id: `${series.id}@${dateMs}`,
+      startIso: dateIso,
+      endIso: new Date(dateMs + Date.parse(series.endIso) - Date.parse(series.startIso)).toISOString(),
+      recurrenceId: dateIso,
+    };
+  }
+
   /** The next date of a series that isn't over yet: one that was changed only when no other is left. */
   private nextDate(series: CalendarEventRecord): CalendarEventRecord | undefined {
     const now = Date.now();
@@ -3701,15 +3766,16 @@ export function createCalendarModule(
       changes.registerRpc({
         method: 'calendar.rsvp',
         riskClass: 'admin',
-        description: 'Update an attendee RSVP status (`ACCEPTED`, `DECLINED`, `TENTATIVE`, `NEEDS-ACTION`) and propagate remotely when account-linked',
+        description: 'Update an attendee RSVP status (`ACCEPTED`, `DECLINED`, `TENTATIVE`, `NEEDS-ACTION`) and propagate remotely when account-linked; for a repeating event `scope` says whether the answer is for one date or the whole series. Without it, the id of a date is answered for that date alone',
         inputSchema: z.object({
           eventId: z.string().min(1),
           attendeeEmail: z.string().min(1),
           status: z.enum(['ACCEPTED', 'DECLINED', 'TENTATIVE', 'NEEDS-ACTION']),
+          scope: z.enum(['date', 'series']).optional(),
         }),
         handler: async (p) => {
           chats.ofCall();
-          return requireStore().rsvpWithSync(p.eventId, p.attendeeEmail, p.status);
+          return requireStore().rsvpWithSync(p.eventId, p.attendeeEmail, p.status, p.scope);
         },
       });
       changes.registerRpc({

@@ -128,8 +128,21 @@ export function answerOf({ attendees }: CalendarEvent, address: string | undefin
   return attendees?.find(({ email }) => email.toLowerCase() === address?.toLowerCase())?.status;
 }
 
-export async function answerInvitation(client: Caller, { id }: CalendarEvent, address: string, status: EventAnswer): Promise<void> {
-  await client.call('calendar.rsvp', { eventId: id, attendeeEmail: address, status });
+/** Whether the person can answer for one date or for all: of a series whose rule can't be read there is only the one. */
+export const hasDatesToAnswer = (ev: CalendarEvent): boolean => eventRepeats(ev) && !ev.unreadRule;
+
+/** What an answer can be for, where `hasDatesToAnswer`. */
+export const ANSWERED_DATES = [['date', 'Only this date'], ['series', 'The whole series']] as const;
+type AnsweredDates = (typeof ANSWERED_DATES)[number][0];
+
+/** Answers an invitation, and says so. Of a repeating event `scope` is what the answer is for. */
+export async function answerInvitation(
+  client: Caller, ev: CalendarEvent, address: string, [status, label]: (typeof EVENT_ANSWERS)[number], scope: AnsweredDates,
+): Promise<string> {
+  const isOfMany = hasDatesToAnswer(ev);
+  await client.call('calendar.rsvp', { eventId: ev.id, attendeeEmail: address, status, ...(isOfMany ? { scope } : {}) });
+  const what = !isOfMany ? `"${ev.title}"` : scope === 'series' ? `all dates of "${ev.title}"` : `"${ev.title}" on ${eventWhen(ev)}`;
+  return `Answered "${label}" to ${what}`;
 }
 
 /** Deletes an event; of one that repeats this date or the whole series. False when it was gone already. */

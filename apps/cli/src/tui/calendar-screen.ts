@@ -1,6 +1,7 @@
 /** The calendar as pages of the terminal app: a month by days, each event with what can be done about it, and where other events come from. */
 import {
   addEvent,
+  ANSWERED_DATES,
   answeringAddress,
   answerInvitation,
   answerOf,
@@ -21,6 +22,7 @@ import {
   eventDraft,
   eventRepeats,
   eventWhen,
+  hasDatesToAnswer,
   importIcs,
   invitedLines,
   isUnknownMethod,
@@ -50,7 +52,6 @@ import {
   type Calendars,
   type CalendarSyncState,
   type CalendarWithoutAccount,
-  type EventAnswer,
   type EventDraft,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
@@ -163,6 +164,8 @@ class CalendarScreen extends PagesScreen<Page> {
   private draftOf: CalendarEvent | undefined;
   private isForSeries = false;
   private typedAddress = '';
+  /** The event at which the whole series is answered, and not only its date. */
+  private answeredWhole: string | undefined;
   private account: CalendarAccountDraft = EMPTY_CALENDAR_ACCOUNT;
   private feed = NEW_FEED;
 
@@ -356,28 +359,32 @@ class CalendarScreen extends PagesScreen<Page> {
     });
   }
 
-  private answer(event: CalendarEvent, status: EventAnswer, label: string): void {
+  private answer(event: CalendarEvent, choice: (typeof EVENT_ANSWERS)[number]): void {
     const address = this.addressFor(event);
     if (address === undefined) {
       this.edit({
         label: 'Your own address',
         help: OWN_ADDRESS.wanted,
-        enter: `answer "${label}"`,
+        enter: `answer "${choice[1]}"`,
         before: '',
         save: (_, typed) => {
           this.typedAddress = typed.trim();
           this.screen.editor = undefined;
-          if (this.typedAddress) this.answer(event, status, label);
+          if (this.typedAddress) this.answer(event, choice);
           else this.renderNow();
         },
       });
       return;
     }
     this.work('Answering', async () => {
-      await answerInvitation(this.client, event, address, status);
+      const said = await answerInvitation(this.client, event, address, choice, this.scopeOf(event));
       await this.load();
-      return `Answered "${label}" to "${event.title}"`;
+      return said;
     });
+  }
+
+  private scopeOf({ id }: CalendarEvent): 'date' | 'series' {
+    return id === this.answeredWhole ? 'series' : 'date';
   }
 
   private addressFor(event: CalendarEvent): string | undefined {
@@ -440,9 +447,11 @@ class CalendarScreen extends PagesScreen<Page> {
     }
   }
 
-  /** The event as it was read last, such as after an answer. */
+  /** The event as it was read last, such as after an answer. A date of a series that was answered alone has become an event of its own. */
   private asItIsNow(event: CalendarEvent): CalendarEvent {
-    return this.month.events?.find(({ id }) => id === event.id) ?? event;
+    const { events = [] } = this.month;
+    const ownId = `${event.id.replace(/#-?\d+$/, '')}@${Date.parse(event.startIso)}`;
+    return events.find(({ id }) => id === event.id) ?? events.find(({ id }) => id === ownId) ?? event;
   }
 
   private monthView(): View {
@@ -505,13 +514,24 @@ class CalendarScreen extends PagesScreen<Page> {
       rows: [
         ...(isInvitation
           ? [
-              ...EVENT_ANSWERS.map(([status, label]) => ({
-                id: status,
-                label,
-                ...(answered === status ? { right: '✓' } : {}),
+              ...EVENT_ANSWERS.map((choice) => ({
+                id: choice[0],
+                label: choice[1],
+                ...(answered === choice[0] ? { right: '✓' } : {}),
                 decides: true,
-                run: () => this.answer(event, status, label),
+                run: () => this.answer(event, choice),
               })),
+              ...(hasDatesToAnswer(event)
+                ? [{
+                    id: 'answered',
+                    label: 'What is answered',
+                    right: ANSWERED_DATES.find(([scope]) => scope === this.scopeOf(event))![1].toLowerCase(),
+                    run: () => {
+                      this.answeredWhole = this.scopeOf(event) === 'series' ? undefined : event.id;
+                      this.renderNow();
+                    },
+                  }]
+                : []),
               this.field(
                 {
                   id: 'address', label: 'Answer as', value: this.typedAddress, whenEmpty: address,

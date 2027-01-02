@@ -13,6 +13,7 @@ import { ContextEdits, ShortenChat } from './ChatContext.tsx';
 import { ChatFolders } from './ChatFolders.tsx';
 import { ChatMove } from './ChatMove.tsx';
 import { ChatWait } from './ChatWait.tsx';
+import { FolderTrust, type DecideTrust } from './FolderTrust.tsx';
 import { StepUpVerificationModal } from './Overlays.tsx';
 import { Rooms } from './Rooms.tsx';
 import { ShareLinks } from './ShareLinks.tsx';
@@ -26,10 +27,13 @@ const TABS = [
   ['rooms', 'Rooms', Users],
 ] as const;
 
-export function SessionOpsPanel({ client, state, activeSessionId, onSelectSession, onOpenWayIn, onNotify }: {
+export function SessionOpsPanel({ client, state, activeSessionId, trustChanges = 0, onDecideTrust, onSelectSession, onOpenWayIn, onNotify }: {
   readonly client: GoodVibesClient | null;
   readonly state: Pick<ClientRuntimeState, 'connection' | 'rights' | 'projects' | 'sessions' | 'drivers' | 'suspendedBySession' | 'lastSignalBySession' | 'listChanges' | 'roomChanges'>;
   readonly activeSessionId?: string | undefined;
+  /** Goes up when the user has decided whether they trust a folder. */
+  readonly trustChanges?: number | undefined;
+  readonly onDecideTrust?: DecideTrust | undefined;
   readonly onSelectSession?: ((sessionId: string) => void) | undefined;
   readonly onOpenWayIn?: ((page: WayIn) => void) | undefined;
   readonly onNotify: Notify;
@@ -41,6 +45,8 @@ export function SessionOpsPanel({ client, state, activeSessionId, onSelectSessio
   const tab = tabs.some(([id]) => id === wantedTab) ? wantedTab : 'chat';
   const isConnected = state.connection === 'connected';
   const session = state.sessions.find(({ id }) => id === activeSessionId);
+  // The assistant's folder is GoodVibes' own
+  const folder = state.projects.find(({ id, assistant }) => id === session?.projectId && !assistant)?.path;
   const all = { client, call: callWithStepUp, isConnected, onNotify };
   /** The chats for which something was typed or pressed here. It stays with each of them while another one is open, and never goes there. */
   const begun = useRef(new Set<string>());
@@ -64,7 +70,11 @@ export function SessionOpsPanel({ client, state, activeSessionId, onSelectSessio
               <Tab id="chat" shown={tab}>
                 <ShortenChat {...all} session={session} />
                 <ChatWait {...all} session={session} wait={state.suspendedBySession?.[session.id]} lastSignal={state.lastSignalBySession?.[session.id]} />
-                <ChatFolders {...all} session={session} />
+                <ChatFolders {...all} session={session}>
+                  {folder && onDecideTrust && mayDoEverything(state.rights) && (
+                    <FolderTrust client={client} isConnected={isConnected} folder={folder} changes={trustChanges} onDecide={onDecideTrust} />
+                  )}
+                </ChatFolders>
                 {session.driverId === 'native' && <ContextEdits {...all} session={session} />}
               </Tab>
               <Tab id="branches" shown={tab}><ChatBranches {...all} session={session} /></Tab>

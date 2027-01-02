@@ -73,6 +73,7 @@ import { AgentModelChoice } from './AgentModelChoice.tsx';
 import { BringIn } from './BringIn.tsx';
 import { CommitBox } from './CommitBox.tsx';
 import { DiffFileCard, type BegunComment } from './DiffFileCard.tsx';
+import type { DecideTrust } from './FolderTrust.tsx';
 import { ForgeCards } from './ForgeCards.tsx';
 import { LoadMore } from './LoadMore.tsx';
 import { MachineChoice, MachinesLine } from './MachineChoice.tsx';
@@ -165,7 +166,7 @@ export function InspectorPanels(props: {
   readonly onOpenWayIn?: ((page: WayIn) => void) | undefined;
   /** Goes up when the user has decided whether they trust a folder. */
   readonly trustChanges?: number | undefined;
-  readonly onTrustFolder?: ((folder: string) => Promise<void>) | undefined;
+  readonly onDecideTrust?: DecideTrust | undefined;
 }) {
   const {
     client,
@@ -184,7 +185,7 @@ export function InspectorPanels(props: {
     onOpenPluginPage,
     onOpenWayIn,
     trustChanges = 0,
-    onTrustFolder,
+    onDecideTrust,
   } = props;
   const { rights } = state;
   const isEverythingHere = mayDoEverything(rights);
@@ -1178,7 +1179,7 @@ export function InspectorPanels(props: {
                   stageAll={chosenStageAll ?? !isPartlyStaged(gitStatus?.files ?? [])}
                   onStageAll={setStageAllOnCommit}
                   trustChanges={trustChanges}
-                  onTrustFolder={isEverythingHere ? onTrustFolder : undefined}
+                  onDecideTrust={isEverythingHere ? onDecideTrust : undefined}
                   onChanged={() => void refreshGit()}
                   onNotify={onNotify}
                 />
@@ -1697,7 +1698,7 @@ export function InspectorPanels(props: {
 
         <Tab id="ops" shown={activeTab}>
           <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
-            <SessionOpsPanel client={client} state={state} activeSessionId={activeSessionId} onSelectSession={onSelectSession} onOpenWayIn={onOpenWayIn} onNotify={onNotify} />
+            <SessionOpsPanel client={client} state={state} activeSessionId={activeSessionId} trustChanges={trustChanges} onDecideTrust={onDecideTrust} onSelectSession={onSelectSession} onOpenWayIn={onOpenWayIn} onNotify={onNotify} />
           </Suspense>
         </Tab>
       </div>

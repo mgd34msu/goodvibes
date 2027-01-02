@@ -10,6 +10,7 @@ import { failedModuleText } from '@goodvibes/contracts/module-start-failures';
 import { NOTHING_SHOWN, PLUGIN_QUESTION_IS_OVER } from '@goodvibes/contracts/plugin-screen';
 import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
 import { ErrorBoundary, ToastStack, type ToastItem } from './components/AppChromeOverlays.tsx';
+import type { TrustOfFolder } from './components/FolderTrust.tsx';
 import type { ImportStart } from './components/ImportConversations.tsx';
 import type { InspectorTab } from './components/InspectorPanels.tsx';
 import type { LeftOfChat } from './components/RemainingWorktrees.tsx';
@@ -281,20 +282,10 @@ export function App() {
   const [preservedWorktreeConfirm, setPreservedWorktreeConfirm] = useState<LeftOfChat | null>(null);
   const [confirmYoloPending, setConfirmYoloPending] = useState<null | 'autonomy' | 'permission-mode'>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [workspaceTrustPrompt, setWorkspaceTrustPrompt] = useState<{
-    readonly path: string;
-    readonly status: 'unknown' | 'untrusted';
-  } | null>(null);
+  /** The folder of which nobody has said yet whether it is trusted. */
+  const [workspaceTrustPrompt, setWorkspaceTrustPrompt] = useState<string | null>(null);
   const [workspaceTrustBusy, setWorkspaceTrustBusy] = useState(false);
   const [workspaceTrustChanges, setWorkspaceTrustChanges] = useState(0);
-  const [dismissedUntrustedPaths, setDismissedUntrustedPaths] = useState<readonly string[]>(() => {
-    try {
-      const raw = JSON.parse(safeGetLocalStorage('gv_dismissed_untrusted_workspaces') ?? '[]') as unknown;
-      return Array.isArray(raw) ? raw.filter((p): p is string => typeof p === 'string' && p.length > 0) : [];
-    } catch {
-      return [];
-    }
-  });
 
   // Persisted UI preferences
   const [chosenTheme, setChosenTheme] = useState(readTheme);
@@ -905,20 +896,9 @@ export function App() {
     let cancelled = false;
     const reqEpoch = hostEpochRef.current;
     void activeClient
-      .call<{ path?: string; status?: 'trusted' | 'untrusted' | 'unknown'; trusted?: boolean }>(
-        'workspace.trust.status',
-        { path: folderToTrust },
-      )
-      .then((res) => {
-        if (cancelled || hostEpochRef.current !== reqEpoch) return;
-        const resolvedPath = res?.path?.trim() || folderToTrust;
-        if (res?.status === 'unknown') {
-          setWorkspaceTrustPrompt({ path: resolvedPath, status: 'unknown' });
-        } else if (res?.status === 'untrusted' && !dismissedUntrustedPaths.includes(resolvedPath)) {
-          setWorkspaceTrustPrompt({ path: resolvedPath, status: 'untrusted' });
-        } else {
-          setWorkspaceTrustPrompt(null);
-        }
+      .call<TrustOfFolder>('workspace.trust.status', { path: folderToTrust })
+      .then(({ path, status }) => {
+        if (!cancelled && hostEpochRef.current === reqEpoch) setWorkspaceTrustPrompt(status === 'unknown' ? path : null);
       })
       .catch(() => {
         if (!cancelled && hostEpochRef.current === reqEpoch) {
@@ -928,7 +908,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeClientState, activeEnvId, folderToTrust, connection, dismissedUntrustedPaths, isEverythingHere]);
+  }, [activeClientState, activeEnvId, folderToTrust, connection, isEverythingHere]);
 
   const decideWorkspaceTrust = useCallback(async (path: string, trusted: boolean): Promise<void> => {
     if (!clientRef.current) return;
@@ -937,14 +917,7 @@ export function App() {
     try {
       await callWithStepUp('workspace.trust.set', { path, trusted });
       if (hostEpochRef.current !== reqEpoch) return;
-      if (!trusted) {
-        setDismissedUntrustedPaths((prev) => {
-          const next = prev.includes(path) ? prev : [...prev.slice(-63), path];
-          safeSetLocalStorage('gv_dismissed_untrusted_workspaces', JSON.stringify(next));
-          return next;
-        });
-      }
-      setWorkspaceTrustPrompt((prompt) => (prompt?.path === path ? null : prompt));
+      setWorkspaceTrustPrompt((asked) => (asked === path ? null : asked));
       setWorkspaceTrustChanges((count) => count + 1);
       notify(
         trusted
@@ -962,7 +935,6 @@ export function App() {
       }
     }
   }, [callWithStepUp, notify]);
-  const trustFolder = useCallback((folder: string): Promise<void> => decideWorkspaceTrust(folder, true), [decideWorkspaceTrust]);
 
   const ensureSession = useCallback(async (): Promise<string | undefined> => {
     const client = clientRef.current;
@@ -1613,7 +1585,7 @@ export function App() {
               style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, padding: '8px 12px', fontSize: 12, flexWrap: 'wrap' }}
             >
               <span>
-                <strong>Do you trust the folder {workspaceTrustPrompt.path}?</strong>{' '}
+                <strong>Do you trust the folder {workspaceTrustPrompt}?</strong>{' '}
                 Until you do, its AGENTS.md or CLAUDE.md isn't read, its skills stay off and its Git hooks don't run.
               </span>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
@@ -1621,7 +1593,7 @@ export function App() {
                   type="button"
                   className="gv-btn gv-btn-accent"
                   disabled={workspaceTrustBusy}
-                  onClick={() => void decideWorkspaceTrust(workspaceTrustPrompt.path, true)}
+                  onClick={() => void decideWorkspaceTrust(workspaceTrustPrompt, true)}
                 >
                   {workspaceTrustBusy ? 'Saving…' : 'Trust Folder'}
                 </button>
@@ -1629,7 +1601,7 @@ export function App() {
                   type="button"
                   className="gv-btn"
                   disabled={workspaceTrustBusy}
-                  onClick={() => void decideWorkspaceTrust(workspaceTrustPrompt.path, false)}
+                  onClick={() => void decideWorkspaceTrust(workspaceTrustPrompt, false)}
                 >
                   Not This Folder
                 </button>
@@ -1820,7 +1792,7 @@ export function App() {
                 onClose={() => setInspectorOpen(false)}
                 onNotify={notify}
                 trustChanges={workspaceTrustChanges}
-                onTrustFolder={trustFolder}
+                onDecideTrust={decideWorkspaceTrust}
                 onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
                 onSendToChat={(text) => void sendToChat(text)}
               />

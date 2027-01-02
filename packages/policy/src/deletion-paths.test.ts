@@ -53,6 +53,7 @@ describe('a deletion names the actual path', () => {
       ['git worktree remove app', [join(project, 'app')]],
       [`cd app && python3 - <<'EOF'\nimport os\nos.remove('a.log')  # not os.remove(x)\nEOF`, [join(project, 'app/a.log')]],
       [`node -e "const { rmSync } = require('fs'); rmSync('a'); new Map().delete(k)"`, [join(project, 'a')]],
+      [`node -pe "require('fs').rmSync('a')"; node -p -e "require('fs').rmSync('b')"`, [join(project, 'a'), join(project, 'b')]],
       [many.map((name) => `rm ${name}`).join('\n'), many.map((name) => join(project, name))],
     ] as const) {
       const decision = await judge(gate, command, 'just-vibes');

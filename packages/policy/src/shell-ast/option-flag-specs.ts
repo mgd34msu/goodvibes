@@ -219,6 +219,32 @@ export const PATCH_SAFE_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
   '--version', '--set-utc', '--help',
 ]);
 
+/** Options of Node that take no value, or only one behind `=`. */
+export const NODE_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
+  '--abort-on-uncaught-exception', '--allow-addons', '--allow-child-process', '--allow-inspector', '--allow-natives-syntax',
+  '--allow-net', '--allow-wasi', '--allow-worker', '--build-snapshot', '--check', '--cpu-prof',
+  '--disallow-code-generation-from-strings', '--enable-fips', '--enable-network-family-autoselection', '--enable-source-maps',
+  '--entry-url', '--experimental-addon-modules', '--experimental-async-context-frame', '--experimental-default-config-file',
+  '--experimental-detect-module', '--experimental-eventsource', '--experimental-global-navigator', '--experimental-import-meta-resolve',
+  '--experimental-inspector-network-resource', '--experimental-json-modules', '--experimental-network-inspection',
+  '--experimental-permission', '--experimental-print-required-tla', '--experimental-quic', '--experimental-repl-await',
+  '--experimental-require-module', '--experimental-shadow-realm', '--experimental-sqlite', '--experimental-storage-inspection',
+  '--experimental-strip-types', '--experimental-test-coverage', '--experimental-test-module-mocks', '--experimental-test-snapshots',
+  '--experimental-transform-types', '--experimental-vm-modules', '--experimental-wasi-unstable-preview1',
+  '--experimental-wasm-modules', '--experimental-webstorage', '--experimental-websocket', '--experimental-worker-inspection',
+  '--expose-gc', '--force-context-aware', '--force-fips', '--force-node-api-uncaught-exceptions-policy', '--frozen-intrinsics',
+  '--heap-prof', '--help', '--insecure-http-parser', '--inspect', '--inspect-brk', '--inspect-wait', '--jitless', '--node-memory-debug',
+  '--node-snapshot', '--openssl-legacy-provider', '--openssl-shared-config', '--pending-deprecation', '--perf-basic-prof',
+  '--perf-prof', '--permission', '--permission-audit', '--preserve-symlinks', '--preserve-symlinks-main', '--prof', '--prof-process',
+  '--report-compact', '--report-exclude-env', '--report-exclude-network', '--report-on-fatalerror', '--report-on-signal',
+  '--report-uncaught-exception', '--strip-types', '--test', '--test-force-exit', '--test-only', '--test-update-snapshots',
+  '--throw-deprecation', '--tls-max-v1.2', '--tls-max-v1.3', '--tls-min-v1.0', '--tls-min-v1.1', '--tls-min-v1.2', '--tls-min-v1.3',
+  '--trace-deprecation', '--trace-env', '--trace-env-js-stack', '--trace-env-native-stack', '--trace-events-enabled', '--trace-exit',
+  '--trace-gc', '--trace-require-module', '--trace-sigint', '--trace-sync-io', '--trace-tls', '--trace-uncaught', '--trace-warnings',
+  '--track-heap-objects', '--use-bundled-ca', '--use-env-proxy', '--use-openssl-ca', '--use-system-ca', '--verify-base-objects',
+  '--version', '--watch', '--watch-preserve-output', '--zero-fill-buffers',
+]);
+
 export const BUN_DENO_BENIGN_SUB_BOOL_FLAGS: ReadonlySet<string> = new Set([
   '--watch', '--only', '--todo', '--coverage', '--silent', '--quiet', '--all', '--no-check',
   '--check', '--doc', '--allow-all', '-A', '--allow-read', '--allow-write', '--allow-net',

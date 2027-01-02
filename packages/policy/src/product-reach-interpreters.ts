@@ -31,7 +31,7 @@ import {
   scriptUsesMore,
   usesMore,
 } from './command-reasons.ts';
-import { BUN_DENO_BENIGN_SUB_BOOL_FLAGS, BUN_DENO_BENIGN_SUB_VALUE_FLAGS, canDynamicWordBeFlag, type GlobHint } from './shell-ast/option-flag-specs.ts';
+import { BUN_DENO_BENIGN_SUB_BOOL_FLAGS, BUN_DENO_BENIGN_SUB_VALUE_FLAGS, canDynamicWordBeFlag, NODE_BOOL_LONG_FLAGS, type GlobHint } from './shell-ast/option-flag-specs.ts';
 
 export const AWK_POSIX_REGEX_PRECEDING_KEYWORDS: ReadonlySet<string> = new Set([
   'print', 'printf', 'return', 'else', 'do', 'in',
@@ -995,7 +995,7 @@ export const NODE_VALUE_FLAGS: ReadonlySet<string> = new Set([
   '--input-type', '--title', '--redirect-warnings', '--diagnostic-dir',
   '--max-old-space-size', '--v8-pool-size', '--unhandled-rejections', '--dns-result-order',
   '--cpu-prof-dir', '--cpu-prof-name', '--cpu-prof-interval',
-  '--heap-prof-dir', '--heap-prof-name', '--heap-prof-interval',
+  '--heap-prof-dir', '--heap-prof-name', '--heap-prof-interval', '--tsconfig',
 ]);
 export const PYTHON_VALUE_FLAGS: ReadonlySet<string> = new Set(['-W', '-X', '-Q']);
 export const RUBY_VALUE_FLAGS: ReadonlySet<string> = new Set(['-I', '-C', '-E', '-F', '-K']);
@@ -1010,6 +1010,7 @@ export const INTERPRETER_SHARED_BOOL_FLAGS: ReadonlySet<string> = new Set([
   '--no-warnings', '--no-deprecation', '--trace-warnings', '--trace-deprecation', '--enable-source-maps',
   '--experimental-strip-types', '--preserve-symlinks', '--preserve-symlinks-main', '--test', '--watch', '--check',
 ]);
+const NODE_BOOL_FLAGS: ReadonlySet<string> = new Set([...INTERPRETER_SHARED_BOOL_FLAGS, ...NODE_BOOL_LONG_FLAGS]);
 export const PYTHON_BOOL_FLAGS: ReadonlySet<string> = new Set([...INTERPRETER_SHARED_BOOL_FLAGS, '-O', '-I', '-E', '-P', '-d', '-x']);
 export const PERL_BOOL_FLAGS: ReadonlySet<string> = new Set([...INTERPRETER_SHARED_BOOL_FLAGS, '-W', '-X', '-C', '-l']);
 export const RUBY_BOOL_FLAGS: ReadonlySet<string> = new Set([...INTERPRETER_SHARED_BOOL_FLAGS, '-W', '-d', '-l', '-S']);
@@ -1793,7 +1794,9 @@ export function checkInlineInterpreterArgs(
           ? RUBY_BOOL_FLAGS
           : isPhp
             ? PHP_BOOL_FLAGS
-            : INTERPRETER_SHARED_BOOL_FLAGS;
+            : isNode
+              ? NODE_BOOL_FLAGS
+              : INTERPRETER_SHARED_BOOL_FLAGS;
 
   const isBenignQueryFlag = (w: string): boolean =>
     BENIGN_INTERPRETER_QUERY_FLAGS.has(w) && !(w === '-v' && (isPython || isErl));
@@ -1849,7 +1852,7 @@ export function checkInlineInterpreterArgs(
       const eq = word.indexOf('=');
       if (eq > 0) {
         const flagName = word.slice(0, eq);
-        if (valueFlags.has(flagName) && !isInlineOrPreload(flagName)) {
+        if ((valueFlags.has(flagName) || (isNode && boolFlags.has(flagName))) && !isInlineOrPreload(flagName)) {
           continue;
         }
         return { reachesProduct: true, reason: cantTell(flagName, name) };

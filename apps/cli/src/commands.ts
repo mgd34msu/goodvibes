@@ -10,6 +10,7 @@ import {
   describeWayBack,
   foundText,
   heldLevelText,
+  isInIndex,
   isUnknownMethod,
   listedChats,
   listTemplates,
@@ -2741,17 +2742,19 @@ export async function executeWriteQuit(ctx: WriteQuitContext): Promise<void> {
       const status = await ctx.client.call<{ files?: readonly WriteQuitStatusFile[] }>('git.status', { cwd: ctx.cwd });
       return Array.isArray(status?.files) ? status.files : [];
     };
-    const files = await readFiles();
-    if (files.length === 0) {
+    let toCommit = await readFiles();
+    let leftOut: string | undefined;
+    if (toCommit.some((f) => f.worktreeStatus !== ' ')) {
+      ({ leftOut } = await ctx.client.call<StageResult>('git.stage', { cwd: ctx.cwd, paths: ['.'] }));
+      // Before that Git names a folder in which everything is new, and not the files in it.
+      toCommit = (await readFiles()).filter(isInIndex);
+    }
+    if (leftOut && toCommit.length === 0) throw new Error(leftOut);
+    if (toCommit.length === 0) {
       ctx.write('Nothing has changed, so there is nothing to commit.\n');
       ctx.exit();
       return;
     }
-    const leftOut = files.some((f) => f.worktreeStatus !== ' ')
-      ? (await ctx.client.call<StageResult>('git.stage', { cwd: ctx.cwd, paths: ['.'] })).leftOut
-      : undefined;
-    const toCommit = leftOut ? (await readFiles()).filter((f) => f.indexStatus !== ' ' && f.indexStatus !== '?') : files;
-    if (leftOut && toCommit.length === 0) throw new Error(leftOut);
     const changes = collectWriteQuitChanges(toCommit);
     const message = buildWriteQuitCommitMessage(changes);
     ctx.write(`Committing ${changes.length} ${changes.length === 1 ? 'file' : 'files'}: ${sanitizeDisplayText(message)}\n`);

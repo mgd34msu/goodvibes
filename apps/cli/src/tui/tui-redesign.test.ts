@@ -1303,14 +1303,22 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
         exit: () => { gitExited = true; },
         client: {
           call: async (method: string, params: Record<string, unknown>) => {
+            const isStaged = gitCalls.some((c) => c.method === 'git.stage');
             gitCalls.push({ method, params });
             if (method === 'git.status') {
               return {
                 dirty: true,
-                files: [
-                  { path: 'apps/cli/src/commands.ts', indexStatus: ' ', worktreeStatus: 'M' },
-                  { path: 'apps/cli/src/new-file.ts', indexStatus: '?', worktreeStatus: '?' },
-                ],
+                // A folder in which everything is new is one entry until its files are staged
+                files: isStaged
+                  ? [
+                      { path: 'apps/cli/src/commands.ts', indexStatus: 'M', worktreeStatus: ' ' },
+                      { path: 'apps/cli/src/new/one.ts', indexStatus: 'A', worktreeStatus: ' ' },
+                      { path: 'apps/cli/src/new/two.ts', indexStatus: 'A', worktreeStatus: ' ' },
+                    ]
+                  : [
+                      { path: 'apps/cli/src/commands.ts', indexStatus: ' ', worktreeStatus: 'M' },
+                      { path: 'apps/cli/src/new/', indexStatus: '?', worktreeStatus: '?' },
+                    ],
               };
             }
             if (method === 'git.stage') return { ok: true };
@@ -1319,9 +1327,10 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
           },
         } as unknown as GoodVibesClient,
       });
-      expect(gitCalls.map((c) => c.method)).toEqual(['git.status', 'git.stage', 'git.commit']);
+      expect(gitCalls.map((c) => c.method)).toEqual(['git.status', 'git.stage', 'git.status', 'git.commit']);
       expect(gitCalls[1]!.params['paths']).toEqual(['.']);
-      expect(gitCalls[2]!.params['message']).toBe('Update apps files');
+      expect(gitCalls[3]!.params['message']).toBe('Update apps files');
+      expect(wqOut.join('')).toContain('Committing 3 files: Update apps files');
       expect(wqOut.join('')).toContain('Committed abc1234 Update apps files');
       expect(gitExited).toBe(true);
 
@@ -1335,9 +1344,8 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
         client: {
           call: async (method: string) => {
             if (method === 'git.status') {
-              return { dirty: true, files: [{ path: 'a.ts', indexStatus: ' ', worktreeStatus: 'M' }] };
+              return { dirty: true, files: [{ path: 'a.ts', indexStatus: 'M', worktreeStatus: ' ' }] };
             }
-            if (method === 'git.stage') return { ok: true };
             if (method === 'git.commit') throw new Error('pre-commit hook failed');
             return {};
           },

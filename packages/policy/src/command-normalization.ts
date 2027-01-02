@@ -20,7 +20,7 @@ import { parseCommandASTBounded, type CommandNode, type ShellNode } from './shel
 import { withTemporaryFolders, type KnownFolders, type TemporaryFolders } from './shell-ast/temporary-folder.ts';
 import { makesPlainForm, realPathOf } from './shell-ast/walk-paths.ts';
 import { functionsIn, ITSELF, NAMES_ITSELF_RE, onlyShows, takenNames, wordsIn } from './shell-ast/output-destination.ts';
-import { shellTextAt, startsAt } from './shell-ast/started-program.ts';
+import { shellTextAt, startedForEach, startsAt } from './shell-ast/started-program.ts';
 import { otherReadings, parseShellWord, type Comment, type ShellWord } from './shell-ast/word-parser.ts';
 
 interface Reading {
@@ -427,6 +427,7 @@ function readArguments(node: CommandNode, given: readonly ShellWord[], r: Readin
     setPatternAside(words, SEARCH_VALUES[program]!, r);
   } else if (program !== undefined && !r.functions.has(program)) {
     readOthersArguments(program, words, r);
+    if (/^(?:find|fd|xargs)$/.test(program)) searchForEach(words, r);
   }
   if (piped || !printsOnlyText(node, r)) return;
   const textAt = r.functions.has(program) ? undefined : shellTextAt(words.map((word) => now(word, r)));
@@ -630,6 +631,15 @@ function setPatternAside(words: readonly ShellWord[], takesValue: string, r: Rea
   if (texts[at] === '--') at += 1;
   if (words[at]) setAside(words[at]!, r);
 }
+/** `find . -exec grep … {} +` and `xargs grep …` look for it in each file. */
+function searchForEach(words: readonly ShellWord[], r: Reading): void {
+  for (const [from, to] of startedForEach(words.map((word) => now(word, r)))) {
+    const started = startedWords(words.slice(from, to), r);
+    const program = started[0] ? now(started[0], r) : '';
+    if (Object.hasOwn(SEARCH_VALUES, program)) setPatternAside(started, SEARCH_VALUES[program]!, r);
+  }
+}
+
 
 /** Whether what the command prints is shown, or written to a file nothing else in the command names. */
 function printsOnlyText(node: CommandNode, r: Reading): boolean {

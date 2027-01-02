@@ -101,6 +101,27 @@ function inContainer(words: readonly string[], from: number): number | undefined
   return at + 1;
 }
 
+const ENDS_RE = /^(?:\\;|';'|";")$/;
+
+/** Where the programs stand that `find -exec`, `fd -x` and `xargs` start for each file, and where the words of each end. */
+export function startedForEach(words: readonly string[]): ReadonlyArray<readonly [from: number, to: number]> {
+  const [program] = words;
+  if (program === 'xargs') {
+    const from = behindOptions(words, 0, WRAPPER_SPECS['xargs']!);
+    return from === undefined ? [] : [[from, words.length]];
+  }
+  const startsRe = program === 'find' ? /^-(?:exec|ok)(?:dir)?$/ : program === 'fd' ? /^(?:-[xX]|--exec(?:-batch)?)$/ : undefined;
+  const found: Array<readonly [number, number]> = [];
+  for (let at = 1; startsRe && at < words.length; at += 1) {
+    if (!startsRe.test(words[at]!)) continue;
+    const from = at + 1;
+    at = from;
+    while (at < words.length && !ENDS_RE.test(words[at]!) && !(words[at] === '+' && words[at - 1] === '{}')) at += 1;
+    found.push([from, at]);
+  }
+  return found;
+}
+
 /** Where the words begin that `bash -c`, `ssh host` or `watch` has a shell read as one text. */
 export function shellTextAt(words: readonly string[]): number | undefined {
   const [program = '', first = ''] = words;

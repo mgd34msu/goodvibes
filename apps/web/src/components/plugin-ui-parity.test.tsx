@@ -853,6 +853,7 @@ describe('Plugin pageSlot persistence, sign-out/host-switch clearing, setStatus/
     const topbarHtml = renderToStaticMarkup(
       <AppTopbar
         destination="chat"
+        isReached
         activeSession={undefined}
         activePlace={undefined}
         activeFleetCount={0}

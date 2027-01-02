@@ -2,7 +2,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type React
 import { flushSync } from 'react-dom';
 import {
   chooseReasoningEffort, deleteChatText, folderOfChat, heldLevelText, isRefused, levelOfChat, modeOfChat, moveChat, newIdempotencyKey, ofThisChat, replyToStop,
-  SIGNED_OUT, whenLoaded, type ClientRuntimeState, type GoodVibesClient, type LeftWorktree, type LevelPicked,
+  SIGNED_OUT, SignInRefusedError, whenLoaded, type ClientRuntimeState, type GoodVibesClient, type LeftWorktree, type LevelPicked,
 } from '@goodvibes/client-runtime';
 import { permissionModeToAutonomyLevel, type AutonomyLevel, type PermissionMode, type ReasoningChoice, type SessionRecord } from '@goodvibes/contracts';
 import { ASSISTANT_CHAT_ID } from '@goodvibes/contracts/assistant-chat';
@@ -1588,6 +1588,7 @@ export function App() {
         <main className="gv-main">
           <AppTopbar
             destination={destination}
+            isReached={connection === 'connected' || lastError instanceof SignInRefusedError}
             activeSession={activeSession}
             activePlace={(destination === 'chat' && (activeSession?.machine ?? (activeSession?.projectId === assistantProject?.id && assistantProject))) || activeProject}
             activeFleetCount={activeFleetCount}

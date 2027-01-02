@@ -47,6 +47,7 @@ const TOGETHER_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * TOGETHER_MS;
 /** The chats of its looks are kept this long. */
 const LOOKS_KEPT_MS = 7 * DAY_MS;
+const FORGETS_EVERY_MS = 60 * MINUTE_MS;
 /** So much of what it last wrote goes along with a look. */
 const LAST_WRITTEN = 5;
 /** So many new things a look can still tell apart. The others have one right after it. */
@@ -129,6 +130,8 @@ export interface AssistantHost {
   stateOf(lookId: string): LookState;
   /** Stops a look that another machine makes now. */
   stop(lookId: string): void;
+  /** The looks whose chats stand on this machine, and in which nothing has happened since then. */
+  leftSince(chat: AssistantChat, at: number): readonly string[];
   /** Takes a look away, unless the user has written in it or an agent of it is still there. */
   forget(lookId: string): void;
   /** Shows the user in the chat why the briefing did not come. */
@@ -287,6 +290,7 @@ export class Assistant {
   private minute: ReturnType<typeof setTimeout> | undefined;
   private hasBegun = false;
   private isWorking = false;
+  private forgotAt = 0;
   private isAsked = false;
   /** What the decision model is asked about just now. */
   private readonly asking = new Map<string, Promise<void>>();
@@ -857,6 +861,7 @@ export class Assistant {
     if (!machines.isUpToDate()) return;
     this.leaveOneOfEach();
     const isLooking = this.settleLooks(chat);
+    this.forgetChats(chat);
     if (!machines.isHere()) return;
     this.told.goByClock((id, was, now) => {
       const item = this.store.get<AssistantItem>(ITEM, id);
@@ -1360,14 +1365,25 @@ export class Assistant {
     this.host.changed();
   }
 
-  /** What a look has written to the user stands in the chat, and its own chat isn't needed for long. */
+  /**
+   * What a look has written to the user stands in the chat, and its own chat isn't needed for long. Each machine takes away
+   * those it has made, also while the assistant works on another one and when that one has dropped them already.
+   */
+  private forgetChats(chat: AssistantChat): void {
+    const now = this.now();
+    // Also when the clock was put back.
+    if (Math.abs(now - this.forgotAt) < FORGETS_EVERY_MS) return;
+    this.forgotAt = now;
+    const before = now - LOOKS_KEPT_MS;
+    for (const id of this.host.leftSince(chat, before)) {
+      const look = this.store.get<Look>(LOOK, id);
+      if (!look || (look.endedAt !== undefined && look.endedAt < before)) this.host.forget(id);
+    }
+  }
+
   private forgetLooks(): void {
     const before = this.now() - LOOKS_KEPT_MS;
-    for (const { id, value } of this.looks()) {
-      if (value.endedAt === undefined || value.endedAt >= before) continue;
-      if (value.on === this.store.origin) this.host.forget(id);
-      this.store.drop(LOOK, id);
-    }
+    for (const { id, value } of this.looks()) if (value.endedAt !== undefined && value.endedAt < before) this.store.drop(LOOK, id);
     // What it was about may be gone without a look.
     for (const { id, value } of this.store.list<Again>(AGAIN)) if (value.at < before) this.store.drop(AGAIN, id);
   }

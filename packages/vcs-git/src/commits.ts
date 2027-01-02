@@ -212,7 +212,7 @@ export class UserCommits {
     }
   }
 
-  /** Which hooks there are, whether they run, and how the commit in this folder goes on. With an `id` also how that commit ended. */
+  /** Which hooks there are, whether they run, what is not signed, and how the commit in this folder goes on. With an `id` also how that commit ended. */
   async state(rawCwd: string, id?: string): Promise<CommitState> {
     const cwd = assertSafeWorkspaceDir(rawCwd, 'git working directory');
     const place = this.placeOf(cwd);
@@ -227,6 +227,7 @@ export class UserCommits {
       skippedHooks: hooks.skipped,
       isTrusted: trust.isTrusted,
       trustFolder: trust.folder,
+      ...(hooks.signsCommits ? { signatureLeftOut: true } : {}),
       run: under
         ? { id: under.id, hook: running ? hookLabel(running) : null, startedAt: under.startedAt, isStopping: under.stoppedBy !== null }
         : null,
@@ -290,6 +291,7 @@ function describeCommit(made: Pick<CommitResult, 'sha' | 'summary'>, { hooks, ho
     ...(hookOutput ? { hookOutput } : {}),
     ...(afterwards ? { afterwards } : {}),
     ...(!hookRun && hooks.programs.length > 0 ? { hooksLeftOut: hooks.programs.map(hookLabel) } : {}),
+    ...(hooks.signsCommits ? { signatureLeftOut: true } : {}),
   };
 }
 

@@ -2770,7 +2770,7 @@ export async function executeWriteQuit(ctx: WriteQuitContext): Promise<void> {
     const done = `${commitDoneLine(all, `Committed ${shortHash} ${sanitizeDisplayText(message)}`)}\n`;
     if (result.hookOutput) ctx.write(`${stripAllAnsi(result.hookOutput)}\n`);
     ctx.write(done);
-    ctx.exit(leftOut || result.afterwards || result.hooksLeftOut ? done : undefined);
+    ctx.exit(leftOut || result.afterwards || result.hooksLeftOut || result.signatureLeftOut ? done : undefined);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     // Only Git knows it for a folder on another computer, and for one below a `.git` with nothing in it.

@@ -1,4 +1,4 @@
-import { commitHooksLine, commitRunLine, nothingInView, type PathsOfFile } from '@goodvibes/client-runtime';
+import { beforeCommitLine, commitRunLine, nothingInView, type PathsOfFile } from '@goodvibes/client-runtime';
 import { DATE_LANGUAGE, mayCall, type CommitRun, type CommitState, type LimitedRights } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { BookmarkRecord } from '../selection-clipboard.ts';
@@ -109,8 +109,8 @@ export interface CommitView {
   readonly run?: CommitRun | undefined;
   /** What the hooks have printed, or Git, in place of the lines of a file. */
   readonly report?: readonly string[] | undefined;
-  /** What there is to know about the hooks before a commit. */
-  readonly hooksNote?: string | undefined;
+  /** What there is to know before a commit. */
+  readonly note?: string | undefined;
   /** There are hooks that run once the folder is trusted. */
   readonly canTrust?: boolean | undefined;
   /** This connection may look at the changes, and not stage, undo or commit them. */
@@ -126,7 +126,7 @@ export function commitViewOf(wm: {
   return {
     run,
     report,
-    hooksNote: state ? commitHooksLine(state) : undefined,
+    note: state ? beforeCommitLine(state) : undefined,
     canTrust: rights === undefined && Boolean(state?.hooks.length) && !state?.isTrusted,
     isOnlyShown: !mayCall(rights, 'git.commit'),
   };
@@ -204,8 +204,8 @@ function draftRows(
     ({ text: `${name}: ${typedText(text, width - name.length - 2, cursor, '▏')}`, isNote: false });
   return [
     ...(commentDraft !== undefined ? [typed('Comment', commentDraft)] : []),
-    ...(commitDraft !== undefined && commit?.hooksNote
-      ? rowsOf(commit.hooksNote, width, 3).map((text) => ({ text, isNote: true }))
+    ...(commitDraft !== undefined && commit?.note
+      ? rowsOf(commit.note, width, 3).map((text) => ({ text, isNote: true }))
       : []),
     ...(commitDraft !== undefined ? [typed('Commit message', commitDraft)] : []),
   ];

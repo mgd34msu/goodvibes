@@ -1,6 +1,6 @@
 import { useEffect, useRef, useSyncExternalStore, type Dispatch, type SetStateAction } from 'react';
 import { GitCommitHorizontal, X } from 'lucide-react';
-import { commitDoneLine, commitHooksLine, commitRunLine, splitCommitError, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { beforeCommitLine, commitDoneLine, commitRunLine, splitCommitError, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { CommitOutcome } from '@goodvibes/contracts';
 import { folderCommits } from '../lib/folder-commits.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -60,7 +60,7 @@ export function CommitBox({ client, cwd, message, onMessage, stageAll, onStageAl
     onNotify(commitDoneLine(ended.result), ended.result.afterwards ? 'info' : 'success');
   };
 
-  const hooksNote = state ? commitHooksLine(state) : '';
+  const note = state ? beforeCommitLine(state) : '';
   return (
     <>
       <div className="gv-row-between">
@@ -93,9 +93,9 @@ export function CommitBox({ client, cwd, message, onMessage, stageAll, onStageAl
         </div>
       )}
       {outcome && <CommitReport outcome={outcome} wasFollowed={wasFollowed} onDismiss={commits.dismiss} />}
-      {state && hooksNote && (
+      {state && note && (
         <div className="gv-row-between gv-commit-note">
-          <span className="gv-muted">{hooksNote}</span>
+          <span className="gv-muted">{note}</span>
           {onDecideTrust && state.hooks.length > 0 && !state.isTrusted && (
             <button type="button" className="gv-btn" onClick={() => void onDecideTrust(state.trustFolder, true)}>Trust Folder</button>
           )}

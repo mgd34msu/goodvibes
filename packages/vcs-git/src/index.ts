@@ -2425,7 +2425,7 @@ export function createVcsGitModule(options?: {
       ctx.registerRpc({
         method: 'git.commit.state',
         riskClass: 'read',
-        description: 'Which hooks run around a commit in this folder, and which of them runs at the moment. With commitId also how that commit ended',
+        description: 'Which hooks run around a commit in this folder, which of them runs at the moment, and whether Git would sign it in a terminal, which GoodVibes does not. With commitId also how that commit ended',
         inputSchema: z.object({ cwd: z.string().min(1), commitId: z.string().min(1).optional() }),
         handler: async (input) => commits.state(input.cwd, input.commitId),
       });

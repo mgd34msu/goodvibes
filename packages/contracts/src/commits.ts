@@ -9,6 +9,8 @@ export interface CommitResult {
   readonly afterwards?: string | undefined;
   /** These hooks did not run, because the user has not said that they trust the folder. */
   readonly hooksLeftOut?: readonly string[] | undefined;
+  /** In a terminal Git would have signed it, as its settings say. GoodVibes signs no commits. */
+  readonly signatureLeftOut?: boolean | undefined;
   /** All changes were to be in it. This says what could not be, as `git.stage` has said before. */
   readonly leftOut?: string | undefined;
 }
@@ -43,6 +45,8 @@ export interface CommitState {
   /** Hooks run only when the user trusts the folder. `trustFolder` is the one to trust: a worktree goes by its project. */
   readonly isTrusted: boolean;
   readonly trustFolder: string;
+  /** See `CommitResult`. */
+  readonly signatureLeftOut?: boolean | undefined;
   readonly run: CommitRun | null;
   /** How the commit that was asked about ended. Only the last one of a worktree is known. */
   readonly outcome: CommitOutcome | null;

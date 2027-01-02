@@ -100,9 +100,9 @@ export function commitRunLine(run: CommitRun | null): string {
   return run.isStopping ? `Stopping the hook ${run.hook}…` : `Running the hook ${run.hook}…`;
 }
 
-/** What the user has to know about the Git hooks of this folder before they commit. */
-export function commitHooksLine(state: Pick<CommitState, 'hooks' | 'skippedHooks' | 'isTrusted'>): string {
-  const lines: string[] = [];
+/** What the user has to know before they commit in this folder: about its Git hooks, and about signing. */
+export function beforeCommitLine(state: Pick<CommitState, 'hooks' | 'skippedHooks' | 'isTrusted' | 'signatureLeftOut'>): string {
+  const lines: string[] = state.signatureLeftOut ? ["GoodVibes doesn't sign commits, although your Git does."] : [];
   const [hook, isOne] = [state.hooks.join(', '), state.hooks.length === 1];
   if (hook && !state.isTrusted) {
     lines.push(`This folder isn't trusted, so the Git ${isOne ? 'hook' : 'hooks'} ${hook} ${isOne ? "doesn't" : "don't"} run on commits.`);
@@ -126,10 +126,11 @@ export function splitCommitError(error: string): { readonly head: string; readon
 }
 
 /** What there is to say about a commit that was made. */
-export function commitDoneLine({ summary, afterwards, hooksLeftOut, leftOut }: CommitResult, done = `Committed ${summary}`): string {
+export function commitDoneLine({ summary, afterwards, hooksLeftOut, signatureLeftOut, leftOut }: CommitResult, done = `Committed ${summary}`): string {
   const withoutHooks = hooksLeftOut?.length
     ? `This folder isn't trusted, so the ${hooksLeftOut.length === 1 ? 'hook' : 'hooks'} ${hooksLeftOut.join(', ')} did not run.`
     : undefined;
-  const more = [leftOut, afterwards, withoutHooks].filter(Boolean).join(' ');
+  const unsigned = signatureLeftOut ? "It isn't signed: GoodVibes doesn't sign commits, although your Git does." : undefined;
+  const more = [leftOut, afterwards, withoutHooks, unsigned].filter(Boolean).join(' ');
   return more ? `${done}. ${more}` : done;
 }

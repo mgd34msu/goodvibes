@@ -46,6 +46,8 @@ export interface CommitHooks {
   readonly skipped: readonly CommitHook[];
   /** What is wrong with the hooks in the settings. Git makes no commit then. */
   readonly fault?: string | undefined;
+  /** In a terminal Git starts the program that signs as well. GoodVibes doesn't. */
+  readonly signsCommits?: boolean | undefined;
 }
 
 /** The hooks that `git commit` would run in this worktree. `gitFolder` is the one all worktrees of the repository share. */
@@ -67,10 +69,12 @@ export async function findCommitHooks(
   let folder: string | undefined;
   const commands = new Map<string, string>();
   const isSet = new Set<string>();
-  for (const entry of await askSettings('--get-regexp', '^(core\\.hookspath|hook\\..*)$')) {
+  let signsCommits: boolean | undefined;
+  for (const entry of await askSettings('--get-regexp', '^(core\\.hookspath|hook\\..*|commit\\.gpgsign)$')) {
     const [key = '', ...lines] = entry.split('\n');
     const [, name, what] = /^hook\.(.+)\.(command|event)$/.exec(key) ?? [];
     if (key === 'core.hookspath') folder ??= (await askSettings('--type=path', '--get', 'core.hooksPath'))[0];
+    else if (key === 'commit.gpgsign') signsCommits ??= (await ask('config', '--null', '--type=bool', '--get', 'commit.gpgSign')).fields[0] === 'true';
     else if (name && what === 'command') commands.set(name, lines.join('\n'));
     else if (name) isSet.add(lines.join('\n'));
   }
@@ -108,7 +112,7 @@ export async function findCommitHooks(
       return inSettings;
     }
   }));
-  return { folder, programs: programs.flat(), skipped, ...(fault ? { fault } : {}) };
+  return { folder, programs: programs.flat(), skipped, ...(fault ? { fault } : {}), ...(signsCommits ? { signsCommits } : {}) };
 }
 
 const PATHS_IN_COMMAND =

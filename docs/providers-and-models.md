@@ -180,7 +180,7 @@ GoodVibes' own agent has these 33 after the installation:
 | Commands and code | `exec`, `bg_exec`, `repl`, `codemode`, `python_ptc` |
 | The web | `fetch`, `web_search` |
 | The plan of a task | `todo` |
-| Agents | `delegate`, `delegate_wait`, `delegate_manage`, `agent_models`, `agent_models_change` |
+| Agents | `delegate`, `delegate_wait`, `delegate_manage`, `delegate_bring`, `agent_models`, `agent_models_change` |
 | Searching the code by meaning | `codebase_build`, `codebase_search`, `codebase_status`, `codebase_keep_current` |
 | Pull requests and issues | `pull_request_open`, `issue_open` |
 | Pictures and sorting | `codemode_generate_images`, `codemode_classify` |

@@ -6,6 +6,7 @@ import {
   commitDoneLine,
   commitRunLine,
   COMMIT_NOT_BEGUN,
+  describeWayBack,
   foundText,
   heldLevelText,
   isUnknownMethod,
@@ -438,6 +439,13 @@ function folderNamed(ctx: SlashCommandContext, args: readonly string[]): string 
   return /^~(?:\/|$)/.test(path) ? path : resolve(ctx.cwd, path);
 }
 
+/** The ID that was typed, or that of the one chat whose ID begins with it. */
+function chatIdOf(ctx: SlashCommandContext, typed: string): string {
+  const ids = ctx.client.getState().sessions.map(({ id }) => id).filter((id) => id.startsWith(typed));
+  if (ids.length > 1 && !ids.includes(typed)) throw new Error(`More than one chat has an ID that begins with "${typed}". Type more of it.`);
+  return ids.length === 1 ? ids[0]! : typed;
+}
+
 const SEE_STARTS = 'See how it goes in /mcp.';
 
 /** The session a command works on, with the program that answers it. */
@@ -460,6 +468,13 @@ const rewind = (
   onDone();
   await client.loadSessionDetail(sessionId);
   return res;
+});
+
+/** Goes back to a checkpoint with the files and the chat, and says what came of it. */
+const backToCheckpoint = (ctx: SlashCommandContext, checkpoint: CheckpointRecord): Promise<string> => sayingItself(ctx, async () => {
+  const res = await ctx.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: checkpoint.repoPath ?? ctx.cwd, checkpoint });
+  await ctx.client.loadSessionDetail(ctx.sessionId).catch(() => {});
+  return `${sanitizeDisplayText(describeWayBack(checkpoint.label || checkpoint.id, res))}.\n${formatCheckpointLine(checkpoint)}\n`;
 });
 
 /** Why the files of the project are not put back together with the chat, unless they are. */
@@ -651,8 +666,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       summary: 'Go to a chat by its ID',
       usage: '/switch <sessionId>',
       async run(args, ctx) {
-        const id = args[0];
-        if (!id) { ctx.write('Usage: /switch <sessionId>\n'); return; }
+        if (!args[0]) { ctx.write('Usage: /switch <sessionId>\n'); return; }
+        const id = chatIdOf(ctx, args[0]);
         const detail = await ctx.client.loadSessionDetail(id);
         const targetSess = detail?.session ?? ctx.client.getState().sessions.find((s) => s.id === id);
         if (ctx.sshActive && (!targetSess || targetSess.driverId !== 'native')) {
@@ -691,7 +706,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             targetIdArg = arg;
           }
         }
-        const targetId = targetIdArg ?? ctx.sessionId;
+        const targetId = targetIdArg === undefined ? ctx.sessionId : chatIdOf(ctx, targetIdArg);
+        const title = ctx.client.getState().sessions.find(({ id }) => id === targetId)?.title;
         const delRes = await ctx.client.call<{
           ok?: boolean;
           worktreePreserved?: boolean;
@@ -713,7 +729,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.refreshStatus?.();
           ctx.write('The chat is deleted, and you are in a new one.\n');
         } else {
-          ctx.write(`The chat ${sanitizeDisplayText(targetId)} is deleted.\n`);
+          ctx.write(`The chat ${sanitizeDisplayText(title ? `"${title}"` : targetId)} is deleted.\n`);
         }
         if (delRes?.worktreePreserved) {
           const detail = delRes.warning
@@ -1550,7 +1566,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'checkpoint',
       category: 'workspace',
-      summary: 'Checkpoints of your files: keep one now, see them or bring one back',
+      summary: 'Checkpoints: keep one of your files now, see them, or go back to one with the files and the chat',
       usage: '/checkpoint [create|list|restore <id>]',
       complete: (a) => (a.length <= 1 ? ['create', 'list', 'restore'] : []),
       async run(args, ctx) {
@@ -1570,8 +1586,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
           const target = cps.find((c) => c.id === args[1] || c.commitSha.startsWith(args[1]!));
           if (!target) { ctx.write(`Checkpoint not found: ${sanitizeDisplayText(args[1])}\n`); return; }
-          const res = await ctx.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
-          ctx.write(`The files are back as they were at:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
+          ctx.write(await backToCheckpoint(ctx, target));
           return;
         }
         const cp = await ctx.client.call<CheckpointRecord>('git.checkpoint.create', {
@@ -1585,7 +1600,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'rollback',
       category: 'workspace',
-      summary: 'Bring the files back as they were at a checkpoint, by its ID',
+      summary: 'Go back to a checkpoint with the files and the chat, by its ID',
       usage: '/rollback <checkpointId>',
       async run(args, ctx) {
         if (ctx.sshActive) {
@@ -1600,8 +1615,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
         const target = cps.find((c) => c.id === id || c.commitSha.startsWith(id));
         if (!target) { ctx.write(`No matching checkpoint to roll back to: ${sanitizeDisplayText(id)}\n`); return; }
-        const res = await ctx.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
-        ctx.write(`The files are back as they were at:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
+        ctx.write(await backToCheckpoint(ctx, target));
       },
     }),
     defineCommand({

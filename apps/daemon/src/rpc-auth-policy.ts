@@ -521,6 +521,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'memory.turnInjections': SCOPED_READ_SESSION_REQUIRED,
   'memory.usageStats': SCOPED_READ_FORBIDDEN,
   'memory.vectorStats': SCOPED_READ_FORBIDDEN,
+  'agents.bringIn': SCOPED_WRITE_FORBIDDEN,
   'agents.changeModels': SCOPED_WRITE_FORBIDDEN,
   'agents.models': SCOPED_READ_FORBIDDEN,
   'models.canAnswer': SCOPED_READ_PEER_SESSION_FILTERED,

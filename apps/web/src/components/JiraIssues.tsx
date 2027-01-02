@@ -9,6 +9,7 @@ import {
   jiraProjectsOf,
   jiraSearchFor,
   jiraSignInOf,
+  jiraStatusWithAllFields,
   jiraTitleProblem,
   jiraTypeOf,
   MY_OPEN_JIRA_ISSUES,
@@ -187,6 +188,7 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
               url={issue.url}
               readStatuses={(call) => readJiraStatuses(call, issue)}
               changeStatus={(call, choice, given) => changeJiraStatus(call, issue, choice, given)}
+              withMore={(call, choice, refusal) => jiraStatusWithAllFields(call, issue, choice, refusal)}
               onChanged={(status) => issues.replace({ ...issue, status })}
               onNotify={onNotify}
             />

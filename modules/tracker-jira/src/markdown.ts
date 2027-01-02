@@ -20,13 +20,15 @@ const BREAK: Part = { kind: 'break', parts: [] };
 const textPart = (text: string): Part => ({ kind: 'text', text, parts: [] });
 const wordsIn = (part: Part): string => part.text ?? part.parts.map(wordsIn).join('');
 
-/** Lines of their own as one text. */
-const broken = (text: string): readonly Part[] => text.trimEnd().split('\n').flatMap((line, at) => [...(at > 0 ? [BREAK] : []), ...(line ? [textPart(line)] : [])]);
+const broken = (text: string, sign: RegExp): readonly Part[] => text.split(sign).flatMap((line, at) => [...(at > 0 ? [BREAK] : []), ...(line ? [textPart(line)] : [])]);
+
+/** What stands in a text as an address by itself has no `mailto:` or `http://`. */
+const addressOf = (typed: string): string => (/^www\./i.test(typed) ? `http://${typed}` : /^[^\s:/@]+@[^\s:/@]+$/.test(typed) ? `mailto:${typed}` : typed);
 
 function read(markdown: string): readonly Part[] {
   const known: Part[] = [];
   /** What is read already stands as its number between two signs that no text in Markdown has. Each other line break is one. */
-  const partsIn = (children: string): readonly Part[] => {
+  const partsAsWritten = (children: string): readonly Part[] => {
     const parts: Part[] = [];
     for (const [, number] of children.matchAll(/\0(\d+)\0|\n/g)) {
       const part = number === undefined ? BREAK : known[Number(number)];
@@ -36,6 +38,9 @@ function read(markdown: string): readonly Part[] {
     }
     return parts;
   };
+  /** With the line breaks that are written as a tag, as in a table, where there is no other way. */
+  const partsIn = (children: string): readonly Part[] =>
+    partsAsWritten(children).flatMap((part) => (part.kind === 'text' ? broken(part.text ?? '', /<br ?\/?>/i) : [part]));
   const put = (part: Part): string => `\0${known.push(part) - 1}\0`;
   const as = (kind: Part['kind']) => (children: string): string => put({ kind, parts: partsIn(children) });
   const all = Bun.markdown.render(markdown, {
@@ -43,15 +48,15 @@ function read(markdown: string): readonly Part[] {
     strong: as('strong'),
     emphasis: as('emphasis'),
     strikethrough: as('strikethrough'),
-    codespan: as('codespan'),
-    link: (children, { href }) => put({ kind: 'link', address: href, parts: partsIn(children) }),
+    codespan: (children) => put({ kind: 'codespan', parts: partsAsWritten(children) }),
+    link: (children, { href }) => put({ kind: 'link', address: addressOf(href), parts: partsIn(children) }),
     image: (children, { src }) => put({ kind: 'link', address: src, parts: children ? partsIn(children) : [textPart(src)] }),
     paragraph: as('paragraph'),
     heading: (children, { level }) => put({ kind: 'heading', level, parts: partsIn(children) }),
     blockquote: as('blockquote'),
-    code: (children, meta) => put({ kind: 'code', language: meta?.language, parts: [textPart(partsIn(children).map(wordsIn).join('').replace(/\n$/, ''))] }),
+    code: (children, meta) => put({ kind: 'code', language: meta?.language, parts: [textPart(partsAsWritten(children).map(wordsIn).join('').replace(/\n$/, ''))] }),
     hr: () => put({ kind: 'hr', parts: [] }),
-    html: (children) => put({ kind: 'paragraph', parts: broken(partsIn(children).map(wordsIn).join('')) }),
+    html: (children) => put({ kind: 'paragraph', parts: broken(partsAsWritten(children).map(wordsIn).join('').trimEnd(), /<br ?\/?>\n?|\n/i) }),
     list: (children, { start }) => put({ kind: 'list', start, parts: partsIn(children).filter(({ kind }) => kind === 'listItem') }),
     listItem: (children, { checked }) => {
       const parts = partsIn(children);
@@ -121,7 +126,9 @@ function lineInDocument(parts: readonly Part[], marks: readonly DocumentNode[] =
       // Code can be a link, and nothing else besides.
       case 'codespan': return lineInDocument(part.parts, [...marks.filter(({ type }) => type === 'link'), { type: 'code' }]);
       case 'link': {
-        const { address = '' } = part;
+        const { address } = part;
+        // A picture in a link leads where that leads.
+        if (!address || marks.some(({ type }) => type === 'link')) return lineInDocument(part.parts, marks);
         return isWhole(address)
           ? lineInDocument(part.parts, marked({ type: 'link', attrs: { href: address } }))
           : [...lineInDocument(part.parts, marks), text(` (${address})`)];
@@ -181,7 +188,7 @@ const begun = (line: string): string => line.replace(/^(?=[#*-]+\s)/, '\\').repl
 
 const SIGNS: Readonly<Partial<Record<Part['kind'], string>>> = { strong: '*', emphasis: '_', strikethrough: '-' };
 
-function lineInMarkup(parts: readonly Part[]): string {
+function lineInMarkup(parts: readonly Part[], isInLink = false): string {
   let line = '';
   for (const [at, part] of parts.entries()) {
     const sign = SIGNS[part.kind];
@@ -189,15 +196,16 @@ function lineInMarkup(parts: readonly Part[]): string {
     else if (part.kind === 'text') line += escaped(part.text ?? '');
     else if (part.kind === 'codespan') line += `{{${escaped(wordsIn(part))}}}`;
     else if (part.kind === 'link') {
-      const { address = '' } = part;
-      const label = lineInMarkup(part.parts);
-      const target = address.replace(/[\s|[\]{}]/g, (one) => encodeURIComponent(one));
-      line += !isWhole(address) ? `${label} (${escaped(address)})` : wordsIn(part) === address ? `[${target}]` : `[${label.replaceAll('\n', ' ')}|${target}]`;
+      const { address } = part;
+      const label = lineInMarkup(part.parts, true);
+      const target = address?.replace(/[\s|[\]{}]/g, (one) => encodeURIComponent(one));
+      if (!address || isInLink) line += label;
+      else line += !isWhole(address) ? `${label} (${escaped(address)})` : wordsIn(part) === address ? `[${target}]` : `[${label.replaceAll('\n', ' ')}|${target}]`;
     } else if (sign) {
       const next = parts[at + 1];
       // Within a word, such a sign only counts in braces.
       const mark = isOfWord(line.at(-1)) || isOfWord(next && wordsIn(next)[0]) ? `{${sign}}` : sign;
-      line += lineInMarkup(part.parts).split('\n').map((words) => (words.trim() ? `${mark}${words}${mark}` : words)).join('\n');
+      line += lineInMarkup(part.parts, isInLink).split('\n').map((words) => (words.trim() ? `${mark}${words}${mark}` : words)).join('\n');
     }
   }
   return line;
@@ -233,7 +241,7 @@ const blocksInMarkup = (parts: readonly Part[]): string => inParagraphs(parts).m
     case 'list': return listInMarkup(part, '');
     case 'table': return part.parts.map(({ parts: cells }) => {
       const border = cells[0]?.kind === 'th' ? '||' : '|';
-      return `${border}${cells.map((cell) => lineInMarkup(cell.parts) || ' ').join(border)}${border}`;
+      return `${border}${cells.map((cell) => lineInMarkup(cell.parts).replaceAll('\n', ' \\\\ ') || ' ').join(border)}${border}`;
     }).join('\n');
     default: return linesInMarkup(part.parts);
   }

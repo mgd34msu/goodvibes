@@ -714,7 +714,7 @@ async function readResourceInspector(
           detailLines: [
             ...(cp.repoPath ? [`Folder: ${cp.repoPath}`] : []),
             `Commit: ${cp.commitSha}`, `ID: ${cp.id}`,
-            ...(mayChange ? ['', 'Press Enter to put the files back as they were then.'] : []),
+            ...(mayChange ? ['', 'Press Enter to put the files back as they were then. The chat goes back too, without the messages from after it. How the files are now is kept as a checkpoint of its own.'] : []),
           ],
         })),
       };

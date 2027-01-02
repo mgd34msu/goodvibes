@@ -24,7 +24,6 @@ import {
   assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
   cleanRpcOutputForPrincipal,
-  intersectPermissionModes,
   isAdminPrincipal,
   isAllowedWsOrigin,
   isOwnerPrincipal,
@@ -43,7 +42,6 @@ import {
   type AuthPrincipal,
   type BrowserSessionEntry,
 } from './auth-principals.ts';
-import { changeLevelOf } from './chat-autonomy-level.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { FailedTries } from './http/failed-tries.ts';
 import {
@@ -53,6 +51,7 @@ import {
   tryAgainIn,
   type HttpRequestHelpers,
 } from './http/shared.ts';
+import { keepLinkLevels, limitedMessageId } from './share-link-level.ts';
 
 const SHARE_REDEEM_MAX_BODY_BYTES = 16 * 1024;
 const WHY_NOT_OPENED: Readonly<Record<ShareLinkRejectReason, string>> = {
@@ -641,6 +640,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
   };
 
   const registerRpcs = (ctx: ModuleContext): void => {
+    keepLinkLevels(daemon);
     // -----------------------------------------------------------------------
     // Guest Share Link RPCs
     // -----------------------------------------------------------------------
@@ -745,7 +745,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
     ctx.registerRpc({
       method: 'rooms.create',
       riskClass: 'write',
-      description: 'Create a hosted multi-human / multi-agent collaborative room with optional permission ceiling',
+      description: 'Create a hosted multi-human / multi-agent collaborative room. Its agents work at the general level. With permissionCeiling their chats begin at that one at most, and so does what comes in through a share link, which is held to `ask` otherwise',
       inputSchema: z.object({
         title: z.string().trim().min(1).max(256),
         projectId: z.string().trim().min(1).max(256).optional(),
@@ -777,9 +777,9 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         const now = daemon.clockNow();
         const roomId = `room_${randomUUID().slice(0, 12)}`;
         const creator = callerToParticipantIdentity(caller);
-        const ceiling: PermissionMode = daemon.policy.clampPermissionMode(p.permissionCeiling ?? 'ask');
+        const ceiling = p.permissionCeiling && daemon.policy.clampPermissionMode(p.permissionCeiling);
 
-        if (p.sessionId) {
+        if (p.sessionId && ceiling) {
           daemon.narrowSessionCeiling(p.sessionId, undefined, { permissionMode: ceiling });
           reclampSessionCeilingForLiveGlobal(daemon.sink, daemon.engine, daemon.policy, p.sessionId);
         }
@@ -794,7 +794,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           p.title,
           creator.principalId,
           p.guestAccessRole ?? null,
-          ceiling,
+          ceiling ?? null,
           now,
           now,
         );
@@ -810,7 +810,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           ...(loaded.room.sessionId ? { sessionId: loaded.room.sessionId } : {}),
           event: { type: 'room.created', room: loaded.room },
         }]);
-        return sanitizeRoomOutput({ ok: true, room: loaded.room, permissionCeiling: ceiling }, caller);
+        return sanitizeRoomOutput({ ok: true, room: loaded.room, ...(ceiling ? { permissionCeiling: ceiling } : {}) }, caller);
       },
     });
 
@@ -987,8 +987,12 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         const defaultName = p.driverId === 'claude-code' ? 'claude' : p.driverId;
         const displayName = p.displayName ?? defaultName;
         const agentPrincipalId = `agent:${p.driverId}:${displayName.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')}`;
+        const there = loaded.participantsWithSessions.find((x) => x.principalId === agentPrincipalId);
+        const itsChat = p.sessionId === undefined && there?.sessionId ? daemon.sink.getSession(there.sessionId) : undefined;
         let backingSessionId = p.sessionId;
-        if (backingSessionId) {
+        if (itsChat && itsChat.status !== 'closed' && (p.model === undefined || p.model === itsChat.model)) {
+          backingSessionId = itsChat.id;
+        } else if (backingSessionId) {
           const existingSess = daemon.sink.getSession(backingSessionId);
           if (!existingSess) {
             throw noSuchChat();
@@ -1008,12 +1012,12 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           });
           backingSessionId = created.id;
         }
-        if (loaded.permissionCeiling) {
+        if (loaded.permissionCeiling && backingSessionId !== there?.sessionId) {
           daemon.narrowSessionCeiling(backingSessionId, undefined, { permissionMode: loaded.permissionCeiling });
         }
 
         const now = daemon.clockNow();
-        const participantId = `rp_${randomUUID().slice(0, 12)}`;
+        const participantId = there?.id ?? `rp_${randomUUID().slice(0, 12)}`;
         daemon.sink.db.query(`
           INSERT INTO room_participants (id, room_id, principal_id, kind, display_name, role, driver_id, session_id, joined_at, updated_at)
           VALUES (?, ?, ?, 'agent', ?, 'agent', ?, ?, ?, ?)
@@ -1033,7 +1037,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           displayName,
           role: 'agent',
           driverId: p.driverId,
-          joinedAt: now,
+          joinedAt: there?.joinedAt ?? now,
           updatedAt: now,
         };
         daemon.sink.commit([{
@@ -1083,7 +1087,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
     ctx.registerRpc({
       method: 'rooms.postMessage',
       riskClass: 'write',
-      description: 'Post a message to a collaborative room and route @claude/@codex/@native mentions to room agents at the room\'s level at most',
+      description: 'Post a message to a collaborative room and route @claude/@codex/@native mentions to room agents. Each answers at the level of its chat; what comes in through a share link is held to the room\'s limit, or else to `ask`',
       inputSchema: z.object({
         roomId: z.string().trim().min(1).max(256),
         content: z.string().trim().min(1),
@@ -1114,10 +1118,6 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           }
         };
 
-        const hostMode = daemon.policy.clampPermissionMode(
-          daemon.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
-        );
-        const effectiveCeiling = intersectPermissionModes(hostMode, loaded.permissionCeiling ?? 'ask');
         // Each gets its chat ready before anything is written, so a message that nobody can take can be sent again.
         const ready = asked.flatMap((agent) => tryWith(agent, () => {
           const driverId: DriverId = agent.driverId ?? 'native';
@@ -1135,15 +1135,9 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
             daemon.sink.db
               .query('UPDATE room_participants SET session_id = ?, updated_at = ? WHERE id = ?')
               .run(sessionId, now, agent.id);
+            if (loaded.permissionCeiling) daemon.narrowSessionCeiling(sessionId, undefined, { permissionMode: loaded.permissionCeiling });
           }
-          // A reply that runs goes on: GoodVibes' own agent has a narrower mode from its next action, another program
-          // from its next turn.
-          const agentSessionId = sessionId;
-          changeLevelOf(daemon, agentSessionId, () => {
-            daemon.narrowSessionCeiling(agentSessionId, undefined, { permissionMode: effectiveCeiling });
-            reclampSessionCeilingForLiveGlobal(daemon.sink, daemon.engine, daemon.policy, agentSessionId);
-          });
-          return { agent, driverId, sessionId: agentSessionId };
+          return { agent, driverId, sessionId };
         }) ?? []);
         if (asked.length > 0 && ready.length === 0) {
           throw new Error(`Nothing was sent. ${notAskedByReason(notAsked).map(({ who, reason }) => `${who} can't take it: ${reason}`).join(' ')}`);
@@ -1185,7 +1179,10 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           const sent = daemon.engine.sendMessage(
             sessionId,
             `[Room "${loaded.room.title}" | ${sender.displayName}]: ${p.content}`,
-            { explicitOwnerTurn: true },
+            {
+              explicitOwnerTurn: true,
+              ...(caller?.kind === 'guest' ? { messageId: limitedMessageId(loaded.permissionCeiling ?? 'ask') } : {}),
+            },
           );
           daemon.sink.commit([{
             sessionId,

@@ -1,4 +1,4 @@
-/** The models for agents, for the settings and for the chats: what the agent is told of them, and its own tools for them. */
+/** The models for agents, for the settings and for the chats: what the agent is told of them, and its own tools for them. Also the call that brings in what an agent has done. */
 import { z } from 'zod';
 import {
   DRIVER_IDS,
@@ -11,6 +11,7 @@ import {
   type ModuleContext,
 } from '@goodvibes/contracts';
 import type { CoreToolDefinition } from '@goodvibes/tools-core';
+import { bringIn } from './agent-copies.ts';
 import type { UsableModel } from './agent-models.ts';
 import type { DaemonContext } from './daemon-context.ts';
 
@@ -54,6 +55,20 @@ export function registerAgentModelRpcs(ctx: ModuleContext, { agentModels }: Pick
       if (add) agentModels.add(add);
       return { models: await agentModels.listed() };
     },
+  });
+}
+
+export function registerAgentCopyRpcs(ctx: ModuleContext, daemon: Parameters<typeof bringIn>[0]): void {
+  ctx.registerRpc({
+    method: 'agents.bringIn',
+    riskClass: 'write',
+    description: 'Bring what an agent has changed in its copy of the project into the folder of the project, as changes that are not committed',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      /** Whose files count where the project and the agent have both changed the same place. */
+      conflicts: z.enum(['project', 'agent']).optional(),
+    }),
+    handler: ({ sessionId, conflicts }) => bringIn(daemon, sessionId, conflicts),
   });
 }
 

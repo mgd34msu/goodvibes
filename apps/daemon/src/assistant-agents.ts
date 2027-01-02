@@ -78,6 +78,7 @@ const AskSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('look'), agentId: z.string() }),
   z.object({ action: z.literal('tell'), agentId: z.string(), id: z.string(), message: z.string(), read: ReadSchema }),
   z.object({ action: z.literal('stop'), agentId: z.string() }),
+  z.object({ action: z.literal('bring'), agentId: z.string(), conflicts: z.enum(['project', 'agent']).optional() }),
   z.object({ action: z.literal('wait'), agentId: z.string(), timeoutMs: z.number().optional() }),
   /** The answer of a wait didn't reach the assistant, which is told of the end as of any other. */
   z.object({ action: z.literal('letGo'), agentId: z.string() }),
@@ -587,7 +588,18 @@ export class AssistantAgents {
         return this.tell(known, wordsFor(req.message));
       case 'stop':
         return this.stop(known);
+      case 'bring':
+        return this.bring(known, req);
     }
+  }
+
+  private async bring(known: KnownAgent, req: DelegateManageRequest): Promise<string> {
+    const { agentId, title, at } = known;
+    const { answer } = await this.atItsPlace(known, {
+      here: async ({ id }) => ({ text: await manageAgents(this.daemon, { ...req, childSessionId: id }) }),
+      there: { action: 'bring', agentId, ...(req.conflicts === undefined ? {} : { conflicts: req.conflicts }) },
+    });
+    return answer?.text ?? `Nothing was brought in: "${title}" worked on ${at.name}, which can't be reached now. Try again once that computer can be.`;
   }
 
   private async list(chatId: string): Promise<string> {
@@ -887,6 +899,8 @@ export class AssistantAgents {
         return { text: await this.takeHere(session, ask.id, ask.message) };
       case 'stop':
         return { text: await manageAgents(daemon, { parentSessionId: ASSISTANT_CHAT_ID, action: 'stop', childSessionId: id }) };
+      case 'bring':
+        return { text: await manageAgents(daemon, { parentSessionId: ASSISTANT_CHAT_ID, action: 'bring', childSessionId: id, conflicts: ask.conflicts }) };
       case 'wait':
         return this.waitHere(session, nodeId, { timeoutMs: ask.timeoutMs, signal });
       case 'letGo':

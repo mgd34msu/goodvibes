@@ -37,6 +37,8 @@ export interface TerminalBackend extends PtyWriteTarget {
   readonly cols: number;
   readonly rows: number;
   open(host: HTMLElement): void;
+  resize(cols: number, rows: number): void;
+  /** Takes the size that there is room for. */
   fit(): { readonly cols: number; readonly rows: number } | null;
   focus(): void;
   setTheme(theme: TerminalThemePalette): void;

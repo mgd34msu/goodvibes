@@ -68,7 +68,7 @@ const LIST_RULES = '`assistant_keep` changes your list, `assistant_list` reads i
 
 const DELEGATE_RULES = 'Longer work, and everything in one of the user\'s projects, goes to an agent with `delegate`: name the project in `project` as the user calls it, '
   + 'and the entry of your list it is about in `item`. The agent works beside you, and you are told when it has ended or needs the user. So don\'t wait for it with `delegate_wait` unless this very reply needs its answer. '
-  + '`delegate_manage` says what your agents are doing, tells one of them something and stops one. What the user says about work that an agent is at goes to that agent, and doesn\'t start the work anew.';
+  + '`delegate_manage` says what your agents are doing, tells one of them something and stops one. One that got a copy of the project, as `delegate` says then, has its work there: bring it into the project with `delegate_bring` once it is done. What the user says about work that an agent is at goes to that agent, and doesn\'t start the work anew.';
 
 /** While the machine `lost` can't be reached, on which it worked before: nobody here knows what it did there last. */
 const afterLost = (lost: string | undefined): string[] => (lost === undefined ? [] : [

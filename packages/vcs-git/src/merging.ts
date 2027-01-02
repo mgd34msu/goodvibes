@@ -83,7 +83,7 @@ function readMessages(parts: readonly string[]): string {
 }
 
 /** The files as both commits make them together. Nothing in the project is touched. */
-async function mergeFiles(top: string, ours: string, theirs: string, c: VcsContainmentOptions): Promise<{ readonly tree: string } | Refused> {
+export async function mergeFiles(top: string, ours: string, theirs: string, c: VcsContainmentOptions): Promise<{ readonly tree: string } | Refused> {
   const pieces: Buffer[] = [];
   const res = await git(top, ['merge-tree', '--write-tree', '--name-only', '-z', ours, theirs], { ...c, onOutput: (piece) => pieces.push(Buffer.from(piece)) });
   if (res.exitCode === UNKNOWN_OPTION) return mergeInFolder(top, ours, theirs, c);

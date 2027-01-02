@@ -85,6 +85,7 @@ import { ProjectFiles } from './project-files.ts';
 import { PROJECT_MOVES_SETTING } from './project-moves.ts';
 import { PROJECT_PLACES_SETTING } from './moved-project-folders.ts';
 import { ALLOWED_ORIGINS_SETTING, originOf, parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
+import { LINK_LEVEL_SETTING_PREFIX } from './share-link-level.ts';
 import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './folder-project-lookup.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
@@ -92,6 +93,7 @@ const ADMIN_ONLY_SETTING_PREFIXES = [
   'cloudflare.',
   'session.overrides.',
   'session.ceiling.',
+  'session.linklevel.',
   'local.',
   'remote.',
   'cluster.',
@@ -1048,7 +1050,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key.startsWith('session.overrides.')) {
         throw new Error(CHAT_HAS_ITS_OWN);
       }
-      if (p.key.startsWith(SESSION_CEILING_SETTING_PREFIX)) {
+      if (p.key.startsWith(SESSION_CEILING_SETTING_PREFIX) || p.key.startsWith(LINK_LEVEL_SETTING_PREFIX)) {
         throw new Error(keptByGoodVibes(p.key));
       }
       if (SERVICE_SETTINGS.has(p.key)) {
@@ -1367,7 +1369,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key.startsWith('session.overrides.')) {
         throw new Error(CHAT_HAS_ITS_OWN);
       }
-      if (p.key.startsWith(SESSION_CEILING_SETTING_PREFIX)) {
+      if (p.key.startsWith(SESSION_CEILING_SETTING_PREFIX) || p.key.startsWith(LINK_LEVEL_SETTING_PREFIX)) {
         throw new Error(keptByGoodVibes(p.key));
       }
       if (SERVICE_SETTINGS.has(p.key)) {

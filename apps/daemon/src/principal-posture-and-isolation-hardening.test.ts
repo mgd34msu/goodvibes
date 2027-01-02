@@ -3,7 +3,7 @@ import { createHash, generateKeyPairSync, sign as cryptoSign } from 'node:crypto
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { EventEnvelope } from '@goodvibes/contracts';
+import { MAY_ONLY, type EventEnvelope } from '@goodvibes/contracts';
 import { DynamicAcpRegistry, type DynamicAcpLaunchOptions } from '@goodvibes/driver-acp';
 import type { AgentDriver, DriverSession, DriverSessionOptions } from '@goodvibes/driver-core';
 import { EventSink, SessionEngine } from '@goodvibes/kernel';
@@ -256,7 +256,6 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
       'secrets.set',
       'pty.create',
       'ssh.exec',
-      'phone.dispatch',
       'mcp.apps.readResource',
       'mcp.apps.callTool',
       'plugins.invokeGatewayMethod',
@@ -434,7 +433,6 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
     expect((await callRpc(daemon.url, wsAdminHeaders, 'settings.set', { key: 'permissions.mode', value: 'yolo' })).status).toBe(403);
     expect((await callRpc(daemon.url, wsAdminHeaders, 'secrets.set', { key: 'OPENAI_API_KEY', value: 'test-val' })).status).toBe(403);
     expect((await callRpc(daemon.url, wsAdminHeaders, 'pty.create', { cwd: wsA })).status).toBe(403);
-    expect((await callRpc(daemon.url, wsAdminHeaders, 'phone.dispatch', { deviceId: 'dev1', command: 'ping' })).status).toBe(403);
     expect((await callRpc(daemon.url, wsAdminHeaders, 'mcp.apps.readResource', { serverName: 'srv', uri: 'ui://a' })).status).toBe(403);
     expect((await callRpc(daemon.url, wsAdminHeaders, 'plugins.invokeGatewayMethod', { method: 'op' })).status).toBe(403);
 
@@ -796,10 +794,11 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
     expect(rowAfter?.revoked_at).toBeNull();
   });
 
-  test('external protocols enforce A2A session scope, refuse participant session creation, and settle on session.deleted', async () => {
+  test('external protocols keep A2A tasks to their projects, refuse participant session creation, and settle on session.deleted', async () => {
     const dataDir = makeTempDir('gv-extproto-');
     const ws = makeTempDir('gv-extproto-ws-');
-    tempDirs.push(dataDir, ws);
+    const wsB = makeTempDir('gv-extproto-ws-b-');
+    tempDirs.push(dataDir, ws, wsB);
     const idp = createOidcMockIdp(servers);
 
     let hangSignalStarted: (() => void) | null = null;
@@ -854,8 +853,8 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
     const ownerAuth = { authorization: `Bearer ${daemon.token}` };
     expect((await callRpc(daemon.url, ownerAuth, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).status).toBe(200);
     const proj = (await callRpc(daemon.url, ownerAuth, 'project.upsert', { name: 'P', path: ws })).body['result'] as { id: string };
-    const sessA = (await callRpc(daemon.url, ownerAuth, 'session.create', { projectId: proj.id, title: 'SessA', driverId: 'native' })).body['result'] as { id: string };
-    const sessB = (await callRpc(daemon.url, ownerAuth, 'session.create', { projectId: proj.id, title: 'SessB', driverId: 'native' })).body['result'] as { id: string };
+    const projB = (await callRpc(daemon.url, ownerAuth, 'project.upsert', { name: 'B', path: wsB })).body['result'] as { id: string };
+    const sessB = (await callRpc(daemon.url, ownerAuth, 'session.create', { projectId: projB.id, title: 'SessB', driverId: 'native' })).body['result'] as { id: string };
 
     // Owner creates A2A task on sessB
     const sendA2a = await fetch(`${daemon.url}/a2a`, {
@@ -870,43 +869,6 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
     });
     expect(sendA2a.status).toBe(200);
 
-    // Mint owner continuation token scoped strictly to sessA
-    const contRes = await callRpc(daemon.url, ownerAuth, 'pairing.continuation.mint', {
-      deviceId: 'local-owner',
-      principalId: 'owner',
-      sessionId: sessA.id,
-      targetSurface: 'web',
-      scopes: ['admin'],
-    });
-    expect(contRes.status).toBe(200);
-    const contToken = (contRes.body['result'] as { continuationToken: string }).continuationToken;
-
-    // Owner continuation token for sessA MUST get 403 on tasks/get and tasks/cancel for task on sessB
-    const getForeignTask = await fetch(`${daemon.url}/a2a`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${contToken}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tasks/get', params: { id: 'task_b_1' } }),
-    });
-    expect(getForeignTask.status).toBe(403);
-
-    const contRes2 = await callRpc(daemon.url, ownerAuth, 'pairing.continuation.mint', {
-      deviceId: 'local-owner',
-      principalId: 'owner',
-      sessionId: sessA.id,
-      targetSurface: 'web',
-      scopes: ['admin'],
-    });
-    expect(contRes2.status).toBe(200);
-    const contToken2 = (contRes2.body['result'] as { continuationToken: string }).continuationToken;
-
-    const cancelForeignTask = await fetch(`${daemon.url}/a2a`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${contToken2}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tasks/cancel', params: { id: 'task_b_1' } }),
-    });
-    expect(cancelForeignTask.status).toBe(403);
-
-    // Participant user cannot create brand-new sessions via /v1/runs without session_id
     expect((await callRpc(daemon.url, ownerAuth, 'auth.oidc.configure', {
       enabled: true,
       issuerUrl: idp.issuerBase,
@@ -921,6 +883,18 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
     idp.setNextUser({ sub: 'part-1', email: 'part@example.test', groups: ['participants'] });
     const partCookie = await idp.loginCookie(daemon.url);
 
+    // tasks/get and tasks/cancel MUST answer a participant 403 for a task in a project that is not theirs
+    for (const method of ['tasks/get', 'tasks/cancel']) {
+      const foreignTask = await fetch(`${daemon.url}/a2a`, {
+        method: 'POST',
+        headers: { cookie: partCookie, origin: daemon.url, 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method, params: { id: 'task_b_1' } }),
+      });
+      expect(foreignTask.status).toBe(403);
+      expect(((await foreignTask.json()) as { error?: { message?: string } }).error?.message).toBe(MAY_ONLY.projects);
+    }
+
+    // Participant user cannot create brand-new sessions via /v1/runs without session_id
     const partRun = await fetch(`${daemon.url}/v1/runs`, {
       method: 'POST',
       headers: { cookie: partCookie, origin: daemon.url, 'content-type': 'application/json' },
@@ -1014,9 +988,9 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
   });
 
   test('event fanout closes single-session room.* bypass and fail-closed session.deleted; delegate.spawn forbids remote placement & strips topology; MCP Apps rejects nonexistent sessionId; branch.switch rejects suspended/closed; defense-in-depth guards hold', async () => {
-    // 1. Single-session continuation tokens MUST NOT receive unrelated room.* events
-    const ownerScoped: AuthPrincipal = { kind: 'owner', sessionId: 'sess-A', authSource: 'continuation' };
-    const devScoped: AuthPrincipal = { kind: 'device', deviceId: 'd1', scopes: ['session:read'], sessionId: 'sess-A', authSource: 'continuation' };
+    // 1. A connection for one session MUST NOT receive unrelated room.* events
+    const ownerScoped: AuthPrincipal = { kind: 'owner', sessionId: 'sess-A' };
+    const devScoped: AuthPrincipal = { kind: 'device', deviceId: 'd1', scopes: ['session:read'], sessionId: 'sess-A' };
     const roomCreatedUnrelated: EventEnvelope = {
       seq: 1,
       eventId: 'ev1',

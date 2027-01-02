@@ -576,7 +576,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (!picked || tui.closed || tui.hostGen !== hostGen) return;
     try {
       await setSessionEffort(tui.client, session, picked.id);
-      setTransientStatus(`Reasoning effort: ${picked.id}`);
+      setTransientStatus(`Reasoning effort: ${picked.id || picked.label}`);
     } catch (err) {
       setTransientStatus(whyNotDone('The reasoning effort stays as it was', err));
     }

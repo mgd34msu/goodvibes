@@ -369,7 +369,7 @@ describe('Daemon platform wiring, plugin runtime host, webhooks, and authenticat
     }
   });
 
-  test('mcp.repin, knowledge.turnInjections, FleetCoordinator control verbs + usage, GitHub webhooks -> CiWatch, and phone command RPCs', async () => {
+  test('mcp.repin, knowledge.turnInjections, FleetCoordinator control verbs + usage, and GitHub webhooks -> CiWatch', async () => {
     const dir = makeTempDir('gv-daemon-wiring-');
     const dataDir = join(dir, 'data');
     const wsDir = join(dir, 'workspace');
@@ -603,22 +603,6 @@ describe('Daemon platform wiring, plugin runtime host, webhooks, and authenticat
       });
       expect(dupWebhookRes.status).toBe(200);
       expect(((await dupWebhookRes.json()) as { duplicate?: boolean }).duplicate).toBe(true);
-
-      // 6. Phone node dispatch & commandResult round-trip
-      const dispatched = await callRpc<{ dispatched: boolean; event: string; commandId: string }>(
-        daemon.url,
-        daemon.token,
-        'phone.dispatch',
-        { deviceId: 'phone-1', command: 'camera.snap', args: { quality: 'high' } },
-      );
-      expect(dispatched.ok).toBe(true);
-      expect(dispatched.result?.event).toBe('phone.command');
-      const commandId = dispatched.result!.commandId;
-
-      const reported = await callRpc(daemon.url, daemon.token, 'phone.commandResult', { commandId, ok: true, output: { saved: true } });
-      expect(reported.ok).toBe(true);
-      const kept = await callRpc<{ commands: { commandId: string; result: unknown }[] }>(daemon.url, daemon.token, 'phone.commands.list', {});
-      expect(kept.result?.commands.find((command) => command.commandId === commandId)?.result).toEqual({ saved: true });
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });

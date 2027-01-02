@@ -7,11 +7,19 @@ const BLOCK = /^[|>][-+0-9]*(?:\s+#.*)?$/;
 const IN_DOUBLE_QUOTES = /^"[^"\\]*(?:\\[\s\S][^"\\]*)*"$/;
 const IN_SINGLE_QUOTES = /^'[^']*(?:''[^']*)*'$/;
 
+/** A whole value between quotes or brackets, with nothing behind it but a remark. */
+const CLOSED = /^(?:"[^"\\]*(?:\\[\s\S][^"\\]*)*"|'[^']*(?:''[^']*)*'|\[.*?\])(?=\s+#|$)/;
+
+/** A value without the remark behind it: what follows a `#` after a blank, unless it stands between quotes or brackets. */
+export const withoutRemark = (value: string): string => CLOSED.exec(value)?.[0] ?? value.replace(/(?:^|\s)#.*$/, '').trimEnd();
+
 function unquoted(text: string): string {
   if (IN_DOUBLE_QUOTES.test(text)) return text.slice(1, -1).replace(/\\([\s\S])/g, (_, sign: string) => (/[nrt\s]/.test(sign) ? ' ' : sign));
   if (IN_SINGLE_QUOTES.test(text)) return text.slice(1, -1).replaceAll('\'\'', '\'');
   return text;
 }
+
+const inOneLine = (lines: readonly string[]): string => lines.join(' ').replace(/\s+/g, ' ').trim();
 
 /**
  * The texts in it by their keys in small letters, each on one line, also those that go on over several lines. What stands
@@ -31,8 +39,10 @@ export function textsInHead(head: string): ReadonlyMap<string, string> {
     const further: string[] = [];
     while (at + 1 < lines.length && (lines[at + 1]!.trim() === '' || indentOf(lines[at + 1]!) > indent)) further.push(lines[at += 1]!.trim());
     const isBlock = BLOCK.test(first);
-    const written = [...(isBlock ? [] : [first]), ...further].join(' ').replace(/\s+/g, ' ').trim();
-    if (!written || (!first && written.startsWith('- '))) continue;
+    const all = inOneLine(isBlock ? further : [first, ...further]);
+    // Without quotes, each of its lines can have a remark of its own
+    const written = isBlock ? all : CLOSED.exec(all)?.[0] ?? inOneLine([first, ...further].map(withoutRemark));
+    if (!written || (!withoutRemark(first) && written.startsWith('- '))) continue;
     const text = (isBlock ? written : unquoted(written)).trim();
     if (text) texts.set(line.slice(indent, colon).trim().toLowerCase(), text);
   }

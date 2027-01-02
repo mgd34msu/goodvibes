@@ -9,7 +9,6 @@ import {
   MAX_LIVE_STEP_UP_CHALLENGES_PER_PRINCIPAL,
   MAX_PUSH_ENDPOINT_LENGTH,
   MAX_RATE_LIMITER_IPS,
-  MAX_RELAY_CODES,
   RELAY_CODE_HEADER,
   RELAY_VIA_HEADER,
   RelayDaemonRegistration,
@@ -24,7 +23,6 @@ import {
   StepUpChallengeLimitError,
   TunnelFragmentJoiner,
   base64UrlEncode,
-  buildPairingHandoffUrl,
   callNeedsStepUp,
   chacha20Poly1305Decrypt,
   chacha20Poly1305Encrypt,
@@ -41,8 +39,6 @@ import {
   decodeTunnelMessage,
   VAPID_KEYPAIR_SECRET_KEY,
   describeRelayStatus,
-  detectGuidedHttpsOptions,
-  detectTailscale,
   ed25519Sign,
   ed25519Verify,
   encodeCoseEd25519PublicKey,
@@ -54,7 +50,6 @@ import {
   encodeStepUpAssertionHeader,
   encodeTunnelMessage,
   encryptWebPushPayload,
-  evaluateOriginPosture,
   fragmentTunnelBytes,
   generateEd25519KeyPair,
   generateP256EcdhKeyPair,
@@ -62,13 +57,10 @@ import {
   generateRelayIdentity,
   initiateRelayHandshake,
   initiateX25519RelayHandshake,
-  inspectGuidedHttps,
   isLoopbackRelayHost,
   isValidVapidSubject,
   p1363ToDerEcdsa,
   parseRelayControlFrame,
-  probeRelayReachability,
-  resolveStableHost,
   respondRelayHandshake,
   respondX25519RelayHandshake,
   sha256Bytes,
@@ -76,7 +68,6 @@ import {
   signVapidJwt,
   toArrayBuffer,
   validateRelayUrl,
-  verifyAuthoritySnapshotDigest,
   verifyWebAuthnAssertion,
   wrapDispatchWithStepUp,
   type RelayReachabilityScheduler,
@@ -364,7 +355,7 @@ describe('mod-remote-access', () => {
     }
   });
 
-  test('RelayServer enforces room limits, frame size limits, rate limits, protocol version, and RelayReachabilityController double-gating + SSRF-safe probe', async () => {
+  test('RelayServer enforces room limits, frame size limits, rate limits, protocol version, and RelayReachabilityController double-gating', async () => {
     // 1. RelayServer capacity, protocol-version, oversize, and rate limits
     const { identity: d1 } = await generateRelayIdentity();
     const { identity: d2 } = await generateRelayIdentity();
@@ -461,7 +452,7 @@ describe('mod-remote-access', () => {
     let enabled = false;
     let flag = true;
     const ctrl = new RelayReachabilityController({
-      config: () => ({ enabled, url: 'wss://relay.example.test/ws', label: 'Workstation' }),
+      config: () => ({ enabled, url: 'wss://relay.example.test/ws' }),
       featureFlagEnabled: () => flag,
       identityStore: svc.relayIdentity,
       openSocket: async () => createMemoryRelaySocketPair().left,
@@ -470,40 +461,15 @@ describe('mod-remote-access', () => {
     expect(ctrl.status).toBe('disabled');
     expect(ctrl.statusWords).toContain('turned off');
     expect(describeRelayStatus('registered', 'wss://relay.example.test/ws')).toContain('Connected with the relay');
-    expect(await ctrl.mintPairing('gvrc_123')).toBeNull();
 
     enabled = true;
     flag = false;
     expect(ctrl.isEnabled()).toBe(false);
     flag = true;
     expect(ctrl.isEnabled()).toBe(true);
-    const minted = await ctrl.mintPairing('gvrc_123');
-    expect(minted?.encoded.startsWith('gvrelay1.')).toBe(true);
     ctrl.dispose();
     svc.dispose();
     db.close();
-
-    // 3. SSRF-safe DNS-pinned reachability probe (rejects metadata, private DNS rebinding, 3xx redirects, accepts 200 OK)
-    await expect(probeRelayReachability('wss://169.254.169.254/ws')).rejects.toThrow(/does not connect to/);
-    await expect(
-      probeRelayReachability('wss://rebind.example.test/ws', {
-        dnsLookupFn: async () => [{ address: '127.0.0.1' }],
-      }),
-    ).rejects.toThrow(/which is this computer/);
-
-    const redirectProbe = await probeRelayReachability('wss://relay.example.test/ws', {
-      dnsLookupFn: async () => [{ address: '93.184.216.34' }],
-      requestFn: async () => new Response(null, { status: 302, headers: { location: 'https://169.254.169.254/' } }),
-    });
-    expect(redirectProbe.reachable).toBe(false);
-    expect(redirectProbe.error).toMatch(/redirect/i);
-
-    const okProbe = await probeRelayReachability('wss://relay.example.test/ws', {
-      dnsLookupFn: async () => [{ address: '93.184.216.34' }],
-      requestFn: async () => new Response('{"ok":true}', { status: 200 }),
-    });
-    expect(okProbe.reachable).toBe(true);
-    expect(okProbe.status).toBe(200);
   });
 
   test('TunnelFragmentJoiner reassembles multi-fragment messages and rejects oversize or out-of-order frames', () => {
@@ -859,177 +825,7 @@ describe('mod-remote-access', () => {
     }
   });
 
-  test('Pairing authority sync snapshots propagate revocations monotonically, companion tokens & continuations enforce security invariants, and origin posture + guided HTTPS + lazy module lifecycle hold', async () => {
-    const primaryDb = new Database(':memory:');
-    const replicaDb = new Database(':memory:');
-    const primary = new RemoteAccessService(primaryDb);
-    const replica = new RemoteAccessService(replicaDb);
-
-    try {
-      // 1. Pair parent & child devices on Primary, sync snapshot to Replica
-      const parentOffer = primary.createPairingCode({ scopes: ['session:read', 'session:write'] });
-      const parent = primary.redeemPairingCode({ code: parentOffer.code, deviceName: 'Primary Phone', principalId: 'op-1' });
-      const childOffer = primary.createPairingCode({ scopes: ['session:read'], mintedBy: parent.device.id });
-      const child = primary.redeemPairingCode({ code: childOffer.code, deviceName: 'Child Tablet', principalId: 'op-2' });
-
-      const snapBeforeRevoke = primary.authority.exportSnapshot({ includeTokenHashes: true });
-      expect(snapBeforeRevoke.revision).toBeGreaterThanOrEqual(2);
-
-      // Tampered digest MUST fail closed
-      expect(() => replica.authority.applySnapshot({ ...snapBeforeRevoke, revision: snapBeforeRevoke.revision + 1 })).toThrow(/integrity digest/i);
-
-      const sync1 = replica.authority.applySnapshot(snapBeforeRevoke);
-      expect(sync1.applied).toBe(true);
-      expect(sync1.devicesMerged).toBe(2);
-      expect(replica.verifyDeviceToken(parent.device.id, parent.bearerToken).valid).toBe(true);
-      expect(replica.verifyDeviceToken(child.device.id, child.bearerToken).valid).toBe(true);
-
-      // 2. Native continuation handoff on Replica (scope-narrowed, single-use, cascade-invalidated on revocation)
-      expect(() => replica.continuations.mint({
-        deviceId: child.device.id,
-        principalId: 'op-2',
-        targetSurface: 'desktop',
-        scopes: ['admin'], // exceeds child's ['session:read']
-      })).toThrow(/more rights than it has/);
-
-      const cont1 = replica.continuations.mint({
-        deviceId: parent.device.id,
-        principalId: 'op-1',
-        targetSurface: 'desktop',
-        sessionId: 'sess-42',
-        scopes: ['session:read'],
-      });
-      const redeemedCont = replica.continuations.redeem(cont1.continuationToken);
-      expect(redeemedCont.sessionId).toBe('sess-42');
-      expect(redeemedCont.scopes).toEqual(['session:read']);
-      // Replay of continuation fails
-      expect(() => replica.continuations.redeem(cont1.continuationToken)).toThrow(/used already/);
-
-      // Mint a second pending continuation to prove synced revocation invalidates it!
-      const contPending = replica.continuations.mint({
-        deviceId: parent.device.id,
-        principalId: 'op-1',
-        targetSurface: 'mobile',
-        scopes: ['session:read'],
-      });
-
-      // 3. Revoke parent on Primary -> cascades to child -> sync to Replica
-      const replicaRevokedHookIds: string[] = [];
-      const replicaRevokedEvents: string[] = [];
-      const unsubRev = replica.authority.onRevoked((ev) => replicaRevokedEvents.push(...ev.deviceIds));
-
-      expect(primary.revokeDevice(parent.device.id, 'lost device')).toBe(true);
-      const snapAfterRevoke = primary.authority.exportSnapshot({ includeTokenHashes: true });
-      const sync2 = replica.authority.applySnapshot(snapAfterRevoke, {
-        onDeviceRevoked: (id) => replicaRevokedHookIds.push(id),
-      });
-      unsubRev();
-
-      expect(sync2.revocationsPropagated).toContain(parent.device.id);
-      expect(sync2.revocationsPropagated).toContain(child.device.id);
-      expect(replicaRevokedHookIds).toContain(parent.device.id);
-      expect(replicaRevokedEvents).toContain(child.device.id);
-      expect(replica.verifyDeviceToken(parent.device.id, parent.bearerToken).valid).toBe(false);
-      expect(replica.verifyDeviceToken(child.device.id, child.bearerToken).valid).toBe(false);
-      expect(() => replica.continuations.redeem(contPending.continuationToken)).toThrow();
-
-      // Monotonic revocation-wins: replaying the OLD pre-revocation snapshot MUST NOT resurrect revoked devices
-      const syncStale = replica.authority.applySnapshot(snapBeforeRevoke);
-      expect(syncStale.applied).toBe(false);
-      expect(replica.verifyDeviceToken(parent.device.id, parent.bearerToken).valid).toBe(false);
-
-      // 4. Companion operator tokens (mint, verify, rotate, revoke)
-      const cmp = primary.companionTokens.mint({ surface: 'desktop' });
-      expect(cmp.token.startsWith('gv_')).toBe(true);
-      expect(primary.companionTokens.verify(cmp.token).valid).toBe(true);
-      const rotated = primary.companionTokens.rotate(cmp.record.id);
-      expect(primary.companionTokens.verify(cmp.token).valid).toBe(false);
-      expect(primary.companionTokens.verify(rotated.token).valid).toBe(true);
-      expect(primary.companionTokens.revoke(rotated.record.id)).toBe(true);
-      expect(primary.companionTokens.verify(rotated.token).valid).toBe(false);
-
-      // 5. Multi-offer pairing handoff + attemptId idempotency (zero duplicate relay codes!)
-      const codesBefore = primary.relayCodes.list().length;
-      const h1 = await primary.createPairingHandoff({
-        baseUrl: 'https://goodvibes.example.test',
-        offers: ['notifications', 'relay', 'passkey'],
-        relayUrl: 'wss://relay.example.test/ws',
-        attemptId: 'att-idempotent-1',
-        includeQr: true,
-      });
-      const h2 = await primary.createPairingHandoff({
-        baseUrl: 'https://goodvibes.example.test',
-        offers: ['notifications', 'relay', 'passkey'],
-        relayUrl: 'wss://relay.example.test/ws',
-        attemptId: 'att-idempotent-1',
-        includeQr: true,
-      });
-      expect(h1.code).toBe(h2.code);
-      expect(h1.relayPairing).toBe(h2.relayPairing);
-      expect(h1.qr?.svg).toContain('<svg');
-      expect(primary.relayCodes.list().length).toBe(codesBefore + 1);
-
-      // 6. Origin posture classification + stable host + Tailscale & Guided HTTPS
-      expect(evaluateOriginPosture('http://127.0.0.1:4878').posture).toBe('loopback');
-      expect(evaluateOriginPosture('http://192.168.1.42:4878').posture).toBe('lan-http');
-      expect(evaluateOriginPosture('https://192.168.1.42:4878').posture).toBe('lan-https');
-      expect(evaluateOriginPosture('https://box.tailnet.ts.net').posture).toBe('tailscale');
-      expect(evaluateOriginPosture('https://demo.trycloudflare.com').posture).toBe('cloudflare');
-      expect(evaluateOriginPosture('wss://relay.example.test/ws').posture).toBe('relay');
-      expect(evaluateOriginPosture('https://app.example.test').posture).toBe('public-https');
-      expect(evaluateOriginPosture('not-a-url').posture).toBe('invalid');
-
-      const ts = await detectTailscale({
-        port: 4878,
-        whichFn: () => '/usr/bin/tailscale',
-        runner: {
-          runAsync: async () => ({
-            status: 0,
-            stdout: JSON.stringify({
-              BackendState: 'Running',
-              Self: { DNSName: 'devbox.tailnet.ts.net.', TailscaleIPs: ['100.64.0.9'] },
-            }),
-            stderr: '',
-          }),
-        },
-      });
-      expect(ts.installed).toBe(true);
-      expect(ts.loggedIn).toBe(true);
-      expect(ts.httpsUrl).toBe('https://devbox.tailnet.ts.net');
-
-      const inspected = await inspectGuidedHttps({
-        port: 4878,
-        whichFn: (b) => (b === 'tailscale' ? '/usr/bin/tailscale' : null),
-        tailscaleRunner: {
-          runAsync: async () => ({
-            status: 0,
-            stdout: JSON.stringify({
-              BackendState: 'Running',
-              Self: { DNSName: 'devbox.tailnet.ts.net.', TailscaleIPs: ['100.64.0.9'] },
-            }),
-            stderr: '',
-          }),
-        },
-      });
-      expect(inspected.recommendedKind).toBe('tailscale');
-      expect(detectGuidedHttpsOptions(() => null).some((o) => o.kind === 'built-in' && o.available)).toBe(true);
-
-      const stable = resolveStableHost({
-        hostname: 'workstation',
-        gatewayInterfaceIp: '192.168.1.20',
-        tailscale: { up: true, magicDnsName: 'devbox.tailnet.ts.net.' },
-      });
-      expect(stable.kind).toBe('tailscale-magicdns');
-      expect(stable.host).toBe('devbox.tailnet.ts.net');
-      expect(stable.alternateHost).toBe('192.168.1.20');
-    } finally {
-      primary.dispose();
-      replica.dispose();
-      primaryDb.close();
-      replicaDb.close();
-    }
-
-    // 7. Strictly lazy defineModule + accurate riskClass + clean dispose()
+  test('The module makes its tables only at setup, gives every call its risk class and lets go of its service', async () => {
     const lazyDb = new Database(':memory:');
     try {
       let readyService: RemoteAccessService | null | undefined;
@@ -1057,12 +853,10 @@ describe('mod-remote-access', () => {
       expect(riskByMethod.get('remote.createPairingCode')).toBe('admin');
       expect(riskByMethod.get('remote.renameDevice')).toBe('admin');
       expect(riskByMethod.get('remote.revokeDevice')).toBe('admin');
-      expect(riskByMethod.get('relay.identity.get')).toBe('admin');
+      expect(riskByMethod.get('relay.identity.rotate')).toBe('admin');
       expect(riskByMethod.get('relay.codes.list')).toBe('admin');
       expect(riskByMethod.get('stepup.credentials.list')).toBe('admin');
       expect(riskByMethod.get('stepup.registration.begin')).toBe('admin');
-      expect(riskByMethod.get('pairing.authority.snapshot')).toBe('admin');
-      expect(riskByMethod.get('pairing.authority.sync')).toBe('admin');
       expect(riskByMethod.get('pairing.companion.mint')).toBe('admin');
       expect(riskByMethod.get('remote.registerPush')).toBe('write');
       expect(riskByMethod.get('remote.dispatchPush')).toBe('network');
@@ -1079,41 +873,19 @@ describe('mod-remote-access', () => {
     }
   });
 
-  test('pairing handoff relay re-binding, QR v10..15, pre-mint SSRF validation, 3-level BFS cascade, canonical digest, loopback ws posture & attemptCache', async () => {
+  test('relay code re-binding, QR v10..15, pre-mint SSRF validation & 3-level BFS cascade', async () => {
     const db = new Database(':memory:');
     let now = 5_000_000;
     const svc = new RemoteAccessService(db, () => now, undefined, { secretStore: memorySecrets() });
 
     try {
-      // P1-2: Invalid relayUrl in createPairingHandoff leaves 0 rows in mod_pairing_codes & mod_relay_codes
-      await expect(svc.createPairingHandoff({
-        baseUrl: 'https://goodvibes.example.test',
-        offers: ['relay'],
-        relayUrl: 'wss://169.254.169.254/ws',
-      })).rejects.toThrow(/does not connect to/);
-      expect(svc.relayCodes.list(true).length).toBe(0);
-      expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_pairing_codes').get()?.c).toBe(0);
-
-      // P1-1: createPairingHandoff -> redeemPairingCode re-binds relay code from pair_... to dev_... -> revokeDevice cascades!
-      const handoff = await svc.createPairingHandoff({
-        baseUrl: 'https://goodvibes.example.test',
-        offers: ['notifications', 'relay'],
-        relayUrl: 'wss://relay.goodvibes.dev/ws',
-        label: 'Phone Handoff',
-        attemptId: 'att-rebind-1',
-      });
-      expect(handoff.relayPairing).toBeDefined();
-      const decodedPairing = decodeRelayPairingPayload(handoff.relayPairing!);
-      expect(svc.relayCodes.verify(decodedPairing.c).valid).toBe(true);
-
-      // P3-6: attemptCache rejects mismatched scopes/mintedBy before redeem
-      expect(() => svc.createPairingCode({
-        attemptId: 'att-rebind-1',
-        scopes: ['admin'],
-      })).toThrow(/different scopes|mintedBy/i);
+      // P1-1: redeemPairingCode re-binds relay code from pair_... to dev_... -> revokeDevice cascades!
+      const offer = svc.createPairingCode();
+      const relayCode = svc.relayCodes.mint({ deviceId: offer.id, name: 'Phone A' }).code;
+      expect(svc.relayCodes.verify(relayCode).valid).toBe(true);
 
       const redeemed = svc.redeemPairingCode({
-        code: handoff.code,
+        code: offer.code,
         deviceName: 'Phone A',
         principalId: 'op-a',
       });
@@ -1122,22 +894,13 @@ describe('mod-remote-access', () => {
       expect(boundCodes.some((c) => c.deviceId === redeemed.device.id)).toBe(true);
       expect(boundCodes.some((c) => c.deviceId.startsWith('pair_'))).toBe(false);
 
-      // P3-6: attemptCache evicted on redeem — reusing attemptId mints a brand-new code instead of returning consumed one
-      const afterRedeemOffer = svc.createPairingCode({ attemptId: 'att-rebind-1', scopes: ['session:read', 'session:write'] });
-      expect(afterRedeemOffer.code).not.toBe(handoff.code);
-
       // Revoking redeemed device cascades revocation to its re-bound relay code!
       expect(svc.revokeDevice(redeemed.device.id)).toBe(true);
-      expect(svc.relayCodes.verify(decodedPairing.c).valid).toBe(false);
+      expect(svc.relayCodes.verify(relayCode).valid).toBe(false);
 
       // P1-1: Expired unredeemed pair_... relay code is revoked automatically
-      const expiringHandoff = await svc.createPairingHandoff({
-        baseUrl: 'https://goodvibes.example.test',
-        offers: ['relay'],
-        relayUrl: 'wss://relay.goodvibes.dev/ws',
-        ttlMs: 30_000,
-      });
-      const expiringRelayCode = decodeRelayPairingPayload(expiringHandoff.relayPairing!).c;
+      const expiring = svc.createPairingCode({ ttlMs: 30_000 });
+      const expiringRelayCode = svc.relayCodes.mint({ deviceId: expiring.id, name: 'Phone B' }).code;
       expect(svc.relayCodes.verify(expiringRelayCode).valid).toBe(true);
       now += 60_000;
       expect(svc.revokeExpiredPairingRelayCodes()).toBeGreaterThanOrEqual(1);
@@ -1152,7 +915,7 @@ describe('mod-remote-access', () => {
       }
       expect(() => generatePairingQr('g'.repeat(530))).toThrow(/too long/i);
 
-      // Module-level tests: relay.pairing.mint default URL + SSRF pre-mint check + 3-level BFS cascade + onDeviceRevoked + stepup.challenge.mint principal binding + guidedHttps admin & host validation
+      // Module-level tests: relay.pairing.mint default URL + SSRF pre-mint check + 3-level BFS cascade + onDeviceRevoked + stepup.challenge.mint principal binding
       const modDb = new Database(':memory:');
       const revokedCallbackIds: string[] = [];
       let activeCaller: RemoteAccessCallerPrincipal = { kind: 'owner' };
@@ -1162,7 +925,7 @@ describe('mod-remote-access', () => {
         undefined,
         (devId) => revokedCallbackIds.push(devId),
         () => activeCaller,
-        { secretStore: memorySecrets() },
+        { secretStore: memorySecrets(), nameOverRelay: () => 'Home Workstation' },
       );
       const rpcs = new Map<string, { readonly riskClass: string; readonly invoke: (raw: unknown) => Promise<unknown> }>();
       await mod.setup({
@@ -1177,9 +940,7 @@ describe('mod-remote-access', () => {
         },
       });
       try {
-        // Risk classes for stepup and guidedHttps RPCs
         expect(rpcs.get('stepup.challenge.mint')?.riskClass).toBe('read');
-        expect(rpcs.get('pairing.guidedHttps')?.riskClass).toBe('admin');
 
         // relay.pairing.mint with invalid SSRF URL leaves 0 rows in mod_relay_codes
         await expect(rpcs.get('relay.pairing.mint')!.invoke({
@@ -1193,7 +954,6 @@ describe('mod-remote-access', () => {
         await expect(rpcs.get('relay.pairing.mint')!.invoke({
           deviceId: 'dev_default_qr',
           name: 'Unconfigured Relay QR',
-          label: 'Home Workstation',
         })).rejects.toThrow(/No relay is set up yet/);
         expect(modDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_relay_codes').get()?.c).toBe(0);
 
@@ -1202,10 +962,9 @@ describe('mod-remote-access', () => {
           deviceId: 'dev_default_qr',
           name: 'Explicit Relay QR',
           relayUrl: 'wss://relay.example.test/ws',
-          label: 'Home Workstation',
         }) as { payload: string; qr: { svg: string; ascii: string } };
         expect(mintedRelay.payload.startsWith('gvrelay1.')).toBe(true);
-        expect(mintedRelay.payload.length).toBeGreaterThan(230);
+        expect(decodeRelayPairingPayload(mintedRelay.payload).l).toBe('Home Workstation');
         expect(mintedRelay.qr.svg).toContain('<svg');
         expect(mintedRelay.qr.ascii).toContain('██');
 
@@ -1232,8 +991,8 @@ describe('mod-remote-access', () => {
         expect(revokedCallbackIds).toContain(devA.device.id);
         expect(revokedCallbackIds).toContain(devB.device.id);
         expect(revokedCallbackIds).toContain(devC.device.id);
-        expect(svcMod.verifyDeviceToken(devB.device.id, devB.bearerToken).valid).toBe(false);
-        expect(svcMod.verifyDeviceToken(devC.device.id, devC.bearerToken).valid).toBe(false);
+        expect(svcMod.verifyAnyDeviceToken(devB.bearerToken).valid).toBe(false);
+        expect(svcMod.verifyAnyDeviceToken(devC.bearerToken).valid).toBe(false);
 
         // P1-1: relay.pairing.mint rejects already-revoked deviceId
         await expect(rpcs.get('relay.pairing.mint')!.invoke({
@@ -1247,71 +1006,6 @@ describe('mod-remote-access', () => {
         await mod.dispose?.();
         modDb.close();
       }
-
-      // P1-11 + P2-7: PairingAuthorityStore canonical key-sorted digest & syncing child under already-revoked parent
-      const pDb = new Database(':memory:');
-      const rDb = new Database(':memory:');
-      const pSvc = new RemoteAccessService(pDb);
-      const rSvc = new RemoteAccessService(rDb);
-      try {
-        const o1 = pSvc.createPairingCode({ scopes: ['session:read'] });
-        const dA = pSvc.redeemPairingCode({ code: o1.code, deviceName: 'Root A', principalId: 'p-a' });
-        const snapWithA = pSvc.authority.exportSnapshot({ includeTokenHashes: true });
-        rSvc.authority.applySnapshot(snapWithA);
-        // Revoke A locally on replica FIRST
-        expect(rSvc.revokeDevice(dA.device.id, 'local revoke')).toBe(true);
-
-        // Meanwhile primary mints child B -> grandchild C under A and exports higher-revision snapshot
-        const o2 = pSvc.createPairingCode({ scopes: ['session:read'], mintedBy: dA.device.id });
-        const dB = pSvc.redeemPairingCode({ code: o2.code, deviceName: 'Child B', principalId: 'p-b' });
-        const o3 = pSvc.createPairingCode({ scopes: ['session:read'], mintedBy: dB.device.id });
-        const dC = pSvc.redeemPairingCode({ code: o3.code, deviceName: 'Grandchild C', principalId: 'p-c' });
-        const snapWithChildren = pSvc.authority.exportSnapshot({ includeTokenHashes: true });
-
-        // P2-7: Reorder properties on snapshot entries -> canonical digest STILL verifies!
-        const reorderedSnap = {
-          digest: snapWithChildren.digest,
-          relayCodeRevocations: snapWithChildren.relayCodeRevocations,
-          revocations: snapWithChildren.revocations,
-          devices: snapWithChildren.devices.map((d) => ({
-            createdAt: d.createdAt,
-            scopes: d.scopes,
-            ...(d.mintedBy ? { mintedBy: d.mintedBy } : {}),
-            ...(d.tokenHash ? { tokenHash: d.tokenHash } : {}),
-            principalId: d.principalId,
-            name: d.name,
-            id: d.id,
-          })),
-          updatedAt: snapWithChildren.updatedAt,
-          revision: snapWithChildren.revision,
-          authorityId: snapWithChildren.authorityId,
-          version: snapWithChildren.version,
-        };
-        expect(verifyAuthoritySnapshotDigest(reorderedSnap)).toBe(true);
-
-        const syncRevoked: string[] = [];
-        const syncRes = rSvc.authority.applySnapshot(reorderedSnap, {
-          onDeviceRevoked: (id) => syncRevoked.push(id),
-        });
-        expect(syncRes.revocationsPropagated).toContain(dB.device.id);
-        expect(syncRes.revocationsPropagated).toContain(dC.device.id);
-        expect(syncRevoked).toContain(dB.device.id);
-        expect(syncRevoked).toContain(dC.device.id);
-        expect(rSvc.verifyDeviceToken(dB.device.id, dB.bearerToken).valid).toBe(false);
-        expect(rSvc.verifyDeviceToken(dC.device.id, dC.bearerToken).valid).toBe(false);
-      } finally {
-        pSvc.dispose();
-        rSvc.dispose();
-        pDb.close();
-        rDb.close();
-      }
-
-      // P3-6: evaluateOriginPosture loopback ws:// / wss:// is NEVER reachableFromPhone
-      const wsLoop = evaluateOriginPosture('ws://127.0.0.1:8787/ws');
-      expect(wsLoop.reachableFromPhone).toBe(false);
-      expect(wsLoop.posture).toBe('loopback');
-      const wssLoop = evaluateOriginPosture('wss://localhost:8787/ws');
-      expect(wssLoop.reachableFromPhone).toBe(false);
     } finally {
       svc.dispose();
       db.close();
@@ -1566,18 +1260,7 @@ describe('mod-remote-access', () => {
     expect(mismatchRes.state).toBe('error');
     if (mismatchRes.state === 'error') expect(mismatchRes.code).toBe('malformed');
 
-    // P2-6: probeRelayReachability strips trailing slashes (no //health) & RelayReachabilityController coalesces start() + notifies on registration state changes!
-    let probedUrl = '';
-    const trailingProbe = await probeRelayReachability('wss://relay.example.test/', {
-      dnsLookupFn: async () => [{ address: '93.184.216.34' }],
-      requestFn: async (u) => {
-        probedUrl = u.toString();
-        return new Response('{"ok":true}', { status: 200 });
-      },
-    });
-    expect(trailingProbe.reachable).toBe(true);
-    expect(probedUrl).toBe('https://relay.example.test/health');
-
+    // P2-6: RelayReachabilityController coalesces start() + notifies on registration state changes!
     const ctrlSrv = new RelayServer();
     let openSocketCount = 0;
     const statusHistory: string[] = [];
@@ -2046,55 +1729,30 @@ describe('mod-remote-access', () => {
 
     // 4. [P1-5] Cascade revocation invalidates unconsumed mod_pairing_codes + bound pair_ relay codes + tombstone enforcement
     {
-      const dbA = new Database(':memory:');
-      const dbB = new Database(':memory:');
-      const svcA = new RemoteAccessService(dbA, undefined, undefined, { secretStore: memorySecrets() });
-      const svcB = new RemoteAccessService(dbB, undefined, undefined, { secretStore: memorySecrets() });
+      const db = new Database(':memory:');
+      const svc = new RemoteAccessService(db, undefined, undefined, { secretStore: memorySecrets() });
       try {
-        // Pair root device A
-        const rootOffer = svcA.createPairingCode({ scopes: ['session:read'] });
-        const devA = svcA.redeemPairingCode({ code: rootOffer.code, deviceName: 'RootA', principalId: 'owner' });
+        const rootOffer = svc.createPairingCode({ scopes: ['session:read'] });
+        const devA = svc.redeemPairingCode({ code: rootOffer.code, deviceName: 'RootA', principalId: 'owner' });
 
-        // Device A mints an unconsumed pairing handoff with relay code + attemptId
-        const unconsumedHandoff = await svcA.createPairingHandoff({
-          baseUrl: 'https://goodvibes.example.test',
-          offers: ['relay', 'passkey'],
-          relayUrl: 'wss://relay.example.test/ws',
-          mintedBy: devA.device.id,
-          attemptId: 'att-cascade-1',
-        });
-        const decodedRelay = decodeRelayPairingPayload(unconsumedHandoff.relayPairing!);
-        expect(svcA.relayCodes.verify(decodedRelay.c).valid).toBe(true);
+        // Device A mints a pairing code with a relay code that nobody uses yet
+        const unconsumed = svc.createPairingCode({ mintedBy: devA.device.id });
+        const relayCode = svc.relayCodes.mint({ deviceId: unconsumed.id, name: 'Pending' }).code;
+        expect(svc.relayCodes.verify(relayCode).valid).toBe(true);
 
-        // Revoke device A -> unconsumed pairing code, bound pair_ relay code, and attempt cache are ALL invalidated!
-        expect(svcA.revokeDevice(devA.device.id, 'lost')).toBe(true);
-        expect(svcA.relayCodes.verify(decodedRelay.c).valid).toBe(false);
-        expect(() => svcA.redeemPairingCode({
-          code: unconsumedHandoff.code,
+        // Revoke device A -> unconsumed pairing code and bound pair_ relay code are invalidated!
+        expect(svc.revokeDevice(devA.device.id, 'lost')).toBe(true);
+        expect(svc.relayCodes.verify(relayCode).valid).toBe(false);
+        expect(() => svc.redeemPairingCode({
+          code: unconsumed.code,
           deviceName: 'LateChild',
           principalId: 'owner',
         })).toThrow(/invalid|expired|already used|was removed/i);
-        expect(() => svcA.createPairingCode({ mintedBy: devA.device.id })).toThrow(/isn't paired any more/);
-        expect(() => svcA.assertRelayCodeTargetValid(devA.device.id)).toThrow(/was removed/);
-
-        // Tombstone-only device on Node B: mint unconsumed pairing code with mintedBy = devA.device.id on Node B BEFORE sync
-        const codeOnB = svcB.createPairingCode({ mintedBy: devA.device.id, attemptId: 'att-b-1' });
-        const rcOnB = svcB.relayCodes.mint({ deviceId: codeOnB.id, name: 'Pending B' });
-        expect(svcB.relayCodes.verify(rcOnB.code).valid).toBe(true);
-
-        // Sync snapshot from Node A -> Node B receives tombstone for devA -> invalidates unconsumed code & bound relay code!
-        const snapA = svcA.authority.exportSnapshot();
-        const syncRes = svcB.authority.applySnapshot(snapA);
-        expect(syncRes.applied).toBe(true);
-        expect(svcB.relayCodes.verify(rcOnB.code).valid).toBe(false);
-        expect(() => svcB.redeemPairingCode({ code: codeOnB.code, deviceName: 'Sneaky', principalId: 'owner' })).toThrow();
-        expect(() => svcB.createPairingCode({ mintedBy: devA.device.id })).toThrow(/isn't paired any more/);
-        expect(() => svcB.assertRelayCodeTargetValid(devA.device.id)).toThrow(/was removed/);
+        expect(() => svc.createPairingCode({ mintedBy: devA.device.id })).toThrow(/isn't paired any more/);
+        expect(() => svc.assertRelayCodeTargetValid(devA.device.id)).toThrow(/was removed/);
       } finally {
-        svcA.dispose();
-        svcB.dispose();
-        dbA.close();
-        dbB.close();
+        svc.dispose();
+        db.close();
       }
     }
 
@@ -2267,7 +1925,7 @@ describe('mod-remote-access', () => {
       }
     }
 
-    // 9. [P2-6] Multi-code pipe tracking & atomic completePairingHandoff rollback + [P3-3] attemptCache offersKey
+    // 9. [P2-6] Multi-code pipe tracking
     {
       const srv = new RelayServer();
       const { identity } = await generateRelayIdentity();
@@ -2298,73 +1956,10 @@ describe('mod-remote-access', () => {
       expect(reg.closePipesPresenting((c) => c === 'code-A')).toBe(1);
       expect(reg.getStatus().activePipes).toBe(0);
       reg.stop();
-
-      // Atomic completePairingHandoff: duplicate credentialId failure rolls back pairing redemption completely!
-      const db = new Database(':memory:');
-      const svc = new RemoteAccessService(db, undefined, undefined, { secretStore: memorySecrets() });
-      try {
-        const ecPair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
-        const spki = ecPair.publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
-        const validCose = base64UrlEncode(encodeCoseP256PublicKey(new Uint8Array(spki.subarray(spki.length - 65))));
-        svc.stepUp.registerCredential({
-          credentialId: 'existing-cred',
-          publicKeyCoseBase64Url: validCose,
-          label: 'Existing',
-        });
-        const handoff = await svc.createPairingHandoff({
-          baseUrl: 'https://goodvibes.example.test',
-          offers: ['passkey'],
-        });
-        // Attempt handoff with colliding credentialId -> throws AND rolls back!
-        expect(() => svc.completePairingHandoff({
-          code: handoff.code,
-          deviceName: 'AtomicPhone',
-          principalId: 'owner',
-          passkey: { credentialId: 'existing-cred', publicKeyCoseBase64Url: validCose },
-        })).toThrow('GoodVibes has this passkey already.');
-        expect(svc.listDevices().length).toBe(0);
-
-        // Because rollback preserved the unconsumed pairing code, retrying with a fresh credentialId SUCCEEDS!
-        const completed = svc.completePairingHandoff({
-          code: handoff.code,
-          deviceName: 'AtomicPhone',
-          principalId: 'owner',
-          passkey: { credentialId: 'fresh-cred', publicKeyCoseBase64Url: validCose },
-        });
-        expect(completed.passkeyRegistered).toBe(true);
-        expect(svc.listDevices().length).toBe(1);
-
-        // [P3-3] attemptCache rejects mismatched offers on same attemptId
-        svc.createPairingCode({ attemptId: 'att-offers-1', offers: ['notifications'] });
-        expect(() => svc.createPairingCode({ attemptId: 'att-offers-1', offers: ['notifications', 'passkey'] }))
-          .toThrow(/different scopes, offers, or mintedBy/i);
-      } finally {
-        svc.dispose();
-        db.close();
-      }
-    }
-
-    // 10. [P3-4] 0.0.0.0 and [::] are NOT browser secure contexts
-    {
-      const bindAllV4 = evaluateOriginPosture('http://0.0.0.0:4878');
-      expect(bindAllV4.secureContext).toBe(false);
-      expect(bindAllV4.webPushCapable).toBe(false);
-      expect(bindAllV4.passkeyCapable).toBe(false);
-      expect(bindAllV4.reachableFromPhone).toBe(false);
-
-      const bindAllV6 = evaluateOriginPosture('http://[::]:4878');
-      expect(bindAllV6.secureContext).toBe(false);
-      expect(bindAllV6.webPushCapable).toBe(false);
-      expect(bindAllV6.passkeyCapable).toBe(false);
-
-      const loopback = evaluateOriginPosture('http://127.0.0.1:4878');
-      expect(loopback.secureContext).toBe(true);
-      const localhost = evaluateOriginPosture('http://localhost:4878');
-      expect(localhost.secureContext).toBe(true);
     }
   });
 
-  test('relay registration caps/headers/replaced, tunnel streaming/coalescing, challenge DoS cap, atomic handoff, LRU & socket caps, signCount=0 race, URL schemes, and passkey offers', async () => {
+  test('relay registration caps/headers/replaced, tunnel streaming/coalescing, challenge DoS cap, LRU & socket caps, signCount=0 race, URL schemes, and passkey offers', async () => {
     // 1. [P2-2] RelayDaemonRegistration: 'replaced' -> 'refused', maxInFlightRequests cap, strip TE/CL headers & compute CL
     {
       const server = new RelayServer();
@@ -2577,60 +2172,7 @@ describe('mod-remote-access', () => {
       }
     }
 
-    // 4. [P2-9] createPairingHandoff coalesces concurrent attemptId AND rolls back pairing code atomically if relay mint fails
-    {
-      const db = new Database(':memory:');
-      const secrets = memorySecrets();
-      const svc = new RemoteAccessService(db, undefined, undefined, { secretStore: secrets });
-      try {
-        // Concurrent calls with same attemptId share one handoff and mint only 1 pairing code + 1 relay code
-        const [hA, hB, hC] = await Promise.all([
-          svc.createPairingHandoff({
-            baseUrl: 'https://goodvibes.example.test',
-            offers: ['relay'],
-            relayUrl: 'wss://relay.example.test/ws',
-            attemptId: 'concurrent-att-1',
-          }),
-          svc.createPairingHandoff({
-            baseUrl: 'https://goodvibes.example.test',
-            offers: ['relay'],
-            relayUrl: 'wss://relay.example.test/ws',
-            attemptId: 'concurrent-att-1',
-          }),
-          svc.createPairingHandoff({
-            baseUrl: 'https://goodvibes.example.test',
-            offers: ['relay'],
-            relayUrl: 'wss://relay.example.test/ws',
-            attemptId: 'concurrent-att-1',
-          }),
-        ]);
-        expect(hA.code).toBe(hB.code);
-        expect(hB.code).toBe(hC.code);
-        expect(hA.relayPairing).toBe(hB.relayPairing);
-        expect(svc.relayCodes.list(false).length).toBe(1);
-        const pairCountBeforeCap = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_pairing_codes').get()!.c;
-        expect(pairCountBeforeCap).toBe(1);
-
-        // Fill relay codes to MAX_RELAY_CODES (64)
-        for (let i = 1; i < MAX_RELAY_CODES; i += 1) {
-          svc.relayCodes.mint({ deviceId: `dev_fill_${i}`, name: `Fill ${i}` });
-        }
-        // Now createPairingHandoff with relay offer MUST fail AND roll back mod_pairing_codes atomically!
-        await expect(svc.createPairingHandoff({
-          baseUrl: 'https://goodvibes.example.test',
-          offers: ['relay'],
-          relayUrl: 'wss://relay.example.test/ws',
-          attemptId: 'atomic-rollback-att',
-        })).rejects.toThrow(/more than 64 codes/i);
-        const pairCountAfterFail = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_pairing_codes').get()!.c;
-        expect(pairCountAfterFail).toBe(pairCountBeforeCap);
-      } finally {
-        svc.dispose();
-        db.close();
-      }
-    }
-
-    // 5. [P3-1] AddressRateLimiter LRU refresh order + RelayServer maxAttachedSockets & maxPendingChallenges caps
+    // 4. [P3-1] AddressRateLimiter LRU refresh order + RelayServer maxAttachedSockets & maxPendingChallenges caps
     {
       let nowMs = 1_700_000_000_000;
       const limiter = new AddressRateLimiter(2, 10_000, () => nowMs);
@@ -2694,7 +2236,7 @@ describe('mod-remote-access', () => {
       expect(cappedServer.stats().pendingChallenges).toBe(0);
     }
 
-    // 6. [P3-4] StepUpService.evaluateStepUp TOCTOU: revoking a signCount===0 synced passkey mid-verify returns 'unknown-credential'
+    // 5. [P3-4] StepUpService.evaluateStepUp TOCTOU: revoking a signCount===0 synced passkey mid-verify returns 'unknown-credential'
     {
       const db = new Database(':memory:');
       const svc = new RemoteAccessService(db);
@@ -2741,7 +2283,7 @@ describe('mod-remote-access', () => {
       }
     }
 
-    // 7. [P3-5] Non-HTTP(S) baseUrl schemes & embedded credentials rejected across pairingQr, pairing.handoff.create, buildPairingHandoffUrl, and registration.complete
+    // 6. [P3-5] Non-HTTP(S) baseUrl schemes & embedded credentials rejected across pairingQr and registration.complete
     {
       const db = new Database(':memory:');
       const rpcs = new Map<string, RpcMethodRegistration>();
@@ -2758,9 +2300,7 @@ describe('mod-remote-access', () => {
           'data:text/html,<script>alert(1)</script>',
           'https://user:pass@goodvibes.example.test',
         ]) {
-          expect(() => buildPairingHandoffUrl({ baseUrl: badUrl, code: 'GVP-test', offers: ['passkey'] })).toThrow();
           expect(rpcs.get('remote.pairingQr')!.inputSchema.safeParse({ baseUrl: badUrl }).success).toBe(false);
-          expect(rpcs.get('pairing.handoff.create')!.inputSchema.safeParse({ baseUrl: badUrl }).success).toBe(false);
           expect(rpcs.get('stepup.registration.complete')!.inputSchema.safeParse({
             challenge: 'ch',
             expectedOrigin: badUrl,
@@ -2769,14 +2309,14 @@ describe('mod-remote-access', () => {
         }
         // Valid http(s) URLs pass schema
         expect(rpcs.get('remote.pairingQr')!.inputSchema.safeParse({ baseUrl: 'https://goodvibes.example.test' }).success).toBe(true);
-        expect(rpcs.get('pairing.handoff.create')!.inputSchema.safeParse({ baseUrl: 'http://127.0.0.1:4878' }).success).toBe(true);
+        expect(rpcs.get('remote.pairingQr')!.inputSchema.safeParse({ baseUrl: 'http://127.0.0.1:4878' }).success).toBe(true);
       } finally {
         await mod.dispose?.();
         db.close();
       }
     }
 
-    // 8. [P3-6 part 3] createRegistrationOffer / hasValidRegistrationOffer end-to-end for non-owner paired devices
+    // 7. [P3-6 part 3] createRegistrationOffer / hasValidRegistrationOffer end-to-end for non-owner paired devices
     {
       const db = new Database(':memory:');
       let currentCaller: RemoteAccessCallerPrincipal | undefined = { kind: 'owner' };
@@ -2796,24 +2336,16 @@ describe('mod-remote-access', () => {
       } as unknown as ModuleContext);
       try {
         // Pairing WITH 'passkey' offer creates a valid registration offer for the redeemed device
-        const withOfferHandoff = await activeSvc!.createPairingHandoff({
-          baseUrl: 'https://goodvibes.example.test',
-          offers: ['notifications', 'passkey'],
-        });
         const redeemedWithOffer = activeSvc!.redeemPairingCode({
-          code: withOfferHandoff.code,
+          code: activeSvc!.createPairingQr().code,
           deviceName: 'PhoneWithOffer',
           principalId: 'owner',
         });
         expect(activeSvc!.stepUp.hasValidRegistrationOffer(redeemedWithOffer.device.id)).toBe(true);
 
         // Pairing WITHOUT 'passkey' offer does NOT grant a registration offer
-        const withoutOfferHandoff = await activeSvc!.createPairingHandoff({
-          baseUrl: 'https://goodvibes.example.test',
-          offers: ['notifications'],
-        });
         const redeemedWithoutOffer = activeSvc!.redeemPairingCode({
-          code: withoutOfferHandoff.code,
+          code: activeSvc!.createPairingCode().code,
           deviceName: 'PhoneNoOffer',
           principalId: 'owner',
         });
@@ -2821,29 +2353,17 @@ describe('mod-remote-access', () => {
 
         const keyPair1 = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
         const spki1 = keyPair1.publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
-        const cose1 = base64UrlEncode(encodeCoseP256PublicKey(new Uint8Array(spki1.subarray(spki1.length - 65))));
 
-        // Device WITHOUT offer is refused both begin & raw register
+        // Device WITHOUT offer is refused
         currentCaller = { kind: 'device', deviceId: redeemedWithoutOffer.device.id };
         await expect(rpcs.get('stepup.registration.begin')!.handler({
           principalId: redeemedWithoutOffer.device.id,
           rpId: 'goodvibes.example.test',
           label: 'Denied',
         })).rejects.toThrow(/can't make a passkey yet/);
-        await expect(rpcs.get('stepup.credentials.register')!.handler({
-          credentialId: 'denied-cred',
-          publicKeyCoseBase64Url: cose1,
-          label: 'Denied',
-        })).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
-        // Device WITH offer MUST use real WebAuthn ceremony (raw stepup.credentials.register is always forbidden!)
+        // Device WITH offer makes one in a real WebAuthn ceremony
         currentCaller = { kind: 'device', deviceId: redeemedWithOffer.device.id };
-        await expect(rpcs.get('stepup.credentials.register')!.handler({
-          credentialId: 'offered-phone-cred',
-          publicKeyCoseBase64Url: cose1,
-          label: 'Paired Phone Passkey',
-        })).rejects.toMatchObject({ code: 'FORBIDDEN' });
-
         const regBegin = await rpcs.get('stepup.registration.begin')!.handler({
           principalId: redeemedWithOffer.device.id,
           rpId: 'goodvibes.example.test',

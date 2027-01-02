@@ -13,6 +13,7 @@ import {
   clockOffText,
   connectMachine,
   createMachineGroup,
+  disconnectedThereLine,
   disconnectMachine,
   enterByHand,
   enteredByHand,
@@ -444,6 +445,7 @@ class MachineScreen extends PagesScreen<Page> {
     const projects = projectsOf(machines, machine);
     const assistant = worksHereLine(machines, machine);
     const clock = clockOffLine(machines, machine);
+    const disconnected = disconnectedThereLine(machine);
     const connect: Row = isDisconnected
       ? { id: 'connect', label: WORDS.connectAgain, decides: true, run: () => this.connect(machine) }
       : isConnected
@@ -455,6 +457,7 @@ class MachineScreen extends PagesScreen<Page> {
         { text: `${machineLine(machines, machine, this.client.serviceNow())}${worker && (isThis || isConnected) ? `, ${Math.round(worker.loadScore)}% busy` : ''}` },
         ...(assistant ? [{ text: `${assistant}.` }] : []),
         ...(clock ? [{ text: clock }] : []),
+        ...(disconnected ? [{ text: disconnected }] : []),
         ...(waking?.whyNot ? [{ text: waking.whyNot }] : []),
       ],
       rows: [

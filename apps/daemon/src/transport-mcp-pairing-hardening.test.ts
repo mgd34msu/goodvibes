@@ -366,28 +366,27 @@ describe('HTTP /mcp workspace pinning, relayed cold pairing, stdout redaction, w
       const ctrl = daemon.getRelayReachability()!;
       expect(await ctrl.waitUntilState('registered')).toBe('registered');
 
-      // 1. Create pairing handoff with relay offer -> mints pairing code + pair_* relay code
-      const handoff1 = await callRpc<{ code: string; relayPairing?: string }>(
-        daemon.url,
-        daemon.token,
-        'pairing.handoff.create',
-        {
-          baseUrl: daemon.url,
-          offers: ['relay'],
+      // 1. A new device gets a pairing code + the pair_* relay code to come in with
+      const codesForNewDevice = async (): Promise<{ readonly pairCode: string; readonly relayPairing: string }> => {
+        const pairing = await callRpc<{ id: string; code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', { scopes: ['session:read'] });
+        expect(pairing.ok).toBe(true);
+        const minted = await callRpc<{ payload: string }>(daemon.url, daemon.token, 'relay.pairing.mint', {
+          deviceId: pairing.result!.id,
+          name: 'New device',
           relayUrl: 'wss://relay.example.test/ws',
-          scopes: ['session:read'],
-        },
-      );
-      expect(handoff1.ok).toBe(true);
-      expect(handoff1.result?.relayPairing).toBeTruthy();
-      const parsed1 = await parseRelayPairingPayload(handoff1.result!.relayPairing!);
+        });
+        expect(minted.ok).toBe(true);
+        return { pairCode: pairing.result!.code, relayPairing: minted.result!.payload };
+      };
+      const codes1 = await codesForNewDevice();
+      const parsed1 = await parseRelayPairingPayload(codes1.relayPairing);
       const localPairing1 = { ...parsed1, relayUrl: bunRelay.url };
 
       // 2. Disallowed Origin over E2EE relay MUST fail with 403 FORBIDDEN_ORIGIN (does NOT consume pairing code)
       await expect(
         redeemPairingCodeOverRelay({
           pairing: localPairing1,
-          pairCode: handoff1.result!.code,
+          pairCode: codes1.pairCode,
           deviceName: 'Cold Phone Evil Origin',
           principalId: 'cold-user',
           origin: 'https://evil.example.test',
@@ -398,7 +397,7 @@ describe('HTTP /mcp workspace pinning, relayed cold pairing, stdout redaction, w
       // 3. Allowed Origin cold pairing over E2EE relay succeeds without prior token or passkey!
       const redeemed = await redeemPairingCodeOverRelay({
         pairing: localPairing1,
-        pairCode: handoff1.result!.code,
+        pairCode: codes1.pairCode,
         deviceName: 'Cold Phone Allowed',
         principalId: 'cold-user',
         origin: 'https://app.goodvibes.test',
@@ -502,27 +501,17 @@ describe('HTTP /mcp workspace pinning, relayed cold pairing, stdout redaction, w
 
       // 7. Rate-limit isolation: 10 failed attempts on relay code A trip 429 ONLY for relay code A,
       //    NOT for relay code B and NOT for direct local 127.0.0.1 pairing!
-      const handoffA = await callRpc<{ code: string; relayPairing?: string }>(
-        daemon.url,
-        daemon.token,
-        'pairing.handoff.create',
-        { baseUrl: daemon.url, offers: ['relay'], relayUrl: 'wss://relay.example.test/ws', scopes: ['session:read'] },
-      );
-      const handoffB = await callRpc<{ code: string; relayPairing?: string }>(
-        daemon.url,
-        daemon.token,
-        'pairing.handoff.create',
-        { baseUrl: daemon.url, offers: ['relay'], relayUrl: 'wss://relay.example.test/ws', scopes: ['session:read'] },
-      );
+      const codesA = await codesForNewDevice();
+      const codesB = await codesForNewDevice();
       const directOffer = await callRpc<{ code: string }>(
         daemon.url,
         daemon.token,
         'remote.createPairingCode',
         { scopes: ['session:read'] },
       );
-      expect(handoffA.ok && handoffB.ok && directOffer.ok).toBe(true);
-      const relayCodeA = decodeRelayPairingPayload(handoffA.result!.relayPairing!).c;
-      const parsedB = await parseRelayPairingPayload(handoffB.result!.relayPairing!);
+      expect(directOffer.ok).toBe(true);
+      const relayCodeA = decodeRelayPairingPayload(codesA.relayPairing).c;
+      const parsedB = await parseRelayPairingPayload(codesB.relayPairing);
       const localPairingB = { ...parsedB, relayUrl: bunRelay.url };
 
       // Exhaust 10 failed attempts on relay code A
@@ -549,14 +538,14 @@ describe('HTTP /mcp workspace pinning, relayed cold pairing, stdout redaction, w
           [RELAY_VIA_HEADER]: '1',
           [RELAY_CODE_HEADER]: relayCodeA,
         },
-        body: JSON.stringify({ code: handoffA.result!.code, deviceName: 'Attacker', principalId: 'attacker' }),
+        body: JSON.stringify({ code: codesA.pairCode, deviceName: 'Attacker', principalId: 'attacker' }),
       });
       expect(blockedA.status).toBe(429);
 
       // Relayed client B (different relay code) is NOT rate-limited and redeems cleanly over E2EE relay!
       const redeemedB = await redeemPairingCodeOverRelay({
         pairing: localPairingB,
-        pairCode: handoffB.result!.code,
+        pairCode: codesB.pairCode,
         deviceName: 'Clean Relayed Device B',
         principalId: 'clean-b',
         origin: 'https://app.goodvibes.test',

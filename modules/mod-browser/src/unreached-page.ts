@@ -23,7 +23,7 @@ const CODES: Readonly<Record<string, string>> = {
   ERR_CERT_DATE_INVALID: 'CERT_DATE_INVALID',
 };
 
-const answeredEmpty = (status: number | undefined): string =>
+export const answeredEmpty = (status: number | undefined): string =>
   `The site answered with nothing to show${status === undefined ? '' : ` (${`${status} ${STATUS_CODES[status] ?? ''}`.trim()})`}`;
 
 /** The site was reached and has answered with nothing. Asking it again gives the same. */

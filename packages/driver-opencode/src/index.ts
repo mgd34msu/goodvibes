@@ -45,6 +45,7 @@ import {
   withAdded,
   type AddedMessagesQuestion,
   type AgentDriver,
+  type DriverAuthStatus,
   type DriverBackgroundWork,
   type DriverChoice,
   type DriverCommand,
@@ -317,21 +318,44 @@ export class OpenCodeAgentDriver implements AgentDriver {
   }
 
   async probeStatus(): Promise<DriverStatusRecord> {
-    const bin = this.options.binaryPath ?? 'opencode';
-    const isElsewhere = Boolean(this.options.server ?? this.options.baseUrl);
-    const found = isElsewhere ? bin : resolveHarnessBinary(bin, { env: this.options.env });
-    // It works with keys of the environment or of its settings, and with its free models, without that file.
-    const hasLocalAuth = isElsewhere || existsSync(join(openCodeDirs(this.env).data, 'auth.json'));
+    const { server, baseUrl, binaryPath: bin = 'opencode', env } = this.options;
+    const found = server || baseUrl ? bin : resolveHarnessBinary(bin, { env });
+    // It works with keys of the environment or of its settings, and with its free models, without that file. Whether a server
+    // of the user's is there and takes the password is only known once it was asked.
+    const hasAuth = !server && (Boolean(baseUrl) || existsSync(join(openCodeDirs(this.env).data, 'auth.json')));
     return {
       id: 'opencode',
       displayName: this.displayName,
       installed: Boolean(found),
-      authenticated: Boolean(found) && hasLocalAuth,
-      ...(found && !hasLocalAuth ? { signInUnknown: true } : {}),
+      authenticated: Boolean(found) && hasAuth,
+      ...(found && !hasAuth ? { signInUnknown: true } : {}),
       ...(found ? { binaryPath: found } : {}),
       models: [],
       capabilities: this.capabilities,
     };
+  }
+
+  /** Asks a server the user runs. Of one that GoodVibes starts, the files say what there is to say. */
+  async authStatus({ signal }: ProgramQuestion = {}): Promise<DriverAuthStatus> {
+    const shared = { driverId: 'opencode', supported: false } as const;
+    if (!this.options.server) {
+      const { authenticated, signInUnknown } = await this.probeStatus();
+      return { ...shared, loggedIn: authenticated, isUnknown: signInUnknown };
+    }
+    try {
+      const { close } = await this.openServer(signal);
+      await close();
+      return { ...shared, loggedIn: true };
+    } catch (err) {
+      signal?.throwIfAborted();
+      return {
+        ...shared,
+        loggedIn: false,
+        isUnknown: true,
+        detail: err instanceof Error ? err.message : String(err),
+        help: 'You can change its address and password in the settings of this account.',
+      };
+    }
   }
 
   async probeModels({ signal }: ProgramQuestion = {}): Promise<DriverModelList> {

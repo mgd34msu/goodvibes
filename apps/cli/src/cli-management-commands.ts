@@ -104,10 +104,15 @@ export interface DoctorDbDiagnostics {
   readonly healthy: boolean;
 }
 
-/** Said with a pairing code when the service knows of no address for another device. */
-const ONLY_THIS_COMPUTER = 'Only this computer can open this address. For a phone, set up Tailscale or Cloudflare: in the web app under Places, Machines, or in the menu of the terminal app. '
-  + 'In your own network it works without them too: end GoodVibes, then start it with `goodvibes serve --hostname 0.0.0.0`. '
-  + '`goodvibes pair` then shows an address the phone can open.';
+/** Said with a pairing code when the service knows of no address for another device. The pages of Tailscale and Cloudflare are there while they are switched on. */
+function onlyThisComputer({ modulesOff = [] }: ShellSnapshot): string {
+  const isThere = ['mod-tailscale', 'mod-cloudflare'].some((id) => !modulesOff.includes(id));
+  return 'Only this computer can open this address. For a phone, '
+    + (isThere ? 'set up Tailscale or Cloudflare' : 'switch on Tailscale or Cloudflare first: in the web app under Settings, Modules, or under Modules in the menu of the terminal app. Then set it up')
+    + ': in the web app under Places, Machines, or in the menu of the terminal app. '
+    + 'In your own network it works without them too: end GoodVibes, then start it with `goodvibes serve --hostname 0.0.0.0`. '
+    + '`goodvibes pair` then shows an address the phone can open.';
+}
 const NO_COMPUTER = 'No other device can open this address. Leave out --origin, and GoodVibes shows those that lead to this computer.';
 
 /** What each `BackendState` of `tailscale status --json` means, besides "Running". */
@@ -1064,7 +1069,7 @@ export async function handleDaemonManagementCommand(input: {
     // Who names localhost can have a tunnel there on the other computer. Nobody has anything at 0.0.0.0.
     const warning = whyNoWebApp ?? (isNamed
       ? (/^https?:\/\/(0\.0\.0\.0|\[::\])/.test(baseUrl) ? NO_COMPUTER : undefined)
-      : (isOnlyHere(baseUrl) ? ONLY_THIS_COMPUTER : undefined));
+      : (isOnlyHere(baseUrl) ? onlyThisComputer(snapshot) : undefined));
     // The code works at each of them
     const others = isNamed ? [] : [...new Set([...found, reached])].filter((address) => address !== baseUrl)
       .map((address) => ({ url: `${address}/#pair=${encodeURIComponent(qr.code)}`, isOnlyHere: isOnlyHere(address) }));
@@ -1108,12 +1113,6 @@ export async function handleDaemonManagementCommand(input: {
         ? `${JSON.stringify({ ok: true, file: dest })}\n`
         : `The report is written to ${sanitizeDisplayText(dest)}, without passwords, keys and who you are.\n`);
       return 0;
-    }
-    if (sub === 'inspect' || sub === 'import') {
-      return emitUsageError(`Usage: goodvibes support-bundle ${sub} <file>`, parsed.output, out, errOut);
-    }
-    if (sub !== undefined && sub !== 'generate' && sub !== 'create') {
-      return emitUsageError(`Unknown support-bundle subcommand "${sub}". Usage: goodvibes support-bundle [export <file>|inspect <file>|import <file>]`, parsed.output, out, errOut);
     }
     out(await report());
     return 0;
@@ -1276,12 +1275,17 @@ export async function handleAcpCommand(input: {
       cancelSession: async (sid) => activeAcpTurns.get(sid)?.cancel(),
       closeSession: async (sid) => activeAcpTurns.get(sid)?.cancel(),
       async runPrompt(sid, prompt, onDelta, onToolUpdate, extra) {
-        const reply = new AcpReply(client, sid, { onDelta, onToolUpdate, extra });
+        const editor = { onDelta, onToolUpdate, extra };
+        // One is left here when it ended with a question in the editor's chat.
+        const asking = activeAcpTurns.get(sid);
+        const isAnswer = asking?.asksInChat === true;
+        if (!isAnswer) await asking?.giveMissed(editor);
+        const reply = isAnswer ? asking : new AcpReply(client, sid, editor);
         activeAcpTurns.set(sid, reply);
         try {
-          return await reply.send(prompt);
+          return await (isAnswer ? reply.takeAnswer(prompt, editor) : reply.send(prompt));
         } finally {
-          if (activeAcpTurns.get(sid) === reply) activeAcpTurns.delete(sid);
+          if (!reply.asksInChat && activeAcpTurns.get(sid) === reply) activeAcpTurns.delete(sid);
         }
       },
     },

@@ -86,7 +86,7 @@ import { PROJECT_MOVES_SETTING } from './project-moves.ts';
 import { PROJECT_PLACES_SETTING } from './moved-project-folders.ts';
 import { ALLOWED_ORIGINS_SETTING, originOf, parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
 import { LINK_LEVEL_SETTING_PREFIX } from './share-link-level.ts';
-import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './folder-project-lookup.ts';
+import { assertProjectFolder, discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './folder-project-lookup.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
   'owner.',
@@ -356,17 +356,20 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'project.upsert',
     riskClass: 'admin',
-    description: 'Add or update a workspace project',
+    description: 'Add or update a workspace project. Its folder has to be there, or is made with `createFolder`',
     inputSchema: z.object({
       id: z.string().optional(),
       name: z.string().min(1),
       path: z.string().min(1),
       /** Work starts in this folder: the project there already is for it, or for a folder above it, is used as it is. */
       orProjectAbove: z.boolean().optional(),
+      createFolder: z.boolean().optional(),
     }),
     handler: async (p) => {
       const path = validateWorkspacePath(p.path);
       const existing = p.orProjectAbove ? projectToStartIn(path, sink) : undefined;
+      // The folder of a project there already is can be away for a while, as on a drive.
+      if (!existing && !sink.listProjects().some((project) => project.path === path)) assertProjectFolder(path, p.createFolder === true);
       const { id, name } = existing ?? p;
       const upserted = engine.upsertProject({
         name,
@@ -822,26 +825,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     }),
   });
 
-  ctx.registerRpc({
-    method: 'phone.dispatch',
-    riskClass: 'admin',
-    description: 'Dispatch a command to a paired phone node and wait for or track its result',
-    inputSchema: z.object({
-      deviceId: z.string().min(1),
-      command: z.string().min(1).max(128),
-      args: z.record(z.string(), z.unknown()).optional(),
-      timeoutMs: z.number().int().min(250).max(60_000).optional(),
-      awaitResult: z.boolean().optional(),
-    }),
-    handler: async (p) => {
-      const caller = requestPrincipalStorage.getStore();
-      if (caller && !isAdminPrincipal(caller)) throw notAllowed(whyNot(caller));
-      const request = deviceRequests.send({ deviceId: p.deviceId, command: p.command, args: p.args, lastsMs: p.timeoutMs ?? 15_000 });
-      const answered = deviceRequests.waitFor(request);
-      return { dispatched: true, ...(p.awaitResult ? await answered : requestForDevice(request)) };
-    },
-  });
-
   const assertPhoneCommandCaller = (caller: ReturnType<typeof requestPrincipalStorage.getStore>): void => {
     if (caller && (caller.kind === 'guest' || (caller.kind === 'user' && !isAdminPrincipal(caller)))) throw notAllowed(whyNot(caller));
   };
@@ -912,31 +895,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     },
   });
 
-  ctx.registerRpc({
-    method: 'phone.commands.list',
-    riskClass: 'read',
-    description: 'List persisted phone node commands (pending, completed, failed, or expired)',
-    inputSchema: z.object({
-      deviceId: z.string().min(1).optional(),
-      status: z.enum(['pending', 'completed', 'failed', 'expired']).optional(),
-      limit: z.number().int().min(1).max(256).optional(),
-    }).optional(),
-    handler: async (p) => {
-      const caller = requestPrincipalStorage.getStore();
-      assertPhoneCommandCaller(caller);
-      const targetDeviceId = caller?.kind === 'device' ? caller.deviceId : p?.deviceId;
-      const commands = phoneCommandStore.list(
-        {
-          ...(targetDeviceId ? { deviceId: targetDeviceId } : {}),
-          ...(p?.status ? { status: p.status } : {}),
-          ...(p?.limit !== undefined ? { limit: p.limit } : {}),
-        },
-        clockNow(),
-      );
-      return { commands };
-    },
-  });
-
   const handlePhoneCommandResult = async (p: {
     readonly commandId: string;
     readonly ok: boolean;
@@ -984,34 +942,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     method: 'phone.commandResult',
     riskClass: 'write',
     description: 'Report the execution result of a dispatched phone node command',
-    inputSchema: z.object({
-      commandId: z.string().min(1),
-      ok: z.boolean(),
-      output: z.unknown().optional(),
-      error: z.string().optional(),
-      deviceId: z.string().min(1).optional(),
-    }),
-    handler: handlePhoneCommandResult,
-  });
-
-  ctx.registerRpc({
-    method: 'phone.result',
-    riskClass: 'write',
-    description: 'Report the execution result of a dispatched phone node command',
-    inputSchema: z.object({
-      commandId: z.string().min(1),
-      ok: z.boolean(),
-      output: z.unknown().optional(),
-      error: z.string().optional(),
-      deviceId: z.string().min(1).optional(),
-    }),
-    handler: handlePhoneCommandResult,
-  });
-
-  ctx.registerRpc({
-    method: 'device.commandResult',
-    riskClass: 'write',
-    description: 'Report the execution result of a dispatched device/phone node command',
     inputSchema: z.object({
       commandId: z.string().min(1),
       ok: z.boolean(),

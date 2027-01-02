@@ -8,6 +8,7 @@ import {
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   requestUntilSilent,
+  SILENCE_MS,
   withinLimit,
 } from '@goodvibes/sandbox';
 import { readWebPage } from '@goodvibes/tools-core';
@@ -23,7 +24,7 @@ import { FileInsteadError } from './page-downloads.ts';
 import { PageTrail } from './page-referrer.ts';
 import { OWN_WINDOW } from './page-windows.ts';
 import { pdfAsDownload } from './pdf-downloads.ts';
-import { isEmptyAnswer, NothingToShowError, whyUnreached } from './unreached-page.ts';
+import { answeredEmpty, isEmptyAnswer, NothingToShowError, whyUnreached } from './unreached-page.ts';
 import {
   evaluateCdpInterceptedRequest,
   MAX_REDIRECTS,
@@ -38,6 +39,45 @@ interface PageDocument {
   readonly textLength?: number;
   readonly href?: string;
   readonly loading?: boolean;
+}
+
+/** No page was opened in the browser. */
+interface NotOpened {
+  /** Why the browser could not load it, in a sentence. Missing when there is no browser, or it did not do its part. */
+  readonly whyNot?: string | undefined;
+}
+
+class NotLoadedError extends Error {
+  constructor(said: string, readonly why: string | undefined) {
+    super(`CDP Page.navigate failed: ${said}`);
+    this.name = 'NotLoadedError';
+  }
+}
+
+/** What a site answers, or nothing when it says nothing for a minute. */
+async function unlessSilent<T>(answer: Promise<T>): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const isSilent = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), SILENCE_MS);
+    unrefTimer(timer);
+  });
+  try {
+    return await Promise.race([answer, isSilent]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** For a page that is open while its site has not answered: closes it when a file or nothing comes, as no page is opened for that otherwise. */
+async function closeUnlessShown(
+  host: BrowserControllerHost, pageId: string, targetId: string | undefined, shown: Promise<Record<string, unknown>>, requests: DocumentRequests,
+): Promise<void> {
+  const { isDownload, errorText } = await shown;
+  const end = { ...requests.endOf(), error: typeof errorText === 'string' ? errorText : undefined };
+  if (isDownload === true) {
+    if (targetId) await host.downloads.begunIn(targetId, performance.now() + MAX_FOLLOWS_MS);
+    host.closeBecause(pageId, `There is a file at this address, not a page, so the page ${pageId} was closed.`);
+  } else if (isEmptyAnswer(end)) host.closeBecause(pageId, `${answeredEmpty(end.status)}, so the page ${pageId} was closed.`);
 }
 
 /**
@@ -59,9 +99,9 @@ const CHROME_KEEPS_PAGES_OUT_SINCE = 142;
  */
 export async function tryOpenViaCdpImpl(
   host: BrowserControllerHost,
-  safeUrl: URL, sessionId?: string, openTabId?: string, stop?: AbortSignal, trail = new PageTrail()): Promise<BrowserPageSession | null> {
+  safeUrl: URL, sessionId?: string, openTabId?: string, stop?: AbortSignal, trail = new PageTrail()): Promise<BrowserPageSession | NotOpened> {
     const cdpBaseUrl = host.effectiveCdpBaseUrl();
-    if (!cdpBaseUrl) return null;
+    if (!cdpBaseUrl) return {};
     const openGen = host.getClearGen();
     const ownerToken = randomUUID();
     let cdp: CdpSessionClient | null = null;
@@ -258,17 +298,17 @@ export async function tryOpenViaCdpImpl(
       // 2. Fallback to page-level `/json/new?about%3Ablank` only when the endpoint does not expose
       //    a usable `/devtools/browser/...` WebSocket (e.g. legacy page-only CDP mocks).
       if (!cdp) {
-        if (openTabId !== undefined) return null;
+        if (openTabId !== undefined) return {};
         const cdpOpen = await host.cdpServiceFetch(cdpBaseUrl, '/json/new?about%3Ablank', { method: 'PUT', timeoutMs: 5_000 });
         resolvedCdpBase = cdpOpen.resolvedBase;
         const expectedOrigin = new URL(resolvedCdpBase);
         const targetResp = cdpOpen.resp;
         if (!targetResp.ok) {
           await targetResp.body?.cancel().catch(() => {});
-          return null;
+          return {};
         }
         const target = (await readBoundedJsonStrict(targetResp, 64 * 1024, 'The browser')) as { id?: string; webSocketDebuggerUrl?: string };
-        if (!target.webSocketDebuggerUrl) return null;
+        if (!target.webSocketDebuggerUrl) return {};
         targetId = target.id;
         if (targetId) host.ownPrimaryTargetIds.add(targetId);
         if (openGen !== host.getClearGen()) {
@@ -763,6 +803,7 @@ export async function tryOpenViaCdpImpl(
         const isDocTarget = !targetType || targetType === 'page' || targetType === 'iframe';
         // Chromium carries out what is sent to a new tab in order, but for one without an opener it answers most of it
         // only after the tab was started. So the guards of a new tab are all sent first, ahead of the order to start.
+        // Some answers come only once the site of the tab has answered.
         const isNewTab = waitingToStart && targetType === 'page';
         const guards: Array<Promise<unknown>> = [];
         const guard = async (sent: Promise<unknown>): Promise<void> => {
@@ -770,22 +811,23 @@ export async function tryOpenViaCdpImpl(
           if (!isNewTab) await sent;
         };
         // What a page sends is not needed here, and with a large file the browser would stand still to tell of it. Zero stands for all of it.
-        await guard(activeCdp.send('Network.enable', { maxPostDataSize: 1 }, targetSessionId));
+        await guard(activeCdp.send('Network.enable', { maxPostDataSize: 1 }, targetSessionId, isNewTab));
         if (isDocTarget) {
           if (!isPrimary && targetSessionId) {
-            await guard(activeCdp.send('Page.enable', {}, targetSessionId));
-            await guard(activeCdp.send('Runtime.enable', {}, targetSessionId));
+            await guard(activeCdp.send('Page.enable', {}, targetSessionId, isNewTab));
+            await guard(activeCdp.send('Runtime.enable', {}, targetSessionId, isNewTab));
           }
           // Only the browser as a whole tells of its downloads. Where nobody hears of them there are none.
           // A frame from another site has no such setting of its own.
           if (!isBrowserSession && targetType !== 'iframe') {
-            await guard(activeCdp.send('Page.setDownloadBehavior', { behavior: 'deny' }, targetSessionId));
+            await guard(activeCdp.send('Page.setDownloadBehavior', { behavior: 'deny' }, targetSessionId, isNewTab));
           }
           // What goes past the check on each address is switched off before anything of the site runs — fail closed!
           await guard(activeCdp.send(
             'Page.addScriptToEvaluateOnNewDocument',
             { source: networkGuardScript, runImmediately: true },
             targetSessionId,
+            isNewTab,
           ));
           if (!isPrimary && targetSessionId) {
             // Child document targets (e.g. window.open('about:blank') popups / iframes) may already have
@@ -794,6 +836,7 @@ export async function tryOpenViaCdpImpl(
               'Runtime.evaluate',
               { expression: networkGuardScript, awaitPromise: false, returnByValue: true },
               targetSessionId,
+              isNewTab,
             ).then((evalRes) => {
               if (evalRes['exceptionDetails']) {
                 throw new Error(`Failed to install network guard on child ${targetType ?? 'document'} target`);
@@ -838,6 +881,7 @@ export async function tryOpenViaCdpImpl(
           'Target.setAutoAttach',
           { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
           targetSessionId,
+          isNewTab,
         ));
         if (!isNewTab) return {};
         const confirmed = Promise.all(guards);
@@ -926,7 +970,8 @@ export async function tryOpenViaCdpImpl(
           void (async () => {
             let page: BrowserPageSession | null = null;
             try {
-              page = await tryOpenViaCdpImpl(host, await host.resolveSafeUrl(tabUrl), chatNow(), tabTargetId, undefined, tabTrail);
+              const opened = await tryOpenViaCdpImpl(host, await host.resolveSafeUrl(tabUrl), chatNow(), tabTargetId, undefined, tabTrail);
+              if ('pageId' in opened) page = opened;
             } catch { /* reported below */ }
             if (page) {
               settle({ page });
@@ -1207,24 +1252,31 @@ export async function tryOpenViaCdpImpl(
 
       let parsedVal: PageDocument;
       let authoritativeHref: string | undefined;
+      let comesLate: Promise<Record<string, unknown>> | undefined;
       try {
         navStarted = true;
-        const navRes: Record<string, unknown> = openTabId !== undefined
-          ? { frameId: openTabId }
-          : await withinLimit(cdp.send('Page.navigate', { url: safeUrl.toString() }), stop);
-        const navError = typeof navRes['errorText'] === 'string' && navRes['errorText'].trim()
+        // Missing when the site hasn't answered yet. The page is there then, and the next step on it waits for the site again.
+        const shown: Promise<Record<string, unknown>> = openTabId !== undefined
+          ? Promise.resolve({ frameId: openTabId })
+          : cdp.send('Page.navigate', { url: safeUrl.toString() }, undefined, true);
+        const navRes = await withinLimit(unlessSilent(shown), stop);
+        if (!navRes) comesLate = shown;
+        const navError = typeof navRes?.['errorText'] === 'string' && navRes['errorText'].trim()
           ? navRes['errorText'].trim()
           : undefined;
-        if (navRes['isDownload'] === true) {
+        if (navRes?.['isDownload'] === true) {
           if (targetId) await host.downloads.begunIn(targetId, performance.now() + MAX_FOLLOWS_MS, stop);
           throw new FileInsteadError();
         }
+        const heard = host.chromiumManager.whyUnreached(safeUrl.toString());
         if (navError) {
-          const { status } = documentRequests.endOf() ?? {};
-          if (!blockedRequestReason && isEmptyAnswer({ status, error: navError })) throw new NothingToShowError(status);
-          throw new Error(`CDP Page.navigate failed: ${navError}`);
+          const end = { ...documentRequests.endOf(), error: navError };
+          if (!blockedRequestReason && isEmptyAnswer(end)) throw new NothingToShowError(end.status);
+          throw new NotLoadedError(navError, whyUnreached(safeUrl.toString(), end, heard));
         }
-        targetFrameId = typeof navRes['frameId'] === 'string' ? navRes['frameId'] : undefined;
+        // Without HTTPS the way out of the browser answers in place of a site that it can't reach.
+        if (openTabId === undefined && heard !== undefined && documentRequests.endOf()?.status === 502) throw new NotLoadedError('502', heard);
+        targetFrameId = typeof navRes?.['frameId'] === 'string' ? navRes['frameId'] : undefined;
         rememberOwnedFrameId(targetFrameId);
 
         // A little more than is kept, so that a stored key across the end is found before it is cut.
@@ -1252,7 +1304,7 @@ export async function tryOpenViaCdpImpl(
           return { ...doc, ...(frameUrl !== undefined ? { frameUrl } : {}) };
         };
 
-        const firstDoc = await readPageDoc();
+        const firstDoc = navRes ? await readPageDoc() : { href: safeUrl.toString(), frameUrl: undefined };
         parsedVal = firstDoc;
         authoritativeHref = firstDoc.frameUrl;
         const effectiveHref = authoritativeHref || parsedVal.href;
@@ -1364,6 +1416,7 @@ export async function tryOpenViaCdpImpl(
       host.documentRequests.set(pageId, documentRequests);
       host.pageFrames.set(pageId, ownedFrameIds);
       host.storePage(page);
+      if (comesLate) host.comesLate(pageId, closeUnlessShown(host, pageId, targetId, comesLate, documentRequests));
       return page;
     } catch (err) {
       if (cdp) {
@@ -1411,7 +1464,7 @@ export async function tryOpenViaCdpImpl(
           throw err;
         }
       }
-      return null;
+      return { whyNot: err instanceof NotLoadedError ? err.why : undefined };
     }
   }
 
@@ -1439,7 +1492,7 @@ export async function openPageImpl(
     }
     await host.untilAgents();
     const cdpPage = await tryOpenViaCdpImpl(host, currentUrl, normalizedSessionId, undefined, stop);
-    if (cdpPage) return cdpPage;
+    if ('pageId' in cdpPage) return cdpPage;
     stop?.throwIfAborted();
     if (openGen !== host.getClearGen()) {
       throw new Error('Browser controller cleared while opening page');
@@ -1496,6 +1549,7 @@ export async function openPageImpl(
       title: firstChars(host.scrubForPage(title || 'Untitled page', pageId, normalizedSessionId), 200),
       textExcerpt: firstChars(safeText, KEPT_TEXT_CHARS),
       textLength: safeText.length,
+      ...(cdpPage.whyNot === undefined ? {} : { whyNotInBrowser: cdpPage.whyNot }),
       backend: 'fetch',
       updatedAt: Date.now(),
     };

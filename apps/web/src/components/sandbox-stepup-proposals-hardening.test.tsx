@@ -9,8 +9,7 @@ import {
   type ClientRuntimeState,
 } from '@goodvibes/client-runtime';
 import type { OneUseSecretPromptRecord, SessionRecord } from '@goodvibes/contracts';
-import { createGhosttyWasmTerminalBackend, isSafeSelfHostedWasmUrl } from '../lib/ghostty-terminal-backend.ts';
-import { readTerminalTheme, type TerminalBackend, type TerminalBackendSelection } from '../lib/terminal-backend.ts';
+import type { TerminalBackend } from '../lib/terminal-backend.ts';
 import {
   buildSandboxedSrcDocCsp,
   hardenSandboxedSrcDocHtml,
@@ -944,45 +943,12 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     await act(async () => { root.unmount(); });
   });
 
-  test('Ghostty WASM loader and OIDC start URL helper reject protocol-relative // and /\\ URLs', async () => {
-    expect(isSafeSelfHostedWasmUrl('/assets/ghostty.wasm')).toBe(true);
-    expect(isSafeSelfHostedWasmUrl('//evil.example/ghostty.wasm')).toBe(false);
-    expect(isSafeSelfHostedWasmUrl('/\\evil.example/ghostty.wasm')).toBe(false);
-    expect(isSafeSelfHostedWasmUrl('https://evil.example/ghostty.wasm')).toBe(false);
-    expect(isSafeSelfHostedWasmUrl('/assets/..\\evil.wasm')).toBe(false);
-    expect(isSafeSelfHostedWasmUrl('')).toBe(false);
-
+  test('OIDC start URL helper rejects protocol-relative // and /\\ URLs', () => {
     expect(buildOidcStartUrl('http://127.0.0.1:4878', '/api/auth/oidc/start')).toBe(
       'http://127.0.0.1:4878/api/auth/oidc/start',
     );
     expect(buildOidcStartUrl('http://127.0.0.1:4878', '//evil.example/oidc')).toBeNull();
     expect(buildOidcStartUrl('http://127.0.0.1:4878', '/\\evil.example/oidc')).toBeNull();
-
-    const prevFetch = globalThis.fetch;
-    let fetchCalls = 0;
-    globalThis.fetch = Object.assign(
-      async (): Promise<Response> => {
-        fetchCalls += 1;
-        return new Response(new Uint8Array(), { status: 200 });
-      },
-      { preconnect: () => {} },
-    );
-    try {
-      const theme = readTerminalTheme();
-      expect(await createGhosttyWasmTerminalBackend({
-        theme,
-        convertEol: true,
-        ghosttyWasmUrl: '//evil.example/ghostty.wasm',
-      })).toBeNull();
-      expect(await createGhosttyWasmTerminalBackend({
-        theme,
-        convertEol: true,
-        ghosttyWasmUrl: '/\\evil.example/ghostty.wasm',
-      })).toBeNull();
-      expect(fetchCalls).toBe(0);
-    } finally {
-      globalThis.fetch = prevFetch;
-    }
   });
 
   test('McpAppFrame and PluginPanelRenderer detect an unexpected navigation of the frame, tear down iframe, and ignore subsequent postMessage RPCs', async () => {
@@ -1493,7 +1459,6 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
 
     let capturedOnData: ((data: string) => void) | null = null;
     const fakeBackend: TerminalBackend = {
-      kind: 'xterm',
       cols: 100,
       rows: 30,
       open: () => {},
@@ -1511,7 +1476,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       extractRecentText: () => ({ text: '', linesBefore: 0 }),
       dispose: () => {},
     };
-    const fakeCreateBackend = async (): Promise<TerminalBackendSelection> => ({ backend: fakeBackend });
+    const fakeCreateBackend = async (): Promise<TerminalBackend> => fakeBackend;
 
     const scheduledTimers: Array<() => void> = [];
     const origSetTimeout = globalThis.setTimeout;

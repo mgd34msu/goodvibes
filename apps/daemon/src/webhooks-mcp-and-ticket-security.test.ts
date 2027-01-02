@@ -3,7 +3,7 @@ import { createHash, createHmac, generateKeyPairSync } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { defineModule, MAY_ONLY } from '@goodvibes/contracts';
+import { defineModule } from '@goodvibes/contracts';
 import {
   base64UrlDecode,
   base64UrlEncode,
@@ -14,6 +14,7 @@ import {
   RELAY_CODE_HEADER,
   RELAY_VIA_HEADER,
   RelayTunnelClient,
+  StepUpService,
 } from '@goodvibes/mod-remote-access';
 import {
   buildUstarTar,
@@ -679,8 +680,8 @@ describe('Cycle 10 Phase B1 — webhooks, MCP, plugin loader, SSH/peer-links, re
     }
   });
 
-  test('D3-H5 & D5 H7: Continuation credentials cannot call peers.createLink/peers.setOutboundToken, and a session that has read a page saves SSH hosts', async () => {
-    const dir = makeTmp('gv-c10-h5-h7-');
+  test('D5 H7: a session that has read a page saves SSH hosts', async () => {
+    const dir = makeTmp('gv-c10-h7-');
     const daemon = await startDaemon({
       port: 0,
       dataDir: dir,
@@ -689,53 +690,7 @@ describe('Cycle 10 Phase B1 — webhooks, MCP, plugin loader, SSH/peer-links, re
       managedPolicy: null,
     });
     try {
-      await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true });
-      await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-peer-links', enabled: true });
       await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-ssh', enabled: true });
-
-      // D3-H5: Mint a continuation credential (`gvcont_`) and verify peers.createLink & peers.setOutboundToken refuse it
-      const mintedCont = await callRpc<{ continuationToken: string }>(daemon.url, daemon.token, 'pairing.continuation.mint', {
-        deviceId: 'local-owner',
-        principalId: 'owner',
-        targetSurface: 'web',
-        scopes: ['*', 'admin'],
-        ttlMs: 120_000,
-      });
-      expect(mintedCont.ok).toBe(true);
-      const contToken = mintedCont.result!.continuationToken;
-
-      const createPeerWithCont = await callRpc(daemon.url, contToken, 'peers.createLink', {
-        label: 'escalated-peer',
-        url: 'https://peer.example.test',
-        linkOrigin: 'https://peer.example.test',
-        requestedCeiling: 'ask',
-      });
-      expect(createPeerWithCont.ok).toBe(false);
-      expect(JSON.stringify(createPeerWithCont)).toContain(MAY_ONLY.shortTime);
-
-      // Even for an existing link created by permanent owner token, continuation cannot call peers.setOutboundToken
-      const ownerPeer = await callRpc<{ link: { id: string } }>(daemon.url, daemon.token, 'peers.createLink', {
-        label: 'legit-peer',
-        url: 'https://peer.example.test',
-        linkOrigin: 'https://peer.example.test',
-        requestedCeiling: 'ask',
-      });
-      expect(ownerPeer.ok).toBe(true);
-
-      const mintedCont2 = await callRpc<{ continuationToken: string }>(daemon.url, daemon.token, 'pairing.continuation.mint', {
-        deviceId: 'local-owner',
-        principalId: 'owner',
-        targetSurface: 'web',
-        scopes: ['*', 'admin'],
-        ttlMs: 120_000,
-      });
-      expect(mintedCont2.ok).toBe(true);
-      const setOutboundWithCont = await callRpc(daemon.url, mintedCont2.result!.continuationToken, 'peers.setOutboundToken', {
-        linkId: ownerPeer.result!.link.id,
-        bearerToken: 'gvpeer_injected_secret_token_value',
-      });
-      expect(setOutboundWithCont.ok).toBe(false);
-      expect(JSON.stringify(setOutboundWithCont)).toContain(MAY_ONLY.shortTime);
 
       // A session that has read a page saves SSH hosts, and so does a call without a session
       const proj = daemon.engine.upsertProject({ name: 'SSH Proj', path: dir });
@@ -864,14 +819,11 @@ describe('Cycle 10 Phase B1 — webhooks, MCP, plugin loader, SSH/peer-links, re
       rawUncompressed.set(base64UrlDecode(pubJwk.x), 1);
       rawUncompressed.set(base64UrlDecode(pubJwk.y), 33);
       const cosePub = encodeCoseP256PublicKey(rawUncompressed);
-      const regPasskey = await callRpc(daemon.url, daemon.token, 'stepup.credentials.register', {
+      new StepUpService(daemon.sink.db).registerCredential({
         credentialId: base64UrlEncode(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])),
-        principalId: 'owner',
         label: 'Test Passkey',
         publicKeyCoseBase64Url: base64UrlEncode(cosePub),
-        signCount: 0,
       });
-      expect(regPasskey.ok).toBe(true);
       const enableStepUp = await callRpc(daemon.url, daemon.token, 'settings.set', {
         key: 'remote.requireStepUpForMutations',
         value: true,

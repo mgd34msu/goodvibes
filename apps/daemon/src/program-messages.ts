@@ -40,7 +40,7 @@ export class NotTakenError extends Error {}
 
 type Fields = Readonly<Record<string, unknown>>;
 
-const fieldsOf = (value: unknown): Fields =>
+export const fieldsOf = (value: unknown): Fields =>
   (value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Fields : {});
 
 const textIn = (fields: Fields, ...names: readonly string[]): string | undefined => {

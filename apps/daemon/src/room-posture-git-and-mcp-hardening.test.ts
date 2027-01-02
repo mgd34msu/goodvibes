@@ -1066,7 +1066,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
     });
     expect(roCancel.status).toBe(403);
     const roCancelBody = (await roCancel.json()) as { error?: { code?: number; message?: string } };
-    expect(roCancelBody.error?.code).toBe(-32003);
+    expect(roCancelBody.error?.code).toBe(-32000);
   });
 
   test('mcp.apps.readResource hands base64 blobs on as they are, and a page of several megabytes is shown without what may not be in it', async () => {

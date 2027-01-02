@@ -1,7 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { CHAT_IS_CLOSED, firstChars, goingOn, MAY_ONLY, noSuchChat, unrefTimer, type AttachmentRecord, type DriverId, type Happened, type MessageRecord, type ProjectRecord, type SessionRecord, type TurnSuspensionRecord } from '@goodvibes/contracts';
+import { SteerNotSentError } from '@goodvibes/driver-core';
 import type { AskedAnswer, ReplyWishes } from '@goodvibes/driver-native';
-import type { ExternalProtocolRunRecord } from '@goodvibes/kernel';
+import type { ExternalProtocolRunNext, ExternalProtocolRunRecord } from '@goodvibes/kernel';
+import {
+  a2aCallOf, addressOf, answerToMessage, openingEvent, replyEvent, statusEvent, statusOfState, textOf, writtenTask,
+  type A2aForm, type TaskMessage, type TaskView,
+} from './a2a-forms.ts';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
 import { redactExportText, TextCleaner, type ExportRedactionContext } from '@goodvibes/redaction';
 import { readJsonBytes } from '@goodvibes/sandbox';
@@ -20,6 +25,7 @@ import {
   toPrincipalKey,
   whyNot,
   whyNotThat,
+  withKeyedLock,
   type ActiveSseClient,
   type AuthPrincipal,
   type DeviceAuthKind,
@@ -34,7 +40,8 @@ import { UnreadReply } from './http/reply-backpressure.ts';
 import { AnswerPortions } from './http/response-backpressure.ts';
 import { OwnReply, type OwnReplyListeners, type ReplyTokens } from './native-reply-options.ts';
 import {
-  a2aMessage, attachFiles, NotTakenError, openAiMessages, openAiWishes, readyMessage, removeFiles, type ReadyMessage, type SentMessage,
+  a2aMessage, attachFiles, fieldsOf, NotTakenError, openAiMessages, openAiWishes, readyMessage, removeFiles, type ReadyMessage,
+  type SentMessage,
 } from './program-messages.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
 
@@ -42,7 +49,7 @@ import { resolveTurnDriver } from './turn-driver.ts';
 // External Protocol Surfaces:
 // - OpenAI-compatible `POST /v1/chat/completions` (JSON + SSE `stream: true`)
 // - Durable Async Runs `POST /v1/runs` & `GET /v1/runs/:id`
-// - A2A `GET /.well-known/agent.json` & `POST /a2a` (`tasks/{send,get,cancel,sendSubscribe}`)
+// - A2A, from its first draft to 1.0: `GET /.well-known/agent-card.json` (at first `agent.json`) & `POST /a2a` (see `a2a-forms.ts`)
 // ---------------------------------------------------------------------------
 
 /** How many runs that have ended stay in memory. The others are read again when somebody asks for them. */
@@ -55,6 +62,15 @@ const HOW_LONG_KEPT = `GoodVibes keeps what became of one for ${RUN_RETENTION_DA
 /** How A2A numbers a task that isn't there, and one that has ended and can't be cancelled any more. */
 const TASK_NOT_FOUND = -32001;
 const TASK_HAS_ENDED = -32002;
+const NO_PUSH = -32003;
+/** Something that isn't possible with this task. */
+const NOT_SUPPORTED = -32004;
+/** What A2A has no number for. */
+const NOT_ALLOWED = -32000;
+const INVALID_PARAMS = -32602;
+const UNKNOWN_METHOD = -32601;
+/** An id as programs make one up for a new chat, with or without dashes. */
+const SESSION_ID = /^[\da-f]{8}(-?[\da-f]{4}){3}-?[\da-f]{12}$/i;
 const KEEP_ALIVE_MS = 15_000;
 /** What an A2A program is told it can send. Other files are taken too. */
 const A2A_INPUT_MODES = ['text', 'text/plain', 'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf'];
@@ -74,14 +90,36 @@ interface TrackedExternalRun {
   reply?: OwnReply | undefined;
   /** What the run waits for before its message is sent. */
   wait?: RunWait | undefined;
+  /** Over once it is known whether the reply that a restart cut off goes on. */
+  afterRestart?: Promise<void> | undefined;
+  /** The programs that wait for its end, or read along. */
+  readonly followers: Set<RunFollower>;
+  /** A program may come back for it later, so it goes on when nobody follows it. */
+  goesOnAlone?: boolean | undefined;
   unsub?: (() => void) | undefined;
   updatedAt: number;
 }
 
-interface RunWait {
-  readonly prompt: string;
-  readonly signalName?: string | undefined;
-  readonly wakeAt?: number | undefined;
+interface RunFollower extends Pick<OwnReplyListeners, 'onDelta' | 'onAnew'> {
+  readonly onChange?: (() => void) | undefined;
+}
+
+/** What a task took of a message: nothing when it was cancelled meanwhile or its sender has gone, or it was over before. */
+type TaskTook = 'message' | 'nothing' | 'over';
+
+interface TaskRefusal {
+  readonly refusal: string;
+  readonly code: number;
+  readonly httpStatus: number;
+}
+
+type TaskFound = { readonly task: TrackedExternalRun } | TaskRefusal;
+
+const hasEnded = ({ status }: TrackedExternalRun): boolean => status === 'completed' || status === 'failed' || status === 'canceled';
+
+type WaitAsked = NonNullable<ExternalProtocolRunNext['wait']>;
+
+interface RunWait extends WaitAsked {
   /** Set once the session itself waits; before that, the run waits for the session to be free. */
   suspensionId?: string | undefined;
 }
@@ -95,8 +133,11 @@ interface TurnCompletionOutcome {
   readonly answers?: readonly AskedAnswer[] | undefined;
 }
 
+const STOPPED = 'The reply was stopped.';
 const RESTARTED = 'GoodVibes was restarted before the reply was finished.';
 const STOPPED_WITH_SERVICE = 'GoodVibes was stopped before the reply was finished.';
+const ASK_ONCE_IT_RUNS = 'GoodVibes is being stopped. Ask for this task again once it runs.';
+const NOT_TAKEN = 'GoodVibes was stopped before it took this message. Send it again once it runs.';
 
 const MAY_HAVE_FREED_THE_SESSION: ReadonlySet<string> = new Set([
   'turn.completed', 'turn.failed', 'turn.cancelled', 'turn.resumed', 'queue.deleted', 'session.updated',
@@ -113,8 +154,17 @@ function chatUsage({ input, output, cached }: ReplyTokens): Record<string, unkno
 }
 
 /** A run as it is stored. While its message waits in the queue, the turn's place holds the id of that message. */
-function runFromRecord({ turnId, ...rest }: ExternalProtocolRunRecord): TrackedExternalRun {
-  return { ...rest, ...(turnId !== undefined && rest.status !== 'queued' ? { turnId } : {}) };
+function runFromRecord({ turnId, next: _next, ...rest }: ExternalProtocolRunRecord): TrackedExternalRun {
+  return { ...rest, ...(turnId !== undefined && rest.status !== 'queued' ? { turnId } : {}), followers: new Set(), goesOnAlone: true };
+}
+
+/** What a run does next, as it is stored. A wait that has begun is stored with its session. */
+function nextOf({ wait, reply }: TrackedExternalRun): ExternalProtocolRunNext | undefined {
+  if (wait && wait.suspensionId === undefined) {
+    const { prompt, signalName, wakeAt } = wait;
+    return { wait: { prompt, signalName, wakeAt } };
+  }
+  return reply?.nextMessages.length ? { messageIds: reply.nextMessages } : undefined;
 }
 
 /** Which run a wait of a session belongs to: written into the wait itself, so that it is known after a restart too. */
@@ -123,25 +173,6 @@ function runIdOfWait(suspension: TurnSuspensionRecord): string | undefined {
   const payload: unknown = JSON.parse(suspension.payloadJson);
   const runId: unknown = payload && typeof payload === 'object' ? Reflect.get(payload, 'runId') : undefined;
   return typeof runId === 'string' ? runId : undefined;
-}
-
-function mapRunStatusToA2aState(
-  status: TrackedExternalRun['status'],
-): 'submitted' | 'working' | 'input-required' | 'completed' | 'failed' | 'canceled' {
-  switch (status) {
-    case 'queued':
-      return 'submitted';
-    case 'running':
-      return 'working';
-    case 'suspended':
-      return 'input-required';
-    case 'completed':
-      return 'completed';
-    case 'failed':
-      return 'failed';
-    case 'canceled':
-      return 'canceled';
-  }
 }
 
 export class ExternalProtocolsHandler {
@@ -159,6 +190,7 @@ export class ExternalProtocolsHandler {
     // A caller may give the id of an earlier task to a new one.
     if (current && current !== run) return;
     const turnId = run.status === 'queued' ? run.reply?.messageId : run.turnId;
+    const next = nextOf(run);
     this.daemon.sink.upsertExternalProtocolRun({
       id: run.id,
       kind: run.kind,
@@ -169,9 +201,36 @@ export class ExternalProtocolsHandler {
       status: run.status,
       ...(run.output !== undefined ? { output: run.output } : {}),
       ...(run.error !== undefined ? { error: run.error } : {}),
+      ...(next ? { next } : {}),
       createdAt: run.createdAt,
       updatedAt: run.updatedAt,
     });
+  }
+
+  /** Something about the run is different now. It is stored, and its followers hear of it. */
+  private changed(run: TrackedExternalRun): void {
+    run.updatedAt = this.daemon.clockNow();
+    this.persistRun(run);
+    for (const { onChange } of [...run.followers]) onChange?.();
+  }
+
+  /** Over once the run has ended, or `stop` says so. */
+  private async followRun(run: TrackedExternalRun, stop: AbortSignal, follower: RunFollower = {}): Promise<void> {
+    if (hasEnded(run) || stop.aborted) return;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const entry: RunFollower = {
+      ...follower,
+      onChange: () => {
+        if (hasEnded(run)) resolve();
+        else follower.onChange?.();
+      },
+    };
+    const onStop = (): void => resolve();
+    run.followers.add(entry);
+    stop.addEventListener('abort', onStop, { once: true });
+    await promise;
+    stop.removeEventListener('abort', onStop);
+    run.followers.delete(entry);
   }
 
   private getRunById(id: string): TrackedExternalRun | undefined {
@@ -202,8 +261,16 @@ export class ExternalProtocolsHandler {
       const session = this.daemon.sink.getSession(run.sessionId);
       if (!session || session.status === 'closed') this.endRun(run, 'canceled', 'The session was closed.');
       else if (run.status === 'suspended') this.goOnWaiting(run, activeRows);
-      else this.goOnWithReply(run, session, row.status === 'queued' ? row.turnId : undefined);
+      else if (row.next?.wait) this.waitOnceFree(run, row.next.wait);
+      else this.goOnWithReply(run, session, row.status === 'queued' ? row.turnId : undefined, row.next?.messageIds);
     }
+  }
+
+  private waitOnceFree(run: TrackedExternalRun, asked: WaitAsked): void {
+    const wait: RunWait = { ...asked };
+    this.runsById.set(run.id, run);
+    this.followWait(run, wait);
+    this.beginWait(run, wait);
   }
 
   private goOnWaiting(run: TrackedExternalRun, activeRows: readonly ExternalProtocolRunRecord[]): void {
@@ -211,7 +278,7 @@ export class ExternalProtocolsHandler {
     // A wait from 4.3 does not say whose it is. It is that of the last run that began to wait.
     const newest = activeRows
       .filter((row) => row.sessionId === run.sessionId && row.status === 'suspended')
-      .reduce((a, b) => (b.createdAt > a.createdAt ? b : a), run);
+      .reduce<Pick<TrackedExternalRun, 'id' | 'createdAt'>>((a, b) => (b.createdAt > a.createdAt ? b : a), run);
     if (!suspension || (runIdOfWait(suspension) ?? newest.id) !== run.id) {
       this.endRun(run, 'canceled', 'The wait was cancelled.');
       return;
@@ -220,51 +287,68 @@ export class ExternalProtocolsHandler {
     this.followWait(run, { prompt: '', suspensionId: suspension.id });
   }
 
-  private goOnWithReply(run: TrackedExternalRun, session: SessionRecord, queuedMessageId: string | undefined): void {
+  private goOnWithReply(
+    run: TrackedExternalRun, session: SessionRecord, queuedMessageId: string | undefined, sentAfter: readonly string[] = [],
+  ): void {
     const { sink } = this.daemon;
-    if (queuedMessageId !== undefined && sink.listQueued(session.id).some((item) => item.id === queuedMessageId)) {
+    const queued = new Set(sink.listQueued(session.id).map(({ id }) => id));
+    const next = sentAfter.filter((id) => queued.has(id));
+    if (queuedMessageId !== undefined && queued.has(queuedMessageId)) {
       this.runsById.set(run.id, run);
-      this.followReply(run, { messageId: queuedMessageId });
+      this.followReply(run, { messageId: queuedMessageId, next });
       return;
     }
     run.turnId ??= queuedMessageId === undefined ? undefined : sink.getMessage(queuedMessageId)?.turnId;
     if (run.turnId === undefined) {
-      this.endRun(run, 'failed', RESTARTED);
+      this.endOrGoOn(run, next, 'failed', RESTARTED);
       return;
     }
     if (session.activeTurnId === run.turnId || this.daemon.engine.isCutOffByPause(session.id, run.turnId)) {
       this.runsById.set(run.id, run);
-      this.followReply(run, { messageId: queuedMessageId ?? '', turnId: run.turnId });
+      this.followReply(run, { messageId: queuedMessageId ?? '', turnId: run.turnId, next });
       return;
     }
     const reply = sink.replyOfTurn(session.id, run.turnId);
     if (reply) run.output = sink.textOfReply(session.id, run.turnId) || run.output;
     if (reply?.deliveryState === 'sent') {
-      this.endRun(run, 'completed');
+      this.endOrGoOn(run, next, 'completed', undefined, reply);
     } else if (reply?.deliveryState === 'cancelled') {
       // Whether the reply goes on is known once GoodVibes has started. Until then the run is at work.
       run.status = 'running';
       run.unsub = () => {};
       this.runsById.set(run.id, run);
-      void this.goOnAfterRestart(run, run.turnId, reply);
+      run.afterRestart = this.goOnAfterRestart(run, run.turnId, reply, next);
     } else {
-      this.endRun(run, 'failed', reply?.error ?? RESTARTED);
+      this.endOrGoOn(run, next, 'failed', reply?.error ?? RESTARTED, reply);
     }
   }
 
-  private async goOnAfterRestart(run: TrackedExternalRun, cutOff: string, before: MessageRecord): Promise<void> {
-    const next = await this.daemon.cutOffWork.turnAfter(run.sessionId, cutOff);
+  private async goOnAfterRestart(run: TrackedExternalRun, cutOff: string, before: MessageRecord, next: readonly string[]): Promise<void> {
+    const goesOnIn = await this.daemon.cutOffWork.turnAfter(run.sessionId, cutOff);
     // An agent on another machine is still at the same reply.
     const isStillAtIt = this.daemon.clusterBridges?.turnElsewhere(run.sessionId) === cutOff;
-    const turnId = next ?? (isStillAtIt ? cutOff : undefined);
-    const isCancelled = run.status === 'canceled';
-    if (turnId === undefined) {
-      if (!isCancelled) this.endRun(run, 'failed', RESTARTED);
-    } else if (isCancelled) {
-      OwnReply.follow(this.daemon, run.sessionId, { messageId: '', turnId }).stop();
+    const turnId = goesOnIn ?? (isStillAtIt ? cutOff : undefined);
+    if (run.status === 'canceled') {
+      const reply = OwnReply.follow(this.daemon, run.sessionId, { messageId: '', turnId, next });
+      reply.stop();
+      reply.detach();
+    } else if (turnId === undefined) {
+      this.endOrGoOn(run, next, 'failed', RESTARTED, before);
     } else {
-      this.followReply(run, { messageId: '', turnId, ...(isStillAtIt ? {} : { before }) });
+      this.followReply(run, { messageId: '', turnId, next, ...(isStillAtIt ? {} : { before }) });
     }
+  }
+
+  /** The last reply of the run is over. What was sent to it since is next, if there is anything. */
+  private endOrGoOn(
+    run: TrackedExternalRun, [messageId, ...next]: readonly string[], status: 'completed' | 'failed', error?: string, before?: MessageRecord,
+  ): void {
+    if (messageId === undefined) {
+      this.endRun(run, status, error);
+      return;
+    }
+    this.runsById.set(run.id, run);
+    this.followReply(run, { messageId, turnId: this.daemon.sink.getMessage(messageId)?.turnId, next, before });
   }
 
   private endRun(run: TrackedExternalRun, status: 'completed' | 'failed' | 'canceled', error?: string): void {
@@ -272,8 +356,15 @@ export class ExternalProtocolsHandler {
     run.wait = undefined;
     run.status = status;
     run.error = error;
-    run.updatedAt = this.daemon.clockNow();
-    this.persistRun(run);
+    this.changed(run);
+  }
+
+  /** What was written until now stays with the run. */
+  private stopRun(run: TrackedExternalRun, error: string): void {
+    const { reply } = run;
+    run.output = reply?.content || run.output;
+    this.endRun(run, 'canceled', error);
+    reply?.stop();
   }
 
   private updateRun(run: TrackedExternalRun, reply: OwnReply): void {
@@ -283,26 +374,35 @@ export class ExternalProtocolsHandler {
     run.status = reply.status;
     if (reply.status === 'completed' || (reply.isOver && reply.content)) run.output = reply.content;
     run.error = reply.error;
-    run.updatedAt = this.daemon.clockNow();
-    this.persistRun(run);
+    this.changed(run);
   }
 
-  /** Whoever sent the task has gone or may no longer see the session: the task keeps nothing of the reply. */
+  /** What becomes of a reply reaches the run, and whoever follows it. */
+  private listenersOf(run: TrackedExternalRun): OwnReplyListeners {
+    return {
+      onChange: (reply) => this.updateRun(run, reply),
+      onDelta: (piece, reply) => { for (const { onDelta } of run.followers) onDelta?.(piece, reply); },
+      onAnew: (before) => { for (const { onAnew } of run.followers) onAnew?.(before); },
+    };
+  }
+
+  /** Whoever sent the task has gone or may no longer see the session: the reply is stopped, and the task keeps nothing of it. */
   private withholdReply(task: TrackedExternalRun): void {
+    const { reply } = task;
     task.output = undefined;
     this.endRun(task, 'canceled');
+    reply?.stop();
   }
 
-  private sendPromptOfRun(run: TrackedExternalRun, prompt: string, explicitOwnerTurn = true, happened?: Happened | undefined): void {
+  private sendPromptOfRun(
+    run: TrackedExternalRun,
+    prompt: string,
+    options: { readonly explicitOwnerTurn?: boolean; readonly happened?: Happened | undefined; readonly attachments?: readonly AttachmentRecord[] } = {},
+  ): void {
     this.detachRunTracker(run);
     run.wait = undefined;
     try {
-      const reply = OwnReply.send(this.daemon, run.sessionId, prompt, {
-        explicitOwnerTurn,
-        happened,
-        onChange: (changed) => this.updateRun(run, changed),
-      });
-      this.updateRun(run, reply);
+      this.updateRun(run, OwnReply.send(this.daemon, run.sessionId, prompt, { ...options, ...this.listenersOf(run) }));
     } catch (err) {
       this.endRun(run, 'failed', err instanceof Error ? err.message : String(err));
     }
@@ -311,8 +411,41 @@ export class ExternalProtocolsHandler {
   private followReply(run: TrackedExternalRun, sent: Parameters<typeof OwnReply.follow>[2]): void {
     this.detachRunTracker(run);
     run.wait = undefined;
-    const reply = OwnReply.follow(this.daemon, run.sessionId, sent, { onChange: (changed) => this.updateRun(run, changed) });
-    this.updateRun(run, reply);
+    this.updateRun(run, OwnReply.follow(this.daemon, run.sessionId, sent, this.listenersOf(run)));
+  }
+
+  /** Gives a message to a task. One that still works takes it into its reply, or goes on with it after that. */
+  private async giveToTask(task: TrackedExternalRun, prompt: string, attachments: readonly AttachmentRecord[], stop: AbortSignal): Promise<TaskTook> {
+    const { engine, intoReplies, sessionMutationLocks, sink } = this.daemon;
+    const { sessionId } = task;
+    await task.afterRestart;
+    return withKeyedLock<TaskTook>(sessionMutationLocks, sessionId, async () => {
+      if (stop.aborted || task.status === 'canceled') return 'nothing';
+      if (hasEnded(task)) return 'over';
+      const { reply } = task;
+      if (!reply) {
+        this.sendPromptOfRun(task, prompt, { attachments });
+        return 'message';
+      }
+      const stops = engine.stopCount(sessionId);
+      const assertNotStopped = (): void => {
+        if (engine.stopCount(sessionId) !== stops) throw new SteerNotSentError();
+      };
+      const messageId = randomUUID();
+      const own = { explicitOwnerTurn: true, messageId };
+      const isReplying = (): boolean => reply.turnId !== undefined && sink.getSession(sessionId)?.activeTurnId === reply.turnId;
+      const into = isReplying() ? await intoReplies.put({ sessionId, content: prompt, attachments, messageId, assertNotStopped }) : 'ends';
+      if (typeof into === 'object') return 'message';
+      if (reply.isOver) return 'over';
+      // A program that takes nothing in is stopped and goes on with the message.
+      if (into === 'not-possible' && isReplying()) engine.steerMessage(sessionId, prompt, attachments, own);
+      else if (engine.sendMessage(sessionId, prompt, { ...own, beganByItself: false, attachments }).queued) reply.goOnWith(messageId);
+      return 'message';
+    }).catch((err: unknown) => {
+      // It was cancelled while it was given the message, which goes with it.
+      if (task.status === 'canceled') return 'nothing';
+      throw err;
+    });
   }
 
   /** Lets the session wait for a signal or a time as soon as it is free, and sends the run's message after that. */
@@ -339,7 +472,12 @@ export class ExternalProtocolsHandler {
   }
 
   private beginWait(run: TrackedExternalRun, wait: RunWait): void {
-    const { engine, sink, execution } = this.daemon;
+    const { cutOffWork, engine, sink, execution } = this.daemon;
+    // After a restart the reply that was cut off in this session goes on first.
+    if (!cutOffWork.hasStarted) {
+      void cutOffWork.whenStarted.then(() => this.beginWait(run, wait));
+      return;
+    }
     if (engine.isHeld(run.sessionId)) return engine.whenTurnsMayBegin(run.sessionId, () => this.beginWait(run, wait));
     if (run.wait !== wait || wait.suspensionId !== undefined || sink.isClosed() || !execution) return;
     if (sink.getSession(run.sessionId)?.status !== 'idle' || sink.listQueued(run.sessionId).length > 0) return;
@@ -365,7 +503,7 @@ export class ExternalProtocolsHandler {
     const runId = runIdOfWait(suspension);
     for (const run of this.runsById.values()) {
       if (!run.wait || (run.id !== runId && run.wait.suspensionId !== suspension.id)) continue;
-      this.sendPromptOfRun(run, prompt, explicitOwnerTurn, happened);
+      this.sendPromptOfRun(run, prompt, { explicitOwnerTurn, happened });
       return { turnId: run.turnId };
     }
     return undefined;
@@ -378,7 +516,7 @@ export class ExternalProtocolsHandler {
       if (run.sessionId !== sessionId || !wait || wait.suspensionId !== undefined) continue;
       if (wait.signalName !== undefined && wait.signalName !== signalName) continue;
       if (wait.prompt) this.sendPromptOfRun(run, wait.prompt);
-      else this.sendPromptOfRun(run, promptOfSignal(signalName, payload), true, goingOn(lineOfSignal(signalName)));
+      else this.sendPromptOfRun(run, promptOfSignal(signalName, payload), { happened: goingOn(lineOfSignal(signalName)) });
       return true;
     }
     return false;
@@ -445,14 +583,19 @@ export class ExternalProtocolsHandler {
     principal: AuthPrincipal,
     opts: {
       readonly sessionId?: string | undefined;
+      /** A program may give a new session its id. */
+      readonly mayNameNewOne?: boolean | undefined;
       readonly projectId?: string | undefined;
       readonly model?: string | undefined;
       readonly title: string;
       readonly driverId?: DriverId | undefined;
     },
   ): { readonly ok: true; readonly session: SessionRecord } | { readonly ok: false; readonly status: number; readonly message: string } {
-    if (opts.sessionId) {
-      const existing = this.daemon.sink.getSession(opts.sessionId);
+    const { sink } = this.daemon;
+    const isNewName = opts.mayNameNewOne === true && opts.sessionId !== undefined && !principal.sessionId
+      && SESSION_ID.test(opts.sessionId) && sink.missingSessions([opts.sessionId]).unknown.length > 0;
+    if (opts.sessionId && !isNewName) {
+      const existing = sink.getSession(opts.sessionId);
       if (!existing) {
         return { ok: false, status: 404, message: noSuchChat().message };
       }
@@ -482,6 +625,7 @@ export class ExternalProtocolsHandler {
       return { ok: false, status: 400, message: 'There is no project here that this connection can begin a chat in.' };
     }
     const created = this.daemon.engine.createSession({
+      ...(isNewName ? { id: opts.sessionId } : {}),
       projectId: project.id,
       title: firstChars(opts.title, 120),
       ...(opts.model ? { model: opts.model } : {}),
@@ -762,10 +906,12 @@ export class ExternalProtocolsHandler {
     readonly refusalOf: (why: string) => Record<string, unknown>;
     readonly run: (ctx: {
       readonly signal: AbortSignal;
-      readonly revalidate: () => AuthPrincipal | null;
-      readonly sendText: (piece: string, reply: OwnReply) => void;
-      /** Sends something after all text that has been written so far. It is made when it goes out. */
-      readonly send: (payload: (principal: AuthPrincipal) => Record<string, unknown>) => void;
+      /** Whether the program may not read any more. False when it has gone by itself. */
+      readonly isRefused: () => boolean;
+      /** `whole` gives all pieces that were sent, one after the other. */
+      readonly sendText: (piece: string, whole: () => string) => void;
+      /** Sends something after all text that has been written so far, or nothing. It is made when it goes out. */
+      readonly send: (payload: (principal: AuthPrincipal) => Record<string, unknown> | undefined) => void;
       readonly closeNormal: (lastLine?: string) => void;
     }) => void;
   }): Response {
@@ -781,9 +927,10 @@ export class ExternalProtocolsHandler {
       {
         start: (controller) => {
           let closed = false;
+          let isRefused = false;
           let isEnding = false;
           let keepAlive: ReturnType<typeof setInterval> | undefined;
-          const unread = new UnreadReply<string | ((principal: AuthPrincipal) => Record<string, unknown>)>();
+          const unread = new UnreadReply<string | ((principal: AuthPrincipal) => Record<string, unknown> | undefined)>();
           const portions = new AnswerPortions(httpCtx, () => handOver());
           const streamAbort = new AbortController();
           const combinedSignal = AbortSignal.any([req.signal, streamAbort.signal]);
@@ -808,6 +955,7 @@ export class ExternalProtocolsHandler {
           };
 
           const rightsAreGone = (): void => {
+            isRefused = true;
             // Nothing of the reply, but why it ends here: otherwise what the program has would look like all of it.
             const why = this.daemon.live.daemonStopped
               ? STOPPED_WITH_SERVICE
@@ -834,7 +982,9 @@ export class ExternalProtocolsHandler {
               if (typeof next.line === 'string') return next.line;
               // The text goes on no further.
               const rest = cleaner?.rest(hidden ?? {});
-              return `${rest ? dataLine(partOf(rest)) : ''}${dataLine(next.line(principal))}`;
+              const before = rest ? dataLine(partOf(rest)) : '';
+              const payload = next.line(principal);
+              return payload ? `${before}${dataLine(payload)}` : before;
             }
             if (hidden) cleaner ??= new TextCleaner();
             const text = cleaner ? cleaner.next(next.text, hidden ?? {}) : next.text;
@@ -881,10 +1031,13 @@ export class ExternalProtocolsHandler {
 
           run({
             signal: combinedSignal,
-            revalidate,
-            sendText: (piece, reply) => {
+            isRefused: () => {
+              revalidate();
+              return isRefused;
+            },
+            sendText: (piece, whole) => {
               if (closed) return;
-              unread.addText(piece, () => reply.written);
+              unread.addText(piece, whole);
               handOver();
             },
             send: (payload) => {
@@ -924,20 +1077,18 @@ export class ExternalProtocolsHandler {
     );
   }
 
-  private async executeTurnWithManagedAuth(input: {
+  /** Does `work` in a session, until the program that wants it goes, or may not do that any more: then `stop` says so. */
+  private async withManagedAuth<T>(input: {
     readonly req: Request;
     readonly helpers: HttpRequestHelpers;
     readonly liveAuth: ResolvedRequestAuth;
     readonly sessionId: string;
-    readonly prompt: string;
-    readonly attachments: readonly AttachmentRecord[];
-    readonly wishes?: ReplyWishes | undefined;
-    readonly onChange?: OwnReplyListeners['onChange'];
+    readonly work: (stop: AbortSignal) => Promise<T>;
   }): Promise<
-    | { readonly ok: true; readonly outcome: TurnCompletionOutcome; readonly principal: AuthPrincipal }
+    | { readonly ok: true; readonly outcome: T; readonly principal: AuthPrincipal }
     | { readonly ok: false; readonly response: Response }
   > {
-    const { req, helpers, liveAuth, sessionId, prompt, attachments, wishes, onChange } = input;
+    const { req, helpers, liveAuth, sessionId, work } = input;
     if (req.signal.aborted) {
       return { ok: false, response: helpers.withCors(new Response('Client Closed Request', { status: 499 })) };
     }
@@ -996,11 +1147,11 @@ export class ExternalProtocolsHandler {
     this.daemon.auth.activeSseClients.add(clientHandle);
     req.signal.addEventListener('abort', cleanup, { once: true });
 
-    let outcome: TurnCompletionOutcome;
+    let outcome: T;
     try {
       const prePrincipal = revalidate();
       if (!prePrincipal) return { ok: false, response: scopeLost ? forbiddenResponse() : unauthorizedResponse() };
-      outcome = await this.executeTurnAndAwait(sessionId, prompt, combinedSignal, { attachments, wishes, onChange });
+      outcome = await work(combinedSignal);
     } finally {
       cleanup();
     }
@@ -1018,7 +1169,7 @@ export class ExternalProtocolsHandler {
     sessionId: string,
     prompt: string,
     signal: AbortSignal,
-    { attachments, wishes, ...listeners }: OwnReplyListeners & {
+    { attachments, wishes, onDelta }: Pick<OwnReplyListeners, 'onDelta'> & {
       readonly attachments: readonly AttachmentRecord[];
       readonly wishes?: ReplyWishes | undefined;
     },
@@ -1034,17 +1185,14 @@ export class ExternalProtocolsHandler {
         resolvePromise({ status: 'canceled', content: reply?.content ?? '', error });
         reply?.stop();
       };
-      const onChange = (changed: OwnReply): void => {
-        listeners.onChange?.(changed);
-        const { status, content, error, tokens, answers } = changed;
+      const onChange = ({ status, content, error, tokens, answers }: OwnReply): void => {
         if (status === 'queued' || status === 'running') return;
         signal.removeEventListener('abort', onAbort);
         resolvePromise({ status, content, error, tokens, answers });
       };
       signal.addEventListener('abort', onAbort, { once: true });
       try {
-        reply = OwnReply.send(this.daemon, sessionId, prompt, { ...listeners, attachments, wishes, onChange });
-        if (!reply.isOver) listeners.onChange?.(reply);
+        reply = OwnReply.send(this.daemon, sessionId, prompt, { attachments, wishes, onChange, onDelta });
       } catch (err) {
         signal.removeEventListener('abort', onAbort);
         resolvePromise({ status: 'failed', content: '', error: err instanceof Error ? err.message : String(err) });
@@ -1053,14 +1201,8 @@ export class ExternalProtocolsHandler {
   }
 
   /** Why a reply did not finish, in words for whoever asked for it. */
-  private failureText(outcome: TurnCompletionOutcome, principal: AuthPrincipal): string {
-    return this.textFor(principal, outcome.error ?? (outcome.status === 'canceled' ? 'The reply was stopped.' : 'The reply failed.'));
-  }
-
-  /** What a task has to say: its reply, or why there is none. */
-  private taskText(outcome: TurnCompletionOutcome, principal: AuthPrincipal): string {
-    const text = this.textFor(principal, outcome.content);
-    return outcome.status === 'completed' ? text : [text, this.failureText(outcome, principal)].filter(Boolean).join('\n\n');
+  private failureText({ status, error }: Pick<TrackedExternalRun, 'status' | 'error'>, principal: AuthPrincipal): string {
+    return this.textFor(principal, error ?? (status === 'canceled' ? STOPPED : 'The reply failed.'));
   }
 
   private chatError(outcome: TurnCompletionOutcome, principal: AuthPrincipal): Record<string, string | null> {
@@ -1169,6 +1311,7 @@ export class ExternalProtocolsHandler {
         object: 'chat.completion.chunk',
         created: createdSec,
         model: effectiveModel,
+        session_id: session.id,
         choices,
         ...(asksForUsage ? { usage } : {}),
       });
@@ -1187,7 +1330,11 @@ export class ExternalProtocolsHandler {
         refusalOf: (why) => ({ error: { message: why, type: 'authentication_error', param: null, code: 'signed_out' } }),
         run: ({ signal, sendText, send, closeNormal }) => {
           send(() => chunkOf({ role: 'assistant' }));
-          void this.executeTurnAndAwait(session.id, prompt, signal, { attachments, wishes, ...(isLive ? { onDelta: sendText } : {}) }).then((outcome) => {
+          void this.executeTurnAndAwait(session.id, prompt, signal, {
+            attachments,
+            wishes,
+            ...(isLive ? { onDelta: (piece, reply) => sendText(piece, () => reply.written) } : {}),
+          }).then((outcome) => {
             if (outcome.status === 'completed') {
               const { tokens, answers = [] } = outcome;
               for (const [index, given] of answers.entries()) {
@@ -1206,14 +1353,12 @@ export class ExternalProtocolsHandler {
       });
     }
 
-    const managed = await this.executeTurnWithManagedAuth({
+    const managed = await this.withManagedAuth({
       req,
       helpers,
       liveAuth,
       sessionId: session.id,
-      prompt,
-      attachments,
-      wishes,
+      work: (stop) => this.executeTurnAndAwait(session.id, prompt, stop, { attachments, wishes }),
     });
     if (!managed.ok) return managed.response;
     const { outcome, principal: activePrincipal } = managed;
@@ -1314,12 +1459,15 @@ export class ExternalProtocolsHandler {
         model: model ?? session.model,
         createdAt: now,
         status: 'queued',
+        ...(suspendUntil !== undefined || waitForSignal !== undefined
+          ? { wait: { prompt, signalName: waitForSignal, wakeAt: suspendUntil } } : {}),
+        followers: new Set(),
         updatedAt: now,
       };
       this.trackRun(run);
 
-      if (suspendUntil !== undefined || waitForSignal !== undefined) {
-        const wait: RunWait = { prompt, signalName: waitForSignal, wakeAt: suspendUntil };
+      const { wait } = run;
+      if (wait) {
         this.followWait(run, wait);
         this.beginWait(run, wait);
         return helpers.withCors(
@@ -1396,8 +1544,131 @@ export class ExternalProtocolsHandler {
   }
 
   // -------------------------------------------------------------------------
-  // A2A `GET /.well-known/agent.json` & `POST /a2a`
+  // A2A `GET /.well-known/agent-card.json` & `POST /a2a`
   // -------------------------------------------------------------------------
+
+  /** The newest messages of a chat, as many as a program asks for, or none at all when it doesn't. */
+  private historyOf(sessionId: string, asked: unknown, principal: AuthPrincipal): readonly TaskMessage[] | undefined {
+    if (typeof asked !== 'number' || !(asked >= 0)) return undefined;
+    // Also of those with the role of the user, some are by GoodVibes or an outside program.
+    const isSaid = ({ role, content, deliveryState, happened, ownTurn, isSummary }: MessageRecord): boolean =>
+      role !== 'system' && !happened && !ownTurn && !isSummary && deliveryState !== 'streaming' && content.trim() !== '';
+    let left = Math.floor(asked);
+    const messages = left === 0 ? [] : this.daemon.sink.newestMessages(sessionId, (message) => isSaid(message) && (left -= 1) === 0);
+    return messages.filter(isSaid).map(({ id, role, content }) => ({ id, isByUser: role === 'user', text: this.textFor(principal, content) }));
+  }
+
+  /** What a program hears of a task, with as much of its chat as it asks for. */
+  private viewOf(task: TrackedExternalRun, principal: AuthPrincipal, historyLength?: unknown): TaskView {
+    const { id, sessionId, status, updatedAt, output = '' } = task;
+    return {
+      id,
+      sessionId,
+      status,
+      changedAt: updatedAt,
+      ...(hasEnded(task) ? { text: this.textFor(principal, output) } : {}),
+      ...(status === 'failed' || status === 'canceled' ? { problem: this.failureText(task, principal) }
+        : this.daemon.live.daemonStopped && !hasEnded(task) ? { problem: ASK_ONCE_IT_RUNS } : {}),
+      history: this.historyOf(sessionId, historyLength, principal),
+    };
+  }
+
+  private mayReadTask(principal: AuthPrincipal, { sessionId }: TrackedExternalRun): boolean {
+    return (!principal.sessionId || principal.sessionId === sessionId) && this.canReadSession(principal, sessionId);
+  }
+
+  /** A task that is there, or why a program doesn't get it. */
+  private namedTask(principal: AuthPrincipal, id: string): TaskFound {
+    const task = this.getRunById(id);
+    if (task?.kind !== 'a2a') return { refusal: `There is no task "${id}". ${HOW_LONG_KEPT}`, code: TASK_NOT_FOUND, httpStatus: 200 };
+    return this.mayReadTask(principal, task) ? { task } : { refusal: whyNotThat(principal), code: NOT_ALLOWED, httpStatus: 403 };
+  }
+
+  /** The task that a message is for: the one it names, as long as that works, or else a new one. */
+  private taskFor(principal: AuthPrincipal, form: A2aForm, asked: {
+    readonly id?: string | undefined;
+    readonly sessionId?: string | undefined;
+    readonly projectId?: string | undefined;
+    readonly model?: string | undefined;
+    readonly title: string;
+  }): TaskFound {
+    const { id, sessionId, projectId, model, title } = asked;
+    const before = id === undefined ? undefined : this.getRunById(id);
+    if (form !== 'draft' && id !== undefined) {
+      const named = this.namedTask(principal, id);
+      if (!('task' in named)) return named;
+      if (hasEnded(named.task)) {
+        const refusal = `The task "${id}" has ended and takes no more messages. Send this without a task, and with the context "${named.task.sessionId}" to go on in its chat.`;
+        return { refusal, code: NOT_SUPPORTED, httpStatus: 200 };
+      }
+    } else if (before && (before.kind !== 'a2a' || !this.mayReadTask(principal, before))) {
+      return { refusal: `Task ID "${before.id}" is already used in a session this caller cannot open`, code: NOT_ALLOWED, httpStatus: 409 };
+    }
+    if (before && !hasEnded(before)) {
+      if (sessionId === undefined || sessionId === before.sessionId) return { task: before };
+      const refusal = `The task "${before.id}" is in another chat. Name that chat or none, or send this as a new task.`;
+      return { refusal, code: INVALID_PARAMS, httpStatus: 200 };
+    }
+    // A task that has ended goes on in its chat, if that is still there.
+    const chatBefore = before && this.daemon.sink.getSession(before.sessionId);
+    const found = this.resolveOrCreateSession(principal, {
+      sessionId: sessionId ?? (chatBefore?.status === 'closed' ? undefined : chatBefore?.id),
+      mayNameNewOne: true,
+      projectId,
+      model,
+      title,
+    });
+    if (!found.ok) return { refusal: found.message, code: NOT_ALLOWED, httpStatus: found.status };
+    const now = this.daemon.clockNow();
+    const task: TrackedExternalRun = {
+      id: id ?? `a2a_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
+      kind: 'a2a',
+      sessionId: found.session.id,
+      principalKey: toPrincipalKey(principal),
+      createdAt: now,
+      status: 'queued',
+      followers: new Set(),
+      updatedAt: now,
+    };
+    this.trackRun(task);
+    return { task };
+  }
+
+  /** The tasks that a program of 1.0 may see, the last changed one first. */
+  private listTasks(principal: AuthPrincipal, params: Record<string, unknown>): { readonly answer: Record<string, unknown> } | TaskRefusal {
+    const { pageSize = 50, historyLength } = params;
+    if (typeof pageSize !== 'number' || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) {
+      return { refusal: 'pageSize is a whole number from 1 to 100.', code: INVALID_PARAMS, httpStatus: 200 };
+    }
+    const [chatId, state, after, pageToken] = ['contextId', 'status', 'statusTimestampAfter', 'pageToken'].map((name) => textOf(params[name]));
+    const changedSince = after === undefined ? 0 : Date.parse(after);
+    const [, lastAt, lastId] = /^(\d+) (.+)$/s.exec(pageToken ?? '') ?? [];
+    if (Number.isNaN(changedSince) || (pageToken !== undefined && lastId === undefined)) {
+      const refusal = Number.isNaN(changedSince) ? 'statusTimestampAfter is no time.' : 'This pageToken is not from here.';
+      return { refusal, code: INVALID_PARAMS, httpStatus: 200 };
+    }
+    const status = state === undefined || state === 'TASK_STATE_UNSPECIFIED' ? undefined : statusOfState(state);
+    const isInNoState = state !== undefined && state !== 'TASK_STATE_UNSPECIFIED' && status === undefined;
+    const rows = isInNoState ? [] : this.daemon.sink.listExternalProtocolRuns(status ? { statuses: [status] } : {});
+    const tasks = rows.map((row) => this.runsById.get(row.id) ?? runFromRecord(row)).filter((task) => task.kind === 'a2a'
+      && (chatId === undefined || task.sessionId === chatId) && task.updatedAt >= changedSince && this.mayReadTask(principal, task));
+    const isLater = ({ updatedAt, id }: TrackedExternalRun): boolean => lastId === undefined
+      || updatedAt < Number(lastAt) || (updatedAt === Number(lastAt) && id < lastId);
+    const rest = tasks.filter(isLater);
+    const page = rest.slice(0, pageSize);
+    const last = page.at(-1);
+    return {
+      answer: {
+        tasks: page.map((task) => {
+          const { artifacts, ...others } = writtenTask('1.0', this.viewOf(task, principal, historyLength));
+          return params['includeArtifacts'] === true && artifacts !== undefined ? { ...others, artifacts } : others;
+        }),
+        nextPageToken: last && rest.length > page.length ? `${last.updatedAt} ${last.id}` : '',
+        pageSize,
+        totalSize: tasks.length,
+      },
+    };
+  }
 
   handleAgentCard(
     req: Request,
@@ -1410,30 +1681,42 @@ export class ExternalProtocolsHandler {
     if (req.headers.has('origin') && !helpers.isAllowedForRequest(false)) {
       return helpers.withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
     }
-    const baseOrigin = `${helpers.url.protocol}//${helpers.url.host}`;
+    const url = `${helpers.url.protocol}//${helpers.url.host}/a2a`;
+    const outputModes = ['text', 'text/plain'];
     // Strictly free of host filesystem paths, bearer/device tokens, and owner PII
     const card = {
       name: 'GoodVibes Agent',
       description: 'Autonomous coding and operations agent exposing A2A JSON-RPC task execution.',
-      url: `${baseOrigin}/a2a`,
       version: this.daemon.version,
-      capabilities: {
-        streaming: true,
-        pushNotifications: false,
-        stateTransitionHistory: true,
-      },
+      // Where it is and how to sign in: in the words of 0.3, and then in those of 1.0 and of the first draft.
+      url,
+      preferredTransport: 'JSONRPC',
+      protocolVersion: '0.3.0',
+      supportedInterfaces: ['1.0', '0.3'].map((protocolVersion) => ({ url, protocolBinding: 'JSONRPC', protocolVersion })),
+      securitySchemes: { bearer: { type: 'http', scheme: 'bearer', httpAuthSecurityScheme: { scheme: 'bearer' } } },
+      security: [{ bearer: [] }],
+      securityRequirements: [{ schemes: { bearer: { list: [] } } }],
       authentication: {
         schemes: ['bearer'],
       },
+      capabilities: {
+        streaming: true,
+        pushNotifications: false,
+        // A task has the messages of its chat, and no list of the states it was in.
+        stateTransitionHistory: false,
+        extendedAgentCard: false,
+      },
+      supportsAuthenticatedExtendedCard: false,
       defaultInputModes: A2A_INPUT_MODES,
-      defaultOutputModes: ['text'],
+      defaultOutputModes: outputModes,
       skills: [
         {
           id: 'general-engineering',
           name: 'Engineering & Operations',
           description: 'Execute policy-governed software engineering and operational tasks.',
+          tags: ['coding', 'operations'],
           inputModes: A2A_INPUT_MODES,
-          outputModes: ['text'],
+          outputModes,
         },
       ],
     };
@@ -1477,229 +1760,168 @@ export class ExternalProtocolsHandler {
         ),
       );
 
+    const a2aAnswer = (result: Record<string, unknown>): Response =>
+      helpers.withCors(Response.json({ jsonrpc: '2.0', id: rpcId, result }, { status: 200, headers: { 'cache-control': 'no-store' } }));
+
+    const refuse = ({ code, refusal, httpStatus }: TaskRefusal): Response => a2aError(code, refusal, httpStatus);
+
+    const call = a2aCallOf(method);
+    if (!call) return a2aError(UNKNOWN_METHOD, `Unknown A2A method "${method}"`);
+    const { action, form } = call;
+    if (action === 'push') return a2aError(NO_PUSH, 'GoodVibes sends no push notifications. Follow the task, or ask for it again.');
     const authAfterBody = parsed.authRes ?? auth.authRes;
-    const mayNotStart = (): Response => a2aError(-32003, whyNot(authAfterBody.principal), 403);
-    const isNewTask = method === 'tasks/send' || method === 'tasks/sendSubscribe';
-    if (isNewTask && !this.canStartTurns(authAfterBody.principal)) return mayNotStart();
-    const taken = isNewTask
+    const isMessage = action === 'send' || action === 'stream';
+    const taken = isMessage && this.canStartTurns(authAfterBody.principal)
       ? await this.takeMessage(req, helpers, authAfterBody, [a2aMessage(params['message'])])
       : { ok: true as const, message: { prompt: '', files: [] }, authRes: authAfterBody };
-    if (!taken.ok) return 'response' in taken ? taken.response : a2aError(-32602, taken.refusal);
+    if (!taken.ok) return 'response' in taken ? taken.response : a2aError(INVALID_PARAMS, taken.refusal);
     const { authRes: liveAuth, message: { prompt, files } } = taken;
-    const livePrincipal = liveAuth.principal;
-    const livePrincipalKey = toPrincipalKey(livePrincipal);
+    const principal = liveAuth.principal;
 
-    const answer = requestPrincipalStorage.run(livePrincipal, async () => {
-    if (method === 'tasks/get') {
-      const taskId = typeof params['id'] === 'string' ? params['id'].trim() : '';
-      if (!taskId) return a2aError(-32602, 'tasks/get requires string params.id');
-      const task = this.getRunById(taskId);
-      if (!task || task.kind !== 'a2a') return a2aError(TASK_NOT_FOUND, `There is no task "${taskId}". ${HOW_LONG_KEPT}`);
-      if ((livePrincipal.sessionId && task.sessionId !== livePrincipal.sessionId) || !this.canReadSession(livePrincipal, task.sessionId)) {
-        return a2aError(-32003, whyNotThat(livePrincipal), 403);
+    const answer = requestPrincipalStorage.run(principal, async () => {
+      if ((isMessage || action === 'cancel') && !this.canStartTurns(principal)) return a2aError(NOT_ALLOWED, whyNot(principal), 403);
+      const toFollow = { req, httpCtx, helpers, liveAuth, rpcId, form };
+      if (action === 'list') {
+        const listed = this.listTasks(principal, params);
+        return 'refusal' in listed ? refuse(listed) : a2aAnswer(listed.answer);
       }
-      const { status, output, error } = task;
-      const safeOut = status === 'completed' || status === 'failed' || status === 'canceled'
-        ? this.taskText({ status, content: output ?? '', error }, livePrincipal)
-        : undefined;
-      return helpers.withCors(
-        Response.json(
-          {
-            jsonrpc: '2.0',
-            id: rpcId,
-            result: {
-              id: task.id,
-              sessionId: task.sessionId,
-              status: {
-                state: mapRunStatusToA2aState(task.status),
-                timestamp: new Date(task.updatedAt).toISOString(),
-                ...(safeOut !== undefined
-                  ? { message: { role: 'agent', parts: [{ type: 'text', text: safeOut }] } }
-                  : {}),
-              },
-            },
-          },
-          { status: 200, headers: { 'cache-control': 'no-store' } },
-        ),
-      );
-    }
+      if (!isMessage) {
+        const id = textOf(params['id']);
+        if (id === undefined) return a2aError(INVALID_PARAMS, `${method} requires string params.id`);
+        const named = this.namedTask(principal, id);
+        if (!('task' in named)) return refuse(named);
+        const { task } = named;
+        if (action === 'get') return a2aAnswer(writtenTask(form, this.viewOf(task, principal, params['historyLength'])));
+        if (action === 'follow') {
+          if (form !== '1.0' || !hasEnded(task)) return this.streamTask({ ...toFollow, task, isSender: false });
+          return a2aError(NOT_SUPPORTED, `The task "${id}" has ended, so nothing more comes. Ask for the task itself.`);
+        }
+        if (hasEnded(task)) return a2aError(TASK_HAS_ENDED, `The task "${id}" has ended, so it can't be cancelled any more.`);
+        this.stopRun(task, STOPPED);
+        return a2aAnswer(writtenTask(form, this.viewOf(task, principal)));
+      }
 
-    if (method === 'tasks/cancel') {
-      if (!this.canStartTurns(livePrincipal)) {
-        return a2aError(-32003, whyNot(livePrincipal), 403);
-      }
-      const taskId = typeof params['id'] === 'string' ? params['id'].trim() : '';
-      if (!taskId) return a2aError(-32602, 'tasks/cancel requires string params.id');
-      const task = this.getRunById(taskId);
-      if (!task || task.kind !== 'a2a') return a2aError(TASK_NOT_FOUND, `There is no task "${taskId}". ${HOW_LONG_KEPT}`);
-      if ((livePrincipal.sessionId && task.sessionId !== livePrincipal.sessionId) || !this.canReadSession(livePrincipal, task.sessionId)) {
-        return a2aError(-32003, whyNotThat(livePrincipal), 403);
-      }
-      if (task.status === 'completed' || task.status === 'failed' || task.status === 'canceled') {
-        return a2aError(TASK_HAS_ENDED, `The task "${taskId}" has ended, so it can't be cancelled any more.`);
-      }
-      task.reply?.stop();
-      task.status = 'canceled';
-      task.updatedAt = this.daemon.clockNow();
-      this.persistRun(task);
-      return helpers.withCors(
-        Response.json(
-          {
-            jsonrpc: '2.0',
-            id: rpcId,
-            result: {
-              id: task.id,
-              sessionId: task.sessionId,
-              status: {
-                state: 'canceled',
-                timestamp: new Date(task.updatedAt).toISOString(),
-              },
-            },
-          },
-          { status: 200, headers: { 'cache-control': 'no-store' } },
-        ),
-      );
-    }
-
-    if (isNewTask) {
-      if (!this.canStartTurns(livePrincipal)) return mayNotStart();
-      if (!prompt) {
-        return a2aError(-32602, `${method} requires params.message with a text or a file`);
-      }
-      const taskId = typeof params['id'] === 'string' && params['id'].trim()
-        ? params['id'].trim()
-        : `a2a_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
-      const existingTask = this.getRunById(taskId);
-      if (existingTask && !this.canReadSession(livePrincipal, existingTask.sessionId)) {
-        return a2aError(-32003, `Task ID "${taskId}" is already used in a session this caller cannot open`, 409);
-      }
-      const sessionIdParam = typeof params['sessionId'] === 'string' && params['sessionId'].trim()
-        ? params['sessionId'].trim()
-        : undefined;
-      const meta = params['metadata'] && typeof params['metadata'] === 'object' && !Array.isArray(params['metadata'])
-        ? (params['metadata'] as Record<string, unknown>)
-        : {};
-      const projectIdParam = typeof meta['projectId'] === 'string' ? meta['projectId'].trim() : undefined;
-      const modelParam = typeof meta['model'] === 'string' ? meta['model'].trim() : undefined;
-
-      const sessionRes = this.resolveOrCreateSession(livePrincipal, {
-        sessionId: sessionIdParam,
-        projectId: projectIdParam,
-        model: modelParam,
-        title: `A2A Task: ${firstChars(prompt, 48)}`,
-      });
-      if (!sessionRes.ok) {
-        return a2aError(-32000, sessionRes.message, sessionRes.status);
-      }
-      const session = sessionRes.session;
-      const attachments = await attachFiles(this.daemon.dataDir, session.id, files);
-      const now = this.daemon.clockNow();
-      const task: TrackedExternalRun = {
-        id: taskId,
-        kind: 'a2a',
-        sessionId: session.id,
-        principalKey: livePrincipalKey,
-        createdAt: now,
-        status: 'running',
-        updatedAt: now,
-      };
-      this.trackRun(task);
-      const followTask = (reply: OwnReply): void => this.updateRun(task, reply);
-
-      if (method === 'tasks/sendSubscribe') {
-        const answerOf = (result: Record<string, unknown>): Record<string, unknown> => ({ jsonrpc: '2.0', id: rpcId, result: { id: task.id, ...result } });
-        const { sessionId } = task;
-        return this.createManagedSseResponse({
+      if (!prompt) return a2aError(INVALID_PARAMS, `${method} requires params.message with a text or a file`);
+      const { taskId, chatId, historyLength, isAnsweredAtOnce } = addressOf(form, params);
+      const meta = fieldsOf(params['metadata']);
+      for (;;) {
+        const found = this.taskFor(principal, form, {
+          id: taskId,
+          sessionId: chatId,
+          projectId: textOf(meta['projectId']),
+          model: textOf(meta['model']),
+          title: `A2A Task: ${firstChars(prompt, 48)}`,
+        });
+        if (!('task' in found)) return refuse(found);
+        const { task } = found;
+        if (isAnsweredAtOnce || action === 'stream') task.goesOnAlone = true;
+        /** What became of the message. */
+        const given: { as: TaskTook | { readonly refusal: string } } = { as: 'nothing' };
+        const managed = await this.withManagedAuth({
           req,
-          httpCtx,
           helpers,
           liveAuth,
-          authorizePrincipal: (p) => this.canStartTurns(p) && this.canReadSession(p, session.id),
-          partOf: (text) => answerOf({ artifact: { parts: [{ type: 'text', text }], append: true } }),
-          refusalOf: (why) => ({ jsonrpc: '2.0', id: rpcId, error: { code: -32003, message: why } }),
-          run: ({ signal, revalidate, sendText, send, closeNormal }) => {
-            const startedAt = new Date(this.daemon.clockNow()).toISOString();
-            send(() => answerOf({ sessionId, status: { state: 'working', timestamp: startedAt }, final: false }));
-            void this.executeTurnAndAwait(
-              session.id,
-              prompt,
-              signal,
-              {
-                attachments,
-                onChange: followTask,
-                onDelta: sendText,
-                onAnew: (text) => send(() => answerOf({ artifact: { parts: [{ type: 'text', text }], append: false } })),
-              },
-            ).then((outcome) => {
-              if (!revalidate()) {
-                this.withholdReply(task);
-                return;
-              }
-              task.status = outcome.status;
-              task.output = outcome.content;
-              task.error = outcome.error;
-              task.updatedAt = this.daemon.clockNow();
-              this.persistRun(task);
-              const state = mapRunStatusToA2aState(task.status);
-              const timestamp = new Date(task.updatedAt).toISOString();
-              send((principal) => answerOf({
-                sessionId,
-                status: { state, timestamp, message: { role: 'agent', parts: [{ type: 'text', text: this.taskText(outcome, principal) }] } },
-                final: true,
-              }));
-              closeNormal();
-            });
+          sessionId: task.sessionId,
+          work: async (stop) => {
+            try {
+              given.as = await this.giveToTask(task, prompt, await attachFiles(this.daemon.dataDir, task.sessionId, files), stop);
+            } catch (err) {
+              given.as = { refusal: err instanceof Error ? err.message : String(err) };
+            }
+            if (given.as === 'message' && action === 'send' && !isAnsweredAtOnce) await this.followRun(task, stop);
           },
         });
+        const isNew = task.reply === undefined && task.afterRestart === undefined;
+        const isEnding = this.daemon.live.daemonStopped;
+        if (!managed.ok) {
+          // Its message is there, and is answered once GoodVibes runs again.
+          if (isEnding && !isNew) return managed.response;
+          const isForOthers = req.signal.aborted && (task.goesOnAlone || task.followers.size > 0);
+          if (isNew || (given.as === 'message' && !isForOthers)) this.withholdReply(task);
+          return managed.response;
+        }
+        // It has ended before it could take the message, which begins anew then.
+        if (given.as === 'over') continue;
+        const refusal = typeof given.as === 'object' ? given.as.refusal : given.as === 'nothing' && isEnding ? NOT_TAKEN : undefined;
+        if (refusal !== undefined) {
+          if (!isNew) return a2aError(NOT_ALLOWED, refusal);
+          this.endRun(task, 'failed', refusal);
+        }
+        if (action === 'stream') return this.streamTask({ ...toFollow, task, isSender: true, historyLength });
+        return a2aAnswer(answerToMessage(form, this.viewOf(task, managed.principal, historyLength)));
       }
-
-      const managed = await this.executeTurnWithManagedAuth({
-        req,
-        helpers,
-        liveAuth,
-        sessionId: session.id,
-        prompt,
-        attachments,
-        onChange: followTask,
-      });
-      if (!managed.ok) {
-        this.withholdReply(task);
-        return managed.response;
-      }
-      const { outcome, principal: activePrincipal } = managed;
-      task.status = outcome.status;
-      task.output = outcome.content;
-      task.error = outcome.error;
-      task.updatedAt = this.daemon.clockNow();
-      this.persistRun(task);
-      const safeOut = this.taskText(outcome, activePrincipal);
-      return helpers.withCors(
-        Response.json(
-          {
-            jsonrpc: '2.0',
-            id: rpcId,
-            result: {
-              id: task.id,
-              sessionId: task.sessionId,
-              status: {
-                state: mapRunStatusToA2aState(task.status),
-                timestamp: new Date(task.updatedAt).toISOString(),
-                message: { role: 'agent', parts: [{ type: 'text', text: safeOut }] },
-              },
-              artifacts: [
-                {
-                  parts: [{ type: 'text', text: safeOut }],
-                },
-              ],
-            },
-          },
-          { status: 200, headers: { 'cache-control': 'no-store' } },
-        ),
-      );
-    }
-
-    return a2aError(-32601, `Unknown A2A method "${method}"`);
     });
     return answer.finally(() => removeFiles(files));
+  }
+
+  /** Tells a program how a task goes on, until its end. */
+  private streamTask(input: {
+    readonly req: Request;
+    readonly httpCtx: HttpRequestContext;
+    readonly helpers: HttpRequestHelpers;
+    readonly liveAuth: ResolvedRequestAuth;
+    readonly rpcId: string | number | null;
+    readonly form: A2aForm;
+    readonly task: TrackedExternalRun;
+    /** Whether it has sent the task something, and doesn't only read along. */
+    readonly isSender: boolean;
+    readonly historyLength?: unknown;
+  }): Response {
+    const { rpcId, form, task, isSender, historyLength, ...request } = input;
+    const answerOf = (result: Record<string, unknown>): Record<string, unknown> => ({ jsonrpc: '2.0', id: rpcId, result });
+    /** Whether the program has something of the reply. */
+    let isBegun = false;
+    const pieceOf = (text: string, { append = isBegun, lastChunk = false } = {}): Record<string, unknown> => {
+      isBegun = true;
+      return answerOf(replyEvent(form, task, text, { append, lastChunk }));
+    };
+    return this.createManagedSseResponse({
+      ...request,
+      authorizePrincipal: (p) => (!isSender || this.canStartTurns(p)) && this.mayReadTask(p, task),
+      partOf: (text) => pieceOf(text),
+      refusalOf: (why) => ({ jsonrpc: '2.0', id: rpcId, error: { code: NOT_ALLOWED, message: why } }),
+      run: ({ signal, isRefused, sendText, send, closeNormal }) => {
+        /** Says how the task is at this moment, whenever that goes out. */
+        const tell = (event: typeof openingEvent, messages?: unknown): void => {
+          const now = { ...task };
+          send((principal) => answerOf(event(form, this.viewOf(now, principal, messages))));
+        };
+        tell(openingEvent, historyLength);
+        if (hasEnded(task)) {
+          closeNormal();
+          return;
+        }
+        // Without the program the task goes on, unless that may not use the chat any more.
+        signal.addEventListener('abort', () => {
+          if (isSender && !this.daemon.live.daemonStopped && !hasEnded(task) && isRefused()) this.withholdReply(task);
+        }, { once: true });
+        const before = task.reply?.content ?? '';
+        if (before) sendText(before, () => before);
+        let from: number | undefined;
+        let { status } = task;
+        void this.followRun(task, signal, {
+          onDelta: (piece, reply) => {
+            const start = from ??= reply.written.length - piece.length;
+            sendText(piece, () => before + reply.written.slice(start));
+          },
+          onAnew: (text) => send(() => pieceOf(text, { append: false })),
+          onChange: () => {
+            if (task.status === status) return;
+            status = task.status;
+            tell(statusEvent);
+          },
+        }).then(() => {
+          if (hasEnded(task)) {
+            const { reply, output = '' } = task;
+            if (reply?.isAsWritten ?? true) send(() => (isBegun ? pieceOf('', { lastChunk: true }) : undefined));
+            else send((principal) => pieceOf(this.textFor(principal, output), { append: false, lastChunk: true }));
+          } else if (!this.daemon.live.daemonStopped) {
+            return;
+          }
+          tell(statusEvent);
+          closeNormal();
+        });
+      },
+    });
   }
 }

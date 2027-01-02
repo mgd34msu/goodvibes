@@ -481,6 +481,7 @@ export function createDefaultOptInCatalog(deps: {
   /** The channels the assistant may write to by itself, the ones that get everything first. */
   readonly writesByItselfTo?: (() => readonly string[]) | undefined;
   readonly defaultRelayUrl?: (() => string | undefined) | undefined;
+  readonly nameOverRelay?: (() => string | undefined) | undefined;
   readonly isRelayedCaller?: (() => boolean) | undefined;
   readonly getRelayReachabilitySnapshot?: (() => import('@goodvibes/mod-remote-access').RelayReachabilitySnapshot | null | undefined) | undefined;
   readonly onRelayCodeRevoked?: ((event: { readonly codeId?: string | undefined; readonly deviceId?: string | undefined }) => void) | undefined;
@@ -1634,10 +1635,7 @@ export function createDefaultOptInCatalog(deps: {
               { message: 'Provide bearerToken or set clear: true' },
             ),
             handler: async (p) => {
-              const caller = deps.getCallerPrincipal?.();
-              if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
-                throw notAllowed(MAY_ONLY.shortTime);
-              }
+              if (deps.getCallerPrincipal?.()?.credentialExpiresAt !== undefined) throw notAllowed(MAY_ONLY.shortTime);
               if (!deps.secretPort) {
                 throw new Error('Encrypted secrets store is unavailable');
               }
@@ -1760,6 +1758,7 @@ export function createDefaultOptInCatalog(deps: {
         {
           secretStore: deps.secretPort,
           defaultRelayUrl: deps.defaultRelayUrl,
+          nameOverRelay: deps.nameOverRelay,
           isRelayedCaller: deps.isRelayedCaller,
           getExtraSecrets: deps.getExtraSecrets,
           getRelayReachabilitySnapshot: deps.getRelayReachabilitySnapshot,
@@ -1780,7 +1779,7 @@ export function createDefaultOptInCatalog(deps: {
           await inner.setup({
             ...ctx,
             registerRpc: (reg) => {
-              if (reg.method === 'remote.redeemPairingCode' || reg.method === 'pairing.handoff.complete') {
+              if (reg.method === 'remote.redeemPairingCode') {
                 ctx.registerRpc({
                   ...reg,
                   handler: async (input, call) => {

@@ -795,7 +795,7 @@ function collectSessionIdsInParams(
 const ONLY_ITS_FOLDER = 'This connection may only use the folder of its chat.';
 
 /**
- * Enforce single-session continuation scoping (`principal.sessionId`) on RPCs.
+ * Enforce that a connection for one session (`principal.sessionId`) stays in it, on RPCs.
  * Uses fail-closed allowlist containment so host-global and cross-session RPCs (`pty.*`,
  * `preview.*`, `settings.*`, `secrets.*`, `plugins.*`, `mcp.*`, `remote.*`, `cluster.*`,
  * `cloudflare.*`, `payments.*`, `memory.*`, `knowledge.*`, `schedules.*`, `triggers.*`,
@@ -1412,15 +1412,11 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
   const BROWSER_SESSION_TTL_MS = deps.browserSessionTtlMs;
   let authCacheGeneration = 0;
   const invalidateAuthCache = (): void => { authCacheGeneration += 1; };
-  // Single-use `gvcont_` continuation tokens & pre-authenticated relay headers bound once per Headers instance
-  const redeemedContinuationsByHeaders = new WeakMap<Headers, ResolvedRequestAuth>();
+  // Pre-authenticated relay headers bound once per Headers instance
   const boundResolvedAuthByHeaders = new WeakMap<Headers, ResolvedRequestAuth>();
 
   const bindResolvedAuthToHeaders = (headers: Headers, resolved: ResolvedRequestAuth): void => {
     boundResolvedAuthByHeaders.set(headers, resolved);
-    if (resolved.authSource === 'continuation') {
-      redeemedContinuationsByHeaders.set(headers, resolved);
-    }
   };
 
   const authorizeDaemonRpc = (principal: AuthPrincipal, method: string, _riskClass: RiskClass): string | null => {
@@ -1565,7 +1561,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     if (entry.principal?.kind === 'device') {
       return isPeerPrincipal(entry.principal) ? 'peer' : 'device';
     }
-    if (entry.authSource === 'continuation' || entry.authSource === 'cloudflare-jwt') return 'device';
+    if (entry.authSource === 'cloudflare-jwt') return 'device';
     return undefined;
   };
 
@@ -1705,9 +1701,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
         ? 'share-link'
         : entry.principal?.kind === 'user'
           ? entry.principal.authSource
-          : entry.rawToken?.startsWith('gvcont_')
-            ? 'continuation'
-            : 'token');
+          : 'token');
     if (inferredSource === 'share-link' || entry.principal?.kind === 'guest') {
       const principal = entry.principal;
       if (!principal || principal.kind !== 'guest') return null;
@@ -1765,28 +1759,6 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
         return null;
       }
       return attachRedactionProvider(principal);
-    }
-    if (inferredSource === 'continuation') {
-      const remoteAccessService = deps.getRemoteAccessService();
-      if (!remoteAccessService || !entry.principal) return null;
-      if (entry.principal.credentialExpiresAt !== undefined && nowMs >= entry.principal.credentialExpiresAt) {
-        return null;
-      }
-      if (
-        entry.principal.kind === 'device'
-        && entry.principal.deviceId !== 'local-owner'
-        && !remoteAccessService.isDeviceActive(entry.principal.deviceId)
-      ) {
-        return null;
-      }
-      if (entry.principal.kind !== 'owner' && entry.principal.kind !== 'device') {
-        return null;
-      }
-      return attachRedactionProvider(
-        entry.principal.authSource === 'continuation'
-          ? entry.principal
-          : { ...entry.principal, authSource: 'continuation' },
-      );
     }
     if (entry.rawToken) {
       return resolveTokenPrincipal(entry.rawToken);
@@ -1913,33 +1885,6 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
         // Explicit Bearer header MUST fail closed — NEVER fall through to Cookie: gv_session
         if (!/^bearer\s+/i.test(trimmedAuth)) return null;
         const rawToken = trimmedAuth.replace(/^bearer\s+/i, '');
-        if (rawToken.startsWith('gvcont_')) {
-          const cached = redeemedContinuationsByHeaders.get(headers);
-          if (cached && cached.rawToken === rawToken) {
-            const liveCached = revalidateStoredPrincipal(cached);
-            if (!liveCached) return null;
-            return { ...cached, principal: liveCached };
-          }
-          const remoteAccessService = deps.getRemoteAccessService();
-          if (!remoteAccessService) return null;
-          try {
-            const redeemed = remoteAccessService.continuations.redeem(rawToken);
-            const principal: AuthPrincipal = attachRedactionProvider({
-              kind: 'device',
-              deviceId: redeemed.deviceId,
-              scopes: redeemed.scopes,
-              authSource: 'continuation',
-              ...(redeemed.sessionId !== undefined ? { sessionId: redeemed.sessionId } : {}),
-              ...(redeemed.targetSurface !== undefined ? { targetSurface: redeemed.targetSurface } : {}),
-              credentialExpiresAt: redeemed.expiresAt,
-            });
-            const resolved: ResolvedRequestAuth = { principal, viaCookie: false, rawToken, authSource: 'continuation' };
-            redeemedContinuationsByHeaders.set(headers, resolved);
-            return resolved;
-          } catch {
-            return null;
-          }
-        }
         const p = resolveTokenPrincipal(rawToken);
         return p ? { principal: p, viaCookie: false, rawToken, authSource: 'token' } : null;
       }

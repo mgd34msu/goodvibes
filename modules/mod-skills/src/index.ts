@@ -12,7 +12,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { defineModule, fileSizeText, firstChars, type GoodVibesModule, ledFromChannel, shortTitle, skillLabel } from '@goodvibes/contracts';
-import { LONGEST_SKILL_BYTES, textsInHead } from '@goodvibes/contracts/front-matter';
+import { LONGEST_SKILL_BYTES, textsInHead, withoutRemark } from '@goodvibes/contracts/front-matter';
 import { SKILLS_CHANGE_TAG, SKILLS_HEADING } from '@goodvibes/contracts/message-notes';
 import { runSchemaMigrations, runStatements } from '@goodvibes/kernel';
 import { FORGET_SKILL_TEXTS_SQL, MOD_SKILLS_MIGRATIONS } from './migrations.ts';
@@ -1002,7 +1002,9 @@ export function parseSkillFrontmatter(rawContent: string): {
     const line = rawLine.replace(/\r$/, '');
     const listItem = /^\s*-\s+(.+)$/.exec(line);
     if (listItem && activeList) {
-      const val = stripMatchedQuotes(listItem[1]!.trim());
+      const item = listItem[1]!.trim();
+      // An item can begin with the sign of a remark itself, such as the name of a channel
+      const val = stripMatchedQuotes(item.startsWith('#') ? item : withoutRemark(item));
       if (val) activeList.push(val);
       continue;
     }
@@ -1010,7 +1012,7 @@ export function parseSkillFrontmatter(rawContent: string): {
     const colon = line.indexOf(':');
     if (colon === -1) continue;
     const key = normalizeKey(line.slice(0, colon).trim());
-    const rawVal = line.slice(colon + 1).trim();
+    const rawVal = withoutRemark(line.slice(colon + 1).trim());
 
     const targetList = lists.get(key);
     if (targetList) {

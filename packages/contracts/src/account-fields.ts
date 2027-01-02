@@ -107,7 +107,7 @@ const FIELDS: Readonly<Partial<Record<DriverId, readonly AccountField[]>>> = {
       id: PASSWORD_FIELD,
       kind: 'secret',
       label: 'Password of the server',
-      help: 'Changing the address to another server removes it.',
+      help: 'It stays stored when you change the address, and is sent to the server at the new one.',
     },
   ],
   muse: [pathField('muse')],

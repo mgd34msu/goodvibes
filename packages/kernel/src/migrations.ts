@@ -1293,6 +1293,14 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       db.exec('ALTER TABLE projects DROP COLUMN default_branch');
     },
   },
+  {
+    version: 40,
+    name: 'core_v4_runs_that_wait_for_their_chat',
+    checksumSource: '-- additive:external_protocol_runs(next_json)',
+    up(db) {
+      ensureColumn(db, 'external_protocol_runs', 'next_json', 'TEXT');
+    },
+  },
 ];
 
 /**

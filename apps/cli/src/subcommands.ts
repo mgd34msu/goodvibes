@@ -1672,7 +1672,7 @@ export async function handleExtendedSubcommand(input: {
     const act = subArgs[0];
     if (act === 'route') {
       show(
-        await ensureModuleRpc<{ readonly node: { readonly label: string } | null }>(
+        await ensureModuleRpc<{ readonly node: ListedMachine | null }>(
           client, 'mod-cluster', 'cluster.routeJob', { requiredCapabilities: subArgs.slice(1) }, { autoEnable: false },
         ),
         ({ node }) => machineForTaskLine(node),

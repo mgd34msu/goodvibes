@@ -5,7 +5,6 @@ import type { ModuleContext, RpcMethodRegistration } from '@goodvibes/contracts'
 import {
   CompanionTokenManager,
   MAX_RELAY_CONTROL_FRAME_BYTES,
-  PUBLIC_PLAIN_HTTP_NOTICE,
   RELAY_CODE_HEADER,
   RELAY_VIA_HEADER,
   RelayDaemonRegistration,
@@ -25,14 +24,9 @@ import {
   encodeCoseEd25519PublicKey,
   encodeStepUpAssertionHeader,
   encodeTunnelMessage,
-  evaluateOriginPosture,
-  evaluatePairingReach,
   generateRelayIdentity,
   initiateRelayHandshake,
-  isBindAllHostname,
-  isIpv4MappedLoopbackHostname,
   parseRelayControlFrame,
-  probeRelayReachability,
   respondRelayHandshake,
   verifyWebAuthnAssertion,
   verifyWebAuthnRegistration,
@@ -597,7 +591,7 @@ describe('mod-remote-access VAPID validation, step-up, and relay security', () =
     expect(sameOriginAssertion.ok).toBe(true);
   });
 
-  test('non-owner passkey restrictions, pre-identity relay.pairing.mint validation, and parameterized assertDeviceAccess', async () => {
+  test('relay.pairing.mint checks the device before it makes a relay identity, and a device cannot push to another one', async () => {
     const db = new Database(':memory:');
     const store = createMemorySecretStore();
     try {
@@ -629,44 +623,8 @@ describe('mod-remote-access VAPID validation, step-up, and relay security', () =
       expect(store.data.get('GOODVIBES_RELAY_IDENTITY')).toBeUndefined();
       expect(store.setCalls).toBe(0);
 
-      // MJ-RA-7: Non-owner cannot mint explicit 'passkey' offer, and omitted offers excludes 'passkey'
+      // A device cannot reach another one
       currentCaller = { kind: 'device', deviceId: devA.device.id };
-      await expect(
-        harness.callRpc('pairing.handoff.create', {
-          baseUrl: 'https://app.example.com',
-          offers: ['notifications', 'passkey'],
-        }),
-      ).rejects.toThrow(/passkey can only be offered/);
-
-      const nonOwnerDefault = await harness.callRpc<{ readonly code: string; readonly offers: readonly string[] }>(
-        'pairing.handoff.create',
-        { baseUrl: 'https://app.example.com' },
-      );
-      expect(nonOwnerDefault.offers).not.toContain('passkey');
-
-      // MJ-RA-7: Non-owner cannot register a raw passkey in pairing.handoff.complete
-      const kp = makeEd25519KeyPair();
-      await expect(
-        harness.callRpc('pairing.handoff.complete', {
-          code: nonOwnerDefault.code,
-          deviceName: 'Child',
-          principalId: 'u-child',
-          passkey: {
-            credentialId: 'cred-forged',
-            publicKeyCoseBase64Url: kp.coseB64,
-            label: 'Forged',
-          },
-        }),
-      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
-
-      await expect(
-        harness.callRpc('pairing.continuation.mint', {
-          deviceId: devB.device.id,
-          principalId: 'u-b',
-          targetSurface: 'mobile',
-        }),
-      ).rejects.toThrow('only change what belongs to itself');
-
       await expect(
         harness.callRpc('remote.dispatchPush', {
           deviceId: devB.device.id,
@@ -681,9 +639,8 @@ describe('mod-remote-access VAPID validation, step-up, and relay security', () =
     }
   });
 
-  test('CompanionTokenManager rotates atomically; probeRelayReachability redacts probeUrl and pre-request errors', async () => {
+  test('CompanionTokenManager rotates atomically', () => {
     const db = new Database(':memory:');
-    const secret = 'TOP_SECRET_MARKER_7733';
     try {
       const mgr = new CompanionTokenManager(db, () => 1_700_000_000_000);
       const minted = mgr.mint({ surface: 'surf', peerId: 'peer' });
@@ -693,38 +650,6 @@ describe('mod-remote-access VAPID validation, step-up, and relay security', () =
       expect(mgr.verify(minted.token).valid).toBe(false);
       expect(mgr.verify(rotated.token).valid).toBe(true);
       expect(() => mgr.rotate(minted.record.id)).toThrow('This key no longer works');
-
-      // MJ-RA-9: probeRelayReachability redacts probeUrl and pre-request validation/DNS errors
-      const okProbe = await probeRelayReachability(`wss://relay.example.com/${secret}/ws`, {
-        dnsLookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
-        requestFn: async () => new Response('ok', { status: 200 }),
-        getExtraSecrets: () => [secret],
-      });
-      expect(okProbe.reachable).toBe(true);
-      expect(okProbe.probeUrl).not.toContain(secret);
-
-      let dnsErr: Error | undefined;
-      try {
-        await probeRelayReachability(`wss://relay.example.com/${secret}/ws`, {
-          dnsLookupFn: async () => { throw new Error(`DNS failed for ${secret}`); },
-          getExtraSecrets: () => [secret],
-        });
-      } catch (err) {
-        dnsErr = err as Error;
-      }
-      expect(dnsErr).toBeDefined();
-      expect(dnsErr?.message).not.toContain(secret);
-
-      let urlErr: Error | undefined;
-      try {
-        await probeRelayReachability(`http://relay.example.com/${secret}/ws`, {
-          getExtraSecrets: () => [secret],
-        });
-      } catch (err) {
-        urlErr = err as Error;
-      }
-      expect(urlErr).toBeDefined();
-      expect(urlErr?.message).not.toContain(secret);
     } finally {
       db.close();
     }
@@ -977,95 +902,5 @@ describe('mod-remote-access VAPID validation, step-up, and relay security', () =
     const lateCloses: Array<{ readonly code?: number | undefined; readonly reason?: string | undefined }> = [];
     mem.right.onClose((code, reason) => { lateCloses.push({ code, reason }); });
     expect(lateCloses).toEqual([{ code: 1008, reason: 'policy-drop' }]);
-  });
-
-  test('public plain-HTTP posture/notice; IPv4-mapped IPv6 loopback & unspecified detection', async () => {
-    // MJ-RA-17: public plain-HTTP origin gets posture 'public-http', PUBLIC_PLAIN_HTTP_NOTICE, and public warning
-    const pubHttp = evaluateOriginPosture('http://app.example.com');
-    expect(pubHttp.posture).toBe('public-http');
-    expect(pubHttp.notice).toBe(PUBLIC_PLAIN_HTTP_NOTICE);
-    expect(pubHttp.warnings.some((w) => /public network/i.test(w))).toBe(true);
-    expect(pubHttp.secureContext).toBe(false);
-
-    // MJ-RA-18: IPv4-mapped IPv6 loopback and unspecified hosts detected (all valid forms accepted, malformed colon forms rejected)
-    for (const host of [
-      '::ffff:127.0.0.1',
-      '::ffff:127.1.2.3',
-      '::ffff:7f00:1',
-      '::FFFF:127.0.0.1',
-      '[::ffff:127.0.0.1]',
-      '0:0:0:0:0:ffff:127.0.0.1',
-      '0000:0000:0000:0000:0000:ffff:127.0.0.1',
-      '0::ffff:127.0.0.1',
-      '0:0::ffff:127.0.0.1',
-      '0:0:0:0::ffff:127.0.0.1',
-      '::0:ffff:127.0.0.1',
-      '::0:0:0:0:ffff:127.0.0.1',
-      '0::0:ffff:127.0.0.1',
-      '0:0::0:0:ffff:127.0.0.1',
-    ]) {
-      expect(isIpv4MappedLoopbackHostname(host)).toBe(true);
-    }
-    for (const host of [
-      '::ffff:0.0.0.0',
-      '::ffff:0:0',
-      '0:0:0:0:0:ffff:0:0',
-      '0000:0000:0000:0000:0000:ffff:0.0.0.0',
-      '0::ffff:0.0.0.0',
-      '::0:ffff:0.0.0.0',
-      '0::0:ffff:0:0',
-    ]) {
-      expect(isBindAllHostname(host)).toBe(true);
-    }
-    for (const malformed of [
-      ':0:ffff:127.0.0.1',
-      ':::ffff:127.0.0.1',
-      '0:::ffff:127.0.0.1',
-      '::0::ffff:127.0.0.1',
-      ':0::0:ffff:127.0.0.1',
-      ':0::ffff:127.0.0.1',
-      ':::0:ffff:127.0.0.1',
-      '0:::0:ffff:127.0.0.1',
-      '::::ffff:127.0.0.1',
-      '::0::0:ffff:127.0.0.1',
-      '0::0::ffff:127.0.0.1',
-      ':ffff:127.0.0.1',
-      '0:0:0:0:ffff:127.0.0.1',
-      '0:0:0:0:0:0:ffff:127.0.0.1',
-      '0:0:0:0:0::ffff:127.0.0.1',
-      '::0:0:0:0:0:ffff:127.0.0.1',
-      '00000:0:0:0:0:ffff:127.0.0.1',
-    ]) {
-      expect(isIpv4MappedLoopbackHostname(malformed)).toBe(false);
-    }
-    for (const malformedBindAll of [
-      ':::ffff:0.0.0.0',
-      ':0:ffff:0.0.0.0',
-      '0:::ffff:0.0.0.0',
-      '::0::ffff:0.0.0.0',
-      ':0::0:ffff:0.0.0.0',
-      ':0::ffff:0.0.0.0',
-      '0:0:0:0:ffff:0.0.0.0',
-      '0:0:0:0:0::ffff:0.0.0.0',
-    ]) {
-      expect(isBindAllHostname(malformedBindAll)).toBe(false);
-    }
-    expect(isIpv4MappedLoopbackHostname('::ffff:192.168.1.5')).toBe(false);
-    expect(isBindAllHostname('::ffff:192.168.1.5')).toBe(false);
-
-    for (const origin of [
-      'http://[::ffff:127.0.0.1]:4878',
-      'http://[::ffff:7f01:203]:4878',
-      'http://[::ffff:0.0.0.0]:4878',
-      'http://[::ffff:0:0]:4878',
-    ]) {
-      const reach = evaluatePairingReach(origin);
-      expect(reach.otherDevices).toBe(false);
-      const posture = evaluateOriginPosture(origin);
-      expect(posture.isLoopbackOnly).toBe(true);
-      expect(posture.posture).toBe('loopback');
-      expect(posture.reachableFromPhone).toBe(false);
-      expect(posture.secureContext).toBe(false);
-    }
   });
 });

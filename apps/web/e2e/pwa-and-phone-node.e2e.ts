@@ -93,11 +93,10 @@ test.describe('PWA manifest, Service Worker lifecycle, offline status, and Phone
       await expect.poll(() => page.evaluate(() => Reflect.get(window, '__gvInstallPromptCalls'))).toBe(1);
       await expect(installBtn).toHaveCount(0);
 
-      // 4. Verify offline/online event updates the Topbar Offline pill immediately
+      // 4. Without the internet, but with the service, the top bar doesn't say "Offline"
       await page.evaluate(() => window.dispatchEvent(new Event('offline')));
-      await expect(page.locator('header.gv-topbar').getByLabel('Browser offline')).toBeVisible();
+      await expect(page.locator('header.gv-topbar').getByLabel('Offline')).toHaveCount(0);
       await page.evaluate(() => window.dispatchEvent(new Event('online')));
-      await expect(page.locator('header.gv-topbar').getByLabel('Browser offline')).toHaveCount(0);
 
       // 5. Places says on its Phone page that the web app is installed on this device
       const sidebar = page.locator('aside.gv-sidebar');

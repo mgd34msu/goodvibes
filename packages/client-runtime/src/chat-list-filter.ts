@@ -31,8 +31,6 @@ export function listedChats(known: Known): readonly SessionRecord[] {
 /** The chat to go on with when none is named. An archived one was put away, and that of the assistant has a place of its own. */
 export const lastChat = (known: Known): SessionRecord | undefined => listedChats(known).find(({ archived }) => !archived);
 
-export const assistantsChat = ({ sessions }: Pick<Known, 'sessions'>): SessionRecord | undefined => sessions.find(({ assistant }) => assistant);
-
 /** Where work can begin: all projects but the assistant's folder. */
 export const usersProjects = (projects: readonly ProjectRecord[]): readonly ProjectRecord[] => projects.filter(({ assistant }) => !assistant);
 

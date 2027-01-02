@@ -451,12 +451,11 @@ describe('6-tier MultiRouteSelector ranking, cooldowns, and multi-environment is
 
     // Advance 4m59s -> still in flaky cooldown
     now += DEFAULT_FLAKY_COOLDOWN_MS - 1_000;
-    expect(selector.getRouteHealth('r_loop', 'workstation')?.inCooldown).toBe(true);
+    expect(selector.listOrderedCandidates({ environmentId: 'workstation' }).some((r) => r.id === 'r_loop')).toBe(false);
     expect(selector.selectBestRoute('workstation')?.id).toBe('r_lan_primary');
 
     // Advance past 5m -> cooldown expires (eligible again, ranked after healthy routes until proven healthy)
     now += 1_000;
-    expect(selector.getRouteHealth('r_loop', 'workstation')?.inCooldown).toBe(false);
     expect(selector.listOrderedCandidates({ environmentId: 'workstation' }).some((r) => r.id === 'r_loop')).toBe(true);
 
     // 2 more consecutive failures (total 3) -> dead with 30m backoff
@@ -468,9 +467,9 @@ describe('6-tier MultiRouteSelector ranking, cooldowns, and multi-environment is
 
     // Still excluded after 29m, eligible after 30m
     now += DEFAULT_DEAD_BACKOFF_MS - 60_000;
-    expect(selector.getRouteHealth('r_loop', 'workstation')?.inCooldown).toBe(true);
+    expect(selector.listOrderedCandidates({ environmentId: 'workstation' }).some((r) => r.id === 'r_loop')).toBe(false);
     now += 60_000;
-    expect(selector.getRouteHealth('r_loop', 'workstation')?.inCooldown).toBe(false);
+    expect(selector.listOrderedCandidates({ environmentId: 'workstation' }).some((r) => r.id === 'r_loop')).toBe(true);
 
     // Marking healthy restores tier-0 top priority
     const healthy = selector.markHealthy('r_loop', 'workstation');
@@ -778,7 +777,9 @@ describe('ClientRelayTunnel E2EE Noise-NK handshake, pairing codec, and GoodVibe
       },
     });
 
+    const routeSelector = new MultiRouteSelector();
     const client = new GoodVibesClient({
+      routeSelector,
       routes: [
         { id: 'direct_loop', kind: 'loopback', url: 'ws://127.0.0.1:3210/ws', primary: true },
         {
@@ -808,8 +809,8 @@ describe('ClientRelayTunnel E2EE Noise-NK handshake, pairing codec, and GoodVibe
     // Automatically failed over from broken loopback to encrypted relay tunnel
     expect(client.getActiveTransport()).toBe('relay');
     expect(client.getActiveRoute()?.id).toBe('fallback_relay');
-    expect(client.getRouteSelector().getRouteHealth('direct_loop')?.status).toBe('flaky');
-    expect(client.getRouteSelector().getRouteHealth('fallback_relay')?.status).toBe('healthy');
+    // The one that failed is not tried for a while
+    expect(routeSelector.listOrderedCandidates().map(({ id }) => id)).toEqual(['fallback_relay']);
 
     // SAS verification code matches daemon transcript hash byte-for-byte
     const tunnel = client.getRelayTunnel()!;
@@ -1451,7 +1452,8 @@ describe('Lossless wire ID compaction and what GoodVibesClient takes in', () => 
     relayTimer.fireAll();
     await expect(relayResumeP).rejects.toThrow('GoodVibes answers with an error and is tried again by itself');
     expect(closedReason).toBe('sse-open-failed');
-    expect(relaySelector.getRouteHealth(getRouteKey(relayRoute))?.consecutiveFailures).toBe(1);
+    // It was counted once: this is the second failure
+    expect(relaySelector.markFailed(getRouteKey(relayRoute))?.consecutiveFailures).toBe(2);
     relayClient.disconnect();
   });
 

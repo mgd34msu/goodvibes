@@ -17,6 +17,10 @@ export interface RelayCodeRecord {
   readonly createdAt: number;
   readonly lastSeenAt?: number | undefined;
   readonly revokedAt?: number | undefined;
+  /** Where the code leads. Unknown for one that was made before version 4.7.2. */
+  readonly relayUrl?: string | undefined;
+  /** The device got it without anybody asking for it, as each one does in a group of computers. */
+  readonly isByItself?: boolean | undefined;
 }
 
 const textEncoder = new TextEncoder();
@@ -24,6 +28,13 @@ const textEncoder = new TextEncoder();
 export function hashRelayCode(rawCode: string): string {
   return bytesToHex(sha256Bytes(rawCode));
 }
+
+/**
+ * Says which sign-in a relay code goes with, so that a browser that keeps several finds the one for this computer.
+ * Nobody can sign in with it, or find the sign-in by it.
+ */
+export const markOfSignIn = (tokenHash: string): string =>
+  base64UrlEncode(sha256Bytes(`goodvibes-relay-sign-in:${tokenHash}`).slice(0, 12));
 
 export function constantTimeEqualHex(a: string, b: string): boolean {
   return constantTimeEqualBytes(textEncoder.encode(a), textEncoder.encode(b));

@@ -3,6 +3,7 @@ import type { WorktreeLoss } from '@goodvibes/contracts';
 import { listAllGit, listChangedFiles, nameText } from './file-names.ts';
 import { execHardenedGit, type GitWorktreeInfo, type VcsContainmentOptions } from './index.ts';
 import { describeSubmoduleWork, findWorkNotInStatus } from './submodules.ts';
+import { onlyInCopy, sharedWithFolder } from './worktree-copies.ts';
 
 const NAMES_SHOWN = 5;
 const COMMITS_SHOWN = 3;
@@ -40,11 +41,13 @@ export async function inspectWorktreeLoss(
     lost.push(`${what} can't be looked at, so there may be more: ${why.trim()}`);
   };
 
+  const shared = folder === 'own' ? await sharedWithFolder(path, c) : undefined;
   if (folder === 'own') {
     const asError = (err: unknown): Error => (err instanceof Error ? err : new Error(String(err)));
     const [changed, other, ignored] = await Promise.all([
       // Every new file by itself, also when the user's Git leaves them out of `git status`.
-      listChangedFiles(path, ['status', '--untracked-files=all', '--ignore-submodules=dirty'], c).catch(asError),
+      listChangedFiles(path, ['status', '--untracked-files=all', '--ignore-submodules=dirty'], c)
+        .then((names) => (shared === undefined ? names : onlyInCopy(path, names, shared, c))).catch(asError),
       findWorkNotInStatus(path, c).catch(asError),
       listAllGit(path, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], c).catch(asError),
     ]);
@@ -66,6 +69,7 @@ export async function inspectWorktreeLoss(
     const onlyThere = [
       headSha, '--not', ...(isDetached ? [] : [`--exclude=${branch}`]), '--branches', '--remotes', '--tags',
       ...others.flatMap((one) => (isCommit(one.headSha) ? [one.headSha] : [])),
+      ...(shared === undefined ? [] : [shared]),
     ];
     const [counted, named] = await Promise.all([
       git(repoRoot, ['rev-list', '--count', ...onlyThere]),

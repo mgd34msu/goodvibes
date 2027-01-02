@@ -96,9 +96,13 @@ export interface BrowserControllerHost {
   readonly blockedConnections: Map<string, ReadonlyMap<string, string>>;
   /** For each page in the browser, what it has asked a site for and has no answer to yet. */
   readonly documentRequests: Map<string, DocumentRequests>;
+  /** For each page in the browser, its frames, by which the browser says where a download began. */
+  readonly pageFrames: Map<string, ReadonlySet<string>>;
   readonly downloads: PageDownloads;
   readonly inFlightCdpOpens: Set<CdpSessionClient>;
   readonly rebindingBlockedHosts: Set<string>;
+  /** Browsers of the person, by their address, in which a page's script has reached this computer or the private network. */
+  readonly openedInward: Set<string>;
   readonly controlSnapshots: Map<string, BrowserPageControlSnapshot>;
   readonly secretFilledPages: Set<string>;
   readonly secretFilledSelectorsByPage: Map<string, Set<string>>;

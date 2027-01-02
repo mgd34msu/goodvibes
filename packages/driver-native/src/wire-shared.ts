@@ -21,6 +21,7 @@ import { BUILTIN_PROVIDER_MAP, type BuiltinProviderSpec } from './provider-catal
 import { BARE_MODEL_TAG_SUFFIX_RE, KNOWN_COLON_PROVIDER_PREFIXES } from './catalog.ts';
 import type { AwsCredentials } from './cloud-auth.ts';
 import type { ContextEditEntry, ContextEditInput } from './compaction.ts';
+import type { KeptReasoning } from './chat-reasoning-replay.ts';
 import type { KeptOutput } from './openai-reasoning-replay.ts';
 import { providerName, refusedRequest, sentElsewhere, unreadableAnswer } from './provider-error.ts';
 import { addressOf } from './provider-keys.ts';
@@ -116,6 +117,8 @@ export interface ThinkingBlockRecord {
   readonly previous?: string | undefined;
   /** Stands alone, for the whole answer: what an OpenAI model gave beside it. */
   readonly output?: KeptOutput | undefined;
+  /** The same in OpenAI's chat format, which many services have. */
+  readonly chat?: KeptReasoning | undefined;
 }
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -408,9 +411,11 @@ const BARE_BEDROCK_MODEL_RE =
 const COLON_PROVIDER_CANDIDATE_RE = /^[a-z0-9][a-z0-9._-]{1,31}$/;
 const MODEL_FAMILY_TOKEN_RE = /(?:claude|gpt-|gemini|llama|muse|codex)|^o[134](?:$|[-.])/;
 
-export function qualifyDiscoveredModelId(providerId: string, modelId: string): string {
-  return modelId.toLowerCase().startsWith(`${providerId.toLowerCase()}/`) ? modelId : `${providerId}/${modelId}`;
-}
+/**
+ * The id of a model that its provider calls `modelId`. Some providers put themselves in front of names of their own, such as
+ * `openrouter/auto`, and want them back whole. So they too get the provider before them: `openrouter/openrouter/auto`.
+ */
+export const qualifyDiscoveredModelId = (providerId: string, modelId: string): string => `${providerId}/${modelId}`;
 
 export function parseProviderModel(
   model: string,

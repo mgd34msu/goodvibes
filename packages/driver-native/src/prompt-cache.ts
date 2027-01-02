@@ -368,7 +368,7 @@ export interface AnthropicCachePlacementResult {
   readonly body: AnthropicCachePlacementBody;
 }
 
-function makeCacheControl(ttl: CacheTtlLabel): { type: 'ephemeral'; ttl?: '1h' } {
+export function makeCacheControl(ttl: CacheTtlLabel): { type: 'ephemeral'; ttl?: '1h' } {
   return ttl === '1h' ? { type: 'ephemeral', ttl: '1h' } : { type: 'ephemeral' };
 }
 

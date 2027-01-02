@@ -133,7 +133,8 @@ async function fromGoogle(request: PicturesRequest): Promise<MadePictures> {
   const said = parts.map(({ text }) => (typeof text === 'string' ? text : '')).join('') || (typeof whyNot === 'string' && whyNot !== 'STOP' ? whyNot : '');
   return made(request, parts.map((part) => asRecord(part['inlineData'])?.['data']), said, {
     inputTokens: nonNegativeFiniteNumber(counted['promptTokenCount']) ?? 0,
-    outputTokens: nonNegativeFiniteNumber(counted['candidatesTokenCount']) ?? 0,
+    // What the model thinks costs as much as what it says, and is counted beside it.
+    outputTokens: (nonNegativeFiniteNumber(counted['candidatesTokenCount']) ?? 0) + (nonNegativeFiniteNumber(counted['thoughtsTokenCount']) ?? 0),
   }, []);
 }
 

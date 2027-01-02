@@ -284,6 +284,11 @@ export class PolicyGate {
     this.setModelFailure(answers ? undefined : 'targets-slow');
   }
 
+  /** Something else than a check of an action got no answer, because of the server. */
+  noteModelFails(reason: string): void {
+    this.setModelFailure(reason);
+  }
+
   /** The model answered another question. That ends what its server failed with, but not what it can't do with an action. */
   noteModelAnswered(): void {
     if (this.modelFailure !== undefined && isServerFailure(this.modelFailure)) this.setModelFailure(undefined);

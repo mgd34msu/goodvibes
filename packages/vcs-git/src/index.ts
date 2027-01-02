@@ -54,6 +54,8 @@ import { whenAllEnded } from './all-settled.ts';
 import { describePassedOver, describeWithoutCommit, findPassedOver, findWithoutCommit, namesFrom } from './uncommittable-entries.ts';
 import { readHead } from './native-git-objects.ts';
 import { inspectWorktreeLoss, type LinkedWorktree } from './worktree-loss.ts';
+import { copyRef, deleteLeftCopyRefs, onlyInCopy, sharedWithFolder } from './worktree-copies.ts';
+export { bringBack, copiedFolder, createWorktreeCopy, type BroughtBack, type Preferred } from './worktree-copies.ts';
 export { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, GitHardeningError, leavesSubmodules };
 export type { BuildHardenedGitArgsOptions } from './hardening.ts';
 export { listAllGit, listChangedFiles, nameText } from './file-names.ts';
@@ -730,11 +732,15 @@ export async function inspectWorktreeSafety(
   let submodules: readonly SubmoduleWork[] = [];
   let effectiveBranch = branchName?.trim() || undefined;
   let targetCommitSpec: string | undefined;
+  const shared = wtExists ? await sharedWithFolder(safeWorktreePath, c) : undefined;
 
   if (wtExists) {
     const asError = (err: unknown): Error => (err instanceof Error ? err : new Error(String(err)));
     const [unsaved, branch, wtHeadRes, notInStatus] = await Promise.all([
-      listChangedFiles(safeWorktreePath, UNSAVED_FILES, c).catch(asError),
+      (shared === undefined
+        ? listChangedFiles(safeWorktreePath, UNSAVED_FILES, c)
+        : listChangedFiles(safeWorktreePath, [...UNSAVED_FILES, '--untracked-files=all'], c).then((names) => onlyInCopy(safeWorktreePath, names, shared, c))
+      ).catch(asError),
       readBranch(safeWorktreePath, c),
       git(safeWorktreePath, ['rev-parse', '--verify', 'HEAD'], c),
       findWorkNotInStatus(safeWorktreePath, c).catch(asError),
@@ -847,6 +853,7 @@ export async function inspectWorktreeSafety(
   if (repoHeadRes.ok && repoHeadRes.stdout.trim()) {
     revListArgs.push(repoHeadRes.stdout.trim());
   }
+  if (shared !== undefined) revListArgs.push(shared);
   const revRes = await git(safeRepoRoot, revListArgs, c);
   if (!revRes.ok) {
     return {
@@ -1175,7 +1182,7 @@ async function placeBesideRepository(cwd: string, branchName: string, containmen
 
 /** For whoever wants an agent to have a worktree of its own before then. */
 export const NEEDS_FIRST_COMMIT =
-  'This project needs its first commit, because an agent gets a copy of what is committed. Commit the files, then try again.';
+  'This project needs its first commit before an agent can have a copy of it. Commit the files, then try again.';
 
 /**
  * Whether anything is committed on the branch that is checked out. Before that, a new worktree has none of the files, and
@@ -1323,6 +1330,7 @@ export async function removeWorktree(
   if (found.folder === 'own') await removeInPlace(target);
   // `git worktree prune` would also take every other worktree whose folder is away at the moment, on a disk that is not there.
   await removeInPlace(adminDir);
+  await git(safeRepoRoot, ['update-ref', '-d', copyRef(adminDir)], c);
 }
 
 /**
@@ -1577,6 +1585,7 @@ export async function pruneOrphanManagedWorktrees(
       });
     }
   }
+  if (expectedCommonGitDir !== undefined) await deleteLeftCopyRefs(safeRepoRoot, expectedCommonGitDir, c);
 
   return {
     removedWorktreePaths,

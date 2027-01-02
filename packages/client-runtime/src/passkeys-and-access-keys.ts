@@ -26,7 +26,7 @@ export interface AccessKey {
 }
 
 export const PASSKEY_WORDS = {
-  about: 'With one, a device can only change something here after you have confirmed it with your finger, your face or the PIN of that device.',
+  about: 'With one, you confirm with your finger, your face or the PIN of a device what is changed here from it. It is only asked for once you have chosen when.',
   letMake: 'Let it make a passkey',
   needsOne: 'Make a passkey first, then choose when it is asked for.',
   needsOneThere: 'First make a passkey on the computer GoodVibes runs on, then choose when it is asked for. One made on a paired device only confirms what is changed from that device.',

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentDriver } from '@goodvibes/driver-core';
 import { runContained } from '@goodvibes/sandbox';
+import { pruneOrphanManagedWorktrees } from '@goodvibes/vcs-git';
 import { startDaemon, type RunningDaemon } from './server.ts';
 
 const tmpDirs: string[] = [];
@@ -454,7 +455,7 @@ describe('Track A R423 audit fixes', () => {
       expect(delC.result?.worktreePreserved).toBeUndefined();
       expect(existsSync(childC.worktreePath)).toBe(false);
 
-      // Case D: session.handoff without its files, on a CLEAN managed worktree with 1 unmerged commit, MUST preserve it (not mark closed)
+      // Case D: session.handoff without its files, on a CLEAN managed worktree with 1 unmerged commit, MUST preserve it
       const childD = await spawnAndSettle('Handoff Child');
       writeFileSync(join(childD.worktreePath, 'handoff-commit.txt'), 'committed\n', 'utf8');
       await runContained(['git', 'add', '-A'], { cwd: childD.worktreePath, workspaceRoot: childD.worktreePath });
@@ -483,8 +484,10 @@ describe('Track A R423 audit fixes', () => {
       expect(handoffRes.ok).toBe(true);
       expect(handoffRes.result?.worktreePreserved).toBe(true);
       expect(handoffRes.result?.unmergedCommitsCount).toBe(1);
-      // Source session must remain non-closed so orphan worktree GC will not destroy its branch
-      expect(daemon.sink.getSession(childD.sessionId)?.status).not.toBe('closed');
+      // It goes on there only, and the worktree with what is nowhere else stays, whoever looks for left ones
+      expect(daemon.sink.getSession(childD.sessionId)?.status).toBe('closed');
+      const pruned = await pruneOrphanManagedWorktrees(repoDir, new Set(), { minAgeMs: 0, deleteBranches: true });
+      expect(pruned.skippedDirtyPaths).toContain(childD.worktreePath);
       expect(existsSync(childD.worktreePath)).toBe(true);
     } finally {
       tracker.dispose();

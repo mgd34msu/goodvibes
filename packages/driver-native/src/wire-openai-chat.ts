@@ -3,14 +3,18 @@ import { parseJsonExactly } from '@goodvibes/redaction';
 import { KeptInMemory } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { signAwsSigV4Request } from './cloud-auth.ts';
-import { computeStablePromptCacheKey } from './prompt-cache.ts';
+import { computeStablePromptCacheKey, type CacheStrategyConfig } from './prompt-cache.ts';
 import { endOfAnswer } from './answer-end-reason.ts';
+import { ChatCacheMarks } from './chat-cache-marks.ts';
+import { answerIn, ReasoningReader, SentReasoning } from './chat-reasoning-replay.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
-import { ProviderHttpError, withRetry } from './retry.ts';
+import { isContextSizeExceededError, ProviderHttpError, withRetry } from './retry.ts';
 import type { AskedLevel } from './thinking-capabilities.ts';
 import { LevelOfRequest } from './thinking-levels.ts';
 import { isAboutField, isWishRefused, SentSampling, shorter, wishFor, type WishedFields } from './sampling-options.ts';
 import { asOpenAiAnswer, ollamaBody, ollamaUrl } from './ollama-api.ts';
+import { ThinkingInText, type SplitText } from './thinking-in-text.ts';
+import { callIdFor, MISTRAL_IDS, OPENAI_CHAT_IDS } from './tool-call-ids.ts';
 import {
   asRecord,
   classifyOpenAiErrorStatus,
@@ -22,6 +26,7 @@ import {
   fetchProviderOnce,
   nonNegativeFiniteNumber,
   hasHeaderCaseInsensitive,
+  isTruncatedStopReason,
   isWholeWithoutEnd,
   nonEmptyString,
   noteCallBegun,
@@ -33,6 +38,7 @@ import {
   type FetchLike,
   type NativeProviderEndpoint,
   type ParsedLlmResponse,
+  type ThinkingBlockRecord,
   type WireMessage,
   type WirePart,
 } from './wire-shared.ts';
@@ -89,6 +95,7 @@ export function requestInit(
 /** How OpenAI's format is asked, at either of its two addresses. */
 export interface OpenAiOptions {
   readonly noCacheWrite?: boolean | undefined;
+  readonly cacheConfig?: CacheStrategyConfig | undefined;
   readonly sessionId?: string | undefined;
   readonly providerId?: string | undefined;
   readonly customProviderIds?: ReadonlySet<string> | undefined;
@@ -102,6 +109,10 @@ export interface OpenAiOptions {
   readonly onTaken?: ((level: AskedLevel | undefined) => void) | undefined;
   /** Whether a refusal sends the request to the other address: then nothing is left out of it here. */
   readonly isAskedElsewhere?: ((refusal: unknown) => boolean) | undefined;
+  /** Leaves out what was kept of the thinking in all the messages. */
+  readonly isWithoutThinking?: boolean | undefined;
+  /** The provider refused it. Without it the same request is taken. */
+  readonly onThinkingRefused?: (() => void) | undefined;
 }
 
 export function openAiToolSchemas(tools: readonly CoreToolDefinition[]): unknown[] {
@@ -123,6 +134,70 @@ function chatPart(part: WirePart, providerId: string | undefined): Record<string
     ? { type: 'document_url', document_url: data, document_name: part.name }
     : { type: 'file', file: { filename: part.name, file_data: data } };
 }
+
+/** The conversation as `/chat/completions` takes it. */
+function chatMessages(messages: readonly WireMessage[], providerId: string | undefined, reasoning: SentReasoning): Array<Record<string, unknown>> {
+  const partsOf = (m: WireMessage): Array<Record<string, unknown>> => (m.parts ?? []).map((part) => chatPart(part, providerId));
+  // The others take any id, and some find what belongs to a call by it.
+  const taken = providerId === 'mistral' ? MISTRAL_IDS : providerId === 'openai' ? OPENAI_CHAT_IDS : undefined;
+  const idOf = (id: string): string => (taken ? callIdFor(taken, id) : id);
+  const wireMessages: Array<Record<string, unknown>> = [];
+  let pendingToolVisionParts: Array<Record<string, unknown>> = [];
+  const flushToolVision = (): void => {
+    if (pendingToolVisionParts.length > 0) {
+      wireMessages.push({ role: 'user', content: pendingToolVisionParts });
+      pendingToolVisionParts = [];
+    }
+  };
+  for (const [at, m] of messages.entries()) {
+    if (m.role === 'tool') {
+      wireMessages.push({ role: 'tool', tool_call_id: idOf(m.toolCallId ?? 'call'), content: m.content });
+      if (m.parts?.length) {
+        pendingToolVisionParts.push({ type: 'text', text: `[Visual content from ${m.toolName ?? 'tool'}]` }, ...partsOf(m));
+      }
+      continue;
+    }
+    flushToolVision();
+    if (m.role === 'assistant') {
+      const { fields, inText, part, calls } = reasoning.with(m, at);
+      const text = `${inText}${m.content}`;
+      const inParts = part ? [{ type: 'thinking', thinking: [{ type: 'text', text: part }] }, ...(text ? [{ type: 'text', text }] : [])] : undefined;
+      const made = m.toolCalls?.map((tc, i) => ({
+        id: idOf(tc.id),
+        type: 'function',
+        function: { name: tc.name, arguments: tc.arguments },
+        ...calls[i],
+      })) ?? [];
+      wireMessages.push({
+        role: 'assistant',
+        ...fields,
+        content: inParts ?? (made.length > 0 ? text || null : text),
+        ...(made.length > 0 ? { tool_calls: made } : {}),
+      });
+      continue;
+    }
+    const content = m.role === 'user' && m.parts?.length ? [...(m.content ? [{ type: 'text', text: m.content }] : []), ...partsOf(m)] : m.content;
+    const before = wireMessages.at(-1);
+    // Some models take no two messages of the user in a row, as there are when something was written into a reply.
+    if (m.role === 'user' && before?.['role'] === 'user') before['content'] = joinedContent(before['content'], content);
+    else wireMessages.push({ role: m.role, content });
+  }
+  flushToolVision();
+  return wireMessages;
+}
+
+/** How much of a request was kept anew. OpenRouter, LiteLLM and Vercel each have a name of their own for it. */
+const cacheWritesIn = (usage: Record<string, unknown> | null): number | undefined => {
+  const details = asRecord(usage?.['prompt_tokens_details']);
+  return [details?.['cache_write_tokens'], details?.['cache_creation_tokens'], usage?.['cache_creation_input_tokens']]
+    .map(nonNegativeFiniteNumber).find((tokens) => tokens !== undefined);
+};
+
+/** What a service gives with a call beside its name and what it takes, such as the signature of Google's models. */
+const besideCall = (call: Record<string, unknown>): Record<string, unknown> | undefined => {
+  const extra = asRecord(call['extra_content']);
+  return extra ? { extra_content: extra } : undefined;
+};
 
 export async function callOpenAiCompatible(
   endpoint: NativeProviderEndpoint,
@@ -148,49 +223,16 @@ export async function callOpenAiCompatible(
   if (cacheOpts?.providerId === 'fireworks' && cacheOpts.sessionId) {
     headers['x-session-affinity'] = cacheOpts.sessionId;
   }
-  const partsOf = (m: WireMessage): Array<Record<string, unknown>> => (m.parts ?? []).map((part) => chatPart(part, cacheOpts?.providerId));
-  const wireMessages: Array<Record<string, unknown>> = [];
-  let pendingToolVisionParts: Array<Record<string, unknown>> = [];
-  const flushToolVision = (): void => {
-    if (pendingToolVisionParts.length > 0) {
-      wireMessages.push({ role: 'user', content: pendingToolVisionParts });
-      pendingToolVisionParts = [];
-    }
-  };
-  for (const m of messages) {
-    if (m.role === 'tool') {
-      wireMessages.push({ role: 'tool', tool_call_id: m.toolCallId ?? 'call', content: m.content });
-      if (m.parts?.length) {
-        pendingToolVisionParts.push({ type: 'text', text: `[Visual content from ${m.toolName ?? 'tool'}]` }, ...partsOf(m));
-      }
-      continue;
-    }
-    flushToolVision();
-    if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
-      wireMessages.push({
-        role: 'assistant',
-        content: m.content || null,
-        tool_calls: m.toolCalls.map((tc) => ({
-          id: tc.id,
-          type: 'function',
-          function: { name: tc.name, arguments: tc.arguments },
-        })),
-      });
-      continue;
-    }
-    const content = m.role === 'user' && m.parts?.length ? [...(m.content ? [{ type: 'text', text: m.content }] : []), ...partsOf(m)] : m.content;
-    const before = wireMessages.at(-1);
-    // Some models take no two messages of the user in a row, as there are when something was written into a reply.
-    if (m.role === 'user' && before?.['role'] === 'user') before['content'] = joinedContent(before['content'], content);
-    else wireMessages.push({ role: m.role, content });
-  }
-  flushToolVision();
-
   const strippedModel = stripProviderPrefix(model, cacheOpts?.customProviderIds);
+  const targetUrl = `${endpoint.baseUrl.replace(/\/$/, '')}/chat/completions`;
+  const asked = `${targetUrl} ${strippedModel}`;
+  const reasoning = new SentReasoning(asked, strippedModel, messages, {
+    baseUrl: endpoint.baseUrl, isWithoutThinking: cacheOpts?.isWithoutThinking, onThinkingRefused: cacheOpts?.onThinkingRefused,
+  });
   const systemText = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
   const bodyObj: Record<string, unknown> = {
     model: strippedModel,
-    messages: wireMessages,
+    messages: [],
     stream: true,
     stream_options: { include_usage: true },
     ...(tools.length > 0 ? { tools: openAiToolSchemas(tools) } : {}),
@@ -210,8 +252,6 @@ export async function callOpenAiCompatible(
 
   setCopilotHeaders(headers, messages);
 
-  const targetUrl = `${endpoint.baseUrl.replace(/\/$/, '')}/chat/completions`;
-  const asked = `${targetUrl} ${strippedModel}`;
   if (WITHOUT_STREAM_OPTIONS.has(asked)) delete bodyObj['stream_options'];
   const { wished } = cacheOpts ?? {};
   const limitField = (): string => (WITH_NEWER_LIMIT.has(asked) ? 'max_completion_tokens' : 'max_tokens');
@@ -246,6 +286,16 @@ export async function callOpenAiCompatible(
     else bodyObj['reasoning_effort'] = level.current;
   };
   putLevel();
+  const marks = new ChatCacheMarks(asked, strippedModel, bodyObj['tools'], { noCacheWrite: cacheOpts?.noCacheWrite, config: cacheOpts?.cacheConfig });
+  const putMessages = (): void => { bodyObj['messages'] = marks.on(chatMessages(messages, cacheOpts?.providerId, reasoning)); };
+  putMessages();
+  /** Whether a request that was refused without a reason can go out without one of the things that not every service takes. */
+  const isWithoutAddition = (): boolean => {
+    if (marks.leaveOut()) return true;
+    if (!reasoning.leaveOut()) return false;
+    marks.putBack();
+    return true;
+  };
   const allSecrets = collectEndpointSecrets(endpoint, secretValues);
   let deliveredAnyDelta = false;
   const emitDelta = (delta: string): void => {
@@ -259,6 +309,10 @@ export async function callOpenAiCompatible(
     }
   };
   const canRetryAttempt = (): boolean => !deliveredAnyDelta && (retryOpts.canRetry ? retryOpts.canRetry() : true);
+  const keptThought = (
+    thought: ReasoningReader, { block }: ThinkingInText, calls: ReadonlyArray<Record<string, unknown> | undefined>, finishReason: string | undefined,
+  ): readonly ThinkingBlockRecord[] =>
+    thought.kept({ baseUrl: endpoint.baseUrl, model: strippedModel, inText: block, calls, isCutOff: isTruncatedStopReason(finishReason) });
 
   return withRetry(
     () => countedWhenBrokenOff(async (usesNow): Promise<ParsedLlmResponse> => {
@@ -275,18 +329,29 @@ export async function callOpenAiCompatible(
           return contextTokens === undefined ? response : asOpenAiAnswer(response);
         } catch (err) {
           const { statusCode, body } = err instanceof ProviderHttpError ? err : { statusCode: 0, body: '' };
-          if ((statusCode !== 400 && statusCode !== 422) || cacheOpts?.isAskedElsewhere?.(err)) throw err;
+          if (!(err instanceof ProviderHttpError) || (statusCode !== 400 && statusCode !== 422) || cacheOpts?.isAskedElsewhere?.(err)) throw err;
           if (bodyObj['stream_options'] !== undefined && body.toLowerCase().includes('stream_options')) {
             if (endpoint.isConnection) WITHOUT_STREAM_OPTIONS.add(asked);
             delete bodyObj['stream_options'];
+          } else if (marks.isRefused(err) || reasoning.changeAfter(err)) {
+            putMessages();
           } else if (!isWithoutWish(err)) {
-            if (!level.isRefused(body)) throw err;
-            putLevel();
+            const isReasonSaid = err.errorCode === 'content_filter' || isContextSizeExceededError(err);
+            if (level.isRefused(body)) {
+              putLevel();
+            } else if (!isReasonSaid && isWithoutAddition()) {
+              putMessages();
+              return request().catch((second: unknown) => { throw second instanceof ProviderHttpError && second.statusCode < 500 ? err : second; });
+            } else {
+              throw err;
+            }
           }
           return request();
         }
       };
       const resp = await request();
+      marks.taken();
+      reasoning.taken();
       cacheOpts?.onTaken?.(level.taken());
       wished?.onTaken?.(wishedLongest && shorter(cacheOpts?.longestAnswer, wishedLongest));
 
@@ -319,18 +384,23 @@ export async function callOpenAiCompatible(
         const firstChoice = Array.isArray(json.choices) ? asRecord(json.choices[0]) : null;
         const msgRec = asRecord(firstChoice?.['message']);
         const finishReason = typeof firstChoice?.['finish_reason'] === 'string' ? firstChoice['finish_reason'] : undefined;
-        const reasoningText = (typeof msgRec?.['reasoning_content'] === 'string' && msgRec['reasoning_content'])
-          || (typeof msgRec?.['reasoning'] === 'string' && msgRec['reasoning'])
-          || undefined;
-        if (reasoningText) emitThinkingDelta(reasoningText);
+        const thought = new ReasoningReader();
+        emitThinkingDelta(thought.take(msgRec));
         // A model can also say no in words of its own, which come in another place.
-        const text = nonEmptyString(msgRec?.['content']) ?? nonEmptyString(msgRec?.['refusal']) ?? '';
-        if (text) emitDelta(text);
+        const content = answerIn(msgRec?.['content']).text || (nonEmptyString(msgRec?.['refusal']) ?? '');
+        const inText = new ThinkingInText();
+        const first = inText.take(content);
         const rawToolCalls = msgRec?.['tool_calls'];
+        const hasCalls = Array.isArray(rawToolCalls) && rawToolCalls.length > 0;
+        const rest = inText.rest({ isAll: !hasCalls && !isTruncatedStopReason(finishReason) });
+        emitThinkingDelta(first.thinking + rest.thinking);
+        const text = first.text + rest.text;
+        if (text) emitDelta(text);
         if (rawToolCalls !== undefined && rawToolCalls !== null && !Array.isArray(rawToolCalls)) {
           throw unreadableAnswer(providerName(endpoint), 'its tool calls are not a list');
         }
         const toolCalls: Array<{ id: string; name: string; args: Record<string, unknown>; malformedArgs?: boolean | undefined }> = [];
+        const besideCalls: Array<Record<string, unknown> | undefined> = [];
         for (const rawTc of Array.isArray(rawToolCalls) ? rawToolCalls : []) {
           const tcRec = asRecord(rawTc);
           if (!tcRec) continue;
@@ -360,26 +430,28 @@ export async function callOpenAiCompatible(
             args,
             ...(malformedArgs ? { malformedArgs: true } : {}),
           });
+          besideCalls.push(besideCall(tcRec));
         }
         const usageRec = asRecord(json.usage);
         const promptTokens = nonNegativeFiniteNumber(usageRec?.['prompt_tokens']) ?? 0;
         const outputTokens = nonNegativeFiniteNumber(usageRec?.['completion_tokens']) ?? 0;
         const promptDetailsRec = asRecord(usageRec?.['prompt_tokens_details']);
         const cacheReadTokens = nonNegativeFiniteNumber(promptDetailsRec?.['cached_tokens']) ?? 0;
-        const cacheWriteTokens = nonNegativeFiniteNumber(promptDetailsRec?.['cache_write_tokens']);
+        const cacheWriteTokens = cacheWritesIn(usageRec);
         const thinkingTokens = nonNegativeFiniteNumber(asRecord(usageRec?.['completion_tokens_details'])?.['reasoning_tokens']);
         const usage = usageRec
           ? {
               inputTokens: promptTokens,
               outputTokens,
               cacheReadTokens,
-              ...(cacheWriteTokens ? { cacheWriteTokens } : {}),
+              ...(cacheWriteTokens ? { cacheWriteTokens, cacheWriteLongTokens: marks.writtenForAnHour(cacheReadTokens, cacheWriteTokens) } : {}),
               ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
             }
           : undefined;
-        usesNow(() => ({ said: usage, uncounted: text.length }));
+        usesNow(() => ({ said: usage, uncounted: content.length }));
         return endOfAnswer(endpoint, messages, {
           text,
+          thinkingBlocks: keptThought(thought, inText, besideCalls, finishReason),
           toolCalls: deduplicateToolCallIds(toolCalls),
           ...(finishReason ? { finishReason } : {}),
           usage,
@@ -388,7 +460,15 @@ export async function callOpenAiCompatible(
 
       let text = '';
       const kept = new KeptInMemory(WHOLE_REPLY);
-      const pendingTools = new Map<number, { id: string; name: string; args: string; malformedArgs?: boolean | undefined }>();
+      const thought = new ReasoningReader();
+      const inText = new ThinkingInText();
+      const give = (said: SplitText): void => {
+        emitThinkingDelta(said.thinking);
+        if (!said.text) return;
+        text += said.text;
+        emitDelta(said.text);
+      };
+      const pendingTools = new Map<number, { id: string; name: string; args: string; malformedArgs?: boolean | undefined; beside?: Record<string, unknown> | undefined }>();
       const indexSlotMap = new Map<number, number>();
       let usage: ParsedLlmResponse['usage'];
       let lastPromptTokens = 0;
@@ -438,13 +518,15 @@ export async function callOpenAiCompatible(
           if (promptTokens !== undefined) lastPromptTokens = promptTokens;
           if (outputTokens !== undefined) lastOutputTokens = outputTokens;
           if (cacheReadTokens !== undefined) lastCacheReadTokens = cacheReadTokens;
-          lastCacheWriteTokens = nonNegativeFiniteNumber(promptDetailsRec?.['cache_write_tokens']) ?? lastCacheWriteTokens;
+          lastCacheWriteTokens = cacheWritesIn(chunkUsageRec) ?? lastCacheWriteTokens;
           lastThinkingTokens = nonNegativeFiniteNumber(asRecord(chunkUsageRec['completion_tokens_details'])?.['reasoning_tokens']) ?? lastThinkingTokens;
           usage = {
             inputTokens: lastPromptTokens,
             outputTokens: lastOutputTokens,
             cacheReadTokens: lastCacheReadTokens,
-            ...(lastCacheWriteTokens ? { cacheWriteTokens: lastCacheWriteTokens } : {}),
+            ...(lastCacheWriteTokens
+              ? { cacheWriteTokens: lastCacheWriteTokens, cacheWriteLongTokens: marks.writtenForAnHour(lastCacheReadTokens, lastCacheWriteTokens) }
+              : {}),
             ...(lastThinkingTokens !== undefined ? { thinkingTokens: lastThinkingTokens } : {}),
           };
         }
@@ -453,18 +535,15 @@ export async function callOpenAiCompatible(
           finishReason = firstChoice['finish_reason'];
         }
         const deltaRec = asRecord(firstChoice?.['delta']);
-        const deltaReasoning = (typeof deltaRec?.['reasoning_content'] === 'string' && deltaRec['reasoning_content'])
-          || (typeof deltaRec?.['reasoning'] === 'string' && deltaRec['reasoning'])
-          || undefined;
+        const deltaReasoning = thought.take(deltaRec);
         if (deltaReasoning) {
           kept.add(deltaReasoning.length);
           emitThinkingDelta(deltaReasoning);
         }
-        const deltaText = nonEmptyString(deltaRec?.['content']) ?? nonEmptyString(deltaRec?.['refusal']);
+        const deltaText = answerIn(deltaRec?.['content']).text || nonEmptyString(deltaRec?.['refusal']);
         if (deltaText) {
           kept.add(deltaText.length);
-          text += deltaText;
-          emitDelta(deltaText);
+          give(inText.take(deltaText));
         }
         const rawDeltaToolCalls = deltaRec?.['tool_calls'];
         if (Array.isArray(rawDeltaToolCalls)) {
@@ -496,6 +575,7 @@ export async function callOpenAiCompatible(
             );
             const entry = pendingTools.get(idx) ?? { id: tcId ?? '', name: '', args: '' };
             if (tcId && !entry.id) entry.id = tcId;
+            entry.beside = besideCall(tcRec) ?? entry.beside;
             if (tcName) {
               kept.add(tcName.length);
               if (!entry.name) {
@@ -516,11 +596,10 @@ export async function callOpenAiCompatible(
       if (!sawDone && finishReason === undefined && !await isWholeWithoutEnd(endpoint, { text, hasCalls: pendingTools.size > 0 })) {
         throw brokenOffAnswer(endpoint);
       }
+      give(inText.rest({ isAll: pendingTools.size === 0 && !isTruncatedStopReason(finishReason) }));
 
-      const toolCalls = [...pendingTools.entries()]
-        .sort(([a], [b]) => a - b)
-        .filter(([, tc]) => tc.name.length > 0)
-        .map(([, tc]) => {
+      const made = [...pendingTools.entries()].sort(([a], [b]) => a - b).filter(([, tc]) => tc.name.length > 0).map(([, tc]) => tc);
+      const toolCalls = made.map((tc) => {
         let args: Record<string, unknown> = {};
         let malformedArgs = Boolean(tc.malformedArgs);
         if (!malformedArgs) {
@@ -538,7 +617,13 @@ export async function callOpenAiCompatible(
       return endOfAnswer(
         endpoint,
         messages,
-        { text, toolCalls: deduplicateToolCallIds(toolCalls), usage, ...(finishReason ? { finishReason } : {}) },
+        {
+          text,
+          thinkingBlocks: keptThought(thought, inText, made.map(({ beside }) => beside), finishReason),
+          toolCalls: deduplicateToolCallIds(toolCalls),
+          usage,
+          ...(finishReason ? { finishReason } : {}),
+        },
         { secrets: allSecrets, canAskAgain: canRetryAttempt() },
       );
     }),

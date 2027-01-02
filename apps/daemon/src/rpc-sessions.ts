@@ -31,6 +31,7 @@ import {
   PermissionModeSchema,
   holdsEveryTerm,
   permissionModeToAutonomyLevel,
+  programKey,
   ReasoningEffortSchema,
   RefusedError,
   ReplyMarksSchema,
@@ -62,6 +63,7 @@ import {
   programCommand,
   SteerNotSentError,
   type DriverCommand,
+  type DriverTurnUsage,
 } from '@goodvibes/driver-core';
 import {
   applyContextEdits,
@@ -83,9 +85,7 @@ import { redactExportInSteps } from '@goodvibes/redaction';
 import { assertWithinWorkspace, doInSteps, resolveSafeServiceDestination, rest } from '@goodvibes/sandbox';
 import { toolTextForPeople } from '@goodvibes/tools-core';
 import {
-  inspectWorktreeSafety,
   resolveCheckpointFolders,
-  resolveGitRepoRoot,
   resolveSessionGitFolders,
   restoreHiddenCheckpoint,
   restoreMultiRepoCheckpointGroup,
@@ -133,6 +133,7 @@ import { checkpointAfter } from './driver-reopen.ts';
 import type { TurnFilesBack } from './execution-runtime.ts';
 import { findCleanedChats } from './redacted-chat-search.ts';
 import { goneChats } from './deleted-chat-lookup.ts';
+import { handoffTree } from './handoff-folders.ts';
 import { applyArrivedSecurity } from './handoff-security.ts';
 import { withMentionedFiles, type MentionedFilesOptions, type MessageToSend } from './file-mentions.ts';
 import { isEditInSummary, storedConversation, withFileTexts } from './model-conversation.ts';
@@ -150,6 +151,8 @@ import { roomForTexts } from './file-text-budget.ts';
 import { withoutHeld, withoutHeldTexts } from './text-delta-dedup.ts';
 import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 import { turnOutcome } from './turn-outcome.ts';
+import { bookUsage } from './usage-booking.ts';
+import { workLeftInWorktrees, type WorkLeft } from './work-left-in-worktrees.ts';
 import { copyWorkingCopies, removeWorkingCopies } from './working-copies.ts';
 
 /** Up to here nobody has to look for the model that would be chosen. */
@@ -909,11 +912,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         throw notAllowed(`A worktree with unmerged work can't be thrown away from here. ${whyNot(caller)}`);
       }
       const existingBeforeDelete = sink.getSession(p.sessionId);
-      if (p.forceDeleteWorktree === true && !existingBeforeDelete && !p.worktreePath) {
-        throw new Error(
-          `Cannot discard preserved worktree: session "${p.sessionId}" no longer exists and no worktreePath was provided`,
-        );
-      }
+      // A worktree can be left of a chat that is deleted already.
+      if (!existingBeforeDelete && !p.worktreePath) throw noSuchChat();
       const existingWorkspacesBeforeDelete = sink.listSessionWorkspaces(p.sessionId);
       const existingProject = existingBeforeDelete && sink.getProject(existingBeforeDelete.projectId);
       const preDeleteCwd = existingBeforeDelete?.worktreePath ?? existingProject?.path;
@@ -1125,9 +1125,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
 
   /** The outside program that answers the session and its commands; `undefined` for GoodVibes' own agent. */
   const outsideProgram = async (session: SessionRecord): Promise<{
+    readonly driverId: DriverId;
+    readonly acpAgentId: string | undefined;
     readonly program: string;
     readonly commands: readonly DriverCommand[] | undefined;
-    /** Only an ACP agent may be without a way to shorten its conversation. */
+    /** Only an ACP agent or Antigravity may be without a way to shorten its conversation, or not known to have one. */
     readonly canCompact: boolean;
   } | undefined> => {
     const cwd = resolveSessionCwd(session.id) ?? process.cwd();
@@ -1144,6 +1146,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       : undefined;
     const commands = idleDriverSessions.commandsOf(session.id, cwd, driver.id, acpAgentId);
     return {
+      driverId: driver.id,
+      acpAgentId,
       program: programAsking(driver.id),
       commands,
       canCompact: commands?.some(({ name }) => name === COMPACT_COMMAND.name) ?? (driver.id !== 'acp' && driver.id !== 'antigravity'),
@@ -1984,6 +1988,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
                         ? `${distillReq.systemPrompt}\n\nPrioritize preserving details relevant to the following compaction focus:\n${focusNote}`
                         : distillReq.systemPrompt,
                     });
+                    let used: DriverTurnUsage | undefined;
                     try {
                       const res = await tempSession.sendTurn(
                         distillReq.transcript,
@@ -1992,11 +1997,15 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
                           onToolCall: () => {},
                           onToolResult: () => {},
                           onApproval: async () => false,
+                          onUsage: (usage) => { used = usage; },
                         },
                         distillReq.signal ?? new AbortController().signal,
                       );
+                      used = res.usage ?? used;
                       return res.content;
                     } finally {
+                      // Also what a summary has used that was stopped or came to nothing.
+                      if (used) bookUsage(daemon, p.sessionId, 'native', used.model ?? effectiveModel, used);
                       await tempSession.stop().catch(() => {});
                     }
                   },
@@ -2056,9 +2065,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           throw new Error('GoodVibes is stopping.');
         }
         stop?.throwIfAborted();
-        await storeSummary(sink, dataDir, made, stored, stateBefore, { source: sourceMsgs, compacted }, stop);
+        const summaryId = await storeSummary(sink, dataDir, made, stored, stateBefore, { source: sourceMsgs, compacted }, stop);
         call?.goesThrough();
-        await evictCachedDriver(p.sessionId);
+        const gone = evictCachedDriver(p.sessionId);
+        // Opened again, the program's own conversation would be as long as before. The next one begins with the summary.
+        if (outside && summaryId) {
+          idleDriverSessions.conversations.shortenedWithout(p.sessionId, programKey(outside.driverId, outside.acpAgentId), summaryId);
+        }
+        await gone;
         if (live.hooksEngine) {
           await live.hooksEngine.dispatchAsync('post-compact', 'manual', {
             cwd,
@@ -2180,14 +2194,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         resolvedTargetMessageId = trimmedTargetId;
         const isSyntheticSystemId = /^sys_\d+$/i.test(trimmedTargetId);
         const matchesStoredSystem = storedMessages.some((m) => m.id === trimmedTargetId && !isInConversation(m));
-        const matchesLiveSystem = Boolean(
-          liveNative?.getHistoryMessageIds?.().some(
-            (m) => m.id === trimmedTargetId && m.role === 'system',
-          ),
-        );
-        if (isSyntheticSystemId || matchesStoredSystem || matchesLiveSystem) {
+        const live = liveNative?.getHistoryMessageIds?.().find((m) => m.id === trimmedTargetId);
+        if (isSyntheticSystemId || matchesStoredSystem || live?.role === 'system') {
           throw notAllowed('The instructions of GoodVibes itself can\'t be left out or changed.');
         }
+        if (!live && !storedMessages.some((m) => m.id === trimmedTargetId)) throw noSuchMessage();
       }
       const hydratedNonSystemMessages = storedMessages.filter(
         (m) =>
@@ -2327,45 +2338,30 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         return live.peerLinksStore.placeOf({ linkId: resolvedLinkId, signal });
       };
 
-      /** What there is in the worktree of the session that nothing else has, when it stayed here. */
-      const workLeftHere = async (): Promise<{ readonly dirtyFilesCount?: number; readonly unmergedCommitsCount?: number } | undefined> => {
-        const session = sink.getSession(p.sessionId);
-        if (!session?.worktreePath || !existsSync(session.worktreePath)) return undefined;
-        const c = { requireOsContainment: (): boolean => policy.requiresOsContainment() };
-        try {
-          const top = (await resolveGitRepoRoot(session.worktreePath, c)) ?? session.worktreePath;
-          const projectPath = sink.getProject(session.projectId)?.path;
-          const repoRoot = projectPath && ((await resolveGitRepoRoot(projectPath, c)) ?? projectPath);
-          const { safeToDelete, dirtyFilesCount, unmergedCommitsCount } = await inspectWorktreeSafety(repoRoot ?? top, top, session.branchName, c);
-          return safeToDelete ? undefined : { dirtyFilesCount, unmergedCommitsCount };
-        } catch {
-          return {};
-        }
-      };
-      const lockdownSourceSession = async (keepsWorktree: boolean): Promise<void> => {
-        if (p.markReadOnly === false || live.daemonStopped || sink.isClosed()) return;
-        const latestSession = sink.getSession(p.sessionId);
-        if (latestSession) {
-          if (latestSession.status === 'running' || latestSession.status === 'waiting_approval' || latestSession.activeTurnId) {
-            engine.cancelTurn(p.sessionId);
-          }
-          const afterCancel = sink.getSession(p.sessionId);
-          // The worktree of a closed session may be cleared away. One with work that is nowhere else is only locked.
-          if (afterCancel && afterCancel.status !== 'closed' && !keepsWorktree) {
+      /** The chat and its agents go on there, so they can only be read here. A worktree with work that is nowhere else stays. */
+      const close = async (sessions: readonly SessionRecord[]): Promise<void> => {
+        if (p.markReadOnly === false) return;
+        for (const { id, status, activeTurnId } of sessions) {
+          if (status === 'running' || status === 'waiting_approval' || activeTurnId) engine.cancelTurn(id);
+          const session = sink.getSession(id);
+          if (!session) continue;
+          if (session.status !== 'closed') {
             sink.commit([{
-              sessionId: p.sessionId,
-              event: { type: 'session.updated', session: { ...afterCancel, activeTurnId: null, status: 'closed', updatedAt: Date.now() } },
+              sessionId: id,
+              event: { type: 'session.updated', session: { ...session, activeTurnId: null, status: 'closed', updatedAt: Date.now() } },
             }]);
           }
-          daemon.narrowSessionCeiling(p.sessionId, undefined, { permissionMode: 'plan' });
+          daemon.narrowSessionCeiling(id, undefined, { permissionMode: 'plan' });
         }
-        daemon.execution?.mcpGateway.revokeBySession(p.sessionId);
-        await daemon.execution?.pythonPtc.teardownSession(p.sessionId, { why: 'moved' }).catch(() => {});
-        await evictCachedDriver(p.sessionId);
+        for (const { id } of sessions) {
+          daemon.execution?.mcpGateway.revokeBySession(id);
+          await daemon.execution?.pythonPtc.teardownSession(id, { why: 'moved' }).catch(() => {});
+          await evictCachedDriver(id);
+        }
       };
 
       const { url } = await find(call?.signal);
-      let leftHere: Awaited<ReturnType<typeof workLeftHere>>;
+      let left: WorkLeft[] = [];
       const { waits, moved } = moves.move({
         sessionId: p.sessionId,
         to: peerLabel ?? url.host,
@@ -2373,9 +2369,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         token: resolvedToken,
         targetProjectId: p.targetProjectId,
         includeGit: p.includeGit ?? p.includeDiff !== false,
-        afterwards: async ({ filesWent }) => {
-          leftHere = filesWent ? undefined : await workLeftHere();
-          await lockdownSourceSession(leftHere !== undefined);
+        afterwards: async ({ worktreesWent }) => {
+          if (live.daemonStopped || sink.isClosed()) return [];
+          const sessions = handoffTree(sink.listSessions(), p.sessionId);
+          await close(sessions);
+          left = await workLeftInWorktrees(daemon, sessions, worktreesWent);
+          return left.map(({ said }) => said);
         },
       }, call);
       if (waits) {
@@ -2383,14 +2382,15 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         moved.catch(() => {});
         return { ok: true, sourceSessionId: p.sessionId, handedOff: false, waiting: true };
       }
-      const { filesWent: _went, warnings, ...result } = await moved;
+      const { worktreesWent: _went, warnings, ...result } = await moved;
+      const own = left.find(({ sessionId }) => sessionId === p.sessionId);
       return {
         ok: true,
         sourceSessionId: p.sessionId,
         ...(resolvedLinkId ? { peerId: resolvedLinkId } : {}),
         handedOff: true,
         readOnly: p.markReadOnly !== false,
-        ...(leftHere ? { worktreePreserved: true, ...leftHere } : {}),
+        ...(own ? { worktreePreserved: true, dirtyFilesCount: own.dirtyFilesCount, unmergedCommitsCount: own.unmergedCommitsCount } : {}),
         ...result,
         ...(warnings.length > 0 ? { warnings } : {}),
       };

@@ -20,7 +20,7 @@ const OF_PROGRAMS: ReadonlySet<string> = new Set([
 ]);
 
 /** What a program has of them in a chat of the user's. Its own agents only have its own models, and are not seen in GoodVibes. */
-const FOR_AGENTS: ReadonlySet<string> = new Set(['delegate', 'delegate_wait', 'delegate_manage', 'agent_models', 'agent_models_change']);
+const FOR_AGENTS: ReadonlySet<string> = new Set(['delegate', 'delegate_wait', 'delegate_manage', 'delegate_bring', 'agent_models', 'agent_models_change']);
 
 type Tools = Pick<DaemonContext, 'agentModels' | 'mcpClients' | 'tools' | 'live'>;
 

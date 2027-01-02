@@ -1,8 +1,11 @@
+import { CLIENT_RELAY_PAIRING_PREFIX } from '@goodvibes/client-runtime';
 import { parseSafeDaemonUrl } from './desktop-bridge.ts';
 import { partIfThere } from './lazy-part.ts';
 
 export interface ParsedPairingPayload {
+  /** Empty for a relay code. */
   readonly code: string;
+  readonly relayCode?: string | undefined;
   readonly daemonUrl?: string | undefined;
   readonly crossOriginWarning?: boolean | undefined;
 }
@@ -76,6 +79,7 @@ export function parsePairingPayloadDetailed(raw: string): ParsedPairingPayloadRe
   if (!trimmed) {
     return { ok: false, reason: 'invalid', error: 'QR code is empty.' };
   }
+  if (trimmed.startsWith(CLIENT_RELAY_PAIRING_PREFIX)) return { ok: true, payload: { code: '', relayCode: trimmed } };
 
   if (BARE_CODE_RE.test(trimmed)) {
     return { ok: true, payload: { code: trimmed } };

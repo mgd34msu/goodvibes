@@ -6,12 +6,23 @@ import {
   HISTORY_AS_TEXT,
   parseAutonomyLevel,
   REASONING_CHOICES,
+  switchedTo,
   type AutonomyLevel,
   type DriverId,
 } from '@goodvibes/contracts';
 import type { WorkspaceModalKind } from '../../commands.ts';
 import { keepChoice, keepOrSay } from '../../restricted-connection.ts';
-import { AGENT_MODELS_ENTRY, AUTOMATIC_MODEL_ENTRY, modelNames, NEW_MODEL_ENTRY, newChatsBeginWith, setModelOfNewChats, setSessionModel } from '../../program-models.ts';
+import {
+  AGENT_MODELS_ENTRY,
+  AUTOMATIC_MODEL_ENTRY,
+  BACKUP_MODELS_ENTRY,
+  DIFFICULTY_MODELS_ENTRY,
+  modelNames,
+  NEW_MODEL_ENTRY,
+  newChatsBeginWith,
+  setModelOfNewChats,
+  setSessionModel,
+} from '../../program-models.ts';
 import {
   filterModuleModalEntries,
   filterSettingsEntries,
@@ -22,6 +33,7 @@ import {
   type SettingsModalEntry,
 } from '../modals.ts';
 import { openAgentModels } from '../agent-models-screen.ts';
+import { openBackupModels } from '../backup-models-screen.ts';
 import { openChatScreen } from '../chat-screen.ts';
 import { DECISION_MODEL_ENTRY, openDecisionModel } from '../decision-model-screen.ts';
 import { firstRow, isSearching, listRows, readMoreFound, searchMessages, showArchive, togglePlace, type ListRow } from '../session-list.ts';
@@ -98,6 +110,10 @@ export function activateSettingsEntry(
     openAgentModels(tui, actions, () => void readAgain(wm.selectedIndex));
     return;
   }
+  if (entry.id === BACKUP_MODELS_ENTRY || entry.id === DIFFICULTY_MODELS_ENTRY) {
+    openBackupModels(tui, actions, entry.id === BACKUP_MODELS_ENTRY ? 'backups' : 'difficulties', () => void readAgain(wm.selectedIndex));
+    return;
+  }
   if (entry.id === NEW_MODEL_ENTRY) {
     void actions.openWorkspaceModal('model', { isForNew: true }).catch((err) => {
       if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
@@ -141,7 +157,7 @@ export function activateSettingsEntry(
     wm.statusNotice = `${entry.label}: ${nextVal}`;
     const applyToggle = moduleBehind(entry.settingKey)
       ? setModuleSwitch(tui.client, entry.settingKey, nextBool)
-      : tui.client.call('settings.set', { key: entry.settingKey, value: nextBool });
+      : tui.client.call('settings.set', { key: entry.settingKey, value: switchedTo(entry, nextBool) });
     void applyToggle
       .then(() => {
         if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;

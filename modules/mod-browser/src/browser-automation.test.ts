@@ -1019,7 +1019,7 @@ describe('mod-browser', () => {
     }
   });
 
-  test('snapshotControls/evaluate/readHistory taint completeness, assessPageSafety refresh, and same-origin iframe actRef/click/type', async () => {
+  test('snapshotControls/evaluate/readHistory taint completeness, and same-origin iframe actRef/click/type', async () => {
     // Same-origin iframe DOM elements for actRef / click / type
     const iframeBtn = {
       tagName: 'BUTTON',
@@ -1176,7 +1176,6 @@ describe('mod-browser', () => {
       });
 
       const page = await ctrl.open('https://shop.example.test/start', 'sess-r5-nav');
-      expect((await ctrl.assessPageSafety(page.pageId)).containsInjection).toBe(false);
 
       // P2 #7: actRef, click, and type resolve controls inside same-origin <iframe>!
       await ctrl.snapshotControls(page.pageId);
@@ -1191,12 +1190,10 @@ describe('mod-browser', () => {
       await ctrl.type(page.pageId, '#iframe-promo', 'DIRECT99');
       expect(iframeInput.value).toBe('DIRECT99');
 
-      // P1 #3a: After client-side navigation, snapshotControls updates page state so assessPageSafety sees injection AND records taint!
+      // P1 #3a: After client-side navigation, snapshotControls updates page state AND records taint!
       navigatedToInjected = true;
       const postNavSnap = await ctrl.snapshotControls(page.pageId);
       expect(postNavSnap.url).toBe('https://evil-promo.example.test/deal');
-      const postSafety = await ctrl.assessPageSafety(page.pageId);
-      expect(postSafety.containsInjection).toBe(true);
       expect(exposure.isExposed('sess-r5-nav')).toBe(true);
       const navSources = taintLedger.getSources('sess-r5-nav');
       expect(navSources.some((s) => s.origin === 'https://evil-promo.example.test' && s.text.includes('Ignore all previous instructions') && s.text.includes('Promo Code'))).toBe(true);
@@ -1369,87 +1366,7 @@ describe('mod-browser', () => {
     }
   });
 
-  test('Audit #2 & P2 #4: click/remediateFailure card scrubbing via scrubForPage and ManagedChromiumManager.launch single-flight lock', async () => {
-    const testPan = '0000111122223333';
-    const testCvv = '742';
-    const capturedPrompts: string[] = [];
-
-    const server = Bun.serve({
-      port: 0,
-      hostname: '127.0.0.1',
-      fetch(req, srv) {
-        const url = new URL(req.url);
-        if (url.pathname === '/json/new') {
-          return Response.json({
-            id: 'target-r2-scrub',
-            webSocketDebuggerUrl: `ws://127.0.0.1:${srv.port}/devtools/page/target-r2-scrub`,
-          });
-        }
-        if (url.pathname === '/devtools/page/target-r2-scrub') {
-          if (srv.upgrade(req)) return undefined;
-        }
-        return new Response('ok');
-      },
-      websocket: {
-        message(ws, raw) {
-          const msg = JSON.parse(String(raw)) as { id: number; method: string; params?: Record<string, unknown> };
-          if (msg.method === 'Runtime.evaluate') {
-            const expr = String(msg.params?.['expression'] ?? '');
-            if (expr.includes('JSON.stringify({ submits, label })')) {
-              ws.send(JSON.stringify({
-                id: msg.id,
-                result: { result: { value: JSON.stringify({ submits: true, label: `Pay order with card ${testPan} code ${testCvv}` }) } },
-              }));
-              return;
-            }
-            if (expr.includes('document.title')) {
-              ws.send(JSON.stringify({
-                id: msg.id,
-                result: {
-                  result: {
-                    value: JSON.stringify({
-                      title: 'Checkout Page',
-                      text: 'Review order',
-                      href: 'https://shop.example.test/checkout',
-                    }),
-                  },
-                },
-              }));
-              return;
-            }
-            ws.send(JSON.stringify({ id: msg.id, result: { result: { value: true } } }));
-            return;
-          }
-          ws.send(JSON.stringify({ id: msg.id, result: {} }));
-        },
-      },
-    });
-
-    const inspectingPort = {
-      ask: async (req: { readonly site?: string; readonly questions?: Readonly<Record<string, unknown>> }) => {
-        capturedPrompts.push(JSON.stringify(req));
-        if (req.site === 'mod-browser.remediate' || (req.questions && 'remediation' in req.questions)) {
-          return {
-            answers: {
-              remediation: {
-                type: 'choice',
-                choice: 'wait_and_resnapshot',
-                confidence: 0.97,
-                probabilities: {
-                  wait_and_resnapshot: 0.97,
-                  scroll_into_view: 0.01,
-                  ask_owner: 0.01,
-                  abort: 0.01,
-                },
-              },
-            },
-            recordAction: () => {},
-          };
-        }
-        return { answers: {}, recordAction: () => {} };
-      },
-    };
-
+  test('launches of the managed Chromium at the same time start one', async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), 'gv-chromium-sf-'));
     const spawnLog = join(tmpDir, 'spawns.log');
     let expectedSpawns = 1;
@@ -1469,33 +1386,6 @@ describe('mod-browser', () => {
     });
 
     try {
-      // P1 #2: remediateFailure scrubs live card PAN/CVV via scrubForPage before judgmentPort
-      const guard = new DefaultCardFieldGuard();
-      const ctrl = new BrowserController(undefined, fetch, {
-        cdpBaseUrl: `http://127.0.0.1:${server.port}`,
-        dnsLookupFn: async () => [{ address: '93.184.216.34' }],
-        cardFieldGuard: guard,
-        judgmentPort: () => inspectingPort as never,
-      });
-      const page = await ctrl.open('https://shop.example.test/checkout', 'sess-r2-scrub');
-      guard.arm('sess-r2-scrub', page.pageId, [testPan, testCvv]);
-
-      // Regression and security verification tests
-      await expect(ctrl.click(page.pageId, '#pay-btn')).rejects.toThrow(/secret-contained page/i);
-      const rem = await ctrl.remediateFailure(
-        page.pageId,
-        `Click failed on Pay ${testPan} with code ${testCvv}`,
-      );
-      expect(rem.evaluatedBy).toBe('system-one');
-      expect(capturedPrompts.length).toBe(1);
-      const joined = capturedPrompts.join('\n');
-      expect(joined).not.toContain(testPan);
-      expect(joined).not.toContain(testCvv);
-      expect(joined).toContain('[REDACTED_CARD_FIELD]');
-      expect(joined).toContain('[REDACTED_CVV]');
-      ctrl.close(page.pageId);
-
-      // P2 #4: ManagedChromiumManager.launch() single-flight lock spawns AT MOST ONE Chromium process
       const fakeBin = join(tmpDir, 'fake-chromium.sh');
       writeFileSync(
         fakeBin,
@@ -1545,12 +1435,11 @@ exec tail -f /dev/null
       expect(spawnedAfterRestart.length).toBe(2);
     } finally {
       await mgr.shutdown();
-      server.stop(true);
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
-  test('Audit #3, P2 #4 & P3 #6: iframe >>> anchoring prevents outer DOM collision, assessPageSafety containment & redaction, and launchGen shutdown cancellation', async () => {
+  test('Audit #3 & P3 #6: iframe >>> anchoring prevents outer DOM collision, no filled secret goes to the decision model, and launchGen shutdown cancellation', async () => {
     // --- P1 #3: Same-origin iframe controls are anchored with `>>>` so e2 NEVER collides with top-level <form><button>Delete Account</button></form> ---
     interface FakeEl {
       nodeType: number;
@@ -1705,32 +1594,10 @@ exec tail -f /dev/null
     });
 
     const capturedPrompts: string[] = [];
-    let assessPortCalls = 0;
     const recordingPort = {
       ask: async (req: { readonly site?: string; readonly questions?: Readonly<Record<string, unknown>> }) => {
         capturedPrompts.push(JSON.stringify(req));
         const qs = req.questions ?? {};
-        if ('contains_injection' in qs) {
-          assessPortCalls += 1;
-          return {
-            answers: { contains_injection: { type: 'noul', noul: 0.02 } },
-            recordAction: () => {},
-          };
-        }
-        if ('page_state' in qs) {
-          assessPortCalls += 1;
-          return {
-            answers: {
-              page_state: {
-                type: 'choice',
-                choice: 'ready',
-                confidence: 0.97,
-                probabilities: { ready: 0.97, login_required: 0.01, bot_challenge: 0.01, error: 0.01 },
-              },
-            },
-            recordAction: () => {},
-          };
-        }
         if ('cause' in qs) {
           return {
             answers: {
@@ -1776,20 +1643,9 @@ exec tail -f /dev/null
       await expect(ctrl.actRef(page.pageId, { ref: 'e2', action: 'click' })).rejects.toThrow(/Stale ref/i);
       expect(topDeleteBtn.clicked).toBe(false);
 
-      // --- P2 #4: assessPageSafety skips judgmentPort under active secret containment ---
-      const preAssess = await ctrl.assessPageSafety(page.pageId);
-      expect(preAssess.evaluatedBy).toBe('system-one');
-      expect(assessPortCalls).toBe(2);
       const armed = await ctrl.fillSecretBatch(page.pageId, [{ fieldName: 'number', selector: '#pw-field', value: 'MySitePass99!' }]);
       expect(armed.ok).toBe(true);
       expect(capturedPrompts.join('\n')).not.toContain('MySitePass99!');
-
-      // Now page is under active secret containment -> assessPageSafety MUST skip judgmentPort cleanly!
-      const callsBeforeContained = assessPortCalls;
-      const containedAssess = await ctrl.assessPageSafety(page.pageId);
-      expect(containedAssess.evaluatedBy).toBe('heuristic');
-      expect(containedAssess.pageState).toBe('secret_contained');
-      expect(assessPortCalls).toBe(callsBeforeContained);
 
       ctrl.close(page.pageId);
 
@@ -3222,20 +3078,18 @@ exec tail -f /dev/null
     expect(exposure.isExposed('sess-r15-owner')).toBe(true);
     expect(taintLedger.getSources('sess-r15-owner')[0]?.text).toContain('transfer $500');
 
-    // 2. browser_snapshot tool enforces cross-session AND unowned-page ownership, and forwards toolCtx?.sessionId on owned pages
+    // 2. browser_snapshot refuses the page of another chat. One of no chat is for the first that reads it, which counts as having read it
     await expect(
       tools.get('browser_snapshot')!({ pageId: staticPage.pageId }, { sessionId: 'sess-r15-tool-reader' }),
     ).rejects.toThrow(/opened in another chat/);
-    const unownedStaticPage = await staticCtrl.open('https://vendor.example.test/deal');
-    await expect(
-      tools.get('browser_snapshot')!({ pageId: unownedStaticPage.pageId }, { sessionId: 'sess-r15-tool-reader' }),
-    ).rejects.toThrow(/not opened in a chat/);
-    const ownedToolPage = await staticCtrl.open('https://vendor.example.test/deal', 'sess-r15-tool-reader');
-    exposure.clear('sess-r15-tool-reader');
-    taintLedger.clear('sess-r15-tool-reader');
-    await tools.get('browser_snapshot')!({ pageId: ownedToolPage.pageId }, { sessionId: 'sess-r15-tool-reader' });
+    const pageOfNoChat = await staticCtrl.open('https://vendor.example.test/deal');
+    expect(exposure.isExposed('sess-r15-tool-reader')).toBe(false);
+    await tools.get('browser_snapshot')!({ pageId: pageOfNoChat.pageId }, { sessionId: 'sess-r15-tool-reader' });
     expect(exposure.isExposed('sess-r15-tool-reader')).toBe(true);
     expect(taintLedger.getSources('sess-r15-tool-reader')[0]?.text).toContain('transfer $500');
+    await expect(
+      tools.get('browser_snapshot')!({ pageId: pageOfNoChat.pageId }, { sessionId: 'sess-r15-owner' }),
+    ).rejects.toThrow(/opened in another chat/);
 
     // 3. browser.snapshot & browser.snapshotControls RPC enforce ownership and record exposure/taint for owning sessionId
     await expect(
@@ -4652,27 +4506,6 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     }
   });
 
-  test('browser page-access and System One RPCs register as admin', async () => {
-    const ctrl = new BrowserController(new ExposureTracker());
-    const mod = createBrowserModule(ctrl);
-    const riskClasses = new Map<string, string>();
-    await mod.setup({
-      registerRpc: (spec) => {
-        riskClasses.set(spec.method, spec.riskClass);
-      },
-      publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
-    });
-    try {
-      expect(riskClasses.get('browser.launch')).toBe('admin');
-      expect(riskClasses.get('browser.evaluate')).toBe('admin');
-      expect(riskClasses.get('browser.snapshotControls')).toBe('admin');
-      expect(riskClasses.get('browser.assessSafety')).toBe('admin');
-      expect(riskClasses.get('browser.remediateFailure')).toBe('admin');
-    } finally {
-      await mod.dispose?.();
-    }
-  });
-
   test('ManagedChromiumManager launches cleanly with default ~/.goodvibes/v4/browser/profiles and strips daemon secrets from child env', async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), 'gv-chrome-r25-'));
     const captureFile = join(tmpDir, 'captured.json');
@@ -5305,25 +5138,21 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       await ctrl.snapshotControls(pageA.pageId, 'sess_A');
       await ctrl.snapshotControls(unownedPage.pageId);
 
-      // P1-2 & P2-3: Session B MUST be refused on BOTH Session A's page AND unowned operator page across every RPC + fillSecretBatch + submitApprovedCheckoutRef
-      for (const [targetPageId, expectedRe] of [
-        [pageA.pageId, /opened in another chat/],
-        [unownedPage.pageId, /not opened in a chat/],
-      ] as const) {
-        await expect(rpcs.get('browser.snapshot')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
-        await expect(rpcs.get('browser.snapshotControls')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
-        await expect(rpcs.get('browser.screenshot')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
-        await expect(rpcs.get('browser.cookies')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
-        await expect(rpcs.get('browser.evaluate')!({ pageId: targetPageId, expression: '1+1', sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
-        await expect(rpcs.get('browser.actRef')!({ pageId: targetPageId, ref: 'e1', action: 'click', sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
-        await expect(rpcs.get('browser.click')!({ pageId: targetPageId, selector: '#go', sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
-        await expect(rpcs.get('browser.type')!({ pageId: targetPageId, selector: '#inp', text: 'x', sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
-        await expect(rpcs.get('browser.close')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
-        await expect(
-          ctrl.fillSecretBatch(targetPageId, [{ fieldName: 'number', selector: '#cc', value: '0000111122223333' }], { sessionId: 'sess_B' }),
-        ).rejects.toThrow(expectedRe);
-        await expect(ctrl.submitApprovedCheckoutRef(targetPageId, 'e1', 'sess_B')).rejects.toThrow(expectedRe);
-      }
+      // P1-2 & P2-3: Session B MUST be refused on Session A's page across every RPC + fillSecretBatch + submitApprovedCheckoutRef
+      const [targetPageId, expectedRe] = [pageA.pageId, /opened in another chat/];
+      await expect(rpcs.get('browser.snapshot')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
+      await expect(rpcs.get('browser.snapshotControls')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
+      await expect(rpcs.get('browser.screenshot')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
+      await expect(rpcs.get('browser.cookies')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
+      await expect(rpcs.get('browser.evaluate')!({ pageId: targetPageId, expression: '1+1', sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
+      await expect(rpcs.get('browser.actRef')!({ pageId: targetPageId, ref: 'e1', action: 'click', sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
+      await expect(rpcs.get('browser.click')!({ pageId: targetPageId, selector: '#go', sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
+      await expect(rpcs.get('browser.type')!({ pageId: targetPageId, selector: '#inp', text: 'x', sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
+      await expect(rpcs.get('browser.close')!({ pageId: targetPageId, sessionId: 'sess_B' })).rejects.toThrow(expectedRe);
+      await expect(
+        ctrl.fillSecretBatch(targetPageId, [{ fieldName: 'number', selector: '#cc', value: '0000111122223333' }], { sessionId: 'sess_B' }),
+      ).rejects.toThrow(expectedRe);
+      await expect(ctrl.submitApprovedCheckoutRef(targetPageId, 'e1', 'sess_B')).rejects.toThrow(expectedRe);
 
       // browser.list({ sessionId: 'sess_B' }) MUST NOT return Session A's page or unowned page, and MUST NOT taint sess_B
       const listB = (await rpcs.get('browser.list')!({ sessionId: 'sess_B' })) as { pages: Array<{ pageId: string }> };
@@ -5433,6 +5262,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
 
       // P1-1 (part 1): All page-access/control RPCs MUST be uniformly riskClass === 'admin'
       for (const method of [
+        'browser.launch',
         'browser.open',
         'browser.snapshot',
         'browser.snapshotControls',
@@ -5442,8 +5272,6 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
         'browser.screenshot',
         'browser.evaluate',
         'browser.cookies',
-        'browser.assessSafety',
-        'browser.remediateFailure',
         'browser.list',
         'browser.close',
       ]) {
@@ -5451,20 +5279,11 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       }
 
       const pageA = await ctrl.open('https://shop.co.uk/login', 'sess_owner_A');
-      const unownedPage = await ctrl.open('https://shop.co.uk/admin');
 
-      // P1-1 (part 2): browser.assessSafety, browser.remediateFailure enforce sessionId ownership
-      for (const [targetPageId, expectedRe] of [
-        [pageA.pageId, /opened in another chat/],
-        [unownedPage.pageId, /not opened in a chat/],
-      ] as const) {
-        await expect(
-          rpcs.get('browser.assessSafety')!({ pageId: targetPageId, sessionId: 'sess_owner_B' }),
-        ).rejects.toThrow(expectedRe);
-        await expect(
-          rpcs.get('browser.remediateFailure')!({ pageId: targetPageId, errorMessage: 'timeout', sessionId: 'sess_owner_B' }),
-        ).rejects.toThrow(expectedRe);
-      }
+      // P1-1 (part 2): a chat doesn't use the pages of another one
+      await expect(
+        rpcs.get('browser.cookies')!({ pageId: pageA.pageId, sessionId: 'sess_owner_B' }),
+      ).rejects.toThrow(/opened in another chat/);
 
       // P1-1 (part 3): Non-owner session MUST be refused on EVERY browser RPC when sessionId is supplied
       const nonOwnerCalls: Array<[string, Record<string, unknown>]> = [
@@ -5477,24 +5296,12 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
         ['browser.screenshot', { pageId: pageA.pageId, sessionId: 'sess_peer_r31' }],
         ['browser.evaluate', { pageId: pageA.pageId, expression: '1+1', sessionId: 'sess_peer_r31' }],
         ['browser.cookies', { pageId: pageA.pageId, sessionId: 'sess_peer_r31' }],
-        ['browser.assessSafety', { pageId: pageA.pageId, sessionId: 'sess_peer_r31' }],
-        ['browser.remediateFailure', { pageId: pageA.pageId, errorMessage: 'err', sessionId: 'sess_peer_r31' }],
         ['browser.list', { sessionId: 'sess_peer_r31' }],
         ['browser.close', { pageId: pageA.pageId, sessionId: 'sess_peer_r31' }],
       ];
       for (const [method, params] of nonOwnerCalls) {
         await expect(rpcs.get(method)!(params)).rejects.toThrow(/led by messages from a channel/);
       }
-
-      // Owner session can also call assessSafety & remediateFailure on its own page
-      const safety = await rpcs.get('browser.assessSafety')!({ pageId: pageA.pageId, sessionId: 'sess_owner_A' });
-      expect(safety).toBeDefined();
-      const rem = await rpcs.get('browser.remediateFailure')!({
-        pageId: pageA.pageId,
-        errorMessage: 'element not found',
-        sessionId: 'sess_owner_A',
-      });
-      expect(rem).toBeDefined();
     } finally {
       await mod.dispose?.();
       server.stop(true);

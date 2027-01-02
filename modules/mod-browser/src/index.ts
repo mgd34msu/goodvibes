@@ -7,7 +7,6 @@ export * from './snapshot.ts';
 export {
   assertSafeBrowserUrl,
   evaluateCdpInterceptedRequest,
-  type BrowserFailureRemediationResult,
   type BrowserFetchLike,
   type BrowserPageSession,
   type BrowserRefActionInput,

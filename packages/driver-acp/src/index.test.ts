@@ -515,14 +515,13 @@ describe('driver-acp', () => {
     await session.stop();
   });
 
-  test('createAcpStdioHost throwing writeLine cleans up pendingClientResponses, timer, and AbortSignal listener immediately', async () => {
+  test('createAcpStdioHost throwing writeLine cleans up pendingClientResponses and AbortSignal listener immediately', async () => {
     const host = createAcpStdioHost(
       {
         async createSession() { return 'sess-throw'; },
         async runPrompt() { return { outcome: 'completed' }; },
       },
       {
-        permissionTimeoutMs: 60_000,
         writeLine() {
           throw new Error('EPIPE-host-write');
         },
@@ -547,10 +546,9 @@ describe('driver-acp', () => {
       sessionId: 'sess-throw',
       toolCallId: 'tc-throw-1',
       title: 'Run shell',
-      timeoutMs: 60_000,
       signal: ac.signal,
     });
-    expect(decision).toEqual({ approved: false, scope: 'once' });
+    expect(decision).toBeUndefined();
     expect(addedListeners).toBe(1);
     expect(removedListeners).toBe(1);
 

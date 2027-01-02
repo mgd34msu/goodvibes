@@ -483,7 +483,7 @@ describe('component parity & defect regression proofs', () => {
     expect(failureHtml).toContain('Sign In or Enter a Key');
 
     expect(renderToStaticMarkup(<PairingQrScanner open={false} onDetected={noop} onClose={noop} />)).toBe('');
-    expect(renderToStaticMarkup(<PairingQrScanner open={true} onDetected={noop} onClose={noop} />)).toContain('Scan the Pairing Code');
+    expect(renderToStaticMarkup(<PairingQrScanner open={true} onDetected={noop} onClose={noop} />)).toContain('Scan the Code');
 
     const authGateHtml = renderToStaticMarkup(
       <ConnectionGate

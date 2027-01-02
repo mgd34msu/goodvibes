@@ -82,6 +82,8 @@ import {
   loadPrograms,
   AGENT_MODELS_ENTRY,
   AUTOMATIC_MODEL_ENTRY,
+  BACKUP_MODELS_ENTRY,
+  DIFFICULTY_MODELS_ENTRY,
   NEW_MODEL_ENTRY,
   newChatsBeginWith,
   OPTIONS_ITEM,
@@ -98,6 +100,7 @@ import {
   SIGN_IN_ITEM,
 } from '../program-models.ts';
 import { agentModelName, readAgentModels } from '@goodvibes/client-runtime/agent-list';
+import { readBackupModels } from '@goodvibes/client-runtime/backup-models';
 import { Closing } from '../shutdown-sequence.ts';
 import { COPIED_HOME_ABOUT, COPIED_HOME_ENTRY } from '../cloned-install.ts';
 import { withMentionedFiles } from '../file-mentions.ts';
@@ -113,6 +116,7 @@ import { approvalDetailLines, approvalKeysText, changeRowInColour } from './appr
 import {
   draftOfSent, FILES_NOT_KEPT, foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft,
 } from './composer.ts';
+import { backupModelEntries } from './backup-models-screen.ts';
 import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
 import { doByItself } from './screen-auto-refresh.ts';
 import { refreshChannels } from './channel-screen.ts';
@@ -283,6 +287,7 @@ import { openRoomScreen } from './room-screen.ts';
 import { openSavedLinksScreen } from './saved-links-screen.ts';
 import { openKeysScreen } from './keys-screen.ts';
 import { openSpeechScreen } from './speech-screen.ts';
+import { openCloudflareScreen } from './cloudflare-screen.ts';
 import { openTailscaleScreen } from './tailscale-screen.ts';
 import { askAgainForAgents, loadWantedOutputs } from './tool-outputs.ts';
 import { followUsageMachines, openUsageScreen, refreshUsage } from './usage-screen.ts';
@@ -1238,6 +1243,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'chat-handover') { openHandoverScreen(tui, actions); return; }
     if (kind === 'rooms') { openRoomScreen(tui, actions); return; }
     if (kind === 'tailscale') { openTailscaleScreen(tui, actions); return; }
+    if (kind === 'cloudflare') { openCloudflareScreen(tui, actions); return; }
     if (kind === 'measurements') { openMeasurementScreen(tui, actions); return; }
     if (kind === 'diagnostics') { openDiagnosticsScreen(tui, actions); return; }
     if (kind === 'outbox') { openOutboxScreen(tui, actions); return; }
@@ -1255,6 +1261,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       /** Otherwise only rows are shown that need none of this. */
       const isEverythingHere = rights === undefined;
       const stored = (key: string): ReturnType<typeof read> => (isEverythingHere ? read(key) : Promise.resolve(undefined));
+      const readingBackups = isEverythingHere ? readBackupModels((method, params) => tui.client.call(method, params)) : undefined;
       const newChatsDriver = isEverythingHere ? programOfNewChats(tui.client) : undefined;
       const [
         compactRes,
@@ -1276,6 +1283,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         agentModels,
         newModelRes,
         contextSize,
+        backupModels,
       ] = await Promise.all([
         stored('context.autoCompactThreshold'),
         stored('agent.maxToolRounds'),
@@ -1296,6 +1304,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           description: option.description,
           kind: 'toggle',
           settingKey: option.key,
+          values: option.values,
           value: isSwitchOn(option, (await stored(option.key))?.value) ? 'on' : 'off',
         }))),
         stored(HISTORY_AS_TEXT.key),
@@ -1304,6 +1313,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         isEverythingHere ? ask(AGENT_MODELS_ENTRY, readAgentModels((method, params) => tui.client.call(method, params))) : undefined,
         newChatsDriver === undefined ? undefined : ask(NEW_MODEL_ENTRY, tui.client.call<{ value?: unknown }>('settings.get', { key: modelSettingKey(newChatsDriver) })),
         isEverythingHere && cur.driverId === 'native' && cur.model ? loadContextSize((method, params) => tui.client.call(method, params), cur.model).catch(() => undefined) : undefined,
+        readingBackups && ask(BACKUP_MODELS_ENTRY, readingBackups),
+        readingBackups && ask(DIFFICULTY_MODELS_ENTRY, readingBackups),
       ]);
       if (isStaleOpen()) return;
       const signInProvider = signInProviderIn(signInRes);
@@ -1406,7 +1417,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           description: 'Agents can have other models than the chat that starts them. The chat chooses among these.',
           kind: 'action' as const,
           value: agentModels === undefined ? '' : agentModels.length === 0 ? 'like new chats' : agentModels.map(agentModelName).join(', '),
-        }] : []),
+        }, ...backupModelEntries(backupModels)] : []),
         {
           id: LEVEL_ROW,
           category: 'Models',
@@ -2633,6 +2644,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:cluster', label: 'Your Machines (/cluster)', category: 'Screen', detail: 'A group of your machines that work together: let one in, connect it, take it out' },
       { id: '__modal:remote', label: 'Remote Access', category: 'Screen', detail: 'Use this computer from a phone or another one: pair it, go through a relay, see passkeys and access keys' },
       { id: '__modal:tailscale', label: 'Tailscale', category: 'Screen', detail: 'Open GoodVibes to the devices of your Tailscale network, see what is open to them, and close it' },
+      { id: '__modal:cloudflare', label: 'Cloudflare', category: 'Screen', detail: 'Reach GoodVibes under a name of your own domain: set it up, open and close the tunnel, and switch it off' },
       { id: '__modal:linked', label: 'Linked Computers', category: 'Screen', detail: 'Other computers with GoodVibes that chats can move to: link one, enter its token, end a link' },
       { id: '__modal:measurements', label: 'Measurements', category: 'Screen', detail: 'Send how long replies and tools took to a program of yours, or save it as a file' },
       { id: '__modal:diagnostics', label: 'Diagnostics', category: 'Screen', detail: 'How GoodVibes does: its version, its database, modules that did not start, and unexpected errors' },
@@ -2683,6 +2695,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:remote') { await openWorkspaceModal('remote'); return; }
     if (picked.id === '__modal:linked') { await openWorkspaceModal('linked'); return; }
     if (picked.id === '__modal:tailscale') { await openWorkspaceModal('tailscale'); return; }
+    if (picked.id === '__modal:cloudflare') { await openWorkspaceModal('cloudflare'); return; }
     if (picked.id === '__modal:measurements') { await openWorkspaceModal('measurements'); return; }
     if (picked.id === '__modal:diagnostics') { await openWorkspaceModal('diagnostics'); return; }
     if (picked.id === '__modal:outbox') { await openWorkspaceModal('outbox'); return; }

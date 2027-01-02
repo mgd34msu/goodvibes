@@ -145,13 +145,19 @@ export class ModelChoices {
     if (!session || session.status === 'closed' || session.model !== model) return undefined;
     const program = this.programOf(session);
     const known = this.optionsFor(program, model);
-    const gone = refused.filter(({ id, value }) => chosenValue(valuesOf(session, known), id) === value);
+    const { reasoningEffort, ...others } = this.engine.getSessionOverrides(sessionId) ?? {};
+    /** `goodvibes run --effort` puts the level over the one the chat has. */
+    const isLevelOnTop = ({ id, value }: OptionValue): boolean => id === THINKING_OPTION && value === reasoningEffort;
+    const ofChat = refused.filter(({ id, value }) => chosenValue(valuesOf(session, known), id) === value);
+    const gone = refused.filter((value) => ofChat.includes(value) || isLevelOnTop(value));
     if (gone.length === 0) return undefined;
-    const isLeft = ({ id }: OptionValue): boolean => !gone.some((value) => value.id === id);
-    this.engine.updateSession(sessionId, { options: (session.options ?? []).filter(isLeft) });
-    const remembered = this.remembered(program);
-    this.store(program, remembered.map((entry) =>
-      entry.model === bareModel(model) ? { ...entry, options: entry.options.filter(isLeft) } : entry));
+    if (gone.some(isLevelOnTop)) this.engine.setSessionOverrides(sessionId, Object.keys(others).length > 0 ? others : undefined);
+    if (ofChat.length > 0) {
+      const isLeft = ({ id }: OptionValue): boolean => !ofChat.some((value) => value.id === id);
+      this.engine.updateSession(sessionId, { options: (session.options ?? []).filter(isLeft) });
+      this.store(program, this.remembered(program).map((entry) =>
+        entry.model === bareModel(model) ? { ...entry, options: entry.options.filter(isLeft) } : entry));
+    }
     const list = this.listOf(program);
     return droppedLine(this.nameOf(program, model), gone.map((value) => valueInWords(namedOption(list, model, value.id), value)), why);
   }

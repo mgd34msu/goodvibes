@@ -14,7 +14,7 @@ export const FIND_TOOLS = 'find_tools';
 
 const AT_ONCE: ReadonlySet<string> = new Set([
   FIND_TOOLS, 'read', 'write', 'edit', 'multi_edit', 'glob', 'grep', 'exec', 'bg_exec', 'todo', 'fetch', 'web_search',
-  'delegate', 'delegate_wait', 'delegate_manage',
+  'delegate', 'delegate_wait', 'delegate_manage', 'delegate_bring',
 ]);
 
 /** Fewer others are not worth a step of their own. */

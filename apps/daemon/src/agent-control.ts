@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { callIn, firstChars, lastChars, noSuchChat, type SessionRecord } from '@goodvibes/contracts';
 import type { DelegateManageRequest } from '@goodvibes/tools-core';
+import { bringIn, toldOfBroughtIn } from './agent-copies.ts';
 import { lastReplyText } from './resume-message-text.ts';
 import { howItEnded } from './assistant-work.ts';
 import { withKeyedLock } from './auth-principals.ts';
@@ -314,7 +315,7 @@ export function wordsFor(message: string | undefined): string {
 export const noSuchAgent = (id: string | undefined, all: string): Error => new Error(`You have started no agent "${id ?? ''}". These are yours:\n${all}`);
 
 /** `messageId` is that of what the agent is told, so that it gets it once. */
-export async function manageAgents(daemon: Daemon, { parentSessionId, action, childSessionId, message }: DelegateManageRequest, messageId: string = randomUUID()): Promise<string> {
+export async function manageAgents(daemon: Daemon, { parentSessionId, action, childSessionId, message, conflicts }: DelegateManageRequest, messageId: string = randomUUID()): Promise<string> {
   const all = (): string => listOfAgents(daemon, parentSessionId, agentsInHand(daemon, parentSessionId));
   if (action === 'list') return all();
   const agent = childSessionId === undefined ? undefined : agentInHand(daemon, parentSessionId, childSessionId);
@@ -333,5 +334,7 @@ export async function manageAgents(daemon: Daemon, { parentSessionId, action, ch
       return tell(daemon, parentSessionId, agent, wordsFor(message), messageId);
     case 'stop':
       return isAtWork(daemon, agent) ? stop(daemon, agent) : stopWaiting(daemon, agent);
+    case 'bring':
+      return toldOfBroughtIn(await bringIn(daemon, agent.id, conflicts));
   }
 }

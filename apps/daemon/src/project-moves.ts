@@ -11,6 +11,10 @@ type Daemon = Pick<DaemonContext, 'sink' | 'engine' | 'sessionMutationLocks' | '
 const isWorking = ({ status, activeTurnId }: SessionRecord): boolean =>
   (status !== 'idle' && status !== 'closed') || Boolean(activeTurnId);
 
+const sayNotMoved = (err: unknown): void => {
+  console.error(`A chat could not be moved to another project: ${err instanceof Error ? err.message : String(err)}`);
+};
+
 export class ProjectMoves {
   private readonly waiting: Map<string, string>;
 
@@ -18,8 +22,19 @@ export class ProjectMoves {
     const { sink } = daemon;
     this.waiting = new Map(Object.entries(sink.getSetting<Record<string, string>>(PROJECT_MOVES_SETTING, {})));
     sink.subscribe(({ event }) => {
-      if (event.type === 'session.updated' && !isWorking(event.session)) this.goOn(event.session.id);
-      else if (event.type === 'session.deleted') this.wait(event.sessionId, undefined);
+      switch (event.type) {
+        case 'session.updated':
+          if (!isWorking(event.session)) this.goOn(event.session.id);
+          break;
+        case 'turn.completed':
+        case 'turn.cancelled':
+        case 'turn.failed':
+          this.goOnBeforeNext(event.sessionId);
+          break;
+        case 'session.deleted':
+          this.wait(event.sessionId, undefined);
+          break;
+      }
     });
     for (const id of this.waiting.keys()) this.goOn(id);
   }
@@ -63,16 +78,30 @@ export class ProjectMoves {
   /** Moves a chat that waits for it, unless it is at work again by then. */
   private goOn(sessionId: string): void {
     if (!this.waiting.has(sessionId)) return;
-    const { sink, sessionMutationLocks } = this.daemon;
-    void withKeyedLock(sessionMutationLocks, sessionId, async () => {
-      const projectId = this.waiting.get(sessionId);
-      if (projectId === undefined || sink.isClosed()) return;
-      const session = sink.getSession(sessionId);
-      if (!session || session.projectId === projectId || !sink.listProjects().some(({ id }) => id === projectId)) this.wait(sessionId, undefined);
-      else if (!isWorking(session)) await this.put(session, projectId);
-    }).catch((err: unknown) => {
-      console.error(`A chat could not be moved to another project: ${err instanceof Error ? err.message : String(err)}`);
+    void withKeyedLock(this.daemon.sessionMutationLocks, sessionId, () => this.putWaiting(sessionId)).catch(sayNotMoved);
+  }
+
+  /** The same right when a reply has ended: the next message waits for it, and so finds the chat in its new folder. */
+  private goOnBeforeNext(sessionId: string): void {
+    if (!this.waiting.has(sessionId)) return;
+    const { engine } = this.daemon;
+    engine.whenTurnsMayBegin(sessionId, () => {
+      void engine.whileNoTurnBegins(sessionId, async () => {
+        // Everybody hears that the reply has ended before they hear of the move.
+        await Promise.resolve();
+        await this.putWaiting(sessionId);
+      }, () => {}).catch(sayNotMoved);
     });
+  }
+
+  private async putWaiting(sessionId: string): Promise<void> {
+    const { sink, engine } = this.daemon;
+    const projectId = this.waiting.get(sessionId);
+    if (projectId === undefined || sink.isClosed()) return;
+    const session = sink.getSession(sessionId);
+    if (!session || session.projectId === projectId || !sink.listProjects().some(({ id }) => id === projectId)) this.wait(sessionId, undefined);
+    // A reply that a pause has cut off goes on in the folder it has begun in.
+    else if (!isWorking(session) && !engine.isCutOffByPause(sessionId)) await this.put(session, projectId);
   }
 
   private wait(sessionId: string, projectId: string | undefined): void {

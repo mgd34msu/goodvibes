@@ -1,5 +1,6 @@
 /** How other devices reach this computer, as both apps show and change it: pairing them, the relay, and what is paired. */
 import type { LentDevice } from '@goodvibes/contracts';
+import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
 import { neverLine } from '@goodvibes/contracts/agent-device-grants';
 import { isLoopbackHostName } from './host-address.ts';
 import type { ProgramRpcCall } from './program-models.ts';
@@ -7,7 +8,7 @@ import { isUnknownMethod } from './rpc-error.ts';
 
 export const REMOTE_ACCESS_MODULE = 'mod-remote-access';
 
-/** How long a code that was made is shown, and works. */
+/** How long a code that was made is shown. One that pairs a device works as long; the relay code of a paired device works until it is ended. */
 export const CODE_SHOWN_MS = 5 * 60_000;
 
 /** What a paired device may do, as the service calls it. */
@@ -51,6 +52,12 @@ export interface RelayCode {
   readonly id: string;
   readonly deviceId: string;
   readonly name: string;
+  readonly createdAt: number;
+  readonly lastSeenAt?: number | undefined;
+  /** Where it leads. Not known of one that was made before version 4.7.2. */
+  readonly relayUrl?: string | undefined;
+  /** The device got it without anybody asking for it, as each one does in a group of computers. */
+  readonly isByItself?: boolean | undefined;
 }
 
 export interface MadeRelayCode {
@@ -59,19 +66,23 @@ export interface MadeRelayCode {
   readonly ascii: string;
   /** What a device that isn't paired yet is paired with. */
   readonly pairingCode?: string | undefined;
+  /** What to do with it on the device. */
+  readonly about: string;
   readonly said: string;
+  /** What is true once it isn't shown any more. */
+  readonly gone: string;
 }
 
 export const RELAY_WORDS = {
   about: 'A relay passes on what a device and this computer say to each other when they can\'t reach each other directly. It can\'t read any of it.',
-  own: 'You can run one yourself, on any computer both can reach:',
+  own: 'You can run one yourself, behind a web server that has a public name and a certificate for it:',
   ownCommand: 'goodvibes relay serve',
   example: 'wss://relay.example.com/ws',
   isOn: 'GoodVibes connects to the relay now.',
   isOff: 'The relay is no longer used. What was connected through it is disconnected.',
   codeEnded: 'The code no longer works.',
   newIdentity: 'New identity…',
-  aboutNewIdentity: 'This computer gets a new key and a new name at the relay. Every code that was made so far ends, and whatever is connected through the relay is disconnected. Each device needs a new code to come in through it again. It stays paired.',
+  aboutNewIdentity: 'This computer gets a new key and a new name at the relay. Every code that was made so far ends, and whatever is connected through the relay is disconnected. Each device needs a new code to come in through it again. It stays paired. In a group of computers, each gets its new code by itself when it connects another way.',
   identityIsNew: 'This computer has a new identity at the relay, and the earlier codes have ended.',
 } as const;
 
@@ -106,7 +117,25 @@ export async function readDeviceAddresses(call: ProgramRpcCall, reached: string)
 }
 
 export const aboutRemovingDevice = (name: string): string => `"${name}" is signed out at once, and its codes for the relay end. To use it again, pair it again.`;
-export const aboutEndingCode = (name: string): string => `"${name}" can't connect through the relay with it any more. It stays paired.`;
+
+type Named = Pick<PairedDevice, 'id' | 'name'>;
+/** Its device may have been renamed since the codes were read. */
+export const deviceOfCode = ({ deviceId, name }: RelayCode, devices: readonly Named[] | undefined): string => devices?.find(({ id }) => id === deviceId)?.name ?? name;
+/** `all` are the codes of the list it stands in. */
+export const aboutEndingCode = (code: RelayCode, devices: readonly Named[] | undefined, all: readonly RelayCode[]): string =>
+  `"${deviceOfCode(code, devices)}" can't connect through the relay with it any more. It stays paired.${all.some(({ isByItself }) => isByItself) ? ' Since your computers are in a group, it gets a new one by itself when it connects another way.' : ''}`;
+
+const moment = (at: number): string => new Date(at).toLocaleString(DATE_LANGUAGE, { dateStyle: 'medium', timeStyle: 'short' });
+
+/** What stands behind the name of its device. `address` is where the relay is now. */
+export function relayCodeLine({ createdAt, lastSeenAt, relayUrl, isByItself }: RelayCode, address: string): string {
+  const isForEarlier = relayUrl !== undefined && relayUrl !== address;
+  return [
+    ...(isForEarlier ? [`for an earlier address of the relay, ${isByItself ? 'gets a new one by itself' : 'needs a new one'}`] : []),
+    `${isByItself ? 'got by itself' : 'made'} ${moment(createdAt)}`,
+    lastSeenAt === undefined ? 'not used yet' : `last used ${moment(lastSeenAt)}`,
+  ].join(', ');
+}
 
 /** Those that are paired now; the service also has the ones that were removed. A device gets only itself. */
 export async function readPairedDevices(call: ProgramRpcCall): Promise<{ readonly devices: readonly PairedDevice[]; readonly isOnlyOwn?: boolean | undefined }> {
@@ -125,8 +154,20 @@ export async function readRelay(call: ProgramRpcCall): Promise<{ readonly status
   return { status, codes };
 }
 
-export async function saveRelayAddress(call: ProgramRpcCall, address: string): Promise<void> {
-  await call('settings.set', { key: 'remote.relayUrl', value: address.trim() || null });
+/** Also says whose codes lead to the relay before. */
+export async function saveRelayAddress(call: ProgramRpcCall, typed: string): Promise<string> {
+  const address = typed.trim();
+  const { status, codes } = await readRelay(call).catch(() => ({ status: undefined, codes: [] }));
+  await call('settings.set', { key: 'remote.relayUrl', value: address || null });
+  const earlier = address && address !== status?.relayUrl ? codes.filter(({ relayUrl }) => relayUrl !== address) : [];
+  const gettingOne = new Set(earlier.filter(({ isByItself }) => isByItself).map(({ name }) => name));
+  const needingOne = new Set(earlier.map(({ name }) => name).filter((name) => !gettingOne.has(name)));
+  const listed = (names: ReadonlySet<string>): string => new Intl.ListFormat('en').format([...names].map((name) => `"${name}"`));
+  return [
+    'Saved the address of the relay.',
+    ...(needingOne.size > 0 ? [`${listed(needingOne)} ${needingOne.size === 1 ? 'needs' : 'need'} a new code to come in through it.`] : []),
+    ...(gettingOne.size > 0 ? [`${listed(gettingOne)} ${gettingOne.size === 1 ? 'gets a new code by itself when it connects' : 'get new codes by themselves when they connect'} another way.`] : []),
+  ].join(' ');
 }
 
 export async function turnRelay(call: ProgramRpcCall, on: boolean): Promise<string> {
@@ -146,7 +187,9 @@ export async function makeRelayCode(call: ProgramRpcCall, relayUrl: string, devi
     svg: qr?.svg ?? '',
     ascii: qr?.ascii ?? '',
     pairingCode: pairing?.code,
+    about: `On that device, open GoodVibes in the browser${device ? ' it is paired in' : ''}, choose "Relay", and scan this or paste the text.`,
     said: `The code for ${device?.name ?? 'the new device'} is shown for five minutes.`,
+    gone: device ? 'The code is no longer shown. It works until you end it in the list.' : 'The code no longer works. Go back and make a new one.',
   };
 }
 

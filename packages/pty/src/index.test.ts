@@ -8,7 +8,7 @@ import {
   stripDangerousTerminalEscapesStreaming,
 } from './index.ts';
 import { wrapPipeFallbackWithSetsid } from './posix-orphans.ts';
-import { lastChars } from '@goodvibes/contracts';
+import { TerminalOutput } from './terminal-output.ts';
 
 describe('pty', () => {
   test('spawns interactive shell, captures output events, resizes, and terminates cleanly', async () => {
@@ -358,10 +358,16 @@ describe('pty', () => {
     expect(sanitizeTerminalOutput('abc\x9b1')).toBe('abc');
   });
 
-  test('preserves UTF-16 surrogate pairs across ring-buffer truncation and 16 KiB emitted chunk boundaries', async () => {
-    // 1. Ring-buffer tail slicing never leaves an orphaned low surrogate at index 0
-    // 9 ASCII chars + '😀' (2 UTF-16 units) + 8 ASCII chars = 19 chars; truncating to 9 chars would land on the low surrogate
-    expect(lastChars('aaaaaaaaa😀bbbbbbbb', 9)).toBe('bbbbbbbb');
+  test('preserves UTF-16 surrogate pairs in the kept output and across 16 KiB emitted chunk boundaries', async () => {
+    // 1. What is older than the part kept as it came goes on in the screen: no character is cut in two, and nothing that a
+    // program said only once is missing.
+    const output = new TerminalOutput({ cols: 80, rows: 24 }, false);
+    output.add('\x1b[?1049h\x1b[?1hTITLE');
+    for (let i = 0; i < 300; i += 1) output.add(`\x1b[3;1H${'😀'.repeat(499 + i % 3)}`);
+    const replay = output.replay();
+    expect(replay.length).toBeLessThan(output.totalChars);
+    expect(replay.isWellFormed()).toBe(true);
+    for (const once of ['\x1b[?1047h', '\x1b[?1h', 'TITLE']) expect(replay.split(once)).toHaveLength(2);
 
     // 2. emitBoundedChunks across 16 KiB boundary never splits a surrogate pair across two pty.output events
     const emittedChunks: string[] = [];

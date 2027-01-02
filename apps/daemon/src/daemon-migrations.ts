@@ -436,7 +436,8 @@ CREATE TABLE IF NOT EXISTS daemon_channel_texts (
 
 /**
  * What was said last in the chats that several machines have, here and on the others. `node_id` is where it was said,
- * empty when it was read from the chat service, and `is_here` whether a session here has it.
+ * empty when it was read from the chat service, and `is_here` whether a session here has it. Later came `is_summed_up`: it
+ * has left its chat for a summary that stands for it there.
  */
 const DAEMON_SHARED_CHATS_DDL = `
 CREATE TABLE IF NOT EXISTS daemon_shared_chats (
@@ -502,6 +503,15 @@ CREATE TABLE IF NOT EXISTS daemon_passed_messages (
   method TEXT NOT NULL,
   params_json TEXT NOT NULL,
   caller_json TEXT
+);
+`;
+
+/** The messages that are gone from a chat several machines have, with each machine that has not been told. */
+const DAEMON_TAKEN_OUT_MESSAGES_DDL = `
+CREATE TABLE IF NOT EXISTS daemon_taken_out_messages (
+  id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  PRIMARY KEY (id, node_id)
 );
 `;
 
@@ -851,6 +861,30 @@ function unlockSessionsOfOwnChannels(db: Database): void {
   }
 }
 
+/** Every room was held to `ask`, and so were the chats of its agents, whatever level was picked in them. */
+function freeRoomsOfLevel(db: Database): void {
+  const chats = db.query<{ id: string; ceiling: string | null; overrides: string | null }, []>(`
+    SELECT s.id, ceiling.value_json AS ceiling, own.value_json AS overrides
+      FROM rooms r
+      JOIN room_participants p ON p.room_id = r.id AND p.kind = 'agent'
+      JOIN sessions s ON s.id = p.session_id AND s.title = r.title || ' [@' || p.display_name || ']'
+      LEFT JOIN settings ceiling ON ceiling.key = 'session.ceiling.' || s.id
+      LEFT JOIN settings own ON own.key = 'session.overrides.' || s.id
+      WHERE r.permission_ceiling = 'ask'
+  `).all();
+  const deleteSetting = db.query('DELETE FROM settings WHERE key = ?');
+  for (const { id, ceiling, overrides } of chats) {
+    const limit = JSON.parse(ceiling ?? 'null') as { readonly permissionCeiling?: unknown } | null;
+    const { permissionMode: _mode, autonomyLevel: _level, ...rest } = (JSON.parse(overrides ?? 'null') ?? {}) as Record<string, unknown>;
+    const party = rest['turnInputParty'] as { readonly party?: unknown } | undefined;
+    if (limit?.permissionCeiling !== 'ask' || party?.party === 'other') continue;
+    deleteSetting.run(`session.ceiling.${id}`);
+    if (Object.keys(rest).length === 0) deleteSetting.run(`session.overrides.${id}`);
+    else db.query('UPDATE settings SET value_json = ? WHERE key = ?').run(JSON.stringify(rest), `session.overrides.${id}`);
+  }
+  db.exec("UPDATE rooms SET permission_ceiling = NULL WHERE permission_ceiling = 'ask'");
+}
+
 const DAEMON_ONE_OWNER_V3_CHECKSUM_SOURCE = [
   'unlock sessions marked by the user\'s own sign-ins and machines',
   OWN_MACHINES_SQL,
@@ -1091,6 +1125,36 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'daemon_settings_in_their_kind_v27',
     checksumSource: 'What was typed for a setting, such as "off", is kept as the setting understands it.',
     up: keepSettingsInTheirKind,
+  },
+  {
+    version: 28,
+    name: 'daemon_rooms_at_general_level_v28',
+    checksumSource: 'Rooms that nobody gave a limit, and the chats that were made for their agents, follow the general level.',
+    up: freeRoomsOfLevel,
+  },
+  {
+    version: 29,
+    name: 'daemon_taken_out_messages_v29',
+    checksumSource: DAEMON_TAKEN_OUT_MESSAGES_DDL,
+    up(db) {
+      runStatements(db, DAEMON_TAKEN_OUT_MESSAGES_DDL);
+    },
+  },
+  {
+    version: 30,
+    name: 'daemon_shared_chats_as_shown_v30',
+    checksumSource: 'What was taken out of a chat is not given to the other machines, unless a summary stands for it.',
+    up(db) {
+      db.exec('ALTER TABLE daemon_shared_chats ADD COLUMN is_summed_up INTEGER NOT NULL DEFAULT 0');
+      const hasLeft = `
+        session_id <> '' AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.id = daemon_shared_chats.id AND messages.session_id = daemon_shared_chats.session_id)
+      `;
+      db.exec(`UPDATE daemon_shared_chats SET is_summed_up = 1 WHERE ${hasLeft} AND session_id IN (SELECT session_id FROM chat_summaries)`);
+      const gone = `is_summed_up = 0 AND ${hasLeft}`;
+      // The other machines are told after the start.
+      db.exec(`INSERT OR IGNORE INTO daemon_taken_out_messages (id, node_id) SELECT id, '' FROM daemon_shared_chats WHERE ${gone}`);
+      db.exec(`DELETE FROM daemon_shared_chats WHERE ${gone}`);
+    },
   },
 ];
 

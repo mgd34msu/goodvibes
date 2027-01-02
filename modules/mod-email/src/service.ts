@@ -127,7 +127,7 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
     if (!cols.some((c) => c.name === 'copy_of')) db.exec('ALTER TABLE mod_email_attachments ADD COLUMN copy_of TEXT');
     db.exec('CREATE INDEX IF NOT EXISTS idx_email_attachments_copy ON mod_email_attachments(copy_of) WHERE copy_of IS NOT NULL');
   },
-}, LONG_TEXTS_MIGRATION, DRAFT_COPIES_MIGRATION, SETTINGS_MAILBOX_MIGRATION, RETURNED_MAILS_MIGRATION, DRAFT_ORIGIN_MIGRATION];
+}, LONG_TEXTS_MIGRATION, DRAFT_COPIES_MIGRATION, SETTINGS_MAILBOX_MIGRATION, RETURNED_MAILS_MIGRATION, DRAFT_ORIGIN_MIGRATION, STORED_TWICE_MIGRATION];
 import {
   askGmailForThread,
   askOutlookForSentId,
@@ -248,7 +248,7 @@ import {
   type ListedAttachment,
   type MailAttachments,
 } from './received-attachments.ts';
-import { RETURNED_MAILS_MIGRATION, ReturnedMails } from './returned-mails.ts';
+import { RETURNED_MAILS_MIGRATION, ReturnedMails, STORED_TWICE_MIGRATION } from './returned-mails.ts';
 import { lookOfDraft, SENT_MAILS_MIGRATION, SentMails, type HandedOver, type MissingCopy, type SentDraft } from './sent-mails.ts';
 import { nameOfGmail, nameOfImap, SETTINGS_MAILBOX_MIGRATION, SettingsMailbox } from './settings-mailbox.ts';
 import { sendViaSmtp } from './smtp.ts';
@@ -1183,7 +1183,7 @@ export class EmailService {
   }
 
   private rowOf(id: string): MailRow | null {
-    return this.db.query<MailRow, [string]>('SELECT * FROM mod_emails WHERE id = ?').get(id);
+    return this.db.query<MailRow, [string]>('SELECT * FROM mod_emails WHERE id = ?').get(this.returnedMails.mailOf(id) ?? id);
   }
 
   private headOf(id: string): MailHead | null {
@@ -2474,13 +2474,62 @@ export class EmailService {
         .all(sanitizeInboundHeader(messageId), mailbox.accountId)
       : [];
     if (!messageId || alike.length === 0) return undefined;
+    const there = await this.mailsInOutlook(mailbox, messageId);
+    return there && alike.find(({ id }) => !there.has(id))?.id;
+  }
+
+  /** The ids here of the mails with this Message-ID that are in the inbox of Outlook; undefined when it does not look for such a one. */
+  private async mailsInOutlook(mailbox: ConnectedMailbox, messageId: string): Promise<ReadonlySet<string> | undefined> {
     const { signal } = this.disposeController;
     const inInbox = await outlookIdsInInbox(await this.askerOf(mailbox, signal), messageId, signal);
-    const there = new Set(inInbox?.map((remoteId) => {
+    return inInbox && new Set(inInbox.map((remoteId) => {
       const id = externalMailId(this.remoteName(mailbox, remoteId));
       return this.returnedMails.mailOf(id) ?? id;
     }));
-    return inInbox && alike.find(({ id }) => !there.has(id))?.id;
+  }
+
+  /**
+   * 4.7.1 and before stored a mail once more each time it came back into the inbox. Of those that say the same, only as many
+   * stay as are in the inbox now. Runs beside the syncs until the mail server has answered once.
+   */
+  private async joinStoredTwice(mailbox: ConnectedMailbox): Promise<void> {
+    const messageIds = this.returnedMails.storedTwice(mailbox.accountId);
+    if (messageIds.length === 0 || mailbox.kind === 'gmail') return;
+    const there = new Set<string>();
+    if (mailbox.kind === 'imap') {
+      const mails = messageIds.flatMap((messageId) => this.alikeViaImap(mailbox, { messageId }));
+      const numbering = this.supervisor.getCursor(mailbox.key, 'INBOX')?.uidValidity ?? 0;
+      const numbers = await numbersInInbox({ ...mailbox.source.mailbox, signal: this.disposeController.signal }, mails.map(({ uid }) => uid), numbering);
+      for (const { id, uid } of mails) if (numbers.has(uid) && mailbox.source.hadNumber(id, numbering, uid)) there.add(id);
+    } else {
+      for (const messageId of messageIds) for (const id of await this.mailsInOutlook(mailbox, messageId) ?? []) there.add(id);
+    }
+    if (mailbox.isGone()) return;
+    for (const messageId of messageIds) this.joinAlike(mailbox.accountId, messageId, there);
+  }
+
+  /** Keeps the first one of the stored mails that say the same, and more only when more of them are `there`, in the inbox. */
+  private joinAlike(accountId: string, messageId: string, there: ReadonlySet<string>): void {
+    const left = this.db.transaction(() => {
+      const mails = this.db.query<{ id: string; uid: number | null; triage: string | null; says: string }, [string, string]>(
+        `SELECT id, uid, triage_status AS triage, json_array(from_addr, subject, ${WHOLE_TEXT}) AS says FROM mod_emails
+         WHERE message_id = ? AND account_id = ? AND id LIKE 'ext\\_%' ESCAPE '\\' ORDER BY rowid`,
+      ).all(messageId, accountId);
+      this.returnedMails.isSettled(mails.map(({ id }) => id));
+      return [...new Set(mails.map(({ says }) => says))].flatMap((says) => {
+        const alike = mails.filter((mail) => mail.says === says);
+        const staying = alike.slice(0, Math.max(1, alike.filter(({ id }) => there.has(id)).length));
+        const away = staying.filter(({ id }) => !there.has(id));
+        return alike.slice(staying.length).flatMap(({ id, uid, triage }) => {
+          const now = (there.has(id) ? away.shift() : undefined) ?? staying[0]!;
+          this.returnedMails.cameBack(now.id, id, there.has(id) && uid !== null ? uid : undefined);
+          if (triage === 'matched') this.db.query("UPDATE mod_emails SET triage_status = 'matched' WHERE id = ?").run(now.id);
+          this.db.query('UPDATE mod_email_expectations SET matched_email_id = ? WHERE matched_email_id = ?').run(now.id, id);
+          return this.takeOut(id, 'inbox') ?? [];
+        });
+      });
+    })();
+    for (const mail of left) this.letGoOf(mail);
   }
 
   /** The stored mails of an account that say the same as one on its IMAP server. */
@@ -2602,6 +2651,7 @@ export class EmailService {
   /** What is still missing of a mailbox comes beside its syncs. */
   private catchUp(mailbox: ConnectedMailbox): void {
     this.catchUpOldMails(mailbox.accountId, mailbox.kind === 'imap', mailbox.isGone);
+    void this.joinStoredTwice(mailbox).catch(() => { /* the next sync goes on with it */ });
     if (mailbox.kind === 'outlook' || this.closingGaps.has(mailbox.key)) return;
     this.closingGaps.add(mailbox.key);
     void this.closeGap(mailbox)
@@ -2897,9 +2947,9 @@ export class EmailService {
 
   /** Reading an inbound email marks the reading session as externally exposed (prompt-injection defense). */
   async read(id: string, sessionId?: string): Promise<EmailMessageRecord> {
-    const row = this.db.query<MailRow, [string]>('SELECT * FROM mod_emails WHERE id = ?').get(id);
+    const row = this.rowOf(id);
     if (!row) throw new Error('This email is not here.');
-    const isIncomplete = isIncompleteMail(this.db, id);
+    const isIncomplete = isIncompleteMail(this.db, row.id);
     const mail = this.mailsFor([await this.withWholeText(row)], normalizeEmailSessionId(sessionId))[0]!;
     return isIncomplete ? { ...mail, isIncomplete } : mail;
   }

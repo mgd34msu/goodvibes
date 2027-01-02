@@ -919,7 +919,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                     </button>
                     <button
                       type="button"
-                      className="gv-btn gv-btn-warn"
+                      className="gv-btn"
                       data-trust-grant-trusted={`${b.kind}:${b.id}`}
                       disabled={!connected || busyKey !== null}
                       onClick={() => requestSetTrust(b.id, 'trusted', b.kind)}
@@ -1063,7 +1063,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                     {displayTier !== 'trusted' && (
                       <button
                         type="button"
-                        className="gv-btn gv-btn-warn"
+                        className="gv-btn"
                         disabled={!connected || busyKey !== null}
                         onClick={() => requestSetTrust(rec.pluginName, 'trusted', rec.kind)}
                       >

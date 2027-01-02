@@ -193,7 +193,7 @@ async function loadSessionOptions(
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
     // The service goes on asking, so the list is there once the program has started.
-    timer = setTimeout(() => reject(new Error(`${programName} is still starting. Try again in a moment.`)), OPTIONS_WAIT_MS);
+    timer = setTimeout(() => reject(new Error(`${programName} has not answered yet. Try again in a moment.`)), OPTIONS_WAIT_MS);
   });
   try {
     return modelOptionsView({ list: await Promise.race([asked, late]), conversation: session, programName, autonomyLevel });

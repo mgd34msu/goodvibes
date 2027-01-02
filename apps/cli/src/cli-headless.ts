@@ -25,43 +25,23 @@ import { unrefTimer } from '@goodvibes/contracts';
 import { ANSWER_BEGINS_ANEW, GivenText, type GivenPiece } from '@goodvibes/contracts/partial-answer-text';
 import { saysNoAnswer } from '@goodvibes/contracts/connection-failure-text';
 import type { TurnOutcome } from '@goodvibes/contracts/chunked-rpc';
+import { notCheckedIn, whyNotBySchema } from '@goodvibes/driver-native/structured-output';
 import { endAsInterrupted, endSignals } from '@goodvibes/sandbox/program-end';
 
-function validateHeadlessSchemaOutput(
-  finalContent: string,
-  parsedSchemaObj: Record<string, unknown>,
-): string | null {
-  let parsedJson: unknown;
+/** Why an answer is not what `--schema` asks for. */
+function schemaProblem(answer: string, schema: Record<string, unknown>): string | undefined {
+  let value: unknown;
   try {
-    parsedJson = JSON.parse(finalContent.trim());
+    value = JSON.parse(answer.trim());
   } catch {
-    return 'Model output is not valid JSON matching --schema';
+    return 'The answer does not fit --schema: it is no JSON';
   }
-  const expectedType = typeof parsedSchemaObj['type'] === 'string' ? parsedSchemaObj['type'] : undefined;
-  const matchesSchemaType = (val: unknown, t: string): boolean => {
-    if (t === 'object') return Boolean(val && typeof val === 'object' && !Array.isArray(val));
-    if (t === 'array') return Array.isArray(val);
-    if (t === 'string') return typeof val === 'string';
-    if (t === 'boolean') return typeof val === 'boolean';
-    if (t === 'null') return val === null;
-    if (t === 'number') return typeof val === 'number' && Number.isFinite(val);
-    if (t === 'integer') return typeof val === 'number' && Number.isInteger(val);
-    return true;
-  };
-  if (expectedType && !matchesSchemaType(parsedJson, expectedType)) {
-    return `Model output does not match --schema type "${expectedType}"`;
+  try {
+    const why = whyNotBySchema(value, schema, 'answer');
+    return why && `The answer does not fit --schema: ${why.replace(/\.$/, '')}`;
+  } catch {
+    return 'It could not be found out whether the answer fits --schema: the schema is too complicated';
   }
-  if (Array.isArray(parsedSchemaObj['required']) && parsedSchemaObj['required'].length > 0) {
-    if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
-      return 'Model output must be a JSON object to satisfy --schema required fields';
-    }
-    const rec = parsedJson as Record<string, unknown>;
-    const missing = parsedSchemaObj['required'].filter((k): k is string => typeof k === 'string' && !Object.hasOwn(rec, k));
-    if (missing.length > 0) {
-      return `Missing required --schema fields: ${missing.join(', ')}`;
-    }
-  }
-  return null;
 }
 
 /**
@@ -70,10 +50,10 @@ function validateHeadlessSchemaOutput(
  */
 function answerOf(parts: readonly string[], schema: Record<string, unknown> | undefined): { readonly content: string; readonly schemaError?: string } {
   const content = parts.filter(Boolean).join('\n\n');
-  const schemaError = schema && content.trim() ? validateHeadlessSchemaOutput(content, schema) : null;
+  const schemaError = schema && content.trim() ? schemaProblem(content, schema) : undefined;
   if (!schema || !schemaError) return { content };
   const last = parts.at(-1) ?? '';
-  return validateHeadlessSchemaOutput(last, schema) ? { content, schemaError } : { content: last };
+  return schemaProblem(last, schema) ? { content, schemaError } : { content: last };
 }
 
 export interface HeadlessIntakePrepReady {
@@ -667,6 +647,8 @@ export async function executeHeadlessRun(
   } | undefined,
   isTty?: boolean | undefined,
   isolatedDaemon?: boolean | undefined,
+  /** What is known already that a script has to know of its run. */
+  warningsBefore: readonly string[] = [],
 ): Promise<number> {
   // Capture durable intake record BEFORE dispatching `turn.send` so crashes/disconnects are recoverable.
   // A run whose message can't be kept doesn't start, unless the folder can only be read.
@@ -744,8 +726,26 @@ export async function executeHeadlessRun(
     const settledToolCalls = new Set<string>();
     let sawResultSinceLastToolCall = false;
     const usageByTurnKey = new Map<string, TurnUsage>();
+    /** The models whose price isn't known, once that has been said. */
+    const unpriced = new Set<string>();
     const headlessDeltaDedup = new StreamingDeltaDeduplicator();
     let emittedTextDelta = false;
+    /** The answer so far ends in the middle of a line. */
+    let isLineOpen = false;
+    /** Says something that is no part of the answer, on a line of its own. */
+    const tell = (line: string): void => {
+      errOut(`${isLineOpen ? '\n' : ''}${line}\n`);
+      isLineOpen = false;
+    };
+    /** What a script has to know of its run besides the answer. */
+    const warnings: string[] = [];
+    const warn = (text: string): void => {
+      warnings.push(text);
+      tell(`Warning: ${sanitizeDisplayText(text)}`);
+    };
+    for (const text of warningsBefore) warn(text);
+    const notChecked = parsedSchemaObj ? notCheckedIn(parsedSchemaObj) : [];
+    if (notChecked.length > 0) warn(`The answer may not fit --schema in everything: GoodVibes does not check ${notChecked.join(', ')}.`);
     /** What the terminal has of the message that is being written. */
     let given = new GivenText();
     const giveText = ({ text, isAnew }: GivenPiece): void => {
@@ -757,6 +757,7 @@ export async function executeHeadlessRun(
       if (isAfterCut && emittedTextDelta) out('\n\n');
       isAfterCut = false;
       emittedTextDelta = true;
+      isLineOpen = !text.endsWith('\n');
       out(ttyAnsiStripper ? ttyAnsiStripper.feed(text) : text);
     };
     const stdoutIsTty = isTty ?? Boolean(process.stdout.isTTY);
@@ -885,7 +886,7 @@ export async function executeHeadlessRun(
         // The card stays open when an answer does not fit it: another line may answer it.
         const wanted = isRefused(err, 'ONLY_LASTING') ? '"scope": "session"' : isRefused(err, 'ANSWERS_WRONG') ? '"answers"' : undefined;
         if (!wanted) return;
-        errOut(`Warning: ${sanitizeDisplayText(message)} Answer approval ${sanitizeDisplayText(approvalId)} with ${wanted} or "approved": false.\n`);
+        tell(`Warning: ${sanitizeDisplayText(message)} Answer approval ${sanitizeDisplayText(approvalId)} with ${wanted} or "approved": false.`);
         if (stdinClosed) {
           refuseUnanswered(approvalId);
         } else {
@@ -906,7 +907,7 @@ export async function executeHeadlessRun(
     /** Whether to buy is for the user alone to answer, wherever they see the card, and the run waits for it. */
     const isLeftToUser = (approval: ApprovalRecord): boolean => {
       if (approval.toolName !== PURCHASE_TOOL || parsed.answerPermissions === 'deny') return false;
-      if (!purchaseApprovalIds.has(approval.id)) errOut(`Asked you in GoodVibes: ${sanitizeDisplayText(approval.summary)}\n`);
+      if (!purchaseApprovalIds.has(approval.id)) tell(`Asked you in GoodVibes: ${sanitizeDisplayText(approval.summary)}`);
       purchaseApprovalIds.add(approval.id);
       return true;
     };
@@ -915,7 +916,7 @@ export async function executeHeadlessRun(
     const answerByFlag = (approval: ApprovalRecord): void => {
       if (isLeftToUser(approval)) return;
       const unanswerable = parsed.answerPermissions === 'allow' && Boolean(approval.questions?.length);
-      if (unanswerable) errOut(`A question needs an answer: declined ${sanitizeDisplayText(approval.id)}.\n`);
+      if (unanswerable) tell(`A question needs an answer: declined ${sanitizeDisplayText(approval.id)}.`);
       const allow = parsed.answerPermissions === 'allow' && !unanswerable;
       void client.call('approval.resolve', {
         approvalId: approval.id,
@@ -1160,6 +1161,7 @@ export async function executeHeadlessRun(
       const aggregateUsage = getAggregateUsage();
       let payload: Record<string, unknown> = { ...result, ...steps.result() };
       if (refused.size > 0) payload = { ...payload, refused: [...refused.values()] };
+      if (warnings.length > 0) payload = { ...payload, warnings };
       if (parsed.output === 'json') {
         out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ...payload, ...(aggregateUsage ? { usage: aggregateUsage } : {}) })}\n`);
       } else if (parsed.output === 'stream-json') {
@@ -1167,10 +1169,12 @@ export async function executeHeadlessRun(
       }
     };
 
-    const emitCancelled = (content: string, why = 'Stopped before the end.'): void => {
-      emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content, error: why });
-      if (parsed.output === 'text') errOut(`${emittedTextDelta ? '\n' : ''}${stripAllAnsi(why)}\n`);
+    /** The run ends without its whole answer: that is its result, or a line below what there is of the answer. */
+    const emitEnd = (stopReason: HeadlessStopReason, error: string, line: string, more: Record<string, unknown> = {}): void => {
+      emitFinalFrame({ ok: false, stopReason, ...more, sessionId, error });
+      if (parsed.output === 'text') tell(stripAllAnsi(line));
     };
+    const emitCancelled = (content: string, why = 'Stopped before the end.'): void => emitEnd('cancelled', why, why, { cancelled: true, content });
     const endCancelled = (content: string, why?: string): void =>
       finishAfterCancellingChildren(exitCodeForStopReason('cancelled'), () => emitCancelled(content, why));
 
@@ -1183,26 +1187,31 @@ export async function executeHeadlessRun(
 
     const unsubState = client.subscribeState((st) => {
       if (st.connection === 'disconnected' && !settled && !cancelling) {
-        if (parsed.output === 'json' || parsed.output === 'stream-json') {
-          emitFinalFrame({ ok: false, stopReason: 'disconnected', sessionId, error: 'The connection to GoodVibes was lost' });
-        } else {
-          errOut('The connection to GoodVibes was lost. How far the run came: goodvibes run --intake-status\n');
-        }
+        const lost = 'The connection to GoodVibes was lost';
+        emitEnd('disconnected', lost, `${lost}. How far the run came: goodvibes run --intake-status`);
         finish(exitCodeForStopReason('disconnected'), true);
       }
     });
 
     if (parsed.timeoutMs && parsed.timeoutMs > 0) {
-      timer = setTimeout(() => {
-        cancelAndFinish('timeout', () => {
-          if (parsed.output === 'json' || parsed.output === 'stream-json') {
-            emitFinalFrame({ ok: false, stopReason: 'timeout', sessionId, error: 'The time of --timeout was over before the answer was done' });
-          } else {
-            errOut('The time of --timeout was over before the answer was done.\n');
-          }
-        }, true);
-      }, parsed.timeoutMs);
+      const over = 'The time of --timeout was over before the answer was done';
+      timer = setTimeout(() => cancelAndFinish('timeout', () => emitEnd('timeout', over, `${over}.`), true), parsed.timeoutMs);
     }
+
+    /** Ends the run when it has cost more than `--max-budget-usd`, and says so when that can't be known. */
+    const isOverBudget = (used: TurnUsage, { costUsd }: TurnUsage): boolean => {
+      const budget = parsed.maxBudgetUsd;
+      if (budget === undefined) return false;
+      const model = used.model ?? 'the model';
+      if ((used.costUsd === undefined || used.costIs === 'incomplete') && !unpriced.has(model)) {
+        unpriced.add(model);
+        warn(`${used.costUsd === undefined ? `--max-budget-usd can't count what ${model} costs: its price is not known.` : '--max-budget-usd counts only a part of the cost: the price of one of the models is not known.'} You can enter a price under Work → Usage in the web app, or with /usage in the terminal app.`);
+      }
+      if (costUsd === undefined || costUsd <= budget) return false;
+      const over = `Exceeded --max-budget-usd ($${budget})`;
+      cancelAndFinish('budget_exceeded', () => emitEnd('budget_exceeded', over, `${over}.`), true);
+      return true;
+    };
 
     const extractEventTurnId = (ev: EventEnvelope['event']): string | undefined => {
       if (ev.type === 'approval.requested') return ev.approval.turnId;
@@ -1258,25 +1267,13 @@ export async function executeHeadlessRun(
         return;
       }
 
-      if (env.event.type === 'turn.usage') {
-        const agg = recordTurnUsage(sessionId, evTurnId, env.event.usage);
-        if (agg.costUsd !== undefined && parsed.maxBudgetUsd !== undefined && agg.costUsd > parsed.maxBudgetUsd) {
-          cancelAndFinish('budget_exceeded', () => {
-            if (parsed.output === 'json' || parsed.output === 'stream-json') {
-              emitFinalFrame({ ok: false, stopReason: 'budget_exceeded', sessionId, error: `Exceeded --max-budget-usd ($${parsed.maxBudgetUsd})` });
-            } else {
-              errOut(`Exceeded --max-budget-usd ($${parsed.maxBudgetUsd}).\n`);
-            }
-          }, true);
-          return;
-        }
-      }
+      if (env.event.type === 'turn.usage' && isOverBudget(env.event.usage, recordTurnUsage(sessionId, evTurnId, env.event.usage))) return;
 
       if (env.event.type === 'turn.tool_call') {
         const callId = env.event.tool.callId;
         // What the chat says about the run itself, for example that a choice no longer counts. JSON has it among its steps.
         if (env.event.tool.toolName === 'sandbox_warning' && parsed.output === 'text') {
-          errOut(`${emittedTextDelta ? '\n' : ''}${sanitizeDisplayText(env.event.tool.label)}\n`);
+          tell(sanitizeDisplayText(env.event.tool.label));
         }
         if (env.event.tool.status === 'running') {
           // If a prior wave already received at least one result and another call missed its `turn.tool_result`,
@@ -1289,13 +1286,8 @@ export async function executeHeadlessRun(
           // Only trip --max-turns when a NEW tool wave begins after maxTurns waves already completed,
           // so `--max-turns 1` allows 1 tool wave AND lets the model synthesize its final text answer!
           if (activeToolWave.size === 0 && parsed.maxTurns !== undefined && modelTurnsObserved >= parsed.maxTurns) {
-            cancelAndFinish('max_turns', () => {
-              if (parsed.output === 'json' || parsed.output === 'stream-json') {
-                emitFinalFrame({ ok: false, stopReason: 'max_turns', sessionId, error: `Exceeded --max-turns (${parsed.maxTurns})` });
-              } else {
-                errOut(`Exceeded --max-turns (${parsed.maxTurns}).\n`);
-              }
-            }, true);
+            const over = `Exceeded --max-turns (${parsed.maxTurns})`;
+            cancelAndFinish('max_turns', () => emitEnd('max_turns', over, `${over}.`), true);
             return;
           }
           if (!settledToolCalls.has(callId)) {
@@ -1358,13 +1350,7 @@ export async function executeHeadlessRun(
       } else if (env.event.type === 'turn.completed') {
         const { content: finalContent, schemaError } = answerOf([...earlierParts, env.event.content ?? ''], parsedSchemaObj);
         const failEarly = (stopReason: HeadlessStopReason, msg: string, content?: string): void => {
-          finishAfterCancellingChildren(exitCodeForStopReason(stopReason), () => {
-            if (parsed.output === 'json' || parsed.output === 'stream-json') {
-              emitFinalFrame({ ok: false, stopReason, sessionId, ...(content !== undefined ? { content } : {}), error: msg });
-            } else {
-              errOut(`Error: ${stripAllAnsi(msg)}.\n`);
-            }
-          });
+          finishAfterCancellingChildren(exitCodeForStopReason(stopReason), () => emitEnd(stopReason, msg, `Error: ${msg}.`, content === undefined ? {} : { content }));
         };
         if (!finalContent.trim()) {
           failEarly('empty_response', 'Model returned an empty response');
@@ -1419,13 +1405,7 @@ export async function executeHeadlessRun(
       } else if (env.event.type === 'turn.failed') {
         const turnError = env.event.error;
         const stopReason = classifyTurnFailureStopReason(turnError);
-        finishAfterCancellingChildren(exitCodeForStopReason(stopReason), () => {
-          if (parsed.output === 'json' || parsed.output === 'stream-json') {
-            emitFinalFrame({ ok: false, stopReason, sessionId, error: turnError });
-          } else {
-            errOut(`Error: ${stripAllAnsi(turnError)}\n`);
-          }
-        });
+        finishAfterCancellingChildren(exitCodeForStopReason(stopReason), () => emitEnd(stopReason, turnError, `Error: ${turnError}`));
       }
     };
 
@@ -1470,12 +1450,8 @@ export async function executeHeadlessRun(
         const hasFailed = unfinished.some(({ isFailed }) => isFailed);
         const stopReason = hasFailed ? 'error' : 'cancelled';
         const why = `${unfinished.length === 1 ? 'An agent' : `${unfinished.length} agents`} of this chat did not finish: ${unfinished.map(({ what }) => what).join('; ')}`;
-        if (parsed.output === 'json' || parsed.output === 'stream-json') {
-          emitFinalFrame({ ok: false, stopReason, ...(hasFailed ? {} : { cancelled: true }), sessionId, content, error: why });
-        } else {
-          if (!emittedTextDelta && content) out(`${stdoutIsTty ? stripAllAnsi(content) : content}\n`);
-          errOut(`${emittedTextDelta ? '\n' : ''}${hasFailed ? 'Error: ' : ''}${stripAllAnsi(why)}\n`);
-        }
+        if (parsed.output === 'text' && !emittedTextDelta && content) out(`${stdoutIsTty ? stripAllAnsi(content) : content}\n`);
+        emitEnd(stopReason, why, `${hasFailed ? 'Error: ' : ''}${why}`, { ...(hasFailed ? {} : { cancelled: true }), content });
         finish(exitCodeForStopReason(stopReason));
         return;
       }
@@ -1488,8 +1464,9 @@ export async function executeHeadlessRun(
           out(stdoutIsTty ? stripAllAnsi(content) : content);
         }
         out('\n');
+        isLineOpen = false;
         for (const { summary, reason } of refused.values()) {
-          errOut(`Not allowed: ${sanitizeDisplayText(summary)}${reason ? `. ${sanitizeDisplayText(reason)}` : ''}\n`);
+          tell(`Not allowed: ${sanitizeDisplayText(summary)}${reason ? `. ${sanitizeDisplayText(reason)}` : ''}`);
         }
       }
       finish(exitCodeForStopReason(stopReason));
@@ -1525,16 +1502,7 @@ export async function executeHeadlessRun(
         handleChildApprovalEvent(env);
       } else if (env.event.type === 'turn.usage') {
         const childTurnId = extractEventTurnId(env.event);
-        const agg = recordTurnUsage(env.sessionId, childTurnId, env.event.usage);
-        if (agg.costUsd !== undefined && parsed.maxBudgetUsd !== undefined && agg.costUsd > parsed.maxBudgetUsd) {
-          cancelAndFinish('budget_exceeded', () => {
-            if (parsed.output === 'json' || parsed.output === 'stream-json') {
-              emitFinalFrame({ ok: false, stopReason: 'budget_exceeded', sessionId, error: `Exceeded --max-budget-usd ($${parsed.maxBudgetUsd})` });
-            } else {
-              errOut(`Exceeded --max-budget-usd ($${parsed.maxBudgetUsd}).\n`);
-            }
-          }, true);
-        }
+        isOverBudget(env.event.usage, recordTurnUsage(env.sessionId, childTurnId, env.event.usage));
       } else if (env.event.type === 'turn.started') {
         runningChildSessions.add(env.sessionId);
         interruptedChildren.delete(env.sessionId);
@@ -1579,7 +1547,7 @@ export async function executeHeadlessRun(
       if (settled) return;
       const pluginLine = pluginLineIn(env.event);
       if (pluginLine) {
-        if (parsed.output === 'text') errOut(`${pluginLine}\n`);
+        if (parsed.output === 'text') tell(pluginLine);
         return;
       }
       const { questions } = pluginScreenAfter(NOTHING_SHOWN, env.event);
@@ -1634,11 +1602,7 @@ export async function executeHeadlessRun(
       } catch (err) {
         if (!isReadOnlyFilesystemError(err)) {
           const msg = err instanceof Error ? err.message : String(err);
-          if (parsed.output === 'json' || parsed.output === 'stream-json') {
-            emitFinalFrame({ ok: false, stopReason: 'native-unknown', sessionId, error: msg });
-          } else {
-            errOut(`Error: ${stripAllAnsi(msg)}\n`);
-          }
+          emitEnd('native-unknown', msg, `Error: ${msg}`);
           finish(exitCodeForStopReason('native-unknown'), true);
           return;
         }
@@ -1662,7 +1626,7 @@ export async function executeHeadlessRun(
         if (res.turnId) targetTurnId = res.turnId;
         else if (res.queued) queuedMessageId = res.messageId;
         promoteIntakeRecord(res);
-        if (res.filesNotWhole) errOut(`${filesNotice(res.filesNotWhole)}\n`);
+        if (res.filesNotWhole) tell(filesNotice(res.filesNotWhole));
         sendResolved = true;
         if (isTargetTurnActive()) {
           for (const childEnv of bufferedChildEnvelopes) {
@@ -1703,11 +1667,7 @@ export async function executeHeadlessRun(
             );
           } catch { /* keep safer `processing` state on downgrade write failure */ }
         }
-        if (parsed.output === 'json' || parsed.output === 'stream-json') {
-          emitFinalFrame({ ok: false, stopReason: 'error', sessionId, error: msg });
-        } else {
-          errOut(`${stripAllAnsi(msg)}\n`);
-        }
+        emitEnd('error', msg, msg);
         finish(1, true);
       });
   });

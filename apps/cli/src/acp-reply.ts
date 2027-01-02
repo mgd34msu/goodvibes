@@ -20,13 +20,36 @@ import { folderOfSession } from './session-folder.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
 
 type RunPrompt = Parameters<AcpHostTurnHandler['runPrompt']>;
-type Outcome = Exclude<AcpPromptOutcome, void>;
+export type AcpOutcome = Exclude<AcpPromptOutcome, void>;
 
 /** The editor's side of one message. */
 export interface AcpEditor {
   readonly onDelta: RunPrompt[2];
   readonly onToolUpdate?: RunPrompt[3];
   readonly extra?: RunPrompt[4];
+}
+
+/** What a reply has of the chat it is in. */
+export interface AcpChatOfReply {
+  /** The editor's side of its last message. */
+  readonly editor: AcpEditor;
+  /** The one whose text the editor got last with that message. */
+  lastGiven: AcpReply | undefined;
+  /** The cards the editor was asked about, by any reply of the chat. */
+  readonly cardsAsked: Set<string>;
+  /**
+   * Puts a question into the editor's chat and gives the next message, or nothing when the question is over before. Ends with an
+   * error when the user stops the reply instead. `answered` ends with the card of the question.
+   */
+  ask(text: string, answered: Promise<void>, signal: AbortSignal): Promise<string | undefined>;
+}
+
+/** A card the editor was asked about. */
+interface AskedCard {
+  readonly card: ApprovalRecord;
+  /** Takes the question back. */
+  readonly signal: AbortSignal;
+  readonly answered: Promise<void>;
 }
 
 const ONCE_ONLINE = 'allow-once-online';
@@ -77,12 +100,16 @@ function changedTexts({ text, path }: ApprovalChange, cwd: string): AcpHostFileC
  * of GoodVibes.
  */
 export class AcpReply {
-  private answered = Promise.withResolvers<Outcome>();
-  /** The editor has its answer. What the message still does is followed until it has ended, so that it can be stopped. */
+  private answered = Promise.withResolvers<AcpOutcome>();
+  /**
+   * The editor has its answer, or its message has ended with a question in the chat. What the message still does is followed until
+   * it has ended, so that it can be stopped.
+   */
   private isAnswered = false;
-  /** Takes the answer to a question that stands in the editor's chat, which is the editor's next message. */
-  private takeLine: ((line: string) => void) | undefined;
-  private isOver = false;
+  /** The editor has all there is, or was told that the reply was stopped or has failed. */
+  isGiven = false;
+  isOver = false;
+  private failure: unknown;
   /** The message, once GoodVibes has it. */
   private messageId: string | undefined;
   private readonly sent = Promise.withResolvers<void>();
@@ -114,24 +141,24 @@ export class AcpReply {
   constructor(
     private readonly client: GoodVibesClient,
     private readonly sessionId: string,
-    private editor: AcpEditor,
+    private readonly chat: AcpChatOfReply,
   ) {}
 
-  /** A question of this reply stands in the editor's chat and waits for its next message. */
-  get asksInChat(): boolean {
-    return this.takeLine !== undefined && !this.isCancelled;
+  private get editor(): AcpEditor {
+    return this.chat.editor;
   }
 
   /** Sends the message. Ends with what the editor is told of the end of the reply. */
-  async send(content: string): Promise<Outcome> {
+  async send(content: string): Promise<AcpOutcome> {
     const { client, sessionId } = this;
-    if (this.editor.extra?.signal?.aborted) return { outcome: 'cancelled' };
-    this.unsubscribe = [
-      client.subscribeEvents((envelope) => this.read(envelope)),
-      client.subscribeState((state) => this.readState(state)),
-      this.followStop(),
-    ];
-    this.readState(client.getState());
+    if (this.isCancelled) {
+      this.isGiven = true;
+      this.isOver = true;
+      this.sent.resolve();
+      this.answered.resolve({ outcome: 'cancelled' });
+      return this.answered.promise;
+    }
+    this.subscribe();
     if (!this.isOver) {
       void client.call<{ readonly queued: boolean; readonly messageId: string; readonly turnId?: string }>(
         'turn.send',
@@ -148,50 +175,44 @@ export class AcpReply {
     return this.answered.promise;
   }
 
-  private followStop(): () => void {
-    const signal = this.editor.extra?.signal;
-    const onCancel = (): void => { void this.cancel(); };
-    signal?.addEventListener('abort', onCancel, { once: true });
-    return () => signal?.removeEventListener('abort', onCancel);
+  private subscribe(): void {
+    const { client } = this;
+    for (const stop of this.unsubscribe) stop();
+    this.unsubscribe = [client.subscribeEvents((envelope) => this.read(envelope)), client.subscribeState((state) => this.readState(state))];
+    this.readState(client.getState());
   }
 
-  /** The editor's message that answers the question in its chat. The reply goes on as the reply to that message. */
-  takeAnswer(line: string, editor: AcpEditor): Promise<Outcome> {
-    const { takeLine } = this;
-    const answered = this.takeUp(editor);
-    takeLine?.(line);
-    return answered;
+  /** The editor's message has ended with a question in the chat. `takeUp` gives what comes from now on. */
+  pause(): void {
+    this.isAnswered = true;
+    this.answered.resolve({ outcome: 'completed' });
   }
 
-  /** For when the question in the chat was answered elsewhere: the editor has nothing yet of what came after it. */
-  async giveMissed(editor: AcpEditor): Promise<void> {
+  /** The editor's next message is there: it gets what it has missed, and the reply goes on with it. */
+  takeUp(): Promise<AcpOutcome> {
+    if (this.failure !== undefined && this.messageId === undefined) {
+      this.isGiven = true;
+      return Promise.reject(this.failure);
+    }
     const wasOver = this.isOver;
-    const answered = this.takeUp(editor).catch(() => {});
-    // One that still works goes on before the reply to the new message, which waits for it.
-    if (wasOver) await answered;
-  }
-
-  private takeUp(editor: AcpEditor): Promise<Outcome> {
-    this.editor = editor;
     this.isAnswered = false;
     this.isOver = false;
-    this.answered = Promise.withResolvers<Outcome>();
-    this.unsubscribe = [...this.unsubscribe, this.followStop()];
+    this.answered = Promise.withResolvers<AcpOutcome>();
     this.ask();
+    if (wasOver) this.subscribe();
     return this.answered.promise;
   }
 
   /** Stops the reply, or takes the message out of the queue. Ends when GoodVibes knows it, or at once when it can't be reached: then it is told later. */
   async cancel(): Promise<void> {
-    const { asksInChat } = this;
-    if (this.isAnswered && !asksInChat) return;
+    if (this.isGiven) return;
     this.isCancelled = true;
     if (this.isAway) {
       void this.stop();
       this.answer({ outcome: 'cancelled' });
       return;
     }
-    if (asksInChat) {
+    if (this.isAnswered) {
       await this.stop();
       return;
     }
@@ -218,13 +239,13 @@ export class AcpReply {
       : client.call('turn.cancel', { sessionId, turnId: what })).catch(() => {});
   }
 
-  private answer(outcome: Outcome): void {
+  private answer(outcome: AcpOutcome): void {
+    this.isGiven ||= !this.isAnswered;
     this.isAnswered = true;
-    this.takeQuestionsBack();
     this.answered.resolve(outcome);
   }
 
-  private end(outcome: Outcome): void {
+  private end(outcome: AcpOutcome): void {
     this.endTools(outcome.outcome === 'completed' ? 'completed' : 'failed');
     this.answer(outcome);
     this.close();
@@ -239,16 +260,23 @@ export class AcpReply {
   }
 
   private fail(err: unknown): void {
+    this.failure = isNotReached(err) ? new Error(LOST, { cause: err }) : err;
+    this.isGiven ||= !this.isAnswered;
     this.isAnswered = true;
-    this.takeQuestionsBack();
-    this.answered.reject(isNotReached(err) ? new Error(LOST, { cause: err }) : err);
+    this.answered.reject(this.failure);
     this.close();
   }
 
   private close(): void {
-    if (this.isOver) return;
     this.isOver = true;
+    this.followNoLonger();
+  }
+
+  /** A question that still stands in the editor after the reply, such as one of an agent that works on, is followed until it is answered. */
+  private followNoLonger(): void {
+    if (!this.isOver || this.cardsAsked.size > 0) return;
     for (const stop of this.unsubscribe) stop();
+    this.unsubscribe = [];
   }
 
   /** The turn that replies from now on. */
@@ -261,9 +289,11 @@ export class AcpReply {
 
   private give(messageId: string, text: string, next: (given: GivenText) => GivenPiece): void {
     if (!text || this.isAnswered) return;
+    const { lastGiven = this } = this.chat;
+    this.chat.lastGiven = this;
     let given = this.given.get(messageId);
     if (!given) {
-      if (this.given.size > 0) this.editor.onDelta('\n\n');
+      if (this.given.size > 0 || lastGiven !== this) this.editor.onDelta('\n\n');
       given = new GivenText();
       this.given.set(messageId, given);
     }
@@ -278,14 +308,14 @@ export class AcpReply {
   }
 
   private readState({ connection, approvals }: ReturnType<GoodVibesClient['getState']>): void {
-    if (this.isOver) return;
     if (connection === 'disconnected') {
-      this.fail(new Error(LOST));
+      this.takeQuestionsBack([]);
+      if (!this.isOver) this.fail(new Error(LOST));
       return;
     }
     const wasAway = this.isAway;
     this.isAway = connection !== 'connected';
-    if (this.isAway && !wasAway) {
+    if (this.isAway && !wasAway && !this.isOver) {
       if (this.isCancelled) this.answer({ outcome: 'cancelled' });
       if (!this.isAnswered) this.editor.extra?.onThinkingDelta?.(WAITS_FOR_CONNECTION);
       // The answer comes once the connection is back, and whatever happened until then is in it.
@@ -293,7 +323,7 @@ export class AcpReply {
     }
     // Answered elsewhere, or over with what asked.
     if (!this.isAway) this.takeQuestionsBack(approvals);
-    if (approvals === this.cards) return;
+    if (this.isOver || approvals === this.cards) return;
     this.cards = approvals;
     this.askOpenCards();
   }
@@ -446,50 +476,54 @@ export class AcpReply {
   private askOpenCards(): void {
     if (this.held || this.isQueued || this.turnId === undefined || this.isAnswered) return;
     for (const card of this.cards) {
-      // A question in the chat ends the editor's message. The others are asked with the next one.
-      if (this.asksInChat) return;
-      if (card.status !== 'pending' || this.cardsAsked.has(card.id) || !this.isOwn(card)) continue;
+      if (card.status !== 'pending' || this.chat.cardsAsked.has(card.id) || !this.isOwn(card)) continue;
       const takenBack = new AbortController();
       this.cardsAsked.set(card.id, takenBack);
-      void this.askEditor(card, takenBack.signal).catch((err: unknown) => {
+      this.chat.cardsAsked.add(card.id);
+      const answered = Promise.withResolvers<void>();
+      void this.askEditor({ card, signal: takenBack.signal, answered: answered.promise }).catch((err: unknown) => {
         // The answer didn't get through. A card that is still open once the connection is back is asked about again.
-        if (isNotReached(err)) this.cardsAsked.delete(card.id);
-      });
+        if (isNotReached(err)) this.forget(card.id);
+        this.followNoLonger();
+      }).finally(answered.resolve);
     }
+  }
+
+  private forget(cardId: string): void {
+    this.cardsAsked.delete(cardId);
+    this.chat.cardsAsked.delete(cardId);
   }
 
   /** The editor needs no answer any more to the questions about cards that are not in `open`. */
-  private takeQuestionsBack(open: readonly ApprovalRecord[] = []): void {
+  takeQuestionsBack(open: readonly ApprovalRecord[]): void {
     for (const [cardId, takenBack] of this.cardsAsked) {
       if (open.some(({ id }) => id === cardId)) continue;
-      this.cardsAsked.delete(cardId);
+      this.forget(cardId);
       takenBack.abort();
     }
+    this.followNoLonger();
   }
 
   /** Asks the questions of a card one after the other. */
-  private async askQuestions(card: ApprovalRecord, questions: readonly ApprovalQuestion[], signal: AbortSignal): Promise<void> {
+  private async askQuestions(asked: AskedCard, questions: readonly ApprovalQuestion[]): Promise<void> {
+    const { card: { id: approvalId }, signal } = asked;
     const answers: ApprovalAnswer[] = [];
-    for (const [index, question] of questions.entries()) {
-      const answer = await this.askQuestion(card, questions, question, index, signal);
-      if (signal.aborted || this.isCancelled) return;
-      if (!answer) {
-        await this.client.call('approval.resolve', { approvalId: card.id, approved: false, reason: 'A question needs an answer' });
+    for (const index of questions.keys()) {
+      const answer = await this.askQuestion(asked, questions, index);
+      if (answer === undefined || signal.aborted || this.isCancelled) return;
+      if (answer === 'declined') {
+        await this.client.call('approval.resolve', { approvalId, approved: false, reason: 'A question needs an answer' });
         return;
       }
       answers.push(answer);
     }
-    await this.client.call('approval.resolve', { approvalId: card.id, approved: true, answers, reason: 'Answered via ACP client' });
+    await this.client.call('approval.resolve', { approvalId, approved: true, answers, reason: 'Answered via ACP client' });
   }
 
-  /** Nothing when it is declined or over. */
-  private async askQuestion(
-    card: ApprovalRecord,
-    questions: readonly ApprovalQuestion[],
-    question: ApprovalQuestion,
-    index: number,
-    signal: AbortSignal,
-  ): Promise<ApprovalAnswer | undefined> {
+  /** Nothing when it is over, or the editor can't show it any more: then its card stays open. */
+  private async askQuestion(asked: AskedCard, questions: readonly ApprovalQuestion[], index: number): Promise<ApprovalAnswer | 'declined' | undefined> {
+    const { card, signal, answered } = asked;
+    const question = questions[index]!;
     // An editor can only offer one choice out of a list. Several of them, and a text, are for the chat.
     const choices = question.multiSelect ? [] : question.options.map(({ label }, i) => ({ optionId: `choice-${i}`, name: label, kind: 'allow_once' as const }));
     const options = [
@@ -507,8 +541,9 @@ export class AcpReply {
       const position = choices.findIndex(({ optionId }) => optionId === picked?.optionId);
       if (position >= 0) return { options: [position] };
       if (picked?.optionId === LEFT_OUT.optionId) return { options: [] };
-      // One that the editor could not show goes into the chat as well.
-      if (picked && picked.optionId !== IN_CHAT.optionId) return undefined;
+      if (picked && picked.optionId !== IN_CHAT.optionId) return 'declined';
+      // One that the editor could not show goes into the chat as well, as long as the editor shows what comes there.
+      if (!picked && this.isGiven) return undefined;
     }
     const lines = formatQuestionLines({
       summary: card.summary,
@@ -516,39 +551,19 @@ export class AcpReply {
     }, index);
     let problem: string | undefined;
     for (;;) {
-      const line = await this.nextLine(card.id, [problem, lines.join('\n'), howToAnswer(question)].filter(Boolean).join('\n\n'), signal);
+      const line = await this.chat.ask([problem, lines.join('\n'), howToAnswer(question)].filter(Boolean).join('\n\n'), answered, signal);
       if (line === undefined) return undefined;
       const step = takeQuestionLine({ id: card.id, questions: [question] }, new Map(), line);
-      if (step.kind === 'send') return step.answers?.[0];
+      if (step.kind === 'send') return step.answers?.[0] ?? 'declined';
       problem = step.kind === 'invalid' ? step.reason : undefined;
     }
   }
 
-  /**
-   * Writes a question into the editor's chat and ends the editor's message with it, because only then can the next one be
-   * sent. Gives that next one, or nothing when the question is over before.
-   */
-  private nextLine(cardId: string, text: string, signal: AbortSignal): Promise<string | undefined> {
-    const { promise, resolve: give } = Promise.withResolvers<string | undefined>();
-    const end = (line?: string): void => {
-      signal.removeEventListener('abort', onOver);
-      this.takeLine = undefined;
-      give(line);
-    };
-    const onOver = (): void => end();
-    signal.addEventListener('abort', onOver, { once: true });
-    this.takeLine = end;
-    this.editor.onDelta(`\n\n${text}\n\n`);
-    this.isAnswered = true;
-    this.takeQuestionsBack(this.cards.filter(({ id }) => id === cardId));
-    this.answered.resolve({ outcome: 'completed' });
-    return promise;
-  }
-
   /** The card stays open when nobody answers it in the editor: until it is answered elsewhere, or the reply is stopped. */
-  private async askEditor(card: ApprovalRecord, signal: AbortSignal): Promise<void> {
+  private async askEditor(asked: AskedCard): Promise<void> {
+    const { card, signal } = asked;
     if (card.questions?.length) {
-      await this.askQuestions(card, card.questions, signal);
+      await this.askQuestions(asked, card.questions);
       return;
     }
     const isRun = card.riskClass === 'exec' || card.riskClass === 'admin';

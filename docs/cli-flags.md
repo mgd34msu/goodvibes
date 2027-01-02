@@ -64,17 +64,17 @@ GoodVibes v4.7.1 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 
 | Flag | Description |
 | --- | --- |
-| `--output`, `-o <text\|json\|stream-json>` | Output format (`json` and `stream-json` include `schemaVersion: 1` and `stopReason`). `json` also has `steps`, each thing the agent and the agents it started did, with its `status` (`done`, `failed`, `refused`, `cancelled` or `unfinished`) and, where it changed something, its `files` with the number of lines `added` and `removed`, and `changedFiles` with all of them. When the model's answer breaks off and begins anew, `text` has the whole new one below what came of the first, and the error output says so; `json` has only the new one, and in `stream-json` it follows another `turn.started` |
+| `--output`, `-o <text\|json\|stream-json>` | Output format (`json` and `stream-json` include `schemaVersion: 1` and `stopReason`). `json` also has `steps`, each thing the agent and the agents it started did, with its `status` (`done`, `failed`, `refused`, `cancelled` or `unfinished`) and, where it changed something, its `files` with the number of lines `added` and `removed`, and `changedFiles` with all of them. Both have `warnings` when something you asked for with a flag can't be kept to in full. When the model's answer breaks off and begins anew, `text` has the whole new one below what came of the first, and the error output says so; `json` has only the new one, and in `stream-json` it follows another `turn.started` |
 | `--json` | Shorthand for `--output json` |
 | `--omit-accumulated` | Omit accumulated text field from `stream-json` delta frames (`goodvibes run` only) |
 | `-p`, `--prompt <text>` / `--print` | Run headless with the given prompt (cannot be combined with a positional prompt or `--prompt-file`) |
 | `--prompt-file <path\|->` | Read prompt text from a file or `-` (stdin) (`goodvibes run` only) |
-| `--schema <json\|file>` | Enforce structured JSON output schema in headless mode (`goodvibes run` only) |
+| `--schema <json\|file>` | The JSON schema the answer has to fit (`goodvibes run` only). The model is given it, and the answer is checked against all of it. One that doesn't fit ends the run with `schema_error` and exit `1`, and `error` names the field that is wrong. What in the schema can't be checked, such as an address outside it, is named at the start and in `warnings` |
 | `--timeout <duration>` | Turn or wait deadline (`500ms`, `30s`, `2m`, `1h`; bare number = seconds; exit `124` on expiry) |
 | `--max-turns <number>` | End after this many steps (`goodvibes run` only) |
-| `--max-budget-usd <num>` | Maximum spend budget for headless run (exit `3` if exceeded; `goodvibes run` only) |
+| `--max-budget-usd <num>` | Maximum spend budget for headless run (exit `3` if exceeded; `goodvibes run` only). It can only count a model whose price is known. For any other, such as one on a server of your own, the run says so on the error output and in `warnings`, and [you can enter a price](providers-and-models.md#usage-history) |
 | `--system-prompt <text>` | Transient per-session system prompt override (never mutates global daemon settings) |
-| `-c`, `--config <key=value>` | Apply transient configuration override for the invocation (JSON-parsed when valid) |
+| `-c`, `--config <key=value>` | Another setting for this run alone, or for as long as this window of the terminal app is open (read as JSON when it is valid). It counts for the chats of the run and the agents they start. Your own setting stays as it is, and other chats don't notice. What GoodVibes does by itself, such as keeping the computer awake (`power.*`) or running schedules (`automation.enabled`), goes by it while the run lasts. Settings of the service itself, such as `permissions.*`, `remote.*` or `modules.*`, are refused while GoodVibes runs as a service |
 
 What you set with `-c`, `--autonomy`, `--mode`, `--effort`, `--system-prompt` and the two lists of tools goes back to what it was when the command ends, also when it is killed or the computer goes off. What you change meanwhile in an app stays.
 
@@ -89,7 +89,7 @@ What you set with `-c`, `--autonomy`, `--mode`, `--effort`, `--system-prompt` an
 | `--mode <ask\|jev-decides\|plan\|just-vibes\|yolo>` | Per-session permission mode override |
 | `--just-vibes` / `--yolo` | Shorthand permission mode flags. In a folder you have said you don't trust, a chat opens at your saved level instead of `yolo` and says so; `--trust --yolo` trusts the folder and uses it |
 | `--answer-permissions[=allow\|deny\|stdin]` | Headless policy approval behavior (`goodvibes run` only; bare `--answer-permissions` selects `stdin` NDJSON approval protocol and requires `--output stream-json`). `allow` doesn't confirm purchases: the run waits until you answer them in GoodVibes, see [Purchases](autonomy-and-permissions.md#purchases). Nor does it open a lock or run a scene in [Home Assistant](modules-and-mcp.md#personal-channels--smart-home-9): that takes your answer to its card |
-| `--allowed-tools <csv>` / `--disallowed-tools <csv>` | Tools that run without asking, and tools that never run, for this run and the helpers it starts (`goodvibes run` only; repeatable). `--disallowed-tools` counts at every autonomy level, `yolo` included, and wins when a tool is in both lists. `--allowed-tools` doesn't lift the `never-run` list, your deny rules or `off`. Both lists are for GoodVibes' own agent |
+| `--allowed-tools <csv>` / `--disallowed-tools <csv>` | Tools that run without asking, and tools that never run, for this run and the helpers it starts (`goodvibes run` only; repeatable). `--disallowed-tools` counts at every autonomy level, `yolo` included, and wins when a tool is in both lists. `--allowed-tools` doesn't lift the `never-run` list, your deny rules or `off`. Both lists are for GoodVibes' own agent, with the names its tools have: commands run with `exec`. You are told when it has no tool of a name you give |
 
 ### Sessions, Workspace, Intake, Daemon & TUI
 

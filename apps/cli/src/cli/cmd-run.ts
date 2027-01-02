@@ -22,7 +22,7 @@ import { exitCodeForStopReason, HEADLESS_SCHEMA_VERSION, type IntakeBinding } fr
 import { folderOfSession, inStartFolder, projectToStartIn, type StartedIn } from '../session-folder.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import type { TypedAhead } from '../tui/key-input-buffer.ts';
-import { forThisRun, type DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
+import { forThisRun, setForThisRun, type DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 import type { TypedLines } from './readline-paste.ts';
 import { askWorkspaceTrust, isFolderRefused, withoutYoloText } from './workspace-trust-question.ts';
@@ -163,8 +163,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     }
   }
 
-  // Apply explicit `-c/--config` overrides, NEVER mutating global security-sensitive or admin-only runtime settings
-  // on a shared daemon, where concurrent sessions would have them too.
+  // `-c/--config` counts for this run alone. How a shared service itself is set up, such as what it asks about, can't.
   for (const ov of parsed.configOverrides ?? []) {
     const lowerKey = ov.key.toLowerCase();
     if (
@@ -183,7 +182,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
       };
     }
     if (isWithoutYolo && setsYolo(ov)) continue;
-    await activeClient.call('settings.set', { key: ov.key, value: ov.value, ...forThisRun(lifecycle) });
+    await setForThisRun(lifecycle, activeClient, ov.key, ov.value);
   }
 
   // Handle `goodvibes acp` BEFORE project.upsert(cwd) so GUI IDEs launching from `/` don't fail
@@ -227,20 +226,21 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
   // In `--ssh` mode, bind the session's project to an empty non-Git directory beside the
   // session's own data so turn auto-checkpointing and `/undo`/`/retry` NEVER create,
   // prune, or restore Git checkpoints against the operator's local working tree.
-  let project: StartedIn;
-  if (parsed.sshTarget) {
+  const startHere = async (): Promise<StartedIn> => {
+    if (!parsed.sshTarget) return projectToStartIn(activeClient, cwd);
     const sshWorkspaceDir = join(lifecycle.ephemeralStandaloneDir ?? dataDir, 'ssh-workspace');
     mkdirSync(sshWorkspaceDir, { recursive: true, mode: 0o700 });
-    project = await activeClient.call<StartedIn>('project.upsert', { name: `ssh:${parsed.sshTarget}`, path: sshWorkspaceDir, createFolder: true });
-  } else {
-    project = await projectToStartIn(activeClient, cwd);
-  }
+    return activeClient.call<StartedIn>('project.upsert', { name: `ssh:${parsed.sshTarget}`, path: sshWorkspaceDir, createFolder: true });
+  };
+  let startedHere: StartedIn | undefined;
+  /** The project of this folder, which it becomes only for what begins here: a run that goes on in a chat works in the folder of that one. */
+  const projectHere = async (): Promise<StartedIn> => (startedHere ??= await startHere());
 
   if (parsed.trust && !parsed.sshTarget) {
     const continuedId = parsed.resumeSessionId ?? (parsed.continueLast ? lastChat(snapshot)?.id : undefined);
     const continued = snapshot.sessions.find((s) => s.id === continuedId);
     await activeClient.call('workspace.trust.set', {
-      path: snapshot.projects.find((p) => p.id === continued?.projectId)?.path ?? project.path,
+      path: snapshot.projects.find((p) => p.id === continued?.projectId)?.path ?? (await projectHere()).path,
       trusted: true,
     });
   }
@@ -255,7 +255,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     if (!target) {
       if ((parsed.intakeRetry || parsed.intakeResume) && !explicitResumeSessionId && resumedIntakeRecord?.sessionId === parsed.resumeSessionId) {
         session = await activeClient.call<SessionRecord>('session.create', {
-          ...inStartFolder(project),
+          ...inStartFolder(await projectHere()),
           ...(title ? { title } : {}),
           ...(effectiveDriverForCreate ? { driverId: effectiveDriverForCreate } : {}),
           ...(parsed.model ? { model: parsed.model } : {}),
@@ -315,7 +315,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
       return { kind: 'exit', exitCode: exitCodeForStopReason('preflight_failed') };
     }
     session = await activeClient.call<SessionRecord>('session.create', {
-      ...inStartFolder(project),
+      ...inStartFolder(await projectHere()),
       ...(title ? { title } : {}),
       ...(effectiveDriverForCreate ? { driverId: effectiveDriverForCreate } : {}),
       ...(parsed.model ? { model: parsed.model } : {}),
@@ -363,13 +363,20 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
   }
 
   // Apply transient session-scoped --allowed-tools / --disallowed-tools rules
+  /** What doesn't count as it was given. */
+  const warnings: string[] = [];
   if ((parsed.allowedTools?.length ?? 0) > 0 || (parsed.disallowedTools?.length ?? 0) > 0) {
     const ranWith = effectiveDriverForCreate ?? session.driverId;
     if (ranWith !== 'native') {
-      errOut(`--allowed-tools and --disallowed-tools count for GoodVibes' own agent. ${nameOfProgram(ranWith)}, which this chat runs with, goes by rules of its own.\n`);
+      warnings.push(`--allowed-tools and --disallowed-tools count for GoodVibes' own agent. ${nameOfProgram(ranWith)}, which this chat runs with, goes by rules of its own.`);
     }
     const addRule = async (toolName: string, action: 'allow' | 'deny'): Promise<void> => {
-      await activeClient.call('permissions.rules.add', { scope: 'session', sessionId: session.id, toolName, action, ...forThisRun(lifecycle) });
+      const { saved } = await activeClient.call<{ readonly saved?: { readonly remark?: string } }>(
+        'permissions.rules.add', { scope: 'session', sessionId: session.id, toolName, action, ...forThisRun(lifecycle) },
+      );
+      if (saved?.remark && ranWith === 'native') {
+        warnings.push(`${action === 'allow' ? '--allowed-tools' : '--disallowed-tools'} ${toolName}: ${saved.remark}`);
+      }
     };
     for (const toolName of parsed.allowedTools ?? []) await addRule(toolName, 'allow');
     for (const toolName of parsed.disallowedTools ?? []) await addRule(toolName, 'deny');
@@ -391,6 +398,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
       },
       options.isTty,
       Boolean(parsed.standalone || lifecycle.embeddedDaemon !== null),
+      warnings,
     );
     return { kind: 'exit', exitCode };
   }
@@ -400,13 +408,17 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     ?? session.autonomyLevel
     ?? snapshot.autonomyLevel
     ?? permissionModeToAutonomyLevel(snapshot.permissionMode);
+  const startNotes = [
+    ...(isWithoutYolo && opensAt !== 'yolo' ? [withoutYoloText(opensAt)] : []),
+    ...warnings.map(sanitizeDisplayText),
+  ];
   return {
     kind: 'interactive',
-    project,
+    project: await projectHere(),
     session,
     isNewChat: !snapshot.sessions.some(({ id }) => id === session.id),
     activeAutonomyLevel,
     activeModeOverride,
-    ...(isWithoutYolo && opensAt !== 'yolo' ? { startNote: withoutYoloText(opensAt) } : {}),
+    ...(startNotes.length > 0 ? { startNote: startNotes.join('\n') } : {}),
   };
 }

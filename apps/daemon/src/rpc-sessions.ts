@@ -135,6 +135,7 @@ import type { TurnFilesBack } from './execution-runtime.ts';
 import { findCleanedChats } from './redacted-chat-search.ts';
 import { goneChats } from './deleted-chat-lookup.ts';
 import { handoffTree } from './handoff-folders.ts';
+import { beginLike } from './chat-begun-for-chat.ts';
 import { applyArrivedSecurity } from './handoff-security.ts';
 import { withMentionedFiles, type MentionedFilesOptions, type MessageToSend } from './file-mentions.ts';
 import { isEditInSummary, storedConversation, withFileTexts } from './model-conversation.ts';
@@ -404,6 +405,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(p.reasoningEffort !== undefined && !isOutside ? { reasoningEffort: p.reasoningEffort } : {}),
         ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
       });
+      if (parentSessionId !== undefined) beginLike(daemon, created.id, parentSessionId);
       daemon.narrowSessionCeiling(created.id, undefined, linkSessionLimit(live.peerLinksStore, caller));
       if (p.acpAgentId !== undefined) {
         const curOv = engine.getSessionOverrides(created.id) ?? {};
@@ -661,6 +663,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(nextModel !== undefined ? { model: nextModel } : {}),
         ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
       });
+      if (existing.model !== undefined && updated.model !== existing.model) {
+        idleDriverSessions.conversations.hadModel(p.sessionId, programKey(before.driverId, before.acpAgentId));
+      }
       const chosen = p.model?.trim();
       // A sign-in for one chat doesn't see which models were chosen, so what it chooses doesn't count either.
       if (chosen && chosen.toLowerCase() !== 'auto' && nextDriverId === 'native' && !isSessionScopedPrincipal(caller)) noteChosenModel(daemon, chosen);
@@ -2601,8 +2606,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const snap = summaryCalled(p.snapshotRef, all);
       if (!snap) throw new Error(daemon.formerSummaries.whyNotAll() ?? NOT_KEPT);
       sink.flushStreamingDeltas();
-      const restoredMessages = await undoSummaries(sink, dataDir, p.sessionId, all.slice(all.indexOf(snap)));
-      await evictCachedDriver(p.sessionId);
+      const undone = all.slice(all.indexOf(snap));
+      const restoredMessages = await undoSummaries(sink, dataDir, p.sessionId, undone);
+      const gone = evictCachedDriver(p.sessionId);
+      idleDriverSessions.conversations.summariesTakenBack(p.sessionId, undone.map(({ snapshotId }) => snapshotId));
+      await gone;
       return { ok: true, snapshotId: snap.snapshotId, restoredMessages };
     }),
   });

@@ -79,6 +79,8 @@ import { findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
 import { isStepUpScope, resolveEffectiveStepUpScope } from './http/shared.ts';
 import { isAllowedDecisionSecretKey } from './judgment-wiring.ts';
 import { settingValue, whyUnknownSetting } from './setting-names.ts';
+import { runFor, setForRun } from './settings-of-runs.ts';
+import { remarkOnToolName } from './tool-name-remark.ts';
 import { LentDeviceSchema } from './agent-device-grants.ts';
 import { lateAnswerLine, OTHER_DEVICE_ASKED } from './phone-command-store.ts';
 import { ProjectFiles } from './project-files.ts';
@@ -536,12 +538,14 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     },
   });
 
-  /** The rules, and with each that never counts, or only at High, the reason. */
+  /** The rules, and with each that never counts, only at High or not yet, the reason. */
   const rulesWithRemarks = async (): Promise<Array<RememberedRule & { readonly remark?: string }>> => {
     const kinds = new Map(tools.list().map(({ name, riskClass }) => [name.toLowerCase(), riskClass]));
     const rules: Array<RememberedRule & { readonly remark?: string }> = [];
     for (const rule of policy.listRules()) {
-      const remark = await remarkOnRule(rule, kinds.get(rule.toolName.trim().toLowerCase()));
+      // A rule with a match key comes from a card, so its tool was there.
+      const remark = (rule.matchKey === undefined ? remarkOnToolName(rule.toolName, daemon) : undefined)
+        ?? await remarkOnRule(rule, kinds.get(rule.toolName.trim().toLowerCase()));
       rules.push(remark === undefined ? rule : { ...rule, remark });
     }
     return rules;
@@ -1131,8 +1135,10 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       isOtherService: z.boolean().optional(),
       forRun: RunIdSchema.optional(),
     }),
-    handler: async (given) => daemon.runLoans.lend(given.forRun, [{ name: given.key }], async () => {
+    // Of a run, most are kept with its connection, and nobody else sees them. The others are stored, and go back after it.
+    handler: async (given) => daemon.runLoans.lend(runFor(given.key) ? undefined : given.forRun, [{ name: given.key }], async () => {
       const p = { ...given, value: settingValue(given.key, given.value) };
+      const run = p.forRun ? runFor(p.key) : undefined;
       if (p.key === 'modules.enabled') {
         if (!Array.isArray(p.value) || !p.value.every((v) => typeof v === 'string')) {
           throw new Error('modules.enabled must be an array of module IDs');
@@ -1282,6 +1288,11 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         if (program && p.value && p.value !== 'auto') {
           if (what === 'model') assertDriverModelCompatible(program.driverId, p.value);
           else await assertProgramHasLevel(program, p.key, p.value.trim());
+        }
+        if (run) {
+          const model = p.value?.trim();
+          setForRun(daemon, run, p.key, model && model.toLowerCase() !== 'auto' ? model : undefined);
+          return { ok: true, isOfConnection: true };
         }
         const nextDefault = engine.setDefaultModel(p.value, p.key);
         notifySettingChanged(p.key, nextDefault);
@@ -1479,6 +1490,11 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key.startsWith('events.retention.')) valueToStore = validateEventRetentionSetting(sink, dataDir, p.key, p.value);
       const whyUnknown = whyUnknownSetting(p.key);
       if (whyUnknown) throw new Error(whyUnknown);
+      if (run) {
+        setForRun(daemon, run, p.key, valueToStore);
+        engine.tellSettings();
+        return { ok: true, isOfConnection: true };
+      }
       sink.setSetting(p.key, valueToStore);
       const ofFormerService = (p.isOtherService ? settingsOfChoice(p.key) : []).filter((key) => sink.deleteSetting(key));
       if (p.key.startsWith('events.retention.')) applyEventRetentionPolicyFromSettings(sink, dataDir, secretValuesProvider);

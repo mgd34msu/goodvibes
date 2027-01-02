@@ -27,6 +27,8 @@ export interface DaemonSessionLifecycleState {
   /** Goes with what is set for this run alone, so that the service takes it back. */
   readonly runId: string;
   hasSetForRun: boolean;
+  /** What `-c` says and the service keeps with the connection, where nobody else sees it. */
+  readonly settingsOfConnection: Map<string, unknown>;
 }
 
 export function createDaemonSessionLifecycleState(): DaemonSessionLifecycleState {
@@ -38,6 +40,7 @@ export function createDaemonSessionLifecycleState(): DaemonSessionLifecycleState
     isStillOnBootstrapHost: () => true,
     runId: randomUUID(),
     hasSetForRun: false,
+    settingsOfConnection: new Map(),
   };
 }
 
@@ -47,6 +50,12 @@ export function forThisRun(lifecycle: DaemonSessionLifecycleState): { readonly f
   return { forRun: lifecycle.runId };
 }
 
+/** Another setting for this run alone. */
+export async function setForThisRun(lifecycle: DaemonSessionLifecycleState, client: GoodVibesClient, key: string, value: unknown): Promise<void> {
+  const answer = await client.call<{ readonly isOfConnection?: boolean } | null>('settings.set', { key, value, ...forThisRun(lifecycle) });
+  if (answer?.isOfConnection) lifecycle.settingsOfConnection.set(key, value);
+}
+
 /** When the service was out of reach for a while, it has taken back what was set for this run. It gives that again. */
 export function rejoinWhenBack(lifecycle: DaemonSessionLifecycleState, client: GoodVibesClient): void {
   const isThere = (): boolean => client.getState().connection === 'connected' && lifecycle.isStillOnBootstrapHost();
@@ -54,7 +63,9 @@ export function rejoinWhenBack(lifecycle: DaemonSessionLifecycleState, client: G
   client.subscribeState(() => {
     const isBack = isThere() && !wasThere;
     wasThere = isThere();
-    if (isBack && lifecycle.hasSetForRun) void client.call('run.rejoin', { id: lifecycle.runId }).catch(() => {});
+    if (!isBack || !lifecycle.hasSetForRun) return;
+    void client.call('run.rejoin', { id: lifecycle.runId }).catch(() => {});
+    for (const [key, value] of lifecycle.settingsOfConnection) void setForThisRun(lifecycle, client, key, value).catch(() => {});
   });
 }
 
@@ -249,7 +260,7 @@ export async function connectCliDaemonSession(input: {
   lifecycle.client = activeClient;
   await activeClient.connect();
   if (clientOptions.reconnect) rejoinWhenBack(lifecycle, activeClient);
-  const snapshot =await activeClient.call<ShellSnapshot>('shell.snapshot', {});
+  const snapshot = await activeClient.call<ShellSnapshot>('shell.snapshot', {});
 
   return { wsUrl, token, switchableClient, activeClient, snapshot };
 }

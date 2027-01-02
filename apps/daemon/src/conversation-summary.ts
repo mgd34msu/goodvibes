@@ -36,13 +36,16 @@ interface Chat {
   readonly activeLeafId?: string | undefined;
 }
 
+/** Whether a message is the one that stands in the chat for this summary. */
+export const isSummaryOf = (messageId: string, snapshotId: string): boolean => messageId.startsWith(`${snapshotId}_`);
+
 /** The messages of a chat that stand for those that left it for a summary. */
 export function standInsOf({ snapshotId, timestamp }: CompactionSnapshot, left: LeftChat | LeftModel, messages: readonly MessageRecord[]): readonly string[] {
   if (left.standIns) return left.standIns;
   const isOne = 'model' in left
     // They stored everything anew, under the time the summary was made at.
     ? (id: string): boolean => Number(/^cmp_(\d{13})_\d+$/.exec(id)?.[1] ?? NaN) <= timestamp
-    : (id: string): boolean => id.startsWith(`${snapshotId}_`);
+    : (id: string): boolean => isSummaryOf(id, snapshotId);
   return messages.flatMap(({ id }) => (isOne(id) ? [id] : []));
 }
 

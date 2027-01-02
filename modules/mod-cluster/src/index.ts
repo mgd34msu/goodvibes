@@ -371,6 +371,15 @@ export interface ListedMachine extends ClusterNodeRecord {
   readonly clockOff?: ClockOff;
 }
 
+/** What a machine has to have for a workflow step. */
+export interface StepNeeds {
+  readonly requiredCapabilities?: readonly string[] | undefined;
+  readonly excludeNodeIds?: readonly string[] | undefined;
+  /** How long ago a machine may have been heard of last. */
+  readonly staleAfterMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
 export interface ClusterServiceOptions {
   readonly nodeId?: string | undefined;
   readonly label?: string | undefined;
@@ -432,6 +441,8 @@ export class ClusterService {
   readonly onMembers = new Set<() => void>();
   /** Called when something that the machine screens show has changed. */
   onChanged: (() => void) | undefined;
+  /** The machines that can take a workflow step with these needs now, the one to take first at the front. */
+  nodesForStep: ((step: StepNeeds) => Promise<readonly string[]>) | undefined;
   private readonly cards: AddressCards;
   private readonly workers: MemberWorkers;
   private readonly farewells: Farewells;
@@ -904,6 +915,7 @@ export class ClusterService {
     return this.coordinator.listNodes(staleAfterMs).map((listed) => {
       const clockOff = this.clocks.offOf(listed.id);
       const node = { ...listed, ...(clockOff ? { clockOff } : {}) };
+      if (node.id === this.group.nodeId) return node;
       if (!others.has(node.id)) return { ...node, hasToken: this.workers.hasToken(node.id) };
       if (this.isPeerReachableOnMesh(node.id)) return { ...node, isConnected: true };
       if (this.known.isUp(node.id)) return { ...node, isConnected: false, isOn: true };
@@ -911,6 +923,12 @@ export class ClusterService {
       const whyNoWake = this.known.whyNoWake(node.id);
       return { ...node, isConnected: false, isOn: false, ...(lastOnAt ? { lastOnAt } : {}), ...(whyNoWake ? { whyNoWake } : {}) };
     });
+  }
+
+  /** The machine that a workflow step with these needs would go to now. */
+  async machineForStep(step: StepNeeds): Promise<ListedMachine | null> {
+    const [first] = await this.nodesForStep?.(step) ?? [];
+    return this.listMachines().find(({ id }) => id === first) ?? null;
   }
 
   private tellNetworkCards(): void {
@@ -1262,12 +1280,12 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
       ctx.registerRpc({
         method: 'cluster.routeJob',
         riskClass: 'read',
-        description: 'Select the healthiest online non-draining node matching required capabilities',
+        description: 'Say which machine a workflow step that needs these capabilities would go to now',
         inputSchema: z.object({
           requiredCapabilities: z.array(z.string()).optional(),
           staleAfterMs: z.number().int().positive().optional(),
         }).strict().optional(),
-        handler: async (p) => ({ node: getService().coordinator.routeJob({ ...p, excludeNodeIds: [getService().group.nodeId] }) }),
+        handler: async (p, call) => ({ node: await getService().machineForStep({ ...p, signal: call?.signal }) }),
       });
       ctx.registerRpc({
         method: 'cluster.removeNode',

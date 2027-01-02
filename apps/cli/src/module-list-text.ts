@@ -1,5 +1,5 @@
 /** What a person reads of the lists of the modules: on the command line, and in a chat that runs line by line. */
-import { clockOffText, stateWords, type WorkingMachine } from '@goodvibes/client-runtime';
+import { clockOffText, stateWords, tokenLine, type WorkingMachine } from '@goodvibes/client-runtime';
 import { WATCHED_BRANCH_WORDS, watchedCheckWords, watchEndText, type WatchedCheck, type WatchEnd } from '@goodvibes/client-runtime/ci-check-text';
 import { watchedForgeName, type WatchedForgeId } from '@goodvibes/client-runtime/watched-branch-form';
 import { tailscaleText, type TailscaleState } from '@goodvibes/client-runtime/tailscale';
@@ -189,18 +189,24 @@ export const sshHostLines = (hosts: readonly ListedSshHost[]): string =>
     host.id, `${host.label} (${sshSignInText(host)})`,
   ]);
 
-export interface ListedMachine extends Pick<WorkingMachine, 'id' | 'label' | 'draining' | 'clockOff'> { readonly online: boolean }
+export interface ListedMachine extends Pick<WorkingMachine, 'id' | 'label' | 'draining' | 'hasToken' | 'clockOff'> { readonly online: boolean }
+
+/** Of a computer that was entered by hand nobody knows whether it is on until a workflow step goes there. */
+const whatItTakes = (machine: ListedMachine): readonly (string | undefined)[] => {
+  const takesNone = machine.draining ? 'takes no work from the others' : undefined;
+  return machine.hasToken === undefined ? [machine.online ? 'can be reached' : "can't be reached", clockOffText(machine), takesNone] : [takesNone ?? tokenLine(machine)];
+};
 
 export const machineLines = (machines: readonly ListedMachine[]): string =>
   linesOf([...machines].sort((one, other) => compareNames(one.label, other.label)), 'No machine shares the work yet.', (machine) => [
-    machine.id,
-    [
-      `${machine.label}: ${machine.online ? 'can be reached' : "can't be reached"}`, clockOffText(machine), machine.draining ? 'takes no work from the others' : undefined,
-    ].filter(Boolean).join(', '),
+    machine.id, `${machine.label}: ${whatItTakes(machine).filter(Boolean).join(', ')}`,
   ]);
 
-export const machineForTaskLine = (machine: { readonly label: string } | null): string =>
-  (machine ? `The task would go to ${clean(machine.label)}.\n` : 'No machine can take such a task now.\n');
+/** A computer that was entered by hand gets nothing but workflow steps. */
+export const machineForTaskLine = (machine: Pick<ListedMachine, 'label' | 'hasToken'> | null): string => {
+  if (!machine) return 'No machine can take such a task now.\n';
+  return `${machine.hasToken === undefined ? 'The task' : 'A workflow step'} would go to ${clean(machine.label)}.\n`;
+};
 
 export interface OpenPage { readonly pageId: string; readonly title: string; readonly url: string }
 

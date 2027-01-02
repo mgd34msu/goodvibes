@@ -480,7 +480,7 @@ export async function enterByHand(call: ProgramRpcCall, { name, address, abiliti
 
 export const tokenFieldOf = ({ label }: WorkingMachine): string => `Access token of "${label}"`;
 
-export const tokenLine = ({ hasToken }: WorkingMachine): string | undefined =>
+export const tokenLine = ({ hasToken }: Pick<WorkingMachine, 'hasToken'>): string | undefined =>
   (hasToken === undefined ? undefined : hasToken ? 'gets workflow steps' : 'gets no work');
 
 export async function storeAccessToken(call: ProgramRpcCall, { id, label }: WorkingMachine, token: string): Promise<string> {

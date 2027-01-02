@@ -87,7 +87,7 @@
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.03em;
-  color: var(--autonomy-color);
+  color: var(--text-primary);
   white-space: nowrap;
 }
 
@@ -117,7 +117,7 @@
 
 .gv-autonomy-stop-btn.active {
   border-color: var(--autonomy-color);
-  color: var(--autonomy-color);
+  color: var(--text-primary);
   background: var(--bg-elevated);
 }
 

@@ -44,9 +44,9 @@ export function putChatsTogether(db: Database, dataDir: string, lost: LostFrom):
   })();
 }
 
-function addProject(db: Database, { id, name, path, createdAt, updatedAt, assistant }: ProjectRecord): void {
-  db.query('INSERT INTO projects (id, name, path, created_at, updated_at, assistant) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(id, name, path, createdAt, updatedAt, assistant ? 1 : null);
+function addProject(db: Database, { id, name, path, createdAt, updatedAt, assistant, unlisted }: ProjectRecord): void {
+  db.query('INSERT INTO projects (id, name, path, created_at, updated_at, assistant, unlisted) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(id, name, path, createdAt, updatedAt, assistant ? 1 : null, unlisted ? 1 : null);
 }
 
 /** One whose folder is not known. Its chats can be read there and moved to another project. Gives back its id. */

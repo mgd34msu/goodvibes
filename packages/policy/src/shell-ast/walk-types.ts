@@ -117,6 +117,49 @@ export interface CommandWalkSummary {
   readonly reconstructedCommands: readonly string[];
   readonly assignments: readonly string[];
   readonly binaryExecutables: readonly string[];
+  /**
+   * What of all this runs, in the folder in which it runs: without the body of a function where it is only defined, and with what
+   * `trap … EXIT` sets at the end of its shell. Where that can't be told apart, it is all of it.
+   */
+  readonly carriedOut: CarriedOut;
+}
+
+export interface CarriedOut {
+  readonly programs: readonly WalkedProgram[];
+  readonly codes: readonly WalkedCode[];
+}
+
+/** Code that the command itself shows. */
+export interface WalkedCode {
+  readonly language: string;
+  readonly code: string;
+  /** The program that is given it. */
+  readonly by: WalkedProgram | undefined;
+}
+
+/** Which programs a part of the walk came to: from one place in the list up to, but without, another. */
+export interface Stretch {
+  readonly from: number;
+  readonly to: number;
+  /** A script is read only once. */
+  readonly hasReadScript: boolean;
+}
+
+/** A shell of its own, such as `( … )`, `$( … )` or `bash -c …`. */
+export interface OwnShell {
+  /** When nothing is left to walk, as it is at its end. */
+  readonly state: WalkState;
+}
+
+/** What `trap … EXIT` sets. */
+export interface ShellEnding {
+  readonly text: string;
+  readonly depth: number;
+  readonly shell: OwnShell | undefined;
+  /** Whether it is set for no other signal, which could come before the end. */
+  readonly isOnlyThen: boolean;
+  /** Where the text is walked as well, like that of every trap. */
+  readonly here: Stretch;
 }
 
 export interface WrapperSpec {
@@ -201,6 +244,8 @@ export class WrittenPaths {
 }
 
 export interface WalkState {
+  /** Nothing before the first text of this shell is walked. */
+  shell: OwnShell | undefined;
   cwd: string;
   /** Logical shell PWD tracked for Bash default `cd -L` symlink divergence detection. */
   logicalCwd: string;
@@ -236,6 +281,8 @@ export interface WalkState {
   readonly aliasAlternatives: SharedMap<string, readonly string[]>;
   /** Aliases defined/modified conditionally or dynamically. */
   readonly opaqueAliases: SharedSet<string>;
+  /** Aliases in whose own text this is. There a shell leaves their names as they are. */
+  openAliases: readonly string[];
   /** True if bare `exec < ...` / `exec <<< ...` redirected stdin for the rest of the current shell. */
   stdinRedirected: boolean;
   /** What the program before the pipe prints, when the command shows it. */
@@ -328,6 +375,8 @@ export interface WalkContext {
   consumeWalkStep(): boolean;
   /** So much work is done or comes now, counted in steps. Where nothing may take long, too much of it ends the walk. */
   noteWork(steps: number): void;
+  stretchOf(walk: () => void): Stretch;
+  noteEnding(ending: ShellEnding): void;
   walkText(text: string, state: WalkState, depth: number, pipedStdin?: boolean): void;
   walkNode(node: ShellNode, state: WalkState, depth: number, pipedStdin?: boolean): void;
   walkProgramWords(
@@ -368,6 +417,7 @@ export interface WalkContext {
 }
 
 export const cloneWalkState = (state: WalkState): WalkState => ({
+  shell: state.shell,
   cwd: state.cwd,
   logicalCwd: state.logicalCwd,
   cwdOpaque: state.cwdOpaque,
@@ -393,6 +443,7 @@ export const cloneWalkState = (state: WalkState): WalkState => ({
   aliases: state.aliases.copy(),
   aliasAlternatives: state.aliasAlternatives.copy(),
   opaqueAliases: state.opaqueAliases.copy(),
+  openAliases: state.openAliases,
   stdinRedirected: state.stdinRedirected,
   stdinText: state.stdinText,
   outputTaken: state.outputTaken,
@@ -413,6 +464,13 @@ export const cloneWalkState = (state: WalkState): WalkState => ({
   opaqueWrite: state.opaqueWrite,
 });
 
+/** For `( … )`, `$( … )`, a part of a pipe and what runs in the background: it begins like the shell it stands in, and has an end of its own. */
+export const cloneForSubshell = (state: WalkState): WalkState => {
+  const own = cloneWalkState(state);
+  own.shell = { state: own };
+  return own;
+};
+
 /**
  * Fresh exec'd child process state (`bash -c`, `sh -c`, `busybox`, `find -exec`, `parallel`,
  * external wrappers, non-sourced scripts): clears parent shell-local `functions`, `dirStack`,
@@ -429,6 +487,7 @@ export const cloneChildProcessState = (state: WalkState): WalkState => {
     if (state.opaqueVars.has(name)) inheritedOpaque.add(name);
   }
   return {
+    shell: undefined,
     cwd: state.cwd,
     logicalCwd: state.logicalCwd,
     cwdOpaque: state.cwdOpaque || state.exportedFunctions,
@@ -450,6 +509,7 @@ export const cloneChildProcessState = (state: WalkState): WalkState => {
     aliases: new SharedMap(),
     aliasAlternatives: new SharedMap(),
     opaqueAliases: new SharedSet(),
+    openAliases: [],
     stdinRedirected: state.stdinRedirected,
     stdinText: state.stdinText,
     outputTaken: state.outputTaken,

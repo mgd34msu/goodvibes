@@ -696,7 +696,8 @@ export const TERM_ALT_ENTER = '\x1b[?1049h';
 export const TERM_ALT_EXIT = '\x1b[?1049l';
 export const TERM_MOUSE_ENABLE = '\x1b[?1000h\x1b[?1002h\x1b[?1006h';
 export const TERM_MOUSE_DISABLE = '\x1b[?1006l\x1b[?1002l\x1b[?1000l';
-export const TERM_KEYBOARD_EXT_ENABLE = '\x1b[>4;2m\x1b[>1u';
+/** With each key that isn't typed text, kitty's way (flags 1 and 4) also says where it is on a US keyboard. */
+export const TERM_KEYBOARD_EXT_ENABLE = '\x1b[>4;2m\x1b[>5u';
 export const TERM_KEYBOARD_EXT_DISABLE = '\x1b[>4;0m\x1b[<u';
 export const TERM_FOCUS_ENABLE = '\x1b[?1004h';
 export const TERM_FOCUS_DISABLE = '\x1b[?1004l';

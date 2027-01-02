@@ -354,8 +354,8 @@ export class ComposerBuffer {
   private readonly pasteBlocks = new Map<string, PasteBlock>();
   readonly killRing = new KillRing();
   private nextPasteId = 1;
-  private historyIdx = -1;
-  private historyDraft = '';
+  /** While Up and Down go through what was sent: which one is shown, and what was being written before. */
+  private shownEarlier: { readonly at: number; readonly written: Pick<UndoEntry, 'text' | 'cursor'> } | undefined;
 
   /** `history` has the newest first, and what is sent is added to it. */
   constructor(private readonly history: readonly EarlierPrompt[] = []) {}
@@ -377,13 +377,18 @@ export class ComposerBuffer {
     return this.text.length === 0;
   }
 
+  /** To be called before the text changes. An earlier message that is changed is what is being written from then on. */
   private pushUndo(now: number, coalesce: boolean): void {
+    const { shownEarlier } = this;
+    this.shownEarlier = undefined;
     const top = this.undoStack[this.undoStack.length - 1];
-    if (coalesce && top && now - top.at <= UNDO_COALESCE_MS) {
+    if (shownEarlier) {
+      this.undoStack.push({ ...shownEarlier.written, at: now });
+    } else if (coalesce && top && now - top.at <= UNDO_COALESCE_MS) {
       return;
     }
     this.undoStack.push({ text: this.text, cursor: this.cursor, at: now });
-    if (this.undoStack.length > MAX_UNDO_DEPTH) this.undoStack.shift();
+    while (this.undoStack.length > MAX_UNDO_DEPTH) this.undoStack.shift();
     this.redoStack.length = 0;
   }
 
@@ -396,9 +401,9 @@ export class ComposerBuffer {
     this.pushUndo(now, false);
     this.text = sanitized;
     this.cursor = safeCursor;
-    this.historyIdx = -1;
   }
 
+  /** For after sending: nothing brings the text back. */
   clear(): void {
     this.killRing.clearYankState();
     this.text = '';
@@ -407,8 +412,7 @@ export class ComposerBuffer {
     for (const token of [...this.pasteBlocks.keys()]) if (!this.killRing.holds(token)) this.pasteBlocks.delete(token);
     this.undoStack.length = 0;
     this.redoStack.length = 0;
-    this.historyIdx = -1;
-    this.historyDraft = '';
+    this.shownEarlier = undefined;
   }
 
   insert(chars: string, now = Date.now()): void {
@@ -419,7 +423,6 @@ export class ComposerBuffer {
     this.pushUndo(now, normalized.length === 1 && normalized !== '\n');
     this.text = this.text.slice(0, this.cursor) + normalized + this.text.slice(this.cursor);
     this.cursor += normalized.length;
-    this.historyIdx = -1;
   }
 
   /** Emacs `Ctrl+U`: kill from current line start to cursor and push to kill ring. */
@@ -430,7 +433,6 @@ export class ComposerBuffer {
     this.pushUndo(now, false);
     this.text = this.text.slice(0, start) + this.text.slice(this.cursor);
     this.cursor = start;
-    this.historyIdx = -1;
     this.killRing.push(killed);
     return killed;
   }
@@ -443,7 +445,6 @@ export class ComposerBuffer {
     const killed = this.text.slice(this.cursor, end);
     this.pushUndo(now, false);
     this.text = this.text.slice(0, this.cursor) + this.text.slice(end);
-    this.historyIdx = -1;
     this.killRing.push(killed);
     return killed;
   }
@@ -456,7 +457,6 @@ export class ComposerBuffer {
     this.pushUndo(now, false);
     this.text = this.text.slice(0, start) + this.text.slice(this.cursor);
     this.cursor = start;
-    this.historyIdx = -1;
     this.killRing.push(killed);
     return killed;
   }
@@ -468,7 +468,6 @@ export class ComposerBuffer {
     const killed = this.text.slice(this.cursor, end);
     this.pushUndo(now, false);
     this.text = this.text.slice(0, this.cursor) + this.text.slice(end);
-    this.historyIdx = -1;
     this.killRing.push(killed);
     return killed;
   }
@@ -480,7 +479,6 @@ export class ComposerBuffer {
     this.pushUndo(now, false);
     this.text = this.text.slice(0, this.cursor) + inserted + this.text.slice(this.cursor);
     this.cursor += inserted.length;
-    this.historyIdx = -1;
     return true;
   }
 
@@ -494,7 +492,6 @@ export class ComposerBuffer {
       + popped.text
       + this.text.slice(popped.replaceStart + popped.replaceLength);
     this.cursor = popped.replaceStart + popped.text.length;
-    this.historyIdx = -1;
     return true;
   }
 
@@ -530,7 +527,6 @@ export class ComposerBuffer {
     this.killRing.clearYankState();
     this.pushUndo(now, false);
     this.take(earlier);
-    this.historyIdx = -1;
   }
 
   /** Whether the text names pictures or files that it doesn't have: only the text of an earlier message is kept. */
@@ -542,7 +538,6 @@ export class ComposerBuffer {
   setChanged(changed: string, now = Date.now()): void {
     this.killRing.clearYankState();
     this.pushUndo(now, false);
-    this.historyIdx = -1;
     const text = cleanText(changed);
     if (text.length <= MAX_SHOWN_CHARS) {
       this.text = text;
@@ -566,12 +561,21 @@ export class ComposerBuffer {
     this.pushUndo(now, false);
     this.text = this.text.slice(0, this.cursor) + shown + this.text.slice(this.cursor);
     this.cursor += shown.length;
-    this.historyIdx = -1;
   }
 
-  /** What is being written, with its pasted text and images. */
+  private withPastes({ text, cursor }: Pick<UndoEntry, 'text' | 'cursor'>): ComposerDraft {
+    return { text, cursor, pasteBlocks: [...this.pasteBlocks.values()].filter((block) => text.includes(block.token)) };
+  }
+
+  /** What is in the box, with its pasted text and images. */
   getDraft(): ComposerDraft {
-    return { text: this.text, cursor: this.cursor, pasteBlocks: [...this.pasteBlocks.values()].filter((block) => this.text.includes(block.token)) };
+    return this.withPastes(this);
+  }
+
+  /** What is being written. While an earlier message is only looked at, that is what was written before. */
+  getWritten(): ComposerDraft {
+    const written = this.shownEarlier?.written;
+    return this.withPastes(written?.text.trim() ? written : this);
   }
 
   /** Go on with something written earlier, in place of what is there. */
@@ -604,7 +608,6 @@ export class ComposerBuffer {
     this.pushUndo(now, false);
     this.text = this.text.slice(0, this.cursor) + token + this.text.slice(this.cursor);
     this.cursor += token.length;
-    this.historyIdx = -1;
   }
 
   /** The pasted images whose tokens are still in the text, in the order they appear. */
@@ -648,7 +651,6 @@ export class ComposerBuffer {
     this.pushUndo(now, prev === prevGraphemeIndex(this.text, this.cursor));
     this.text = this.text.slice(0, prev) + this.text.slice(this.cursor);
     this.cursor = prev;
-    this.historyIdx = -1;
   }
 
   deleteForward(now = Date.now()): void {
@@ -657,7 +659,6 @@ export class ComposerBuffer {
     const next = this.next();
     this.pushUndo(now, next === nextGraphemeIndex(this.text, this.cursor));
     this.text = this.text.slice(0, this.cursor) + this.text.slice(next);
-    this.historyIdx = -1;
   }
 
   deleteWordBack(now = Date.now()): void {
@@ -743,38 +744,37 @@ export class ComposerBuffer {
   historyPrev(): void {
     this.killRing.clearYankState();
     if (this.history.length === 0) return;
-    if (this.historyIdx === -1) {
-      this.historyDraft = this.text;
-      this.historyIdx = 0;
-    } else if (this.historyIdx < this.history.length - 1) {
-      this.historyIdx += 1;
-    }
-    const entry = this.history[this.historyIdx];
-    if (entry !== undefined) this.take(entry);
+    const { at, written } = this.shownEarlier ?? { at: -1, written: { text: this.text, cursor: this.cursor } };
+    this.showEarlier(Math.min(at + 1, this.history.length - 1), written);
   }
 
   historyNext(): void {
     this.killRing.clearYankState();
-    if (this.historyIdx === -1) return;
-    if (this.historyIdx === 0) {
-      this.historyIdx = -1;
-      this.text = this.historyDraft;
-      this.cursor = this.text.length;
+    if (!this.shownEarlier) return;
+    const { at, written } = this.shownEarlier;
+    if (at > 0) {
+      this.showEarlier(at - 1, written);
       return;
     }
-    this.historyIdx -= 1;
-    const entry = this.history[this.historyIdx];
+    this.shownEarlier = undefined;
+    this.text = written.text;
+    this.cursor = this.text.length;
+  }
+
+  private showEarlier(at: number, written: Pick<UndoEntry, 'text' | 'cursor'>): void {
+    this.shownEarlier = { at, written };
+    const entry = this.history[at];
     if (entry !== undefined) this.take(entry);
   }
 
   undo(): boolean {
     this.killRing.clearYankState();
-    const prev = this.undoStack.pop();
+    const prev = this.shownEarlier?.written ?? this.undoStack.pop();
     if (!prev) return false;
     this.redoStack.push({ text: this.text, cursor: this.cursor, at: Date.now() });
     this.text = prev.text;
     this.cursor = prev.cursor;
-    this.historyIdx = -1;
+    this.shownEarlier = undefined;
     return true;
   }
 
@@ -782,10 +782,11 @@ export class ComposerBuffer {
     this.killRing.clearYankState();
     const next = this.redoStack.pop();
     if (!next) return false;
-    this.undoStack.push({ text: this.text, cursor: this.cursor, at: Date.now() });
+    const { text, cursor } = this.shownEarlier?.written ?? this;
+    this.undoStack.push({ text, cursor, at: Date.now() });
     this.text = next.text;
     this.cursor = next.cursor;
-    this.historyIdx = -1;
+    this.shownEarlier = undefined;
     return true;
   }
 

@@ -51,6 +51,7 @@ export * from './replicated-list.ts';
 export * from './autonomy.ts';
 export * from './branch-names.ts';
 export * from './field-level-merge.ts';
+export * from './listed-projects.ts';
 export * from './live-lists.ts';
 export * from './chat-state.ts';
 export * from './code-fence.ts';

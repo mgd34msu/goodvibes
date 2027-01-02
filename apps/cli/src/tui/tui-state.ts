@@ -114,6 +114,7 @@ import { EnteredLines, type EnteredLine } from './input-line-queue.ts';
 import { messageFileRows } from './file-rows.ts';
 import type { FileSearch } from './file-search.ts';
 import { failedReplyRows } from './failure-card.ts';
+import type { FolderInGit } from './git-changes.ts';
 import { guideOfChat } from './model-guide.ts';
 import type { CanAnswer } from '@goodvibes/client-runtime';
 import { NO_MODEL_YET } from '@goodvibes/contracts';
@@ -184,6 +185,7 @@ import { StreamingMarkdownRenderer } from './renderer.ts';
 import { isRowGroup, type GroupLink, type RowGroup, type SelectedLook } from './row-group.ts';
 import type { BlockStart } from './transcript-rows.ts';
 import { BookmarkStore, movedPoint, SelectionManager, type ClipboardContent } from './selection-clipboard.ts';
+import { signColumnsKey } from './sign-columns.ts';
 import { SyntaxHighlighter } from './syntax-highlighter.ts';
 import { isLongText, textGroups } from './text-chunks.ts';
 import { ansiWrap, getThemeTokens, type TuiThemePalette } from './themes.ts';
@@ -869,11 +871,12 @@ export interface TuiSessionState extends KeptChats {
   readonly fileSearch: FileSearch;
   slashCompletionIndex: number;
   slashSelectionMoved: boolean;
-  /** As the service last said it; empty until then. */
+  /** As the service last said it for the open chat; empty until then. */
   decisionModel: DecisionModelState;
   /** Whether GoodVibes' own agent has a model to answer with; undefined until the service has said it. */
   canAnswer: CanAnswer | undefined;
-  gitDirty: boolean;
+  /** What Git last said, which may be of the folder before; see `gitOfChat`. */
+  git: FolderInGit | undefined;
   lastSlashQuery: string;
   turnStartedAt: number | null;
   /** Something was typed, sent, opened or chosen since the window opened. */
@@ -969,7 +972,8 @@ export interface TuiSessionActions {
   readonly openInBrowser: (url: string | undefined) => void;
   /** Leaves the screen to somebody else, with what the user types, until the returned function is called. */
   readonly lendTerminal: (onInput: (typed: string) => void, onResize: () => void) => () => void;
-  readonly refreshGitDirty: () => void;
+  /** Asks Git how it stands with the folder of the open chat. */
+  readonly refreshGit: () => void;
   readonly followCommits: () => void;
   readonly refreshAutonomyFallback: () => void;
   /** Loads the chat anew. The notice comes when it is there, and so do the lines, below it. */
@@ -1228,7 +1232,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     slashSelectionMoved: false,
     decisionModel: {},
     canAnswer: undefined,
-    gitDirty: false,
+    git: undefined,
     lastSlashQuery: '',
     turnStartedAt: null,
     isUsed: false,
@@ -1300,6 +1304,10 @@ export function sessionFolderHere(s: TuiSessionState): string {
   return s.deps.sshActive ? s.cwd : folderOfSessionHere(s.client, s.activeSessionId, s.cwd);
 }
 
+/** What Git says of the folder of the open chat, once it has answered. The folders of other computers aren't asked about. */
+export const gitOfChat = (s: TuiSessionState): FolderInGit | undefined =>
+  (s.git?.cwd === sessionFolder(s) && !getActiveSession(s).machine ? s.git : undefined);
+
 export function isTurnRunning(s: TuiSessionState): boolean {
   const cur = getActiveSession(s);
   return cur.status === 'running' || cur.status === 'waiting_approval' || Boolean(cur.activeTurnId);
@@ -1316,12 +1324,22 @@ export const cardsElsewhere = (s: TuiSessionState): readonly ApprovalRecord[] =>
   cardsOfOtherChats(s.client.getState().approvals, s.activeSessionId, s.leftCardId)
     .filter(({ id }) => id !== s.openedCardId && !s.resolvingApprovalIds.has(id));
 
+/** Whether a secret is typed in the message box, as the answer to this card. */
+const asksForSecret = (s: TuiSessionState, card: ApprovalRecord | undefined): boolean =>
+  card?.questions?.[s.questionProgress.get(card.id)?.length ?? 0]?.secret === true;
+
+/** Empties the message box at the press of a key. Undo brings the text back, unless it was typed for a secret. */
+export function emptyComposer(s: TuiSessionState): void {
+  if (asksForSecret(s, shownCard(s))) s.composer.clear();
+  else s.composer.setValue('');
+}
+
 /** Puts the card of another chat back into its row; false when none is opened. */
 export function putCardAway(s: TuiSessionState): boolean {
   const card = s.openedCardId === undefined ? undefined : shownCard(s);
   if (!card || card.id !== s.openedCardId) return false;
   // What is typed for a secret is hidden only as long as the question is there.
-  if (card.questions?.[s.questionProgress.get(card.id)?.length ?? 0]?.secret) s.composer.clear();
+  if (asksForSecret(s, card)) s.composer.clear();
   s.openedCardId = undefined;
   s.leftCardId = card.id;
   return true;
@@ -1603,7 +1621,7 @@ function serviceOf(s: TuiSessionState, sessionId: string, text: string): string 
 
 /** What is being written in a session now. */
 const writtenIn = (s: TuiSessionState, sessionId: string): ComposerDraft =>
-  (sessionId === s.activeSessionId ? s.composer.getDraft() : s.drafts.get(sessionId)) ?? NOTHING_WRITTEN;
+  (sessionId === s.activeSessionId ? s.composer.getWritten() : s.drafts.get(sessionId)) ?? NOTHING_WRITTEN;
 
 /** `/steer` at the beginning would take in the messages after it as well. */
 function asOneDraft(drafts: readonly ComposerDraft[]): ComposerDraft {
@@ -1683,7 +1701,7 @@ export function keepDraft(
 export function keepSessionView(s: TuiSessionState): void {
   const top = s.compositor.topPlace();
   // A note of the app isn't there the next time.
-  keepDraft(s, s.activeSessionId, s.composer.getDraft(), { scroll: s.compositor.getScrollOffset(), top: typeof top?.block === 'string' ? top : undefined });
+  keepDraft(s, s.activeSessionId, s.composer.getWritten(), { scroll: s.compositor.getScrollOffset(), top: typeof top?.block === 'string' ? top : undefined });
 }
 
 /** Keep everything that is not sent when the app is closed. Returns the sessions with messages on their way, to be kept again once those are there. */
@@ -2164,8 +2182,8 @@ function showMessage(s: TuiSessionState, m: MessageHere, newest: MessageRecord |
   else s.shownMessages.add(m.id);
 }
 
-/** The theme's and terminal's colours as text. */
-export const themeKeyOf = (s: TuiSessionState, theme: TuiThemePalette): string => [...Object.values(theme), s.probedPalette?.background].join(' ');
+/** The theme's and terminal's colours as text, and how the terminal draws signs. */
+export const themeKeyOf = (s: TuiSessionState, theme: TuiThemePalette): string => [...Object.values(theme), s.probedPalette?.background, signColumnsKey()].join(' ');
 
 /** The selected look of reply rows, kept so an unchanged screen is made of unchanged rows. */
 const selectedRows = new WeakMap<Line, { readonly themeKey: string; readonly line: Line }>();

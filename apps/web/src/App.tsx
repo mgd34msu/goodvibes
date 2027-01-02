@@ -4,7 +4,7 @@ import {
   chooseReasoningEffort, folderOfChat, heldLevelText, isRefused, lastChat, levelOfChat, modeOfChat, moveChat, newIdempotencyKey, ofThisChat, replyToStop,
   SIGNED_OUT, SignInRefusedError, whenLoaded, type ClientRuntimeState, type GoodVibesClient, type LevelPicked,
 } from '@goodvibes/client-runtime';
-import { permissionModeToAutonomyLevel, type AutonomyLevel, type PermissionMode, type ReasoningChoice, type SessionRecord } from '@goodvibes/contracts';
+import { listedProjects, permissionModeToAutonomyLevel, type AutonomyLevel, type PermissionMode, type ReasoningChoice, type SessionRecord } from '@goodvibes/contracts';
 import { ASSISTANT_CHAT_ID } from '@goodvibes/contracts/assistant-chat';
 import { failedModuleText } from '@goodvibes/contracts/module-start-failures';
 import { NOTHING_SHOWN, PLUGIN_QUESTION_IS_OVER } from '@goodvibes/contracts/plugin-screen';
@@ -439,6 +439,7 @@ export function App() {
   const chats = useListedChats(clientStore);
   const lastChatId = useClientStore(clientStore, (known) => lastChat(known)?.id);
   const projects = useProjectList(clientStore);
+  const listed = useMemo(() => listedProjects(projects), [projects]);
   /** A chat that isn't in the list can be one of an agent of the assistant on another computer. Loading it tells. */
   const mayBeElsewhere = isEverythingHere && assistantProject !== undefined;
   const approvals = usePendingApprovals(clientStore);
@@ -841,8 +842,8 @@ export function App() {
   const chatMode = modeOfChat({ permissionMode }, activeSession);
   const chatEffort = (shownPick && shownPick.sessionId === activeSession?.id ? undefined : activeSession?.reasoningEffort) ?? reasoningEffort;
   const activeProject = useMemo(
-    () => projects.find((p) => p.id === activeSession?.projectId) ?? projects[0],
-    [projects, activeSession],
+    () => projects.find((p) => p.id === activeSession?.projectId) ?? listed[0],
+    [projects, listed, activeSession],
   );
   const activeCwd = folderOfChat(activeSession, { projects, assistantProject }) ?? activeProject?.path ?? '.';
   // The assistant's folder is GoodVibes' own, so nobody is asked whether it is trusted. Its list and the profile have to do with no folder.
@@ -923,7 +924,7 @@ export function App() {
       )
     ) return activeSessionId;
     try {
-      let projectId = (await whenLoaded(client)).projects[0]?.id;
+      let projectId = listedProjects((await whenLoaded(client)).projects)[0]?.id;
       if (isGone()) return undefined;
       if (!projectId) {
         const p = await callWithStepUp<{ id: string }>(
@@ -1455,7 +1456,8 @@ export function App() {
             destination={destination}
             connection={connection}
             approvalsCount={approvals.length}
-            projects={projects}
+            projects={listed}
+            canMoveChats={projects.length > 1}
             activeProjectName={activeProject?.name}
             newProjectPath={newProjectPath}
             onChangeNewProjectPath={setNewProjectPath}

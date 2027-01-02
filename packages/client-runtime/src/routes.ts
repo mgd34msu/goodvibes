@@ -676,12 +676,6 @@ export class MultiRouteSelector {
     return this.toHealthRecord(entry, now);
   }
 
-  getRouteHealth(routeIdOrUrl: string, environmentId = DEFAULT_ROUTE_ENVIRONMENT): RouteHealthRecord | null {
-    const entry = this.findEntry(routeIdOrUrl, environmentId);
-    if (!entry) return null;
-    return this.toHealthRecord(entry, this.nowFn());
-  }
-
   listOrderedCandidates(options?: ListCandidatesOptions): readonly ClientRoute[] {
     const envId = options?.environmentId ?? DEFAULT_ROUTE_ENVIRONMENT;
     const includeInCooldown = options?.includeInCooldown ?? false;

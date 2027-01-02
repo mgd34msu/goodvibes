@@ -1486,7 +1486,7 @@ async function decideByRules(
     for (const rawCmd of plainCommands) {
       for (const cwd of candidateCwds) {
         const walked = walkShellCommand(rawCmd, { cwd, readScripts: true, knownFolders });
-        const unrecoverable = detectUnrecoverableDeletion(walked.programs, walked.assignments);
+        const unrecoverable = detectUnrecoverableDeletion(walked.carriedOut.programs, walked.assignments);
         if (unrecoverable) {
           const answer = held({
             action: 'ask',

@@ -1,4 +1,5 @@
-import { readPrivateJson, writePrivateJsonAtomic } from '../private-state-file.ts';
+import { readPrivateJson } from '../private-state-file.ts';
+import { keyNamed, shortcutKey } from './keyboard.ts';
 import { segmentGraphemes } from './width.ts';
 import {
   buildTuiShortcutSections,
@@ -13,9 +14,8 @@ export {
 };
 
 /**
- * Rebindable `KeybindingsManager` (leader sequences, context scopes, navigation translation,
- * conflict detection, atomic `keybindings.json` persistence) and Emacs `KillRing` with Unicode
- * word boundaries.
+ * `KeybindingsManager` (the user's `keybindings.json`, leader sequences, context scopes, navigation
+ * translation, conflict detection) and Emacs `KillRing` with Unicode word boundaries.
  */
 
 export interface KeyCombo {
@@ -59,8 +59,26 @@ export function normalizeKeyCombo(combo: KeyCombo): string {
   return parts.join('|');
 }
 
+interface PressedKey {
+  readonly name: string;
+  readonly ctrl?: boolean | undefined;
+  readonly alt?: boolean | undefined;
+  readonly shift?: boolean | undefined;
+}
+
+/** The bindings that a pressed key can be meant by, the closest first: a capital letter is also the letter itself. */
+function combosPressed({ name, ctrl, alt, shift }: PressedKey, leader: boolean): readonly string[] {
+  const key = name === ' ' ? 'space' : leader ? shortcutKey(name) : name.toLowerCase();
+  const isCapital = name.length === 1 && name !== name.toLowerCase();
+  const combo = { key, ctrl, alt, leader };
+  return isCapital && !shift
+    ? [normalizeKeyCombo({ ...combo, shift: true }), normalizeKeyCombo(combo)]
+    : [normalizeKeyCombo({ ...combo, shift })];
+}
+
 /**
  * Parse human-readable keybinding text (`ctrl+k`, `F5`, `shift+tab`, `leader m`, `Ctrl+G M`).
+ * Null for what no terminal sends as that key.
  */
 export function parseKeyText(raw: string): KeyCombo | null {
   const trimmed = raw.trim().toLowerCase();
@@ -88,13 +106,17 @@ export function parseKeyText(raw: string): KeyCombo | null {
     if (tok === 'ctrl' || tok === 'control') ctrl = true;
     else if (tok === 'alt' || tok === 'meta' || tok === 'opt' || tok === 'option') alt = true;
     else if (tok === 'shift') shift = true;
-    else if (tok === 'enter') keyParts.push('return');
-    else if (tok === 'esc') keyParts.push('escape');
-    else keyParts.push(tok);
+    else if (tok === 'backtab') {
+      shift = true;
+      keyParts.push('tab');
+    } else keyParts.push(tok);
   }
-  if (keyParts.length !== 1) return null;
+  const name = keyParts.length === 1 ? keyNamed(keyParts[0]!) : undefined;
+  if (name === undefined) return null;
+  // Shift and a digit or sign is another sign, which depends on the keyboard
+  if (shift && !ctrl && !alt && name.length === 1 && name === name.toUpperCase()) return null;
   return {
-    key: keyParts[0]!,
+    key: ctrl || alt || leader ? shortcutKey(name) : name,
     ...(ctrl ? { ctrl: true } : {}),
     ...(alt ? { alt: true } : {}),
     ...(shift ? { shift: true } : {}),
@@ -164,7 +186,7 @@ export class KeybindingsManager {
   private readonly contexts = new Map<string, KeyContext>();
   private readonly overrides = new Map<string, readonly string[]>();
   private readonly notTaken: string[] = [];
-  /** What `combosOf` has worked out. Emptied whenever a context or a binding changes. */
+  /** What `combosOf` has worked out. Emptied when a context is added. */
   private readonly combos = new Map<string, readonly string[]>();
   private leaderPending = false;
 
@@ -210,7 +232,7 @@ export class KeybindingsManager {
       const isKey = (key: unknown): boolean => ['string', 'number'].includes(typeof key) && parseKeyText(String(key)) !== null;
       const usable = keys.filter(isKey).map(String);
       const bad = keys.filter((key) => !isKey(key)).map((key) => (typeof key === 'string' ? key : JSON.stringify(key)));
-      this.notTaken.push(...bad.map((key) => `keybindings.json gives "${id}" the key "${key}", which is none.`));
+      this.notTaken.push(...bad.map((key) => `keybindings.json gives "${id}" the key "${key}", which can't be used.`));
       // An empty list takes the action its key
       if (usable.length > 0 || bad.length === 0) this.overrides.set(id, usable);
     }
@@ -227,27 +249,6 @@ export class KeybindingsManager {
     ];
   }
 
-  save(): void {
-    if (!this.filePath) return;
-    const obj: Record<string, readonly string[]> = {};
-    for (const [k, v] of this.overrides.entries()) obj[k] = v;
-    writePrivateJsonAtomic(this.filePath, `${JSON.stringify({ version: 1, overrides: obj }, null, 2)}\n`, 'keybindings');
-  }
-
-  /** Rebind an action (persists unrecognized context keys in `overrides` for lazy contexts). */
-  setBinding(actionId: string, bindings: readonly string[]): void {
-    const valid = bindings.filter((b) => parseKeyText(b) !== null);
-    this.overrides.set(actionId, valid);
-    this.combos.clear();
-    this.save();
-  }
-
-  resetBinding(actionId: string): void {
-    this.overrides.delete(actionId);
-    this.combos.clear();
-    this.save();
-  }
-
   getBindings(actionId: string): readonly string[] {
     if (this.overrides.has(actionId)) return this.overrides.get(actionId)!;
     for (const ctx of this.contexts.values()) {
@@ -259,30 +260,22 @@ export class KeybindingsManager {
 
   /** Resolve a raw incoming key event against active contexts (handling leader prefix state). */
   resolve(
-    key: { readonly name: string; readonly ctrl?: boolean; readonly alt?: boolean; readonly shift?: boolean },
+    key: PressedKey,
     activeContextIds: readonly string[] = ['global'],
     activeScope?: string,
   ): string | null {
-    const combo: KeyCombo = {
-      key: key.name.toLowerCase(),
-      ...(key.ctrl ? { ctrl: true } : {}),
-      ...(key.alt ? { alt: true } : {}),
-      ...(key.shift ? { shift: true } : {}),
-      ...(this.leaderPending ? { leader: true } : {}),
-    };
-    const norm = normalizeKeyCombo(combo);
-
-    if (this.leaderPending) {
-      this.leaderPending = false;
-      return this.matchNormalized(norm, activeContextIds, activeScope);
-    }
-
-    const matched = this.matchNormalized(norm, activeContextIds, activeScope);
-    if (matched === 'leader') {
-      this.leaderPending = true;
-      return 'leader';
-    }
+    const isAfterLeader = this.leaderPending;
+    const matched = this.match(key, isAfterLeader, activeContextIds, activeScope);
+    this.leaderPending = !isAfterLeader && matched === 'leader';
     return matched;
+  }
+
+  private match(key: PressedKey, isAfterLeader: boolean, activeContextIds: readonly string[], activeScope?: string): string | null {
+    for (const combo of combosPressed(key, isAfterLeader)) {
+      const matched = this.matchNormalized(combo, activeContextIds, activeScope);
+      if (matched !== null) return matched;
+    }
+    return null;
   }
 
   private matchNormalized(norm: string, activeContextIds: readonly string[], activeScope?: string): string | null {
@@ -318,32 +311,13 @@ export class KeybindingsManager {
   }
 
   /** Whether a key is bound to `actionId`, leaving a pending leader chord as it is. */
-  isBoundTo(
-    key: { readonly name: string; readonly ctrl?: boolean | undefined; readonly alt?: boolean | undefined; readonly shift?: boolean | undefined },
-    actionId: string,
-  ): boolean {
-    if (this.leaderPending) return false;
-    const norm = normalizeKeyCombo({
-      key: key.name.toLowerCase(),
-      ...(key.ctrl ? { ctrl: true } : {}),
-      ...(key.alt ? { alt: true } : {}),
-      ...(key.shift ? { shift: true } : {}),
-    });
-    return this.matchNormalized(norm, ['global', 'composer']) === actionId;
+  isBoundTo(key: PressedKey, actionId: string): boolean {
+    return !this.leaderPending && this.match(key, false, ['global', 'composer']) === actionId;
   }
 
   /** Translate navigation keys honoring user rebindings (and suppressing shadowed nav keys). */
-  translateNavigation(
-    key: { readonly name: string; readonly ctrl?: boolean; readonly alt?: boolean; readonly shift?: boolean },
-    activeContextIds: readonly string[] = ['global'],
-  ): NavigationAction | null {
-    const norm = normalizeKeyCombo({
-      key: key.name.toLowerCase(),
-      ...(key.ctrl ? { ctrl: true } : {}),
-      ...(key.alt ? { alt: true } : {}),
-      ...(key.shift ? { shift: true } : {}),
-    });
-    const matched = this.matchNormalized(norm, activeContextIds);
+  translateNavigation(key: PressedKey, activeContextIds: readonly string[] = ['global']): NavigationAction | null {
+    const matched = this.match(key, false, activeContextIds);
     if (!matched || !matched.startsWith('nav.')) return null;
     return matched.slice(4) as NavigationAction;
   }

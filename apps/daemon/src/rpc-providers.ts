@@ -1357,10 +1357,9 @@ export function registerProviderRpcs(
           models: [...new Set(pluginModels)],
         };
       }
-      return {
-        providerId: p.providerId,
-        models: [],
-      };
+      // A connection whose server lists none
+      if (nativeDriver?.listProviders().some(({ id }) => id.toLowerCase() === p.providerId.trim().toLowerCase())) return { providerId: p.providerId, models: [] };
+      throw new Error(`There is no provider "${p.providerId}".`);
     },
   });
 

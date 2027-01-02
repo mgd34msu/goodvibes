@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { SYNC_END, SYNC_START } from './cell-grid.ts';
 import {
   ComposerBuffer,
   createPasteBurstGuard,
@@ -10,9 +11,6 @@ import {
   ALT_SCREEN_ENTER,
   ALT_SCREEN_LEAVE,
   buildScreenFrame,
-  diffFramesToAnsi,
-  SYNC_OUTPUT_END,
-  SYNC_OUTPUT_START,
   TerminalInputDecoder,
   TuiCompositor,
   type CompositorRenderState,
@@ -211,14 +209,10 @@ describe('TUI double-buffered full-screen compositor & input decoder', () => {
     const splashFrame = compositor.render(baseState);
     expect(splashFrame.rows.length).toBe(24);
     expect(stripAnsi(splashFrame.rows.join('\n'))).toContain(ART_LINES[0]!);
-    expect(writes[1]).toContain(SYNC_OUTPUT_START);
-    expect(writes[1]).toContain(SYNC_OUTPUT_END);
+    expect(writes[1]).toContain(SYNC_START);
+    expect(writes[1]).toContain(SYNC_END);
 
-    // 2. Re-rendering identical state produces minimal diff (no row redraws)
-    const noopDiff = diffFramesToAnsi(splashFrame, splashFrame.rows);
-    expect(noopDiff).not.toContain('\x1b[2K');
-
-    // 3. Long transcript supports scrollback + floating Back-to-bottom pill + Ctrl+F search highlight
+    // 2. Long transcript supports scrollback + floating Back-to-bottom pill + Ctrl+F search highlight
     const longTranscript = Array.from({ length: 40 }, (_, i) => (i === 12 ? 'target needle found here' : `Transcript line #${i}`));
     const scrolledFrame = buildScreenFrame(100, 24, { ...baseState, transcriptLines: longTranscript }, 8);
     expect(scrolledFrame.scrollOffset).toBe(8);
@@ -233,7 +227,7 @@ describe('TUI double-buffered full-screen compositor & input decoder', () => {
     expect(searchedFrame.searchMatchCount).toBe(1);
     expect(searchedFrame.rows.join('\n')).toContain('\x1b[1;30;43mneedle\x1b[0m');
 
-    // 4. Centered Command Palette modal overlays cleanly and hides hardware cursor
+    // 3. Centered Command Palette modal overlays cleanly and hides hardware cursor
     const modalFrame = buildScreenFrame(
       100,
       24,

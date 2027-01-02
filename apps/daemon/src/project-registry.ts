@@ -2,7 +2,7 @@
  * The projects of all machines of the user, also of those that are off. Each machine tells the others which ones it has
  * and what says which repository it is, so that the same one on two machines is one project here.
  */
-import type { KnownProject, ProjectRecord } from '@goodvibes/contracts';
+import { listedProjects, type KnownProject, type ProjectRecord } from '@goodvibes/contracts';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import { z } from 'zod';
 import type { DaemonContext } from './daemon-context.ts';
@@ -94,9 +94,8 @@ export class KnownProjects {
     tell();
   }
 
-  list(): KnownProject[] {
+  list(here = listedProjects(this.daemon.sink.listProjects())): KnownProject[] {
     const { svc } = this;
-    const here = this.daemon.sink.listProjects();
     const own = this.nodeId();
     if (!svc || svc.otherMemberIds().length === 0) {
       return here.map(({ id, name }) => ({ key: id, name, machines: [{ nodeId: own, name: this.computer, isThisOne: true, isOn: true, projectId: id }] }));
@@ -126,7 +125,7 @@ export class KnownProjects {
   /** The project on this machine that is the same as `projectId`, which another machine may have given it. */
   idHere(projectId: string): string | undefined {
     if (this.daemon.sink.getProject(projectId)) return projectId;
-    const known = this.svc && this.list().find(({ machines }) => machines.some((machine) => machine.projectId === projectId));
+    const known = this.svc && this.list(this.daemon.sink.listProjects()).find(({ machines }) => machines.some((machine) => machine.projectId === projectId));
     return known?.machines.find(({ isThisOne }) => isThisOne)?.projectId;
   }
 
@@ -167,14 +166,14 @@ export class KnownProjects {
   private async tellNow(): Promise<void> {
     const { sink } = this.daemon;
     if (!this.svc || this.svc.otherMemberIds().length === 0) return;
-    for (const project of sink.listProjects()) {
+    for (const project of listedProjects(sink.listProjects())) {
       if (this.described.has(project.id)) continue;
       const { about } = await describeProjectHere(this.daemon, project);
       this.described.set(project.id, { ...about, id: project.id });
     }
     const { svc } = this;
     if (!svc || sink.isClosed()) return;
-    const own = this.ownNow(svc, sink.listProjects());
+    const own = this.ownNow(svc, listedProjects(sink.listProjects()));
     const groups = together([...own, ...this.others(svc)]);
     svc.rows.put(PROJECTS_KIND, this.nodeId(), own.map(({ nodeId: here, ...project }) => {
       const group = groups.find(({ projects }) => projects.some(({ nodeId, id }) => nodeId === here && id === project.id));

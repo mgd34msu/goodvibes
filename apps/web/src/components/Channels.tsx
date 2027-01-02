@@ -1,7 +1,7 @@
 /** The messaging channels: a new one, those there are, and the messages in them that wait for a decision. */
 import { Suspense, useRef, useState } from 'react';
 import { Trash2 } from 'lucide-react';
-import type { ProjectRecord } from '@goodvibes/contracts';
+import { listedProjects, type ProjectRecord } from '@goodvibes/contracts';
 import {
   CHANNEL_KINDS,
   changeChannel,
@@ -74,7 +74,7 @@ function AnsweredBy({ name, projects, projectId, isOff, onChange }: {
       >
         <option value="">{assistant?.chat ? `${assistant.settings.name}, your assistant` : 'The one you used last'}</option>
         {projectId && !projects.some((project) => project.id === projectId) && <option value={projectId}>No longer in GoodVibes</option>}
-        {projects.map((project) => <option key={project.id} value={project.id}>{assistant?.chat ? `The project ${project.name}` : project.name}</option>)}
+        {listedProjects(projects, projectId).map((project) => <option key={project.id} value={project.id}>{assistant?.chat ? `The project ${project.name}` : project.name}</option>)}
       </select>
     </Field>
   );

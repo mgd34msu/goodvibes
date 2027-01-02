@@ -37,8 +37,6 @@ export function lastChat(known: Known): SessionRecord | undefined {
   return chats.find(({ agent }) => !agent) ?? chats[0];
 }
 
-export const assistantsChat = ({ sessions }: Pick<Known, 'sessions'>): SessionRecord | undefined => sessions.find(({ assistant }) => assistant);
-
 /** Where work can begin: all projects but the assistant's folder. */
 export const usersProjects = (projects: readonly ProjectRecord[]): readonly ProjectRecord[] => projects.filter(({ assistant }) => !assistant);
 

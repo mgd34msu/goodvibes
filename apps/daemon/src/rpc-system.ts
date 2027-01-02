@@ -91,6 +91,10 @@ import { ALLOWED_ORIGINS_SETTING, originOf, parseTunnelHostname, TUNNEL_HOSTNAME
 import { LINK_LEVEL_SETTING_PREFIX } from './share-link-level.ts';
 import { assertProjectFolder, discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './folder-project-lookup.ts';
 
+/** The level that counts now, with the reason when it isn't the one that was asked for. */
+const storedLevel = (asked: string, value: string): { readonly ok: true; readonly value: string; readonly note?: string } =>
+  ({ ok: true, value, ...(value === asked ? {} : { note: 'The rules of your organization don\'t allow more.' }) });
+
 const ADMIN_ONLY_SETTING_PREFIXES = [
   'owner.',
   'cloudflare.',
@@ -389,6 +393,18 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   });
 
   ctx.registerRpc({
+    method: 'project.unlist',
+    riskClass: 'admin',
+    description: 'Take a project off the list. Its folder, its chats and what runs in it stay. `project.upsert` with its folder brings it back',
+    inputSchema: z.object({ projectId: z.string().min(1) }),
+    handler: async ({ projectId }) => {
+      const project = sink.listProjects().find(({ id }) => id === projectId);
+      if (!project) throw new Error(`Project not found: ${projectId}`);
+      return project.unlisted ? project : engine.upsertProject({ ...project, unlisted: true });
+    },
+  });
+
+  ctx.registerRpc({
     method: 'project.findSame',
     riskClass: 'read',
     description: 'Find the project that is the same as one on another of the user\'s machines, by its repository',
@@ -445,6 +461,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     }),
     handler: async (p) => {
       const resolvedPath = validateWorkspacePath(p.path);
+      // Trust can be taken back from one that is gone.
+      if (p.trusted) assertProjectFolder(resolvedPath, false);
       const record = sink.setWorkspaceTrust(resolvedPath, p.trusted);
       if (p.trusted) {
         if (daemon.projectPlaces.has(resolvedPath)) daemon.projectPlaces.take(resolvedPath);
@@ -1135,7 +1153,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         const desiredList: string[] = [];
         for (const modId of p.value) {
           if (!optInMap.has(modId)) {
-            throw new Error(`Unknown opt-in module: ${modId}`);
+            throw new Error(`There is no module "${modId}".`);
           }
           assertModuleAllowedByManagedPolicy(modId);
           if (!desiredList.includes(modId)) desiredList.push(modId);
@@ -1225,7 +1243,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         notifySettingChanged('permissions.mode', clampedMode);
         syncClusterSetting(p.key, clampedLevel);
         syncClusterSetting('permissions.mode', clampedMode);
-        return { ok: true };
+        return storedLevel(parsed, clampedLevel);
       }
       if (p.key === 'permissions.mode') {
         const parsed = PermissionModeSchema.safeParse(p.value);
@@ -1239,7 +1257,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         notifySettingChanged('autonomy.level', clampedAutonomy);
         syncClusterSetting(p.key, clampedMode);
         syncClusterSetting('autonomy.level', clampedAutonomy);
-        return { ok: true };
+        return storedLevel(parsed.data, clampedMode);
       }
       if (p.key === 'drivers.default') {
         const parsed = DriverIdSchema.safeParse(p.value);
@@ -1553,7 +1571,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({ moduleId: z.string().min(1), enabled: z.boolean() }),
     handler: async (p) => {
       const entry = optInMap.get(p.moduleId);
-      if (!entry) throw new Error(`Unknown opt-in module: ${p.moduleId}`);
+      if (!entry) throw new Error(`There is no module "${p.moduleId}".`);
       return withKeyedLock(moduleLifecycleLocks, p.moduleId, async () => {
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
           throw new Error('GoodVibes is stopping.');

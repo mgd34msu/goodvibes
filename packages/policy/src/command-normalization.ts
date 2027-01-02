@@ -20,6 +20,7 @@ import { parseCommandASTBounded, type CommandNode, type ShellNode } from './shel
 import { withTemporaryFolders, type KnownFolders, type TemporaryFolders } from './shell-ast/temporary-folder.ts';
 import { makesPlainForm, realPathOf } from './shell-ast/walk-paths.ts';
 import { functionsIn, ITSELF, NAMES_ITSELF_RE, onlyShows, takenNames, wordsIn } from './shell-ast/output-destination.ts';
+import { shellTextAt, startsAt } from './shell-ast/started-program.ts';
 import { otherReadings, parseShellWord, type Comment, type ShellWord } from './shell-ast/word-parser.ts';
 
 interface Reading {
@@ -59,7 +60,7 @@ const PLAIN_VALUE_RE = /^[\w@%+=:,./-]+$/;
 const REDEFINES: ReadonlySet<string> = new Set(['alias', 'enable', 'eval', 'exec']);
 /** Without a variable, a here-document, a comment or one of these programs nothing in a command is replaced, so it isn't parsed for it. */
 const canReplace = (command: string): boolean => command.includes('$') || command.includes('<<') || REPLACEABLE_RE.test(command);
-const REPLACEABLE_RE = /(?<![^\s;&|()])[#[]|\b(?:git|gh|glab|pytest|vitest|jest|mocha|bun\s+test|[ef]?grep|rg|ag|echo|printf|xargs|test|case|curl|wget|jq|notify-send|logger|(?:ba|da|z)?sh)\b/;
+const REPLACEABLE_RE = /(?<![^\s;&|()])[#[]|\b(?:git|gh|glab|pytest|vitest|jest|mocha|bun\s+test|[efp]?grep|pkill|rg|ag|echo|printf|xargs|test|case|curl|wget|jq|notify-send|logger|(?:ba|da|z|s)?sh|which|whereis|whatis|type|command|hash|man|apropos)\b/;
 
 export function plainCommand(command: string, cwd: string | undefined): string {
   const home = process.env['HOME']?.trim() || homedir();
@@ -401,7 +402,8 @@ const TEST_NAME_RE = /^(?:-k|-t|-g|--grep|--testNamePattern|--test-name-pattern)
 /** What is sent to another computer. A value that begins with an `@` names a file. */
 const SENT_TEXT_RE = /^(?:-[dHA]|--(?:data(?:-ascii|-binary|-raw|-urlencode)?|json|header|user-agent|post-data|body-data))$/;
 
-function readArguments(node: CommandNode, words: readonly ShellWord[], r: Reading, piped: boolean): void {
+function readArguments(node: CommandNode, given: readonly ShellWord[], r: Reading, piped: boolean): void {
+  const words = startedWords(given, r);
   const raw = (i: number): string => (words[i] ? now(words[i]!, r) : '');
   const program = raw(0);
   const at = program === 'npx' || program === 'bunx' ? 1 : 0;
@@ -426,13 +428,36 @@ function readArguments(node: CommandNode, words: readonly ShellWord[], r: Readin
     readOthersArguments(program, words, r);
   }
   if (piped || !printsOnlyText(node, r)) return;
-  if (/^(?:ba|da|z)?sh$/.test(program) && !r.functions.has(program) && words.length === 3 && /^-[a-z]*c$/.test(raw(1))) {
-    readInnerShell(words[2]!, r);
-  }
+  const textAt = r.functions.has(program) ? undefined : shellTextAt(words.map((word) => now(word, r)));
+  if (textAt !== undefined) readInnerShell(words.slice(textAt), program === 'ssh' ? undefined : r.folder, r);
   if (program === 'echo' || (program === 'printf' && raw(1) !== '-v')) {
     for (const word of words.slice(1)) put(word, parseShellWord(now(word, r)).built ? withoutText(now(word, r)) : 'x', r);
+  } else if (Object.hasOwn(LOOKS_UP, program) && !r.functions.has(program)) {
+    setNamesAside(words.slice(1), LOOKS_UP[program]!, r);
   }
-  setBodyAside(node, words, r);
+  setBodyAside(node, words, given === node.words, r);
+}
+
+/** The words from the program on that gets to work, without `sudo`, `timeout 5` or `docker exec web` in front of it. */
+function startedWords(words: readonly ShellWord[], r: Reading): readonly ShellWord[] {
+  const texts = words.map((word) => now(word, r));
+  const at = startsAt(texts);
+  return at === 0 || texts.slice(0, at).some((text) => r.functions.has(text)) ? words : words.slice(at);
+}
+
+/** These say where a program is or what it is for, and run nothing. With an option other than these they can. */
+const LOOKS_UP: Readonly<Record<string, RegExp>> = {
+  which: /^(?:-[as]|--all)$/, whereis: /^-[bmsu]+$/, type: /^-[afptP]+$/, command: /^-p?[vV]$/, hash: /^(?!)/,
+  man: /^(?:-[akfwK]|--(?:all|apropos|whatis|where|path))$/, whatis: /^-[\w-]+$/, apropos: /^-[\w-]+$/,
+};
+
+/** Put `x` for each name of a program. One with a slash names a file, which `man` would show. */
+function setNamesAside(words: readonly ShellWord[], options: RegExp, r: Reading): void {
+  const texts = words.map((word) => now(word, r));
+  if (texts.some((text) => text.startsWith('-') && !options.test(text))) return;
+  words.forEach((word, i) => {
+    if (/^[\w.+:@-]+$/.test(texts[i]!) && !texts[i]!.startsWith('-')) put(word, 'x', r);
+  });
 }
 
 /** What these programs are given and never run: something to compare, to send, to show or to look for. */
@@ -447,6 +472,8 @@ function readOthersArguments(program: string, words: readonly ShellWord[], r: Re
     words.forEach((word, i) => {
       if (/^--arg(?:json)?$/.test(now(word, r)) && words[i + 2]) setAside(words[i + 2]!, r);
     });
+  } else if ((program === 'pgrep' || program === 'pkill') && words.length > 1 && !now(words.at(-1)!, r).startsWith('-')) {
+    setAside(words.at(-1)!, r);
   }
 }
 
@@ -457,17 +484,28 @@ function setSentencesAside(words: readonly ShellWord[], r: Reading): void {
   });
 }
 
-/** `bash -c '…'`: the command in it is read like this one. It knows no variables of this shell. */
-function readInnerShell(word: ShellWord, r: Reading): void {
-  if (!/^'[^']*'$/.test(word.raw)) return;
-  const inner = readText(word.value, r.folder, new Map(), 1, r.room);
-  if (inner !== word.value) put(word, `'${inner.replaceAll("'", "'\\''")}'`, r);
+/** `bash -c '…'` and `ssh host '…'`: the command in it is read like this one. It knows no variables of this shell. */
+function readInnerShell(words: readonly ShellWord[], folder: string | undefined, r: Reading): void {
+  const [first, ...others] = words;
+  const read = words.map((word) => parseShellWord(now(word, r)));
+  if (!first || read.some((word) => word.built || word.hasUnquotedGlob || word.hasUnquotedBrace || word.substitutions.length > 0)) return;
+  const text = read.map(({ value }) => value).join(' ');
+  const inner = readText(text, folder, new Map(), 1, r.room);
+  if (inner === text || writesForOutside(text, r)) return;
+  put(first, `'${inner.replaceAll("'", "'\\''")}'`, r);
+  for (const word of others) put(word, '', r);
 }
 
+/** Whether an inner command writes a file that is named outside of it too, where it can be run. */
+const writesForOutside = (inner: string, { text }: Reading): boolean =>
+  [...inner.matchAll(/(?:>|\btee\b(?:\s+-\w+)*)\s*(?!\/dev\/)([\w./~-]+)/g)].some(([, file = '']) => text.split(basename(file)).length > inner.split(basename(file)).length);
+
 /** Whether a program only shows what a pipe brings it, or writes it to a file nothing else in the command names. */
-const leavesItText = (node: CommandNode, r: Reading): boolean =>
-  onlyShows(node, (name) => r.functions.has(name)) && printsOnlyText(node, r)
-  && (node.words[0]?.raw !== 'tee' || node.words.slice(1).every(({ raw }) => raw.startsWith('-') || isNamedOnce(raw, r)));
+function leavesItText(node: CommandNode, r: Reading): boolean {
+  const [program, ...args] = startedWords(node.words, r);
+  return onlyShows(node, (name) => r.functions.has(name)) && printsOnlyText(node, r)
+    && (program?.raw !== 'tee' || args.every(({ raw }) => raw.startsWith('-') || isNamedOnce(raw, r)));
+}
 
 const isNamedOnce = (file: string, r: Reading): boolean => file.startsWith('/dev/') || standsOnce(basename(file), r);
 
@@ -592,13 +630,13 @@ function printsOnlyText(node: CommandNode, r: Reading): boolean {
 }
 
 /** Put `x` for a here-document or a `<<<` text that is a message, or that a program such as `cat` or `wc` only shows or writes to a file. */
-function setBodyAside(node: CommandNode, words: readonly ShellWord[], r: Reading): void {
+function setBodyAside(node: CommandNode, words: readonly ShellWord[], isWhole: boolean, r: Reading): void {
   const { operator, target } = node.redirects.find((redirect) => redirect.operator.includes('<<')) ?? {};
   const isWord = operator?.endsWith('<<<');
   const body = target?.quotedHeredocBodies?.[0] ?? target?.heredocBodies?.[0];
   if (!target || (!isWord && (target.at === undefined || body === undefined || (!target.quotedHeredocBodies && /\$\(|`/.test(body))))) return;
   const texts = words.map((word) => now(word, r));
-  const takesText = texts.join(' ') === 'cat' || (words === node.words && leavesItText(node, r))
+  const takesText = texts.join(' ') === 'cat' || (isWhole && leavesItText(node, r))
     || /^(?:git|gh|glab)$/.test(texts[0] ?? '')
       && texts.some((text, i) => /^(?:-F|--(?:file|body-file|notes-file)=)-$/.test(text)
         || (/^(?:-F|--(?:file|body-file|notes-file))$/.test(text) && texts[i + 1] === '-'));

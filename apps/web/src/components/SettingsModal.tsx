@@ -456,6 +456,11 @@ export function SettingsModal(props: {
     };
   }, [open, client, state.connection, isEverythingHere, hasStored]);
 
+  // On the other tabs another account may have been signed in meanwhile, with limits of its own.
+  useEffect(() => {
+    if (open && section === 'harnesses' && driverUsage.length > 0) void refreshUsage();
+  }, [section]);
+
   // The lists of the models change with the keys, and a password manager can have given one by now.
   useFollowing(String(state.listChanges?.models), { isShown: open && client !== null && state.connection === 'connected' }, async () => {
     await refreshProviders();

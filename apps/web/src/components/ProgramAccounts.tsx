@@ -48,6 +48,8 @@ export function ProgramAccounts(props: {
   const [newRef, setNew] = useState<ProgramRef>();
   /** The program to turn off, with how many conversations ran when that was asked. */
   const [turningOff, setTurningOff] = useState<ProgramAccountSettings>();
+  /** How often a sign-in has ended or the user has signed out on the page of each program. */
+  const [signIns, setSignIns] = useState<Readonly<Record<string, number>>>({});
   const all = accounts ?? [];
   const opened = openedRef && all.find((account) => sameProgram(account, openedRef));
   const notFound = all.filter((account) => account.isOn && absent.has(keyOf(account)) && !isAlwaysListed(account));
@@ -102,7 +104,7 @@ export function ProgramAccounts(props: {
         client={client}
         program={account}
         name={account.name}
-        revision={account.revision}
+        revision={(account.revision ?? 0) + (signIns[key] ?? 0)}
         onNotify={onNotify}
         showsAbsent={isAlwaysListed(account)}
         onStatus={({ state }) => noteFound(key, state !== 'not-installed')}
@@ -150,6 +152,8 @@ export function ProgramAccounts(props: {
           isNew={newRef !== undefined && sameProgram(newRef, opened)}
           read={read}
           onTurn={(isOn) => turn(opened, isOn)}
+          signIns={signIns[keyOf(opened)] ?? 0}
+          onAccountChanged={() => setSignIns((known) => ({ ...known, [keyOf(opened)]: (known[keyOf(opened)] ?? 0) + 1 }))}
           onNotify={onNotify}
           onClose={() => {
             setOpened(undefined);

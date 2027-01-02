@@ -378,6 +378,8 @@ export function ProgramAccountCard(props: {
   /** The ways to sign in are shown at once. */
   readonly beginsWithSignIn?: boolean | undefined;
   readonly onSignedIn?: (() => void) | undefined;
+  /** A sign-in has ended in some way, or the user has signed out. */
+  readonly onAccountChanged?: (() => void) | undefined;
   readonly onStatus?: ((status: ProgramAccountStatus) => void) | undefined;
   /** What stands in the corner of the card. */
   readonly corner?: ReactNode;
@@ -414,6 +416,7 @@ export function ProgramAccountCard(props: {
 
   const flow = useSignInFlow(client, (ended) => {
     if (ended.state === 'signed-in') onNotify(`Signed in to ${name}.`, 'success');
+    props.onAccountChanged?.();
     void loadAndFollow().then((read) => { if (read && ended.state === 'signed-in') props.onSignedIn?.(); });
     void client.refreshDrivers().catch(() => {});
   });
@@ -453,6 +456,7 @@ export function ProgramAccountCard(props: {
     try {
       await signOutOfProgram(call, program);
       onNotify(`Signed out of ${name}.`, 'info');
+      props.onAccountChanged?.();
       await load();
       await client.refreshDrivers();
     } catch (err) {

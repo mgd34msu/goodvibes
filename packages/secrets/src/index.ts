@@ -34,6 +34,7 @@ import {
 import {
   classifyCredentialScope,
   isBlockedInternalSecretRefKey,
+  isKeyOfDaemon,
   resolveEffectiveCredentialScope,
   type CredentialScopeClass,
 } from '@goodvibes/policy';
@@ -2622,7 +2623,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     }
     const now = this.nowFn();
     for (const [ref, cached] of this.externalRefCache.entries()) {
-      collectRedactionStringsFromValue(cached.value, out);
+      if (!this.isKeptOpen(ref)) collectRedactionStringsFromValue(cached.value, out);
       if (cached.expiresAt <= now) {
         this.externalRefCache.delete(ref);
       }
@@ -2654,6 +2655,12 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     return [...out, ...found];
   }
 
+  /** Whether only what is no secret, such as an email address, leads to this place in another password manager. */
+  private isKeptOpen(ref: string): boolean {
+    const names = Object.entries(this.entries).flatMap(([name, { value }]) => (value.trim() === ref ? [name] : []));
+    return names.length > 0 && names.every((name) => classifyCredentialScope(name)?.isOpen);
+  }
+
   /** `ref` is where the value is kept, such as `op://…`. */
   private recordExternalRedactionValue(value: string, ref: string): void {
     if (!value) return;
@@ -2661,6 +2668,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       const address = entry.value.trim() === ref ? savedServerAddress(key, value) : undefined;
       if (address !== undefined) this.externalAddresses.set(value, address).set(value.trim(), address);
     }
+    if (this.isKeptOpen(ref)) return;
     const extracted = new Set<string>();
     collectRedactionStringsFromValue(value, extracted);
     for (const secretStr of extracted) {
@@ -2768,16 +2776,6 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
 
   private static isBlockedInternalRefTarget(key: string): boolean {
     return isBlockedInternalSecretRefKey(key);
-  }
-
-  private static isDaemonNeededKey(key: string): boolean {
-    const trimmed = key.trim();
-    if (!trimmed) return false;
-    return (
-      classifyCredentialScope(trimmed)?.scope === 'daemon-needed'
-      || classifyCredentialScope(trimmed.toUpperCase())?.scope === 'daemon-needed'
-      || classifyCredentialScope(trimmed.toLowerCase())?.scope === 'daemon-needed'
-    );
   }
 
   private safeGetInternalKey(keyRaw: string): string | undefined {
@@ -2895,7 +2893,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       if (!normalizedKey) return undefined;
       // Block chained/multi-hop internal vault indirection into `daemon-needed` keys
       // (e.g. `site.login.password = "secret://alias"` -> `alias = "secret://OPENAI_API_KEY"`).
-      if (depth >= 1 && EncryptedSecretsStore.isDaemonNeededKey(normalizedKey)) return undefined;
+      if (depth >= 1 && isKeyOfDaemon(normalizedKey)) return undefined;
       if (visited?.has(normalizedKey)) return undefined;
       const nextVisited = new Set(visited);
       nextVisited.add(normalizedKey);
@@ -3123,7 +3121,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     const internalKey = extractInternalSecretKey(trimmed)?.trim();
     if (internalKey !== undefined) {
       if (!internalKey || depth >= MAX_INTERNAL_REF_DEPTH || visited.has(internalKey)) return undefined;
-      if (depth >= 1 && EncryptedSecretsStore.isDaemonNeededKey(internalKey)) return undefined;
+      if (depth >= 1 && isKeyOfDaemon(internalKey)) return undefined;
       return this.followOutside(this.safeGetInternalKey(internalKey), depth + 1, new Set([...visited, internalKey]));
     }
     const scheme = extractUriScheme(trimmed);
@@ -3153,7 +3151,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       if (!normalizedKey) return undefined;
       // Block chained/multi-hop internal vault indirection into `daemon-needed` keys
       // (e.g. `site.login.password = "secret://alias"` -> `alias = "secret://OPENAI_API_KEY"`).
-      if (depth >= 1 && EncryptedSecretsStore.isDaemonNeededKey(normalizedKey)) return undefined;
+      if (depth >= 1 && isKeyOfDaemon(normalizedKey)) return undefined;
       if (visited?.has(normalizedKey)) return undefined;
       const nextVisited = new Set(visited);
       nextVisited.add(normalizedKey);

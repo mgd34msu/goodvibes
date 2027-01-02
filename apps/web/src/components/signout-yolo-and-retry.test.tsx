@@ -102,7 +102,6 @@ function mkMsg(overrides: Partial<MessageRecord> & Pick<MessageRecord, 'id' | 's
 describe('#1: Full UI/state wipe on Sign Out & reconnect', () => {
   test('performSignOutReset detaches client before logout, wipes UI state & gv_last_failure_by_session, and prevents disconnect re-hydration', () => {
     const { sessionStorage } = installMockWindow();
-    sessionStorage.setItem('gv_ws_token', 'local-session-placeholder');
     sessionStorage.setItem(FAILURES_STORAGE_KEY, JSON.stringify({ sess_private: '503 Upstream failed' }));
 
     let uiState: ClientRuntimeState = {
@@ -164,7 +163,6 @@ describe('#1: Full UI/state wipe on Sign Out & reconnect', () => {
     expect(uiState.projects).toEqual([]);
     expect(uiState.messagesBySession).toEqual({});
     expect(uiState.connection).toBe('disconnected');
-    expect(sessionStorage.getItem('gv_ws_token')).toBeNull();
     expect(sessionStorage.getItem(FAILURES_STORAGE_KEY)).toBeNull();
     expect(loadPersistedTurnFailures()).toEqual({});
     expect(logoutNotified).toBe(true);

@@ -49,7 +49,7 @@ export function formatSessionDeleteOutcome(
   return { preserved: false, message: CHAT_DELETED };
 }
 
-export function DeleteChat({ sessionId, title, mayRemoveWorktrees, call, hostEpochRef, onClose, onDeleted, onLeft, onNotify }: {
+export function DeleteChat({ sessionId, title, mayRemoveWorktrees, call, hostEpochRef, deletedHereRef, onClose, onDeleted, onLeft, onNotify }: {
   readonly sessionId: string;
   /** What the chat is called. */
   readonly title: string;
@@ -58,6 +58,8 @@ export function DeleteChat({ sessionId, title, mayRemoveWorktrees, call, hostEpo
   readonly call: <T>(method: string, params: Record<string, unknown>) => Promise<T>;
   /** Another number as soon as another machine is open. */
   readonly hostEpochRef: RefObject<number>;
+  /** Gets the chat that is deleted from here, as the service can tell everybody of it before it has answered. */
+  readonly deletedHereRef: RefObject<string | undefined>;
   readonly onClose: () => void;
   readonly onDeleted: (sessionId: string) => void;
   /** Asks about the worktrees that are still there. */
@@ -66,6 +68,7 @@ export function DeleteChat({ sessionId, title, mayRemoveWorktrees, call, hostEpo
 }) {
   const remove = async (): Promise<void> => {
     onClose();
+    deletedHereRef.current = sessionId;
     const reqEpoch = hostEpochRef.current;
     try {
       const res = await call<SessionDeleteRpcResult>('session.delete', { sessionId });

@@ -26,6 +26,7 @@ import {
   consumePairingFragment, defaultSameOriginWsUrl, HOST_ENV, isDesktopShell, subscribeDesktopMenuEvents,
   type ResolvedDaemonConnection,
 } from './lib/desktop-bridge.ts';
+import { forgetDeletedDraft } from './lib/draft-storage.ts';
 import { evaluateAppGlobalShortcut, hasOpenModalInDom, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
 import { lazy, loadPart, whenIdle } from './lib/lazy-part.ts';
 import { hasOpenModal, modalStack } from './lib/modal-stack-state.ts';
@@ -239,6 +240,7 @@ export function App() {
   const [filterText, setFilterText] = useState('');
   const [showArchived, setShowArchived] = usePlaceState('chats.archived', false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const deletedHereRef = useRef<string>(undefined);
   const [preservedWorktreeConfirm, setPreservedWorktreeConfirm] = useState<LeftOfChat | null>(null);
   const [confirmYoloPending, setConfirmYoloPending] = useState<null | 'autonomy' | 'permission-mode'>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -792,11 +794,14 @@ export function App() {
       || drivers.length > 0
       || hasCursor;
     if (isAuthoritativeSnapshot) {
+      // A page that was away for long hears of it only now
+      if (activeClientState) forgetDeletedDraft(activeClientState, activeSessionId, true, true);
+      if (explicitlyDeleted && deletedHereRef.current !== activeSessionId) notify('The chat you were in was deleted.');
       setActiveSessionId(lastChatId);
       // With a link that leads back to it at the same moment nothing else has changed
       setTimesLeft((times) => times + 1);
     }
-  }, [activeSessionId, connection, hasCursor, deletedAtCursorBySession, drivers.length, mayBeElsewhere, projects.length, sessions, lastChatId, timesLeft]);
+  }, [activeClientState, activeSessionId, connection, hasCursor, deletedAtCursorBySession, drivers.length, mayBeElsewhere, notify, projects.length, sessions, lastChatId, timesLeft]);
 
   // GoodVibes may have been updated while the connection was gone. Then the new page is loaded, by itself or with the button in the top bar.
   useEffect(() => {
@@ -1835,6 +1840,7 @@ export function App() {
             mayRemoveWorktrees={isEverythingHere}
             call={callWithStepUp}
             hostEpochRef={hostEpochRef}
+            deletedHereRef={deletedHereRef}
             onClose={() => setConfirmDeleteId(null)}
             onDeleted={(deletedId) => setActiveSessionId((now) => (now === deletedId ? undefined : now))}
             onLeft={setPreservedWorktreeConfirm}

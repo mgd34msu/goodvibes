@@ -37,7 +37,7 @@ interface PhoneCommandRow {
   updated_at_ms: number;
 }
 
-const NO_PHONE_ANSWER ='No answer came from the phone in time.';
+const NO_PHONE_ANSWER = 'No answer came from the phone in time.';
 
 /** Said to a phone whose answer comes when there is one already, or when nobody waits for it any more. */
 export const lateAnswerLine = (status: PhoneCommandStatus): string => (status === 'expired'

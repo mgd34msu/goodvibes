@@ -569,7 +569,8 @@ export async function folderInRepository(cwd: string, containment?: VcsContainme
 export async function getGitStatus(cwd: string, containment?: VcsContainmentOptions): Promise<GitStatusSummary> {
   const c = pickContainment(containment);
   const readStatus = (...extra: string[]): Promise<string[]> =>
-    listAllGit(cwd, ['status', '--ignore-submodules=all', '--porcelain', '-z', ...extra, '--', '.'], c)
+    // Git can be set to leave new files out. They are changes all the same.
+    listAllGit(cwd, ['status', '--ignore-submodules=all', '--untracked-files=normal', '--porcelain', '-z', ...extra, '--', '.'], c)
       .catch((err: unknown) => { throw new Error(`git status failed: ${err instanceof Error ? err.message : String(err)}`); });
   // Without them the files are still told, and why the numbers are missing.
   const countAll = async (): Promise<{ readonly counts: ReadonlyMap<string, LineCount>; readonly countError?: string }> => {

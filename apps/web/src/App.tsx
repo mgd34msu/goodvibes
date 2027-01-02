@@ -1314,27 +1314,6 @@ export function App() {
     notify,
   }), [activeSessionId, handleForkSession, handleNewChat, handleSelectTheme, navigate, notify, openInspector, openPhoneNode, openSettingsTab, requestAutonomyChange, requestPermissionModeChange, reach, toggleInspector]);
 
-  const handleAddProject = useCallback(async (): Promise<string | undefined> => {
-    if (!newProjectPath.trim() || !clientRef.current) return undefined;
-    const reqEpoch = hostEpochRef.current;
-    const segs = newProjectPath.trim().split('/').filter(Boolean);
-    try {
-      const { id } = await callWithStepUp<{ readonly id: string }>('project.upsert', {
-        name: segs[segs.length - 1] ?? 'Repo',
-        path: newProjectPath.trim(),
-      });
-      if (hostEpochRef.current !== reqEpoch) return undefined;
-      setNewProjectPath((now) => (now === newProjectPath ? '' : now));
-      notify('The project was added.', 'success');
-      return id;
-    } catch (err) {
-      if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) {
-        notify(err instanceof Error ? err.message : String(err), 'error');
-      }
-      return undefined;
-    }
-  }, [callWithStepUp, newProjectPath, notify]);
-
   const handleMoveSession = useCallback(async (sessionId: string, projectId: string): Promise<void> => {
     const project = projects.find(({ id }) => id === projectId);
     if (!project) return;
@@ -1538,7 +1517,9 @@ export function App() {
             activeProjectName={activeProject?.name}
             newProjectPath={newProjectPath}
             onChangeNewProjectPath={setNewProjectPath}
-            onAddProject={handleAddProject}
+            connectionId={hostMountKey}
+            callRpc={callWithStepUp}
+            onNotify={notify}
             onMoveSession={(id, projectId) => void handleMoveSession(id, projectId)}
             showArchived={showArchived}
             onToggleShowArchived={() => setShowArchived((v) => !v)}

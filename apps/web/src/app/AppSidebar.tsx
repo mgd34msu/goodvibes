@@ -21,7 +21,7 @@ import {
   Trash2,
   User,
 } from 'lucide-react';
-import { SECRET_WANTED, secretPromptIn, type ClientRuntimeState, type EnvironmentPoolRecord } from '@goodvibes/client-runtime';
+import { SECRET_WANTED, secretPromptIn, type ClientRuntimeState, type EnvironmentPoolRecord, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { PluginText, SessionRecord } from '@goodvibes/contracts';
 import { ImportButton } from '../components/ImportButton.tsx';
 import { ShortcutHint } from '../components/ShortcutHint.tsx';
@@ -60,8 +60,9 @@ export interface AppSidebarProps extends Reach {
   readonly activeProjectName: string | undefined;
   readonly newProjectPath: string;
   readonly onChangeNewProjectPath: (path: string) => void;
-  /** Gives the id of the project, or nothing when it could not be added. */
-  readonly onAddProject: () => Promise<string | undefined>;
+  readonly connectionId: string;
+  readonly callRpc: ProgramRpcCall;
+  readonly onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
   readonly onMoveSession: (sessionId: string, projectId: string) => void;
   readonly showArchived: boolean;
   readonly onToggleShowArchived: () => void;
@@ -346,12 +347,6 @@ function SidebarChats(props: AppSidebarProps & { readonly newNames: NewNames }) 
     [filteredSessions, isFiltered, showArchived, pinnedSet],
   );
 
-  const addProject = async (): Promise<void> => {
-    const id = await props.onAddProject();
-    if (id === undefined) return;
-    setIsAdding(false);
-    setProjectOpen(id, true);
-  };
   const part = (id: string) => ({
     isOpen: !closedParts.has(id),
     onToggle: () => setPartClosed(id, !closedParts.has(id)),
@@ -416,9 +411,16 @@ function SidebarChats(props: AppSidebarProps & { readonly newNames: NewNames }) 
             <NewProject
               path={props.newProjectPath}
               takesFocus={isAdding}
+              projects={projects}
+              connectionId={props.connectionId}
+              callRpc={props.callRpc}
               onChange={props.onChangeNewProjectPath}
-              onAdd={() => void addProject()}
+              onAdded={(id) => {
+                setIsAdding(false);
+                setProjectOpen(id, true);
+              }}
               onClose={() => setIsAdding(false)}
+              onNotify={props.onNotify}
             />
           )}
           {projects.map((project) => (

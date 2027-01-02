@@ -242,7 +242,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
   if (parsed.sshTarget) {
     const sshWorkspaceDir = join(lifecycle.ephemeralStandaloneDir ?? dataDir, 'ssh-workspace');
     mkdirSync(sshWorkspaceDir, { recursive: true, mode: 0o700 });
-    project = await activeClient.call<StartedIn>('project.upsert', { name: `ssh:${parsed.sshTarget}`, path: sshWorkspaceDir });
+    project = await activeClient.call<StartedIn>('project.upsert', { name: `ssh:${parsed.sshTarget}`, path: sshWorkspaceDir, createFolder: true });
   } else {
     project = await projectToStartIn(activeClient, cwd);
   }

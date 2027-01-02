@@ -1324,6 +1324,8 @@ export async function registerCoreAndBuiltinModules(deps: {
     outsidePrograms,
   } = deps;
 
+  const keysFromEnvironment = () => namesInEnvironment({ nativeDriver, pluginHost: daemonCtx.pluginHost, github, sink });
+
   // Core kernel RPC module composed from cohesive domain submodules
   const coreModule = defineModule({
     manifest: {
@@ -1337,7 +1339,7 @@ export async function registerCoreAndBuiltinModules(deps: {
     setup(ctx) {
       const monitoredCtx = daemonCtx.rpcBudgetMonitor.wrapModuleContext(ctx);
       registerSessionRpcs(monitoredCtx, daemonCtx);
-      registerProviderRpcs(monitoredCtx, daemonCtx);
+      registerProviderRpcs(monitoredCtx, daemonCtx, undefined, keysFromEnvironment);
       registerConnectionRpcs(monitoredCtx, daemonCtx.connections);
       registerAgentModelRpcs(monitoredCtx, daemonCtx);
       registerAgentCopyRpcs(monitoredCtx, daemonCtx);
@@ -1380,7 +1382,7 @@ export async function registerCoreAndBuiltinModules(deps: {
   secrets.onChanged = () => shared.changed();
   await registry.register(createSecretsModule(secrets, {
     onChange: (changedKey) => useChangedKeys([changedKey]),
-    namesInEnvironment: () => namesInEnvironment({ nativeDriver, pluginHost: daemonCtx.pluginHost, github, sink }),
+    namesInEnvironment: keysFromEnvironment,
   }));
   const rawVcsGitModule = createVcsGitModule({
     requireOsContainment: requireGitOsContainment,

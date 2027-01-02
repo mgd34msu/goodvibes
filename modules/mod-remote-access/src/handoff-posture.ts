@@ -315,7 +315,7 @@ export function evaluatePairingReach(
 }
 
 const NEEDS_HTTPS_REASON =
-  'Needs HTTPS: open GoodVibes with Tailscale or Cloudflare, under Places, Machines.';
+  'Needs HTTPS: open GoodVibes with Tailscale or Cloudflare, under Places, Machines. They are there once they are switched on under Settings, Modules.';
 
 export function evaluateOriginPosture(
   rawOrigin: string,
@@ -414,7 +414,7 @@ export function evaluateOriginPosture(
   if (!isHttps && !isLoopbackOnly) {
     warnings.push(
       privateNetwork
-        ? 'Plain HTTP over LAN disables Service Workers, Web Push notifications, and WebAuthn passkeys on mobile browsers. Tailscale and Cloudflare, under Places, Machines, give HTTPS.'
+        ? 'Plain HTTP over LAN disables Service Workers, Web Push notifications, and WebAuthn passkeys on mobile browsers. Tailscale and Cloudflare give HTTPS: switch one of them on under Settings, Modules, then set it up under Places, Machines.'
         : 'Plain HTTP over a public network is unencrypted and disables Service Workers, Web Push notifications, and WebAuthn passkeys on mobile browsers. Configure HTTPS or use E2EE Relay.',
     );
   }
@@ -698,7 +698,7 @@ export function detectGuidedHttpsOptions(
       summary: 'Your Tailscale devices open GoodVibes over HTTPS, with a certificate that every phone accepts.',
       steps: [
         'Turn on MagicDNS and HTTPS Certificates in the admin console of Tailscale.',
-        `Open GoodVibes to your devices under Places, Machines, Tailscale, or run \`${serveCommandOf(tailscale, port)}\`.`,
+        `Switch on Tailscale under Settings, Modules, and open GoodVibes to your devices under Places, Machines, Tailscale. Or run \`${serveCommandOf(tailscale, port)}\`.`,
       ],
     },
     {
@@ -707,6 +707,7 @@ export function detectGuidedHttpsOptions(
       summary: 'GoodVibes gets an HTTPS address under your own domain, behind a sign-in page of Cloudflare.',
       steps: [
         'Install `cloudflared` on this computer.',
+        'Switch on Cloudflare under Settings, Modules.',
         'Enter a token of your Cloudflare account, the name and who gets in under Places, Machines, Cloudflare.',
       ],
     },

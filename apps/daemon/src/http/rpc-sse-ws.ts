@@ -75,7 +75,7 @@ import { callOfRequest, readCall, rpcParts, type ReadCall } from './chunked-rpc-
 import {
   BodyTooLargeError,
   markWsDataRemoteNonLoopback,
-  NOT_ITS_ADDRESS,
+  notItsAddress,
   readRequestPieces,
   type HttpRequestHelpers,
   type HttpRouterState,
@@ -663,7 +663,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     const finish = (authRes: ResolvedRequestAuth | null): Response => {
       if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
       const refused = (code: string, message: string): Response => withCors(Response.json({ ok: false, code, message }, { status: 403 }));
-      if (!isAllowedForRequest(authRes.viaCookie, true)) return refused('FORBIDDEN_ORIGIN', NOT_ITS_ADDRESS);
+      if (!isAllowedForRequest(authRes.viaCookie, true)) return refused('FORBIDDEN_ORIGIN', notItsAddress(live));
       const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
       if (badRelayCode) return withCors(badRelayCode);
       const denied = auth.authorizeDaemonRpc(authRes.principal, 'shell.snapshot', 'read');
@@ -1216,7 +1216,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       const authRes = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : syncAuthRes;
       if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
       if (!isAllowedForRequest(authRes.viaCookie)) {
-        return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: NOT_ITS_ADDRESS }, { status: 403 }));
+        return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: notItsAddress(live) }, { status: 403 }));
       }
       const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
       if (badRelayCode) return withCors(badRelayCode);
@@ -1405,7 +1405,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     const authRes = await auth.resolveRequestAuthAsync(req);
     if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
     if (!isAllowedForRequest(authRes.viaCookie)) {
-      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: NOT_ITS_ADDRESS }, { status: 403 }));
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: notItsAddress(live) }, { status: 403 }));
     }
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
     if (badRelayCode) return withCors(badRelayCode);

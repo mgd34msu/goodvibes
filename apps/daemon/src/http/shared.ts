@@ -258,8 +258,11 @@ export interface HttpRequestHelpers {
   }) => Promise<StepUpDenial | null>;
 }
 
-/** What is said where a page comes from an address GoodVibes doesn't answer. */
-export const NOT_ITS_ADDRESS = "GoodVibes doesn't answer pages at this address yet. On the computer it runs on, you can add the address in Places, under Remote Access.";
+/** What is said where a page comes from an address GoodVibes doesn't answer. The page to add one is there while Remote Access is switched on. */
+export const notItsAddress = ({ remoteAccessService }: Pick<DaemonContext['live'], 'remoteAccessService'>): string =>
+  `GoodVibes doesn't answer pages at this address yet. On the computer it runs on, ${remoteAccessService
+    ? 'you can add the address in Places, under Remote Access.'
+    : 'switch on Remote Access under Settings, Modules first. Then you can add the address in Places, under Remote Access.'}`;
 
 /** For whoever has tried too often, beside the `retry-after` header that programs read. */
 export function tryAgainIn(seconds: number): string {

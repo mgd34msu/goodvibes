@@ -1809,7 +1809,8 @@ export function App() {
                 }}
                 onOpenWayIn={(tab) => {
                   setInspectorOpen(false);
-                  if (isSwitchedOff(reach, MACHINE_PAGE_MODULES[tab])) { openSettingsTab('modules'); return; }
+                  // The button for the links switches them on itself
+                  if (tab !== 'links' && isSwitchedOff(reach, MACHINE_PAGE_MODULES[tab])) { openSettingsTab('modules'); return; }
                   navigate('places');
                   setPlacesInitialTab({ tab, seq: ++deepLinkSeqRef.current });
                 }}

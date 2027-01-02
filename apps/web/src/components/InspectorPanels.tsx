@@ -1697,7 +1697,7 @@ export function InspectorPanels(props: {
 
         <Tab id="ops" shown={activeTab}>
           <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
-            <SessionOpsPanel client={client} state={state} activeSessionId={activeSessionId} onSelectSession={onSelectSession} onNotify={onNotify} />
+            <SessionOpsPanel client={client} state={state} activeSessionId={activeSessionId} onSelectSession={onSelectSession} onOpenWayIn={onOpenWayIn} onNotify={onNotify} />
           </Suspense>
         </Tab>
       </div>

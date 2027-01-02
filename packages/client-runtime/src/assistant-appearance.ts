@@ -148,10 +148,20 @@ export async function loadAssistantSources(client: Caller): Promise<AssistantSou
 const mailboxesOf = ({ accounts, configuredSender }: MailAccounts): readonly string[] =>
   [...(configuredSender?.address ? [configuredSender.address] : []), ...accounts.map(({ emailAddress, label }) => emailAddress || label)];
 
-const connectedCalendars = ({ accounts, withoutAccount, feeds }: Calendars): number =>
-  accounts.reduce((sum, { calendars }) => sum + Math.max(1, calendars.length), 0) + withoutAccount.length + feeds.length;
-
 const counted = (n: number, one: string, more: string): string => `${n} ${n === 1 ? one : more}`;
+
+/** The calendars whose events are taken over. As long as it wasn't read which ones an account has, its main one is. */
+const calendarsSwitchedOn = ({ accounts, withoutAccount, feeds }: Calendars): number =>
+  [...accounts, ...withoutAccount].reduce((sum, { calendars }) => sum + (calendars.length === 0 ? 1 : calendars.filter(({ isOn }) => isOn).length), feeds.length);
+
+function aboutCalendars(calendars: Calendars | undefined): Pick<LookedAt, 'text' | 'connect'> {
+  if (!calendars) return { text: 'What is coming up, and what changes' };
+  const switchedOn = calendarsSwitchedOn(calendars);
+  if (switchedOn > 0) return { text: counted(switchedOn, 'connected calendar', 'connected calendars') };
+  return calendars.accounts.length + calendars.withoutAccount.length > 0
+    ? { text: 'None of your connected calendars is switched on' }
+    : { text: 'Only the one here', connect: 'Connect a Calendar' };
+}
 
 /** One thing it can look at, as both apps offer it. */
 export interface LookedAt {
@@ -171,14 +181,11 @@ export function lookedAtParts(sources: AssistantSources | undefined): readonly L
     sources?.off.has(moduleId) ? { part, name, text: whenOff, offModule: moduleId } : { part, name, ...known }
   );
   const mailboxes = sources?.mail && mailboxesOf(sources.mail);
-  const calendars = sources?.calendars && connectedCalendars(sources.calendars);
   return [
     row('mail', 'Mail', 'mod-email', 'Mail is switched off.', mailboxes?.length === 0
       ? { text: 'None connected yet', connect: 'Connect a Mailbox' }
       : { text: mailboxes ? (mailboxes.length < 3 ? mailboxes.join(', ') : counted(mailboxes.length, 'mailbox', 'mailboxes')) : 'New mails' }),
-    row('calendar', 'Calendar', 'mod-calendar', 'The calendar is switched off.', calendars === 0
-      ? { text: 'Only the one here', connect: 'Connect a Calendar' }
-      : { text: calendars ? counted(calendars, 'connected calendar', 'connected calendars') : 'What is coming up, and what changes' }),
+    row('calendar', 'Calendar', 'mod-calendar', 'The calendar is switched off.', aboutCalendars(sources?.calendars)),
     row('dates', 'Dates', 'mod-occasions', 'Dates are switched off.', {
       text: sources?.dates ? `${counted(sources.dates, 'birthday, holiday or other date', 'birthdays, holidays and other dates')}` : 'Birthdays, holidays and other dates',
     }),

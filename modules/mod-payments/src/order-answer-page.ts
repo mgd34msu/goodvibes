@@ -1,4 +1,5 @@
 /** Reads what a shop, or its payment service, shows in answer to an order. */
+import { withoutLastStep } from './checkout-steps.ts';
 import { stripInvisibleFormatChars } from './money.ts';
 
 export interface OrderReading {
@@ -104,7 +105,7 @@ export function readOrderAnswer(title: string, text: string, isService = false):
   const isRefused = isSaid(REFUSED_RES, ofThisOne);
   const isAsking = isSaid(ASKS_FOR_PAYMENT_RES, stated) || IS_3DS_TITLE_RE.test(clean(title));
   // A page that thanks for the order and also speaks of a failed payment shows neither for certain.
-  if (isSaid(THANKS_RES, stated) && !isNotOrdered && !isAsking) return isRefused ? null : { status: 'confirmed' };
+  if (isSaid(THANKS_RES, withoutLastStep(sentences).join('\n')) && !isNotOrdered && !isAsking) return isRefused ? null : { status: 'confirmed' };
   if (isAsking || isSaid(ASKS_FOR_HUMAN_RES, stated)) return { status: 'verification_required' };
   const isPaid = isService ? PAID_RE.test(shown) : shown.split(/[\n.!;]+/).some((sentence) => PAID_AT_SHOP_RE.test(sentence));
   if (isRefused) return isPaid ? null : { status: 'failed' };

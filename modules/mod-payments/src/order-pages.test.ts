@@ -15,6 +15,10 @@ test('a page counts as an order taken or refused only for what it says of this o
     statusOf('Thank you for your order', 'Order #123\nPay safely with Visa Secure, 3-D Secure'),
     statusOf('Order received', 'Order number: 123\nOrders whose payment was declined are cancelled after 24 hours.'),
   ]).toEqual(['confirmed', 'confirmed', 'confirmed']);
+  expect([
+    statusOf('Checkout', 'Shopping cart\nCheckout details\nOrder complete\nPlease accept the terms.'),
+    statusOf('Checkout', 'Shopping cart\nCheckout details\nOrder complete\nYour order has been received.'),
+  ]).toEqual(['open', 'confirmed']);
 });
 
 test('only a list that reaches back to the day of an order shows that the order is missing', () => {

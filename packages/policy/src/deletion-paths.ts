@@ -246,7 +246,9 @@ export function findDeletions(req: DeletionRequest): Deletions {
     const at = prog.args.findIndex((a, i) => i > started && (DELETERS.has(basename(a)) || SHELLS.has(basename(a))));
     if (at < 0) return;
     readElsewhere(hereText(prog.redirects) ?? '', prog.program);
-    if (DELETERS.has(basename(prog.args[at]!))) named(operandsOf(prog, at + 1), { cwd: '/', isKnown: !prog.cwdOpaque }, { name: prog.program, cwd: '/' });
+    // A container that is started can have this folder in it, one that runs already has its own.
+    const isKnown = prog.args[started] === 'exec' || !prog.cwdOpaque;
+    if (DELETERS.has(basename(prog.args[at]!))) named(operandsOf(prog, at + 1), { cwd: '/', isKnown }, { name: prog.program, cwd: '/' });
     else readElsewhere(prog.args.slice(at + 1).find((a) => !a.startsWith('-')) ?? '', prog.program);
   };
 
